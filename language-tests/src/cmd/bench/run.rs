@@ -24,7 +24,7 @@ use crate::cmd::util::ImportFailure;
 use crate::cmd::{graphql, util};
 use crate::tests::case::Dialect;
 use crate::tests::run::{CaseImports, RunConfig, TestRunId};
-use crate::tests::schema::{BoolOr, TestConfig};
+use crate::tests::schema::{BoolOr, GraphQlGrade, TestConfig};
 use crate::tests::{CaseSet, RunSetBuilder, TestRun};
 
 /// The measurement cap `--quick` imposes on every bench. A bench whose single
@@ -987,8 +987,7 @@ enum BenchRunResult {
 }
 
 /// The executable form of a bench case: raw SurrealQL source, a lowered GQL
-/// plan, or a GraphQL request executed against the schema generated for the
-/// prepared datastore.
+/// plan, or a GraphQL request and the API generated for the prepared datastore.
 enum BenchStatement {
 	SurrealQl,
 	PgSql,
@@ -1001,12 +1000,9 @@ enum BenchStatement {
 		plan: surrealdb_gql::PreparedGqlQuery,
 	},
 	GraphQl {
-		schema: async_graphql::dynamic::Schema,
-		/// The case source with the config comment blanked out, computed once.
-		source: String,
-		session: Arc<Session>,
-		variables: async_graphql::Variables,
-		operation: Option<String>,
+		api: surrealdb_core::graphql::Api,
+		/// The body of the request, computed once.
+		body: serde_json::Value,
 	},
 }
 
@@ -1043,15 +1039,12 @@ impl BenchStatement {
 				})
 			}
 			Dialect::GraphQl => {
-				let schema = graphql::generate_schema(dbs, session)
+				let api = graphql::api(dbs, session)
 					.await
 					.map_err(|e| anyhow!("Failed to generate GraphQL schema: {e}"))?;
 				Ok(Self::GraphQl {
-					schema,
-					source: graphql::case_source(&run.case.test),
-					session: Arc::new(session.clone()),
-					variables: graphql::request_variables(&run.case.test)?,
-					operation: run.case.test.config.parsed.graphql.operation.clone(),
+					api,
+					body: graphql::request_body(&run.case.test)?,
 				})
 			}
 		}
@@ -1130,22 +1123,14 @@ impl BenchStatement {
 					.await?;
 			}
 			Self::GraphQl {
-				schema,
-				source,
-				session,
-				variables,
-				operation,
+				api,
+				body,
 			} => {
-				let mut request = async_graphql::Request::new(source.clone())
-					.data(Arc::clone(dbs))
-					.data(Arc::clone(session));
-				request.variables = variables.clone();
-				if let Some(operation) = operation {
-					request = request.operation_name(operation);
-				}
-				let response = schema.execute(request).await;
-				if let Some(error) = response.errors.first() {
-					bail!("GraphQL bench statement returned an error: {}", error.message);
+				let request = graphql::read_request(body)?;
+				for result in graphql::respond(api, request, GraphQlGrade::Data).await? {
+					if let Err(error) = result {
+						bail!("GraphQL bench statement returned an error: {error}");
+					}
 				}
 			}
 		}

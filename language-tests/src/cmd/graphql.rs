@@ -1,22 +1,25 @@
 //! Shared helpers for executing GraphQL (`.graphql`) test cases.
 //!
 //! GraphQL tests don't go through the SurrealQL parser/executor: the source is
-//! executed against the `async_graphql` dynamic schema that surrealdb-core
-//! generates from the database catalog (the same path the `/graphql` HTTP
-//! endpoint uses), with the datastore and session injected into the request
-//! context. Used by both the test runner (`cmd::run`) and the bench runner
-//! (`cmd::bench`).
+//! sent to the [`Api`] that surrealdb-core generates from the database catalog,
+//! in the body a client would POST to the `/graphql` HTTP endpoint, which hands
+//! it to the same `Api`. Used by both the test runner (`cmd::run`) and the bench
+//! runner (`cmd::bench`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use async_graphql::Executor;
+use futures::StreamExt;
+use serde::Serialize;
 use surrealdb_core::dbs::Session;
-use surrealdb_core::graphql::cache::GraphQLSchemaCache;
+use surrealdb_core::graphql::{Api, exec};
 use surrealdb_core::kvs::Datastore;
 use surrealdb_types::{Number, Value as SurValue};
 
 use crate::tests::case::TestCase;
+use crate::tests::schema::GraphQlGrade;
 
 /// Returns the GraphQL source of a test case with the `/** ... */` config
 /// comment blanked out.
@@ -44,48 +47,72 @@ pub fn case_source(case: &TestCase) -> String {
 	source
 }
 
-/// Returns the request variables from the test case's `[graphql]` config
-/// section, or empty variables when none are configured.
-pub fn request_variables(case: &TestCase) -> Result<async_graphql::Variables> {
-	let Some(variables) = case.config.parsed.graphql.variables.as_ref() else {
-		return Ok(async_graphql::Variables::default());
-	};
-	let json =
-		serde_json::to_value(variables).context("Could not convert [graphql] variables to JSON")?;
-	Ok(async_graphql::Variables::from_json(json))
-}
-
-/// Builds the `async_graphql::Request` for a test case: the blanked source
-/// plus the optional `[graphql]` config section (request variables and
-/// operation name), with the datastore and session attached to the request
-/// context for the resolvers — mirroring the server's `/graphql` handler.
-pub fn build_request(
-	case: &TestCase,
-	dbs: &Arc<Datastore>,
-	session: &Session,
-) -> Result<async_graphql::Request> {
-	let mut request = async_graphql::Request::new(case_source(case))
-		.data(Arc::clone(dbs))
-		.data(Arc::new(session.clone()));
-
-	request.variables = request_variables(case)?;
-	if let Some(operation) = case.config.parsed.graphql.operation.as_ref() {
-		request = request.operation_name(operation);
+/// The body of the request for a test case, as a client sends it to `/graphql`: the blanked source
+/// and what the `[graphql]` config section adds to it.
+pub fn request_body(case: &TestCase) -> Result<serde_json::Value> {
+	let options = &case.config.parsed.graphql;
+	let source = case_source(case);
+	let mut body = serde_json::Map::new();
+	if let Some(id) = &options.persisted {
+		body.insert("documentId".to_owned(), id.as_str().into());
 	}
-
-	Ok(request)
+	if options.persisted.is_none() || !source.trim().is_empty() {
+		body.insert("query".to_owned(), source.into());
+	}
+	if let Some(variables) = &options.variables {
+		let variables = serde_json::to_value(variables)
+			.context("Could not convert [graphql] variables to JSON")?;
+		body.insert("variables".to_owned(), variables);
+	}
+	if let Some(operation) = &options.operation {
+		body.insert("operationName".to_owned(), operation.as_str().into());
+	}
+	Ok(body.into())
 }
 
-/// Generates the GraphQL schema for the session's namespace/database.
+/// Reads the body of a request the way the server does.
+pub fn read_request(body: &serde_json::Value) -> Result<async_graphql::Request> {
+	Ok(exec::read_body(&serde_json::to_vec(body)?)?.into_single()?)
+}
+
+/// The GraphQL API for the session's namespace/database.
 ///
 /// Schema-generation failures (e.g. `DEFINE CONFIG GRAPHQL` missing) are part
 /// of the testable surface, so they are returned as the error string a test
 /// can match on rather than as a harness error.
-pub async fn generate_schema(
-	dbs: &Arc<Datastore>,
-	session: &Session,
-) -> Result<async_graphql::dynamic::Schema, String> {
-	GraphQLSchemaCache::default().get_schema(dbs, session).await.map_err(|e| e.to_string())
+pub async fn api(dbs: &Arc<Datastore>, session: &Session) -> Result<Api, String> {
+	Api::new(dbs, session.clone()).await.map_err(|e| e.to_string())
+}
+
+/// Runs a request and gives the results `grade` asks for.
+pub async fn respond(
+	api: &Api,
+	request: async_graphql::Request,
+	grade: GraphQlGrade,
+) -> Result<Vec<Result<SurValue, String>>> {
+	match grade {
+		GraphQlGrade::Data => Ok(vec![response_to_result(api.execute(request).await)]),
+		GraphQlGrade::Response => Ok(vec![Ok(whole_response(&api.execute(request).await)?)]),
+		GraphQlGrade::Parts => match api.prepare(request).await {
+			Ok(operation) => {
+				let parts: Vec<_> = operation.respond_in_parts().collect().await;
+				parts.iter().map(|part| Ok(Ok(whole_response(part)?))).collect()
+			}
+			Err(response) => Ok(vec![Ok(whole_response(&response)?)]),
+		},
+	}
+}
+
+/// Converts a response, or a part of one, into a value with all that a client reads in it, except
+/// for the places in the source its errors come from.
+pub fn whole_response(response: &impl Serialize) -> Result<SurValue> {
+	let mut response = serde_json::to_value(response)?;
+	if let Some(serde_json::Value::Array(errors)) = response.get_mut("errors") {
+		for error in errors.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+			error.remove("locations");
+		}
+	}
+	Ok(graphql_value_to_value(serde_json::from_value(response)?))
 }
 
 /// Converts an executed GraphQL response into a test result: the response

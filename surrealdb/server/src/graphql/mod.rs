@@ -5,21 +5,20 @@
 //!
 //! 1. Checks that the GraphQL HTTP route is allowed by the datastore's capabilities.
 //! 2. Validates that the session specifies a namespace and database.
-//! 3. Retrieves (or generates) the GraphQL schema via [`GraphQLSchemaCache`].
-//! 4. Injects the [`Datastore`](surrealdb_core::kvs::Datastore) and [`Session`] into the
-//!    `async_graphql` request context so resolvers can access them.
-//! 5. Executes the request -- either as a batch request or as a streaming `multipart/mixed`
-//!    response, depending on the `Accept` header.
+//! 3. Takes the [`Api`] of that database, as the session sees it.
+//! 4. Reads the request, or the batch of requests, from the body.
+//! 5. Answers in one JSON response. When the request has `@defer` and the client accepts
+//!    `multipart/mixed`, it sends each part of the answer as soon as it is ready instead.
 
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-use async_graphql::http::is_accept_multipart_mixed;
 use async_graphql::parser::types::OperationType;
-use async_graphql::{BatchRequest, Executor, Request as GraphQLInnerRequest, ServerError};
+use async_graphql::{BatchRequest, BatchResponse, Executor, Response, ServerError};
 use async_graphql_axum::rejection::GraphQLRejection;
-use async_graphql_axum::{GraphQLBatchRequest, GraphQLRequest, GraphQLResponse};
+use async_graphql_axum::{GraphQLBatchRequest, GraphQLResponse};
 use axum::BoxError;
 use axum::body::{Body, HttpBody};
 use axum::extract::FromRequest;
@@ -27,43 +26,18 @@ use axum::http::{Request as HttpRequest, Response as HttpResponse, StatusCode};
 use axum::response::IntoResponse;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use http::header::{CONTENT_TYPE, HeaderValue};
+use futures_util::{StreamExt, stream};
+use http::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use surrealdb_core::dbs::Session;
-use surrealdb_observe::Outcome;
+use surrealdb_core::graphql::{Api, Operation, Part, exec};
+use surrealdb_observe::{Outcome, error_class};
 use surrealdb_rpc::capabilities::RouteTarget;
 use tower_service::Service;
 use web_time::Instant;
 
 use crate::ntw::error::Error as NetError;
 use crate::ntw::timeout::{graphql_timeout_message, with_request_timeout};
-
-/// Resolve the operation-type label for the `surrealdb.graphql.operation`
-/// metric attribute.
-///
-/// Mutates `req` because `parsed_query()` lazily caches the AST inside the
-/// request; the request is otherwise unchanged.
-fn graphql_operation_type_label(req: &mut GraphQLInnerRequest) -> &'static str {
-	let operation_name = req.operation_name.clone();
-	let Ok(doc) = req.parsed_query() else {
-		return "unknown";
-	};
-	let op = match operation_name.as_deref() {
-		Some(selected) => doc.operations.iter().find_map(|(name, op)| {
-			if name.is_some_and(|n| n.as_str() == selected) {
-				Some(op.node.ty)
-			} else {
-				None
-			}
-		}),
-		None => doc.operations.iter().next().map(|(_, op)| op.node.ty),
-	};
-	match op {
-		Some(OperationType::Query) => "query",
-		Some(OperationType::Mutation) => "mutation",
-		Some(OperationType::Subscription) => "subscription",
-		None => "unknown",
-	}
-}
+use crate::observe::metrics::MetricsObserver;
 
 /// Axum service that handles GraphQL HTTP requests.
 ///
@@ -98,14 +72,13 @@ where
 		let req = req.map(Body::new);
 
 		Box::pin(async move {
+			let started_at = Instant::now();
 			let state = req
 				.extensions()
 				.get::<crate::ntw::AppState>()
 				.expect("state extractor should always succeed");
 
 			let datastore = &state.datastore;
-			let metrics_observer = state.metrics_observer.clone();
-			let started_at = Instant::now();
 
 			// Check if capabilities allow querying the requested HTTP route
 			if !datastore.allows_http_route(&RouteTarget::GraphQL) {
@@ -138,204 +111,254 @@ where
 				));
 			};
 
-			let schema = match datastore.graphql_schema(session).await {
-				Ok(e) => e,
+			let api = match Api::new(datastore, session.clone()).await {
+				Ok(api) => api,
 				Err(e) => {
 					info!(?e, "error generating schema");
 					return Ok(graphql_error_response(&format!("{e}")));
 				}
 			};
 
-			// Clone Arc's before moving req (needed for GraphQL context)
-			let datastore_ctx = Arc::clone(datastore);
-			let session_ctx = std::sync::Arc::new(session.clone());
+			let guard = Guard {
+				started_at,
+				// The GraphQL engine's own work is not covered by the executor's
+				// per-resolver deadline, so this wall-clock timeout (default off)
+				// is what caps a hanging request.
+				timeout: datastore.query_timeout(),
+				observer: state.metrics_observer.clone(),
+				ns: session.ns.clone(),
+				db: session.db.clone(),
+				user: if session.au.is_anon() {
+					None
+				} else if session.au.is_record() {
+					Some("<record>".to_owned())
+				} else {
+					Some(session.au.id().to_owned())
+				},
+			};
+			let accept = req.headers().get(ACCEPT).and_then(|value| value.to_str().ok());
+			let in_parts = accept.is_some_and(accepts_parts);
 
-			// Snapshot the wall-clock query timeout before `req` (which borrows
-			// `datastore` via the request extensions) is consumed by
-			// `from_request` below.
-			let query_timeout = datastore.query_timeout();
-
-			let is_accept_multipart_mixed = req
-				.headers()
-				.get("accept")
-				.and_then(|value| value.to_str().ok())
-				.map(is_accept_multipart_mixed)
-				.unwrap_or_default();
-
-			// Snapshot tenant ctx for the metric. Cheap clones (Option<String>).
-			let metric_ns = session_ctx.ns.clone();
-			let metric_db = session_ctx.db.clone();
-			let metric_user = if session_ctx.au.is_anon() {
-				None
-			} else if session_ctx.au.is_record() {
-				Some("<record>".to_owned())
-			} else {
-				Some(session_ctx.au.id().to_owned())
+			let request = match read_request(req).await {
+				Ok(BatchRequest::Single(request)) => request,
+				Ok(batch @ BatchRequest::Batch(_)) => {
+					// The metric folds a batch into one operation, which failed
+					// when one of its requests did.
+					let response = match guard.watch(api.execute_batch(batch)).await {
+						Ok(response) => {
+							guard.record(
+								"batch",
+								(!response.is_ok()).then_some(error_class::CLIENT),
+							);
+							response
+						}
+						Err(message) => {
+							guard.record("batch", Some(error_class::TIMEOUT));
+							BatchResponse::Single(failure(message))
+						}
+					};
+					return Ok(as_application_json(GraphQLResponse(response).into_response()));
+				}
+				Err(response) => return Ok(response),
 			};
 
-			if is_accept_multipart_mixed {
-				let graphql_req =
-					match GraphQLRequest::<GraphQLRejection>::from_request(req, &()).await {
-						Ok(r) => r,
-						Err(err) => return Ok(err.into_response()),
-					};
-				let mut req_with_data =
-					graphql_req.into_inner().data(datastore_ctx).data(session_ctx);
-				let op_label = graphql_operation_type_label(&mut req_with_data);
-				if request_is_subscription(&mut req_with_data) {
-					// A subscription request that arrives over HTTP /
-					// multipart-mixed instead of the WebSocket transport
-					// is unsupported. We do NOT record a metric for this
-					// rejection path -- real subscriptions land on
-					// `serve_graphql_ws` (see `ntw::graphql`) and never
-					// reach this `Service::call`, so an
-					// `operation_type="subscription"` series here would
-					// only show misuse and would be missing the
-					// successful subscription traffic that operators
-					// actually want to track. Connection-level WS
-					// volume is observable via the HTTP layer's
-					// `/graphql` GET upgrade requests on
-					// `surrealdb.http.request*`.
-					let response = async_graphql::Response::from_errors(vec![ServerError::new(
+			let operation = match guard.watch(api.prepare(request)).await {
+				Ok(Ok(operation)) => operation,
+				Ok(Err(response)) => {
+					guard.record("unknown", Some(error_class::CLIENT));
+					return Ok(json_response(response));
+				}
+				Err(message) => {
+					guard.record("unknown", Some(error_class::TIMEOUT));
+					return Ok(json_response(failure(message)));
+				}
+			};
+			let label = match operation.ty() {
+				OperationType::Query => "query",
+				OperationType::Mutation => "mutation",
+				// Real subscriptions land on `serve_graphql_ws` (see
+				// `ntw::graphql`). There is no metric for one that is sent
+				// here: a series of its own would only show misuse, and would
+				// miss the traffic that operators want to track.
+				OperationType::Subscription => {
+					return Ok(json_response(failure(
 						"Subscriptions require WebSocket transport on GET /graphql",
-						None,
-					)]);
-					Ok(as_application_json(GraphQLResponse::from(response).into_response()))
-				} else {
-					// Bound the whole request with the configured wall-clock
-					// query timeout (default off). The GraphQL engine's own
-					// work is not covered by the executor's per-resolver
-					// deadline, so this guard is what caps a hanging request.
-					let (response, timed_out) =
-						match with_request_timeout(query_timeout, schema.execute(req_with_data))
-							.await
-						{
-							Ok(r) => (r, false),
-							Err(dur) => (
-								async_graphql::Response::from_errors(vec![ServerError::new(
-									graphql_timeout_message(dur),
-									None,
-								)]),
-								true,
-							),
-						};
-					if let Some(observer) = metrics_observer.as_ref() {
-						let is_err = timed_out || response.is_err();
-						let outcome = if is_err {
-							Outcome::Error
-						} else {
-							Outcome::Success
-						};
-						let error_class = if timed_out {
-							Some(surrealdb_observe::error_class::TIMEOUT)
-						} else if response.is_err() {
-							Some(surrealdb_observe::error_class::CLIENT)
-						} else {
-							None
-						};
-						observer.record_graphql_operation(
-							op_label,
-							outcome,
-							error_class,
-							started_at.elapsed(),
-							metric_ns.as_deref(),
-							metric_db.as_deref(),
-							metric_user.as_deref(),
-						);
-					}
-					Ok(as_application_json(GraphQLResponse::from(response).into_response()))
+					)));
 				}
-			} else {
-				let graphql_req =
-					match GraphQLBatchRequest::<GraphQLRejection>::from_request(req, &()).await {
-						Ok(r) => r,
-						Err(err) => return Ok(err.into_response()),
-					};
-				// Most GraphQL POST traffic is a single operation wrapped in
-				// the batch envelope. Inspect the request *before* attaching
-				// per-request data so the metric carries the proper
-				// `operation_type` (`query` / `mutation` / `subscription`) on
-				// the common path; only true multi-operation batches collapse
-				// to `"batch"`.
-				let mut batch_req = graphql_req.into_inner();
-				let op_label = match &mut batch_req {
-					BatchRequest::Single(req) => graphql_operation_type_label(req),
-					BatchRequest::Batch(_) => "batch",
-				};
-				let req_with_data = batch_req.data(datastore_ctx).data(session_ctx);
-				// Bound the whole batch with the configured wall-clock query
-				// timeout (default off).
-				let (response, timed_out) =
-					match with_request_timeout(query_timeout, schema.execute_batch(req_with_data))
-						.await
-					{
-						Ok(r) => (r, false),
-						Err(dur) => (
-							async_graphql::BatchResponse::Single(
-								async_graphql::Response::from_errors(vec![ServerError::new(
-									graphql_timeout_message(dur),
-									None,
-								)]),
-							),
-							true,
-						),
-					};
-				if let Some(observer) = metrics_observer.as_ref() {
-					// Batch responses can carry per-operation results. We fold
-					// them into a single counter increment with `outcome` set
-					// to `error` if any sub-response errored. Per-operation
-					// duration breakdowns can be reconstructed from the
-					// histogram once the SDK exposes per-op results to us.
-					let any_err = timed_out || !response.is_ok();
-					let outcome = if any_err {
-						Outcome::Error
-					} else {
-						Outcome::Success
-					};
-					let error_class = if timed_out {
-						Some(surrealdb_observe::error_class::TIMEOUT)
-					} else if any_err {
-						Some(surrealdb_observe::error_class::CLIENT)
-					} else {
-						None
-					};
-					observer.record_graphql_operation(
-						op_label,
-						outcome,
-						error_class,
-						started_at.elapsed(),
-						metric_ns.as_deref(),
-						metric_db.as_deref(),
-						metric_user.as_deref(),
-					);
-				}
-				Ok(as_application_json(GraphQLResponse(response).into_response()))
+			};
+			if in_parts && operation.is_incremental() {
+				return Ok(multipart_response(operation, guard, label));
 			}
+			let response = match guard.watch(operation.respond()).await {
+				Ok(response) => {
+					guard.record(label, response.is_err().then_some(error_class::CLIENT));
+					response
+				}
+				Err(message) => {
+					guard.record(label, Some(error_class::TIMEOUT));
+					failure(message)
+				}
+			};
+			Ok(json_response(response))
 		})
 	}
 }
 
-/// Check whether `req` represents a GraphQL subscription operation.
-///
-/// Takes `&mut` because `parsed_query()` lazily parses and caches the AST
-/// inside the request. The request is not otherwise modified.
-fn request_is_subscription(req: &mut GraphQLInnerRequest) -> bool {
-	let operation_name = req.operation_name.clone();
-	let Ok(doc) = req.parsed_query() else {
-		return false;
-	};
+/// Watches over the time a request takes, and measures it.
+struct Guard {
+	started_at: Instant,
+	timeout: Option<Duration>,
+	observer: Option<Arc<MetricsObserver>>,
+	ns: Option<String>,
+	db: Option<String>,
+	user: Option<String>,
+}
 
-	match operation_name.as_deref() {
-		Some(selected) => doc.operations.iter().any(|(name, op)| {
-			name.is_some_and(|n| n.as_str() == selected)
-				&& matches!(op.node.ty, OperationType::Subscription)
-		}),
-		None => doc
-			.operations
-			.iter()
-			.next()
-			.is_some_and(|(_, op)| matches!(op.node.ty, OperationType::Subscription)),
+impl Guard {
+	/// Run `work` for as long as the request may still take.
+	///
+	/// # Errors
+	///
+	/// With what to tell the client when the time is up.
+	async fn watch<T>(&self, work: impl Future<Output = T>) -> Result<T, String> {
+		let left = self.timeout.map(|timeout| timeout.saturating_sub(self.started_at.elapsed()));
+		with_request_timeout(left, work)
+			.await
+			.map_err(|left| graphql_timeout_message(self.timeout.unwrap_or(left)))
 	}
+
+	/// Record the request in the metrics.
+	fn record(&self, operation: &'static str, error_class: Option<&'static str>) {
+		let Some(observer) = &self.observer else {
+			return;
+		};
+		observer.record_graphql_operation(
+			operation,
+			if error_class.is_some() {
+				Outcome::Error
+			} else {
+				Outcome::Success
+			},
+			error_class,
+			self.started_at.elapsed(),
+			self.ns.as_deref(),
+			self.db.as_deref(),
+			self.user.as_deref(),
+		);
+	}
+}
+
+/// Whether the client that sent `accept` can read a response in parts.
+///
+/// A range with a parameter such as Apollo's `deferSpec` asks for parts in a format this service
+/// does not write. That client gets one response.
+fn accepts_parts(accept: &str) -> bool {
+	accept.to_ascii_lowercase().split(',').any(|range| {
+		let mut parameters = range.split(';').map(str::trim);
+		let is_multipart = parameters.next() == Some("multipart/mixed");
+		is_multipart
+			&& !parameters.filter_map(|parameter| parameter.split_once('=')).any(|(name, value)| {
+				name.ends_with("spec") || (name == "q" && value.parse() == Ok(0.0))
+			})
+	})
+}
+
+/// Read a request, or a batch of them, from the body of `req`.
+///
+/// # Errors
+///
+/// With the response for the client, when there is no request in it.
+async fn read_request(req: HttpRequest<Body>) -> Result<BatchRequest, HttpResponse<Body>> {
+	let content_type = req.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
+	if content_type.is_some_and(|ty| ty.trim_start().to_ascii_lowercase().starts_with("multipart/"))
+	{
+		return GraphQLBatchRequest::<GraphQLRejection>::from_request(req, &())
+			.await
+			.map(GraphQLBatchRequest::into_inner)
+			.map_err(IntoResponse::into_response);
+	}
+	let body = Bytes::from_request(req, &()).await.map_err(IntoResponse::into_response)?;
+	exec::read_body(&body).map_err(|error| graphql_error_response(&error.to_string()))
+}
+
+/// Run `operation`, and send each part of its answer when it is ready.
+fn multipart_response(
+	operation: Operation,
+	guard: Guard,
+	label: &'static str,
+) -> HttpResponse<Body> {
+	struct Sending<S> {
+		parts: S,
+		guard: Guard,
+		label: &'static str,
+		error_class: Option<&'static str>,
+		is_first: bool,
+		is_over: bool,
+	}
+
+	let sending = Sending {
+		parts: operation.respond_in_parts(),
+		guard,
+		label,
+		error_class: None,
+		is_first: true,
+		is_over: false,
+	};
+	let body = stream::unfold(sending, |mut sending| async move {
+		if sending.is_over {
+			return None;
+		}
+		let part = match sending.guard.watch(sending.parts.next()).await {
+			Ok(part) => part,
+			Err(message) => {
+				sending.error_class = Some(error_class::TIMEOUT);
+				sending.is_over = true;
+				Some(Part::failure(message))
+			}
+		};
+		if part.as_ref().is_some_and(Part::has_errors) {
+			sending.error_class = sending.error_class.or(Some(error_class::CLIENT));
+		}
+		sending.is_over = sending.is_over || part.is_none();
+
+		// What separates two parts ends the first of them, so that a client can read it before the
+		// next one is there.
+		let mut text = String::new();
+		if sending.is_first {
+			text.push_str("---");
+			sending.is_first = false;
+		}
+		if let Some(part) = part {
+			let json = serde_json::to_string(&part).unwrap_or_else(|error| {
+				warn!("Failed to serialise a part of a GraphQL response: {error}");
+				r#"{"errors":[{"message":"Internal Error"}]}"#.to_owned()
+			});
+			text.push_str("\r\nContent-Type: application/json; charset=utf-8\r\n\r\n");
+			text.push_str(&json);
+			text.push_str("\r\n---");
+		}
+		if sending.is_over {
+			text.push_str("--\r\n");
+			sending.guard.record(sending.label, sending.error_class);
+		}
+		Some((Ok::<_, Infallible>(Bytes::from(text)), sending))
+	});
+
+	// Whoever compresses the body asks for more after its end.
+	let mut response = HttpResponse::new(Body::from_stream(body.fuse()));
+	response
+		.headers_mut()
+		.insert(CONTENT_TYPE, HeaderValue::from_static("multipart/mixed; boundary=\"-\""));
+	response
+}
+
+/// The response for a request that gave no answer.
+fn failure(message: impl Into<String>) -> Response {
+	Response::from_errors(vec![ServerError::new(message, None)])
+}
+
+fn json_response(response: Response) -> HttpResponse<Body> {
+	as_application_json(GraphQLResponse::from(response).into_response())
 }
 
 fn as_application_json(mut response: HttpResponse<Body>) -> HttpResponse<Body> {

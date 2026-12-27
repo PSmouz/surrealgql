@@ -65,7 +65,13 @@ impl Form {
 	fn may_omit(self, column: &Column) -> bool {
 		match self {
 			Form::Create | Form::Argument => column.filled != Filled::Never,
-			Form::Upsert => column.filled == Filled::Always,
+			// A record that is there keeps what it has in a `READONLY` column. The ends of a
+			// relation are `READONLY` as well, but the statement that writes one needs them.
+			Form::Upsert => {
+				let is_end = matches!(column.key.as_str(), "in" | "out");
+				column.filled == Filled::Always
+					|| (column.settable == Settable::OnCreate && !is_end)
+			}
 			Form::Update => true,
 		}
 	}
@@ -207,7 +213,7 @@ pub(crate) fn column_value(
 		if form == Form::Update {
 			return input_value(val, &column.kind, tables).map(Some);
 		}
-		if column.filled != Filled::Never {
+		if form.may_omit(column) {
 			return Ok(None);
 		}
 		let value = input_value(val, &column.kind, tables)?;

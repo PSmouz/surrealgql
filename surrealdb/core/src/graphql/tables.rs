@@ -38,7 +38,7 @@
 //! fields (`TYPE record<target>`) issue a single additional `SELECT *` on
 //! the target and wrap it in a new `CachedRecord`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_graphql::dynamic::indexmap::IndexMap;
@@ -51,6 +51,7 @@ use surrealdb_expr::parser::TopLevelExpr;
 
 use super::answers::{self, Answer, Found, expect_parent, known_field};
 use super::columns::{self, Column, ObjectShape, Owner, table_label};
+use super::defer::Asked;
 use super::error::{GraphqlError, resolver_error};
 use super::inputs::{input_value, list_items};
 use super::kinds::{element, enum_literals, linked_tables, simplify};
@@ -70,7 +71,7 @@ use crate::expr::order::{Order, OrderList, Ordering};
 use crate::expr::statements::SelectStatement;
 use crate::expr::{
 	BinaryOperator, Cond, Dir, Expr, Fields, Function, FunctionCall, Idiom, Kind, Limit, Literal,
-	Part, Start,
+	Part, PrefixOperator, Start,
 };
 use crate::graphql::error::internal_error;
 use crate::graphql::utils::{GraphqlValueUtils, execute_statement};
@@ -92,6 +93,13 @@ pub(crate) struct RelationFieldInfo {
 /// the synthesised `OR` chain, so unbounded lists could expand the query
 /// expression past what the SurrealQL executor handles efficiently.
 const MAX_ID_IN_LIST: usize = 1000;
+
+/// How many conditions a filter has at most.
+///
+/// The engine turns them into a chain and follows that recursively, so a long one overflows the
+/// stack and ends the whole server. The parser of SurrealQL has a limit against that, but a filter
+/// never gets there.
+const MAX_CONDITIONS: usize = 2000;
 
 /// The query field that fetches any object by its id. Relay's compiler knows it by this name.
 const NODE_FIELD: &str = "node";
@@ -328,6 +336,10 @@ fn enum_name(value: &GraphqlValue) -> Option<&str> {
 /// They mean the same, and where both are given both hold. The value must
 /// be a GraphQL input object whose shape matches the generated filter type for
 /// the table. A filter that is missing, `null` or empty is no condition.
+///
+/// # Errors
+///
+/// When there are more conditions than [`MAX_CONDITIONS`], among others.
 pub(crate) fn parse_filter_arg(
 	args: &IndexMap<Name, GraphqlValue>,
 	table: &Table,
@@ -339,7 +351,40 @@ pub(crate) fn parse_filter_arg(
 			conds.extend(cond_from_filter(filter, &FilterScope::of(table, tables))?);
 		}
 	}
-	Ok(join(BinaryOperator::And, conds))
+	let cond = join(BinaryOperator::And, conds);
+	let count = cond.as_ref().map_or(0, count_conditions);
+	if count > MAX_CONDITIONS {
+		return Err(resolver_error(format!(
+			"A filter has at most {MAX_CONDITIONS} conditions, and this one has {count}. Each id \
+			 of an `in` is one"
+		)));
+	}
+	Ok(cond)
+}
+
+/// How many conditions `cond` puts together.
+fn count_conditions(cond: &Expr) -> usize {
+	let mut count = 0;
+	let mut parts = vec![cond];
+	while let Some(part) = parts.pop() {
+		if let Expr::Binary {
+			left,
+			op: BinaryOperator::And | BinaryOperator::Or,
+			right,
+		} = part
+		{
+			parts.extend([left.as_ref(), right.as_ref()]);
+		} else if let Expr::Prefix {
+			op: PrefixOperator::Not,
+			expr,
+		} = part
+		{
+			parts.push(expr);
+		} else {
+			count += 1;
+		}
+	}
+	count
 }
 
 /// Narrow `stmt` down to what the arguments of a list field ask for.
@@ -383,6 +428,65 @@ pub(crate) fn select_all(what: Vec<Expr>, version: Option<Datetime>) -> SelectSt
 		explain: None,
 		tempfiles: false,
 		for_update: false,
+	}
+}
+
+/// `SELECT <keys>`.
+pub(crate) fn columns_only<'a>(keys: impl IntoIterator<Item = &'a str>) -> Fields {
+	let column = |key: &str| {
+		SelectField::Single(Selector {
+			expr: Expr::Idiom(Idiom::field(key.to_owned())),
+			alias: None,
+		})
+	};
+	Fields::Select(keys.into_iter().map(column).collect())
+}
+
+/// Keep the database from computing columns of `tables` that nobody asks for.
+///
+/// It computes every `COMPUTED` column for a `SELECT *`. So where the request does not mention one,
+/// `stmt` names all the others instead. A deferred fragment that mentions it reads it on its own,
+/// and what comes before the fragment does not wait for it.
+pub(crate) fn skip_unasked<'a>(
+	stmt: &mut SelectStatement,
+	ctx: &ResolverContext<'_>,
+	tables: impl IntoIterator<Item = &'a Table>,
+) {
+	let Some(asked) = ctx.data_opt::<Asked>() else {
+		return;
+	};
+	let mut keys = BTreeSet::from(["id", "in", "out"]);
+	let mut skipped = false;
+	for column in tables.into_iter().flat_map(|table| &table.columns) {
+		// What the rows are in the order of has to be in them.
+		let orders = if let Some(Ordering::Order(OrderList(orders))) = &stmt.order {
+			orders.as_slice()
+		} else {
+			&[]
+		};
+		let is_ordered_by = |order: &Order| matches!(order.value.0.first(), Some(Part::Field(key)) if key.as_str() == column.key);
+		if column.is_computed && !asked.has(&column.name) && !orders.iter().any(is_ordered_by) {
+			skipped = true;
+		} else {
+			keys.insert(&column.key);
+		}
+	}
+	if skipped {
+		read_only(stmt, keys);
+	}
+}
+
+/// Let `stmt` read nothing but the columns `keys`.
+///
+/// The engine keeps one plan for all statements that only read a record by its id, and that plan
+/// computes every column. One with a condition is planned for the columns it names.
+pub(crate) fn read_only<'a>(stmt: &mut SelectStatement, keys: impl IntoIterator<Item = &'a str>) {
+	stmt.fields = columns_only(keys);
+	if let [record @ Expr::Literal(Literal::RecordId(rid))] = stmt.what.as_slice() {
+		let table = Expr::Table(rid.table.clone());
+		let id = Expr::Idiom(Idiom::field("id".to_owned()));
+		stmt.cond = Some(Cond(binary(id, BinaryOperator::Equal, record.clone())));
+		stmt.what = vec![table];
 	}
 }
 
@@ -438,9 +542,24 @@ pub(crate) fn binary(left: Expr, op: BinaryOperator, right: Expr) -> Expr {
 	}
 }
 
-/// `exprs` joined by `op`. `None` when there are none.
+/// `exprs` joined by `op`, in their order. `None` when there are none.
+///
+/// The engine follows an expression recursively. So they are joined in pairs, and pairs of pairs: a
+/// chain of a few thousand would overflow the stack.
 pub(crate) fn join(op: BinaryOperator, exprs: impl IntoIterator<Item = Expr>) -> Option<Expr> {
-	exprs.into_iter().reduce(|left, right| binary(left, op.clone(), right))
+	let mut exprs: Vec<Expr> = exprs.into_iter().collect();
+	while exprs.len() > 1 {
+		let mut joined = Vec::with_capacity(exprs.len().div_ceil(2));
+		let mut rest = exprs.into_iter();
+		while let Some(left) = rest.next() {
+			joined.push(match rest.next() {
+				Some(right) => binary(left, op.clone(), right),
+				None => left,
+			});
+		}
+		exprs = joined;
+	}
+	exprs.pop()
 }
 
 pub(crate) fn call(function: &str, arguments: Vec<Expr>) -> Expr {
@@ -463,9 +582,33 @@ fn lookup(relation: TableName, dir: Dir) -> Part {
 }
 
 /// The records of `relation` that start or end at the record `rid`.
-pub(crate) fn traverse(rid: &RecordId, relation: TableName, dir: Dir) -> Expr {
+fn traverse(rid: &RecordId, relation: TableName, dir: Dir) -> Expr {
 	let start = Value::RecordId(rid.clone()).into_literal();
 	Expr::Idiom(Idiom(vec![Part::Start(start), lookup(relation, dir)]))
+}
+
+/// Where to read the records of `relation` that start or end at `record`, and the condition that
+/// finds them there.
+///
+/// A traversal computes every column of the relation. So where there is one nobody asks for, it
+/// only gives the ids, and the records are read by those. That it cannot do for a version of the
+/// past.
+pub(crate) async fn relation_source(
+	ctx: &ResolverContext<'_>,
+	record: &CachedRecord,
+	relation: &Table,
+	dir: Dir,
+) -> Result<(Expr, Option<Expr>), GraphqlError> {
+	let through = traverse(&record.rid, relation.name.clone(), dir);
+	let is_unasked = |asked: &Asked| {
+		relation.columns.iter().any(|column| column.is_computed && !asked.has(&column.name))
+	};
+	if record.version.is_some() || !ctx.data_opt::<Asked>().is_some_and(is_unasked) {
+		return Ok((through, None));
+	}
+	let ids = execute_as_caller(ctx, through).await?.into_literal();
+	let id = Expr::Idiom(Idiom::field("id".to_owned()));
+	Ok((Expr::Table(relation.name.clone()), Some(binary(id, BinaryOperator::Inside, ids))))
 }
 
 /// A column of a table, or of an object inside one of its records.
@@ -530,8 +673,10 @@ fn make_table_list_field(tb: &TableDefinition, type_name: &str, field_name: &str
 			let args = answers::arguments(&ctx);
 			trace!("received request with args: {args:?}");
 			let version = parse_version_arg(&args)?;
-			let mut stmt = select_all(vec![Expr::Table(tb_name.clone())], version);
-			apply_list_args(&mut stmt, &args, table_of(&ctx, &tb_name)?, Tables::of(&ctx)?)?;
+			let table = table_of(&ctx, &tb_name)?;
+			let mut stmt = select_all(vec![Expr::Table(tb_name)], version);
+			apply_list_args(&mut stmt, &args, table, Tables::of(&ctx)?)?;
+			skip_unasked(&mut stmt, &ctx, [table.as_ref()]);
 			Ok(Some(record_list(execute_select(&ctx, stmt).await?, version)))
 		}
 		.boxed()
@@ -938,16 +1083,16 @@ fn make_relation_field(field_name: &str, rel_type: &str, rel_table: TableName, d
 	answers::field(field_name, TypeRef::named_nn_list_nn(rel_type), move |ctx| {
 		let rel_table = rel_table.clone();
 		async move {
-			let CachedRecord {
-				rid,
-				version,
-				..
-			} = expect_parent(&ctx)?;
+			let record: &CachedRecord = expect_parent(&ctx)?;
 			let table = table_of(&ctx, &rel_table)?;
+			let (what, among) = relation_source(&ctx, record, table, dir).await?;
 			// The version of the record holds for its relations as well.
-			let mut stmt = select_all(vec![traverse(rid, rel_table, dir)], *version);
+			let mut stmt = select_all(vec![what], record.version);
 			apply_list_args(&mut stmt, &answers::arguments(&ctx), table, Tables::of(&ctx)?)?;
-			Ok(Some(record_list(execute_select(&ctx, stmt).await?, *version)))
+			let conds = among.into_iter().chain(stmt.cond.take().map(|cond| cond.0));
+			stmt.cond = join(BinaryOperator::And, conds).map(Cond);
+			skip_unasked(&mut stmt, &ctx, [table.as_ref()]);
+			Ok(Some(record_list(execute_select(&ctx, stmt).await?, record.version)))
 		}
 		.boxed()
 	})
@@ -1259,7 +1404,7 @@ fn parse_function_op(name: &str) -> Option<&'static str> {
 
 fn negate(filter: &GraphqlValue, scope: &FilterScope<'_>) -> Result<Option<Expr>, GraphqlError> {
 	Ok(cond_from_filter(filter, scope)?.map(|cond| Expr::Prefix {
-		op: crate::expr::PrefixOperator::Not,
+		op: PrefixOperator::Not,
 		expr: Box::new(cond),
 	}))
 }
@@ -1963,8 +2108,16 @@ const STATISTICS: [(&str, &str, bool); 4] = [
 struct AggregatePlan {
 	/// What rows can be grouped by: the enum value, the key in the row, and the column.
 	groups: Vec<(String, String, Idiom)>,
-	/// The statistics: the key in the row, the function, and the column.
-	statistics: Vec<(String, &'static str, Idiom)>,
+	statistics: Vec<Statistic>,
+}
+
+struct Statistic {
+	/// The field that shows it.
+	name: String,
+	/// The key in the row.
+	key: String,
+	function: &'static str,
+	column: Idiom,
 }
 
 /// Whether the values of a column are numbers.
@@ -2057,7 +2210,12 @@ fn register_aggregate_types(table: &Table, registry: &mut Registry) -> Aggregate
 			});
 			if let Some(field) = field {
 				object = object.field(field);
-				plan.statistics.push((key, function, flat.idiom.clone()));
+				plan.statistics.push(Statistic {
+					name,
+					key,
+					function,
+					column: flat.idiom.clone(),
+				});
 			}
 		}
 	}
@@ -2098,7 +2256,13 @@ fn make_table_aggregate_field(table: &Table, field_name: &str, registry: &mut Re
 				let groups = parse_group_by_arg(&args, &plan)?;
 				let mut stmt = select_all(vec![Expr::Table(tb_name)], None);
 				stmt.cond = cond.map(Cond);
-				stmt.fields = Fields::Select(aggregate_selection(&plan, &groups));
+				// A fragment of the row that comes later finds its statistics in the row as well.
+				let asked = ctx.data_opt::<Asked>();
+				let statistics = plan
+					.statistics
+					.iter()
+					.filter(|statistic| asked.is_none_or(|asked| asked.has_ever(&statistic.name)));
+				stmt.fields = Fields::Select(aggregate_selection(statistics, &groups));
 				// Always set a `GROUP` clause so aggregate functions like
 				// `math::mean(price)` collect values across rows.  An empty
 				// `Groups(vec![])` is SurrealQL's `GROUP ALL`, which collapses
@@ -2155,7 +2319,10 @@ fn parse_group_by_arg<'a>(
 
 /// What an aggregate query selects:
 /// `count() AS count, math::*(F) AS …`, plus each groupBy field.
-fn aggregate_selection(plan: &AggregatePlan, groups: &[(&str, &Idiom)]) -> Vec<SelectField> {
+fn aggregate_selection<'a>(
+	statistics: impl Iterator<Item = &'a Statistic>,
+	groups: &[(&str, &Idiom)],
+) -> Vec<SelectField> {
 	let select = |expr: Expr, key: &str| {
 		SelectField::Single(Selector {
 			expr,
@@ -2163,8 +2330,9 @@ fn aggregate_selection(plan: &AggregatePlan, groups: &[(&str, &Idiom)]) -> Vec<S
 		})
 	};
 	let mut fields = vec![select(call("count", vec![]), "count")];
-	for (key, function, idiom) in &plan.statistics {
-		fields.push(select(call(function, vec![Expr::Idiom(idiom.clone())]), key));
+	for statistic in statistics {
+		let value = Expr::Idiom(statistic.column.clone());
+		fields.push(select(call(statistic.function, vec![value]), &statistic.key));
 	}
 	for (key, idiom) in groups {
 		fields.push(select(Expr::Idiom((*idiom).clone()), key));
@@ -2179,6 +2347,33 @@ mod tests {
 	/// The expression the parser makes of `src`.
 	fn parsed(src: &str) -> Expr {
 		crate::syn::expr(src).unwrap_or_else(|error| panic!("{src}: {error}"))
+	}
+
+	#[test]
+	fn many_conditions_are_joined_in_their_order_without_getting_deep() {
+		fn walk(expr: &Expr, depth: usize, deepest: &mut usize, conds: &mut Vec<Expr>) {
+			if let Expr::Binary {
+				left,
+				right,
+				..
+			} = expr
+			{
+				walk(left, depth + 1, deepest, conds);
+				walk(right, depth + 1, deepest, conds);
+			} else {
+				*deepest = depth.max(*deepest);
+				conds.push(expr.clone());
+			}
+		}
+		assert_eq!(join(BinaryOperator::And, []), None);
+		for (count, depth) in [(1, 0), (2, 1), (3, 2), (5, 3), (100_000, 17)] {
+			let conds: Vec<Expr> = (0..count).map(integer).collect();
+			let joined = join(BinaryOperator::Or, conds.clone()).unwrap();
+			let (mut deepest, mut found) = (0, Vec::new());
+			walk(&joined, 0, &mut deepest, &mut found);
+			assert_eq!(deepest, depth, "{count} conditions");
+			assert!(found == conds, "{count} conditions are in another order");
+		}
 	}
 
 	#[test]

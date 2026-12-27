@@ -200,7 +200,7 @@ generates from the database catalog — the same code path as the server's
 `/graphql` endpoint — instead of the SurrealQL parser. A GraphQL test produces
 a single result: the response `data` on success, or the response errors joined
 into an error string, so `[[test.results]]` has exactly one entry (`value` or
-`error`).
+`error`). `grade` below asks for more than that.
 
 Because GraphQL requires a configured database, a `.graphql` test imports a
 `.surql` file (see `tests/graphql/_schema.surql`) which defines
@@ -217,6 +217,15 @@ config section:
 variables = { personId = "bob", minViews = 10 }
 # The operation to execute when the document defines multiple named operations.
 operation = "FetchData"
+# Send the id of a persisted query. A file with nothing but its config comment
+# sends no query text.
+persisted = "f3b0c44298fc1c14"
+# What to compare with the results:
+#   "data"      the data, or the messages of the errors (the default),
+#   "response"  the whole response, `{ data, errors: [{ message, path }] }`,
+#   "parts"     the answer for a client that reads it in parts (`@defer`), with
+#               one result for each part.
+grade = "response"
 ```
 
 The suite lives under `tests/graphql/`. GraphQL benches work too — see

@@ -28,6 +28,10 @@
 //!   relation field generation.
 //! - **Caching** ([`cache`]) -- caches generated schemas keyed by namespace, database, and GraphQL
 //!   configuration.
+//! - **Execution** ([`exec`]) -- runs the requests of every transport: what happens to a document
+//!   first ([`documents`]), the text of a persisted query ([`persisted`]), and the parts of a
+//!   response that come later ([`defer`]), which start from what the resolvers have found before
+//!   ([`answers`]). The directives the schema has for that are in [`directives`].
 //! - **Error handling** ([`error`], [`field_errors`]) -- domain error type ([`GraphqlError`]) with
 //!   helper constructors, and what a client learns about a field that failed.
 //! - **Utilities** ([`utils`], [`ext`]) -- shared helpers for value conversion and `async_graphql`
@@ -49,6 +53,9 @@ mod columns;
 #[cfg(test)]
 mod conformance;
 mod connections;
+mod defer;
+mod directives;
+mod documents;
 pub mod error;
 pub mod exec;
 mod ext;
@@ -59,6 +66,7 @@ mod inputs;
 mod kinds;
 mod mutations;
 mod naming;
+mod persisted;
 mod registry;
 mod relations;
 pub mod schema;
@@ -68,5 +76,5 @@ mod utils;
 
 pub use cache::*;
 pub use error::GraphqlError;
-pub use exec::execute_request;
+pub use exec::{Api, Operation, Part, execute_request};
 pub use subscriptions::NotificationRouter;

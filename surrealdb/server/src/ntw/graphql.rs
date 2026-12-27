@@ -1,7 +1,6 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use async_graphql::Data;
 use async_graphql::http::{ALL_WEBSOCKET_PROTOCOLS, WebSocketProtocols, WsMessage};
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{DefaultBodyLimit, State, WebSocketUpgrade};
@@ -12,6 +11,7 @@ use axum::routing::get;
 use axum::{Extension, Router};
 use futures_util::{SinkExt, StreamExt, future};
 use surrealdb_core::dbs::Session;
+use surrealdb_core::graphql::{Api, exec};
 use surrealdb_rpc::capabilities::RouteTarget;
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::instrument;
@@ -63,18 +63,13 @@ async fn ws_handler(
 		return NetError::Request.into_response();
 	}
 
-	let schema = match datastore.graphql_schema(&session).await {
-		Ok(schema) => schema,
+	let api = match Api::new(datastore, session).await {
+		Ok(api) => api.with_notifications(Arc::clone(&rpc_state.notification_router)),
 		Err(err) => {
 			info!(?err, "error generating GraphQL schema for websocket");
 			return NetError::Request.into_response();
 		}
 	};
-
-	let mut data = Data::default();
-	data.insert(Arc::clone(datastore));
-	data.insert(Arc::new(session));
-	data.insert(Arc::clone(&rpc_state.notification_router));
 
 	let protocol = select_ws_protocol(&headers);
 
@@ -91,7 +86,7 @@ async fn ws_handler(
 			warn!("Failed to upgrade GraphQL WebSocket connection: {err}");
 		})
 		.on_upgrade(move |socket| async move {
-			serve_graphql_ws(socket, schema, protocol, data).await;
+			serve_graphql_ws(socket, api, protocol).await;
 		})
 }
 
@@ -109,12 +104,7 @@ fn select_ws_protocol(headers: &HeaderMap) -> WebSocketProtocols {
 }
 
 #[instrument(skip_all)]
-async fn serve_graphql_ws(
-	socket: WebSocket,
-	schema: async_graphql::dynamic::Schema,
-	protocol: WebSocketProtocols,
-	data: Data,
-) {
+async fn serve_graphql_ws(socket: WebSocket, api: Api, protocol: WebSocketProtocols) {
 	let (mut sink, stream) = socket.split();
 
 	let input = stream
@@ -127,12 +117,11 @@ async fn serve_graphql_ws(
 				future::ready(None)
 			}
 		})
-		.map(Message::into_data);
+		.map(|msg| exec::accept_message(msg.into_data().into()));
 
-	let mut stream = async_graphql::http::WebSocket::new(schema, input, protocol)
-		.connection_data(data)
-		.map(|msg| match msg {
-			WsMessage::Text(text) => Message::Text(text.into()),
+	let mut stream =
+		async_graphql::http::WebSocket::new(api, input, protocol).map(|msg| match msg {
+			WsMessage::Text(text) => Message::Text(exec::finish_message(text).into()),
 			WsMessage::Close(code, status) => Message::Close(Some(CloseFrame {
 				code,
 				reason: status.into(),

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_graphql::dynamic::indexmap::IndexMap;
 use async_graphql::dynamic::{Field, FieldFuture, FieldValue, ResolverContext, TypeRef};
+use async_graphql::parser::types::OperationType;
 use async_graphql::{Name, PathSegment, QueryPathNode, QueryPathSegment, Value as GraphqlValue};
 use futures::future::BoxFuture;
 
@@ -71,18 +72,10 @@ pub(crate) fn expect_parent<'a, T: Any>(ctx: &ResolverContext<'a>) -> Result<&'a
 /// An argument, or an entry of an object, whose variable the client did not send counts as not
 /// given. `async_graphql` hands over a null for it, which says something else in a filter or in
 /// what to write.
-pub(crate) fn arguments<'a>(
-	ctx: &'a ResolverContext<'_>,
-) -> Cow<'a, IndexMap<Name, GraphqlValue>> {
+pub(crate) fn arguments<'a>(ctx: &'a ResolverContext<'_>) -> Cow<'a, IndexMap<Name, GraphqlValue>> {
 	let sent = &ctx.query_env.variables;
 	let definitions = &ctx.query_env.operation.node.variable_definitions;
-	let value_of = |name: &Name| {
-		sent.get(name).or_else(|| {
-			let definition = definitions.iter().find(|definition| definition.node.name.node == *name)?;
-			definition.node.default_value.as_ref().map(|value| &value.node)
-		})
-	};
-	if definitions.iter().all(|definition| value_of(&definition.node.name.node).is_some()) {
+	if definitions.iter().all(|definition| sent.contains_key(&definition.node.name.node)) {
 		return Cow::Borrowed(ctx.args.as_index_map());
 	}
 
@@ -90,7 +83,7 @@ pub(crate) fn arguments<'a>(
 	let mut given = ctx.args.as_index_map().clone();
 	for (name, value) in &ctx.item.node.arguments {
 		let Ok(value) = value.node.clone().into_const_with(|name| {
-			Ok::<_, Infallible>(value_of(&name).unwrap_or(&not_sent).clone())
+			Ok::<_, Infallible>(sent.get(&name).unwrap_or(&not_sent).clone())
 		});
 		match only_sent(value) {
 			Some(value) => given.insert(name.node.clone(), value),
@@ -142,7 +135,8 @@ pub(crate) fn field(
 			if let Some(answer) = kept.get(&path) {
 				return Ok(answer.map(Answer::into_field_value));
 			}
-			if ctx.data_opt::<MutationHasRun>().is_some() && !path.contains('.') {
+			let writes = ctx.query_env.operation.node.ty != OperationType::Query;
+			if writes && !path.contains('.') && ctx.data_opt::<LaterPart>().is_some() {
 				return Err(internal_error("a deferred part must not run a mutation").into());
 			}
 			let found = resolve(ctx).await;
@@ -217,8 +211,9 @@ fn segments<'a>(node: Option<&QueryPathNode<'a>>) -> Vec<QueryPathSegment<'a>> {
 #[derive(Default)]
 pub(crate) struct Kept(Mutex<HashMap<String, Option<Answer>>>);
 
-/// In the data of a request that runs a deferred part of a mutation: the mutation itself has run.
-pub(crate) struct MutationHasRun;
+/// In the data of a request that runs a deferred part of another. What a mutation or the event of
+/// a subscription has at its root has happened then, and its answer is among those kept.
+pub(crate) struct LaterPart;
 
 impl Kept {
 	pub(crate) fn get(&self, path: &str) -> Option<Option<Answer>> {
@@ -227,5 +222,12 @@ impl Kept {
 
 	fn put(&self, path: String, answer: Option<Answer>) {
 		self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(path, answer);
+	}
+
+	/// Start over at the root field `name`, with what the next event of a subscription brings.
+	pub(crate) fn start_over(&self, name: &str, answer: Option<Answer>) {
+		let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		kept.retain(|path, _| path.split('.').next() != Some(name));
+		kept.insert(name.to_owned(), answer);
 	}
 }

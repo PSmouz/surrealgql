@@ -42,7 +42,7 @@ use super::ext::ValidatorExt;
 use super::field_errors::FieldErrors;
 use super::kinds::{enum_literals, literal_to_base_kind, simplify};
 use super::registry::{Registry, Tables};
-use super::{ids, naming};
+use super::{documents, ids, naming, persisted};
 use crate::catalog::providers::{AuthorisationProvider, DatabaseProvider, TableProvider};
 use crate::catalog::{
 	DatabaseId, FieldDefinition, GraphQLConfig, GraphQLFunctionsConfig, GraphQLIntrospectionConfig,
@@ -254,10 +254,12 @@ pub async fn generate_schema(
 		let tbs = tx.all_tb(db_def.namespace_id, db_def.database_id, None).await?;
 		// Lightweight relations are skipped: their edges are record-less,
 		// and the GraphQL layer's resolvers assume stored records. They
-		// stay reachable through the tables they connect.
+		// stay reachable through the tables they connect. The table of the
+		// persisted queries is about the API, and not a part of it.
 		let tbs: Arc<[_]> = tbs
 			.iter()
 			.filter(|t| crate::kvs::lightweight::lightweight_relation(&t.table_type).is_none())
+			.filter(|t| t.name.as_str() != persisted::TABLE)
 			.cloned()
 			.collect::<Vec<_>>()
 			.into();
@@ -428,6 +430,8 @@ pub async fn generate_schema(
 	schema = schema
 		.limit_depth(depth)
 		.limit_complexity(complexity)
+		// `documents::check_size` has the limit. What comes after it can add a level.
+		.limit_recursive_depth(2 * documents::MAX_NESTING)
 		.data(Tables::new(tables.into_iter().map(|table| table.table)))
 		.extension(FieldErrors);
 	// Disable introspection when configured to do so
@@ -799,7 +803,7 @@ pub fn unwrap_type(ty: TypeRef) -> TypeRef {
 /// and exclamation marks — invalid characters for a GraphQL Name. This helper
 /// flattens nullability and list nesting into underscore-joined alphabetic
 /// segments so callers can build derived type names like
-/// `_filter_list_child` from `array<record<child>>`.
+/// `ListChildFilterInput` from `array<record<child>>`.
 pub fn filter_type_name(ty: &TypeRef) -> String {
 	match ty {
 		TypeRef::Named(n) => n.to_string(),

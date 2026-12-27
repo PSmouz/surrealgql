@@ -328,15 +328,16 @@ impl Executor for EmbeddedExecutor {
 				// cache miss; it is setup, not the query under test, so it stays
 				// outside the timed window. Failures (e.g. GraphQL not configured)
 				// are part of the testable surface and become the single result.
-				match graphql::generate_schema(dbs, session).await {
-					Ok(schema) => {
-						let request = graphql::build_request(case, dbs, session)?;
+				match graphql::api(dbs, session).await {
+					Ok(api) => {
+						let request = graphql::read_request(&graphql::request_body(case)?)?;
+						let grade = case.config.parsed.graphql.grade;
 						let start = Instant::now();
-						let response = schema.execute(request).await;
+						let result = graphql::respond(&api, request, grade).await;
 						let did_timeout = start.elapsed() > timeout;
 						Ok(ExecOutcome::Executed {
 							did_timeout,
-							result: Ok(vec![graphql::response_to_result(response)]), trace: None,
+							result, trace: None,
 						})
 					}
 					Err(e) => Ok(ExecOutcome::Executed {
@@ -1393,23 +1394,11 @@ mod remote_executor {
 							result: Err(anyhow!("GraphQL requires a namespace/database")), trace: None,
 						});
 					};
-					let variables = graphql::request_variables(case)
-						.map(|v| serde_json::to_value(v).unwrap_or(serde_json::Value::Null))
-						.unwrap_or(serde_json::Value::Null);
-					let mut body = serde_json::json!({
-						"query": graphql::case_source(case),
-						"variables": variables,
-					});
-					if let Some(op) = case.config.parsed.graphql.operation.as_ref() {
-						body["operationName"] = serde_json::Value::String(op.clone());
-					}
+					let body = graphql::request_body(case)?;
+					let grade = case.config.parsed.graphql.grade;
 					let start = Instant::now();
-					let res = self.conn.graphql(ns, db, body).await;
+					let result = self.conn.graphql(ns, db, body, grade).await;
 					let did_timeout = start.elapsed() > self.timeout_budget(timeout);
-					let result = match res {
-						Ok(response) => Ok(vec![graphql::response_to_result(response)]),
-						Err(e) => Err(anyhow!(e)),
-					};
 					Ok(ExecOutcome::Executed {
 						did_timeout,
 						result, trace: None,

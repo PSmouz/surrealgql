@@ -35,7 +35,8 @@ use super::registry::{Registry, Table, Tables};
 use super::schema::{TypeScope, kind_to_type, sql_value_to_graphql_value};
 use super::tables::{
 	CachedRecord, SortKey, binary, call, execute_select, integer, join, order_by, parse_count_arg,
-	parse_filter_arg, parse_order_arg, parse_version_arg, select_all, table_of, traverse,
+	parse_filter_arg, parse_order_arg, parse_version_arg, relation_source, select_all,
+	skip_unasked, table_of,
 };
 use super::{ids, naming};
 use crate::catalog::FieldDefinition;
@@ -386,11 +387,9 @@ pub(crate) fn relation_connection_field(
 
 			// An edge is there when its node is: the record exists, the caller may see it, and the
 			// API shows its table. The count is that of the edges.
-			let mut conds = vec![binary(
-				Expr::Idiom(Idiom(vec![Part::Field(other.into()), Part::Field("id".into())])),
-				BinaryOperator::NotEqual,
-				Expr::Literal(Literal::None),
-			)];
+			let (what, among) = relation_source(&ctx, record, table, dir).await?;
+			let mut conds = Vec::from_iter(among);
+			conds.push(call("record::exists", vec![Expr::Idiom(Idiom::field(other.to_owned()))]));
 			if partial {
 				let shown: Vec<Value> = if targets.is_empty() {
 					tables.names().map(|name| Value::from(name.as_str())).collect()
@@ -405,7 +404,7 @@ pub(crate) fn relation_connection_field(
 			}
 			conds.extend(parse_filter_arg(&args, table, tables)?);
 			let query = Query {
-				what: traverse(&record.rid, relation, dir),
+				what,
 				conds,
 				keys: sort_keys(&args, table)?,
 				table,
@@ -476,7 +475,7 @@ pub(crate) fn list_connection_field(
 		let column = Arc::clone(&column);
 		async move {
 			let window = Window::parse(&answers::arguments(&ctx))?;
-			let (value, version) = column.stored_value(&ctx)?;
+			let (value, version) = column.value(&ctx).await?;
 			if nullable && matches!(value, Value::None | Value::Null) {
 				return Ok(None);
 			}
@@ -675,6 +674,7 @@ impl Query<'_> {
 		};
 		// One more than the page has, to see whether it is the last.
 		stmt.limit = Some(Limit(integer(size + 1)));
+		skip_unasked(&mut stmt, ctx, [self.table]);
 
 		let mut rows = execute_select(ctx, stmt).await?;
 		let overflow = rows.len() > size as usize;

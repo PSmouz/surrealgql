@@ -7,23 +7,25 @@ use async_graphql::dynamic::{
 	SubscriptionFieldFuture, TypeRef,
 };
 use async_graphql::{Name, SelectionField, Value as GraphqlValue};
+use futures::{StreamExt, stream};
 use surrealdb_expr::parser::TopLevelExpr;
 use surrealdb_types::{Action as PublicAction, Notification as PublicNotification, ToSql};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::answers::{Answer, arguments, expect_parent, known_field};
+use super::answers::{Answer, Kept, LaterPart, arguments, expect_parent, known_field};
 use super::columns::table_label;
-use super::error::{GraphqlError, resolver_error};
+use super::error::{GraphqlError, internal_error, resolver_error};
 use super::registry::{Registry, Table, Tables};
-use super::tables::{CachedRecord, ExposedTable, Roots, binary, join, parse_filter_arg, table_of};
+use super::tables::{
+	CachedRecord, ExposedTable, Roots, binary, columns_only, join, parse_filter_arg, table_of,
+};
 use super::utils::{GraphqlValueUtils, execute_statement};
 use super::{ids, naming};
 use crate::dbs::Session;
-use crate::expr::field::Selector;
 use crate::expr::statements::live::LiveFields;
 use crate::expr::statements::{KillStatement, LiveStatement};
-use crate::expr::{BinaryOperator, Cond, Expr, Fetch, Fetchs, Field, Fields, Idiom, Literal};
+use crate::expr::{BinaryOperator, Cond, Expr, Fetch, Fetchs, Fields, Idiom, Literal};
 use crate::kvs::Datastore;
 use crate::val::{RecordId, TableName, Value};
 
@@ -212,10 +214,7 @@ fn record_subscription(name: &str, table: &Table) -> SubscriptionField {
 		table,
 		TypeRef::named(&table.type_name),
 		|ctx| selected(&ctx.field()),
-		|change| match change.record() {
-			Some(record) => record.into_field_value(),
-			None => FieldValue::NULL,
-		},
+		|change| change.record(),
 	)
 	.description(description)
 }
@@ -228,7 +227,6 @@ fn change_subscription(
 ) -> Result<SubscriptionField, GraphqlError> {
 	let type_name = naming::change_type_name(&table.type_name);
 	registry.claim_type(&type_name, table_label(&table.name))?;
-	let record = || TypeRef::named(&table.type_name);
 	registry.push(
 		Object::new(&type_name)
 			.description(format!("A change to a `{}` record.", table.name))
@@ -240,16 +238,21 @@ fn change_subscription(
 				.description("What has happened to the record."),
 			)
 			.field(
-				known_field("record", record(), |ctx| Ok(expect_parent::<Change>(ctx)?.record()))
-					.description("The record after the change. `null` when it was deleted."),
+				known_field("record", TypeRef::named(&table.type_name), |ctx| {
+					Ok(expect_parent::<Change>(ctx)?.record())
+				})
+				.description("The record after the change. `null` when it was deleted."),
 			)
 			.field(
-				known_field("created", record(), |ctx| {
+				known_field("created", TypeRef::named_nn_list_nn(&table.type_name), |ctx| {
 					let change = expect_parent::<Change>(ctx)?;
-					Ok((change.action == Action::Created).then(|| change.answer()))
+					let is_new = change.action == Action::Created;
+					let records = is_new.then(|| change.answer()).into_iter().collect();
+					Ok(Some(Answer::List(records)))
 				})
 				.description(
-					"The record when it is new, for Relay's `@appendNode` and `@prependNode`.",
+					"The record when it is new, for Relay's `@appendNode` and `@prependNode`. The \
+					 list is empty otherwise, for they take a `null` for a mistake.",
 				),
 			)
 			.field(
@@ -274,7 +277,7 @@ fn change_subscription(
 				change.selection_set().filter(|field| matches!(field.name(), "record" | "created"));
 			records.flat_map(|record| selected(&record)).collect()
 		},
-		|change| Answer::thing(change).into_field_value(),
+		|change| Some(Answer::thing(change)),
 	)
 	.description(format!(
 		"LIVE query notifications for `{}`, each with what has happened to the record",
@@ -289,20 +292,32 @@ fn selected(field: &SelectionField<'_>) -> HashSet<String> {
 
 /// A subscription field over the live query of a table.
 ///
-/// `selected` finds the fields of the record the client asks for, and `show` makes the value of
+/// `selected` finds the fields of the record the client asks for, and `show` makes the answer of
 /// the field out of a change.
 fn live_field(
 	name: &str,
 	table: &Table,
 	ty: TypeRef,
 	selected: impl Fn(&ResolverContext<'_>) -> HashSet<String> + Copy + Send + Sync + 'static,
-	show: impl Fn(Change) -> FieldValue<'static> + Copy + Send + Sync + 'static,
+	show: impl Fn(Change) -> Option<Answer> + Copy + Send + Sync + 'static,
 ) -> SubscriptionField {
 	let filter_name = naming::filter_input_name(&table.type_name);
 	let tb_name = table.name.clone();
 	SubscriptionField::new(name, ty, move |ctx| {
 		let tb_name = tb_name.clone();
 		SubscriptionFieldFuture::new(async move {
+			let field = ctx.field();
+			let key = field.alias().unwrap_or(field.name()).to_owned();
+			let kept = ctx.data_opt::<Arc<Kept>>().cloned();
+			let value =
+				|answer: Option<Answer>| answer.map_or(FieldValue::NULL, Answer::into_field_value);
+			if ctx.data_opt::<LaterPart>().is_some() {
+				// A deferred part of an event. It is about the same change as the rest.
+				let event = kept.and_then(|kept| kept.get(&key));
+				let event = event.ok_or_else(|| internal_error("the event is not there"))?;
+				return Ok(stream::iter([Ok(value(event))]).boxed());
+			}
+
 			let ds = ctx.data::<Arc<Datastore>>()?;
 			let sess = ctx.data::<Arc<Session>>()?;
 			let router = ctx.data::<Arc<NotificationRouter>>().map_err(|_| {
@@ -314,7 +329,12 @@ fn live_field(
 			let table = table_of(&ctx, &tb_name)?;
 
 			let live_sess = sess.as_ref().clone().with_rt(true);
-			let fields = live_fields(table, &selected(&ctx));
+			let fields = if kept.is_some() {
+				// There is more to come than what is selected here.
+				LiveFields::Select(Fields::all())
+			} else {
+				live_fields(table, &selected(&ctx))
+			};
 			let cond = parse_subscription_cond(&args, table, Tables::of(&ctx)?)?;
 			let fetch = parse_fetch_arg(&args)?;
 			let cleanup =
@@ -324,7 +344,7 @@ fn live_field(
 
 			// unfold is used here instead of try_async_stream, because try_async_stream causes a
 			// baffling requirement for `ctx` to have a static lifetime.
-			let stream = futures::stream::unfold((receiver, cleanup), move |mut f| async move {
+			let changes = stream::unfold((receiver, cleanup), |mut f| async move {
 				loop {
 					let notification = f.0.recv().await?;
 					if let PublicAction::Killed = notification.action {
@@ -332,11 +352,18 @@ fn live_field(
 					}
 
 					if let Some(change) = Change::new(notification) {
-						return Some((change.map(show).map_err(Into::into), f));
+						return Some((change, f));
 					}
 				}
 			});
-			Ok(stream)
+			let events = changes.map(move |change| {
+				let answer = change.map(show)?;
+				if let Some(kept) = &kept {
+					kept.start_over(&key, answer.clone());
+				}
+				Ok(value(answer))
+			});
+			Ok(events.boxed())
 		})
 	})
 	.argument(InputValue::new("id", TypeRef::named(TypeRef::ID)))
@@ -353,15 +380,7 @@ fn live_fields(table: &Table, selected: &HashSet<String>) -> LiveFields {
 			|| selected.contains(&naming::connection_field_name(&column.name))
 	});
 	let keys = std::iter::once("id").chain(columns.map(|column| column.key.as_str()));
-	let projected = keys
-		.map(|key| {
-			Field::Single(Selector {
-				expr: Expr::Idiom(Idiom::field(key.to_owned())),
-				alias: None,
-			})
-		})
-		.collect();
-	LiveFields::Select(Fields::Select(projected))
+	LiveFields::Select(columns_only(keys))
 }
 
 fn parse_subscription_cond(

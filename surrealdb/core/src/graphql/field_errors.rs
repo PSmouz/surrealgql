@@ -9,6 +9,9 @@
 //! specification passes it on to the parent, and in this API, where nearly nothing is null, that
 //! would mean to the root: one link that leads nowhere would take the whole page from the client.
 //! `@throwOnFieldError` and `@catch` of Relay work with the null and the path alone.
+//!
+//! The extension sees every field, so it is also where [the directives](super::directives) of the
+//! schema get in.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -19,6 +22,7 @@ use async_graphql::extensions::{
 use async_graphql::{PathSegment, Response, ServerError, ServerResult, Value as GraphqlValue};
 
 use super::answers::path_of;
+use super::directives::Introspection;
 
 /// Makes a field that fails null, and gives its error the path to it.
 pub(crate) struct FieldErrors;
@@ -82,7 +86,16 @@ impl Extension for Collector {
 		next: NextResolve<'_>,
 	) -> ServerResult<Option<GraphqlValue>> {
 		let node = info.path_node;
-		match next.run(ctx, info).await {
+		let introspection = if Introspection::is_about_directives(info.parent_type, info.name) {
+			ctx.data_opt::<Introspection>()
+		} else {
+			None
+		};
+		let found = match introspection {
+			Some(introspection) => introspection.directives(info.field).await,
+			None => next.run(ctx, info).await,
+		};
+		match found {
 			Ok(found) => Ok(found),
 			Err(mut error) => {
 				error.path = path_of(Some(node));

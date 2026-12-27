@@ -79,9 +79,30 @@ pub struct GraphQlDetails {
 	/// operations (the GraphQL `operationName` request field).
 	#[serde(default)]
 	pub operation: Option<String>,
+	/// The id of a persisted query to send. Its text is not sent, unless the file has one.
+	#[serde(default)]
+	pub persisted: Option<String>,
+	/// What of the answer to compare with the results of the test.
+	#[serde(default)]
+	pub grade: GraphQlGrade,
 	#[serde(skip_serializing)]
 	#[serde(flatten)]
 	_unused_keys: BTreeMap<String, toml::Value>,
+}
+
+/// What of the answer to a GraphQL request a test looks at.
+#[derive(Default, Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum GraphQlGrade {
+	/// One result: the data, or the messages of the errors when there are any.
+	#[default]
+	Data,
+	/// One result: all of the response, with the data and the errors next to each other. An error
+	/// says where in the data it belongs. Where in the source it comes from is left out.
+	Response,
+	/// The answer as a client that reads it in parts gets it, each part like a `Response` and a
+	/// result of its own.
+	Parts,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]

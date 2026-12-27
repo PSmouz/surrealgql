@@ -18,6 +18,9 @@ use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::{Credentials, Root, Signin, Signup};
 use surrealdb_types::{Kind, Object, SurrealValue, ToSql, Value as SurValue};
 
+use crate::cmd::graphql;
+use crate::tests::schema::GraphQlGrade;
+
 /// HTTP header the server reads the target namespace from.
 const HEADER_NS: &str = "surreal-ns";
 /// HTTP header the server reads the target database from.
@@ -178,28 +181,57 @@ impl RemoteConn {
 		Ok(())
 	}
 
-	/// POST a GraphQL document to `/graphql` and return the decoded response. The
-	/// response is parsed as a standard GraphQL JSON envelope (`{ data, errors }`),
-	/// which is faithful because GraphQL data is JSON-shaped on both transports.
+	/// POST a GraphQL request to `/graphql` and return the results `grade` asks for.
+	/// The response is parsed as a standard GraphQL JSON envelope (`{ data, errors }`),
+	/// or as the parts of a multipart one, which is faithful because GraphQL data is
+	/// JSON-shaped on both transports.
 	pub async fn graphql(
 		&self,
 		ns: &str,
 		db: &str,
 		body: serde_json::Value,
-	) -> Result<async_graphql::Response> {
+		grade: GraphQlGrade,
+	) -> Result<Vec<Result<SurValue, String>>> {
+		let accept = if grade == GraphQlGrade::Parts {
+			"multipart/mixed, application/json"
+		} else {
+			"application/json"
+		};
 		let resp = self
 			.http
 			.post(format!("{}/graphql", self.http_base))
 			.basic_auth(&self.user, Some(&self.pass))
 			.header(HEADER_NS, ns)
 			.header(HEADER_DB, db)
-			.header(reqwest::header::ACCEPT, "application/json")
+			.header(reqwest::header::ACCEPT, accept)
 			.json(&body)
 			.send()
 			.await
 			.context("POST /graphql")?;
-		let bytes = resp.bytes().await.context("reading /graphql response")?;
-		serde_json::from_slice(&bytes).context("decoding /graphql JSON response")
+		let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE);
+		let boundary = content_type
+			.and_then(|value| value.to_str().ok()?.split_once("multipart/mixed; boundary="))
+			.map(|(_, boundary)| format!("\r\n--{}", boundary.trim_matches('"')));
+		let text = resp.text().await.context("reading /graphql response")?;
+		if grade == GraphQlGrade::Data {
+			let response =
+				serde_json::from_str(&text).context("decoding /graphql JSON response")?;
+			return Ok(vec![graphql::response_to_result(response)]);
+		}
+		let bodies: Vec<&str> = if let Some(boundary) = boundary {
+			// JSON escapes its line breaks, so what starts a line is never inside a part.
+			let parts = text.split(boundary.as_str());
+			parts.filter_map(|part| Some(part.split_once("\r\n\r\n")?.1)).collect()
+		} else {
+			vec![&text]
+		};
+		let mut results = Vec::with_capacity(bodies.len());
+		for body in bodies {
+			let response: serde_json::Value =
+				serde_json::from_str(body).context("decoding a /graphql JSON response")?;
+			results.push(Ok(graphql::whole_response(&response)?));
+		}
+		Ok(results)
 	}
 
 	/// POST an GQL query to `/gql` and return the per-statement results.

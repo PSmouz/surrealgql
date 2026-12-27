@@ -22,7 +22,7 @@ use futures::FutureExt;
 use surrealdb_strand::Strand;
 use surrealdb_types::ToSql;
 
-use super::answers::{self, Answer, Found, known_field, parent};
+use super::answers::{self, Answer, Found, LaterPart, known_field, parent};
 use super::error::{GraphqlError, internal_error, resolver_error};
 use super::kinds::{element, enum_literals, fill_in, innermost, literal_fields, simplify};
 use super::registry::{Registry, Tables};
@@ -30,7 +30,9 @@ use super::schema::{
 	MAX_ARRAY_DEPTH, TypeScope, geometry_answer, kind_to_type, sanitize_kind_for_exposed_tables,
 	sql_value_to_graphql_value, unwrap_type,
 };
-use super::tables::{CachedRecord, execute_select, record_answer, select_all};
+use super::tables::{
+	CachedRecord, execute_select, read_only, record_answer, select_all, skip_unasked,
+};
 use super::{connections, naming};
 use crate::catalog::{DefineDefault, FieldDefinition, Permission};
 use crate::expr::part::Part;
@@ -91,6 +93,8 @@ pub(crate) struct Column {
 	pub description: Option<String>,
 	pub settable: Settable,
 	pub filled: Filled,
+	/// Whether the database computes its value when somebody reads it.
+	pub is_computed: bool,
 	/// The object type of its value, when the fields of the object are defined.
 	pub object: Option<ObjectShape>,
 	/// How its value is shown.
@@ -401,6 +405,7 @@ fn build_column(
 		description,
 		settable,
 		filled,
+		is_computed: definition.is_some_and(|fd| fd.computed.is_some()),
 		object,
 		output,
 	})
@@ -669,18 +674,19 @@ impl Column {
 	/// The field that shows the column.
 	fn field(self: &Arc<Self>) -> Field {
 		let column = Arc::clone(self);
-		let field = if self.output.has_links() {
+		let field = if self.output.has_links() || self.is_computed {
 			answers::field(&self.name, self.ty.clone(), move |ctx| {
 				let column = Arc::clone(&column);
 				async move {
-					let (value, version) = column.stored_value(&ctx)?;
+					let (value, version) = column.value(&ctx).await?;
 					column.resolve(&ctx, value, version).await
 				}
 				.boxed()
 			})
 		} else {
 			known_field(&self.name, self.ty.clone(), move |ctx| {
-				let (value, version) = column.stored_value(ctx)?;
+				let (data, version) = data_of(ctx)?;
+				let value = data.get(&column.key).cloned().unwrap_or(Value::None);
 				column.required(false, column.output.show(value, &Records::default(), version)?)
 			})
 		};
@@ -692,12 +698,29 @@ impl Column {
 
 	/// The value of the column in the record or object the field belongs to, and the version of the
 	/// record it was read from.
-	pub(crate) fn stored_value(
+	pub(crate) async fn value(
 		&self,
 		ctx: &ResolverContext<'_>,
 	) -> Result<(Value, Option<Datetime>), GraphqlError> {
 		let (data, version) = data_of(ctx)?;
-		Ok((data.get(&self.key).cloned().unwrap_or(Value::None), version))
+		if let Some(value) = data.get(&self.key) {
+			return Ok((value.clone(), version));
+		}
+		// The part of the answer that has read the record did not ask for the column, and so did
+		// not make the database compute it.
+		if self.is_computed
+			&& ctx.data_opt::<LaterPart>().is_some()
+			&& let Some(record) =
+				parent::<CachedRecord>(ctx).or_else(|| connections::relation_of(ctx))
+		{
+			let what = Value::RecordId(record.rid.clone()).into_literal();
+			let mut stmt = select_all(vec![what], version);
+			read_only(&mut stmt, [self.key.as_str()]);
+			let row = execute_select(ctx, stmt).await?.pop();
+			let value = row.and_then(|row| row.get(&self.key).cloned());
+			return Ok((value.unwrap_or(Value::None), version));
+		}
+		Ok((Value::None, version))
 	}
 
 	/// What the API shows for the stored `value`, if anything.
@@ -841,8 +864,12 @@ pub(crate) async fn load_records<'a>(
 	ids.retain(|rid| tables.contains(&rid.table) && seen.insert(rid.clone()));
 	let mut records = HashMap::with_capacity(ids.len());
 	if !ids.is_empty() {
-		let what = ids.into_iter().map(|rid| Value::RecordId(rid).into_literal()).collect();
-		for data in execute_select(ctx, select_all(what, version)).await? {
+		let read_from: HashSet<&TableName> = ids.iter().map(|rid| &rid.table).collect();
+		let read_from = read_from.into_iter().filter_map(|name| tables.get(name)).map(Arc::as_ref);
+		let what = ids.iter().map(|rid| Value::RecordId(rid.clone()).into_literal()).collect();
+		let mut stmt = select_all(what, version);
+		skip_unasked(&mut stmt, ctx, read_from);
+		for data in execute_select(ctx, stmt).await? {
 			if let Some(record) = CachedRecord::new(data, version) {
 				records.insert(record.rid.clone(), Arc::new(record));
 			}
