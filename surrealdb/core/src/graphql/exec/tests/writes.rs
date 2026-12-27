@@ -522,3 +522,242 @@ async fn an_upsert_with_a_value_that_is_taken_is_refused() {
 		assert!(notes.refused(upsert).await.contains("already contains"), "{upsert}");
 	}
 }
+
+/// Flats with columns that only an owner or editor may write.
+///
+/// `nights` and `price.per_night` are fixed once they are there, and so are the tags. Nobody sees
+/// the `code` they give.
+const FLATS: &str = r#"
+	DEFINE TABLE flat SCHEMAFULL PERMISSIONS FULL;
+	DEFINE FIELD name ON flat TYPE string;
+	DEFINE FIELD rating ON flat TYPE option<int> PERMISSIONS FOR create, update NONE;
+	DEFINE FIELD nights ON flat TYPE int PERMISSIONS FOR update NONE;
+	DEFINE FIELD code ON flat TYPE option<string> PERMISSIONS FOR select, update NONE;
+	DEFINE FIELD price ON flat TYPE option<object>;
+	DEFINE FIELD price.per_night ON flat TYPE int PERMISSIONS FOR update NONE
+		GRAPHQL_ALIAS 'perNight';
+	DEFINE FIELD price.currency ON flat TYPE option<string>;
+	DEFINE FIELD rooms ON flat TYPE option<array<object>>;
+	DEFINE FIELD rooms.*.beds ON flat TYPE option<int>;
+	DEFINE FIELD rooms.*.checked ON flat TYPE option<bool> PERMISSIONS FOR create, update NONE;
+	DEFINE FIELD tags ON flat TYPE option<array<string>>;
+	DEFINE FIELD OVERWRITE tags.* ON flat TYPE string PERMISSIONS FOR update NONE;
+	DEFINE FIELD more ON flat TYPE option<object> FLEXIBLE;
+	DEFINE FIELD more.secret ON flat PERMISSIONS FOR create, update NONE;
+	DEFINE FIELD floors ON flat TYPE option<set<int>>;
+	DEFINE FIELD OVERWRITE floors.* ON flat TYPE int PERMISSIONS FOR update NONE;
+	DEFINE FIELD scores ON flat TYPE option<object>;
+	DEFINE FIELD scores.* ON flat TYPE int PERMISSIONS FOR create, update NONE;
+	DEFINE FIELD hint ON flat TYPE option<string> PERMISSIONS FOR update WHERE name = 'open';
+
+	DEFINE TABLE path TYPE RELATION FROM flat TO flat SCHEMAFULL PERMISSIONS FULL;
+	DEFINE FIELD OVERWRITE in ON path TYPE record<flat> PERMISSIONS FOR create, update NONE;
+	DEFINE FIELD steps ON path TYPE int;
+	DEFINE FIELD level ON path TYPE option<int> PERMISSIONS FOR create, update NONE;
+	DEFINE FIELD made ON path TYPE int PERMISSIONS FOR update NONE;
+
+	CREATE flat:1 SET name = 'One', rating = 5, nights = 2, code = 'x',
+		price = { per_night: 80, currency: 'EUR' }, rooms = [{ beds: 1, checked: true }],
+		tags = ['old'], more = { secret: 1 }, floors = {1,}, scores = { a: 1 }, hint = 'left';
+	CREATE flat:2 SET name = 'Two', rating = 4, nights = 3;
+	RELATE flat:1->path:1->flat:2 SET steps = 10, level = 1, made = 2020;
+"#;
+
+struct Flats {
+	database: Database,
+}
+
+impl Flats {
+	async fn new() -> Self {
+		let database = Database::new().await;
+		database.execute(FLATS).await;
+		Self {
+			database,
+		}
+	}
+
+	async fn everything(&self) -> JsonValue {
+		self.database.execute("RETURN [(SELECT * FROM flat), (SELECT * FROM path)]").await
+	}
+
+	async fn write(&self, session: Session, write: &str) -> JsonValue {
+		let api = self.database.api(session).await;
+		answer(&api, &format!("mutation {{ it: {write} }}"), json!({})).await
+	}
+}
+
+/// The database leaves such a value out and says nothing.
+#[tokio::test]
+async fn a_value_the_caller_may_not_write_is_an_error() {
+	let flats = Flats::new().await;
+	let create = "createFlat(data: { name: \"New\", nights: 1, IT }) { id }";
+	let creates = "createFlats(data: [{ name: \"New\", nights: 1 }, { name: \"New\", nights: 1, IT }]) { id }";
+	let upsert_new = "upsertFlat(id: \"flat:new\", data: { name: \"New\", nights: 1, IT }) { id }";
+	let upsert_many_new = "upsertFlats(where: { name: { eq: \"?\" } }, data: { name: \"New\", nights: 1, IT }) { id }";
+	let update = "updateFlat(id: \"flat:1\", data: { name: \"Uno\", IT }) { id }";
+	let update_missing = "updateFlat(id: \"flat:none\", data: { name: \"Uno\", IT }) { id }";
+	let updates = "updateFlats(data: { name: \"Uno\", IT }) { id }";
+	let upsert = "upsertFlat(id: \"flat:1\", data: { name: \"Uno\", IT }) { id }";
+	let upserts =
+		"upsertFlats(where: { id: { eq: \"flat:1\" } }, data: { name: \"Uno\", IT }) { id }";
+	let new = [create, creates, upsert_new, upsert_many_new];
+	let changed = [update, update_missing, updates, upsert, upserts];
+	let all: Vec<_> = new.into_iter().chain(changed).collect();
+	let cases: [(&[&str], &str, &str); 13] = [
+		(&all, "rating: 1", "`rating`"),
+		(&all, "rating: 1, tags: null", "`rating`"),
+		(&all, "rooms: [{ beds: 2 }, { checked: true }]", "`rooms.checked`"),
+		(&all, "more: { open: 1, secret: 2 }", "`more.secret`"),
+		(&all, "scores: { a: 2 }", "`scores`"),
+		(&changed, "nights: 9", "`nights`"),
+		(&changed, "code: \"y\"", "`code`"),
+		(&changed, "price: { currency: \"USD\", perNight: 9 }", "`price.perNight`"),
+		(&changed, "tags: [\"new\"]", "`tags`"),
+		(&changed, "tags: []", "`tags`"),
+		(&changed, "floors: [2]", "`floors`"),
+		// Taking it away is a change as well.
+		(&[update, updates], "rating: null", "`rating`"),
+		(&[update, updates], "price: null", "`price.perNight`"),
+	];
+	for (writes, data, column) in cases {
+		let before = flats.everything().await;
+		for write in writes {
+			let write = write.replace("IT", data);
+			for session in [anonymous(), guest()] {
+				let who = format!("{write} as {:?}", session.au);
+				let answer = flats.write(session, &write).await;
+				assert!(message(&answer).contains("may not"), "{who}: {answer:#}");
+				assert!(message(&answer).contains(column), "{who}: {answer:#}");
+				assert_eq!(flats.everything().await, before, "{who}");
+			}
+		}
+	}
+
+	let before = flats.everything().await;
+	for (write, column) in [
+		("createPath(data: { ENDS made: 1, level: 2 }) { id }", "`level`"),
+		("upsertPath(id: \"path:1\", data: { ENDS level: 2 }) { id }", "`level`"),
+		("upsertPath(id: \"path:1\", data: { ENDS made: 1 }) { id }", "`made`"),
+		("updatePath(id: \"path:1\", data: { made: 1 }) { id }", "`made`"),
+	] {
+		let write = write.replace("ENDS", "in: \"flat:1\", out: \"flat:2\", steps: 1,");
+		let answer = flats.write(anonymous(), &write).await;
+		assert!(message(&answer).contains(column), "{write}: {answer:#}");
+	}
+	assert_eq!(flats.everything().await, before);
+}
+
+#[tokio::test]
+async fn columns_that_are_closed_do_not_get_in_the_way_of_the_others() {
+	let flats = Flats::new().await;
+	let flat = async |id: &str| flats.database.execute(&format!("SELECT * FROM ONLY {id}")).await;
+	for (write, expected) in [
+		(
+			r#"createFlat(data: {
+				id: "flat:3", name: "Three", nights: 4, code: "z", tags: ["new"], rating: null
+				price: { perNight: 70 }, rooms: [{ beds: 2 }], more: { open: 1 }, hint: "right"
+			}) { name nights rating }"#,
+			json!({ "name": "Three", "nights": 4, "rating": null }),
+		),
+		(
+			r#"updateFlat(id: "flat:1", data: {
+				price: { currency: null }, more: { open: 1 }
+			}) { name price { perNight currency } }"#,
+			json!({ "name": "One", "price": { "perNight": 80, "currency": null } }),
+		),
+		// An upsert takes everything away that is not named, except what the caller cannot change.
+		(
+			r#"upsertFlat(id: "flat:1", data: {
+				name: "Uno", price: { currency: "USD" }
+			}) { name nights rating tags price { perNight currency } hint }"#,
+			json!({
+				"name": "Uno", "nights": 2, "rating": 5, "tags": ["old"],
+				"price": { "perNight": 80, "currency": "USD" }, "hint": "left",
+			}),
+		),
+	] {
+		assert_eq!(
+			flats.write(anonymous(), write).await,
+			json!({ "data": { "it": expected } }),
+			"{write}"
+		);
+	}
+	assert_eq!(flat("flat:3").await["code"], "z");
+	assert_eq!(flat("flat:1").await["code"], "x");
+
+	let many =
+		r#"upsertFlats(where: { nights: { gt: 1 } }, data: { name: "All" }) { id name nights }"#;
+	assert_eq!(
+		flats.write(guest(), many).await,
+		json!({ "data": { "it": [
+			{ "id": "flat:1", "name": "All", "nights": 2 },
+			{ "id": "flat:2", "name": "All", "nights": 3 },
+			{ "id": "flat:3", "name": "All", "nights": 4 },
+		] } })
+	);
+	let relation = r#"upsertPath(id: "path:1", data: {
+		in: "flat:1", out: "flat:2", steps: 11
+	}) { steps level made in { name } }"#;
+	let relation = flats.write(anonymous(), relation).await;
+	assert_eq!(
+		relation["data"]["it"],
+		json!({ "steps": 11, "level": 1, "made": 2020, "in": { "name": "All" } }),
+		"{relation:#}"
+	);
+	let relation =
+		r#"createPath(data: { in: "flat:2", out: "flat:1", steps: 5, made: 1 }) { steps made }"#;
+	assert_eq!(
+		flats.write(anonymous(), relation).await,
+		json!({ "data": { "it": { "steps": 5, "made": 1 } } })
+	);
+
+	// Whether a condition holds depends on the record. The database leaves the value out where it
+	// does not, and the answer shows what is there.
+	let hint = r#"updateFlat(id: "flat:2", data: { name: "NAME", hint: "mine" }) { name hint }"#;
+	for (name, shown) in [("shut", json!(null)), ("open", json!("mine"))] {
+		assert_eq!(
+			flats.write(anonymous(), &hint.replace("NAME", name)).await,
+			json!({ "data": { "it": { "name": name, "hint": shown } } })
+		);
+	}
+}
+
+#[tokio::test]
+async fn an_owner_and_an_editor_write_every_column() {
+	let flats = Flats::new().await;
+	let level = |role| Session::for_level(Level::Database("test".into(), "test".into()), role);
+	for (index, session) in
+		[owner(), level(Role::Owner), level(Role::Editor)].into_iter().enumerate()
+	{
+		let rating = index + 10;
+		let id = format!("flat:e{index}");
+		for write in [
+			format!(
+				"createFlat(data: {{ id: \"{id}\", name: \"New\", nights: 1, rating: {rating} }}) {{ rating }}"
+			),
+			format!(
+				"updateFlat(id: \"flat:1\", data: {{ rating: {rating}, nights: 8, tags: [] }}) {{ rating }}"
+			),
+			format!(
+				"upsertFlat(id: \"flat:2\", data: {{ name: \"N\", nights: 7, rating: {rating} }}) {{ rating }}"
+			),
+		] {
+			assert_eq!(
+				flats.write(session.clone(), &write).await,
+				json!({ "data": { "it": { "rating": rating } } }),
+				"{write}"
+			);
+		}
+	}
+	// A viewer has the permissions of everybody else.
+	let write = "updateFlat(id: \"flat:1\", data: { rating: 1 }) { rating }";
+	assert!(message(&flats.write(level(Role::Viewer), write).await).contains("`rating`"));
+
+	// Where nobody has to sign in, everybody is an owner.
+	let flats = Flats {
+		database: Database::build(Database::builder().with_auth(false)).await,
+	};
+	flats.database.execute(FLATS).await;
+	let write = "updateFlat(id: \"flat:1\", data: { rating: 1 }) { rating }";
+	assert_eq!(flats.write(anonymous(), write).await, json!({ "data": { "it": { "rating": 1 } } }));
+}

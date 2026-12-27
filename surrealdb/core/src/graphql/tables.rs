@@ -50,6 +50,7 @@ use futures::FutureExt;
 use surrealdb_expr::parser::TopLevelExpr;
 
 use super::answers::{self, Answer, Found, expect_parent, known_field};
+use super::closed::closed_columns;
 use super::columns::{self, Column, ObjectShape, Owner, table_label};
 use super::defer::Asked;
 use super::error::{GraphqlError, resolver_error};
@@ -867,6 +868,7 @@ fn build_table_type(
 		name: tb.name.clone(),
 		type_name: type_name.to_owned(),
 		columns,
+		closed: closed_columns(fds, matches!(tb.table_type, TableType::Relation(_))),
 		key_kind: fds.iter().find(|fd| fd.name.is_id()).and_then(|fd| fd.field_kind.clone()),
 		relations: rel_filters,
 	};

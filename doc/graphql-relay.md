@@ -96,14 +96,19 @@ enough. The id of another table is an error there.
 | `null` from another write, without an error | written, but the caller may not see it |
 
 - An error does not say whether a record is missing or hidden from the caller.
-- `update` changes what it is given, and `null` takes a value away. `upsert` replaces the record, but for its
-  `READONLY` columns. `create` on an id that exists fails.
+- `update` changes what it is given, and `null` takes a value away. `upsert` replaces the record, except in
+  columns the caller cannot change. `create` on an id that exists fails.
 - `createHomes` writes all of its records or none. Its list leaves out those the caller may not see.
 - `updateHomes`, `upsertHomes` and `deleteHomes` take only records the caller may see. Without a `where`,
   `updateHomes` and `deleteHomes` mean all of them, and `upsertHomes` creates one.
 - An upsert never replaces a record the caller may not see. It is an error then, and so is a value that another
   record has in a `UNIQUE` index: the `UPSERT` of SurrealQL would change that record instead.
 - A relation is created with its two ends. They cannot be changed afterwards.
+- A value for a column with `FOR create NONE` or `FOR update NONE` is an error that names the column, unless an
+  owner or editor sends it. In an update `null` counts as a value, also for an object such a column is in. Where
+  the permission is a condition, only the database knows whether it holds. If not, it leaves the value out and says
+  nothing, but the answer shows what the record has. When a list of objects changes, the values in it that the
+  caller may not change stay at their place.
 
 **Somebody who may create a booking but not read it** gets `null` for a booking that was written. A page that needs
 to name it sends an id of its own:
@@ -243,7 +248,8 @@ ways to ask for a lot of work within these limits, so start a public server with
 - The names above. Upstream has `_filter_home`, `HOME_CATEGORY_ENUM_…`, `home_aggregate` and so on.
 - `Node`, typed nested objects and inputs, connections with `order`, `last`, `before` and the columns of the
   relation, `…Changed` subscriptions, `@defer` and persisted queries are new.
-- Ids work in both directions. A write that did nothing is an error, a delete returns ids.
+- Ids work in both directions. A write that did nothing is an error, and so is a value the caller may not write. A
+  delete returns ids.
 - A definition GraphQL cannot express costs only itself, not the API.
 - Field errors have a path, and variables work wherever a literal does.
 - `--deny-arbitrary-query` does not refuse persisted queries, and `FUNCTIONS NONE` also takes `call` out of filters.

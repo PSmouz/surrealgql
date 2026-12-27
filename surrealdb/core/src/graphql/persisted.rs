@@ -16,9 +16,9 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use surrealdb_kvs::TransactionType;
 
 use super::error::GraphqlError;
+use super::utils::is_editor;
 use crate::catalog::providers::{DatabaseProvider, TableProvider};
 use crate::dbs::Session;
-use crate::iam::{Action, ResourceKind};
 use crate::kvs::Datastore;
 use crate::val::{RecordIdKey, TableName, Value};
 
@@ -93,7 +93,8 @@ pub(super) async fn resolve(
 	}
 	let reason = if !datastore.allows_query_by_subject(session.au.as_ref()) {
 		"This server only takes persisted queries from you"
-	} else if found.is_required && !may_define_queries(datastore, session) {
+	} else if found.is_required && !is_editor(datastore, session) {
+		// An editor could make any query a persisted one.
 		"This database only answers persisted queries"
 	} else {
 		return Ok(());
@@ -154,14 +155,6 @@ impl Persisted {
 
 fn is_missing(error: &anyhow::Error) -> bool {
 	matches!(error.downcast_ref(), Some(crate::catalog::Error::PaNotFound { .. }))
-}
-
-/// Whether the caller could make a query of their own a persisted one.
-fn may_define_queries(datastore: &Datastore, session: &Session) -> bool {
-	let (Some(ns), Some(db)) = (&session.ns, &session.db) else {
-		return false;
-	};
-	datastore.check(session, Action::Edit, ResourceKind::Table.on_db(ns, db)).is_ok()
 }
 
 fn refusal(code: &str, message: impl Into<String>) -> ServerError {

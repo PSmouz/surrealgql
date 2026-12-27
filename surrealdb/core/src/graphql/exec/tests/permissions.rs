@@ -307,6 +307,12 @@ async fn a_write_that_is_not_allowed_is_an_error_and_writes_nothing() {
 			r#"mutation { upsertHome(id: "home:1", data: { name: "x", host: "user:ben", published: true }) { id } }"#,
 			"The record was not created or changed",
 		),
+		// Her own, but the rating is not hers to give.
+		(
+			user("ann"),
+			r#"mutation { updateHome(id: "home:1", data: { name: "x", rating: 1 }) { id } }"#,
+			"You may not change `rating`",
+		),
 		// Her own, but it would not be hers any more.
 		(
 			user("ann"),
@@ -400,13 +406,12 @@ async fn writes_to_many_records_leave_out_those_the_caller_may_not_write() {
 #[tokio::test]
 async fn an_answer_shows_what_was_written_as_far_as_the_caller_sees_it() {
 	let rentals = Rentals::new().await;
-	// Ann may not change the rating, and learns what it is and not that it is what she wrote.
-	let query = r#"mutation { updateHome(id: "home:1", data: { name: "Hut", rating: 1 }) { name rating } }"#;
+	// Ann may not change the rating, but she sees it.
+	let query = r#"mutation { updateHome(id: "home:1", data: { name: "Hut" }) { name rating } }"#;
 	assert_eq!(
 		rentals.ask(user("ann"), query).await,
 		json!({ "data": { "updateHome": { "name": "Hut", "rating": 5 } } })
 	);
-	assert_eq!(rentals.database.execute("RETURN home:1.rating").await, json!(5));
 
 	// Ben closes a note, and does not see it any more. It was written all the same.
 	let query = r#"mutation {

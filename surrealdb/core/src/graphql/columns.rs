@@ -46,6 +46,9 @@ pub(crate) enum Settable {
 	Never,
 	/// It is `READONLY` and the server does not fill it, so only a new record can take it.
 	OnCreate,
+	/// Its permissions let only an owner or editor change it. For everybody else it is as if it
+	/// were `READONLY`.
+	OnCreateOrByEditor,
 	Always,
 }
 
@@ -205,6 +208,8 @@ struct Candidate<'a> {
 	key: String,
 	kind: Kind,
 	definition: Option<&'a FieldDefinition>,
+	/// Whether nobody but an owner or editor may change it, or what is in its lists.
+	is_closed_to_updates: bool,
 	children: Vec<Node<'a>>,
 }
 
@@ -226,10 +231,17 @@ impl<'a> Candidate<'a> {
 				kind = fill_in(&kind, *lists, element);
 			}
 		}
+		let elements = node.elements.iter().map(|(_, fd)| *fd);
+		let is_closed_to_updates = node
+			.definition
+			.into_iter()
+			.chain(elements)
+			.any(|fd| matches!(fd.update_permission, Permission::None));
 		Some(Self {
 			key: node.key.to_owned(),
 			kind,
 			definition: node.definition,
+			is_closed_to_updates,
 			children: node.children,
 		})
 	}
@@ -317,6 +329,7 @@ pub(crate) fn build_unnamed(
 		key: name.to_owned(),
 		kind,
 		definition: None,
+		is_closed_to_updates: false,
 		children: Vec::new(),
 	};
 	build_column(name.to_owned(), candidate, owner, label, registry)
@@ -333,6 +346,7 @@ fn build_column(
 		key,
 		kind,
 		definition,
+		is_closed_to_updates,
 		children,
 	} = candidate;
 	let mut kind = sanitize_kind_for_exposed_tables(kind, registry);
@@ -393,6 +407,7 @@ fn build_column(
 		Some(fd) if fd.computed.is_some() || fd.key_part.is_some() => Settable::Never,
 		Some(fd) if fd.readonly && filled != Filled::Never => Settable::Never,
 		Some(fd) if fd.readonly => Settable::OnCreate,
+		_ if is_closed_to_updates => Settable::OnCreateOrByEditor,
 		_ => Settable::Always,
 	};
 	Ok(Column {
@@ -454,6 +469,7 @@ fn object_fields<'a>(
 		key,
 		kind,
 		definition: None,
+		is_closed_to_updates: false,
 		children: Vec::new(),
 	}));
 	fields

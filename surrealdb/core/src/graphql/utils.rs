@@ -14,6 +14,7 @@ use surrealdb_types::Error as TypesError;
 
 use super::error::GraphqlError;
 use crate::dbs::Session;
+use crate::iam::{Action, ResourceKind};
 use crate::kvs::{Datastore, QueryRequest, Transaction};
 use crate::val::Value as SqlValue;
 
@@ -64,6 +65,15 @@ impl GraphqlValueUtils for GraphqlValue {
 			None
 		}
 	}
+}
+
+/// Whether the caller is an owner or editor, whom the permissions of tables and columns do not
+/// concern. Where nobody has to sign in, everybody is.
+pub(crate) fn is_editor(ds: &Datastore, sess: &Session) -> bool {
+	let (Some(ns), Some(db)) = (&sess.ns, &sess.db) else {
+		return false;
+	};
+	ds.check(sess, Action::Edit, ResourceKind::Table.on_db(ns, db)).is_ok()
 }
 
 /// Execute one top-level statement against the datastore and return its result

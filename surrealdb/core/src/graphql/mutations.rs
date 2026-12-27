@@ -32,6 +32,7 @@ use async_graphql::{Name, Value as GraphqlValue};
 use futures::FutureExt;
 
 use super::answers::{self, Answer, Found};
+use super::closed::{Closed, Write};
 use super::columns::table_label;
 use super::error::{GraphqlError, internal_error, resolver_error, schema_error};
 use super::inputs::{Form, input_fields, list_items, object_value};
@@ -202,9 +203,10 @@ fn create_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 	answers::field(name, TypeRef::named(&target.table.type_name), move |ctx| {
 		let target = Arc::clone(&target);
 		async move {
+			let closed = Closed::to_caller(&ctx, &target.table)?;
 			let args = answers::arguments(&ctx);
 			let data = data_object(argument(&args, "data")?)?;
-			let create = &target.create_from(data, Tables::of(&ctx)?)?;
+			let create = &target.create_from(data, Tables::of(&ctx)?, &closed)?;
 			let created = in_transaction(&ctx, |writer| async move {
 				writer.write(create.clone(), NOT_CREATED).await
 			});
@@ -225,6 +227,7 @@ fn update_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 			let args = answers::arguments(&ctx);
 			let rid = target.record_id(argument(&args, "id")?, tables)?;
 			let changes = target.content(argument(&args, "data")?, Form::Update, tables)?;
+			Closed::to_caller(&ctx, &target.table)?.check(&changes, Write::Update)?;
 			let update = update(literal(rid.clone()), true, merge(changes));
 			let expr = if_else(exists(&rid), change(update, &rid), throw(NOT_CHANGED));
 			record(execute_as_caller(&ctx, expr).await?)
@@ -255,14 +258,17 @@ fn upsert_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 			if target.named_in(data_object(data)?, tables)?.is_some_and(|other| other != rid) {
 				return Err(resolver_error("`id` and `data.id` name different records"));
 			}
-			let content = target.content(data, Form::Upsert, tables)?;
-			let replace = &target.replace(&rid, content.clone())?;
-			let create = &target.create(Some(rid.clone()), content);
+			let whole = &target.content(data, Form::Upsert, tables)?;
+			let closed = &Closed::to_caller(&ctx, &target.table)?;
+			let replace = &target.replace(&rid, whole.clone(), closed)?;
+			let create = &target.create(Some(rid.clone()), whole.clone());
 			let rid = &rid;
 			let upserted = in_transaction(&ctx, |writer| async move {
 				if writer.read(exists(rid)).await?.is_truthy() {
+					closed.check(whole, Write::Update)?;
 					return writer.write(replace.clone(), NOT_UPSERTED).await;
 				}
+				closed.check(whole, Write::Create)?;
 				let created = writer.write(create.clone(), NOT_UPSERTED).await;
 				// There is one after all, and the caller may not see it.
 				created.map_err(|failure| {
@@ -324,10 +330,11 @@ fn create_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 		let target = Arc::clone(&target);
 		async move {
 			let tables = Tables::of(&ctx)?;
+			let closed = Closed::to_caller(&ctx, &target.table)?;
 			let args = answers::arguments(&ctx);
 			let creates = &list_items(argument(&args, "data")?)
 				.iter()
-				.map(|data| target.create_from(data_object(data)?, tables))
+				.map(|data| target.create_from(data_object(data)?, tables, &closed))
 				.collect::<Result<Vec<_>, _>>()?;
 			let created = in_transaction(&ctx, |writer| async move {
 				let mut created = Vec::with_capacity(creates.len());
@@ -356,6 +363,7 @@ fn update_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 			let tables = Tables::of(&ctx)?;
 			let args = answers::arguments(&ctx);
 			let changes = target.content(argument(&args, "data")?, Form::Update, tables)?;
+			Closed::to_caller(&ctx, &target.table)?.check(&changes, Write::Update)?;
 			let matching = target.matching(target.condition(&args, tables)?);
 			let update = update(select(matching), false, merge(changes));
 			records(execute_as_caller(&ctx, update).await?)
@@ -388,21 +396,24 @@ fn upsert_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 					"`data.id` names one record, and this mutation is about all that match `where`",
 				));
 			}
-			let whole = target.content(data, Form::Upsert, tables)?;
+			let whole = &target.content(data, Form::Upsert, tables)?;
+			let closed = &Closed::to_caller(&ctx, &target.table)?;
 			// The `UPSERT` of the database would also take a record the caller does not see: one
 			// that matches, or one that has the same value in a `UNIQUE` index.
 			let replace = &target.condition(&args, tables)?.map(|cond| {
 				let matching = target.matching(Some(cond));
-				let replace = update(select(matching.clone()), false, Some(content(whole.clone())));
-				(is_any(matching), replace)
+				let data = closed.keep(whole.clone());
+				(is_any(matching.clone()), update(select(matching), false, Some(data)))
 			});
-			let create = &target.create(None, whole);
+			let create = &target.create(None, whole.clone());
 			let upserted = in_transaction(&ctx, |writer| async move {
 				if let Some((is_there, replace)) = replace
 					&& writer.read(is_there.clone()).await?.is_truthy()
 				{
+					closed.check(whole, Write::Update)?;
 					return writer.write(replace.clone(), NONE_UPSERTED).await;
 				}
+				closed.check(whole, Write::Create)?;
 				Ok(vec![writer.write(create.clone(), NOT_CREATED).await?].into())
 			});
 			records(upserted.await?)
@@ -497,9 +508,11 @@ impl Target {
 		&self,
 		data: &IndexMap<Name, GraphqlValue>,
 		tables: &Tables,
+		closed: &Closed<'_>,
 	) -> Result<Expr, GraphqlError> {
 		let rid = self.named_in(data, tables)?;
 		let object = self.content(&GraphqlValue::Object(data.clone()), Form::Create, tables)?;
+		closed.check(&object, Write::Create)?;
 		Ok(self.create(rid, object))
 	}
 
@@ -532,10 +545,16 @@ impl Target {
 		Expr::Idiom(crate::expr::Idiom(vec![Part::Start(insert), first]))
 	}
 
-	/// The statement after which the record `rid`, which is there, holds `object` and nothing else.
-	fn replace(&self, rid: &RecordId, mut object: SurObject) -> Result<Expr, GraphqlError> {
+	/// The statement after which the record `rid`, which is there, holds `object` and nothing else,
+	/// except what is `closed` to the caller.
+	fn replace(
+		&self,
+		rid: &RecordId,
+		mut object: SurObject,
+		closed: &Closed<'_>,
+	) -> Result<Expr, GraphqlError> {
 		if !self.relation {
-			return Ok(update(literal(rid.clone()), true, Some(content(object))));
+			return Ok(update(literal(rid.clone()), true, Some(closed.keep(object))));
 		}
 		// An update would leave the ends as they are and not say so. This says so.
 		let mut end = |key: &str| {
@@ -550,7 +569,7 @@ impl Target {
 			from: end("in")?,
 			to: end("out")?,
 			through: literal(rid.clone()),
-			data: Some(content(object)),
+			data: Some(closed.keep(object)),
 			output: None,
 			timeout: none(),
 		})))

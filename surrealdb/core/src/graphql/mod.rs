@@ -18,8 +18,8 @@
 //! - **Columns** ([`columns`], [`kinds`], [`inputs`], [`ids`]) -- what the fields of a table, the
 //!   objects inside it and the edges of a relation show, and what a client writes to them.
 //! - **Connections** ([`connections`]) -- lists in pages, with cursors.
-//! - **Mutations** ([`mutations`], [`writes`]) -- generates Mutation root fields (create, update,
-//!   upsert, delete -- single and bulk).
+//! - **Mutations** ([`mutations`], [`writes`], [`closed`]) -- generates Mutation root fields
+//!   (create, update, upsert, delete -- single and bulk).
 //! - **Subscriptions** ([`subscriptions`]) -- LIVE queries as Subscription root fields.
 //! - **Functions** ([`functions`]) -- exposes user-defined database functions as Query fields.
 //! - **Authentication** ([`auth`]) -- generates `signIn` / `signUp` mutations from database access
@@ -49,6 +49,7 @@
 mod answers;
 mod auth;
 pub mod cache;
+mod closed;
 mod columns;
 #[cfg(test)]
 mod conformance;

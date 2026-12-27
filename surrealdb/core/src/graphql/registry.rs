@@ -23,6 +23,7 @@ use std::sync::Arc;
 use async_graphql::dynamic::indexmap::IndexMap;
 use async_graphql::dynamic::{ResolverContext, Type, TypeRef};
 
+use super::closed::ClosedColumn;
 use super::columns::Column;
 use super::error::{GraphqlError, internal_error, schema_error};
 use super::naming;
@@ -262,6 +263,8 @@ pub(crate) struct Table {
 	pub type_name: String,
 	/// The columns the API shows.
 	pub columns: Vec<Arc<Column>>,
+	/// The columns only an owner or editor may write.
+	pub closed: Vec<ClosedColumn>,
 	/// The kind of the key of its records, when the definition of `id` names one.
 	pub key_kind: Option<Kind>,
 	/// The relations that start or end at its records.

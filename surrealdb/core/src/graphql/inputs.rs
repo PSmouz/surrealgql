@@ -57,7 +57,7 @@ impl Form {
 		match column.settable {
 			Settable::Never => false,
 			Settable::OnCreate => self != Form::Update,
-			Settable::Always => true,
+			Settable::OnCreateOrByEditor | Settable::Always => true,
 		}
 	}
 
@@ -65,12 +65,14 @@ impl Form {
 	fn may_omit(self, column: &Column) -> bool {
 		match self {
 			Form::Create | Form::Argument => column.filled != Filled::Never,
-			// A record that is there keeps what it has in a `READONLY` column. The ends of a
-			// relation are `READONLY` as well, but the statement that writes one needs them.
+			// A record that is there keeps what it has in a column the caller cannot change. The
+			// ends of a relation are `READONLY` as well, but the statement that writes one needs
+			// them.
 			Form::Upsert => {
 				let is_end = matches!(column.key.as_str(), "in" | "out");
-				column.filled == Filled::Always
-					|| (column.settable == Settable::OnCreate && !is_end)
+				let keeps =
+					matches!(column.settable, Settable::OnCreate | Settable::OnCreateOrByEditor);
+				column.filled == Filled::Always || (keeps && !is_end)
 			}
 			Form::Update => true,
 		}
