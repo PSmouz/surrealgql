@@ -1,0 +1,17 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "totalCount counts what the filter matches"
+
+[[test.results]]
+value = "{ flats: { edges: [{ node: { name: '2' } }], totalCount: 3 }, home: { hasImageConnection: { edges: [{ node: { url: '4.jpg' } }, { node: { url: '2.jpg' } }], totalCount: 2 } }, nothing: { edges: [], pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: NULL }, totalCount: 0 } }"
+*/
+query {
+	flats: homesConnection(first: 1, filter: { kind: { eq: FLAT } }) { totalCount edges { node { name } } }
+	nothing: homesConnection(filter: { name: { eq: "none" } }) { totalCount pageInfo { hasNextPage hasPreviousPage startCursor } edges { node { name } } }
+	home(id: "home:1") {
+		hasImageConnection(filter: { room: { eq: "kitchen" } }) { totalCount edges { node { url } } }
+	}
+}

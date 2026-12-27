@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "The field for one record takes every id the API returns"
+
+[[test.results]]
+value = '''{ array: { id: "thing:['Berlin', 3]", name: 'array' }, colon: { id: 'thing:`with:colon`', name: 'colon' }, dash: { id: 'thing:`with-dash`', name: 'dash' }, number: { id: 'thing:1', name: 'number' }, object: { id: "thing:{ city: 'Berlin', n: 3 }", name: 'object' }, prefix: { id: 'thing:`thing:1`', name: 'prefix' }, space: { id: 'thing:`with space`', name: 'space' }, text: { id: 'thing:`1`', name: 'text' }, tick: { id: 'thing:`a\\`b`', name: 'tick' }, uuid: { id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'", name: 'uuid' } }'''
+*/
+query {
+	number: thing(id: "thing:1") { id name }
+	text: thing(id: "thing:`1`") { id name }
+	dash: thing(id: "thing:`with-dash`") { id name }
+	space: thing(id: "thing:`with space`") { id name }
+	colon: thing(id: "thing:`with:colon`") { id name }
+	prefix: thing(id: "thing:`thing:1`") { id name }
+	tick: thing(id: "thing:`a\\`b`") { id name }
+	uuid: thing(id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'") { id name }
+	array: thing(id: "thing:['Berlin', 3]") { id name }
+	object: thing(id: "thing:{ city: 'Berlin', n: 3 }") { id name }
+}

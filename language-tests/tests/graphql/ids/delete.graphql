@@ -1,0 +1,23 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "A delete with a returned id deletes that record and answers with its id"
+
+[[test.results]]
+value = '''{ array: "thing:['Berlin', 3]", colon: 'thing:`with:colon`', dash: 'thing:`with-dash`', number: 'thing:1', object: "thing:{ city: 'Berlin', n: 3 }", prefix: 'thing:`thing:1`', rest: [], space: 'thing:`with space`', text: 'thing:`1`', tick: 'thing:`a\\`b`', uuid: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'" }'''
+*/
+mutation {
+	number: deleteThing(id: "thing:1")
+	text: deleteThing(id: "thing:`1`")
+	dash: deleteThing(id: "thing:`with-dash`")
+	space: deleteThing(id: "thing:`with space`")
+	colon: deleteThing(id: "thing:`with:colon`")
+	prefix: deleteThing(id: "thing:`thing:1`")
+	tick: deleteThing(id: "thing:`a\\`b`")
+	uuid: deleteThing(id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'")
+	array: deleteThing(id: "thing:['Berlin', 3]")
+	object: deleteThing(id: "thing:{ city: 'Berlin', n: 3 }")
+	rest: updateThings(data: {}) { id }
+}

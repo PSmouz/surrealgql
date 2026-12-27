@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["./_shop.surql"]
+
+[test]
+reason = "An upsert replaces what the record held, except for a column that is fixed, and creates a record that is not there"
+
+[[test.results]]
+value = "{ data: { created: { id: 'item:new', label: 'New!', made: 'now', name: 'New', note: NULL, size: { height: NULL, width: 4 }, stock: 0 }, existing: { id: 'item:pen', label: 'Pencil!', made: '2020', name: 'Pencil', note: NULL, size: { height: NULL, width: 3 }, stock: 2 } } }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	existing: upsertItem(id: "item:pen", data: { name: "Pencil", stock: 2, size: { width: 3 } }) { ...All }
+	created: upsertItem(id: "item:new", data: { name: "New", stock: 0, made: "now", size: { width: 4 } }) { ...All }
+}
+fragment All on Item { id name note stock made label size { width height } }

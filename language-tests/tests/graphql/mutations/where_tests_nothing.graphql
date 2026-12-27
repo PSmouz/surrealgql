@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["./_shop.surql"]
+
+[test]
+reason = "A where that is there but tests nothing is refused, since it would write to every record"
+
+[[test.results]]
+value = "{ data: { and: NULL, deleteItems: NULL, rest: [{ name: 'Cup', note: NULL }, { name: 'Pen', note: 'blue' }], updateItems: NULL }, errors: [{ message: 'Error resolving request: `where` tests nothing. Leave it out if you mean every record', path: ['and'] }, { message: 'Error resolving request: `where` tests nothing. Leave it out if you mean every record', path: ['deleteItems'] }, { message: 'Error resolving request: `where` tests nothing. Leave it out if you mean every record', path: ['updateItems'] }] }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	deleteItems(where: { name: {} })
+	and: deleteItems(where: { and: [] })
+	updateItems(where: { note: {}, name: null }, data: { note: "all" }) { id }
+	rest: updateItems(data: {}) { name note }
+}

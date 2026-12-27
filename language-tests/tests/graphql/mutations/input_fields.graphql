@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["./_shop.surql"]
+
+[test]
+reason = "The inputs ask for what the server does not fill in, and offer nothing it would ignore"
+
+[[test.results]]
+value = "{ create: { inputFields: [{ name: 'id', type: { kind: 'SCALAR', name: 'ID', ofType: NULL } }, { name: 'made', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'String' } } }, { name: 'name', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'String' } } }, { name: 'note', type: { kind: 'SCALAR', name: 'String', ofType: NULL } }, { name: 'size', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'CreateItemSizeInput' } } }, { name: 'stock', type: { kind: 'SCALAR', name: 'Int', ofType: NULL } }] }, nested: { inputFields: [{ name: 'height', type: { kind: 'SCALAR', name: 'Int', ofType: NULL } }, { name: 'width', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'Int' } } }] }, update: { inputFields: [{ name: 'name', type: { kind: 'SCALAR', name: 'String', ofType: NULL } }, { name: 'note', type: { kind: 'SCALAR', name: 'String', ofType: NULL } }, { name: 'size', type: { kind: 'INPUT_OBJECT', name: 'UpdateItemSizeInput', ofType: NULL } }, { name: 'stock', type: { kind: 'SCALAR', name: 'Int', ofType: NULL } }] }, upsert: { inputFields: [{ name: 'id', type: { kind: 'SCALAR', name: 'ID', ofType: NULL } }, { name: 'made', type: { kind: 'SCALAR', name: 'String', ofType: NULL } }, { name: 'name', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'String' } } }, { name: 'note', type: { kind: 'SCALAR', name: 'String', ofType: NULL } }, { name: 'size', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'UpsertItemSizeInput' } } }, { name: 'stock', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'Int' } } }] } }"
+*/
+query {
+	create: __type(name: "CreateItemInput") { inputFields { name type { kind name ofType { name } } } }
+	upsert: __type(name: "UpsertItemInput") { inputFields { name type { kind name ofType { name } } } }
+	update: __type(name: "UpdateItemInput") { inputFields { name type { kind name ofType { name } } } }
+	nested: __type(name: "CreateItemSizeInput") { inputFields { name type { kind name ofType { name } } } }
+}

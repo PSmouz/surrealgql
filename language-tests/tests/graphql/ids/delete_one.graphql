@@ -1,0 +1,14 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "A delete leaves the record whose key only looks the same"
+
+[[test.results]]
+value = "{ deleteThing: 'thing:1', rest: [{ id: 'thing:`1`', name: 'text' }, { id: 'thing:`thing:1`', name: 'prefix' }] }"
+*/
+mutation {
+	deleteThing(id: "thing:1")
+	rest: updateThings(data: {}, where: { name: { in: ["number", "text", "prefix"] } }) { id name }
+}

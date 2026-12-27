@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A subscription needs a transport that can send more than one response"
+
+[[test.results]]
+value = "{ data: NULL, errors: [{ message: 'Subscriptions are not supported on this transport.' }] }"
+
+[graphql]
+grade = "response"
+*/
+subscription {
+	person { name }
+}

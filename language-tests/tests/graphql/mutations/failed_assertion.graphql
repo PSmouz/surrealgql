@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["./_shop.surql"]
+
+[test]
+reason = "A write the database refuses is an error with a path, and writes nothing"
+
+[[test.results]]
+value = """{ data: { rest: [{ name: 'Cup' }, { name: 'Pen' }], updateItem: NULL, updateItems: NULL }, errors: [{ message: "Internal Error: Query execution failed: Found 'x' for field `name`, with record `item:pen`, but field must conform to: string::len($value) > 1", path: ['updateItem'] }, { message: "Internal Error: Query execution failed: Found 'y' for field `name`, with record `item:cup`, but field must conform to: string::len($value) > 1", path: ['updateItems'] }] }"""
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	updateItem(id: "item:pen", data: { name: "x" }) { name }
+	updateItems(data: { name: "y" }) { name }
+	rest: updateItems(data: {}) { name }
+}

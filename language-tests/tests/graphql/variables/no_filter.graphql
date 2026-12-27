@@ -1,0 +1,24 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "A filter that is null, empty or missing is no filter, in the text and in a variable, wherever a filter goes"
+
+[[test.results]]
+value = "{ aggregate: [{ count: 3 }], connection: { totalCount: 3 }, empty: [{ name: 'Barn' }, { name: 'Nest' }, { name: 'Tent' }], field: [{ name: 'Nest' }, { name: 'Tent' }], inner: [{ name: 'Barn' }, { name: 'Tent' }], missing: [{ name: 'Barn' }, { name: 'Nest' }, { name: 'Tent' }], null: [{ name: 'Barn' }, { name: 'Nest' }, { name: 'Tent' }], text_empty: [{ name: 'Barn' }, { name: 'Nest' }, { name: 'Tent' }], text_null: [{ name: 'Barn' }, { name: 'Nest' }, { name: 'Tent' }] }"
+
+[graphql]
+variables = { empty = {} }
+*/
+query Unfiltered($null: HomeFilterInput, $empty: HomeFilterInput, $missing: HomeFilterInput, $field: HomeKindFilterInput) {
+	text_null: homes(filter: null) { name }
+	text_empty: homes(filter: {}) { name }
+	null: homes(filter: $null) { name }
+	empty: homes(filter: $empty) { name }
+	missing: homes(filter: $missing) { name }
+	field: homes(filter: { kind: $field, name: { ne: "Barn" } }) { name }
+	connection: homesConnection(filter: $null) { totalCount }
+	aggregate: homesAggregate(filter: $empty) { count }
+	inner: homes(filter: { and: [{}, { kind: { eq: FLAT } }] }) { name }
+}

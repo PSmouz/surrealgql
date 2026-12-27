@@ -1,0 +1,26 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "The statistics a deferred fragment asks for are those of the rows it belongs to"
+
+[[test.results]]
+value = "{ data: { peopleAggregate: [{ active: false, count: 1 }, { active: true, count: 2 }] }, extensions: { is_final: false }, hasNext: true }"
+
+[[test.results]]
+value = "{ data: { ageMax: 25 }, extensions: { is_final: false }, hasNext: true, label: 'Page$defer$Statistics', path: ['peopleAggregate', 0] }"
+
+[[test.results]]
+value = "{ data: { ageMax: 35 }, extensions: { is_final: true }, hasNext: false, label: 'Page$defer$Statistics', path: ['peopleAggregate', 1] }"
+
+[graphql]
+grade = "parts"
+*/
+query {
+	peopleAggregate(groupBy: [ACTIVE]) {
+		active
+		count
+		... @defer(label: "Page$defer$Statistics") { ageMax }
+	}
+}

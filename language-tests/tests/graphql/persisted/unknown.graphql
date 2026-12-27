@@ -1,0 +1,15 @@
+/**
+[env]
+imports = ["./_queries.surql"]
+
+[test]
+reason = "An id the database does not know is a clear error"
+
+[[test.results]]
+value = """{ data: NULL, errors: [{ extensions: { code: 'PERSISTED_QUERY_NOT_FOUND' }, message: 'This database has no persisted query with the id "nope"' }] }"""
+
+[graphql]
+persisted = "nope"
+grade = "response"
+*/
+

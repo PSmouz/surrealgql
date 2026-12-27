@@ -1,0 +1,15 @@
+/**
+[env]
+imports = ["./_alias_clash.surql"]
+
+[test]
+reason = "An alias of in that is the name of another column leaves that column out, which the description of Query reports, and takes nothing else down"
+
+[[test.results]]
+value = '''{ __type: { description: 'Some of the database is not part of this API. A `GRAPHQL_ALIAS` gives a definition another name.\n\n- field `guest` of table `books` is left out: the name `guest` is already used by field `in` of table `books`' }, books: [{ guest: { name: 'Ben' }, id: 'books:1', out: { name: 'Barn' } }], users: [{ books: [{ id: 'books:1' }], name: 'Ben' }] }'''
+*/
+query {
+	books { id guest { name } out { name } }
+	users { name books { id } }
+	__type(name: "Query") { description }
+}

@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["../relations/_bookings.surql"]
+
+[test]
+reason = "The inputs of a relation have its ends under their aliases. Without an alias they are in and out"
+
+[[test.results]]
+value = "{ create: { inputFields: [{ name: 'id', type: { kind: 'SCALAR', name: 'ID', ofType: NULL } }, { name: 'guest', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'ID' } } }, { name: 'nights', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'Int' } } }, { name: 'home', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'ID' } } }] }, filter: { inputFields: [{ name: 'id' }, { name: 'and' }, { name: 'or' }, { name: 'not' }, { name: 'guest' }, { name: 'nights' }, { name: 'home' }] }, order: { enumValues: [{ name: 'ID' }, { name: 'GUEST' }, { name: 'NIGHTS' }, { name: 'HOME' }] }, plain: { inputFields: [{ name: 'id' }, { name: 'in' }, { name: 'out' }, { name: 'stars' }] }, update: { inputFields: [{ name: 'nights' }] }, upsert: { inputFields: [{ name: 'id', type: { kind: 'SCALAR', name: 'ID', ofType: NULL } }, { name: 'guest', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'ID' } } }, { name: 'nights', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'Int' } } }, { name: 'home', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'ID' } } }] } }"
+*/
+query {
+	create: __type(name: "CreateBookingInput") { inputFields { name type { kind name ofType { name } } } }
+	upsert: __type(name: "UpsertBookingInput") { inputFields { name type { kind name ofType { name } } } }
+	update: __type(name: "UpdateBookingInput") { inputFields { name } }
+	filter: __type(name: "BookingFilterInput") { inputFields { name } }
+	order: __type(name: "BookingOrderField") { enumValues { name } }
+	plain: __type(name: "CreateLikesInput") { inputFields { name } }
+}

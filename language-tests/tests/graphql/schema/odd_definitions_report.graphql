@@ -1,0 +1,13 @@
+/**
+[env]
+imports = ["./_odd_definitions.surql"]
+
+[test]
+reason = "What has no place in the API is left out, and the description of Query says what and why"
+
+[[test.results]]
+value = '''{ __type: { description: 'Some of the database is not part of this API. A `GRAPHQL_ALIAS` gives a definition another name.\n\n- table `node` is left out: the name `Node` is already used by the API itself\n- table `page_info` is left out: the name `PageInfo` is already used by the API itself\n- table `query` is left out: the name `Query` is already used by the API itself\n- table `same_name` is left out: the name `SameName` is already used by table `sameName`\n- field `__secret` of table `odd` is left out: GraphQL reserves names that start with `__`, such as `__secret`\n- field `with-dash` of table `odd` is left out: the name `with_dash` is already used by field `with dash` of table `odd`\n- the filter of field `and` of table `odd` is left out: the name `and` is already used by the API itself\n- the filter of field `not` of table `odd` is left out: the name `not` is already used by the API itself\n- the filter of field `or` of table `odd` is left out: the name `or` is already used by the API itself\n- field `a_range` of table `odd` in `CreateOddInput` is left out: the API does not take a `range`\n- field `a_regex` of table `odd` in `CreateOddInput` is left out: the API does not take a `regex`\n- field `a_range` of table `odd` in `UpsertOddInput` is left out: the API does not take a `range`\n- field `a_regex` of table `odd` in `UpsertOddInput` is left out: the API does not take a `regex`\n- field `a_range` of table `odd` in `UpdateOddInput` is left out: the API does not take a `range`\n- field `a_regex` of table `odd` in `UpdateOddInput` is left out: the API does not take a `regex`\n- function `fn::by_function` is left out: GraphQL has no type for a function' } }'''
+*/
+query {
+	__type(name: "Query") { description }
+}

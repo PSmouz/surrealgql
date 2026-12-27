@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["../relations/_bookings.surql"]
+
+[test]
+reason = "Filters and orders take the aliases of in and out, in the text and in variables"
+
+[[test.results]]
+value = "{ bookingsAggregate: [{ count: 1, guest: { name: 'Ann' }, nightsSum: 5 }, { count: 1, guest: { name: 'Ben' }, nightsSum: 2 }], by_guest: [{ id: 'books:1' }], by_home: [{ id: 'books:2' }], ordered: [{ id: 'books:2' }, { id: 'books:1' }], ordered_by_home: [{ id: 'books:2' }, { id: 'books:1' }], variables: [{ id: 'books:1' }] }"
+
+[graphql.variables]
+filter = { guest = { id = { in = ["user:ann", "user:ben"] } }, home = { name = { ne = "Loft" } } }
+order = { desc = "GUEST" }
+*/
+query Bookings($filter: BookingFilterInput, $order: BookingOrderInput) {
+	by_guest: bookings(filter: { guest: { name: { eq: "Ben" } } }) { id }
+	by_home: bookings(filter: { home: { id: { eq: "home:loft" } } }) { id }
+	ordered: bookings(order: { asc: GUEST }) { id }
+	ordered_by_home: bookings(order: { desc: HOME }) { id }
+	variables: bookings(filter: $filter, order: $order) { id }
+	bookingsAggregate(groupBy: [GUEST]) { count guest { name } nightsSum }
+}

@@ -1,0 +1,23 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "An upsert with a returned id writes to that record and creates none"
+
+[[test.results]]
+value = '''{ all: [{ id: 'thing:1', name: 'number upserted', next: NULL }, { id: 'thing:`1`', name: 'text upserted', next: NULL }, { id: 'thing:`a\\`b`', name: 'tick upserted', next: NULL }, { id: 'thing:`thing:1`', name: 'prefix upserted', next: NULL }, { id: 'thing:`with space`', name: 'space upserted', next: NULL }, { id: 'thing:`with-dash`', name: 'dash upserted', next: NULL }, { id: 'thing:`with:colon`', name: 'colon upserted', next: NULL }, { id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'", name: 'uuid upserted', next: NULL }, { id: "thing:['Berlin', 3]", name: 'array upserted', next: NULL }, { id: "thing:{ city: 'Berlin', n: 3 }", name: 'object upserted', next: NULL }], array: { id: "thing:['Berlin', 3]", name: 'array upserted' }, colon: { id: 'thing:`with:colon`', name: 'colon upserted' }, dash: { id: 'thing:`with-dash`', name: 'dash upserted' }, number: { id: 'thing:1', name: 'number upserted' }, object: { id: "thing:{ city: 'Berlin', n: 3 }", name: 'object upserted' }, prefix: { id: 'thing:`thing:1`', name: 'prefix upserted' }, space: { id: 'thing:`with space`', name: 'space upserted' }, text: { id: 'thing:`1`', name: 'text upserted' }, tick: { id: 'thing:`a\\`b`', name: 'tick upserted' }, uuid: { id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'", name: 'uuid upserted' } }'''
+*/
+mutation {
+	number: upsertThing(id: "thing:1", data: { name: "number upserted" }) { id name }
+	text: upsertThing(id: "thing:`1`", data: { name: "text upserted" }) { id name }
+	dash: upsertThing(id: "thing:`with-dash`", data: { name: "dash upserted" }) { id name }
+	space: upsertThing(id: "thing:`with space`", data: { name: "space upserted" }) { id name }
+	colon: upsertThing(id: "thing:`with:colon`", data: { name: "colon upserted" }) { id name }
+	prefix: upsertThing(id: "thing:`thing:1`", data: { name: "prefix upserted" }) { id name }
+	tick: upsertThing(id: "thing:`a\\`b`", data: { name: "tick upserted" }) { id name }
+	uuid: upsertThing(id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'", data: { name: "uuid upserted" }) { id name }
+	array: upsertThing(id: "thing:['Berlin', 3]", data: { name: "array upserted" }) { id name }
+	object: upsertThing(id: "thing:{ city: 'Berlin', n: 3 }", data: { name: "object upserted" }) { id name }
+	all: updateThings(data: {}) { id name next { id } }
+}

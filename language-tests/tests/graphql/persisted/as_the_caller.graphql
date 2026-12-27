@@ -1,0 +1,15 @@
+/**
+[env]
+imports = ["./_queries.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:alice" }
+
+[test]
+reason = "A persisted query runs as the caller, who sees what they would see with its text"
+
+[[test.results]]
+value = "{ homes: [{ name: 'Barn' }] }"
+
+[graphql]
+persisted = "5a105e8b9d40e1329780d62ea2265d8a"
+*/
+

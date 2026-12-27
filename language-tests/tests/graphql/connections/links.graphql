@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "A list of links has a connection, which leaves out links that lead nowhere"
+
+[[test.results]]
+value = "{ home: { gallery: [{ url: '3.jpg' }, { url: '1.jpg' }, { url: '2.jpg' }], galleryConnection: { edges: [{ node: { url: '3.jpg' } }, { node: { url: '1.jpg' } }], pageInfo: { hasNextPage: true }, totalCount: 3 } } }"
+*/
+query {
+	home(id: "home:1") {
+		gallery { url }
+		galleryConnection(first: 2) { totalCount pageInfo { hasNextPage } edges { node { url } } }
+	}
+}

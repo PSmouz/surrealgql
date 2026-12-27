@@ -1,0 +1,17 @@
+/**
+[env]
+imports = ["../relations/_bookings.surql"]
+
+[test]
+reason = "An alias of in and out names the fields of the relation, in lists, in the field for one record and through node"
+
+[[test.results]]
+value = "{ booking: { guest: { id: 'user:ben' }, home: { id: 'home:barn' } }, bookings: [{ guest: { name: 'Ben' }, home: { name: 'Barn' }, id: 'books:1', nights: 2 }, { guest: { name: 'Ann' }, home: { name: 'Loft' }, id: 'books:2', nights: 5 }], bookingsConnection: { edges: [{ node: { guest: { name: 'Ben' }, home: { name: 'Barn' } } }], totalCount: 2 }, likes: [{ in: { name: 'Ann' }, out: { name: 'Barn' }, stars: 4 }], node: { guest: { name: 'Ben' }, home: { name: 'Barn' }, id: 'books:1' } }"
+*/
+query {
+	bookings { id guest { name } home { name } nights }
+	booking(id: "books:1") { guest { id } home { id } }
+	node(id: "books:1") { id ... on Booking { guest { name } home { name } } }
+	bookingsConnection(first: 1) { totalCount edges { node { guest { name } home { name } } } }
+	likes { in { name } out { name } stars }
+}

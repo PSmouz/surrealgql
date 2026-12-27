@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["./_odd_definitions.surql"]
+
+[test]
+reason = "A function with a record, a list of them or an object as its argument works, and one that takes a function is left out without harm"
+
+[[test.results]]
+value = "{ fnByAnyRecord: 'ordinary', fnByGeometry: true, fnByObject: 3, fnByOptional: true, fnByRecord: 'fine', fnByRecords: 2, fnUntyped: 1 }"
+*/
+query {
+	fnByRecord(one: "ordinary:1")
+	fnByAnyRecord(one: "ordinary:1")
+	fnByRecords(many: ["ordinary:1", "1"])
+	fnByOptional
+	fnByObject(data: { name: "x", size: 3 })
+	fnByGeometry(at: { coordinates: [1, 2] })
+	fnUntyped(x: 1)
+}

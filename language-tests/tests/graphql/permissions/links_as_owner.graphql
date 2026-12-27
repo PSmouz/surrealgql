@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+
+[test]
+reason = "A list of links leaves out those to hidden records"
+
+[[test.results]]
+value = "{ data: { home: { guides: [{ name: 'Cleo' }, { name: 'Ann' }, { name: 'Ben' }], guidesConnection: { edges: [{ node: { name: 'Cleo' } }, { node: { name: 'Ann' } }, { node: { name: 'Ben' } }], totalCount: 3 } } } }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	home(id: "home:1") {
+		guides { name }
+		guidesConnection { totalCount edges { node { name } } }
+	}
+}

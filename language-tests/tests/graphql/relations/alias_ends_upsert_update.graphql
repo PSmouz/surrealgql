@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["../relations/_bookings.surql"]
+
+[test]
+reason = "An upsert takes the aliases of in and out. An update changes the other columns, for the ends of a relation stay what they are"
+
+[[test.results]]
+value = "{ all: [{ id: 'books:2', nights: 3 }, { id: 'books:9', nights: 3 }], created: { guest: { name: 'Ann' }, home: { name: 'Barn' }, id: 'books:9', nights: 1 }, deleted: 'books:1', existing: { guest: { name: 'Ben' }, home: { name: 'Barn' }, id: 'books:1', nights: 9 }, updated: { guest: { name: 'Ann' }, home: { name: 'Loft' }, id: 'books:2', nights: 6 }, where: [{ id: 'books:2' }, { id: 'books:9' }] }"
+*/
+mutation {
+	existing: upsertBooking(id: "books:1", data: { guest: "user:ben", home: "home:barn", nights: 9 }) {
+		id guest { name } home { name } nights
+	}
+	created: upsertBooking(id: "books:9", data: { guest: "user:ann", home: "home:barn", nights: 1 }) {
+		id guest { name } home { name } nights
+	}
+	updated: updateBooking(id: "books:2", data: { nights: 6 }) { id guest { name } home { name } nights }
+	where: updateBookings(where: { guest: { name: { eq: "Ann" } } }, data: { nights: 3 }) { id }
+	deleted: deleteBooking(id: "books:1")
+	all: updateBookings(data: {}) { id nights }
+}

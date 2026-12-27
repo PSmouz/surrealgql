@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A deferred fragment of what a mutation returns does not run it again"
+
+[[test.results]]
+value = "{ data: { createStaff: { id: 'staff:new' } }, extensions: { is_final: false }, hasNext: true }"
+
+[[test.results]]
+value = "{ data: { family_name: 'Ada', given_name: 'Eve' }, extensions: { is_final: true }, hasNext: false, label: 'Page$defer$Name', path: ['createStaff'] }"
+
+[graphql]
+grade = "parts"
+*/
+mutation {
+	createStaff(data: { id: "new", given_name: "Eve", family_name: "Ada" }) {
+		id
+		... @defer(label: "Page$defer$Name") { given_name family_name }
+	}
+}

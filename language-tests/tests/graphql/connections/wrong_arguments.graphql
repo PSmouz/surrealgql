@@ -1,0 +1,24 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "Arguments that make no sense are errors and not an odd page"
+
+[[test.results]]
+value = "{ data: { empty_cursor: NULL, home: { galleryConnection: NULL, hasImageConnection: NULL }, negative_first: NULL, negative_last: NULL, no_cursor: NULL, two_orders: NULL }, errors: [{ message: 'Error resolving request: `before` is not a cursor of this connection. Use a `cursor`, `startCursor` or `endCursor` of the same field with the same `order`', path: ['empty_cursor'] }, { message: 'Error resolving request: `after` is not a cursor of this connection. Use a `cursor`, `startCursor` or `endCursor` of the same field with the same `order`', path: ['home', 'galleryConnection'] }, { message: 'Error resolving request: `first` must not be negative', path: ['home', 'hasImageConnection'] }, { message: 'Error resolving request: `first` must not be negative', path: ['negative_first'] }, { message: 'Error resolving request: `last` must not be negative', path: ['negative_last'] }, { message: 'Error resolving request: `after` is not a cursor of this connection. Use a `cursor`, `startCursor` or `endCursor` of the same field with the same `order`', path: ['no_cursor'] }, { message: 'Error resolving request: Found both ASC and DESC in order', path: ['two_orders'] }] }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	negative_first: homesConnection(first: -3) { totalCount }
+	negative_last: homesConnection(last: -1) { totalCount }
+	no_cursor: homesConnection(after: "nonsense") { edges { node { name } } }
+	empty_cursor: homesConnection(before: "") { edges { node { name } } }
+	two_orders: homesConnection(order: { asc: NAME, desc: ROOMS }) { edges { node { name } } }
+	home(id: "home:1") {
+		hasImageConnection(first: -1) { edges { room } }
+		galleryConnection(after: "nonsense") { edges { node { url } } }
+	}
+}

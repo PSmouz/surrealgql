@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:ben" }
+
+[test]
+reason = "node, record and the field for one record answer for a hidden record as if it did not exist"
+
+[[test.results]]
+value = "{ data: { home: NULL, ledger: NULL, node: NULL, nothing: NULL, record: NULL, visible: { id: 'home:1' } } }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	visible: node(id: "home:1") { id }
+	node(id: "home:3") { id }
+	record(id: "home:3") { id }
+	home(id: "home:3") { name }
+	ledger(id: "ledger:1") { amount }
+	nothing: node(id: "home:99") { id }
+}

@@ -1,0 +1,29 @@
+/**
+[env]
+imports = ["./_parcels.surql"]
+
+[test]
+reason = "Rows can be filtered and ordered by a computed column that is not asked for, and one that nobody mentions is not computed"
+
+[[test.results]]
+value = """{ around: { borders: [{ metres: 9, out: { name: 'wide' } }, { metres: 4, out: { name: 'small' } }], bordersConnection: { edges: [{ metres: 9, node: { name: 'wide' } }], totalCount: 1 }, bordersIn: [{ in: { name: 'wide' }, metres: 9 }] }, both: [{ area: 6, name: 'small' }, { area: 20, name: 'long' }, { area: 40, name: 'wide' }], filtered: [{ name: 'long' }, { name: 'wide' }], node: { area: 9, id: "plot:['north', 1]" }, ordered: [{ name: 'wide' }, { name: 'long' }, { name: 'small' }], parcel: { area: 20, name: 'long' }, parcelsAggregate: [{ count: 2 }], parcelsConnection: { edges: [{ node: { name: 'long' } }], pageInfo: { hasNextPage: true }, totalCount: 2 }, plot: { id: "plot:['south', 2]", side: 5 } }"""
+*/
+{
+	filtered: parcels(filter: { area: { gte: 20 } }) { name }
+	ordered: parcels(order: { desc: AREA }) { name }
+	both: parcels(order: { asc: AREA }) { name area }
+	parcel(id: "parcel:1") { name area }
+	parcelsConnection(filter: { area: { lt: 40 } }, order: { desc: AREA }, first: 1) {
+		totalCount
+		edges { node { name } }
+		pageInfo { hasNextPage }
+	}
+	parcelsAggregate(filter: { area: { gt: 6 } }) { count }
+	around: parcel(id: "parcel:1") {
+		borders(order: { desc: METRES }, where: { metres: { gt: 1 } }) { metres out { name } }
+		bordersIn { metres in { name } }
+		bordersConnection(filter: { feet: { gt: 20 } }) { totalCount edges { metres node { name } } }
+	}
+	plot(id: "plot:['south', 2]") { id side }
+	node(id: "plot:['north', 1]") { ... on Plot { id area } }
+}

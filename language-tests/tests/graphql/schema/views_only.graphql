@@ -1,0 +1,14 @@
+/**
+[env]
+imports = ["./_views_only.surql"]
+
+[test]
+reason = "A database whose API has nothing to write has no Mutation type, and its queries work"
+
+[[test.results]]
+value = "{ __schema: { mutationType: NULL }, totals: [{ amount: 7, sales: 2 }] }"
+*/
+query {
+	totals { sales amount }
+	__schema { mutationType { name } }
+}

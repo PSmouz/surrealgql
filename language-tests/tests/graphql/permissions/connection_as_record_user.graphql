@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:ben" }
+
+[test]
+reason = "A connection has no edge for a hidden record, and its count and page information do not speak of one"
+
+[[test.results]]
+value = "{ data: { homesAggregate: [{ count: 2 }], homesConnection: { edges: [{ node: { name: 'Barn' } }, { node: { name: 'Loft' } }], pageInfo: { hasNextPage: false }, totalCount: 2 }, last: { edges: [{ node: { name: 'Loft' } }], pageInfo: { hasPreviousPage: true } }, ledgersAggregate: [{ amountSum: 0, count: 0 }], ledgersConnection: { edges: [], totalCount: 0 }, named: { totalCount: 0 } } }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	homesConnection(first: 2) { totalCount pageInfo { hasNextPage } edges { node { name } } }
+	last: homesConnection(last: 1) { pageInfo { hasPreviousPage } edges { node { name } } }
+	named: homesConnection(filter: { name: { eq: "Tent" } }) { totalCount }
+	ledgersConnection { totalCount edges { node { amount } } }
+	homesAggregate { count }
+	ledgersAggregate { count amountSum }
+}

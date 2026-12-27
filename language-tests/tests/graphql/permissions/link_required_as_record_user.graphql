@@ -1,0 +1,17 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:ben" }
+
+[test]
+reason = "A required link to a hidden record is an error on its own field, and says no more than that"
+
+[[test.results]]
+value = "{ data: { homes: [{ host: { name: 'Ann' }, name: 'Barn' }, { host: NULL, name: 'Loft' }] }, errors: [{ message: 'Error resolving request: The record `host` links to does not exist, or you may not see it', path: ['homes', 1, 'host'] }] }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	homes { name host { name } }
+}

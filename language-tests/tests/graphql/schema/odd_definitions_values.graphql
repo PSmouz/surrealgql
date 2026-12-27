@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["./_odd_definitions.surql"]
+
+[test]
+reason = "A table with columns of every kind answers for each of them"
+
+[[test.results]]
+value = "{ odds: [{ a_mix: '42', a_range: '1..5', a_regex: '/a+/', a_set: [1, 2], anything: { free: 'form' }, id: 'odd:1', link: { __typename: 'Ordinary', id: 'ordinary:1' }, links: [{ __typename: 'Ordinary', name: 'fine' }, { __typename: 'Odd', id: 'odd:1' }], literal: 'one', nested: [[1], [2, 3]], numbers: '1.5', shape: { at: [1.5f, 2.5f], kind: 'Point' } }], ordinaries: [{ name: 'fine' }] }"
+*/
+query {
+	ordinaries { name }
+	odds {
+		id a_set a_range a_regex a_mix numbers anything literal nested
+		link { __typename id }
+		links { __typename ... on Ordinary { name } ... on Odd { id } }
+		shape { ... on GeometryPoint { kind: type at: coordinates } }
+	}
+}

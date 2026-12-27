@@ -1,0 +1,20 @@
+/**
+[env]
+imports = ["../relations/_bookings.surql"]
+
+[test]
+reason = "The traversals of a relation are named after the alias of its table, and the edges have its own columns"
+
+[[test.results]]
+value = "{ home: { bookingIn: [{ guest: { name: 'Ben' } }], bookingInConnection: { edges: [{ nights: 2, node: { name: 'Ben' } }] } }, user: { booking: [{ home: { name: 'Barn' } }], bookingConnection: { edges: [{ nights: 2, node: { name: 'Barn' } }] } } }"
+*/
+query {
+	user(id: "user:ben") {
+		booking { home { name } }
+		bookingConnection { edges { nights node { name } } }
+	}
+	home(id: "home:barn") {
+		bookingIn { guest { name } }
+		bookingInConnection { edges { nights node { name } } }
+	}
+}

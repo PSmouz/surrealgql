@@ -1,0 +1,24 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "Where the table is known, the key alone is enough. A key that reads as a number is one, and quotes make it a text"
+
+[[test.results]]
+value = """{ array: { id: "thing:['Berlin', 3]" }, colon: { id: 'thing:`with:colon`' }, dash: { id: 'thing:`with-dash`' }, filter: [{ id: 'thing:`with:colon`' }], full_range: NULL, literal: { id: 'thing:1' }, number: { id: 'thing:1' }, range: NULL, space: { id: 'thing:`with space`' }, text: { id: 'thing:`1`' }, unquoted: { id: 'thing:`with-dash`' }, uuid: { id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'" } }"""
+*/
+query {
+	number: thing(id: "1") { id }
+	literal: thing(id: 1) { id }
+	text: thing(id: "`1`") { id }
+	dash: thing(id: "with-dash") { id }
+	space: thing(id: "with space") { id }
+	colon: thing(id: "with:colon") { id }
+	uuid: thing(id: "u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'") { id }
+	array: thing(id: "['Berlin', 3]") { id }
+	unquoted: thing(id: "thing:with-dash") { id }
+	filter: things(filter: { id: { eq: "with:colon" } }) { id }
+	range: thing(id: "1..5") { id }
+	full_range: thing(id: "thing:1..5") { id }
+}

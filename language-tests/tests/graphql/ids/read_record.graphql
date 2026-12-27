@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "record takes every id the API returns"
+
+[[test.results]]
+value = "{ array: { name: 'array' }, colon: { name: 'colon' }, dash: { name: 'dash' }, number: { name: 'number' }, object: { name: 'object' }, prefix: { name: 'prefix' }, space: { name: 'space' }, text: { name: 'text' }, tick: { name: 'tick' }, uuid: { name: 'uuid' } }"
+*/
+query {
+	number: record(id: "thing:1") { ... on Thing { name } }
+	text: record(id: "thing:`1`") { ... on Thing { name } }
+	dash: record(id: "thing:`with-dash`") { ... on Thing { name } }
+	space: record(id: "thing:`with space`") { ... on Thing { name } }
+	colon: record(id: "thing:`with:colon`") { ... on Thing { name } }
+	prefix: record(id: "thing:`thing:1`") { ... on Thing { name } }
+	tick: record(id: "thing:`a\\`b`") { ... on Thing { name } }
+	uuid: record(id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'") { ... on Thing { name } }
+	array: record(id: "thing:['Berlin', 3]") { ... on Thing { name } }
+	object: record(id: "thing:{ city: 'Berlin', n: 3 }") { ... on Thing { name } }
+}

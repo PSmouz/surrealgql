@@ -1,0 +1,29 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "An object of which a query wants nothing in the end is an empty object, and a missing one is null"
+
+[[test.results]]
+value = "{ another: {  }, missing: NULL, only: { address: {  } }, people: [{  }, {  }, {  }], peopleConnection: { edges: [{  }] }, person: {  } }"
+
+[graphql]
+variables = { more = false }
+*/
+query Page($more: Boolean!) {
+	person(id: "person:alice") {
+		address @include(if: $more) { city }
+	}
+	only: person(id: "person:alice") {
+		address { city @include(if: $more) }
+	}
+	another: node(id: "post:hello") { ... on Person { name } }
+	missing: node(id: "post:nowhere") { ... on Person { name } }
+	people(order: { asc: ID }) { ... @include(if: $more) { name } }
+	peopleConnection(first: 1) { edges { ...Node @include(if: $more) } }
+}
+
+fragment Node on PersonEdge {
+	node { name }
+}

@@ -1,0 +1,25 @@
+/**
+[env]
+imports = ["../relations/_bookings.surql"]
+
+[test]
+reason = "A relation is created with the aliases of in and out, in the text and through a variable"
+
+[[test.results]]
+value = "{ bare_keys: [{ guest: { name: 'Ann' }, home: { name: 'Loft' }, id: 'books:5' }, { guest: { name: 'Ben' }, home: { name: 'Loft' }, id: 'books:6' }], plain: { in: { name: 'Ben' }, out: { name: 'Barn' } }, text: { guest: { name: 'Ann' }, home: { name: 'Barn' }, id: 'books:3', nights: 1 }, variable: { guest: { name: 'Ben' }, home: { name: 'Loft' }, id: 'books:4', nights: 7 } }"
+
+[graphql.variables]
+data = { id = "books:4", guest = "user:ben", home = "home:loft", nights = 7 }
+more = [
+	{ id = "5", guest = "ann", home = "loft", nights = 1 },
+	{ id = "6", guest = "ben", home = "loft", nights = 1 },
+]
+*/
+mutation Book($data: CreateBookingInput!, $more: [CreateBookingInput!]!) {
+	text: createBooking(data: { id: "books:3", guest: "user:ann", home: "home:barn", nights: 1 }) {
+		id guest { name } home { name } nights
+	}
+	variable: createBooking(data: $data) { id guest { name } home { name } nights }
+	bare_keys: createBookings(data: $more) { id guest { name } home { name } }
+	plain: createLikes(data: { id: "likes:2", in: "user:ben", out: "home:barn", stars: 5 }) { in { name } out { name } }
+}

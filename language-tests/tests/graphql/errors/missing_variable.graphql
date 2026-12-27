@@ -6,7 +6,7 @@ imports = ["../_schema.surql"]
 reason = "A non-null variable that is not provided fails the request"
 
 [[test.results]]
-error = "Variable personId is not defined."
+error = 'Variable "$personId" of type "String!" was not provided'
 */
 query Fetch($personId: String!) {
 	person(id: $personId) {

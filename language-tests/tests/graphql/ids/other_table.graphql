@@ -1,0 +1,20 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "The id of a record of another table is refused, because it cannot be meant, and nothing is written"
+
+[[test.results]]
+value = "{ data: { createThing: NULL, deleteThing: NULL, rest: [], updateThing: NULL, upsertThing: NULL }, errors: [{ message: 'Error resolving request: `next`: `place:1` is the id of a record of `place`, where one of `thing` is expected', path: ['createThing'] }, { message: 'Error resolving request: `place:1` is the id of a record of `place`, where one of `thing` is expected', path: ['deleteThing'] }, { message: 'Error resolving request: `place:1` is the id of a record of `place`, where one of `thing` is expected', path: ['updateThing'] }, { message: 'Error resolving request: `place:1` is the id of a record of `place`, where one of `thing` is expected', path: ['upsertThing'] }] }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	updateThing(id: "place:1", data: { name: "wrong" }) { id }
+	upsertThing(id: "place:1", data: { name: "wrong" }) { id }
+	deleteThing(id: "place:1")
+	createThing(data: { name: "wrong", next: "place:1" }) { id }
+	rest: updateThings(data: {}, where: { name: { eq: "wrong" } }) { id }
+}

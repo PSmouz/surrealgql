@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A directive that does not exist is an error on __typename too, as on every other field"
+
+[[test.results]]
+value = """{ data: NULL, errors: [{ message: 'Unknown directive "shout"' }] }"""
+
+[graphql]
+grade = "response"
+*/
+query {
+	person(id: "person:alice") { __typename @shout }
+}

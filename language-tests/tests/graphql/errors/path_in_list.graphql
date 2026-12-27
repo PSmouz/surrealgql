@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["./_broken.surql"]
+
+[test]
+reason = "A field that fails says where it is, with its alias and its place in the list, and what is around it stays"
+
+[[test.results]]
+value = "{ data: { homes: [{ guide: NULL, landlord: { name: 'Ann' }, name: 'Barn', notes: [{ by: { name: 'Ann' } }, { by: NULL }] }, { guide: NULL, landlord: NULL, name: 'Tent', notes: [] }] }, errors: [{ message: 'Error resolving request: The record `by` links to does not exist, or you may not see it', path: ['homes', 0, 'notes', 1, 'by'] }, { message: 'Error resolving request: The record `host` links to does not exist, or you may not see it', path: ['homes', 1, 'landlord'] }] }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	homes { name landlord: host { name } guide { name } notes { by { name } } }
+}

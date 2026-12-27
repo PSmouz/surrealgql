@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A query of which @include leaves nothing answers with an empty object: Relay takes null for a failure"
+
+[[test.results]]
+value = "{  }"
+
+[graphql]
+variables = { load = false }
+*/
+query Page($load: Boolean!) {
+	peopleConnection(first: 1) @include(if: $load) { edges { node { name } } }
+}

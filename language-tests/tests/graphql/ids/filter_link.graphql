@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "A filter on the record a column links to takes every id the API returns"
+
+[[test.results]]
+value = "{ array: [{ name: 'array' }], colon: [{ name: 'colon' }], dash: [{ name: 'dash' }], number: [{ name: 'number' }], object: [{ name: 'object' }], prefix: [{ name: 'prefix' }], space: [{ name: 'space' }], text: [{ name: 'text' }], tick: [{ name: 'tick' }], uuid: [{ name: 'uuid' }] }"
+*/
+query {
+	number: things(filter: { next: { id: { eq: "thing:1" } } }) { name }
+	text: things(filter: { next: { id: { eq: "thing:`1`" } } }) { name }
+	dash: things(filter: { next: { id: { eq: "thing:`with-dash`" } } }) { name }
+	space: things(filter: { next: { id: { eq: "thing:`with space`" } } }) { name }
+	colon: things(filter: { next: { id: { eq: "thing:`with:colon`" } } }) { name }
+	prefix: things(filter: { next: { id: { eq: "thing:`thing:1`" } } }) { name }
+	tick: things(filter: { next: { id: { eq: "thing:`a\\`b`" } } }) { name }
+	uuid: things(filter: { next: { id: { eq: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'" } } }) { name }
+	array: things(filter: { next: { id: { eq: "thing:['Berlin', 3]" } } }) { name }
+	object: things(filter: { next: { id: { eq: "thing:{ city: 'Berlin', n: 3 }" } } }) { name }
+}

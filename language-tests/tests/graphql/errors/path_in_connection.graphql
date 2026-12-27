@@ -1,0 +1,17 @@
+/**
+[env]
+imports = ["./_broken.surql"]
+
+[test]
+reason = "A field that fails inside a connection has its edge in the path"
+
+[[test.results]]
+value = "{ data: { homesConnection: { edges: [{ node: { host: { name: 'Ann' }, name: 'Barn' } }, { node: { host: NULL, name: 'Tent' } }] }, negative: NULL }, errors: [{ message: 'Error resolving request: The record `host` links to does not exist, or you may not see it', path: ['homesConnection', 'edges', 1, 'node', 'host'] }, { message: 'Error resolving request: `first` must not be negative', path: ['negative'] }] }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	homesConnection(first: 5) { edges { node { name host { name } } } }
+	negative: homesConnection(first: -1) { edges { node { name } } }
+}

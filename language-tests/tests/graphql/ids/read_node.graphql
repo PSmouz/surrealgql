@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "node takes every id the API returns, which is what Relay refetches with"
+
+[[test.results]]
+value = '''{ array: { __typename: 'Thing', id: "thing:['Berlin', 3]", name: 'array' }, colon: { __typename: 'Thing', id: 'thing:`with:colon`', name: 'colon' }, dash: { __typename: 'Thing', id: 'thing:`with-dash`', name: 'dash' }, number: { __typename: 'Thing', id: 'thing:1', name: 'number' }, object: { __typename: 'Thing', id: "thing:{ city: 'Berlin', n: 3 }", name: 'object' }, prefix: { __typename: 'Thing', id: 'thing:`thing:1`', name: 'prefix' }, space: { __typename: 'Thing', id: 'thing:`with space`', name: 'space' }, text: { __typename: 'Thing', id: 'thing:`1`', name: 'text' }, tick: { __typename: 'Thing', id: 'thing:`a\\`b`', name: 'tick' }, uuid: { __typename: 'Thing', id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'", name: 'uuid' } }'''
+*/
+query {
+	number: node(id: "thing:1") { __typename id ... on Thing { name } }
+	text: node(id: "thing:`1`") { __typename id ... on Thing { name } }
+	dash: node(id: "thing:`with-dash`") { __typename id ... on Thing { name } }
+	space: node(id: "thing:`with space`") { __typename id ... on Thing { name } }
+	colon: node(id: "thing:`with:colon`") { __typename id ... on Thing { name } }
+	prefix: node(id: "thing:`thing:1`") { __typename id ... on Thing { name } }
+	tick: node(id: "thing:`a\\`b`") { __typename id ... on Thing { name } }
+	uuid: node(id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'") { __typename id ... on Thing { name } }
+	array: node(id: "thing:['Berlin', 3]") { __typename id ... on Thing { name } }
+	object: node(id: "thing:{ city: 'Berlin', n: 3 }") { __typename id ... on Thing { name } }
+}

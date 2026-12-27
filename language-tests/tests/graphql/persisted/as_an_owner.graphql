@@ -1,0 +1,14 @@
+/**
+[env]
+imports = ["./_queries.surql"]
+
+[test]
+reason = "A persisted query runs as the caller, and an owner sees everything"
+
+[[test.results]]
+value = "{ homes: [{ name: 'Barn' }, { name: 'Tent' }] }"
+
+[graphql]
+persisted = "5a105e8b9d40e1329780d62ea2265d8a"
+*/
+

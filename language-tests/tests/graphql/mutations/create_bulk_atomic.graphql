@@ -1,0 +1,20 @@
+/**
+[env]
+imports = ["./_shop.surql"]
+
+[test]
+reason = "When one record of a bulk create fails, none of them is created"
+
+[[test.results]]
+value = """{ data: { createItems: NULL, rest: [{ name: 'Cup' }, { name: 'Pen' }] }, errors: [{ message: "Internal Error: Query execution failed: Found 'x' for field `name`, with record `item:bad`, but field must conform to: string::len($value) > 1", path: ['createItems'] }] }"""
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	createItems(data: [
+		{ id: "item:good", name: "Good", made: "now", size: { width: 1 } }
+		{ id: "item:bad", name: "x", made: "now", size: { width: 1 } }
+	]) { id }
+	rest: updateItems(data: {}) { name }
+}

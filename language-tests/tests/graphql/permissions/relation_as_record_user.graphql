@@ -1,0 +1,24 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:ben" }
+
+[test]
+reason = "A relation shows the records and the far ends the caller may see, and counts no others"
+
+[[test.results]]
+value = "{ data: { home: { booksIn: [{ guests: 2, in: { name: 'Ben' } }], booksInConnection: { edges: [{ guests: 2, node: { name: 'Ben' } }], totalCount: 1 } }, user: { books: [{ guests: 2, id: 'books:1' }, { guests: 1, id: 'books:3' }], booksConnection: { edges: [{ guests: 2, node: { name: 'Barn' } }], totalCount: 1 } } } }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	home(id: "home:1") {
+		booksIn { guests in { name } }
+		booksInConnection { totalCount edges { guests node { name } } }
+	}
+	user(id: "user:ben") {
+		books { id guests }
+		booksConnection { totalCount edges { guests node { name } } }
+	}
+}

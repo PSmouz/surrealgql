@@ -1,0 +1,15 @@
+/**
+[env]
+imports = ["./_queries.surql"]
+
+[test]
+reason = "The id of a persisted query stands for its text"
+
+[[test.results]]
+value = "{ home: { name: 'Barn' } }"
+
+[graphql]
+persisted = "0d3a5ba1f1b04d6aa9ee6ff3cbf1a7c5"
+variables = { id = "home:1" }
+*/
+

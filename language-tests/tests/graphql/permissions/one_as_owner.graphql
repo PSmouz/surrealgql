@@ -1,0 +1,21 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+
+[test]
+reason = "node, record and the field for one record answer for a hidden record as if it did not exist"
+
+[[test.results]]
+value = "{ data: { home: { name: 'Tent' }, ledger: { amount: 100 }, node: { id: 'home:3' }, nothing: NULL, record: { id: 'home:3' }, visible: { id: 'home:1' } } }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	visible: node(id: "home:1") { id }
+	node(id: "home:3") { id }
+	record(id: "home:3") { id }
+	home(id: "home:3") { name }
+	ledger(id: "ledger:1") { amount }
+	nothing: node(id: "home:99") { id }
+}

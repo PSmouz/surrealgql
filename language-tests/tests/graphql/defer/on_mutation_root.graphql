@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "The root of a mutation cannot be deferred, for its fields run one after the other"
+
+[[test.results]]
+value = """{ data: NULL, errors: [{ message: '"@defer" cannot be used at the root of a mutation' }] }"""
+
+[graphql]
+grade = "parts"
+*/
+mutation {
+	... @defer(label: "Page$defer$Root") { deleteStaff(id: "ada") }
+}

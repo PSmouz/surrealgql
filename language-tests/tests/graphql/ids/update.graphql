@@ -1,0 +1,23 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "An update with a returned id changes that record and no other"
+
+[[test.results]]
+value = '''{ all: [{ id: 'thing:1', name: 'number updated' }, { id: 'thing:`1`', name: 'text updated' }, { id: 'thing:`a\\`b`', name: 'tick updated' }, { id: 'thing:`thing:1`', name: 'prefix updated' }, { id: 'thing:`with space`', name: 'space updated' }, { id: 'thing:`with-dash`', name: 'dash updated' }, { id: 'thing:`with:colon`', name: 'colon updated' }, { id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'", name: 'uuid updated' }, { id: "thing:['Berlin', 3]", name: 'array updated' }, { id: "thing:{ city: 'Berlin', n: 3 }", name: 'object updated' }], array: { id: "thing:['Berlin', 3]", name: 'array updated' }, colon: { id: 'thing:`with:colon`', name: 'colon updated' }, dash: { id: 'thing:`with-dash`', name: 'dash updated' }, number: { id: 'thing:1', name: 'number updated' }, object: { id: "thing:{ city: 'Berlin', n: 3 }", name: 'object updated' }, prefix: { id: 'thing:`thing:1`', name: 'prefix updated' }, space: { id: 'thing:`with space`', name: 'space updated' }, text: { id: 'thing:`1`', name: 'text updated' }, tick: { id: 'thing:`a\\`b`', name: 'tick updated' }, uuid: { id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'", name: 'uuid updated' } }'''
+*/
+mutation {
+	number: updateThing(id: "thing:1", data: { name: "number updated" }) { id name }
+	text: updateThing(id: "thing:`1`", data: { name: "text updated" }) { id name }
+	dash: updateThing(id: "thing:`with-dash`", data: { name: "dash updated" }) { id name }
+	space: updateThing(id: "thing:`with space`", data: { name: "space updated" }) { id name }
+	colon: updateThing(id: "thing:`with:colon`", data: { name: "colon updated" }) { id name }
+	prefix: updateThing(id: "thing:`thing:1`", data: { name: "prefix updated" }) { id name }
+	tick: updateThing(id: "thing:`a\\`b`", data: { name: "tick updated" }) { id name }
+	uuid: updateThing(id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'", data: { name: "uuid updated" }) { id name }
+	array: updateThing(id: "thing:['Berlin', 3]", data: { name: "array updated" }) { id name }
+	object: updateThing(id: "thing:{ city: 'Berlin', n: 3 }", data: { name: "object updated" }) { id name }
+	all: updateThings(data: {}) { id name }
+}

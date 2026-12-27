@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "A column that links to a record takes every id the API returns"
+
+[[test.results]]
+value = '''{ array: { next: { id: "thing:['Berlin', 3]", name: 'array' } }, colon: { next: { id: 'thing:`with:colon`', name: 'colon' } }, dash: { next: { id: 'thing:`with-dash`', name: 'dash' } }, number: { next: { id: 'thing:1', name: 'number' } }, object: { next: { id: "thing:{ city: 'Berlin', n: 3 }", name: 'object' } }, prefix: { next: { id: 'thing:`thing:1`', name: 'prefix' } }, space: { next: { id: 'thing:`with space`', name: 'space' } }, text: { next: { id: 'thing:`1`', name: 'text' } }, tick: { next: { id: 'thing:`a\\`b`', name: 'tick' } }, uuid: { next: { id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'", name: 'uuid' } } }'''
+*/
+mutation {
+	number: createThing(data: { name: "links", next: "thing:1" }) { next { id name } }
+	text: createThing(data: { name: "links", next: "thing:`1`" }) { next { id name } }
+	dash: createThing(data: { name: "links", next: "thing:`with-dash`" }) { next { id name } }
+	space: createThing(data: { name: "links", next: "thing:`with space`" }) { next { id name } }
+	colon: createThing(data: { name: "links", next: "thing:`with:colon`" }) { next { id name } }
+	prefix: createThing(data: { name: "links", next: "thing:`thing:1`" }) { next { id name } }
+	tick: createThing(data: { name: "links", next: "thing:`a\\`b`" }) { next { id name } }
+	uuid: createThing(data: { name: "links", next: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'" }) { next { id name } }
+	array: createThing(data: { name: "links", next: "thing:['Berlin', 3]" }) { next { id name } }
+	object: createThing(data: { name: "links", next: "thing:{ city: 'Berlin', n: 3 }" }) { next { id name } }
+}

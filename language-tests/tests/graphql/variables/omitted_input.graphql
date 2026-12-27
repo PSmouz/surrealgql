@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "A variable that is not sent leaves the column as it is, and null takes its value away"
+
+[[test.results]]
+value = "{ cleared: { host: NULL, name: 'Nest' }, literal: { host: NULL, name: 'Barn' }, untouched: { host: { name: 'Ann' }, name: 'Barn' } }"
+
+[graphql]
+# TOML has no null, so the text holds the one of `$none` as its default.
+variables = {}
+*/
+mutation Change($name: String, $host: ID, $none: ID = null) {
+	untouched: updateHome(id: "home:1", data: { name: $name, host: $host }) { name host { name } }
+	cleared: updateHome(id: "home:2", data: { host: $none }) { name host { name } }
+	literal: updateHome(id: "home:1", data: { host: null }) { name host { name } }
+}

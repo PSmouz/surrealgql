@@ -1,0 +1,11 @@
+/**
+[env]
+imports = ["./_only.surql"]
+
+[test]
+reason = "An owner may still send any query"
+
+[[test.results]]
+value = "{ homes: [{ id: 'home:1', name: 'Barn' }] }"
+*/
+{ homes { id name } }

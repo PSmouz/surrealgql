@@ -1,0 +1,23 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+
+[test]
+reason = "A relation shows the records and the far ends the caller may see, and counts no others"
+
+[[test.results]]
+value = "{ data: { home: { booksIn: [{ guests: 2, in: { name: 'Ben' } }, { guests: 3, in: { name: 'Cleo' } }], booksInConnection: { edges: [{ guests: 2, node: { name: 'Ben' } }, { guests: 3, node: { name: 'Cleo' } }], totalCount: 2 } }, user: { books: [{ guests: 2, id: 'books:1' }, { guests: 1, id: 'books:3' }], booksConnection: { edges: [{ guests: 2, node: { name: 'Barn' } }, { guests: 1, node: { name: 'Tent' } }], totalCount: 2 } } } }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	home(id: "home:1") {
+		booksIn { guests in { name } }
+		booksInConnection { totalCount edges { guests node { name } } }
+	}
+	user(id: "user:ben") {
+		books { id guests }
+		booksConnection { totalCount edges { guests node { name } } }
+	}
+}

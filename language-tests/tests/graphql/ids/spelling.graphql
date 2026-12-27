@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "Every id is written the way SurrealQL writes it, so that the number 1 and the text 1 are told apart"
+
+[[test.results]]
+value = '''{ things: [{ id: 'thing:1', name: 'number' }, { id: 'thing:`1`', name: 'text' }, { id: 'thing:`a\\`b`', name: 'tick' }, { id: 'thing:`thing:1`', name: 'prefix' }, { id: 'thing:`with space`', name: 'space' }, { id: 'thing:`with-dash`', name: 'dash' }, { id: 'thing:`with:colon`', name: 'colon' }, { id: "thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'", name: 'uuid' }, { id: "thing:['Berlin', 3]", name: 'array' }, { id: "thing:{ city: 'Berlin', n: 3 }", name: 'object' }] }'''
+*/
+query {
+	things {
+		id
+		name
+	}
+}

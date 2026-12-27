@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["./_broken.surql"]
+
+[test]
+reason = "A field of the query that fails is null and has an error with its path, and the others have their answers"
+
+[[test.results]]
+value = "{ data: { broken: NULL, home: { name: 'Barn' }, homes: NULL }, errors: [{ message: 'Error resolving request: out of order', path: ['broken'] }, { message: 'Error resolving request: `limit` must not be negative', path: ['homes'] }] }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	broken: fnFails
+	homes(limit: -1) { name }
+	home(id: "home:1") { name }
+}

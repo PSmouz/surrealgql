@@ -1,0 +1,15 @@
+/**
+[env]
+imports = ["./_queries.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:alice" }
+
+[test]
+reason = "A persisted mutation gives nobody a right they do not have"
+
+[[test.results]]
+error = "Error resolving request: There is no such record, or you may not change it"
+
+[graphql]
+persisted = "ad0234829205b9033196ba818f7a872b"
+*/
+

@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "An order works from a variable, as a whole and in parts, for lists and connections"
+
+[[test.results]]
+value = "{ connection: { edges: [{ node: { name: 'Nest' } }, { node: { name: 'Barn' } }, { node: { name: 'Tent' } }] }, nested: [{ name: 'Tent' }, { name: 'Barn' }, { name: 'Nest' }], omitted: [{ name: 'Barn' }, { name: 'Nest' }, { name: 'Tent' }], part: [{ name: 'Nest' }, { name: 'Tent' }, { name: 'Barn' }], whole: [{ name: 'Nest' }, { name: 'Barn' }, { name: 'Tent' }] }"
+
+[graphql.variables]
+order = { desc = "PRICE_PER_NIGHT_IN_EURO" }
+by = "BUILT"
+then = { desc = "NAME" }
+*/
+query Ordered($order: HomeOrderInput, $by: HomeOrderField!, $then: HomeOrderInput, $missing: HomeOrderInput) {
+	whole: homes(order: $order) { name }
+	part: homes(order: { desc: $by }) { name }
+	nested: homes(order: { asc: KIND, then: $then }) { name }
+	connection: homesConnection(order: $order) { edges { node { name } } }
+	omitted: homes(order: $missing) { name }
+}

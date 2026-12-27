@@ -12,7 +12,7 @@ measurement-time = "20s"
 run = false
 */
 query {
-	items(order: {desc: number}, limit: 100) {
+	items(order: {desc: NUMBER}, limit: 100) {
 		number
 		label
 	}

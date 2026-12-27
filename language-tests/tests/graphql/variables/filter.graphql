@@ -1,0 +1,30 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "A filter works from a variable at every depth: the whole of it, one of its fields, and a value"
+
+[[test.results]]
+value = "{ date: [{ name: 'Nest' }, { name: 'Tent' }], field: [{ name: 'Nest' }], link: [{ name: 'Barn' }], links: [{ name: 'Barn' }, { name: 'Nest' }], list: [{ name: 'Barn' }, { name: 'Nest' }, { name: 'Tent' }], nested: [{ name: 'Barn' }, { name: 'Tent' }], value: [{ name: 'Nest' }], whole: [{ name: 'Barn' }] }"
+
+[graphql.variables]
+filter = { and = [{ kind = { eq = "FLAT" } }, { not = { name = { eq = "Tent" } } }] }
+kind = { ne = "FLAT" }
+value = "TREE_HOUSE"
+kinds = ["TREE_HOUSE", "FLAT"]
+since = "2022-01-01T00:00:00Z"
+price = "100"
+host = "host:ann"
+hosts = ["host:ann", "ben"]
+*/
+query Filtered($filter: HomeFilterInput, $kind: HomeKindFilterInput, $value: HomeKind, $kinds: [HomeKind!], $since: DateTime, $price: Decimal, $host: ID!, $hosts: [ID!]) {
+	whole: homes(filter: $filter) { name }
+	field: homes(filter: { kind: $kind }) { name }
+	value: homes(filter: { kind: { eq: $value } }) { name }
+	list: homes(filter: { kind: { in: $kinds } }) { name }
+	date: homes(filter: { built: { gte: $since } }) { name }
+	nested: homes(filter: { price: { perNight: { inEuro: { lt: $price } } } }) { name }
+	link: homes(filter: { host: { id: { eq: $host } } }) { name }
+	links: homes(filter: { host: { id: { in: $hosts } } }) { name }
+}

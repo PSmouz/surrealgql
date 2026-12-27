@@ -1,0 +1,21 @@
+/**
+[env]
+imports = ["./_shop.surql"]
+
+[test]
+reason = "A relation needs both of its ends and they must be of the right tables"
+
+[[test.results]]
+value = "{ data: { all: [{ id: 'holds:1', place: 7 }, { id: 'holds:3', place: 3 }], created: { id: 'holds:2', in: { name: 'Low' }, out: { name: 'Cup' } }, deleted: 'holds:2', existing: { id: 'holds:1', place: 7 }, new: { id: 'holds:3', place: 3 }, wrong: NULL }, errors: [{ message: 'Error resolving request: `in`: `item:pen` is the id of a record of `item`, where one of `shelf` is expected', path: ['wrong'] }] }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	wrong: createHolds(data: { in: "item:pen", out: "shelf:top", place: 1 }) { id }
+	created: createHolds(data: { id: "holds:2", in: "low", out: "cup", place: 2 }) { id in { name } out { name } }
+	existing: upsertHolds(id: "holds:1", data: { in: "shelf:top", out: "item:pen", place: 7 }) { id place }
+	new: upsertHolds(id: "holds:3", data: { in: "shelf:top", out: "item:cup", place: 3 }) { id place }
+	deleted: deleteHolds(id: "holds:2")
+	all: updateManyHolds(data: {}) { id place }
+}

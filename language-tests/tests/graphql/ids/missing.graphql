@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "A record that does not exist is null, whichever field asks for it"
+
+[[test.results]]
+value = "{ bare: NULL, node: NULL, one: NULL, record: NULL, things: [], unknown_table: NULL }"
+*/
+query {
+	one: thing(id: "thing:99") { id }
+	bare: thing(id: "99") { id }
+	node(id: "thing:99") { id }
+	record(id: "thing:99") { id }
+	unknown_table: node(id: "nowhere:1") { id }
+	things(filter: { id: { eq: "thing:99" } }) { id }
+}

@@ -1,0 +1,15 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "Each table has a subscription for its records, null after a deletion, and one that says what happened to them"
+
+[[test.results]]
+value = "{ action: { enumValues: [{ name: 'CREATED' }, { name: 'UPDATED' }, { name: 'DELETED' }] }, change: { fields: [{ name: 'action', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'ENUM', name: 'ChangeAction' } } }, { name: 'record', type: { kind: 'OBJECT', name: 'Person', ofType: NULL } }, { name: 'created', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'LIST', name: NULL } } }, { name: 'deletedId', type: { kind: 'SCALAR', name: 'ID', ofType: NULL } }] }, subscription: { fields: [{ name: 'event', type: { kind: 'OBJECT', name: 'Event', ofType: NULL } }, { name: 'likes', type: { kind: 'OBJECT', name: 'Likes', ofType: NULL } }, { name: 'person', type: { kind: 'OBJECT', name: 'Person', ofType: NULL } }, { name: 'post', type: { kind: 'OBJECT', name: 'Post', ofType: NULL } }, { name: 'staff', type: { kind: 'OBJECT', name: 'Staff', ofType: NULL } }, { name: 'eventChanged', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'EventChange' } } }, { name: 'likesChanged', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'LikesChange' } } }, { name: 'personChanged', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'PersonChange' } } }, { name: 'postChanged', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'PostChange' } } }, { name: 'staffChanged', type: { kind: 'NON_NULL', name: NULL, ofType: { name: 'StaffChange' } } }] } }"
+*/
+query {
+	subscription: __type(name: "Subscription") { fields { name type { kind name ofType { name } } } }
+	change: __type(name: "PersonChange") { fields { name type { kind name ofType { kind name } } } }
+	action: __type(name: "ChangeAction") { enumValues { name } }
+}

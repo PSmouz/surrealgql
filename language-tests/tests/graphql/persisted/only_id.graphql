@@ -1,0 +1,15 @@
+/**
+[env]
+imports = ["./_only.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:alice" }
+
+[test]
+reason = "A database that answers persisted queries only answers those"
+
+[[test.results]]
+value = "{ homes: [{ name: 'Barn' }] }"
+
+[graphql]
+persisted = "homes"
+*/
+

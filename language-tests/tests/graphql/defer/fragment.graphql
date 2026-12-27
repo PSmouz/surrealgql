@@ -1,0 +1,20 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A fragment with @defer comes in a part of its own, with its label and the place it belongs to"
+
+[[test.results]]
+value = "{ data: { person: { name: 'Alice' } }, extensions: { is_final: false }, hasNext: true }"
+
+[[test.results]]
+value = "{ data: { address: { city: 'London' }, age: 30 }, extensions: { is_final: true }, hasNext: false, label: 'Page$defer$Address', path: ['person'] }"
+
+[graphql]
+grade = "parts"
+*/
+query Page {
+	person(id: "alice") { name ...Address @defer(label: "Page$defer$Address") }
+}
+fragment Address on Person { age address { city } }

@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["./_shop.surql"]
+
+[test]
+reason = "An update changes what it names, at any depth, and null takes a value away"
+
+[[test.results]]
+value = "{ cleared: { id: 'item:pen', label: 'Pen!', made: '2020', name: 'Pen', note: NULL, size: { height: NULL, width: 2 }, stock: 5 }, nested: { id: 'item:pen', label: 'Pen!', made: '2020', name: 'Pen', note: 'blue', size: { height: 10, width: 2 }, stock: 5 }, nothing: { id: 'item:pen', label: 'Pen!', made: '2020', name: 'Pen', note: NULL, size: { height: NULL, width: 2 }, stock: 5 } }"
+*/
+mutation {
+	nested: updateItem(id: "item:pen", data: { size: { width: 2 } }) { ...All }
+	cleared: updateItem(id: "item:pen", data: { note: null, size: { height: null } }) { ...All }
+	nothing: updateItem(id: "item:pen", data: {}) { ...All }
+}
+fragment All on Item { id name note stock made label size { width height } }

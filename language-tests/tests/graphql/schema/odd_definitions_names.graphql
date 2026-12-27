@@ -1,0 +1,14 @@
+/**
+[env]
+imports = ["./_odd_definitions.surql"]
+
+[test]
+reason = "Columns named like something of the API keep their place in the type, in the text of a query and in its answer"
+
+[[test.results]]
+value = "{ odds: [{ and: 1, count: 4, cursor: 5, node: 6, not: 3, or: 2 }], oddsConnection: { edges: [{ node: { count: 4, cursor: 5, node: 6 } }] } }"
+*/
+query {
+	odds { and or not count cursor node }
+	oddsConnection { edges { node { count cursor node } } }
+}

@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["./../errors/_broken.surql"]
+
+[test]
+reason = "An error in a deferred part has its path from there, where Relay looks for it"
+
+[[test.results]]
+value = "{ data: { home: { name: 'Tent' } }, extensions: { is_final: false }, hasNext: true }"
+
+[[test.results]]
+value = "{ data: { host: NULL }, errors: [{ message: 'Error resolving request: The record `host` links to does not exist, or you may not see it', path: ['host'] }], extensions: { is_final: true }, hasNext: false, label: 'Page$defer$Host', path: ['home'] }"
+
+[graphql]
+grade = "parts"
+*/
+query {
+	home(id: "home:2") { name ... @defer(label: "Page$defer$Host") { host { name } } }
+}

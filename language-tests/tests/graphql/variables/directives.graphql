@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "A variable decides whether a field is there, and its default counts when it is not sent"
+
+[[test.results]]
+value = "{ homes: [{ kind: 'FLAT', name: 'Barn' }] }"
+
+[graphql]
+variables = { with = true }
+*/
+query Some($with: Boolean!, $without: Boolean = true) {
+	homes(limit: 1) { name kind @include(if: $with) stay @skip(if: $without) }
+}

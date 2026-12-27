@@ -1,0 +1,20 @@
+/**
+[env]
+imports = ["./_shop.surql"]
+
+[test]
+reason = "Creating a record that is there already is an error, for tables and relations, and leaves the record as it was"
+
+[[test.results]]
+value = "{ data: { createHolds: NULL, createItem: NULL, holds: [{ id: 'holds:1', in: { name: 'Top' }, out: { name: 'Pen' }, place: 1 }], items: [{ id: 'item:pen', label: 'Pen!', made: '2020', name: 'Pen', note: 'blue', size: { height: 10, width: 1 }, stock: 5 }] }, errors: [{ message: 'Internal Error: Query execution failed: Database record `holds:1` already exists', path: ['createHolds'] }, { message: 'Internal Error: Query execution failed: Database record `item:pen` already exists', path: ['createItem'] }] }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	createItem(data: { id: "item:pen", name: "Other", made: "now", size: { width: 2 } }) { id }
+	createHolds(data: { id: "holds:1", in: "shelf:low", out: "item:cup", place: 9 }) { id }
+	items: updateItems(where: { id: { eq: "item:pen" } }, data: {}) { ...All }
+	holds: updateManyHolds(where: {}, data: {}) { id place in { name } out { name } }
+}
+fragment All on Item { id name note stock made label size { width height } }

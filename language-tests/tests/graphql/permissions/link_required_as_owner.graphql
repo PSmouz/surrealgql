@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+
+[test]
+reason = "A required link to a hidden record is an error on its own field, and says no more than that"
+
+[[test.results]]
+value = "{ data: { homes: [{ host: { name: 'Ann' }, name: 'Barn' }, { host: { name: 'Cleo' }, name: 'Loft' }, { host: { name: 'Ann' }, name: 'Tent' }] } }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	homes { name host { name } }
+}

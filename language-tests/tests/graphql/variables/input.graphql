@@ -1,0 +1,36 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "A nested input works from a variable, as a whole and in parts, with enums, dates, links and lists in it"
+
+[[test.results]]
+value = "{ parts: { beds: [{ kind: 'SINGLE', width: 100 }], built: '2025-01-01T00:00:00+00:00', host: NULL, id: 'home:5', kind: 'TREE_HOUSE', name: 'parts', price: { perNight: { inEuro: '9.50' } }, stay: '3h' }, update: { beds: [{ kind: 'SINGLE', width: 90 }], built: '2020-01-01T00:00:00+00:00', host: { name: 'Ben' }, id: 'home:1', kind: 'TREE_HOUSE', name: 'Barn', price: { perNight: { inEuro: '81' } }, stay: '2d' }, whole: { beds: [{ kind: 'SINGLE', width: 80 }, { kind: 'DOUBLE', width: 160 }], built: '2023-05-05T05:05:05+00:00', host: { name: 'Ann' }, id: 'home:4', kind: 'FLAT', name: 'whole', price: { perNight: { inEuro: '77' } }, stay: '1d12h' } }"
+
+[graphql.variables]
+kind = "TREE_HOUSE"
+price = { perNight = { inEuro = "9.50" } }
+beds = [{ width = 100, kind = "SINGLE" }]
+change = { kind = "TREE_HOUSE", host = "host:ben", price = { perNight = { inEuro = 81 } } }
+
+[graphql.variables.data]
+id = "home:4"
+name = "whole"
+kind = "FLAT"
+host = "ann"
+built = "2023-05-05T05:05:05Z"
+stay = "1d12h"
+price = { perNight = { inEuro = "77" } }
+beds = [{ width = 80, kind = "SINGLE" }, { width = 160, kind = "DOUBLE" }]
+*/
+mutation Write($data: CreateHomeInput!, $price: CreateHomePriceInput!, $beds: [CreateHomeBedsInput!]!, $kind: HomeKind!, $change: UpdateHomeInput!) {
+	whole: createHome(data: $data) { ...All }
+	parts: createHome(data: {
+		id: "home:5", name: "parts", kind: $kind, built: "2025-01-01T00:00:00Z", stay: "3h", price: $price, beds: $beds
+	}) { ...All }
+	update: updateHome(id: "home:1", data: $change) { ...All }
+}
+fragment All on Home {
+	id name kind built stay host { name } price { perNight { inEuro } } beds { width kind }
+}

@@ -1,0 +1,17 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "A page from either end of a table has the right edges, and says whether there are more on both sides"
+
+[[test.results]]
+value = "{ all: { edges: [{ node: { name: '1' } }, { node: { name: '2' } }, { node: { name: '3' } }, { node: { name: '4' } }, { node: { name: '5' } }, { node: { name: '6' } }, { node: { name: '7' } }], pageInfo: { hasNextPage: false, hasPreviousPage: false } }, both: { edges: [{ cursor: 'aG9tZTo0', node: { name: '4' } }, { cursor: 'aG9tZTo1', node: { name: '5' } }], pageInfo: { endCursor: 'aG9tZTo1', hasNextPage: true, hasPreviousPage: true, startCursor: 'aG9tZTo0' }, totalCount: 7 }, first: { edges: [{ cursor: 'aG9tZTox', node: { name: '1' } }, { cursor: 'aG9tZToy', node: { name: '2' } }, { cursor: 'aG9tZToz', node: { name: '3' } }], pageInfo: { endCursor: 'aG9tZToz', hasNextPage: true, hasPreviousPage: false, startCursor: 'aG9tZTox' }, totalCount: 7 }, last: { edges: [{ cursor: 'aG9tZTo1', node: { name: '5' } }, { cursor: 'aG9tZTo2', node: { name: '6' } }, { cursor: 'aG9tZTo3', node: { name: '7' } }], pageInfo: { endCursor: 'aG9tZTo3', hasNextPage: false, hasPreviousPage: true, startCursor: 'aG9tZTo1' }, totalCount: 7 }, none: { edges: [], pageInfo: { endCursor: NULL, hasNextPage: true, hasPreviousPage: false, startCursor: NULL }, totalCount: 7 } }"
+*/
+query {
+	first: homesConnection(first: 3) { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } edges { cursor node { name } } }
+	last: homesConnection(last: 3) { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } edges { cursor node { name } } }
+	both: homesConnection(first: 5, last: 2) { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } edges { cursor node { name } } }
+	all: homesConnection(first: 100) { pageInfo { hasNextPage hasPreviousPage } edges { node { name } } }
+	none: homesConnection(first: 0) { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } edges { cursor node { name } } }
+}

@@ -1,0 +1,25 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "A filter with a list of ids finds each of them"
+
+[[test.results]]
+value = "{ things: [{ name: 'number' }, { name: 'tick' }, { name: 'prefix' }, { name: 'space' }, { name: 'dash' }, { name: 'colon' }, { name: 'uuid' }, { name: 'array' }, { name: 'object' }] }"
+*/
+query {
+	things(filter: { id: { in: [
+		"thing:1"
+		"thing:`with-dash`"
+		"thing:`with space`"
+		"thing:`with:colon`"
+		"thing:`thing:1`"
+		"thing:`a\\`b`"
+		"thing:u'0190b9a2-7c5e-7cc0-8f3e-1f0c5e0c7a11'"
+		"thing:['Berlin', 3]"
+		"thing:{ city: 'Berlin', n: 3 }"
+	] } }) {
+		name
+	}
+}

@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "What is no id at all is an error, and not a record that does not exist"
+
+[[test.results]]
+value = "{ data: { empty: NULL, empty_key: NULL, filter: NULL, text: NULL }, errors: [{ message: 'Error resolving request: An id must not be empty', path: ['empty'] }, { message: 'Error resolving request: An id must not be empty', path: ['empty_key'] }, { message: 'Error resolving request: An id must not be empty', path: ['filter'] }, { message: 'Error resolving request: `nonsense` is not the id of a record', path: ['text'] }] }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	empty: node(id: "") { id }
+	text: node(id: "nonsense") { id }
+	empty_key: thing(id: "") { id }
+	filter: things(filter: { id: { eq: "" } }) { id }
+}

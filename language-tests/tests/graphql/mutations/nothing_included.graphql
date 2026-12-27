@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A written record of which the client wants nothing is an empty object, not the null of a record it may not see"
+
+[[test.results]]
+value = "{ createPerson: {  } }"
+
+[graphql]
+variables = { more = false }
+*/
+mutation Create($more: Boolean!) {
+	createPerson(data: { id: "dora", name: "Dora", age: 40, active: true, score: 1.5, tags: [], address: { city: "Rome", country: "IT" } }) {
+		name @include(if: $more)
+	}
+}

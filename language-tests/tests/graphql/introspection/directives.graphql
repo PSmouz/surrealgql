@@ -1,0 +1,37 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "The schema has @defer, with fragments, aliases and variables in the question"
+
+[[test.results]]
+value = """{ __schema: { directives: [{ isRepeatable: false, locations: ['FRAGMENT_SPREAD', 'INLINE_FRAGMENT'], name: 'defer' }, { isRepeatable: false, locations: ['FIELD_DEFINITION', 'ARGUMENT_DEFINITION', 'INPUT_FIELD_DEFINITION', 'ENUM_VALUE'], name: 'deprecated' }, { isRepeatable: false, locations: ['FIELD', 'FRAGMENT_SPREAD', 'INLINE_FRAGMENT'], name: 'include' }, { isRepeatable: false, locations: ['INPUT_OBJECT'], name: 'oneOf' }, { isRepeatable: false, locations: ['FIELD', 'FRAGMENT_SPREAD', 'INLINE_FRAGMENT'], name: 'skip' }, { isRepeatable: false, locations: ['SCALAR'], name: 'specifiedBy' }], known: [{ __typename: '__Directive', args: [{ defaultValue: 'true', name: 'if', type: { kind: 'SCALAR', name: 'Boolean', ofType: NULL } }, { defaultValue: NULL, name: 'label', type: { kind: 'SCALAR', name: 'String', ofType: NULL } }], directive: 'defer' }, { __typename: '__Directive', args: [{ defaultValue: '"No longer supported"', name: 'reason', type: { kind: 'SCALAR', name: 'String', ofType: NULL } }], directive: 'deprecated' }, { __typename: '__Directive', args: [{ defaultValue: NULL, name: 'if', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'SCALAR', name: 'Boolean' } } }], directive: 'include' }, { __typename: '__Directive', args: [], directive: 'oneOf' }, { __typename: '__Directive', args: [{ defaultValue: NULL, name: 'if', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'SCALAR', name: 'Boolean' } } }], directive: 'skip' }, { __typename: '__Directive', args: [{ defaultValue: NULL, name: 'url', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'SCALAR', name: 'String' } } }], directive: 'specifiedBy' }], queryType: { name: 'Query' } }, again: { directives: [{ name: 'defer' }, { name: 'deprecated' }, { name: 'include' }, { name: 'oneOf' }, { name: 'skip' }, { name: 'specifiedBy' }] }, person: { name: 'Alice' } }"""
+
+[graphql]
+variables = { deprecated = true, more = true, less = false }
+*/
+query Directives($deprecated: Boolean!, $more: Boolean!, $less: Boolean!) {
+	__schema {
+		queryType { name }
+		directives { name isRepeatable locations }
+		known: directives {
+			directive: name
+			args(includeDeprecated: $deprecated) { ...Argument }
+			description @include(if: $less)
+			__typename @include(if: $more)
+		}
+	}
+	...Rest
+	person(id: "person:alice") { name }
+}
+
+fragment Rest on Query {
+	again: __schema { directives { name } }
+}
+
+fragment Argument on __InputValue {
+	name
+	type { kind name ofType { kind name } }
+	defaultValue
+}

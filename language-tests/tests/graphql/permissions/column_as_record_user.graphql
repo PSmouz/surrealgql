@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:ben" }
+
+[test]
+reason = "A column nobody may see is null, matches no filter and leaves the rest of the record alone"
+
+[[test.results]]
+value = "{ data: { email: [], filtered: [], users: [{ name: 'Ann', password: NULL }, { name: 'Ben', password: NULL }] } }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	users { name password }
+	filtered: users(filter: { password: { startsWith: "" } }) { name }
+	email: users(filter: { email: { eq: "ann@example.com" } }) { name email }
+}

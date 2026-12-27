@@ -1,0 +1,17 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A client that reads one response gets the deferred fragment in it"
+
+[[test.results]]
+value = "{ data: { person: { address: { city: 'London' }, age: 30, name: 'Alice' } }, extensions: { is_final: true } }"
+
+[graphql]
+grade = "response"
+*/
+query Page {
+	person(id: "alice") { name ...Address @defer(label: "Page$defer$Address") }
+}
+fragment Address on Person { age address { city } }

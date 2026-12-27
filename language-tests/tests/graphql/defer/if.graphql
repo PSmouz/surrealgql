@@ -1,0 +1,24 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A fragment whose if is false is not deferred, and one whose if is a variable is when that says so"
+
+[[test.results]]
+value = "{ data: { person: { age: 30, name: 'Alice' } }, extensions: { is_final: false }, hasNext: true }"
+
+[[test.results]]
+value = "{ data: { score: 4.5f }, extensions: { is_final: true }, hasNext: false, label: 'Page$defer$Score', path: ['person'] }"
+
+[graphql]
+grade = "parts"
+variables = { later = true }
+*/
+query Page($later: Boolean!) {
+	person(id: "alice") {
+		name
+		... @defer(label: "Page$defer$Age", if: false) { age }
+		... @defer(label: "Page$defer$Score", if: $later) { score }
+	}
+}

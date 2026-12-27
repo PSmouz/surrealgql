@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "A connection takes an order, by several columns, and rows that are equal in it come in the order of their ids"
+
+[[test.results]]
+value = "{ home: { hasImageConnection: { edges: [{ node: { url: '3.jpg' }, room: 'attic' }, { node: { url: '2.jpg' }, room: 'kitchen' }, { node: { url: '4.jpg' }, room: 'kitchen' }] } }, missing: { edges: [{ node: { name: '6', price: NULL } }, { node: { name: '7', price: NULL } }, { node: { name: '5', price: '5' } }, { node: { name: '4', price: '6' } }, { node: { name: '3', price: '7' } }, { node: { name: '2', price: '8' } }, { node: { name: '1', price: '9' } }] }, rooms: { edges: [{ node: { name: '3', rooms: 0 } }, { node: { name: '6', rooms: 0 } }, { node: { name: '1', rooms: 1 } }, { node: { name: '4', rooms: 1 } }, { node: { name: '7', rooms: 1 } }, { node: { name: '2', rooms: 2 } }, { node: { name: '5', rooms: 2 } }] }, then: { edges: [{ node: { name: '5', rooms: 2 } }, { node: { name: '2', rooms: 2 } }, { node: { name: '7', rooms: 1 } }, { node: { name: '4', rooms: 1 } }, { node: { name: '1', rooms: 1 } }, { node: { name: '6', rooms: 0 } }, { node: { name: '3', rooms: 0 } }] }, variable: { edges: [{ node: { name: '1', price: '9' } }, { node: { name: '2', price: '8' } }] } }"
+
+[graphql]
+variables = { order = { desc = "PRICE" } }
+*/
+query Ordered($order: HomeOrderInput) {
+	rooms: homesConnection(order: { asc: ROOMS }) { edges { node { name rooms } } }
+	then: homesConnection(order: { desc: ROOMS, then: { desc: NAME } }) { edges { node { name rooms } } }
+	missing: homesConnection(order: { asc: PRICE }) { edges { node { name price } } }
+	variable: homesConnection(order: $order, first: 2) { edges { node { name price } } }
+	home(id: "home:1") {
+		hasImageConnection(order: { asc: ROOM, then: { desc: ID } }) { edges { room node { url } } }
+	}
+}

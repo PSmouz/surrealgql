@@ -1,0 +1,15 @@
+/**
+[env]
+imports = ["./_only.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:alice" }
+
+[test]
+reason = "A database that answers persisted queries only refuses the text of any other"
+
+[[test.results]]
+value = "{ data: NULL, errors: [{ extensions: { code: 'PERSISTED_QUERY_REQUIRED' }, message: 'This database only answers persisted queries: send the id of one as `documentId`' }] }"
+
+[graphql]
+grade = "response"
+*/
+{ homes { name } }

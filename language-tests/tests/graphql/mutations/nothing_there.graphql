@@ -1,0 +1,20 @@
+/**
+[env]
+imports = ["./_shop.surql"]
+
+[test]
+reason = "A write that had nothing to do never looks like a success: a delete is null, an update an error, a bulk write an empty list"
+
+[[test.results]]
+value = "{ data: { deleteItem: NULL, deleteItems: [], rest: [{ id: 'item:cup' }, { id: 'item:pen' }], updateItem: NULL, updateItems: [] }, errors: [{ message: 'Error resolving request: There is no such record, or you may not change it', path: ['updateItem'] }] }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	deleteItem(id: "item:none")
+	updateItem(id: "item:none", data: { name: "ghost" }) { id }
+	deleteItems(where: { name: { eq: "none" } })
+	updateItems(where: { name: { eq: "none" } }, data: { note: "x" }) { id }
+	rest: updateItems(data: {}) { id }
+}

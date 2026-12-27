@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["./_broken.surql"]
+
+[test]
+reason = "Each mutation that fails has an error with its own path"
+
+[[test.results]]
+value = "{ data: { first: NULL, second: { host: { name: 'Ann' }, name: 'Hut' }, third: NULL }, errors: [{ message: 'Error resolving request: There is no such record, or you may not change it', path: ['first'] }, { message: 'Internal Error: Query execution failed: Database record `home:1` already exists', path: ['third'] }] }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	first: updateHome(id: "home:9", data: { name: "x" }) { name }
+	second: updateHome(id: "home:1", data: { name: "Hut" }) { name host { name } }
+	third: createHome(data: { id: "home:1", name: "again", host: "ann", notes: [] }) { name }
+}

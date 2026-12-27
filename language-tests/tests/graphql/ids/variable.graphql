@@ -1,0 +1,20 @@
+/**
+[env]
+imports = ["./_things.surql"]
+
+[test]
+reason = "An id in a variable is the same as one in the text, for reading and writing"
+
+[[test.results]]
+value = """{ deleteThings: ['thing:1', "thing:['Berlin', 3]"], updateThing: { id: 'thing:`with:colon`', name: 'by variable', next: { id: 'thing:`1`', name: 'text' } }, updateThings: [{ id: 'thing:1', name: 'in the list' }, { id: "thing:['Berlin', 3]", name: 'in the list' }] }"""
+
+[graphql.variables]
+read = "thing:`with:colon`"
+list = ["thing:1", "thing:['Berlin', 3]"]
+data = { name = "by variable", next = "thing:`1`" }
+*/
+mutation ByVariable($read: ID!, $list: [ID!]!, $data: UpdateThingInput!) {
+	updateThing(id: $read, data: $data) { id name next { id name } }
+	updateThings(data: { name: "in the list" }, where: { id: { in: $list } }) { id name }
+	deleteThings(where: { next: { id: { in: $list } } })
+}

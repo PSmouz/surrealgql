@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A fragment on the items of a list comes once for each of them"
+
+[[test.results]]
+value = "{ data: { people: [{ name: 'Alice' }, { name: 'Bob' }] }, extensions: { is_final: false }, hasNext: true }"
+
+[[test.results]]
+value = "{ data: { tags: ['admin', 'dev'] }, extensions: { is_final: false }, hasNext: true, label: 'Page$defer$Tags', path: ['people', 0] }"
+
+[[test.results]]
+value = "{ data: { tags: ['dev'] }, extensions: { is_final: true }, hasNext: false, label: 'Page$defer$Tags', path: ['people', 1] }"
+
+[graphql]
+grade = "parts"
+*/
+query {
+	people(limit: 2) { name ... @defer(label: "Page$defer$Tags") { tags } }
+}

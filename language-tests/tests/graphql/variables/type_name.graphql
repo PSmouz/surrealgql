@@ -1,0 +1,26 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A variable that only decides about __typename is used, and __typename is there when it says so"
+
+[[test.results]]
+value = "{ data: { __typename: 'Query', person: { __typename: 'Person', name: 'Alice' } }, extensions: { is_final: false }, hasNext: true }"
+
+[[test.results]]
+value = "{ data: { kind: 'Person' }, extensions: { is_final: true }, hasNext: false, label: 'Page$defer$Post', path: ['person'] }"
+
+[graphql]
+grade = "parts"
+variables = { more = true, less = false }
+*/
+query Page($more: Boolean!, $less: Boolean!) {
+	person(id: "person:alice") {
+		name
+		__typename @include(if: $more)
+		hidden: __typename @include(if: $less)
+		... @defer(label: "Page$defer$Post") { kind: __typename @skip(if: $less) }
+	}
+	... @include(if: $more) { __typename @skip(if: $less) }
+}

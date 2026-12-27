@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["./_homes.surql"]
+
+[test]
+reason = "A value that is none of the enum is refused in a variable as it is in the text"
+
+[[test.results]]
+error = 'Invalid value for argument "filter.kind.eq", enumeration type "HomeKind" does not contain the value "CASTLE"'
+
+[graphql]
+variables = { kind = "CASTLE" }
+*/
+query Wrong($kind: HomeKind) {
+	homes(filter: { kind: { eq: $kind } }) { name }
+}

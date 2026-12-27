@@ -1,0 +1,24 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A fragment inside a deferred one comes after it"
+
+[[test.results]]
+value = "{ data: { post: { title: 'Hello world' } }, extensions: { is_final: false }, hasNext: true }"
+
+[[test.results]]
+value = "{ data: { author: { name: 'Alice' } }, extensions: { is_final: false }, hasNext: true, label: 'Page$defer$Author', path: ['post'] }"
+
+[[test.results]]
+value = "{ data: { score: 4.5f }, extensions: { is_final: true }, hasNext: false, label: 'Author$defer$Score', path: ['post', 'author'] }"
+
+[graphql]
+grade = "parts"
+*/
+query Page {
+	post(id: "hello") { title ...Author @defer(label: "Page$defer$Author") }
+}
+fragment Author on Post { author { name ...Score @defer(label: "Author$defer$Score") } }
+fragment Score on Person { score }
