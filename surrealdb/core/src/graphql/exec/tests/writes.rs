@@ -305,6 +305,56 @@ async fn an_event_may_take_a_new_record_away() {
 	assert_eq!(count(&database).await, 0);
 }
 
+/// A table with `DROP` takes records for its views and events, and keeps none. So there may be
+/// nothing in the transaction either that shows that it took one.
+#[tokio::test]
+async fn a_table_that_keeps_nothing_says_whether_it_took_a_record() {
+	let not_kept = Refused("or its table keeps none");
+	let told = "DEFINE EVENT tell ON TABLE THEN (CREATE told)";
+	for (permissions, more, for_good, for_wrong) in [
+		("FOR create FULL, FOR select NONE", "", Hidden, Hidden),
+		("FOR create WHERE first < last, FOR select NONE", told, Hidden, not_kept),
+		// Nothing at all comes of these.
+		("FOR create WHERE first < last, FOR select NONE", "", not_kept, not_kept),
+		("FOR create WHERE first < last, FOR select FULL", "", Shown, not_kept),
+	] {
+		let database = bookings("NONE", more).await;
+		database
+			.execute(&format!(
+				"DEFINE TABLE told;
+				 DEFINE TABLE OVERWRITE stay DROP SCHEMAFULL PERMISSIONS {permissions};
+				 DEFINE TABLE OVERWRITE books TYPE RELATION FROM guest TO home DROP SCHEMAFULL
+					PERMISSIONS {permissions};"
+			))
+			.await;
+		for (data, expected) in [("first: 3, last: 5", for_good), ("first: 3, last: 1", for_wrong)]
+		{
+			for (create, session) in
+				CREATES.iter().flat_map(|create| [(create, anonymous()), (create, guest())])
+			{
+				let who = format!("{create} with {data} as {:?}, {permissions}", session.au);
+				let api = database.api(session).await;
+				let create = create.replace("ENDS", ENDS).replace("DATA", data);
+				let query = format!("mutation {{ it: {create} }}");
+				let answered = answer(&api, &query, json!({})).await;
+				let is_list = create.contains("[{") || create.starts_with("upsertStays");
+				let it = match (expected, is_list) {
+					(Refused(text), _) => {
+						assert!(message(&answered).contains(text), "{who}: {answered:#}");
+						continue;
+					}
+					(Shown, true) => json!([{ "first": 3 }]),
+					(Shown, false) => json!({ "first": 3 }),
+					(Hidden, true) => json!([]),
+					(Hidden, false) => json!(null),
+				};
+				assert_eq!(answered, json!({ "data": { "it": it } }), "{who}");
+			}
+		}
+		assert_eq!(count(&database).await, 0);
+	}
+}
+
 /// Creates that change the same record as each other cannot all be the first. The database runs a
 /// statement again that was too late, and so must the API.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

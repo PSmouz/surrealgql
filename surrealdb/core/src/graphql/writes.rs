@@ -3,7 +3,8 @@
 //! The database answers a write it denies with nothing. It also answers with nothing when it has
 //! written a record the caller may not see. The transaction knows the difference: a write that was
 //! denied has left nothing in it. The database asks for every permission before it stores a
-//! record, and no clause of a schema that runs before that may write.
+//! record, and no clause of a schema that runs before that may write. Only a table that keeps no
+//! records (`DROP`) may leave nothing either way.
 //!
 //! Nobody looks for the record to find out. An event may have moved it on by then, and a look with
 //! more rights than the caller has would be one more place that must not say what it saw.
@@ -55,12 +56,20 @@ impl Writer<'_> {
 	}
 
 	/// The answer to a statement that has to write something. It holds nothing when the caller may
-	/// not see what was written. When nothing was written, that is an error which says `denied`.
-	pub(crate) async fn write(&self, statement: Expr, denied: &str) -> Result<Value, Failure> {
+	/// not see what was written. When nothing was written, that is an error which says `denied`,
+	/// unless the statement cannot be denied.
+	pub(crate) async fn write(
+		&self,
+		statement: Expr,
+		denied: Option<&str>,
+	) -> Result<Value, Failure> {
 		let written = self.transaction.bytes_written();
 		let answer = self.read(statement).await?;
 		// A write that changes nothing leaves nothing either, but it answers with the record.
-		if is_empty(&answer) && self.transaction.bytes_written() == written {
+		if let Some(denied) = denied
+			&& is_empty(&answer)
+			&& self.transaction.bytes_written() == written
+		{
 			return Err(resolver_error(denied).into());
 		}
 		Ok(answer)

@@ -99,6 +99,8 @@ enough. The id of another table is an error there.
 - `update` changes what it is given, and `null` takes a value away. `upsert` replaces the record, except in
   columns the caller cannot change. `create` on an id that exists fails.
 - `createHomes` writes all of its records or none. Its list leaves out those the caller may not see.
+- A table with `DROP` keeps no record. If its `create` permission is a condition, a create is an error unless a view
+  or an event writes something. The API cannot know then whether the table took the record.
 - `updateHomes`, `upsertHomes` and `deleteHomes` take only records the caller may see. Without a `where`,
   `updateHomes` and `deleteHomes` mean all of them, and `upsertHomes` creates one.
 - An upsert never replaces a record the caller may not see. It is an error then, and so is a value that another

@@ -44,7 +44,7 @@ use super::tables::{
 use super::utils::GraphqlValueUtils;
 use super::writes::in_transaction;
 use super::{ids, naming};
-use crate::catalog::{TableDefinition, TableType};
+use crate::catalog::{Permission, TableDefinition, TableType};
 use crate::expr::statements::{
 	CreateStatement, DeleteStatement, IfelseStatement, InsertStatement, RelateStatement,
 	SelectStatement, UpdateStatement,
@@ -54,6 +54,9 @@ use crate::val::{Object as SurObject, RecordId, Value};
 
 /// Why a record was not created.
 const NOT_CREATED: &str = "The record was not created: you may not create it";
+/// Why nothing is left of a record that was to be created in a table with `DROP`.
+const NOT_KEPT: &str =
+	"Nothing was written: you may not create this record, or its table keeps none";
 /// Why an upsert has written nothing. Whether the record is there is nobody's business who may not
 /// see it, so the text is the same for all that can be in the way.
 const NOT_UPSERTED: &str = "The record was not created or changed: you may not do that, or there \
@@ -70,6 +73,10 @@ struct Target {
 	table: Arc<Table>,
 	/// Whether it is a relation, whose records connect two others.
 	relation: bool,
+	/// Whether it stores no records (`DROP`).
+	drops: bool,
+	/// Whether everybody may create records.
+	open: bool,
 }
 
 /// Generate the mutation root fields of `tables` and their input types.
@@ -91,6 +98,8 @@ pub(crate) fn process_mutations(
 		let target = Arc::new(Target {
 			table: Arc::clone(&exposed.table),
 			relation: matches!(tb.table_type, TableType::Relation(_)),
+			drops: tb.drop,
+			open: matches!(tb.permissions.create, Permission::Full),
 		});
 		let one = &target.table.type_name;
 		let many = naming::mutation_cap_plural_name(tb);
@@ -207,9 +216,12 @@ fn create_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 			let args = answers::arguments(&ctx);
 			let data = data_object(argument(&args, "data")?)?;
 			let create = &target.create_from(data, Tables::of(&ctx)?, &closed)?;
-			let created = in_transaction(&ctx, |writer| async move {
-				writer.write(create.clone(), NOT_CREATED).await
-			});
+			let denied = target.denial(NOT_CREATED);
+			let created =
+				in_transaction(
+					&ctx,
+					|writer| async move { writer.write(create.clone(), denied).await },
+				);
 			record(created.await?)
 		}
 		.boxed()
@@ -262,14 +274,15 @@ fn upsert_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 			let closed = &Closed::to_caller(&ctx, &target.table)?;
 			let replace = &target.replace(&rid, whole.clone(), closed)?;
 			let create = &target.create(Some(rid.clone()), whole.clone());
+			let denied = target.denial(NOT_UPSERTED);
 			let rid = &rid;
 			let upserted = in_transaction(&ctx, |writer| async move {
 				if writer.read(exists(rid)).await?.is_truthy() {
 					closed.check(whole, Write::Update)?;
-					return writer.write(replace.clone(), NOT_UPSERTED).await;
+					return writer.write(replace.clone(), Some(NOT_UPSERTED)).await;
 				}
 				closed.check(whole, Write::Create)?;
-				let created = writer.write(create.clone(), NOT_UPSERTED).await;
+				let created = writer.write(create.clone(), denied).await;
 				// There is one after all, and the caller may not see it.
 				created.map_err(|failure| {
 					if failure.already_exists(rid) {
@@ -336,10 +349,11 @@ fn create_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 				.iter()
 				.map(|data| target.create_from(data_object(data)?, tables, &closed))
 				.collect::<Result<Vec<_>, _>>()?;
+			let denied = target.denial(NOT_CREATED);
 			let created = in_transaction(&ctx, |writer| async move {
 				let mut created = Vec::with_capacity(creates.len());
 				for create in creates {
-					created.push(writer.write(create.clone(), NOT_CREATED).await?);
+					created.push(writer.write(create.clone(), denied).await?);
 				}
 				Ok(created)
 			});
@@ -406,15 +420,16 @@ fn upsert_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 				(is_any(matching.clone()), update(select(matching), false, Some(data)))
 			});
 			let create = &target.create(None, whole.clone());
+			let denied = target.denial(NOT_CREATED);
 			let upserted = in_transaction(&ctx, |writer| async move {
 				if let Some((is_there, replace)) = replace
 					&& writer.read(is_there.clone()).await?.is_truthy()
 				{
 					closed.check(whole, Write::Update)?;
-					return writer.write(replace.clone(), NONE_UPSERTED).await;
+					return writer.write(replace.clone(), Some(NONE_UPSERTED)).await;
 				}
 				closed.check(whole, Write::Create)?;
-				Ok(vec![writer.write(create.clone(), NOT_CREATED).await?].into())
+				Ok(vec![writer.write(create.clone(), denied).await?].into())
 			});
 			records(upserted.await?)
 		}
@@ -573,6 +588,17 @@ impl Target {
 			output: None,
 			timeout: none(),
 		})))
+	}
+
+	/// What it means when a create answers with nothing and leaves nothing behind: it was `denied`.
+	/// A table with `DROP` leaves nothing of any record, but for what its views and events write.
+	/// It denies none when everybody may create them. Otherwise nobody can tell.
+	fn denial(&self, denied: &'static str) -> Option<&'static str> {
+		match (self.drops, self.open) {
+			(false, _) => Some(denied),
+			(true, false) => Some(NOT_KEPT),
+			(true, true) => None,
+		}
 	}
 
 	/// The condition of the `where` argument.
