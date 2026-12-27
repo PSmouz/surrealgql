@@ -50,10 +50,6 @@ async fn ws_handler(
 		return NetError::ForbiddenRoute(RouteTarget::GraphQL.to_string()).into_response();
 	}
 
-	if !datastore.allows_query_by_subject(session.au.as_ref()) {
-		return NetError::ForbiddenRoute(RouteTarget::GraphQL.to_string()).into_response();
-	}
-
 	if session.ns.is_none() {
 		info!("GraphQL WebSocket rejected: no namespace specified");
 		return NetError::Request.into_response();

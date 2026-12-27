@@ -195,6 +195,17 @@ DEFINE PARAM $graphql_persisted_only VALUE true PERMISSIONS NONE;
 makes a database refuse every other text, introspection included, from everybody but its owners and editors.
 `REMOVE PARAM $graphql_persisted_only` takes that back.
 
+**A public server** needs more than this parameter, which is only about GraphQL: a visitor could still send SurrealQL
+to `/sql` and `/rpc`. Started like this, it refuses every query that visitors and record users make up, in any
+language and for all of its databases, and still answers the persisted ones:
+
+```sh
+surreal start --allow-guests --deny-arbitrary-query guest,record --query-timeout 10s …
+```
+
+Signing in and up and the endpoints of `DEFINE API` stay open. The variables of a query are still the visitor's, so
+use `FUNCTIONS NONE` as well when one of them is a filter.
+
 ## Errors
 
 A field that fails is `null` where it stands, and its error has the `path`. This is also so when the type of the
@@ -221,5 +232,6 @@ ways to ask for a lot of work within these limits, so start a public server with
 - Ids work in both directions. A write that did nothing is an error, a delete returns ids.
 - A definition GraphQL cannot express costs only itself, not the API.
 - Field errors have a path, and variables work wherever a literal does.
+- `--deny-arbitrary-query` does not refuse persisted queries, and `FUNCTIONS NONE` also takes `call` out of filters.
 - The code is in `surrealdb/core/src/graphql/` and `surrealdb/server/src/graphql/`, tests are in
   `language-tests/tests/graphql/` and `tests/graphql_integration.rs`. async-graphql is not patched.

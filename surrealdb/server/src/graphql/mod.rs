@@ -5,7 +5,8 @@
 //!
 //! 1. Checks that the GraphQL HTTP route is allowed by the datastore's capabilities.
 //! 2. Validates that the session specifies a namespace and database.
-//! 3. Takes the [`Api`] of that database, as the session sees it.
+//! 3. Takes the [`Api`] of that database, as the session sees it. It also decides whether the
+//!    caller may send a query of their own, or only the id of a persisted one.
 //! 4. Reads the request, or the batch of requests, from the body.
 //! 5. Answers in one JSON response. When the request has `@defer` and the client accepts
 //!    `multipart/mixed`, it sends each part of the answer as soon as it is ready instead.
@@ -93,12 +94,6 @@ where
 
 			let session =
 				req.extensions().get::<Session>().expect("session extractor should always succeed");
-
-			if !datastore.allows_query_by_subject(session.au.as_ref()) {
-				return Ok(
-					NetError::ForbiddenRoute(RouteTarget::GraphQL.to_string()).into_response()
-				);
-			}
 
 			let Some(_ns) = session.ns.as_ref() else {
 				return Ok(graphql_error_response(

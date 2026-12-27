@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["./_queries.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:alice" }
+
+[env.capabilities]
+deny-arbitrary-query = ["guest", "record"]
+
+[test]
+reason = "A server that denies arbitrary queries refuses the text of one, also when it is a persisted one"
+
+[[test.results]]
+value = "{ data: NULL, errors: [{ extensions: { code: 'PERSISTED_QUERY_REQUIRED' }, message: 'This server only takes persisted queries from you: send the id of one as `documentId`' }] }"
+
+[graphql]
+grade = "response"
+*/
+query Homes { homes { name } }

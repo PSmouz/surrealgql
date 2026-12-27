@@ -5,7 +5,9 @@
 //! and who may change them is a matter of the permissions of a table. The API never shows it.
 //!
 //! A database that defines the parameter [`ONLY_PERSISTED`] answers no other query, unless it comes
-//! from somebody who could define one.
+//! from somebody who could define one. A server can refuse all queries its callers make up, in
+//! every language (`--deny-arbitrary-query`). A persisted one is still answered then: somebody who
+//! may edit the database has written it, as they would a `DEFINE API`.
 //!
 //! An id only stands for the text. The query runs as the caller, whatever the caller may do.
 
@@ -68,7 +70,7 @@ fn id_of(request: &Request) -> Option<&str> {
 ///
 /// # Errors
 ///
-/// When there is no text for it, and when the database does not answer the text the client sent.
+/// When there is no text for it, and when the caller may not send a text of their own.
 pub(super) async fn resolve(
 	datastore: &Datastore,
 	session: &Session,
@@ -89,13 +91,17 @@ pub(super) async fn resolve(
 			format!("This database has no persisted query with the id \"{id}\""),
 		));
 	}
-	if found.is_required && !may_define_queries(datastore, session) {
-		return Err(refusal(
-			"PERSISTED_QUERY_REQUIRED",
-			"This database only answers persisted queries: send the id of one as `documentId`",
-		));
-	}
-	Ok(())
+	let reason = if !datastore.allows_query_by_subject(session.au.as_ref()) {
+		"This server only takes persisted queries from you"
+	} else if found.is_required && !may_define_queries(datastore, session) {
+		"This database only answers persisted queries"
+	} else {
+		return Ok(());
+	};
+	Err(refusal(
+		"PERSISTED_QUERY_REQUIRED",
+		format!("{reason}: send the id of one as `documentId`"),
+	))
 }
 
 /// What a database has to say about a request.

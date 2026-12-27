@@ -9187,6 +9187,72 @@ mod graphql_integration {
 		Ok(())
 	}
 
+	/// A public server can close `/sql` to its visitors and still answer the queries of its app.
+	#[test(tokio::test)]
+	async fn persisted_queries_where_free_ones_are_denied() -> Result<(), Box<dyn std::error::Error>>
+	{
+		let (addr, _server) = common::start_server(StartServerArguments {
+			args: "--allow-guests --deny-arbitrary-query guest,record".to_string(),
+			..Default::default()
+		})
+		.await
+		.unwrap();
+		let database = Ulid::new().to_string();
+		let headers = [("surreal-ns", database.clone()), ("surreal-db", database)];
+		let client = Client::new();
+		let post = async |path: &str,
+		                  is_owner: bool,
+		                  body: String|
+		       -> Result<_, Box<dyn std::error::Error>> {
+			let mut req = client
+				.post(format!("http://{addr}/{path}"))
+				.header(header::ACCEPT, "application/json")
+				.body(body);
+			for (name, value) in &headers {
+				req = req.header(*name, value);
+			}
+			if is_owner {
+				req = req.basic_auth(USER, Some(PASS));
+			}
+			let res = req.send().await?;
+			let status = res.status().as_u16();
+			Ok((status, serde_json::from_str::<serde_json::Value>(&res.text().await?)?))
+		};
+
+		let schema = r#"
+			DEFINE CONFIG GRAPHQL AUTO;
+			DEFINE TABLE thing SCHEMAFULL PERMISSIONS FOR select FULL;
+			DEFINE FIELD name ON thing TYPE string;
+			CREATE thing:1 SET name = 'one';
+			DEFINE TABLE graphql_query SCHEMAFULL PERMISSIONS NONE;
+			DEFINE FIELD text ON graphql_query TYPE string;
+			CREATE graphql_query:things SET text = '{ things { name } }';
+		"#;
+		let (_, results) = post("sql", true, schema.to_owned()).await?;
+		let results = results.as_array().expect("a list of results");
+		assert!(results.iter().all(|result| result["status"] == "OK"), "{results:?}");
+		assert_eq!(post("sql", false, "SELECT * FROM thing".to_owned()).await?.0, 403);
+
+		let by_id = json!({ "documentId": "things" });
+		let text = json!({ "query": "{ things { name } }" });
+		let found = json!({ "data": { "things": [{ "name": "one" }] } });
+		let refused = |answer: &serde_json::Value| {
+			answer["errors"][0]["extensions"]["code"] == "PERSISTED_QUERY_REQUIRED"
+				&& answer.get("data").is_none_or(serde_json::Value::is_null)
+		};
+		assert_eq!(post("graphql", false, by_id.to_string()).await?.1, found);
+		let answer = post("graphql", false, text.to_string()).await?.1;
+		assert!(refused(&answer), "{answer}");
+		assert_eq!(post("graphql", true, text.to_string()).await?.1, found);
+
+		let mut ws = open_socket(&addr, &headers).await?;
+		let answers = ask_socket(&mut ws, "1", text).await?;
+		assert!(answers.len() == 1 && refused(&answers[0].1), "{answers:?}");
+		let answers = ask_socket(&mut ws, "2", by_id).await?;
+		assert!(answers.len() == 1 && answers[0].1 == found, "{answers:?}");
+		Ok(())
+	}
+
 	/// What is no request gets an error every GraphQL client can read.
 	#[test(tokio::test)]
 	async fn bodies_that_are_no_request() -> Result<(), Box<dyn std::error::Error>> {

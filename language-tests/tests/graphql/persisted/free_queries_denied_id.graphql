@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["./_queries.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:alice" }
+
+[env.capabilities]
+deny-arbitrary-query = ["guest", "record"]
+
+[test]
+reason = "A persisted query is no arbitrary one: a server that denies those still answers it"
+
+[[test.results]]
+value = "{ homes: [{ name: 'Barn' }] }"
+
+[graphql]
+persisted = "5a105e8b9d40e1329780d62ea2265d8a"
+*/
+

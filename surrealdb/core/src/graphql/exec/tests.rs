@@ -13,6 +13,7 @@ use web_time::Instant;
 
 use super::{Api, Part, accept_message, finish_message, read_body};
 use crate::channel::{self, Receiver};
+use crate::dbs::capabilities::{ArbitraryQueryTarget, Targets};
 use crate::dbs::{Capabilities, Session};
 use crate::graphql::NotificationRouter;
 use crate::iam::{Level, Role};
@@ -61,9 +62,13 @@ struct Database {
 
 impl Database {
 	async fn new() -> Self {
+		Self::with(Capabilities::all()).await
+	}
+
+	async fn with(capabilities: Capabilities) -> Self {
 		let (send, notifications) = channel::bounded(1000);
 		let datastore = Datastore::builder()
-			.with_capabilities(Capabilities::all())
+			.with_capabilities(capabilities)
 			.with_auth(true)
 			.with_notify(send)
 			.build_with_path("memory")
@@ -1021,6 +1026,43 @@ async fn a_database_can_refuse_all_other_queries() {
 			let with_id = json!({ "query": "{ houses { name } }", "id": "nope" });
 			assert_eq!(is_answered(&send(&api, with_id).await), expected, "{who}");
 			assert!(is_answered(&send(&api, persisted.clone()).await), "{who}");
+		}
+	}
+}
+
+/// A server can take no queries from its visitors in any language, which closes `/sql` as well.
+/// What somebody who may edit the database has written is still answered.
+#[tokio::test]
+async fn a_server_that_denies_free_queries_answers_persisted_ones() {
+	let text = json!({ "query": "{ houses { name } }" });
+	let houses = json!({ "data": { "houses": [{ "name": "One" }, { "name": "Two" }] } });
+	let callers = [
+		(ArbitraryQueryTarget::Guest, anonymous()),
+		(ArbitraryQueryTarget::Record, person("ann")),
+		// Whoever may define queries has to do so here before they can send one.
+		(ArbitraryQueryTarget::System, owner()),
+	];
+	for (denied, _) in &callers {
+		let capabilities =
+			Capabilities::all().without_arbitrary_query(Targets::from(denied.clone()));
+		let database = Database::with(capabilities).await;
+		database.execute(PERSISTED).await;
+		database.execute("CREATE graphql_query:houses SET text = '{ houses { name } }'").await;
+		for (group, session) in &callers {
+			let api = database.api(session.clone()).await;
+			let who = format!("{denied} denied, asked as {group}");
+			assert_eq!(send(&api, json!({ "id": "houses" })).await, houses, "{who}");
+			let answer = send(&api, text.clone()).await;
+			if group != denied {
+				assert_eq!(answer, houses, "{who}");
+				continue;
+			}
+			assert_eq!(answer["errors"][0]["extensions"]["code"], "PERSISTED_QUERY_REQUIRED");
+			assert_eq!(answer["data"], json!(null), "{who}");
+			let introspection = json!({ "query": "{ __schema { types { name } } }", "id": "nope" });
+			let answer = send(&api, introspection).await;
+			assert_eq!(answer["errors"][0]["extensions"]["code"], "PERSISTED_QUERY_REQUIRED");
+			assert_eq!(answer["data"], json!(null), "{who}");
 		}
 	}
 }
