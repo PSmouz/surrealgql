@@ -907,6 +907,43 @@ async fn a_variable_that_is_not_sent_has_its_default_everywhere() {
 	}
 }
 
+/// GraphQL has no sets, and reads one value where a list is expected as a list of that value.
+#[tokio::test]
+async fn a_set_is_written_as_a_list_and_one_value_may_stand_for_it() {
+	let database = Database::new().await;
+	database
+		.execute(
+			"DEFINE TABLE odd SCHEMAFULL PERMISSIONS FULL;
+			 DEFINE FIELD texts ON odd TYPE array<string> DEFAULT [];
+			 DEFINE FIELD more_texts ON odd TYPE option<array<string>>;
+			 DEFINE FIELD numbers ON odd TYPE set<int> DEFAULT {,};
+			 DEFINE FIELD more_numbers ON odd TYPE option<set<int>>;
+			 DEFINE FIELD days ON odd TYPE option<set<datetime>>;
+			 DEFINE FIELD either ON odd TYPE option<string | array<string>>;",
+		)
+		.await;
+	let api = database.api(owner()).await;
+	let (texts, numbers) = (json!(["a"]), json!([1, 2]));
+	let day = json!(["2026-01-01T00:00:00+00:00"]);
+	for (name, given, written) in [
+		("texts", r#""a""#, &texts),
+		("more_texts", r#"["a"]"#, &texts),
+		("more_texts", r#""a""#, &texts),
+		("numbers", "[2, 1, 2]", &numbers),
+		("numbers", "2", &json!([2])),
+		("more_numbers", "[2, 1, 2]", &numbers),
+		("more_numbers", "2", &json!([2])),
+		("days", r#"["2026-01-01T00:00:00Z"]"#, &day),
+		("days", r#""2026-01-01T00:00:00Z""#, &day),
+		("either", r#""a""#, &json!("a")),
+		("either", r#"["a"]"#, &texts),
+	] {
+		let query = format!("mutation {{ createOdd(data: {{ {name}: {given} }}) {{ {name} }} }}");
+		let written = json!({ "data": { "createOdd": { name: written } } });
+		assert_eq!(answer(&api, &query, json!({})).await, written, "{name}: {given}");
+	}
+}
+
 #[tokio::test]
 async fn a_request_names_its_operation() {
 	let api = Database::new().await.api(owner()).await;

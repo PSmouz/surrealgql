@@ -815,7 +815,8 @@ pub fn filter_type_name(ty: &TypeRef) -> String {
 /// Try to convert a GraphQL value using one kind from an `Either` type list.
 ///
 /// Special token arms:
-/// - `Kind::Array` / `Array` -- iterates all `Kind::Array(_, _)` variants in `$ks`.
+/// - `Kind::Array` / `Array` -- iterates all `Kind::Array(_, _)` and `Kind::Set(_, _)` variants in
+///   `$ks`.
 /// - `Record` -- iterates all `Kind::Record(_)` variants in `$ks`.
 /// - `AllNumbers` -- expands to tries for Int, Float, Decimal, Number.
 /// - Any other expression -- checks containment then attempts conversion.
@@ -823,12 +824,16 @@ pub fn filter_type_name(ty: &TypeRef) -> String {
 /// On success, `return Ok(out)` exits the enclosing function immediately.
 macro_rules! either_try_kind {
 	($ks:ident, $val:expr_2021, Kind::Array) => {
-		for arr_kind in $ks.iter().filter(|k| matches!(k, Kind::Array(_, _))).cloned() {
+		for arr_kind in
+			$ks.iter().filter(|k| matches!(k, Kind::Array(_, _) | Kind::Set(_, _))).cloned()
+		{
 			either_try_kind!($ks, $val, arr_kind);
 		}
 	};
 	($ks:ident, $val:expr_2021, Array) => {
-		for arr_kind in $ks.iter().filter(|k| matches!(k, Kind::Array(_, _))).cloned() {
+		for arr_kind in
+			$ks.iter().filter(|k| matches!(k, Kind::Array(_, _) | Kind::Set(_, _))).cloned()
+		{
 			either_try_kind!($ks, $val, arr_kind);
 		}
 	};

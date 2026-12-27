@@ -266,18 +266,21 @@ pub(crate) fn input_value(
 	if let Kind::Record(targets) = &simple {
 		return ids::parse(val, targets, tables).map(Value::RecordId);
 	}
-	if let Some(inner) = element(&simple)
-		&& linked_tables(inner).is_some()
-	{
-		let values = list_items(val)
-			.iter()
-			.map(|item| input_value(item, inner, tables))
-			.collect::<Result<Vec<_>, _>>()?;
-		return if matches!(simple, Kind::Set(..)) {
-			Ok(Value::Set(SurSet::from(values)))
-		} else {
-			Ok(Value::from(values))
-		};
+	if let Some(inner) = element(&simple) {
+		if linked_tables(inner).is_some() {
+			let values = list_items(val)
+				.iter()
+				.map(|item| input_value(item, inner, tables))
+				.collect::<Result<Vec<_>, _>>()?;
+			return if matches!(simple, Kind::Set(..)) {
+				Ok(Value::Set(SurSet::from(values)))
+			} else {
+				Ok(Value::from(values))
+			};
+		}
+		if !matches!(val, GraphqlValue::List(_)) {
+			return graphql_to_sql_kind(&GraphqlValue::List(vec![val.clone()]), kind.clone());
+		}
 	}
 	graphql_to_sql_kind(val, kind.clone())
 }
