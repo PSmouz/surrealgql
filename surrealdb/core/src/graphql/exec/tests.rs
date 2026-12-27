@@ -696,6 +696,74 @@ async fn an_error_in_an_event_has_a_path_and_does_not_end_the_subscription() {
 	}
 }
 
+/// The library asks an object for its fields also when there is none.
+#[tokio::test]
+async fn a_record_that_was_deleted_is_null_and_no_error() {
+	let database = Database::new().await;
+	for (query, key) in [
+		("subscription { house { name must_have { name } } }", "house"),
+		("subscription { it: house { name } }", "it"),
+		("subscription { house { ...House } } fragment House on House { name }", "house"),
+		(
+			"subscription { ...Root } fragment Root on Subscription { it: house { ...House } }
+			 fragment House on House { ... on Node { id } name must_have { ... { name } } }",
+			"it",
+		),
+	] {
+		let before = "UPSERT house:3 SET name = 'Three', must_have = city:bonn;
+			UPDATE house:1 SET name = 'One'";
+		database.execute(before).await;
+		let router = Arc::new(NotificationRouter::new(16));
+		let dispatching = dispatch(&database, &router);
+		let api = database.api(owner()).await.with_notifications(Arc::clone(&router));
+		let operation = api.prepare(request(query, json!({}))).await.expect("a subscription");
+		let mut events = operation.respond_in_parts();
+		let changes = async {
+			let changes = "DELETE house:3; UPDATE house:1 SET name = 'Uno';
+				DELETE house:none; CREATE house:3 SET name = 'Tre', must_have = city:bonn";
+			database.execute(changes).await;
+		};
+		let event = first(&mut events, &router, changes).await;
+		assert_eq!(event, json!({ "data": { key: null } }), "{query}");
+		// The same field has a record in the next event.
+		for name in ["Uno", "Tre"] {
+			let event = next(&mut events).await;
+			assert!(event.get("errors").is_none(), "{query}: {event:#}");
+			assert_eq!(event["data"][key]["name"], name, "{query}");
+		}
+		dispatching.abort();
+	}
+}
+
+#[tokio::test]
+async fn a_deferred_fragment_is_not_sent_for_a_record_that_was_deleted() {
+	let database = Database::new().await;
+	let router = Arc::new(NotificationRouter::new(16));
+	let dispatching = dispatch(&database, &router);
+	let api = database.api(owner()).await.with_notifications(Arc::clone(&router));
+	let query = r#"
+		subscription Houses { house { name ...City @defer(label: "Houses$defer$City") } }
+		fragment City on House { city { name } }
+	"#;
+	let operation = api.prepare(request(query, json!({}))).await.expect("a subscription");
+	let mut events = operation.respond_in_parts();
+	let changes = async {
+		database.execute("DELETE house:2; UPDATE house:1 SET name = 'Uno'").await;
+	};
+	let deleted = first(&mut events, &router, changes).await;
+	let extensions = json!({ "is_final": false });
+	assert_eq!(
+		deleted,
+		json!({ "data": { "house": null }, "hasNext": false, "extensions": extensions })
+	);
+	let updated = next(&mut events).await;
+	assert_eq!(updated["data"], json!({ "house": { "name": "Uno" } }));
+	assert_eq!(updated["hasNext"], true);
+	let deferred = next(&mut events).await;
+	assert_eq!(deferred["data"], json!({ "city": { "name": "Berlin" } }), "{deferred:#}");
+	dispatching.abort();
+}
+
 #[tokio::test]
 async fn a_subscription_takes_the_filters_of_a_list() {
 	let database = Database::new().await;

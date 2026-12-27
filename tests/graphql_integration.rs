@@ -9253,6 +9253,73 @@ mod graphql_integration {
 		Ok(())
 	}
 
+	/// A record that is gone is `null` for a subscription that shows only the record. An error
+	/// would be the end of the subscription for some clients.
+	#[test(tokio::test)]
+	async fn subscriptions_send_null_for_a_deletion() -> Result<(), Box<dyn std::error::Error>> {
+		let (addr, _server) = common::start_server_without_auth().await.unwrap();
+		let database = Ulid::new().to_string();
+		let headers = [("surreal-ns", database.clone()), ("surreal-db", database)];
+		let sql = async |body: &'static str| -> Result<(), Box<dyn std::error::Error>> {
+			let mut req = Client::new().post(format!("http://{addr}/sql")).body(body);
+			for (name, value) in &headers {
+				req = req.header(*name, value);
+			}
+			let res = req.header(header::ACCEPT, "application/json").send().await?;
+			let results: Vec<serde_json::Value> = res.json().await?;
+			assert!(results.iter().all(|result| result["status"] == "OK"), "{results:?}");
+			Ok(())
+		};
+		sql("DEFINE CONFIG GRAPHQL AUTO;
+			DEFINE TABLE foo SCHEMAFULL;
+			DEFINE FIELD val ON foo TYPE int;
+			CREATE foo:1 SET val = 1;")
+		.await?;
+
+		let subscriptions = [
+			("plain", "foo", "subscription { foo { id val } }"),
+			("alias", "gone", "subscription { gone: foo { val } }"),
+			("fragment", "foo", "subscription { foo { ...Foo } } fragment Foo on Foo { id val }"),
+			(
+				"both",
+				"it",
+				"subscription { ...Root }
+				 fragment Root on Subscription { it: foo { ... on Node { id } ...Foo } }
+				 fragment Foo on Foo { val }",
+			),
+		];
+		let mut ws = open_socket(&addr, &headers).await?;
+		for (id, _, query) in subscriptions {
+			let message = json!({ "id": id, "type": "subscribe", "payload": { "query": query } });
+			ws.send(Message::Text(message.to_string().into())).await?;
+		}
+		// Allow the server to register the live queries.
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		sql("DELETE foo:1").await?;
+		sql("CREATE foo:2 SET val = 2").await?;
+
+		let mut events = std::collections::HashMap::<String, Vec<serde_json::Value>>::new();
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while events.values().map(Vec::len).sum::<usize>() < 2 * subscriptions.len() {
+				let Some(Ok(Message::Text(text))) = ws.next().await else {
+					panic!("the socket closed after {events:?}");
+				};
+				let mut message: serde_json::Value = serde_json::from_str(&text).unwrap();
+				assert_eq!(message["type"], "next", "{message}");
+				let id = message["id"].as_str().unwrap().to_owned();
+				events.entry(id).or_default().push(message["payload"].take());
+			}
+		})
+		.await?;
+		for (id, key, _) in subscriptions {
+			let events = &events[id];
+			assert_eq!(events[0], json!({ "data": { key: null } }), "{id}");
+			assert_eq!(events[1]["data"][key]["val"], 2, "{id}: {}", events[1]);
+			assert!(events[1].get("errors").is_none(), "{id}: {}", events[1]);
+		}
+		Ok(())
+	}
+
 	/// A few kilobytes of brackets must not take the server from everybody else, whichever way
 	/// they come.
 	#[test(tokio::test)]

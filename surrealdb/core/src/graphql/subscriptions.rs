@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::answers::{Answer, Kept, LaterPart, arguments, expect_parent, known_field};
 use super::columns::table_label;
 use super::error::{GraphqlError, internal_error, resolver_error};
+use super::field_errors::Gone;
 use super::registry::{Registry, Table, Tables};
 use super::tables::{
 	CachedRecord, ExposedTable, Roots, binary, columns_only, join, parse_filter_arg, table_of,
@@ -356,8 +357,12 @@ fn live_field(
 					}
 				}
 			});
+			let gone = ctx.data_opt::<Arc<Gone>>().cloned();
 			let events = changes.map(move |change| {
 				let answer = change.map(show)?;
+				if let Some(gone) = &gone {
+					gone.note(&key, answer.is_none());
+				}
 				if let Some(kept) = &kept {
 					kept.start_over(&key, answer.clone());
 				}

@@ -11,15 +11,19 @@
 //! `@throwOnFieldError` and `@catch` of Relay work with the null and the path alone.
 //!
 //! The extension sees every field, so it is also where [the directives](super::directives) of the
-//! schema get in.
+//! schema get in, and where a subscription says that a record is [gone](Gone).
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_graphql::async_trait::async_trait;
 use async_graphql::extensions::{
 	Extension, ExtensionContext, ExtensionFactory, NextExecute, NextResolve, ResolveInfo,
 };
-use async_graphql::{PathSegment, Response, ServerError, ServerResult, Value as GraphqlValue};
+use async_graphql::{
+	PathSegment, QueryPathNode, QueryPathSegment, Response, ServerError, ServerResult,
+	Value as GraphqlValue,
+};
 
 use super::answers::path_of;
 use super::directives::Introspection;
@@ -50,6 +54,36 @@ impl Collector {
 		errors.sort_by_cached_key(|error| error.path.iter().map(place).collect::<Vec<_>>());
 		errors.dedup_by(|a, b| a.path == b.path && a.message == b.message);
 		errors
+	}
+}
+
+/// The root fields of a subscription that have no record in the present event, because it was
+/// deleted.
+///
+/// `async_graphql` has no null for an event. It asks what is not there for its fields, and answers
+/// with an object in which they are all null. So the resolvers say it here, and it is in the data
+/// of a request for a subscription.
+#[derive(Default)]
+pub(crate) struct Gone(Mutex<HashSet<String>>);
+
+impl Gone {
+	/// Note whether the next event of the field `name`, as the response calls it, has no record.
+	pub(crate) fn note(&self, name: &str, is_gone: bool) {
+		let mut names = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		if is_gone {
+			names.insert(name.to_owned());
+		} else {
+			names.remove(name);
+		}
+	}
+
+	/// Whether the field at `node` is such a root field.
+	fn is_at(&self, node: &QueryPathNode<'_>) -> bool {
+		let QueryPathSegment::Name(name) = node.segment else {
+			return false;
+		};
+		let names = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		node.parent.is_none() && names.contains(name)
 	}
 }
 
@@ -86,6 +120,9 @@ impl Extension for Collector {
 		next: NextResolve<'_>,
 	) -> ServerResult<Option<GraphqlValue>> {
 		let node = info.path_node;
+		if ctx.data_opt::<Arc<Gone>>().is_some_and(|gone| gone.is_at(node)) {
+			return Ok(None);
+		}
 		let introspection = if Introspection::is_about_directives(info.parent_type, info.name) {
 			ctx.data_opt::<Introspection>()
 		} else {

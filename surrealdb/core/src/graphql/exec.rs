@@ -26,7 +26,7 @@ use serde_json::Value as JsonValue;
 use super::answers::{Kept, LaterPart};
 use super::defer::{Asked, Deferred, Labels};
 use super::directives::Introspection;
-use super::field_errors::Collector;
+use super::field_errors::{Collector, Gone};
 use super::{GraphqlError, NotificationRouter, defer, documents, persisted};
 use crate::dbs::Session;
 use crate::kvs::Datastore;
@@ -203,7 +203,7 @@ impl Operation {
 		}
 		let responses = if is_subscription {
 			let errors = Arc::new(Collector::default());
-			let request = request.data(Arc::clone(&errors));
+			let request = request.data(Arc::clone(&errors)).data(Arc::<Gone>::default());
 			let events = operation.api.schema.execute_stream(request);
 			events
 				.map(move |mut event| {
