@@ -470,6 +470,30 @@ async fn an_error_in_a_deferred_part_says_where_it_is_from_there() {
 	assert_eq!(answer["errors"][1]["path"], json!(["houses", 1, "must_have"]));
 }
 
+/// Two fragments may ask for the same field. It is asked once, and says once what is wrong.
+#[tokio::test]
+async fn a_field_that_fails_says_so_once_wherever_it_is_asked_for() {
+	let database = Database::new().await;
+	database.execute("UPDATE house:1 SET must_have = city:gone").await;
+	let api = database.api(owner()).await;
+	let query = r#"
+		query Page { house(id: "house:1") { ...A ...B ...Later @defer(label: "Page$defer$Later") } }
+		fragment A on House { must_have { name } }
+		fragment B on House { must_have { id } }
+		fragment Later on House { name must_have { name } }
+	"#;
+	let parts = parts(&api, query, json!({})).await;
+	assert_eq!(parts.len(), 2, "{parts:#?}");
+	assert_eq!(parts[0]["data"], json!({ "house": { "must_have": null } }));
+	assert_eq!(parts[1]["data"], json!({ "name": "One", "must_have": null }));
+	for (part, path) in parts.iter().zip([json!(["house", "must_have"]), json!(["must_have"])]) {
+		let errors = part["errors"].as_array().expect("errors");
+		assert_eq!(errors.len(), 1, "{part:#}");
+		assert_eq!(errors[0]["path"], path);
+		assert!(message(part).contains("`must_have` links to does not exist"), "{part:#}");
+	}
+}
+
 #[tokio::test]
 async fn a_mutation_with_a_deferred_part_runs_once() {
 	let database = Database::new().await;

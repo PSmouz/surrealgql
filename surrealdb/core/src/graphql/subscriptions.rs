@@ -316,7 +316,7 @@ fn live_field(
 				// A deferred part of an event. It is about the same change as the rest.
 				let event = kept.and_then(|kept| kept.get(&key));
 				let event = event.ok_or_else(|| internal_error("the event is not there"))?;
-				return Ok(stream::iter([Ok(value(event))]).boxed());
+				return Ok(stream::iter([event.map(value)]).boxed());
 			}
 
 			let ds = ctx.data::<Arc<Datastore>>()?;

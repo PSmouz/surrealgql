@@ -132,21 +132,15 @@ pub(crate) fn field(
 				return Ok(resolve(ctx).await?.map(Answer::into_field_value));
 			};
 			let path = key_of(ctx.path_node.as_ref());
-			if let Some(answer) = kept.get(&path) {
-				return Ok(answer.map(Answer::into_field_value));
+			if let Some(found) = kept.get(&path) {
+				return Ok(found?.map(Answer::into_field_value));
 			}
 			let writes = ctx.query_env.operation.node.ty != OperationType::Query;
 			if writes && !path.contains('.') && ctx.data_opt::<LaterPart>().is_some() {
 				return Err(internal_error("a deferred part must not run a mutation").into());
 			}
-			let found = resolve(ctx).await;
-			// A field that failed has nothing for a deferred part to start from.
-			let answer = if let Ok(answer) = &found {
-				answer.clone()
-			} else {
-				None
-			};
-			kept.put(path, answer);
+			let found = resolve(ctx).await.map_err(async_graphql::Error::from);
+			kept.put(path, found.clone());
 			Ok(found?.map(Answer::into_field_value))
 		})
 	})
@@ -205,22 +199,25 @@ fn segments<'a>(node: Option<&QueryPathNode<'a>>) -> Vec<QueryPathSegment<'a>> {
 	segments
 }
 
-/// The answers of a request with deferred parts, by where in the response they are.
+/// The answers of a request with deferred parts, by where in the response they are. A field that
+/// failed has its error for an answer, so it says the same wherever else it is selected.
 ///
 /// It is in the data of a request only when the request has such parts.
 #[derive(Default)]
-pub(crate) struct Kept(Mutex<HashMap<String, Option<Answer>>>);
+pub(crate) struct Kept(Mutex<HashMap<String, KeptAnswer>>);
+
+type KeptAnswer = Result<Option<Answer>, async_graphql::Error>;
 
 /// In the data of a request that runs a deferred part of another. What a mutation or the event of
 /// a subscription has at its root has happened then, and its answer is among those kept.
 pub(crate) struct LaterPart;
 
 impl Kept {
-	pub(crate) fn get(&self, path: &str) -> Option<Option<Answer>> {
+	pub(crate) fn get(&self, path: &str) -> Option<KeptAnswer> {
 		self.0.lock().unwrap_or_else(PoisonError::into_inner).get(path).cloned()
 	}
 
-	fn put(&self, path: String, answer: Option<Answer>) {
+	fn put(&self, path: String, answer: KeptAnswer) {
 		self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(path, answer);
 	}
 
@@ -228,6 +225,6 @@ impl Kept {
 	pub(crate) fn start_over(&self, name: &str, answer: Option<Answer>) {
 		let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
 		kept.retain(|path, _| path.split('.').next() != Some(name));
-		kept.insert(name.to_owned(), answer);
+		kept.insert(name.to_owned(), Ok(answer));
 	}
 }
