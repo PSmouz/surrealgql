@@ -87,6 +87,7 @@ impl Api {
 
 	async fn read(&self, mut request: Request) -> ServerResult<Operation> {
 		persisted::resolve(&self.datastore, &self.session, &mut request).await?;
+		documents::check_brackets(&request.query)?;
 		let mut document = parse_query(&request.query)?;
 		documents::check_size(&document)?;
 

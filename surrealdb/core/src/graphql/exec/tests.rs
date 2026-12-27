@@ -849,6 +849,131 @@ async fn a_short_text_cannot_stand_for_endless_work() {
 	assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+/// The parser calls itself for every bracket that is open. When it runs out of stack, nothing
+/// survives.
+#[tokio::test]
+async fn a_text_with_too_many_open_brackets_is_refused_before_it_is_read() {
+	let database = Database::new().await;
+	database.execute(PERSISTED).await;
+	let api = database.api(owner()).await;
+	for times in [129, 100_000] {
+		let nested = |open: &str, close: &str| open.repeat(times) + &close.repeat(times);
+		let (list, open) = (nested("[", "]"), "[".repeat(times));
+		for query in [
+			format!("{{ houses(filter: {{ name: {{ in: {list} }} }}) {{ id }} }}"),
+			format!("{{ houses(filter: {}) {{ id }} }}", nested("{ not: ", "}")),
+			format!("{{ houses(filter: {}) {{ id }} }}", nested("{ and: [", "] }")),
+			format!("{{ __typename @skip(if: {list}) }}"),
+			format!("query Page($list: Boolean = {list}) {{ __typename @skip(if: $list) }}"),
+			format!(
+				"query Page($list: {}) {{ __typename }}",
+				nested("[", "]").replace("[]", "[Int]")
+			),
+			format!("mutation {{ createHouse(data: {}) {{ id }} }}", nested("{ city: ", "}")),
+			nested("{ house", "}"),
+			nested("{ ... ", "}"),
+			nested("(", ")"),
+			// None of them is closed.
+			open.clone(),
+			format!("{{ houses(filter: {}", "{ not: ".repeat(times)),
+			// What stands in front of them is no string, or one that is over.
+			format!("{{ houses(limit: \"\"\" \"a\", start: {open}"),
+			format!("{{ houses(limit: \"a\n\", start: {open}"),
+			format!("{{ houses(limit: \"\\\\\", start: {open}"),
+			format!("{{ houses(limit: \"\"\"\\\\\"\"\", start: {open}"),
+			format!("{{ houses(limit: \"\", start: {open} \""),
+			format!("{{ houses(limit: \"# {open} \", start: {open}"),
+			format!("{{ # \"\r houses(limit: {open} \""),
+		] {
+			let answer = answer(&api, &query, json!({})).await;
+			let start: String = query.chars().take(60).collect();
+			assert_eq!(message(&answer), "The operation is nested too deeply", "{times}: {start}");
+			assert_eq!(answer["data"], json!(null), "{times}: {start}");
+		}
+
+		// Whoever may write the text of a persisted query cannot end the server with it either.
+		let text = format!("{{ houses(filter: {}) {{ id }} }}", nested("{ not: ", "}"));
+		database.execute(&format!("UPSERT graphql_query:deep SET text = '{text}'")).await;
+		let answer = send(&api, json!({ "id": "deep" })).await;
+		assert_eq!(message(&answer), "The operation is nested too deeply");
+	}
+}
+
+/// What is nested in the variables, and in the texts that name records and values, has an end as
+/// well.
+#[tokio::test]
+async fn deeply_nested_values_do_not_end_the_server() {
+	let api = Database::new().await.api(owner()).await;
+	let nested = |open: &str, inner: &str, close: &str| {
+		open.repeat(100_000) + inner + &close.repeat(100_000)
+	};
+	let body = format!(
+		r#"{{ "query": "{{ __typename }}", "variables": {{ "filter": {} }} }}"#,
+		nested(r#"{ "not": "#, "{}", "}")
+	);
+	assert!(read_body(body.as_bytes()).is_err());
+
+	let query = "query Page($id: ID!, $after: String) {
+		house(id: $id) { name }
+		node(id: $id) { id }
+		housesConnection(after: $after) { totalCount }
+	}";
+	for text in [nested("[", "", "]"), nested("{ a: ", "1", "}"), nested("(", "1", ")")] {
+		use base64::Engine;
+		let cursor = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&text);
+		for id in [text.clone(), format!("house:{text}")] {
+			let answer = answer(&api, query, json!({ "id": id, "after": cursor })).await;
+			assert_eq!(answer["data"]["house"], json!(null));
+			assert_eq!(answer["data"]["node"], json!(null));
+			assert_eq!(answer["data"]["housesConnection"], json!(null));
+		}
+	}
+
+	// The deepest filter both can bring.
+	let filter =
+		|times: usize, inner: JsonValue| (0..times).fold(inner, |inner, _| json!({ "not": inner }));
+	let variables = json!({ "filter": filter(120, json!({ "name": { "eq": "One" } })) });
+	let query = format!(
+		"query Page($filter: HouseFilterInput) {{ houses(filter: {}$filter{}) {{ name }} }}",
+		"{ not: ".repeat(120),
+		"}".repeat(120)
+	);
+	let answer = answer(&api, &query, variables).await;
+	assert!(message(&answer).contains("excessive computation depth"), "{answer:#}");
+}
+
+/// Only brackets that are open at the same time count, and none of those that are text.
+#[tokio::test]
+async fn a_long_text_with_few_open_brackets_is_read() {
+	let api = Database::new().await.api(owner()).await;
+	let brackets = "[{(".repeat(1000);
+	let names = r#""One", "#.repeat(50_000);
+	let more: String =
+		(0..300).map(|index| format!("f{index}: house(id: 1) {{ name }} ")).collect();
+	let nested = "{ not: ".repeat(100) + r#"{ name: { eq: "One" } }"# + &"}".repeat(100);
+	for query in [
+		format!("{{ houses(filter: {{ name: {{ in: [{names}] }} }}) {{ name }} }}"),
+		format!("{{ houses(limit: 1) {{ name }} {more} }}"),
+		format!("{{ houses(filter: {nested}) {{ name }} }}"),
+		format!("{{ # \" {brackets}\n houses(limit: 1) {{ name }} # {brackets} \r }}"),
+		format!(
+			r#"{{ houses(filter: {{ not: {{ name: {{ in: ["Two", "{brackets}"] }} }} }}) {{ name }} }}"#
+		),
+		format!(
+			r#"{{ houses(filter: {{ not: {{ name: {{ in: ["Two", "\\\" # {brackets} \u005b \\"] }} }} }}) {{ name }} }}"#
+		),
+		format!(
+			r#"{{ houses(filter: {{ not: {{ name: {{ in: ["Two", """ " \""" {brackets}
+				# \""" , """, "", """"""] }} }} }}) {{ name }} }}"#
+		),
+	] {
+		let answer = answer(&api, &query, json!({})).await;
+		let start: String = query.chars().take(60).collect();
+		assert!(answer.get("errors").is_none(), "{start}: {:#}", answer["errors"]);
+		assert_eq!(answer["data"]["houses"], json!([{ "name": "One" }]), "{start}");
+	}
+}
+
 /// A long chain of conditions overflows the stack of the engine, which nothing survives. A filter
 /// comes in a variable, so a persisted query is no protection from one.
 #[tokio::test]

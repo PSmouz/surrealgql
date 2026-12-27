@@ -28,11 +28,84 @@ const MAX_SELECTIONS: usize = 100_000;
 /// How deep the selections of a document are nested at most, those in fragments included.
 pub(super) const MAX_NESTING: usize = 64;
 
+/// How many brackets of a document are open at the same time at most. Selections need one for each
+/// level, and as many are left for the lists and objects in an argument.
+const MAX_OPEN_BRACKETS: usize = 2 * MAX_NESTING;
+
+const TOO_DEEP: &str = "The operation is nested too deeply";
+
 /// The field that shows that an object is there. No client gets to see it.
 pub(super) const WITNESS: &str = "__witness";
 
 /// The field with the name of the type of an object, which every object has.
 const TYPE_NAME: &str = "__typename";
+
+/// Refuse a text in which too many brackets are open at the same time.
+///
+/// It comes before the parser, which calls itself for every list and object inside another one. A
+/// few thousand of them overflow the stack, and that ends the server.
+///
+/// Brackets in strings and comments are only text. After a string without an end nothing is
+/// certain, so every bracket counts from there on. The parser does not accept such a document.
+pub(super) fn check_brackets(text: &str) -> ServerResult<()> {
+	let mut open = 0_usize;
+	let mut is_certain = true;
+	let mut has_block_end = true;
+	let mut rest = text.as_bytes();
+	while let Some((byte, after)) = rest.split_first() {
+		rest = after;
+		match byte {
+			b'{' | b'[' | b'(' => {
+				open += 1;
+				if open > MAX_OPEN_BRACKETS {
+					return Err(ServerError::new(TOO_DEEP, None));
+				}
+			}
+			b'}' | b']' | b')' => open = open.saturating_sub(1),
+			b'#' if is_certain => {
+				let end = after.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+				rest = end.map_or(&[], |end| &after[end..]);
+			}
+			b'"' if is_certain => {
+				let mut block = None;
+				if has_block_end && let Some(content) = after.strip_prefix(b"\"\"") {
+					block = after_block_string(content);
+					// When there is none from here on, there is none further on either.
+					has_block_end = block.is_some();
+				}
+				// Without an end, the three quotes are an empty string and the start of another.
+				match block.or_else(|| after_string(after)) {
+					Some(after) => rest = after,
+					None => is_certain = false,
+				}
+			}
+			_ => {}
+		}
+	}
+	Ok(())
+}
+
+/// What comes after a string whose content starts with `text`. `None` when it has no end.
+fn after_string(mut text: &[u8]) -> Option<&[u8]> {
+	loop {
+		text = match text {
+			[b'"', after @ ..] => return Some(after),
+			[] | [b'\n' | b'\r', ..] => return None,
+			[b'\\', b'"' | b'\\', after @ ..] | [_, after @ ..] => after,
+		};
+	}
+}
+
+/// The same for a string between three quotes, where only three quotes can be escaped.
+fn after_block_string(mut text: &[u8]) -> Option<&[u8]> {
+	loop {
+		text = match text {
+			[b'"', b'"', b'"', after @ ..] => return Some(after),
+			[] => return None,
+			[b'\\', b'"', b'"', b'"', after @ ..] | [_, after @ ..] => after,
+		};
+	}
+}
 
 /// Refuse a document that says too much.
 ///
@@ -44,7 +117,7 @@ pub(super) fn check_size(document: &ExecutableDocument) -> ServerResult<()> {
 	let mut sets: Vec<_> = operations.map(|(_, it)| (&it.node.selection_set, 1)).collect();
 	while let Some((set, nesting)) = sets.pop() {
 		if nesting > MAX_NESTING {
-			return Err(ServerError::new("The operation is nested too deeply", Some(set.pos)));
+			return Err(ServerError::new(TOO_DEEP, Some(set.pos)));
 		}
 		left = left.checked_sub(set.node.items.len()).ok_or_else(|| too_long(set))?;
 		let content = set.node.items.iter().filter_map(|selection| match &selection.node {

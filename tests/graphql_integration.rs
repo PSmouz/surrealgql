@@ -9253,6 +9253,86 @@ mod graphql_integration {
 		Ok(())
 	}
 
+	/// A few kilobytes of brackets must not take the server from everybody else, whichever way
+	/// they come.
+	#[test(tokio::test)]
+	async fn a_deeply_nested_request_does_not_end_the_server()
+	-> Result<(), Box<dyn std::error::Error>> {
+		let (addr, _server) = common::start_server(StartServerArguments {
+			args: "--allow-guests".to_string(),
+			..Default::default()
+		})
+		.await
+		.unwrap();
+		let database = Ulid::new().to_string();
+		let headers = [("surreal-ns", database.clone()), ("surreal-db", database.clone())];
+		let post = async |path: &str,
+		                  is_owner: bool,
+		                  body: String|
+		       -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+			let mut req = Client::new().post(format!("http://{addr}/{path}")).body(body);
+			for (name, value) in &headers {
+				req = req.header(*name, value);
+			}
+			if is_owner {
+				req = req.basic_auth(USER, Some(PASS));
+			}
+			Ok(req.header(header::ACCEPT, "application/json").send().await?.json().await?)
+		};
+		// Enough for the stack to overflow where nothing stops it. With many more, the grammar
+		// gives up before that.
+		let nested = format!("{}{{}}{}", "{not:".repeat(4_000), "}".repeat(4_000));
+		let query = format!("{{ things(filter: {nested}) {{ id }} }}");
+		let schema = format!(
+			"DEFINE CONFIG GRAPHQL AUTO;
+			 DEFINE TABLE thing SCHEMAFULL PERMISSIONS FOR select FULL;
+			 DEFINE FIELD name ON thing TYPE string;
+			 DEFINE TABLE graphql_query SCHEMAFULL PERMISSIONS NONE;
+			 DEFINE FIELD text ON graphql_query TYPE string;
+			 CREATE graphql_query:deep SET text = '{query}';"
+		);
+		let results = post("sql", true, schema).await?;
+		let results = results.as_array().expect("a list of results");
+		assert!(results.iter().all(|result| result["status"] == "OK"), "{results:?}");
+
+		let too_deep = "The operation is nested too deeply";
+		let message = |answer: &serde_json::Value| answer["errors"][0]["message"].to_string();
+		let text = json!({ "query": query });
+		let persisted = json!({ "documentId": "deep" });
+		for body in [&text, &persisted] {
+			let answer = post("graphql", false, body.to_string()).await?;
+			assert!(message(&answer).contains(too_deep), "{answer}");
+		}
+		let deep_value = nested.replace("not", "\"not\"");
+		let body = format!(
+			r#"{{ "query": "query Q($f: ThingFilterInput) {{ things(filter: $f) {{ id }} }}",
+				"variables": {{ "f": {deep_value} }} }}"#
+		);
+		let answer = post("graphql", false, body.clone()).await?;
+		assert!(message(&answer).contains("Invalid GraphQL request"), "{answer}");
+
+		let mut ws = open_socket(&addr, &headers).await?;
+		for (id, body) in [("1", text), ("2", persisted)] {
+			let answers = ask_socket(&mut ws, id, body).await?;
+			assert!(answers.len() == 1 && message(&answers[0].1).contains(too_deep), "{answers:?}");
+		}
+		// What is no message ends the connection, and only that.
+		let deep_message = format!(r#"{{ "id": "3", "type": "subscribe", "payload": {body} }}"#);
+		ws.send(Message::Text(deep_message.into())).await?;
+		while let Some(Ok(frame)) = ws.next().await {
+			assert!(!matches!(frame, Message::Text(_)), "{frame}");
+		}
+
+		let mut socket = Socket::connect(&addr, Some(Format::Json), Format::Json).await?;
+		socket.send_message_use(Some(&database), Some(&database)).await?;
+		let answer = socket.send_request("graphql", json!([query])).await?;
+		assert!(message(&answer["result"]).contains(too_deep), "{answer}");
+
+		let answer = post("graphql", false, json!({ "query": "{ things { id } }" }).to_string());
+		assert_eq!(answer.await?, json!({ "data": { "things": [] } }));
+		Ok(())
+	}
+
 	/// What is no request gets an error every GraphQL client can read.
 	#[test(tokio::test)]
 	async fn bodies_that_are_no_request() -> Result<(), Box<dyn std::error::Error>> {
