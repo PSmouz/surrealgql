@@ -11,7 +11,7 @@ value = "{ person: { likes: [{ out: { title: 'Hello world' }, rating: 5 }, { out
 query {
 	person(id: "alice") {
 		name
-		likes(order: {desc: rating}) {
+		likes(order: {desc: RATING}) {
 			rating
 			out {
 				title

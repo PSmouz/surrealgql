@@ -15,28 +15,33 @@
 //!   GraphQL output values.
 //! - **Geometry support** -- registers GeoJSON-compatible output and input types for all geometry
 //!   variants.
-//! - **Custom scalars** -- registers scalars like `uuid`, `decimal`, `datetime`, `duration`,
-//!   `bytes`, `object`, `any`, `JSON`, and `null`.
+//! - **Custom scalars** -- registers scalars like `UUID`, `Decimal`, `DateTime`, `Duration`,
+//!   `Bytes`, `Object`, `Any`, `JSON`, and `Null`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_graphql::dynamic::indexmap::IndexMap;
 use async_graphql::dynamic::{
-	Enum, Field, FieldFuture, FieldValue, InputObject, InputValue, Interface, InterfaceField,
-	Object, Scalar, Schema, Type, TypeRef, Union,
+	Enum, Field, InputObject, InputValue, Interface, InterfaceField, Object, Scalar, Schema,
+	Subscription, Type, TypeRef, Union,
 };
 use async_graphql::{Name, Value as GraphqlValue};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde_json::Number;
 use surrealdb_kvs::TransactionType;
+use surrealdb_strand::Strand;
 use surrealdb_types::ToSql;
 
+use super::answers::{Answer, expect_parent, known_field};
 use super::auth::add_auth_mutations;
 use super::error::{GraphqlError, resolver_error};
 #[cfg(debug_assertions)]
 use super::ext::ValidatorExt;
+use super::kinds::{enum_literals, literal_to_base_kind, simplify};
+use super::registry::{Registry, Tables};
+use super::{ids, naming};
 use crate::catalog::providers::{AuthorisationProvider, DatabaseProvider, TableProvider};
 use crate::catalog::{
 	DatabaseId, FieldDefinition, GraphQLConfig, GraphQLFunctionsConfig, GraphQLIntrospectionConfig,
@@ -49,8 +54,10 @@ use crate::graphql::error::{internal_error, schema_error, type_error};
 use crate::graphql::functions::process_fns;
 use crate::graphql::mutations::process_mutations;
 use crate::graphql::relations::collect_relations;
-use crate::graphql::subscriptions::process_subscriptions;
-use crate::graphql::tables::{process_tbs, register_filter_helper_types};
+use crate::graphql::subscriptions::{change_action_type, process_subscriptions};
+use crate::graphql::tables::{
+	Roots, add_generic_record_field, process_tbs, register_filter_helper_types,
+};
 use crate::kvs::{Datastore, Transaction};
 use crate::val::{
 	Array as SurArray, Geometry as SurGeometry, Number as SurNumber, Object as SurObject,
@@ -58,19 +65,17 @@ use crate::val::{
 	Value as SurValue,
 };
 
+/// The interface of everything that has an id of its own.
+pub(crate) const NODE_INTERFACE: &str = "Node";
+
 /// Default maximum query nesting depth when `DEFINE CONFIG GRAPHQL` leaves `DEPTH` unset.
 pub(crate) const DEFAULT_DEPTH_LIMIT: usize = 16;
 
 /// Default maximum query complexity when `DEFINE CONFIG GRAPHQL` leaves `COMPLEXITY` unset.
 pub(crate) const DEFAULT_COMPLEXITY_LIMIT: usize = 1000;
 
-/// Set of table names exposed by the generated GraphQL schema, stored in schema data
-/// so runtime resolvers can refuse to dereference or return records from unexposed tables.
-#[derive(Clone)]
-pub(crate) struct ExposedTables(pub(crate) Arc<HashSet<TableName>>);
-
-/// Rewrites `Kind::Record(tables)` variants so that only tables present in
-/// `exposed_tables` are retained as concrete GraphQL table types.
+/// Rewrites `Kind::Record(tables)` variants so that only the tables the schema shows are retained
+/// as concrete GraphQL table types.
 ///
 /// When any referenced table is excluded from the GraphQL schema, the record
 /// kind becomes nullable (wrapping in `Kind::Either` with `Kind::None`) so runtime
@@ -78,15 +83,12 @@ pub(crate) struct ExposedTables(pub(crate) Arc<HashSet<TableName>>);
 /// widens to `Kind::Record(vec![])` when all target tables are excluded rather
 /// than referencing an unregistered GraphQL object type.
 #[allow(clippy::wildcard_enum_match_arm)]
-pub(crate) fn sanitize_kind_for_exposed_tables(
-	kind: Kind,
-	exposed_tables: &HashSet<TableName>,
-) -> Kind {
+pub(crate) fn sanitize_kind_for_exposed_tables(kind: Kind, registry: &Registry) -> Kind {
 	match kind {
 		Kind::Record(mut tables) => {
 			if !tables.is_empty() {
 				let prev_len = tables.len();
-				tables.retain(|t| exposed_tables.contains(t));
+				tables.retain(|t| registry.table_type(t).is_some());
 				if tables.len() < prev_len {
 					return Kind::Either(vec![Kind::None, Kind::Record(tables)]);
 				}
@@ -94,15 +96,15 @@ pub(crate) fn sanitize_kind_for_exposed_tables(
 			Kind::Record(tables)
 		}
 		Kind::Array(inner, len) => {
-			Kind::Array(Box::new(sanitize_kind_for_exposed_tables(*inner, exposed_tables)), len)
+			Kind::Array(Box::new(sanitize_kind_for_exposed_tables(*inner, registry)), len)
 		}
 		Kind::Set(inner, len) => {
-			Kind::Set(Box::new(sanitize_kind_for_exposed_tables(*inner, exposed_tables)), len)
+			Kind::Set(Box::new(sanitize_kind_for_exposed_tables(*inner, registry)), len)
 		}
 		Kind::Either(kinds) => {
 			let mut out = Vec::with_capacity(kinds.len());
 			for k in kinds {
-				let sanitized = sanitize_kind_for_exposed_tables(k, exposed_tables);
+				let sanitized = sanitize_kind_for_exposed_tables(k, registry);
 				if let Kind::Either(inner) = sanitized {
 					for ik in inner {
 						if !out.contains(&ik) {
@@ -121,13 +123,12 @@ pub(crate) fn sanitize_kind_for_exposed_tables(
 
 /// Shared context for accessing table metadata during schema generation.
 ///
-/// Groups the transaction, namespace/database identifiers, and datastore
-/// reference that are threaded through `process_tbs` and `process_mutations`.
+/// Groups the transaction and the namespace/database identifiers that are
+/// threaded through `process_tbs`.
 pub(crate) struct SchemaContext<'a> {
 	pub tx: &'a Transaction,
 	pub ns: NamespaceId,
 	pub db: DatabaseId,
-	pub datastore: &'a Arc<Datastore>,
 	/// The kind a value of each type of the database has, by the type's name.
 	pub named_types: HashMap<String, Kind>,
 }
@@ -219,7 +220,7 @@ pub(crate) fn resolve_field_kinds(
 /// a dynamic `async_graphql::Schema` with:
 ///
 /// - A **Query** root containing list and get fields for each table, plus custom function fields
-///   and a generic `_get` field.
+///   and the generic `node` and `record` fields.
 /// - An optional **Mutation** root containing CRUD operations for each table and authentication
 ///   mutations (`signIn`, `signUp`).
 /// - All supporting types: table Object types, filter/order inputs, scalars, geometry types, enums,
@@ -227,6 +228,9 @@ pub(crate) fn resolve_field_kinds(
 ///
 /// The `graphql_config` controls which tables and functions are exposed, and
 /// sets depth/complexity limits and introspection behaviour.
+///
+/// A definition the API has no place for is not in the schema. What is missing, and why, is the
+/// description of the Query root, and a warning in the log.
 pub async fn generate_schema(
 	datastore: &Arc<Datastore>,
 	session: &Session,
@@ -298,9 +302,6 @@ pub async fn generate_schema(
 		}
 	};
 
-	let mut query = Object::new("Query");
-	let mut types: Vec<Type> = Vec::new();
-
 	trace!(ns, db, ?tbs, ?fns, "generating schema");
 
 	let has_tables = tbs.as_ref().is_some_and(|t| !t.is_empty());
@@ -324,49 +325,37 @@ pub async fn generate_schema(
 		tx: &tx,
 		ns: db_def.namespace_id,
 		db: db_def.database_id,
-		datastore,
 		named_types,
 	};
 
-	let mut mutation_obj: Option<Object> = None;
-	let mut subscription_obj = None;
-	let exposed_table_names: Arc<HashSet<TableName>> = Arc::new(
-		tbs.as_ref().map_or_else(HashSet::new, |tbs| tbs.iter().map(|t| t.name.clone()).collect()),
+	let mut registry = Registry::new();
+	register_scalars(&mut registry);
+	registry.push(change_action_type());
+	registry.push(
+		Interface::new(NODE_INTERFACE)
+			.field(InterfaceField::new("id", TypeRef::named_nn(TypeRef::ID)))
+			.description("An object with a globally unique identifier."),
 	);
-
-	match tbs {
-		Some(ref tbs) if !tbs.is_empty() => {
-			let mut table_fields: HashMap<TableName, Arc<[FieldDefinition]>> = HashMap::new();
-			query = process_tbs(
-				Arc::clone(tbs),
-				query,
-				&mut types,
-				&schema_ctx,
-				&relations,
-				&mut table_fields,
-			)
-			.await?;
-
-			// Generate mutations for all tables
-			mutation_obj = Some(process_mutations(Arc::clone(tbs), &mut types, &schema_ctx).await?);
-			subscription_obj = process_subscriptions(&tbs[..], &table_fields);
-		}
-		_ => {}
+	let mut helper_types = Vec::new();
+	register_geometry_types(&mut helper_types);
+	// Shared helper types for the advanced filter operators
+	// (`nearest`, `similarity`, `matches`, `call`) — see #7312.
+	register_filter_helper_types(&mut helper_types);
+	for ty in helper_types {
+		registry.push(ty);
 	}
 
-	// Generate auth mutations (signIn/signUp) from access definitions
-	{
-		let accesses = tx.all_db_accesses(db_def.namespace_id, db_def.database_id, None).await?;
-		if !accesses.is_empty() {
-			let mut auth_mutation = mutation_obj.take().unwrap_or_else(|| Object::new("Mutation"));
-			auth_mutation = add_auth_mutations(auth_mutation, &accesses, ns, db, datastore);
-			mutation_obj = Some(auth_mutation);
-		}
-	}
+	let mut roots = Roots::default();
+	let tables = match &tbs {
+		Some(tbs) => process_tbs(tbs, &relations, &schema_ctx, &mut registry, &mut roots).await?,
+		None => Vec::new(),
+	};
+	process_mutations(&tables, &mut registry, &mut roots);
+	process_subscriptions(&tables, &mut registry, &mut roots);
 
 	if let Some(fns) = fns {
 		// A function's argument and return kinds map through the types they name, as a field's do.
-		let fns: Arc<[crate::catalog::FunctionDefinition]> = fns
+		let fns: Vec<crate::catalog::FunctionDefinition> = fns
 			.iter()
 			.map(|fnd| {
 				let mut fnd = fnd.clone();
@@ -379,31 +368,56 @@ pub async fn generate_schema(
 				fnd
 			})
 			.collect();
-		query = process_fns(fns, query, &mut types, datastore, &exposed_table_names).await?;
+		process_fns(&fns, &mut registry, &mut roots);
+	}
+	if !tables.is_empty() {
+		add_generic_record_field(&mut registry, &mut roots);
 	}
 
-	// Register all geometry-related types (enum, object types, union, input types)
-	register_geometry_types(&mut types);
+	let report = registry.report();
+	if let Some(report) = &report {
+		warn!(ns, db, "The GraphQL schema is incomplete. {report}");
+	}
+	if roots.query.is_empty() {
+		return Err(schema_error(report.unwrap_or_else(|| {
+			"no items found in database: GraphQL requires at least one table or function".to_owned()
+		})));
+	}
 
-	// Register shared helper types for the advanced filter operators
-	// (`nearest`, `similarity`, `matches`, `call`) — see #7312.
-	register_filter_helper_types(&mut types);
-
+	let mut query = Object::new("Query");
+	if let Some(report) = report {
+		query = query.description(report);
+	}
+	for field in roots.query {
+		query = query.field(field);
+	}
 	trace!("current Query object for schema: {:?}", query);
 
-	let has_mutation = mutation_obj.is_some();
-	let mutation_name = if has_mutation {
-		Some("Mutation")
-	} else {
-		None
-	};
-	let subscription_name = if subscription_obj.is_some() {
-		Some("Subscription")
-	} else {
-		None
-	};
+	// Generate auth mutations (signIn/signUp) from access definitions
+	let accesses = tx.all_db_accesses(db_def.namespace_id, db_def.database_id, None).await?;
+	let has_auth = accesses.iter().any(|ac| ac.signin.is_some() || ac.signup.is_some());
+	let mutation = (has_auth || !roots.mutation.is_empty()).then(|| {
+		let mutation = roots
+			.mutation
+			.into_iter()
+			.fold(Object::new("Mutation"), |mutation, field| mutation.field(field));
+		add_auth_mutations(mutation, &accesses, ns, db, datastore)
+	});
+	let subscription = (!roots.subscription.is_empty()).then(|| {
+		roots
+			.subscription
+			.into_iter()
+			.fold(Subscription::new("Subscription"), |subscription, field| {
+				subscription.field(field)
+			})
+	});
 
-	let mut schema = Schema::build("Query", mutation_name, subscription_name).register(query);
+	let mut schema = Schema::build(
+		"Query",
+		mutation.as_ref().map(|_| "Mutation"),
+		subscription.as_ref().map(|_| "Subscription"),
+	)
+	.register(query);
 
 	// Apply depth and complexity limits from the GraphQL config, falling back
 	// to bounded defaults when unset.
@@ -413,129 +427,95 @@ pub async fn generate_schema(
 	schema = schema
 		.limit_depth(depth)
 		.limit_complexity(complexity)
-		.data(ExposedTables(exposed_table_names));
+		.data(Tables::new(tables.into_iter().map(|table| table.table)));
 	// Disable introspection when configured to do so
 	if matches!(graphql_config.introspection, GraphQLIntrospectionConfig::None) {
 		schema = schema.disable_introspection();
 	}
 
-	if let Some(mutation) = mutation_obj {
+	if let Some(mutation) = mutation {
 		schema = schema.register(mutation);
 	}
-	if let Some(subscription) = subscription_obj {
+	if let Some(subscription) = subscription {
 		schema = schema.register(subscription);
 	}
-	for ty in types {
+	for ty in registry.into_types() {
 		trace!("adding type: {ty:?}");
 		schema = schema.register(ty);
 	}
 
+	schema
+		.finish()
+		.map_err(|e| schema_error(format!("there was an error generating schema: {e:?}")))
+}
+
+/// The scalars the API adds to GraphQL's own.
+fn register_scalars(registry: &mut Registry) {
 	macro_rules! scalar_debug_validated {
-		($schema:ident, $name:expr_2021, $kind:expr_2021) => {
-			scalar_debug_validated!(
-				$schema,
-				$name,
-				$kind,
-				::std::option::Option::<&str>::None,
-				::std::option::Option::<&str>::None
-			)
+		($name:expr_2021, $kind:expr_2021) => {
+			scalar_debug_validated!($name, $kind, None::<&str>, None::<&str>)
 		};
-		($schema:ident, $name:expr_2021, $kind:expr_2021, $desc:literal) => {
-			scalar_debug_validated!(
-				$schema,
-				$name,
-				$kind,
-				std::option::Option::Some($desc),
-				std::option::Option::<&str>::None
-			)
+		($name:expr_2021, $kind:expr_2021, $desc:literal) => {
+			scalar_debug_validated!($name, $kind, Some($desc), None::<&str>)
 		};
-		($schema:ident, $name:expr_2021, $kind:expr_2021, $desc:literal, $url:literal) => {
-			scalar_debug_validated!(
-				$schema,
-				$name,
-				$kind,
-				std::option::Option::Some($desc),
-				Some($url)
-			)
+		($name:expr_2021, $kind:expr_2021, $desc:literal, $url:literal) => {
+			scalar_debug_validated!($name, $kind, Some($desc), Some($url))
 		};
-		($schema:ident, $name:expr_2021, $kind:expr_2021, $desc:expr_2021, $url:expr_2021) => {{
-			let new_type = Type::Scalar({
-				let mut tmp = Scalar::new($name);
-				if let Some(desc) = $desc {
-					tmp = tmp.description(desc);
-				}
-				if let Some(url) = $url {
-					tmp = tmp.specified_by_url(url);
-				}
-				#[cfg(debug_assertions)]
-				tmp.add_validator(|v| graphql_to_sql_kind(v, $kind).is_ok());
-				tmp
-			});
-			$schema = $schema.register(new_type);
+		($name:expr_2021, $kind:expr_2021, $desc:expr_2021, $url:expr_2021) => {{
+			let mut tmp = Scalar::new($name);
+			if let Some(desc) = $desc {
+				tmp = tmp.description(desc);
+			}
+			if let Some(url) = $url {
+				tmp = tmp.specified_by_url(url);
+			}
+			#[cfg(debug_assertions)]
+			tmp.add_validator(|v| graphql_to_sql_kind(v, $kind).is_ok());
+			registry.push(tmp);
 		}};
 	}
 
 	scalar_debug_validated!(
-		schema,
-		"uuid",
+		"UUID",
 		Kind::Uuid,
 		"String encoded UUID",
 		"https://datatracker.ietf.org/doc/html/rfc4122"
 	);
-
-	// `decimal` stands for both `decimal` and `bigdecimal`, so it admits the wider of the two;
+	// `Decimal` stands for both `decimal` and `bigdecimal`, so it admits the wider of the two;
 	// the field's own kind refuses a value too wide for a `decimal` when it is converted.
-	scalar_debug_validated!(schema, "decimal", Kind::BigDecimal);
-	scalar_debug_validated!(schema, "number", Kind::Number);
-	scalar_debug_validated!(schema, "u32", Kind::U32);
-	scalar_debug_validated!(schema, "u64", Kind::U64);
-	scalar_debug_validated!(schema, "null", Kind::Null);
-	scalar_debug_validated!(schema, "datetime", Kind::Datetime);
-	scalar_debug_validated!(schema, "duration", Kind::Duration);
-	scalar_debug_validated!(schema, "date", Kind::Date, "ISO 8601 calendar date, YYYY-MM-DD");
+	scalar_debug_validated!("Decimal", Kind::BigDecimal);
+	scalar_debug_validated!("Number", Kind::Number);
+	scalar_debug_validated!("U32", Kind::U32);
+	scalar_debug_validated!("U64", Kind::U64);
+	scalar_debug_validated!("Null", Kind::Null);
+	scalar_debug_validated!("DateTime", Kind::Datetime);
+	scalar_debug_validated!("Duration", Kind::Duration);
+	scalar_debug_validated!("Date", Kind::Date, "ISO 8601 calendar date, YYYY-MM-DD");
 	scalar_debug_validated!(
-		schema,
-		"time",
+		"Time",
 		Kind::Time,
 		"Time of day without a zone, HH:MM:SS[.fffffffff], from 00:00:00 to 24:00:00"
 	);
 	scalar_debug_validated!(
-		schema,
-		"timestamp",
+		"Timestamp",
 		Kind::Timestamp,
 		"Date and time without a zone, YYYY-MM-DDTHH:MM:SS[.fffffffff]"
 	);
 	scalar_debug_validated!(
-		schema,
-		"interval",
+		"Interval",
 		Kind::Interval,
 		"Calendar interval of months, days and microseconds, in ISO 8601 or PostgreSQL text"
 	);
-	scalar_debug_validated!(schema, "bytes", Kind::Bytes);
-	scalar_debug_validated!(schema, "object", Kind::Object);
-	scalar_debug_validated!(schema, "any", Kind::Any);
+	scalar_debug_validated!("Bytes", Kind::Bytes);
+	scalar_debug_validated!("Object", Kind::Object);
+	scalar_debug_validated!("Any", Kind::Any);
 
 	// JSON scalar: accepts arbitrary JSON values (including objects and arrays)
 	// as input arguments. Used for dynamic data like auth variables.
-	schema = schema.register(Type::Scalar(
+	registry.push(
 		Scalar::new("JSON")
 			.description("Arbitrary JSON value (object, array, string, number, or boolean)"),
-	));
-
-	let id_interface =
-		Interface::new("record").field(InterfaceField::new("id", TypeRef::named_nn(TypeRef::ID)));
-	schema = schema.register(id_interface);
-
-	let relation_interface = Interface::new("relation")
-		.field(InterfaceField::new("id", TypeRef::named_nn(TypeRef::ID)))
-		.field(InterfaceField::new("in", TypeRef::named_nn("record")))
-		.field(InterfaceField::new("out", TypeRef::named_nn("record")))
-		.implement("record");
-	schema = schema.register(relation_interface);
-
-	schema
-		.finish()
-		.map_err(|e| schema_error(format!("there was an error generating schema: {e:?}")))
+	);
 }
 
 /// Convert a SurrealDB runtime value to a GraphQL output value.
@@ -609,11 +589,15 @@ pub(crate) fn sql_value_to_graphql_value(v: SurValue) -> Result<GraphqlValue, Gr
 			use base64::Engine;
 			GraphqlValue::String(base64::engine::general_purpose::STANDARD.encode(b.into_inner()))
 		}
-		SurValue::RecordId(t) => GraphqlValue::String(record_id_to_raw(&t)),
+		SurValue::RecordId(t) => ids::to_graphql(&t),
+		SurValue::Set(s) => {
+			let items: Result<Vec<GraphqlValue>, GraphqlError> =
+				s.into_iter().map(sql_value_to_graphql_value).collect();
+			GraphqlValue::List(items?)
+		}
 		// Fallback: convert unhandled variants to their string representation
 		// rather than returning an error, to be resilient to new Value variants
-		v @ (SurValue::Set(_)
-		| SurValue::Table(_)
+		v @ (SurValue::Table(_)
 		| SurValue::File(_)
 		| SurValue::Regex(_)
 		| SurValue::Range(_)
@@ -622,146 +606,16 @@ pub(crate) fn sql_value_to_graphql_value(v: SurValue) -> Result<GraphqlValue, Gr
 	Ok(out)
 }
 
-/// Convert a SurrealDB runtime value to GraphQL, using field kind metadata when available.
-///
-/// For string-literal `Either` kinds, this emits a GraphQL enum token instead
-/// of a raw string so enum fields resolve correctly.
-pub(crate) fn sql_value_to_graphql_value_with_kind(
-	v: SurValue,
-	kind: Option<&Kind>,
-	enum_scope: Option<&str>,
-) -> Result<GraphqlValue, GraphqlError> {
-	if let SurValue::String(s) = &v
-		&& let Some(Kind::Either(ks)) = kind
-	{
-		for k in ks {
-			if let Kind::Literal(KindLiteral::String(lit)) = k
-				&& lit.as_str() == s.as_str()
-			{
-				return Ok(GraphqlValue::Enum(Name::new(literal_enum_item_name(enum_scope, lit))));
-			}
-		}
-	}
-	sql_value_to_graphql_value(v)
-}
-
-/// Formats a `RecordId` as a raw string without SQL-specific escaping.
-///
-/// Produces `table:key` where the key is the raw value (no backtick/angle-bracket
-/// escaping). This is the format GraphQL clients expect, e.g. `"person:alice"`,
-/// `"item:1"`.
-fn record_id_to_raw(t: &SurRecordId) -> String {
-	let key_str = match &t.key {
-		SurRecordIdKey::Number(n) => n.to_string(),
-		SurRecordIdKey::String(s) => s.to_string(),
-		SurRecordIdKey::Uuid(u) => u.to_string(),
-		// For complex keys (arrays, objects, ranges), fall back to SQL format
-		SurRecordIdKey::Array(_) | SurRecordIdKey::Object(_) | SurRecordIdKey::Range(_) => {
-			t.key.to_sql()
-		}
-	};
-	format!("{}:{}", t.table, key_str)
-}
-
-fn sanitize_graphql_identifier_component(raw: &str) -> String {
-	let mut out = String::with_capacity(raw.len() + 1);
-	let mut last_was_underscore = false;
-	for c in raw.chars() {
-		if c.is_ascii_alphanumeric() {
-			out.push(c.to_ascii_uppercase());
-			last_was_underscore = false;
-		} else if !last_was_underscore && !out.is_empty() {
-			out.push('_');
-			last_was_underscore = true;
-		}
-	}
-	while out.ends_with('_') {
-		out.pop();
-	}
-	if out.is_empty() || !out.as_bytes()[0].is_ascii_alphabetic() {
-		out.insert(0, 'V');
-	}
-	out
-}
-
-fn literal_enum_item_name(scope: Option<&str>, literal: &str) -> String {
-	let literal_component = sanitize_graphql_identifier_component(literal);
-	match scope {
-		Some(s) if !s.is_empty() => {
-			let scope_component = sanitize_graphql_identifier_component(s);
-			format!("{scope_component}_{literal_component}")
-		}
-		_ => format!("VALUE_{literal_component}"),
-	}
-}
-
-fn literal_enum_type_name(scope: Option<&str>, literals: &[String]) -> String {
-	let parts: Vec<String> =
-		literals.iter().map(|s| sanitize_graphql_identifier_component(s)).collect();
-	let joined = parts.join("_OR_");
-	match scope {
-		Some(s) if !s.is_empty() => {
-			let scope_component = sanitize_graphql_identifier_component(s);
-			format!("{scope_component}_ENUM_{joined}")
-		}
-		_ => format!("Literal_{joined}"),
-	}
-}
-
-fn enum_token_to_literal(ks: &[Kind], token: &str, enum_scope: Option<&str>) -> Option<String> {
-	for kind in ks {
-		if let Kind::Literal(KindLiteral::String(lit)) = kind {
-			let expected = literal_enum_item_name(enum_scope, lit);
-			if expected == token {
-				return Some(lit.as_str().to_owned());
-			}
-		}
-	}
-	None
-}
-
-fn literal_to_base_kind(literal: &KindLiteral) -> Kind {
-	match literal {
-		KindLiteral::String(_) => Kind::String,
-		KindLiteral::Integer(_) => Kind::Int,
-		KindLiteral::Float(_) => Kind::Float,
-		KindLiteral::Decimal(_) => Kind::Decimal,
-		KindLiteral::Duration(_) => Kind::Duration,
-		KindLiteral::Bool(_) => Kind::Bool,
-		KindLiteral::Object(_) => Kind::Object,
-		KindLiteral::Array(kinds) => {
-			let len = Some(kinds.len() as u64);
-			if let Some(first) = kinds.first()
-				&& kinds.iter().all(|k| k == first)
-			{
-				Kind::Array(Box::new(first.clone()), len)
-			} else {
-				// tuple-like literal arrays are represented as array<any> for GraphQL then
-				// validated
-				Kind::Array(Box::new(Kind::Any), len)
-			}
-		}
-	}
-}
-
-/// Map a SurrealDB [`Kind`] to a GraphQL [`TypeRef`].
-///
-/// This is the central type-mapping function: it translates SurrealDB's type
-/// system (int, float, string, record, array, geometry, either/union, etc.)
-/// into the corresponding `async_graphql` dynamic type references.
-///
-/// - `is_input` controls whether the type is used in an input position (e.g. mutation arguments) or
-///   an output position (e.g. query return types). Geometry types produce `*Input` type names in
-///   input context.
-/// - Union / Either types with multiple members are registered as GraphQL `Union` types;
-///   single-member eithers are simplified.
-/// - `option<T>` (represented as `Either([None, T])`) produces a nullable type reference.
-pub fn kind_to_type(
-	kind: Kind,
-	types: &mut Vec<Type>,
-	is_input: bool,
-) -> Result<TypeRef, GraphqlError> {
-	kind_to_type_with_enum_prefix(kind, types, is_input, None)
+/// Where a type is used, as far as its name depends on it.
+pub(crate) struct TypeScope<'a> {
+	/// Whether it is the type of a value the client sends.
+	pub is_input: bool,
+	/// What an enum in it is named after.
+	pub enum_scope: Option<&'a str>,
+	/// What reports call the definition it comes from.
+	pub owner: &'a str,
+	/// The type of the objects in it, when they have one of their own.
+	pub object: Option<&'a str>,
 }
 
 /// Maximum allowed depth of nested `array<...>` types in the generated GraphQL
@@ -772,191 +626,107 @@ pub fn kind_to_type(
 /// Worst case for a single array layer is `NonNull(List(NonNull(T)))` which adds
 /// 2 `ofType` hops; depth 3 produces a 7-hop chain (`[[[T!]!]!]!`), which is the
 /// hard ceiling. Anything past depth 3 collapses to a single `JSON!` instead.
-const MAX_ARRAY_DEPTH: usize = 3;
+pub(crate) const MAX_ARRAY_DEPTH: usize = 3;
 
-/// Map a SurrealDB [`Kind`] to a GraphQL [`TypeRef`], with optional enum naming scope.
+/// Map a SurrealDB [`Kind`] to a GraphQL [`TypeRef`].
 ///
-/// When `enum_scope` is provided, string-literal unions (`Kind::Either` with
-/// `Kind::Literal(String)`) use this scope when generating enum type/item names.
-pub fn kind_to_type_with_enum_prefix(
-	kind: Kind,
-	types: &mut Vec<Type>,
-	is_input: bool,
-	enum_scope: Option<&str>,
+/// This is the central type-mapping function: it translates SurrealDB's type
+/// system (int, float, string, record, array, geometry, either/union, etc.)
+/// into the corresponding `async_graphql` dynamic type references.
+///
+/// - [`simplify`] first finds what GraphQL can say of the kind.
+/// - A record is an object on the way out and an `ID` on the way in. Geometry types produce
+///   `*Input` type names on the way in.
+/// - The union or enum a kind needs is registered under a name its owner claims.
+/// - `option<T>` (represented as `Either([None, T])`) produces a nullable type reference.
+pub(crate) fn kind_to_type(
+	kind: &Kind,
+	registry: &mut Registry,
+	scope: &TypeScope<'_>,
 ) -> Result<TypeRef, GraphqlError> {
-	kind_to_type_inner(kind, types, is_input, enum_scope, 0)
+	kind_to_type_inner(kind, registry, scope, 0)
 }
 
 fn kind_to_type_inner(
-	kind: Kind,
-	types: &mut Vec<Type>,
-	is_input: bool,
-	enum_scope: Option<&str>,
+	kind: &Kind,
+	registry: &mut Registry,
+	scope: &TypeScope<'_>,
 	array_depth: usize,
 ) -> Result<TypeRef, GraphqlError> {
-	let optional = kind.can_be_none();
-	let out_ty = match kind {
-		Kind::Any | Kind::Named(_) => TypeRef::named("any"),
-		Kind::None => TypeRef::named("none"),
-		Kind::Null => TypeRef::named("null"),
+	let (kind, optional) = simplify(kind);
+	let out_ty = match &kind {
+		Kind::Any | Kind::Named(_) => TypeRef::named("Any"),
+		Kind::None | Kind::Null => TypeRef::named("Null"),
 		Kind::Bool => TypeRef::named(TypeRef::BOOLEAN),
-		Kind::Bytes => TypeRef::named("bytes"),
-		Kind::Datetime => TypeRef::named("datetime"),
-		Kind::Date => TypeRef::named("date"),
-		Kind::Time => TypeRef::named("time"),
-		Kind::Timestamp => TypeRef::named("timestamp"),
-		Kind::Interval => TypeRef::named("interval"),
-		Kind::Enum(_) => TypeRef::named(TypeRef::STRING),
-		Kind::Decimal | Kind::BigDecimal => TypeRef::named("decimal"),
-		Kind::Duration => TypeRef::named("duration"),
+		Kind::Bytes => TypeRef::named("Bytes"),
+		Kind::Datetime => TypeRef::named("DateTime"),
+		Kind::Date => TypeRef::named("Date"),
+		Kind::Time => TypeRef::named("Time"),
+		Kind::Timestamp => TypeRef::named("Timestamp"),
+		Kind::Interval => TypeRef::named("Interval"),
+		Kind::Decimal | Kind::BigDecimal => TypeRef::named("Decimal"),
+		Kind::Duration => TypeRef::named("Duration"),
 		Kind::Float | Kind::F16 | Kind::F32 => TypeRef::named(TypeRef::FLOAT),
 		Kind::Int | Kind::I8 | Kind::I16 | Kind::I32 | Kind::U8 | Kind::U16 => {
 			TypeRef::named(TypeRef::INT)
 		}
-		Kind::U32 => TypeRef::named("u32"),
-		Kind::U64 => TypeRef::named("u64"),
-		Kind::Number => TypeRef::named("number"),
-		Kind::Object => TypeRef::named("object"),
-		Kind::Regex => return Err(schema_error("Kind::Regex is not yet supported")),
-		Kind::String => TypeRef::named(TypeRef::STRING),
-		Kind::Uuid => TypeRef::named("uuid"),
-		Kind::Table(ref _t) => TypeRef::named(kind.to_sql()),
-		Kind::Record(mut tables) => match tables.len() {
-			0 => TypeRef::named("record"),
-			1 => TypeRef::named(tables.pop().expect("single table in record kind").into_string()),
-			_ => {
-				let ty_name = tables.join("_or_");
-
-				let mut tmp_union = Union::new(ty_name.clone())
-					.description(format!("A record which is one of: {}", tables.join(", ")));
-				for n in tables {
-					tmp_union = tmp_union.possible_type(n.into_string());
-				}
-
-				types.push(Type::Union(tmp_union));
-				TypeRef::named(ty_name)
+		Kind::U32 => TypeRef::named("U32"),
+		Kind::U64 => TypeRef::named("U64"),
+		Kind::Number => TypeRef::named("Number"),
+		Kind::Object => TypeRef::named(scope.object.unwrap_or("Object")),
+		Kind::Uuid => TypeRef::named("UUID"),
+		Kind::Enum(_) | Kind::String | Kind::Table(_) => TypeRef::named(TypeRef::STRING),
+		Kind::Regex | Kind::Range | Kind::File(_) => {
+			if scope.is_input {
+				return Err(schema_error(format!("the API does not take a `{}`", kind.to_sql())));
+			}
+			TypeRef::named(TypeRef::STRING)
+		}
+		Kind::Record(_) if scope.is_input => TypeRef::named(TypeRef::ID),
+		Kind::Record(tables) => {
+			let names = tables
+				.iter()
+				.map(|table| {
+					registry.table_type(table).map(str::to_owned).ok_or_else(|| {
+						internal_error(format!("no type for the records of `{table}`"))
+					})
+				})
+				.collect::<Result<Vec<String>, _>>()?;
+			match names.as_slice() {
+				[] => TypeRef::named(NODE_INTERFACE),
+				[name] => TypeRef::named(name),
+				names => union_of("record", names, registry)?,
+			}
+		}
+		// GraphQL doesn't support union input types, so we use
+		// the unified GeometryInput for multi-kind geometry fields
+		Kind::Geometry(shapes) if scope.is_input => TypeRef::named(match shapes.as_slice() {
+			[shape] => geometry_kind_to_graphql_input_type_name(shape),
+			_ => "GeometryInput",
+		}),
+		Kind::Geometry(shapes) => match shapes.as_slice() {
+			[] => TypeRef::named("Geometry"),
+			[shape] => TypeRef::named(geometry_kind_to_graphql_type_name(shape)),
+			shapes => {
+				let names: Vec<String> = shapes
+					.iter()
+					.map(|shape| geometry_kind_to_graphql_type_name(shape).to_owned())
+					.collect();
+				union_of("geometry", &names, registry)?
 			}
 		},
-		Kind::Geometry(ref geo_kinds) => {
-			if is_input {
-				// Input context: return InputObject type names
-				match geo_kinds.len() {
-					0 => TypeRef::named("GeometryInput"),
-					1 => TypeRef::named(geometry_kind_to_graphql_input_type_name(&geo_kinds[0])),
-					_ => {
-						// GraphQL doesn't support union input types, so we use
-						// the unified GeometryInput for multi-kind geometry fields
-						TypeRef::named("GeometryInput")
-					}
-				}
-			} else {
-				// Output context: return Object type / Union names
-				match geo_kinds.len() {
-					0 => TypeRef::named("Geometry"),
-					1 => TypeRef::named(geometry_kind_to_graphql_type_name(&geo_kinds[0])),
-					_ => {
-						// Create a partial union of the allowed geometry types
-						let names: Vec<&str> =
-							geo_kinds.iter().map(geometry_kind_to_graphql_type_name).collect();
-						let ty_name = names.join("_or_");
-
-						let mut partial_union = Union::new(ty_name.clone()).description(format!(
-							"A geometry which is one of: {}",
-							names.join(", ")
-						));
-						for name in &names {
-							partial_union = partial_union.possible_type(*name);
-						}
-						types.push(Type::Union(partial_union));
-						TypeRef::named(ty_name)
-					}
-				}
+		// The one union that is left after `simplify`.
+		Kind::Either(_) => {
+			let literals = enum_literals(&kind).ok_or_else(|| {
+				internal_error(format!("`{}` is no choice of texts", kind.to_sql()))
+			})?;
+			let name = naming::literal_enum_type_name(scope.enum_scope, &literals);
+			if registry.claim_type(&name, scope.owner)? {
+				registry.push(Enum::new(&name).items(naming::literal_enum_values(&literals)));
 			}
+			TypeRef::named(name)
 		}
-		Kind::Either(ks) => {
-			// A `null` member admits a stored NULL just as `none` admits a
-			// missing value, so either makes the field nullable.
-			let optional = optional || ks.iter().any(|k| matches!(k, Kind::Null));
-			// Strip None/Null from the Either variants — they are already handled
-			// by the `optional` flag at the top of kind_to_type() which makes the
-			// resulting TypeRef nullable. This prevents spurious unions like
-			// `none_or_foo` for `option<record<foo>>`.
-			let ks: Vec<Kind> =
-				ks.into_iter().filter(|k| !matches!(k, Kind::None | Kind::Null)).collect();
-
-			// If nothing remains after stripping None/Null, it's just a nullable null.
-			if ks.is_empty() {
-				return Ok(TypeRef::named("null"));
-			}
-
-			// If only one kind remains after stripping None/Null, delegate directly
-			// to avoid creating a single-member union.
-			if ks.len() == 1 {
-				let inner = ks.into_iter().next().expect("checked len == 1");
-				let inner_ty = kind_to_type_inner(inner, types, is_input, enum_scope, array_depth)?;
-				// Unwrap any NonNull wrapper — the outer optional flag will re-apply
-				// nullability as needed.
-				return Ok(match optional {
-					true => unwrap_type(inner_ty),
-					false => inner_ty,
-				});
-			}
-
-			let (ls, others): (Vec<Kind>, Vec<Kind>) =
-				ks.into_iter().partition(|k| matches!(k, Kind::Literal(KindLiteral::String(_))));
-
-			let enum_ty = if !ls.is_empty() {
-				let vals: Vec<String> = ls
-					.into_iter()
-					.map(|l| {
-						let Kind::Literal(KindLiteral::String(out)) = l else {
-							unreachable!(
-								"just checked that this is a Kind::Literal(Literal::String(_))"
-							);
-						};
-						out.into_string()
-					})
-					.collect();
-
-				let enum_name = literal_enum_type_name(enum_scope, &vals);
-				let enum_items: Vec<String> =
-					vals.iter().map(|v| literal_enum_item_name(enum_scope, v)).collect();
-
-				let mut tmp = Enum::new(enum_name);
-				tmp = tmp.items(enum_items);
-
-				let enum_ty = tmp.type_name().to_string();
-
-				types.push(Type::Enum(tmp));
-				if others.is_empty() {
-					return Ok(nullability(TypeRef::named(enum_ty), optional));
-				}
-				Some(enum_ty)
-			} else {
-				None
-			};
-
-			let pos_names: Result<Vec<TypeRef>, GraphqlError> = others
-				.into_iter()
-				.map(|k| kind_to_type_inner(k, types, is_input, enum_scope, array_depth))
-				.collect();
-			let pos_names: Vec<String> = pos_names?.into_iter().map(|tr| tr.to_string()).collect();
-			let ty_name = pos_names.join("_or_");
-
-			let mut tmp_union = Union::new(ty_name.clone());
-			for n in pos_names {
-				tmp_union = tmp_union.possible_type(n);
-			}
-
-			if let Some(ty) = enum_ty {
-				tmp_union = tmp_union.possible_type(ty);
-			}
-
-			types.push(Type::Union(tmp_union));
-			return Ok(nullability(TypeRef::named(ty_name), optional));
-		}
-		Kind::Set(_, _) => return Err(schema_error("Kind::Set is not yet supported")),
-		Kind::Array(k, _) => {
+		Kind::Array(k, _) | Kind::Set(k, _) => {
 			// Cap nested-array depth so the resulting chain stays within the
 			// 7-level `ofType` limit of the standard GraphQL introspection
 			// query. Each `array<…>` layer adds two `ofType` hops
@@ -969,34 +739,36 @@ fn kind_to_type_inner(
 			if array_depth >= MAX_ARRAY_DEPTH {
 				TypeRef::named("JSON")
 			} else {
-				TypeRef::List(Box::new(kind_to_type_inner(
-					*k,
-					types,
-					is_input,
-					enum_scope,
-					array_depth + 1,
-				)?))
+				TypeRef::List(Box::new(kind_to_type_inner(k, registry, scope, array_depth + 1)?))
 			}
 		}
-		Kind::Function(_, _) => return Err(schema_error("Kind::Function is not yet supported")),
-		Kind::Range => return Err(schema_error("Kind::Range is not yet supported")),
+		Kind::Function(_, _) => return Err(schema_error("GraphQL has no type for a function")),
 		Kind::Literal(literal) => {
 			return kind_to_type_inner(
-				literal_to_base_kind(&literal),
-				types,
-				is_input,
-				enum_scope,
+				&literal_to_base_kind(literal),
+				registry,
+				scope,
 				array_depth,
 			);
 		}
-		Kind::File(_) => return Err(schema_error("Kind::File is not yet supported")),
 	};
+	Ok(nullability(out_ty, optional))
+}
 
-	let out = match optional {
-		true => out_ty,
-		false => TypeRef::NonNull(Box::new(out_ty)),
-	};
-	Ok(out)
+/// The union of several object types, which every field that needs it shares.
+fn union_of(
+	what: &str,
+	names: &[String],
+	registry: &mut Registry,
+) -> Result<TypeRef, GraphqlError> {
+	let union_name = naming::union_type_name(names.iter().map(String::as_str));
+	let owner = format!("the union of {}", names.join(", "));
+	if registry.claim_type(&union_name, owner)? {
+		let union = Union::new(&union_name)
+			.description(format!("A {what} which is one of: {}", names.join(", ")));
+		registry.push(names.iter().fold(union, |union, name| union.possible_type(name)));
+	}
+	Ok(TypeRef::named(union_name))
 }
 
 /// `ty` as nullable when the kind admits `none`, otherwise non-null.
@@ -1217,24 +989,6 @@ fn convert_static_literal(lit: Literal) -> Result<SurValue, GraphqlError> {
 	}
 }
 
-/// Convert a GraphQL input value to a SurrealDB value, guided by the expected [`Kind`].
-///
-/// This is the reverse of [`sql_value_to_graphql_value`]: it takes a GraphQL input
-/// value (from a query argument, filter, or mutation input) and converts it to
-/// the appropriate SurrealDB value type.  The `kind` parameter tells the function
-/// what type to expect, enabling proper parsing of strings as datetimes, record
-/// IDs, durations, etc.
-///
-/// For `Kind::Any`, the function uses heuristics: strings are tried as datetime,
-/// duration, uuid, then parsed as SurrealQL expressions.  For `Kind::Either`,
-/// each constituent kind is tried in turn until one succeeds.
-pub(crate) fn graphql_to_sql_kind(
-	val: &GraphqlValue,
-	kind: Kind,
-) -> Result<SurValue, GraphqlError> {
-	graphql_to_sql_kind_with_scope(val, kind, None)
-}
-
 fn gql_int_input<T>(
 	val: &GraphqlValue,
 	kind: Kind,
@@ -1272,12 +1026,21 @@ where
 	}
 }
 
-/// Like [`graphql_to_sql_kind`], but with an optional `enum_scope` for precise
-/// reverse-mapping of scoped enum tokens back to their original string literals.
-pub(crate) fn graphql_to_sql_kind_with_scope(
+/// Convert a GraphQL input value to a SurrealDB value, guided by the expected [`Kind`].
+///
+/// This is the reverse of [`sql_value_to_graphql_value`]: it takes a GraphQL input
+/// value (from a query argument, filter, or mutation input) and converts it to
+/// the appropriate SurrealDB value type.  The `kind` parameter tells the function
+/// what type to expect, enabling proper parsing of strings as datetimes, record
+/// IDs, durations, etc.
+///
+/// For `Kind::Any`, strings are tried as datetime, duration and uuid, and are texts
+/// otherwise.  For `Kind::Either`, each constituent kind is tried in turn until one
+/// succeeds.  A value of an enum may arrive as a string, which is how a variable
+/// carries it.
+pub(crate) fn graphql_to_sql_kind(
 	val: &GraphqlValue,
 	kind: Kind,
-	enum_scope: Option<&str>,
 ) -> Result<SurValue, GraphqlError> {
 	use crate::syn;
 	match kind {
@@ -1697,7 +1460,7 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 		}
 		Kind::Table(ref ts) => {
 			if let GraphqlValue::String(s) = val {
-				match ts.contains(&s.as_str().into()) {
+				match ts.is_empty() || ts.contains(&s.as_str().into()) {
 					true => Ok(SurValue::Table(TableName::new(s.clone()))),
 					false => Err(type_error(kind, val)),
 				}
@@ -1706,25 +1469,12 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 			}
 		}
 		Kind::Record(ref ts) => {
-			if let GraphqlValue::String(s) = val {
-				let record_id_expr = syn::expr(s)?;
-				let record_id_expr: Expr = record_id_expr;
-
-				if let Expr::Literal(Literal::RecordId(t)) = record_id_expr {
-					// Empty `ts` means "any record table" — accept all.
-					let table_allowed = ts.is_empty() || ts.contains(&t.table);
-					if table_allowed {
-						let key = convert_static_record_id_key(t.key)?;
-						Ok(SurValue::RecordId(SurRecordId {
-							table: t.table,
-							key,
-						}))
-					} else {
-						Err(type_error(kind, val))
-					}
-				} else {
-					Err(type_error(kind, val))
-				}
+			// Empty `ts` means "any record table" — accept all.
+			if let GraphqlValue::String(s) = val
+				&& let Some(rid) = ids::parse_exact(s)
+				&& (ts.is_empty() || ts.contains(&rid.table))
+			{
+				Ok(SurValue::RecordId(rid))
 			} else {
 				Err(type_error(kind, val))
 			}
@@ -1745,12 +1495,22 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 			let ks = if ks.iter().any(|k| matches!(k, Kind::Either(_))) {
 				let flat = Kind::either(ks);
 				let Kind::Either(ks) = flat else {
-					return graphql_to_sql_kind_with_scope(val, flat, enum_scope);
+					return graphql_to_sql_kind(val, flat);
 				};
 				ks
 			} else {
 				ks
 			};
+			if let GraphqlValue::String(text) = val
+				&& let Some(literal) = literal_meant(&ks, text)
+			{
+				return Ok(SurValue::String(literal));
+			}
+			if let GraphqlValue::Enum(name) = val
+				&& let Some(literal) = literal_meant(&ks, name)
+			{
+				return Ok(SurValue::String(literal));
+			}
 			use Kind::*;
 
 			match val {
@@ -1768,10 +1528,12 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 					Err(type_error(Kind::Either(ks), val))
 				}
 				string @ GraphqlValue::String(_) => {
-					either_try_kinds!(
-						ks, string, Datetime, Duration, AllNumbers, Uuid, Record, Array, Any,
-						String
-					);
+					either_try_kinds!(ks, string, Datetime, Duration);
+					// Where a text is welcome, a text that looks like a number is a text.
+					if !ks.contains(&Kind::String) && !ks.contains(&Kind::Any) {
+						either_try_kind!(ks, string, AllNumbers);
+					}
+					either_try_kinds!(ks, string, Uuid, Record, Array, Any, String);
 					either_try_kind!(ks, string, Kind::Object);
 					Err(type_error(Kind::Either(ks), val))
 				}
@@ -1783,9 +1545,6 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 					Err(resolver_error("binary input for Either is not yet supported"))
 				}
 				GraphqlValue::Enum(n) => {
-					if let Some(literal) = enum_token_to_literal(&ks, n.as_str(), enum_scope) {
-						return Ok(SurValue::String(literal.into()));
-					}
 					either_try_kind!(ks, &GraphqlValue::String(n.to_string()), Kind::String);
 					Err(type_error(Kind::Either(ks), val))
 				}
@@ -1805,7 +1564,16 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 				}
 			}
 		}
-		Kind::Set(_k, _n) => Err(resolver_error("Sets are not yet supported")),
+		Kind::Set(k, n) => {
+			let SurValue::Array(items) = graphql_to_sql_kind(val, Kind::Array(k, None))? else {
+				return Err(internal_error("a list was read as something else"));
+			};
+			let set = SurSet::from(items.0);
+			if n.is_some_and(|n| set.len() as u64 != n) {
+				return Err(resolver_error("The set does not have the number of values it needs"));
+			}
+			Ok(SurValue::Set(set))
+		}
 		Kind::Array(ref k, n) => {
 			if let GraphqlValue::List(l) = val {
 				let list_iter = l.iter().map(|v| graphql_to_sql_kind(v, *k.to_owned()));
@@ -1830,7 +1598,7 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 		Kind::Range => Err(resolver_error("Ranges are not yet supported")),
 		Kind::Literal(literal) => {
 			let base_kind = literal_to_base_kind(&literal);
-			let converted = graphql_to_sql_kind_with_scope(val, base_kind, enum_scope)?;
+			let converted = graphql_to_sql_kind(val, base_kind)?;
 			if literal.validate_value(&converted) {
 				Ok(converted)
 			} else {
@@ -1839,8 +1607,29 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 		}
 		Kind::Regex => Err(resolver_error("Regexes are not yet supported")),
 		Kind::File(_) => Err(resolver_error("Files are not yet supported")),
-		Kind::Enum(_) => graphql_to_sql_kind_with_scope(val, Kind::String, enum_scope),
+		Kind::Enum(_) => graphql_to_sql_kind(val, Kind::String),
 	}
+}
+
+/// The text literal among `kinds` that a client means with `text`: the one the enum value `text`
+/// stands for, or `text` itself where the kinds make no enum.
+fn literal_meant(kinds: &[Kind], text: &str) -> Option<Strand> {
+	let (kind, _) = simplify(&Kind::Either(kinds.to_vec()));
+	if let Some(literals) = enum_literals(&kind) {
+		let index = naming::literal_enum_values(&literals).iter().position(|name| name == text);
+		if let Some(index) = index {
+			return Some(literals[index].into());
+		}
+	}
+	kinds.iter().find_map(|kind| {
+		if let Kind::Literal(KindLiteral::String(literal)) = kind
+			&& literal.as_str() == text
+		{
+			Some(literal.clone())
+		} else {
+			None
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -1848,7 +1637,7 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 // ---------------------------------------------------------------------------
 
 /// Map a `GeometryKind` to the corresponding GraphQL output Object type name.
-pub(crate) fn geometry_kind_to_graphql_type_name(kind: &GeometryKind) -> &'static str {
+fn geometry_kind_to_graphql_type_name(kind: &GeometryKind) -> &'static str {
 	match kind {
 		GeometryKind::Point => "GeometryPoint",
 		GeometryKind::Line => "GeometryLineString",
@@ -1874,7 +1663,7 @@ fn geometry_kind_to_graphql_input_type_name(kind: &GeometryKind) -> &'static str
 }
 
 /// Map a `Geometry` value to the GraphQL Object type name for that variant.
-pub(crate) fn geometry_graphql_type_name(g: &SurGeometry) -> &'static str {
+fn geometry_graphql_type_name(g: &SurGeometry) -> &'static str {
 	match g {
 		SurGeometry::Point(_) => "GeometryPoint",
 		SurGeometry::Line(_) => "GeometryLineString",
@@ -1898,50 +1687,44 @@ pub(crate) fn geometry_graphql_type_name(g: &SurGeometry) -> &'static str {
 ///   introspection chain at a single hop.
 fn make_geometry_object_type(obj_name: &str, geojson_type: &'static str) -> Object {
 	let coords_ty = TypeRef::named_nn("JSON");
-	Object::new(obj_name)
-		.field(Field::new("type", TypeRef::named_nn("GeometryType"), {
-			move |_ctx| {
-				FieldFuture::new(async move {
-					Ok(Some(FieldValue::value(GraphqlValue::Enum(Name::new(geojson_type)))))
-				})
-			}
-		}))
-		.field(Field::new("coordinates", coords_ty, |ctx| {
-			FieldFuture::new(async move {
-				let g = ctx.parent_value.try_downcast_ref::<SurGeometry>()?;
-				let coords = g.as_coordinates();
-				let graphql_coords = sql_value_to_graphql_value(coords)?;
-				Ok(Some(FieldValue::value(graphql_coords)))
-			})
-		}))
+	Object::new(obj_name).field(geometry_type_field(geojson_type)).field(known_field(
+		"coordinates",
+		coords_ty,
+		|ctx| {
+			let coords = expect_parent::<SurGeometry>(ctx)?.as_coordinates();
+			Ok(Some(Answer::Plain(sql_value_to_graphql_value(coords)?)))
+		},
+	))
+}
+
+/// The field that names the shape of a geometry.
+fn geometry_type_field(geojson_type: &'static str) -> Field {
+	known_field("type", TypeRef::named_nn("GeometryType"), move |_| {
+		Ok(Some(Answer::Plain(GraphqlValue::Enum(Name::new(geojson_type)))))
+	})
+}
+
+/// A geometry as the value of a field. `tagged` when the type of the field leaves open which shape
+/// it is.
+pub(crate) fn geometry_answer(geometry: SurGeometry, tagged: bool) -> Answer {
+	let type_name = tagged.then(|| geometry_graphql_type_name(&geometry).to_owned());
+	Answer::Thing(Arc::new(geometry), type_name)
 }
 
 /// Build the `GeometryCollection` Object type, which uses `geometries` instead
 /// of `coordinates`.
 fn make_geometry_collection_type() -> Object {
-	Object::new("GeometryCollection")
-		.field(Field::new("type", TypeRef::named_nn("GeometryType"), |_ctx| {
-			FieldFuture::new(async move {
-				Ok(Some(FieldValue::value(GraphqlValue::Enum(Name::new("GeometryCollection")))))
-			})
-		}))
-		.field(Field::new("geometries", TypeRef::named_nn_list_nn("Geometry"), |ctx| {
-			FieldFuture::new(async move {
-				let g = ctx.parent_value.try_downcast_ref::<SurGeometry>()?;
-				if let SurGeometry::Collection(geometries) = g {
-					let items: Vec<FieldValue> = geometries
-						.iter()
-						.map(|g| {
-							let type_name = geometry_graphql_type_name(g);
-							FieldValue::owned_any(g.clone()).with_type(type_name)
-						})
-						.collect();
-					Ok(Some(FieldValue::list(items)))
-				} else {
-					Err(internal_error("Expected GeometryCollection value").into())
-				}
-			})
-		}))
+	Object::new("GeometryCollection").field(geometry_type_field("GeometryCollection")).field(
+		known_field("geometries", TypeRef::named_nn_list_nn("Geometry"), |ctx| {
+			if let SurGeometry::Collection(geometries) = expect_parent(ctx)? {
+				Ok(Some(Answer::List(
+					geometries.iter().map(|g| geometry_answer(g.clone(), true)).collect(),
+				)))
+			} else {
+				Err(internal_error("Expected GeometryCollection value"))
+			}
+		}),
+	)
 }
 
 /// Register all geometry-related types into the types list and return types
@@ -2266,28 +2049,20 @@ mod tests {
 		);
 		assert_eq!(resolve_named_kinds(&named("unknown"), &types), named("unknown"));
 
-		let mut graphql_types = Vec::new();
-		let scope = Some("t_f");
-		let union = kind_to_type_with_enum_prefix(
-			resolve_named_kinds(&named("feeling"), &types),
-			&mut graphql_types,
-			false,
-			scope,
-		)
-		.unwrap();
-		assert_eq!(union.to_string(), "T_F_ENUM_SAD_OR_OK!");
-		let optional = kind_to_type_with_enum_prefix(
-			resolve_named_kinds(&named("maybe_mood"), &types),
-			&mut graphql_types,
-			false,
-			scope,
-		)
-		.unwrap();
-		assert_eq!(optional.to_string(), "T_F_ENUM_SAD_OR_OK");
-		let small =
-			kind_to_type(resolve_named_kinds(&named("small"), &types), &mut graphql_types, false)
-				.unwrap();
-		assert_eq!(small.to_string(), "Int!");
+		let mut registry = Registry::new();
+		let mut type_of = |name: &str| {
+			let scope = TypeScope {
+				is_input: false,
+				enum_scope: Some("T_f"),
+				owner: "field `f` of table `t`",
+				object: None,
+			};
+			let kind = resolve_named_kinds(&named(name), &types);
+			kind_to_type(&kind, &mut registry, &scope).unwrap().to_string()
+		};
+		assert_eq!(type_of("feeling"), "TF!");
+		assert_eq!(type_of("maybe_mood"), "TF");
+		assert_eq!(type_of("small"), "Int!");
 	}
 
 	#[test]
@@ -2347,13 +2122,18 @@ mod tests {
 
 	#[test]
 	fn u32_and_u64_use_custom_scalars_and_round_trip_full_range() {
-		let mut types = Vec::new();
-
-		let u32_ty = kind_to_type(Kind::U32, &mut types, false).unwrap();
-		assert_eq!(u32_ty.to_string(), "u32!");
-
-		let u64_ty = kind_to_type(Kind::U64, &mut types, false).unwrap();
-		assert_eq!(u64_ty.to_string(), "u64!");
+		let mut registry = Registry::new();
+		let mut type_of = |kind: Kind| {
+			let scope = TypeScope {
+				is_input: false,
+				enum_scope: None,
+				owner: "a test",
+				object: None,
+			};
+			kind_to_type(&kind, &mut registry, &scope).unwrap().to_string()
+		};
+		assert_eq!(type_of(Kind::U32), "U32!");
+		assert_eq!(type_of(Kind::U64), "U64!");
 
 		let u32_max = SurValue::Number(SurNumber::U32(u32::MAX));
 		let gql_u32 = sql_value_to_graphql_value(u32_max.clone()).unwrap();
@@ -2368,8 +2148,8 @@ mod tests {
 
 	#[test]
 	fn sanitize_kind_strips_unexposed_record_tables() {
-		let mut exposed = HashSet::new();
-		exposed.insert(TableName::from("public"));
+		let mut exposed = Registry::new();
+		exposed.set_table_type(TableName::from("public"), "Public".to_owned());
 
 		let secret_only = Kind::Record(vec![TableName::from("secret")]);
 		assert_eq!(
@@ -2422,7 +2202,9 @@ mod tests {
 		let resp = crate::graphql::exec::execute_request(
 			&ds,
 			&sess,
-			"{ public(id: \"1\") { title secret_ref { id } } _get(id: \"secret:1\") { id } fn_get_secret { id } }".to_string(),
+			"{ public(id: \"1\") { title secret_ref { id } } record(id: \"secret:1\") { id } \
+			 fnGetSecret { id } }"
+				.to_string(),
 			serde_json::Value::Null,
 			None,
 		)
@@ -2432,7 +2214,7 @@ mod tests {
 		let data = &resp["data"];
 		assert_eq!(data["public"]["title"], serde_json::json!("hello"));
 		assert_eq!(data["public"]["secret_ref"], serde_json::Value::Null);
-		assert_eq!(data["_get"], serde_json::Value::Null);
-		assert_eq!(data["fn_get_secret"], serde_json::Value::Null);
+		assert_eq!(data["record"], serde_json::Value::Null);
+		assert_eq!(data["fnGetSecret"], serde_json::Value::Null);
 	}
 }

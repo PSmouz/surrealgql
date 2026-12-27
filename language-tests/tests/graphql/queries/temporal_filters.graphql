@@ -13,7 +13,7 @@ query {
 	afterDay: shifts(filter: {day: {gt: "2026-10-26"}}) {
 		label
 	}
-	fromDay: shifts(filter: {day: {gte: "2026-10-26"}}, order: {asc: label}) {
+	fromDay: shifts(filter: {day: {gte: "2026-10-26"}}, order: {asc: LABEL}) {
 		label
 	}
 	startsBefore: shifts(filter: {starts: {lt: "07:00:00"}}) {

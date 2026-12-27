@@ -9,7 +9,7 @@ reason = "Queries exceeding the configured COMPLEXITY limit are rejected"
 error = "Query is too complex."
 */
 query {
-	persons {
+	people {
 		id
 		name
 		age

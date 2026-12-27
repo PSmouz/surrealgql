@@ -3,10 +3,10 @@
 imports = ["../_schema.surql"]
 
 [test]
-reason = "GraphQL bulk delete mutation removes matching records and returns the count"
+reason = "GraphQL bulk delete mutation removes matching records and returns their ids"
 
 [[test.results]]
-value = "{ deletePosts: 2 }"
+value = "{ deletePosts: ['post:hello', 'post:intro'] }"
 */
 mutation {
 	deletePosts(where: { published: { eq: true } })

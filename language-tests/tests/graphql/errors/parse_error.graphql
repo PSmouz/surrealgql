@@ -10,5 +10,5 @@ match = "$error CONTAINS 'expected selection_set'"
 error = true
 */
 query {
-	persons {
+	people {
 		name

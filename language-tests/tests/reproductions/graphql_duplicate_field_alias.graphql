@@ -1,0 +1,25 @@
+/**
+[env]
+imports = ["reproductions/graphql_duplicate_field_alias_schema.surql"]
+
+[test]
+reason = "Two columns aliased to the same GraphQL name used to hit `Object::field`'s `assert!` and abort the request. The first keeps the name, the second is left out of the API, and the description of the Query type says so"
+
+[[test.results]]
+value = '''{ query: { description: 'Some of the database is not part of this API. A `GRAPHQL_ALIAS` gives a definition another name.\n\n- field `two` of table `t` is left out: the name `dup` is already used by field `one` of table `t`' }, ts: [{ dup: '1', id: 't:x', three: '3' }], type: { fields: [{ name: 'id' }, { name: 'dup' }, { name: 'three' }] } }'''
+*/
+query {
+	query: __type(name: "Query") {
+		description
+	}
+	type: __type(name: "T") {
+		fields {
+			name
+		}
+	}
+	ts {
+		id
+		dup
+		three
+	}
+}

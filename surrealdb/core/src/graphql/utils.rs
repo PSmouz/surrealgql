@@ -91,8 +91,14 @@ pub(crate) async fn execute_statement(
 		.ok_or_else(|| GraphqlError::InternalError("No results returned from query".to_string()))?;
 
 	// Convert from PublicValue to internal Value
-	first_result
-		.result
-		.map(|v| v.into())
-		.map_err(|e| GraphqlError::InternalError(format!("Query execution failed: {}", e)))
+	first_result.result.map(|v| v.into()).map_err(|e| {
+		if e.is_thrown() {
+			// Whoever wrote the `THROW` wrote it for the caller.
+			let message = e.message();
+			let message = message.strip_prefix("An error occurred: ").unwrap_or(message);
+			GraphqlError::ResolverError(message.to_owned())
+		} else {
+			GraphqlError::InternalError(format!("Query execution failed: {}", e))
+		}
+	})
 }

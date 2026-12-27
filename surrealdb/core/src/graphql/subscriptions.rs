@@ -3,23 +3,27 @@ use std::sync::{Arc, RwLock};
 
 use async_graphql::dynamic::indexmap::IndexMap;
 use async_graphql::dynamic::{
-	FieldValue, InputValue, Subscription, SubscriptionField, SubscriptionFieldFuture, TypeRef,
+	Enum, FieldValue, InputValue, Object, ResolverContext, SubscriptionField,
+	SubscriptionFieldFuture, TypeRef,
 };
-use async_graphql::{Name, Value as GraphqlValue};
+use async_graphql::{Name, SelectionField, Value as GraphqlValue};
 use surrealdb_expr::parser::TopLevelExpr;
 use surrealdb_types::{Action as PublicAction, Notification as PublicNotification, ToSql};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::answers::{Answer, expect_parent, known_field};
+use super::columns::table_label;
 use super::error::{GraphqlError, resolver_error};
-use super::tables::{CachedRecord, filter_name_from_table, parse_filter_arg};
+use super::registry::{Registry, Table, Tables};
+use super::tables::{CachedRecord, ExposedTable, Roots, binary, join, parse_filter_arg, table_of};
 use super::utils::{GraphqlValueUtils, execute_statement};
-use crate::catalog::{FieldDefinition, TableDefinition};
+use super::{ids, naming};
 use crate::dbs::Session;
 use crate::expr::field::Selector;
 use crate::expr::statements::live::LiveFields;
 use crate::expr::statements::{KillStatement, LiveStatement};
-use crate::expr::{BinaryOperator, Cond, Expr, Fetch, Fetchs, Field, Fields, Idiom, Literal, Part};
+use crate::expr::{BinaryOperator, Cond, Expr, Fetch, Fetchs, Field, Fields, Idiom, Literal};
 use crate::kvs::Datastore;
 use crate::val::{RecordId, TableName, Value};
 
@@ -83,39 +87,221 @@ impl NotificationRouter {
 	}
 }
 
-pub(crate) fn process_subscriptions(
-	tbs: &[TableDefinition],
-	table_fields: &HashMap<TableName, Arc<[FieldDefinition]>>,
-) -> Option<Subscription> {
-	if tbs.is_empty() {
-		return None;
-	}
+/// The type of what has happened to a record.
+const CHANGE_ACTION_TYPE: &str = "ChangeAction";
 
-	let mut subscription = Subscription::new("Subscription");
-	for tb in tbs {
-		let fds = table_fields
-			.get(tb.name.as_str())
-			.cloned()
-			.unwrap_or_else(|| Arc::<[FieldDefinition]>::from([]));
-		subscription = subscription.field(make_table_subscription_field(tb, fds));
-	}
-
-	Some(subscription)
+/// What has happened to a record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+	Created,
+	Updated,
+	Deleted,
 }
 
-fn make_table_subscription_field(
-	tb: &TableDefinition,
-	fds: Arc<[FieldDefinition]>,
-) -> SubscriptionField {
-	let tb_name = tb.name.clone();
-	let tb_name_str = tb_name.as_str().to_string();
-	let table_filter_name = filter_name_from_table(&tb_name);
-	let selectable_fields = selectable_top_level_fields(&fds);
+impl Action {
+	const ALL: [Self; 3] = [Self::Created, Self::Updated, Self::Deleted];
 
-	SubscriptionField::new(tb_name_str.clone(), TypeRef::named(&tb_name_str), move |ctx| {
+	fn name(self) -> &'static str {
+		match self {
+			Action::Created => "CREATED",
+			Action::Updated => "UPDATED",
+			Action::Deleted => "DELETED",
+		}
+	}
+}
+
+/// One change to a record, as the live query reports it.
+struct Change {
+	action: Action,
+	/// The record after the change, or before it when it was deleted.
+	record: Arc<CachedRecord>,
+}
+
+impl Change {
+	/// The change a notification is about. `None` for one that is about no record.
+	fn new(notification: PublicNotification) -> Option<Result<Self, GraphqlError>> {
+		let action = match notification.action {
+			PublicAction::Create => Action::Created,
+			PublicAction::Update => Action::Updated,
+			PublicAction::Delete => Action::Deleted,
+			PublicAction::Killed => return None,
+			// The condition or the projection of the live query failed on a record.
+			PublicAction::Error => {
+				let result: Value = notification.result.into();
+				let message = if let Value::String(message) = &result {
+					message.to_string()
+				} else {
+					result.to_sql()
+				};
+				return Some(Err(resolver_error(message)));
+			}
+		};
+		let record: Value = notification.record.into();
+		let result: Value = notification.result.into();
+		let Value::Object(data) = result else {
+			return None;
+		};
+		let rid = extract_record_id(&data, &record)?;
+		Some(Ok(Self {
+			action,
+			record: Arc::new(CachedRecord {
+				rid,
+				version: None,
+				data,
+			}),
+		}))
+	}
+
+	/// The record, unless it is gone.
+	fn record(&self) -> Option<Answer> {
+		(self.action != Action::Deleted).then(|| self.answer())
+	}
+
+	fn answer(&self) -> Answer {
+		Answer::Thing(Arc::clone(&self.record) as _, None)
+	}
+}
+
+/// The `ChangeAction` enum.
+pub(crate) fn change_action_type() -> Enum {
+	Action::ALL.into_iter().fold(
+		Enum::new(CHANGE_ACTION_TYPE).description("What has happened to a record."),
+		|actions, action| actions.item(action.name()),
+	)
+}
+
+/// Generate the subscription root fields of `tables`: one that sends the records as they change,
+/// and one that also says what has happened to them.
+pub(crate) fn process_subscriptions(
+	tables: &[ExposedTable<'_>],
+	registry: &mut Registry,
+	roots: &mut Roots,
+) {
+	let mut add =
+		|name: String,
+		 table: &Table,
+		 field: &dyn Fn(&str, &mut Registry) -> Result<SubscriptionField, GraphqlError>| {
+			let what = format!("the subscription `{name}`");
+			roots.subscription.extend(registry.attempt_or_leave_out(&what, |registry| {
+				registry.claim_field("Subscription", &name, table_label(&table.name))?;
+				field(&name, registry)
+			}));
+		};
+	for exposed in tables {
+		let name = naming::subscription_field_name(exposed.definition);
+		add(name, &exposed.table, &|name, _| Ok(record_subscription(name, &exposed.table)));
+	}
+	// The names of these are invented, so they come after those of all tables.
+	for exposed in tables {
+		let name = naming::subscription_field_name(exposed.definition);
+		add(naming::change_field_name(&name), &exposed.table, &|name, registry| {
+			change_subscription(name, &exposed.table, registry)
+		});
+	}
+}
+
+/// The subscription to the records of a table, as each is after a change.
+fn record_subscription(name: &str, table: &Table) -> SubscriptionField {
+	let description = format!(
+		"LIVE query notifications for `{}`: each record after a change, and `null` when it was \
+		 deleted",
+		table.name
+	);
+	live_field(
+		name,
+		table,
+		TypeRef::named(&table.type_name),
+		|ctx| selected(&ctx.field()),
+		|change| match change.record() {
+			Some(record) => record.into_field_value(),
+			None => FieldValue::NULL,
+		},
+	)
+	.description(description)
+}
+
+/// The subscription to what happens to the records of a table.
+fn change_subscription(
+	name: &str,
+	table: &Table,
+	registry: &mut Registry,
+) -> Result<SubscriptionField, GraphqlError> {
+	let type_name = naming::change_type_name(&table.type_name);
+	registry.claim_type(&type_name, table_label(&table.name))?;
+	let record = || TypeRef::named(&table.type_name);
+	registry.push(
+		Object::new(&type_name)
+			.description(format!("A change to a `{}` record.", table.name))
+			.field(
+				known_field("action", TypeRef::named_nn(CHANGE_ACTION_TYPE), |ctx| {
+					let action = expect_parent::<Change>(ctx)?.action.name();
+					Ok(Some(Answer::Plain(GraphqlValue::Enum(Name::new(action)))))
+				})
+				.description("What has happened to the record."),
+			)
+			.field(
+				known_field("record", record(), |ctx| Ok(expect_parent::<Change>(ctx)?.record()))
+					.description("The record after the change. `null` when it was deleted."),
+			)
+			.field(
+				known_field("created", record(), |ctx| {
+					let change = expect_parent::<Change>(ctx)?;
+					Ok((change.action == Action::Created).then(|| change.answer()))
+				})
+				.description(
+					"The record when it is new, for Relay's `@appendNode` and `@prependNode`.",
+				),
+			)
+			.field(
+				known_field("deletedId", TypeRef::named(TypeRef::ID), |ctx| {
+					let change = expect_parent::<Change>(ctx)?;
+					Ok((change.action == Action::Deleted)
+						.then(|| Answer::Plain(ids::to_graphql(&change.record.rid))))
+				})
+				.description(
+					"The id of the record when it was deleted, for Relay's `@deleteRecord` and \
+					 `@deleteEdge`.",
+				),
+			),
+	);
+	Ok(live_field(
+		name,
+		table,
+		TypeRef::named_nn(type_name),
+		|ctx| {
+			let change = ctx.field();
+			let records =
+				change.selection_set().filter(|field| matches!(field.name(), "record" | "created"));
+			records.flat_map(|record| selected(&record)).collect()
+		},
+		|change| Answer::thing(change).into_field_value(),
+	)
+	.description(format!(
+		"LIVE query notifications for `{}`, each with what has happened to the record",
+		table.name
+	)))
+}
+
+/// The names of the fields the client selects on `field`.
+fn selected(field: &SelectionField<'_>) -> HashSet<String> {
+	field.selection_set().map(|field| field.name().to_owned()).collect()
+}
+
+/// A subscription field over the live query of a table.
+///
+/// `selected` finds the fields of the record the client asks for, and `show` makes the value of
+/// the field out of a change.
+fn live_field(
+	name: &str,
+	table: &Table,
+	ty: TypeRef,
+	selected: impl Fn(&ResolverContext<'_>) -> HashSet<String> + Copy + Send + Sync + 'static,
+	show: impl Fn(Change) -> FieldValue<'static> + Copy + Send + Sync + 'static,
+) -> SubscriptionField {
+	let filter_name = naming::filter_input_name(&table.type_name);
+	let tb_name = table.name.clone();
+	SubscriptionField::new(name, ty, move |ctx| {
 		let tb_name = tb_name.clone();
-		let fds = Arc::clone(&fds);
-		let selectable_fields = selectable_fields.clone();
 		SubscriptionFieldFuture::new(async move {
 			let ds = ctx.data::<Arc<Datastore>>()?;
 			let sess = ctx.data::<Arc<Session>>()?;
@@ -125,10 +311,11 @@ fn make_table_subscription_field(
 				)
 			})?;
 			let args = ctx.args.as_index_map();
+			let table = table_of(&ctx, &tb_name)?;
 
 			let live_sess = sess.as_ref().clone().with_rt(true);
-			let fields = projected_live_fields(&ctx, &selectable_fields);
-			let cond = parse_subscription_cond(args, &fds, &tb_name)?;
+			let fields = live_fields(table, &selected(&ctx));
+			let cond = parse_subscription_cond(args, table, Tables::of(&ctx)?)?;
 			let fetch = parse_fetch_arg(args)?;
 			let cleanup =
 				start_owned_live_query(ds, live_sess, router, &tb_name, fields, cond, fetch)
@@ -137,66 +324,39 @@ fn make_table_subscription_field(
 
 			// unfold is used here instead of try_async_stream, because try_async_stream causes a
 			// baffling requirement for `ctx` to have a static lifetime.
-			let stream = futures::stream::unfold((receiver, cleanup), |mut f| async move {
+			let stream = futures::stream::unfold((receiver, cleanup), move |mut f| async move {
 				loop {
 					let notification = f.0.recv().await?;
 					if let PublicAction::Killed = notification.action {
 						return None;
 					}
 
-					if let Some(value) = notification_to_field_value(notification) {
-						return Some((Ok(value), f));
+					if let Some(change) = Change::new(notification) {
+						return Some((change.map(show).map_err(Into::into), f));
 					}
 				}
 			});
 			Ok(stream)
 		})
 	})
-	.description(format!("LIVE query notifications for `{}`", tb.name))
 	.argument(InputValue::new("id", TypeRef::named(TypeRef::ID)))
-	.argument(InputValue::new("filter", TypeRef::named(&table_filter_name)))
-	.argument(InputValue::new("where", TypeRef::named(&table_filter_name)))
+	.argument(InputValue::new("filter", TypeRef::named(&filter_name)))
+	.argument(InputValue::new("where", TypeRef::named(filter_name)))
 	.argument(InputValue::new("fetch", TypeRef::named_nn_list(TypeRef::STRING)))
 }
 
-fn selectable_top_level_fields(fds: &[FieldDefinition]) -> HashSet<String> {
-	let mut out = HashSet::new();
-	out.insert("id".to_string());
-	for fd in fds {
-		if fd.name.0.len() != 1 {
-			continue;
-		}
-		if let Some(Part::Field(name)) = fd.name.0.first() {
-			out.insert(name.as_str().to_owned());
-		}
-	}
-	out
-}
-
-fn projected_live_fields(
-	ctx: &async_graphql::dynamic::ResolverContext<'_>,
-	selectable_fields: &HashSet<String>,
-) -> LiveFields {
-	let mut selected = Vec::new();
-	for field in ctx.field().selection_set() {
-		let name = field.name();
-		if name.starts_with("__") {
-			continue;
-		}
-		if selectable_fields.contains(name) {
-			selected.push(name.to_string());
-		}
-	}
-	if !selected.iter().any(|x| x == "id") {
-		selected.push("id".to_string());
-	}
-	selected.sort_unstable();
-	selected.dedup();
-	let projected = selected
-		.into_iter()
-		.map(|name| {
+/// What the live query of `table` has to read for the fields `selected`. The API may call a column
+/// something else than the database does.
+fn live_fields(table: &Table, selected: &HashSet<String>) -> LiveFields {
+	let columns = table.columns.iter().filter(|column| {
+		selected.contains(&column.name)
+			|| selected.contains(&naming::connection_field_name(&column.name))
+	});
+	let keys = std::iter::once("id").chain(columns.map(|column| column.key.as_str()));
+	let projected = keys
+		.map(|key| {
 			Field::Single(Selector {
-				expr: Expr::Idiom(Idiom::field(name)),
+				expr: Expr::Idiom(Idiom::field(key.to_owned())),
 				alias: None,
 			})
 		})
@@ -206,54 +366,28 @@ fn projected_live_fields(
 
 fn parse_subscription_cond(
 	args: &IndexMap<Name, GraphqlValue>,
-	fds: &[FieldDefinition],
-	tb_name: &TableName,
-) -> Result<Option<Cond>, async_graphql::Error> {
-	let id_cond = parse_id_cond(args, tb_name)?;
-	let where_cond = parse_filter_arg(args, fds, tb_name.as_str(), &[])
-		.map_err(|e| async_graphql::Error::new(e.to_string()))?;
-	Ok(combine_cond(id_cond, where_cond))
+	table: &Table,
+	tables: &Tables,
+) -> Result<Option<Cond>, GraphqlError> {
+	let conds = [parse_id_cond(args, table, tables)?, parse_filter_arg(args, table, tables)?];
+	Ok(join(BinaryOperator::And, conds.into_iter().flatten()).map(Cond))
 }
 
 fn parse_id_cond(
 	args: &IndexMap<Name, GraphqlValue>,
-	tb_name: &TableName,
-) -> Result<Option<Cond>, async_graphql::Error> {
-	let Some(id_val) = args.get("id") else {
-		return Ok(None);
+	table: &Table,
+	tables: &Tables,
+) -> Result<Option<Expr>, GraphqlError> {
+	let id = match args.get("id") {
+		None | Some(GraphqlValue::Null) => return Ok(None),
+		Some(id) => id,
 	};
-	if matches!(id_val, GraphqlValue::Null) {
-		return Ok(None);
-	}
-	let Some(id_str) = id_val.as_string() else {
-		return Err(async_graphql::Error::new("id must be a record ID string"));
-	};
-	let rid: RecordId = crate::syn::record_id(&id_str)
-		.map_err(|_| async_graphql::Error::new(format!("Invalid record ID format: {id_str}")))?
-		.into();
-	if &rid.table != tb_name {
-		return Err(async_graphql::Error::new(format!(
-			"Record ID `{id_str}` does not belong to table `{tb_name}`"
-		)));
-	}
-	Ok(Some(Cond(Expr::Binary {
-		left: Box::new(Expr::Idiom(Idiom::field("id".to_string()))),
-		op: BinaryOperator::Equal,
-		right: Box::new(Value::RecordId(rid).into_literal()),
-	})))
-}
-
-fn combine_cond(left: Option<Cond>, right: Option<Cond>) -> Option<Cond> {
-	match (left, right) {
-		(Some(left), Some(right)) => Some(Cond(Expr::Binary {
-			left: Box::new(left.0),
-			op: BinaryOperator::And,
-			right: Box::new(right.0),
-		})),
-		(Some(left), None) => Some(left),
-		(None, Some(right)) => Some(right),
-		(None, None) => None,
-	}
+	let rid = ids::parse(id, std::slice::from_ref(&table.name), tables)?;
+	Ok(Some(binary(
+		Expr::Idiom(Idiom::field("id".to_string())),
+		BinaryOperator::Equal,
+		Value::RecordId(rid).into_literal(),
+	)))
 }
 
 fn parse_fetch_arg(
@@ -289,22 +423,6 @@ fn parse_fetch_arg(
 	}
 
 	Ok(Some(Fetchs::new(fetches)))
-}
-
-fn notification_to_field_value(notification: PublicNotification) -> Option<FieldValue<'static>> {
-	let record: Value = notification.record.into();
-	let result: Value = notification.result.into();
-
-	let Value::Object(obj) = result else {
-		return None;
-	};
-
-	let rid = extract_record_id(&obj, &record)?;
-	Some(FieldValue::owned_any(CachedRecord {
-		rid,
-		version: None,
-		data: obj,
-	}))
 }
 
 fn extract_record_id(obj: &crate::val::Object, fallback: &Value) -> Option<RecordId> {

@@ -183,7 +183,7 @@ compile-timers = []
 internal-fragments = []
 
 # GraphQL support
-graphql = ["dep:async-graphql", "surrealdb-catalog/graphql"]
+graphql = ["dep:async-graphql", "surrealdb-catalog/graphql", "surrealdb-runtime/collate"]
 
 # GQL support
 gql = ["dep:surrealdb-gql"]

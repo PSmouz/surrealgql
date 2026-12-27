@@ -11,11 +11,16 @@
 //!
 //! - **Schema generation** ([`schema`]) -- the main entry point that orchestrates building a
 //!   complete `async_graphql::dynamic::Schema` from database metadata.
+//! - **Names** ([`naming`], [`registry`]) -- makes the names of the API and gives each to one
+//!   owner. A definition that has no place in the API is left out and reported.
 //! - **Table queries** ([`tables`]) -- generates Query root fields and Object types for each
-//!   exposed table, including field resolvers, filter/order types, nested objects, and relation
-//!   fields.
+//!   exposed table, including filter/order types and relation fields.
+//! - **Columns** ([`columns`], [`kinds`], [`inputs`], [`ids`]) -- what the fields of a table, the
+//!   objects inside it and the edges of a relation show, and what a client writes to them.
+//! - **Connections** ([`connections`]) -- lists in pages, with cursors.
 //! - **Mutations** ([`mutations`]) -- generates Mutation root fields (create, update, upsert,
-//!   delete -- single and bulk) with corresponding input types.
+//!   delete -- single and bulk).
+//! - **Subscriptions** ([`subscriptions`]) -- LIVE queries as Subscription root fields.
 //! - **Functions** ([`functions`]) -- exposes user-defined database functions as Query fields.
 //! - **Authentication** ([`auth`]) -- generates `signIn` / `signUp` mutations from database access
 //!   definitions.
@@ -37,14 +42,23 @@
 //! because `async_graphql` and the HTTP serving stack are not compatible with WASM.
 #![cfg(not(target_family = "wasm"))]
 
+mod answers;
 mod auth;
 pub mod cache;
+mod columns;
+#[cfg(test)]
+mod conformance;
+mod connections;
 pub mod error;
 pub mod exec;
 mod ext;
 mod functions;
+mod ids;
+mod inputs;
+mod kinds;
 mod mutations;
 mod naming;
+mod registry;
 mod relations;
 pub mod schema;
 mod subscriptions;

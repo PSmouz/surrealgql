@@ -6,10 +6,10 @@ imports = ["../_schema.surql"]
 reason = "GraphQL bulk create mutation inserts multiple records at once"
 
 [[test.results]]
-value = "{ createPersons: [{ id: 'person:dave', name: 'Dave' }, { id: 'person:erin', name: 'Erin' }] }"
+value = "{ createPeople: [{ id: 'person:dave', name: 'Dave' }, { id: 'person:erin', name: 'Erin' }] }"
 */
 mutation {
-	createPersons(data: [
+	createPeople(data: [
 		{ id: "dave", name: "Dave", age: 41, active: true, score: 2.5, tags: [], address: { city: "Oslo", country: "NO" } },
 		{ id: "erin", name: "Erin", age: 28, active: false, score: 4.0, tags: ["qa"], address: { city: "Rome", country: "IT" } }
 	]) {

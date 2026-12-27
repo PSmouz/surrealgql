@@ -6,18 +6,18 @@ imports = ["../_schema.surql"]
 reason = "Named fragments and fragment spreads are supported"
 
 [[test.results]]
-value = "{ person: { active: true, age: 30, name: 'Alice' }, persons: [{ active: true, age: 35, name: 'Carol' }] }"
+value = "{ person: { active: true, age: 30, name: 'Alice' }, people: [{ active: true, age: 35, name: 'Carol' }] }"
 */
 query {
 	person(id: "alice") {
 		...personFields
 	}
-	persons(filter: {age: {gt: 30}}) {
+	people(filter: {age: {gt: 30}}) {
 		...personFields
 	}
 }
 
-fragment personFields on person {
+fragment personFields on Person {
 	name
 	age
 	active

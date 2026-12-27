@@ -6,7 +6,7 @@ imports = ["../_schema.surql"]
 reason = "The __typename meta field resolves on the root and on object types"
 
 [[test.results]]
-value = "{ __typename: 'Query', person: { __typename: 'person', name: 'Alice' } }"
+value = "{ __typename: 'Query', person: { __typename: 'Person', name: 'Alice' } }"
 */
 query {
 	__typename

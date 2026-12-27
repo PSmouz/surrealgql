@@ -7,369 +7,78 @@
 //! - Bulk mutations: `create{TablePlural}`, `update{TablePlural}`, `upsert{TablePlural}`,
 //!   `delete{TablePlural}` — pluralised via the shared naming helpers, overridden by `GRAPHQL
 //!   <alias>` on the table.
-//! - For relation tables, `create{Table}` uses RELATE instead of CREATE
+//! - For relation tables, `create{Table}` relates the records at `in` and `out`.
+//!
+//! ## What an answer means
+//!
+//! A record the caller may not see does not exist for these mutations, as it does not for queries.
+//! They neither change nor delete it. What remains is that
+//!
+//! - an error means that nothing was written. Each mutation is one statement, so what it did before
+//!   it failed is undone,
+//! - a record is what was written,
+//! - `null` from a delete means that there was no such record. From any other mutation it means
+//!   that the record was written, and is not the caller's to see any more.
+//!
+//! The database answers a write it denies with nothing, and it does the same for a write whose
+//! record the caller may not see. The statements here tell the two apart where that gives nothing
+//! away: a record that was there for the caller and still is has not been changed. A new record
+//! nobody sees has been created for certain only if the table lets everybody create records.
+//! Otherwise the mutation undoes it and fails.
 
-use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_graphql::dynamic::indexmap::IndexMap;
-use async_graphql::dynamic::{
-	Field, FieldFuture, FieldValue, InputObject, InputValue, Object, Type, TypeRef,
-};
+use async_graphql::dynamic::{Field, InputObject, InputValue, ResolverContext, TypeRef};
 use async_graphql::{Name, Value as GraphqlValue};
-use surrealdb_expr::parser::TopLevelExpr;
-use surrealdb_strand::Strand;
+use futures::FutureExt;
 
-use super::error::{GraphqlError, resolver_error};
-use super::schema::{
-	SchemaContext, graphql_to_sql_kind_with_scope, kind_to_type_with_enum_prefix, unwrap_type,
+use super::answers::{self, Answer, Found};
+use super::columns::table_label;
+use super::error::{GraphqlError, internal_error, resolver_error, schema_error};
+use super::inputs::{Form, input_fields, list_items, object_value};
+use super::registry::{Registry, Table, Tables};
+use super::tables::{
+	CachedRecord, ExposedTable, Roots, binary, call, execute_as_caller, only_the_id,
+	parse_filter_arg, select_all,
 };
-use super::tables::{CachedRecord, cond_from_filter, idiom_to_graphql_name};
-use super::utils::{GraphqlValueUtils, execute_statement};
-use crate::catalog::{FieldDefinition, TableDefinition, TableType};
-use crate::dbs::Session;
-use crate::expr::part::Part;
+use super::utils::GraphqlValueUtils;
+use super::{ids, naming};
+use crate::catalog::{Permission, TableDefinition, TableType};
 use crate::expr::statements::{
-	CreateStatement, DeleteStatement, RelateStatement, UpdateStatement, UpsertStatement,
+	CreateStatement, DeleteStatement, IfelseStatement, InsertStatement, RelateStatement,
+	UpdateStatement, UpsertStatement,
 };
-use crate::expr::{Cond, Data, Expr, Kind, Literal, Output};
-use crate::kvs::Datastore;
-use crate::val::{Object as SurObject, RecordId, TableName, Value};
+use crate::expr::{BinaryOperator, Cond, Data, Expr, Literal, Output, Part};
+use crate::val::{Object as SurObject, RecordId, Value};
 
-/// Capitalize the first character of a string.
-fn capitalize_first(s: &str) -> String {
-	let mut chars = s.chars();
-	match chars.next() {
-		None => String::new(),
-		Some(c) => c.to_uppercase().to_string() + chars.as_str(),
-	}
+/// Why a record was not created. Whether it is there already is nobody's business who may not see
+/// it, so the text does not say.
+const NOT_CREATED: &str =
+	"The record was not created: you may not create it, or may not see what you create";
+/// Why a record was not changed.
+const NOT_CHANGED: &str = "There is no such record, or you may not change it";
+/// Why a record was not deleted. The caller sees it, so this gives nothing away.
+const NOT_DELETED: &str = "You may not delete this record";
+
+/// A table whose records the API writes.
+struct Target {
+	table: Arc<Table>,
+	/// Whether it is a relation, whose records connect two others.
+	relation: bool,
+	/// Whether everybody may create records, and change them.
+	open_to_create: bool,
+	open_to_update: bool,
 }
 
-/// Parse a record ID from a table name and user-provided ID string.
-///
-/// Attempts to parse the full `table:id` string as a proper record ID (handling
-/// numeric keys, etc.), falling back to a plain string key.
-fn parse_record_id(table_name: &TableName, id: &str) -> Result<RecordId, GraphqlError> {
-	let rid_str = format!("{table_name}:{id}");
-	match crate::syn::record_id(&rid_str) {
-		Ok(x) => Ok(x.into()),
-		Err(_) => Ok(RecordId::new(table_name.clone(), id.to_string())),
-	}
-}
-
-/// Parse a full record ID string (e.g., "person:alice").
-fn parse_full_record_id(id_str: &str) -> Result<RecordId, GraphqlError> {
-	crate::syn::record_id(id_str)
-		.map(|x| x.into())
-		.map_err(|e| resolver_error(format!("Invalid record ID: {id_str}: {e}")))
-}
-
-/// Convert a GraphQL input object to a SurrealDB Object for use as CONTENT/MERGE data.
-///
-/// Iterates over the input fields, finds each field's Kind from the field definitions,
-/// and converts the GraphQL value to the corresponding SurrealDB value.
-fn graphql_input_to_sql_object(
-	input: &IndexMap<Name, GraphqlValue>,
-	fds: &[FieldDefinition],
-	skip_fields: &[&str],
-	tb_name: &str,
-) -> Result<SurObject, GraphqlError> {
-	// Collect into `BTreeMap<Strand, _>` rather than
-	// `BTreeMap<String, _>` so the final `SurObject::from(map)`
-	// resolves to the zero-cost `From<BTreeMap<Strand, Value>> for
-	// Object` impl (`Self(v)`). Going via `String` would allocate a
-	// `String` per key here and then reallocate each into a `Strand`
-	// again inside `From<BTreeMap<String, Value>>`. See the sibling
-	// converters in `graphql/schema.rs` for the same pattern.
-	let mut map: BTreeMap<Strand, Value> = BTreeMap::new();
-	for (key, val) in input {
-		let key_str = key.as_str();
-		if skip_fields.contains(&key_str) {
-			continue;
-		}
-		if matches!(val, GraphqlValue::Null) {
-			continue;
-		}
-		// Match by GraphQL alias (#4537) or naming-convention rewrite (#4552)
-		// first, then by the raw SurrealQL idiom name. The storage key always
-		// comes from the field definition so the underlying record uses the
-		// SurrealQL field name regardless of the alias on the input.
-		let matched = fds.iter().find(|fd| {
-			if fd.name.0.len() != 1 {
-				return false;
-			}
-			if super::naming::field_graphql_name(fd) == key_str {
-				return true;
-			}
-			matches!(&fd.name.0[0], Part::Field(n) if n == key_str)
-		});
-		let storage_key: String = matched
-			.and_then(|fd| {
-				if let Part::Field(n) = &fd.name.0[0] {
-					Some(n.as_str().to_owned())
-				} else {
-					None
-				}
-			})
-			.unwrap_or_else(|| key_str.to_owned());
-		let kind: Kind = matched.and_then(|fd| fd.field_kind.clone()).unwrap_or(Kind::Any);
-		let enum_scope = format!("{tb_name}_{key_str}");
-		let sql_val = graphql_to_sql_kind_with_scope(val, kind, Some(&enum_scope))?;
-		map.insert(storage_key.into(), sql_val);
-	}
-	Ok(SurObject::from(map))
-}
-
-/// Map a field's `Kind` to a GraphQL `TypeRef` suitable for mutation input types.
-///
-/// This differs from `kind_to_type(kind, types, true)` in that `record<target>`
-/// fields are mapped to `ID` (the user passes a record ID string) rather than
-/// the target table's output Object type (which is not a valid input type).
-fn kind_to_input_type_ref(
-	kind: Kind,
-	types: &mut Vec<Type>,
-	enum_scope: Option<&str>,
-) -> Result<TypeRef, GraphqlError> {
-	let optional = kind.can_be_none();
-
-	// Check if the kind (after stripping option) is a record type.
-	// Record fields should be represented as ID in input types (the user passes
-	// a record ID string, not a nested object).
-	if let Kind::Record(_) = &kind {
-		let ty = TypeRef::named(TypeRef::ID);
-		return Ok(if optional {
-			ty
-		} else {
-			TypeRef::NonNull(Box::new(ty))
-		});
-	} else if let Kind::Array(inner, _) = &kind {
-		// `array<record<T>>` — same reasoning: the inner Object output type is
-		// not a valid input. Map to `[ID!]` (or `[ID!]!` when non-optional).
-		if matches!(**inner, Kind::Record(_)) {
-			let inner_ty = TypeRef::NonNull(Box::new(TypeRef::named(TypeRef::ID)));
-			let list_ty = TypeRef::List(Box::new(inner_ty));
-			return Ok(if optional {
-				list_ty
-			} else {
-				TypeRef::NonNull(Box::new(list_ty))
-			});
-		}
-	} else if let Kind::Either(ks) = &kind {
-		// Strip None/Null variants to see what's underneath
-		let non_none: Vec<&Kind> =
-			ks.iter().filter(|k| !matches!(k, Kind::None | Kind::Null)).collect();
-		if non_none.len() == 1 {
-			if let Kind::Record(_) = non_none[0] {
-				// option<record<T>> -> nullable ID
-				return Ok(TypeRef::named(TypeRef::ID));
-			} else if let Kind::Array(inner, _) = non_none[0] {
-				// option<array<record<T>>> -> nullable [ID!]
-				if matches!(**inner, Kind::Record(_)) {
-					let inner_ty = TypeRef::NonNull(Box::new(TypeRef::named(TypeRef::ID)));
-					return Ok(TypeRef::List(Box::new(inner_ty)));
-				}
-			}
-		}
-	}
-
-	// For all other kinds, delegate to the standard kind_to_type with is_input=true
-	kind_to_type_with_enum_prefix(kind, types, true, enum_scope)
-}
-
-/// Generate Create/Update/Upsert input types for a table and return their names.
-fn generate_input_types(
-	tb_name: &str,
-	fds: &[FieldDefinition],
-	is_relation: bool,
-	types: &mut Vec<Type>,
-) -> Result<(String, Option<String>, String), GraphqlError> {
-	let cap_name = capitalize_first(tb_name);
-	let create_name = format!("Create{cap_name}Input");
-	let update_name = format!("Update{cap_name}Input");
-	let upsert_name = format!("Upsert{cap_name}Input");
-
-	let mut create_input = InputObject::new(&create_name)
-		.description(format!("Input for creating a `{tb_name}` record"));
-	let mut update_input = InputObject::new(&update_name)
-		.description(format!("Input for updating a `{tb_name}` record"));
-	let mut upsert_input = InputObject::new(&upsert_name)
-		.description(format!("Input for upserting a `{tb_name}` record"));
-
-	// Add optional `id` field for create and upsert
-	create_input = create_input.field(InputValue::new("id", TypeRef::named(TypeRef::ID)));
-	upsert_input = upsert_input.field(InputValue::new("id", TypeRef::named(TypeRef::ID)));
-
-	// For relation tables, add required `in` and `out` ID fields
-	if is_relation {
-		create_input = create_input
-			.field(InputValue::new("in", TypeRef::named_nn(TypeRef::ID)))
-			.field(InputValue::new("out", TypeRef::named_nn(TypeRef::ID)));
-		upsert_input = upsert_input
-			.field(InputValue::new("in", TypeRef::named_nn(TypeRef::ID)))
-			.field(InputValue::new("out", TypeRef::named_nn(TypeRef::ID)));
-	}
-
-	// An input object type must define a field (GraphQL spec 3.10), and every
-	// update field comes from a declared field definition.
-	let mut update_has_fields = false;
-
-	// Add fields from field definitions
-	for fd in fds.iter() {
-		let Some(kind) = fd.field_kind.clone() else {
-			continue;
-		};
-		if fd.name.is_id() {
-			continue;
-		}
-		// Skip nested fields (multi-part idioms)
-		if fd.name.0.len() > 1 {
-			continue;
-		}
-		// Skip `in` and `out` for relation tables (already added above). Use
-		// the raw idiom name for this check since both the alias and the
-		// idiom must avoid clashing with the relation-fixed fields.
-		let raw_name = idiom_to_graphql_name(&fd.name);
-		if is_relation && (raw_name == "in" || raw_name == "out") {
-			continue;
-		}
-		// Skip server-managed fields — `COMPUTED` is re-evaluated on every
-		// write and `READONLY` rejects writes entirely. Advertising them as
-		// settable in `Create*Input` / `Update*Input` / `Upsert*Input` would
-		// mislead schema introspection (the user-supplied value is silently
-		// dropped at SurrealQL evaluation time). A field derived from a named
-		// record id component is both, so it is never an input.
-		if fd.computed.is_some() || fd.readonly {
-			continue;
-		}
-		// GraphQL-safe input field name — honours `GRAPHQL <alias>` (#4537)
-		// and the active naming convention (#4552). The mutation resolver
-		// translates the input key back to the SurrealQL field name when
-		// building the SET clause (see `graphql_input_to_sql_object`).
-		let fd_name = super::naming::field_graphql_name(fd);
-
-		// Carry the field's `COMMENT` plus `GRAPHQL_DEPRECATED "reason"` into
-		// the description so introspection surfaces deprecation on input
-		// fields too. async-graphql 7.2.1 doesn't expose the `@deprecated`
-		// directive setter on dynamic `InputValue`, so we encode the reason
-		// inline (see `naming::description_with_deprecation`).
-		let fd_desc = super::naming::description_with_deprecation(
-			fd.comment.as_deref(),
-			fd.graphql_deprecated.as_deref(),
-		);
-
-		// For create and upsert: use the field's input type (preserving non-null)
-		let enum_scope = format!("{}_{}", tb_name, fd_name);
-		let create_type = kind_to_input_type_ref(kind.clone(), types, Some(&enum_scope))?;
-		let mut create_iv = InputValue::new(&fd_name, create_type.clone());
-		let mut upsert_iv = InputValue::new(&fd_name, create_type);
-		if let Some(ref d) = fd_desc {
-			create_iv = create_iv.description(d);
-			upsert_iv = upsert_iv.description(d);
-		}
-		create_input = create_input.field(create_iv);
-		upsert_input = upsert_input.field(upsert_iv);
-
-		// For update: all fields are optional (strip NonNull)
-		let update_type =
-			unwrap_type(kind_to_input_type_ref(kind.clone(), types, Some(&enum_scope))?);
-		let mut update_iv = InputValue::new(&fd_name, update_type);
-		if let Some(ref d) = fd_desc {
-			update_iv = update_iv.description(d);
-		}
-		update_input = update_input.field(update_iv);
-		update_has_fields = true;
-	}
-
-	types.push(Type::InputObject(create_input));
-	let update_name = update_has_fields.then_some(update_name);
-	if update_has_fields {
-		types.push(Type::InputObject(update_input));
-	}
-	types.push(Type::InputObject(upsert_input));
-
-	Ok((create_name, update_name, upsert_name))
-}
-
-/// Shared context for generating mutation fields for a single table.
-///
-/// Groups the per-table parameters that are passed to every mutation field
-/// builder, replacing scattered arguments with a single reference.
-struct MutationTableContext {
-	/// PascalCased base used in mutation field names (e.g., "Store" →
-	/// `createStore` / `updateStore`). Apollo-style; aliases override.
-	cap_name: String,
-	/// Pluralised PascalCased base used in bulk mutation field names
-	/// (e.g., "Stores" → `createStores`).
-	cap_plural_name: String,
-	/// The table name as a string (e.g., "person").
-	tb_name_str: String,
-	/// The table name.
-	tb_name: TableName,
-	/// Whether the table is a relation table.
-	is_relation: bool,
-	/// Field definitions for this table.
-	fds: Arc<[FieldDefinition]>,
-	/// The datastore.
-	kvs: Arc<Datastore>,
-	/// The filter type name for this table (e.g., "_filter_person").
-	table_filter_name: String,
-	/// Optional `GRAPHQL_DEPRECATED "reason"` set on the table — prepended to
-	/// every mutation description for this table so introspection surfaces
-	/// the deprecation alongside the auto-generated text. async-graphql 7.2.1
-	/// doesn't expose a public setter for the `@deprecated` directive on
-	/// dynamic fields; switch to that once it does.
-	graphql_deprecated: Option<String>,
-}
-
-impl MutationTableContext {
-	fn describe(&self, base: String) -> String {
-		match self.graphql_deprecated.as_deref() {
-			Some(reason) => format!("[Deprecated: {reason}]\n\n{base}"),
-			None => base,
-		}
-	}
-}
-
-/// Process all tables and generate the Mutation root object with mutation fields.
-pub async fn process_mutations(
-	tbs: Arc<[TableDefinition]>,
-	types: &mut Vec<Type>,
-	schema_ctx: &SchemaContext<'_>,
-) -> Result<Object, GraphqlError> {
-	let mut mutation = Object::new("Mutation");
-
-	// Collision check: aliases (#4537) + Apollo capitalisation must produce
-	// unique mutation field names for every (verb, table) pair. Two tables
-	// aliased to the same name would otherwise blow up async-graphql at
-	// build time with an opaque error.
-	{
-		let mut seen: HashMap<String, String> = HashMap::new();
-		for tb in tbs.iter() {
-			if tb.view.is_some() {
-				continue;
-			}
-			let cap = super::naming::mutation_cap_name(tb);
-			let cap_plural = super::naming::mutation_cap_plural_name(tb);
-			let mut names = Vec::with_capacity(8);
-			for verb in ["create", "update", "upsert", "delete"] {
-				names.push(format!("{verb}{cap}"));
-				names.push(format!("{verb}{cap_plural}"));
-			}
-			for name in names {
-				if let Some(prior) = seen.get(&name) {
-					return Err(super::error::schema_error(format!(
-						"GraphQL naming collision on mutation `{}` — both `{}` and `{}` \
-						 produce the same mutation field. Set an explicit `GRAPHQL_ALIAS` \
-						 on one of them.",
-						name, prior, tb.name
-					)));
-				}
-				seen.insert(name, tb.name.as_str().to_owned());
-			}
-		}
-	}
-
-	for tb in tbs.iter() {
+/// Generate the mutation root fields of `tables` and their input types.
+pub(crate) fn process_mutations(
+	tables: &[ExposedTable<'_>],
+	registry: &mut Registry,
+	roots: &mut Roots,
+) {
+	for exposed in tables {
+		let tb = exposed.definition;
 		// Pre-computed table views (`DEFINE TABLE x AS SELECT ... FROM y`) are
 		// materialised by the SurrealQL engine from upstream tables — direct
 		// writes are rejected at execution time. Skip mutation generation so
@@ -378,648 +87,610 @@ pub async fn process_mutations(
 		if tb.view.is_some() {
 			continue;
 		}
-
-		let tb_name = tb.name.clone();
-		let tb_name_str = tb_name.as_str().to_string();
-		let is_relation = matches!(tb.table_type, TableType::Relation(_));
-
-		let fds = schema_ctx.table_fields(&tb_name).await?;
-
-		// Generate input types — fields are camelCased / aliased via the
-		// shared `naming` helpers (see GitHub issues #4537 and #4552).
-		let (create_input_name, update_input_name, upsert_input_name) =
-			generate_input_types(&tb_name_str, &fds, is_relation, types)?;
-		let ctx = MutationTableContext {
-			cap_name: super::naming::mutation_cap_name(tb),
-			cap_plural_name: super::naming::mutation_cap_plural_name(tb),
-			table_filter_name: format!("_filter_{tb_name_str}"),
-			tb_name_str,
-			tb_name,
-			is_relation,
-			fds,
-			kvs: Arc::clone(schema_ctx.datastore),
-			graphql_deprecated: tb.graphql_deprecated.clone(),
+		let target = Arc::new(Target {
+			table: Arc::clone(&exposed.table),
+			relation: matches!(tb.table_type, TableType::Relation(_)),
+			open_to_create: matches!(tb.permissions.create, Permission::Full),
+			open_to_update: matches!(tb.permissions.update, Permission::Full),
+		});
+		let one = &target.table.type_name;
+		let many = naming::mutation_cap_plural_name(tb);
+		let mut add = |name: String, field: &dyn Fn(&str) -> Field, registry: &mut Registry| {
+			let what = format!("the mutation `{name}`");
+			let claimed = registry.attempt_or_leave_out(&what, |registry| {
+				registry.claim_field("Mutation", &name, table_label(&tb.name))
+			});
+			roots.mutation.extend(claimed.map(|()| field(&name)));
 		};
 
-		// --- Single-record mutations ---
-		mutation = add_create_field(mutation, &ctx, &create_input_name);
-		if let Some(name) = &update_input_name {
-			mutation = add_update_field(mutation, &ctx, name);
+		// A record of a relation is nothing without its ends.
+		let missing_end = ["in", "out"].into_iter().find(|end| {
+			target.relation && !target.table.columns.iter().any(|column| column.key == *end)
+		});
+		if let Some(end) = missing_end {
+			registry.leave_out(
+				&format!("creating records of {}", table_label(&tb.name)),
+				&schema_error(format!("the API has no field for the column `{end}`")),
+			);
+		} else {
+			let input = register_input(tb, &target.table, Form::Create, registry);
+			if let Some(input) = input {
+				add(
+					format!("create{one}"),
+					&|name| create_field(name, &target, tb, &input),
+					registry,
+				);
+				add(
+					format!("create{many}"),
+					&|name| create_many_field(name, &target, tb, &input),
+					registry,
+				);
+			}
+			let input = register_input(tb, &target.table, Form::Upsert, registry);
+			if let Some(input) = input {
+				add(
+					format!("upsert{one}"),
+					&|name| upsert_field(name, &target, tb, &input),
+					registry,
+				);
+				// The ends of a relation belong to one record, so they cannot be given for all that
+				// match a filter.
+				if !target.relation {
+					add(
+						format!("upsert{many}"),
+						&|name| upsert_many_field(name, &target, tb, &input),
+						registry,
+					);
+				}
+			}
 		}
-		mutation = add_upsert_field(mutation, &ctx, &upsert_input_name);
-		mutation = add_delete_field(mutation, &ctx);
-
-		// --- Bulk mutations ---
-		mutation = add_create_many_field(mutation, &ctx, &create_input_name);
-		if let Some(name) = &update_input_name {
-			mutation = add_update_many_field(mutation, &ctx, name);
+		if let Some(input) = register_input(tb, &target.table, Form::Update, registry) {
+			add(format!("update{one}"), &|name| update_field(name, &target, tb, &input), registry);
+			add(
+				format!("update{many}"),
+				&|name| update_many_field(name, &target, tb, &input),
+				registry,
+			);
 		}
-		mutation = add_upsert_many_field(mutation, &ctx, &upsert_input_name);
-		mutation = add_delete_many_field(mutation, &ctx);
+		add(format!("delete{one}"), &|name| delete_field(name, &target, tb), registry);
+		add(format!("delete{many}"), &|name| delete_many_field(name, &target, tb), registry);
 	}
+}
 
-	Ok(mutation)
+/// Register the input type of the form `form` for the records of a table and return its name.
+/// `None` when there is nothing to say with it.
+fn register_input(
+	tb: &TableDefinition,
+	table: &Table,
+	form: Form,
+	registry: &mut Registry,
+) -> Option<String> {
+	let name = form.input_name(&table.type_name);
+	let mut input = InputObject::new(&name).description(format!(
+		"Input for {} a `{}` record",
+		match form {
+			Form::Create => "creating",
+			Form::Upsert => "upserting",
+			Form::Update | Form::Argument => "updating",
+		},
+		tb.name
+	));
+	let named = form != Form::Update;
+	if named {
+		// The first claim on a new input, so nobody else can have it.
+		let _ = registry.claim_field(&name, "id", "the API itself");
+		input = input.field(InputValue::new("id", TypeRef::named(TypeRef::ID)));
+	}
+	let fields = input_fields(&table.columns, &name, form, registry);
+	// An input object type must define a field (GraphQL spec 3.10).
+	if fields.is_empty() && !named {
+		return None;
+	}
+	registry.push(fields.into_iter().fold(input, InputObject::field));
+	Some(name)
+}
+
+fn describe(tb: &TableDefinition, text: String) -> String {
+	naming::description_with_deprecation(Some(&text), tb.graphql_deprecated.as_deref())
+		.unwrap_or(text)
 }
 
 // ---------------------------------------------------------------------------
 // Single-record mutation field builders
 // ---------------------------------------------------------------------------
 
-fn add_create_field(mutation: Object, tc: &MutationTableContext, input_name: &str) -> Object {
-	let fds = Arc::clone(&tc.fds);
-	let kvs = Arc::clone(&tc.kvs);
-	let tb_name = tc.tb_name.clone();
-	let is_relation = tc.is_relation;
-	mutation.field(
-		Field::new(
-			format!("create{}", tc.cap_name),
-			TypeRef::named(tc.tb_name_str.as_str()),
-			move |ctx| {
-				let fds = Arc::clone(&fds);
-				let kvs = Arc::clone(&kvs);
-				let tb_name = tb_name.clone();
-				FieldFuture::new(async move {
-					let sess = ctx.data::<Arc<Session>>()?;
-					let args = ctx.args.as_index_map();
-					let data_obj = get_data_object(args)?;
-					let id_opt = data_obj.get("id").and_then(GraphqlValueUtils::as_string);
-
-					if is_relation {
-						execute_relate_create(&kvs, sess, &tb_name, data_obj, &fds, id_opt).await
-					} else {
-						execute_normal_create(&kvs, sess, &tb_name, data_obj, &fds, id_opt).await
-					}
-				})
-			},
-		)
-		.description(tc.describe(format!("Create a new `{}` record", tc.tb_name_str)))
-		.argument(InputValue::new("data", TypeRef::named_nn(input_name))),
-	)
+fn create_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &str) -> Field {
+	let target = Arc::clone(target);
+	answers::field(name, TypeRef::named(&target.table.type_name), move |ctx| {
+		let target = Arc::clone(&target);
+		async move {
+			let expr = target.create(data_object(argument(&ctx, "data")?)?, Tables::of(&ctx)?)?;
+			record(execute_as_caller(&ctx, expr).await?)
+		}
+		.boxed()
+	})
+	.description(describe(tb, format!("Create a new `{}` record", tb.name)))
+	.argument(InputValue::new("data", TypeRef::named_nn(input)))
 }
 
-fn add_update_field(mutation: Object, tc: &MutationTableContext, input_name: &str) -> Object {
-	let fds = Arc::clone(&tc.fds);
-	let kvs = Arc::clone(&tc.kvs);
-	let tb_name = tc.tb_name.clone();
-	mutation.field(
-		Field::new(
-			format!("update{}", tc.cap_name),
-			TypeRef::named(tc.tb_name_str.as_str()),
-			move |ctx| {
-				let fds = Arc::clone(&fds);
-				let kvs = Arc::clone(&kvs);
-				let tb_name = tb_name.clone();
-				FieldFuture::new(async move {
-					let sess = ctx.data::<Arc<Session>>()?;
-					let args = ctx.args.as_index_map();
-					let id_str = get_required_id(args)?;
-					let data_obj = get_data_object(args)?;
-
-					let rid = parse_record_id(&tb_name, &id_str)?;
-					let content =
-						graphql_input_to_sql_object(data_obj, &fds, &["id"], tb_name.as_str())?;
-
-					let data = if content.0.is_empty() {
-						None
-					} else {
-						Some(Data::MergeExpression(Value::Object(content).into_literal()))
-					};
-
-					let stmt = UpdateStatement {
-						only: true,
-						what: vec![Value::RecordId(rid).into_literal()],
-						data,
-						cond: None,
-						output: None,
-						timeout: Expr::Literal(Literal::None),
-						with: None,
-						explain: None,
-					};
-
-					let res = execute_statement(
-						&kvs,
-						sess,
-						TopLevelExpr::Expr(Expr::Update(Box::new(stmt))),
-					)
-					.await?;
-					extract_single_record(res)
-				})
-			},
-		)
-		.description(tc.describe(format!("Update an existing `{}` record", tc.tb_name_str)))
-		.argument(InputValue::new("id", TypeRef::named_nn(TypeRef::ID)))
-		.argument(InputValue::new("data", TypeRef::named_nn(input_name))),
-	)
+fn update_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &str) -> Field {
+	let target = Arc::clone(target);
+	answers::field(name, TypeRef::named(&target.table.type_name), move |ctx| {
+		let target = Arc::clone(&target);
+		async move {
+			let tables = Tables::of(&ctx)?;
+			let rid = target.record_id(argument(&ctx, "id")?, tables)?;
+			let changes = target.content(argument(&ctx, "data")?, Form::Update, tables)?;
+			let update = Expr::Update(Box::new(UpdateStatement {
+				only: true,
+				what: vec![literal(rid.clone())],
+				data: (!changes.0.is_empty())
+					.then(|| Data::MergeExpression(Value::Object(changes).into_literal())),
+				cond: None,
+				output: None,
+				timeout: none(),
+				with: None,
+				explain: None,
+			}));
+			let expr = if_else(exists(&rid), change(update, &rid), throw(NOT_CHANGED));
+			record(execute_as_caller(&ctx, expr).await?)
+		}
+		.boxed()
+	})
+	.description(describe(
+		tb,
+		format!(
+			"Update an existing `{}` record. What `data` does not name stays as it is, and `null` \
+			 takes a value away",
+			tb.name
+		),
+	))
+	.argument(InputValue::new("id", TypeRef::named_nn(TypeRef::ID)))
+	.argument(InputValue::new("data", TypeRef::named_nn(input)))
 }
 
-fn add_upsert_field(mutation: Object, tc: &MutationTableContext, input_name: &str) -> Object {
-	let fds = Arc::clone(&tc.fds);
-	let kvs = Arc::clone(&tc.kvs);
-	let tb_name = tc.tb_name.clone();
-	mutation.field(
-		Field::new(
-			format!("upsert{}", tc.cap_name),
-			TypeRef::named(tc.tb_name_str.as_str()),
-			move |ctx| {
-				let fds = Arc::clone(&fds);
-				let kvs = Arc::clone(&kvs);
-				let tb_name = tb_name.clone();
-				FieldFuture::new(async move {
-					let sess = ctx.data::<Arc<Session>>()?;
-					let args = ctx.args.as_index_map();
-					let id_str = get_required_id(args)?;
-					let data_obj = get_data_object(args)?;
-
-					let rid = parse_record_id(&tb_name, &id_str)?;
-					let content =
-						graphql_input_to_sql_object(data_obj, &fds, &["id"], tb_name.as_str())?;
-
-					let data = if content.0.is_empty() {
-						None
-					} else {
-						Some(Data::ContentExpression(Value::Object(content).into_literal()))
-					};
-
-					let stmt = UpsertStatement {
-						only: true,
-						what: vec![Value::RecordId(rid).into_literal()],
-						data,
-						cond: None,
-						output: None,
-						timeout: Expr::Literal(Literal::None),
-						with: None,
-						explain: None,
-					};
-
-					let res = execute_statement(
-						&kvs,
-						sess,
-						TopLevelExpr::Expr(Expr::Upsert(Box::new(stmt))),
-					)
-					.await?;
-					extract_single_record(res)
-				})
-			},
-		)
-		.description(
-			tc.describe(format!("Upsert a `{}` record (create or update)", tc.tb_name_str)),
-		)
-		.argument(InputValue::new("id", TypeRef::named_nn(TypeRef::ID)))
-		.argument(InputValue::new("data", TypeRef::named_nn(input_name))),
-	)
+fn upsert_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &str) -> Field {
+	let target = Arc::clone(target);
+	answers::field(name, TypeRef::named(&target.table.type_name), move |ctx| {
+		let target = Arc::clone(&target);
+		async move {
+			let tables = Tables::of(&ctx)?;
+			let rid = target.record_id(argument(&ctx, "id")?, tables)?;
+			let data = argument(&ctx, "data")?;
+			if target.named_in(data_object(data)?, tables)?.is_some_and(|other| other != rid) {
+				return Err(resolver_error("`id` and `data.id` name different records"));
+			}
+			let upsert = target.write_whole(&rid, target.content(data, Form::Upsert, tables)?)?;
+			let created = or_undo(
+				upsert.clone(),
+				target.open_to_create && target.open_to_update,
+				NOT_CREATED,
+			);
+			let expr = if_else(exists(&rid), change(upsert, &rid), created);
+			record(execute_as_caller(&ctx, expr).await?)
+		}
+		.boxed()
+	})
+	.description(describe(
+		tb,
+		format!(
+			"Upsert a `{}` record (create or update). The record holds what `data` says, and \
+			 nothing else it held before",
+			tb.name
+		),
+	))
+	.argument(InputValue::new("id", TypeRef::named_nn(TypeRef::ID)))
+	.argument(InputValue::new("data", TypeRef::named_nn(input)))
 }
 
-fn add_delete_field(mutation: Object, tc: &MutationTableContext) -> Object {
-	let kvs = Arc::clone(&tc.kvs);
-	let tb_name = tc.tb_name.clone();
-	mutation.field(
-		Field::new(
-			format!("delete{}", tc.cap_name),
-			TypeRef::named_nn(TypeRef::BOOLEAN),
-			move |ctx| {
-				let kvs = Arc::clone(&kvs);
-				let tb_name = tb_name.clone();
-				FieldFuture::new(async move {
-					let sess = ctx.data::<Arc<Session>>()?;
-					let args = ctx.args.as_index_map();
-					let id_str = get_required_id(args)?;
-
-					let rid = parse_record_id(&tb_name, &id_str)?;
-
-					let stmt = DeleteStatement {
-						only: false,
-						what: vec![Value::RecordId(rid).into_literal()],
-						cond: None,
-						output: None,
-						timeout: Expr::Literal(Literal::None),
-						with: None,
-						explain: None,
-					};
-
-					let _res = execute_statement(
-						&kvs,
-						sess,
-						TopLevelExpr::Expr(Expr::Delete(Box::new(stmt))),
-					)
-					.await?;
-					Ok(Some(FieldValue::value(GraphqlValue::Boolean(true))))
-				})
-			},
-		)
-		.description(tc.describe(format!("Delete a `{}` record by ID", tc.tb_name_str)))
-		.argument(InputValue::new("id", TypeRef::named_nn(TypeRef::ID))),
-	)
+fn delete_field(name: &str, target: &Arc<Target>, tb: &TableDefinition) -> Field {
+	let target = Arc::clone(target);
+	answers::field(name, TypeRef::named(TypeRef::ID), move |ctx| {
+		let target = Arc::clone(&target);
+		async move {
+			let rid = target.record_id(argument(&ctx, "id")?, Tables::of(&ctx)?)?;
+			let delete = delete(literal(rid.clone()), true);
+			let deleted = binary(delete, BinaryOperator::NullCoalescing, throw(NOT_DELETED));
+			let expr = if_else(exists(&rid), deleted, none());
+			let deleted = execute_as_caller(&ctx, expr).await?;
+			Ok((!matches!(deleted, Value::None)).then(|| Answer::Plain(ids::to_graphql(&rid))))
+		}
+		.boxed()
+	})
+	.description(describe(
+		tb,
+		format!(
+			"Delete a `{}` record by ID. Returns the id of the record, or `null` when there is none",
+			tb.name
+		),
+	))
+	.argument(InputValue::new("id", TypeRef::named_nn(TypeRef::ID)))
 }
 
 // ---------------------------------------------------------------------------
 // Bulk mutation field builders
 // ---------------------------------------------------------------------------
 
-fn add_create_many_field(mutation: Object, tc: &MutationTableContext, input_name: &str) -> Object {
-	let fds = Arc::clone(&tc.fds);
-	let kvs = Arc::clone(&tc.kvs);
-	let tb_name = tc.tb_name.clone();
-	let is_relation = tc.is_relation;
-	mutation.field(
-		Field::new(
-			format!("create{}", tc.cap_plural_name),
-			TypeRef::named_nn_list_nn(tc.tb_name_str.as_str()),
-			move |ctx| {
-				let fds = Arc::clone(&fds);
-				let kvs = Arc::clone(&kvs);
-				let tb_name = tb_name.clone();
-				FieldFuture::new(async move {
-					let sess = ctx.data::<Arc<Session>>()?;
-					let args = ctx.args.as_index_map();
-					let data_list =
-						args.get("data").and_then(GraphqlValueUtils::as_list).ok_or_else(|| {
-							resolver_error("Missing required 'data' argument (must be a list)")
-						})?;
-
-					let mut results = Vec::with_capacity(data_list.len());
-
-					for item in data_list {
-						let data_obj = item.as_object().ok_or_else(|| {
-							resolver_error("Each item in 'data' must be an object")
-						})?;
-						let id_opt = data_obj.get("id").and_then(GraphqlValueUtils::as_string);
-
-						let res = if is_relation {
-							execute_relate_create(&kvs, sess, &tb_name, data_obj, &fds, id_opt)
-								.await
-						} else {
-							execute_normal_create(&kvs, sess, &tb_name, data_obj, &fds, id_opt)
-								.await
-						};
-
-						match res? {
-							Some(fv) => results.push(fv),
-							None => {
-								return Err(resolver_error(
-									"Create returned no result for bulk create",
-								)
-								.into());
-							}
-						}
-					}
-
-					Ok(Some(FieldValue::list(results)))
-				})
-			},
-		)
-		.description(tc.describe(format!("Create multiple `{}` records", tc.tb_name_str)))
-		.argument(InputValue::new("data", TypeRef::named_nn_list_nn(input_name))),
-	)
-}
-
-fn add_update_many_field(mutation: Object, tc: &MutationTableContext, input_name: &str) -> Object {
-	let fds = Arc::clone(&tc.fds);
-	let kvs = Arc::clone(&tc.kvs);
-	let tb_name = tc.tb_name.clone();
-	mutation.field(
-		Field::new(
-			format!("update{}", tc.cap_plural_name),
-			TypeRef::named_nn_list_nn(tc.tb_name_str.as_str()),
-			move |ctx| {
-				let fds = Arc::clone(&fds);
-				let kvs = Arc::clone(&kvs);
-				let tb_name = tb_name.clone();
-				FieldFuture::new(async move {
-					let sess = ctx.data::<Arc<Session>>()?;
-					let args = ctx.args.as_index_map();
-
-					let data_obj = get_data_object(args)?;
-					let content =
-						graphql_input_to_sql_object(data_obj, &fds, &["id"], tb_name.as_str())?;
-					let data = if content.0.is_empty() {
-						None
-					} else {
-						Some(Data::MergeExpression(Value::Object(content).into_literal()))
-					};
-
-					let cond = parse_where_arg(args, &fds, tb_name.as_str())?;
-
-					let stmt = UpdateStatement {
-						only: false,
-						what: vec![Expr::Table(tb_name)],
-						data,
-						cond,
-						output: None,
-						timeout: Expr::Literal(Literal::None),
-						with: None,
-						explain: None,
-					};
-
-					let res = execute_statement(
-						&kvs,
-						sess,
-						TopLevelExpr::Expr(Expr::Update(Box::new(stmt))),
-					)
-					.await?;
-					extract_record_list(res)
-				})
-			},
-		)
-		.description(
-			tc.describe(format!("Update multiple `{}` records matching a filter", tc.tb_name_str)),
-		)
-		.argument(InputValue::new("where", TypeRef::named(tc.table_filter_name.as_str())))
-		.argument(InputValue::new("data", TypeRef::named_nn(input_name))),
-	)
-}
-
-fn add_upsert_many_field(mutation: Object, tc: &MutationTableContext, input_name: &str) -> Object {
-	let fds = Arc::clone(&tc.fds);
-	let kvs = Arc::clone(&tc.kvs);
-	let tb_name = tc.tb_name.clone();
-	mutation.field(
-		Field::new(
-			format!("upsert{}", tc.cap_plural_name),
-			TypeRef::named_nn_list_nn(tc.tb_name_str.as_str()),
-			move |ctx| {
-				let fds = Arc::clone(&fds);
-				let kvs = Arc::clone(&kvs);
-				let tb_name = tb_name.clone();
-				FieldFuture::new(async move {
-					let sess = ctx.data::<Arc<Session>>()?;
-					let args = ctx.args.as_index_map();
-
-					let data_obj = get_data_object(args)?;
-					let content =
-						graphql_input_to_sql_object(data_obj, &fds, &["id"], tb_name.as_str())?;
-					let data = if content.0.is_empty() {
-						None
-					} else {
-						Some(Data::ContentExpression(Value::Object(content).into_literal()))
-					};
-
-					let cond = parse_where_arg(args, &fds, tb_name.as_str())?;
-
-					let stmt = UpsertStatement {
-						only: false,
-						what: vec![Expr::Table(tb_name)],
-						data,
-						cond,
-						output: None,
-						timeout: Expr::Literal(Literal::None),
-						with: None,
-						explain: None,
-					};
-
-					let res = execute_statement(
-						&kvs,
-						sess,
-						TopLevelExpr::Expr(Expr::Upsert(Box::new(stmt))),
-					)
-					.await?;
-					extract_record_list(res)
-				})
-			},
-		)
-		.description(
-			tc.describe(format!("Upsert multiple `{}` records matching a filter", tc.tb_name_str)),
-		)
-		.argument(InputValue::new("where", TypeRef::named(tc.table_filter_name.as_str())))
-		.argument(InputValue::new("data", TypeRef::named_nn(input_name))),
-	)
-}
-
-fn add_delete_many_field(mutation: Object, tc: &MutationTableContext) -> Object {
-	let fds = Arc::clone(&tc.fds);
-	let kvs = Arc::clone(&tc.kvs);
-	let tb_name = tc.tb_name.clone();
-	mutation.field(
-		Field::new(
-			format!("delete{}", tc.cap_plural_name),
-			TypeRef::named_nn(TypeRef::INT),
-			move |ctx| {
-				let fds = Arc::clone(&fds);
-				let kvs = Arc::clone(&kvs);
-				let tb_name = tb_name.clone();
-				FieldFuture::new(async move {
-					let sess = ctx.data::<Arc<Session>>()?;
-					let args = ctx.args.as_index_map();
-
-					let cond = parse_where_arg(args, &fds, tb_name.as_str())?;
-
-					// Use RETURN BEFORE to count deleted records
-					let stmt = DeleteStatement {
-						only: false,
-						what: vec![Expr::Table(tb_name)],
-						cond,
-						output: Some(Output::Before),
-						timeout: Expr::Literal(Literal::None),
-						with: None,
-						explain: None,
-					};
-
-					let res = execute_statement(
-						&kvs,
-						sess,
-						TopLevelExpr::Expr(Expr::Delete(Box::new(stmt))),
-					)
-					.await?;
-					let count = if let Value::Array(a) = res {
-						a.len() as i64
-					} else {
-						0
-					};
-					Ok(Some(FieldValue::value(GraphqlValue::Number(count.into()))))
-				})
-			},
-		)
-		.description(tc.describe(format!(
-			"Delete multiple `{}` records matching a filter, returns count",
-			tc.tb_name_str
-		)))
-		.argument(InputValue::new("where", TypeRef::named(tc.table_filter_name.as_str()))),
-	)
-}
-
-// ---------------------------------------------------------------------------
-// Shared helpers for mutation resolvers
-// ---------------------------------------------------------------------------
-
-/// Extract the required `data` argument as an object from the args map.
-fn get_data_object(
-	args: &IndexMap<Name, GraphqlValue>,
-) -> Result<&IndexMap<Name, GraphqlValue>, GraphqlError> {
-	args.get("data")
-		.ok_or_else(|| resolver_error("Missing required 'data' argument"))
-		.and_then(|v| v.as_object().ok_or_else(|| resolver_error("'data' must be an object")))
-}
-
-/// Extract the required `id` argument as a string from the args map.
-fn get_required_id(args: &IndexMap<Name, GraphqlValue>) -> Result<String, GraphqlError> {
-	args.get("id")
-		.and_then(GraphqlValueUtils::as_string)
-		.ok_or_else(|| resolver_error("Missing required 'id' argument"))
-}
-
-/// Parse the optional `where` argument into a `Cond`.
-fn parse_where_arg(
-	args: &IndexMap<Name, GraphqlValue>,
-	fds: &[FieldDefinition],
-	tb_name: &str,
-) -> Result<Option<Cond>, GraphqlError> {
-	match args.get("where") {
-		Some(GraphqlValue::Object(o)) if !o.is_empty() => {
-			Ok(Some(cond_from_filter(o, fds, tb_name, &[])?))
+fn create_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &str) -> Field {
+	let target = Arc::clone(target);
+	answers::field(name, TypeRef::named_nn_list_nn(&target.table.type_name), move |ctx| {
+		let target = Arc::clone(&target);
+		async move {
+			let tables = Tables::of(&ctx)?;
+			// One statement creates them all, or none of them.
+			let creates = list_items(argument(&ctx, "data")?)
+				.iter()
+				.map(|data| target.create(data_object(data)?, tables))
+				.collect::<Result<Vec<_>, _>>()?;
+			let expr = Expr::Literal(Literal::Array(creates));
+			records(execute_as_caller(&ctx, expr).await?)
 		}
-		_ => Ok(None),
+		.boxed()
+	})
+	.description(describe(
+		tb,
+		format!("Create multiple `{}` records. When one of them fails, none is created", tb.name),
+	))
+	.argument(InputValue::new("data", TypeRef::named_nn_list_nn(input)))
+}
+
+fn update_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &str) -> Field {
+	let filter = where_argument(&target.table);
+	let target = Arc::clone(target);
+	answers::field(name, TypeRef::named_nn_list_nn(&target.table.type_name), move |ctx| {
+		let target = Arc::clone(&target);
+		async move {
+			let tables = Tables::of(&ctx)?;
+			let changes = target.content(argument(&ctx, "data")?, Form::Update, tables)?;
+			let expr = Expr::Update(Box::new(UpdateStatement {
+				only: false,
+				what: vec![target.matching(&ctx, tables)?],
+				data: (!changes.0.is_empty())
+					.then(|| Data::MergeExpression(Value::Object(changes).into_literal())),
+				cond: None,
+				output: None,
+				timeout: none(),
+				with: None,
+				explain: None,
+			}));
+			records(execute_as_caller(&ctx, expr).await?)
+		}
+		.boxed()
+	})
+	.description(describe(
+		tb,
+		format!(
+			"Update multiple `{}` records matching a filter, or all of them without one. Returns \
+			 the records that were changed",
+			tb.name
+		),
+	))
+	.argument(filter)
+	.argument(InputValue::new("data", TypeRef::named_nn(input)))
+}
+
+fn upsert_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &str) -> Field {
+	let filter = where_argument(&target.table);
+	let target = Arc::clone(target);
+	answers::field(name, TypeRef::named_nn_list_nn(&target.table.type_name), move |ctx| {
+		let target = Arc::clone(&target);
+		async move {
+			let tables = Tables::of(&ctx)?;
+			let data = argument(&ctx, "data")?;
+			if target.named_in(data_object(data)?, tables)?.is_some() {
+				return Err(resolver_error(
+					"`data.id` names one record, and this mutation is about all that match `where`",
+				));
+			}
+			let upsert = Expr::Upsert(Box::new(UpsertStatement {
+				only: false,
+				what: vec![Expr::Table(target.table.name.clone())],
+				data: Some(content(target.content(data, Form::Upsert, tables)?)),
+				cond: target.condition(&ctx, tables)?,
+				output: None,
+				timeout: none(),
+				with: None,
+				explain: None,
+			}));
+			// It always writes something, so an empty answer hides something or is a denial.
+			let expr = if target.open_to_create && target.open_to_update {
+				upsert
+			} else {
+				binary(upsert, BinaryOperator::Or, throw(NOT_CREATED))
+			};
+			records(execute_as_caller(&ctx, expr).await?)
+		}
+		.boxed()
+	})
+	.description(describe(
+		tb,
+		format!(
+			"Upsert multiple `{}` records matching a filter: replace what they hold, or create one \
+			 when none matches. Without a filter it creates one",
+			tb.name
+		),
+	))
+	.argument(filter)
+	.argument(InputValue::new("data", TypeRef::named_nn(input)))
+}
+
+fn delete_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition) -> Field {
+	let filter = where_argument(&target.table);
+	let target = Arc::clone(target);
+	answers::field(name, TypeRef::named_nn_list_nn(TypeRef::ID), move |ctx| {
+		let target = Arc::clone(&target);
+		async move {
+			let expr = delete(target.matching(&ctx, Tables::of(&ctx)?)?, false);
+			let deleted = rows(execute_as_caller(&ctx, expr).await?)?;
+			let ids = deleted.into_iter().filter_map(|row| CachedRecord::new(row, None));
+			let ids = ids.map(|record| Answer::Plain(ids::to_graphql(&record.rid)));
+			Ok(Some(Answer::List(ids.collect())))
+		}
+		.boxed()
+	})
+	.description(describe(
+		tb,
+		format!(
+			"Delete multiple `{}` records matching a filter, or all of them without one. Returns \
+			 the ids of the records that were deleted",
+			tb.name
+		),
+	))
+	.argument(filter)
+}
+
+fn where_argument(table: &Table) -> InputValue {
+	InputValue::new("where", TypeRef::named(naming::filter_input_name(&table.type_name)))
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+impl Target {
+	/// The record of the table the argument `id` names.
+	fn record_id(&self, id: &GraphqlValue, tables: &Tables) -> Result<RecordId, GraphqlError> {
+		ids::parse(id, std::slice::from_ref(&self.table.name), tables)
 	}
-}
 
-/// Execute a CREATE for a normal (non-relation) table.
-///
-/// The record is named by `id_opt` when the input gives one, and by the table
-/// otherwise. A component of a record id that the `id` field names is a derived
-/// field and not an input, so `data_obj` holds none: such a table takes its key
-/// from the id given or from the `DEFAULT` of its `id` field, and a create that
-/// gives neither fails with the component it lacks.
-async fn execute_normal_create(
-	kvs: &Arc<Datastore>,
-	sess: &Arc<Session>,
-	tb_name: &TableName,
-	data_obj: &IndexMap<Name, GraphqlValue>,
-	fds: &[FieldDefinition],
-	id_opt: Option<String>,
-) -> Result<Option<FieldValue<'static>>, async_graphql::Error> {
-	let content = graphql_input_to_sql_object(data_obj, fds, &["id"], tb_name.as_str())?;
-
-	let what = match id_opt {
-		Some(id_str) => {
-			let rid = parse_record_id(tb_name, &id_str)?;
-			vec![Value::RecordId(rid).into_literal()]
+	/// The record `data` names with its `id`, if it does.
+	fn named_in(
+		&self,
+		data: &IndexMap<Name, GraphqlValue>,
+		tables: &Tables,
+	) -> Result<Option<RecordId>, GraphqlError> {
+		match data.get("id") {
+			None | Some(GraphqlValue::Null) => Ok(None),
+			Some(id) => self.record_id(id, tables).map(Some),
 		}
-		None => vec![Expr::Table(tb_name.clone())],
-	};
+	}
 
-	let data = if content.0.is_empty() {
-		None
-	} else {
-		Some(Data::ContentExpression(Value::Object(content).into_literal()))
-	};
+	/// The columns `data` gives, without the `id`.
+	fn content(
+		&self,
+		data: &GraphqlValue,
+		form: Form,
+		tables: &Tables,
+	) -> Result<SurObject, GraphqlError> {
+		let mut data = data_object(data)?.clone();
+		data.shift_remove("id");
+		object_value(&data, &self.table.columns, form, tables)
+	}
 
-	let stmt = CreateStatement {
-		only: true,
-		what,
-		data,
-		output: None,
-		timeout: Expr::Literal(Literal::None),
-	};
-
-	let res =
-		execute_statement(kvs, sess, TopLevelExpr::Expr(Expr::Create(Box::new(stmt)))).await?;
-	extract_single_record(res)
-}
-
-/// Execute a RELATE for a relation table creation.
-async fn execute_relate_create(
-	kvs: &Arc<Datastore>,
-	sess: &Arc<Session>,
-	tb_name: &TableName,
-	data_obj: &IndexMap<Name, GraphqlValue>,
-	fds: &[FieldDefinition],
-	id_opt: Option<String>,
-) -> Result<Option<FieldValue<'static>>, async_graphql::Error> {
-	let in_str = data_obj
-		.get("in")
-		.and_then(GraphqlValueUtils::as_string)
-		.ok_or_else(|| resolver_error("Relation create requires 'in' field"))?;
-	let out_str = data_obj
-		.get("out")
-		.and_then(GraphqlValueUtils::as_string)
-		.ok_or_else(|| resolver_error("Relation create requires 'out' field"))?;
-
-	let from_rid = parse_full_record_id(&in_str)?;
-	let to_rid = parse_full_record_id(&out_str)?;
-
-	let content =
-		graphql_input_to_sql_object(data_obj, fds, &["id", "in", "out"], tb_name.as_str())?;
-
-	let through = match id_opt {
-		Some(id_str) => {
-			let rid = parse_record_id(tb_name, &id_str)?;
-			Value::RecordId(rid).into_literal()
-		}
-		None => Expr::Table(tb_name.clone()),
-	};
-
-	let data = if content.0.is_empty() {
-		None
-	} else {
-		Some(Data::ContentExpression(Value::Object(content).into_literal()))
-	};
-
-	let stmt = RelateStatement {
-		only: true,
-		or_update: false,
-		through,
-		from: Value::RecordId(from_rid).into_literal(),
-		to: Value::RecordId(to_rid).into_literal(),
-		data,
-		output: None,
-		timeout: Expr::Literal(Literal::None),
-	};
-
-	let res =
-		execute_statement(kvs, sess, TopLevelExpr::Expr(Expr::Relate(Box::new(stmt)))).await?;
-	extract_single_record(res)
-}
-
-/// Extract a single record from a mutation result and return it as a FieldValue.
-///
-/// The full result object is cached in a [`CachedRecord`] so that field
-/// resolvers can extract values directly without additional database queries.
-fn extract_single_record(val: Value) -> Result<Option<FieldValue<'static>>, async_graphql::Error> {
-	if let Value::Object(obj) = val {
-		let rid = match obj.get("id") {
-			Some(Value::RecordId(rid)) => rid.clone(),
-			_ => return Err(resolver_error("Mutation result missing 'id' field").into()),
+	/// The statement that creates the record `data` describes.
+	///
+	/// The record is named by the `id` in `data` when there is one, and by the table
+	/// otherwise. A component of a record id that the `id` field names is a derived
+	/// field and not an input, so `data` holds none: such a table takes its key
+	/// from the id given or from the `DEFAULT` of its `id` field, and a create that
+	/// gives neither fails with the component it lacks.
+	fn create(
+		&self,
+		data: &IndexMap<Name, GraphqlValue>,
+		tables: &Tables,
+	) -> Result<Expr, GraphqlError> {
+		let rid = self.named_in(data, tables)?;
+		let mut object = self.content(&GraphqlValue::Object(data.clone()), Form::Create, tables)?;
+		let create = if self.relation {
+			// `RELATE` would overwrite the record when there is one with that id.
+			if let Some(rid) = rid {
+				object.insert("id", Value::RecordId(rid));
+			}
+			let insert = Expr::Insert(Box::new(InsertStatement {
+				into: Some(Expr::Table(self.table.name.clone())),
+				data: Data::SingleExpression(Value::Object(object).into_literal()),
+				ignore: false,
+				update: None,
+				output: None,
+				timeout: none(),
+				relation: true,
+			}));
+			let first = Part::Value(Expr::Literal(Literal::Integer(0)));
+			Expr::Idiom(crate::expr::Idiom(vec![Part::Start(insert), first]))
+		} else {
+			Expr::Create(Box::new(CreateStatement {
+				only: true,
+				what: vec![rid.map_or_else(|| Expr::Table(self.table.name.clone()), literal)],
+				data: (!object.0.is_empty()).then(|| content(object)),
+				output: None,
+				timeout: none(),
+			}))
 		};
-		Ok(Some(FieldValue::owned_any(CachedRecord {
-			rid,
-			version: None,
-			data: obj,
+		Ok(or_undo(create, self.open_to_create, NOT_CREATED))
+	}
+
+	/// The statement after which the record `rid` holds `object` and nothing else, whether it was
+	/// there before or not.
+	fn write_whole(&self, rid: &RecordId, mut object: SurObject) -> Result<Expr, GraphqlError> {
+		if !self.relation {
+			return Ok(Expr::Upsert(Box::new(UpsertStatement {
+				only: true,
+				what: vec![literal(rid.clone())],
+				data: Some(content(object)),
+				cond: None,
+				output: None,
+				timeout: none(),
+				with: None,
+				explain: None,
+			})));
+		}
+		let mut end = |key: &str| {
+			object
+				.remove(key)
+				.map(Value::into_literal)
+				.ok_or_else(|| resolver_error(format!("The relation needs a record for `{key}`")))
+		};
+		Ok(Expr::Relate(Box::new(RelateStatement {
+			only: true,
+			or_update: false,
+			from: end("in")?,
+			to: end("out")?,
+			through: literal(rid.clone()),
+			data: Some(content(object)),
+			output: None,
+			timeout: none(),
 		})))
-	} else if matches!(val, Value::None | Value::Null) {
-		Ok(None)
-	} else {
-		error!("Unexpected mutation result type: {val:?}");
-		Err(resolver_error("Unexpected mutation result").into())
+	}
+
+	/// The condition of the `where` argument.
+	///
+	/// No filter means every record of the table. A filter that is there but tests nothing is most
+	/// likely a mistake, and a costly one.
+	fn condition(
+		&self,
+		ctx: &ResolverContext<'_>,
+		tables: &Tables,
+	) -> Result<Option<Cond>, GraphqlError> {
+		let args = ctx.args.as_index_map();
+		let cond = parse_filter_arg(args, &self.table, tables)?;
+		let given = args.get("where").and_then(GraphqlValueUtils::as_object);
+		if cond.is_none() && given.is_some_and(|filter| !filter.is_empty()) {
+			return Err(resolver_error(
+				"`where` tests nothing. Leave it out if you mean every record",
+			));
+		}
+		Ok(cond.map(Cond))
+	}
+
+	/// The records the `where` argument matches, of those the caller may see.
+	fn matching(&self, ctx: &ResolverContext<'_>, tables: &Tables) -> Result<Expr, GraphqlError> {
+		let mut stmt = select_all(vec![Expr::Table(self.table.name.clone())], None);
+		stmt.fields = only_the_id();
+		stmt.cond = self.condition(ctx, tables)?;
+		Ok(Expr::Select(Box::new(stmt)))
 	}
 }
 
-/// Extract a list of records from a bulk mutation result.
-///
-/// Each result object is cached in a [`CachedRecord`] for efficient field
-/// resolution.
-fn extract_record_list(val: Value) -> Result<Option<FieldValue<'static>>, async_graphql::Error> {
-	if let Value::Array(arr) = val {
-		let items: Result<Vec<FieldValue>, GraphqlError> = arr
-			.0
-			.into_iter()
-			.map(|v| {
-				if let Value::Object(obj) = v {
-					let rid = match obj.get("id") {
-						Some(Value::RecordId(rid)) => rid.clone(),
-						_ => return Err(resolver_error("Mutation result missing 'id' field")),
-					};
-					Ok(FieldValue::owned_any(CachedRecord {
-						rid,
-						version: None,
-						data: obj,
-					}))
-				} else {
-					error!("Expected object in mutation result, found: {v:?}");
-					Err(resolver_error("Unexpected mutation result format"))
-				}
-			})
-			.collect();
-		Ok(Some(FieldValue::list(items?)))
+/// `CONTENT object`.
+fn content(object: SurObject) -> Data {
+	Data::ContentExpression(Value::Object(object).into_literal())
+}
+
+/// `DELETE what RETURN BEFORE`.
+fn delete(what: Expr, only: bool) -> Expr {
+	Expr::Delete(Box::new(DeleteStatement {
+		only,
+		what: vec![what],
+		cond: None,
+		output: Some(Output::Before),
+		timeout: none(),
+		with: None,
+		explain: None,
+	}))
+}
+
+/// `write`, which may create a record: when no record comes of it, it is undone with the error
+/// `message`. `certain` says that there is a record then as well, which the caller may not see.
+fn or_undo(write: Expr, certain: bool, message: &str) -> Expr {
+	if certain {
+		write
 	} else {
-		error!("Expected array result for bulk mutation, found: {val:?}");
-		Err(resolver_error("Unexpected bulk mutation result format").into())
+		binary(write, BinaryOperator::NullCoalescing, throw(message))
 	}
+}
+
+/// `write`, which changes the record `rid` the caller sees. When no record comes of it and the
+/// caller still sees `rid`, it was denied.
+fn change(write: Expr, rid: &RecordId) -> Expr {
+	binary(write, BinaryOperator::NullCoalescing, if_else(exists(rid), throw(NOT_CHANGED), none()))
+}
+
+/// Whether there is a record `rid` for the caller.
+fn exists(rid: &RecordId) -> Expr {
+	call("record::exists", vec![literal(rid.clone())])
+}
+
+fn literal(rid: RecordId) -> Expr {
+	Value::RecordId(rid).into_literal()
+}
+
+fn none() -> Expr {
+	Expr::Literal(Literal::None)
+}
+
+/// `THROW message`.
+fn throw(message: &str) -> Expr {
+	Expr::Throw(Box::new(Expr::Literal(Literal::String(message.into()))))
+}
+
+fn if_else(cond: Expr, then: Expr, otherwise: Expr) -> Expr {
+	Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![(cond, then)],
+		close: Some(otherwise),
+	}))
+}
+
+// ---------------------------------------------------------------------------
+// Arguments and answers
+// ---------------------------------------------------------------------------
+
+/// The required argument `name`.
+fn argument<'a>(
+	ctx: &'a ResolverContext<'_>,
+	name: &str,
+) -> Result<&'a GraphqlValue, GraphqlError> {
+	ctx.args
+		.as_index_map()
+		.get(name)
+		.ok_or_else(|| resolver_error(format!("Missing required '{name}' argument")))
+}
+
+fn data_object(data: &GraphqlValue) -> Result<&IndexMap<Name, GraphqlValue>, GraphqlError> {
+	data.as_object().ok_or_else(|| resolver_error("'data' must be an object"))
+}
+
+/// The record a mutation answers with. The full result is cached in a [`CachedRecord`] so that
+/// field resolvers can extract values directly without additional database queries.
+fn record(written: Value) -> Found {
+	if matches!(written, Value::None | Value::Null) {
+		return Ok(None);
+	}
+	let Value::Object(row) = written else {
+		return Err(internal_error("a mutation returned no record"));
+	};
+	Ok(CachedRecord::new(row, None).map(Answer::thing))
+}
+
+/// The records a bulk mutation answers with.
+fn records(written: Value) -> Found {
+	let records = rows(written)?.into_iter().filter_map(|row| CachedRecord::new(row, None));
+	Ok(Some(Answer::List(records.map(Answer::thing).collect())))
+}
+
+/// The rows of a statement about several records. What the caller may not see is not among them.
+fn rows(written: Value) -> Result<Vec<SurObject>, GraphqlError> {
+	let Value::Array(rows) = written else {
+		return Err(internal_error("a bulk mutation returned no list"));
+	};
+	rows.0
+		.into_iter()
+		.filter(|row| !matches!(row, Value::None))
+		.map(|row| {
+			if let Value::Object(row) = row {
+				Ok(row)
+			} else {
+				Err(internal_error("a bulk mutation returned something that is no record"))
+			}
+		})
+		.collect()
 }

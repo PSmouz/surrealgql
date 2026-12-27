@@ -6,10 +6,10 @@ imports = ["./_tables_include.surql"]
 reason = "Tables listed in TABLES INCLUDE stay queryable"
 
 [[test.results]]
-value = "{ persons: [{ name: 'Alice' }, { name: 'Carol' }] }"
+value = "{ people: [{ name: 'Alice' }, { name: 'Carol' }] }"
 */
 query {
-	persons(filter: {age: {gte: 30}}) {
+	people(filter: {age: {gte: 30}}) {
 		name
 	}
 }

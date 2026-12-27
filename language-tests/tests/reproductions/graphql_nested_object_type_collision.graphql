@@ -1,0 +1,29 @@
+/**
+[env]
+imports = ["reproductions/graphql_nested_object_type_collision_schema.surql"]
+
+[test]
+reason = "A nested object type is named `Pascal(table) + Pascal(field)`, so two different tables can produce the same one; the second used to silently replace the first, giving clients a type whose fields belong to another table. The first keeps the name, the second is left out of the API, and the description of the Query type says so"
+
+[[test.results]]
+value = '''{ house: { postal_address: { zip: '10115' } }, housePostal: { id: 'house_postal:x', name: 'x' }, query: { description: 'Some of the database is not part of this API. A `GRAPHQL_ALIAS` gives a definition another name.\n\n- field `address` of table `house_postal` is left out: the name `HousePostalAddress` is already used by field `postal_address` of table `house`' }, type: { fields: [{ name: 'id' }, { name: 'name' }] } }'''
+*/
+query {
+	query: __type(name: "Query") {
+		description
+	}
+	type: __type(name: "HousePostal") {
+		fields {
+			name
+		}
+	}
+	house(id: "x") {
+		postal_address {
+			zip
+		}
+	}
+	housePostal(id: "x") {
+		id
+		name
+	}
+}

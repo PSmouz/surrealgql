@@ -9,11 +9,11 @@ reason = "GraphQL list queries support ascending and descending ordering"
 value = "{ oldestFirst: [{ age: 35, name: 'Carol' }, { age: 30, name: 'Alice' }, { age: 25, name: 'Bob' }], youngestFirst: [{ age: 25, name: 'Bob' }, { age: 30, name: 'Alice' }, { age: 35, name: 'Carol' }] }"
 */
 query {
-	youngestFirst: persons(order: {asc: age}) {
+	youngestFirst: people(order: {asc: AGE}) {
 		name
 		age
 	}
-	oldestFirst: persons(order: {desc: age}) {
+	oldestFirst: people(order: {desc: AGE}) {
 		name
 		age
 	}

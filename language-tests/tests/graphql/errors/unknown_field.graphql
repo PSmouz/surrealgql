@@ -6,7 +6,7 @@ imports = ["../_schema.surql"]
 reason = "Selecting a field that does not exist on the type fails validation"
 
 [[test.results]]
-error = 'Unknown field "nonexistent" on type "person".'
+error = 'Unknown field "nonexistent" on type "Person".'
 */
 query {
 	person(id: "alice") {

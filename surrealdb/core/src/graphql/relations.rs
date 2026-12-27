@@ -24,17 +24,6 @@ pub(crate) struct RelationInfo {
 	pub to_tables: Vec<TableName>,
 }
 
-/// The direction of a relation from the perspective of the table the field is added to.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum RelationDirection {
-	/// This table is the source (appears in the `FROM` / `IN` list).
-	/// Resolved by filtering: `WHERE in = $current_record`.
-	Outgoing,
-	/// This table is the target (appears in the `TO` / `OUT` list).
-	/// Resolved by filtering: `WHERE out = $current_record`.
-	Incoming,
-}
-
 /// Scan table definitions and collect information about relation tables.
 ///
 /// Only returns relations where at least one of `FROM` or `TO` tables are

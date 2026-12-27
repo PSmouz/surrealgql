@@ -1,0 +1,26 @@
+/**
+[env]
+imports = ["reproductions/7453_graphql_alias_collision_schema.surql"]
+
+[test]
+reason = "The alias of a table names its Object type, so it can ask for the name of a built-in one. The table is then left out of the API, the description of the Query type says so, and the other tables work"
+issue = 7453
+
+[[test.results]]
+value = '''{ __type: { description: 'Some of the database is not part of this API. A `GRAPHQL_ALIAS` gives a definition another name.\n\n- table `widget` is left out: the name `PageInfo` is already used by the API itself' }, gadgetsConnection: { edges: [{ node: { label: 'a' } }], pageInfo: { hasNextPage: false } } }'''
+*/
+query {
+	__type(name: "Query") {
+		description
+	}
+	gadgetsConnection {
+		edges {
+			node {
+				label
+			}
+		}
+		pageInfo {
+			hasNextPage
+		}
+	}
+}

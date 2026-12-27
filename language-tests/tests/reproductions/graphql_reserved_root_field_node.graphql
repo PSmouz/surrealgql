@@ -1,0 +1,23 @@
+/**
+[env]
+imports = ["reproductions/graphql_reserved_root_field_node_schema.surql"]
+
+[test]
+reason = "`node` is an ordinary table name and also the root field with which Relay refetches a record, so it reached `Object::field` twice, an `assert!` in async-graphql that aborted the request. Relay cannot do without the field, so the table is left out of the API, the description of the Query type says so, and the rest works"
+
+[[test.results]]
+value = '''{ __type: { description: 'Some of the database is not part of this API. A `GRAPHQL_ALIAS` gives a definition another name.\n\n- table `node` is left out: the name `Node` is already used by the API itself' }, leaf: { a: 'shown' }, table: NULL }'''
+*/
+query {
+	__type(name: "Query") {
+		description
+	}
+	leaf: node(id: "leaf:x") {
+		... on Leaf {
+			a
+		}
+	}
+	table: node(id: "node:x") {
+		id
+	}
+}

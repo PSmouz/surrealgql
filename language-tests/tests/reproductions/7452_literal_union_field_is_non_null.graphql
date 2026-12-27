@@ -7,11 +7,11 @@ reason = "A required field typed as a literal union is non-null in the generated
 issue = 7452
 
 [[test.results]]
-value = "{ __type: { fields: [{ name: 'id', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'SCALAR', name: 'ID' } } }, { name: 'many', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'LIST', name: NULL } } }, { name: 'maybe', type: { kind: 'ENUM', name: 'PERSON_MAYBE_ENUM_A_OR_B', ofType: NULL } }, { name: 'name', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'SCALAR', name: 'String' } } }, { name: 'note', type: { kind: 'SCALAR', name: 'String', ofType: NULL } }, { name: 'nullable', type: { kind: 'ENUM', name: 'PERSON_NULLABLE_ENUM_P_OR_Q', ofType: NULL } }, { name: 'status', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'ENUM', name: 'PERSON_STATUS_ENUM_ACTIVE_OR_BANNED' } } }] } }"
+value = "{ __type: { fields: [{ name: 'id', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'SCALAR', name: 'ID' } } }, { name: 'many', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'LIST', name: NULL } } }, { name: 'maybe', type: { kind: 'ENUM', name: 'PersonMaybe', ofType: NULL } }, { name: 'name', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'SCALAR', name: 'String' } } }, { name: 'note', type: { kind: 'SCALAR', name: 'String', ofType: NULL } }, { name: 'nullable', type: { kind: 'ENUM', name: 'PersonNullable', ofType: NULL } }, { name: 'status', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'ENUM', name: 'PersonStatus' } } }] } }"
 
 */
 {
-  __type(name: "person") {
+  __type(name: "Person") {
     fields {
       name
       type {

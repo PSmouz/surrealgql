@@ -9,7 +9,7 @@ reason = "Without DEFINE CONFIG GRAPHQL, executing any GraphQL query reports tha
 error = "GraphQL has not been configured for this database"
 */
 query {
-	persons {
+	people {
 		name
 	}
 }

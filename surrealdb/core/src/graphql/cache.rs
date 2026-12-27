@@ -9,7 +9,7 @@
 //! changes.
 //!
 //! The fingerprint is a `u64` content hash of every catalog entry that
-//! influences schema generation: table + field definitions, function
+//! influences schema generation: table + field definitions, types, function
 //! definitions, and access definitions. Any DDL change naturally produces a
 //! new key and the next request transparently regenerates the schema. See
 //! GitHub issue #6942.
@@ -22,10 +22,13 @@ use anyhow::Result;
 use async_graphql::dynamic::Schema;
 use async_graphql::dynamic::indexmap::IndexMap;
 use tokio::sync::RwLock;
+use uuid::Uuid;
 
 use super::error::GraphqlError;
 use super::schema::generate_schema;
-use crate::catalog::providers::{AuthorisationProvider, DatabaseProvider, TableProvider};
+use crate::catalog::providers::{
+	AuthorisationProvider, DatabaseProvider, TableProvider, TypeProvider,
+};
 use crate::catalog::{
 	DatabaseId, GraphQLConfig, GraphQLFunctionsConfig, GraphQLTablesConfig, NamespaceId,
 };
@@ -37,8 +40,8 @@ use crate::kvs::{Datastore, Transaction};
 /// The configuration is included so that a `DEFINE CONFIG GRAPHQL` change
 /// naturally produces a different key and triggers regeneration. The
 /// fingerprint covers every other catalog change that influences schema
-/// generation (DEFINE/REMOVE TABLE, DEFINE FIELD, DEFINE FUNCTION, DEFINE
-/// ACCESS) — so any such DDL also produces a fresh key.
+/// generation (DEFINE/REMOVE TABLE, DEFINE FIELD, DEFINE TYPE, DEFINE FUNCTION,
+/// DEFINE ACCESS) — so any such DDL also produces a fresh key.
 type CacheKey = (String, String, GraphQLConfig, u64);
 
 /// Maximum number of `(ns, db, config, fingerprint)` entries held in the
@@ -178,6 +181,7 @@ fn insert_bounded<V>(cache: &mut IndexMap<CacheKey, V>, key: CacheKey, value: V)
 /// - Tables exposed by `graphql_config.tables`. Each `StoredTableDefinition` already includes a
 ///   `cache_fields_ts` UUID that DEFINE/REMOVE FIELD bumps, so we don't need to fetch each table's
 ///   full field list — the timestamp is sufficient to invalidate the cache when any field changes.
+/// - All types of the database (`DEFINE TYPE`).
 /// - Functions exposed by `graphql_config.functions` (and each
 ///   [`crate::catalog::StoredFunctionDefinition`]).
 /// - All access definitions on the database (used for auth mutation generation).
@@ -213,8 +217,20 @@ async fn compute_schema_fingerprint(
 	// today, but pinning it here keeps the fingerprint robust against future
 	// changes to the underlying iteration order.
 	tables_to_hash.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-	for tb in &tables_to_hash {
+	for tb in tables_to_hash {
+		// Every live query that starts or ends changes this one, and nothing the schema shows.
+		let mut tb = tb.clone();
+		tb.cache_lives_ts = Uuid::nil();
 		tb.hash(&mut hasher);
+	}
+
+	// Types, whose kinds the fields and functions that name them have.
+	let types = tx.all_db_types(ns, db, None).await?;
+	let mut types_sorted: Vec<&crate::catalog::TypeDefinition> = types.iter().collect();
+	types_sorted.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+	for ty in types_sorted {
+		ty.name.hash(&mut hasher);
+		ty.kind().hash(&mut hasher);
 	}
 
 	// Functions (post-config filtering).

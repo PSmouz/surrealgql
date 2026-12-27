@@ -3,10 +3,10 @@
 imports = ["../_schema.surql"]
 
 [test]
-reason = "GraphQL delete mutation removes a single record; it returns true whether or not the record existed (DELETE is idempotent)"
+reason = "GraphQL delete mutation removes a single record and answers with its id, or with null when there is no such record"
 
 [[test.results]]
-value = "{ deleted: true, missing: true }"
+value = "{ deleted: 'event:launch', missing: NULL }"
 */
 mutation {
 	deleted: deleteEvent(id: "launch")

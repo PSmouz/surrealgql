@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["reproductions/graphql_reserved_root_field_record_schema.surql"]
+
+[test]
+reason = "Same as the `node` case for the generic record-by-id root field, which is a legal table name too. `node` does what the generic field does, so the table keeps the name and the generic field is left out"
+
+[[test.results]]
+value = '''{ __type: { description: 'Some of the database is not part of this API. A `GRAPHQL_ALIAS` gives a definition another name.\n\n- the generic field `record` is left out: the name `record` is already used by table `record`', fields: [{ name: 'node' }, { name: 'records' }, { name: 'record' }, { name: 'recordsAggregate' }, { name: 'recordsConnection' }] }, record: { a: 'a', id: 'record:x' } }'''
+*/
+query {
+	__type(name: "Query") {
+		description
+		fields {
+			name
+		}
+	}
+	record(id: "x") {
+		id
+		a
+	}
+}

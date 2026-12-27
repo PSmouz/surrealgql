@@ -9,5 +9,5 @@ reason = "Passing a value of the wrong type to an argument fails validation"
 error = 'Invalid value for argument "x", expected type "Int"'
 */
 query {
-	fn_double(x: "not-a-number")
+	fnDouble(x: "not-a-number")
 }

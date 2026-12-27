@@ -3,11 +3,11 @@
 imports = ["./_functions_none.surql"]
 
 [test]
-reason = "FUNCTIONS NONE removes the fn_ query fields from the schema"
+reason = "FUNCTIONS NONE removes the generated function query fields from the schema"
 
 [[test.results]]
-error = 'Unknown field "fn_num" on type "Query".'
+error = 'Unknown field "fnNum" on type "Query".'
 */
 query {
-	fn_num
+	fnNum
 }

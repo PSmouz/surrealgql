@@ -2,185 +2,135 @@
 //!
 //! Exposes user-defined database functions (`DEFINE FUNCTION fn::name ...`) as
 //! Query root fields.  Each function with a declared return type becomes a
-//! field named `fn_<name>` on the Query type, with typed arguments and return
+//! field named `fnName` on the Query type, with typed arguments and return
 //! value.
 //!
 //! Functions without a return type annotation are skipped since GraphQL requires
-//! a known output type for every field.
+//! a known output type for every field. One whose signature GraphQL cannot express is left out
+//! and reported, and the rest of the API stands.
+//!
+//! The arguments and the result are columns like those of a table ([`super::columns`]): a record
+//! argument is an `ID`, a record result is the record as the caller sees it, and an object with
+//! known fields has a type of its own.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
-use async_graphql::dynamic::{Field, FieldFuture, FieldValue, InputValue, Object, Type};
-use surrealdb_expr::parser::TopLevelExpr;
+use async_graphql::dynamic::{Field, InputValue, TypeRef};
+use futures::FutureExt;
 
-use super::GraphqlError;
-use super::schema::{
-	ExposedTables, graphql_to_sql_kind_with_scope, sanitize_kind_for_exposed_tables,
-	sql_value_to_graphql_value_with_kind,
-};
-use super::utils::execute_statement;
+use super::columns::{self, Column, Owner};
+use super::error::GraphqlError;
+use super::inputs::{Form, column_value, input_type};
+use super::registry::{Registry, Tables};
+use super::schema::unwrap_type;
+use super::tables::{Roots, execute_as_caller};
+use super::{answers, naming};
 use crate::catalog::FunctionDefinition;
-use crate::dbs::Session;
 use crate::expr::{Expr, Function, FunctionCall, Kind};
-use crate::graphql::schema::kind_to_type_with_enum_prefix;
-use crate::kvs::Datastore;
-use crate::val::{TableName, Value};
+use crate::val::Value;
+
+/// A function as the API calls it.
+struct Callable {
+	/// Its name behind `fn::`.
+	name: String,
+	arguments: Vec<Column>,
+	result: Column,
+}
 
 /// Process all exposed functions and add them as Query root fields.
-///
-/// For each function definition with a return type, creates a field
-/// `fn_<name>` on the Query object with:
-/// - Typed arguments matching the function's parameter list
-/// - A return type derived from the function's `RETURNS` clause
-/// - A resolver that converts GraphQL arguments to SurrealQL values, invokes the function as a
-///   surface statement, and converts the result back
-pub async fn process_fns(
-	fns: Arc<[FunctionDefinition]>,
-	mut query: Object,
-	types: &mut Vec<Type>,
-	datastore: &Arc<Datastore>,
-	exposed_table_names: &HashSet<TableName>,
-) -> Result<Object, GraphqlError> {
-	for fnd in fns.iter() {
+pub(crate) fn process_fns(fns: &[FunctionDefinition], registry: &mut Registry, roots: &mut Roots) {
+	for fnd in fns {
 		// Skip functions without a declared return type
-		let Some(return_kind) = fnd.returns.clone() else {
+		let Some(returns) = &fnd.returns else {
 			continue;
 		};
-		let return_kind = sanitize_kind_for_exposed_tables(return_kind, exposed_table_names);
-		let arg_kinds: Vec<(String, Kind)> = fnd
-			.args
-			.iter()
-			.map(|(name, kind)| {
-				(name.clone(), sanitize_kind_for_exposed_tables(kind.clone(), exposed_table_names))
-			})
-			.collect();
-
-		// SECURITY: do NOT close over the schema-generation-time session. The
-		// schema is cached per (ns, db, graphql-config), so a session captured here
-		// would be reused for every later caller's fn_* invocation — running
-		// their queries under the first caller's auth. Read the per-request
-		// session from the GraphQL context instead, matching the other
-		// resolvers in this crate.
-		let kvs1 = Arc::clone(datastore);
-		let fnd1 = fnd.clone();
-		let return_kind1 = return_kind.clone();
-		let arg_kinds1 = arg_kinds.clone();
-
-		// Honour an explicit `GRAPHQL <ident>` alias when valid; otherwise fall
-		// back to the auto-derived `fn_<name>` form. See GitHub issue #4537.
-		let field_name = match fnd.graphql_alias.as_deref() {
-			Some(alias) if super::tables::is_valid_graphql_identifier_pub(alias) => {
-				alias.to_string()
-			}
-			_ => format!("fn_{}", fnd.name),
-		};
-		let mut field = Field::new(
-			field_name,
-			kind_to_type_with_enum_prefix(
-				return_kind.clone(),
-				types,
-				false,
-				Some(&format!("fn_{}_return", fnd.name)),
-			)?,
-			move |ctx| {
-				let kvs1 = Arc::clone(&kvs1);
-				let fnd1 = fnd1.clone();
-				let return_kind1 = return_kind1.clone();
-				let arg_kinds1 = arg_kinds1.clone();
-				FieldFuture::new(async move {
-					let sess1 = ctx.data::<Arc<Session>>()?;
-					let graphql_args = ctx.args.as_index_map();
-					let mut args = Vec::new();
-
-					// Convert each GraphQL argument to its SurrealQL equivalent
-					for (arg_name, arg_kind) in arg_kinds1.iter() {
-						if let Some(arg_val) = graphql_args.get(arg_name.as_str()) {
-							let scope = format!("fn_{}_{}", fnd1.name, arg_name);
-							let arg_val = graphql_to_sql_kind_with_scope(
-								arg_val,
-								arg_kind.clone(),
-								Some(&scope),
-							)?;
-							args.push(arg_val.into_literal());
-						} else {
-							// Missing arguments default to None
-							args.push(Value::None.into_literal());
-						}
-					}
-
-					// Execute the function call as a surface statement
-					let func_call = Expr::FunctionCall(Box::new(FunctionCall {
-						receiver: Function::Custom(fnd1.name.to_string()),
-						arguments: args,
-					}));
-					let res =
-						execute_statement(&kvs1, sess1.as_ref(), TopLevelExpr::Expr(func_call))
-							.await?;
-
-					// Convert the SurrealQL result to a GraphQL value
-					let graphql_res = if let Value::None = res {
-						None
-					} else if let Value::RecordId(rid) = res {
-						if ctx
-							.data_opt::<ExposedTables>()
-							.is_some_and(|et| !et.0.contains(&rid.table))
-						{
-							None
-						} else {
-							let mut field_val = FieldValue::owned_any(rid.clone());
-							// Untyped or union record returns need `.with_type()` for
-							// interface/union resolution; single-table `record<T>` do not.
-							let needs_type = if let Kind::Record(ts) = &return_kind1 {
-								ts.is_empty() || ts.len() > 1
-							} else if let Kind::Either(ks) = &return_kind1 {
-								ks.iter().any(
-									|k| matches!(k, Kind::Record(ts) if ts.is_empty() || ts.len() > 1),
-								)
-							} else {
-								false
-							};
-							if needs_type {
-								field_val = field_val.with_type(rid.table);
-							}
-							Some(field_val)
-						}
-					} else {
-						Some(FieldValue::value(sql_value_to_graphql_value_with_kind(
-							res,
-							Some(&return_kind1),
-							Some(&format!("fn_{}_return", fnd1.name)),
-						)?))
-					};
-
-					Ok(graphql_res)
-				})
-			},
-		);
-
-		// Attach a description that surfaces the SurrealQL `COMMENT` and any
-		// `GRAPHQL_DEPRECATED "reason"` to schema consumers (async-graphql
-		// 7.2.1 doesn't yet expose the `@deprecated` directive setter).
-		if let Some(desc) = super::naming::description_with_deprecation(
-			fnd.comment.as_deref(),
-			fnd.graphql_deprecated.as_deref(),
-		) {
-			field = field.description(desc);
-		}
-
-		// Register each function argument as a GraphQL input value
-		for (arg_name, arg_kind) in arg_kinds.iter() {
-			let arg_ty = kind_to_type_with_enum_prefix(
-				arg_kind.clone(),
-				types,
-				true,
-				Some(&format!("fn_{}_{}", fnd.name, arg_name)),
-			)?;
-			field = field.argument(InputValue::new(arg_name, arg_ty))
-		}
-
-		query = query.field(field);
+		let label = format!("function `fn::{}`", fnd.name);
+		roots.query.extend(registry.attempt_or_leave_out(&label, |registry| {
+			function_field(fnd, returns, &label, registry)
+		}));
 	}
+}
 
-	Ok(query)
+/// The Query root field that calls a function.
+fn function_field(
+	fnd: &FunctionDefinition,
+	returns: &Kind,
+	label: &str,
+	registry: &mut Registry,
+) -> Result<Field, GraphqlError> {
+	let name = naming::function_field_name(&fnd.name, fnd.graphql_alias.as_deref());
+	registry.claim_field("Query", &name, label)?;
+
+	let scope = naming::to_pascal_case(&format!("fn_{}", fnd.name));
+	let owner = Owner::new(&scope, &scope, label.to_owned());
+	let mut arguments = Vec::with_capacity(fnd.args.len());
+	let mut inputs = Vec::with_capacity(fnd.args.len());
+	for (argument, kind) in &fnd.args {
+		let label = format!("argument `${argument}` of {label}");
+		let argument = naming::graphql_safe_field_name(argument);
+		registry.claim_field(&format!("Query.{name}"), &argument, &label)?;
+		let column = columns::build_unnamed(&argument, kind.clone(), &owner, label, registry)?;
+		inputs.push(InputValue::new(argument, input_type(&column, Form::Argument, registry)?));
+		arguments.push(column);
+	}
+	let result = columns::build_unnamed(
+		"return",
+		returns.clone(),
+		&owner,
+		format!("the result of {label}"),
+		registry,
+	)?;
+	// What record a function returns says nothing about whether the caller may see it.
+	let ty = if result.is_link() {
+		unwrap_type(result.ty.clone())
+	} else {
+		result.ty.clone()
+	};
+	let is_nullable = !matches!(ty, TypeRef::NonNull(_));
+
+	let callable = Arc::new(Callable {
+		name: fnd.name.to_string(),
+		arguments,
+		result,
+	});
+	let mut field = answers::field(name, ty, move |ctx| {
+		let callable = Arc::clone(&callable);
+		async move {
+			let given = ctx.args.as_index_map();
+			let tables = Tables::of(&ctx)?;
+			let mut arguments = Vec::with_capacity(callable.arguments.len());
+			for argument in &callable.arguments {
+				let value = match given.get(argument.name.as_str()) {
+					Some(value) => column_value(value, argument, Form::Argument, tables)?,
+					None => None,
+				};
+				// Missing arguments default to None
+				arguments.push(value.unwrap_or(Value::None).into_literal());
+			}
+			// The function runs as the caller of the request. The schema is shared by all callers,
+			// so nothing of the one it was generated for may end up here.
+			let call = Expr::FunctionCall(Box::new(FunctionCall {
+				receiver: Function::Custom(callable.name.clone()),
+				arguments,
+			}));
+			let value = execute_as_caller(&ctx, call).await?;
+			if is_nullable {
+				callable.result.show(&ctx, value, None).await
+			} else {
+				callable.result.resolve(&ctx, value, None).await
+			}
+		}
+		.boxed()
+	});
+
+	// Attach a description that surfaces the SurrealQL `COMMENT` and any
+	// `GRAPHQL_DEPRECATED "reason"` to schema consumers (async-graphql
+	// 7.2.1 doesn't yet expose the `@deprecated` directive setter).
+	if let Some(description) = naming::description_with_deprecation(
+		fnd.comment.as_deref(),
+		fnd.graphql_deprecated.as_deref(),
+	) {
+		field = field.description(description);
+	}
+	Ok(inputs.into_iter().fold(field, Field::argument))
 }

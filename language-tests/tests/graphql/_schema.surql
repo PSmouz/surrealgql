@@ -44,6 +44,12 @@ DEFINE FIELD uid ON event TYPE uuid;
 DEFINE FIELD loc ON event TYPE geometry<point>;
 DEFINE FIELD amount ON event TYPE decimal;
 
+-- A table with snake_case columns, to pin that they are exposed verbatim and
+-- that the filter / order round trip through them still works.
+DEFINE TABLE staff SCHEMAFULL;
+DEFINE FIELD given_name ON staff TYPE string;
+DEFINE FIELD family_name ON staff TYPE string;
+
 -- Functions exposed through GraphQL (only functions with a return type are).
 DEFINE FUNCTION fn::num() -> int { RETURN 42 };
 DEFINE FUNCTION fn::double($x: int) -> int { RETURN $x * 2 };
@@ -65,3 +71,6 @@ RELATE person:alice->likes->post:intro SET rating = 3;
 RELATE person:bob->likes->post:hello SET rating = 4;
 
 CREATE event:launch SET label = "Launch", at = d"2024-01-15T10:00:00Z", took = 2h30m, uid = u"018e3b1c-7c5d-7c5e-8f30-111111111111", loc = (51.5, -0.12), amount = 19.99dec;
+
+CREATE staff:ada SET given_name = "Ada", family_name = "Lovelace";
+CREATE staff:zoe SET given_name = "Zoe", family_name = "Ward";

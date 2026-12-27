@@ -6,12 +6,12 @@ imports = ["../_schema.surql"]
 reason = "Incoming relation fields traverse the relation in reverse"
 
 [[test.results]]
-value = "{ post: { likes_in: [{ in: { name: 'Bob' }, rating: 4 }, { in: { name: 'Alice' }, rating: 5 }], title: 'Hello world' } }"
+value = "{ post: { likesIn: [{ in: { name: 'Bob' }, rating: 4 }, { in: { name: 'Alice' }, rating: 5 }], title: 'Hello world' } }"
 */
 query {
 	post(id: "hello") {
 		title
-		likes_in(order: {asc: rating}) {
+		likesIn(order: {asc: RATING}) {
 			rating
 			in {
 				name

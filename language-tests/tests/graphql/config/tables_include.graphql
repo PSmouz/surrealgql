@@ -9,7 +9,7 @@ reason = "TABLES INCLUDE only exposes the listed tables; the rest are absent fro
 error = 'Unknown field "posts" on type "Query".'
 */
 query {
-	persons {
+	people {
 		name
 	}
 	posts {

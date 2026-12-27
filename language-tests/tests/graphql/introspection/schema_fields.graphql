@@ -6,7 +6,7 @@ imports = ["../_schema.surql"]
 reason = "Schema introspection lists the generated query root fields"
 
 [[test.results]]
-value = "{ __schema: { queryType: { fields: [{ name: 'events' }, { name: 'event' }, { name: 'events_aggregate' }, { name: 'eventsConnection' }, { name: 'likes' }, { name: '_get_likes' }, { name: 'likes_aggregate' }, { name: 'likesConnection' }, { name: 'persons' }, { name: 'person' }, { name: 'persons_aggregate' }, { name: 'personsConnection' }, { name: 'posts' }, { name: 'post' }, { name: 'posts_aggregate' }, { name: 'postsConnection' }, { name: '_get' }, { name: 'fn_alice' }, { name: 'fn_double' }, { name: 'fn_greet' }, { name: 'fn_num' }] } } }"
+value = "{ __schema: { queryType: { fields: [{ name: 'node' }, { name: 'events' }, { name: 'event' }, { name: 'eventsAggregate' }, { name: 'eventsConnection' }, { name: 'likes' }, { name: 'like' }, { name: 'likesAggregate' }, { name: 'likesConnection' }, { name: 'people' }, { name: 'person' }, { name: 'peopleAggregate' }, { name: 'peopleConnection' }, { name: 'posts' }, { name: 'post' }, { name: 'postsAggregate' }, { name: 'postsConnection' }, { name: 'staffs' }, { name: 'staff' }, { name: 'staffsAggregate' }, { name: 'staffsConnection' }, { name: 'fnAlice' }, { name: 'fnDouble' }, { name: 'fnGreet' }, { name: 'fnNum' }, { name: 'record' }] } } }"
 */
 query {
 	__schema {

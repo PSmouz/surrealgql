@@ -11,7 +11,7 @@ value = "{ products: [{ id: 'product:a', name: 'a' }, { id: 'product:b', name: '
 
 */
 query {
-	products(order: {asc: name}) {
+	products(order: {asc: NAME}) {
 		id
 		name
 	}
