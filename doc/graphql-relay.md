@@ -95,7 +95,8 @@ enough. The id of another table is an error there.
 | `null` from a delete | there was no such record |
 | `null` from another write, without an error | written, but the caller may not see it |
 
-- An error does not say whether a record is missing or hidden from the caller.
+- An update or delete does not say whether a record is missing or hidden from the caller. A create does: it fails
+  when the id is taken.
 - `update` changes what it is given, and `null` takes a value away. `upsert` replaces the record, except in
   columns the caller cannot change. `create` on an id that exists fails.
 - `createHomes` writes all of its records or none. Its list leaves out those the caller may not see.
@@ -111,6 +112,7 @@ enough. The id of another table is an error there.
   the permission is a condition, only the database knows whether it holds. If not, it leaves the value out and says
   nothing, but the answer shows what the record has. When a list of objects changes, the values in it that the
   caller may not change stay at their place.
+- The same mutation in two fragments of a document runs twice.
 
 **Somebody who may create a booking but not read it** gets `null` for a booking that was written. A page that needs
 to name it sends an id of its own:
@@ -143,6 +145,8 @@ subscription HomeChangesSubscription($connections: [ID!]!) {
 Relay's compiler takes only the first of `@deleteEdge` and `@deleteRecord` on one field. So a mutation has one of
 them: `@deleteEdge` takes the record out of the lists you name, `@deleteRecord` out of the store, where its edges
 then lead to `null`. With both, as here, `@deleteEdge` comes first.
+
+A change that hides a record from the subscriber still arrives, as an update in which only the `id` is left.
 
 ## `@defer`
 
@@ -179,10 +183,10 @@ async function* readParts(response) {
   payload of a mutation can defer, the mutation itself cannot.
 - A `COMPUTED` column that only a deferred fragment asks for is computed for that fragment, and does not hold
   up the first part. In the payload of a mutation the write itself computes it.
-- The parts do not share a snapshot: every statement of a GraphQL request is a transaction of its own, with
-  or without `@defer`. Records the first part has read are not read again, so a deferred fragment shows them
+- The parts do not share a snapshot: every statement that reads is a transaction of its own, with or without
+  `@defer`. Records the first part has read are not read again, so a deferred fragment shows them
   as the first part did. What it reads itself is as new as its own answer.
-- The limits for depth and complexity count deferred fragments as well. The query timeout covers all parts.
+- The limits for depth and complexity count deferred fragments as well. Over HTTP the query timeout covers all parts.
 - The path of an error in a deferred part starts at that part, which is where Relay looks for it.
 - A proxy in front of the server must not collect the response before it passes it on.
 
@@ -227,6 +231,9 @@ surreal start --allow-guests --deny-arbitrary-query guest,record --query-timeout
 Signing in and up and the endpoints of `DEFINE API` stay open. The variables of a query are still the visitor's, so
 use `FUNCTIONS NONE` as well when one of them is a filter.
 
+A permission such as `WHERE owner = $auth.id` lets a visitor in where `owner` is empty, because both sides are `NONE`
+then. Write `WHERE $auth != NONE AND owner = $auth.id`.
+
 ## Errors
 
 A field that fails is `null` where it stands, and its error has the `path`. This is also so when the type of the
@@ -244,15 +251,16 @@ matter. A filter has at most 2,000 conditions. Each id of an `in` is one, and `c
 `regex` on a text are two each. More of them could overflow the stack of the engine.
 Other variables are only limited by the size of a request: `SURREAL_HTTP_MAX_GRAPHQL_BODY_SIZE` (1 MiB) and, for
 a WebSocket, `SURREAL_WEBSOCKET_MAX_MESSAGE_SIZE` (128 MiB, which is a lot for a public server). There are many
-ways to ask for a lot of work within these limits, so start a public server with `--query-timeout`.
+ways to ask for a lot of work within these limits, so start a public server with `--query-timeout`. Over HTTP it is
+about a request as a whole. Over a WebSocket it is about each statement, and an operation can have many.
 
 ## What is different from upstream
 
 - The names above. Upstream has `_filter_home`, `HOME_CATEGORY_ENUM_…`, `home_aggregate` and so on.
 - `Node`, typed nested objects and inputs, connections with `order`, `last`, `before` and the columns of the
   relation, `…Changed` subscriptions, `@defer` and persisted queries are new.
-- Ids work in both directions. A write that did nothing is an error, and so is a value the caller may not write. A
-  delete returns ids.
+- Ids work in both directions. A write that did nothing is an error, and so is a value for a column only owners and
+  editors may write. A delete returns ids.
 - A definition GraphQL cannot express costs only itself, not the API.
 - Field errors have a path, and variables work wherever a literal does.
 - `--deny-arbitrary-query` does not refuse persisted queries, and `FUNCTIONS NONE` also takes `call` out of filters.
