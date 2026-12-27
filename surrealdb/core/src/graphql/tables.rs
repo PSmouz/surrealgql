@@ -498,15 +498,23 @@ pub(crate) fn only_the_id() -> Fields {
 	}))
 }
 
+/// The datastore a request is about, and the session of its caller.
+pub(crate) fn caller<'a>(
+	ctx: &ResolverContext<'a>,
+) -> Result<(&'a Datastore, &'a Session), GraphqlError> {
+	let (Some(ds), Some(sess)) = (ctx.data_opt::<Arc<Datastore>>(), ctx.data_opt::<Arc<Session>>())
+	else {
+		return Err(internal_error("the request has no datastore or no session"));
+	};
+	Ok((ds, sess))
+}
+
 /// Run an expression as the caller of the request.
 pub(crate) async fn execute_as_caller(
 	ctx: &ResolverContext<'_>,
 	expr: Expr,
 ) -> Result<Value, GraphqlError> {
-	let (Some(ds), Some(sess)) = (ctx.data_opt::<Arc<Datastore>>(), ctx.data_opt::<Arc<Session>>())
-	else {
-		return Err(internal_error("the request has no datastore or no session"));
-	};
+	let (ds, sess) = caller(ctx)?;
 	execute_statement(ds, sess, TopLevelExpr::Expr(expr)).await
 }
 

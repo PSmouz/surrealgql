@@ -305,7 +305,7 @@ async fn a_write_that_is_not_allowed_is_an_error_and_writes_nothing() {
 		(
 			user("ben"),
 			r#"mutation { upsertHome(id: "home:1", data: { name: "x", host: "user:ben", published: true }) { id } }"#,
-			MISSING,
+			"The record was not created or changed",
 		),
 		// Her own, but it would not be hers any more.
 		(
@@ -340,7 +340,7 @@ async fn a_write_that_is_not_allowed_is_an_error_and_writes_nothing() {
 		(
 			user("ben"),
 			r#"mutation { upsertBooks(id: "books:1", data: { in: "user:ben", out: "home:1", guests: 9 }) { id } }"#,
-			MISSING,
+			"The record was not created or changed",
 		),
 	];
 	for (session, query, expected) in refusals {

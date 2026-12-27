@@ -5,12 +5,16 @@
 //! - [`execute_statement`] -- runs one top-level statement against the datastore and extracts the
 //!   first result value.
 
+use std::sync::Arc;
+
 use async_graphql::dynamic::indexmap::IndexMap;
 use async_graphql::{Name, Value as GraphqlValue};
+use surrealdb_expr::parser::{Query, TopLevelExpr};
+use surrealdb_types::Error as TypesError;
 
 use super::error::GraphqlError;
 use crate::dbs::Session;
-use crate::kvs::{Datastore, QueryRequest};
+use crate::kvs::{Datastore, QueryRequest, Transaction};
 use crate::val::Value as SqlValue;
 
 /// Convenience accessors for extracting typed data from an `async_graphql::Value`.
@@ -74,13 +78,28 @@ impl GraphqlValueUtils for GraphqlValue {
 pub(crate) async fn execute_statement(
 	ds: &Datastore,
 	sess: &Session,
-	stmt: surrealdb_expr::parser::TopLevelExpr,
+	stmt: TopLevelExpr,
 ) -> Result<SqlValue, GraphqlError> {
-	let ast = surrealdb_expr::parser::Query {
+	run_statement(ds, sess, stmt, None).await?.map_err(|e| statement_error(&e))
+}
+
+/// Run one top-level statement as [`execute_statement`] does, in `transaction` when there is one.
+///
+/// What the statement comes to, its value or its error, is the result within the result. The outer
+/// one is an error when the statement did not get to run.
+pub(crate) async fn run_statement(
+	ds: &Datastore,
+	sess: &Session,
+	stmt: TopLevelExpr,
+	transaction: Option<Arc<Transaction>>,
+) -> Result<Result<SqlValue, TypesError>, GraphqlError> {
+	let ast = Query {
 		expressions: vec![stmt],
 	};
+	let mut request = QueryRequest::new(ast, sess);
+	request.transaction = transaction;
 	let results = ds
-		.run(QueryRequest::new(ast, sess))
+		.run(request)
 		.await
 		.map_err(|e| GraphqlError::InternalError(format!("Failed to execute query plan: {}", e)))?;
 
@@ -91,14 +110,17 @@ pub(crate) async fn execute_statement(
 		.ok_or_else(|| GraphqlError::InternalError("No results returned from query".to_string()))?;
 
 	// Convert from PublicValue to internal Value
-	first_result.result.map(|v| v.into()).map_err(|e| {
-		if e.is_thrown() {
-			// Whoever wrote the `THROW` wrote it for the caller.
-			let message = e.message();
-			let message = message.strip_prefix("An error occurred: ").unwrap_or(message);
-			GraphqlError::ResolverError(message.to_owned())
-		} else {
-			GraphqlError::InternalError(format!("Query execution failed: {}", e))
-		}
-	})
+	Ok(first_result.result.map(|v| v.into()))
+}
+
+/// What the API says about the error of a statement.
+pub(crate) fn statement_error(e: &TypesError) -> GraphqlError {
+	if e.is_thrown() {
+		// Whoever wrote the `THROW` wrote it for the caller.
+		let message = e.message();
+		let message = message.strip_prefix("An error occurred: ").unwrap_or(message);
+		GraphqlError::ResolverError(message.to_owned())
+	} else {
+		GraphqlError::InternalError(format!("Query execution failed: {}", e))
+	}
 }

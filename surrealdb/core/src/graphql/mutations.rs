@@ -12,19 +12,17 @@
 //! ## What an answer means
 //!
 //! A record the caller may not see does not exist for these mutations, as it does not for queries.
-//! They neither change nor delete it. What remains is that
+//! They neither change nor delete it, and an upsert does not replace it. What remains is that
 //!
-//! - an error means that nothing was written. Each mutation is one statement, so what it did before
-//!   it failed is undone,
+//! - an error means that nothing was written. What a mutation did before it failed is undone,
 //! - a record is what was written,
 //! - `null` from a delete means that there was no such record. From any other mutation it means
-//!   that the record was written, and is not the caller's to see any more.
+//!   that the record was written, and is not the caller's to see.
 //!
 //! The database answers a write it denies with nothing, and it does the same for a write whose
-//! record the caller may not see. The statements here tell the two apart where that gives nothing
-//! away: a record that was there for the caller and still is has not been changed. A new record
-//! nobody sees has been created for certain only if the table lets everybody create records.
-//! Otherwise the mutation undoes it and fails.
+//! record the caller may not see. An update or a delete is about a record the caller saw before:
+//! when it is still there for the caller, it was not changed. For a new record there is nothing to
+//! compare with, so [`writes`](super::writes) asks the transaction whether something was written.
 
 use std::sync::Arc;
 
@@ -39,23 +37,28 @@ use super::error::{GraphqlError, internal_error, resolver_error, schema_error};
 use super::inputs::{Form, input_fields, list_items, object_value};
 use super::registry::{Registry, Table, Tables};
 use super::tables::{
-	CachedRecord, ExposedTable, Roots, binary, call, execute_as_caller, only_the_id,
+	CachedRecord, ExposedTable, Roots, binary, call, execute_as_caller, integer, only_the_id,
 	parse_filter_arg, select_all,
 };
 use super::utils::GraphqlValueUtils;
+use super::writes::in_transaction;
 use super::{ids, naming};
-use crate::catalog::{Permission, TableDefinition, TableType};
+use crate::catalog::{TableDefinition, TableType};
 use crate::expr::statements::{
 	CreateStatement, DeleteStatement, IfelseStatement, InsertStatement, RelateStatement,
-	UpdateStatement, UpsertStatement,
+	SelectStatement, UpdateStatement,
 };
-use crate::expr::{BinaryOperator, Cond, Data, Expr, Literal, Output, Part};
+use crate::expr::{BinaryOperator, Cond, Data, Expr, Limit, Literal, Output, Part};
 use crate::val::{Object as SurObject, RecordId, Value};
 
-/// Why a record was not created. Whether it is there already is nobody's business who may not see
-/// it, so the text does not say.
-const NOT_CREATED: &str =
-	"The record was not created: you may not create it, or may not see what you create";
+/// Why a record was not created.
+const NOT_CREATED: &str = "The record was not created: you may not create it";
+/// Why an upsert has written nothing. Whether the record is there is nobody's business who may not
+/// see it, so the text is the same for all that can be in the way.
+const NOT_UPSERTED: &str = "The record was not created or changed: you may not do that, or there \
+                            is one with this id that you may not see";
+/// Why an upsert has changed none of the records it is about. The caller sees them.
+const NONE_UPSERTED: &str = "No record was changed: you may not change those that match `where`";
 /// Why a record was not changed.
 const NOT_CHANGED: &str = "There is no such record, or you may not change it";
 /// Why a record was not deleted. The caller sees it, so this gives nothing away.
@@ -66,9 +69,6 @@ struct Target {
 	table: Arc<Table>,
 	/// Whether it is a relation, whose records connect two others.
 	relation: bool,
-	/// Whether everybody may create records, and change them.
-	open_to_create: bool,
-	open_to_update: bool,
 }
 
 /// Generate the mutation root fields of `tables` and their input types.
@@ -90,8 +90,6 @@ pub(crate) fn process_mutations(
 		let target = Arc::new(Target {
 			table: Arc::clone(&exposed.table),
 			relation: matches!(tb.table_type, TableType::Relation(_)),
-			open_to_create: matches!(tb.permissions.create, Permission::Full),
-			open_to_update: matches!(tb.permissions.update, Permission::Full),
 		});
 		let one = &target.table.type_name;
 		let many = naming::mutation_cap_plural_name(tb);
@@ -206,8 +204,11 @@ fn create_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 		async move {
 			let args = answers::arguments(&ctx);
 			let data = data_object(argument(&args, "data")?)?;
-			let expr = target.create(data, Tables::of(&ctx)?)?;
-			record(execute_as_caller(&ctx, expr).await?)
+			let create = &target.create_from(data, Tables::of(&ctx)?)?;
+			let created = in_transaction(&ctx, |writer| async move {
+				writer.write(create.clone(), NOT_CREATED).await
+			});
+			record(created.await?)
 		}
 		.boxed()
 	})
@@ -224,17 +225,7 @@ fn update_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 			let args = answers::arguments(&ctx);
 			let rid = target.record_id(argument(&args, "id")?, tables)?;
 			let changes = target.content(argument(&args, "data")?, Form::Update, tables)?;
-			let update = Expr::Update(Box::new(UpdateStatement {
-				only: true,
-				what: vec![literal(rid.clone())],
-				data: (!changes.0.is_empty())
-					.then(|| Data::MergeExpression(Value::Object(changes).into_literal())),
-				cond: None,
-				output: None,
-				timeout: none(),
-				with: None,
-				explain: None,
-			}));
+			let update = update(literal(rid.clone()), true, merge(changes));
 			let expr = if_else(exists(&rid), change(update, &rid), throw(NOT_CHANGED));
 			record(execute_as_caller(&ctx, expr).await?)
 		}
@@ -264,14 +255,25 @@ fn upsert_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 			if target.named_in(data_object(data)?, tables)?.is_some_and(|other| other != rid) {
 				return Err(resolver_error("`id` and `data.id` name different records"));
 			}
-			let upsert = target.write_whole(&rid, target.content(data, Form::Upsert, tables)?)?;
-			let created = or_undo(
-				upsert.clone(),
-				target.open_to_create && target.open_to_update,
-				NOT_CREATED,
-			);
-			let expr = if_else(exists(&rid), change(upsert, &rid), created);
-			record(execute_as_caller(&ctx, expr).await?)
+			let content = target.content(data, Form::Upsert, tables)?;
+			let replace = &target.replace(&rid, content.clone())?;
+			let create = &target.create(Some(rid.clone()), content);
+			let rid = &rid;
+			let upserted = in_transaction(&ctx, |writer| async move {
+				if writer.read(exists(rid)).await?.is_truthy() {
+					return writer.write(replace.clone(), NOT_UPSERTED).await;
+				}
+				let created = writer.write(create.clone(), NOT_UPSERTED).await;
+				// There is one after all, and the caller may not see it.
+				created.map_err(|failure| {
+					if failure.already_exists(rid) {
+						resolver_error(NOT_UPSERTED).into()
+					} else {
+						failure
+					}
+				})
+			});
+			record(upserted.await?)
 		}
 		.boxed()
 	})
@@ -323,13 +325,18 @@ fn create_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 		async move {
 			let tables = Tables::of(&ctx)?;
 			let args = answers::arguments(&ctx);
-			// One statement creates them all, or none of them.
-			let creates = list_items(argument(&args, "data")?)
+			let creates = &list_items(argument(&args, "data")?)
 				.iter()
-				.map(|data| target.create(data_object(data)?, tables))
+				.map(|data| target.create_from(data_object(data)?, tables))
 				.collect::<Result<Vec<_>, _>>()?;
-			let expr = Expr::Literal(Literal::Array(creates));
-			records(execute_as_caller(&ctx, expr).await?)
+			let created = in_transaction(&ctx, |writer| async move {
+				let mut created = Vec::with_capacity(creates.len());
+				for create in creates {
+					created.push(writer.write(create.clone(), NOT_CREATED).await?);
+				}
+				Ok(created)
+			});
+			records(created.await?.into())
 		}
 		.boxed()
 	})
@@ -349,18 +356,9 @@ fn update_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 			let tables = Tables::of(&ctx)?;
 			let args = answers::arguments(&ctx);
 			let changes = target.content(argument(&args, "data")?, Form::Update, tables)?;
-			let expr = Expr::Update(Box::new(UpdateStatement {
-				only: false,
-				what: vec![target.matching(&args, tables)?],
-				data: (!changes.0.is_empty())
-					.then(|| Data::MergeExpression(Value::Object(changes).into_literal())),
-				cond: None,
-				output: None,
-				timeout: none(),
-				with: None,
-				explain: None,
-			}));
-			records(execute_as_caller(&ctx, expr).await?)
+			let matching = target.matching(target.condition(&args, tables)?);
+			let update = update(select(matching), false, merge(changes));
+			records(execute_as_caller(&ctx, update).await?)
 		}
 		.boxed()
 	})
@@ -390,23 +388,24 @@ fn upsert_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 					"`data.id` names one record, and this mutation is about all that match `where`",
 				));
 			}
-			let upsert = Expr::Upsert(Box::new(UpsertStatement {
-				only: false,
-				what: vec![Expr::Table(target.table.name.clone())],
-				data: Some(content(target.content(data, Form::Upsert, tables)?)),
-				cond: target.condition(&args, tables)?,
-				output: None,
-				timeout: none(),
-				with: None,
-				explain: None,
-			}));
-			// It always writes something, so an empty answer hides something or is a denial.
-			let expr = if target.open_to_create && target.open_to_update {
-				upsert
-			} else {
-				binary(upsert, BinaryOperator::Or, throw(NOT_CREATED))
-			};
-			records(execute_as_caller(&ctx, expr).await?)
+			let whole = target.content(data, Form::Upsert, tables)?;
+			// The `UPSERT` of the database would also take a record the caller does not see: one
+			// that matches, or one that has the same value in a `UNIQUE` index.
+			let replace = &target.condition(&args, tables)?.map(|cond| {
+				let matching = target.matching(Some(cond));
+				let replace = update(select(matching.clone()), false, Some(content(whole.clone())));
+				(is_any(matching), replace)
+			});
+			let create = &target.create(None, whole);
+			let upserted = in_transaction(&ctx, |writer| async move {
+				if let Some((is_there, replace)) = replace
+					&& writer.read(is_there.clone()).await?.is_truthy()
+				{
+					return writer.write(replace.clone(), NONE_UPSERTED).await;
+				}
+				Ok(vec![writer.write(create.clone(), NOT_CREATED).await?].into())
+			});
+			records(upserted.await?)
 		}
 		.boxed()
 	})
@@ -429,7 +428,8 @@ fn delete_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition) -> 
 		let target = Arc::clone(&target);
 		async move {
 			let args = answers::arguments(&ctx);
-			let expr = delete(target.matching(&args, Tables::of(&ctx)?)?, false);
+			let matching = target.matching(target.condition(&args, Tables::of(&ctx)?)?);
+			let expr = delete(select(matching), false);
 			let deleted = rows(execute_as_caller(&ctx, expr).await?)?;
 			let ids = deleted.into_iter().filter_map(|row| CachedRecord::new(row, None));
 			let ids = ids.map(|record| Answer::Plain(ids::to_graphql(&record.rid)));
@@ -493,56 +493,51 @@ impl Target {
 	/// field and not an input, so `data` holds none: such a table takes its key
 	/// from the id given or from the `DEFAULT` of its `id` field, and a create that
 	/// gives neither fails with the component it lacks.
-	fn create(
+	fn create_from(
 		&self,
 		data: &IndexMap<Name, GraphqlValue>,
 		tables: &Tables,
 	) -> Result<Expr, GraphqlError> {
 		let rid = self.named_in(data, tables)?;
-		let mut object = self.content(&GraphqlValue::Object(data.clone()), Form::Create, tables)?;
-		let create = if self.relation {
-			// `RELATE` would overwrite the record when there is one with that id.
-			if let Some(rid) = rid {
-				object.insert("id", Value::RecordId(rid));
-			}
-			let insert = Expr::Insert(Box::new(InsertStatement {
-				into: Some(Expr::Table(self.table.name.clone())),
-				data: Data::SingleExpression(Value::Object(object).into_literal()),
-				ignore: false,
-				update: None,
-				output: None,
-				timeout: none(),
-				relation: true,
-			}));
-			let first = Part::Value(Expr::Literal(Literal::Integer(0)));
-			Expr::Idiom(crate::expr::Idiom(vec![Part::Start(insert), first]))
-		} else {
-			Expr::Create(Box::new(CreateStatement {
+		let object = self.content(&GraphqlValue::Object(data.clone()), Form::Create, tables)?;
+		Ok(self.create(rid, object))
+	}
+
+	/// The statement that creates a record which holds `object`. It fails when there is a record
+	/// `rid` already.
+	fn create(&self, rid: Option<RecordId>, mut object: SurObject) -> Expr {
+		if !self.relation {
+			return Expr::Create(Box::new(CreateStatement {
 				only: true,
 				what: vec![rid.map_or_else(|| Expr::Table(self.table.name.clone()), literal)],
 				data: (!object.0.is_empty()).then(|| content(object)),
 				output: None,
 				timeout: none(),
-			}))
-		};
-		Ok(or_undo(create, self.open_to_create, NOT_CREATED))
+			}));
+		}
+		// `RELATE` would overwrite the record when there is one with that id.
+		if let Some(rid) = rid {
+			object.insert("id", Value::RecordId(rid));
+		}
+		let insert = Expr::Insert(Box::new(InsertStatement {
+			into: Some(Expr::Table(self.table.name.clone())),
+			data: Data::SingleExpression(Value::Object(object).into_literal()),
+			ignore: false,
+			update: None,
+			output: None,
+			timeout: none(),
+			relation: true,
+		}));
+		let first = Part::Value(Expr::Literal(Literal::Integer(0)));
+		Expr::Idiom(crate::expr::Idiom(vec![Part::Start(insert), first]))
 	}
 
-	/// The statement after which the record `rid` holds `object` and nothing else, whether it was
-	/// there before or not.
-	fn write_whole(&self, rid: &RecordId, mut object: SurObject) -> Result<Expr, GraphqlError> {
+	/// The statement after which the record `rid`, which is there, holds `object` and nothing else.
+	fn replace(&self, rid: &RecordId, mut object: SurObject) -> Result<Expr, GraphqlError> {
 		if !self.relation {
-			return Ok(Expr::Upsert(Box::new(UpsertStatement {
-				only: true,
-				what: vec![literal(rid.clone())],
-				data: Some(content(object)),
-				cond: None,
-				output: None,
-				timeout: none(),
-				with: None,
-				explain: None,
-			})));
+			return Ok(update(literal(rid.clone()), true, Some(content(object))));
 		}
+		// An update would leave the ends as they are and not say so. This says so.
 		let mut end = |key: &str| {
 			object
 				.remove(key)
@@ -580,22 +575,42 @@ impl Target {
 		Ok(cond.map(Cond))
 	}
 
-	/// The records the `where` argument matches, of those the caller may see.
-	fn matching(
-		&self,
-		args: &IndexMap<Name, GraphqlValue>,
-		tables: &Tables,
-	) -> Result<Expr, GraphqlError> {
+	/// The ids of the records that match `cond`, of those the caller may see.
+	fn matching(&self, cond: Option<Cond>) -> SelectStatement {
 		let mut stmt = select_all(vec![Expr::Table(self.table.name.clone())], None);
 		stmt.fields = only_the_id();
-		stmt.cond = self.condition(args, tables)?;
-		Ok(Expr::Select(Box::new(stmt)))
+		stmt.cond = cond;
+		stmt
 	}
+}
+
+fn select(stmt: SelectStatement) -> Expr {
+	Expr::Select(Box::new(stmt))
 }
 
 /// `CONTENT object`.
 fn content(object: SurObject) -> Data {
 	Data::ContentExpression(Value::Object(object).into_literal())
+}
+
+/// `MERGE changes`. `None` when there are none.
+fn merge(changes: SurObject) -> Option<Data> {
+	let changes = (!changes.0.is_empty()).then_some(changes)?;
+	Some(Data::MergeExpression(Value::Object(changes).into_literal()))
+}
+
+/// `UPDATE what data`.
+fn update(what: Expr, only: bool, data: Option<Data>) -> Expr {
+	Expr::Update(Box::new(UpdateStatement {
+		only,
+		what: vec![what],
+		data,
+		cond: None,
+		output: None,
+		timeout: none(),
+		with: None,
+		explain: None,
+	}))
 }
 
 /// `DELETE what RETURN BEFORE`.
@@ -611,16 +626,6 @@ fn delete(what: Expr, only: bool) -> Expr {
 	}))
 }
 
-/// `write`, which may create a record: when no record comes of it, it is undone with the error
-/// `message`. `certain` says that there is a record then as well, which the caller may not see.
-fn or_undo(write: Expr, certain: bool, message: &str) -> Expr {
-	if certain {
-		write
-	} else {
-		binary(write, BinaryOperator::NullCoalescing, throw(message))
-	}
-}
-
 /// `write`, which changes the record `rid` the caller sees. When no record comes of it and the
 /// caller still sees `rid`, it was denied.
 fn change(write: Expr, rid: &RecordId) -> Expr {
@@ -630,6 +635,13 @@ fn change(write: Expr, rid: &RecordId) -> Expr {
 /// Whether there is a record `rid` for the caller.
 fn exists(rid: &RecordId) -> Expr {
 	call("record::exists", vec![literal(rid.clone())])
+}
+
+/// Whether `matching` finds anything.
+fn is_any(mut matching: SelectStatement) -> Expr {
+	matching.limit = Some(Limit(integer(1)));
+	let nothing = Expr::Literal(Literal::Array(Vec::new()));
+	binary(select(matching), BinaryOperator::NotEqual, nothing)
 }
 
 fn literal(rid: RecordId) -> Expr {

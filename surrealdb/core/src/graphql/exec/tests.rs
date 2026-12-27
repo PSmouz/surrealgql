@@ -17,11 +17,12 @@ use crate::dbs::capabilities::{ArbitraryQueryTarget, Targets};
 use crate::dbs::{Capabilities, Session};
 use crate::graphql::NotificationRouter;
 use crate::iam::{Level, Role};
-use crate::kvs::Datastore;
+use crate::kvs::{Builder, Datastore};
 use crate::types::{PublicNotification, PublicRecordId, PublicValue};
 
 mod paging;
 mod permissions;
+mod writes;
 
 const SCHEMA: &str = r#"
 	DEFINE TABLE city SCHEMAFULL PERMISSIONS FULL;
@@ -62,18 +63,21 @@ struct Database {
 
 impl Database {
 	async fn new() -> Self {
-		Self::with(Capabilities::all()).await
+		Self::build(Self::builder()).await
 	}
 
 	async fn with(capabilities: Capabilities) -> Self {
+		Self::build(Self::builder().with_capabilities(capabilities)).await
+	}
+
+	fn builder() -> Builder {
+		Datastore::builder().with_capabilities(Capabilities::all()).with_auth(true)
+	}
+
+	async fn build(builder: Builder) -> Self {
 		let (send, notifications) = channel::bounded(1000);
-		let datastore = Datastore::builder()
-			.with_capabilities(capabilities)
-			.with_auth(true)
-			.with_notify(send)
-			.build_with_path("memory")
-			.await
-			.expect("datastore");
+		let datastore =
+			builder.with_notify(send).build_with_path("memory").await.expect("datastore");
 		let database = Self {
 			datastore,
 			notifications,

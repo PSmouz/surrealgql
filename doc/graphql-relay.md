@@ -93,14 +93,28 @@ enough. The id of another table is an error there.
 | a record, an id | this is what was written or deleted |
 | an error | nothing was written |
 | `null` from a delete | there was no such record |
-| `null` from another write, without an error | written, but the caller may not see it any more |
+| `null` from another write, without an error | written, but the caller may not see it |
 
 - An error does not say whether a record is missing or hidden from the caller.
 - `update` changes what it is given, and `null` takes a value away. `upsert` replaces the record, but for its
   `READONLY` columns. `create` on an id that exists fails.
-- `createHomes` writes all of its records or none.
-- `updateHomes` and `deleteHomes` without a `where` mean all records the caller may see.
+- `createHomes` writes all of its records or none. Its list leaves out those the caller may not see.
+- `updateHomes`, `upsertHomes` and `deleteHomes` take only records the caller may see. Without a `where`,
+  `updateHomes` and `deleteHomes` mean all of them, and `upsertHomes` creates one.
+- An upsert never replaces a record the caller may not see. It is an error then, and so is a value that another
+  record has in a `UNIQUE` index: the `UPSERT` of SurrealQL would change that record instead.
 - A relation is created with its two ends. They cannot be changed afterwards.
+
+**Somebody who may create a booking but not read it** gets `null` for a booking that was written. A page that needs
+to name it sends an id of its own:
+
+```js
+const id = crypto.randomUUID();
+commit({ variables: { data: { id, guest, home } } }); // createBooking(data: $data) { id }
+```
+
+There is a booking with this id when the answer has no error. The same id again is an error, so a form that is sent
+twice does not book twice.
 
 ## Subscriptions
 
