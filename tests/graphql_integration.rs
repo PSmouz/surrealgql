@@ -172,7 +172,7 @@ mod graphql_integration {
 		{
 			let res = client
 				.post(gql_url)
-				.body(json!({"query": r#"query{foos(order: {desc: val}){id}}"#}).to_string())
+				.body(json!({"query": r#"query{foos(order: {desc: VAL}){id}}"#}).to_string())
 				.send()
 				.await?;
 			assert_eq!(res.status(), 200);
@@ -377,15 +377,16 @@ mod graphql_integration {
 			let fields = &res_obj["data"]["__schema"]["queryType"]["fields"];
 			let expected_fields = json!(
 				[
+					{ "name": "node" },
 					{ "name": "foos" },
 					{ "name": "foo" },
 					{ "name": "foosConnection" },
 					{ "name": "bars" },
 					{ "name": "bar" },
 					{ "name": "barsConnection" },
-					{ "name": "_get" },
-					{ "name": "foos_aggregate" },
-					{ "name": "bars_aggregate" }
+					{ "name": "record" },
+					{ "name": "foosAggregate" },
+					{ "name": "barsAggregate" }
 				]
 			);
 			assert_equal_arrs!(fields, &expected_fields);
@@ -415,11 +416,12 @@ mod graphql_integration {
 			let fields = &res_obj["data"]["__schema"]["queryType"]["fields"];
 			let expected_fields = json!(
 				[
+					{ "name": "node" },
 					{ "name": "foos" },
 					{ "name": "foo" },
 					{ "name": "foosConnection" },
-					{ "name": "_get" },
-					{ "name": "foos_aggregate" }
+					{ "name": "record" },
+					{ "name": "foosAggregate" }
 				]
 			);
 			assert_equal_arrs!(fields, &expected_fields);
@@ -497,7 +499,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"query {
-						places(order: {asc: name}) {
+						places(order: {asc: NAME}) {
 							id
 							name
 							location { type coordinates }
@@ -581,7 +583,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"query {
-						features(order: {asc: name}) {
+						features(order: {asc: NAME}) {
 							id
 							name
 							geom {
@@ -895,7 +897,7 @@ mod graphql_integration {
 		// reached within 7 hops.  v4 (depth 4) must collapse to `JSON` at the
 		// 4th nesting level rather than continuing as Float.
 		let q = r#"{
-			__type(name: "vec") {
+			__type(name: "Vec") {
 				fields {
 					name
 					type {
@@ -992,9 +994,9 @@ mod graphql_integration {
 					docs(filter: { embedding: { similarity: {
 						to: [1.0, 0.0, 0.0],
 						distance: COSINE,
-						op: gte,
+						op: GTE,
 						value: 0.99
-					} } }, order: { asc: label }) {
+					} } }, order: { asc: LABEL }) {
 						id
 					}
 				}"#})
@@ -1009,14 +1011,13 @@ mod graphql_integration {
 		let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
 		assert_eq!(ids, vec!["doc:a", "doc:b"], "unexpected hits: {ids:?}");
 
-		// Introspection: the field-level filter for `array<float>` (named
-		// `_filter_[Float!]`) exposes the new `similarity`, `nearest`, and
-		// `call` operators.
+		// Introspection: the field-level filter for `array<float>` exposes the
+		// `similarity`, `nearest`, and `call` operators.
 		let res = client
 			.post(gql_url)
 			.body(
 				json!({"query": r#"{
-					__type(name: "_filter_list_Float") {
+					__type(name: "ListFloatFilterInput") {
 						inputFields { name type { kind name ofType { kind name } } }
 					}
 				}"#})
@@ -1031,16 +1032,16 @@ mod graphql_integration {
 		for required in ["similarity", "nearest", "call", "eq", "ne"] {
 			assert!(
 				names.contains(&required),
-				"missing operator `{required}` on _filter_list_Float"
+				"missing operator `{required}` on ListFloatFilterInput"
 			);
 		}
 
-		// Confirm `_SimilarityInput` is registered and shaped correctly.
+		// Confirm `SimilarityInput` is registered and shaped correctly.
 		let res = client
 			.post(gql_url)
 			.body(
 				json!({"query": r#"{
-					__type(name: "_SimilarityInput") {
+					__type(name: "SimilarityInput") {
 						inputFields { name type { kind name ofType { kind name } } }
 					}
 				}"#})
@@ -1233,7 +1234,7 @@ mod graphql_integration {
 		let res = client
 			.post(gql_url)
 			.body(
-				json!({"query": r#"{ __type(name: "setting") { fields { name } } }"#}).to_string(),
+				json!({"query": r#"{ __type(name: "Setting") { fields { name } } }"#}).to_string(),
 			)
 			.send()
 			.await?;
@@ -1327,13 +1328,13 @@ mod graphql_integration {
 		assert_eq!(rows.len(), 1);
 		assert_eq!(rows[0]["id"], "setting:a");
 
-		// Aggregate over the reserved-word field — `value_sum` etc. must be
+		// Aggregate over the reserved-word field — `valueSum` etc. must be
 		// valid GraphQL names too.
 		let res = client
 			.post(gql_url)
 			.body(
 				json!({"query": r#"query {
-					settings_aggregate { count value_sum value_min value_max value_avg }
+					settingsAggregate { count valueSum valueMin valueMax valueAvg }
 				}"#})
 				.to_string(),
 			)
@@ -1342,11 +1343,11 @@ mod graphql_integration {
 		assert_eq!(res.status(), 200);
 		let body = res.json::<serde_json::Value>().await?;
 		assert!(body["errors"].is_null(), "Unexpected errors: {:?}", body["errors"]);
-		let row = &body["data"]["settings_aggregate"][0];
+		let row = &body["data"]["settingsAggregate"][0];
 		assert_eq!(row["count"], 2);
-		assert_eq!(row["value_sum"], 49);
-		assert_eq!(row["value_min"], 7);
-		assert_eq!(row["value_max"], 42);
+		assert_eq!(row["valueSum"], 49);
+		assert_eq!(row["valueMin"], 7);
+		assert_eq!(row["valueMax"], 42);
 
 		// An aggregate over a filter nothing matches. `GROUP ALL` reports the
 		// grand total of no rows, whose extremes and mean are `-Infinity`,
@@ -1356,8 +1357,8 @@ mod graphql_integration {
 			.post(gql_url)
 			.body(
 				json!({"query": r#"query {
-					settings_aggregate(filter: { value: { gt: 1000 } }) {
-						count value_sum value_min value_max value_avg
+					settingsAggregate(filter: { value: { gt: 1000 } }) {
+						count valueSum valueMin valueMax valueAvg
 					}
 				}"#})
 				.to_string(),
@@ -1367,12 +1368,12 @@ mod graphql_integration {
 		assert_eq!(res.status(), 200);
 		let body = res.json::<serde_json::Value>().await?;
 		assert!(body["errors"].is_null(), "Unexpected errors: {:?}", body["errors"]);
-		let row = &body["data"]["settings_aggregate"][0];
+		let row = &body["data"]["settingsAggregate"][0];
 		assert_eq!(row["count"], 0);
-		assert_eq!(row["value_sum"], 0);
-		assert!(row["value_min"].is_null(), "min of no rows should be null: {row}");
-		assert!(row["value_max"].is_null(), "max of no rows should be null: {row}");
-		assert!(row["value_avg"].is_null(), "mean of no rows should be null: {row}");
+		assert_eq!(row["valueSum"], 0);
+		assert!(row["valueMin"].is_null(), "min of no rows should be null: {row}");
+		assert!(row["valueMax"].is_null(), "max of no rows should be null: {row}");
+		assert!(row["valueAvg"].is_null(), "mean of no rows should be null: {row}");
 
 		Ok(())
 	}
@@ -1497,10 +1498,10 @@ mod graphql_integration {
 			.post(gql_url)
 			.body(
 				json!({"query": r#"query {
-					products_aggregate {
+					productsAggregate {
 						count
-						price_min price_max price_sum price_avg
-						qty_min qty_max qty_sum qty_avg
+						priceMin priceMax priceSum priceAvg
+						qtyMin qtyMax qtySum qtyAvg
 					}
 				}"#})
 				.to_string(),
@@ -1510,24 +1511,24 @@ mod graphql_integration {
 		assert_eq!(res.status(), 200);
 		let body = res.json::<serde_json::Value>().await?;
 		assert!(body["errors"].is_null(), "Unexpected errors: {:?}", body["errors"]);
-		let rows = body["data"]["products_aggregate"].as_array().unwrap();
+		let rows = body["data"]["productsAggregate"].as_array().unwrap();
 		assert_eq!(rows.len(), 1);
 		let row = &rows[0];
 		assert_eq!(row["count"], 4);
-		assert_eq!(row["price_min"], 0.5);
-		assert_eq!(row["price_max"], 1.2);
-		assert_eq!(row["qty_sum"], 65);
+		assert_eq!(row["priceMin"], 0.5);
+		assert_eq!(row["priceMax"], 1.2);
+		assert_eq!(row["qtySum"], 65);
 		// avg may come back as Number/Decimal — coerce via as_f64 with tolerance
-		let qty_avg = row["qty_avg"].as_f64().unwrap();
-		assert!((qty_avg - 16.25).abs() < 1e-6, "qty_avg {qty_avg}");
+		let qty_avg = row["qtyAvg"].as_f64().unwrap();
+		assert!((qty_avg - 16.25).abs() < 1e-6, "qtyAvg is {qty_avg}");
 
 		// 2. groupBy = [category] → one row per category.
 		let res = client
 			.post(gql_url)
 			.body(
 				json!({"query": r#"query {
-					products_aggregate(groupBy: [category]) {
-						category count price_avg
+					productsAggregate(groupBy: [CATEGORY]) {
+						category count priceAvg
 					}
 				}"#})
 				.to_string(),
@@ -1537,7 +1538,7 @@ mod graphql_integration {
 		assert_eq!(res.status(), 200);
 		let body = res.json::<serde_json::Value>().await?;
 		assert!(body["errors"].is_null(), "Unexpected errors: {:?}", body["errors"]);
-		let rows = body["data"]["products_aggregate"].as_array().unwrap();
+		let rows = body["data"]["productsAggregate"].as_array().unwrap();
 		assert_eq!(rows.len(), 2);
 		let mut by_cat: std::collections::HashMap<String, &serde_json::Value> =
 			std::collections::HashMap::new();
@@ -1546,19 +1547,19 @@ mod graphql_integration {
 		}
 		let fruit = by_cat.get("fruit").unwrap();
 		assert_eq!(fruit["count"], 2);
-		assert!((fruit["price_avg"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+		assert!((fruit["priceAvg"].as_f64().unwrap() - 0.75).abs() < 1e-6);
 		let veggie = by_cat.get("veggie").unwrap();
 		assert_eq!(veggie["count"], 2);
-		assert!((veggie["price_avg"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+		assert!((veggie["priceAvg"].as_f64().unwrap() - 1.0).abs() < 1e-6);
 
 		// 3. groupBy + filter → only matching rows are aggregated.
 		let res = client
 			.post(gql_url)
 			.body(
 				json!({"query": r#"query {
-					products_aggregate(
+					productsAggregate(
 						filter: { price: { gt: 0.6 } },
-						groupBy: [category]
+						groupBy: [CATEGORY]
 					) {
 						category count
 					}
@@ -1570,18 +1571,18 @@ mod graphql_integration {
 		assert_eq!(res.status(), 200);
 		let body = res.json::<serde_json::Value>().await?;
 		assert!(body["errors"].is_null(), "Unexpected errors: {:?}", body["errors"]);
-		let rows = body["data"]["products_aggregate"].as_array().unwrap();
+		let rows = body["data"]["productsAggregate"].as_array().unwrap();
 		// expected: fruit=1 (Apple), veggie=2 (Carrot + Daikon)
 		let total_count: i64 = rows.iter().map(|r| r["count"].as_i64().unwrap()).sum();
 		assert_eq!(total_count, 3);
 
-		// 4. Introspection: `products_aggregate` field exists and `product_aggregate_row`
+		// 4. Introspection: `productsAggregate` field exists and `ProductAggregate`
 		// type has the expected scalar fields.
 		let res = client
 			.post(gql_url)
 			.body(
 				json!({"query": r#"{
-					__type(name: "product_aggregate_row") {
+					__type(name: "ProductAggregate") {
 						fields { name type { kind name ofType { kind name } } }
 					}
 				}"#})
@@ -1594,7 +1595,7 @@ mod graphql_integration {
 		let fields = body["data"]["__type"]["fields"].as_array().unwrap();
 		let names: Vec<&str> = fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
 		for required in
-			["count", "price_min", "price_max", "price_sum", "price_avg", "qty_avg", "category"]
+			["count", "priceMin", "priceMax", "priceSum", "priceAvg", "qtyAvg", "category"]
 		{
 			assert!(names.contains(&required), "missing aggregate field `{required}`");
 		}
@@ -1648,7 +1649,7 @@ mod graphql_integration {
 			.post(gql_url)
 			.body(
 				json!({"query": r#"query {
-					posts(filter: { title: { call: { fn: "string::len", op: gte, value: 5 } } }, order: { asc: title }) {
+					posts(filter: { title: { call: { fn: "string::len", op: GTE, value: 5 } } }, order: { asc: TITLE }) {
 						id
 					}
 				}"#})
@@ -1672,7 +1673,7 @@ mod graphql_integration {
 			.post(gql_url)
 			.body(
 				json!({"query": r#"query {
-					posts(filter: { score: { call: { fn: "fn::high", op: eq, value: true } } }, order: { asc: title }) {
+					posts(filter: { score: { call: { fn: "fn::high", op: EQ, value: true } } }, order: { asc: TITLE }) {
 						id
 					}
 				}"#})
@@ -1737,7 +1738,7 @@ mod graphql_integration {
 			let res = client
 				.post(gql_url)
 				.body(
-					json!({"query": r#"query{fn_foo{id, val}, fn_record {id ...on foo {val}}}"#})
+					json!({"query": r#"query{fnFoo{id, val}, fnRecord {id ...on Foo {val}}}"#})
 						.to_string(),
 				)
 				.send()
@@ -1746,11 +1747,11 @@ mod graphql_integration {
 			let body = res.json::<serde_json::Value>().await?;
 			let expected = json!({
 			  "data": {
-				"fn_foo": {
+				"fnFoo": {
 				  "id": "foo:1",
 				  "val": 86
 				},
-				"fn_record": {
+				"fnRecord": {
 					"id": "foo:1",
 					"val": 86
 				  }
@@ -1762,15 +1763,15 @@ mod graphql_integration {
 		{
 			let res = client
 				.post(gql_url)
-				.body(json!({"query": r#"query{fn_num, fn_double(x: 21)}"#}).to_string())
+				.body(json!({"query": r#"query{fnNum, fnDouble(x: 21)}"#}).to_string())
 				.send()
 				.await?;
 			assert_eq!(res.status(), 200);
 			let body = res.json::<serde_json::Value>().await?;
 			let expected = json!({
 			  "data": {
-				"fn_num": 42,
-				"fn_double": 42
+				"fnNum": 42,
+				"fnDouble": 42
 			  }
 			});
 			assert_eq!(expected, body)
@@ -1839,7 +1840,7 @@ mod graphql_integration {
 						person(id: "alice") {
 							id
 							name
-							likes(order: {asc: rating}) {
+							likes(order: {asc: RATING}) {
 								id
 								rating
 							}
@@ -1870,7 +1871,7 @@ mod graphql_integration {
 						post(id: "p1") {
 							id
 							title
-							likes_in {
+							likesIn {
 								id
 								rating
 							}
@@ -1885,7 +1886,7 @@ mod graphql_integration {
 			let post = &body["data"]["post"];
 			assert_eq!(post["id"], "post:p1");
 			assert_eq!(post["title"], "First Post");
-			let likes_in = post["likes_in"].as_array().unwrap();
+			let likes_in = post["likesIn"].as_array().unwrap();
 			assert_eq!(likes_in.len(), 2);
 			// Both alice (rating 5) and bob (rating 4) liked p1
 			let ratings: Vec<i64> =
@@ -1901,7 +1902,7 @@ mod graphql_integration {
 				.body(
 					json!({"query": r#"query {
 						person(id: "alice") {
-							likes(limit: 1, order: {desc: rating}) {
+							likes(limit: 1, order: {desc: RATING}) {
 								rating
 							}
 						}
@@ -1925,7 +1926,7 @@ mod graphql_integration {
 					json!({"query": r#"query {
 						post(id: "p2") {
 							title
-							likes_in {
+							likesIn {
 								rating
 							}
 						}
@@ -1938,7 +1939,7 @@ mod graphql_integration {
 			let body = res.json::<serde_json::Value>().await?;
 			let post = &body["data"]["post"];
 			assert_eq!(post["title"], "Second Post");
-			let likes_in = post["likes_in"].as_array().unwrap();
+			let likes_in = post["likesIn"].as_array().unwrap();
 			// Only alice liked p2
 			assert_eq!(likes_in.len(), 1);
 			assert_eq!(likes_in[0]["rating"], 3);
@@ -1950,7 +1951,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"query {
-						persons(order: {asc: name}) {
+						people(order: {asc: NAME}) {
 							name
 							likes {
 								rating
@@ -1963,7 +1964,7 @@ mod graphql_integration {
 				.await?;
 			assert_eq!(res.status(), 200);
 			let body = res.json::<serde_json::Value>().await?;
-			let people = body["data"]["persons"].as_array().unwrap();
+			let people = body["data"]["people"].as_array().unwrap();
 			assert_eq!(people.len(), 2);
 			// Alice has 2 likes, Bob has 1
 			assert_eq!(people[0]["name"], "Alice");
@@ -1978,7 +1979,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						__type(name: "person") {
+						__type(name: "Person") {
 							fields { name }
 						}
 					}"#})
@@ -2005,7 +2006,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						__type(name: "post") {
+						__type(name: "Post") {
 							fields { name }
 						}
 					}"#})
@@ -2021,8 +2022,8 @@ mod graphql_integration {
 			assert!(field_names.contains(&"id"), "missing 'id' field: {field_names:?}");
 			assert!(field_names.contains(&"title"), "missing 'title' field: {field_names:?}");
 			assert!(
-				field_names.contains(&"likes_in"),
-				"missing 'likes_in' relation field: {field_names:?}"
+				field_names.contains(&"likesIn"),
+				"missing 'likesIn' relation field: {field_names:?}"
 			);
 		}
 
@@ -2081,7 +2082,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"query {
-						employees(order: {asc: name}) {
+						employees(order: {asc: NAME}) {
 							name
 							dept {
 								id
@@ -2146,7 +2147,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						__type(name: "employee") {
+						__type(name: "Employee") {
 							fields {
 								name
 								type { name kind }
@@ -2222,7 +2223,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						__type(name: "user") {
+						__type(name: "User") {
 							fields { name }
 						}
 					}"#})
@@ -2240,8 +2241,8 @@ mod graphql_integration {
 				"missing 'follows' outgoing field: {field_names:?}"
 			);
 			assert!(
-				field_names.contains(&"follows_in"),
-				"missing 'follows_in' incoming field: {field_names:?}"
+				field_names.contains(&"followsIn"),
+				"missing 'followsIn' incoming field: {field_names:?}"
 			);
 		}
 
@@ -2278,7 +2279,7 @@ mod graphql_integration {
 					json!({"query": r#"query {
 						user(id: "alice") {
 							name
-							follows_in {
+							followsIn {
 								id
 							}
 						}
@@ -2291,7 +2292,7 @@ mod graphql_integration {
 			let body = res.json::<serde_json::Value>().await?;
 			let user = &body["data"]["user"];
 			assert_eq!(user["name"], "Alice");
-			let followers = user["follows_in"].as_array().unwrap();
+			let followers = user["followsIn"].as_array().unwrap();
 			assert_eq!(followers.len(), 1, "Only Bob follows Alice");
 		}
 
@@ -2356,7 +2357,7 @@ mod graphql_integration {
 					json!({"query": r#"query {
 						author(id: "a1") {
 							name
-							wrote(order: {asc: year}) {
+							wrote(order: {asc: YEAR}) {
 								year
 								out {
 									title
@@ -2391,7 +2392,7 @@ mod graphql_integration {
 					json!({"query": r#"query {
 						article(id: "art1") {
 							title
-							wrote_in {
+							wroteIn {
 								year
 								in {
 									name
@@ -2407,7 +2408,7 @@ mod graphql_integration {
 			let body = res.json::<serde_json::Value>().await?;
 			let article = &body["data"]["article"];
 			assert_eq!(article["title"], "GraphQL in Practice");
-			let wrote_in = article["wrote_in"].as_array().unwrap();
+			let wrote_in = article["wroteIn"].as_array().unwrap();
 			assert_eq!(wrote_in.len(), 1);
 			assert_eq!(wrote_in[0]["year"], 2024);
 			assert_eq!(wrote_in[0]["in"]["name"], "Jane Doe");
@@ -2489,7 +2490,7 @@ mod graphql_integration {
 				let res = client
 					.post(gql_url)
 					.body(
-						json!({"query": r#"query { items(order: {asc: id}) { id name price } }"#})
+						json!({"query": r#"query { items(order: {asc: ID}) { id name price } }"#})
 							.to_string(),
 					)
 					.send()
@@ -2507,7 +2508,7 @@ mod graphql_integration {
 			// the captured timestamp (2 items, with original values)
 			{
 				let query = format!(
-					r#"query {{ items(version: "{ts}", order: {{asc: id}}) {{ id name price }} }}"#
+					r#"query {{ items(version: "{ts}", order: {{asc: ID}}) {{ id name price }} }}"#
 				);
 				let res =
 					client.post(gql_url).body(json!({"query": query}).to_string()).send().await?;
@@ -2619,17 +2620,142 @@ mod graphql_integration {
 					"_get_ query should have a 'version' argument: {body}"
 				);
 
-				// Check the generic '_get' query has a 'version' argument
-				let get_field = fields.iter().find(|f| f["name"] == "_get").unwrap();
+				// Check the generic 'record' query has a 'version' argument
+				let get_field = fields.iter().find(|f| f["name"] == "record").unwrap();
 				let version_arg =
 					get_field["args"].as_array().unwrap().iter().find(|a| a["name"] == "version");
 				assert!(
 					version_arg.is_some(),
-					"Generic _get query should have a 'version' argument: {body}"
+					"Generic record query should have a 'version' argument: {body}"
 				);
 			}
 		}
 
+		Ok(())
+	}
+
+	/// A `version` holds for everything that is reached from the records it is given for.
+	#[test(tokio::test)]
+	async fn version_reaches_links_and_relations() -> Result<(), Box<dyn std::error::Error>> {
+		let (addr, _server) = common::start_server_with_versioning().await.unwrap();
+		let sql_url = &format!("http://{addr}/sql");
+		let mut headers = reqwest::header::HeaderMap::new();
+		headers.insert("surreal-ns", "test".parse()?);
+		headers.insert("surreal-db", "test".parse()?);
+		headers.insert(header::ACCEPT, "application/json".parse()?);
+		let client = Client::builder().default_headers(headers).build()?;
+		let sql = async |text: &str| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+			let res = client.post(sql_url).body(text.to_owned()).send().await?;
+			let results = res.json::<serde_json::Value>().await?;
+			let all = results.as_array().expect("a list of results");
+			assert!(all.iter().all(|result| result["status"] == "OK"), "{results}");
+			Ok(all.last().map(|result| result["result"].clone()).unwrap_or_default())
+		};
+
+		sql(r#"
+			DEFINE CONFIG GRAPHQL AUTO;
+			DEFINE TABLE image SCHEMAFULL;
+			DEFINE FIELD url ON image TYPE string;
+			DEFINE TABLE item SCHEMAFULL;
+			DEFINE FIELD name ON item TYPE string;
+			DEFINE FIELD cover ON item TYPE record<image>;
+			DEFINE TABLE has_image TYPE RELATION FROM item TO image SCHEMAFULL;
+			DEFINE FIELD room ON has_image TYPE string;
+			CREATE image:1 SET url = 'old';
+			CREATE image:2 SET url = 'lost';
+			CREATE image:3 SET url = 'later';
+			CREATE item:1 SET name = 'old', cover = image:1 RETURN NONE;
+			RELATE item:1->has_image:1->image:1 SET room = 'old';
+			RELATE item:1->has_image:2->image:2 SET room = 'lost';
+		"#)
+		.await?;
+		let then = sql("SLEEP 100ms; RETURN time::now();").await?;
+		sql(r#"
+			SLEEP 100ms;
+			UPDATE image:1 SET url = 'new';
+			UPDATE item:1 SET name = 'new' RETURN NONE;
+			UPDATE has_image:1 SET room = 'new';
+			DELETE image:2;
+			RELATE item:1->has_image:3->image:3 SET room = 'later';
+			CREATE item:2 SET name = 'later', cover = image:3 RETURN NONE;
+			-- An update computes every column, so this one comes after them.
+			DEFINE FIELD unasked ON item TYPE int COMPUTED { THROW 'somebody computed it' };
+		"#)
+		.await?;
+
+		let query = r#"
+			query At($at: String) {
+				item(id: "item:1", version: $at) {
+					...Item
+					hasImage { room out { url } }
+				}
+				items(version: $at) { name }
+				itemsConnection(version: $at) { totalCount edges { node { ...Item } } }
+				record(id: "has_image:1", version: $at) { ... on HasImage { room in { name } } }
+			}
+			fragment Item on Item {
+				name
+				cover { url }
+				hasImageConnection { totalCount edges { room node { url } } }
+			}
+		"#;
+		let at = async |at: serde_json::Value| -> Result<_, Box<dyn std::error::Error>> {
+			let body = json!({ "query": query, "variables": { "at": at } });
+			let res =
+				client.post(format!("http://{addr}/graphql")).body(body.to_string()).send().await?;
+			Ok(res.json::<serde_json::Value>().await?)
+		};
+		let item = |name: &str, url: &str, edges: &[(&str, &str)]| {
+			let edges: Vec<_> = edges
+				.iter()
+				.map(|(room, url)| json!({ "room": room, "node": { "url": url } }))
+				.collect();
+			json!({
+				"name": name,
+				"cover": { "url": url },
+				"hasImageConnection": { "totalCount": edges.len(), "edges": edges },
+			})
+		};
+
+		let old = item("old", "old", &[("old", "old"), ("lost", "lost")]);
+		let mut old_with_list = old.clone();
+		old_with_list["hasImage"] = json!([
+			{ "room": "old", "out": { "url": "old" } },
+			{ "room": "lost", "out": { "url": "lost" } },
+		]);
+		assert_eq!(
+			at(then).await?,
+			json!({
+				"data": {
+					"item": old_with_list,
+					"items": [{ "name": "old" }],
+					"itemsConnection": { "totalCount": 1, "edges": [{ "node": old }] },
+					"record": { "room": "old", "in": { "name": "old" } },
+				},
+			})
+		);
+
+		let new = item("new", "new", &[("new", "new"), ("later", "later")]);
+		let mut new_with_list = new.clone();
+		new_with_list["hasImage"] = json!([
+			{ "room": "new", "out": { "url": "new" } },
+			{ "room": "later", "out": { "url": "later" } },
+		]);
+		let later = item("later", "later", &[]);
+		assert_eq!(
+			at(serde_json::Value::Null).await?,
+			json!({
+				"data": {
+					"item": new_with_list,
+					"items": [{ "name": "new" }, { "name": "later" }],
+					"itemsConnection": {
+						"totalCount": 2,
+						"edges": [{ "node": new }, { "node": later }],
+					},
+					"record": { "room": "new", "in": { "name": "new" } },
+				},
+			})
+		);
 		Ok(())
 	}
 
@@ -3028,7 +3154,7 @@ mod graphql_integration {
 				.body(
 					json!({
 						"query": r#"query {
-							items(order: { asc: id }) {
+							items(order: { asc: ID }) {
 								id
 								name
 								time {
@@ -3075,7 +3201,7 @@ mod graphql_integration {
 				.body(
 					json!({
 						"query": r#"query {
-							items(order: { asc: id }) {
+							items(order: { asc: ID }) {
 								id
 								tags {
 									label
@@ -3116,7 +3242,7 @@ mod graphql_integration {
 				.body(
 					json!({
 						"query": r#"query {
-							items(order: { asc: id }) {
+							items(order: { asc: ID }) {
 								name
 								time {
 									createdAt
@@ -3191,7 +3317,7 @@ mod graphql_integration {
 				.body(
 					json!({
 						"query": r#"query {
-							__type(name: "item_time") {
+							__type(name: "ItemTime") {
 								name
 								fields {
 									name
@@ -3211,7 +3337,7 @@ mod graphql_integration {
 			let body = res.json::<serde_json::Value>().await?;
 			assert!(body["errors"].is_null(), "Expected no errors, got: {:?}", body["errors"]);
 			let ty = &body["data"]["__type"];
-			assert_eq!(ty["name"], "item_time");
+			assert_eq!(ty["name"], "ItemTime");
 			let fields = ty["fields"].as_array().unwrap();
 			let field_names: Vec<&str> =
 				fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
@@ -3226,7 +3352,7 @@ mod graphql_integration {
 				.body(
 					json!({
 						"query": r#"query {
-							__type(name: "item_tags") {
+							__type(name: "ItemTags") {
 								name
 								fields {
 									name
@@ -3246,7 +3372,7 @@ mod graphql_integration {
 			let body = res.json::<serde_json::Value>().await?;
 			assert!(body["errors"].is_null(), "Expected no errors, got: {:?}", body["errors"]);
 			let ty = &body["data"]["__type"];
-			assert_eq!(ty["name"], "item_tags");
+			assert_eq!(ty["name"], "ItemTags");
 			let fields = ty["fields"].as_array().unwrap();
 			let field_names: Vec<&str> =
 				fields.iter().map(|f| f["name"].as_str().unwrap()).collect();
@@ -3507,7 +3633,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"query {
-						widgets(order: {asc: id}) { id }
+						widgets(order: {asc: ID}) { id }
 					}"#})
 					.to_string(),
 				)
@@ -3624,7 +3750,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						__type(name: "widget") {
+						__type(name: "Widget") {
 							fields {
 								name
 								type {
@@ -3646,7 +3772,7 @@ mod graphql_integration {
 			let dept_field = fields.iter().find(|f| f["name"] == "dept").unwrap();
 			let type_info = &dept_field["type"];
 			// option<record<department>> should be nullable (not NON_NULL),
-			// and the inner type should be "department" (not a union like "none_or_department")
+			// and the inner type should be "Department" (not a union like "NoneOrDepartment")
 			assert_ne!(
 				type_info["kind"], "NON_NULL",
 				"option<record> should be nullable, got: {type_info:?}"
@@ -3654,8 +3780,8 @@ mod graphql_integration {
 			// The type should resolve to the department table type (not a union)
 			let type_name = type_info["name"].as_str().unwrap_or("");
 			assert_eq!(
-				type_name, "department",
-				"option<record<department>> should resolve to 'department' type, got: {type_name}"
+				type_name, "Department",
+				"option<record<department>> should resolve to 'Department' type, got: {type_name}"
 			);
 		}
 
@@ -3844,7 +3970,7 @@ mod graphql_integration {
 			assert_eq!(res.status(), 200);
 			let body = res.json::<serde_json::Value>().await?;
 			assert!(body["errors"].is_null(), "Unexpected errors: {:?}", body["errors"]);
-			assert_eq!(body["data"]["deleteItem"], true);
+			assert_eq!(body["data"]["deleteItem"], "item:99");
 		}
 
 		// Verify deletion via query
@@ -3925,7 +4051,7 @@ mod graphql_integration {
 			}
 		}
 
-		// --- Test 9: deleteItems (bulk delete with where, returns count) ---
+		// --- Test 9: deleteItems (bulk delete with where, returns the ids) ---
 		{
 			let res = client
 				.post(gql_url)
@@ -3940,7 +4066,7 @@ mod graphql_integration {
 			assert_eq!(res.status(), 200);
 			let body = res.json::<serde_json::Value>().await?;
 			assert!(body["errors"].is_null(), "Unexpected errors: {:?}", body["errors"]);
-			assert_eq!(body["data"]["deleteItems"], 2);
+			assert_eq!(body["data"]["deleteItems"], json!(["item:a", "item:b"]));
 		}
 
 		// --- Test 10: Relation table mutation (createLikes via RELATE) ---
@@ -4117,13 +4243,13 @@ mod graphql_integration {
 		{
 			let res = client
 				.post(gql_url)
-				.body(json!({"query": r#"{ persons { id, name } }"#}).to_string())
+				.body(json!({"query": r#"{ people { id, name } }"#}).to_string())
 				.send()
 				.await?;
 			assert_eq!(res.status(), 200);
 			let body = res.json::<serde_json::Value>().await?;
 			assert!(body["errors"].is_null(), "Unexpected errors for shallow query: {:?}", body);
-			assert!(body["data"]["persons"].is_array(), "Expected person data");
+			assert!(body["data"]["people"].is_array(), "Expected person data");
 		}
 
 		// A deeply nested query should fail with depth limit error (depth > 3)
@@ -4153,10 +4279,10 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						persons { id, name, age }
+						people { id, name, age }
 						posts { id, title }
 						comments { id, text }
-						p2: persons { id, name, age }
+						p2: people { id, name, age }
 					}"#})
 					.to_string(),
 				)
@@ -4212,10 +4338,10 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						persons { id, name, age }
+						people { id, name, age }
 						posts { id, title }
 						comments { id, text }
-						p2: persons { id, name, age }
+						p2: people { id, name, age }
 					}"#})
 					.to_string(),
 				)
@@ -4353,7 +4479,7 @@ mod graphql_integration {
 			let res = client
 				.post(gql_url)
 				.body(
-					json!({"query": r#"{ __type(name: "person") { name fields { name } } }"#})
+					json!({"query": r#"{ __type(name: "Person") { name fields { name } } }"#})
 						.to_string(),
 				)
 				.send()
@@ -4365,20 +4491,20 @@ mod graphql_integration {
 				"Expected no errors for __type query, got: {:?}",
 				body
 			);
-			assert_eq!(body["data"]["__type"]["name"], "person");
+			assert_eq!(body["data"]["__type"]["name"], "Person");
 		}
 
 		// Normal data queries should work
 		{
 			let res = client
 				.post(gql_url)
-				.body(json!({"query": r#"{ persons { id, name, age } }"#}).to_string())
+				.body(json!({"query": r#"{ people { id, name, age } }"#}).to_string())
 				.send()
 				.await?;
 			assert_eq!(res.status(), 200);
 			let body = res.json::<serde_json::Value>().await?;
 			assert!(body["errors"].is_null(), "Expected no errors for data query, got: {:?}", body);
-			assert!(body["data"]["persons"].is_array(), "Expected person data");
+			assert!(body["data"]["people"].is_array(), "Expected person data");
 		}
 
 		// Disable introspection
@@ -4421,7 +4547,7 @@ mod graphql_integration {
 			let res = client
 				.post(gql_url)
 				.body(
-					json!({"query": r#"{ __type(name: "person") { name fields { name } } }"#})
+					json!({"query": r#"{ __type(name: "Person") { name fields { name } } }"#})
 						.to_string(),
 				)
 				.send()
@@ -4440,7 +4566,7 @@ mod graphql_integration {
 		{
 			let res = client
 				.post(gql_url)
-				.body(json!({"query": r#"{ persons { id, name, age } }"#}).to_string())
+				.body(json!({"query": r#"{ people { id, name, age } }"#}).to_string())
 				.send()
 				.await?;
 			assert_eq!(res.status(), 200);
@@ -4450,7 +4576,7 @@ mod graphql_integration {
 				"Normal queries should still work with introspection disabled, got: {:?}",
 				body["errors"]
 			);
-			assert!(body["data"]["persons"].is_array(), "Expected person data");
+			assert!(body["data"]["people"].is_array(), "Expected person data");
 		}
 
 		// Re-enable introspection
@@ -4557,7 +4683,7 @@ mod graphql_integration {
 							description
 						}
 					}
-					personType: __type(name: "person") {
+					personType: __type(name: "Person") {
 						fields {
 							name
 							description
@@ -5040,7 +5166,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						employees(order: { asc: name }) {
+						employees(order: { asc: NAME }) {
 							id
 							name
 							age
@@ -5112,7 +5238,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						employees(order: { asc: name }) {
+						employees(order: { asc: NAME }) {
 							name
 							dept {
 								id
@@ -5258,11 +5384,11 @@ mod graphql_integration {
 					json!({"query": r#"{
 						employee(id: "alice") {
 							name
-							works_on(order: { asc: id }) {
+							worksOn(order: { asc: ID }) {
 								id
 								role
 								out {
-									... on project {
+									... on Project {
 										title
 									}
 								}
@@ -5279,7 +5405,7 @@ mod graphql_integration {
 
 			let emp = &body["data"]["employee"];
 			assert_eq!(emp["name"], "Alice");
-			let relations = &emp["works_on"];
+			let relations = &emp["worksOn"];
 			assert_eq!(relations.as_array().unwrap().len(), 1);
 			assert_eq!(relations[0]["role"], "lead");
 			assert_eq!(relations[0]["out"]["title"], "Project Alpha");
@@ -5327,16 +5453,16 @@ mod graphql_integration {
 			assert_eq!(tags[1]["label"], "sale");
 		}
 
-		// --- Test 9: Generic _get query ---
-		// The generic _get resolver should also cache the full record.
+		// --- Test 9: Generic record query ---
+		// The generic record resolver should also cache the full record.
 		{
 			let res = client
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						_get(id: "department:eng") {
+						record(id: "department:eng") {
 							id
-							... on department {
+							... on Department {
 								name
 								budget
 							}
@@ -5350,7 +5476,7 @@ mod graphql_integration {
 			let body = res.json::<serde_json::Value>().await?;
 			assert!(body["errors"].is_null(), "Unexpected errors: {:?}", body["errors"]);
 
-			let dept = &body["data"]["_get"];
+			let dept = &body["data"]["record"];
 			assert_eq!(dept["id"], "department:eng");
 			assert_eq!(dept["name"], "Engineering");
 			assert_eq!(dept["budget"], 500000);
@@ -5364,7 +5490,7 @@ mod graphql_integration {
 				.post(gql_url)
 				.body(
 					json!({"query": r#"{
-						employees(filter: { active: { eq: true } }, order: { asc: name }) {
+						employees(filter: { active: { eq: true } }, order: { asc: NAME }) {
 							name
 							dept {
 								name
@@ -5674,17 +5800,13 @@ mod graphql_integration {
 				.await?;
 			assert_eq!(res.status(), 200);
 			let body = res.json::<serde_json::Value>().await?;
-			// The engine silently ignores permission-denied deletes, so the mutation
-			// returns true even though the record was not actually deleted.
-			assert!(
-				body["errors"].is_null(),
-				"Delete mutation should not return GraphQL errors, got: {:?}",
-				body["errors"]
-			);
+			// The engine silently ignores permission-denied deletes. The mutation says so,
+			// because Alice can see that the article is still there.
+			assert_eq!(body["data"], json!({ "deleteArticle": null }));
+			assert_eq!(body["errors"][0]["path"], json!(["deleteArticle"]));
 			assert_eq!(
-				body["data"]["deleteArticle"], true,
-				"Delete mutation should return true even when permission-denied, got: {:?}",
-				body
+				body["errors"][0]["message"],
+				"Error resolving request: You may not delete this record"
 			);
 		}
 
@@ -5825,10 +5947,10 @@ mod graphql_integration {
 				.await?;
 			assert_eq!(res.status(), 200);
 			let body = res.json::<serde_json::Value>().await?;
-			let count = &body["data"]["deleteSecrets"];
+			let deleted = &body["data"]["deleteSecrets"];
 			assert_eq!(
-				count,
-				&json!(0),
+				deleted,
+				&json!([]),
 				"User should not be able to delete from PERMISSIONS NONE table, got: {:?}",
 				body
 			);
@@ -6144,12 +6266,12 @@ mod graphql_integration {
 			);
 		}
 
-		// Test: _get with invalid record ID format returns clean error
+		// Test: record with invalid record ID format returns clean error
 		{
 			let res = client
 				.post(gql_url)
 				.basic_auth(USER, Some(PASS))
-				.body(json!({"query": r#"{ _get(id: "not_a_valid_id") { id } }"#}).to_string())
+				.body(json!({"query": r#"{ record(id: "not_a_valid_id") { id } }"#}).to_string())
 				.send()
 				.await?;
 			assert_eq!(res.status(), 200);
@@ -6520,7 +6642,7 @@ mod graphql_integration {
 				body["errors"]
 			);
 			assert_eq!(body["data"]["tests"][0]["id"], "test:one");
-			assert_eq!(body["data"]["tests"][0]["type"], "TEST_TYPE_ENUM_1");
+			assert_eq!(body["data"]["tests"][0]["type"], "ENUM_1");
 		}
 
 		Ok(())
@@ -7157,7 +7279,7 @@ mod graphql_integration {
 				"id": "sub-vars",
 				"type": "subscribe",
 				"payload": {
-					"query": "subscription($id: ID, $where: _filter_foo, $fetch: [String!]) { foo(id: $id, where: $where, fetch: $fetch) { val } }",
+					"query": "subscription($id: ID, $where: FooFilterInput, $fetch: [String!]) { foo(id: $id, where: $where, fetch: $fetch) { val } }",
 					"variables": {
 						"id": "foo:target",
 						"where": { "val": { "eq": 42 } },
@@ -7211,6 +7333,115 @@ mod graphql_integration {
 		Ok(())
 	}
 
+	/// A `GRAPHQL_ALIAS` renames the field in the schema but not in storage, so
+	/// the LIVE query behind a subscription has to project the *storage* name of
+	/// whatever was selected. Projecting the GraphQL name instead leaves the
+	/// value out of the notification, and a non-null field then fails to
+	/// resolve (#7453).
+	#[test(tokio::test)]
+	async fn subscriptions_live_query_projects_aliased_fields()
+	-> Result<(), Box<dyn std::error::Error>> {
+		let (addr, _server) = common::start_server_without_auth().await.unwrap();
+		let gql_ws_url = &format!("ws://{addr}/graphql");
+		let sql_url = &format!("http://{addr}/sql");
+
+		let mut headers = reqwest::header::HeaderMap::new();
+		let ns = Ulid::new().to_string();
+		let db = Ulid::new().to_string();
+		headers.insert("surreal-ns", ns.parse()?);
+		headers.insert("surreal-db", db.parse()?);
+		headers.insert(header::ACCEPT, "application/json".parse()?);
+		let client = Client::builder()
+			.connect_timeout(Duration::from_secs(10))
+			.default_headers(headers)
+			.build()?;
+
+		{
+			let res = client
+				.post(sql_url)
+				.body(
+					r#"
+					DEFINE CONFIG GRAPHQL AUTO;
+					DEFINE TABLE thing SCHEMAFUL GRAPHQL_ALIAS 'Thing';
+					DEFINE FIELD user_count ON thing TYPE int GRAPHQL_ALIAS 'userCount';
+					DEFINE FIELD label ON thing TYPE string;
+				"#,
+				)
+				.send()
+				.await?;
+			assert_eq!(res.status(), 200);
+		}
+
+		let mut req = gql_ws_url.into_client_request()?;
+		req.headers_mut().insert("surreal-ns", ns.parse()?);
+		req.headers_mut().insert("surreal-db", db.parse()?);
+		req.headers_mut().insert("Sec-WebSocket-Protocol", "graphql-transport-ws".parse()?);
+		let (mut ws, _) = connect_async(req).await?;
+
+		ws.send(Message::Text(json!({"type":"connection_init"}).to_string().into())).await?;
+		let Some(Ok(Message::Text(ack_msg))) = ws.next().await else {
+			return Err(std::io::Error::other("expected websocket connection ack").into());
+		};
+		let ack_json: serde_json::Value = serde_json::from_str(&ack_msg)?;
+		assert_eq!(ack_json["type"], "connection_ack");
+
+		ws.send(Message::Text(
+			json!({
+				"id": "sub-alias",
+				"type": "subscribe",
+				"payload": {
+					"query": "subscription { thing { id userCount label } }"
+				}
+			})
+			.to_string()
+			.into(),
+		))
+		.await?;
+
+		// Allow the server to fully register the live query before mutating data
+		tokio::time::sleep(Duration::from_secs(1)).await;
+
+		{
+			let res = client
+				.post(sql_url)
+				.body(r#"CREATE thing:1 SET user_count = 7, label = "seven";"#)
+				.send()
+				.await?;
+			assert_eq!(res.status(), 200);
+		}
+
+		let received = tokio::time::timeout(Duration::from_secs(10), async {
+			while let Some(frame) = ws.next().await {
+				let Ok(frame) = frame else {
+					continue;
+				};
+				let Message::Text(text) = frame else {
+					continue;
+				};
+				let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+					continue;
+				};
+				if matches!(value["type"].as_str(), Some("next" | "error"))
+					&& value["id"] == "sub-alias"
+				{
+					return Some(value);
+				}
+			}
+			None
+		})
+		.await?
+		.ok_or_else(|| std::io::Error::other("subscription stream ended before event"))?;
+
+		assert_eq!(received["type"], "next", "subscription errored: {received:?}");
+		// The alias reaches the payload *type* (`Thing`), but the subscription
+		// field is a field like any other and stays camelCase, so it is `thing`.
+		assert_eq!(received["payload"]["data"]["thing"]["id"], "thing:1");
+		assert_eq!(received["payload"]["data"]["thing"]["userCount"], 7);
+		// The un-aliased field alongside it must keep working.
+		assert_eq!(received["payload"]["data"]["thing"]["label"], "seven");
+		Ok(())
+	}
+
 	/// Helper to spin up an authless server with a fresh namespace/database and
 	/// return a GraphQL/SQL client pair.
 	async fn fresh_client() -> Result<
@@ -7254,14 +7485,14 @@ mod graphql_integration {
 			.await?;
 		assert_eq!(res.status(), 200);
 
-		// Introspect: `foo` should exist and have a `bar` field whose type is a
-		// generated nested Object (`foo_bar`) with a `bar` field of type `foo`.
+		// Introspect: `Foo` should exist and have a `bar` field whose type is a
+		// generated nested Object (`FooBar`) with a `bar` field of type `Foo`.
 		let q = r#"{
-			__type(name: "foo") {
+			__type(name: "Foo") {
 				name
 				fields { name type { kind name ofType { kind name } } }
 			}
-			nested: __type(name: "foo_bar") {
+			nested: __type(name: "FooBar") {
 				name
 				fields { name type { kind name ofType { kind name } } }
 			}
@@ -7272,24 +7503,23 @@ mod graphql_integration {
 		assert!(body.get("errors").is_none(), "introspection errored: {body}");
 		let foo_fields = body["data"]["__type"]["fields"].as_array().expect("foo has fields");
 		let bar = foo_fields.iter().find(|f| f["name"] == "bar").expect("foo.bar field exists");
-		// Either `Object` or `NonNull(Object)` referencing `foo_bar`.
+		// Either `Object` or `NonNull(Object)` referencing `FooBar`.
 		let referenced = if bar["type"]["kind"] == "NON_NULL" {
 			bar["type"]["ofType"]["name"].as_str().unwrap_or("")
 		} else {
 			bar["type"]["name"].as_str().unwrap_or("")
 		};
-		assert_eq!(referenced, "foo_bar", "expected foo.bar -> foo_bar, got: {bar}");
+		assert_eq!(referenced, "FooBar", "expected Foo.bar -> FooBar, got: {bar}");
 
-		let nested_fields =
-			body["data"]["nested"]["fields"].as_array().expect("foo_bar has fields");
+		let nested_fields = body["data"]["nested"]["fields"].as_array().expect("FooBar has fields");
 		let inner =
-			nested_fields.iter().find(|f| f["name"] == "bar").expect("foo_bar.bar field exists");
+			nested_fields.iter().find(|f| f["name"] == "bar").expect("FooBar.bar field exists");
 		let target = if inner["type"]["kind"] == "NON_NULL" {
 			inner["type"]["ofType"]["name"].as_str().unwrap_or("")
 		} else {
 			inner["type"]["name"].as_str().unwrap_or("")
 		};
-		assert_eq!(target, "foo", "expected foo_bar.bar -> foo, got: {inner}");
+		assert_eq!(target, "Foo", "expected FooBar.bar -> Foo, got: {inner}");
 
 		Ok(())
 	}
@@ -7338,12 +7568,12 @@ mod graphql_integration {
 			.filter_map(|t| t["name"].as_str())
 			.collect();
 		assert!(
-			names.iter().any(|n| n == &"parent_nested"),
-			"expected generated nested-object type `parent_nested`"
+			names.iter().any(|n| n == &"ParentNested"),
+			"expected generated nested-object type `ParentNested`"
 		);
 		assert!(
-			names.iter().any(|n| n.starts_with("_filter_list_")),
-			"expected `_filter_list_*` (array<record<>> filter); got types: {names:?}"
+			names.contains(&"ListChildFilterInput"),
+			"expected `ListChildFilterInput` (array<record<>> filter); got types: {names:?}"
 		);
 		for n in &names {
 			assert!(
@@ -7376,7 +7606,7 @@ mod graphql_integration {
 		let res = client
 			.post(&gql_url)
 			.body(
-				json!({"query": "{ __type(name: \"test\") { fields { name type { kind ofType { name } name } } } }"})
+				json!({"query": "{ __type(name: \"Test\") { fields { name type { kind ofType { name } name } } } }"})
 					.to_string(),
 			)
 			.send()
@@ -7401,7 +7631,7 @@ mod graphql_integration {
 		let res = client
 			.post(&gql_url)
 			.body(
-				json!({"query": "{ __type(name: \"test\") { fields { name type { kind ofType { name } name } } } }"})
+				json!({"query": "{ __type(name: \"Test\") { fields { name type { kind ofType { name } name } } } }"})
 					.to_string(),
 			)
 			.send()
@@ -7511,14 +7741,14 @@ mod graphql_integration {
 		let res = client
 			.post(&gql_url)
 			.body(
-				json!({"query": r#"{ persons(filter: { sent: { count: { gt: 2 } } }) { id } }"#})
+				json!({"query": r#"{ people(filter: { sent: { count: { gt: 2 } } }) { id } }"#})
 					.to_string(),
 			)
 			.send()
 			.await?;
 		let body = res.json::<serde_json::Value>().await?;
 		assert!(body.get("errors").is_none(), "count filter errored: {body}");
-		let people = body["data"]["persons"].as_array().expect("person list");
+		let people = body["data"]["people"].as_array().expect("person list");
 		assert_eq!(people.len(), 1, "expected only alice: {people:?}");
 		assert_eq!(people[0]["id"], "person:alice");
 
@@ -7526,7 +7756,7 @@ mod graphql_integration {
 		let res = client
 			.post(&gql_url)
 			.body(
-				json!({"query": r#"{ emails(filter: { sent_in: { count: { gte: 1 } } }) { id } }"#})
+				json!({"query": r#"{ emails(filter: { sentIn: { count: { gte: 1 } } }) { id } }"#})
 					.to_string(),
 			)
 			.send()
@@ -7539,12 +7769,12 @@ mod graphql_integration {
 		// Existing `_aggregate` should still work as a separate query field.
 		let res = client
 			.post(&gql_url)
-			.body(json!({"query": r#"{ persons_aggregate { count } }"#}).to_string())
+			.body(json!({"query": r#"{ peopleAggregate { count } }"#}).to_string())
 			.send()
 			.await?;
 		let body = res.json::<serde_json::Value>().await?;
 		assert!(body.get("errors").is_none(), "aggregate errored: {body}");
-		let rows = body["data"]["persons_aggregate"].as_array().expect("agg rows");
+		let rows = body["data"]["peopleAggregate"].as_array().expect("agg rows");
 		assert_eq!(rows.len(), 1);
 		assert_eq!(rows[0]["count"], 3);
 
@@ -7601,15 +7831,15 @@ mod graphql_integration {
 		assert!(body.get("errors").is_none(), "filter errored: {body}");
 		assert_eq!(body["data"]["customers"].as_array().unwrap().len(), 1);
 
-		// 3) Singular fetch-by-id uses the aliased `Customer`.
+		// 3) Singular fetch-by-id is the alias in camelCase.
 		let res = client
 			.post(&gql_url)
-			.body(json!({"query": r#"{ Customer(id: "alice") { id firstName } }"#}).to_string())
+			.body(json!({"query": r#"{ customer(id: "alice") { id firstName } }"#}).to_string())
 			.send()
 			.await?;
 		let body = res.json::<serde_json::Value>().await?;
-		assert!(body.get("errors").is_none(), "Customer fetch errored: {body}");
-		assert_eq!(body["data"]["Customer"]["firstName"], "Alice");
+		assert!(body.get("errors").is_none(), "customer fetch errored: {body}");
+		assert_eq!(body["data"]["customer"]["firstName"], "Alice");
 
 		// 4) Mutation field uses the aliased capitalisation: `createCustomer`.
 		let res = client
@@ -7661,7 +7891,7 @@ mod graphql_integration {
 		let res = client
 			.post(&gql_url)
 			.body(
-				json!({"query": r#"{ stores(order: { asc: store_name }) { id store_name } }"#})
+				json!({"query": r#"{ stores(order: { asc: STORE_NAME }) { id store_name } }"#})
 					.to_string(),
 			)
 			.send()
@@ -7714,14 +7944,13 @@ mod graphql_integration {
 		Ok(())
 	}
 
-	/// #4552 — schema generation refuses to build when two tables collapse to
-	/// the same query name (handles SurrealDB's case-sensitive table names).
+	/// #4552 — when two tables want the same names, the first keeps them. The other is left out and
+	/// reported in the description of `Query`, and the rest of the API is there.
 	#[test(tokio::test)]
-	async fn issue_4552_apollo_collision_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+	async fn issue_4552_collision_is_reported() -> Result<(), Box<dyn std::error::Error>> {
 		let (gql_url, sql_url, client, _keep) = fresh_client().await?;
 
-		// `store` and `stores` both produce a list field named `stores` —
-		// schema generation should fail with a helpful error.
+		// `store` and `stores` both produce a list field named `stores`.
 		let res = client
 			.post(&sql_url)
 			.body(
@@ -7729,6 +7958,8 @@ mod graphql_integration {
 				DEFINE CONFIG GRAPHQL AUTO;
 				DEFINE TABLE store;
 				DEFINE TABLE stores;
+				DEFINE TABLE box;
+				CREATE store:1;
 				"#,
 			)
 			.send()
@@ -7737,14 +7968,23 @@ mod graphql_integration {
 
 		let res = client
 			.post(&gql_url)
-			.body(json!({"query": "{ __typename }"}).to_string())
+			.body(
+				json!({"query": r#"{
+					boxes { id }
+					stores { id }
+					__type(name: "Query") { description }
+				}"#})
+				.to_string(),
+			)
 			.send()
 			.await?;
 		let body = res.json::<serde_json::Value>().await?;
-		let msg = body["errors"][0]["message"].as_str().unwrap_or("");
+		assert_eq!(body["data"]["boxes"], json!([]), "{body}");
+		assert_eq!(body["data"]["stores"], json!([{ "id": "store:1" }]), "{body}");
+		let description = body["data"]["__type"]["description"].as_str().unwrap_or("");
 		assert!(
-			msg.contains("naming collision") || msg.to_lowercase().contains("collision"),
-			"expected collision error, got: {body}"
+			description.contains("stores") && description.contains("GRAPHQL_ALIAS"),
+			"expected a report that names the table and the way out, got: {body}"
 		);
 
 		Ok(())
@@ -7879,7 +8119,7 @@ mod graphql_integration {
 			.iter()
 			.filter_map(|f| f["name"].as_str())
 			.collect();
-		for muty in ["createCity_avg", "updateCity_avg", "deleteCity_avg", "upsertCity_avg"] {
+		for muty in ["createCityAvg", "updateCityAvg", "deleteCityAvg", "upsertCityAvg"] {
 			assert!(
 				!mutation_names.contains(&muty),
 				"view should not expose `{muty}`: {mutation_names:?}",
@@ -7921,7 +8161,7 @@ mod graphql_integration {
 			.post(&gql_url)
 			.body(
 				json!({"query": r#"{
-					f: __type(name: "legacy") { fields { name description } }
+					f: __type(name: "Legacy") { fields { name description } }
 					q: __schema { queryType { fields { name description } } }
 				}"#})
 				.to_string(),
@@ -7952,7 +8192,7 @@ mod graphql_integration {
 		);
 
 		// Function-level deprecation surfaces on the function Query field.
-		let old_fn = query_fields.iter().find(|f| f["name"] == "fn_old_fn").expect("fn_old_fn");
+		let old_fn = query_fields.iter().find(|f| f["name"] == "fnOldFn").expect("fnOldFn");
 		assert!(
 			old_fn["description"].as_str().unwrap_or("").contains("[Deprecated: function-gone]"),
 			"function deprecation missing: {old_fn}",
@@ -8064,20 +8304,21 @@ mod graphql_integration {
 		assert_eq!(body["data"]["cratesConnection"]["totalCount"], 3);
 		assert_eq!(body["data"]["cratesConnection"]["edges"].as_array().unwrap().len(), 3);
 
-		// 5) Mutual exclusion: mixing `first` and `last` is rejected.
+		// 5) `first` and `last` together: `first` counts from the start, `last` from the end of
+		//    what `first` leaves, as the connection specification says.
 		let res = client
 			.post(&gql_url)
 			.body(
-				json!({"query": r#"{ cratesConnection(first: 2, last: 2) { edges { node { id } } } }"#})
+				json!({"query": r#"{ cratesConnection(first: 3, last: 2) { edges { node { id } } } }"#})
 					.to_string(),
 			)
 			.send()
 			.await?;
 		let body = res.json::<serde_json::Value>().await?;
-		let msg = body["errors"][0]["message"].as_str().unwrap_or("");
-		assert!(
-			msg.to_lowercase().contains("first") && msg.to_lowercase().contains("last"),
-			"expected first/last mutual-exclusion error, got: {body}",
+		assert_eq!(
+			body["data"]["cratesConnection"]["edges"],
+			json!([{ "node": { "id": "crate:c2" } }, { "node": { "id": "crate:c3" } }]),
+			"{body}"
 		);
 
 		Ok(())
@@ -8259,7 +8500,7 @@ mod graphql_integration {
 		let body = res.json::<serde_json::Value>().await?;
 		let msg = body["errors"][0]["message"].as_str().unwrap_or("");
 		assert!(
-			msg.to_lowercase().contains("invalid cursor"),
+			msg.contains("`after` is not a cursor of this connection"),
 			"expected invalid-cursor error, got: {body}"
 		);
 
@@ -8329,8 +8570,8 @@ mod graphql_integration {
 		let body = res.json::<serde_json::Value>().await?;
 		let msg = body["errors"][0]["message"].as_str().unwrap_or("");
 		assert!(
-			msg.contains("cursor table mismatch"),
-			"expected cursor-table-mismatch error, got: {body}"
+			msg.contains("`after` is not a cursor of this connection"),
+			"expected a cursor of another table to be refused, got: {body}"
 		);
 
 		Ok(())
@@ -8506,11 +8747,10 @@ mod graphql_integration {
 		Ok(())
 	}
 
-	/// `<plural>Connection` does not accept an `order:` argument: cursors are
-	/// id-keyed, and mixing a custom sort would produce silently-wrong pages
-	/// on the next cursor walk. The schema must not advertise the field.
+	/// `<plural>Connection` takes an `order`. Its cursors hold the place in that order, so the next
+	/// page starts there, and a cursor of another order is refused.
 	#[test(tokio::test)]
-	async fn connection_field_rejects_order_argument() -> Result<(), Box<dyn std::error::Error>> {
+	async fn connection_field_pages_in_order() -> Result<(), Box<dyn std::error::Error>> {
 		let (gql_url, sql_url, client, _keep) = fresh_client().await?;
 
 		client
@@ -8519,45 +8759,46 @@ mod graphql_integration {
 				r#"DEFINE CONFIG GRAPHQL AUTO;
 				   DEFINE TABLE box SCHEMAFULL;
 				   DEFINE FIELD label ON box TYPE string;
-				   CREATE box:b1 SET label = "one";"#,
+				   CREATE box:b1 SET label = "c";
+				   CREATE box:b2 SET label = "a";
+				   CREATE box:b3 SET label = "b";"#,
 			)
 			.send()
 			.await?;
 
-		let res = client
-			.post(&gql_url)
-			.body(
-				json!({"query": r#"{
-					boxesConnection(first: 1, order: { asc: label }) {
-						edges { node { id } }
-					}
-				}"#})
-				.to_string(),
-			)
-			.send()
-			.await?;
-		let body = res.json::<serde_json::Value>().await?;
-		// async-graphql rejects unknown arguments with an "Unknown argument"
-		// message — pin to that so a future regression where the field
-		// errors for an unrelated reason (parse failure, type mismatch)
-		// would still trip this test.
+		let page = async |arguments: String| -> Result<serde_json::Value, reqwest::Error> {
+			let query = format!(
+				"{{ boxesConnection({arguments}) {{ edges {{ node {{ id }} }} pageInfo {{ endCursor }} }} }}"
+			);
+			let res = client.post(&gql_url).body(json!({ "query": query }).to_string());
+			res.send().await?.json().await
+		};
+		let mut seen = Vec::new();
+		let mut after = String::new();
+		for _ in 0..3 {
+			let body = page(format!("first: 1, order: {{ asc: LABEL }}{after}")).await?;
+			let connection = &body["data"]["boxesConnection"];
+			seen.push(connection["edges"][0]["node"]["id"].clone());
+			let cursor = connection["pageInfo"]["endCursor"].as_str().expect("a cursor");
+			after = format!(", after: \"{cursor}\"");
+		}
+		assert_eq!(seen, ["box:b2", "box:b3", "box:b1"]);
+
+		let body = page(format!("first: 1, order: {{ desc: LABEL }}{after}")).await?;
 		let msg = body["errors"][0]["message"].as_str().unwrap_or("");
 		assert!(
-			msg.to_lowercase().contains("unknown argument") && msg.contains("order"),
-			"expected schema-level rejection of `order:` on Connection, got: {body}"
+			msg.contains("`after` is not a cursor of this connection"),
+			"expected a cursor of another order to be refused, got: {body}"
 		);
 
 		Ok(())
 	}
 
-	/// A table whose name collides with a built-in GraphQL type (`PageInfo`)
-	/// must be rejected by schema generation with our helpful error, not
-	/// surface as an opaque async-graphql build failure. The table's GraphQL
-	/// Object type uses the raw table name, so `DEFINE TABLE PageInfo` clashes
-	/// directly with the connection helper type.
+	/// A table whose name collides with a type of the API itself (`PageInfo`) is left out and
+	/// reported in the description of `Query`. The rest of the API is there.
 	#[test(tokio::test)]
-	async fn issue_4552_collision_with_builtin_rejected() -> Result<(), Box<dyn std::error::Error>>
-	{
+	async fn issue_4552_collision_with_builtin_is_reported()
+	-> Result<(), Box<dyn std::error::Error>> {
 		let (gql_url, sql_url, client, _keep) = fresh_client().await?;
 
 		client
@@ -8566,6 +8807,7 @@ mod graphql_integration {
 				r#"
 				DEFINE CONFIG GRAPHQL AUTO;
 				DEFINE TABLE PageInfo;
+				DEFINE TABLE box;
 				"#,
 			)
 			.send()
@@ -8573,16 +8815,391 @@ mod graphql_integration {
 
 		let res = client
 			.post(&gql_url)
-			.body(json!({"query": "{ __typename }"}).to_string())
+			.body(
+				json!({"query": r#"{ boxes { id } __type(name: "Query") { description } }"#})
+					.to_string(),
+			)
 			.send()
 			.await?;
 		let body = res.json::<serde_json::Value>().await?;
-		let msg = body["errors"][0]["message"].as_str().unwrap_or("");
+		assert_eq!(body["data"]["boxes"], json!([]), "{body}");
+		let description = body["data"]["__type"]["description"].as_str().unwrap_or("");
 		assert!(
-			msg.contains("PageInfo") && msg.contains("built-in"),
-			"expected built-in collision error mentioning PageInfo, got: {body}"
+			description.contains("PageInfo") && description.contains("GRAPHQL_ALIAS"),
+			"expected a report that names PageInfo and the way out, got: {body}"
 		);
 
+		Ok(())
+	}
+
+	/// How long `fn::slow` takes in [`SLOW_THINGS`].
+	const SLOW: Duration = Duration::from_millis(1500);
+
+	const SLOW_THINGS: &str = r#"
+		DEFINE CONFIG GRAPHQL AUTO;
+		DEFINE TABLE thing SCHEMAFULL;
+		DEFINE FIELD name ON thing TYPE string;
+		CREATE thing:1 SET name = 'one';
+		DEFINE FUNCTION fn::slow() -> int { sleep(1500ms); RETURN 42; };
+	"#;
+
+	const DEFERRED: &str = r#"
+		query Page {
+			thing(id: "thing:1") { name }
+			...Slow @defer(label: "Page$defer$Slow")
+		}
+		fragment Slow on Query { fnSlow }
+	"#;
+
+	/// A `multipart/mixed` body as its JSON parts, each with the time when it was complete.
+	async fn read_parts(
+		mut res: reqwest::Response,
+	) -> Result<Vec<(Duration, serde_json::Value)>, Box<dyn std::error::Error>> {
+		assert_eq!(res.status(), 200);
+		assert_eq!(res.headers()[header::CONTENT_TYPE], r#"multipart/mixed; boundary="-""#);
+		let started_at = web_time::Instant::now();
+		let mut parts = Vec::new();
+		let mut text = String::new();
+		while let Some(chunk) = res.chunk().await? {
+			text.push_str(std::str::from_utf8(&chunk)?);
+			// Every part ends with the separator that follows it.
+			while let Some((part, rest)) = text.split_once("\r\n---") {
+				let (head, json) = part.split_once("\r\n\r\n").expect("a part with a head");
+				assert!(head.contains("Content-Type: application/json"), "{head}");
+				parts.push((started_at.elapsed(), serde_json::from_str(json)?));
+				text = rest.to_owned();
+			}
+		}
+		assert_eq!(text, "--\r\n", "the body ends with the closing separator");
+		Ok(parts)
+	}
+
+	/// The first part of an answer with `@defer` is there before the slow part is ready, also
+	/// through the compression of the server.
+	#[test(tokio::test)]
+	async fn defer_over_http_does_not_wait() -> Result<(), Box<dyn std::error::Error>> {
+		let (gql_url, sql_url, client, _keep) = fresh_client().await?;
+		let headers = {
+			// The namespace and database of `client`, for one that does not ask for gzip.
+			let mut headers = reqwest::header::HeaderMap::new();
+			let database = Ulid::new().to_string();
+			headers.insert("surreal-ns", database.parse()?);
+			headers.insert("surreal-db", database.parse()?);
+			headers.insert(header::ACCEPT, "application/json".parse()?);
+			headers
+		};
+		let plain = Client::builder().default_headers(headers).no_gzip().build()?;
+		for client in [&client, &plain] {
+			let res = client.post(&sql_url).body(SLOW_THINGS).send().await?;
+			assert_eq!(res.status(), 200);
+			let sent_at = web_time::Instant::now();
+			let res = client
+				.post(&gql_url)
+				.header(header::ACCEPT, "multipart/mixed, application/json")
+				.body(json!({ "query": DEFERRED }).to_string())
+				.send()
+				.await?;
+			let parts = read_parts(res).await?;
+			assert!(sent_at.elapsed() >= SLOW, "the slow part was not slow");
+			let [(first_at, first), (last_at, last)] = parts.as_slice() else {
+				panic!("expected two parts: {parts:?}");
+			};
+			assert_eq!(
+				first,
+				&json!({
+					"data": { "thing": { "name": "one" } },
+					"extensions": { "is_final": false },
+					"hasNext": true,
+				}),
+			);
+			assert_eq!(
+				last,
+				&json!({
+					"label": "Page$defer$Slow",
+					"path": [],
+					"data": { "fnSlow": 42 },
+					"extensions": { "is_final": true },
+					"hasNext": false,
+				}),
+			);
+			let ahead = *last_at - *first_at;
+			assert!(ahead > SLOW / 2, "the first part came only {ahead:?} before the last");
+		}
+		Ok(())
+	}
+
+	/// A client that cannot read parts gets one response with everything in it.
+	#[test(tokio::test)]
+	async fn defer_over_http_in_one_response() -> Result<(), Box<dyn std::error::Error>> {
+		let (gql_url, sql_url, client, _keep) = fresh_client().await?;
+		client.post(&sql_url).body(SLOW_THINGS).send().await?;
+		let expected = json!({
+			"data": { "thing": { "name": "one" }, "fnSlow": 42 },
+			"extensions": { "is_final": true },
+		});
+		for accept in [
+			"application/json",
+			"*/*",
+			// Apollo's clients ask for a format of their own.
+			"multipart/mixed;deferSpec=20220824,application/json",
+			"multipart/mixed;q=0, application/json",
+		] {
+			let res = client
+				.post(&gql_url)
+				.header(header::ACCEPT, accept)
+				.body(json!({ "query": DEFERRED }).to_string())
+				.send()
+				.await?;
+			assert_eq!(res.status(), 200);
+			assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json", "{accept}");
+			assert_eq!(res.json::<serde_json::Value>().await?, expected, "{accept}");
+		}
+		// An operation without `@defer` is one response for everybody.
+		let res = client
+			.post(&gql_url)
+			.header(header::ACCEPT, "multipart/mixed, application/json")
+			.body(json!({ "query": r#"{ thing(id: "thing:1") { name } }"# }).to_string())
+			.send()
+			.await?;
+		assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json");
+		assert_eq!(
+			res.json::<serde_json::Value>().await?,
+			json!({ "data": { "thing": { "name": "one" } } })
+		);
+		Ok(())
+	}
+
+	/// Open the GraphQL WebSocket of the database that `headers` name.
+	async fn open_socket(
+		addr: &str,
+		headers: &[(&'static str, String)],
+	) -> Result<
+		tokio_tungstenite::WebSocketStream<
+			tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+		>,
+		Box<dyn std::error::Error>,
+	> {
+		let mut req = format!("ws://{addr}/graphql").into_client_request()?;
+		req.headers_mut().insert("Sec-WebSocket-Protocol", "graphql-transport-ws".parse()?);
+		for (name, value) in headers {
+			req.headers_mut().insert(*name, value.parse()?);
+		}
+		let (mut ws, _) = connect_async(req).await?;
+		ws.send(Message::Text(json!({ "type": "connection_init" }).to_string().into())).await?;
+		let Some(Ok(Message::Text(ack))) = ws.next().await else {
+			return Err(std::io::Error::other("expected websocket connection ack").into());
+		};
+		let ack: serde_json::Value = serde_json::from_str(&ack)?;
+		assert_eq!(ack["type"], "connection_ack");
+		Ok(ws)
+	}
+
+	/// Send `payload` over `ws` and collect the answers until the operation is over, each with
+	/// the time it took.
+	async fn ask_socket<S>(
+		ws: &mut tokio_tungstenite::WebSocketStream<S>,
+		id: &str,
+		payload: serde_json::Value,
+	) -> Result<Vec<(Duration, serde_json::Value)>, Box<dyn std::error::Error>>
+	where
+		S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+	{
+		let started_at = web_time::Instant::now();
+		let message = json!({ "id": id, "type": "subscribe", "payload": payload });
+		ws.send(Message::Text(message.to_string().into())).await?;
+		tokio::time::timeout(Duration::from_secs(20), async {
+			let mut answers = Vec::new();
+			while let Some(frame) = ws.next().await {
+				let Message::Text(text) = frame? else {
+					continue;
+				};
+				let mut value: serde_json::Value = serde_json::from_str(&text)?;
+				if value["id"] != id {
+					continue;
+				}
+				if value["type"] == "complete" {
+					return Ok(answers);
+				}
+				answers.push((started_at.elapsed(), value["payload"].take()));
+			}
+			Err("the socket closed before the operation was over".into())
+		})
+		.await?
+	}
+
+	#[test(tokio::test)]
+	async fn defer_over_websocket_does_not_wait() -> Result<(), Box<dyn std::error::Error>> {
+		let (addr, _server) = common::start_server_without_auth().await.unwrap();
+		let database = Ulid::new().to_string();
+		let headers = [("surreal-ns", database.clone()), ("surreal-db", database)];
+		let mut req = Client::new().post(format!("http://{addr}/sql")).body(SLOW_THINGS);
+		for (name, value) in &headers {
+			req = req.header(*name, value);
+		}
+		assert_eq!(req.header(header::ACCEPT, "application/json").send().await?.status(), 200);
+
+		let mut ws = open_socket(&addr, &headers).await?;
+		let answers = ask_socket(&mut ws, "1", json!({ "query": DEFERRED })).await?;
+		let [(first_at, first), (last_at, last)] = answers.as_slice() else {
+			panic!("expected two answers: {answers:?}");
+		};
+		assert_eq!(first["data"], json!({ "thing": { "name": "one" } }));
+		assert_eq!(first["hasNext"], true);
+		assert_eq!(last["label"], "Page$defer$Slow");
+		assert_eq!(last["data"], json!({ "fnSlow": 42 }));
+		assert_eq!(last["extensions"], json!({ "is_final": true }));
+		let ahead = *last_at - *first_at;
+		assert!(ahead > SLOW / 2, "the first answer came only {ahead:?} before the last");
+		Ok(())
+	}
+
+	/// A database holds the queries of its app, loads them from the file relay-compiler writes, and
+	/// can refuse all others.
+	#[test(tokio::test)]
+	async fn persisted_queries() -> Result<(), Box<dyn std::error::Error>> {
+		let (addr, _server) = common::start_server_with_guests().await.unwrap();
+		let gql_url = &format!("http://{addr}/graphql");
+		let sql_url = &format!("http://{addr}/sql");
+		let database = Ulid::new().to_string();
+		let headers = [("surreal-ns", database.clone()), ("surreal-db", database)];
+		let client = Client::builder()
+			.default_headers(
+				headers
+					.iter()
+					.map(|(name, value)| Ok((name.parse()?, value.parse()?)))
+					.collect::<Result<_, Box<dyn std::error::Error>>>()?,
+			)
+			.build()?;
+		let sql = async |text: String| -> Result<(), Box<dyn std::error::Error>> {
+			let res = client
+				.post(sql_url)
+				.basic_auth(USER, Some(PASS))
+				.header(header::ACCEPT, "application/json")
+				.body(text)
+				.send()
+				.await?;
+			let results = res.json::<serde_json::Value>().await?;
+			let results = results.as_array().expect("a list of results");
+			assert!(results.iter().all(|result| result["status"] == "OK"), "{results:?}");
+			Ok(())
+		};
+		let ask = async |body: serde_json::Value| -> Result<_, Box<dyn std::error::Error>> {
+			let res = client.post(gql_url).body(body.to_string()).send().await?;
+			Ok(res.json::<serde_json::Value>().await?)
+		};
+
+		sql(r#"
+			DEFINE CONFIG GRAPHQL AUTO;
+			DEFINE TABLE thing SCHEMAFULL PERMISSIONS FOR select WHERE is_public;
+			DEFINE FIELD name ON thing TYPE string;
+			DEFINE FIELD is_public ON thing TYPE bool;
+			CREATE thing:1 SET name = 'one', is_public = true;
+			CREATE thing:2 SET name = 'two', is_public = false;
+			DEFINE TABLE graphql_query SCHEMAFULL PERMISSIONS NONE;
+			DEFINE FIELD text ON graphql_query TYPE string;
+		"#
+		.to_owned())
+		.await?;
+		// JSON is SurrealQL, so the file of the compiler goes into one statement as it is.
+		let one = "query One($id: ID!) { thing(id: $id) { name } }";
+		let all = "query All { things { name } thingsConnection { totalCount } }";
+		let map =
+			json!({ "0a1b": one, "2c3d": all, "4e5f": "subscription Live { thing { name } }" });
+		sql(format!(
+			"FOR $entry IN object::entries({map}) {{
+				UPSERT type::record('graphql_query', $entry[0]) CONTENT {{ text: $entry[1] }}
+			}};"
+		))
+		.await?;
+
+		// By id, with variables, under every key that clients use, and with the caller's rights.
+		let found = json!({ "data": { "thing": { "name": "one" } } });
+		for key in ["documentId", "id", "doc_id"] {
+			let body = json!({ key: "0a1b", "variables": { "id": "thing:1" } });
+			assert_eq!(ask(body).await?, found, "{key}");
+		}
+		assert_eq!(
+			ask(json!({ "documentId": "0a1b", "variables": { "id": "thing:2" } })).await?,
+			json!({ "data": { "thing": null } })
+		);
+		assert_eq!(
+			ask(json!({ "documentId": "2c3d" })).await?,
+			json!({
+				"data": {
+					"things": [{ "name": "one" }],
+					"thingsConnection": { "totalCount": 1 },
+				},
+			})
+		);
+		let unknown = ask(json!({ "documentId": "ffff" })).await?;
+		assert_eq!(unknown["errors"][0]["extensions"]["code"], "PERSISTED_QUERY_NOT_FOUND");
+		assert!(unknown["errors"][0]["message"].as_str().unwrap().contains("ffff"), "{unknown}");
+
+		// Any other text is welcome until the database says otherwise.
+		let text = json!({ "query": "{ things { name } }" });
+		assert_eq!(ask(text.clone()).await?, json!({ "data": { "things": [{ "name": "one" }] } }));
+		sql("DEFINE PARAM $graphql_persisted_only VALUE true PERMISSIONS NONE;".to_owned()).await?;
+		let introspection = json!({ "query": "{ __schema { queryType { name } } }" });
+		for refused in [&text, &introspection, &json!([text])] {
+			let answer = ask(refused.clone()).await?;
+			let answer = answer.get(0).unwrap_or(&answer);
+			assert_eq!(
+				answer["errors"][0]["extensions"]["code"], "PERSISTED_QUERY_REQUIRED",
+				"{answer}"
+			);
+			assert!(answer.get("data").is_none_or(serde_json::Value::is_null), "{answer}");
+		}
+		assert_eq!(
+			ask(json!({ "documentId": "0a1b", "variables": { "id": "thing:1" } })).await?,
+			found
+		);
+		// The owner may still send what they like.
+		let res =
+			client.post(gql_url).basic_auth(USER, Some(PASS)).body(text.to_string()).send().await?;
+		assert_eq!(
+			res.json::<serde_json::Value>().await?,
+			json!({ "data": { "things": [{ "name": "one" }, { "name": "two" }] } })
+		);
+
+		// The WebSocket asks the same of its messages.
+		let mut ws = open_socket(&addr, &headers).await?;
+		let answers = ask_socket(&mut ws, "1", text).await?;
+		assert_eq!(answers.len(), 1, "{answers:?}");
+		assert_eq!(
+			answers[0].1["errors"][0]["extensions"]["code"], "PERSISTED_QUERY_REQUIRED",
+			"{answers:?}"
+		);
+		let by_id = json!({ "documentId": "0a1b", "variables": { "id": "thing:1" } });
+		let answers = ask_socket(&mut ws, "2", by_id).await?;
+		assert_eq!(answers.len(), 1, "{answers:?}");
+		assert_eq!(answers[0].1, found);
+		let live = json!({ "id": "3", "type": "subscribe", "payload": { "documentId": "4e5f" } });
+		ws.send(Message::Text(live.to_string().into())).await?;
+		// Allow the server to register the live query before the data changes.
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		sql("CREATE thing:3 SET name = 'three', is_public = true;".to_owned()).await?;
+		let event = tokio::time::timeout(Duration::from_secs(10), ws.next()).await?;
+		let Some(Ok(Message::Text(event))) = event else {
+			panic!("expected an event: {event:?}");
+		};
+		let event: serde_json::Value = serde_json::from_str(&event)?;
+		assert_eq!(event["payload"]["data"], json!({ "thing": { "name": "three" } }), "{event}");
+		Ok(())
+	}
+
+	/// What is no request gets an error every GraphQL client can read.
+	#[test(tokio::test)]
+	async fn bodies_that_are_no_request() -> Result<(), Box<dyn std::error::Error>> {
+		let (gql_url, sql_url, client, _keep) = fresh_client().await?;
+		client.post(&sql_url).body(SLOW_THINGS).send().await?;
+		for body in ["", "{", "[]", "42", "{}", r#"{"query": 1}"#, r#"{"variables": {}}"#] {
+			let res = client.post(&gql_url).body(body).send().await?;
+			let status = res.status();
+			let answer = res.json::<serde_json::Value>().await?;
+			let message = answer["errors"][0]["message"].as_str().unwrap_or_default();
+			assert!(!message.is_empty(), "{body}: {status} {answer}");
+			assert!(!status.is_server_error(), "{body}: {status}");
+		}
 		Ok(())
 	}
 

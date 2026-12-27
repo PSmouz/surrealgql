@@ -268,7 +268,7 @@ test("introspection: SCHEMAFULL fields are typed, SCHEMALESS tables expose only 
 		server,
 		namespace,
 		database,
-		'{ __type(name: "movie") { name fields { name type { kind ofType { name } } } } }',
+		'{ __type(name: "Movie") { name fields { name type { kind ofType { name } } } } }',
 	);
 	expect(typ.status).toBe(200);
 	const fields = (typ.body.data as any).__type.fields as Array<{
@@ -283,16 +283,16 @@ test("introspection: SCHEMAFULL fields are typed, SCHEMALESS tables expose only 
 
 	// A SCHEMALESS table still appears under AUTO, but with only the id field —
 	// undeclared fields are invisible to GraphQL.
-	const loose = await gql(server, namespace, database, '{ __type(name: "extra") { fields { name } } }');
+	const loose = await gql(server, namespace, database, '{ __type(name: "Extra") { fields { name } } }');
 	expect((loose.body.data as any).__type.fields).toEqual([{ name: "id" }]);
 
-	// Per table the Query root grows five fields: plural list, singular-by-id,
-	// aggregate, relay-style connection — plus a shared table-agnostic _get.
+	// Per table the Query root grows four fields: plural list, singular-by-id,
+	// aggregate, Relay connection — plus the shared `node` and `record`.
 	const root = await gql(server, namespace, database, "{ __schema { queryType { fields { name } } } }");
 	const names = ((root.body.data as any).__schema.queryType.fields as Array<{ name: string }>).map(
 		(f) => f.name,
 	);
-	for (const expected of ["movies", "movie", "movies_aggregate", "moviesConnection", "_get"]) {
+	for (const expected of ["movies", "movie", "moviesAggregate", "moviesConnection", "node", "record"]) {
 		expect(names).toContain(expected);
 	}
 	await db.close();
@@ -310,7 +310,7 @@ test("list queries: order, filter, limit arguments and aggregate count", async (
 		CREATE album:c SET title = 'Blackstar', year = 2016;
 	`);
 
-	const ordered = await gql(server, namespace, database, "{ albums(order: {asc: year}) { title year } }");
+	const ordered = await gql(server, namespace, database, "{ albums(order: {asc: YEAR}) { title year } }");
 	expect(ordered.status).toBe(200);
 	expect((ordered.body.data as any).albums).toEqual([
 		{ title: "Abbey Road", year: 1969 },
@@ -319,24 +319,24 @@ test("list queries: order, filter, limit arguments and aggregate count", async (
 	]);
 
 	// Numeric comparison filter (also accepted under the alias arg `where`).
-	const filtered = await gql(server, namespace, database, "{ albums(filter: {year: {gt: 1990}}, order: {asc: year}) { title } }");
+	const filtered = await gql(server, namespace, database, "{ albums(filter: {year: {gt: 1990}}, order: {asc: YEAR}) { title } }");
 	expect((filtered.body.data as any).albums).toEqual([{ title: "Kid A" }, { title: "Blackstar" }]);
 
 	// String operator filter: eq/ne/contains/startsWith/endsWith/regex/in/matches/call.
 	const contains = await gql(server, namespace, database, '{ albums(filter: {title: {contains: "lack"}}) { title } }');
 	expect((contains.body.data as any).albums).toEqual([{ title: "Blackstar" }]);
 
-	const limited = await gql(server, namespace, database, "{ albums(limit: 1, order: {desc: year}) { title } }");
+	const limited = await gql(server, namespace, database, "{ albums(limit: 1, order: {desc: YEAR}) { title } }");
 	expect((limited.body.data as any).albums).toEqual([{ title: "Blackstar" }]);
 
 	// Aggregate returns a LIST of group rows even without groupBy.
-	const agg = await gql(server, namespace, database, "{ albums_aggregate { count } }");
-	expect((agg.body.data as any).albums_aggregate).toEqual([{ count: 3 }]);
+	const agg = await gql(server, namespace, database, "{ albumsAggregate { count } }");
+	expect((agg.body.data as any).albumsAggregate).toEqual([{ count: 3 }]);
 
 	await db.close();
 });
 
-test("singular lookup takes the BARE record key; a full `table:key` id silently returns null", async () => {
+test("singular lookup takes the id the API returns, or the bare record key", async () => {
 	const { db, namespace, database } = await rootClient(server);
 	await db.query(`
 		DEFINE CONFIG GRAPHQL AUTO;
@@ -349,27 +349,25 @@ test("singular lookup takes the BARE record key; a full `table:key` id silently 
 	const list = await gql(server, namespace, database, "{ songs { id } }");
 	expect((list.body.data as any).songs).toEqual([{ id: "song:hey" }]);
 
-	// ... but the singular field only accepts the bare key. Surprising: the id
-	// string the API itself returns does NOT round-trip into `song(id:)` — it
-	// yields data.song = null with NO error rather than a lookup failure.
+	// ... and round-trip into `song(id:)`, where the table is known and the bare
+	// key is enough as well.
 	const bare = await gql(server, namespace, database, '{ song(id: "hey") { id name } }');
 	expect((bare.body.data as any).song).toEqual({ id: "song:hey", name: "Hey Jude" });
 	const full = await gql(server, namespace, database, '{ song(id: "song:hey") { id name } }');
 	expect(full.status).toBe(200);
-	expect((full.body.data as any).song).toBeNull();
-	expect(full.body.errors).toBeUndefined();
+	expect((full.body.data as any).song).toEqual({ id: "song:hey", name: "Hey Jude" });
 
-	// The table-agnostic _get field is the opposite: it REQUIRES the full id.
-	const got = await gql(server, namespace, database, '{ _get(id: "song:hey") { id } }');
-	expect((got.body.data as any)._get).toEqual({ id: "song:hey" });
+	// The table-agnostic fields need the full id.
+	const got = await gql(server, namespace, database, '{ node(id: "song:hey") { id } record(id: "song:hey") { id } }');
+	expect(got.body.data).toEqual({ node: { id: "song:hey" }, record: { id: "song:hey" } });
 
-	// _get against a table the schema does not expose, such as one that does not
+	// An id of a table the schema does not expose, such as one that does not
 	// exist, is null with no error: the resolver refuses ids of unexposed tables
 	// without saying why.
-	const bad = await gql(server, namespace, database, '{ _get(id: "nosuch:x") { id } }');
+	const bad = await gql(server, namespace, database, '{ node(id: "nosuch:x") { id } }');
 	expect(bad.status).toBe(200);
 	expect(bad.body.errors).toBeUndefined();
-	expect((bad.body.data as any)._get).toBeNull();
+	expect((bad.body.data as any).node).toBeNull();
 	await db.close();
 });
 
@@ -414,14 +412,15 @@ test("mutations: createX / updateX / deleteX write through to the database", asy
 	expect(rows).toHaveLength(1);
 	expect(rows[0].name).toBe("bender");
 
-	// update/delete take the BARE key (same convention as the singular query).
+	// update and delete take the id as it came, or the bare key.
 	const key = rec.id.slice("robot:".length);
 	const updated = await gql(server, namespace, database, `mutation { updateRobot(id: "${key}", data: {legs: 6}) { legs } }`);
 	expect((updated.body.data as any).updateRobot).toEqual({ legs: 6 });
 
-	// delete returns a bare Boolean (no selection set allowed).
-	const deleted = await gql(server, namespace, database, `mutation { deleteRobot(id: "${key}") }`);
-	expect((deleted.body.data as any).deleteRobot).toBe(true);
+	// delete returns the id of what it deleted, and null when there was nothing.
+	const remove = () => gql(server, namespace, database, `mutation { deleteRobot(id: "${rec.id}") }`);
+	expect((await remove()).body.data).toEqual({ deleteRobot: rec.id });
+	expect((await remove()).body).toEqual({ data: { deleteRobot: null } });
 	const [after] = await db.query<[unknown[]]>("SELECT * FROM robot").json();
 	expect(after).toHaveLength(0);
 
@@ -492,7 +491,8 @@ test("anonymous request: HTTP 200 with a permissions error in the errors array",
 	// an internal error, and there is no 401).
 	const res = await gql(server, namespace, database, "{ coins { label } }", { auth: null });
 	expect(res.status).toBe(200);
-	expect(res.body.data).toBeNull();
+	expect(res.body.data).toEqual({ coins: null });
+	expect(res.body.errors?.[0]).toHaveProperty("path", ["coins"]);
 	expect(res.body.errors?.[0].message).toBe(
 		"Internal Error: Failed to execute query plan: Anonymous access not allowed: Not enough permissions to perform this action",
 	);
@@ -631,8 +631,8 @@ test(
 			expect(Array.isArray(noAccess.body.errors)).toBe(true);
 			expect(noAccess.body.errors![0].message).toContain("problem with authentication");
 
-			// Invalid record id to _get must not leak a parser backtrace.
-			const badId = await c.gql(`{ _get(id: "not_a_valid_id") { id } }`);
+			// An invalid record id must not leak a parser backtrace.
+			const badId = await c.gql(`{ node(id: "not_a_valid_id") { id } }`);
 			expect(badId.status).toBe(200);
 			if (Array.isArray(badId.body.errors)) {
 				const m = badId.body.errors[0].message;
@@ -649,7 +649,7 @@ test(
 // ---------------------------------------------------------------------------
 
 test(
-	"mutation permissions: create allowed/denied, author-only update, silently-true denied delete, deleteMany=0",
+	"mutation permissions: create allowed/denied, author-only update and delete, a refused write is an error",
 	async () => {
 		await withGql(async (c) => {
 			await c.db.query(`
@@ -691,13 +691,14 @@ test(
 			expect(created.body.data.createArticle.title).toBe("My Post");
 			expect(typeof created.body.data.createArticle.id).toBe("string");
 
-			// 2. PERMISSIONS NONE table: user create is silently denied -> null (no error).
+			// 2. PERMISSIONS NONE table: the refused create is an error.
 			const secretDenied = await c.gql(
 				`mutation { createSecret(data: { data: "top secret" }) { id data } }`,
 				{ auth: bearer },
 			);
 			expect(secretDenied.status).toBe(200);
 			expect(secretDenied.body.data.createSecret).toBeNull();
+			expect(secretDenied.body.errors?.[0].message).toContain("The record was not created");
 
 			// 3. Root CAN create on the locked table.
 			const secretRoot = await c.gql(
@@ -720,20 +721,24 @@ test(
 			expect(upOwn.body.errors).toBeUndefined();
 			expect(upOwn.body.data.updateArticle.title).toBe("Updated title");
 
-			// 4b. Author CANNOT update another user's article -> null.
+			// 4b. Author CANNOT update another user's article -> an error.
 			const upOther = await c.gql(
 				`mutation { updateArticle(id: "other_post", data: { title: "Hacked" }) { id title } }`,
 				{ auth: bearer },
 			);
 			expect(upOther.body.data.updateArticle).toBeNull();
+			expect(upOther.body.errors?.[0].message).toBe(
+				"Error resolving request: There is no such record, or you may not change it",
+			);
 
-			// 5a. SURPRISING: a permission-denied delete returns `true` (no error),
-			// even though nothing is deleted — the engine silently ignores it.
+			// 5a. A delete that is refused is an error for somebody who sees the record.
 			const delOther = await c.gql(`mutation { deleteArticle(id: "other_post") }`, {
 				auth: bearer,
 			});
-			expect(delOther.body.errors).toBeUndefined();
-			expect(delOther.body.data.deleteArticle).toBe(true);
+			expect(delOther.body.data.deleteArticle).toBeNull();
+			expect(delOther.body.errors?.[0].message).toBe(
+				"Error resolving request: You may not delete this record",
+			);
 			// The record still exists.
 			const [survivors] = await c.db
 				.query<[unknown[]]>("SELECT * FROM article:other_post")
@@ -744,12 +749,12 @@ test(
 			const delOwn = await c.gql(`mutation { deleteArticle(id: "alice_post") }`, {
 				auth: bearer,
 			});
-			expect(delOwn.body.errors).toBeUndefined();
+			expect(delOwn.body).toEqual({ data: { deleteArticle: "article:alice_post" } });
 
-			// 6. deleteMany on a PERMISSIONS NONE table returns 0 and deletes nothing.
+			// 6. deleteMany on a PERMISSIONS NONE table finds nothing and deletes nothing.
 			await c.db.query(`CREATE secret:s1 SET data = "s1"; CREATE secret:s2 SET data = "s2";`);
 			const delSecrets = await c.gql(`mutation { deleteSecrets }`, { auth: bearer });
-			expect(delSecrets.body.data.deleteSecrets).toBe(0);
+			expect(delSecrets.body.data.deleteSecrets).toEqual([]);
 			const [remaining] = await c.db
 				.query<[Array<{ count: number }>]>("SELECT count() FROM secret GROUP ALL")
 				.json();
@@ -821,7 +826,7 @@ test(
 );
 
 test(
-	"upsert mutations respect PERMISSIONS: denied upsert returns null and leaves the record unchanged",
+	"upsert mutations respect PERMISSIONS: a refused upsert is an error and leaves the record unchanged",
 	async () => {
 		await withGql(async (c) => {
 			await c.db.query(`
@@ -844,20 +849,22 @@ test(
 			});
 			const bearer = `Bearer ${token}`;
 
-			// Upsert to a NEW id: denied -> null.
+			// Upsert to a NEW id: refused.
 			const upNew = await c.gql(
 				`mutation { upsertLocked(id: "new_record", data: { name: "Hacked" }) { id name } }`,
 				{ auth: bearer },
 			);
 			expect(upNew.status).toBe(200);
 			expect(upNew.body.data.upsertLocked).toBeNull();
+			expect(upNew.body.errors).toHaveLength(1);
 
-			// Upsert an EXISTING id: still denied -> null.
+			// Upsert an EXISTING id: still refused.
 			const upExisting = await c.gql(
 				`mutation { upsertLocked(id: "existing", data: { name: "Modified" }) { id name } }`,
 				{ auth: bearer },
 			);
 			expect(upExisting.body.data.upsertLocked).toBeNull();
+			expect(upExisting.body.errors).toHaveLength(1);
 
 			// The record is untouched.
 			const [rows] = await c.db
@@ -1011,7 +1018,7 @@ test(
 // ---------------------------------------------------------------------------
 
 test(
-	"relations: outgoing (likes) and incoming (likes_in) fields, ordering, limit, list context, introspection",
+	"relations: outgoing (likes) and incoming (likesIn) fields, ordering, limit, list context, introspection",
 	async () => {
 		await withGql(async (c) => {
 			await c.db.query(`
@@ -1033,42 +1040,42 @@ test(
 
 			// Outgoing relation, ordered by rating asc.
 			const outgoing = await c.gql(
-				`{ person(id: "alice") { id name likes(order: {asc: rating}) { rating } } }`,
+				`{ person(id: "alice") { id name likes(order: {asc: RATING}) { rating } } }`,
 			);
 			expect(outgoing.body.data.person.id).toBe("person:alice");
 			expect(outgoing.body.data.person.likes).toEqual([{ rating: 3 }, { rating: 5 }]);
 
-			// Incoming relation on post (likes_in): both alice(5) and bob(4).
-			const incoming = await c.gql(`{ post(id: "p1") { title likes_in { rating } } }`);
-			const inRatings = (incoming.body.data.post.likes_in as Array<{ rating: number }>)
+			// Incoming relation on post (likesIn): both alice(5) and bob(4).
+			const incoming = await c.gql(`{ post(id: "p1") { title likesIn { rating } } }`);
+			const inRatings = (incoming.body.data.post.likesIn as Array<{ rating: number }>)
 				.map((l) => l.rating)
 				.sort();
 			expect(inRatings).toEqual([4, 5]);
 
 			// Relation field with limit.
 			const limited = await c.gql(
-				`{ person(id: "alice") { likes(limit: 1, order: {desc: rating}) { rating } } }`,
+				`{ person(id: "alice") { likes(limit: 1, order: {desc: RATING}) { rating } } }`,
 			);
 			expect(limited.body.data.person.likes).toEqual([{ rating: 5 }]);
 
 			// List context: per-person like counts.
-			const list = await c.gql(`{ persons(order: {asc: name}) { name likes { rating } } }`);
-			expect(list.body.data.persons[0].name).toBe("Alice");
-			expect(list.body.data.persons[0].likes).toHaveLength(2);
-			expect(list.body.data.persons[1].name).toBe("Bob");
-			expect(list.body.data.persons[1].likes).toHaveLength(1);
+			const list = await c.gql(`{ people(order: {asc: NAME}) { name likes { rating } } }`);
+			expect(list.body.data.people[0].name).toBe("Alice");
+			expect(list.body.data.people[0].likes).toHaveLength(2);
+			expect(list.body.data.people[1].name).toBe("Bob");
+			expect(list.body.data.people[1].likes).toHaveLength(1);
 
 			// Introspection exposes the relation fields.
-			const pIntro = await c.gql(`{ __type(name: "person") { fields { name } } }`);
+			const pIntro = await c.gql(`{ __type(name: "Person") { fields { name } } }`);
 			const pNames = (pIntro.body.data.__type.fields as Array<{ name: string }>).map(
 				(f) => f.name,
 			);
 			expect(pNames).toEqual(expect.arrayContaining(["id", "name", "likes"]));
-			const postIntro = await c.gql(`{ __type(name: "post") { fields { name } } }`);
+			const postIntro = await c.gql(`{ __type(name: "Post") { fields { name } } }`);
 			const postNames = (postIntro.body.data.__type.fields as Array<{ name: string }>).map(
 				(f) => f.name,
 			);
-			expect(postNames).toEqual(expect.arrayContaining(["id", "title", "likes_in"]));
+			expect(postNames).toEqual(expect.arrayContaining(["id", "title", "likesIn"]));
 		});
 	},
 	TIMEOUT,
@@ -1094,7 +1101,7 @@ test(
 			`);
 
 			const list = await c.gql(
-				`{ employees(order: {asc: name}) { name dept { id name location } } }`,
+				`{ employees(order: {asc: NAME}) { name dept { id name location } } }`,
 			);
 			expect(list.body.data.employees).toEqual([
 				{ name: "Alice", dept: { id: "department:eng", name: "Engineering", location: "Building A" } },
@@ -1109,7 +1116,7 @@ test(
 			});
 
 			// The dept field is a NON_NULL-wrapped named object type.
-			const intro = await c.gql(`{ __type(name: "employee") { fields { name type { name kind } } } }`);
+			const intro = await c.gql(`{ __type(name: "Employee") { fields { name type { name kind } } } }`);
 			const dept = (intro.body.data.__type.fields as any[]).find((f) => f.name === "dept");
 			expect(dept.type.kind).toBe("NON_NULL");
 		});
@@ -1118,7 +1125,7 @@ test(
 );
 
 test(
-	"DEFINE FUNCTION surfaces as fn_* Query fields returning records and scalars",
+	"DEFINE FUNCTION surfaces as fn… Query fields returning records and scalars",
 	async () => {
 		await withGql(async (c) => {
 			await c.db.query(`
@@ -1132,15 +1139,15 @@ test(
 				DEFINE FUNCTION fn::record() -> record { RETURN foo:1; };
 			`);
 
-			const recs = await c.gql(`{ fn_foo { id val } fn_record { id ...on foo { val } } }`);
+			const recs = await c.gql(`{ fnFoo { id val } fnRecord { id ...on Foo { val } } }`);
 			expect(recs.body.errors).toBeUndefined();
 			expect(recs.body.data).toEqual({
-				fn_foo: { id: "foo:1", val: 86 },
-				fn_record: { id: "foo:1", val: 86 },
+				fnFoo: { id: "foo:1", val: 86 },
+				fnRecord: { id: "foo:1", val: 86 },
 			});
 
-			const scalars = await c.gql(`{ fn_num fn_double(x: 21) }`);
-			expect(scalars.body.data).toEqual({ fn_num: 42, fn_double: 42 });
+			const scalars = await c.gql(`{ fnNum fnDouble(x: 21) }`);
+			expect(scalars.body.data).toEqual({ fnNum: 42, fnDouble: 42 });
 		});
 	},
 	TIMEOUT,
@@ -1241,7 +1248,7 @@ test(
 			const names = (mut.body.data.__schema.mutationType.fields as Array<{ name: string }>).map(
 				(f) => f.name,
 			);
-			for (const muty of ["createCity_avg", "updateCity_avg", "deleteCity_avg", "upsertCity_avg"]) {
+			for (const muty of ["createCityAvg", "updateCityAvg", "deleteCityAvg", "upsertCityAvg"]) {
 				expect(names).not.toContain(muty);
 			}
 			expect(names).toContain("createTemperature");
@@ -1330,7 +1337,7 @@ test(
 			`);
 
 			const builtin = await c.gql(
-				`{ posts(filter: { title: { call: { fn: "string::len", op: gte, value: 5 } } }, order: { asc: title }) { id } }`,
+				`{ posts(filter: { title: { call: { fn: "string::len", op: GTE, value: 5 } } }, order: { asc: TITLE }) { id } }`,
 			);
 			expect(builtin.body.errors).toBeUndefined();
 			expect((builtin.body.data.posts as Array<{ id: string }>).map((p) => p.id)).toEqual([
@@ -1339,7 +1346,7 @@ test(
 			]);
 
 			const udf = await c.gql(
-				`{ posts(filter: { score: { call: { fn: "fn::high", op: eq, value: true } } }, order: { asc: title }) { id } }`,
+				`{ posts(filter: { score: { call: { fn: "fn::high", op: EQ, value: true } } }, order: { asc: TITLE }) { id } }`,
 			);
 			expect(udf.body.errors).toBeUndefined();
 			expect((udf.body.data.posts as Array<{ id: string }>).map((p) => p.id)).toEqual([
@@ -1352,7 +1359,7 @@ test(
 );
 
 test(
-	"table_aggregate: overall stats, groupBy rows, groupBy+filter, aggregate-row introspection",
+	"aggregates: overall stats, groupBy rows, groupBy+filter, aggregate-row introspection",
 	async () => {
 		await withGql(async (c) => {
 			await c.db.query(`
@@ -1369,37 +1376,37 @@ test(
 			`);
 
 			const overall = await c.gql(`{
-				products_aggregate { count price_min price_max price_sum price_avg qty_min qty_max qty_sum qty_avg }
+				productsAggregate { count priceMin priceMax priceSum priceAvg qtyMin qtyMax qtySum qtyAvg }
 			}`);
 			expect(overall.body.errors).toBeUndefined();
-			const row = overall.body.data.products_aggregate[0];
+			const row = overall.body.data.productsAggregate[0];
 			expect(row.count).toBe(4);
-			expect(row.price_min).toBe(0.5);
-			expect(row.price_max).toBe(1.2);
-			expect(row.qty_sum).toBe(65);
-			expect(Math.abs(Number(row.qty_avg) - 16.25)).toBeLessThan(1e-6);
+			expect(row.priceMin).toBe(0.5);
+			expect(row.priceMax).toBe(1.2);
+			expect(row.qtySum).toBe(65);
+			expect(Math.abs(Number(row.qtyAvg) - 16.25)).toBeLessThan(1e-6);
 
-			const grouped = await c.gql(`{ products_aggregate(groupBy: [category]) { category count price_avg } }`);
+			const grouped = await c.gql(`{ productsAggregate(groupBy: [CATEGORY]) { category count priceAvg } }`);
 			const byCat = Object.fromEntries(
-				(grouped.body.data.products_aggregate as any[]).map((r) => [r.category, r]),
+				(grouped.body.data.productsAggregate as any[]).map((r) => [r.category, r]),
 			);
 			expect(byCat.fruit.count).toBe(2);
-			expect(Math.abs(Number(byCat.fruit.price_avg) - 0.75)).toBeLessThan(1e-6);
+			expect(Math.abs(Number(byCat.fruit.priceAvg) - 0.75)).toBeLessThan(1e-6);
 			expect(byCat.veggie.count).toBe(2);
-			expect(Math.abs(Number(byCat.veggie.price_avg) - 1.0)).toBeLessThan(1e-6);
+			expect(Math.abs(Number(byCat.veggie.priceAvg) - 1.0)).toBeLessThan(1e-6);
 
 			const filtered = await c.gql(
-				`{ products_aggregate(filter: { price: { gt: 0.6 } }, groupBy: [category]) { category count } }`,
+				`{ productsAggregate(filter: { price: { gt: 0.6 } }, groupBy: [CATEGORY]) { category count } }`,
 			);
-			const total = (filtered.body.data.products_aggregate as any[]).reduce(
+			const total = (filtered.body.data.productsAggregate as any[]).reduce(
 				(s, r) => s + Number(r.count),
 				0,
 			);
 			expect(total).toBe(3);
 
-			const intro = await c.gql(`{ __type(name: "product_aggregate_row") { fields { name } } }`);
+			const intro = await c.gql(`{ __type(name: "ProductAggregate") { fields { name } } }`);
 			const names = (intro.body.data.__type.fields as Array<{ name: string }>).map((f) => f.name);
-			for (const req of ["count", "price_min", "price_max", "price_sum", "price_avg", "qty_avg", "category"]) {
+			for (const req of ["count", "priceMin", "priceMax", "priceSum", "priceAvg", "qtyAvg", "category"]) {
 				expect(names).toContain(req);
 			}
 		});
@@ -1452,7 +1459,7 @@ test(
 );
 
 test(
-	"cursor pagination (backward): last/before, totalCount (independent + filtered), first+last mutual exclusion",
+	"cursor pagination (backward): last/before, totalCount (independent + filtered), first and last together",
 	async () => {
 		await withGql(async (c) => {
 			await c.db.query(`
@@ -1497,11 +1504,17 @@ test(
 			expect(tcf.body.data.cratesConnection.totalCount).toBe(3);
 			expect(tcf.body.data.cratesConnection.edges).toHaveLength(3);
 
-			// Mixing first + last is rejected.
-			const both = await c.gql(`{ cratesConnection(first: 2, last: 2) { edges { node { id } } } }`);
-			const msg = both.body.errors?.[0].message.toLowerCase() ?? "";
-			expect(msg).toContain("first");
-			expect(msg).toContain("last");
+			// The specification takes the first ones, and then the last of those.
+			const both = await c.gql(
+				`{ cratesConnection(first: 3, last: 2) { edges { node { id } } pageInfo { hasNextPage hasPreviousPage } } }`,
+			);
+			expect(both.body.data.cratesConnection).toEqual({
+				edges: [{ node: { id: "crate:c2" } }, { node: { id: "crate:c3" } }],
+				pageInfo: { hasNextPage: true, hasPreviousPage: true },
+			});
+			const negative = await c.gql(`{ cratesConnection(first: -1) { edges { node { id } } } }`);
+			expect(negative.body.data).toEqual({ cratesConnection: null });
+			expect(negative.body.errors).toHaveLength(1);
 		});
 	},
 	TIMEOUT,
@@ -1555,7 +1568,7 @@ test(
 );
 
 test(
-	"cursor edge cases: invalid cursor errors, cross-table cursor rejected, `order:` not advertised on Connection",
+	"cursor edge cases: invalid cursor errors, cross-table cursor rejected, a cursor belongs to its order",
 	async () => {
 		await withGql(async (c) => {
 			await c.db.query(`
@@ -1570,11 +1583,12 @@ test(
 				CREATE coin:c2 SET value = 2;
 			`);
 
-			// Garbage cursor -> explicit "invalid cursor" error (no silent page 1).
+			// Garbage cursor -> an explicit error (no silent page 1).
 			const bad = await c.gql(
 				`{ boxesConnection(first: 2, after: "not-a-real-cursor") { edges { node { id } } } }`,
 			);
-			expect((bad.body.errors?.[0].message ?? "").toLowerCase()).toContain("invalid cursor");
+			const notACursor = "`after` is not a cursor of this connection";
+			expect(bad.body.errors?.[0].message).toContain(notACursor);
 
 			// A real box cursor must not work on the coin connection.
 			const boxCursor: string = (
@@ -1583,15 +1597,17 @@ test(
 			const cross = await c.gql(
 				`{ coinsConnection(first: 1, after: "${boxCursor}") { edges { node { id } } } }`,
 			);
-			expect(cross.body.errors?.[0].message ?? "").toContain("cursor table mismatch");
+			expect(cross.body.errors?.[0].message).toContain(notACursor);
 
-			// `order:` is not a valid argument on Connection (id-keyed cursors).
-			const order = await c.gql(
-				`{ boxesConnection(first: 1, order: { asc: label }) { edges { node { id } } } }`,
-			);
-			const orderMsg = (order.body.errors?.[0].message ?? "").toLowerCase();
-			expect(orderMsg).toContain("unknown argument");
-			expect(orderMsg).toContain("order");
+			// A connection takes an order, and a cursor only works in the order it is from.
+			const page = (after: string) =>
+				`{ boxesConnection(first: 1, order: { desc: LABEL }${after}) { edges { node { id } } pageInfo { endCursor } } }`;
+			const first = (await c.gql(page(""))).body.data.boxesConnection;
+			expect(first.edges).toEqual([{ node: { id: "box:b2" } }]);
+			const second = await c.gql(page(`, after: "${first.pageInfo.endCursor}"`));
+			expect(second.body.data.boxesConnection.edges).toEqual([{ node: { id: "box:b1" } }]);
+			const other = await c.gql(page(`, after: "${boxCursor}"`));
+			expect(other.body.errors?.[0].message).toContain(notACursor);
 		});
 	},
 	TIMEOUT,
@@ -1631,7 +1647,7 @@ test(
 );
 
 test(
-	"relation-count predicate in the table filter, both directions, plus a plain _aggregate smoke",
+	"relation-count predicate in the table filter, both directions, plus a plain aggregate smoke",
 	async () => {
 		await withGql(async (c) => {
 			await c.db.query(`
@@ -1647,15 +1663,15 @@ test(
 				RELATE person:bob->sent->email:e4;
 			`);
 
-			const outgoing = await c.gql(`{ persons(filter: { sent: { count: { gt: 2 } } }) { id } }`);
+			const outgoing = await c.gql(`{ people(filter: { sent: { count: { gt: 2 } } }) { id } }`);
 			expect(outgoing.body.errors).toBeUndefined();
-			expect(outgoing.body.data.persons).toEqual([{ id: "person:alice" }]);
+			expect(outgoing.body.data.people).toEqual([{ id: "person:alice" }]);
 
-			const incoming = await c.gql(`{ emails(filter: { sent_in: { count: { gte: 1 } } }) { id } }`);
+			const incoming = await c.gql(`{ emails(filter: { sentIn: { count: { gte: 1 } } }) { id } }`);
 			expect(incoming.body.data.emails).toHaveLength(4);
 
-			const agg = await c.gql(`{ persons_aggregate { count } }`);
-			expect(agg.body.data.persons_aggregate).toEqual([{ count: 3 }]);
+			const agg = await c.gql(`{ peopleAggregate { count } }`);
+			expect(agg.body.data.peopleAggregate).toEqual([{ count: 3 }]);
 		});
 	},
 	TIMEOUT,
@@ -1705,7 +1721,7 @@ test(
 				CREATE customer_account:alice SET first_name = "Alice", last_name = "Smith";
 			`);
 
-			// Table alias -> Customer/customers pair, aliased fields.
+			// Table alias -> customer/customers pair, aliased fields.
 			const list = await c.gql(`{ customers { id firstName lastName } }`);
 			expect(list.body.errors).toBeUndefined();
 			expect(list.body.data.customers).toHaveLength(1);
@@ -1716,9 +1732,9 @@ test(
 			const filtered = await c.gql(`{ customers(filter: { firstName: { eq: "Alice" } }) { id } }`);
 			expect(filtered.body.data.customers).toHaveLength(1);
 
-			// Singular fetch uses the aliased `Customer`.
-			const single = await c.gql(`{ Customer(id: "alice") { id firstName } }`);
-			expect(single.body.data.Customer.firstName).toBe("Alice");
+			// Singular fetch uses the aliased `customer`.
+			const single = await c.gql(`{ customer(id: "alice") { id firstName } }`);
+			expect(single.body.data.customer.firstName).toBe("Alice");
 
 			// Mutation uses the aliased capitalisation.
 			const created = await c.gql(
@@ -1760,22 +1776,22 @@ test(
 );
 
 test(
-	"schema-name collisions are rejected at build time: Apollo plural clash and PageInfo built-in clash",
+	"schema-name collisions cost only the later table, and the Query description says which",
 	async () => {
 		// Two tables collapsing to the same plural query name.
 		await withGql(async (c) => {
 			await c.db.query(`DEFINE CONFIG GRAPHQL AUTO; DEFINE TABLE store; DEFINE TABLE stores;`);
-			const res = await c.gql(`{ __typename }`);
-			expect((res.body.errors?.[0].message ?? "").toLowerCase()).toContain("collision");
+			const res = await c.gql(`{ __type(name: "Query") { description } store(id: "store:x") { id } }`);
+			expect(res.body.errors).toBeUndefined();
+			expect(res.body.data.__type.description).toContain("stores");
 		});
 
 		// A table whose name collides with the built-in PageInfo helper type.
 		await withGql(async (c) => {
-			await c.db.query(`DEFINE CONFIG GRAPHQL AUTO; DEFINE TABLE PageInfo;`);
-			const res = await c.gql(`{ __typename }`);
-			const msg = res.body.errors?.[0].message ?? "";
-			expect(msg).toContain("PageInfo");
-			expect(msg).toContain("built-in");
+			await c.db.query(`DEFINE CONFIG GRAPHQL AUTO; DEFINE TABLE PageInfo; DEFINE TABLE box;`);
+			const res = await c.gql(`{ __type(name: "Query") { description } boxes { id } }`);
+			expect(res.body.errors).toBeUndefined();
+			expect(res.body.data.__type.description).toContain("PageInfo");
 		});
 	},
 	TIMEOUT,
@@ -1793,7 +1809,7 @@ test(
 
 			const typeOf = async (): Promise<string> => {
 				const res = await c.gql(
-					`{ __type(name: "test") { fields { name type { kind name ofType { name } } } } }`,
+					`{ __type(name: "Test") { fields { name type { kind name ofType { name } } } } }`,
 				);
 				const f = (res.body.data.__type.fields as any[]).find((x) => x.name === "test_field");
 				return f.type.kind === "NON_NULL" ? f.type.ofType.name : f.type.name;
@@ -1819,16 +1835,16 @@ test(
 				DEFINE FIELD bar ON foo TYPE { bar: record<foo> };
 			`);
 			const nested = await c.gql(`{
-				__type(name: "foo") { fields { name type { kind name ofType { kind name } } } }
-				inner: __type(name: "foo_bar") { fields { name type { kind name ofType { kind name } } } }
+				__type(name: "Foo") { fields { name type { kind name ofType { kind name } } } }
+				inner: __type(name: "FooBar") { fields { name type { kind name ofType { kind name } } } }
 			}`);
 			expect(nested.body.errors).toBeUndefined();
 			const bar = (nested.body.data.__type.fields as any[]).find((f) => f.name === "bar");
 			const referenced = bar.type.kind === "NON_NULL" ? bar.type.ofType.name : bar.type.name;
-			expect(referenced).toBe("foo_bar");
+			expect(referenced).toBe("FooBar");
 			const innerBar = (nested.body.data.inner.fields as any[]).find((f) => f.name === "bar");
 			const target = innerBar.type.kind === "NON_NULL" ? innerBar.type.ofType.name : innerBar.type.name;
-			expect(target).toBe("foo");
+			expect(target).toBe("Foo");
 
 			// #4999: nested object + array<record> filters generate legal type names.
 			await c.db.query(`
@@ -1844,8 +1860,8 @@ test(
 			const names = (all.body.data.__schema.types as Array<{ name: string }>)
 				.map((t) => t.name)
 				.filter((n): n is string => typeof n === "string");
-			expect(names).toContain("parent_nested");
-			expect(names.some((n) => n.startsWith("_filter_list_"))).toBe(true);
+			expect(names).toContain("ParentNested");
+			expect(names).toContain("ListChildFilterInput");
 			for (const n of names) {
 				expect(n).not.toMatch(/[[\].]/);
 			}
@@ -1875,13 +1891,13 @@ test(
 			expect(blockedSchema.body.data?.__schema == null || Array.isArray(blockedSchema.body.errors)).toBe(
 				true,
 			);
-			const blockedType = await c.gql(`{ __type(name: "person") { name } }`);
+			const blockedType = await c.gql(`{ __type(name: "Person") { name } }`);
 			expect(blockedType.body.data?.__type == null || Array.isArray(blockedType.body.errors)).toBe(true);
 
 			// Data queries still work with introspection off.
-			const data = await c.gql(`{ persons { id name age } }`);
+			const data = await c.gql(`{ people { id name age } }`);
 			expect(data.body.errors).toBeUndefined();
-			expect(Array.isArray(data.body.data.persons)).toBe(true);
+			expect(Array.isArray(data.body.data.people)).toBe(true);
 
 			// Re-enable.
 			await c.db.query(`DEFINE CONFIG OVERWRITE GRAPHQL AUTO INTROSPECTION AUTO;`);
@@ -1917,7 +1933,7 @@ test(
 			`);
 
 			// Shallow query is fine.
-			expect((await c.gql(`{ persons { id name } }`)).body.errors).toBeUndefined();
+			expect((await c.gql(`{ people { id name } }`)).body.errors).toBeUndefined();
 
 			// Too deep -> depth-limit error.
 			const deep = await c.gql(`{ comments { text post { title author { name age } } } }`);
@@ -1925,10 +1941,10 @@ test(
 
 			// Too wide -> complexity error.
 			const wide = await c.gql(`{
-				persons { id name age }
+				people { id name age }
 				posts { id title }
 				comments { id text }
-				p2: persons { id name age }
+				p2: people { id name age }
 			}`);
 			const wideMsg = wide.body.errors?.[0].message ?? "";
 			expect(/too complex|complexity/.test(wideMsg)).toBe(true);
@@ -1966,8 +1982,8 @@ test(
 
 			const res = await c.gql(`{
 				q: __type(name: "Query") { fields { name description } }
-				personType: __type(name: "person") { fields { name description } }
-				legacyType: __type(name: "legacy") { fields { name description } }
+				personType: __type(name: "Person") { fields { name description } }
+				legacyType: __type(name: "Legacy") { fields { name description } }
 			}`);
 			expect(res.body.errors).toBeUndefined();
 
@@ -1986,7 +2002,7 @@ test(
 			expect(qFields.find((f) => f.name === "legacies").description).toContain(
 				"[Deprecated: table-gone]",
 			);
-			expect(qFields.find((f) => f.name === "fn_old_fn").description).toContain(
+			expect(qFields.find((f) => f.name === "fnOldFn").description).toContain(
 				"[Deprecated: function-gone]",
 			);
 		});
@@ -2090,10 +2106,10 @@ test(
 		const client = new GraphQLClient(`${server.httpUrl}/graphql`, { headers });
 
 		// The auto-schema exposes the pluralized `books` list field, a singular
-		// `book(id:)` lookup, `books_aggregate`, and `booksConnection`.
+		// `book(id:)` lookup, `booksAggregate`, and `booksConnection`.
 		const data = await client.request<{
 			books: Array<{ id: string; title: string; year: number }>;
-		}>("{ books(order: {asc: year}) { id title year } }");
+		}>("{ books(order: {asc: YEAR}) { id title year } }");
 
 		expect(data.books).toEqual([
 			{ id: "book:one", title: "A", year: 1999 },
@@ -2112,7 +2128,7 @@ test(
 
 		const query = `
 			query Books($limit: Int!) {
-				books(limit: $limit, order: {asc: year}) { title }
+				books(limit: $limit, order: {asc: YEAR}) { title }
 			}
 		`;
 		const data = await client.request<{ books: Array<{ title: string }> }>(query, { limit: 2 });

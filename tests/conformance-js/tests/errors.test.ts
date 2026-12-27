@@ -330,7 +330,7 @@ test("an anonymous caller reading a permissioned table is denied differently per
 		const gql = await graphql(ns, dbName, "{ coins { label } }", { auth: null });
 		expect(gql.status).toBe(200);
 		const gqlBody = gql.body as GqlBody;
-		expect(gqlBody.data).toBeNull();
+		expect(gqlBody.data).toEqual({ coins: null });
 		expect(gqlBody.errors![0].message).toBe(
 			"Internal Error: Failed to execute query plan: Anonymous access not allowed: Not enough permissions to perform this action",
 		);

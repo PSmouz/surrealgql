@@ -113,10 +113,8 @@ the pin in `package.json` to a release whose range includes it.
     wrong basic-auth → 401 bare text/plain; HTTP `/signin` accepts only the
     legacy `{user, pass}` keys; wrong record-access credentials → 404
     (`http`).
-  - GraphQL: the per-table singular field takes the bare record key and
-    silently returns `null` for the full `table:key` id the API itself
-    emits, while `_get` requires the full form; anonymous denial surfaces as
-    HTTP 200 + "Internal Error: ..." in the errors array (`graphql`).
+  - GraphQL: anonymous denial surfaces as HTTP 200 + "Internal Error: ..." in
+    the errors array, and the field is `null` (`graphql`).
   - ISO GQL is enabled by default (the `--allow-experimental=gql` flag remains
     a no-op accepted for backwards compatibility), and `/gql` binds `$vars`
     from URL query parameters (`gql`).
@@ -134,10 +132,10 @@ the pin in `package.json` to a release whose range includes it.
     Also, `CREATE`s surface in the feed as `update` actions (not `create`), and
     the `DEFINE TABLE` itself is recorded as the first feed entry
     (`changefeeds`).
-  - GraphQL: a permission-denied `deleteX` mutation returns `true` (no error)
-    even though nothing is deleted, and `deleteManyX` returns `0` — the
-    silently-filtered pattern that role-denied data writes follow, surfaced
-    through the resolver (`graphql`).
+  - GraphQL: a write on one record that is refused is an error, with the same
+    text as for a record that does not exist when the caller cannot see it. A
+    bulk write only touches what the caller may write, and returns that
+    (`graphql`).
   - Capabilities: precedence is "deny wins on match" — a broad `--deny-funcs`
     (or `--deny-net`) target is NOT rescued by a strictly more specific
     competing `--allow-...`; a target runs only when some allow matches AND no

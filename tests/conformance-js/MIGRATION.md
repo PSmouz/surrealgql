@@ -173,13 +173,13 @@ Rust fns into one):
   `cursor_pagination_page_info_is_relay_correct`,
   `cursor_pagination_invalid_cursor_errors`,
   `cursor_pagination_cross_table_cursor_rejected`,
-  `connection_field_rejects_order_argument`
+  `connection_field_pages_in_order`
 - `issue_4555_id_range_and_in_filter`, `id_in_filter_oversize_list_is_rejected`,
   `issue_4554_relation_count_filter_in_where`
 - `batched_http_returns_array`
 - `issue_4537_graphql_alias_clause`, `graphql_alias_invalid_rejected_at_define`
-- `issue_4552_apollo_collision_is_rejected`,
-  `issue_4552_collision_with_builtin_rejected`
+- `issue_4552_collision_is_reported`,
+  `issue_4552_collision_with_builtin_is_reported`
 - `issue_6942_schema_cache_invalidates_on_ddl`,
   `issue_7034_record_in_object_literal`,
   `issue_4999_nested_and_array_record_filter_names`
