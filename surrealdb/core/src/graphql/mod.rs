@@ -28,8 +28,8 @@
 //!   relation field generation.
 //! - **Caching** ([`cache`]) -- caches generated schemas keyed by namespace, database, and GraphQL
 //!   configuration.
-//! - **Error handling** ([`error`]) -- domain error type ([`GraphqlError`]) with helper
-//!   constructors.
+//! - **Error handling** ([`error`], [`field_errors`]) -- domain error type ([`GraphqlError`]) with
+//!   helper constructors, and what a client learns about a field that failed.
 //! - **Utilities** ([`utils`], [`ext`]) -- shared helpers for value conversion and `async_graphql`
 //!   extensions.
 //!
@@ -52,6 +52,7 @@ mod connections;
 pub mod error;
 pub mod exec;
 mod ext;
+mod field_errors;
 mod functions;
 mod ids;
 mod inputs;

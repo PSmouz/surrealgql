@@ -6,13 +6,15 @@
 //! nothing is read twice, and a mutation is not run again.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fmt::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use async_graphql::dynamic::indexmap::IndexMap;
 use async_graphql::dynamic::{Field, FieldFuture, FieldValue, ResolverContext, TypeRef};
-use async_graphql::{PathSegment, QueryPathNode, QueryPathSegment, Value as GraphqlValue};
+use async_graphql::{Name, PathSegment, QueryPathNode, QueryPathSegment, Value as GraphqlValue};
 use futures::future::BoxFuture;
 
 use super::error::{GraphqlError, internal_error};
@@ -64,6 +66,65 @@ pub(crate) fn expect_parent<'a, T: Any>(ctx: &ResolverContext<'a>) -> Result<&'a
 	parent(ctx).ok_or_else(|| internal_error(format!("expected a {}", std::any::type_name::<T>())))
 }
 
+/// The arguments the client gave.
+///
+/// An argument, or an entry of an object, whose variable the client did not send counts as not
+/// given. `async_graphql` hands over a null for it, which says something else in a filter or in
+/// what to write.
+pub(crate) fn arguments<'a>(
+	ctx: &'a ResolverContext<'_>,
+) -> Cow<'a, IndexMap<Name, GraphqlValue>> {
+	let sent = &ctx.query_env.variables;
+	let definitions = &ctx.query_env.operation.node.variable_definitions;
+	let value_of = |name: &Name| {
+		sent.get(name).or_else(|| {
+			let definition = definitions.iter().find(|definition| definition.node.name.node == *name)?;
+			definition.node.default_value.as_ref().map(|value| &value.node)
+		})
+	};
+	if definitions.iter().all(|definition| value_of(&definition.node.name.node).is_some()) {
+		return Cow::Borrowed(ctx.args.as_index_map());
+	}
+
+	let not_sent = GraphqlValue::Enum(Name::new(NOT_SENT));
+	let mut given = ctx.args.as_index_map().clone();
+	for (name, value) in &ctx.item.node.arguments {
+		let Ok(value) = value.node.clone().into_const_with(|name| {
+			Ok::<_, Infallible>(value_of(&name).unwrap_or(&not_sent).clone())
+		});
+		match only_sent(value) {
+			Some(value) => given.insert(name.node.clone(), value),
+			None => given.shift_remove(&name.node),
+		};
+	}
+	Cow::Owned(given)
+}
+
+/// Stands for a variable that was not sent. No enum value of a query is called that.
+const NOT_SENT: &str = "\0";
+
+/// `value` without what was not sent. A list keeps the place of it, as the specification says.
+fn only_sent(value: GraphqlValue) -> Option<GraphqlValue> {
+	Some(match value {
+		GraphqlValue::Enum(name) if name.as_str() == NOT_SENT => return None,
+		GraphqlValue::Object(entries) => GraphqlValue::Object(
+			entries
+				.into_iter()
+				.filter_map(|(name, value)| Some((name, only_sent(value)?)))
+				.collect(),
+		),
+		GraphqlValue::List(items) => GraphqlValue::List(
+			items.into_iter().map(|item| only_sent(item).unwrap_or(GraphqlValue::Null)).collect(),
+		),
+		value @ (GraphqlValue::Null
+		| GraphqlValue::Number(_)
+		| GraphqlValue::String(_)
+		| GraphqlValue::Boolean(_)
+		| GraphqlValue::Binary(_)
+		| GraphqlValue::Enum(_)) => value,
+	})
+}
+
 /// A field that has to ask the database, or run something, for its answer.
 pub(crate) fn field(
 	name: impl Into<String>,
@@ -81,7 +142,7 @@ pub(crate) fn field(
 			if let Some(answer) = kept.get(&path) {
 				return Ok(answer.map(Answer::into_field_value));
 			}
-			if kept.is_sealed() && !path.contains('.') {
+			if ctx.data_opt::<MutationHasRun>().is_some() && !path.contains('.') {
 				return Err(internal_error("a deferred part must not run a mutation").into());
 			}
 			let found = resolve(ctx).await;
@@ -150,31 +211,21 @@ fn segments<'a>(node: Option<&QueryPathNode<'a>>) -> Vec<QueryPathSegment<'a>> {
 	segments
 }
 
-/// The answers of a query with deferred parts, by where in the response they are.
+/// The answers of a request with deferred parts, by where in the response they are.
 ///
-/// It is in the data of a request only when the query has such parts.
+/// It is in the data of a request only when the request has such parts.
 #[derive(Default)]
-pub(crate) struct Kept {
-	answers: Mutex<HashMap<String, Option<Answer>>>,
-	sealed: AtomicBool,
-}
+pub(crate) struct Kept(Mutex<HashMap<String, Option<Answer>>>);
+
+/// In the data of a request that runs a deferred part of a mutation: the mutation itself has run.
+pub(crate) struct MutationHasRun;
 
 impl Kept {
-	fn get(&self, path: &str) -> Option<Option<Answer>> {
-		self.answers.lock().unwrap_or_else(PoisonError::into_inner).get(path).cloned()
+	pub(crate) fn get(&self, path: &str) -> Option<Option<Answer>> {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner).get(path).cloned()
 	}
 
 	fn put(&self, path: String, answer: Option<Answer>) {
-		self.answers.lock().unwrap_or_else(PoisonError::into_inner).insert(path, answer);
-	}
-
-	fn is_sealed(&self) -> bool {
-		self.sealed.load(Ordering::Acquire)
-	}
-
-	/// Say that the mutations of the request have run. From now on a root field answers with what
-	/// it found then, or fails.
-	pub(crate) fn seal(&self) {
-		self.sealed.store(true, Ordering::Release);
+		self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(path, answer);
 	}
 }

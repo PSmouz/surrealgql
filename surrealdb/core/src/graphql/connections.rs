@@ -274,17 +274,17 @@ pub(crate) fn table_connection_field(
 	let field = answers::field(field_name, TypeRef::named_nn(connection), move |ctx| {
 		let tb_name = tb_name.clone();
 		async move {
-			let args = ctx.args.as_index_map();
+			let args = answers::arguments(&ctx);
 			let table = table_of(&ctx, &tb_name)?;
-			let version = parse_version_arg(args)?;
+			let version = parse_version_arg(&args)?;
 			let query = Query {
 				what: Expr::Table(tb_name),
-				conds: parse_filter_arg(args, table, Tables::of(&ctx)?)?.into_iter().collect(),
-				keys: sort_keys(args, table)?,
+				conds: parse_filter_arg(&args, table, Tables::of(&ctx)?)?.into_iter().collect(),
+				keys: sort_keys(&args, table)?,
 				table,
 				version,
 			};
-			let mut rows = query.read(&ctx, &Window::parse(args)?).await?;
+			let mut rows = query.read(&ctx, &Window::parse(&args)?).await?;
 			let mut edges = Vec::with_capacity(rows.rows.len());
 			for row in std::mem::take(&mut rows.rows) {
 				let cursor = query.cursor(&row);
@@ -375,7 +375,7 @@ pub(crate) fn relation_connection_field(
 		async move {
 			let record: &CachedRecord = expect_parent(&ctx)?;
 			let version = record.version;
-			let args = ctx.args.as_index_map();
+			let args = answers::arguments(&ctx);
 			let table = table_of(&ctx, &relation)?;
 			let tables = Tables::of(&ctx)?;
 			let other = if matches!(dir, Dir::In) {
@@ -403,15 +403,15 @@ pub(crate) fn relation_connection_field(
 					Value::from(shown).into_literal(),
 				));
 			}
-			conds.extend(parse_filter_arg(args, table, tables)?);
+			conds.extend(parse_filter_arg(&args, table, tables)?);
 			let query = Query {
 				what: traverse(&record.rid, relation, dir),
 				conds,
-				keys: sort_keys(args, table)?,
+				keys: sort_keys(&args, table)?,
 				table,
 				version,
 			};
-			let mut rows = query.read(&ctx, &Window::parse(args)?).await?;
+			let mut rows = query.read(&ctx, &Window::parse(&args)?).await?;
 
 			let node_of = |row: &SurObject| {
 				if let Some(Value::RecordId(rid)) = row.get(other) {
@@ -475,7 +475,7 @@ pub(crate) fn list_connection_field(
 	let field = answers::field(field_name, ty, move |ctx| {
 		let column = Arc::clone(&column);
 		async move {
-			let window = Window::parse(ctx.args.as_index_map())?;
+			let window = Window::parse(&answers::arguments(&ctx))?;
 			let (value, version) = column.stored_value(&ctx)?;
 			if nullable && matches!(value, Value::None | Value::Null) {
 				return Ok(None);

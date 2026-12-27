@@ -96,7 +96,7 @@ fn function_field(
 	let mut field = answers::field(name, ty, move |ctx| {
 		let callable = Arc::clone(&callable);
 		async move {
-			let given = ctx.args.as_index_map();
+			let given = answers::arguments(&ctx);
 			let tables = Tables::of(&ctx)?;
 			let mut arguments = Vec::with_capacity(callable.arguments.len());
 			for argument in &callable.arguments {

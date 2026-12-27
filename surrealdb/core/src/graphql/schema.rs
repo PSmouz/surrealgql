@@ -39,6 +39,7 @@ use super::auth::add_auth_mutations;
 use super::error::{GraphqlError, resolver_error};
 #[cfg(debug_assertions)]
 use super::ext::ValidatorExt;
+use super::field_errors::FieldErrors;
 use super::kinds::{enum_literals, literal_to_base_kind, simplify};
 use super::registry::{Registry, Tables};
 use super::{ids, naming};
@@ -427,7 +428,8 @@ pub async fn generate_schema(
 	schema = schema
 		.limit_depth(depth)
 		.limit_complexity(complexity)
-		.data(Tables::new(tables.into_iter().map(|table| table.table)));
+		.data(Tables::new(tables.into_iter().map(|table| table.table)))
+		.extension(FieldErrors);
 	// Disable introspection when configured to do so
 	if matches!(graphql_config.introspection, GraphQLIntrospectionConfig::None) {
 		schema = schema.disable_introspection();

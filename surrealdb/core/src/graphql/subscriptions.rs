@@ -12,7 +12,7 @@ use surrealdb_types::{Action as PublicAction, Notification as PublicNotification
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::answers::{Answer, expect_parent, known_field};
+use super::answers::{Answer, arguments, expect_parent, known_field};
 use super::columns::table_label;
 use super::error::{GraphqlError, resolver_error};
 use super::registry::{Registry, Table, Tables};
@@ -310,13 +310,13 @@ fn live_field(
 					"GraphQL subscriptions are not enabled on this server node",
 				)
 			})?;
-			let args = ctx.args.as_index_map();
+			let args = arguments(&ctx);
 			let table = table_of(&ctx, &tb_name)?;
 
 			let live_sess = sess.as_ref().clone().with_rt(true);
 			let fields = live_fields(table, &selected(&ctx));
-			let cond = parse_subscription_cond(args, table, Tables::of(&ctx)?)?;
-			let fetch = parse_fetch_arg(args)?;
+			let cond = parse_subscription_cond(&args, table, Tables::of(&ctx)?)?;
+			let fetch = parse_fetch_arg(&args)?;
 			let cleanup =
 				start_owned_live_query(ds, live_sess, router, &tb_name, fields, cond, fetch)
 					.await?;

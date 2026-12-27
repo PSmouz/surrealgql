@@ -527,11 +527,11 @@ fn make_table_list_field(tb: &TableDefinition, type_name: &str, field_name: &str
 	answers::field(field_name, TypeRef::named_nn_list_nn(type_name), move |ctx| {
 		let tb_name = tb_name.clone();
 		async move {
-			let args = ctx.args.as_index_map();
+			let args = answers::arguments(&ctx);
 			trace!("received request with args: {args:?}");
-			let version = parse_version_arg(args)?;
+			let version = parse_version_arg(&args)?;
 			let mut stmt = select_all(vec![Expr::Table(tb_name.clone())], version);
-			apply_list_args(&mut stmt, args, table_of(&ctx, &tb_name)?, Tables::of(&ctx)?)?;
+			apply_list_args(&mut stmt, &args, table_of(&ctx, &tb_name)?, Tables::of(&ctx)?)?;
 			Ok(Some(record_list(execute_select(&ctx, stmt).await?, version)))
 		}
 		.boxed()
@@ -557,7 +557,8 @@ async fn find_record(
 	targets: &[TableName],
 	version: Option<Datetime>,
 ) -> Found {
-	let id = ctx.args.as_index_map().get("id").unwrap_or(&GraphqlValue::Null);
+	let args = answers::arguments(ctx);
+	let id = args.get("id").unwrap_or(&GraphqlValue::Null);
 	let rid = ids::parse(id, targets, Tables::of(ctx)?)?;
 	let records = columns::load_records(ctx, vec![rid.clone()], version).await?;
 	Ok(records.answer(&rid, targets.len() != 1))
@@ -572,7 +573,7 @@ fn make_table_get_field(tb: &TableDefinition, type_name: &str, field_name: &str)
 	answers::field(field_name, TypeRef::named(type_name), move |ctx| {
 		let tb_name = tb_name.clone();
 		async move {
-			let version = parse_version_arg(ctx.args.as_index_map())?;
+			let version = parse_version_arg(&answers::arguments(&ctx))?;
 			find_record(&ctx, &[tb_name], version).await
 		}
 		.boxed()
@@ -612,7 +613,7 @@ pub(crate) fn add_generic_record_field(registry: &mut Registry, roots: &mut Root
 	roots.query.push(
 		answers::field(RECORD_FIELD, TypeRef::named(NODE_INTERFACE), |ctx| {
 			async move {
-				let version = parse_version_arg(ctx.args.as_index_map())?;
+				let version = parse_version_arg(&answers::arguments(&ctx))?;
 				find_record(&ctx, &[], version).await
 			}
 			.boxed()
@@ -945,7 +946,7 @@ fn make_relation_field(field_name: &str, rel_type: &str, rel_table: TableName, d
 			let table = table_of(&ctx, &rel_table)?;
 			// The version of the record holds for its relations as well.
 			let mut stmt = select_all(vec![traverse(rid, rel_table, dir)], *version);
-			apply_list_args(&mut stmt, ctx.args.as_index_map(), table, Tables::of(&ctx)?)?;
+			apply_list_args(&mut stmt, &answers::arguments(&ctx), table, Tables::of(&ctx)?)?;
 			Ok(Some(record_list(execute_select(&ctx, stmt).await?, *version)))
 		}
 		.boxed()
@@ -2092,9 +2093,9 @@ fn make_table_aggregate_field(table: &Table, field_name: &str, registry: &mut Re
 			let tb_name = tb_name.clone();
 			let plan = Arc::clone(&plan);
 			async move {
-				let args = ctx.args.as_index_map();
-				let cond = parse_filter_arg(args, table_of(&ctx, &tb_name)?, Tables::of(&ctx)?)?;
-				let groups = parse_group_by_arg(args, &plan)?;
+				let args = answers::arguments(&ctx);
+				let cond = parse_filter_arg(&args, table_of(&ctx, &tb_name)?, Tables::of(&ctx)?)?;
+				let groups = parse_group_by_arg(&args, &plan)?;
 				let mut stmt = select_all(vec![Expr::Table(tb_name)], None);
 				stmt.cond = cond.map(Cond);
 				stmt.fields = Fields::Select(aggregate_selection(&plan, &groups));

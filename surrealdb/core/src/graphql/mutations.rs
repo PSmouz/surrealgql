@@ -29,7 +29,7 @@
 use std::sync::Arc;
 
 use async_graphql::dynamic::indexmap::IndexMap;
-use async_graphql::dynamic::{Field, InputObject, InputValue, ResolverContext, TypeRef};
+use async_graphql::dynamic::{Field, InputObject, InputValue, TypeRef};
 use async_graphql::{Name, Value as GraphqlValue};
 use futures::FutureExt;
 
@@ -204,7 +204,9 @@ fn create_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 	answers::field(name, TypeRef::named(&target.table.type_name), move |ctx| {
 		let target = Arc::clone(&target);
 		async move {
-			let expr = target.create(data_object(argument(&ctx, "data")?)?, Tables::of(&ctx)?)?;
+			let args = answers::arguments(&ctx);
+			let data = data_object(argument(&args, "data")?)?;
+			let expr = target.create(data, Tables::of(&ctx)?)?;
 			record(execute_as_caller(&ctx, expr).await?)
 		}
 		.boxed()
@@ -219,8 +221,9 @@ fn update_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 		let target = Arc::clone(&target);
 		async move {
 			let tables = Tables::of(&ctx)?;
-			let rid = target.record_id(argument(&ctx, "id")?, tables)?;
-			let changes = target.content(argument(&ctx, "data")?, Form::Update, tables)?;
+			let args = answers::arguments(&ctx);
+			let rid = target.record_id(argument(&args, "id")?, tables)?;
+			let changes = target.content(argument(&args, "data")?, Form::Update, tables)?;
 			let update = Expr::Update(Box::new(UpdateStatement {
 				only: true,
 				what: vec![literal(rid.clone())],
@@ -255,8 +258,9 @@ fn upsert_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 		let target = Arc::clone(&target);
 		async move {
 			let tables = Tables::of(&ctx)?;
-			let rid = target.record_id(argument(&ctx, "id")?, tables)?;
-			let data = argument(&ctx, "data")?;
+			let args = answers::arguments(&ctx);
+			let rid = target.record_id(argument(&args, "id")?, tables)?;
+			let data = argument(&args, "data")?;
 			if target.named_in(data_object(data)?, tables)?.is_some_and(|other| other != rid) {
 				return Err(resolver_error("`id` and `data.id` name different records"));
 			}
@@ -288,7 +292,8 @@ fn delete_field(name: &str, target: &Arc<Target>, tb: &TableDefinition) -> Field
 	answers::field(name, TypeRef::named(TypeRef::ID), move |ctx| {
 		let target = Arc::clone(&target);
 		async move {
-			let rid = target.record_id(argument(&ctx, "id")?, Tables::of(&ctx)?)?;
+			let args = answers::arguments(&ctx);
+			let rid = target.record_id(argument(&args, "id")?, Tables::of(&ctx)?)?;
 			let delete = delete(literal(rid.clone()), true);
 			let deleted = binary(delete, BinaryOperator::NullCoalescing, throw(NOT_DELETED));
 			let expr = if_else(exists(&rid), deleted, none());
@@ -317,8 +322,9 @@ fn create_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 		let target = Arc::clone(&target);
 		async move {
 			let tables = Tables::of(&ctx)?;
+			let args = answers::arguments(&ctx);
 			// One statement creates them all, or none of them.
-			let creates = list_items(argument(&ctx, "data")?)
+			let creates = list_items(argument(&args, "data")?)
 				.iter()
 				.map(|data| target.create(data_object(data)?, tables))
 				.collect::<Result<Vec<_>, _>>()?;
@@ -341,10 +347,11 @@ fn update_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 		let target = Arc::clone(&target);
 		async move {
 			let tables = Tables::of(&ctx)?;
-			let changes = target.content(argument(&ctx, "data")?, Form::Update, tables)?;
+			let args = answers::arguments(&ctx);
+			let changes = target.content(argument(&args, "data")?, Form::Update, tables)?;
 			let expr = Expr::Update(Box::new(UpdateStatement {
 				only: false,
-				what: vec![target.matching(&ctx, tables)?],
+				what: vec![target.matching(&args, tables)?],
 				data: (!changes.0.is_empty())
 					.then(|| Data::MergeExpression(Value::Object(changes).into_literal())),
 				cond: None,
@@ -376,7 +383,8 @@ fn upsert_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 		let target = Arc::clone(&target);
 		async move {
 			let tables = Tables::of(&ctx)?;
-			let data = argument(&ctx, "data")?;
+			let args = answers::arguments(&ctx);
+			let data = argument(&args, "data")?;
 			if target.named_in(data_object(data)?, tables)?.is_some() {
 				return Err(resolver_error(
 					"`data.id` names one record, and this mutation is about all that match `where`",
@@ -386,7 +394,7 @@ fn upsert_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 				only: false,
 				what: vec![Expr::Table(target.table.name.clone())],
 				data: Some(content(target.content(data, Form::Upsert, tables)?)),
-				cond: target.condition(&ctx, tables)?,
+				cond: target.condition(&args, tables)?,
 				output: None,
 				timeout: none(),
 				with: None,
@@ -420,7 +428,8 @@ fn delete_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition) -> 
 	answers::field(name, TypeRef::named_nn_list_nn(TypeRef::ID), move |ctx| {
 		let target = Arc::clone(&target);
 		async move {
-			let expr = delete(target.matching(&ctx, Tables::of(&ctx)?)?, false);
+			let args = answers::arguments(&ctx);
+			let expr = delete(target.matching(&args, Tables::of(&ctx)?)?, false);
 			let deleted = rows(execute_as_caller(&ctx, expr).await?)?;
 			let ids = deleted.into_iter().filter_map(|row| CachedRecord::new(row, None));
 			let ids = ids.map(|record| Answer::Plain(ids::to_graphql(&record.rid)));
@@ -558,10 +567,9 @@ impl Target {
 	/// likely a mistake, and a costly one.
 	fn condition(
 		&self,
-		ctx: &ResolverContext<'_>,
+		args: &IndexMap<Name, GraphqlValue>,
 		tables: &Tables,
 	) -> Result<Option<Cond>, GraphqlError> {
-		let args = ctx.args.as_index_map();
 		let cond = parse_filter_arg(args, &self.table, tables)?;
 		let given = args.get("where").and_then(GraphqlValueUtils::as_object);
 		if cond.is_none() && given.is_some_and(|filter| !filter.is_empty()) {
@@ -573,10 +581,14 @@ impl Target {
 	}
 
 	/// The records the `where` argument matches, of those the caller may see.
-	fn matching(&self, ctx: &ResolverContext<'_>, tables: &Tables) -> Result<Expr, GraphqlError> {
+	fn matching(
+		&self,
+		args: &IndexMap<Name, GraphqlValue>,
+		tables: &Tables,
+	) -> Result<Expr, GraphqlError> {
 		let mut stmt = select_all(vec![Expr::Table(self.table.name.clone())], None);
 		stmt.fields = only_the_id();
-		stmt.cond = self.condition(ctx, tables)?;
+		stmt.cond = self.condition(args, tables)?;
 		Ok(Expr::Select(Box::new(stmt)))
 	}
 }
@@ -646,13 +658,10 @@ fn if_else(cond: Expr, then: Expr, otherwise: Expr) -> Expr {
 
 /// The required argument `name`.
 fn argument<'a>(
-	ctx: &'a ResolverContext<'_>,
+	args: &'a IndexMap<Name, GraphqlValue>,
 	name: &str,
 ) -> Result<&'a GraphqlValue, GraphqlError> {
-	ctx.args
-		.as_index_map()
-		.get(name)
-		.ok_or_else(|| resolver_error(format!("Missing required '{name}' argument")))
+	args.get(name).ok_or_else(|| resolver_error(format!("Missing required '{name}' argument")))
 }
 
 fn data_object(data: &GraphqlValue) -> Result<&IndexMap<Name, GraphqlValue>, GraphqlError> {
