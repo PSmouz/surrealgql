@@ -95,8 +95,7 @@ impl Registry {
 	}
 
 	/// Whether a type called `name` has been added.
-	#[cfg(test)]
-	fn contains(&self, name: &str) -> bool {
+	pub(crate) fn contains(&self, name: &str) -> bool {
 		self.types.contains_key(name)
 	}
 
@@ -309,17 +308,13 @@ mod tests {
 		Type::Object(Object::new(name))
 	}
 
-	fn message(error: GraphqlError) -> String {
-		error.to_string()
-	}
-
 	#[test]
 	fn a_type_name_has_one_owner() {
 		let mut registry = Registry::new();
 		assert!(registry.claim_type("Home", "table `home`").unwrap());
 		assert!(!registry.claim_type("Home", "table `home`").unwrap());
 		assert_eq!(
-			message(registry.claim_type("Home", "table `Home`").unwrap_err()),
+			registry.claim_type("Home", "table `Home`").unwrap_err().to_string(),
 			"Error generating schema: the name `Home` is already used by table `home`"
 		);
 		assert!(registry.claim_type("Query", "table `query`").is_err());

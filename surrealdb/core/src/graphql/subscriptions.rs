@@ -389,7 +389,7 @@ fn parse_subscription_cond(
 	tables: &Tables,
 ) -> Result<Option<Cond>, GraphqlError> {
 	let conds = [parse_id_cond(args, table, tables)?, parse_filter_arg(args, table, tables)?];
-	Ok(join(BinaryOperator::And, conds.into_iter().flatten()).map(Cond))
+	Ok(join(&BinaryOperator::And, conds.into_iter().flatten()).map(Cond))
 }
 
 fn parse_id_cond(

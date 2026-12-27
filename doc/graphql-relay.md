@@ -83,6 +83,8 @@ enough. The id of another table is an error there.
 - A filter that is `null`, missing or `{}` is no condition. `eq: null` finds records without a value. `lt` and
   `lte` match those too, as in SurrealQL, where a missing value comes before all others.
 - A list of links leaves out what leads nowhere.
+- `call` filters by what a function makes of a column. It can name every function the server allows the caller,
+  not only those in the API. `FUNCTIONS NONE` in the config takes it away.
 
 ## Writes
 

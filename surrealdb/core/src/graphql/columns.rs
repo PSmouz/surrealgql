@@ -589,11 +589,11 @@ impl Output {
 			return Ok(None);
 		}
 		Ok(match (self, value) {
-			(Output::Plain, value) => match sql_value_to_graphql_value(value)? {
-				// A number GraphQL cannot carry, such as `NaN`.
-				GraphqlValue::Null => None,
-				value => Some(Answer::Plain(value)),
-			},
+			(Output::Plain, value) => {
+				let value = sql_value_to_graphql_value(value)?;
+				// A number GraphQL cannot carry, such as `NaN`, is null.
+				(value != GraphqlValue::Null).then_some(Answer::Plain(value))
+			}
 			(Output::Enum(values), Value::String(text)) => {
 				let Some((_, name)) = values.iter().find(|(literal, _)| *literal == text) else {
 					return Err(mismatch());

@@ -1,0 +1,16 @@
+/**
+[env]
+imports = ["./_functions_none.surql"]
+
+[test]
+reason = "FUNCTIONS NONE leaves a filter no way to call a function, in a variable neither"
+
+[[test.results]]
+error = 'Invalid value for argument "filter.name", unknown field "call" of type "StringFilterInput"'
+
+[graphql]
+variables = { filter = { name = { call = { fn = "string::len", op = "GT", value = 1 } } } }
+*/
+query Named($filter: PersonFilterInput) {
+	people(filter: $filter) { name }
+}

@@ -343,7 +343,7 @@ pub async fn generate_schema(
 	register_geometry_types(&mut helper_types);
 	// Shared helper types for the advanced filter operators
 	// (`nearest`, `similarity`, `matches`, `call`) — see #7312.
-	register_filter_helper_types(&mut helper_types);
+	register_filter_helper_types(&mut helper_types, fns.is_some());
 	for ty in helper_types {
 		registry.push(ty);
 	}

@@ -635,7 +635,7 @@ impl Query<'_> {
 	/// `SELECT * FROM … WHERE …` with the conditions of the connection and `more`.
 	fn select(&self, more: impl IntoIterator<Item = Expr>) -> SelectStatement {
 		let mut stmt = select_all(vec![self.what.clone()], self.version);
-		stmt.cond = join(BinaryOperator::And, self.conds.iter().cloned().chain(more)).map(Cond);
+		stmt.cond = join(&BinaryOperator::And, self.conds.iter().cloned().chain(more)).map(Cond);
 		stmt
 	}
 

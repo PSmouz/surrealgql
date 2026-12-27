@@ -351,7 +351,7 @@ pub(crate) fn parse_filter_arg(
 			conds.extend(cond_from_filter(filter, &FilterScope::of(table, tables))?);
 		}
 	}
-	let cond = join(BinaryOperator::And, conds);
+	let cond = join(&BinaryOperator::And, conds);
 	let count = cond.as_ref().map_or(0, count_conditions);
 	if count > MAX_CONDITIONS {
 		return Err(resolver_error(format!(
@@ -546,7 +546,7 @@ pub(crate) fn binary(left: Expr, op: BinaryOperator, right: Expr) -> Expr {
 ///
 /// The engine follows an expression recursively. So they are joined in pairs, and pairs of pairs: a
 /// chain of a few thousand would overflow the stack.
-pub(crate) fn join(op: BinaryOperator, exprs: impl IntoIterator<Item = Expr>) -> Option<Expr> {
+pub(crate) fn join(op: &BinaryOperator, exprs: impl IntoIterator<Item = Expr>) -> Option<Expr> {
 	let mut exprs: Vec<Expr> = exprs.into_iter().collect();
 	while exprs.len() > 1 {
 		let mut joined = Vec::with_capacity(exprs.len().div_ceil(2));
@@ -1090,7 +1090,7 @@ fn make_relation_field(field_name: &str, rel_type: &str, rel_table: TableName, d
 			let mut stmt = select_all(vec![what], record.version);
 			apply_list_args(&mut stmt, &answers::arguments(&ctx), table, Tables::of(&ctx)?)?;
 			let conds = among.into_iter().chain(stmt.cond.take().map(|cond| cond.0));
-			stmt.cond = join(BinaryOperator::And, conds).map(Cond);
+			stmt.cond = join(&BinaryOperator::And, conds).map(Cond);
 			skip_unasked(&mut stmt, &ctx, [table.as_ref()]);
 			Ok(Some(record_list(execute_select(&ctx, stmt).await?, record.version)))
 		}
@@ -1245,8 +1245,12 @@ fn column_filter_type(
 		for (operator, ty) in operators {
 			filter = filter.field(InputValue::new(operator, ty));
 		}
-		// Every field gets a generic `call` predicate (function-based filter).
-		registry.push(filter.field(InputValue::new("call", TypeRef::named(CALL_INPUT))));
+		// Every field gets a generic `call` predicate (function-based filter), unless the config
+		// exposes no functions.
+		if registry.contains(CALL_INPUT) {
+			filter = filter.field(InputValue::new("call", TypeRef::named(CALL_INPUT)));
+		}
+		registry.push(filter);
 	}
 	Ok(name)
 }
@@ -1373,7 +1377,7 @@ fn cond_from_filter(
 			None => binop(name, value, scope)?,
 		});
 	}
-	Ok(join(BinaryOperator::And, exprs))
+	Ok(join(&BinaryOperator::And, exprs))
 }
 
 /// Operators that map directly to SurrealDB binary operators.
@@ -1441,8 +1445,8 @@ fn aggregate(
 		}
 	}
 	match op {
-		AggregateOp::And => Ok(join(BinaryOperator::And, conds)),
-		AggregateOp::Or => join(BinaryOperator::Or, conds)
+		AggregateOp::And => Ok(join(&BinaryOperator::And, conds)),
+		AggregateOp::Or => join(&BinaryOperator::Or, conds)
 			.map(Some)
 			.ok_or_else(|| resolver_error("List of OR should contain at least one object")),
 	}
@@ -1470,7 +1474,7 @@ fn binop(
 			} else {
 				Idiom(scope.path.clone())
 			};
-			return binop_for_id(idiom, val, &[table.name.clone()], scope.tables);
+			return binop_for_id(&idiom, val, std::slice::from_ref(&table.name), scope.tables);
 		}
 		if let Some(rel) = table.relations.iter().find(|r| r.field_name == field_name) {
 			return binop_for_relation(rel, val, scope);
@@ -1504,7 +1508,7 @@ fn binop(
 				path,
 			},
 		),
-		Some(FilterShape::Id(targets)) => binop_for_id(Idiom(path), val, &targets, scope.tables),
+		Some(FilterShape::Id(targets)) => binop_for_id(&Idiom(path), val, &targets, scope.tables),
 		Some(FilterShape::Links(targets)) => each_operator(val, |op_name, operand| {
 			let lhs = Expr::Idiom(Idiom(path.clone()));
 			match op_name {
@@ -1535,7 +1539,7 @@ fn each_operator(
 		.iter()
 		.map(|(op_name, operand)| translate(op_name, operand))
 		.collect::<Result<Vec<_>, _>>()?;
-	Ok(join(BinaryOperator::And, exprs))
+	Ok(join(&BinaryOperator::And, exprs))
 }
 
 fn unsupported(op_name: &str) -> GraphqlError {
@@ -1646,7 +1650,7 @@ fn binop_for_relation(
 			Ok(binary(count_lhs.clone(), binary_op, rhs.into_literal()))
 		})?);
 	}
-	Ok(join(BinaryOperator::And, exprs))
+	Ok(join(&BinaryOperator::And, exprs))
 }
 
 /// Translate a `range: { from, to, inclusive }` filter on an id into
@@ -1656,7 +1660,7 @@ fn binop_for_relation(
 /// (matching the SurrealQL `..` vs `..=` distinction). Unbounded on both sides
 /// is rejected because it carries no useful selectivity.
 fn translate_id_range(
-	lhs: Expr,
+	lhs: &Expr,
 	val: &GraphqlValue,
 	targets: &[TableName],
 	tables: &Tables,
@@ -1677,13 +1681,13 @@ fn translate_id_range(
 			clauses.push(binary(lhs.clone(), op, Value::RecordId(rid).into_literal()));
 		}
 	}
-	join(BinaryOperator::And, clauses)
+	join(&BinaryOperator::And, clauses)
 		.ok_or_else(|| resolver_error("`range` requires at least one of `from` or `to`"))
 }
 
 /// Handle the operators of an id: that of the record itself, or that of one it links to.
 fn binop_for_id(
-	idiom: Idiom,
+	idiom: &Idiom,
 	val: &GraphqlValue,
 	targets: &[TableName],
 	tables: &Tables,
@@ -1718,11 +1722,11 @@ fn binop_for_id(
 					))
 				})
 				.collect::<Result<Vec<_>, GraphqlError>>()?;
-			return join(BinaryOperator::Or, tests)
+			return join(&BinaryOperator::Or, tests)
 				.ok_or_else(|| resolver_error("`id.in` must contain at least one ID"));
 		}
 		if op_name == "range" {
-			return translate_id_range(lhs, operand, targets, tables);
+			return translate_id_range(&lhs, operand, targets, tables);
 		}
 		if op_name == "call" {
 			return translate_call(lhs, operand);
@@ -1757,11 +1761,11 @@ const ID_FILTER_INPUT: &str = "IdFilterInput";
 /// Register the shared InputObject / Enum types used by the advanced filter
 /// operators (`nearest`, `similarity`, `matches`, `call`).
 ///
-/// Registered unconditionally — async-graphql tolerates unused types, and the
-/// schema is built once per `DEFINE CONFIG GRAPHQL`. Keeping registration
-/// unconditional avoids drift between the filter generator and the type
-/// registration step.
-pub(crate) fn register_filter_helper_types(types: &mut Vec<Type>) {
+/// Registered whether a column uses them or not — async-graphql tolerates unused types, and the
+/// schema is built once per `DEFINE CONFIG GRAPHQL`. Only the type of `call` depends on
+/// `has_functions`: where the config says `FUNCTIONS NONE`, a filter must not call any either, and
+/// without the type no filter has the operator.
+pub(crate) fn register_filter_helper_types(types: &mut Vec<Type>, has_functions: bool) {
 	// `Minkowski(Number)` is intentionally omitted — it takes an extra param
 	// that doesn't fit a flat enum; use the `call` operator with
 	// `vector::distance::minkowski` if it's needed.
@@ -1827,17 +1831,19 @@ pub(crate) fn register_filter_helper_types(types: &mut Vec<Type>) {
 	));
 
 	// `call` — generic function-call predicate.
-	types.push(Type::InputObject(
-		InputObject::new(CALL_INPUT)
-			.description(
-				"Generic function-call predicate.  Translates to SurrealQL `fn(field, ...args) op \
-				 value`.  Function permissions are enforced at execution time.",
-			)
-			.field(InputValue::new("fn", TypeRef::named_nn(TypeRef::STRING)))
-			.field(InputValue::new("args", TypeRef::named_list("JSON")))
-			.field(InputValue::new("op", TypeRef::named_nn(NUM_OP_ENUM)))
-			.field(InputValue::new("value", TypeRef::named_nn("JSON"))),
-	));
+	if has_functions {
+		types.push(Type::InputObject(
+			InputObject::new(CALL_INPUT)
+				.description(
+					"Generic function-call predicate.  Translates to SurrealQL `fn(field, \
+					 ...args) op value`.  Function permissions are enforced at execution time.",
+				)
+				.field(InputValue::new("fn", TypeRef::named_nn(TypeRef::STRING)))
+				.field(InputValue::new("args", TypeRef::named_list("JSON")))
+				.field(InputValue::new("op", TypeRef::named_nn(NUM_OP_ENUM)))
+				.field(InputValue::new("value", TypeRef::named_nn("JSON"))),
+		));
+	}
 
 	// `range` — record ID range predicate. See GitHub issue #4555.
 	types.push(Type::InputObject(
@@ -2202,10 +2208,8 @@ fn register_aggregate_types(table: &Table, registry: &mut Registry) -> Aggregate
 				// over no rows holds.
 				Ok(known_field(&name, ty, move |ctx| {
 					let value = expect_parent::<AggregateRow>(ctx)?.get(&row_key);
-					Ok(match sql_value_to_graphql_value(value)? {
-						GraphqlValue::Null => None,
-						value => Some(Answer::Plain(value)),
-					})
+					let value = sql_value_to_graphql_value(value)?;
+					Ok((value != GraphqlValue::Null).then_some(Answer::Plain(value)))
 				}))
 			});
 			if let Some(field) = field {
@@ -2365,10 +2369,10 @@ mod tests {
 				conds.push(expr.clone());
 			}
 		}
-		assert_eq!(join(BinaryOperator::And, []), None);
+		assert_eq!(join(&BinaryOperator::And, []), None);
 		for (count, depth) in [(1, 0), (2, 1), (3, 2), (5, 3), (100_000, 17)] {
 			let conds: Vec<Expr> = (0..count).map(integer).collect();
-			let joined = join(BinaryOperator::Or, conds.clone()).unwrap();
+			let joined = join(&BinaryOperator::Or, conds.clone()).unwrap();
 			let (mut deepest, mut found) = (0, Vec::new());
 			walk(&joined, 0, &mut deepest, &mut found);
 			assert_eq!(deepest, depth, "{count} conditions");
