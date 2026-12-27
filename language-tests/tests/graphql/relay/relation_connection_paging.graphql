@@ -1,0 +1,38 @@
+/**
+[env]
+imports = ["./_relation_schema.surql"]
+
+[test]
+reason = "Relation connections page by relation-record cursor, and the pageInfo flags reflect position on both the first and last page"
+
+[[test.results]]
+value = "{ homes: [{ page1: { edges: [{ node: { label: 'Pool' } }], pageInfo: { hasNextPage: true, hasPreviousPage: false } }, page2: { edges: [{ node: { label: 'Wifi' } }], pageInfo: { hasNextPage: false, hasPreviousPage: true } } }] }"
+[graphql]
+variables = { afterFirst = "aGFzX2FtZW5pdHk6YQ" }
+*/
+query PageRelations($afterFirst: String) {
+	homes {
+		page1: hasAmenityConnection(first: 1) {
+			edges {
+				node {
+					label
+				}
+			}
+			pageInfo {
+				hasNextPage
+				hasPreviousPage
+			}
+		}
+		page2: hasAmenityConnection(first: 1, after: $afterFirst) {
+			edges {
+				node {
+					label
+				}
+			}
+			pageInfo {
+				hasNextPage
+				hasPreviousPage
+			}
+		}
+	}
+}

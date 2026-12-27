@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["./connection_paging_arguments.surql"]
+
+[test]
+reason = "A negative page size is an error per the Relay spec, not a request for one item — which is what clamping the page size to a lower bound of 1 produced"
+
+[[test.results]]
+error = "Error resolving request: `first` must not be negative"
+*/
+query {
+	tsConnection(first: -3) {
+		edges {
+			node {
+				n
+			}
+		}
+	}
+}

@@ -1,0 +1,27 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "The Global Object Identification spec requires an interface named exactly `Node` with exactly one field, `id`, returning non-null `ID`"
+
+[[test.results]]
+value = "{ __type: { fields: [{ name: 'id', type: { kind: 'NON_NULL', name: NULL, ofType: { kind: 'SCALAR', name: 'ID' } } }], kind: 'INTERFACE', name: 'Node' } }"
+*/
+query {
+	__type(name: "Node") {
+		kind
+		name
+		fields {
+			name
+			type {
+				kind
+				name
+				ofType {
+					kind
+					name
+				}
+			}
+		}
+	}
+}

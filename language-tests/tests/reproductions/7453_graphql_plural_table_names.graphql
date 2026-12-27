@@ -1,0 +1,20 @@
+/**
+[env]
+imports = ["reproductions/7453_graphql_plural_table_names_schema.surql"]
+
+[test]
+reason = "A plural table name, or a plural GRAPHQL_ALIAS, yields a singular single-record field rather than a `_get_` fallback or a self-collision"
+issue = 7453
+
+[[test.results]]
+value = "{ __schema: { queryType: { fields: [{ name: 'node' }, { name: 'storageUnits' }, { name: 'storageUnit' }, { name: 'storageUnitsAggregate' }, { name: 'storageUnitsConnection' }, { name: 'premises' }, { name: 'premise' }, { name: 'premisesAggregate' }, { name: 'premisesConnection' }, { name: 'record' }] } } }"
+*/
+query {
+	__schema {
+		queryType {
+			fields {
+				name
+			}
+		}
+	}
+}

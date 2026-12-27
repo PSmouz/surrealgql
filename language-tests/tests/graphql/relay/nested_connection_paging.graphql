@@ -1,0 +1,59 @@
+/**
+[env]
+imports = ["./_nested_schema.surql"]
+
+[test]
+reason = "Cursors returned by a nested connection page through the collection in both directions, and the pageInfo flags reflect the position exactly"
+
+[[test.results]]
+value = "{ homes: [{ afterCursor: { edges: [{ cursor: 'Mg', node: { title: 'c' } }], pageInfo: { endCursor: 'Mg', hasNextPage: false, hasPreviousPage: true, startCursor: 'Mg' } }, backward: { edges: [{ cursor: 'MQ', node: { title: 'b' } }, { cursor: 'Mg', node: { title: 'c' } }], pageInfo: { endCursor: 'Mg', hasNextPage: false, hasPreviousPage: true, startCursor: 'MQ' } }, beforeCursor: { edges: [{ cursor: 'MA', node: { title: 'a' } }, { cursor: 'MQ', node: { title: 'b' } }], pageInfo: { endCursor: 'MQ', hasNextPage: true, hasPreviousPage: false, startCursor: 'MA' } } }] }"
+*/
+query {
+	homes {
+		# Forward from the second item: only the last item remains.
+		afterCursor: informationConnection(first: 2, after: "MQ") {
+			edges {
+				cursor
+				node {
+					title
+				}
+			}
+			pageInfo {
+				hasNextPage
+				hasPreviousPage
+				startCursor
+				endCursor
+			}
+		}
+		# Backward from the end.
+		backward: informationConnection(last: 2) {
+			edges {
+				cursor
+				node {
+					title
+				}
+			}
+			pageInfo {
+				hasNextPage
+				hasPreviousPage
+				startCursor
+				endCursor
+			}
+		}
+		# Everything before the third item.
+		beforeCursor: informationConnection(before: "Mg") {
+			edges {
+				cursor
+				node {
+					title
+				}
+			}
+			pageInfo {
+				hasNextPage
+				hasPreviousPage
+				startCursor
+				endCursor
+			}
+		}
+	}
+}

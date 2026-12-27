@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "order and groupBy enum values are SCREAMING_SNAKE_CASE tokens that still resolve to the underlying SurrealQL field"
+
+[[test.results]]
+value = "{ grouped: [{ count: 1, family_name: 'Lovelace' }, { count: 1, family_name: 'Ward' }], ordered: [{ given_name: 'Zoe' }, { given_name: 'Ada' }] }"
+*/
+query {
+	ordered: staffs(order: { desc: GIVEN_NAME }) {
+		given_name
+	}
+	grouped: staffsAggregate(groupBy: [FAMILY_NAME]) {
+		count
+		family_name
+	}
+}

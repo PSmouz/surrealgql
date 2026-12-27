@@ -1,0 +1,26 @@
+/**
+[env]
+imports = ["./_relation_schema.surql"]
+
+[test]
+reason = "A relation traversal gets a cursor-paginated sibling whose edges carry the relation's own properties, with the target record as the node"
+
+[[test.results]]
+value = "{ homes: [{ hasAmenityConnection: { edges: [{ category: 'leisure', node: { label: 'Pool' } }, { category: 'utility', node: { label: 'Wifi' } }], pageInfo: { hasNextPage: false }, totalCount: 2 } }] }"
+*/
+query {
+	homes {
+		hasAmenityConnection(first: 10) {
+			edges {
+				category
+				node {
+					label
+				}
+			}
+			pageInfo {
+				hasNextPage
+			}
+			totalCount
+		}
+	}
+}

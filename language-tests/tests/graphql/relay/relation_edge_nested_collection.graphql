@@ -1,0 +1,29 @@
+/**
+[env]
+imports = ["./_relation_schema.surql"]
+
+[test]
+reason = "A nested array-of-object property on a relation is exposed on the edge as both a list and a connection, like one on a table"
+
+[[test.results]]
+value = "{ homes: [{ hasReviewConnection: { edges: [{ photos: [{ url: 'a.jpg' }, { url: 'b.jpg' }], photosConnection: { edges: [{ node: { url: 'a.jpg' } }], totalCount: 2 } }] } }] }"
+*/
+query {
+	homes {
+		hasReviewConnection(first: 5) {
+			edges {
+				photos {
+					url
+				}
+				photosConnection(first: 1) {
+					totalCount
+					edges {
+						node {
+							url
+						}
+					}
+				}
+			}
+		}
+	}
+}

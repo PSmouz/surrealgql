@@ -1,0 +1,20 @@
+/**
+[env]
+imports = ["./_deep_schema.surql"]
+
+[test]
+reason = "An object shape declared inline on a field's type is exposed as a generated object, at any depth, rather than the opaque scalar (issue #7034)"
+
+[[test.results]]
+value = "{ houses: [{ meta: { rating: 5, survey: { surveyed_by: 'Ada' } } }] }"
+*/
+query {
+	houses {
+		meta {
+			rating
+			survey {
+				surveyed_by
+			}
+		}
+	}
+}

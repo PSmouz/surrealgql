@@ -1,0 +1,26 @@
+/**
+[env]
+imports = ["./_relation_schema.surql"]
+
+[test]
+reason = "A relation with several targets resolves its node through the union of those targets, and edges still resolve to the concrete type at runtime"
+
+[[test.results]]
+value = "{ homes: [{ hasImageConnection: { edges: [{ alt: 'Spa photo', node: { __typename: 'Service', label: 'Spa' } }], totalCount: 1 } }] }"
+*/
+query {
+	homes {
+		hasImageConnection(first: 10) {
+			edges {
+				alt
+				node {
+					__typename
+					... on Service {
+						label
+					}
+				}
+			}
+			totalCount
+		}
+	}
+}

@@ -1,0 +1,26 @@
+/**
+[env]
+imports = ["reproductions/7452_graphql_enum_array_schema.surql"]
+
+[test]
+reason = "Enum values can be written into an `array<'A' | 'B'>` field, and read back unchanged"
+issue = 7452
+
+[[test.results]]
+value = "{ createPerson: { roles: ['DEV', 'ADMIN'], status: 'OLD', tags: ['Y'] } }"
+*/
+mutation {
+	createPerson(
+		data: {
+			id: "bob"
+			name: "Bob"
+			status: OLD
+			roles: [DEV, ADMIN]
+			tags: [Y]
+		}
+	) {
+		status
+		roles
+		tags
+	}
+}

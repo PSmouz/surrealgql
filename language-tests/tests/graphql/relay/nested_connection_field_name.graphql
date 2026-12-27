@@ -1,0 +1,25 @@
+/**
+[env]
+imports = ["./_deep_schema.surql"]
+
+[test]
+reason = "The `<field>Connection` sibling of an array-of-object column is generated, so it is camelCase even though the column beside it keeps its SurrealQL name"
+
+[[test.results]]
+value = "{ houses: [{ floor_plans: [{ file_name: 'a.pdf' }], floorPlansConnection: { totalCount: 1, edges: [{ node: { file_name: 'a.pdf' } }] } }] }"
+*/
+query {
+	houses {
+		floor_plans {
+			file_name
+		}
+		floorPlansConnection {
+			totalCount
+			edges {
+				node {
+					file_name
+				}
+			}
+		}
+	}
+}

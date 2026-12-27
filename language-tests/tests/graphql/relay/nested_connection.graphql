@@ -1,0 +1,29 @@
+/**
+[env]
+imports = ["./_nested_schema.surql"]
+
+[test]
+reason = "A nested array-of-object field gets a sibling cursor-paginated connection, while the plain list stays available"
+
+[[test.results]]
+value = "{ homes: [{ information: [{ title: 'a' }, { title: 'b' }, { title: 'c' }], informationConnection: { edges: [{ node: { title: 'a' } }, { node: { title: 'b' } }], pageInfo: { hasNextPage: true, hasPreviousPage: false }, totalCount: 3 } }] }"
+*/
+query {
+	homes {
+		information {
+			title
+		}
+		informationConnection(first: 2) {
+			edges {
+				node {
+					title
+				}
+			}
+			pageInfo {
+				hasNextPage
+				hasPreviousPage
+			}
+			totalCount
+		}
+	}
+}

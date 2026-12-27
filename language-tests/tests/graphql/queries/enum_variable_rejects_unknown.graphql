@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["./_enum_variable_schema.surql"]
+
+[test]
+reason = "Accepting a string in an enum position must not accept an arbitrary string: a value outside the enum is still rejected, by async-graphql before the resolver runs"
+
+[[test.results]]
+error = "Invalid value for argument \"filter.type.eq\", enumeration type \"HomeType\" does not contain the value \"MANSION\""
+
+[graphql]
+variables = { filter = { type = { eq = "MANSION" } } }
+*/
+query Filtered($filter: HomeFilterInput) {
+	homes(filter: $filter) {
+		label
+	}
+}

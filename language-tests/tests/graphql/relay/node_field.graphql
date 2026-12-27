@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "The `node` root field fetches any record by its global id and resolves through the Node interface"
+
+[[test.results]]
+value = "{ node: { __typename: 'Person', id: 'person:bob', name: 'Bob' } }"
+*/
+query {
+	node(id: "person:bob") {
+		__typename
+		id
+		... on Person {
+			name
+		}
+	}
+}

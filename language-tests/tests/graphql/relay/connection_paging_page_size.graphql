@@ -1,0 +1,24 @@
+/**
+[env]
+imports = ["./connection_paging_arguments.surql"]
+
+[test]
+reason = "Per the Relay spec `first: 0` is a valid request for an empty page. Clamping the page size to a lower bound of 1 turned it into a request for one item."
+
+[[test.results]]
+value = "{ empty: { edges: [], totalCount: 5, pageInfo: { hasNextPage: true, hasPreviousPage: false } } }"
+*/
+query {
+	empty: tsConnection(first: 0) {
+		edges {
+			node {
+				n
+			}
+		}
+		totalCount
+		pageInfo {
+			hasNextPage
+			hasPreviousPage
+		}
+	}
+}

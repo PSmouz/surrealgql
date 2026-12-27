@@ -1,0 +1,24 @@
+/**
+[env]
+imports = ["./_relation_schema.surql"]
+
+[test]
+reason = "Two relations pointing at the same target keep separate edge types, each carrying only its own payload — naming a connection after the target alone would merge them and lose one side"
+
+[[test.results]]
+value = "{ hasEdge: { fields: [{ name: 'cursor' }, { name: 'node' }, { name: 'category' }], name: 'HomeHasAmenityEdge' }, wantsEdge: { fields: [{ name: 'cursor' }, { name: 'node' }, { name: 'priority' }], name: 'HomeWantsAmenityEdge' } }"
+*/
+query {
+	hasEdge: __type(name: "HomeHasAmenityEdge") {
+		name
+		fields {
+			name
+		}
+	}
+	wantsEdge: __type(name: "HomeWantsAmenityEdge") {
+		name
+		fields {
+			name
+		}
+	}
+}

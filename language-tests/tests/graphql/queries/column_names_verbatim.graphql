@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A column is exposed under the name it was defined with — snake_case is not camelCased on the way out, since GRAPHQL_ALIAS is how a column gets a different GraphQL name — and filtering and ordering by that name still resolve to the underlying field"
+
+[[test.results]]
+value = "{ filtered: [{ family_name: 'Ward', given_name: 'Zoe' }], ordered: [{ given_name: 'Ada' }, { given_name: 'Zoe' }] }"
+*/
+query {
+	ordered: staffs(order: { asc: GIVEN_NAME }) {
+		given_name
+	}
+	filtered: staffs(filter: { family_name: { eq: "Ward" } }) {
+		given_name
+		family_name
+	}
+}

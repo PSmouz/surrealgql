@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A per-column aggregate statistic is invented by the generator — nothing outside GraphQL refers to it — so it takes camelCase, while the column's own value on the same row keeps the name it was defined with"
+
+[[test.results]]
+value = "{ peopleAggregate: [{ count: 3, ageAvg: 30.0, ageMax: 35, ageMin: 25, ageSum: 90 }] }"
+*/
+query {
+	peopleAggregate {
+		count
+		ageMin
+		ageMax
+		ageSum
+		ageAvg
+	}
+}

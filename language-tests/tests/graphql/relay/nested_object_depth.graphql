@@ -1,0 +1,26 @@
+/**
+[env]
+imports = ["./_deep_schema.surql"]
+
+[test]
+reason = "Nested objects are generated at any depth, including inside array elements, rather than degrading to the opaque object scalar below level one"
+
+[[test.results]]
+value = "{ houses: [{ floor_plans: [{ dimensions: { width: 300 }, file_name: 'a.pdf' }], postal_address: { city: 'Bath', geo_point: { latitude: 51.38f } } }] }"
+*/
+query {
+	houses {
+		postal_address {
+			city
+			geo_point {
+				latitude
+			}
+		}
+		floor_plans {
+			file_name
+			dimensions {
+				width
+			}
+		}
+	}
+}

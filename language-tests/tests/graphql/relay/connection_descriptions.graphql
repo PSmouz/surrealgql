@@ -1,0 +1,40 @@
+/**
+[env]
+imports = ["./_relation_schema.surql"]
+
+[test]
+reason = "Connection and edge descriptions are worded uniformly across root, nested and relation connections — they flow through introspection into generated client types"
+
+[[test.results]]
+value = "{ relationConnection: { description: 'A Relay-style connection for `HasAmenity` records.', fields: [{ description: 'The edges in this page of the connection.', name: 'edges' }, { description: 'Pagination metadata for this connection.', name: 'pageInfo' }, { description: 'The total number of matching records before pagination is applied.', name: 'totalCount' }] }, relationEdge: { description: 'An edge in the generated `HasAmenity` connection.', fields: [{ description: 'An opaque cursor for this edge.', name: 'cursor' }, { description: 'The target node connected by this relation.', name: 'node' }, { description: NULL, name: 'category' }] }, rootConnection: { description: 'A Relay-style connection for `home` records.', fields: [{ description: 'The edges in this page of the connection.', name: 'edges' }, { description: 'Pagination metadata for this connection.', name: 'pageInfo' }, { description: 'The total number of matching records before pagination is applied.', name: 'totalCount' }] }, rootEdge: { description: 'An edge in the generated `home` connection.', fields: [{ description: 'An opaque cursor for this edge.', name: 'cursor' }, { description: 'The item exposed at the end of this edge.', name: 'node' }] } }"
+*/
+query {
+	rootConnection: __type(name: "HomeConnection") {
+		description
+		fields {
+			name
+			description
+		}
+	}
+	rootEdge: __type(name: "HomeEdge") {
+		description
+		fields {
+			name
+			description
+		}
+	}
+	relationConnection: __type(name: "HomeHasAmenityConnection") {
+		description
+		fields {
+			name
+			description
+		}
+	}
+	relationEdge: __type(name: "HomeHasAmenityEdge") {
+		description
+		fields {
+			name
+			description
+		}
+	}
+}

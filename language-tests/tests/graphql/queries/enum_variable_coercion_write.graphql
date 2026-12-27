@@ -1,0 +1,20 @@
+/**
+[env]
+imports = ["./_enum_variable_schema.surql"]
+
+[test]
+reason = "Enum values supplied through variables also reach mutation inputs and array-of-enum fields, not just filters"
+
+[[test.results]]
+value = "{ createHome: { label: 'C', tags: ['USED', 'NEW'], type: 'CONDO' } }"
+
+[graphql]
+variables = { data = { id = "c", label = "C", type = "CONDO", tags = ["USED", "NEW"] } }
+*/
+mutation Create($data: CreateHomeInput!) {
+	createHome(data: $data) {
+		label
+		type
+		tags
+	}
+}

@@ -1,0 +1,15 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "The Global Object Identification spec requires `node` to take exactly one argument, so unlike `_get` it must not accept `version`"
+
+[[test.results]]
+error = "Unknown argument \"version\" on field \"node\" of type \"Query\"."
+*/
+query {
+	node(id: "person:bob", version: "2024-01-01T00:00:00Z") {
+		id
+	}
+}

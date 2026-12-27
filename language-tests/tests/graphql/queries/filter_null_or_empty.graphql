@@ -1,0 +1,24 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "`filter` is nullable, so `filter: null` and the constraint-free `filter: {}` both mean the same as omitting the argument rather than being errors. `filter` and `where` are aliases, so a null or empty one must fall through to the other instead of dropping its condition."
+
+[[test.results]]
+value = "{ aliasFallback: { totalCount: 1 }, control: { totalCount: 3 }, emptyObject: { totalCount: 3 }, explicitNull: { totalCount: 3 } }"
+*/
+query {
+	explicitNull: peopleConnection(first: 10, filter: null) {
+		totalCount
+	}
+	emptyObject: peopleConnection(first: 10, filter: {}) {
+		totalCount
+	}
+	aliasFallback: peopleConnection(first: 10, filter: null, where: { name: { eq: "Alice" } }) {
+		totalCount
+	}
+	control: peopleConnection(first: 10) {
+		totalCount
+	}
+}

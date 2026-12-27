@@ -1,0 +1,63 @@
+/**
+[env]
+imports = ["./connection_paging_arguments.surql"]
+
+[test]
+reason = "`first`/`last` choose which end the page comes from and `after`/`before` bound the candidate set, so the two combine independently. A single `backward` flag conflated them and silently dropped whichever argument disagreed: `first` was ignored alongside `before`, and `after` alongside `last`."
+
+[[test.results]]
+value = "{ firstBefore: { edges: [{ node: { n: 1 } }, { node: { n: 2 } }], pageInfo: { hasNextPage: true, hasPreviousPage: false } }, lastAfter: { edges: [{ node: { n: 3 } }, { node: { n: 4 } }, { node: { n: 5 } }], pageInfo: { hasNextPage: false, hasPreviousPage: true } }, firstAfter: { edges: [{ node: { n: 3 } }, { node: { n: 4 } }], pageInfo: { hasNextPage: true, hasPreviousPage: true } }, lastBefore: { edges: [{ node: { n: 2 } }, { node: { n: 3 } }], pageInfo: { hasNextPage: true, hasPreviousPage: true } } }"
+
+[graphql]
+variables = { afterTwo = "dDoy", beforeFive = "dDo1", beforeFour = "dDo0" }
+*/
+query Paging($afterTwo: String, $beforeFive: String, $beforeFour: String) {
+	# `first` slices from the start of everything before the cursor.
+	firstBefore: tsConnection(first: 2, before: $beforeFive) {
+		edges {
+			node {
+				n
+			}
+		}
+		pageInfo {
+			hasNextPage
+			hasPreviousPage
+		}
+	}
+	# `last` slices from the end of everything after the cursor. Asking for more
+	# than the candidate set holds must not reach past the cursor.
+	lastAfter: tsConnection(last: 4, after: $afterTwo) {
+		edges {
+			node {
+				n
+			}
+		}
+		pageInfo {
+			hasNextPage
+			hasPreviousPage
+		}
+	}
+	# The two same-direction combinations keep working.
+	firstAfter: tsConnection(first: 2, after: $afterTwo) {
+		edges {
+			node {
+				n
+			}
+		}
+		pageInfo {
+			hasNextPage
+			hasPreviousPage
+		}
+	}
+	lastBefore: tsConnection(last: 2, before: $beforeFour) {
+		edges {
+			node {
+				n
+			}
+		}
+		pageInfo {
+			hasNextPage
+			hasPreviousPage
+		}
+	}
+}

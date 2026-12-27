@@ -1,0 +1,15 @@
+/**
+[env]
+imports = ["../_schema.surql"]
+
+[test]
+reason = "A nullable variable the client leaves out of its `variables` object still reaches the resolver as null — only an argument absent from the document is absent from the argument map — so one operation has to serve both the filtered and the unfiltered case"
+
+[[test.results]]
+value = "{ people: [{ name: 'Alice' }, { name: 'Bob' }, { name: 'Carol' }] }"
+*/
+query People($filter: PersonFilterInput) {
+	people(filter: $filter) {
+		name
+	}
+}

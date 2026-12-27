@@ -1,0 +1,21 @@
+/**
+[env]
+imports = ["./_enum_variable_schema.surql"]
+
+[test]
+reason = "Enum values arrive as JSON strings when supplied through variables, and must resolve to the same field values as the inline enum form"
+
+[[test.results]]
+value = "{ inline: [{ label: 'A' }], viaVariable: [{ label: 'A' }] }"
+
+[graphql]
+variables = { filter = { type = { eq = "VILLA" } } }
+*/
+query Filtered($filter: HomeFilterInput) {
+	viaVariable: homes(filter: $filter) {
+		label
+	}
+	inline: homes(filter: { type: { eq: VILLA } }) {
+		label
+	}
+}

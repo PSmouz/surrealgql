@@ -1,0 +1,38 @@
+/**
+[env]
+imports = ["./_relation_schema.surql"]
+
+[test]
+reason = "The same relation table traversed in each direction has a different node type, so the two connections must be distinct types — naming them after the owning type and the traversal field keeps them apart"
+
+[[test.results]]
+value = "{ incoming: { fields: [{ name: 'cursor', type: { name: NULL, ofType: { name: 'String' } } }, { name: 'node', type: { name: NULL, ofType: { name: 'Home' } } }, { name: 'category', type: { name: NULL, ofType: { name: 'String' } } }], name: 'AmenityHasAmenityInEdge' }, outgoing: { fields: [{ name: 'cursor', type: { name: NULL, ofType: { name: 'String' } } }, { name: 'node', type: { name: NULL, ofType: { name: 'Amenity' } } }, { name: 'category', type: { name: NULL, ofType: { name: 'String' } } }], name: 'HomeHasAmenityEdge' } }"
+*/
+query {
+	# home -> hasAmenity -> amenity
+	outgoing: __type(name: "HomeHasAmenityEdge") {
+		name
+		fields {
+			name
+			type {
+				name
+				ofType {
+					name
+				}
+			}
+		}
+	}
+	# amenity <- hasAmenity <- home
+	incoming: __type(name: "AmenityHasAmenityInEdge") {
+		name
+		fields {
+			name
+			type {
+				name
+				ofType {
+					name
+				}
+			}
+		}
+	}
+}
