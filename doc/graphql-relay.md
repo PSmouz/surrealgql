@@ -73,7 +73,8 @@ enough. The id of another table is an error there.
 ## Lists and connections
 
 - Root lists and relations give 20 edges when neither `first` nor `last` is given, and at most 1000. A list
-  inside a record gives all of its items.
+  inside a record gives all of its items. So does a plain list such as `homes` without a `limit`, and it has no
+  highest one.
 - `first` and `last`, `after` and `before` follow the Relay specification and may be combined. A negative
   number or a cursor of another list is an error.
 - `order` sorts by any column, nested ones too, and `then` adds another. The id decides between equal rows,
@@ -219,7 +220,9 @@ What relay-compiler writes with `persistConfig` is loaded with one request:
 ```
 
 The answer has one `"status"` for each statement; a script should stop at `"ERR"`. Old queries stay until
-somebody deletes them, so that clients of the last release go on working.
+somebody deletes them, so that clients of the last release go on working. The file is read as SurrealQL, which does
+not know two escapes of JSON: `\/`, and a character written as two `\u…`, as some tools write an emoji. relay-compiler
+writes neither.
 
 A client sends `{ "documentId": "<id>", "variables": { … } }`. The names `id` and `doc_id` work too, and so
 does Apollo's `extensions.persistedQuery.sha256Hash`. This holds for queries, mutations and subscriptions, over
@@ -240,8 +243,9 @@ language and for all of its databases, and still answers the persisted ones:
 surreal start --allow-guests --deny-arbitrary-query guest,record --query-timeout 10s …
 ```
 
-Signing in and up and the endpoints of `DEFINE API` stay open. The variables of a query are still the visitor's, so
-use `FUNCTIONS NONE` or `INCLUDE` as well when one of them is a filter.
+Signing in and up and the endpoints of `DEFINE API` stay open. The variables of a query are still the visitor's. So
+use `FUNCTIONS NONE` or `INCLUDE` as well when one of them is a filter. And with a variable for `limit` or `first` it is
+the visitor who says how much the database reads: 1000 edges at most, but any number of records in a plain list.
 
 A permission such as `WHERE owner = $auth.id` lets a visitor in where `owner` is empty, because both sides are `NONE`
 then. Write `WHERE $auth != NONE AND owner = $auth.id`.
@@ -257,7 +261,7 @@ A record somebody may not see answers as one that does not exist.
 ## Limits
 
 `DEFINE CONFIG GRAPHQL … DEPTH n COMPLEXITY n` sets the limits for depth and complexity, and connections count
-towards both.
+towards both. Complexity is the number of fields, not of records: `first: 1000` costs as much as `first: 1`.
 A batch has at most 10 requests, and one WebSocket runs at most 100 operations at the same time, subscriptions
 included. More is an error for everybody, and a batch that is too long does nothing at all. A request has to be JSON:
 a form, which is how some clients send files, is an error.
