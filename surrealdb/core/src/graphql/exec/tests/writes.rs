@@ -558,6 +558,61 @@ async fn an_upsert_of_many_takes_the_records_an_update_would_take() {
 	assert_eq!(text("id = note:2").await, json!(["closed"]));
 }
 
+/// An empty list means that there was nothing to do.
+#[tokio::test]
+async fn an_update_or_delete_of_many_that_may_do_nothing_says_so() {
+	let notes = Notes::new().await;
+	notes
+		.database
+		.execute(
+			"DEFINE TABLE OVERWRITE note SCHEMAFULL PERMISSIONS
+				FOR select WHERE is_open
+				FOR create FULL
+				FOR update, delete WHERE !is_fixed;
+			 CREATE note:4 SET text = 'hello', is_open = true",
+		)
+		.await;
+	let update = |filter: &str| format!("updateNotes({filter} data: {{ mark: null }}) {{ id }}");
+	let delete = |filter: &str| {
+		if filter.is_empty() {
+			"deleteNotes".to_owned()
+		} else {
+			format!("deleteNotes({filter})")
+		}
+	};
+	let ids = |answer: &JsonValue| -> Vec<String> {
+		let Some(records) = answer["data"]["it"].as_array() else {
+			panic!("no list: {answer:#}");
+		};
+		let id = |it: &JsonValue| it["id"].as_str().or(it.as_str()).map(str::to_owned);
+		records.iter().filter_map(id).collect()
+	};
+	for (what, write) in [("change", &update as &dyn Fn(&str) -> String), ("delete", &delete)] {
+		// `note:3` is there for everybody, and nobody may touch it.
+		let refused = notes.refused(&write(r#"where: { id: { eq: "note:3" } },"#)).await;
+		assert!(refused.contains(&format!("you may not {what}")), "{refused}");
+		// Nobody sees `note:1`, and it is nobody's business that it is there.
+		for filter in [r#"{ id: { eq: "note:1" } }"#, r#"{ text: { eq: "?" } }"#] {
+			let before = notes.everything().await;
+			let answer = notes.write(&write(&format!("where: {filter},"))).await;
+			assert_eq!(answer, json!({ "data": { "it": [] } }), "{what} {filter}");
+			assert_eq!(notes.everything().await, before, "{what} {filter}");
+		}
+		// What is in the way of one does not keep the others from it.
+		let some = write(r#"where: { id: { in: ["note:1", "note:2", "note:3"] } },"#);
+		assert_eq!(ids(&notes.write(&some).await), ["note:2"], "{what}");
+		if what == "delete" {
+			assert_eq!(ids(&notes.write(&write("")).await), ["note:4"]);
+		}
+	}
+	// Nothing is left but what nobody may touch.
+	let left = "SELECT VALUE id FROM note";
+	assert_eq!(notes.database.execute(left).await, json!(["note:1", "note:3"]));
+	for write in [update(""), delete("")] {
+		assert!(notes.refused(&write).await.contains("you may not"), "{write}");
+	}
+}
+
 /// The `UPSERT` of the database changes the record that holds the value, whoever may see it.
 #[tokio::test]
 async fn an_upsert_with_a_value_that_is_taken_is_refused() {

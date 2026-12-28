@@ -1,0 +1,22 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:ben" }
+
+[test]
+reason = "A write to many records is an error when the caller sees some that match and may write none of them"
+
+[[test.results]]
+value = "{ data: { deleteHomes: NULL, none: [], noneDeleted: [], updateHomes: NULL, upsertHomes: NULL }, errors: [{ message: 'Error resolving request: No record was deleted: you may not delete those that match', path: ['deleteHomes'] }, { message: 'Error resolving request: No record was changed: you may not change those that match', path: ['updateHomes'] }, { message: 'Error resolving request: No record was changed: you may not change those that match', path: ['upsertHomes'] }] }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	updateHomes(data: { name: "Mine" }) { name }
+	upsertHomes(where: { name: { eq: "Barn" } }, data: { name: "Mine", published: true, host: "user:ben", guides: [] }) { name }
+	deleteHomes
+	# The home is there, but not for this user.
+	none: updateHomes(where: { id: { eq: "home:3" } }, data: { name: "Mine" }) { name }
+	noneDeleted: deleteHomes(where: { id: { eq: "home:3" } })
+}

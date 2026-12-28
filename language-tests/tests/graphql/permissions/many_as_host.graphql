@@ -1,0 +1,18 @@
+/**
+[env]
+imports = ["./_rentals.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:ann" }
+
+[test]
+reason = "A write to many records leaves out those the caller may not write, when there are others"
+
+[[test.results]]
+value = "{ data: { deleteHomes: ['home:1', 'home:3'], updateHomes: [{ name: 'Mine' }, { name: 'Mine' }] } }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	updateHomes(data: { name: "Mine" }) { name }
+	deleteHomes
+}

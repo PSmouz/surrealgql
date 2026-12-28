@@ -110,6 +110,8 @@ enough. The id of another table is an error there.
   or an event writes something. The API cannot know then whether the table took the record.
 - `updateHomes`, `upsertHomes` and `deleteHomes` take only records the caller may see. Without a `where`,
   `updateHomes` and `deleteHomes` mean all of them, and `upsertHomes` creates one.
+- Their answer has what was written, as far as the caller sees it. Records that match and that the caller may not
+  write are left out without an error, unless that is all of them: then it is an error. No match at all is `[]`.
 - An upsert never replaces a record the caller may not see. It is an error then, and so is a value that another
   record has in a `UNIQUE` index: the `UPSERT` of SurrealQL would change that record instead.
 - A relation is created with its two ends. They cannot be changed afterwards.

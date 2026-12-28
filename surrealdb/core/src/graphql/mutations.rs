@@ -17,7 +17,10 @@
 //! - an error means that nothing was written. What a mutation did before it failed is undone,
 //! - a record is what was written,
 //! - `null` from a delete means that there was no such record. From any other mutation it means
-//!   that the record was written, and is not the caller's to see.
+//!   that the record was written, and is not the caller's to see,
+//! - a list holds what was written, as far as the caller sees it. It is empty when no record
+//!   matches. Records the caller may not change are not in it, and when that is all of them, it is
+//!   an error.
 //!
 //! The database answers a write it denies with nothing, and it does the same for a write whose
 //! record the caller may not see. So [`writes`](super::writes) asks the transaction whether
@@ -66,6 +69,8 @@ const NOT_CHANGED: &str = "There is no such record, or you may not change it";
 const NONE_CHANGED: &str = "No record was changed: you may not change those that match";
 /// Why a record was not deleted. The caller sees it, so this gives nothing away.
 const NOT_DELETED: &str = "You may not delete this record";
+/// Why none of the records that match was deleted. The caller sees them.
+const NONE_DELETED: &str = "No record was deleted: you may not delete those that match";
 
 /// A table whose records the API writes.
 struct Target {
@@ -385,7 +390,11 @@ fn update_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 			closed.check(changes, Write::Change)?;
 			let matching = &target.matching(target.condition(&args, tables)?);
 			let updated = in_transaction(&ctx, closed, |writer| async move {
-				write_all(&writer, closed, matching, changes, Write::Change).await
+				if !writer.run(is_any(matching.clone())).await?.is_truthy() {
+					return Ok(Vec::new().into());
+				}
+				let update = write_all(&writer, closed, matching, changes, Write::Change);
+				writer.write(update, Some(NONE_CHANGED)).await
 			});
 			records(updated.await?)
 		}
@@ -395,7 +404,7 @@ fn update_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 		tb,
 		format!(
 			"Update multiple `{}` records matching a filter, or all of them without one. Returns \
-			 the records that were changed",
+			 the records that were changed. It is an error when you may change none of them",
 			tb.name
 		),
 	))
@@ -444,7 +453,8 @@ fn upsert_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 		tb,
 		format!(
 			"Upsert multiple `{}` records matching a filter: replace what they hold, or create one \
-			 when none matches. Without a filter it creates one",
+			 when none matches. Without a filter it creates one. It is an error when you may change \
+			 none of those that match",
 			tb.name
 		),
 	))
@@ -459,9 +469,16 @@ fn delete_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition) -> 
 		let target = Arc::clone(&target);
 		async move {
 			let args = answers::arguments(&ctx);
-			let matching = target.matching(target.condition(&args, Tables::of(&ctx)?)?);
-			let expr = delete(select(matching), false);
-			let deleted = rows(execute_as_caller(&ctx, expr).await?)?;
+			let closed = &Closed::to_caller(&ctx, &target.table)?;
+			let matching = &target.matching(target.condition(&args, Tables::of(&ctx)?)?);
+			let deleted = in_transaction(&ctx, closed, |writer| async move {
+				if !writer.run(is_any(matching.clone())).await?.is_truthy() {
+					return Ok(Vec::new().into());
+				}
+				let delete = delete(select(matching.clone()), false);
+				writer.write(writer.run(delete), Some(NONE_DELETED)).await
+			});
+			let deleted = rows(deleted.await?)?;
 			let ids = deleted.into_iter().filter_map(|row| CachedRecord::new(row, None));
 			let ids = ids.map(|record| Answer::Plain(ids::to_graphql(&record.rid)));
 			Ok(Some(Answer::List(ids.collect())))
@@ -472,7 +489,8 @@ fn delete_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition) -> 
 		tb,
 		format!(
 			"Delete multiple `{}` records matching a filter, or all of them without one. Returns \
-			 the ids of the records that were deleted",
+			 the ids of the records that were deleted. It is an error when you may delete none of \
+			 them",
 			tb.name
 		),
 	))

@@ -391,10 +391,13 @@ async fn writes_to_many_records_leave_out_those_the_caller_may_not_write() {
 	);
 	let published = "SELECT VALUE id FROM home WHERE published";
 	assert_eq!(rentals.database.execute(published).await, json!(["home:2"]));
-	assert_eq!(
-		rentals.ask(anonymous(), "mutation { deleteHomes updateHomes(data: {}) { id } }").await,
-		json!({ "data": { "deleteHomes": [], "updateHomes": [] } })
-	);
+	// Who may change or delete none of those they see is told so.
+	for (mutation, expected) in [
+		("mutation { deleteHomes }", "you may not delete"),
+		("mutation { updateHomes(data: {}) { id } }", "you may not change"),
+	] {
+		rentals.refused(anonymous(), mutation, expected).await;
+	}
 	let delete = "mutation { deleteHomes }";
 	assert_eq!(
 		rentals.ask(user("ann"), delete).await,
