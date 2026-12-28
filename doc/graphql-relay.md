@@ -1,6 +1,6 @@
 # GraphQL for Relay
 
-This fork of SurrealDB 4.0.2 generates a GraphQL API that [Relay](https://relay.dev) 21 can use as it
+This fork of SurrealDB 4.1.5 generates a GraphQL API that [Relay](https://relay.dev) 21 can use as it
 is. The schema of the database is the only description of it: there is no server code to write.
 
 ```surql

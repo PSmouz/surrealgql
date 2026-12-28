@@ -48,7 +48,7 @@ ENTRYPOINT ["/builder-entrypoint.sh"]
 # This stage is used to install the timezone files
 ###
 
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:e161445c05b19e668cb5cc44df2f0403329fd4f0ac892794255e328e760612a1 AS tzdata
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:08fde33c72c0d405d41a7176291e445d12572ce9adc8fe494aa0be6e92f826a5 AS tzdata
 
 RUN apk add --no-cache tzdata
 
@@ -59,7 +59,7 @@ RUN apk add --no-cache tzdata
 #
 # Development image (built on the CI environment)
 #
-FROM cgr.dev/chainguard/glibc-dynamic:latest-dev@sha256:051877ff31a3c83c704ebcf341d759058bbfd7e102d57883b8abb53fe0461574 AS dev-ci
+FROM cgr.dev/chainguard/glibc-dynamic:latest-dev@sha256:392959e0ab54741a15d22d4ffb262732d1e92e324f39a6268c74c7781c2f222d AS dev-ci
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -97,7 +97,7 @@ ENTRYPOINT ["/surreal"]
 #
 # Production image (built on the CI environment)
 #
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:3f1283dc2a6a48c25cd2e1c7730a871b19b721975240e108e0d6a73b555a3a20 AS prod-ci
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:b5a44dcc898ff8303843118ace1c0ff7be53b260915e3fae8a38112528de4c22 AS prod-ci
 
 COPY --from=dev-ci /surreal /surreal
 
@@ -125,7 +125,7 @@ ENTRYPOINT ["/surreal"]
 #
 # Development image (built locally)
 #
-FROM cgr.dev/chainguard/glibc-dynamic:latest-dev@sha256:051877ff31a3c83c704ebcf341d759058bbfd7e102d57883b8abb53fe0461574 AS dev
+FROM cgr.dev/chainguard/glibc-dynamic:latest-dev@sha256:392959e0ab54741a15d22d4ffb262732d1e92e324f39a6268c74c7781c2f222d AS dev
 
 ARG SURREALDB_BINARY=target/release/surreal
 
@@ -160,7 +160,7 @@ ENTRYPOINT ["/surreal"]
 #
 # Production image (built locally)
 #
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:3f1283dc2a6a48c25cd2e1c7730a871b19b721975240e108e0d6a73b555a3a20 AS prod
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:b5a44dcc898ff8303843118ace1c0ff7be53b260915e3fae8a38112528de4c22 AS prod
 
 COPY --from=dev /surreal /surreal
 
