@@ -17,11 +17,12 @@ use async_graphql::{
 	BatchRequest, Data, Executor, PathSegment, Request, Response, ServerError, ServerResult,
 	Value as GraphqlValue, Variables,
 };
-use futures::future::BoxFuture;
+use futures::future::{self, BoxFuture};
 use futures::stream::{self, BoxStream, FuturesUnordered};
 use futures::{FutureExt, StreamExt};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use tokio::sync::Semaphore;
 
 use super::answers::{Kept, LaterPart};
 use super::defer::{Asked, Deferred, Labels};
@@ -43,6 +44,14 @@ const PART: &str = "surrealdb:part";
 /// How many deferred fragments run at the same time.
 const MAX_RUNNING: usize = 16;
 
+/// How many requests a batch may have. They all run at the same time, and one that only names a
+/// persisted query takes a few bytes.
+const MAX_BATCH: usize = 10;
+
+/// How many operations of one connection may run at the same time. A subscription runs for as long
+/// as somebody reads it, so this is also how many of them a page can have.
+const MAX_OPERATIONS: usize = 100;
+
 /// The GraphQL API of a database, for one session.
 #[derive(Clone)]
 pub struct Api {
@@ -50,6 +59,8 @@ pub struct Api {
 	datastore: Arc<Datastore>,
 	session: Arc<Session>,
 	notifications: Option<Arc<NotificationRouter>>,
+	/// How many more operations may run on the connection this was made for.
+	turns: Arc<Semaphore>,
 }
 
 impl Api {
@@ -64,6 +75,7 @@ impl Api {
 			datastore: Arc::clone(datastore),
 			session: Arc::new(session),
 			notifications: None,
+			turns: Arc::new(Semaphore::new(MAX_OPERATIONS)),
 		})
 	}
 
@@ -456,28 +468,41 @@ impl Executor for Api {
 		}
 	}
 
+	/// Run an operation of a connection that stays open. The connection asks for it as soon as it
+	/// has read the request, and drops what it gets when the operation is over.
 	fn execute_stream(
 		&self,
 		request: Request,
 		_session_data: Option<Arc<Data>>,
 	) -> BoxStream<'static, Response> {
+		let Ok(turn) = Arc::clone(&self.turns).try_acquire_owned() else {
+			let message = format!(
+				"A connection may run at most {MAX_OPERATIONS} operations at the same time"
+			);
+			let error = ServerError::new(message, None);
+			return stream::once(future::ready(Response::from_errors(vec![error]))).boxed();
+		};
 		let api = self.clone();
-		stream::once(async move {
+		let responses = stream::once(async move {
 			match api.prepare(request).await {
 				Ok(operation) => operation.respond_in_parts().map(Part::into_response).boxed(),
 				Err(response) => stream::iter([response]).boxed(),
 			}
-		})
-		.flatten()
-		.boxed()
+		});
+		// Whoever drops the stream gives the turn back.
+		let keep = move |response| {
+			let _turn = &turn;
+			response
+		};
+		responses.flatten().map(keep).boxed()
 	}
 }
 
-/// Read the body of an HTTP request: a GraphQL request, or a list of them.
+/// Read the body of an HTTP request: a GraphQL request, or a batch of them.
 ///
 /// # Errors
 ///
-/// When it is not JSON, or JSON of something else.
+/// When it is not JSON, or JSON of something else, and when the batch is too long.
 pub fn read_body(body: &[u8]) -> Result<BatchRequest, GraphqlError> {
 	let not_a_request = |error| {
 		let error = format!("Invalid GraphQL request, which has to be JSON: {error}");
@@ -485,6 +510,12 @@ pub fn read_body(body: &[u8]) -> Result<BatchRequest, GraphqlError> {
 	};
 	let mut body: JsonValue = serde_json::from_slice(body).map_err(not_a_request)?;
 	let requests = if let JsonValue::Array(requests) = &mut body {
+		let count = requests.len();
+		if count > MAX_BATCH {
+			return Err(GraphqlError::ResolverError(format!(
+				"A batch may have at most {MAX_BATCH} requests, and this one has {count}"
+			)));
+		}
 		requests.iter_mut()
 	} else {
 		std::slice::from_mut(&mut body).iter_mut()

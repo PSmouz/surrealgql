@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_graphql::{Request, Variables};
+use async_graphql::{BatchRequest, Executor, Request, Variables};
 use futures::{Stream, StreamExt};
 use serde_json::{Value as JsonValue, json};
 use tokio::task::JoinHandle;
@@ -1211,6 +1211,53 @@ async fn send(api: &Api, body: JsonValue) -> JsonValue {
 		BatchRequest::Batch(_) => panic!("one request was sent"),
 	};
 	serde_json::to_value(api.execute(request).await).expect("JSON")
+}
+
+/// Its requests run at the same time, so one of a few hundred bytes would be a lot of work.
+#[test]
+fn a_batch_has_only_so_many_requests() {
+	let batch = |request: JsonValue, count| JsonValue::Array(vec![request; count]).to_string();
+	let ten = read_body(batch(json!({ "documentId": "me" }), 10).as_bytes()).expect("a batch");
+	assert!(matches!(ten, BatchRequest::Batch(requests) if requests.len() == 10));
+	for request in [json!({ "documentId": "me" }), json!({}), json!(1)] {
+		for count in [11, 100_000] {
+			let refused = read_body(batch(request.clone(), count).as_bytes());
+			let error = refused.expect_err("a batch that is too long").to_string();
+			assert!(error.contains("at most 10 requests"), "{count} times {request}: {error}");
+		}
+	}
+}
+
+#[tokio::test]
+async fn a_connection_runs_only_so_many_operations_at_once() {
+	let database = Database::new().await;
+	let connect = async || {
+		let router = Arc::new(NotificationRouter::new(16));
+		database.api(owner()).await.with_notifications(router)
+	};
+	let start = |api: &Api, query: &str| api.execute_stream(request(query, json!({})), None);
+	let ask = async |api: &Api| {
+		let answers: Vec<_> = start(api, "{ house(id: \"house:1\") { name } }").collect().await;
+		assert_eq!(answers.len(), 1);
+		serde_json::to_value(&answers[0]).expect("a response as JSON")
+	};
+	let one = connect().await;
+	let mut running: Vec<_> =
+		(0..100).map(|_| start(&one, "subscription { houseChanged { action } }")).collect();
+
+	let refused = ask(&one).await;
+	assert!(message(&refused).contains("at most 100 operations"), "{refused:#}");
+	// Another connection has nothing to do with it.
+	let answered = json!({ "data": { "house": { "name": "One" } } });
+	assert_eq!(ask(&connect().await).await, answered);
+
+	// There is room as soon as one is over, whether it has ended or was given up.
+	running.pop();
+	for _ in 0..3 {
+		assert_eq!(ask(&one).await, answered);
+	}
+	running.push(start(&one, "{ houses { name } }"));
+	assert!(message(&ask(&one).await).contains("at most 100 operations"));
 }
 
 const PERSISTED: &str = r#"

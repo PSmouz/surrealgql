@@ -8464,6 +8464,63 @@ mod graphql_integration {
 		Ok(())
 	}
 
+	/// The requests of a batch run at the same time, so it may have only so many of them, whoever
+	/// sends it.
+	#[test(tokio::test)]
+	async fn a_batch_that_is_too_long_does_nothing() -> Result<(), Box<dyn std::error::Error>> {
+		let (addr, _server) = common::start_server_with_guests().await.unwrap();
+		let database = Ulid::new().to_string();
+		let post = |path: &str, is_owner: bool| {
+			let request = Client::new()
+				.post(format!("http://{addr}/{path}"))
+				.header("surreal-ns", &database)
+				.header("surreal-db", &database)
+				.header(header::ACCEPT, "application/json");
+			if is_owner {
+				request.basic_auth(USER, Some(PASS))
+			} else {
+				request
+			}
+		};
+		let things = async |sql: &str| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+			let text = format!("{sql}; RETURN count(SELECT * FROM thing)");
+			let results = post("sql", true).body(text).send().await?;
+			let results = results.json::<serde_json::Value>().await?;
+			let last = results.as_array().and_then(|results| results.last());
+			Ok(last.expect("a result")["result"].clone())
+		};
+		things(
+			"DEFINE CONFIG GRAPHQL AUTO;
+			 DEFINE TABLE thing SCHEMAFULL PERMISSIONS FULL;
+			 DEFINE FIELD name ON thing TYPE string",
+		)
+		.await?;
+
+		let create =
+			json!({ "query": r#"mutation { createThing(data: { name: "a" }) { name } }"# });
+		let mut expected = 0;
+		for is_owner in [false, true] {
+			for (count, is_too_long) in [(10, false), (11, true), (2000, true)] {
+				let what = format!("{count} requests by an owner: {is_owner}");
+				let request = post("graphql", is_owner).json(&vec![&create; count]);
+				let res = request.send().await?;
+				let status = res.status();
+				let answer = res.json::<serde_json::Value>().await?;
+				if is_too_long {
+					assert_eq!(status, 400, "{what}: {answer}");
+					let error = answer["errors"][0]["message"].as_str().unwrap_or_default();
+					assert!(error.contains("at most 10 requests"), "{what}: {answer}");
+				} else {
+					assert_eq!(status, 200, "{what}: {answer}");
+					assert_eq!(answer.as_array().map(Vec::len), Some(count), "{what}: {answer}");
+					expected += count;
+				}
+				assert_eq!(things("RETURN 1").await?, expected, "{what}");
+			}
+		}
+		Ok(())
+	}
+
 	/// Only JSON is a request. The library also reads forms, which is how a client uploads files,
 	/// and panics over a form in a form. A server that is built for release would end with that.
 	#[test(tokio::test)]
@@ -9089,6 +9146,44 @@ mod graphql_integration {
 		assert_eq!(last["extensions"], json!({ "is_final": true }));
 		let ahead = *last_at - *first_at;
 		assert!(ahead > SLOW / 2, "the first answer came only {ahead:?} before the last");
+		Ok(())
+	}
+
+	/// One connection can hold many subscriptions, but not as many as somebody likes to send.
+	#[test(tokio::test)]
+	async fn a_websocket_runs_only_so_many_operations() -> Result<(), Box<dyn std::error::Error>> {
+		let (addr, _server) = common::start_server_without_auth().await.unwrap();
+		let database = Ulid::new().to_string();
+		let headers = [("surreal-ns", database.clone()), ("surreal-db", database)];
+		let mut req = Client::new().post(format!("http://{addr}/sql")).body(SLOW_THINGS);
+		for (name, value) in &headers {
+			req = req.header(*name, value);
+		}
+		assert_eq!(req.header(header::ACCEPT, "application/json").send().await?.status(), 200);
+
+		let mut ws = open_socket(&addr, &headers).await?;
+		let changes = json!({ "query": "subscription { thingChanged { action } }" });
+		for id in 0..100 {
+			let message = json!({ "id": id.to_string(), "type": "subscribe", "payload": changes });
+			ws.send(Message::Text(message.to_string().into())).await?;
+		}
+		let query = json!({ "query": r#"{ thing(id: "thing:1") { name } }"# });
+		let answers = ask_socket(&mut ws, "100", query.clone()).await?;
+		let [(_, refused)] = answers.as_slice() else {
+			panic!("expected one answer: {answers:?}");
+		};
+		let error = refused["errors"][0]["message"].as_str().unwrap_or_default();
+		assert!(error.contains("at most 100 operations"), "{refused}");
+
+		// It is about this connection, and it goes on when one of them is over.
+		let found = json!({ "data": { "thing": { "name": "one" } } });
+		let mut other = open_socket(&addr, &headers).await?;
+		assert_eq!(ask_socket(&mut other, "1", query.clone()).await?[0].1, found);
+		let complete = json!({ "id": "7", "type": "complete" });
+		ws.send(Message::Text(complete.to_string().into())).await?;
+		for id in ["101", "102"] {
+			assert_eq!(ask_socket(&mut ws, id, query.clone()).await?[0].1, found, "{id}");
+		}
 		Ok(())
 	}
 

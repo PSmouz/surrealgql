@@ -264,7 +264,7 @@ fn accepts_parts(accept: &str) -> bool {
 ///
 /// # Errors
 ///
-/// With the response for the client, when there is no request in it.
+/// With the response for the client, when there is no request in it, or more than may be in one.
 async fn read_request(req: HttpRequest<Body>) -> Result<BatchRequest, HttpResponse<Body>> {
 	let body = Bytes::from_request(req, &()).await.map_err(IntoResponse::into_response)?;
 	exec::read_body(&body).map_err(|error| graphql_error_response(&error.to_string()))
