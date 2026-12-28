@@ -175,7 +175,7 @@ mod tests {
 
 	use async_graphql::Number;
 
-	use super::super::registry::Table;
+	use super::super::registry::{Calls, Table};
 	use super::*;
 	use crate::val::Value;
 
@@ -200,6 +200,7 @@ mod tests {
 					relations: Vec::new(),
 				})
 			}),
+			Calls::default(),
 		)
 	}
 

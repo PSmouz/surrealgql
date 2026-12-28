@@ -1,0 +1,19 @@
+/**
+[env]
+imports = ["./_functions_exclude.surql"]
+
+[test]
+reason = "With FUNCTIONS EXCLUDE a filter calls all functions but those that are named, which read like one that is not there"
+
+[[test.results]]
+value = "{ data: { builtIn: [{ name: 'Alice' }, { name: 'Carol' }], missing: NULL, other: NULL, own: [{ name: 'Alice' }, { name: 'Carol' }] }, errors: [{ message: 'Error resolving request: The API has no function `fn::nothing` for `call`', path: ['missing'] }, { message: 'Error resolving request: The API has no function `fn::secret` for `call`', path: ['other'] }] }"
+
+[graphql]
+grade = "response"
+*/
+query {
+	own: people(filter: { name: { call: { fn: "fn::size", op: EQ, value: 5 } } }) { name }
+	other: people(filter: { name: { call: { fn: "fn::secret", op: EQ, value: 5 } } }) { name }
+	missing: people(filter: { name: { call: { fn: "fn::nothing", op: EQ, value: 5 } } }) { name }
+	builtIn: people(filter: { name: { call: { fn: "string::len", op: EQ, value: 5 } } }) { name }
+}

@@ -1260,6 +1260,60 @@ async fn a_connection_runs_only_so_many_operations_at_once() {
 	assert!(message(&ask(&one).await).contains("at most 100 operations"));
 }
 
+/// `call` in a filter takes a function by its name, so the schema does not say which there are.
+#[tokio::test]
+async fn a_filter_calls_only_the_functions_the_config_allows() {
+	let database = Database::new().await;
+	database
+		.execute(
+			"DEFINE FUNCTION fn::open($name: string) { RETURN string::len($name) } PERMISSIONS FULL;
+			 DEFINE FUNCTION fn::far::open($name: string) { RETURN 3 } PERMISSIONS FULL;
+			 DEFINE FUNCTION fn::closed($name: string) { RETURN string::len($name) } PERMISSIONS FULL",
+		)
+		.await;
+	let own = ["fn::open", "fn::far::open"];
+	let built_in = ["string::len"];
+	// `fn::gone` is in the config, and nobody has defined it.
+	let hidden = ["fn::closed", "fn::gone", "fn::none"];
+	for (config, allowed, refused) in [
+		("AUTO", [&own[..], &built_in, &["fn::closed"]].concat(), vec!["fn::gone", "fn::none"]),
+		(
+			"INCLUDE fn::open, fn::far::open, fn::gone",
+			own.to_vec(),
+			[&hidden[..], &built_in, &["string::none", "fn::", "open", ""]].concat(),
+		),
+		("EXCLUDE fn::closed, fn::gone", [&own[..], &built_in].concat(), hidden.to_vec()),
+	] {
+		let define = format!("DEFINE CONFIG OVERWRITE GRAPHQL TABLES AUTO FUNCTIONS {config}");
+		database.execute(&define).await;
+		let api = database.api(anonymous()).await;
+		let call = async |name: &str| {
+			let query =
+				"query($call: CallInput) { houses(where: { name: { call: $call } }) { name } }";
+			let call = json!({ "call": { "fn": name, "op": "EQ", "value": 3 } });
+			answer(&api, query, call).await
+		};
+		for name in allowed {
+			assert_eq!(
+				call(name).await,
+				json!({ "data": { "houses": [{ "name": "One" }, { "name": "Two" }] } }),
+				"{name} with {config}"
+			);
+		}
+		// One that is not to be called reads like one that is not there.
+		let mut texts = HashSet::new();
+		for name in refused {
+			let answer = call(name).await;
+			let text = message(&answer);
+			assert!(!text.is_empty(), "{name} with {config}: {answer:#}");
+			texts.insert(["'", "`"].iter().fold(text.to_owned(), |text, quote| {
+				text.replace(&format!("{quote}{name}{quote}"), "NAME")
+			}));
+		}
+		assert_eq!(texts.len(), 1, "{config}: {texts:#?}");
+	}
+}
+
 const PERSISTED: &str = r#"
 	DEFINE TABLE graphql_query SCHEMAFULL PERMISSIONS NONE;
 	DEFINE FIELD text ON graphql_query TYPE string;

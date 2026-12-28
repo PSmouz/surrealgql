@@ -41,7 +41,7 @@ use super::error::{GraphqlError, resolver_error};
 use super::ext::ValidatorExt;
 use super::field_errors::FieldErrors;
 use super::kinds::{enum_literals, literal_to_base_kind, simplify};
-use super::registry::{Registry, Tables};
+use super::registry::{Calls, Registry, Tables};
 use super::{documents, ids, naming, persisted};
 use crate::catalog::providers::{AuthorisationProvider, DatabaseProvider, TableProvider};
 use crate::catalog::{
@@ -287,7 +287,7 @@ pub async fn generate_schema(
 		None
 	} else {
 		let fns = tx.all_db_functions(db_def.namespace_id, db_def.database_id, None).await?;
-		match graphql_config.functions {
+		match &graphql_config.functions {
 			GraphQLFunctionsConfig::None => None,
 			GraphQLFunctionsConfig::Auto => Some(fns),
 			GraphQLFunctionsConfig::Include(inc) => Some(
@@ -302,6 +302,15 @@ pub async fn generate_schema(
 					.cloned()
 					.collect(),
 			),
+		}
+	};
+
+	let calls = if let GraphQLFunctionsConfig::Auto = &graphql_config.functions {
+		Calls::All
+	} else {
+		Calls::Listed {
+			own: fns.iter().flat_map(|fns| fns.iter()).map(|f| f.name.to_string()).collect(),
+			built_in: matches!(graphql_config.functions, GraphQLFunctionsConfig::Exclude(_)),
 		}
 	};
 
@@ -432,7 +441,7 @@ pub async fn generate_schema(
 		.limit_complexity(complexity)
 		// `documents::check_size` has the limit. What comes after it can add a level.
 		.limit_recursive_depth(2 * documents::MAX_NESTING)
-		.data(Tables::new(tables.into_iter().map(|table| table.table)))
+		.data(Tables::new(tables.into_iter().map(|table| table.table), calls))
 		.extension(FieldErrors);
 	// Disable introspection when configured to do so
 	if matches!(graphql_config.introspection, GraphQLIntrospectionConfig::None) {

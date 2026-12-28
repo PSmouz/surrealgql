@@ -16,7 +16,7 @@
 //! [`Tables`] is what remains of this at run time: the tables the schema exposes and the columns
 //! it shows of each, which is all a resolver may translate a name to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ use async_graphql::dynamic::{ResolverContext, Type, TypeRef};
 
 use super::closed::ClosedColumn;
 use super::columns::Column;
-use super::error::{GraphqlError, internal_error, schema_error};
+use super::error::{GraphqlError, internal_error, resolver_error, schema_error};
 use super::naming;
 use super::tables::RelationFieldInfo;
 use crate::expr::Kind;
@@ -275,29 +275,81 @@ pub(crate) struct Table {
 ///
 /// A record of any other table does not exist as far as the API goes.
 #[derive(Clone, Default)]
-pub(crate) struct Tables(Arc<HashMap<TableName, Arc<Table>>>);
+pub(crate) struct Tables {
+	tables: Arc<HashMap<TableName, Arc<Table>>>,
+	/// What the filters of the tables may call.
+	pub calls: Arc<Calls>,
+}
 
 impl Tables {
-	pub(crate) fn new(tables: impl IntoIterator<Item = Arc<Table>>) -> Self {
-		Self(Arc::new(tables.into_iter().map(|table| (table.name.clone(), table)).collect()))
+	pub(crate) fn new(tables: impl IntoIterator<Item = Arc<Table>>, calls: Calls) -> Self {
+		let tables = tables.into_iter().map(|table| (table.name.clone(), table)).collect();
+		Self {
+			tables: Arc::new(tables),
+			calls: Arc::new(calls),
+		}
 	}
 
 	pub(crate) fn get(&self, name: &TableName) -> Option<&Arc<Table>> {
-		self.0.get(name)
+		self.tables.get(name)
 	}
 
 	pub(crate) fn contains(&self, name: &TableName) -> bool {
-		self.0.contains_key(name)
+		self.tables.contains_key(name)
 	}
 
 	pub(crate) fn names(&self) -> impl Iterator<Item = &TableName> {
-		self.0.keys()
+		self.tables.keys()
 	}
 
 	/// The tables the resolvers of a request work with.
 	pub(crate) fn of<'a>(ctx: &ResolverContext<'a>) -> Result<&'a Self, GraphqlError> {
 		ctx.data_opt::<Self>()
 			.ok_or_else(|| internal_error("the schema holds no description of its tables"))
+	}
+}
+
+/// The functions the filter operator `call` takes. It gets their names from the client.
+#[derive(Default)]
+pub(crate) enum Calls {
+	/// Every function there is (`FUNCTIONS AUTO`).
+	#[default]
+	All,
+	/// Those the config lets through: the functions of the database that have these names behind
+	/// their `fn::`, and those that are built in, unless it names the functions of the API.
+	Listed {
+		own: HashSet<String>,
+		built_in: bool,
+	},
+}
+
+impl Calls {
+	/// Refuse the function `name` when the API does not have it.
+	///
+	/// Whether the database has it is not for the caller to know, so the error does not say.
+	pub(crate) fn check(&self, name: &str) -> Result<(), GraphqlError> {
+		let is_there = match (self, name.strip_prefix("fn::")) {
+			(Calls::All, _) => true,
+			(
+				Calls::Listed {
+					own,
+					..
+				},
+				Some(name),
+			) => own.contains(name),
+			(
+				Calls::Listed {
+					built_in,
+					..
+				},
+				None,
+			) => *built_in,
+		};
+		if is_there {
+			Ok(())
+		} else {
+			Err(resolver_error(format!("The API has no function `{name}` for `call`")))
+		}
 	}
 }
 

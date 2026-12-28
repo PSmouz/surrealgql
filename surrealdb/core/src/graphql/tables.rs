@@ -1528,7 +1528,7 @@ fn binop(
 					let rid = ids::parse(operand, &targets, scope.tables)?;
 					Ok(binary(lhs, BinaryOperator::Contain, Value::RecordId(rid).into_literal()))
 				}
-				"call" => translate_call(lhs, operand),
+				"call" => translate_call(lhs, operand, scope.tables),
 				_ => Err(unsupported(op_name)),
 			}
 		}),
@@ -1597,7 +1597,7 @@ fn value_operator(
 		"nearest" => translate_nearest(lhs, operand),
 		"similarity" => translate_similarity(lhs, operand),
 		"matches" => translate_matches(lhs, operand),
-		"call" => translate_call(lhs, operand),
+		"call" => translate_call(lhs, operand, scope.tables),
 		_ => Err(unsupported(op_name)),
 	}
 }
@@ -1739,7 +1739,7 @@ fn binop_for_id(
 			return translate_id_range(&lhs, operand, targets, tables);
 		}
 		if op_name == "call" {
-			return translate_call(lhs, operand);
+			return translate_call(lhs, operand, tables);
 		}
 		let Some(binary_op) = parse_binary_op(op_name) else {
 			return Err(resolver_error(format!("Unsupported ID filter operator: {op_name}")));
@@ -2039,7 +2039,7 @@ fn translate_matches(field: Expr, val: &GraphqlValue) -> Result<Expr, GraphqlErr
 }
 
 /// Translate a `CallInput` GraphqlValue into `fn(field, ...args) <op> value`.
-fn translate_call(field: Expr, val: &GraphqlValue) -> Result<Expr, GraphqlError> {
+fn translate_call(field: Expr, val: &GraphqlValue, tables: &Tables) -> Result<Expr, GraphqlError> {
 	let obj = val.as_object().ok_or(resolver_error("`call` value must be an object"))?;
 
 	let fn_name = obj
@@ -2052,6 +2052,7 @@ fn translate_call(field: Expr, val: &GraphqlValue) -> Result<Expr, GraphqlError>
 			}
 		})
 		.ok_or(resolver_error("`call.fn` must be a string"))?;
+	tables.calls.check(fn_name)?;
 
 	let mut args: Vec<Expr> = vec![field];
 	if let Some(args_val) = obj.get("args")

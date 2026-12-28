@@ -83,8 +83,10 @@ enough. The id of another table is an error there.
 - A filter that is `null`, missing or `{}` is no condition. `eq: null` finds records without a value. `lt` and
   `lte` match those too, as in SurrealQL, where a missing value comes before all others.
 - A list of links leaves out what leads nowhere.
-- `call` filters by what a function makes of a column. It can name every function the server allows the caller,
-  not only those in the API. `FUNCTIONS NONE` in the config takes it away.
+- `call` filters by what a function makes of a column. With `FUNCTIONS AUTO` in the config it can name every function
+  the server allows the caller. With `INCLUDE` it takes the functions that are named there and no others, not even
+  built-in ones, and with `EXCLUDE` all but those that are named. A function it does not take reads like one that
+  does not exist. `FUNCTIONS NONE` takes `call` away.
 
 ## Writes
 
@@ -229,7 +231,7 @@ surreal start --allow-guests --deny-arbitrary-query guest,record --query-timeout
 ```
 
 Signing in and up and the endpoints of `DEFINE API` stay open. The variables of a query are still the visitor's, so
-use `FUNCTIONS NONE` as well when one of them is a filter.
+use `FUNCTIONS NONE` or `INCLUDE` as well when one of them is a filter.
 
 A permission such as `WHERE owner = $auth.id` lets a visitor in where `owner` is empty, because both sides are `NONE`
 then. Write `WHERE $auth != NONE AND owner = $auth.id`.
@@ -268,7 +270,7 @@ about a request as a whole. Over a WebSocket it is about each statement, and an 
   editors may write. A delete returns ids.
 - A definition GraphQL cannot express costs only itself, not the API.
 - Field errors have a path, and variables work wherever a literal does.
-- `--deny-arbitrary-query` does not refuse persisted queries, and `FUNCTIONS NONE` also takes `call` out of filters.
-  Batches and WebSockets have the limits above, and a form is no request.
+- `--deny-arbitrary-query` does not refuse persisted queries. What `FUNCTIONS` says in the config also holds for `call`
+  in filters. Batches and WebSockets have the limits above, and a form is no request.
 - The code is in `surrealdb/core/src/graphql/` and `surrealdb/server/src/graphql/`, tests are in
   `language-tests/tests/graphql/` and `tests/graphql_integration.rs`. async-graphql is not patched.
