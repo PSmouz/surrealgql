@@ -825,12 +825,9 @@ async fn a_subscription_with_a_filter_that_is_too_long_is_an_error() {
 	let database = Database::new().await;
 	let query =
 		"subscription Changes($filter: HouseFilterInput) { house(filter: $filter) { name } }";
-	let conditions: Vec<_> = (1..=1000).map(|key| json!({ "id": { "eq": key } })).collect();
-	let mut filter = json!({ "or": conditions });
-	for (nested, is_too_long) in [(0, false), (40, true)] {
-		for _ in 0..nested {
-			filter = json!({ "not": filter });
-		}
+	for (count, is_too_long) in [(500, false), (1000, true)] {
+		let conditions: Vec<_> = (1..=count).map(|key| json!({ "id": { "eq": key } })).collect();
+		let filter = json!({ "or": conditions });
 		let router = Arc::new(NotificationRouter::new(16));
 		let dispatching = dispatch(&database, &router);
 		let api = database.api(owner()).await.with_notifications(Arc::clone(&router));
