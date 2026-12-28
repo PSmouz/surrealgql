@@ -8,7 +8,7 @@ use async_graphql::dynamic::{
 };
 use async_graphql::{Name, SelectionField, Value as GraphqlValue};
 use futures::{StreamExt, stream};
-use surrealdb_expr::parser::TopLevelExpr;
+use surrealdb_expr::parser::{TopLevelExpr, expr_for_definition};
 use surrealdb_types::{Action as PublicAction, Notification as PublicNotification, ToSql};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -394,7 +394,15 @@ fn parse_subscription_cond(
 	tables: &Tables,
 ) -> Result<Option<Cond>, GraphqlError> {
 	let conds = [parse_id_cond(args, table, tables)?, parse_filter_arg(args, table, tables)?];
-	Ok(join(&BinaryOperator::And, conds.into_iter().flatten()).map(Cond))
+	let cond = join(&BinaryOperator::And, conds.into_iter().flatten());
+	// The database keeps a live query as a text. When it cannot read that back, the live query
+	// never sends an event, and says so to nobody.
+	if let Some(cond) = &cond
+		&& expr_for_definition(&cond.to_stored_sql()).is_err()
+	{
+		return Err(resolver_error("The filter is too long for a subscription"));
+	}
+	Ok(cond.map(Cond))
 }
 
 fn parse_id_cond(

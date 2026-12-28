@@ -92,14 +92,20 @@ pub(crate) struct RelationFieldInfo {
 /// Upper bound on `id: { in: [...] }` list size. Each entry adds one branch to
 /// the synthesised `OR` chain, so unbounded lists could expand the query
 /// expression past what the SurrealQL executor handles efficiently.
-const MAX_ID_IN_LIST: usize = 1000;
+const MAX_ID_IN_LIST: usize = MAX_CONDITIONS;
 
 /// How many conditions a filter has at most.
 ///
 /// The engine turns them into a chain and follows that recursively, so a long one overflows the
 /// stack and ends the whole server. The parser of SurrealQL has a limit against that, but a filter
-/// never gets there.
-const MAX_CONDITIONS: usize = 2000;
+/// never gets there. It also plans a long one for seconds, and no timeout reaches it there.
+const MAX_CONDITIONS: usize = 1000;
+
+/// How many conditions the count of a relation stands for.
+///
+/// It is a query within the query. For each of them the engine goes through the whole statement
+/// again before it runs, so many of them take much longer than as many comparisons.
+const CONDITIONS_PER_COUNT: usize = 20;
 
 /// The query field that fetches any object by its id. Relay's compiler knows it by this name.
 const NODE_FIELD: &str = "node";
@@ -356,7 +362,7 @@ pub(crate) fn parse_filter_arg(
 	if count > MAX_CONDITIONS {
 		return Err(resolver_error(format!(
 			"A filter has at most {MAX_CONDITIONS} conditions, and this one has {count}. Each id \
-			 of an `in` is one"
+			 of an `in` is one, and the count of a relation is {CONDITIONS_PER_COUNT}"
 		)));
 	}
 	Ok(cond)
@@ -380,11 +386,27 @@ fn count_conditions(cond: &Expr) -> usize {
 		} = part
 		{
 			parts.push(expr);
+		} else if counts_relation(part) {
+			count += CONDITIONS_PER_COUNT;
 		} else {
 			count += 1;
 		}
 	}
 	count
+}
+
+/// Whether `cond` compares the count of a relation, as [`binop_for_relation`] writes it.
+fn counts_relation(cond: &Expr) -> bool {
+	if let Expr::Binary {
+		left,
+		..
+	} = cond
+		&& let Expr::FunctionCall(call) = left.as_ref()
+	{
+		matches!(&call.receiver, Function::Normal(name) if name == "count")
+	} else {
+		false
+	}
 }
 
 /// Narrow `stmt` down to what the arguments of a list field ask for.

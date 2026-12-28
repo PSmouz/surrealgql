@@ -818,6 +818,41 @@ async fn a_subscription_takes_the_filters_of_a_list() {
 	}
 }
 
+/// The database keeps a live query as a text and reads it back for each change. When it cannot,
+/// nobody gets to know why there are no events.
+#[tokio::test]
+async fn a_subscription_with_a_filter_that_is_too_long_is_an_error() {
+	let database = Database::new().await;
+	let query =
+		"subscription Changes($filter: HouseFilterInput) { house(filter: $filter) { name } }";
+	let conditions: Vec<_> = (1..=1000).map(|key| json!({ "id": { "eq": key } })).collect();
+	let mut filter = json!({ "or": conditions });
+	for (nested, is_too_long) in [(0, false), (40, true)] {
+		for _ in 0..nested {
+			filter = json!({ "not": filter });
+		}
+		let router = Arc::new(NotificationRouter::new(16));
+		let dispatching = dispatch(&database, &router);
+		let api = database.api(owner()).await.with_notifications(Arc::clone(&router));
+		let request = request(query, json!({ "filter": filter }));
+		let operation = api.prepare(request).await.expect("it");
+		let mut events = operation.respond_in_parts();
+		if is_too_long {
+			let refused = next(&mut events).await;
+			let expected = "The filter is too long for a subscription";
+			assert!(message(&refused).ends_with(expected), "{refused:#}");
+		} else {
+			let change = async {
+				let toggle = "SET owner = IF owner { NONE } ELSE { city:bonn }";
+				database.execute(&format!("UPDATE house:1 {toggle}")).await;
+			};
+			let event = first(&mut events, &router, change).await;
+			assert_eq!(event, json!({ "data": { "house": { "name": "One" } } }));
+		}
+		dispatching.abort();
+	}
+}
+
 #[tokio::test]
 async fn a_fragment_on_a_union_is_not_forgotten() {
 	let api = Database::new().await.api(owner()).await;
@@ -1097,16 +1132,20 @@ async fn a_filter_has_only_so_many_conditions() {
 	let conditions = |count: usize, operator: &str| -> Vec<JsonValue> {
 		(2..count + 2).map(|key| json!({ "id": { operator: key } })).collect()
 	};
-	let ids: Vec<_> = (0..900).collect();
+	let ids: Vec<_> = (0..400).collect();
+	let far = json!({ "near": { "count": { "eq": 0 } } });
 	for (filter, expected) in [
-		(json!({ "or": conditions(2000, "eq") }), Ok("Two")),
-		(json!({ "and": conditions(2000, "ne") }), Ok("One")),
-		(json!({ "or": conditions(2001, "eq") }), Err(2001)),
+		(json!({ "or": conditions(1000, "eq") }), Ok("Two")),
+		(json!({ "and": conditions(1000, "ne") }), Ok("One")),
+		(json!({ "or": conditions(1001, "eq") }), Err(1001)),
 		(json!({ "not": { "and": conditions(50_000, "ne") } }), Err(50_000)),
 		// What is in two lists counts together, and so does what is in one of ids.
-		(json!({ "or": conditions(1500, "eq"), "and": conditions(501, "ne") }), Err(2001)),
+		(json!({ "or": conditions(600, "eq"), "and": conditions(401, "ne") }), Err(1001)),
 		(json!({ "or": [{ "id": { "in": ids } }, { "id": { "in": ids } }] }), Ok("One, Two")),
-		(json!({ "or": vec![json!({ "id": { "in": ids } }); 3] }), Err(2700)),
+		(json!({ "or": vec![json!({ "id": { "in": ids } }); 3] }), Err(1200)),
+		// The count of a relation is a query of its own.
+		(json!({ "or": vec![far.clone(); 50] }), Ok("Two")),
+		(json!({ "or": vec![far; 50], "and": conditions(1, "ne") }), Err(1001)),
 	] {
 		let answer = answer(&api, query, json!({ "filter": filter })).await;
 		match expected {
@@ -1117,8 +1156,8 @@ async fn a_filter_has_only_so_many_conditions() {
 			}
 			Err(count) => {
 				let expected = format!(
-					"A filter has at most 2000 conditions, and this one has {count}. Each id of \
-					 an `in` is one"
+					"A filter has at most 1000 conditions, and this one has {count}. Each id of \
+					 an `in` is one, and the count of a relation is 20"
 				);
 				assert_eq!(message(&answer), format!("Error resolving request: {expected}"));
 			}

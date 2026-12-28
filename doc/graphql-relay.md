@@ -268,12 +268,15 @@ a form, which is how some clients send files, is an error.
 
 A document may nest 64 levels and select 100,000 fields once its fragments are filled in. At most 128
 brackets may be open at the same time, those of lists and objects in arguments included. How long a list is does not
-matter. A filter has at most 2,000 conditions. Each id of an `in` is one, and `contains`, `startsWith`, `endsWith` and
-`regex` on a text are two each. More of them could overflow the stack of the engine.
+matter. A filter has at most 1,000 conditions. Each id of an `in` is one, `contains`, `startsWith`, `endsWith` and
+`regex` on a text are two each, and the count of a relation is 20. More of them would keep the engine busy before a
+timeout can end the query. Conditions nested very deep are an error in a subscription a little earlier.
 Other variables are only limited by the size of a request: `SURREAL_HTTP_MAX_GRAPHQL_BODY_SIZE` (1 MiB) and, for
 a WebSocket, `SURREAL_WEBSOCKET_MAX_MESSAGE_SIZE` (128 MiB, which is a lot for a public server). There are many
 ways to ask for a lot of work within these limits, so start a public server with `--query-timeout`. Over HTTP it is
 about a request as a whole. Over a WebSocket it is about each statement, and an operation can have many.
+SurrealDB's limit for sign-ins, `SURREAL_HTTP_AUTH_RATE_LIMIT_ENABLED`, does not count `signIn` and `signUp` of the API,
+upstream neither. Where that matters, leave them out of the persisted queries.
 
 ## What is different from upstream
 
