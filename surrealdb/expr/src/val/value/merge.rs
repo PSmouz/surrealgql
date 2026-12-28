@@ -1,6 +1,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use anyhow::{Result, bail};
+use surrealdb_collections::VecMap;
 
 use crate::expr::Error;
 use crate::val::value::every::ArrayBehaviour;
@@ -48,21 +49,42 @@ impl Value {
 }
 
 /// Merges `source` into `target` field by field, moving the values of `source`.
-fn merge_objects(target: &mut Object, source: Object) {
-	for (key, value) in source {
-		if value.is_none() {
-			target.remove(key.as_str());
-		} else if let Value::Object(mut nested) = value {
-			if let Some(Value::Object(existing)) = target.get_mut(key.as_str()) {
-				merge_objects(existing, nested);
-			} else {
-				remove_none_fields(&mut nested);
-				target.insert(key, Value::Object(nested));
+fn merge_objects(target: &mut Object, mut source: Object) {
+	if source.is_empty() {
+		return;
+	}
+	// Into an empty object every field of `source` arrives, less its `NONE` fields.
+	if target.is_empty() {
+		remove_none_fields(&mut source);
+		*target = source;
+		return;
+	}
+	// Both entry lists are in ascending key order, so one pass over them yields the merged
+	// object in that order.
+	let existing = std::mem::take(&mut target.0).into_vec();
+	let incoming = source.0.into_vec();
+	let mut merged = Vec::with_capacity(existing.len() + incoming.len());
+	let mut existing = existing.into_iter().peekable();
+	for (key, value) in incoming {
+		while let Some(entry) = existing.next_if(|(k, _)| *k < key) {
+			merged.push(entry);
+		}
+		let current = existing.next_if(|(k, _)| *k == key).map(|(_, v)| v);
+		match (current, value) {
+			(_, Value::None) => {}
+			(Some(Value::Object(mut current)), Value::Object(nested)) => {
+				merge_objects(&mut current, nested);
+				merged.push((key, Value::Object(current)));
 			}
-		} else {
-			target.insert(key, value);
+			(_, Value::Object(mut nested)) => {
+				remove_none_fields(&mut nested);
+				merged.push((key, Value::Object(nested)));
+			}
+			(_, value) => merged.push((key, value)),
 		}
 	}
+	merged.extend(existing);
+	target.0 = VecMap::from_sorted_vec_unchecked(merged);
 }
 
 /// Removes the `NONE` fields of `object`, at any depth of nested objects.
@@ -218,6 +240,7 @@ mod tests {
 			"{ id: 1 }",
 			"{ a: 1, o: { x: 1, y: { z: 2 } }, arr: [1, 2], s: 'text' }",
 			"{ o: 5, p: { q: [ { r: 1 } ] } }",
+			"{ b: 1, d: { x: 1 }, f: 3, h: { i: 1 } }",
 		];
 		let sources = [
 			"{}",
@@ -230,6 +253,8 @@ mod tests {
 			"{ arr: [ { k: NONE } ], s: { t: { u: NONE } } }",
 			"{ id: 2, nested: { a: { b: { c: NONE, d: [ NONE ] } } } }",
 			"{ p: { q: { r: 2 } }, missing: NONE }",
+			"{ a: 0, c: NONE, d: { y: 2 }, e: 5, g: { h: NONE }, z: 9 }",
+			"{ b: NONE, d: 'scalar', f: NONE, h: { i: NONE, j: 2 } }",
 		];
 		for target in targets {
 			for source in sources {

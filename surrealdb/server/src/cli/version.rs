@@ -10,7 +10,7 @@ use clap::{Arg, ArgAction, Args, Command};
 use serde::Serialize;
 use surrealdb::engine::any::connect;
 
-use crate::cli::abstraction::OptionalDatabaseConnectionArguments;
+use crate::cli::abstraction::{OptionalDatabaseConnectionArguments, with_client};
 use crate::cli::json;
 use crate::cnf::PKG_VERSION;
 use crate::env::RELEASE;
@@ -144,10 +144,13 @@ async fn version_document(endpoint: Option<String>) -> Result<Document> {
 async fn get_server_version_string(endpoint: String) -> Result<String> {
 	// Connect to the database engine
 	let client = connect(endpoint).await?;
-	// Query database version info
-	let server_version = client.version().await?;
-	// Convert version info to formatted string
-	Ok(server_version.to_string())
+	with_client(client, async |client| {
+		// Query database version info
+		let server_version = client.version().await?;
+		// Convert version info to formatted string
+		Ok(server_version.to_string())
+	})
+	.await
 }
 
 #[cfg(test)]

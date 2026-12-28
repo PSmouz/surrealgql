@@ -14,6 +14,7 @@ use crate::exec::planner::util::SELECT_ITERATION_PARAMS;
 use crate::expr::Function;
 use crate::expr::logical::{
 	LogicalCall, LogicalExpr, LogicalField, LogicalFields, LogicalRecordIdKey, OutputPath,
+	OutputPathPart,
 };
 use crate::expr::operator::BinaryOperator;
 
@@ -27,6 +28,9 @@ use crate::expr::operator::BinaryOperator;
 pub(crate) struct AggregateCallAnalysis {
 	/// The function the call names.
 	pub(crate) id: AggregateId,
+	/// Whether the call's single argument is an integer-valued expression whose partial states
+	/// combine associatively.
+	pub(crate) exact_int_arg: bool,
 }
 
 /// The aggregates a projected expression holds, as the planner extracts them.
@@ -65,6 +69,18 @@ pub(crate) fn analyse_aggregation(
 ) -> Result<AggregationAnalysis, Error> {
 	let analyse =
 		|expr: &LogicalExpr, alias: Option<&OutputPath>| -> Result<AggregateFieldAnalysis, Error> {
+			if let Some(alias) = alias
+				&& group_by_names_alias(alias, group_by)
+				&& expr_contains_aggregate(registry, expr)
+			{
+				return Err(ExecError::Query {
+					message: format!(
+						"GROUP BY cannot use the alias `{}` of an aggregate expression",
+						alias.to_sql()
+					),
+				}
+				.into());
+			}
 			let info = match find_group_key_index(expr, alias, group_by) {
 				Some(_) => None,
 				None => analyse_aggregate_info(registry, expr.clone())?.0,
@@ -141,6 +157,7 @@ pub(crate) fn analyse_aggregate_info(
 			Some(AggregateInfoAnalysis {
 				calls: vec![AggregateCallAnalysis {
 					id: AggregateId::ImplicitCollect,
+					exact_int_arg: false,
 				}],
 			}),
 			None,
@@ -149,9 +166,11 @@ pub(crate) fn analyse_aggregate_info(
 
 	let mut calls = Vec::with_capacity(extractor.aggregates.len());
 	for (name, call) in extractor.aggregates {
+		let exact_int_arg = matches!(call.args.as_slice(), [arg] if crate::exec::logical::pipelines::is_exact_int_arg(arg, registry));
 		let id = AggregateId::of_call(name.as_str(), !call.args.is_empty());
 		calls.push(AggregateCallAnalysis {
 			id,
+			exact_int_arg,
 		});
 	}
 
@@ -430,6 +449,204 @@ pub(super) fn find_group_key_index(
 	None
 }
 
+/// Whether any key in `group_by` names `alias`.
+///
+/// Matches both the key's plain field path against `alias`'s output keys (as
+/// [`crate::exec::vm::ir_lower::pipe::aggregate`] resolves aliased keys) and
+/// the SQL rendering used by [`find_group_key_index`].
+fn group_by_names_alias(alias: &OutputPath, group_by: &[LogicalExpr]) -> bool {
+	let alias_parts = alias.parts();
+	let alias_sql = alias.to_sql();
+	group_by
+		.iter()
+		.any(|key| plain_field_path_matches(key, alias_parts) || key.to_sql() == alias_sql)
+}
+
+/// Whether `expr` is a plain field path whose names equal `parts`, compared
+/// from the last part backwards because `Access` nests left to right.
+fn plain_field_path_matches(expr: &LogicalExpr, parts: &[OutputPathPart]) -> bool {
+	fn part_name(part: &OutputPathPart) -> &str {
+		match part {
+			OutputPathPart::Field(key) | OutputPathPart::Lookup(key) => key.as_str(),
+		}
+	}
+	match expr {
+		LogicalExpr::Field(name) => match parts {
+			[part] => name.as_str() == part_name(part),
+			_ => false,
+		},
+		LogicalExpr::Access {
+			base,
+			field,
+		} => match parts {
+			[prefix @ .., last] => {
+				field.as_str() == part_name(last) && plain_field_path_matches(base, prefix)
+			}
+			[] => false,
+		},
+		LogicalExpr::Literal(_)
+		| LogicalExpr::Param(_)
+		| LogicalExpr::Table(_)
+		| LogicalExpr::Mock(_)
+		| LogicalExpr::Constant(_)
+		| LogicalExpr::Doc
+		| LogicalExpr::Current
+		| LogicalExpr::Break
+		| LogicalExpr::Continue
+		| LogicalExpr::Subquery(_)
+		| LogicalExpr::Array(_)
+		| LogicalExpr::Set(_)
+		| LogicalExpr::Object(_)
+		| LogicalExpr::RecordId(_)
+		| LogicalExpr::Flatten {
+			..
+		}
+		| LogicalExpr::First(_)
+		| LogicalExpr::Last(_)
+		| LogicalExpr::Each(_)
+		| LogicalExpr::RepeatRecurse(_)
+		| LogicalExpr::Index {
+			..
+		}
+		| LogicalExpr::Filter {
+			..
+		}
+		| LogicalExpr::Method {
+			..
+		}
+		| LogicalExpr::Destructure {
+			..
+		}
+		| LogicalExpr::Optional {
+			..
+		}
+		| LogicalExpr::Lookup {
+			..
+		}
+		| LogicalExpr::Recurse(_)
+		| LogicalExpr::Broadcast {
+			..
+		}
+		| LogicalExpr::SetField {
+			..
+		}
+		| LogicalExpr::Prefix {
+			..
+		}
+		| LogicalExpr::Postfix {
+			..
+		}
+		| LogicalExpr::Invoke {
+			..
+		}
+		| LogicalExpr::Binary {
+			..
+		}
+		| LogicalExpr::Call(_)
+		| LogicalExpr::Closure(_)
+		| LogicalExpr::If(_)
+		| LogicalExpr::Throw(_) => false,
+	}
+}
+
+/// Whether `expr` holds an aggregate call belonging to the enclosing grouping.
+///
+/// Subqueries, closure bodies, and grouped statement lookups run in their own
+/// scope rather than being folded by the enclosing `GROUP BY`, so aggregate
+/// calls inside them are not counted here.
+fn expr_contains_aggregate(registry: &FunctionRegistry, expr: &LogicalExpr) -> bool {
+	match expr {
+		LogicalExpr::Call(call) => {
+			if let Function::Normal(name) = &call.receiver
+				&& registry.get_aggregate(name.as_str()).is_some()
+			{
+				return true;
+			}
+			call.args.iter().any(|arg| expr_contains_aggregate(registry, arg))
+		}
+		LogicalExpr::Subquery(_) | LogicalExpr::Closure(_) => false,
+		LogicalExpr::Lookup {
+			base,
+			lookup,
+		} if crate::exec::ir::build::lookup::is_statement(base, lookup)
+			&& lookup.group.is_some() =>
+		{
+			expr_contains_aggregate(registry, base)
+		}
+		LogicalExpr::Literal(_)
+		| LogicalExpr::Param(_)
+		| LogicalExpr::Table(_)
+		| LogicalExpr::Mock(_)
+		| LogicalExpr::Constant(_)
+		| LogicalExpr::Field(_)
+		| LogicalExpr::Doc
+		| LogicalExpr::Current
+		| LogicalExpr::Break
+		| LogicalExpr::Continue
+		| LogicalExpr::Array(_)
+		| LogicalExpr::Set(_)
+		| LogicalExpr::Object(_)
+		| LogicalExpr::RecordId(_)
+		| LogicalExpr::Access {
+			..
+		}
+		| LogicalExpr::Flatten {
+			..
+		}
+		| LogicalExpr::First(_)
+		| LogicalExpr::Last(_)
+		| LogicalExpr::Each(_)
+		| LogicalExpr::RepeatRecurse(_)
+		| LogicalExpr::Index {
+			..
+		}
+		| LogicalExpr::Filter {
+			..
+		}
+		| LogicalExpr::Method {
+			..
+		}
+		| LogicalExpr::Destructure {
+			..
+		}
+		| LogicalExpr::Optional {
+			..
+		}
+		| LogicalExpr::Lookup {
+			..
+		}
+		| LogicalExpr::Recurse(_)
+		| LogicalExpr::Broadcast {
+			..
+		}
+		| LogicalExpr::SetField {
+			..
+		}
+		| LogicalExpr::Prefix {
+			..
+		}
+		| LogicalExpr::Postfix {
+			..
+		}
+		| LogicalExpr::Invoke {
+			..
+		}
+		| LogicalExpr::Binary {
+			..
+		}
+		| LogicalExpr::If(_)
+		| LogicalExpr::Throw(_) => {
+			let mut found = false;
+			expr.for_each_child(&mut |child| {
+				if !found {
+					found = expr_contains_aggregate(registry, child);
+				}
+			});
+			found
+		}
+	}
+}
+
 // ============================================================================
 // AggregateExtractor
 // ============================================================================
@@ -508,5 +725,75 @@ impl<'a> AggregateExtractor<'a> {
 			self.extract(child)?;
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::exec::ir::analysis::cx::builtin_registry;
+	use crate::expr::logical::lower_expr;
+
+	fn parse_expr(sql: &str) -> LogicalExpr {
+		lower_expr(crate::syn::expr(sql).expect("valid expression")).expect("lowers to logical")
+	}
+
+	fn select_field(expr_sql: &str, alias: Option<&str>) -> LogicalField {
+		LogicalField::user(parse_expr(expr_sql), alias.map(OutputPath::field))
+	}
+
+	#[test]
+	fn group_by_refuses_direct_and_compound_aggregate_aliases() {
+		let registry = builtin_registry();
+		let cases = [
+			(
+				vec![
+					select_field("math::mean(val)", Some("mean")),
+					select_field("count()", Some("num_items")),
+				],
+				vec![parse_expr("mean"), parse_expr("num_items")],
+				"Invalid query: GROUP BY cannot use the alias `mean` of an aggregate expression",
+			),
+			(
+				vec![select_field("count() + 1", Some("c"))],
+				vec![parse_expr("c")],
+				"Invalid query: GROUP BY cannot use the alias `c` of an aggregate expression",
+			),
+			(
+				vec![select_field("math::round(math::mean(val))", Some("m"))],
+				vec![parse_expr("m")],
+				"Invalid query: GROUP BY cannot use the alias `m` of an aggregate expression",
+			),
+			(
+				vec![select_field("array::distinct(array::group(val))", Some("g"))],
+				vec![parse_expr("g")],
+				"Invalid query: GROUP BY cannot use the alias `g` of an aggregate expression",
+			),
+		];
+
+		for (fields, group_by, expected) in cases {
+			let err = analyse_aggregation(registry, &LogicalFields::Select(fields), &group_by)
+				.expect_err("grouping by aggregate alias should be refused");
+			assert_eq!(err.to_string(), expected);
+		}
+	}
+
+	#[test]
+	fn group_by_allows_non_aggregate_computed_and_isolated_aliases() {
+		let registry = builtin_registry();
+		let fields = LogicalFields::Select(vec![
+			select_field("math::floor(val)", Some("bucket")),
+			select_field("array::map([vals], |$e| count($e))", Some("lens")),
+			select_field("(SELECT VALUE count() FROM other GROUP ALL)", Some("sub")),
+			select_field("count()", Some("n")),
+		]);
+		let group_by = vec![parse_expr("bucket"), parse_expr("lens"), parse_expr("sub")];
+
+		let analysis = analyse_aggregation(registry, &fields, &group_by)
+			.expect("non-aggregate aliases should be accepted in GROUP BY");
+		assert!(analysis.fields[0].info.is_none());
+		assert!(analysis.fields[1].info.is_none());
+		assert!(analysis.fields[2].info.is_none());
+		assert!(analysis.fields[3].info.is_some());
 	}
 }

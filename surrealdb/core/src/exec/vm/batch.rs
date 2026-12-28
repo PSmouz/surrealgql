@@ -31,13 +31,13 @@
 use std::collections::VecDeque;
 
 use super::services::{EngineServices, Services};
+#[cfg(test)]
+use crate::exec::operators::scan::common::approx_value_size;
 use crate::exec::operators::scan::common::{
-	DecodeFields, RECORD_PROBE_ROWS, ReadAhead, ReadAheadRecord, approx_value_size, next_batch_len,
-	probe_batch_len,
+	DecodeFields, RECORD_PROBE_ROWS, ReadAhead, ReadAheadRecord, next_batch_len, probe_batch_len,
 };
 use crate::exec::permission::PhysicalPermission;
 use crate::exec::{ExecutionContext, FlowResult};
-use crate::kvs::CachePolicy;
 use crate::val::{RecordId, Value};
 
 /// The number of records the next batch of a read may take.
@@ -48,12 +48,6 @@ pub(super) struct BatchSizer {
 }
 
 impl BatchSizer {
-	/// A sizer for a read under `ctx`, bounded by its `scan_batch_bytes` and
-	/// by `max_rows` rows per batch.
-	pub(super) fn new(ctx: &ExecutionContext, max_rows: usize) -> Self {
-		Self::with_budget(ctx.root().ctx.config.exec.scan_batch_bytes, max_rows)
-	}
-
 	/// A sizer bounded by `budget` bytes and `max_rows` rows per batch.
 	pub(super) fn with_budget(budget: usize, max_rows: usize) -> Self {
 		let max_rows = max_rows.max(1);
@@ -71,6 +65,7 @@ impl BatchSizer {
 
 	/// Size the next batch from `rows`, the records the last batch read. A
 	/// batch that read no record says nothing about their size.
+	#[cfg(test)]
 	pub(super) fn observe(&mut self, rows: &[Value]) {
 		let bytes = rows.iter().map(approx_value_size).sum();
 		self.observe_bytes(bytes, rows.len());
@@ -82,51 +77,17 @@ impl BatchSizer {
 	}
 }
 
-/// Read `rids` as one batch of `sizer`, and size its next batch from what
-/// came back.
-pub(super) async fn read_sized(
-	ctx: &ExecutionContext,
-	sizer: &mut BatchSizer,
-	rids: &[RecordId],
-	version: Option<u64>,
-	policy: CachePolicy,
-) -> FlowResult<Vec<Value>> {
-	#[cfg(test)]
-	BATCHES.with(|batches| batches.borrow_mut().push(rids.len()));
-	let rows = EngineServices::new(ctx).read_records(rids, version, policy).await?;
-	sizer.observe(&rows);
-	Ok(rows)
-}
-
-/// A queue of record ids read in batches sized to the byte budget.
+/// A queue of record ids read as stored bytes in chunks sized to the byte
+/// budget and decoded a byte budget at a time.
 pub(super) struct RecordReader {
 	pending: VecDeque<RecordId>,
 	sizer: BatchSizer,
 	version: Option<u64>,
-	policy: CachePolicy,
-	/// The records read as stored bytes and not yet decoded, for a reader of
-	/// stored records.
-	ahead: Option<ReadAhead>,
+	/// The records read as stored bytes and not yet decoded.
+	ahead: ReadAhead,
 }
 
 impl RecordReader {
-	/// A reader of records as of `version`, under `policy`, with batches of at
-	/// most `max_rows` records.
-	pub(super) fn new(
-		ctx: &ExecutionContext,
-		max_rows: usize,
-		version: Option<u64>,
-		policy: CachePolicy,
-	) -> Self {
-		Self {
-			pending: VecDeque::new(),
-			sizer: BatchSizer::new(ctx, max_rows),
-			version,
-			policy,
-			ahead: None,
-		}
-	}
-
 	/// A reader of records as of `version` that reads at most `max_rows`
 	/// records at once as their stored bytes and decodes them a byte budget
 	/// at a time: only the fields `decode` lists when it is given, whole
@@ -143,9 +104,18 @@ impl RecordReader {
 			pending: VecDeque::new(),
 			sizer: BatchSizer::with_budget(budget, max_rows),
 			version,
-			policy: CachePolicy::ReadOnly,
-			ahead: Some(ReadAhead::new(PhysicalPermission::Allow, false, decode, budget)),
+			ahead: ReadAhead::new(PhysicalPermission::Allow, false, decode, budget),
 		}
+	}
+
+	/// Judge each record's stored bytes by `filter` before decoding it
+	/// ([`ReadAhead::with_prefilter`]).
+	pub(super) fn with_prefilter(
+		mut self,
+		filter: Option<std::sync::Arc<crate::exec::pre_decode_filter::PreDecodeFilter>>,
+	) -> Self {
+		self.ahead = self.ahead.with_prefilter(filter);
+		self
 	}
 
 	/// The number of records the next read takes.
@@ -160,59 +130,53 @@ impl RecordReader {
 
 	/// Whether every queued id has been read and decoded.
 	pub(super) fn is_drained(&self) -> bool {
-		self.pending.is_empty() && self.ahead.as_ref().is_none_or(ReadAhead::is_empty)
+		self.pending.is_empty() && self.ahead.is_empty()
 	}
 
 	/// Read the next batch of queued ids: the records that exist, in queue
 	/// order. Empty when none of the batch exists, or the queue is drained.
 	pub(super) async fn next_rows(&mut self, ctx: &ExecutionContext) -> FlowResult<Vec<Value>> {
-		if let Some(ahead) = &mut self.ahead
-			&& !ahead.is_empty()
-		{
-			return decode_batch(ahead, ctx).await;
+		if !self.ahead.is_empty() {
+			return decode_batch(&mut self.ahead, ctx).await;
 		}
 		let take = self.sizer.len().min(self.pending.len());
 		if take == 0 {
 			return Ok(Vec::new());
 		}
 		let batch: Vec<RecordId> = self.pending.drain(..take).collect();
-		let Some(ahead) = &mut self.ahead else {
-			return read_sized(ctx, &mut self.sizer, &batch, self.version, self.policy).await;
-		};
+		#[cfg(test)]
+		STORED_BATCHES.with(|batches| batches.borrow_mut().push(batch.len()));
 		let (bytes, rows) =
-			EngineServices::new(ctx).read_stored(ahead, batch, self.version).await?;
+			EngineServices::new(ctx).read_stored(&mut self.ahead, batch, self.version).await?;
 		self.sizer.observe_bytes(bytes, rows);
-		decode_batch(ahead, ctx).await
+		decode_batch(&mut self.ahead, ctx).await
 	}
 
-	/// For a reader of stored records, read the next batch of queued ids and
-	/// hand on the records that exist undecoded, in queue order
-	/// ([`ReadAhead::take_records`]): the caller runs its rows on their stored
-	/// bytes. The batch is sized from the stored bytes of the batch before it,
-	/// and so holds about the byte budget in stored bytes. Empty when none of
-	/// the batch exists, or the queue is drained.
+	/// Read the next batch of queued ids and hand on the records that exist
+	/// undecoded, in queue order ([`ReadAhead::take_records`]): the caller runs
+	/// its rows on their stored bytes. The batch is sized from the stored bytes
+	/// of the batch before it, and so holds about the byte budget in stored
+	/// bytes. Empty when none of the batch exists, or the queue is drained.
 	pub(super) async fn next_stored(
 		&mut self,
 		ctx: &ExecutionContext,
 	) -> FlowResult<VecDeque<(RecordId, ReadAheadRecord)>> {
-		let Some(ahead) = &mut self.ahead else {
-			return Err(
-				anyhow::anyhow!("a reader of decoded records was asked for stored ones").into()
-			);
-		};
-		if ahead.is_empty() {
+		if self.ahead.is_empty() {
 			let take = self.sizer.len().min(self.pending.len());
 			if take == 0 {
 				return Ok(VecDeque::new());
 			}
 			let batch: Vec<RecordId> = self.pending.drain(..take).collect();
 			#[cfg(test)]
-			BATCHES.with(|batches| batches.borrow_mut().push(batch.len()));
+			{
+				STORED_BATCHES.with(|batches| batches.borrow_mut().push(batch.len()));
+				BATCHES.with(|batches| batches.borrow_mut().push(batch.len()));
+			}
 			let (bytes, rows) =
-				EngineServices::new(ctx).read_stored(ahead, batch, self.version).await?;
+				EngineServices::new(ctx).read_stored(&mut self.ahead, batch, self.version).await?;
 			self.sizer.observe_bytes(bytes, rows);
 		}
-		Ok(ahead.take_records())
+		Ok(self.ahead.take_records())
 	}
 }
 
@@ -226,11 +190,15 @@ async fn decode_batch(ahead: &mut ReadAhead, ctx: &ExecutionContext) -> FlowResu
 
 #[cfg(test)]
 thread_local! {
-	/// The size of each batch of records a read on this thread took, in
-	/// order, for tests that must know how a read was batched: the record ids
-	/// a batch asked for or, for a reader of stored records, the records a
-	/// batch decoded.
+	/// The size of each decoded batch (or undecoded stored hand-off) on this
+	/// thread, in order.
 	pub(super) static BATCHES: std::cell::RefCell<Vec<usize>> =
+		const { std::cell::RefCell::new(Vec::new()) };
+
+	/// The number of record ids each stored read chunk on this thread asked
+	/// storage for, in order, for tests verifying adaptive `next_batch_len`
+	/// sizing from stored bytes and rows.
+	pub(super) static STORED_BATCHES: std::cell::RefCell<Vec<usize>> =
 		const { std::cell::RefCell::new(Vec::new()) };
 }
 

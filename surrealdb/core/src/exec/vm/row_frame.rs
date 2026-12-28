@@ -515,6 +515,7 @@ impl RowFrame {
 				id_text,
 				json: (*format == RowFormat::Json).then_some(text),
 				v2: *format == RowFormat::Cbor2,
+				validated: false,
 			};
 			let record = StoredRecord::parse(value)?;
 			if let Some(record) = &record
@@ -534,6 +535,9 @@ impl RowFrame {
 				&& let Ok(Some(document)) = record.admit_document(layouts)
 				&& let Some(object) = document.value()?.as_object()?.map(ObjectRef::validated)
 			{
+				// `admit_document` answers a document `validate` accepted or one the layouts vouch
+				// for.
+				stored.validated = true;
 				return stored.stored_object(object, Some(key), 1);
 			}
 			if let Some(data) = crate::exec::object_extract::rev2_record_data_bytes(value)
@@ -658,6 +662,7 @@ impl RowFrame {
 				id_text,
 				json: None,
 				v2: true,
+				validated: false,
 			};
 			super::row_shaped::write_document(&shape, key, object, &mut stored)?;
 			return shaped.note(&shape);
@@ -1135,6 +1140,11 @@ pub(super) struct Stored<'b, 'o> {
 	/// for CBOR.
 	pub(super) json: Option<&'o mut String>,
 	pub(super) v2: bool,
+	/// Whether the document being transcoded is one [`StoredRecord::admit_document`] admitted:
+	/// accepted by [`validate`](surrealdb_expr::val::stored::validate), or of a generation its
+	/// table's layouts vouch for. Every object such a document holds has keys that ascend and
+	/// are UTF-8, so a nested object is read without checking them again.
+	pub(super) validated: bool,
 }
 
 /// The payload of a rev-2 `Value` wire of variant `want`, past its rev, tag
@@ -1568,7 +1578,11 @@ impl<'b> Stored<'b, '_> {
 				return Ok(());
 			}
 			Kind::Object => {
-				if let Some(object) = value.as_ordered_object()? {
+				let object = match self.validated {
+					true => value.as_object()?.map(ObjectRef::validated),
+					false => value.as_ordered_object()?,
+				};
+				if let Some(object) = object {
 					return self.stored_object(object, None, depth);
 				}
 			}
@@ -1807,6 +1821,7 @@ impl Stored<'_, '_> {
 				id_text: &mut *self.id_text,
 				json: self.json.as_deref_mut(),
 				v2: self.v2,
+				validated: false,
 			},
 			key,
 			table,
@@ -2370,6 +2385,76 @@ mod tests {
 		let broken = [crate::catalog::StoredRecord::MARKER, 0x80, 0x00];
 		assert!(frame.push_stored(&key, &broken, None).is_err());
 		assert_eq!(frame.len(), 1, "the failed row is not kept");
+	}
+
+	/// A document of a generation the table's layouts vouch for is admitted without a second walk;
+	/// the frame it writes is the one written for the same bytes given no layouts, keyed or not.
+	#[test]
+	fn a_vouched_document_transcodes_as_one_given_no_layouts() {
+		use std::sync::Arc;
+
+		use crate::catalog::{
+			DatabaseId, Generation, GenerationLayout, GenerationRing, LayoutDescriptor,
+			NamespaceId, RecordFormat, TableLayouts, VERIFIED_EPOCH, encode_record_with,
+		};
+		use crate::key::KVKey as _;
+		use crate::val::TableName;
+
+		let table = TableName::new("t");
+		let generation = Generation::FIRST;
+		let descriptor = Arc::new(LayoutDescriptor {
+			verified: Some(VERIFIED_EPOCH),
+			..LayoutDescriptor::document(table.clone())
+		});
+		let ring = GenerationRing::new(generation, generation, None).expect("ring");
+		let layouts = TableLayouts::new(
+			NamespaceId(1),
+			DatabaseId(2),
+			table,
+			ring,
+			vec![(generation, GenerationLayout::Readable(descriptor))],
+			0,
+		)
+		.expect("layouts");
+		assert!(layouts.vouches_for(generation.stamp()), "the layouts vouch for the generation");
+
+		let rid = crate::val::RecordId {
+			table: "t".into(),
+			key: RecordIdKey::Number(7),
+		};
+		let key = crate::key::schema::RecordKey::new(
+			NamespaceId(1),
+			DatabaseId(2),
+			std::borrow::Cow::Borrowed(&rid.table),
+			std::borrow::Cow::Borrowed(&rid.key),
+		)
+		.encode_key()
+		.expect("encodes");
+		let format = RecordFormat::Document {
+			generation: Some(generation),
+		};
+		let mut data = val("{ a: 1, b: [1, 2, { c: 'x' }], d: { e: true } }");
+		if let Value::Object(object) = &mut data {
+			object.insert("id".to_owned(), Value::RecordId(rid.clone()));
+		}
+		let keyed =
+			encode_record_with(format, Some(&layouts), None, &data, Some(&rid)).expect("encodes");
+		let unkeyed =
+			encode_record_with(format, Some(&layouts), None, &data, None).expect("encodes");
+		for (name, value) in [("keyed", &keyed), ("unkeyed", &unkeyed)] {
+			for row_format in [RowFormat::Cbor, RowFormat::Json] {
+				let mut with = RowFrame::with_format(row_format);
+				with.push_stored(&key, value, Some(&layouts)).expect("transcodes");
+				let mut without = RowFrame::with_format(row_format);
+				without.push_stored(&key, value, None).expect("transcodes");
+				assert_eq!(with.row(0), without.row(0), "{name} {row_format:?}");
+				assert_eq!(
+					String::from_utf8_lossy(with.row(0)),
+					String::from_utf8_lossy(&expected_in(row_format, &data)),
+					"{name} {row_format:?}: the row is the record's"
+				);
+			}
+		}
 	}
 
 	/// A packed row with an `F32` column holding a NaN, signaling or quiet, is transcoded without

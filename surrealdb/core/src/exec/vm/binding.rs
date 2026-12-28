@@ -35,6 +35,7 @@ use surrealdb_strand::TableName;
 use super::host::{Ended, eval_on_row};
 use super::interp::{PooledState, State};
 use super::program::HostScalar;
+use super::write::sealed;
 use crate::exec::operators::graph::distinct_edges::row_has_distinct_edges;
 use crate::exec::operators::graph::endpoint::bind_endpoints;
 use crate::exec::operators::graph::expand::{
@@ -43,7 +44,10 @@ use crate::exec::operators::graph::expand::{
 use crate::exec::operators::graph::path_expand::{
 	PathCaches, PathFlush, PathMode, PathParams, expand_paths,
 };
-use crate::exec::operators::graph::shortest_path_expand::{ShortestSelector, expand_shortest};
+use crate::exec::operators::graph::shortest_path_expand::{
+	ShortestSelector, expand_cheapest, expand_shortest,
+};
+use crate::exec::operators::graph::walk::HopCost;
 use crate::exec::operators::join::hash_join::{
 	BuildTable, emit, join_key, merge_rows, null_filled,
 };
@@ -87,9 +91,11 @@ pub(crate) struct EndpointStep {
 }
 
 /// A quantified expansion off the node bound at `source`: every path the
-/// pattern admits, or the ones a shortest-path selector keeps.
+/// pattern admits, or the ones a shortest-path selector keeps. `P` is how the
+/// hop cost is held: a logical expression in a plan, a host scalar in a
+/// program.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PathStep {
+pub(crate) struct PathStep<P> {
 	pub(crate) source: String,
 	pub(crate) direction: ExpandDir,
 	/// The edge tables traversed; none means every edge table.
@@ -105,6 +111,11 @@ pub(crate) struct PathStep {
 	pub(crate) mode: PathMode,
 	/// `None` enumerates every path.
 	pub(crate) selector: Option<ShortestSelector>,
+	/// The cost of one hop, evaluated over a row binding `group_binding` to the
+	/// hop's edge. With one, the selector ranks paths by the total cost of
+	/// their hops rather than by hop count. Boxed, so a path step is no larger
+	/// than the steps beside it.
+	pub(crate) cost: Option<Box<P>>,
 	/// Whether the pattern was anchored on its far node, so the paths are
 	/// reversed to read in the order the pattern is written.
 	pub(crate) reversed: bool,
@@ -168,7 +179,7 @@ pub(crate) enum BindingStep<P, B> {
 	/// The first of each distinct row.
 	Distinct,
 	Join(JoinStep<B, P>),
-	Path(PathStep),
+	Path(PathStep<P>),
 	/// A write stage, which keeps its rows until the pipeline above has
 	/// finished.
 	Mutate(MutationStep<P>),
@@ -197,6 +208,7 @@ impl<P, B> BindingStep<P, B> {
 			} => "DistinctEdges",
 			Self::Distinct => "Distinct",
 			Self::Join(_) => "HashJoin",
+			Self::Path(step) if step.cost.is_some() => "CheapestPathExpand",
 			Self::Path(step) if step.selector.is_some() => "ShortestPathExpand",
 			Self::Path(_) => "PathExpand",
 			Self::Mutate(MutationStep::Update {
@@ -244,6 +256,8 @@ pub(super) enum StepRun {
 	Path {
 		params: PathParams,
 		caches: PathCaches,
+		/// The state the hop cost of a weighted search is evaluated over.
+		eval: Option<PooledState>,
 	},
 	/// A write stage's rows, kept until the pipeline above has finished.
 	Buffer {
@@ -308,6 +322,7 @@ impl StepRun {
 					path_row_limit: exec.gql_max_path_rows,
 				},
 				caches: PathCaches::new(),
+				eval: None,
 			}),
 			BindingStep::Mutate(_) => Some(Self::Buffer {
 				rows: Vec::new(),
@@ -459,6 +474,9 @@ pub(super) async fn run_step(
 	stepped
 }
 
+/// Run step `step` over `row`, as [`run_step`] does. The path expansion and the
+/// generic step run behind [`sealed`], as does each kind of generic step, so a
+/// query compiles only the kinds of step it runs.
 async fn step_chunks(
 	program: &super::program::Program,
 	step: &ProgramStep,
@@ -474,29 +492,13 @@ async fn step_chunks(
 			Some(StepRun::Path {
 				params,
 				caches,
+				eval,
 			}),
 		) => {
-			let mut out = Vec::with_capacity(params.scan_batch_size);
-			let more = {
-				let mut flush = SinkFlush {
-					sink: &mut *sink,
-					state: &mut *state,
-				};
-				match step.selector {
-					None => expand_paths(ctx, params, caches, &row, &mut out, &mut flush).await?,
-					Some(selector) => {
-						expand_shortest(ctx, params, selector, caches, &row, &mut out, &mut flush)
-							.await?
-					}
-				}
-			};
-			if !more {
-				return Ok(Stepped::Delivered(Ended::Stop));
-			}
-			if out.is_empty() {
-				return Ok(Stepped::Delivered(Ended::Next));
-			}
-			Ok(Stepped::Delivered(sink.rows(out, state).await?))
+			sealed(|| {
+				expand_path_step(program, step, (params, caches, eval), row, state, ctx, sink)
+			})
+			.await
 		}
 		(
 			BindingStep::Mutate(_),
@@ -509,8 +511,58 @@ async fn step_chunks(
 			Ok(Stepped::Rows(Vec::new()))
 		}
 		(BindingStep::Drain, _) => Ok(Stepped::Rows(Vec::new())),
-		(step, run) => Ok(Stepped::Rows(step_rows(program, step, run, row, state, ctx).await?)),
+		(step, run) => {
+			Ok(Stepped::Rows(sealed(|| step_rows(program, step, run, row, state, ctx)).await?))
+		}
 	}
+}
+
+/// Expand the paths from `row` for a path step, handing them to `sink` in
+/// batches of the step's scan size.
+async fn expand_path_step(
+	program: &super::program::Program,
+	step: &PathStep<HostScalar>,
+	run: (&mut PathParams, &mut PathCaches, &mut Option<PooledState>),
+	row: Value,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	sink: &mut dyn StepSink,
+) -> FlowResult<Stepped> {
+	let (params, caches, eval) = run;
+	let mut out = Vec::with_capacity(params.scan_batch_size);
+	let more = {
+		let mut flush = SinkFlush {
+			sink: &mut *sink,
+			state: &mut *state,
+		};
+		match (step.selector, &step.cost) {
+			(None, _) => expand_paths(ctx, params, caches, &row, &mut out, &mut flush).await?,
+			(Some(selector), None) => {
+				expand_shortest(ctx, params, selector, caches, &row, &mut out, &mut flush).await?
+			}
+			(Some(selector), Some(scalar)) => {
+				let mut cost = HostHopCost {
+					eval: HostEval {
+						program,
+						ctx,
+						state: eval,
+					},
+					scalar,
+				};
+				expand_cheapest(
+					ctx, params, selector, &mut cost, caches, &row, &mut out, &mut flush,
+				)
+				.await?
+			}
+		}
+	};
+	if !more {
+		return Ok(Stepped::Delivered(Ended::Stop));
+	}
+	if out.is_empty() {
+		return Ok(Stepped::Delivered(Ended::Next));
+	}
+	Ok(Stepped::Delivered(sink.rows(out, state).await?))
 }
 
 /// Runs the write groups of a write stage's program, each in the step's own
@@ -534,6 +586,19 @@ impl RunWrite for GroupWrites<'_> {
 			ran?;
 			Ok(rows)
 		})
+	}
+}
+
+/// Answers the hop cost of a weighted path search with a host scalar, over a
+/// state kept for the run of the step.
+struct HostHopCost<'a> {
+	eval: HostEval<'a>,
+	scalar: &'a HostScalar,
+}
+
+impl HopCost for HostHopCost<'_> {
+	fn cost<'a>(&'a mut self, hop: &'a Value) -> crate::exec::BoxFut<'a, FlowResult<Value>> {
+		self.eval.eval(self.scalar, hop)
 	}
 }
 
@@ -749,7 +814,10 @@ async fn step_rows(
 				state: judge,
 			};
 			let mut out = Vec::new();
-			expand_input_row(ctx, params, &step.source, caches, &mut judge, &row, &mut out).await?;
+			sealed(|| {
+				expand_input_row(ctx, params, &step.source, caches, &mut judge, &row, &mut out)
+			})
+			.await?;
 			Ok(out)
 		}
 		(
@@ -767,15 +835,17 @@ async fn step_rows(
 				return Ok(Vec::new());
 			}
 			let rows = std::mem::take(pending);
-			bind_endpoints(
-				ctx,
-				cache,
-				&step.edge,
-				step.field,
-				&step.name,
-				step.label.as_ref(),
-				&rows,
-			)
+			sealed(|| {
+				bind_endpoints(
+					ctx,
+					cache,
+					&step.edge,
+					step.field,
+					&step.name,
+					step.label.as_ref(),
+					&rows,
+				)
+			})
 			.await
 		}
 		(
@@ -789,7 +859,7 @@ async fn step_rows(
 			Vec::new()
 		}),
 		(BindingStep::Distinct, Some(StepRun::Distinct(distinct))) => {
-			Ok(distinct.take(row, ctx).await?.into_iter().collect())
+			Ok(sealed(|| distinct.take(row, ctx)).await?.into_iter().collect())
 		}
 		(
 			BindingStep::Join(step),
@@ -798,7 +868,7 @@ async fn step_rows(
 				emitted,
 				judge,
 			}),
-		) => join_row(program, step, table, emitted, judge, row, state, ctx).await,
+		) => sealed(|| join_row(program, step, table, emitted, judge, row, state, ctx)).await,
 		_ => Err(ControlFlow::Err(anyhow::anyhow!("a binding step run of another kind"))),
 	}
 }
@@ -918,7 +988,7 @@ async fn join_row(
 	let exec = &ctx.root().ctx.config.exec;
 	let max_output_rows = exec.gql_max_output_rows;
 	if table.is_none() {
-		*table = Some(build_table(step, state, ctx).await?);
+		*table = Some(sealed(|| build_table(step, state, ctx)).await?);
 	}
 	let mut residual = HostJudge {
 		program,

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use surrealdb_rpc::{EncodedRows, QueryStreamItem, RowFormat};
 
-use super::host::{INDEX_DECODES, INDEX_IN_PLACE};
+use super::host::{INDEX_DECODES, INDEX_IN_PLACE, PREFILTER_REJECTS};
 use crate::catalog::StoredRecord;
 use crate::dbs::Session;
 use crate::exec::operators::test_util::TestDb;
@@ -83,10 +83,15 @@ const IN_PLACE: &[&str] = &[
 	"SELECT * FROM p WHERE a = 4",
 	"SELECT * FROM p WHERE a >= 3 AND a < 6",
 	"SELECT * FROM p WHERE a = 4 LIMIT 3",
+	"SELECT * FROM d WHERE n = 3 OR n = 5",
+	"SELECT * FROM p WHERE a = 4 OR a = 6",
+	"SELECT * FROM p WHERE a = 4 OR a = 6 LIMIT 5",
+	"SELECT * FROM p WHERE a = 4 OR a = 6 START 3 LIMIT 5",
 ];
 
 /// Statements over an index answered the same whichever way their records are read.
 const OTHERS: &[&str] = &[
+	"SELECT * FROM p WHERE a = 4 OR a >= 3",
 	"SELECT * FROM d WHERE n = 3 AND public = true",
 	"SELECT n, nested.a FROM d WHERE n = 3",
 	"SELECT *, n * 2 AS twice FROM d WHERE n = 3",
@@ -339,4 +344,227 @@ async fn an_index_read_in_place_yields_as_it_spends_its_fuel() {
 	// record spends a unit at least, so no more than four run before the run yields.
 	let longest = checked.chunk_by(|a, b| a == b).map(<[usize]>::len).max().unwrap_or(0);
 	assert!(longest <= 4, "{sql}: {longest} rows ran between yield points: {checked:?}");
+}
+
+const FILTERED: &str = "
+	DEFINE TABLE r SCHEMAFULL PERMISSIONS FULL;
+	DEFINE FIELD a ON r TYPE int;
+	DEFINE FIELD b ON r TYPE int;
+	DEFINE FIELD s ON r TYPE option<string>;
+	DEFINE INDEX r_a ON r FIELDS a;
+	FOR $i IN 1..=300 {
+		CREATE type::record('r', $i) CONTENT {
+			a: $i % 5, b: $i % 7, s: IF $i % 3 = 0 THEN NONE ELSE 'v' END,
+		};
+	};
+	DEFINE TABLE m SCHEMALESS PERMISSIONS FULL;
+	DEFINE INDEX m_a ON m FIELDS a;
+	FOR $i IN 1..=300 {
+		CREATE type::record('m', $i) CONTENT { a: $i % 5, b: $i % 7, c: { d: $i % 3 } };
+	};
+";
+
+/// Statements whose residual `WHERE` over an index the pre-decode filter judges from the stored
+/// bytes of each record the index lists.
+const PREFILTERED: &[&str] = &[
+	"SELECT * FROM r WHERE a = 2 AND b = 3",
+	"SELECT * FROM r WHERE a = 2 AND (b = 3 OR b = 5)",
+	"SELECT * FROM r WHERE a = 2 AND !(b = 3) AND s = 'v'",
+	"SELECT * FROM r WHERE a >= 1 AND a <= 3 AND b = 6",
+	"SELECT * FROM r WHERE a = 2 AND b = 3 LIMIT 3",
+	"SELECT * FROM r WHERE (a = 2 OR a = 4) AND b = 3",
+	"SELECT a, b FROM r WHERE a = 2 AND b = 3",
+	"SELECT * FROM m WHERE a = 2 AND b = 3",
+	"SELECT * FROM m WHERE a = 2 AND c.d = 1",
+	"SELECT * FROM m WHERE (a = 2 OR a = 4) AND c.d = 1",
+];
+
+#[tokio::test]
+async fn an_index_read_judges_its_residual_where_before_decoding() {
+	let db = TestDb::new_with_auth(FILTERED).await;
+	let mut judged = 0;
+	for sql in PREFILTERED {
+		for decode in [false, true] {
+			let before = PREFILTER_REJECTS.with(std::cell::Cell::get);
+			let indexed = stream(&db, &owner(), sql, RowFormat::Json, decode).await;
+			judged += PREFILTER_REJECTS.with(std::cell::Cell::get) - before;
+			// The table read with no index, whose rows the filter never judges before the
+			// authoritative evaluator does, answers the same rows, whichever order they come in.
+			let scanned = sql.replacen(" WHERE ", " WITH NOINDEX WHERE ", 1);
+			let scanned = stream(&db, &owner(), &scanned, RowFormat::Json, decode).await;
+			let mut left = indexed[0].rows.clone();
+			let mut right = scanned[0].rows.clone();
+			left.sort();
+			right.sort();
+			assert!(!left.is_empty(), "{sql}: answers rows");
+			assert_eq!(left, right, "{sql} (decoding: {decode}): the rows the evaluator keeps");
+		}
+		assert_same(&db, &owner(), sql).await;
+	}
+	assert!(judged > 0, "the filter refused records from their stored bytes");
+}
+
+#[tokio::test]
+async fn an_index_read_judges_each_record_it_lists_in_both_ways_of_reading() {
+	let db = TestDb::new_with_auth(FILTERED).await;
+	for decode in [false, true] {
+		let before = PREFILTER_REJECTS.with(std::cell::Cell::get);
+		stream(&db, &owner(), "SELECT * FROM r WHERE a = 2 AND b = 3", RowFormat::Json, decode)
+			.await;
+		let refused = PREFILTER_REJECTS.with(std::cell::Cell::get) - before;
+		// 60 records have `a = 2`, and all but the ones with `b = 3` are refused.
+		assert!(refused >= 50, "decoding: {decode}: {refused} records refused");
+	}
+}
+
+/// A table whose rows a migration step brings through, and a table whose rows alternate between
+/// two layouts so that a batch of an index read crosses the generations it admits.
+const MIGRATED: &str = "
+	DEFINE TABLE g SCHEMAFULL PERMISSIONS FULL;
+	DEFINE FIELD price ON g TYPE string;
+	DEFINE FIELD k ON g TYPE int;
+	DEFINE INDEX g_k ON g FIELDS k;
+	FOR $i IN 1..=300 { CREATE type::record('g', $i) CONTENT { price: <string> ($i % 9), k: $i % 4 }; };
+	ALTER FIELD price ON g TYPE int MIGRATE EXISTING ROWS AS price_to_int USING <int>$value FALLBACK 0;
+	FOR $i IN 301..=600 { CREATE type::record('g', $i) CONTENT { price: $i % 9, k: $i % 4 }; };
+	DEFINE TABLE w SCHEMAFULL PERMISSIONS FULL;
+	DEFINE FIELD a ON w TYPE int;
+	DEFINE FIELD b ON w TYPE int;
+	DEFINE INDEX w_a ON w FIELDS a;
+	FOR $i IN 0..600 { CREATE type::record('w', $i * 2) SET a = $i % 3, b = $i % 5; };
+	DEFINE FIELD c ON w TYPE option<int>;
+	FOR $i IN 0..600 { CREATE type::record('w', $i * 2 + 1) SET a = $i % 3, b = $i % 5, c = $i; };
+";
+
+const MIGRATED_SELECTS: &[&str] = &[
+	"SELECT * FROM g WHERE k = 1 AND price = 4",
+	"SELECT * FROM g WHERE k = 2 AND price != 4",
+	"SELECT * FROM g WHERE k = 3 AND price >= 5",
+	"SELECT * FROM w WHERE a = 1 AND b = 3",
+	"SELECT * FROM w WHERE a = 2 AND b = 4 AND c > 100",
+	"SELECT * FROM w WHERE a = 0 AND (b = 1 OR b = 2) LIMIT 40",
+];
+
+#[tokio::test]
+async fn an_index_read_answers_the_same_over_rows_behind_a_migration_or_of_mixed_layouts() {
+	let db = TestDb::new_with_auth(MIGRATED).await;
+	for sql in MIGRATED_SELECTS {
+		for decode in [false, true] {
+			let indexed = stream(&db, &owner(), sql, RowFormat::Json, decode).await;
+			let scanned = sql.replacen(" WHERE ", " WITH NOINDEX WHERE ", 1);
+			let scanned = stream(&db, &owner(), &scanned, RowFormat::Json, decode).await;
+			let mut left = indexed[0].rows.clone();
+			let mut right = scanned[0].rows.clone();
+			if !sql.contains("LIMIT") {
+				left.sort();
+				right.sort();
+				assert_eq!(left, right, "{sql} (decoding: {decode}): the rows the evaluator keeps");
+			}
+			assert!(!left.is_empty(), "{sql}: answers rows");
+		}
+		assert_same(&db, &owner(), sql).await;
+	}
+}
+
+/// A full-text scan whose rows read more of each record than its id runs its records on their
+/// stored bytes, as an index read does, and answers byte for byte as reading them decoded: over a
+/// schemaless table and a schemafull, packed one, under paging, projections, a residual filter and
+/// a table permission.
+#[tokio::test]
+async fn a_full_text_scan_read_in_place_answers_as_its_records_decoded() {
+	let db = TestDb::new_with_auth(
+		"
+		DEFINE ACCESS user ON DATABASE TYPE RECORD;
+		DEFINE TABLE user SCHEMALESS PERMISSIONS FULL;
+		CREATE user:alice CONTENT { name: 'Alice' };
+		DEFINE ANALYZER simple TOKENIZERS blank FILTERS lowercase;
+		DEFINE TABLE t SCHEMALESS PERMISSIONS FOR select WHERE owner = $auth OR public = true;
+		DEFINE INDEX t_body ON t FIELDS body FULLTEXT ANALYZER simple BM25;
+		FOR $i IN 1..=200 {
+			CREATE type::record('t', $i) CONTENT {
+				body: IF $i % 3 = 0 THEN 'hello world' ELSE 'goodbye world' END,
+				n: $i % 7,
+				owner: IF $i % 2 = 0 THEN user:alice ELSE NONE END,
+				public: $i % 5 = 0,
+				nested: { a: [$i, 'x \"q\"', { b: $i * 1.5 }] },
+				maybe: IF $i % 4 = 0 THEN NONE ELSE NULL END,
+			};
+		};
+		DEFINE TABLE s SCHEMAFULL PERMISSIONS FULL;
+		DEFINE FIELD body ON s TYPE string;
+		DEFINE FIELD a ON s TYPE int;
+		DEFINE FIELD tags ON s TYPE array<string>;
+		DEFINE INDEX s_body ON s FIELDS body FULLTEXT ANALYZER simple BM25;
+		FOR $i IN 1..=150 {
+			CREATE type::record('s', $i) CONTENT {
+				body: IF $i % 2 = 0 THEN 'hello there' ELSE 'nothing here' END,
+				a: $i % 11, tags: ['x', <string> $i],
+			};
+		};
+		",
+	)
+	.await;
+	let queries = [
+		"SELECT * FROM t WHERE body @@ 'hello'",
+		"SELECT * FROM t WHERE body @@ 'hello' LIMIT 5",
+		"SELECT * FROM t WHERE body @@ 'hello' LIMIT 5 START 7",
+		"SELECT body, n, nested FROM t WHERE body @@ 'world' LIMIT 20",
+		"SELECT * FROM t WHERE body @@ 'hello' AND n > 2",
+		"SELECT * FROM t WHERE body @@ 'hello' OR body @@ 'goodbye'",
+		"SELECT * FROM s WHERE body @@ 'hello'",
+		"SELECT a, tags FROM s WHERE body @@ 'hello' LIMIT 10",
+		"SELECT id, search::score(1) AS sc FROM t WHERE body @1@ 'hello'",
+		"SELECT *, search::highlight('<b>', '</b>', 1) AS h FROM t WHERE body @1@ 'hello' LIMIT 3",
+	];
+	let mut placed = 0;
+	for session in [owner(), user("alice"), user("bob")] {
+		for sql in queries {
+			let (in_place, rows) = assert_same(&db, &session, sql).await;
+			assert!(rows > 0, "{sql} answers rows");
+			placed += in_place;
+		}
+	}
+	assert!(placed > 0, "some full-text scans run their records in place");
+	// The plain scan of the schemaless table, as its owner, runs in place.
+	let (in_place, _) = assert_same(&db, &owner(), "SELECT * FROM t WHERE body @@ 'hello'").await;
+	assert!(in_place > 0, "a full-text scan of whole records runs in place");
+}
+
+/// A full-text scan under `VERSION`, on a store that keeps versions, reads its records at the
+/// stamp and decodes each, migrated as of the stamp, rather than running it in place.
+#[cfg(feature = "kv-surrealkv")]
+#[tokio::test]
+async fn a_full_text_scan_under_a_version_decodes_its_records() {
+	let dir = temp_dir::TempDir::new().expect("a directory");
+	let path = format!("surrealkv://{}?versioned=true&retention=1h", dir.path().display());
+	let ds = crate::kvs::Datastore::builder()
+		.without_maintenance_tasks()
+		.with_capabilities(crate::dbs::Capabilities::all())
+		.build_with_path(&path)
+		.await
+		.expect("a versioned SurrealKV datastore");
+	ds.execute("DEFINE NAMESPACE test; USE NS test; DEFINE DATABASE test", &owner(), None)
+		.await
+		.expect("defines the database");
+	let db = TestDb::over(ds);
+	db.run(
+		"
+		DEFINE ANALYZER simple TOKENIZERS blank FILTERS lowercase;
+		DEFINE TABLE t SCHEMALESS PERMISSIONS FULL;
+		DEFINE INDEX t_body ON t FIELDS body FULLTEXT ANALYZER simple BM25;
+		FOR $i IN 1..=50 {
+			CREATE type::record('t', $i) CONTENT {
+				body: IF $i % 3 = 0 THEN 'hello world' ELSE 'goodbye world' END, n: $i,
+			};
+		};
+		",
+	)
+	.await;
+	let sql = "LET $at = time::now(); SELECT * FROM t WHERE body @@ 'hello' VERSION $at";
+	let (in_place, rows) = assert_same(&db, &owner(), sql).await;
+	assert!(rows > 0, "a read under VERSION answers the records at the stamp");
+	assert_eq!(in_place, 0, "a read under VERSION decodes its records");
+	// The same scan at the current version runs in place.
+	let (in_place, _) = assert_same(&db, &owner(), "SELECT * FROM t WHERE body @@ 'hello'").await;
+	assert!(in_place > 0, "a full-text scan at the current version runs in place");
 }

@@ -30,7 +30,10 @@ impl EnumAttributes {
 		for attr in attrs {
 			if attr.path().is_ident("surreal") {
 				attr.parse_nested_meta(|meta| {
-					if meta.path.is_ident("untagged") {
+					if meta.path.is_ident("crate") {
+						let value = meta.value()?;
+						let _: LitStr = value.parse()?;
+					} else if meta.path.is_ident("untagged") {
 						enum_attrs.untagged = true;
 					} else if meta.path.is_ident("tag") {
 						if let Ok(value) = meta.value()

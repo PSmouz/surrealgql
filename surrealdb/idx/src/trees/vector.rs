@@ -26,6 +26,7 @@ use super::kernels;
 use crate::Error as IdxError;
 use crate::catalog::{Distance, VectorType};
 use crate::expr::Error;
+use crate::quant::BinaryCode;
 use crate::val::{Number, Value};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +60,22 @@ impl From<&Vector> for SerializedVector {
 			Vector::I16(v) => Self::I16(v.to_vec()),
 			Vector::I8(v) => Self::I8(v.to_vec()),
 			Vector::U8(v) => Self::U8(v.to_vec()),
+		}
+	}
+}
+
+impl Vector {
+	/// The vector's sign-bit code: bit `i` is set when component `i` is strictly positive.
+	pub(crate) fn binary_code(&self) -> BinaryCode {
+		match self {
+			Self::F64(v) => BinaryCode::from_signs(v.len(), |i| v[i] > 0.0),
+			Self::F16(v) => BinaryCode::from_signs(v.len(), |i| v[i].to_f32() > 0.0),
+			Self::F32(v) => BinaryCode::from_signs(v.len(), |i| v[i] > 0.0),
+			Self::I64(v) => BinaryCode::from_signs(v.len(), |i| v[i] > 0),
+			Self::I32(v) => BinaryCode::from_signs(v.len(), |i| v[i] > 0),
+			Self::I16(v) => BinaryCode::from_signs(v.len(), |i| v[i] > 0),
+			Self::I8(v) => BinaryCode::from_signs(v.len(), |i| v[i] > 0),
+			Self::U8(v) => BinaryCode::from_signs(v.len(), |i| v[i] > 0),
 		}
 	}
 }
@@ -223,6 +240,14 @@ where
 #[cfg(diskann)]
 pub(crate) const NARROW_INT_KERNEL_MAX_DIM: usize = i32::MAX as usize / 65_025;
 
+/// 2^-511, the square root of `f64::MIN_POSITIVE`: the smallest norm of an F64
+/// vector whose sum of squares is a normal `f64`.
+const F64_MIN_NORMAL_NORM: f64 = f64::from_bits(512 << 52);
+
+/// 2^-63, the square root of `f32::MIN_POSITIVE`: the smallest norm of an F32 or
+/// F16 vector whose sum of squares is a normal `f32`.
+const F32_MIN_NORMAL_NORM: f64 = f64::from_bits(960 << 52);
+
 impl Vector {
 	#[inline]
 	fn dot_product<T>(a: &Array1<T>, b: &Array1<T>) -> f64
@@ -284,15 +309,18 @@ impl Vector {
 	/// Dot product of two vectors, returned as `f64`.
 	///
 	/// The per-type primitives mirror those used by [`Self::cosine_distance`]:
-	/// the f64 arm uses ndarray's `dot`, the f32 arm the SIMD kernel
-	/// ([`kernels::dot_f32`]), and the remaining types the generic scalar
+	/// the f64, f32 and f16 arms use the kernels ([`kernels::dot_f64`],
+	/// [`kernels::dot_f32`], [`kernels::dot_f16`]), and the remaining types the generic scalar
 	/// [`Self::dot_product`]. [`Self::l2_norm`] uses the same primitive per
 	/// type, which is what makes a cached-norm cosine bit-for-bit equal to the
 	/// direct computation. Returns `NaN` on an element-type mismatch, which
 	/// cannot occur within a single index (both operands share its vector type).
 	pub(super) fn dot(&self, other: &Self) -> f64 {
 		match (self, other) {
-			(Self::F64(a), Self::F64(b)) => a.dot(b),
+			(Self::F64(a), Self::F64(b)) => match (a.as_slice(), b.as_slice()) {
+				(Some(s), Some(t)) if s.len() == t.len() => kernels::dot_f64(s, t),
+				_ => a.dot(b),
+			},
 			(Self::F32(a), Self::F32(b)) => {
 				let dot = match (a.as_slice(), b.as_slice()) {
 					(Some(a), Some(b)) if a.len() == b.len() => kernels::dot_f32(a, b),
@@ -306,7 +334,13 @@ impl Vector {
 					Self::dot_product(a, b)
 				}
 			}
-			(Self::F16(a), Self::F16(b)) => Self::dot_product(a, b),
+			// `f16` components are at most 65504 in magnitude, so their
+			// products cannot overflow an `f32` accumulator at any length an
+			// index holds.
+			(Self::F16(a), Self::F16(b)) => match (a.as_slice(), b.as_slice()) {
+				(Some(a), Some(b)) if a.len() == b.len() => kernels::dot_f16(a, b) as f64,
+				_ => Self::dot_product(a, b),
+			},
 			(Self::I64(a), Self::I64(b)) => Self::dot_product(a, b),
 			(Self::I32(a), Self::I32(b)) => Self::dot_product(a, b),
 			(Self::I16(a), Self::I16(b)) => Self::dot_product(a, b),
@@ -322,9 +356,8 @@ impl Vector {
 	/// Accumulated in `i32` and converted to `f32`, so it ranks pairs
 	/// approximately. `None` for every other type, for vectors of unequal
 	/// length, for vectors longer than [`NARROW_INT_KERNEL_MAX_DIM`], for a
-	/// non-finite result, and on targets without the kernels. `F16` keeps the
-	/// scalar path: its kernel converts every component to `f32` first, and is
-	/// slower than that path on x86-64.
+	/// non-finite result, and on targets without the kernels. `F16` is not
+	/// approximated: its exact distance already goes through the kernels.
 	#[cfg(diskann)]
 	fn approximate_squared_l2(&self, other: &Self) -> Option<f64> {
 		if self.len() != other.len() {
@@ -401,12 +434,15 @@ impl Vector {
 	/// L2 (Euclidean) norm of the vector, returned as `f64`.
 	///
 	/// Every caller, cached or not, goes through here, so a norm computed once
-	/// and cached is bit-identical to one recomputed on every call. The f32/f64
+	/// and cached is bit-identical to one recomputed on every call. The f64, f32 and f16
 	/// arms take the sum of squares as the vector's dot product with itself,
 	/// which reads it in place rather than materialising the squared elements.
 	pub(super) fn l2_norm(&self) -> f64 {
 		match self {
-			Self::F64(a) => a.dot(a).sqrt(),
+			Self::F64(a) => match a.as_slice() {
+				Some(s) => kernels::dot_f64(s, s).sqrt(),
+				None => a.dot(a).sqrt(),
+			},
 			Self::F32(a) => {
 				let squares = match a.as_slice() {
 					Some(s) => kernels::dot_f32(s, s),
@@ -420,7 +456,10 @@ impl Vector {
 					Self::magnitude(a)
 				}
 			}
-			Self::F16(a) => Self::magnitude(a),
+			Self::F16(a) => match a.as_slice() {
+				Some(s) => (kernels::dot_f16(s, s) as f64).sqrt(),
+				None => Self::magnitude(a),
+			},
 			Self::I64(a) => Self::magnitude(a),
 			Self::I32(a) => Self::magnitude(a),
 			Self::I16(a) => Self::magnitude(a),
@@ -429,25 +468,171 @@ impl Vector {
 		}
 	}
 
-	fn cosine_distance(&self, other: &Self) -> f64 {
-		// A type mismatch cannot occur for a single index but is preserved as
-		// `INFINITY` to keep behaviour identical to the previous match arms.
-		if std::mem::discriminant(self) != std::mem::discriminant(other) {
-			return f64::INFINITY;
+	/// The smallest norm of a vector of this element type whose sum of squares
+	/// is a normal float in the type it is accumulated in: `f64` for F64, `f32`
+	/// for F32 and F16 (whose kernel accumulates in `f32`). Its square is that
+	/// type's smallest normal value, exactly: 2^-511 and 2^-63 are the square
+	/// roots of `f64::MIN_POSITIVE` and `f32::MIN_POSITIVE`. Integer sums are
+	/// integers, and a nonzero one is at least one.
+	fn min_normal_norm(&self) -> f64 {
+		match self {
+			Self::F64(_) => F64_MIN_NORMAL_NORM,
+			Self::F32(_) | Self::F16(_) => F32_MIN_NORMAL_NORM,
+			Self::I64(_) | Self::I32(_) | Self::I16(_) | Self::I8(_) | Self::U8(_) => 1.0,
 		}
-		1.0 - self.dot(other) / (self.l2_norm() * other.l2_norm())
+	}
+
+	/// Whether `norm`, a vector's [`Self::l2_norm`], is the root of a sum of
+	/// squares that is a finite normal float in the type it was summed in, given
+	/// that type's [`Self::min_normal_norm`]. Below that the sum has
+	/// underflowed, to a subnormal or to zero, and the norm no longer measures
+	/// the vector.
+	///
+	/// The threshold is on the norm rather than on the sum: the square root of a
+	/// subnormal `f64` is a normal `f64`, and the norm is what a cache holds.
+	/// Two norms that pass have a product that is a normal `f64` too.
+	#[inline]
+	fn is_measured_norm(norm: f64, min_normal_norm: f64) -> bool {
+		norm >= min_normal_norm && norm.is_finite()
+	}
+
+	/// Whether `dot`, a nonzero [`Self::dot`] of two vectors of one type, is a
+	/// finite normal float in the type it was summed in, given that type's
+	/// [`Self::min_normal_norm`], whose square is the smallest normal sum.
+	#[inline]
+	fn is_measured_dot(dot: f64, min_normal_norm: f64) -> bool {
+		dot.abs() >= min_normal_norm * min_normal_norm && dot.is_finite()
+	}
+
+	/// The least product of two norms, per dimension, at which a [`Self::dot`] is
+	/// measured. A product of two components that underflows to zero, or into
+	/// the subnormals, is off by at most half the least subnormal of the type the
+	/// dot product is summed in; over `dimension` products that is under half an
+	/// ulp of a cosine whose norm product is at least `dimension` times this
+	/// floor, so the dot product holds to the type's precision there, a zero
+	/// included. The floor is the least subnormal over half an ulp: 2^-1074 /
+	/// 2^-53 for F64, 2^-149 / 2^-24 for F32. F16 products are summed in `f32`,
+	/// where the least of them, 2^-48, cannot underflow, and integer products are
+	/// integers: their floor is zero.
+	fn dot_floor(&self) -> f64 {
+		match self {
+			// 2^-1021.
+			Self::F64(_) => f64::from_bits(2 << 52),
+			// 2^-125.
+			Self::F32(_) => f64::from_bits(898 << 52),
+			Self::F16(_)
+			| Self::I64(_)
+			| Self::I32(_)
+			| Self::I16(_)
+			| Self::I8(_)
+			| Self::U8(_) => 0.0,
+		}
+	}
+
+	/// The cosine distance of two vectors of the same type, measured in `f64` on
+	/// their directions: each vector is divided by its largest component
+	/// magnitude before the products are summed, so its largest component
+	/// becomes ±1 and its sum of squares lies in `[1, dimension]`, which can
+	/// neither underflow nor overflow. Every finite vector with a nonzero
+	/// component has a direction, at any scale an `f64` holds. A vector is at
+	/// exactly zero from itself, and every distance lies in `[0, 2]`, so no pair
+	/// ranks before an exact match. The distance is symmetric, bit for bit.
+	///
+	/// A vector with no nonzero component (the zero vector, or an empty one), or
+	/// with a component that is not finite, has no direction, and the distance is
+	/// [`f64::NAN`]: the positive `NaN`, which a [`f64::total_cmp`] ordering ranks
+	/// after every number. `self` is scanned first, so a `self` with no direction
+	/// answers without `other` being read. Infinite on an element-type mismatch.
+	fn cosine_distance_of_directions(&self, other: &Self) -> f64 {
+		/// The largest component magnitude in `f64`: zero for a vector with no
+		/// nonzero component, `NaN` for one with a component that is not finite.
+		#[inline]
+		fn max_abs<T: ToFloat>(v: &Array1<T>) -> f64 {
+			let mut max = 0.0_f64;
+			for x in v.iter() {
+				let x = x.to_float().abs();
+				if !x.is_finite() {
+					return f64::NAN;
+				}
+				if x > max {
+					max = x;
+				}
+			}
+			max
+		}
+		#[inline]
+		fn cosine<T: ToFloat>(a: &Array1<T>, b: &Array1<T>) -> f64 {
+			let ma = max_abs(a);
+			if ma.is_nan() || ma == 0.0 {
+				return f64::NAN;
+			}
+			let mb = max_abs(b);
+			if mb.is_nan() || mb == 0.0 {
+				return f64::NAN;
+			}
+			// A division, not a product with the reciprocal: the reciprocal of a
+			// subnormal maximum overflows to `∞`.
+			let (mut dot, mut aa, mut bb) = (0.0_f64, 0.0_f64, 0.0_f64);
+			for (x, y) in a.iter().zip(b.iter()) {
+				let (x, y) = (x.to_float() / ma, y.to_float() / mb);
+				dot += x * y;
+				aa += x * x;
+				bb += y * y;
+			}
+			// For a vector against itself `dot`, `aa` and `bb` are the same sum,
+			// and the square root of a square's rounding is exact, so the
+			// cosine is exactly one. `aa * bb` is at most the dimension squared.
+			// Rounding can carry the cosine of two nearly collinear vectors past
+			// one, so the distance is held to `[0, 2]`: such a pair ties an exact
+			// match at zero and never ranks before it.
+			(1.0 - dot / (aa * bb).sqrt()).clamp(0.0, 2.0)
+		}
+		match (self, other) {
+			(Self::F64(a), Self::F64(b)) => cosine(a, b),
+			(Self::F32(a), Self::F32(b)) => cosine(a, b),
+			(Self::F16(a), Self::F16(b)) => cosine(a, b),
+			(Self::I64(a), Self::I64(b)) => cosine(a, b),
+			(Self::I32(a), Self::I32(b)) => cosine(a, b),
+			(Self::I16(a), Self::I16(b)) => cosine(a, b),
+			(Self::I8(a), Self::I8(b)) => cosine(a, b),
+			(Self::U8(a), Self::U8(b)) => cosine(a, b),
+			_ => f64::INFINITY,
+		}
+	}
+
+	fn cosine_distance(&self, other: &Self) -> f64 {
+		self.cosine_distance_with_norms(other, self.l2_norm(), other.l2_norm())
 	}
 
 	/// Cosine distance using pre-computed L2 norms for both operands.
 	///
-	/// Identical arithmetic to [`Self::cosine_distance`], but the caller supplies
-	/// the (typically cached) magnitudes instead of recomputing them, which
-	/// removes two of the three sum-of-products passes per evaluation.
+	/// The caller supplies the (typically cached) magnitudes, which removes two
+	/// of the three sum-of-products passes per evaluation. Where both norms and
+	/// the dot product are measured to their type's precision
+	/// ([`Self::is_measured_norm`], [`Self::dot_floor`], and for a nonzero dot
+	/// product [`Self::is_measured_dot`]) the distance is
+	/// `1 - a·b / (|a| |b|)` on those primitives; otherwise it is
+	/// [`Self::cosine_distance_of_directions`], which scans an operand whose norm
+	/// is not measured first, so a zero vector answers without the other being
+	/// read. Infinite on an element-type mismatch.
 	fn cosine_distance_with_norms(&self, other: &Self, self_norm: f64, other_norm: f64) -> f64 {
 		if std::mem::discriminant(self) != std::mem::discriminant(other) {
 			return f64::INFINITY;
 		}
-		1.0 - self.dot(other) / (self_norm * other_norm)
+		let min_normal_norm = self.min_normal_norm();
+		let self_measured = Self::is_measured_norm(self_norm, min_normal_norm);
+		if self_measured && Self::is_measured_norm(other_norm, min_normal_norm) {
+			let dot = self.dot(other);
+			let norms = self_norm * other_norm;
+			let measured = norms >= self.len() as f64 * self.dot_floor()
+				&& (dot == 0.0 || Self::is_measured_dot(dot, min_normal_norm));
+			if measured {
+				return 1.0 - dot / norms;
+			}
+		} else if self_measured {
+			return other.cosine_distance_of_directions(self);
+		}
+		self.cosine_distance_of_directions(other)
 	}
 
 	/// `1 - a·b` for vectors normalised to unit length, through [`Self::dot`]
@@ -467,44 +652,13 @@ impl Vector {
 		T: ToFloat,
 	{
 		match (a.as_slice(), b.as_slice()) {
-			(Some(a), Some(b)) => Self::sum_of_squared_differences(a, b),
+			(Some(a), Some(b)) => kernels::sum_of_squared_differences(a, b),
 			_ => {
 				Zip::from(a).and(b).map_collect(|x, y| (x.to_float() - y.to_float()).powi(2)).sum()
 			}
 		}
 	}
 
-	/// `Σ (aᵢ - bᵢ)²` over two contiguous slices of equal length, without
-	/// materialising the squared differences.
-	///
-	/// Accumulates in eight independent lanes, combined in the order ndarray's
-	/// `sum` combines its own, so the result is bit-identical to summing a
-	/// collected array of the squared differences — and, unlike a single
-	/// running total, the lanes carry no dependency on one another, which is
-	/// what lets the loop vectorise.
-	#[inline]
-	fn sum_of_squared_differences<T>(a: &[T], b: &[T]) -> f64
-	where
-		T: ToFloat,
-	{
-		let sq = |x: &T, y: &T| (x.to_float() - y.to_float()).powi(2);
-		let mut p = [0.0f64; 8];
-		let (chunks_a, chunks_b) = (a.chunks_exact(8), b.chunks_exact(8));
-		let (rest_a, rest_b) = (chunks_a.remainder(), chunks_b.remainder());
-		for (x, y) in chunks_a.zip(chunks_b) {
-			for lane in 0..8 {
-				p[lane] += sq(&x[lane], &y[lane]);
-			}
-		}
-		let mut acc = 0.0 + (p[0] + p[4]);
-		acc += p[1] + p[5];
-		acc += p[2] + p[6];
-		acc += p[3] + p[7];
-		for (x, y) in rest_a.iter().zip(rest_b) {
-			acc += sq(x, y);
-		}
-		acc
-	}
 	fn euclidean_distance(&self, other: &Self) -> f64 {
 		self.squared_euclidean_distance(other).sqrt()
 	}
@@ -514,8 +668,19 @@ impl Vector {
 	/// value's square root.
 	fn squared_euclidean_distance(&self, other: &Self) -> f64 {
 		match (self, other) {
+			// Empty or mismatched operands keep `sq_l2_dist`'s error, which
+			// scores them as infinitely far apart.
+			(Self::F64(a), Self::F64(b)) if !a.is_empty() && a.len() == b.len() => {
+				match (a.as_slice(), b.as_slice()) {
+					(Some(s), Some(t)) => kernels::squared_l2_f64(s, t),
+					_ => Self::squared_euclidean(a, b),
+				}
+			}
 			(Self::F64(a), Self::F64(b)) => a.sq_l2_dist(b).unwrap_or(f64::INFINITY),
-			(Self::F16(a), Self::F16(b)) => Self::squared_euclidean(a, b),
+			(Self::F16(a), Self::F16(b)) => match (a.as_slice(), b.as_slice()) {
+				(Some(s), Some(t)) if s.len() == t.len() => kernels::squared_l2_f16(s, t) as f64,
+				_ => Self::squared_euclidean(a, b),
+			},
 			(Self::F32(a), Self::F32(b)) => {
 				let distance = match (a.as_slice(), b.as_slice()) {
 					(Some(s), Some(t)) if s.len() == t.len() => {
@@ -784,6 +949,33 @@ impl From<Vector> for SharedVector {
 	}
 }
 
+/// A non-owning handle on a [`SharedVector`]: it answers for the vector only while another
+/// owner keeps it alive, and never extends its life.
+#[derive(Debug, Clone)]
+pub(crate) struct WeakSharedVector(std::sync::Weak<VectorEntry>, u64);
+
+impl WeakSharedVector {
+	/// The vector, when some [`SharedVector`] still owns it.
+	pub(crate) fn upgrade(&self) -> Option<SharedVector> {
+		self.0.upgrade().map(|entry| SharedVector(entry, self.1))
+	}
+
+	/// Asks the CPU to start loading the entry this handle points at, its reference counts and the
+	/// vector's header, so a later [`Self::upgrade`] does not wait on memory; a hint that changes
+	/// nothing, whether or not the vector is still owned.
+	///
+	/// The counts sit in the two `usize`s before the entry, and the counts and entry together
+	/// span at most three cache lines. Hinting the counts, the entry's first byte and its last
+	/// byte reaches every line, wherever the allocation falls against the line boundaries.
+	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+	pub(crate) fn prefetch(&self) {
+		let entry = self.0.as_ptr().cast::<u8>();
+		crate::trees::kernels::prefetch_address(entry.wrapping_sub(2 * size_of::<usize>()));
+		crate::trees::kernels::prefetch_address(entry);
+		crate::trees::kernels::prefetch_address(entry.wrapping_add(size_of::<VectorEntry>() - 1));
+	}
+}
+
 impl Deref for SharedVector {
 	type Target = Vector;
 
@@ -814,6 +1006,11 @@ impl SharedVector {
 			+ self.0.vector.mem_size()
 			+ std::mem::size_of::<OnceLock<f64>>()
 			+ 16
+	}
+
+	/// A handle on this vector that does not keep it alive.
+	pub(super) fn downgrade(&self) -> WeakSharedVector {
+		WeakSharedVector(Arc::downgrade(&self.0), self.1)
 	}
 
 	/// Returns the vector's L2 norm, computing and caching it on first access.
@@ -1119,10 +1316,20 @@ impl DistanceExt for Distance {
 			Distance::Euclidean => {
 				a.approximate_squared_l2(b).unwrap_or_else(|| a.squared_euclidean_distance(b))
 			}
-			Distance::Cosine => match a.approximate_dot(b) {
-				Some(dot) => 1.0 - dot / (a.norm() * b.norm()),
-				None => a.cosine_distance_with_norms(b, a.norm(), b.norm()),
-			},
+			// The norms are checked before the kernel runs: a zero vector has no
+			// measured norm, and no direction, so it goes straight to the
+			// distance without a dot product.
+			Distance::Cosine => {
+				let (na, nb) = (a.norm(), b.norm());
+				let min_normal_norm = a.min_normal_norm();
+				if Vector::is_measured_norm(na, min_normal_norm)
+					&& Vector::is_measured_norm(nb, min_normal_norm)
+					&& let Some(dot) = a.approximate_dot(b)
+				{
+					return 1.0 - dot / (na * nb);
+				}
+				a.cosine_distance_with_norms(b, na, nb)
+			}
 			Distance::CosineNormalized => a
 				.approximate_dot(b)
 				.map_or_else(|| calculate_comparable(self, a, b), |dot| 1.0 - dot),
@@ -1180,6 +1387,19 @@ mod tests {
 
 	fn value_array(values: Vec<Value>) -> Value {
 		Value::Array(Array(values))
+	}
+
+	/// Prefetching a weak handle's entry is a hint: it leaves an owned vector answering and a
+	/// dropped one gone.
+	#[test]
+	fn prefetch_through_a_weak_handle_changes_nothing() {
+		let owned: SharedVector = Vector::F32(Array1::from_vec(vec![1.0, 2.0, 3.0])).into();
+		let weak = owned.downgrade();
+		weak.prefetch();
+		assert_eq!(weak.upgrade().as_deref(), Some(&*owned));
+		drop(owned);
+		weak.prefetch();
+		assert!(weak.upgrade().is_none());
 	}
 
 	fn test_distance(dist: &Distance, a1: &[f64], a2: &[f64], res: f64) {
@@ -1264,7 +1484,7 @@ mod tests {
 	/// terms, for lengths that leave every possible remainder after the
 	/// eight-lane unrolling. The components are fractional and of mixed
 	/// magnitude, so a different summation order would show in the low bits.
-	/// F32, scored by the SIMD kernel, is held to f32 precision instead.
+	/// F32 and F16, scored by the SIMD kernels, are held to f32 precision instead.
 	#[test]
 	fn norm_and_euclidean_match_a_collected_sum_bit_for_bit() {
 		fn collected<T: ToFloat>(x: &Array1<T>, y: &Array1<T>) -> f64 {
@@ -1289,6 +1509,10 @@ mod tests {
 					(&x64 * &x64).sum().sqrt(),
 					"f64 {dim}"
 				);
+				let y64 = Array1::from_vec(y.clone());
+				let d = Distance::Euclidean
+					.calculate(&Vector::F64(x64.clone()), &Vector::F64(y64.clone()));
+				assert_eq!(d, collected(&x64, &y64), "f64 euclidean {dim}");
 				// F32 goes through the SIMD kernel, which sums in its own order:
 				// it agrees with an f64 reference to f32 precision.
 				let reference = x32.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
@@ -1296,10 +1520,12 @@ mod tests {
 				assert!((norm - reference).abs() <= 1e-6 * reference, "f32 {dim}");
 				let h =
 					|v: &[f64]| v.iter().map(|v| half::f16::from_f64(*v)).collect::<Array1<_>>();
+				// F16 goes through the SIMD kernel too, accumulating in f32.
 				let (hx, hy) = (h(&x), h(&y));
 				let d = Distance::Euclidean
 					.calculate(&Vector::F16(hx.clone()), &Vector::F16(hy.clone()));
-				assert_eq!(d, collected(&hx, &hy), "f16 {dim}");
+				let reference = collected(&hx, &hy);
+				assert!((d - reference).abs() <= 1e-6 * reference.max(1.0), "f16 {dim}");
 				let q = |v: &[f64], scale: f64| {
 					v.iter().map(|v| (v * scale).clamp(-127.0, 127.0) as i8).collect::<Array1<_>>()
 				};
@@ -1683,5 +1909,395 @@ mod tests {
 		assert_eq!(Distance::Euclidean.calculate_shared(&a, &b), squared.sqrt());
 		let dot = Distance::InnerProduct.ranking_shared(&a, &a);
 		assert_eq!(dot, -(dim as f64) * 65_025.0);
+	}
+
+	/// The cosine distance from `a` to `b` through every entry point: both norms
+	/// computed afresh, both cached, the query's cached, and the ranking a graph
+	/// walk orders by.
+	fn cosine_everywhere(a: &Vector, b: &Vector) -> [f64; 4] {
+		let (sa, sb): (SharedVector, SharedVector) = (a.clone().into(), b.clone().into());
+		[
+			Distance::Cosine.calculate(a, b),
+			Distance::Cosine.calculate_shared(&sa, &sb),
+			Distance::Cosine.calculate_against(&sa, b),
+			Distance::Cosine.ranking_shared(&sa, &sb),
+		]
+	}
+
+	/// The cosine distance of two `f64` vectors, each first scaled by a power of
+	/// two that brings its largest component near one, which is exact and leaves
+	/// the angle unchanged.
+	fn scaled_cosine(a: &[f64], b: &[f64]) -> f64 {
+		let scale = |v: &[f64]| -> Vec<f64> {
+			let max = v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+			let s = 2f64.powi(-(max.log2().floor() as i32));
+			v.iter().map(|x| x * s).collect()
+		};
+		let (a, b) = (scale(a), scale(b));
+		let dot: f64 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+		let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+		1.0 - dot / (norm(&a) * norm(&b))
+	}
+
+	/// A vector whose sum of squares is not a normal float in the type it is
+	/// summed in (`f32` for F32, `f64` for F64) is measured on its direction: it
+	/// is at distance zero from itself, at its angle's distance from any other
+	/// vector, and never nearer a query than an exact match of the query.
+	#[test]
+	fn cosine_measures_a_vector_whose_squares_underflow_on_its_direction() {
+		let f32v = |x: &[f32]| Vector::F32(Array1::from_vec(x.to_vec()));
+		let f64v = |x: &[f64]| Vector::F64(Array1::from_vec(x.to_vec()));
+		let cases: [(Vector, Vector, Vec<f64>); 5] = [
+			// Squares below `f32::MIN_POSITIVE`, summed to zero in `f32`.
+			(f32v(&[1.0, 0.0]), f32v(&[3e-30, 4e-30]), vec![3e-30_f32 as f64, 4e-30_f32 as f64]),
+			(f32v(&[1.0, 0.0]), f32v(&[1e-30, 1e-29]), vec![1e-30_f32 as f64, 1e-29_f32 as f64]),
+			// Subnormal `f32` components.
+			(f32v(&[1.0, 0.0]), f32v(&[3e-44, 4e-44]), vec![3e-44_f32 as f64, 4e-44_f32 as f64]),
+			// A sum of squares of about 1e-38: normal in `f64`, subnormal in `f32`.
+			(f32v(&[1.0, 0.0]), f32v(&[6e-20, 8e-20]), vec![6e-20_f32 as f64, 8e-20_f32 as f64]),
+			// A subnormal `f64` sum of squares.
+			(f64v(&[1.0, 0.0]), f64v(&[1e-160, 1e-159]), vec![1e-160, 1e-159]),
+		];
+		for (query, tiny, components) in cases {
+			let want = scaled_cosine(&[1.0, 0.0], &components);
+			for d in
+				cosine_everywhere(&query, &tiny).into_iter().chain(cosine_everywhere(&tiny, &query))
+			{
+				assert!((d - want).abs() <= 1e-12, "{tiny:?}: {d} against {want}");
+			}
+			for d in cosine_everywhere(&tiny, &tiny) {
+				assert!(d.abs() <= 1e-15, "{tiny:?} from itself: {d}");
+			}
+			for d in cosine_everywhere(&query, &query) {
+				assert_eq!(d, 0.0, "{query:?} from itself");
+			}
+		}
+	}
+
+	/// A vector with no nonzero component has no direction: its cosine distance
+	/// from anything is the positive `NaN`, which a `total_cmp` ordering ranks
+	/// after every number.
+	#[test]
+	fn cosine_of_a_vector_with_no_direction_ranks_last() {
+		let f32v = |x: &[f32]| Vector::F32(Array1::from_vec(x.to_vec()));
+		let f64v = |x: &[f64]| Vector::F64(Array1::from_vec(x.to_vec()));
+		let cases = [
+			(f64v(&[1.0, 0.0]), f64v(&[0.0, 0.0])),
+			(f64v(&[1e-300, 0.0]), f64v(&[0.0, -0.0])),
+			(f32v(&[1.0, 0.0]), f32v(&[0.0, 0.0])),
+			(f32v(&[3e-30, 0.0]), f32v(&[0.0, 0.0])),
+			(Vector::I64(Array1::from_vec(vec![1, 0])), Vector::I64(Array1::from_vec(vec![0, 0]))),
+			// The narrow integer types rank through the SIMD kernels.
+			(Vector::I8(Array1::from_vec(vec![1, 0])), Vector::I8(Array1::from_vec(vec![0, 0]))),
+			(Vector::U8(Array1::from_vec(vec![1, 0])), Vector::U8(Array1::from_vec(vec![0, 0]))),
+		];
+		for (query, none) in cases {
+			let all = [
+				cosine_everywhere(&query, &none),
+				cosine_everywhere(&none, &query),
+				cosine_everywhere(&none, &none),
+			];
+			for d in all.into_iter().flatten() {
+				assert!(d.is_nan() && d.is_sign_positive(), "{none:?}: {d}");
+				assert!(d.total_cmp(&f64::INFINITY).is_gt(), "{none:?}: {d}");
+			}
+		}
+	}
+
+	/// The norm thresholds are the square roots of the smallest normal sums, and
+	/// the product of two is still a normal `f64`: the smallest normal sum of
+	/// each element type is its threshold squared, exactly.
+	#[test]
+	fn min_normal_norms_are_the_roots_of_the_smallest_normal_sums() {
+		assert_eq!(super::F64_MIN_NORMAL_NORM, f64::MIN_POSITIVE.sqrt());
+		assert_eq!(super::F64_MIN_NORMAL_NORM.powi(2), f64::MIN_POSITIVE);
+		assert_eq!(super::F32_MIN_NORMAL_NORM, f64::from(f32::MIN_POSITIVE).sqrt());
+		assert_eq!(super::F32_MIN_NORMAL_NORM.powi(2), f64::from(f32::MIN_POSITIVE));
+		let smallest_normal_sums = [
+			(Vector::F64(Array1::from_vec(vec![])), f64::MIN_POSITIVE),
+			(Vector::F32(Array1::from_vec(vec![])), f64::from(f32::MIN_POSITIVE)),
+			(Vector::F16(Array1::from_vec(vec![])), f64::from(f32::MIN_POSITIVE)),
+			(Vector::I64(Array1::from_vec(vec![])), 1.0),
+			(Vector::I32(Array1::from_vec(vec![])), 1.0),
+			(Vector::I16(Array1::from_vec(vec![])), 1.0),
+			(Vector::I8(Array1::from_vec(vec![])), 1.0),
+			(Vector::U8(Array1::from_vec(vec![])), 1.0),
+		];
+		for (v, sum) in smallest_normal_sums {
+			let min = v.min_normal_norm();
+			assert_eq!(min * min, sum, "{v:?}");
+		}
+	}
+
+	/// Between vectors whose sums of squares and dot product are normal floats,
+	/// the cosine distance is `1 - a·b / (|a| |b|)` on the type's own primitives,
+	/// bit for bit, orthogonal vectors included.
+	#[test]
+	fn cosine_of_normal_vectors_is_the_plain_formula() {
+		let mut rng = get_seed_rnd();
+		let r#gen = RandomItemGenerator::new(&Distance::Cosine, 64);
+		for vt in [VectorType::F64, VectorType::F32, VectorType::F16, VectorType::I16] {
+			for _ in 0..100 {
+				let a = new_random_vec(&mut rng, vt, 64, &r#gen);
+				let b = new_random_vec(&mut rng, vt, 64, &r#gen);
+				let plain = 1.0 - a.dot(&b) / (a.l2_norm() * b.l2_norm());
+				for d in cosine_everywhere(&a, &b) {
+					assert_eq!(d.to_bits(), plain.to_bits(), "{vt}: {a:?} {b:?}");
+				}
+			}
+		}
+		let x = Vector::F32(Array1::from_vec(vec![1.0, 0.0]));
+		let y = Vector::F32(Array1::from_vec(vec![0.0, 2.0]));
+		assert_eq!(cosine_everywhere(&x, &y), [1.0; 4]);
+	}
+
+	/// Every finite F64 vector with a nonzero component has a direction, however
+	/// far its components lie from one: it is at its angle's distance from any
+	/// other vector, and at exactly zero from itself.
+	#[test]
+	fn cosine_measures_every_finite_nonzero_f64_vector_on_its_direction() {
+		let f64v = |x: &[f64]| Vector::F64(Array1::from_vec(x.to_vec()));
+		let query = f64v(&[1.0, 0.0]);
+		let diagonal = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+		let cases = [
+			// A sum of squares that is zero in `f64`.
+			(f64v(&[3e-300, 4e-300]), 0.4),
+			// Subnormal components.
+			(f64v(&[f64::from_bits(3), f64::from_bits(4)]), 0.4),
+			(f64v(&[f64::from_bits(1), 0.0]), 0.0),
+			// A sum of squares, or a dot product with the query, that overflows `f64`.
+			(f64v(&[1e200, 1e200]), diagonal),
+			(f64v(&[f64::MAX, f64::MAX]), diagonal),
+			(f64v(&[-f64::MAX, 0.0]), 2.0),
+			// Components at both ends of the range.
+			(f64v(&[1e-300, 1e300]), 1.0),
+		];
+		for (v, want) in cases {
+			let (forth, back) = (cosine_everywhere(&query, &v), cosine_everywhere(&v, &query));
+			assert_eq!(forth.map(f64::to_bits), back.map(f64::to_bits), "{v:?} is symmetric");
+			for d in forth {
+				assert!((d - want).abs() <= 1e-15, "{v:?}: {d} against {want}");
+			}
+			for d in cosine_everywhere(&v, &v) {
+				assert_eq!(d, 0.0, "{v:?} from itself");
+			}
+		}
+	}
+
+	/// A vector measured on its direction is at exactly zero from itself, at
+	/// every scale and in every element type that can reach that path.
+	#[test]
+	fn cosine_on_directions_is_zero_from_itself() {
+		let f32v = |x: &[f32]| Vector::F32(Array1::from_vec(x.to_vec()));
+		let f64v = |x: &[f64]| Vector::F64(Array1::from_vec(x.to_vec()));
+		let cases = [
+			f32v(&[3e-30, 4e-30]),
+			f32v(&[1e-30, 1e-29]),
+			f32v(&[3e-44, 4e-44]),
+			f32v(&[6e-20, 8e-20, 1e-21]),
+			f32v(&[f32::from_bits(1), f32::from_bits(7), 0.0]),
+			f64v(&[1e-160, 1e-159]),
+			f64v(&[3e-300, 4e-300]),
+			f64v(&[1e-300, 7e-301, -3e-299]),
+			f64v(&[1e200, 1e200]),
+			f64v(&[f64::MAX, f64::MAX / 3.0, -f64::MAX]),
+			f64v(&[f64::from_bits(1), f64::from_bits(5), f64::from_bits(9)]),
+		];
+		for v in cases {
+			assert_eq!(cosine_everywhere(&v, &v), [0.0; 4], "{v:?}");
+			assert_eq!(v.cosine_distance_of_directions(&v), 0.0, "{v:?}");
+		}
+	}
+
+	/// A pair whose norms are measured but whose dot product is subnormal in the
+	/// type it is summed in is measured on its directions: the subnormal dot
+	/// product has lost low bits the directions keep. In `f32` that is about
+	/// 1e-8 of the distance; in `f64` it is an ulp or two.
+	#[test]
+	fn cosine_of_a_subnormal_dot_product_is_measured_on_directions() {
+		let p = |e: i32| 2f32.powi(e);
+		// Both norms are at least 2^-63, and the dot product is 2^-128 (1 + 2^-23),
+		// which `f32` holds only to 2^-149.
+		let a = Vector::F32(Array1::from_vec(vec![p(-62), 0.0]));
+		let b = Vector::F32(Array1::from_vec(vec![p(-66) * (1.0 + p(-23)), p(-62)]));
+		let want = scaled_cosine(
+			&[p(-62) as f64, 0.0],
+			&[(p(-66) * (1.0 + p(-23))) as f64, p(-62) as f64],
+		);
+		for d in cosine_everywhere(&a, &b).into_iter().chain(cosine_everywhere(&b, &a)) {
+			assert!((d - want).abs() <= 1e-12, "{d} against {want}");
+		}
+		// Both norms are at least 2^-511, and the dot product is
+		// 2^-1023 (1 + 3 * 2^-52), which `f64` holds only to 2^-1074: the plain
+		// formula on it lands an ulp from the directions' distance.
+		let p = |e: i32| 2f64.powi(e);
+		let a = Vector::F64(Array1::from_vec(vec![p(-511), 0.0]));
+		let b = Vector::F64(Array1::from_vec(vec![p(-512) * (1.0 + 3.0 * p(-52)), p(-511)]));
+		let want = a.cosine_distance_of_directions(&b);
+		for d in cosine_everywhere(&a, &b).into_iter().chain(cosine_everywhere(&b, &a)) {
+			assert_eq!(d.to_bits(), want.to_bits(), "{d} against {want}");
+		}
+	}
+
+	/// A pair whose norms are measured but whose nonzero products each underflow
+	/// to zero in the type the dot product is summed in is measured on its
+	/// directions, not taken as orthogonal. Orthogonal pairs stay at exactly one.
+	#[test]
+	fn cosine_of_a_dot_product_that_underflows_to_zero_is_measured_on_directions() {
+		// The one nonzero product is 2^-150, below half the least `f32` subnormal.
+		let p = |e: i32| 2f32.powi(e);
+		let a = Vector::F32(Array1::from_vec(vec![p(-63), 0.0]));
+		let b = Vector::F32(Array1::from_vec(vec![p(-87), p(-63)]));
+		assert_eq!(a.dot(&b), 0.0);
+		let want = scaled_cosine(&[p(-63) as f64, 0.0], &[p(-87) as f64, p(-63) as f64]);
+		assert!(want < 1.0, "{want}");
+		for d in cosine_everywhere(&a, &b).into_iter().chain(cosine_everywhere(&b, &a)) {
+			assert!((d - want).abs() <= 1e-15, "{d} against {want}");
+		}
+		// The one nonzero product is 2^-1075, below half the least `f64` subnormal.
+		let p = |e: i32| 2f64.powi(e);
+		let a = Vector::F64(Array1::from_vec(vec![p(-511), 0.0]));
+		let b = Vector::F64(Array1::from_vec(vec![p(-564), p(-511)]));
+		assert_eq!(a.dot(&b), 0.0);
+		for d in cosine_everywhere(&a, &b).into_iter().chain(cosine_everywhere(&b, &a)) {
+			assert_eq!(d, 1.0 - p(-53), "{d}");
+		}
+		// Orthogonal pairs, float and integer, are at exactly one.
+		let orthogonal = [
+			(
+				Vector::F32(Array1::from_vec(vec![1.0, 0.0])),
+				Vector::F32(Array1::from_vec(vec![0.0, 1.0])),
+			),
+			(
+				Vector::F64(Array1::from_vec(vec![1.0, 1.0])),
+				Vector::F64(Array1::from_vec(vec![1.0, -1.0])),
+			),
+			(Vector::I16(Array1::from_vec(vec![3, 0])), Vector::I16(Array1::from_vec(vec![0, 5]))),
+		];
+		for (a, b) in &orthogonal {
+			assert_eq!(cosine_everywhere(a, b), [1.0; 4], "{a:?} {b:?}");
+		}
+	}
+
+	/// A dot product of zero over norms far above the floor keeps the plain
+	/// formula, bit for bit, even where its summation cancelled: a pair the
+	/// direction path would measure apart ranks at exactly one. The floors are the
+	/// least subnormal of each summation type over half an ulp.
+	#[test]
+	fn a_zero_dot_product_above_the_floor_keeps_the_plain_formula() {
+		assert_eq!(
+			Vector::F64(Array1::from_vec(vec![])).dot_floor(),
+			f64::from_bits(1) / 2f64.powi(-53)
+		);
+		assert_eq!(
+			Vector::F32(Array1::from_vec(vec![])).dot_floor(),
+			f64::from(f32::from_bits(1)) / 2f64.powi(-24)
+		);
+		let mut a = vec![0.0f32; 64];
+		a[0] = 1.0;
+		a[8] = 2f32.powi(24);
+		a[16] = -(2f32.powi(24));
+		let a = Vector::F32(Array1::from_vec(a));
+		let b = Vector::F32(Array1::from_vec(vec![1.0f32; 64]));
+		assert_eq!(a.dot(&b), 0.0, "the f32 summation cancels");
+		assert_ne!(a.cosine_distance_of_directions(&b), 1.0);
+		for d in cosine_everywhere(&a, &b).into_iter().chain(cosine_everywhere(&b, &a)) {
+			assert_eq!(d.to_bits(), 1.0f64.to_bits(), "{d}");
+		}
+	}
+
+	/// A normal dot product over norms below the floor of their dimension is
+	/// measured on directions: each of its many tail products underflows alone,
+	/// and together they are far more than rounding.
+	#[test]
+	fn a_normal_dot_product_below_the_floor_is_measured_on_directions() {
+		let n = (1 << 16) + 1;
+		let p = |e: i32| 2f32.powi(e);
+		let mut a = vec![p(-75); n];
+		let mut b = vec![p(-76); n];
+		a[0] = p(-63);
+		b[0] = p(-63);
+		let want = scaled_cosine(
+			&a.iter().map(|x| f64::from(*x)).collect::<Vec<_>>(),
+			&b.iter().map(|x| f64::from(*x)).collect::<Vec<_>>(),
+		);
+		assert!(want > 4e-4, "{want}");
+		let (a, b) = (Vector::F32(Array1::from_vec(a)), Vector::F32(Array1::from_vec(b)));
+		assert_eq!(a.dot(&b), f64::from(p(-126)), "the tail products underflow");
+		for d in cosine_everywhere(&a, &b).into_iter().chain(cosine_everywhere(&b, &a)) {
+			assert!((d - want).abs() <= 1e-12, "{d} against {want}");
+		}
+	}
+
+	/// Two nearly collinear vectors measured on their directions are never
+	/// nearer than an exact match: a cosine that rounding carries past one is
+	/// held to a distance of zero.
+	#[test]
+	fn a_distance_on_directions_is_never_below_zero() {
+		let a = Vector::F32(Array1::from_vec(vec![1e-30, 7e-33]));
+		let b = Vector::F32(Array1::from_vec(vec![9.9e-30, 6.9299994e-32]));
+		for d in cosine_everywhere(&a, &b).into_iter().chain(cosine_everywhere(&b, &a)) {
+			assert_eq!(d.to_bits(), 0.0f64.to_bits(), "{d}");
+		}
+		assert_eq!(cosine_everywhere(&a, &a), [0.0; 4]);
+	}
+
+	/// A vector with a `NaN` of either sign or an infinite component has no
+	/// direction: its distance from anything, itself included, is the positive
+	/// `NaN`, never a `NaN` with the sign bit set.
+	#[test]
+	fn cosine_of_a_non_finite_component_is_the_positive_nan() {
+		use half::f16;
+		let f16v = |x: &[f16]| Vector::F16(Array1::from_vec(x.to_vec()));
+		let f32v = |x: &[f32]| Vector::F32(Array1::from_vec(x.to_vec()));
+		let f64v = |x: &[f64]| Vector::F64(Array1::from_vec(x.to_vec()));
+		let cases = [
+			(f64v(&[1.0, 1.0]), f64v(&[f64::NAN, 1.0])),
+			(f64v(&[1.0, 1.0]), f64v(&[-f64::NAN, 1.0])),
+			(f64v(&[1.0, 1.0]), f64v(&[f64::INFINITY, 1.0])),
+			(f64v(&[1.0, 1.0]), f64v(&[f64::NEG_INFINITY, 1.0])),
+			(f64v(&[1.0, 1.0]), f64v(&[f64::INFINITY, f64::NEG_INFINITY])),
+			(f64v(&[1e-300, 0.0]), f64v(&[-f64::NAN, 1e-300])),
+			(f32v(&[1.0, 1.0]), f32v(&[f32::NAN, 1.0])),
+			(f32v(&[1.0, 1.0]), f32v(&[-f32::NAN, 1.0])),
+			(f32v(&[1.0, 1.0]), f32v(&[f32::INFINITY, 1.0])),
+			(f32v(&[1.0, 1.0]), f32v(&[f32::NEG_INFINITY, 1.0])),
+			(f32v(&[3e-30, 0.0]), f32v(&[-f32::NAN, 3e-30])),
+			(f16v(&[f16::ONE, f16::ONE]), f16v(&[f16::INFINITY, f16::ONE])),
+			(f16v(&[f16::ONE, f16::ONE]), f16v(&[f16::NEG_INFINITY, f16::ONE])),
+			(f16v(&[f16::ONE, f16::ONE]), f16v(&[f16::NAN, f16::ONE])),
+			(f16v(&[f16::ONE, f16::ONE]), f16v(&[-f16::NAN, f16::ONE])),
+		];
+		for (query, none) in cases {
+			let all = [
+				cosine_everywhere(&query, &none),
+				cosine_everywhere(&none, &query),
+				cosine_everywhere(&none, &none),
+			];
+			for d in all.into_iter().flatten() {
+				assert!(d.is_nan() && d.is_sign_positive(), "{none:?}: {d} ({:#x})", d.to_bits());
+			}
+		}
+	}
+
+	/// The `I8` and `U8` cosine ranking is `1 - a·b / (|a| |b|)` on the SIMD
+	/// dot product and the cached norms, bit for bit, where the kernels serve
+	/// the pair; elsewhere it is the distance.
+	#[test]
+	fn cosine_ranking_of_narrow_integers_is_the_kernel_formula() {
+		let mut rng = get_seed_rnd();
+		let r#gen = RandomItemGenerator::new(&Distance::Cosine, 64);
+		for vt in [VectorType::I8, VectorType::U8] {
+			for _ in 0..100 {
+				let a = new_random_vec(&mut rng, vt, 64, &r#gen);
+				let b = new_random_vec(&mut rng, vt, 64, &r#gen);
+				let want = match a.approximate_dot(&b) {
+					Some(dot) => 1.0 - dot / (a.norm() * b.norm()),
+					None => Distance::Cosine.calculate_shared(&a, &b),
+				};
+				let got = Distance::Cosine.ranking_shared(&a, &b);
+				assert_eq!(got.to_bits(), want.to_bits(), "{vt}: {a:?} {b:?}");
+			}
+		}
 	}
 }

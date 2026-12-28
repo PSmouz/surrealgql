@@ -3,6 +3,7 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 use crate::expr::{CoverStmts, Expr};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Start(pub Expr);
 
 impl Start {

@@ -78,7 +78,7 @@ fn assert_consistent((records, entries): (usize, usize)) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_owned_transaction_cannot_commit_a_record_its_fan_out_left_half_indexed() {
 	let (ds, ses) = fan_out_ds().await;
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await.unwrap());
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
 	let results = ds
 		.run(QueryRequest::new(STOPPED_CREATE, &ses).with_transaction(Arc::clone(&tx)))
 		.await

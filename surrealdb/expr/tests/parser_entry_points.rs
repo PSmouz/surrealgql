@@ -410,3 +410,78 @@ mod id_components {
 		assert!(parser::kind_for_definition("[string, datetime]").is_ok());
 	}
 }
+
+/// `BEGIN`, `COMMIT`, and `CANCEL` are top-level statements; standing alone as
+/// a statement inside blocks, branches, closures, or definitions they are
+/// refused with an error naming the statement. Every other use of the words is
+/// an ordinary identifier.
+#[test]
+fn transaction_control_is_only_allowed_at_top_level() {
+	let settings = ParserSettings::all_features(&ParserConfig::default());
+
+	for (text, kw) in [
+		("IF true { CANCEL }", "CANCEL"),
+		("IF true { cancel }", "CANCEL"),
+		("IF true { BEGIN }", "BEGIN"),
+		("IF true { COMMIT }", "COMMIT"),
+		("IF true THEN CANCEL END", "CANCEL"),
+		("IF true { CANCEL TRANSACTION }", "CANCEL"),
+		("IF true { COMMIT TRANSACTION }", "COMMIT"),
+		("IF true { cancel; 1 }", "CANCEL"),
+		("IF true { 1; cancel }", "CANCEL"),
+		("IF true THEN 1 ELSE CANCEL END", "CANCEL"),
+		("FOR $i IN [1] { CANCEL }", "CANCEL"),
+		("FOR $i IN [1] { BEGIN; COMMIT; }", "BEGIN"),
+		("{ CANCEL }", "CANCEL"),
+		("{ BEGIN; CREATE a:1; COMMIT; }", "BEGIN"),
+		("DEFINE FUNCTION fn::stop() { CANCEL }", "CANCEL"),
+		("DEFINE FUNCTION fn::txn() { BEGIN; RETURN 1; }", "BEGIN"),
+		("DEFINE FUNCTION fn::done() { COMMIT }", "COMMIT"),
+		("LET $f = || { CANCEL }", "CANCEL"),
+		("LET $f = || COMMIT", "COMMIT"),
+		("DEFINE EVENT ev ON t WHEN true THEN { CANCEL }", "CANCEL"),
+		("BEGIN; CREATE a:1; IF true { CANCEL }; CREATE a:2; COMMIT;", "CANCEL"),
+	] {
+		let expected = format!("`{kw}` is only allowed as a top-level statement");
+		let err = parser::parse(text).expect_err(text).to_string();
+		assert!(err.contains(&expected), "{text}: {err}");
+		let exec_err = parser::execution_query_with_settings(text, settings)
+			.map(|_| ())
+			.expect_err(text)
+			.to_string();
+		assert!(exec_err.contains(&expected), "{text}: {exec_err}");
+	}
+
+	for (text, kw) in [("{ CANCEL }", "CANCEL"), ("{ BEGIN }", "BEGIN"), ("{ COMMIT }", "COMMIT")] {
+		let expected = format!("`{kw}` is only allowed as a top-level statement");
+		let err = parser::block(text).expect_err(text).to_string();
+		assert!(err.contains(&expected), "{text}: {err}");
+	}
+
+	for valid in [
+		"BEGIN; CREATE a:1; CANCEL;",
+		"BEGIN TRANSACTION; CREATE a:1; COMMIT TRANSACTION;",
+		"CREATE commit:1 SET begin = 1, cancel = false;",
+		"SELECT `begin`, `cancel`, `commit` FROM `commit`;",
+		"RETURN { begin: 1, cancel: 2, commit: 3 };",
+		"RETURN $x.begin + $x.cancel + $x.commit;",
+		"DEFINE FUNCTION fn::cancel() { RETURN 1 }; RETURN fn::cancel();",
+		"SELECT commit FROM t;",
+		"SELECT begin, cancel, commit FROM t;",
+		"SELECT * FROM t WHERE cancel = true;",
+		"SELECT * FROM t ORDER BY commit;",
+		"RETURN cancel;",
+		"RETURN (CANCEL);",
+		"SELECT * FROM (CANCEL);",
+		"UPDATE t SET commit = 1;",
+		"RETURN commit:1;",
+		"IF true { cancel = 1 };",
+		"IF true { RETURN commit };",
+		"IF true { SELECT commit FROM t };",
+		"IF cancel THEN 1 ELSE 2 END;",
+		"LET $f = || cancel + 1;",
+	] {
+		assert!(parser::parse(valid).is_ok(), "{valid}");
+		assert!(parser::execution_query_with_settings(valid, settings).is_ok(), "{valid}");
+	}
+}

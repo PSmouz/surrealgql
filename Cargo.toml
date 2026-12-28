@@ -13,6 +13,7 @@ members = [
     "surrealdb/edge-size-probe",
     "surrealdb/embedded",
     "surrealdb/catalog",
+    "surrealdb/cbor",
     "surrealdb/engine-api",
     "surrealdb/engine-local",
     "surrealdb/expr",
@@ -64,7 +65,7 @@ authors = ["Tobie Morgan Hitchcock <tobie@surrealdb.com>"]
 edition = "2024"
 license-file = "LICENSE"
 publish = false
-version = "4.0.2"
+version = "4.1.5"
 description = "A scalable, distributed, collaborative, document-graph database, for the realtime web"
 repository = "https://github.com/surrealdb/surrealdb"
 homepage = "https://github.com/surrealdb/surrealdb"
@@ -79,54 +80,55 @@ categories = ["database-implementations", "data-structures", "embedded"]
 
 [workspace.dependencies]
 # SurrealDB crates
-surrealdb = { version = "4.0.2", path = "surrealdb", default-features = false }
-surrealdb-catalog = { version = "4.0.2", path = "surrealdb/catalog" }
-surrealdb-expr = { version = "4.0.2", path = "surrealdb/expr", default-features = false }
-surrealdb-gql = { version = "4.0.2", path = "surrealdb/gql" }
-surrealdb-parser-next = { version = "4.0.2", path = "surrealdb/parser-next" }
-surrealdb-strand = { version = "4.0.2", path = "surrealdb/strand", default-features = false }
-surrealdb-core = { version = "4.0.2", path = "surrealdb/core", default-features = false }
-surrealdb-embedded = { version = "4.0.2", path = "surrealdb/embedded", default-features = false }
-surrealdb-datastore = { version = "4.0.2", path = "surrealdb/datastore" }
-surrealdb-engine-api = { version = "4.0.2", path = "surrealdb/engine-api" }
-surrealdb-engine-local = { version = "4.0.2", path = "surrealdb/engine-local", default-features = false }
-surrealdb-server = { version = "4.0.2", path = "surrealdb/server", default-features = false }
-surrealdb-mcp = { version = "4.0.2", path = "surrealdb/mcp", default-features = false }
-surrealdb-mywire = { version = "4.0.2", path = "surrealdb/mywire", default-features = false }
-surrealdb-pgwire = { version = "4.0.2", path = "surrealdb/pgwire", default-features = false }
-surrealdb-types = { version = "4.0.2", path = "surrealdb/types", default-features = false }
-surrealdb-types-derive = { version = "4.0.2", path = "surrealdb/types/derive" }
-parse-common = { version = "4.0.2", package = "surrealdb-parse-common", path = "surrealdb/parse-common" }
-sqon = { version = "4.0.2", package = "surrealdb-sqon", path = "surrealdb/sqon" }
-common = { version = "4.0.2", package = "surrealdb-common", path = "surrealdb/common" }
-surrealdb-cnf = { version = "4.0.2", path = "surrealdb/cnf" }
-surrealdb-runtime = { version = "4.0.2", path = "surrealdb/runtime", default-features = false }
-surrealdb-rpc = { version = "4.0.2", path = "surrealdb/rpc" }
-surrealdb-iam = { version = "4.0.2", path = "surrealdb/iam" }
-surrealdb-idx = { version = "4.0.2", path = "surrealdb/idx", default-features = false }
-surrealdb-observe = { version = "4.0.2", path = "surrealdb/observe" }
-surrealdb-keyspace-macro = { version = "4.0.2", path = "surrealdb/keyspace-macro" }
-surrealdb-stored-derive = { version = "4.0.2", path = "surrealdb/stored-derive" }
-surrealdb-kvs = { version = "4.0.2", path = "surrealdb/kvs" }
-surrealdb-kvs-any = { version = "4.0.2", path = "surrealdb/kvs-any", default-features = false }
-surrealdb-kvs-mem = { version = "4.0.2", path = "surrealdb/kvs-mem" }
-surrealdb-kvs-surrealkv = { version = "4.0.2", path = "surrealdb/kvs-surrealkv" }
+surrealdb = { version = "~4.1.5", path = "surrealdb", default-features = false }
+surrealdb-catalog = { version = "~4.1.5", path = "surrealdb/catalog" }
+surrealdb-cbor = { version = "~4.1.5", path = "surrealdb/cbor" }
+surrealdb-expr = { version = "~4.1.5", path = "surrealdb/expr", default-features = false }
+surrealdb-gql = { version = "~4.1.5", path = "surrealdb/gql" }
+surrealdb-parser-next = { version = "~4.1.5", path = "surrealdb/parser-next" }
+surrealdb-strand = { version = "~4.1.5", path = "surrealdb/strand", default-features = false }
+surrealdb-core = { version = "~4.1.5", path = "surrealdb/core", default-features = false }
+surrealdb-embedded = { version = "~4.1.5", path = "surrealdb/embedded", default-features = false }
+surrealdb-datastore = { version = "~4.1.5", path = "surrealdb/datastore" }
+surrealdb-engine-api = { version = "~4.1.5", path = "surrealdb/engine-api" }
+surrealdb-engine-local = { version = "~4.1.5", path = "surrealdb/engine-local", default-features = false }
+surrealdb-server = { version = "~4.1.5", path = "surrealdb/server", default-features = false }
+surrealdb-mcp = { version = "~4.1.5", path = "surrealdb/mcp", default-features = false }
+surrealdb-mywire = { version = "~4.1.5", path = "surrealdb/mywire", default-features = false }
+surrealdb-pgwire = { version = "~4.1.5", path = "surrealdb/pgwire", default-features = false }
+surrealdb-types = { version = "~4.1.5", path = "surrealdb/types", default-features = false }
+surrealdb-types-derive = { version = "~4.1.5", path = "surrealdb/types/derive" }
+parse-common = { version = "~4.1.5", package = "surrealdb-parse-common", path = "surrealdb/parse-common" }
+sqon = { version = "~4.1.5", package = "surrealdb-sqon", path = "surrealdb/sqon" }
+common = { version = "~4.1.5", package = "surrealdb-common", path = "surrealdb/common" }
+surrealdb-cnf = { version = "~4.1.5", path = "surrealdb/cnf" }
+surrealdb-runtime = { version = "~4.1.5", path = "surrealdb/runtime", default-features = false }
+surrealdb-rpc = { version = "~4.1.5", path = "surrealdb/rpc" }
+surrealdb-iam = { version = "~4.1.5", path = "surrealdb/iam" }
+surrealdb-idx = { version = "~4.1.5", path = "surrealdb/idx", default-features = false }
+surrealdb-observe = { version = "~4.1.5", path = "surrealdb/observe" }
+surrealdb-keyspace-macro = { version = "~4.1.5", path = "surrealdb/keyspace-macro" }
+surrealdb-stored-derive = { version = "~4.1.5", path = "surrealdb/stored-derive" }
+surrealdb-kvs = { version = "~4.1.5", path = "surrealdb/kvs" }
+surrealdb-kvs-any = { version = "~4.1.5", path = "surrealdb/kvs-any", default-features = false }
+surrealdb-kvs-mem = { version = "~4.1.5", path = "surrealdb/kvs-mem" }
+surrealdb-kvs-surrealkv = { version = "~4.1.5", path = "surrealdb/kvs-surrealkv" }
 # The shared behaviour suite for key-value store backends. Published so that backends outside
 # this repository can run it against themselves.
-surrealdb-kvs-test = { version = "4.0.2", path = "surrealdb/kvs-test" }
-surrealdb-mysql = { version = "4.0.2", path = "surrealdb/mysql" }
-surrealdb-pgsql = { version = "4.0.2", path = "surrealdb/pgsql" }
-surrealdb-sqlplan = { version = "4.0.2", path = "surrealdb/sqlplan" }
-surrealdb-sqlfront-derive = { version = "4.0.2", path = "surrealdb/sqlfront-derive" }
+surrealdb-kvs-test = { version = "~4.1.5", path = "surrealdb/kvs-test" }
+surrealdb-mysql = { version = "~4.1.5", path = "surrealdb/mysql" }
+surrealdb-pgsql = { version = "~4.1.5", path = "surrealdb/pgsql" }
+surrealdb-sqlplan = { version = "~4.1.5", path = "surrealdb/sqlplan" }
+surrealdb-sqlfront-derive = { version = "~4.1.5", path = "surrealdb/sqlfront-derive" }
 surrealdb-sqlfront-spec = { path = "surrealdb/sqlfront-spec" }
-surrealdb-collections = { version = "4.0.2", path = "surrealdb/collections" }
+surrealdb-collections = { version = "~4.1.5", path = "surrealdb/collections" }
 
 # Surrealism crates
-surrealism = { version = "0.7.2", path = "surrealism" }
-surrealism-macros = { version = "0.7.2", path = "surrealism/macros", default-features = false }
-surrealism-runtime = { version = "0.7.2", path = "surrealism/runtime" }
-surrealism-types = { version = "0.7.2", path = "surrealism/types", default-features = false }
-surrealism-verify = { version = "0.7.2", path = "surrealism/verify" }
+surrealism = { version = "0.8.5", path = "surrealism" }
+surrealism-macros = { version = "0.8.5", path = "surrealism/macros", default-features = false }
+surrealism-runtime = { version = "0.8.5", path = "surrealism/runtime" }
+surrealism-types = { version = "0.8.5", path = "surrealism/types", default-features = false }
+surrealism-verify = { version = "0.8.5", path = "surrealism/verify" }
 
 
 # External surreal crates
@@ -144,18 +146,18 @@ revision = { version = "0.30.0", features = [
 ] }
 
 storekey = { version = "0.11.0", features = ["bytes", "uuid"] }
-surrealkv = "1.2.0"
-surrealmx = "1.1.0"
+surrealkv = "1.4.0"
+surrealmx = "1.4.0"
 web-time = "1.1.0"
 ## Maintained by @Delskayn
-js = { version = "0.14.0", package = "rquickjs", features = ["rust-alloc"] }
+js = { version = "0.15.0", package = "rquickjs", features = ["rust-alloc"] }
 
 # External KV stores
 
 # Other crates
 addr = { version = "0.15.6", default-features = false, features = ["std"] }
 ahash = "0.8.12"
-ammonia = "4.2.3"
+ammonia = "4.2.5"
 anyhow = "1.0.104"
 arbitrary = "1.5.0"
 argon2 = "0.5.3"
@@ -171,6 +173,7 @@ boxcar = "0.2.14"
 bytes = "1.12.1"
 castaway = "0.2.4"
 chrono = { version = "0.4.45", default-features = false }
+chrono-tz = { version = "0.10.4", default-features = false }
 ciborium = "0.2.2"
 clap = "4.6.7"
 dashmap = "6.2.1"
@@ -212,7 +215,7 @@ jemallocator = { version = "0.7.0", package = "tikv-jemallocator" }
 # requested size. Version-matched to `jemallocator`, which owns the vendored
 # jemalloc build.
 jemalloc-sys = { version = "0.7.1", package = "tikv-jemalloc-sys" }
-jsonwebtoken = { version = "10.4.0", default-features = false, features = ["use_pem"] }
+jsonwebtoken = { version = "11.1.0", default-features = false, features = ["use_pem"] }
 js-sys = { version = "0.3.106", default-features = false }
 logos = "0.16.1" # TODO: pin version
 md-5 = "0.10.6"
@@ -256,7 +259,7 @@ regex-lite = "0.1.9"
 regex-syntax = "0.8.11"
 reqwest = { version = "0.13.5", default-features = false }
 ring = "0.17.14"
-rmcp = { version = "3.5", default-features = false }
+rmcp = { version = "3.9", default-features = false }
 roaring = "0.11.5"
 rsa = "0.9.10"
 rustls = { version = "0.23.46", default-features = false, features = ["logging", "std", "tls12"] }
@@ -298,7 +301,10 @@ tonic = { version = "0.14.6", default-features = false }
 tracing = { version = "0.1.44", features = ["release_max_level_debug"] }
 ulid = "1.2.1"
 unicase = "2.10.0"
-url = "2.5.8"
+url = "2.5.9"
+byteslice = "0.2.0"
+icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 uuid = "1.28.0"
 wasm-bindgen = "0.2.129"
 wasm-bindgen-futures = "0.4.79"
@@ -366,9 +372,9 @@ toml_edit = { version = "0.25.17", default-features = false, features = ["parse"
 wasm-encoder = "0.254"
 wasm-opt = "0.116.1"
 wasmparser = "0.254"
-wasmtime = { version = "48.0.8", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "component-model", "component-model-async", "parallel-compilation", "pooling-allocator"] }
-wasmtime-wasi = { version = "48.0.8", features = ["p1", "p2"] }
-wasmtime-wasi-http = { version = "48.0.8", default-features = false, features = ["p2"] }
+wasmtime = { version = "48.0.12", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat", "component-model", "component-model-async", "parallel-compilation", "pooling-allocator"] }
+wasmtime-wasi = { version = "48.0.12", features = ["p1", "p2"] }
+wasmtime-wasi-http = { version = "48.0.12", default-features = false, features = ["p2"] }
 # Pinned exactly: each wizer release is built against the wasmtime release of
 # the same number, so the two move together.
 wasmtime-wizer = { version = "=48.0.8", default-features = false, features = ["component-model"] }

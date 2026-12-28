@@ -686,6 +686,28 @@ mod tests {
 		);
 		assert_eq!(compiled.to_stored(), stored);
 	}
+	/// A `GROUP BY` key that names the alias of an aggregate column is refused
+	/// at `DEFINE` time. A view stored with such a key degrades to the inert
+	/// `Select` classification instead of failing to compile, and storing the
+	/// degraded definition back reproduces the same clauses.
+	#[test]
+	fn a_view_grouped_by_an_aggregate_alias_degrades_without_losing_a_clause() {
+		let stored = StoredViewDefinition::Clauses {
+			fields: FieldsText::from_raw("math::sum(amount) AS total"),
+			tables: vec![TableName::from("orders")],
+			condition: None,
+			groups: Some(vec![IdiomText::new(&Idiom::field("total".to_owned()))]),
+		};
+
+		let compiled = ViewDefinition::from_stored(&stored)
+			.expect("a view grouped by an aggregate alias degrades rather than failing to compile");
+		assert!(
+			matches!(compiled, ViewDefinition::Select { .. }),
+			"expected the inert classification, got {compiled:?}"
+		);
+		assert_eq!(compiled.to_stored(), stored);
+	}
+
 	/// The legacy variants are decode-only. They are declared so revision 1's
 	/// bytes still decode, and nothing may write them: a `Materialized` or
 	/// `Aggregated` view stored in the old shape would carry a classification and

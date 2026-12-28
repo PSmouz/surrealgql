@@ -46,12 +46,14 @@ std::thread_local! {
 /// grown to the statements it sees, flat parsing needs no storage growth. A call made
 /// while the arena is in use, from inside `f`, gets a fresh one.
 fn with_arena<T>(f: impl FnOnce(&mut Ast, &mut Scratch) -> T) -> T {
-	let (mut ast, mut scratch) = ARENA.with(|a| a.borrow_mut().take()).unwrap_or_default();
-	let out = f(&mut ast, &mut scratch);
-	if ast.nodes.capacity() <= KEEP_NODES && ast.extra.capacity() <= 2 * KEEP_NODES {
-		ARENA.with(|a| *a.borrow_mut() = Some((ast, scratch)));
-	}
-	out
+	super::lit::with_parse_regex_scope(|| {
+		let (mut ast, mut scratch) = ARENA.with(|a| a.borrow_mut().take()).unwrap_or_default();
+		let out = f(&mut ast, &mut scratch);
+		if ast.nodes.capacity() <= KEEP_NODES && ast.extra.capacity() <= 2 * KEEP_NODES {
+			ARENA.with(|a| *a.borrow_mut() = Some((ast, scratch)));
+		}
+		out
+	})
 }
 
 /// Parses a whole query.
@@ -128,6 +130,7 @@ pub fn execution_query(
 					.map_err(|r| first_error(src, from, Error::Lower(r), false))?;
 				ExecutionStatement::Logical(Box::new(LogicalStatement {
 					plan,
+					memo: Default::default(),
 					kind: StatementKind::from_tag(tag),
 					text: StatementText {
 						source: std::sync::Arc::clone(

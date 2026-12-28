@@ -393,6 +393,13 @@ async fn materialise(
 		return Ok(());
 	}
 	if derive && !row.fields_computed {
+		// Engine `MATERIALIZE INTO` bookkeeping writes only update a stored top-level list field
+		// and never read `COMPUTED` fields from the pre-mutation snapshot.
+		if crate::exec::materialize::is_marked(exec)
+			&& !crate::exec::vm::schema_host::is_relabel(exec)
+		{
+			return Ok(());
+		}
 		if let Some(pipeline) = view
 			&& matches!(row.current, Value::Object(_))
 		{
@@ -424,7 +431,12 @@ async fn materialise_key_parts(
 	exec: &ExecutionContext,
 ) -> FlowResult<()> {
 	let row = write_state(state)?.row()?;
-	if row.id.is_none() || row.initial.is_none() || row.fields_computed {
+	if row.id.is_none()
+		|| row.initial.is_none()
+		|| row.fields_computed
+		|| (crate::exec::materialize::is_marked(exec)
+			&& !crate::exec::vm::schema_host::is_relabel(exec))
+	{
 		return Ok(());
 	}
 	let in_place = parts.len() <= KEY_PARTS_INLINE

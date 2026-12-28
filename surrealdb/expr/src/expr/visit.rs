@@ -477,6 +477,9 @@ implement_visitor! {
 
 	fn visit_alter_sequence(this, a: &AlterSequenceStatement){
 		this.visit_expr(&a.name)?;
+		if let Some(ref i) = a.increment {
+			this.visit_expr(i)?;
+		}
 		if let Some(ref t) = a.timeout {
 			this.visit_expr(t)?;
 		}
@@ -975,6 +978,7 @@ implement_visitor! {
 		this.visit_expr(&d.name)?;
 		this.visit_expr(&d.batch)?;
 		this.visit_expr(&d.start)?;
+		this.visit_expr(&d.increment)?;
 		this.visit_expr(&d.timeout)?;
 		Ok(())
 	}
@@ -1161,6 +1165,12 @@ implement_visitor! {
 		this.visit_expr(&d.what)?;
 		for c in d.cols.iter(){
 			this.visit_expr(c)?;
+		}
+		for e in d.key_exprs.iter().flatten(){
+			this.visit_expr(e)?;
+		}
+		if let Some(cond) = d.where_cond.as_ref(){
+			this.visit_expr(&cond.0)?;
 		}
 		this.visit_expr(&d.comment)?;
 		Ok(())
@@ -1672,6 +1682,11 @@ implement_visitor! {
 			RecurseInstruction::Shortest { expects, .. } => {
 				this.visit_expr(expects)?;
 			},
+			RecurseInstruction::Modified(modifiers) => {
+				for e in modifiers.exprs() {
+					this.visit_expr(e)?;
+				}
+			},
 		}
 		Ok(())
 	}
@@ -2138,6 +2153,9 @@ implement_visitor_mut! {
 
 	fn visit_mut_alter_sequence(this, a: &mut AlterSequenceStatement){
 		this.visit_mut_expr(&mut a.name)?;
+		if let Some(ref mut i) = a.increment {
+			this.visit_mut_expr(i)?;
+		}
 		if let Some(ref mut t) = a.timeout {
 			this.visit_mut_expr(t)?;
 		}
@@ -2596,7 +2614,7 @@ implement_visitor_mut! {
 		this.visit_mut_expr(&mut d.name)?;
 		this.visit_mut_expr(&mut d.batch)?;
 		this.visit_mut_expr(&mut d.start)?;
-
+		this.visit_mut_expr(&mut d.increment)?;
 		this.visit_mut_expr(&mut d.timeout)?;
 		Ok(())
 	}
@@ -2775,6 +2793,12 @@ implement_visitor_mut! {
 		this.visit_mut_expr(&mut d.what)?;
 		for c in d.cols.iter_mut(){
 			this.visit_mut_expr(c)?;
+		}
+		for e in d.key_exprs.iter_mut().flatten(){
+			this.visit_mut_expr(e)?;
+		}
+		if let Some(cond) = d.where_cond.as_mut(){
+			this.visit_mut_expr(&mut cond.0)?;
 		}
 		this.visit_mut_expr(&mut d.comment)?;
 		Ok(())
@@ -3298,6 +3322,11 @@ implement_visitor_mut! {
 				RecurseInstruction::Collect { ..} => {}
 			RecurseInstruction::Shortest { expects, .. } => {
 				this.visit_mut_expr(expects)?;
+			},
+			RecurseInstruction::Modified(modifiers) => {
+				for e in modifiers.exprs_mut() {
+					this.visit_mut_expr(e)?;
+				}
 			},
 		}
 		Ok(())

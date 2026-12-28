@@ -1,7 +1,11 @@
 //! Typed write lowering from PostgreSQL and MySQL AST to SurrealDB `surrealdb_expr::Expr`.
 
+use std::cell::RefCell;
+use std::ops::ControlFlow;
+
 use surrealdb_expr::expr::data::Assignment;
 use surrealdb_expr::expr::field::Selector;
+use surrealdb_expr::expr::logical::{LogicalEval, LogicalExpr, LogicalOp};
 use surrealdb_expr::expr::statements::{
 	DeleteStatement, IfelseStatement, InsertStatement, SelectStatement, SetStatement,
 	UpdateStatement,
@@ -14,13 +18,117 @@ use surrealdb_expr::expr::{
 use surrealdb_strand::{Strand, TableName};
 
 use crate::SqlType;
+use crate::binder::cte_write::{CTE_VARIABLE, CteMode, cte_variable};
+use crate::binder::pgsql::{bind_expr, bind_with_clause};
 use crate::catalog::BinderCatalog;
-use crate::dialect::SqlDialect;
+use crate::dialect::{DialectPolicy, SqlDialect};
 use crate::error::PlanError;
 use crate::functions::FunctionRegistry;
-use crate::ir::KeyRead;
+use crate::ir::{BoundExpr, BoundLiteral, BoundSelect, KeyRead};
+use crate::lower::expr::{lower_bound_expr, more_than_one_row_message};
 use crate::lower::id_key::{KEY_KINDS, NAMING_KINDS, RECORD_KIND};
+use crate::lower::plan::lower_bound_derived;
 use crate::lower::write_null as sql_null;
+use crate::scope::QueryScope;
+use crate::semantics::{fold_expr, fold_select};
+
+pub(crate) mod insert_select;
+pub(crate) mod insert_select_mysql;
+
+/// Row-level security validation step spliced directly inside a plan-based write
+/// (`INSERT ... SELECT`, `UPDATE ... FROM`) so the `WITH CHECK` (and conflict-update `USING` /
+/// `WITH CHECK`) guard sees complete post-write (and pre-write) rows before the original
+/// `RETURNING` or count-only projection is produced.
+#[derive(Debug, Clone)]
+pub struct RlsPlanCheck {
+	/// SurrealQL `FOR` statement that validates every entry in `$__rls_rows` and throws on any
+	/// row-level security violation.
+	pub check_stmt: Expr,
+	/// When true (`INSERT ... ON CONFLICT DO UPDATE`), capture
+	/// `{ __rls_before: $before, __rls_after: $after }` pairs so `check_stmt` can distinguish
+	/// fresh inserts from conflict updates, then unwrap `__rls_after` before producing the
+	/// caller-visible result.
+	pub capture_before_after: bool,
+}
+
+/// Output projection that captures both the pre-write (`$before`) and post-write (`$after`)
+/// images of every row touched by an `INSERT ... ON CONFLICT DO UPDATE` statement.
+pub fn rls_before_after_output() -> Output {
+	Output::Fields(Fields::Value(Box::new(Selector {
+		expr: Expr::Literal(Literal::Object(vec![
+			ObjectEntry {
+				key: Strand::from("__rls_before"),
+				value: Expr::Param(Param::from("before".to_owned())),
+			},
+			ObjectEntry {
+				key: Strand::from("__rls_after"),
+				value: Expr::Param(Param::from("after".to_owned())),
+			},
+		])),
+		alias: None,
+	})))
+}
+
+/// Statement that unwraps `$__rls_rows` from `{ __rls_before, __rls_after }` pairs back into plain
+/// post-write rows (`LET $__rls_rows = (SELECT VALUE __rls_after FROM $__rls_rows)`).
+pub fn rls_unwrap_after_stmt() -> Expr {
+	Expr::Let(Box::new(SetStatement {
+		name: Strand::from("__rls_rows"),
+		what: Expr::Select(Box::new(SelectStatement {
+			fields: Fields::Value(Box::new(Selector {
+				expr: Expr::Idiom(Idiom::field("__rls_after")),
+				alias: None,
+			})),
+			omit: Vec::new(),
+			only: false,
+			what: vec![Expr::Param(Param::from("__rls_rows".to_owned()))],
+			with: None,
+			cond: None,
+			split: None,
+			group: None,
+			order: None,
+			limit: None,
+			start: None,
+			fetch: None,
+			version: Expr::Literal(Literal::None),
+			timeout: Expr::Literal(Literal::None),
+			explain: None,
+			tempfiles: false,
+			for_update: false,
+		})),
+		kind: None,
+	}))
+}
+
+/// Project `orig_output` over the full post-write rows stored in `$__rls_rows`.
+pub fn project_rls_output(orig_output: Option<Output>) -> Expr {
+	match orig_output {
+		Some(Output::Fields(fields)) => Expr::Select(Box::new(SelectStatement {
+			fields,
+			omit: Vec::new(),
+			only: false,
+			what: vec![Expr::Param(Param::from("__rls_rows".to_owned()))],
+			with: None,
+			cond: None,
+			split: None,
+			group: None,
+			order: None,
+			limit: None,
+			start: None,
+			fetch: None,
+			version: Expr::Literal(Literal::None),
+			timeout: Expr::Literal(Literal::None),
+			explain: None,
+			tempfiles: false,
+			for_update: false,
+		})),
+		Some(Output::None) => Expr::Literal(Literal::None),
+		Some(Output::Null) => Expr::Literal(Literal::Null),
+		Some(Output::After | Output::Before | Output::Diff) | None => {
+			Expr::Param(Param::from("__rls_rows".to_owned()))
+		}
+	}
+}
 
 // ============================================================================
 // The `id` column of a statement's target table
@@ -52,7 +160,20 @@ struct IdScope<'a> {
 	excluded: &'static str,
 	/// The catalog that says which columns of the table hold record links.
 	catalog: &'a dyn BinderCatalog,
+	/// Whether a column reference names a column of the target table. It is false for the
+	/// expressions that no row of the table is read for, the values of an `INSERT`.
+	row_columns: bool,
+	/// Where the subqueries of the statement's expressions are bound, when the statement is
+	/// lowered with [`plan_pgsql_update`] and the others like it.
+	subqueries: Option<&'a Subqueries<'a>>,
 }
+
+/// What an `INSERT` of rows that lists no columns is refused with when the catalog does not give
+/// the order its target table declares its columns in. A stored table does not keep that order,
+/// so the refusal names no column and says what to do instead.
+pub(crate) const UNLISTED_COLUMNS_UNKNOWN: &str = "INSERT without a column list is supported only \
+	into a table that the same request creates, because a table does not keep the order its \
+	columns were declared in; list the columns";
 
 impl<'a> IdScope<'a> {
 	fn new(
@@ -70,15 +191,105 @@ impl<'a> IdScope<'a> {
 			columns_ignore_case,
 			excluded: "input",
 			catalog,
+			row_columns: true,
+			subqueries: None,
 		}
 	}
 
-	/// Whether `column` is the name of the key column.
+	/// This scope for the expressions no row of the target table is read for: a column reference
+	/// in them names nothing of the table.
+	fn without_row(&self) -> Self {
+		Self {
+			row_columns: false,
+			..self.clone()
+		}
+	}
+
+	/// The SQL column name backed directly by SurrealDB's record `id`, when not literally `"id"`,
+	/// or `Some("")` ([`crate::catalog::DETACHED_ID_MARKER`]) when SQL `"id"` is detached into
+	/// `"__sql_id"`.
+	fn record_id_column(&self) -> Option<String> {
+		self.catalog.record_id_column(self.schema.as_deref(), &self.table)
+	}
+
+	/// Whether SQL `"id"` on the target table is stored in `__sql_id` rather than record `id`.
+	fn is_detached_id(&self) -> bool {
+		crate::catalog::is_detached_id(self.record_id_column().as_deref())
+	}
+
+	/// Whether `col_name` is a declared nullable non-key, non-link column with no declared default
+	/// on `table_schema`, so an explicit `DEFAULT` value in `INSERT ... VALUES` should store `NULL`
+	/// rather than `NONE` (matching omitted columns and `UPDATE ... SET col = DEFAULT`).
+	fn is_nullable_without_default(
+		&self,
+		table_schema: Option<&crate::catalog::TableSchema>,
+		col_name: &str,
+	) -> bool {
+		if self.is_key_name(col_name)
+			|| self.catalog.link_table(self.schema.as_deref(), &self.table, col_name).is_some()
+		{
+			return false;
+		}
+		let Some(schema) = table_schema else {
+			return false;
+		};
+		let Some(col) = schema.columns.iter().find(|c| {
+			if self.columns_ignore_case {
+				c.name.eq_ignore_ascii_case(col_name)
+			} else {
+				c.name == col_name
+			}
+		}) else {
+			return false;
+		};
+		if !col.is_nullable || col.default.is_some() || col.sequence.is_some() {
+			return false;
+		}
+		if self
+			.catalog
+			.column_shape(self.schema.as_deref(), &self.table, col_name)
+			.is_some_and(|s| s.has_default)
+		{
+			return false;
+		}
+		!self.catalog.default_columns(self.schema.as_deref(), &self.table).iter().any(|(c, _)| {
+			if self.columns_ignore_case {
+				c.eq_ignore_ascii_case(col_name)
+			} else {
+				c == col_name
+			}
+		})
+	}
+
+	/// The SQL name of the key column (`record_id_column`, or `"id"`).
+	fn key_column_name(&self) -> String {
+		self.record_id_column().unwrap_or_else(|| "id".to_owned())
+	}
+
+	/// Whether `column` is the name of the native record-id key column.
 	fn is_key_name(&self, column: &str) -> bool {
+		let target = self.record_id_column();
+		if crate::catalog::is_detached_id(target.as_deref()) {
+			return false;
+		}
+		let target = target.as_deref().unwrap_or("id");
 		if self.columns_ignore_case {
-			column.eq_ignore_ascii_case("id")
+			column.eq_ignore_ascii_case(target)
 		} else {
-			column == "id"
+			column == target
+		}
+	}
+
+	/// The stored SurrealDB field name for SQL column `column` (`"__sql_id"` for a detached `"id"`,
+	/// `"id"` for the record-id key column, otherwise `column` as declared).
+	fn stored_column(&self, column: &str) -> String {
+		let declared = self.declared_column(column);
+		if self.is_detached_id() && declared == "id" {
+			crate::catalog::DETACHED_ID_FIELD.to_owned()
+		} else if self.is_key_name(&declared) {
+			"id".to_owned()
+		} else {
+			declared
 		}
 	}
 
@@ -90,6 +301,44 @@ impl<'a> IdScope<'a> {
 	/// The type text written to the column `column` of the target table is read as.
 	fn write_type(&self, column: &str) -> SqlType {
 		self.catalog.write_type(self.schema.as_deref(), &self.table, column)
+	}
+
+	/// The type a value written to the column `column` of the target table by a MySQL statement is
+	/// read as: the type the catalog gives text written to it or, for a column the request itself
+	/// declares, the type it is declared with.
+	fn mysql_write_type(&self, column: &str) -> SqlType {
+		let ty = self.write_type(column);
+		if ty == SqlType::Unknown {
+			self.catalog.column_type(self.schema.as_deref(), &self.table, column)
+		} else {
+			ty
+		}
+	}
+
+	/// The `id` a row written to a table that declares no key is given, when the statement lists no
+	/// `id`: the text of a version 7 UUID, which is time-ordered and increases within the process
+	/// that generates it.
+	///
+	/// A table is read in the order of its keys, so rows with such keys come back in the order
+	/// they were written, as the heap of a PostgreSQL table returns them until a row is updated;
+	/// the engine's own key for a row is random. The key is a string, as that one is, so that
+	/// comparing `id` with a text keeps meaning what it meant. `None` for a table that declares
+	/// its key, for a view, and for a table the catalog does not describe.
+	fn generated_key(&self, listed: &[String]) -> Option<(Idiom, Expr)> {
+		let key_col = self.key_column_name();
+		if (!self.is_detached_id()
+			&& (self.is_listed(&key_col, listed) || self.is_listed("id", listed)))
+			|| !self.catalog.generates_key(self.schema.as_deref(), &self.table)
+		{
+			return None;
+		}
+		Some((
+			Idiom::field("id".to_string()),
+			Expr::Prefix {
+				op: PrefixOperator::Cast(surrealdb_expr::expr::Kind::String),
+				expr: Box::new(call("rand::uuid::v7", Vec::new())),
+			},
+		))
 	}
 
 	/// The columns of the target table that a row holds NULL in when the statement gives none of
@@ -109,6 +358,26 @@ impl<'a> IdScope<'a> {
 		columns
 	}
 
+	/// The columns of the target table that the values of an `INSERT` that lists no columns are
+	/// given to, in the order the table declares them: all of them, for the caller to check the
+	/// number of values against; see [`BinderCatalog::positional_columns`].
+	///
+	/// `width` is the number of values of a row. A catalog that only records what a lowering asks
+	/// of it (see [`BinderCatalog::defers_schema_checks`]) describes no table, and the statement
+	/// is lowered again against the schema, so it is answered `width` placeholder names that keep
+	/// this lowering well formed and are never run. Any other catalog that does not give the
+	/// order is refused.
+	fn unlisted_columns(&self, width: usize) -> Result<Vec<String>, PlanError> {
+		if let Some(columns) = self.catalog.positional_columns(self.schema.as_deref(), &self.table)
+		{
+			return Ok(columns);
+		}
+		if self.catalog.defers_schema_checks() {
+			return Ok((0..width).map(|index| format!("_{index}")).collect());
+		}
+		Err(PlanError::UnsupportedStatement(UNLISTED_COLUMNS_UNKNOWN.into()))
+	}
+
 	/// Whether `column` is one of the `listed` column names, compared as the dialect compares
 	/// column names.
 	fn is_listed(&self, column: &str, listed: &[String]) -> bool {
@@ -121,12 +390,25 @@ impl<'a> IdScope<'a> {
 		})
 	}
 
+	/// `column` as the target table declares it. A MySQL column name matches without regard to
+	/// case, so a name written in another case names the field the table holds; any other name,
+	/// and a table the catalog does not describe, keeps the name as written.
+	fn declared_column(&self, column: &str) -> String {
+		if !self.columns_ignore_case {
+			return column.to_owned();
+		}
+		self.catalog
+			.get_table(self.schema.as_deref(), &self.table)
+			.and_then(|table| table.find_column(column, true).map(|found| found.name.clone()))
+			.unwrap_or_else(|| column.to_owned())
+	}
+
 	/// The table the column `column` of the target table holds record links to, if it holds them.
 	/// `id` never holds links.
 	fn link_column(&self, column: &str) -> Option<String> {
 		self.catalog
 			.link_table(self.schema.as_deref(), &self.table, column)
-			.filter(|_| !self.is_key_name(column))
+			.filter(|_| self.row_columns && !self.is_key_name(column))
 	}
 
 	/// Whether the column `column` of the target table holds a set of enum labels.
@@ -168,6 +450,17 @@ impl<'a> IdScope<'a> {
 			.map_or(SqlType::Unknown, |name| crate::lower::temporal::cast_type(&name, dialect))
 	}
 
+	/// The declared type of the column of the target table that the column reference `fields`
+	/// names (`col`, or `col` qualified by one of the table's names), when the statement reads a
+	/// column of the row; `None` when it names none.
+	fn row_column_type(&self, fields: &[String]) -> Option<SqlType> {
+		let (column, prefix) = fields.split_last()?;
+		if !self.row_columns || (!prefix.is_empty() && !self.is_qualifier(&prefix.join("."))) {
+			return None;
+		}
+		Some(self.catalog.column_type(self.schema.as_deref(), &self.table, column))
+	}
+
 	/// Whether the link column `column` of the target table admits `NONE`.
 	fn link_admits_none(&self, column: &str) -> bool {
 		self.catalog.link_admits_none(self.schema.as_deref(), &self.table, column)
@@ -181,7 +474,8 @@ impl<'a> IdScope<'a> {
 		if !prefix.is_empty() && !self.is_qualifier(&prefix.join(".")) {
 			return None;
 		}
-		self.link_column(column).map(|table| (column.clone(), table))
+		let column = self.declared_column(column);
+		self.link_column(&column).map(|table| (column, table))
 	}
 
 	/// This scope, read over the row the statement deleted.
@@ -209,7 +503,9 @@ impl<'a> IdScope<'a> {
 		let Some((last, prefix)) = fields.split_last() else {
 			return false;
 		};
-		self.is_key_name(last) && (prefix.is_empty() || self.is_qualifier(&prefix.join(".")))
+		self.row_columns
+			&& self.is_key_name(last)
+			&& (prefix.is_empty() || self.is_qualifier(&prefix.join(".")))
 	}
 
 	/// The lowered column reference `fields` when the scope reads it other than as written: the
@@ -222,10 +518,17 @@ impl<'a> IdScope<'a> {
 		if self.reads_key(fields) {
 			return Some(self.key());
 		}
+		let is_detached_id_ref = self.is_detached_id()
+			&& self.row_columns
+			&& fields.split_last().is_some_and(|(last, prefix)| {
+				self.declared_column(last) == "id"
+					&& (prefix.is_empty() || self.is_qualifier(&prefix.join(".")))
+			});
 		let link = self.link_of(fields);
-		if link.is_none()
-			&& !self.deleted_row
-			&& !(fields.len() > 1 && self.is_qualifier(&fields[..fields.len() - 1].join(".")))
+		if !(is_detached_id_ref
+			|| link.is_some()
+			|| self.deleted_row
+			|| (fields.len() > 1 && self.is_qualifier(&fields[..fields.len() - 1].join("."))))
 		{
 			return None;
 		}
@@ -247,7 +550,14 @@ impl<'a> IdScope<'a> {
 		if self.deleted_row {
 			parts.push(Part::Start(Expr::Param(Param::from("before".to_string()))));
 		}
-		parts.extend(name.iter().map(|f| Part::Field(Strand::from(f.as_str()))));
+		parts.extend(name.iter().enumerate().map(|(position, f)| {
+			let field = if position == 0 {
+				self.stored_column(f)
+			} else {
+				f.clone()
+			};
+			Part::Field(Strand::from(field.as_str()))
+		}));
 		let column = Expr::Idiom(Idiom(parts));
 		Some(match link {
 			Some(_) if !stored => guarded_key(column),
@@ -272,6 +582,387 @@ impl<'a> IdScope<'a> {
 		} else {
 			Output::Fields(row_with_key())
 		}
+	}
+
+	/// Minimal per-row output for non-`RETURNING` writes whose caller only needs the affected-row
+	/// count (`RETURN VALUE 1`), avoiding full-row clones and `record::id(...)` / `object::extend`
+	/// materialisation on bulk DML.
+	fn count_only() -> Output {
+		Output::Fields(Fields::Value(Box::new(Selector {
+			expr: Expr::Literal(Literal::Integer(1)),
+			alias: None,
+		})))
+	}
+
+	/// Minimal per-row output for MySQL `INSERT` / `REPLACE`: projects only `record::id(id) AS id`
+	/// plus any non-`id` sequence-backed (`AUTO_INCREMENT`) column so `mywire` can report both
+	/// affected rows and `LAST_INSERT_ID()` without copying every column of the written row.
+	fn mysql_insert_echo(&self) -> Output {
+		let mut fields = if self.is_detached_id() {
+			Vec::new()
+		} else {
+			vec![Field::Single(Selector {
+				expr: record_key(),
+				alias: Some(Idiom::field("id".to_string())),
+			})]
+		};
+		for (col, default) in self.catalog.default_columns(self.schema.as_deref(), &self.table) {
+			if !self.is_detached_id() && col.eq_ignore_ascii_case("id") {
+				continue;
+			}
+			if matches!(
+				default,
+				Expr::FunctionCall(ref call)
+					if matches!(&call.receiver, Function::Normal(name) if name == "sequence::nextval")
+			) {
+				let stored = self.stored_column(&col);
+				let alias = (stored != col).then(|| Idiom::field(col));
+				fields.push(Field::Single(Selector {
+					expr: Expr::Idiom(Idiom::field(stored)),
+					alias,
+				}));
+			}
+		}
+		if fields.is_empty() {
+			return Self::count_only();
+		}
+		Output::Fields(Fields::Select(fields))
+	}
+}
+
+// ============================================================================
+// Subqueries of a write's expressions
+// ============================================================================
+
+/// The prefix of the variables that carry the values of the subqueries of a write.
+const SUBQUERY_VARIABLE: &str = "_sql_subquery_";
+
+/// The refusal of a subquery in an expression whose statement binds no subqueries.
+const SUBQUERY_WITHOUT_PLAN: &str =
+	"a subquery in an expression whose statement does not plan its subqueries";
+
+/// A variable a write reads, with the plan that computes the value it holds.
+#[derive(Debug, Clone)]
+pub struct WriteBinding {
+	/// The name of the variable, without its `$`.
+	pub name: String,
+	/// The plan whose value the variable holds. It runs before the write, in the transaction the
+	/// write runs in.
+	pub plan: LogicalOp,
+}
+
+/// A write statement together with the variables it reads.
+///
+/// `statement` reads each of `bindings` as a variable, so a run binds them in order, each before
+/// the statement and after the bindings before it, and then runs `statement`.
+#[derive(Debug, Clone)]
+pub struct PlannedWrite {
+	/// The variables the statement reads, in the order they are bound. Empty when the statement
+	/// holds no subquery.
+	pub bindings: Vec<WriteBinding>,
+	/// The write.
+	pub statement: Expr,
+	/// The tables the subqueries of the statement read from storage, as `(schema, table)`. A
+	/// subquery that reads a common table expression reads the variable that holds its rows and
+	/// no table.
+	pub reads: Vec<(Option<String>, String)>,
+}
+
+/// The subqueries of the expressions of a write that is lowered with its subqueries planned.
+///
+/// A subquery of a write is planned as a read is, and its value is bound before the write runs: a
+/// value that the whole table holds the same for every row, as the `WITH` clause and the other
+/// subqueries of the statement give. A subquery sees the table as it was before the statement, as
+/// it does in PostgreSQL, and is evaluated once. A subquery that reads a column of the row the
+/// write is at names a column that no relation of the subquery holds, which is refused.
+///
+/// A common table expression is evaluated once, whatever number of subqueries read it: its rows are
+/// bound to a variable, in front of the first binding that reads them, and each reference reads
+/// the variable. One that nothing reads is not evaluated.
+struct Subqueries<'a> {
+	catalog: &'a dyn BinderCatalog,
+	policy: DialectPolicy,
+	/// The scope the subqueries are bound in: it holds the common table expressions of the
+	/// statement and no relation, so a subquery is bound apart from the target of the write.
+	scope: QueryScope,
+	/// The query of each common table expression of the statement, in the order the clause lists
+	/// them. The rows of the `i`-th are bound to the variable `_sql_cte_<i>`.
+	ctes: Vec<BoundSelect>,
+	bound: RefCell<Bound>,
+}
+
+/// What a write has bound so far.
+struct Bound {
+	/// The bindings, in the order they are bound.
+	bindings: Vec<WriteBinding>,
+	/// Whether the rows of the `i`-th common table expression are bound.
+	ctes: Vec<bool>,
+	/// The number of subqueries bound, which name the variables of the next.
+	subqueries: usize,
+	/// The tables the subqueries read from storage, as `(schema, table)`.
+	reads: Vec<(Option<String>, String)>,
+}
+
+impl<'a> Subqueries<'a> {
+	/// The subqueries of a statement whose `WITH` clause is `with`. Each common table expression
+	/// of the clause is bound, so a subquery reads it by its name. `mode` says whether the clause
+	/// may hold data-modifying statements: see [`CteMode`].
+	fn new(
+		with: Option<&surrealdb_pgsql::ast::stmt::WithClause>,
+		catalog: &'a dyn BinderCatalog,
+		mode: CteMode,
+	) -> Result<Self, PlanError> {
+		let policy = DialectPolicy::postgres();
+		let mut scope = QueryScope::new();
+		let mut ctes = Vec::new();
+		if let Some(with) = with {
+			// Each is registered with the variable its rows are bound to before the next is
+			// bound: a reference to it, from a later one or from a subquery of the statement,
+			// reads the variable.
+			let bound = bind_with_clause(with, &mut scope, catalog, &policy, mode)?;
+			ctes.extend(bound.ctes.into_iter().map(|cte| *cte.query));
+		}
+		Ok(Self {
+			catalog,
+			policy,
+			scope,
+			bound: RefCell::new(Bound {
+				bindings: Vec::new(),
+				ctes: vec![false; ctes.len()],
+				subqueries: 0,
+				reads: Vec::new(),
+			}),
+			ctes,
+		})
+	}
+
+	/// The subqueries of a MySQL write statement whose `WITH` clause is `with`.
+	fn new_mysql(
+		with: Option<&surrealdb_mysql::ast::stmt::WithClause>,
+		catalog: &'a dyn BinderCatalog,
+	) -> Result<Self, PlanError> {
+		let policy = DialectPolicy::mysql();
+		let mut scope = QueryScope::new();
+		let mut ctes = Vec::new();
+		if let Some(with) = with {
+			let bound =
+				crate::binder::mysql::bind_with_clause(with, &mut scope, catalog, &policy, true)?;
+			ctes.extend(bound.ctes.into_iter().map(|cte| *cte.query));
+		}
+		Ok(Self {
+			catalog,
+			policy,
+			scope,
+			bound: RefCell::new(Bound {
+				bindings: Vec::new(),
+				ctes: vec![false; ctes.len()],
+				subqueries: 0,
+				reads: Vec::new(),
+			}),
+			ctes,
+		})
+	}
+
+	/// Bind a MySQL subquery expression (`(SELECT ...)` or `EXISTS (SELECT ...)`).
+	fn bind_mysql(&self, subquery: &surrealdb_mysql::ast::expr::Expr) -> Result<Expr, PlanError> {
+		let bound =
+			crate::binder::mysql::bind_expr(subquery, &self.scope, self.catalog, &self.policy)
+				.map_err(|error| {
+					if let PlanError::MissingFromClauseEntry(table) = &error {
+						return PlanError::UnsupportedStatement(format!(
+							"a subquery that reads the row of the write it is in (table \"{table}\")"
+						));
+					}
+					error
+				})?;
+		self.bind_bound_expr(&bound)
+	}
+
+	/// Bind the subquery of a MySQL `expr [NOT] IN (SELECT ...)` predicate as an array variable.
+	fn bind_mysql_in_subquery(
+		&self,
+		subquery: &surrealdb_mysql::ast::stmt::SelectStmt,
+	) -> Result<Expr, PlanError> {
+		let bound = crate::binder::mysql::bind_select(
+			subquery,
+			self.catalog,
+			&self.policy,
+			Some(std::sync::Arc::new(self.scope.clone())),
+		)
+		.map_err(|error| {
+			if let PlanError::MissingFromClauseEntry(table) = &error {
+				return PlanError::UnsupportedStatement(format!(
+					"a subquery that reads the row of the write it is in (table \"{table}\")"
+				));
+			}
+			error
+		})?;
+		match bound.targets.len() {
+			1 => {}
+			0 => return Err(PlanError::SubqueryHasTooFewColumns),
+			_ => return Err(PlanError::SubqueryHasTooManyColumns),
+		}
+		self.bind_bound_expr(&BoundExpr::ArraySubquery(Box::new(bound)))
+	}
+
+	/// Bind an already-bound single-column `BoundSelect` as a flat array variable before the write.
+	fn bind_bound_array(&self, query: BoundSelect) -> Result<Expr, PlanError> {
+		self.bind_bound_expr(&BoundExpr::ArraySubquery(Box::new(query)))
+	}
+
+	fn bind_bound_expr(&self, bound: &BoundExpr) -> Result<Expr, PlanError> {
+		let bound = fold_expr(bound, &self.policy)?;
+		let mut reads = Vec::new();
+		crate::read_tables::expr_tables(&bound, &mut reads);
+		let (bound, scalar) = if let BoundExpr::ScalarSubquery(mut rows) = bound {
+			rows.limit.get_or_insert(BoundExpr::Literal(BoundLiteral::Integer(2)));
+			(BoundExpr::ArraySubquery(rows), true)
+		} else {
+			(bound, false)
+		};
+		let value = lower_bound_expr(&bound, &self.policy)?;
+		self.bind_read_ctes(&value)?;
+		let mut state = self.bound.borrow_mut();
+		state.reads.extend(reads);
+		let name = format!("{SUBQUERY_VARIABLE}{}", state.subqueries);
+		state.subqueries += 1;
+		state.bindings.push(WriteBinding {
+			name: name.clone(),
+			plan: LogicalOp::Eval(LogicalEval {
+				expr: value,
+			}),
+		});
+		let read = Expr::Param(Param::from(name));
+		Ok(if scalar {
+			self.one_row_or_error(read)
+		} else {
+			read
+		})
+	}
+
+	/// The statement `statement`, with the variables its subqueries are bound to.
+	fn finish(self, statement: Expr) -> PlannedWrite {
+		let bound = self.bound.into_inner();
+		PlannedWrite {
+			bindings: bound.bindings,
+			statement,
+			reads: bound.reads,
+		}
+	}
+
+	/// The value of `subquery`, a subquery expression, bound before the write runs.
+	///
+	/// `EXISTS` answers a boolean, and `ARRAY(...)` and the subquery of an `IN` the array of the
+	/// values of its rows: each is the variable it is bound to. A scalar subquery binds its rows,
+	/// no more than two of them, and its value is read where it is used: NULL when it has no row,
+	/// and an error when it has more than one. A subquery that is evaluated only if a branch of
+	/// the statement is taken (`CASE WHEN ... THEN (SELECT ...)`) therefore fails only if the
+	/// branch is taken, though its rows are read either way.
+	fn bind(&self, subquery: &surrealdb_pgsql::ast::expr::Expr) -> Result<Expr, PlanError> {
+		let bound =
+			bind_expr(subquery, &self.scope, self.catalog, &self.policy).map_err(|error| {
+				// A table the subquery names and does not read from is the one the write is at.
+				if let PlanError::MissingFromClauseEntry(table) = &error {
+					return PlanError::UnsupportedStatement(format!(
+						"a subquery that reads the row of the write it is in (table \"{table}\")"
+					));
+				}
+				error
+			})?;
+		let bound = fold_expr(&bound, &self.policy)?;
+		let mut reads = Vec::new();
+		crate::read_tables::expr_tables(&bound, &mut reads);
+		let (bound, scalar) = if let BoundExpr::ScalarSubquery(mut rows) = bound {
+			// Two rows are enough to tell more than one from one.
+			rows.limit.get_or_insert(BoundExpr::Literal(BoundLiteral::Integer(2)));
+			(BoundExpr::ArraySubquery(rows), true)
+		} else {
+			(bound, false)
+		};
+		let value = lower_bound_expr(&bound, &self.policy)?;
+		self.bind_read_ctes(&value)?;
+		let mut state = self.bound.borrow_mut();
+		state.reads.extend(reads);
+		let name = format!("{SUBQUERY_VARIABLE}{}", state.subqueries);
+		state.subqueries += 1;
+		state.bindings.push(WriteBinding {
+			name: name.clone(),
+			plan: LogicalOp::Eval(LogicalEval {
+				expr: value,
+			}),
+		});
+		let read = Expr::Param(Param::from(name));
+		Ok(if scalar {
+			self.one_row_or_error(read)
+		} else {
+			read
+		})
+	}
+
+	/// The value of a scalar subquery whose rows the variable `rows` holds: the row when there is
+	/// one, NULL when there is none, and an error when there is more than one.
+	fn one_row_or_error(&self, rows: Expr) -> Expr {
+		let message = more_than_one_row_message(self.policy.dialect);
+		Expr::IfElse(Box::new(IfelseStatement {
+			exprs: vec![(
+				sql_null::raw(
+					call("array::len", vec![rows.clone()]),
+					BinaryOperator::MoreThan,
+					Expr::Literal(Literal::Integer(1)),
+				),
+				Expr::Throw(Box::new(Expr::Literal(Literal::String(Strand::from(message))))),
+			)],
+			close: Some(sql_null::raw(
+				Expr::Idiom(Idiom(vec![Part::Start(rows), Part::index_int(0)])),
+				BinaryOperator::NullCoalescing,
+				Expr::Literal(Literal::Null),
+			)),
+		}))
+	}
+
+	/// Bind the common table expressions that `value`, the value of a binding, reads through
+	/// their variables, each in front of the binding.
+	fn bind_read_ctes(&self, value: &LogicalExpr) -> Result<(), PlanError> {
+		let mut read = Vec::new();
+		let _: ControlFlow<()> = value.visit_deep(&mut |expr| {
+			if let LogicalExpr::Param(param) = expr
+				&& let Some(index) = param
+					.as_str()
+					.strip_prefix(CTE_VARIABLE)
+					.and_then(|index| index.parse::<usize>().ok())
+			{
+				read.push(index);
+			}
+			ControlFlow::Continue(())
+		});
+		for index in read {
+			self.bind_cte(index)?;
+		}
+		Ok(())
+	}
+
+	/// Bind the rows of the common table expression `index`, behind those of the ones its query
+	/// reads. Rows already bound are not bound again.
+	fn bind_cte(&self, index: usize) -> Result<(), PlanError> {
+		let Some(query) = self.ctes.get(index) else {
+			return Ok(());
+		};
+		if self.bound.borrow().ctes[index] {
+			return Ok(());
+		}
+		let mut query = query.clone();
+		fold_select(&mut query, &self.policy)?;
+		let rows = LogicalExpr::Subquery(Box::new(lower_bound_derived(&query, &self.policy)?));
+		self.bind_read_ctes(&rows)?;
+		let mut state = self.bound.borrow_mut();
+		state.ctes[index] = true;
+		state.bindings.push(WriteBinding {
+			name: cte_variable(index),
+			plan: LogicalOp::Eval(LogicalEval {
+				expr: rows,
+			}),
+		});
+		Ok(())
 	}
 }
 
@@ -368,6 +1059,83 @@ fn pgsql_temporal_column(
 		}
 		_ => SqlType::Unknown,
 	}
+}
+
+/// What the statement says about an operand of `||` in a write: the type of a column of the target
+/// table, of a number or a boolean literal and of a cast, and the type the client declared for a
+/// parameter (as the binder reads it); a string literal is flagged; anything else (`NULL`, a call)
+/// is left open.
+fn pgsql_concat_operand(
+	expr: &surrealdb_pgsql::ast::expr::Expr,
+	scope: &IdScope<'_>,
+) -> crate::array_concat::Operand {
+	use surrealdb_pgsql::ast::expr::Expr as PgExpr;
+	use surrealdb_pgsql::ast::literal::Literal as PgLiteral;
+	let typed = |ty| crate::array_concat::Operand {
+		ty: Some(ty),
+		string_literal: false,
+	};
+	if let PgExpr::ColumnRef(col) = expr {
+		return scope
+			.row_column_type(&col.fields)
+			.filter(|ty| *ty != SqlType::Unknown)
+			.map_or_else(Default::default, typed);
+	}
+	if let PgExpr::Literal {
+		lit,
+		..
+	} = expr
+	{
+		return match lit {
+			PgLiteral::Integer(value) => typed(if i32::try_from(*value).is_ok() {
+				SqlType::Int4
+			} else {
+				SqlType::Int8
+			}),
+			PgLiteral::Float(_) | PgLiteral::Numeric(_) => typed(SqlType::Numeric),
+			PgLiteral::Boolean(_) => typed(SqlType::Bool),
+			PgLiteral::String(_) => crate::array_concat::Operand {
+				ty: None,
+				string_literal: true,
+			},
+			PgLiteral::Null
+			| PgLiteral::BitString {
+				..
+			} => Default::default(),
+		};
+	}
+	if let PgExpr::TypeCast {
+		data_type,
+		..
+	} = expr
+	{
+		let ty = SqlType::from_name(&data_type.name.parts.join("."));
+		return if ty == SqlType::Unknown {
+			Default::default()
+		} else if data_type.array_bounds.is_empty() {
+			typed(ty)
+		} else {
+			SqlType::array_of(ty).map_or_else(Default::default, typed)
+		};
+	}
+	if let PgExpr::Param {
+		id,
+		..
+	} = expr
+	{
+		return usize::try_from(*id).map_or_else(
+			|_| Default::default(),
+			|number| crate::binder::containment::parameter_concat_operand(number, scope.catalog),
+		);
+	}
+	if let PgExpr::Grouping {
+		expr,
+		..
+	} = expr
+	{
+		return pgsql_concat_operand(expr, scope);
+	}
+	Default::default()
 }
 
 fn mysql_temporal_column(
@@ -564,9 +1332,14 @@ fn id_in(table: &str, keys: &[WriteKey], negated: bool) -> Expr {
 
 /// The `id` of the row a `DELETE` removed.
 fn deleted_id() -> Expr {
+	deleted_field("id")
+}
+
+/// The field `field` of the row a `DELETE` removed.
+fn deleted_field(field: &str) -> Expr {
 	Expr::Idiom(Idiom(vec![
 		Part::Start(Expr::Param(Param::from("before".to_string()))),
-		Part::Field(Strand::from("id")),
+		Part::Field(Strand::from(field)),
 	]))
 }
 
@@ -595,14 +1368,15 @@ fn row_with_key() -> Fields {
 }
 
 /// Make `fields`, the projection list of a statement over the target table, read a wildcard's
-/// `id` as the key: the key follows the last wildcard and replaces its record id.
-fn wildcard_id_as_key(fields: &mut Vec<Field>) {
+/// `id` as the key: the key follows the last wildcard and replaces its record id (under the
+/// table's SQL key column name).
+fn wildcard_id_as_key(fields: &mut Vec<Field>, key_column: &str) {
 	if let Some(last_all) = fields.iter().rposition(|f| matches!(f, Field::All)) {
 		fields.insert(
 			last_all + 1,
 			Field::Single(Selector {
 				expr: record_key(),
-				alias: Some(Idiom::field("id".to_string())),
+				alias: Some(Idiom::field(key_column.to_owned())),
 			}),
 		);
 	}
@@ -837,7 +1611,7 @@ fn null_entries(scope: &IdScope<'_>, listed: &[String]) -> Vec<(Idiom, Expr)> {
 	scope
 		.omitted_null_columns(listed)
 		.into_iter()
-		.map(|column| (Idiom::field(column), Expr::Literal(Literal::Null)))
+		.map(|column| (Idiom::field(scope.stored_column(&column)), Expr::Literal(Literal::Null)))
 		.collect()
 }
 
@@ -852,7 +1626,7 @@ fn reset_assignments(scope: &IdScope<'_>, listed: &[String]) -> Vec<Assignment> 
 	nulls
 		.chain(defaults)
 		.map(|(column, value)| Assignment {
-			place: Idiom::field(column),
+			place: Idiom::field(scope.stored_column(&column)),
 			operator: AssignOperator::Assign,
 			value,
 		})
@@ -866,7 +1640,7 @@ fn null_row(scope: &IdScope<'_>) -> Expr {
 			.omitted_null_columns(&[])
 			.into_iter()
 			.map(|column| ObjectEntry {
-				key: Strand::from(column.as_str()),
+				key: Strand::from(scope.stored_column(&column).as_str()),
 				value: Expr::Literal(Literal::Null),
 			})
 			.collect(),
@@ -931,6 +1705,15 @@ fn reads_stored_json(scope: &IdScope<'_>, value: &Expr) -> bool {
 /// is a JSON string, not JSON text.
 fn json_value(scope: &IdScope<'_>, value: Expr) -> Expr {
 	if reads_stored_json(scope, &value) {
+		return value;
+	}
+	// A PostgreSQL wire parameter already decoded with OID `json` (114) or `jsonb` (3802) carries
+	// its structured JSON value (so a `Value::String` is a JSON string, not JSON text to decode
+	// again).
+	if let Expr::Param(ref param) = value
+		&& let Some(num) = param.as_str().strip_prefix('_').and_then(|s| s.parse::<usize>().ok())
+		&& matches!(scope.catalog.bound_parameter_type(num), Some(114 | 3802))
+	{
 		return value;
 	}
 	evaluated_once(value, |value| {
@@ -1024,6 +1807,8 @@ fn read_text_as(ty: SqlType, text: Expr) -> Option<Expr> {
 		Kind::Bool
 	} else if ty == SqlType::TimestampTz {
 		Kind::Datetime
+	} else if ty == SqlType::UInt8 {
+		Kind::U64
 	} else if ty == SqlType::Uuid {
 		Kind::Uuid
 	} else {
@@ -1043,8 +1828,16 @@ fn text_is_read_as(ty: SqlType) -> bool {
 /// The `value` written to a column of type `ty`, read as that type when it is text: a client that
 /// sends every parameter as text writes `'42'` to an integer column, `'{"a":1}'` to a `json`
 /// column. A value that is not text, a `NULL` and a column of any other type are written as they
-/// are.
+/// are. A parameter is read as text only when the request says its parameters carry no declared
+/// type.
 fn text_assignment(ty: SqlType, value: Expr) -> Expr {
+	read_text_assignment(ty, value, true)
+}
+
+/// [`text_assignment`], where `untyped_params_only` says whether the text of a parameter is read
+/// as the type only when the request's parameters carry no declared type (`true`), or always
+/// (`false`).
+fn read_text_assignment(ty: SqlType, value: Expr, untyped_params_only: bool) -> Expr {
 	if !matches!(value, Expr::Param(_) | Expr::Literal(Literal::String(_))) || !text_is_read_as(ty)
 	{
 		return value;
@@ -1053,7 +1846,7 @@ fn text_assignment(ty: SqlType, value: Expr) -> Expr {
 	evaluated_once(value, |value| {
 		let converted = read_text_as(ty, value.clone()).unwrap_or_else(|| value.clone());
 		let is_text = call("type::is_string", vec![value.clone()]);
-		let condition = if is_param {
+		let condition = if is_param && untyped_params_only {
 			Expr::Binary {
 				left: Box::new(is_text),
 				op: BinaryOperator::And,
@@ -1067,6 +1860,296 @@ fn text_assignment(ty: SqlType, value: Expr) -> Expr {
 		Expr::IfElse(Box::new(IfelseStatement {
 			exprs: vec![(condition, converted)],
 			close: Some(value),
+		}))
+	})
+}
+
+/// The text literal `text`.
+fn string_literal_expr(text: &str) -> Expr {
+	Expr::Literal(Literal::String(Strand::from(text)))
+}
+
+/// `left = right`.
+fn equals(left: Expr, right: Expr) -> Expr {
+	Expr::Binary {
+		left: Box::new(left),
+		op: BinaryOperator::Equal,
+		right: Box::new(right),
+	}
+}
+
+/// `left OR right`.
+fn either(left: Expr, right: Expr) -> Expr {
+	Expr::Binary {
+		left: Box::new(left),
+		op: BinaryOperator::Or,
+		right: Box::new(right),
+	}
+}
+
+/// The `value` written to the column `column` of the target table by a MySQL statement: converted
+/// as [`assigned_value`] converts it, except for the columns whose type MySQL reads an assigned
+/// value as. Text is read as the type of the column whether or not its parameter has a declared
+/// type, as a string given to a `DECIMAL`, `DATETIME` or `BIGINT UNSIGNED` column is the number
+/// or the instant it spells; and `0` and `1` are the values of a `BOOLEAN` column, which MySQL
+/// keeps as a `TINYINT(1)`.
+fn assigned_mysql_value(scope: &IdScope<'_>, column: &str, value: Expr) -> Expr {
+	if scope.link_column(column).is_some()
+		|| scope.holds_label_set(column)
+		|| scope.json_column(column)
+	{
+		return assigned_value(scope, column, value);
+	}
+	let ty = scope.mysql_write_type(column);
+	let is_bit_col =
+		scope.catalog.column_type(scope.schema.as_deref(), &scope.table, column) == SqlType::Bit;
+	if is_bit_col {
+		if let Expr::Literal(Literal::Bytes(b)) = &value
+			&& b.0.len() <= 8
+		{
+			let bits = b.0.iter().fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
+			return Expr::Literal(Literal::U64(bits));
+		}
+		if let Expr::Literal(Literal::String(s)) = &value
+			&& s.len() <= 8
+			&& (s.is_empty() || s.bytes().any(|b| !b.is_ascii_digit()))
+		{
+			let bits = s.as_bytes().iter().fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
+			return Expr::Literal(Literal::U64(bits));
+		}
+	}
+	if matches!(ty, SqlType::Int2 | SqlType::Int4 | SqlType::Int8)
+		&& let Expr::Literal(Literal::Bool(flag)) = value
+	{
+		return Expr::Literal(Literal::Integer(i64::from(flag)));
+	}
+	if ty == SqlType::Bool {
+		mysql_boolean_value(value)
+	} else if matches!(ty, SqlType::Date | SqlType::Timestamp | SqlType::TimestampTz) {
+		mysql_temporal_value(ty, value)
+	} else if ty == SqlType::Interval {
+		mysql_time_value(value)
+	} else if ty == SqlType::Bytea {
+		mysql_bytes_value(value)
+	} else {
+		read_text_assignment(ty, value, false)
+	}
+}
+
+/// The boolean that the integer `1` or `0`, or the text `'1'` or `'0'`, is: `None` for any other
+/// expression.
+fn boolean_flag(value: &Expr) -> Option<bool> {
+	if let Expr::Literal(Literal::Integer(number)) = value {
+		return match number {
+			1 => Some(true),
+			0 => Some(false),
+			_ => None,
+		};
+	}
+	if let Expr::Literal(Literal::String(text)) = value {
+		return match text.as_str() {
+			"1" => Some(true),
+			"0" => Some(false),
+			_ => None,
+		};
+	}
+	None
+}
+
+/// The `value` written to a `BOOLEAN` column: the integer `1` or `0`, or the text `'1'` or `'0'`,
+/// is `true` or `false`, and any other text is read as the boolean it spells. A value of any other
+/// kind, which is a boolean already or no value a column of booleans holds, is written as it is,
+/// for the column's type to accept or refuse.
+fn mysql_boolean_value(value: Expr) -> Expr {
+	if let Some(flag) = boolean_flag(&value) {
+		return Expr::Literal(Literal::Bool(flag));
+	}
+	if !matches!(value, Expr::Param(_)) {
+		return read_text_assignment(SqlType::Bool, value, false);
+	}
+	let is_one = |value: &Expr| {
+		either(
+			equals(value.clone(), Expr::Literal(Literal::Integer(1))),
+			equals(value.clone(), string_literal_expr("1")),
+		)
+	};
+	let is_zero = |value: &Expr| {
+		either(
+			equals(value.clone(), Expr::Literal(Literal::Integer(0))),
+			equals(value.clone(), string_literal_expr("0")),
+		)
+	};
+	Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![
+			(is_one(&value), Expr::Literal(Literal::Bool(true))),
+			(is_zero(&value), Expr::Literal(Literal::Bool(false))),
+		],
+		close: Some(read_text_assignment(SqlType::Bool, value, false)),
+	}))
+}
+
+/// The `value` written to a `DATE`, `DATETIME` or `TIMESTAMP` column of type `ty`: text, as MySQL
+/// writes a date or a datetime (`2025-01-01`, `2025-01-01 10:20:30.123`), is read as the date or
+/// instant it spells, in the form the engine reads. A value that is not text is written as it is.
+fn mysql_temporal_value(ty: SqlType, value: Expr) -> Expr {
+	let kind = crate::lower::expr::cast_kind(
+		crate::lower::temporal::cast_name(ty, SqlDialect::MySql),
+		SqlDialect::MySql,
+	);
+	let read = |text: Expr| Expr::Prefix {
+		op: PrefixOperator::Cast(kind.clone()),
+		expr: Box::new(text),
+	};
+	let is_date = ty == SqlType::Date;
+	if let Expr::Literal(Literal::String(text)) = &value {
+		let spelled = if is_date {
+			mysql_date_part(text.as_str()).to_owned()
+		} else {
+			crate::lower::functions::normalize_datetime_text(text.as_str())
+		};
+		return read(string_literal_expr(&spelled));
+	}
+	if !matches!(value, Expr::Param(_)) {
+		return value;
+	}
+	let text = if is_date {
+		mysql_date_text(value.clone())
+	} else {
+		mysql_datetime_text(value.clone())
+	};
+	let is_temporal_obj = either(
+		call("type::is_datetime", vec![value.clone()]),
+		either(
+			call("type::is_timestamp", vec![value.clone()]),
+			call("type::is_date", vec![value.clone()]),
+		),
+	);
+	Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![
+			(call("type::is_string", vec![value.clone()]), read(text)),
+			(is_temporal_obj, read(value.clone())),
+		],
+		close: Some(value),
+	}))
+}
+
+/// The `value` written to a `BINARY`/`VARBINARY`/`BLOB` column: text is converted to its UTF-8
+/// bytes (`<bytes> value`), while byte values and `NULL` are written as they are.
+fn mysql_bytes_value(value: Expr) -> Expr {
+	let to_bytes = |expr: Expr| Expr::Prefix {
+		op: PrefixOperator::Cast(Kind::Bytes),
+		expr: Box::new(expr),
+	};
+	if matches!(value, Expr::Literal(Literal::String(_))) {
+		return to_bytes(value);
+	}
+	if !matches!(value, Expr::Param(_)) {
+		return value;
+	}
+	Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![(call("type::is_string", vec![value.clone()]), to_bytes(value.clone()))],
+		close: Some(value),
+	}))
+}
+
+/// The `value` written to a `TIME` column: text, as MySQL writes a time (`14:37:36`,
+/// `-838:59:59`, `1 02:03:04`, `2:3`), is read as the interval it spells by the cast that
+/// `CAST(text AS TIME)` is, and an integer literal as the time its digits spell
+/// ([`time_text_of_number`]). A value that is neither, which is an interval already or none a
+/// `TIME` column holds, is written as it is, for the column to accept or refuse. The cast refuses
+/// text that is no time, and a number that is not one.
+fn mysql_time_value(value: Expr) -> Expr {
+	let read = |text: Expr| Expr::Prefix {
+		op: PrefixOperator::Cast(Kind::Interval),
+		expr: Box::new(text),
+	};
+	if matches!(value, Expr::Literal(Literal::String(_))) {
+		return read(value);
+	}
+	if let Expr::Literal(Literal::Integer(number)) = &value {
+		return match time_text_of_number(*number) {
+			Some(text) => read(string_literal_expr(&text)),
+			None => value,
+		};
+	}
+	if !matches!(value, Expr::Param(_)) {
+		return value;
+	}
+	Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![(call("type::is_string", vec![value.clone()]), read(value.clone()))],
+		close: Some(value),
+	}))
+}
+
+/// The text `H:MM:SS` of the time that the number `HHMMSS` spells (`123456` is `12:34:56`, `5` is
+/// `0:00:05`), as MySQL reads a number written to a `TIME` column; `None` for a negative number,
+/// for one whose minutes or seconds are 60 or more and for one beyond the range of `TIME`, all of
+/// which are left for the column to refuse.
+fn time_text_of_number(number: i64) -> Option<String> {
+	if number < 0 {
+		return None;
+	}
+	let (hours, minutes, seconds) = (number / 10_000, number / 100 % 100, number % 100);
+	if minutes >= 60 || seconds >= 60 || hours > 838 {
+		return None;
+	}
+	Some(format!("{hours}:{minutes:02}:{seconds:02}"))
+}
+
+/// The date `YYYY-MM-DD` that a text `text` begins with, when a time of day follows it: MySQL
+/// keeps the date of the datetime it is given for a `DATE` column. Any other text is returned as
+/// it is.
+fn mysql_date_part(text: &str) -> &str {
+	let bytes = text.as_bytes();
+	let date_then_time = bytes.len() > 10
+		&& matches!(bytes[10], b' ' | b'T')
+		&& crate::lower::functions::is_date_text(&text[..10]);
+	if date_then_time {
+		&text[..10]
+	} else {
+		text
+	}
+}
+
+/// The run-time form of [`mysql_date_part`] for the text `text`.
+fn mysql_date_text(text: Expr) -> Expr {
+	Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![(
+			call(
+				"string::matches",
+				vec![text.clone(), string_literal_expr(r"^\d{4}-\d{2}-\d{2}[ T]")],
+			),
+			call(
+				"string::slice",
+				vec![
+					text.clone(),
+					Expr::Literal(Literal::Integer(0)),
+					Expr::Literal(Literal::Integer(10)),
+				],
+			),
+		)],
+		close: Some(text),
+	}))
+}
+
+/// The text `text` of a date or datetime as MySQL writes it, in the form the engine reads: `T`
+/// between the date and the time, `T00:00:00` for a date alone and a zone for a time without one.
+/// Any other text is left for the engine to refuse. It is the run-time form of
+/// [`crate::lower::functions::normalize_datetime_text`].
+fn mysql_datetime_text(text: Expr) -> Expr {
+	let spaced =
+		call("string::replace", vec![text, string_literal_expr(" "), string_literal_expr("T")]);
+	evaluated_once(spaced, |t| {
+		let matches =
+			|pattern: &str| call("string::matches", vec![t.clone(), string_literal_expr(pattern)]);
+		let append =
+			|suffix: &str| call("string::concat", vec![t.clone(), string_literal_expr(suffix)]);
+		Expr::IfElse(Box::new(IfelseStatement {
+			exprs: vec![
+				(matches(crate::lower::functions::DATE_ONLY), append("T00:00:00Z")),
+				(matches(crate::lower::functions::TIME_WITHOUT_ZONE), append("Z")),
+			],
+			close: Some(t.clone()),
 		}))
 	})
 }
@@ -1244,12 +2327,19 @@ fn wrap_positional_links(
 		return;
 	};
 	for (idx, column) in columns.iter().enumerate() {
-		let Some(table) = scope.link_column(column) else {
-			continue;
-		};
+		let link = scope.link_column(column);
 		if has_wildcard {
 			continue;
 		}
+		if scope.is_key_name(column) && scope.record_id_column().is_some() {
+			if let Some(Field::Single(selector)) = items.get_mut(idx) {
+				selector.alias = Some(Idiom::field("id".to_string()));
+			}
+			continue;
+		}
+		let Some(table) = link else {
+			continue;
+		};
 		if let Some(Field::Single(selector)) = items.get_mut(idx) {
 			let value = std::mem::replace(&mut selector.expr, Expr::Literal(Literal::None));
 			selector.expr = link_assignment(&table, value, scope.link_admits_none(column));
@@ -1267,6 +2357,20 @@ fn wrap_positional_links(
 /// Lower a PostgreSQL AST expression into a SurrealDB `Expr`.
 pub fn lower_pgsql_expr(expr: &surrealdb_pgsql::ast::expr::Expr) -> Result<Expr, PlanError> {
 	lower_pgsql_expr_in(expr, None)
+}
+
+/// Lower the condition of a `CHECK` of the table `table_name` (named `relation` in `schema`): a
+/// PostgreSQL expression over the columns of a row of the table, with the key column read as the
+/// key of the record id and a link column as the key of its link, as an `UPDATE` reads them.
+pub fn lower_pgsql_check_condition(
+	expr: &surrealdb_pgsql::ast::expr::Expr,
+	relation: &surrealdb_pgsql::ast::expr::QualifiedName,
+	schema: Option<String>,
+	table_name: &str,
+	catalog: &dyn BinderCatalog,
+) -> Result<Expr, PlanError> {
+	let scope = pgsql_scope(relation, schema, table_name, catalog);
+	lower_pgsql_expr_in(expr, Some(&scope))
 }
 
 /// A text literal that is cast to `timetz`, as the UTC time of day it names (see
@@ -1295,6 +2399,17 @@ fn datetime_text_literal(kind: &surrealdb_expr::expr::Kind, value: Expr) -> Expr
 			crate::lower::functions::normalize_datetime_text(text.as_str()).as_str(),
 		))),
 		_ => value,
+	}
+}
+
+/// `value` cast to `kind`, as a write lowers a cast: a text literal cast to a datetime is put in
+/// the form the engine reads, and a cast to a kind that is `Any` leaves `value` as it is.
+pub(crate) fn cast_to_kind(kind: surrealdb_expr::expr::Kind, value: Expr) -> Expr {
+	let value = datetime_text_literal(&kind, value);
+	if matches!(kind, surrealdb_expr::expr::Kind::Any) {
+		value
+	} else {
+		sql_null::unary(PrefixOperator::Cast(kind), value)
 	}
 }
 
@@ -1403,10 +2518,11 @@ fn lower_pgsql_expr_in(
 /// except that a link column of the target table is the link itself.
 /// Lower a value of a row of `INSERT ... VALUES`. A row cast to a composite type of the catalog
 /// (`ROW(...)::t`) is the object of its attributes; any other value lowers as an expression that
-/// reads no column.
+/// reads no column, with `values_scope` binding the subqueries it holds.
 fn lower_pgsql_row_value(
 	value: &surrealdb_pgsql::ast::expr::Expr,
 	scope: &IdScope<'_>,
+	values_scope: Option<&IdScope<'_>>,
 ) -> Result<Expr, PlanError> {
 	if let surrealdb_pgsql::ast::expr::Expr::TypeCast {
 		expr,
@@ -1417,7 +2533,7 @@ fn lower_pgsql_row_value(
 	{
 		return lower_pgsql_expr_as(value, Some(scope), false);
 	}
-	lower_pgsql_expr(value)
+	lower_pgsql_expr_in(value, values_scope)
 }
 
 fn lower_pgsql_stored_in(
@@ -1425,6 +2541,106 @@ fn lower_pgsql_stored_in(
 	scope: Option<&IdScope<'_>>,
 ) -> Result<Expr, PlanError> {
 	lower_pgsql_expr_as(expr, scope, true)
+}
+
+/// The value a write draws from a sequence `CREATE SEQUENCE` bounded. Named by a literal, the
+/// bounds are followed as `nextval` and `currval` follow them in a query, and a `setval` of such a
+/// sequence, whose value the write would not check against them, is refused. Named by any other
+/// expression, the call selects the bounds of the sequence the name resolves to as it does in a
+/// query, `setval` included ([`dynamic_sequence_in_write`]). `lastval` selects the bounds of the
+/// sequence `nextval` was last called on, as it does in a query. `None` for any other call, which
+/// is lowered as it is written.
+fn bounded_sequence_in_write(
+	fn_name: &str,
+	func_def: &crate::functions::SqlFunctionDef,
+	mapped: &str,
+	args: &[surrealdb_pgsql::ast::expr::Expr],
+	scope: Option<&IdScope<'_>>,
+) -> Result<Option<Expr>, PlanError> {
+	use surrealdb_pgsql::ast::expr::Expr as PgExpr;
+	use surrealdb_pgsql::ast::literal::Literal as PgLiteral;
+	if !matches!(fn_name, "nextval" | "currval" | "setval" | "lastval") {
+		return Ok(None);
+	}
+	let Some(scope) = scope else {
+		return Ok(None);
+	};
+	if fn_name == "lastval" {
+		if !args.is_empty() {
+			return Ok(None);
+		}
+		let Some(bounds) = crate::binder::pgsql::sequence_bounds(scope.catalog) else {
+			return Ok(None);
+		};
+		return crate::lower::write_function::lower_scalar_call_with(
+			SqlDialect::Postgres,
+			fn_name,
+			&[],
+			vec![bounds],
+		)
+		.map(Some);
+	}
+	// The name, written as text or cast to `regclass`.
+	let mut first = args.first();
+	if let Some(PgExpr::TypeCast {
+		expr,
+		..
+	}) = first
+	{
+		first = Some(expr.as_ref());
+	}
+	let Some(PgExpr::Literal {
+		lit: PgLiteral::String(name),
+		..
+	}) = first
+	else {
+		return dynamic_sequence_in_write(fn_name, func_def, args, scope);
+	};
+	let shown = crate::lower::expr::normalize_pg_sequence_literal(name);
+	let Some(seq) = scope.catalog.user_sequences().into_iter().find(|seq| seq.name == shown) else {
+		return Ok(None);
+	};
+	if fn_name == "setval" && seq.is_bounded() {
+		return Err(PlanError::UnsupportedExpression(format!(
+			"setval of the bounded sequence {shown} in a written value"
+		)));
+	}
+	match crate::lower::expr::bounded_sequence_draw(mapped, &seq, &shown) {
+		Some(drawn) => crate::lower::write_function::logical_to_expr(&drawn).map(Some),
+		None => Ok(None),
+	}
+}
+
+/// The `nextval`, `currval` or `setval` (`fn_name`) of a sequence a write names by an expression
+/// that is no literal, while `CREATE SEQUENCE` bounded some sequence: the call carries the bounds
+/// of every bounded sequence, as the binder passes them to a query
+/// ([`crate::catalog::SEQUENCE_BOUNDS_FN`]), and follows those of the sequence the name resolves
+/// to. `None` when no sequence is bounded, and for a call with the wrong number of arguments,
+/// which the plain lowering refuses.
+fn dynamic_sequence_in_write(
+	fn_name: &str,
+	func_def: &crate::functions::SqlFunctionDef,
+	args: &[surrealdb_pgsql::ast::expr::Expr],
+	scope: &IdScope<'_>,
+) -> Result<Option<Expr>, PlanError> {
+	let got = args.len();
+	if got < func_def.min_args || func_def.max_args.is_some_and(|max| got > max) {
+		return Ok(None);
+	}
+	let Some(bounds) = crate::binder::pgsql::sequence_bounds(scope.catalog) else {
+		return Ok(None);
+	};
+	let mut lowered = Vec::with_capacity(args.len());
+	for arg in args {
+		lowered.push(lower_pgsql_expr_in(arg, Some(scope))?);
+	}
+	crate::lower::write_function::lower_scalar_call_with(
+		SqlDialect::Postgres,
+		fn_name,
+		&lowered,
+		vec![bounds],
+	)
+	.map(Some)
 }
 
 /// Lower a PostgreSQL AST expression. `stored` says that it stands alone, which only a column
@@ -1479,11 +2695,13 @@ fn lower_pgsql_expr_as(
 
 			// Check for EXCLUDED.col in ON CONFLICT DO UPDATE
 			if col.fields.len() == 2 && col.fields[0].eq_ignore_ascii_case("EXCLUDED") {
+				let field_name = scope
+					.map_or_else(|| col.fields[1].clone(), |s| s.stored_column(&col.fields[1]));
 				return Ok(Expr::Idiom(Idiom(vec![
 					Part::Start(Expr::Param(Param::from(
 						scope.map_or("input", |scope| scope.excluded).to_string(),
 					))),
-					Part::Field(Strand::from(col.fields[1].as_str())),
+					Part::Field(Strand::from(field_name)),
 				])));
 			}
 
@@ -1539,6 +2757,87 @@ fn lower_pgsql_expr_as(
 			}
 			let l = lower_pgsql_expr_in(left, scope)?;
 			let r = lower_pgsql_expr_in(right, scope)?;
+			if matches!(op, surrealdb_pgsql::ast::op::BinaryOperator::Concat) {
+				if let Some(scope) = scope
+					&& let Some(function) = crate::array_concat::resolve(
+						pgsql_concat_operand(left_ast, scope),
+						pgsql_concat_operand(right_ast, scope),
+					)? {
+					return crate::lower::write_function::lower_scalar_call(
+						SqlDialect::Postgres,
+						function.function(),
+						&[l, r],
+					);
+				}
+				// String concatenation (`||`) with SQL NULL propagation (`NULL || x => NULL`).
+				let l_null = Expr::Binary {
+					left: Box::new(Expr::Binary {
+						left: Box::new(l.clone()),
+						op: BinaryOperator::Equal,
+						right: Box::new(Expr::Literal(Literal::None)),
+					}),
+					op: BinaryOperator::Or,
+					right: Box::new(Expr::Binary {
+						left: Box::new(l.clone()),
+						op: BinaryOperator::Equal,
+						right: Box::new(Expr::Literal(Literal::Null)),
+					}),
+				};
+				let r_null = Expr::Binary {
+					left: Box::new(Expr::Binary {
+						left: Box::new(r.clone()),
+						op: BinaryOperator::Equal,
+						right: Box::new(Expr::Literal(Literal::None)),
+					}),
+					op: BinaryOperator::Or,
+					right: Box::new(Expr::Binary {
+						left: Box::new(r.clone()),
+						op: BinaryOperator::Equal,
+						right: Box::new(Expr::Literal(Literal::Null)),
+					}),
+				};
+				let either_null = Expr::Binary {
+					left: Box::new(l_null),
+					op: BinaryOperator::Or,
+					right: Box::new(r_null),
+				};
+				let concat = Expr::FunctionCall(Box::new(FunctionCall {
+					receiver: Function::Normal("string::concat".to_string()),
+					arguments: vec![l, r],
+				}));
+				return Ok(Expr::IfElse(Box::new(IfelseStatement {
+					exprs: vec![(either_null, Expr::Literal(Literal::Null))],
+					close: Some(concat),
+				})));
+			}
+			if matches!(
+				op,
+				surrealdb_pgsql::ast::op::BinaryOperator::Like
+					| surrealdb_pgsql::ast::op::BinaryOperator::NotLike
+					| surrealdb_pgsql::ast::op::BinaryOperator::ILike
+					| surrealdb_pgsql::ast::op::BinaryOperator::NotILike
+			) {
+				let case_insensitive = matches!(
+					op,
+					surrealdb_pgsql::ast::op::BinaryOperator::ILike
+						| surrealdb_pgsql::ast::op::BinaryOperator::NotILike
+				);
+				let negated = matches!(
+					op,
+					surrealdb_pgsql::ast::op::BinaryOperator::NotLike
+						| surrealdb_pgsql::ast::op::BinaryOperator::NotILike
+				);
+				let literal_pat = if let surrealdb_pgsql::ast::expr::Expr::Literal {
+					lit: surrealdb_pgsql::ast::literal::Literal::String(pat),
+					..
+				} = &**right_ast
+				{
+					Some(pat.as_str())
+				} else {
+					None
+				};
+				return lower_write_like(l, r, literal_pat, case_insensitive, negated);
+			}
 			let bin_op = match op {
 				surrealdb_pgsql::ast::op::BinaryOperator::Add => BinaryOperator::Add,
 				surrealdb_pgsql::ast::op::BinaryOperator::Sub => BinaryOperator::Subtract,
@@ -1553,11 +2852,11 @@ fn lower_pgsql_expr_as(
 				surrealdb_pgsql::ast::op::BinaryOperator::GtEq => BinaryOperator::MoreThanEqual,
 				surrealdb_pgsql::ast::op::BinaryOperator::And => BinaryOperator::And,
 				surrealdb_pgsql::ast::op::BinaryOperator::Or => BinaryOperator::Or,
-				surrealdb_pgsql::ast::op::BinaryOperator::Concat
-				| surrealdb_pgsql::ast::op::BinaryOperator::Like
+				surrealdb_pgsql::ast::op::BinaryOperator::Like
 				| surrealdb_pgsql::ast::op::BinaryOperator::NotLike
 				| surrealdb_pgsql::ast::op::BinaryOperator::ILike
-				| surrealdb_pgsql::ast::op::BinaryOperator::NotILike
+				| surrealdb_pgsql::ast::op::BinaryOperator::NotILike => unreachable!(),
+				surrealdb_pgsql::ast::op::BinaryOperator::Concat
 				| surrealdb_pgsql::ast::op::BinaryOperator::RegexMatch
 				| surrealdb_pgsql::ast::op::BinaryOperator::RegexMatchCi
 				| surrealdb_pgsql::ast::op::BinaryOperator::Arrow
@@ -1575,7 +2874,10 @@ fn lower_pgsql_expr_as(
 				| surrealdb_pgsql::ast::op::BinaryOperator::RegexNotMatch
 				| surrealdb_pgsql::ast::op::BinaryOperator::RegexNotMatchCi
 				| surrealdb_pgsql::ast::op::BinaryOperator::HashArrow
-				| surrealdb_pgsql::ast::op::BinaryOperator::ContainedBy => {
+				| surrealdb_pgsql::ast::op::BinaryOperator::ContainedBy
+				| surrealdb_pgsql::ast::op::BinaryOperator::JsonKeyExists
+				| surrealdb_pgsql::ast::op::BinaryOperator::JsonAnyKeyExists
+				| surrealdb_pgsql::ast::op::BinaryOperator::JsonAllKeysExist => {
 					return Err(PlanError::UnsupportedExpression(format!(
 						"Binary operator {op:?}"
 					)));
@@ -1632,6 +2934,26 @@ fn lower_pgsql_expr_as(
 				return Ok(Expr::Literal(Literal::Object(entries)));
 			}
 			let kind = crate::lower::ddl::map_pgsql_type(data_type);
+			if matches!(kind, surrealdb_expr::expr::Kind::Bytes)
+				&& let surrealdb_pgsql::ast::expr::Expr::Literal {
+					lit: surrealdb_pgsql::ast::literal::Literal::String(s),
+					..
+				} = expr.as_ref()
+			{
+				let bytes = crate::lower::default_text::read_bytea(s).map_err(|err| match err {
+					crate::lower::default_text::Rejection::Hex(msg) => {
+						PlanError::InvalidParameterValue(msg)
+					}
+					crate::lower::default_text::Rejection::Syntax
+					| crate::lower::default_text::Rejection::Range
+					| crate::lower::default_text::Rejection::Unsupported(_) => {
+						PlanError::InvalidTextRepresentation(format!(
+							"invalid input syntax for type bytea: \"{s}\""
+						))
+					}
+				})?;
+				return Ok(Expr::Literal(Literal::Bytes(surrealdb_expr::val::Bytes::from(bytes))));
+			}
 			if let Some(array) = multidim_array_literal(expr, data_type)? {
 				return Ok(Expr::Prefix {
 					op: PrefixOperator::Cast(kind),
@@ -1659,6 +2981,7 @@ fn lower_pgsql_expr_as(
 		surrealdb_pgsql::ast::expr::Expr::FunctionCall {
 			name,
 			args,
+			order_by,
 			..
 		} => {
 			let fn_name =
@@ -1668,13 +2991,27 @@ fn lower_pgsql_expr_as(
 					name.parts.last().map(|s| s.to_ascii_lowercase()).unwrap_or_default()
 				};
 			let func_def = FunctionRegistry::lookup(&fn_name, SqlDialect::Postgres)
-				.ok_or_else(|| PlanError::UndefinedFunction(fn_name.clone()))?;
+				.ok_or_else(|| FunctionRegistry::unregistered(&fn_name, SqlDialect::Postgres))?;
+			// An ORDER BY inside a call orders the rows an aggregate folds. A function that is not
+			// an aggregate folds none, and an expression that is evaluated once, outside any
+			// query, has no group of rows for an aggregate to fold.
+			if !order_by.is_empty() {
+				return Err(if func_def.kind == crate::functions::SqlFunctionKind::Aggregate {
+					PlanError::AggregateNotAllowed("a default or an index expression".into())
+				} else {
+					PlanError::OrderByOnNonAggregate(fn_name)
+				});
+			}
 			if crate::vector::is_distance_function(&fn_name) || fn_name == "inner_product" {
 				return Err(PlanError::UnsupportedExpression(format!(
 					"the {fn_name} function in a write"
 				)));
 			}
 			let mapped = func_def.internal_name.unwrap_or(func_def.name);
+			if let Some(drawn) = bounded_sequence_in_write(&fn_name, func_def, mapped, args, scope)?
+			{
+				return Ok(drawn);
+			}
 			let mut lowered_args = Vec::with_capacity(args.len());
 			for a in args {
 				lowered_args.push(lower_pgsql_expr_in(a, scope)?);
@@ -1770,22 +3107,99 @@ fn lower_pgsql_expr_as(
 			})))
 		}
 
-		other @ (surrealdb_pgsql::ast::expr::Expr::IsDistinctFrom {
-			..
-		}
-		| surrealdb_pgsql::ast::expr::Expr::Subquery {
+		surrealdb_pgsql::ast::expr::Expr::Subquery {
 			..
 		}
 		| surrealdb_pgsql::ast::expr::Expr::Exists {
 			..
 		}
-		| surrealdb_pgsql::ast::expr::Expr::InSubquery {
-			..
-		}
 		| surrealdb_pgsql::ast::expr::Expr::ArraySubquery {
 			..
+		} => match scope.and_then(|scope| scope.subqueries) {
+			Some(subqueries) => subqueries.bind(expr),
+			None => Err(PlanError::UnsupportedStatement(SUBQUERY_WITHOUT_PLAN.into())),
+		},
+
+		surrealdb_pgsql::ast::expr::Expr::InSubquery {
+			expr: value,
+			subquery,
+			negated,
+			span,
+		} => {
+			let Some(subqueries) = scope.and_then(|scope| scope.subqueries) else {
+				return Err(PlanError::UnsupportedStatement(SUBQUERY_WITHOUT_PLAN.into()));
+			};
+			match subquery.targets.len() {
+				1 => {}
+				0 => return Err(PlanError::SubqueryHasTooFewColumns),
+				_ => return Err(PlanError::SubqueryHasTooManyColumns),
+			}
+			let values = subqueries.bind(&surrealdb_pgsql::ast::expr::Expr::ArraySubquery {
+				subquery: subquery.clone(),
+				span: *span,
+			})?;
+			Ok(sql_null::membership_of(lower_pgsql_expr_in(value, scope)?, values, *negated))
 		}
-		| surrealdb_pgsql::ast::expr::Expr::Quantified {
+
+		surrealdb_pgsql::ast::expr::Expr::AtTimeZone {
+			expr: inner,
+			zone,
+			..
+		} => Ok(Expr::FunctionCall(Box::new(FunctionCall {
+			receiver: Function::Normal("sql::at_time_zone".to_string()),
+			arguments: vec![lower_pgsql_expr_in(inner, scope)?, lower_pgsql_expr_in(zone, scope)?],
+		}))),
+
+		surrealdb_pgsql::ast::expr::Expr::ArrayConstructor {
+			elements,
+			..
+		} => {
+			let mut items = Vec::with_capacity(elements.len());
+			for element in elements {
+				items.push(lower_pgsql_expr_in(element, scope)?);
+			}
+			Ok(Expr::Literal(Literal::Array(items)))
+		}
+
+		surrealdb_pgsql::ast::expr::Expr::IsDistinctFrom {
+			left,
+			right,
+			negated,
+			..
+		} => {
+			let l = lower_pgsql_expr_in(left, scope)?;
+			let r = lower_pgsql_expr_in(right, scope)?;
+			let l_null = sql_null::is_null(l.clone(), false);
+			let r_null = sql_null::is_null(r.clone(), false);
+			let both_null = Expr::Binary {
+				left: Box::new(l_null.clone()),
+				op: BinaryOperator::And,
+				right: Box::new(r_null.clone()),
+			};
+			let either_null = Expr::Binary {
+				left: Box::new(l_null),
+				op: BinaryOperator::Or,
+				right: Box::new(r_null),
+			};
+			let cmp = Expr::Binary {
+				left: Box::new(l),
+				op: if *negated {
+					BinaryOperator::Equal
+				} else {
+					BinaryOperator::NotEqual
+				},
+				right: Box::new(r),
+			};
+			Ok(Expr::IfElse(Box::new(IfelseStatement {
+				exprs: vec![
+					(both_null, Expr::Literal(Literal::Bool(*negated))),
+					(either_null, Expr::Literal(Literal::Bool(!*negated))),
+				],
+				close: Some(cmp),
+			})))
+		}
+
+		other @ (surrealdb_pgsql::ast::expr::Expr::Quantified {
 			..
 		}
 		| surrealdb_pgsql::ast::expr::Expr::QuantifiedArray {
@@ -1807,9 +3221,6 @@ fn lower_pgsql_expr_as(
 			..
 		}
 		| surrealdb_pgsql::ast::expr::Expr::Collate {
-			..
-		}
-		| surrealdb_pgsql::ast::expr::Expr::ArrayConstructor {
 			..
 		}
 		| surrealdb_pgsql::ast::expr::Expr::Row {
@@ -1957,6 +3368,9 @@ fn lower_pgsql_predicate(
 		| PgExpr::Collate {
 			..
 		}
+		| PgExpr::AtTimeZone {
+			..
+		}
 		| PgExpr::ArrayConstructor {
 			..
 		}
@@ -2067,6 +3481,9 @@ fn pgsql_key_operand(expr: &surrealdb_pgsql::ast::expr::Expr) -> Option<WriteKey
 			..
 		}
 		| surrealdb_pgsql::ast::expr::Expr::Collate {
+			..
+		}
+		| surrealdb_pgsql::ast::expr::Expr::AtTimeZone {
 			..
 		}
 		| surrealdb_pgsql::ast::expr::Expr::ArrayConstructor {
@@ -2186,6 +3603,9 @@ fn pgsql_id_comparison(
 		| surrealdb_pgsql::ast::op::BinaryOperator::HashLongArrow
 		| surrealdb_pgsql::ast::op::BinaryOperator::Contains
 		| surrealdb_pgsql::ast::op::BinaryOperator::ContainedBy
+		| surrealdb_pgsql::ast::op::BinaryOperator::JsonKeyExists
+		| surrealdb_pgsql::ast::op::BinaryOperator::JsonAnyKeyExists
+		| surrealdb_pgsql::ast::op::BinaryOperator::JsonAllKeysExist
 		| surrealdb_pgsql::ast::op::BinaryOperator::Custom(_) => return Ok(None),
 	};
 	let other = match (pgsql_is_id(left, scope), pgsql_is_id(right, scope)) {
@@ -2286,6 +3706,9 @@ fn pgsql_column_fields(expr: &surrealdb_pgsql::ast::expr::Expr) -> Option<&[Stri
 		| surrealdb_pgsql::ast::expr::Expr::Collate {
 			..
 		}
+		| surrealdb_pgsql::ast::expr::Expr::AtTimeZone {
+			..
+		}
 		| surrealdb_pgsql::ast::expr::Expr::ArrayConstructor {
 			..
 		}
@@ -2383,6 +3806,9 @@ fn pgsql_link_comparison(
 		| surrealdb_pgsql::ast::op::BinaryOperator::HashLongArrow
 		| surrealdb_pgsql::ast::op::BinaryOperator::Contains
 		| surrealdb_pgsql::ast::op::BinaryOperator::ContainedBy
+		| surrealdb_pgsql::ast::op::BinaryOperator::JsonKeyExists
+		| surrealdb_pgsql::ast::op::BinaryOperator::JsonAnyKeyExists
+		| surrealdb_pgsql::ast::op::BinaryOperator::JsonAllKeysExist
 		| surrealdb_pgsql::ast::op::BinaryOperator::Custom(_) => return Ok(None),
 	};
 	let (column, table, other) = if let Some((column, table)) =
@@ -2494,6 +3920,30 @@ fn lower_pgsql_targets(
 ) -> Result<Fields, PlanError> {
 	let mut fields = Vec::with_capacity(targets.len());
 	for item in targets {
+		let is_star = is_wildcard_target(item)
+			|| relation_star_qualifier(item)
+				.is_some_and(|qualifier| scope.is_some_and(|scope| scope.is_qualifier(&qualifier)));
+		if is_star
+			&& let Some(scope) = scope
+			&& scope.is_detached_id()
+			&& let Some(tbl) = scope.catalog.get_table(scope.schema.as_deref(), &scope.table)
+		{
+			for col in &tbl.columns {
+				let stored = scope.stored_column(&col.name);
+				let expr = if scope.deleted_row {
+					deleted_field(&stored)
+				} else {
+					Expr::Idiom(Idiom::field(stored.clone()))
+				};
+				let alias = (scope.deleted_row || stored != col.name)
+					.then(|| Idiom::field(col.name.clone()));
+				fields.push(Field::Single(Selector {
+					expr,
+					alias,
+				}));
+			}
+			continue;
+		}
 		if is_wildcard_target(item) {
 			fields.push(Field::All);
 		} else if let Some(qualifier) = relation_star_qualifier(item) {
@@ -2512,11 +3962,15 @@ fn lower_pgsql_targets(
 			let lowered_expr = lower_pgsql_stored_in(&item.expr, scope)?;
 			let alias_idiom = match (&item.alias, &item.expr) {
 				(Some(a), _) => Some(Idiom::field(a.clone())),
-				(None, _) if scope.is_some_and(|scope| pgsql_is_id(&item.expr, scope)) => {
-					Some(Idiom::field("id".to_string()))
-				}
+				(None, _) if scope.is_some_and(|scope| pgsql_is_id(&item.expr, scope)) => Some(
+					Idiom::field(scope.map_or_else(|| "id".to_owned(), IdScope::key_column_name)),
+				),
 				(None, surrealdb_pgsql::ast::expr::Expr::ColumnRef(col))
-					if scope.is_some_and(|scope| scope.deleted_row) =>
+					if scope.is_some_and(|scope| {
+						scope.deleted_row
+							|| (scope.is_detached_id()
+								&& col.fields.last().is_some_and(|f| f == "id"))
+					}) =>
 				{
 					col.fields.last().map(|name| Idiom::field(name.clone()))
 				}
@@ -2528,8 +3982,10 @@ fn lower_pgsql_targets(
 			}));
 		}
 	}
-	if scope.is_some() {
-		wildcard_id_as_key(&mut fields);
+	if let Some(scope) = scope
+		&& !scope.is_detached_id()
+	{
+		wildcard_id_as_key(&mut fields, &scope.key_column_name());
 	}
 	Ok(Fields::Select(fields))
 }
@@ -2571,6 +4027,7 @@ fn lower_pgsql_select_stmt(
 		|| select.limit.is_some()
 		|| select.offset.is_some()
 		|| select.set_op.is_some()
+		|| select.group.is_some()
 		|| select.from.len() > 1
 	{
 		return Err(PlanError::UnsupportedStatement(
@@ -2634,6 +4091,7 @@ fn lower_pgsql_select_stmt(
 			.targets
 			.iter()
 			.any(|target| is_wildcard_target(target) || relation_star_qualifier(target).is_some());
+		insert_select::name_by_position(columns, has_wildcard, &mut fields)?;
 		wrap_positional_links(target, columns, has_wildcard, &mut fields);
 		wrap_positional_vectors(target, columns, has_wildcard, &mut fields)?;
 		append_null_fields(target, columns, &mut fields);
@@ -2665,6 +4123,35 @@ fn lower_pgsql_select_stmt(
 	})
 }
 
+/// Refuse an `INSERT ... SELECT` whose `SELECT` reads, as its table, a common table expression of
+/// the statement.
+///
+/// The source is lowered as a read of one plain table, so the name would be read as the table that
+/// bears it, or as none: another source than the one the statement names.
+fn refuse_common_table_expression_source(
+	with: Option<&surrealdb_pgsql::ast::stmt::WithClause>,
+	select: &surrealdb_pgsql::ast::stmt::SelectStmt,
+) -> Result<(), PlanError> {
+	let Some(with) = with else {
+		return Ok(());
+	};
+	let policy = DialectPolicy::postgres();
+	for table in &select.from {
+		if let surrealdb_pgsql::ast::stmt::TableRef::Table {
+			name,
+			..
+		} = table && let [only] = name.parts.as_slice()
+			&& let Some(cte) = with.ctes.iter().find(|cte| policy.idents_match(&cte.name, only))
+		{
+			return Err(PlanError::UnsupportedStatement(format!(
+				"an INSERT ... SELECT that reads the common table expression \"{}\"",
+				cte.name
+			)));
+		}
+	}
+	Ok(())
+}
+
 // ============================================================================
 // PostgreSQL DML Lowering
 // ============================================================================
@@ -2677,13 +4164,35 @@ pub fn lower_pgsql_insert(
 	insert: &surrealdb_pgsql::ast::stmt::InsertStmt,
 	catalog: &dyn BinderCatalog,
 ) -> Result<Expr, PlanError> {
+	lower_pgsql_insert_with(insert, catalog, None)
+}
+
+/// Lower a PostgreSQL `InsertStmt` as [`lower_pgsql_insert`] does, with its `WITH` clause bound and
+/// the subqueries of its expressions planned: see [`PlannedWrite`].
+pub fn plan_pgsql_insert(
+	insert: &surrealdb_pgsql::ast::stmt::InsertStmt,
+	catalog: &dyn BinderCatalog,
+) -> Result<PlannedWrite, PlanError> {
+	let subqueries = Subqueries::new(insert.with.as_ref(), catalog, CteMode::Held)?;
+	let statement = lower_pgsql_insert_with(insert, catalog, Some(&subqueries))?;
+	Ok(subqueries.finish(statement))
+}
+
+fn lower_pgsql_insert_with<'a>(
+	insert: &surrealdb_pgsql::ast::stmt::InsertStmt,
+	catalog: &'a dyn BinderCatalog,
+	subqueries: Option<&'a Subqueries<'a>>,
+) -> Result<Expr, PlanError> {
 	let (schema, table_name) =
 		crate::namespace::resolve_pgsql_table_name(&insert.relation.parts, Some(catalog))?;
 	let mut scope = pgsql_scope(&insert.relation, schema, &table_name, catalog);
+	scope.subqueries = subqueries;
 	if let Some(alias) = &insert.alias {
 		scope.qualifiers.push(alias.clone());
 	}
 	let into = Some(Expr::Table(TableName::from(table_name)));
+	let listed = pgsql_with_listed_columns(insert, &scope)?;
+	let insert = listed.as_ref().unwrap_or(insert);
 
 	let mut ignore = false;
 	let mut update = None;
@@ -2704,11 +4213,11 @@ pub fn lower_pgsql_insert(
 			surrealdb_pgsql::ast::stmt::OnConflictAction::DoUpdate(assignments) => {
 				let mut update_assignments = Vec::with_capacity(assignments.len());
 				for assign in assignments {
-					let val = lower_pgsql_stored_in(&assign.value, Some(&scope))?;
+					let value = lower_pgsql_set_value(&scope, &assign.column, &assign.value)?;
 					update_assignments.push(Assignment {
-						place: Idiom::field(assign.column.clone()),
+						place: Idiom::field(scope.stored_column(&assign.column)),
 						operator: AssignOperator::Assign,
-						value: assigned_pgsql_value(&scope, &assign.column, val)?,
+						value,
 					});
 				}
 				update = Some(Data::UpdateExpression(update_assignments));
@@ -2716,37 +4225,125 @@ pub fn lower_pgsql_insert(
 		}
 	}
 
+	let generated_key = generated_row_key(&scope, insert, &insert.columns);
 	let data = match (&insert.values, &insert.query) {
-		(None, None) => Data::SingleExpression(null_row(&scope)),
-		(Some(rows), None) if rows.is_empty() => Data::SingleExpression(null_row(&scope)),
+		(None, None) => Data::SingleExpression(keyed_row(null_row(&scope), &generated_key)),
+		(Some(rows), None) if rows.is_empty() => {
+			Data::SingleExpression(keyed_row(null_row(&scope), &generated_key))
+		}
 		(None, Some(select_stmt)) => {
-			let sel =
-				lower_pgsql_select_stmt(select_stmt, catalog, Some((&scope, &insert.columns)))?;
+			refuse_common_table_expression_source(insert.with.as_ref(), select_stmt)?;
+			let mut sel = lower_pgsql_select_stmt(
+				select_stmt,
+				catalog,
+				Some((&scope, &insert.columns)),
+			)
+			.map_err(|error| {
+				if matches!(&error, PlanError::UnsupportedStatement(reason) if reason == SUBQUERY_WITHOUT_PLAN)
+				{
+					PlanError::UnsupportedStatement(
+						"an INSERT ... SELECT whose SELECT holds a subquery".into(),
+					)
+				} else {
+					error
+				}
+			})?;
+			append_generated_key(&generated_key, &mut sel.fields);
 			Data::SingleExpression(Expr::Select(Box::new(sel)))
 		}
 		(Some(rows), _) => {
 			let nulls = null_entries(&scope, &insert.columns);
+			// Omitted columns with a DEFAULT that are referenced via `EXCLUDED.<col>` in
+			// `ON CONFLICT DO UPDATE` must be materialized into the proposed VALUES row so
+			// `$input.<col>` carries the default value rather than `NONE`.
+			let mut excluded_defaults: Vec<(Idiom, Expr)> = Vec::new();
+			if let Some(oc) = &insert.on_conflict
+				&& let surrealdb_pgsql::ast::stmt::OnConflictAction::DoUpdate(assignments) =
+					&oc.action
+			{
+				let mut excluded_cols = std::collections::HashSet::new();
+				for assign in assignments {
+					collect_pgsql_excluded_columns(&assign.value, &mut excluded_cols);
+				}
+				if !excluded_cols.is_empty() {
+					for (col, default_expr) in scope.omitted_default_columns(&insert.columns) {
+						if excluded_cols.contains(&col) {
+							let val = assigned_pgsql_value(&scope, &col, default_expr)?;
+							excluded_defaults.push((Idiom::field(scope.stored_column(&col)), val));
+						}
+					}
+				}
+			}
+			// The values name no column of the table; they lower with the scope only to bind
+			// their subqueries.
+			let table_schema = catalog.get_table(scope.schema.as_deref(), &scope.table);
+			let values_scope = scope.subqueries.map(|_| scope.without_row());
 			let mut values_rows = Vec::with_capacity(rows.len());
 			for row in rows {
-				let mut row_tuples = Vec::with_capacity(row.len() + nulls.len());
-				for (idx, val) in row.iter().enumerate() {
-					let col_name = if idx < insert.columns.len() {
-						insert.columns[idx].clone()
+				if row.len() > insert.columns.len() {
+					return Err(more_values_than_columns());
+				}
+				let mut row_tuples =
+					Vec::with_capacity(row.len() + nulls.len() + excluded_defaults.len());
+				for (val, col_name) in row.iter().zip(&insert.columns) {
+					if let Some(gen_col) =
+						catalog.column_generated(scope.schema.as_deref(), &scope.table, col_name)
+					{
+						if matches!(
+							val,
+							surrealdb_pgsql::ast::expr::Expr::ColumnRef(c)
+								if c.fields.len() == 1 && c.fields[0] == "DEFAULT"
+						) {
+							continue;
+						}
+						if gen_col.mode.is_generated() {
+							return Err(PlanError::GeneratedColumnWrite(format!(
+								"cannot insert a non-DEFAULT value into column \"{col_name}\""
+							)));
+						}
+						if gen_col.mode.is_identity() {
+							match insert.overriding {
+								Some(surrealdb_pgsql::ast::stmt::InsertOverriding::User) => {
+									continue;
+								}
+								Some(surrealdb_pgsql::ast::stmt::InsertOverriding::System) => {}
+								None if gen_col.mode
+									== crate::catalog::metadata::GeneratedColumnMode::IdentityAlways =>
+								{
+									return Err(PlanError::GeneratedColumnWrite(format!(
+										"cannot insert a non-DEFAULT value into column \"{col_name}\""
+									)));
+								}
+								None => {}
+							}
+						}
+					}
+					let col_name = col_name.clone();
+					let is_default_kw = matches!(
+						val,
+						surrealdb_pgsql::ast::expr::Expr::ColumnRef(c)
+							if c.fields.len() == 1 && c.fields[0].eq_ignore_ascii_case("DEFAULT")
+					);
+					let raw_val = if is_default_kw
+						&& insert.on_conflict.is_some()
+						&& let Some(default_expr) = catalog
+							.column_shape(scope.schema.as_deref(), &scope.table, &col_name)
+							.and_then(|s| s.default)
+					{
+						default_expr
+					} else if is_default_kw
+						&& scope.is_nullable_without_default(table_schema.as_ref(), &col_name)
+					{
+						Expr::Literal(Literal::Null)
 					} else {
-						format!("_{idx}")
+						lower_pgsql_row_value(val, &scope, values_scope.as_ref())?
 					};
-					let lowered_val = assigned_pgsql_value(
-						&scope,
-						&col_name,
-						lower_pgsql_row_value(val, &scope)?,
-					)?;
-					row_tuples.push((Idiom::field(col_name), lowered_val));
+					let lowered_val = assigned_pgsql_value(&scope, &col_name, raw_val)?;
+					row_tuples.push((Idiom::field(scope.stored_column(&col_name)), lowered_val));
 				}
-				// A row that is not matched to the listed columns by position leaves out columns
-				// that are not known.
-				if row.len() <= insert.columns.len() {
-					row_tuples.extend(nulls.iter().cloned());
-				}
+				row_tuples.extend(nulls.iter().cloned());
+				row_tuples.extend(excluded_defaults.iter().cloned());
+				row_tuples.extend(generated_key.iter().cloned());
 				values_rows.push(row_tuples);
 			}
 			Data::ValuesExpression(values_rows)
@@ -2755,7 +4352,7 @@ pub fn lower_pgsql_insert(
 
 	let output = match insert.returning.as_deref() {
 		Some(targets) => lower_pgsql_returning(targets, &scope)?,
-		None => scope.echo(),
+		None => IdScope::count_only(),
 	};
 
 	Ok(Expr::Insert(Box::new(InsertStatement {
@@ -2767,6 +4364,308 @@ pub fn lower_pgsql_insert(
 		timeout: Expr::Literal(Literal::None),
 		relation: false,
 	})))
+}
+
+/// Collect column names referenced as `EXCLUDED.<col>` inside a PostgreSQL expression.
+fn collect_pgsql_excluded_columns(
+	expr: &surrealdb_pgsql::ast::expr::Expr,
+	out: &mut std::collections::HashSet<String>,
+) {
+	use surrealdb_pgsql::ast::expr::Expr as PgExpr;
+	match expr {
+		PgExpr::ColumnRef(col) => {
+			if col.fields.len() == 2 && col.fields[0].eq_ignore_ascii_case("excluded") {
+				out.insert(col.fields[1].clone());
+			}
+		}
+		PgExpr::UnaryOp {
+			expr,
+			..
+		}
+		| PgExpr::IsNull {
+			expr,
+			..
+		}
+		| PgExpr::IsTrue {
+			expr,
+			..
+		}
+		| PgExpr::IsFalse {
+			expr,
+			..
+		}
+		| PgExpr::IsUnknown {
+			expr,
+			..
+		}
+		| PgExpr::TypeCast {
+			expr,
+			..
+		}
+		| PgExpr::Grouping {
+			expr,
+			..
+		}
+		| PgExpr::Collate {
+			expr,
+			..
+		}
+		| PgExpr::FieldSelect {
+			expr,
+			..
+		} => collect_pgsql_excluded_columns(expr, out),
+		PgExpr::BinaryOp {
+			left,
+			right,
+			..
+		}
+		| PgExpr::IsDistinctFrom {
+			left,
+			right,
+			..
+		} => {
+			collect_pgsql_excluded_columns(left, out);
+			collect_pgsql_excluded_columns(right, out);
+		}
+		PgExpr::AtTimeZone {
+			expr,
+			zone,
+			..
+		} => {
+			collect_pgsql_excluded_columns(expr, out);
+			collect_pgsql_excluded_columns(zone, out);
+		}
+		PgExpr::FunctionCall {
+			args,
+			filter,
+			..
+		} => {
+			for arg in args {
+				collect_pgsql_excluded_columns(arg, out);
+			}
+			if let Some(f) = filter {
+				collect_pgsql_excluded_columns(f, out);
+			}
+		}
+		PgExpr::Case {
+			operand,
+			branches,
+			else_expr,
+			..
+		} => {
+			if let Some(op) = operand {
+				collect_pgsql_excluded_columns(op, out);
+			}
+			for b in branches {
+				collect_pgsql_excluded_columns(&b.when, out);
+				collect_pgsql_excluded_columns(&b.then, out);
+			}
+			if let Some(el) = else_expr {
+				collect_pgsql_excluded_columns(el, out);
+			}
+		}
+		PgExpr::Between {
+			expr,
+			low,
+			high,
+			..
+		} => {
+			collect_pgsql_excluded_columns(expr, out);
+			collect_pgsql_excluded_columns(low, out);
+			collect_pgsql_excluded_columns(high, out);
+		}
+		PgExpr::InList {
+			expr,
+			list,
+			..
+		} => {
+			collect_pgsql_excluded_columns(expr, out);
+			for item in list {
+				collect_pgsql_excluded_columns(item, out);
+			}
+		}
+		PgExpr::ArrayConstructor {
+			elements,
+			..
+		} => {
+			for el in elements {
+				collect_pgsql_excluded_columns(el, out);
+			}
+		}
+		PgExpr::Row {
+			fields,
+			..
+		} => {
+			for f in fields {
+				collect_pgsql_excluded_columns(f, out);
+			}
+		}
+		PgExpr::Subscript {
+			expr,
+			index,
+			..
+		} => {
+			collect_pgsql_excluded_columns(expr, out);
+			collect_pgsql_excluded_columns(index, out);
+		}
+		PgExpr::Slice {
+			expr,
+			lower,
+			upper,
+			..
+		} => {
+			collect_pgsql_excluded_columns(expr, out);
+			if let Some(l) = lower {
+				collect_pgsql_excluded_columns(l, out);
+			}
+			if let Some(u) = upper {
+				collect_pgsql_excluded_columns(u, out);
+			}
+		}
+		PgExpr::QuantifiedArray {
+			expr,
+			array,
+			..
+		} => {
+			collect_pgsql_excluded_columns(expr, out);
+			collect_pgsql_excluded_columns(array, out);
+		}
+		PgExpr::JsonObject {
+			fields,
+			..
+		} => {
+			for (k, v) in fields {
+				collect_pgsql_excluded_columns(k, out);
+				collect_pgsql_excluded_columns(v, out);
+			}
+		}
+		PgExpr::JsonArray {
+			elements,
+			..
+		} => {
+			for el in elements {
+				collect_pgsql_excluded_columns(el, out);
+			}
+		}
+		PgExpr::JsonExists {
+			context,
+			..
+		}
+		| PgExpr::JsonValue {
+			context,
+			..
+		}
+		| PgExpr::JsonQuery {
+			context,
+			..
+		}
+		| PgExpr::InSubquery {
+			expr: context,
+			..
+		}
+		| PgExpr::Quantified {
+			expr: context,
+			..
+		}
+		| PgExpr::IsBound {
+			expr: context,
+			..
+		} => collect_pgsql_excluded_columns(context, out),
+		PgExpr::Literal {
+			..
+		}
+		| PgExpr::Param {
+			..
+		}
+		| PgExpr::Subquery {
+			..
+		}
+		| PgExpr::Exists {
+			..
+		}
+		| PgExpr::ArraySubquery {
+			..
+		} => {}
+	}
+}
+
+/// The key a row written by `insert` is given when the statement lists the columns `listed`, if
+/// the table gives its rows one (see [`IdScope::generated_key`]).
+///
+/// A row that may conflict with a stored one is written without a key of its own: the engine
+/// resolves a conflict on a unique index for a row it gives the key, and refuses a row that
+/// brings one.
+fn generated_row_key(
+	scope: &IdScope<'_>,
+	insert: &surrealdb_pgsql::ast::stmt::InsertStmt,
+	listed: &[String],
+) -> Option<(Idiom, Expr)> {
+	if insert.on_conflict.is_some() {
+		None
+	} else {
+		scope.generated_key(listed)
+	}
+}
+
+/// Add the key `generated_key` names to the items of the `SELECT` that is the source of an
+/// `INSERT`, after the others: an item that names a column twice gives it the last value, so the
+/// key replaces the key of a row that a `*` reads from the source table.
+fn append_generated_key(generated_key: &Option<(Idiom, Expr)>, fields: &mut Fields) {
+	let (Some((column, key)), Fields::Select(items)) = (generated_key, fields) else {
+		return;
+	};
+	items.push(Field::Single(Selector {
+		expr: key.clone(),
+		alias: Some(column.clone()),
+	}));
+}
+
+/// `row`, an object that stands for one row, with the key `generated_key` names added to it.
+fn keyed_row(row: Expr, generated_key: &Option<(Idiom, Expr)>) -> Expr {
+	match (row, generated_key) {
+		(Expr::Literal(Literal::Object(mut entries)), Some((_, key))) => {
+			entries.push(ObjectEntry {
+				key: Strand::from("id"),
+				value: key.clone(),
+			});
+			Expr::Literal(Literal::Object(entries))
+		}
+		(row, _) => row,
+	}
+}
+
+/// `insert` with the columns its values are given to listed, when the statement lists none: the
+/// leading columns of the target table, in the order [`BinderCatalog::positional_columns`] gives,
+/// one for each value of a row of `VALUES`. A row with fewer values than the table has columns
+/// leaves the rest to the table, as PostgreSQL does, and one with more is refused. Rows of a
+/// table whose declaration order the catalog does not give are refused: nothing says which
+/// columns they are written to.
+///
+/// `None` when the statement lists its columns, and for the statements that give no values to
+/// positions of the table: `DEFAULT VALUES`, and an `INSERT ... SELECT`, whose items keep the
+/// names the `SELECT` gives them.
+fn pgsql_with_listed_columns(
+	insert: &surrealdb_pgsql::ast::stmt::InsertStmt,
+	scope: &IdScope<'_>,
+) -> Result<Option<surrealdb_pgsql::ast::stmt::InsertStmt>, PlanError> {
+	if !insert.columns.is_empty() || insert.query.is_some() {
+		return Ok(None);
+	}
+	let Some(width) = insert.values.as_ref().and_then(|rows| rows.first()).map(Vec::len) else {
+		return Ok(None);
+	};
+	let columns = scope.unlisted_columns(width)?;
+	if width > columns.len() {
+		return Err(more_values_than_columns());
+	}
+	let mut listed = insert.clone();
+	listed.columns = columns.into_iter().take(width).collect();
+	Ok(Some(listed))
+}
+
+/// The error of a row that has more values than the target table has columns.
+fn more_values_than_columns() -> PlanError {
+	PlanError::Custom("INSERT has more expressions than target columns".into())
 }
 
 /// Lower `INSERT ... ON CONFLICT (target) DO UPDATE SET ... WHERE cond` of one `VALUES` row.
@@ -2792,13 +4691,18 @@ fn lower_pgsql_conditional_upsert(
 	let OnConflictAction::DoUpdate(assignments) = &on_conflict.action else {
 		return unsupported("without DO UPDATE");
 	};
-	let (Some(condition), Some(target), None, Some([row])) =
+	let (Some(condition), Some(target), None, Some(rows)) =
 		(&on_conflict.where_clause, &on_conflict.target, &insert.query, insert.values.as_deref())
 	else {
-		return unsupported("needs a conflict target and one VALUES row");
+		return unsupported("needs a conflict target and VALUES rows");
 	};
-	if insert.columns.len() != row.len() {
-		return unsupported("needs one value for each listed column");
+	if rows.is_empty() {
+		return unsupported("needs at least one VALUES row");
+	}
+	for row in rows {
+		if insert.columns.len() != row.len() {
+			return unsupported("needs one value for each listed column");
+		}
 	}
 
 	// The conflicting record is the one whose target columns equal the proposed ones.
@@ -2839,40 +4743,29 @@ fn lower_pgsql_conditional_upsert(
 
 	// A column the row leaves out holds NULL in the proposed row, as it does in the row inserted.
 	let omitted = scope.omitted_null_columns(&insert.columns);
-	let mut proposed = Vec::with_capacity(row.len() + omitted.len());
-	let mut values = Vec::with_capacity(row.len() + omitted.len());
-	let mut read_excluded = |column: &str, value: Expr| {
+	let mut values = Vec::with_capacity(insert.columns.len() + omitted.len());
+	for column in insert.columns.iter().chain(omitted.iter()) {
+		let stored = scope.stored_column(column);
 		let read = Expr::Idiom(Idiom(vec![
 			Part::Start(Expr::Param(Param::from("excluded".to_string()))),
-			Part::Field(Strand::from(column)),
+			Part::Field(Strand::from(stored.as_str())),
 		]));
-		values.push((Idiom::field(column), read));
-		proposed.push(ObjectEntry {
-			key: Strand::from(column),
-			value,
-		});
-	};
-	for (column, value) in insert.columns.iter().zip(row) {
-		let lowered = assigned_pgsql_value(&scope, column, lower_pgsql_row_value(value, &scope)?)?;
-		read_excluded(column, lowered);
-	}
-	for column in &omitted {
-		read_excluded(column, Expr::Literal(Literal::Null));
+		values.push((Idiom::field(stored), read));
 	}
 
 	let mut update_assignments = Vec::with_capacity(assignments.len());
 	for assign in assignments {
-		let val = lower_pgsql_stored_in(&assign.value, Some(&scope))?;
+		let value = lower_pgsql_set_value(&scope, &assign.column, &assign.value)?;
 		update_assignments.push(Assignment {
-			place: Idiom::field(assign.column.clone()),
+			place: Idiom::field(scope.stored_column(&assign.column)),
 			operator: AssignOperator::Assign,
-			value: assigned_pgsql_value(&scope, &assign.column, val)?,
+			value,
 		});
 	}
 	let condition = lower_pgsql_predicate(condition, Some(&scope))?;
 	let output = match insert.returning.as_deref() {
 		Some(targets) => lower_pgsql_returning(targets, &scope)?,
-		None => scope.echo(),
+		None => IdScope::count_only(),
 	};
 
 	let existing = Expr::Select(Box::new(SelectStatement {
@@ -2922,22 +4815,67 @@ fn lower_pgsql_conditional_upsert(
 		}))
 	};
 	let param = |name: &str| Expr::Param(Param::from(name.to_string()));
-	Ok(Expr::Block(Box::new(Block(vec![
-		let_value("excluded", Expr::Literal(Literal::Object(proposed))),
-		let_value("conflicting", existing),
-		Expr::IfElse(Box::new(IfelseStatement {
-			exprs: vec![(
-				sql_null::raw(
-					call("array::len", vec![param("conflicting")]),
-					BinaryOperator::Equal,
-					Expr::Literal(Literal::Integer(0)),
-				),
-				insert_row,
-			)],
-			close: Some(update_row),
-		})),
-	]))))
+	let values_scope = scope.subqueries.map(|_| scope.without_row());
+
+	let build_proposed = |row: &[PgExpr]| -> Result<Vec<ObjectEntry>, PlanError> {
+		let mut proposed = Vec::with_capacity(row.len() + omitted.len());
+		for (column, value) in insert.columns.iter().zip(row) {
+			let lowered = assigned_pgsql_value(
+				&scope,
+				column,
+				lower_pgsql_row_value(value, &scope, values_scope.as_ref())?,
+			)?;
+			proposed.push(ObjectEntry {
+				key: Strand::from(scope.stored_column(column)),
+				value: lowered,
+			});
+		}
+		for column in &omitted {
+			proposed.push(ObjectEntry {
+				key: Strand::from(scope.stored_column(column)),
+				value: Expr::Literal(Literal::Null),
+			});
+		}
+		Ok(proposed)
+	};
+
+	let step_expr = Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![(
+			sql_null::raw(
+				call("array::len", vec![param("conflicting")]),
+				BinaryOperator::Equal,
+				Expr::Literal(Literal::Integer(0)),
+			),
+			insert_row,
+		)],
+		close: Some(update_row),
+	}));
+
+	if rows.len() == 1 {
+		let proposed = build_proposed(&rows[0])?;
+		return Ok(Expr::Block(Box::new(Block(vec![
+			let_value("excluded", Expr::Literal(Literal::Object(proposed))),
+			let_value("conflicting", existing),
+			step_expr,
+		]))));
+	}
+
+	let mut stmts = Vec::with_capacity(rows.len() * 3 + 2);
+	stmts.push(let_value("__upsert_results", Expr::Literal(Literal::Array(Vec::new()))));
+	for row in rows {
+		let proposed = build_proposed(row)?;
+		stmts.push(let_value("excluded", Expr::Literal(Literal::Object(proposed))));
+		stmts.push(let_value("conflicting", existing.clone()));
+		stmts.push(let_value(
+			"__upsert_results",
+			call("array::concat", vec![param("__upsert_results"), step_expr.clone()]),
+		));
+	}
+	stmts.push(param("__upsert_results"));
+	Ok(Expr::Block(Box::new(Block(stmts))))
 }
+
+pub(crate) mod join;
 
 /// Lower a PostgreSQL `UpdateStmt` into a SurrealDB `Expr::Update`.
 ///
@@ -2948,9 +4886,53 @@ pub fn lower_pgsql_update(
 	update: &surrealdb_pgsql::ast::stmt::UpdateStmt,
 	catalog: &dyn BinderCatalog,
 ) -> Result<Expr, PlanError> {
+	lower_pgsql_update_with(update, catalog, None)
+}
+
+/// Lower a PostgreSQL `UpdateStmt` as [`lower_pgsql_update`] does, with its `WITH` clause bound and
+/// the subqueries of its expressions planned: see [`PlannedWrite`].
+pub fn plan_pgsql_update(
+	update: &surrealdb_pgsql::ast::stmt::UpdateStmt,
+	catalog: &dyn BinderCatalog,
+) -> Result<PlannedWrite, PlanError> {
+	let subqueries = Subqueries::new(update.with.as_ref(), catalog, CteMode::Held)?;
+	let statement = lower_pgsql_update_with(update, catalog, Some(&subqueries))?;
+	Ok(subqueries.finish(statement))
+}
+
+/// Lower the RHS of a PostgreSQL `SET column = value` assignment (in `UPDATE` or `ON CONFLICT DO
+/// UPDATE`), resolving the `DEFAULT` keyword to the column's declared default expression (or `NULL`
+/// when the column has no default) rather than `NONE`.
+fn lower_pgsql_set_value(
+	scope: &IdScope<'_>,
+	column: &str,
+	value: &surrealdb_pgsql::ast::expr::Expr,
+) -> Result<Expr, PlanError> {
+	if let surrealdb_pgsql::ast::expr::Expr::ColumnRef(col) = value
+		&& col.fields.len() == 1
+		&& col.fields[0].eq_ignore_ascii_case("DEFAULT")
+	{
+		let default = scope
+			.catalog
+			.default_columns(scope.schema.as_deref(), &scope.table)
+			.into_iter()
+			.find_map(|(name, expr)| (name == column).then_some(expr))
+			.unwrap_or(Expr::Literal(Literal::Null));
+		return Ok(default);
+	}
+	let val = lower_pgsql_stored_in(value, Some(scope))?;
+	assigned_pgsql_value(scope, column, val)
+}
+
+fn lower_pgsql_update_with<'a>(
+	update: &surrealdb_pgsql::ast::stmt::UpdateStmt,
+	catalog: &'a dyn BinderCatalog,
+	subqueries: Option<&'a Subqueries<'a>>,
+) -> Result<Expr, PlanError> {
 	let (schema, table_name) =
 		crate::namespace::resolve_pgsql_table_name(&update.relation.parts, Some(catalog))?;
-	let scope = pgsql_scope(&update.relation, schema, &table_name, catalog);
+	let mut scope = pgsql_scope(&update.relation, schema, &table_name, catalog);
+	scope.subqueries = subqueries;
 	let what = vec![Expr::Table(TableName::from(table_name))];
 
 	if update.from.as_ref().is_some_and(|tables| !tables.is_empty()) {
@@ -2959,13 +4941,23 @@ pub fn lower_pgsql_update(
 		));
 	}
 
+	let scope = join::named_by_alias(scope, update.alias.as_deref());
 	let mut assignments = Vec::with_capacity(update.assignments.len());
 	for assign in &update.assignments {
-		let val = lower_pgsql_stored_in(&assign.value, Some(&scope))?;
+		if catalog
+			.column_generated(scope.schema.as_deref(), &scope.table, &assign.column)
+			.is_some_and(|g| g.mode.is_generated())
+		{
+			return Err(PlanError::GeneratedColumnWrite(format!(
+				"column \"{}\" can only be updated to DEFAULT",
+				assign.column
+			)));
+		}
+		let value = lower_pgsql_set_value(&scope, &assign.column, &assign.value)?;
 		assignments.push(Assignment {
-			place: Idiom::field(assign.column.clone()),
+			place: Idiom::field(scope.stored_column(&assign.column)),
 			operator: AssignOperator::Assign,
-			value: assigned_pgsql_value(&scope, &assign.column, val)?,
+			value,
 		});
 	}
 
@@ -2976,7 +4968,7 @@ pub fn lower_pgsql_update(
 
 	let output = match update.returning.as_deref() {
 		Some(targets) => lower_pgsql_returning(targets, &scope)?,
-		None => scope.echo(),
+		None => IdScope::count_only(),
 	};
 
 	Ok(Expr::Update(Box::new(UpdateStatement {
@@ -2997,9 +4989,108 @@ pub fn lower_pgsql_delete(
 	delete: &surrealdb_pgsql::ast::stmt::DeleteStmt,
 	catalog: &dyn BinderCatalog,
 ) -> Result<Expr, PlanError> {
+	lower_pgsql_delete_with(delete, catalog, None)
+}
+
+/// Lower a PostgreSQL `DeleteStmt` as [`lower_pgsql_delete`] does, with its `WITH` clause bound and
+/// the subqueries of its expressions planned: see [`PlannedWrite`].
+pub fn plan_pgsql_delete(
+	delete: &surrealdb_pgsql::ast::stmt::DeleteStmt,
+	catalog: &dyn BinderCatalog,
+) -> Result<PlannedWrite, PlanError> {
+	let subqueries = Subqueries::new(delete.with.as_ref(), catalog, CteMode::Held)?;
+	let statement = lower_pgsql_delete_with(delete, catalog, Some(&subqueries))?;
+	Ok(subqueries.finish(statement))
+}
+
+/// Plan the data-modifying statement at position `index` of `with`, the `WITH` clause of a
+/// `SELECT`, as the write it is: the queries of the clause before it are in scope for its
+/// subqueries, each read from the variable that holds its rows, and the writes before it are among
+/// them.
+///
+/// The statement is refused when it is one that lowers to a plan rather than to a statement
+/// (`UPDATE ... FROM`, `DELETE ... USING`, an `INSERT ... SELECT` over a join, a grouping, an
+/// ordering or a limit), or one whose statement is not the single `INSERT`, `UPDATE` or `DELETE`
+/// that outputs the rows it wrote (an `INSERT ... ON CONFLICT DO UPDATE ... WHERE`).
+pub(crate) fn plan_pgsql_cte_write(
+	statement: &surrealdb_pgsql::ast::stmt::Statement,
+	with: &surrealdb_pgsql::ast::stmt::WithClause,
+	index: usize,
+	catalog: &dyn BinderCatalog,
+) -> Result<PlannedWrite, PlanError> {
+	use surrealdb_pgsql::ast::stmt::Statement;
+
+	let before = crate::binder::cte_write::queries_before(with, index);
+	let before = (!before.ctes.is_empty()).then_some(before);
+	let refuse =
+		|what: &str| Err(PlanError::UnsupportedStatement(format!("{what} in a WITH clause")));
+	let nested = |with: &Option<surrealdb_pgsql::ast::stmt::WithClause>| {
+		with.is_some().then(|| {
+			PlanError::UnsupportedStatement(
+				"a WITH clause inside a data-modifying statement of a WITH clause".into(),
+			)
+		})
+	};
+	if let Statement::Insert(insert) = statement {
+		if let Some(error) = nested(&insert.with) {
+			return Err(error);
+		}
+		if insert.on_conflict.as_ref().is_some_and(|conflict| conflict.where_clause.is_some()) {
+			return refuse("INSERT ... ON CONFLICT DO UPDATE ... WHERE");
+		}
+		if insert_select::pgsql_insert_needs_plan(insert, catalog) {
+			return refuse(
+				"an INSERT ... SELECT whose SELECT is a join, a grouping, an aggregate, an ordering, a \
+				 limit or anything but a read of one table",
+			);
+		}
+		let mut insert = (**insert).clone();
+		insert.with.clone_from(&before);
+		let subqueries = Subqueries::new(before.as_ref(), catalog, CteMode::HeldWithWrites)?;
+		let statement = lower_pgsql_insert_with(&insert, catalog, Some(&subqueries))?;
+		let mut planned = subqueries.finish(statement);
+		if let Some(source) = insert.query.as_deref() {
+			planned.reads.extend(super::write_cte::source_reads(source, catalog)?);
+		}
+		return Ok(planned);
+	}
+	if let Statement::Update(update) = statement {
+		if let Some(error) = nested(&update.with) {
+			return Err(error);
+		}
+		if update.from.as_ref().is_some_and(|tables| !tables.is_empty()) {
+			return refuse("an UPDATE ... FROM");
+		}
+		let subqueries = Subqueries::new(before.as_ref(), catalog, CteMode::HeldWithWrites)?;
+		let statement = lower_pgsql_update_with(update, catalog, Some(&subqueries))?;
+		return Ok(subqueries.finish(statement));
+	}
+	if let Statement::Delete(delete) = statement {
+		if let Some(error) = nested(&delete.with) {
+			return Err(error);
+		}
+		if delete.using.as_ref().is_some_and(|tables| !tables.is_empty()) {
+			return refuse("a DELETE ... USING");
+		}
+		let subqueries = Subqueries::new(before.as_ref(), catalog, CteMode::HeldWithWrites)?;
+		let statement = lower_pgsql_delete_with(delete, catalog, Some(&subqueries))?;
+		return Ok(subqueries.finish(statement));
+	}
+	Err(PlanError::UnsupportedStatement(
+		"Only SELECT, INSERT, UPDATE and DELETE statements are supported inside CTE definitions"
+			.into(),
+	))
+}
+
+fn lower_pgsql_delete_with<'a>(
+	delete: &surrealdb_pgsql::ast::stmt::DeleteStmt,
+	catalog: &'a dyn BinderCatalog,
+	subqueries: Option<&'a Subqueries<'a>>,
+) -> Result<Expr, PlanError> {
 	let (schema, table_name) =
 		crate::namespace::resolve_pgsql_table_name(&delete.relation.parts, Some(catalog))?;
-	let scope = pgsql_scope(&delete.relation, schema, &table_name, catalog);
+	let mut scope = pgsql_scope(&delete.relation, schema, &table_name, catalog);
+	scope.subqueries = subqueries;
 	let what = vec![Expr::Table(TableName::from(table_name))];
 
 	if delete.using.as_ref().is_some_and(|tables| !tables.is_empty()) {
@@ -3008,6 +5099,7 @@ pub fn lower_pgsql_delete(
 		));
 	}
 
+	let scope = join::named_by_alias(scope, delete.alias.as_deref());
 	let cond = match &delete.where_clause {
 		Some(w) => Some(Cond(lower_pgsql_predicate(w, Some(&scope))?)),
 		None => None,
@@ -3016,7 +5108,7 @@ pub fn lower_pgsql_delete(
 	let deleted = scope.over_deleted_row();
 	let output = match delete.returning.as_deref() {
 		Some(targets) => lower_pgsql_returning(targets, &deleted)?,
-		None => deleted.echo(),
+		None => IdScope::count_only(),
 	};
 
 	Ok(Expr::Delete(Box::new(DeleteStatement {
@@ -3031,9 +5123,18 @@ pub fn lower_pgsql_delete(
 pub fn lower_pgsql_truncate(
 	truncate: &surrealdb_pgsql::ast::stmt::TruncateStmt,
 ) -> Result<Expr, PlanError> {
+	lower_pgsql_truncate_with(truncate, &crate::catalog::EmptyCatalog)
+}
+
+/// Lower a PostgreSQL `TruncateStmt` against `catalog` into a SurrealDB `Expr::Delete`.
+pub fn lower_pgsql_truncate_with(
+	truncate: &surrealdb_pgsql::ast::stmt::TruncateStmt,
+	catalog: &dyn BinderCatalog,
+) -> Result<Expr, PlanError> {
 	let mut what = Vec::with_capacity(truncate.tables.len());
 	for table in &truncate.tables {
-		let (_, table_name) = crate::namespace::resolve_pgsql_table_name(&table.parts, None)?;
+		let (_, table_name) =
+			crate::namespace::resolve_pgsql_table_name(&table.parts, Some(catalog))?;
 		what.push(Expr::Table(TableName::from(table_name)));
 	}
 	Ok(Expr::Delete(Box::new(DeleteStatement {
@@ -3051,6 +5152,19 @@ pub fn lower_pgsql_truncate(
 /// Lower a MySQL AST expression into a SurrealDB `Expr`.
 pub fn lower_mysql_expr(expr: &surrealdb_mysql::ast::expr::Expr) -> Result<Expr, PlanError> {
 	lower_mysql_expr_in(expr, None)
+}
+
+/// Lower an expression of the query of a view over `table`, which is also read as `alias`: a column
+/// qualified by either name is a field of the row, and `id` is the key of its record id.
+pub(crate) fn lower_mysql_view_expr(
+	expr: &surrealdb_mysql::ast::expr::Expr,
+	table: &str,
+	qualified: Option<&str>,
+	alias: Option<&str>,
+) -> Result<Expr, PlanError> {
+	let qualifiers: Vec<&str> = std::iter::once(table).chain(qualified).chain(alias).collect();
+	let scope = IdScope::new(table, None, &qualifiers, true, &crate::catalog::EmptyCatalog);
+	lower_mysql_stored_in(expr, Some(&scope))
 }
 
 /// The date moved by an interval, lowered as `date_add(date, amount, 'UNIT')` or
@@ -3199,6 +5313,18 @@ fn lower_mysql_expr_as(
 			}
 			let l = lower_mysql_expr_in(left, scope)?;
 			let r = lower_mysql_expr_in(right, scope)?;
+			if matches!(op, surrealdb_mysql::ast::operator::BinaryOperator::Like) {
+				let literal_pat = if let surrealdb_mysql::ast::expr::Expr::Literal(
+					surrealdb_mysql::ast::literal::Literal::String(pat),
+					_,
+				) = &**right
+				{
+					Some(pat.as_str())
+				} else {
+					None
+				};
+				return lower_write_like(l, r, literal_pat, true, false);
+			}
 			let bin_op = match op {
 				surrealdb_mysql::ast::operator::BinaryOperator::Add => BinaryOperator::Add,
 				surrealdb_mysql::ast::operator::BinaryOperator::Sub => BinaryOperator::Subtract,
@@ -3219,10 +5345,10 @@ fn lower_mysql_expr_as(
 				}
 				surrealdb_mysql::ast::operator::BinaryOperator::And => BinaryOperator::And,
 				surrealdb_mysql::ast::operator::BinaryOperator::Or => BinaryOperator::Or,
+				surrealdb_mysql::ast::operator::BinaryOperator::Like => unreachable!(),
 				surrealdb_mysql::ast::operator::BinaryOperator::Concat
 				| surrealdb_mysql::ast::operator::BinaryOperator::NullSafeEqual
 				| surrealdb_mysql::ast::operator::BinaryOperator::IntDiv
-				| surrealdb_mysql::ast::operator::BinaryOperator::Like
 				| surrealdb_mysql::ast::operator::BinaryOperator::Regexp
 				| surrealdb_mysql::ast::operator::BinaryOperator::Rlike
 				| surrealdb_mysql::ast::operator::BinaryOperator::BitAnd
@@ -3250,6 +5376,25 @@ fn lower_mysql_expr_as(
 						SqlDialect::MySql,
 					));
 				}
+				let r_coerced = mysql_write_bool_numeric_peer(scope, left, &l, right, r);
+				let l_coerced = mysql_write_bool_numeric_peer(scope, right, &r_coerced, left, l);
+				let may_be_null_operand = |e: &surrealdb_mysql::ast::expr::Expr| {
+					matches!(
+						e,
+						surrealdb_mysql::ast::expr::Expr::Literal(
+							surrealdb_mysql::ast::literal::Literal::Null,
+							_,
+						) | surrealdb_mysql::ast::expr::Expr::Param(_, _)
+					)
+				};
+				if may_be_null_operand(left) || may_be_null_operand(right) {
+					return Ok(sql_null::binary(l_coerced, bin_op, r_coerced));
+				}
+				return Ok(Expr::Binary {
+					left: Box::new(l_coerced),
+					op: bin_op,
+					right: Box::new(r_coerced),
+				});
 			}
 			Ok(Expr::Binary {
 				left: Box::new(l),
@@ -3268,10 +5413,13 @@ fn lower_mysql_expr_as(
 				&& args.len() == 1
 				&& let [surrealdb_mysql::ast::expr::Expr::ColumnRef(col)] = &args[..]
 			{
-				let col_name = col.fields.last().cloned().unwrap_or_default();
+				let col_name = col.fields.last().map(String::as_str).unwrap_or("");
+				let field_name =
+					scope.map_or_else(|| col_name.to_owned(), |s| s.stored_column(col_name));
+				let var_name = scope.map_or("input", |s| s.excluded);
 				return Ok(Expr::Idiom(Idiom(vec![
-					Part::Start(Expr::Param(Param::from("input".to_string()))),
-					Part::Field(Strand::from(col_name)),
+					Part::Start(Expr::Param(Param::from(var_name.to_string()))),
+					Part::Field(Strand::from(field_name)),
 				])));
 			}
 
@@ -3292,7 +5440,7 @@ fn lower_mysql_expr_as(
 				return lower_mysql_date_arithmetic(date, amount, unit, subtract, scope);
 			}
 			let func_def = FunctionRegistry::lookup(&fn_name, SqlDialect::MySql)
-				.ok_or_else(|| PlanError::UndefinedFunction(fn_name.clone()))?;
+				.ok_or_else(|| FunctionRegistry::unregistered(&fn_name, SqlDialect::MySql))?;
 			let mapped = func_def.internal_name.unwrap_or(func_def.name);
 			let mut lowered_args = Vec::with_capacity(args.len());
 			for a in args {
@@ -3321,16 +5469,7 @@ fn lower_mysql_expr_as(
 			..
 		} => {
 			let inner = lower_mysql_stored_in(expr, scope)?;
-			let op = if *negated {
-				BinaryOperator::NotEqual
-			} else {
-				BinaryOperator::Equal
-			};
-			Ok(Expr::Binary {
-				left: Box::new(inner),
-				op,
-				right: Box::new(Expr::Literal(Literal::Null)),
-			})
+			Ok(sql_null::is_null(inner, *negated))
 		}
 
 		surrealdb_mysql::ast::expr::Expr::Between {
@@ -3343,35 +5482,7 @@ fn lower_mysql_expr_as(
 			let val = lower_mysql_expr_in(expr, scope)?;
 			let l = lower_mysql_expr_in(low, scope)?;
 			let h = lower_mysql_expr_in(high, scope)?;
-
-			let lower_cmp = Expr::Binary {
-				left: Box::new(val.clone()),
-				op: if *negated {
-					BinaryOperator::LessThan
-				} else {
-					BinaryOperator::MoreThanEqual
-				},
-				right: Box::new(l),
-			};
-			let upper_cmp = Expr::Binary {
-				left: Box::new(val),
-				op: if *negated {
-					BinaryOperator::MoreThan
-				} else {
-					BinaryOperator::LessThanEqual
-				},
-				right: Box::new(h),
-			};
-
-			Ok(Expr::Binary {
-				left: Box::new(lower_cmp),
-				op: if *negated {
-					BinaryOperator::Or
-				} else {
-					BinaryOperator::And
-				},
-				right: Box::new(upper_cmp),
-			})
+			Ok(sql_null::between(val, l, h, *negated))
 		}
 
 		surrealdb_mysql::ast::expr::Expr::InList {
@@ -3429,16 +5540,30 @@ fn lower_mysql_expr_as(
 			})))
 		}
 
-		other @ (surrealdb_mysql::ast::expr::Expr::SystemVar {
-			..
-		}
-		| surrealdb_mysql::ast::expr::Expr::Subquery {
+		surrealdb_mysql::ast::expr::Expr::Subquery {
 			..
 		}
 		| surrealdb_mysql::ast::expr::Expr::Exists {
 			..
+		} => match scope.and_then(|scope| scope.subqueries) {
+			Some(subqueries) => subqueries.bind_mysql(expr),
+			None => Err(PlanError::UnsupportedStatement(SUBQUERY_WITHOUT_PLAN.into())),
+		},
+
+		surrealdb_mysql::ast::expr::Expr::InSubquery {
+			expr: value,
+			subquery,
+			negated,
+			..
+		} => {
+			let Some(subqueries) = scope.and_then(|scope| scope.subqueries) else {
+				return Err(PlanError::UnsupportedStatement(SUBQUERY_WITHOUT_PLAN.into()));
+			};
+			let values = subqueries.bind_mysql_in_subquery(subquery)?;
+			Ok(sql_null::membership_of(lower_mysql_expr_in(value, scope)?, values, *negated))
 		}
-		| surrealdb_mysql::ast::expr::Expr::InSubquery {
+
+		other @ (surrealdb_mysql::ast::expr::Expr::SystemVar {
 			..
 		}
 		| surrealdb_mysql::ast::expr::Expr::Quantified {
@@ -3453,6 +5578,11 @@ fn lower_mysql_expr_as(
 		| surrealdb_mysql::ast::expr::Expr::Interval {
 			..
 		}) => Err(PlanError::UnsupportedExpression(format!("{other:?}"))),
+		surrealdb_mysql::ast::expr::Expr::MatchAgainst {
+			..
+		} => Err(PlanError::UnsupportedExpression(
+			"MATCH ... AGAINST is only supported in a SELECT".to_owned(),
+		)),
 	}
 }
 
@@ -3519,6 +5649,9 @@ fn mysql_key_operand(expr: &surrealdb_mysql::ast::expr::Expr) -> Option<WriteKey
 			..
 		}
 		| surrealdb_mysql::ast::expr::Expr::Interval {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::MatchAgainst {
 			..
 		} => None,
 	}
@@ -3672,7 +5805,132 @@ fn mysql_column_fields(expr: &surrealdb_mysql::ast::expr::Expr) -> Option<&[Stri
 		}
 		| surrealdb_mysql::ast::expr::Expr::Interval {
 			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::MatchAgainst {
+			..
 		} => None,
+	}
+}
+
+/// Coerce boolean/numeric comparison peers in MySQL write `WHERE` predicates so `tinyint_col =
+/// true`, `tinyint_col = ?` (bound as bool), and `bool_col = 1` compare as MySQL does.
+fn mysql_write_bool_numeric_peer(
+	scope: Option<&IdScope<'_>>,
+	subject_ast: &surrealdb_mysql::ast::expr::Expr,
+	subject: &Expr,
+	peer_ast: &surrealdb_mysql::ast::expr::Expr,
+	peer: Expr,
+) -> Expr {
+	let subject_is_declared_bool = scope.is_some_and(|s| {
+		mysql_column_fields(subject_ast)
+			.and_then(|fields| fields.split_last())
+			.filter(|(_, prefix)| prefix.is_empty() || s.is_qualifier(&prefix.join(".")))
+			.is_some_and(|(col, _)| s.write_type(&s.declared_column(col)) == crate::SqlType::Bool)
+	});
+	let is_num = |e: Expr| call("type::is_number", vec![e]);
+	let is_bool = |e: Expr| call("type::is_bool", vec![e]);
+	let bool_to_int = |e: Expr| {
+		Expr::IfElse(Box::new(IfelseStatement {
+			exprs: vec![(e, Expr::Literal(Literal::Integer(1)))],
+			close: Some(Expr::Literal(Literal::Integer(0))),
+		}))
+	};
+	let num_to_bool = |e: Expr| Expr::Binary {
+		left: Box::new(e),
+		op: BinaryOperator::NotEqual,
+		right: Box::new(Expr::Literal(Literal::Integer(0))),
+	};
+	match peer_ast {
+		surrealdb_mysql::ast::expr::Expr::Literal(
+			surrealdb_mysql::ast::literal::Literal::Boolean(b),
+			_,
+		) => Expr::IfElse(Box::new(IfelseStatement {
+			exprs: vec![(is_num(subject.clone()), Expr::Literal(Literal::Integer(i64::from(*b))))],
+			close: Some(peer),
+		})),
+		surrealdb_mysql::ast::expr::Expr::Literal(
+			surrealdb_mysql::ast::literal::Literal::Integer(n),
+			_,
+		) if (*n == 0 || *n == 1) && subject_is_declared_bool => Expr::Literal(Literal::Bool(*n != 0)),
+		surrealdb_mysql::ast::expr::Expr::Literal(
+			surrealdb_mysql::ast::literal::Literal::Unsigned(n),
+			_,
+		) if *n <= 1 && subject_is_declared_bool => Expr::Literal(Literal::Bool(*n != 0)),
+		surrealdb_mysql::ast::expr::Expr::Param(_, _) => Expr::IfElse(Box::new(IfelseStatement {
+			exprs: vec![
+				(
+					Expr::Binary {
+						left: Box::new(is_num(subject.clone())),
+						op: BinaryOperator::And,
+						right: Box::new(is_bool(peer.clone())),
+					},
+					bool_to_int(peer.clone()),
+				),
+				(
+					Expr::Binary {
+						left: Box::new(is_bool(subject.clone())),
+						op: BinaryOperator::And,
+						right: Box::new(is_num(peer.clone())),
+					},
+					num_to_bool(peer.clone()),
+				),
+			],
+			close: Some(peer),
+		})),
+		surrealdb_mysql::ast::expr::Expr::Literal(..)
+		| surrealdb_mysql::ast::expr::Expr::ColumnRef(_)
+		| surrealdb_mysql::ast::expr::Expr::UserVar(..)
+		| surrealdb_mysql::ast::expr::Expr::SystemVar {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::UnaryOp {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::BinaryOp {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::FunctionCall {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::Cast {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::Case {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::InList {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::InSubquery {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::Quantified {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::Between {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::IsNull {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::IsTruthValue {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::Exists {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::Subquery {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::Collate {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::Interval {
+			..
+		}
+		| surrealdb_mysql::ast::expr::Expr::MatchAgainst {
+			..
+		} => peer,
 	}
 }
 
@@ -3787,9 +6045,23 @@ fn lower_mysql_select_stmt(
 		|| !select.order_by.is_empty()
 		|| select.limit.is_some()
 		|| select.set_op.is_some()
+		|| select.group.is_some()
 	{
 		return Err(PlanError::UnsupportedStatement(
 			"INSERT ... SELECT with complex SELECT clauses is not supported".into(),
+		));
+	}
+
+	// The `SELECT` of the engine this lowers to evaluates an item once for each row it reads, so an
+	// aggregate or a window function would answer a value for each row where MySQL answers one
+	// for the rows of the query.
+	if crate::binder::mysql::bind_select(select, catalog, &DialectPolicy::mysql(), None).is_ok_and(
+		|bound| {
+			bound.targets.iter().any(|t| t.expr.contains_aggregate() || t.expr.contains_window())
+		},
+	) {
+		return Err(PlanError::UnsupportedStatement(
+			"INSERT ... SELECT with an aggregate or window function in the SELECT".into(),
 		));
 	}
 
@@ -3835,7 +6107,11 @@ fn lower_mysql_select_stmt(
 				let a = match alias {
 					Some(s) => Some(Idiom::field(s.clone())),
 					None if scope.as_ref().is_some_and(|scope| mysql_is_id(expr, scope)) => {
-						Some(Idiom::field("id".to_string()))
+						Some(Idiom::field(
+							scope
+								.as_ref()
+								.map_or_else(|| "id".to_owned(), IdScope::key_column_name),
+						))
 					}
 					None => None,
 				};
@@ -3846,8 +6122,8 @@ fn lower_mysql_select_stmt(
 			}
 		}
 	}
-	if scope.is_some() {
-		wildcard_id_as_key(&mut f_vec);
+	if let Some(scope) = &scope {
+		wildcard_id_as_key(&mut f_vec, &scope.key_column_name());
 	}
 	let mut fields = Fields::Select(f_vec);
 	if let Some((target, columns)) = into {
@@ -3858,8 +6134,36 @@ fn lower_mysql_select_stmt(
 					| surrealdb_mysql::ast::stmt::SelectItem::QualifiedWildcard(..)
 			)
 		});
-		wrap_positional_links(target, columns, has_wildcard, &mut fields);
-		append_null_fields(target, columns, &mut fields);
+		if !has_wildcard {
+			let target_cols: Vec<String> = if !columns.is_empty() {
+				columns.to_vec()
+			} else if let Fields::Select(ref items) = fields {
+				target.unlisted_columns(items.len()).unwrap_or_default()
+			} else {
+				Vec::new()
+			};
+			if let Fields::Select(ref mut items) = fields {
+				for (idx, col) in target_cols.iter().enumerate() {
+					if let Some(Field::Single(selector)) = items.get_mut(idx) {
+						let stored = target.stored_column(col);
+						let already_same_field = selector.alias.is_none()
+							&& matches!(
+								&selector.expr,
+								Expr::Idiom(Idiom(parts))
+									if matches!(parts.as_slice(), [Part::Field(f)] if f.as_str() == stored)
+							);
+						if !already_same_field {
+							selector.alias = Some(Idiom::field(stored));
+						}
+					}
+				}
+			}
+			wrap_positional_links(target, &target_cols, has_wildcard, &mut fields);
+			append_null_fields(target, &target_cols, &mut fields);
+		} else {
+			wrap_positional_links(target, columns, has_wildcard, &mut fields);
+			append_null_fields(target, columns, &mut fields);
+		}
 	}
 
 	let cond = match &select.where_clause {
@@ -3892,6 +6196,257 @@ fn lower_mysql_select_stmt(
 // MySQL DML Lowering
 // ============================================================================
 
+/// The columns the rows `rows` of a MySQL `INSERT` or `REPLACE` are given to, in order: the
+/// columns the statement lists, or, when it lists none, every column of the target table in the
+/// order [`BinderCatalog::positional_columns`] gives. A row of a statement that lists none must
+/// have a value for each column of the table, as MySQL requires.
+///
+/// A statement of no values (`INSERT INTO t () VALUES ()`) lists no column. Rows of a table whose
+/// declared order the catalog does not give are refused: nothing names the columns they are
+/// written to.
+fn mysql_value_columns(
+	listed: &[String],
+	rows: &[Vec<surrealdb_mysql::ast::expr::Expr>],
+	scope: &IdScope<'_>,
+) -> Result<Vec<String>, PlanError> {
+	let width = rows.first().map_or(0, Vec::len);
+	if !listed.is_empty() || width == 0 {
+		return Ok(listed.to_vec());
+	}
+	let columns = scope.unlisted_columns(width)?;
+	match rows.iter().position(|row| row.len() != columns.len()) {
+		Some(index) => Err(mysql_value_count_error(index)),
+		None => Ok(columns),
+	}
+}
+
+/// The error of the row `index` (counted from zero) of an `INSERT` or `REPLACE` that has more
+/// values than columns, or fewer than the table has when it lists none.
+fn mysql_value_count_error(index: usize) -> PlanError {
+	PlanError::Custom(format!("Column count doesn't match value count at row {}", index + 1))
+}
+
+/// The one row of values that `select` is when it reads no table and only lists expressions
+/// (`SELECT 1, 'a'`): the source of an `INSERT` that writes that row, as `VALUES (1, 'a')` does.
+/// `None` for any other `SELECT`, and for one whose items fold or look across rows, which a
+/// `SELECT` with no table does not give one row of.
+fn mysql_select_as_values(
+	select: &surrealdb_mysql::ast::stmt::SelectStmt,
+	catalog: &dyn BinderCatalog,
+) -> Option<Vec<surrealdb_mysql::ast::expr::Expr>> {
+	if select.from.is_some()
+		|| select.with.is_some()
+		|| select.distinct
+		|| select.where_clause.is_some()
+		|| !select.group_by.is_empty()
+		|| select.having.is_some()
+		|| !select.window.is_empty()
+		|| !select.order_by.is_empty()
+		|| select.limit.is_some()
+		|| select.set_op.is_some()
+		|| select.group.is_some()
+	{
+		return None;
+	}
+	let row: Vec<_> = select
+		.projection
+		.iter()
+		.map(|item| match item {
+			surrealdb_mysql::ast::stmt::SelectItem::Expr {
+				expr,
+				..
+			} => Some(expr.clone()),
+			surrealdb_mysql::ast::stmt::SelectItem::Wildcard(_)
+			| surrealdb_mysql::ast::stmt::SelectItem::QualifiedWildcard(..) => None,
+		})
+		.collect::<Option<_>>()?;
+	(!row.is_empty() && !insert_select_mysql::selects_over_rows(select, catalog)).then_some(row)
+}
+
+/// Substitute references to earlier columns of the same MySQL `INSERT ... VALUES (...)` row
+/// (e.g. `INSERT INTO t (name, upper_name) VALUES ('John', UPPER(name))`) with the expressions
+/// assigned to those columns.
+fn substitute_mysql_insert_refs(
+	expr: &surrealdb_mysql::ast::expr::Expr,
+	table: &str,
+	prior: &[(String, surrealdb_mysql::ast::expr::Expr)],
+) -> surrealdb_mysql::ast::expr::Expr {
+	use surrealdb_mysql::ast::expr::Expr as MyExpr;
+	if prior.is_empty() {
+		return expr.clone();
+	}
+	fn lookup<'a>(
+		col: &surrealdb_mysql::ast::expr::ColumnRef,
+		table: &str,
+		prior: &'a [(String, MyExpr)],
+	) -> Option<&'a MyExpr> {
+		let name = match col.fields.as_slice() {
+			[col_name] => col_name.as_str(),
+			[tbl, col_name] if tbl.eq_ignore_ascii_case(table) => col_name.as_str(),
+			_ => return None,
+		};
+		if name.eq_ignore_ascii_case("DEFAULT") {
+			return None;
+		}
+		prior.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, e)| e)
+	}
+	fn rewrite(expr: &mut MyExpr, table: &str, prior: &[(String, MyExpr)]) {
+		if let MyExpr::ColumnRef(col) = expr
+			&& let Some(replacement) = lookup(col, table, prior)
+		{
+			*expr = replacement.clone();
+			return;
+		}
+		match expr {
+			MyExpr::BinaryOp {
+				left,
+				right,
+				..
+			} => {
+				rewrite(left, table, prior);
+				rewrite(right, table, prior);
+			}
+			MyExpr::UnaryOp {
+				expr,
+				..
+			}
+			| MyExpr::IsNull {
+				expr,
+				..
+			}
+			| MyExpr::IsTruthValue {
+				expr,
+				..
+			}
+			| MyExpr::Cast {
+				expr,
+				..
+			}
+			| MyExpr::Collate {
+				expr,
+				..
+			}
+			| MyExpr::Interval {
+				expr,
+				..
+			} => rewrite(expr, table, prior),
+			MyExpr::FunctionCall {
+				args,
+				..
+			} => {
+				for a in args {
+					rewrite(a, table, prior);
+				}
+			}
+			MyExpr::Case {
+				operand,
+				branches,
+				else_expr,
+				..
+			} => {
+				if let Some(op) = operand {
+					rewrite(op, table, prior);
+				}
+				for branch in branches {
+					rewrite(&mut branch.when, table, prior);
+					rewrite(&mut branch.then, table, prior);
+				}
+				if let Some(el) = else_expr {
+					rewrite(el, table, prior);
+				}
+			}
+			MyExpr::Between {
+				expr,
+				low,
+				high,
+				..
+			} => {
+				rewrite(expr, table, prior);
+				rewrite(low, table, prior);
+				rewrite(high, table, prior);
+			}
+			MyExpr::InList {
+				expr,
+				list,
+				..
+			} => {
+				rewrite(expr, table, prior);
+				for item in list {
+					rewrite(item, table, prior);
+				}
+			}
+			MyExpr::InSubquery {
+				expr,
+				..
+			}
+			| MyExpr::Quantified {
+				expr,
+				..
+			} => rewrite(expr, table, prior),
+			MyExpr::MatchAgainst {
+				query,
+				..
+			} => rewrite(query, table, prior),
+			MyExpr::ColumnRef(_)
+			| MyExpr::Literal(_, _)
+			| MyExpr::UserVar(_, _)
+			| MyExpr::SystemVar {
+				..
+			}
+			| MyExpr::Param(_, _)
+			| MyExpr::Exists {
+				..
+			}
+			| MyExpr::Subquery {
+				..
+			} => {}
+		}
+	}
+	let mut cloned = expr.clone();
+	rewrite(&mut cloned, table, prior);
+	cloned
+}
+
+/// Lower a MySQL assignment RHS expression for `column`, preserving raw bytes on hex/bit literals
+/// when targeting a `BIT` (`u64`) or binary (`bytes`) column instead of lossy UTF-8 text.
+fn lower_mysql_assigned_value(
+	scope: &IdScope<'_>,
+	column: &str,
+	expr: &surrealdb_mysql::ast::expr::Expr,
+	in_scope: bool,
+) -> Result<Expr, PlanError> {
+	use surrealdb_mysql::ast::literal::Literal as MyLit;
+	if let surrealdb_mysql::ast::expr::Expr::Literal(
+		MyLit::HexString(bytes)
+		| MyLit::IntroducedHexString {
+			value: bytes,
+			..
+		}
+		| MyLit::BitString(bytes),
+		_,
+	) = expr
+	{
+		let ty = scope.mysql_write_type(column);
+		let is_bit = scope.catalog.column_type(scope.schema.as_deref(), &scope.table, column)
+			== SqlType::Bit;
+		if (is_bit || ty == SqlType::UInt8) && bytes.len() <= 8 {
+			let bits = bytes.iter().fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
+			return Ok(Expr::Literal(Literal::U64(bits)));
+		}
+		if ty == SqlType::Bytea {
+			return Ok(Expr::Literal(Literal::Bytes(surrealdb_expr::val::Bytes::from(
+				bytes.clone(),
+			))));
+		}
+	}
+	let lowered = if in_scope {
+		lower_mysql_stored_in(expr, Some(scope))?
+	} else {
+		lower_mysql_expr(expr)?
+	};
+	Ok(assigned_mysql_value(scope, column, lowered))
+}
+
 /// Lower a MySQL `InsertStmt` into a SurrealDB `Expr::Insert`.
 ///
 /// `catalog` says which columns of the target table hold record links: a value written to one is
@@ -3900,6 +6455,14 @@ pub fn lower_mysql_insert(
 	insert: &surrealdb_mysql::ast::stmt::InsertStmt,
 	catalog: &dyn BinderCatalog,
 ) -> Result<Expr, PlanError> {
+	if let Some(row) =
+		insert.query.as_deref().and_then(|query| mysql_select_as_values(query, catalog))
+	{
+		let mut values = insert.clone();
+		values.query = None;
+		values.values = vec![row];
+		return lower_mysql_insert(&values, catalog);
+	}
 	let (schema, table_name) =
 		crate::namespace::resolve_mysql_table_name(&insert.table.parts, Some(catalog))?;
 	let scope = mysql_name_scope(&insert.table, schema, &table_name, None, catalog);
@@ -3908,40 +6471,185 @@ pub fn lower_mysql_insert(
 	let mut update = None;
 	if !insert.on_duplicate_key_update.is_empty() {
 		let mut update_assignments = Vec::with_capacity(insert.on_duplicate_key_update.len());
+		let mut had_key_noop = false;
 		for (col, expr) in &insert.on_duplicate_key_update {
-			let val = lower_mysql_stored_in(expr, Some(&scope))?;
+			// The key of a record never changes: assigning another value to it would change
+			// nothing and answer no error, so it is refused. `id = id` and `id = VALUES(id)` keep
+			// the key and are the ORM idioms for a duplicate update that leaves the key in place.
+			let is_key_col_ref = matches!(
+				expr,
+				surrealdb_mysql::ast::expr::Expr::ColumnRef(column)
+					if column.fields.last().is_some_and(|name| scope.is_key_name(name))
+			);
+			let is_key_values_ref = matches!(
+				expr,
+				surrealdb_mysql::ast::expr::Expr::FunctionCall { name, args, .. }
+					if name.eq_ignore_ascii_case("VALUES")
+						&& matches!(
+							args.as_slice(),
+							[surrealdb_mysql::ast::expr::Expr::ColumnRef(column)]
+								if column.fields.last().is_some_and(|n| scope.is_key_name(n))
+						)
+			);
+			if scope.is_key_name(col) {
+				if is_key_col_ref {
+					let val = lower_mysql_stored_in(expr, Some(&scope))?;
+					update_assignments.push(Assignment {
+						place: Idiom::field(scope.stored_column(col)),
+						operator: AssignOperator::Assign,
+						value: assigned_mysql_value(&scope, col, val),
+					});
+					continue;
+				}
+				if is_key_values_ref {
+					had_key_noop = true;
+					continue;
+				}
+				return Err(PlanError::UnsupportedStatement(format!(
+					"ON DUPLICATE KEY UPDATE of the key column {col}: the key of a record cannot change"
+				)));
+			}
+			let lowered = lower_mysql_assigned_value(&scope, col, expr, true)?;
 			update_assignments.push(Assignment {
-				place: Idiom::field(col.clone()),
+				place: Idiom::field(scope.stored_column(col)),
 				operator: AssignOperator::Assign,
-				value: assigned_value(&scope, col, val),
+				value: lowered,
+			});
+		}
+		if update_assignments.is_empty() && had_key_noop {
+			update_assignments.push(Assignment {
+				place: Idiom::field("id"),
+				operator: AssignOperator::Assign,
+				value: Expr::Idiom(Idiom::field("id")),
 			});
 		}
 		update = Some(Data::UpdateExpression(update_assignments));
 	}
 
+	let table_schema = catalog.get_table(scope.schema.as_deref(), &scope.table);
+	if !insert.columns.is_empty()
+		&& let Some(table_schema) = &table_schema
+		&& table_schema.closed
+	{
+		for col in &insert.columns {
+			if !table_schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(col)) {
+				return Err(PlanError::UnknownColumn {
+					column: col.clone(),
+					clause: Some(crate::error::MYSQL_FIELD_LIST),
+				});
+			}
+		}
+	}
+	// SurrealDB's native `INSERT ... ON DUPLICATE KEY UPDATE` refuses to retry a secondary unique
+	// index conflict when the inserted row specifies its own `id`. When a MySQL upsert supplies
+	// the key column on a table with secondary unique indexes, resolve conflicts explicitly per
+	// row so duplicate secondary keys update the existing record as MySQL does.
+	if !insert.on_duplicate_key_update.is_empty()
+		&& insert.query.is_none()
+		&& !insert.values.is_empty()
+		&& let Some(table_schema) = &table_schema
+	{
+		let columns = mysql_value_columns(&insert.columns, &insert.values, &scope)?;
+		let supplies_key = columns.iter().any(|c| scope.is_key_name(c));
+		let secondary_uniques: Vec<&crate::catalog::IndexInfo> = table_schema
+			.indexes
+			.iter()
+			.filter(|idx| {
+				idx.unique
+					&& !idx.columns.is_empty()
+					&& !(idx.columns.len() == 1 && scope.is_key_name(&idx.columns[0]))
+					&& idx
+						.columns
+						.iter()
+						.all(|ic| columns.iter().any(|c| c.eq_ignore_ascii_case(ic)))
+			})
+			.collect();
+		if supplies_key && !secondary_uniques.is_empty() {
+			let mut upsert_scope = scope.clone();
+			upsert_scope.excluded = "excluded";
+			let mut upsert_assignments = Vec::with_capacity(insert.on_duplicate_key_update.len());
+			for (col, expr) in &insert.on_duplicate_key_update {
+				if upsert_scope.is_key_name(col) {
+					continue;
+				}
+				let lowered = lower_mysql_assigned_value(&upsert_scope, col, expr, true)?;
+				upsert_assignments.push(Assignment {
+					place: Idiom::field(upsert_scope.stored_column(col)),
+					operator: AssignOperator::Assign,
+					value: lowered,
+				});
+			}
+			return lower_mysql_secondary_unique_upsert(
+				insert,
+				&upsert_scope,
+				Some(table_schema),
+				&columns,
+				&secondary_uniques,
+				upsert_assignments,
+			);
+		}
+	}
+	let allow_generated_key = insert.on_duplicate_key_update.is_empty() && !insert.ignore;
 	let data = if insert.values.is_empty() && insert.query.is_none() {
-		Data::SingleExpression(null_row(&scope))
+		let generated_key =
+			allow_generated_key.then(|| scope.generated_key(&insert.columns)).flatten();
+		Data::SingleExpression(keyed_row(null_row(&scope), &generated_key))
 	} else if let Some(query) = &insert.query {
-		let sel = lower_mysql_select_stmt(query, catalog, Some((&scope, &insert.columns)))?;
+		let generated_key =
+			allow_generated_key.then(|| scope.generated_key(&insert.columns)).flatten();
+		let mut sel = lower_mysql_select_stmt(query, catalog, Some((&scope, &insert.columns)))?;
+		append_generated_key(&generated_key, &mut sel.fields);
 		Data::SingleExpression(Expr::Select(Box::new(sel)))
 	} else {
-		let nulls = null_entries(&scope, &insert.columns);
+		let columns = mysql_value_columns(&insert.columns, &insert.values, &scope)?;
+		let generated_key = allow_generated_key.then(|| scope.generated_key(&columns)).flatten();
+		let nulls = null_entries(&scope, &columns);
 		let mut values_rows = Vec::with_capacity(insert.values.len());
-		for row in &insert.values {
-			let mut row_tuples = Vec::with_capacity(row.len() + nulls.len());
-			for (idx, val) in row.iter().enumerate() {
-				let col_name = if idx < insert.columns.len() {
-					insert.columns[idx].clone()
-				} else {
-					format!("_{idx}")
-				};
-				let lowered_val = assigned_value(&scope, &col_name, lower_mysql_expr(val)?);
-				row_tuples.push((Idiom::field(col_name), lowered_val));
+		for (index, row) in insert.values.iter().enumerate() {
+			if row.len() > columns.len() {
+				return Err(mysql_value_count_error(index));
 			}
-			// A row that is not matched to the listed columns by position leaves out columns that
-			// are not known.
-			if row.len() <= insert.columns.len() {
-				row_tuples.extend(nulls.iter().cloned());
+			let mut row_tuples =
+				Vec::with_capacity(row.len() + nulls.len() + usize::from(generated_key.is_some()));
+			let mut row_exprs: Vec<(String, surrealdb_mysql::ast::expr::Expr)> =
+				Vec::with_capacity(row.len());
+			for (val, col_name) in row.iter().zip(&columns) {
+				if catalog
+					.column_generated(scope.schema.as_deref(), &scope.table, col_name)
+					.is_some_and(|g| g.mode.is_generated())
+				{
+					if matches!(
+						val,
+						surrealdb_mysql::ast::expr::Expr::ColumnRef(c)
+							if c.fields.len() == 1 && c.fields[0] == "DEFAULT"
+					) {
+						continue;
+					}
+					return Err(PlanError::GeneratedColumnWrite(format!(
+						"The value specified for generated column '{col_name}' in table '{}' is not allowed.",
+						scope.table
+					)));
+				}
+				let col_name = col_name.clone();
+				let resolved_val = substitute_mysql_insert_refs(val, &scope.table, &row_exprs);
+				let is_default_kw = matches!(
+					&resolved_val,
+					surrealdb_mysql::ast::expr::Expr::ColumnRef(c)
+						if c.fields.len() == 1 && c.fields[0].eq_ignore_ascii_case("DEFAULT")
+				);
+				let lowered_val = if is_default_kw
+					&& scope.is_nullable_without_default(table_schema.as_ref(), &col_name)
+				{
+					Expr::Literal(Literal::Null)
+				} else {
+					lower_mysql_assigned_value(&scope, &col_name, &resolved_val, false)?
+				};
+				row_exprs.push((col_name.clone(), resolved_val));
+				row_tuples.push((Idiom::field(scope.stored_column(&col_name)), lowered_val));
+			}
+			row_tuples.extend(nulls.iter().cloned());
+			if let Some(key) = &generated_key {
+				row_tuples.push(key.clone());
 			}
 			values_rows.push(row_tuples);
 		}
@@ -3953,10 +6661,266 @@ pub fn lower_mysql_insert(
 		data,
 		ignore: insert.ignore,
 		update,
-		output: Some(scope.echo()),
+		output: Some(scope.mysql_insert_echo()),
 		timeout: Expr::Literal(Literal::None),
 		relation: false,
 	})))
+}
+
+/// `string::collation_key(value, '<mode>')` of a SurrealQL expression.
+fn collation_key_of(mode: crate::collation::CollationMode, value: Expr) -> Expr {
+	Expr::FunctionCall(Box::new(FunctionCall {
+		receiver: Function::Normal("string::collation_key".to_owned()),
+		arguments: vec![value, Expr::Literal(Literal::String(Strand::from(mode.key_arg())))],
+	}))
+}
+
+/// Lower a MySQL `INSERT ... VALUES ... ON DUPLICATE KEY UPDATE` that explicitly supplies the
+/// table's key column on a table with secondary unique indexes.
+///
+/// Each row is evaluated once into `$excluded`, checked against existing rows matching either the
+/// record key or any secondary unique index (ignoring `NULL` index columns, as MySQL does), and
+/// then inserted when no row conflicts or updated in place otherwise.
+fn lower_mysql_secondary_unique_upsert(
+	insert: &surrealdb_mysql::ast::stmt::InsertStmt,
+	scope: &IdScope<'_>,
+	table_schema: Option<&crate::catalog::TableSchema>,
+	columns: &[String],
+	secondary_uniques: &[&crate::catalog::IndexInfo],
+	update_assignments: Vec<Assignment>,
+) -> Result<Expr, PlanError> {
+	let table = TableName::from(scope.table.clone());
+	let param = |name: &str| Expr::Param(Param::from(name.to_string()));
+	let let_value = |name: &str, what: Expr| {
+		Expr::Let(Box::new(SetStatement {
+			name: Strand::from(name),
+			what,
+			kind: None,
+		}))
+	};
+	let input_field = |stored: &str| {
+		Expr::Idiom(Idiom(vec![Part::Start(param("excluded")), Part::Field(Strand::from(stored))]))
+	};
+	let is_present = |expr: &Expr| {
+		sql_null::raw(
+			sql_null::raw(expr.clone(), BinaryOperator::NotEqual, Expr::Literal(Literal::None)),
+			BinaryOperator::And,
+			sql_null::raw(expr.clone(), BinaryOperator::NotEqual, Expr::Literal(Literal::Null)),
+		)
+	};
+
+	let mut conflict_preds: Vec<Expr> = Vec::with_capacity(secondary_uniques.len() + 1);
+	if !scope.is_detached_id() {
+		let key_in = input_field("id");
+		let key_eq = sql_null::raw(
+			stored_id(),
+			BinaryOperator::Equal,
+			link_value(&scope.table, key_in.clone()),
+		);
+		conflict_preds.push(sql_null::raw(is_present(&key_in), BinaryOperator::And, key_eq));
+	}
+	for idx in secondary_uniques {
+		let mut terms: Vec<Expr> = Vec::with_capacity(idx.columns.len());
+		for col in &idx.columns {
+			let stored = scope.stored_column(col);
+			let in_val = input_field(&stored);
+			let eq = if scope.is_key_name(col) && !scope.is_detached_id() {
+				sql_null::raw(
+					stored_id(),
+					BinaryOperator::Equal,
+					link_value(&scope.table, in_val.clone()),
+				)
+			} else if let Some(mode) = scope
+				.catalog
+				.column_collation(scope.schema.as_deref(), &scope.table, col)
+				.as_deref()
+				.and_then(crate::collation::mode_of_stored)
+				.filter(|mode| !mode.is_binary())
+			{
+				// The unique index of a collated column is keyed on the collation key, so the
+				// row it conflicts with is the one whose key is equal, not whose text is.
+				sql_null::raw(
+					super::collation::index_key_expr(mode, &stored),
+					BinaryOperator::Equal,
+					collation_key_of(mode, in_val.clone()),
+				)
+			} else {
+				sql_null::raw(
+					Expr::Idiom(Idiom::field(stored)),
+					BinaryOperator::Equal,
+					in_val.clone(),
+				)
+			};
+			terms.push(sql_null::raw(is_present(&in_val), BinaryOperator::And, eq));
+		}
+		if let Some(pred) =
+			terms.into_iter().reduce(|acc, next| sql_null::raw(acc, BinaryOperator::And, next))
+		{
+			conflict_preds.push(pred);
+		}
+	}
+	let matched = conflict_preds
+		.into_iter()
+		.reduce(|acc, next| sql_null::raw(acc, BinaryOperator::Or, next))
+		.unwrap_or(Expr::Literal(Literal::Bool(false)));
+
+	let omitted = scope.omitted_null_columns(columns);
+	let mut values_from_input = Vec::with_capacity(columns.len() + omitted.len());
+	for col in columns {
+		if scope
+			.catalog
+			.column_generated(scope.schema.as_deref(), &scope.table, col)
+			.is_some_and(|g| g.mode.is_generated())
+		{
+			continue;
+		}
+		let stored = scope.stored_column(col);
+		values_from_input.push((Idiom::field(stored.clone()), input_field(&stored)));
+	}
+	for col in &omitted {
+		let stored = scope.stored_column(col);
+		values_from_input.push((Idiom::field(stored.clone()), input_field(&stored)));
+	}
+
+	let output = scope.mysql_insert_echo();
+	let existing = Expr::Select(Box::new(SelectStatement {
+		fields: Fields::Value(Box::new(Selector {
+			expr: stored_id(),
+			alias: None,
+		})),
+		omit: Vec::new(),
+		only: false,
+		what: vec![Expr::Table(table.clone())],
+		with: None,
+		cond: Some(Cond(matched)),
+		split: None,
+		group: None,
+		order: None,
+		limit: Some(surrealdb_expr::expr::Limit(Expr::Literal(Literal::Integer(1)))),
+		start: None,
+		fetch: None,
+		version: Expr::Literal(Literal::None),
+		timeout: Expr::Literal(Literal::None),
+		explain: None,
+		tempfiles: false,
+		for_update: false,
+	}));
+	let insert_row = Expr::Insert(Box::new(InsertStatement {
+		into: Some(Expr::Table(table.clone())),
+		data: Data::ValuesExpression(vec![values_from_input]),
+		ignore: insert.ignore,
+		update: None,
+		output: Some(output.clone()),
+		timeout: Expr::Literal(Literal::None),
+		relation: false,
+	}));
+	let non_key_assignments: Vec<Assignment> = update_assignments
+		.into_iter()
+		.filter(|a| !(a.place == Idiom::field("id") && a.value == Expr::Idiom(Idiom::field("id"))))
+		.collect();
+	let update_row = if non_key_assignments.is_empty() {
+		Expr::Literal(Literal::Array(Vec::new()))
+	} else {
+		Expr::Update(Box::new(UpdateStatement {
+			what: vec![Expr::Table(table)],
+			data: Some(Data::SetExpression(non_key_assignments)),
+			cond: Some(Cond(sql_null::raw(
+				stored_id(),
+				BinaryOperator::Equal,
+				call("array::first", vec![param("conflicting")]),
+			))),
+			output: Some(output),
+			..Default::default()
+		}))
+	};
+	let step_expr = Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![(
+			sql_null::raw(
+				call("array::len", vec![param("conflicting")]),
+				BinaryOperator::Equal,
+				Expr::Literal(Literal::Integer(0)),
+			),
+			insert_row,
+		)],
+		close: Some(update_row),
+	}));
+
+	let build_proposed = |index: usize,
+	                      row: &[surrealdb_mysql::ast::expr::Expr]|
+	 -> Result<Vec<ObjectEntry>, PlanError> {
+		if row.len() > columns.len() {
+			return Err(mysql_value_count_error(index));
+		}
+		let mut proposed = Vec::with_capacity(row.len() + omitted.len());
+		let mut row_exprs: Vec<(String, surrealdb_mysql::ast::expr::Expr)> =
+			Vec::with_capacity(row.len());
+		for (val, col_name) in row.iter().zip(columns) {
+			if scope
+				.catalog
+				.column_generated(scope.schema.as_deref(), &scope.table, col_name)
+				.is_some_and(|g| g.mode.is_generated())
+			{
+				if matches!(
+					val,
+					surrealdb_mysql::ast::expr::Expr::ColumnRef(c)
+						if c.fields.len() == 1 && c.fields[0] == "DEFAULT"
+				) {
+					continue;
+				}
+				return Err(PlanError::GeneratedColumnWrite(format!(
+					"The value specified for generated column '{col_name}' in table '{}' is not allowed.",
+					scope.table
+				)));
+			}
+			let resolved_val = substitute_mysql_insert_refs(val, &scope.table, &row_exprs);
+			let is_default_kw = matches!(
+				&resolved_val,
+				surrealdb_mysql::ast::expr::Expr::ColumnRef(c)
+					if c.fields.len() == 1 && c.fields[0].eq_ignore_ascii_case("DEFAULT")
+			);
+			let lowered_val =
+				if is_default_kw && scope.is_nullable_without_default(table_schema, col_name) {
+					Expr::Literal(Literal::Null)
+				} else {
+					lower_mysql_assigned_value(scope, col_name, &resolved_val, false)?
+				};
+			row_exprs.push((col_name.clone(), resolved_val));
+			proposed.push(ObjectEntry {
+				key: Strand::from(scope.stored_column(col_name)),
+				value: lowered_val,
+			});
+		}
+		for col in &omitted {
+			proposed.push(ObjectEntry {
+				key: Strand::from(scope.stored_column(col)),
+				value: Expr::Literal(Literal::Null),
+			});
+		}
+		Ok(proposed)
+	};
+
+	if insert.values.len() == 1 {
+		let proposed = build_proposed(0, &insert.values[0])?;
+		return Ok(Expr::Block(Box::new(Block(vec![
+			let_value("excluded", Expr::Literal(Literal::Object(proposed))),
+			let_value("conflicting", existing),
+			step_expr,
+		]))));
+	}
+
+	let mut stmts = Vec::with_capacity(insert.values.len() * 3 + 2);
+	stmts.push(let_value("__upsert_results", Expr::Literal(Literal::Array(Vec::new()))));
+	for (index, row) in insert.values.iter().enumerate() {
+		let proposed = build_proposed(index, row)?;
+		stmts.push(let_value("excluded", Expr::Literal(Literal::Object(proposed))));
+		stmts.push(let_value("conflicting", existing.clone()));
+		stmts.push(let_value(
+			"__upsert_results",
+			call("array::concat", vec![param("__upsert_results"), step_expr.clone()]),
+		));
+	}
+	stmts.push(param("__upsert_results"));
+	Ok(Expr::Block(Box::new(Block(stmts))))
 }
 
 /// Lower a MySQL `ReplaceStmt` into a SurrealDB `Expr::Insert` with update replacements.
@@ -3967,32 +6931,56 @@ pub fn lower_mysql_replace(
 	replace: &surrealdb_mysql::ast::stmt::ReplaceStmt,
 	catalog: &dyn BinderCatalog,
 ) -> Result<Expr, PlanError> {
+	if let Some(row) =
+		replace.query.as_deref().and_then(|query| mysql_select_as_values(query, catalog))
+	{
+		let mut values = replace.clone();
+		values.query = None;
+		values.values = vec![row];
+		return lower_mysql_replace(&values, catalog);
+	}
 	let (schema, table_name) =
 		crate::namespace::resolve_mysql_table_name(&replace.table.parts, Some(catalog))?;
 	let scope = mysql_name_scope(&replace.table, schema, &table_name, None, catalog);
+	// MySQL deletes the row a REPLACE finds and inserts the new one, so a foreign key to the table
+	// takes the action it names for a delete (RESTRICT refuses, CASCADE removes the referring
+	// rows). The write here replaces the row in place and runs none of them, so it is refused
+	// while the session enforces foreign keys.
+	if catalog.foreign_key_checks()
+		&& let Some((constraint, holder)) = super::ddl::key_referring_to(catalog, &table_name)
+	{
+		return Err(PlanError::UnsupportedStatement(format!(
+			"REPLACE into table '{table_name}' referenced by the foreign key constraint \
+			 '{constraint}' on table '{holder}': the delete that MySQL does first is not carried out"
+		)));
+	}
 	let into = Some(Expr::Table(TableName::from(table_name)));
 
-	let mut update_assignments = Vec::with_capacity(replace.columns.len());
-	for col in &replace.columns {
+	// The rows of `REPLACE ... VALUES` that list no columns are given to the columns of the table.
+	let columns = if replace.query.is_none() && !replace.values.is_empty() {
+		mysql_value_columns(&replace.columns, &replace.values, &scope)?
+	} else {
+		replace.columns.clone()
+	};
+	let mut update_assignments = Vec::with_capacity(columns.len());
+	for col in &columns {
+		let stored = scope.stored_column(col);
 		update_assignments.push(Assignment {
-			place: Idiom::field(col.clone()),
+			place: Idiom::field(stored.clone()),
 			operator: AssignOperator::Assign,
-			value: assigned_value(
+			value: assigned_mysql_value(
 				&scope,
 				col,
 				Expr::Idiom(Idiom(vec![
 					Part::Start(Expr::Param(Param::from("input".to_string()))),
-					Part::Field(Strand::from(col.clone())),
+					Part::Field(Strand::from(stored)),
 				])),
 			),
 		});
 	}
-	// A statement that lists no columns writes all of them, and one whose rows are not matched to
-	// the listed columns by position leaves out columns that are not known.
-	if !replace.columns.is_empty()
-		&& replace.values.iter().all(|row| row.len() <= replace.columns.len())
-	{
-		update_assignments.extend(reset_assignments(&scope, &replace.columns));
+	// A column the rows do not reach is reset to NULL, or to its default, in the row it replaces.
+	if !columns.is_empty() && replace.values.iter().all(|row| row.len() <= columns.len()) {
+		update_assignments.extend(reset_assignments(&scope, &columns));
 	}
 	let update = if update_assignments.is_empty() {
 		None
@@ -4006,24 +6994,40 @@ pub fn lower_mysql_replace(
 		let sel = lower_mysql_select_stmt(query, catalog, Some((&scope, &replace.columns)))?;
 		Data::SingleExpression(Expr::Select(Box::new(sel)))
 	} else {
-		let nulls = null_entries(&scope, &replace.columns);
+		let nulls = null_entries(&scope, &columns);
 		let mut values_rows = Vec::with_capacity(replace.values.len());
-		for row in &replace.values {
+		for (index, row) in replace.values.iter().enumerate() {
+			if row.len() > columns.len() {
+				return Err(mysql_value_count_error(index));
+			}
 			let mut row_tuples = Vec::with_capacity(row.len() + nulls.len());
-			for (idx, val) in row.iter().enumerate() {
-				let col_name = if idx < replace.columns.len() {
-					replace.columns[idx].clone()
-				} else {
-					format!("_{idx}")
-				};
-				let lowered_val = assigned_value(&scope, &col_name, lower_mysql_expr(val)?);
-				row_tuples.push((Idiom::field(col_name), lowered_val));
+			let mut row_exprs: Vec<(String, surrealdb_mysql::ast::expr::Expr)> =
+				Vec::with_capacity(row.len());
+			for (val, col_name) in row.iter().zip(&columns) {
+				if catalog
+					.column_generated(scope.schema.as_deref(), &scope.table, col_name)
+					.is_some_and(|g| g.mode.is_generated())
+				{
+					if matches!(
+						val,
+						surrealdb_mysql::ast::expr::Expr::ColumnRef(c)
+							if c.fields.len() == 1 && c.fields[0] == "DEFAULT"
+					) {
+						continue;
+					}
+					return Err(PlanError::GeneratedColumnWrite(format!(
+						"The value specified for generated column '{col_name}' in table '{}' is not allowed.",
+						scope.table
+					)));
+				}
+				let col_name = col_name.clone();
+				let resolved_val = substitute_mysql_insert_refs(val, &scope.table, &row_exprs);
+				let lowered_val =
+					lower_mysql_assigned_value(&scope, &col_name, &resolved_val, false)?;
+				row_exprs.push((col_name.clone(), resolved_val));
+				row_tuples.push((Idiom::field(scope.stored_column(&col_name)), lowered_val));
 			}
-			// A row that is not matched to the listed columns by position leaves out columns that
-			// are not known.
-			if row.len() <= replace.columns.len() {
-				row_tuples.extend(nulls.iter().cloned());
-			}
+			row_tuples.extend(nulls.iter().cloned());
 			values_rows.push(row_tuples);
 		}
 		Data::ValuesExpression(values_rows)
@@ -4034,7 +7038,7 @@ pub fn lower_mysql_replace(
 		data,
 		ignore: false,
 		update,
-		output: Some(scope.echo()),
+		output: Some(scope.mysql_insert_echo()),
 		timeout: Expr::Literal(Literal::None),
 		relation: false,
 	})))
@@ -4046,10 +7050,29 @@ pub fn lower_mysql_replace(
 /// converted by [`link_value`], and a comparison of one in the `WHERE` clause names the record of
 /// its table. Any other expression reads a link column as the key of its link. Updates over a join
 /// or subquery and updates with `ORDER BY` or `LIMIT` are rejected with
-/// [`PlanError::UnsupportedStatement`].
+/// [`PlanError::UnsupportedStatement`] unless planned through [`plan_mysql_update`].
 pub fn lower_mysql_update(
 	update: &surrealdb_mysql::ast::stmt::UpdateStmt,
 	catalog: &dyn BinderCatalog,
+) -> Result<Expr, PlanError> {
+	lower_mysql_update_with(update, catalog, None)
+}
+
+/// Lower a MySQL `UpdateStmt` as [`lower_mysql_update`] does, with its `WITH` clause, subqueries,
+/// and `ORDER BY ... LIMIT` target selection planned: see [`PlannedWrite`].
+pub fn plan_mysql_update(
+	update: &surrealdb_mysql::ast::stmt::UpdateStmt,
+	catalog: &dyn BinderCatalog,
+) -> Result<PlannedWrite, PlanError> {
+	let subqueries = Subqueries::new_mysql(update.with.as_ref(), catalog)?;
+	let statement = lower_mysql_update_with(update, catalog, Some(&subqueries))?;
+	Ok(subqueries.finish(statement))
+}
+
+fn lower_mysql_update_with<'a>(
+	update: &surrealdb_mysql::ast::stmt::UpdateStmt,
+	catalog: &'a dyn BinderCatalog,
+	subqueries: Option<&'a Subqueries<'a>>,
 ) -> Result<Expr, PlanError> {
 	let surrealdb_mysql::ast::stmt::TableRef::Table {
 		name,
@@ -4061,38 +7084,75 @@ pub fn lower_mysql_update(
 			"UPDATE over a join or subquery requires join-based write lowering".into(),
 		));
 	};
-	if !update.order_by.is_empty() || update.limit.is_some() {
-		return Err(PlanError::UnsupportedStatement(
-			"UPDATE with ORDER BY or LIMIT is not supported".into(),
-		));
-	}
 
 	let (schema, table_name) =
 		crate::namespace::resolve_mysql_table_name(&name.parts, Some(catalog))?;
-	let scope = mysql_name_scope(name, schema, &table_name, alias.as_deref(), catalog);
-	let what = vec![Expr::Table(TableName::from(table_name))];
+	let mut scope = mysql_name_scope(name, schema, &table_name, alias.as_deref(), catalog);
+	scope.subqueries = subqueries;
+
+	let values: Vec<&surrealdb_mysql::ast::expr::Expr> =
+		update.assignments.iter().map(|(_, value)| value).collect();
+	let targets: Vec<&str> = update.assignments.iter().map(|(column, _)| column.as_str()).collect();
+	check_mysql_write_columns(
+		&update.table,
+		update.where_clause.as_ref(),
+		&targets,
+		&values,
+		update.span,
+		&scope,
+		catalog,
+	)?;
+
+	let ordered_or_limited = !update.order_by.is_empty() || update.limit.is_some();
+	let (what, cond) = if ordered_or_limited {
+		let Some(subqueries) = subqueries else {
+			return Err(PlanError::UnsupportedStatement(
+				"UPDATE with ORDER BY or LIMIT is not supported".into(),
+			));
+		};
+		let ids_var = bind_mysql_target_ids(
+			&table_name,
+			&update.table,
+			update.where_clause.as_ref(),
+			&update.order_by,
+			update.limit.as_ref(),
+			update.span,
+			subqueries,
+		)?;
+		(vec![ids_var], None)
+	} else {
+		let cond = match &update.where_clause {
+			Some(w) => Some(Cond(lower_mysql_expr_in(w, Some(&scope))?)),
+			None => None,
+		};
+		(vec![Expr::Table(TableName::from(table_name))], cond)
+	};
 
 	let mut assignments = Vec::with_capacity(update.assignments.len());
 	for (col, expr) in &update.assignments {
+		if catalog
+			.column_generated(scope.schema.as_deref(), &scope.table, col)
+			.is_some_and(|g| g.mode.is_generated())
+		{
+			return Err(PlanError::GeneratedColumnWrite(format!(
+				"The value specified for generated column '{col}' in table '{}' is not allowed.",
+				scope.table
+			)));
+		}
 		let val = lower_mysql_stored_in(expr, Some(&scope))?;
-		let value = assigned_value(&scope, col, val);
+		let value = assigned_mysql_value(&scope, col, val);
 		assignments.push(Assignment {
-			place: Idiom::field(col.clone()),
+			place: Idiom::field(scope.stored_column(col)),
 			operator: AssignOperator::Assign,
 			value,
 		});
 	}
 
-	let cond = match &update.where_clause {
-		Some(w) => Some(Cond(lower_mysql_expr_in(w, Some(&scope))?)),
-		None => None,
-	};
-
 	Ok(Expr::Update(Box::new(UpdateStatement {
 		what,
 		data: Some(Data::SetExpression(assignments)),
 		cond,
-		output: Some(scope.echo()),
+		output: Some(IdScope::count_only()),
 		..Default::default()
 	})))
 }
@@ -4102,32 +7162,375 @@ pub fn lower_mysql_update(
 /// `catalog` says which columns of the target table hold record links: a comparison of one in the
 /// `WHERE` clause names the record of its table, and any other expression reads one as the key of
 /// its link. Deletes with `ORDER BY` or `LIMIT` are rejected with
-/// [`PlanError::UnsupportedStatement`].
+/// [`PlanError::UnsupportedStatement`] unless planned through [`plan_mysql_delete`].
 pub fn lower_mysql_delete(
 	delete: &surrealdb_mysql::ast::stmt::DeleteStmt,
 	catalog: &dyn BinderCatalog,
 ) -> Result<Expr, PlanError> {
-	if !delete.order_by.is_empty() || delete.limit.is_some() {
-		return Err(PlanError::UnsupportedStatement(
-			"DELETE with ORDER BY or LIMIT is not supported".into(),
-		));
-	}
+	lower_mysql_delete_with(delete, catalog, None)
+}
+
+/// Lower a MySQL `DeleteStmt` as [`lower_mysql_delete`] does, with its `WITH` clause, subqueries,
+/// and `ORDER BY ... LIMIT` target selection planned: see [`PlannedWrite`].
+pub fn plan_mysql_delete(
+	delete: &surrealdb_mysql::ast::stmt::DeleteStmt,
+	catalog: &dyn BinderCatalog,
+) -> Result<PlannedWrite, PlanError> {
+	let subqueries = Subqueries::new_mysql(delete.with.as_ref(), catalog)?;
+	let statement = lower_mysql_delete_with(delete, catalog, Some(&subqueries))?;
+	Ok(subqueries.finish(statement))
+}
+
+fn lower_mysql_delete_with<'a>(
+	delete: &surrealdb_mysql::ast::stmt::DeleteStmt,
+	catalog: &'a dyn BinderCatalog,
+	subqueries: Option<&'a Subqueries<'a>>,
+) -> Result<Expr, PlanError> {
 	let (schema, table_name) =
 		crate::namespace::resolve_mysql_table_name(&delete.table.parts, Some(catalog))?;
-	let scope = mysql_name_scope(&delete.table, schema, &table_name, None, catalog);
-	let what = vec![Expr::Table(TableName::from(table_name))];
+	let mut scope = mysql_name_scope(&delete.table, schema, &table_name, None, catalog);
+	scope.subqueries = subqueries;
 
-	let cond = match &delete.where_clause {
-		Some(w) => Some(Cond(lower_mysql_expr_in(w, Some(&scope))?)),
-		None => None,
+	let table_ref = surrealdb_mysql::ast::stmt::TableRef::Table {
+		name: delete.table.clone(),
+		alias: None,
+		index_hints: Vec::new(),
+		span: delete.span,
+	};
+	check_mysql_write_columns(
+		&table_ref,
+		delete.where_clause.as_ref(),
+		&[],
+		&[],
+		delete.span,
+		&scope,
+		catalog,
+	)?;
+
+	let ordered_or_limited = !delete.order_by.is_empty() || delete.limit.is_some();
+	let (what, cond) = if ordered_or_limited {
+		let Some(subqueries) = subqueries else {
+			return Err(PlanError::UnsupportedStatement(
+				"DELETE with ORDER BY or LIMIT is not supported".into(),
+			));
+		};
+		let ids_var = bind_mysql_target_ids(
+			&table_name,
+			&table_ref,
+			delete.where_clause.as_ref(),
+			&delete.order_by,
+			delete.limit.as_ref(),
+			delete.span,
+			subqueries,
+		)?;
+		(vec![ids_var], None)
+	} else {
+		let cond = match &delete.where_clause {
+			Some(w) => Some(Cond(lower_mysql_expr_in(w, Some(&scope))?)),
+			None => None,
+		};
+		(vec![Expr::Table(TableName::from(table_name))], cond)
 	};
 
 	Ok(Expr::Delete(Box::new(DeleteStatement {
 		what,
 		cond,
-		output: Some(scope.over_deleted_row().echo()),
+		output: Some(IdScope::count_only()),
 		..Default::default()
 	})))
+}
+
+/// Refuse a column that the `WHERE` clause of a MySQL `UPDATE` or `DELETE`, a column its `SET`
+/// assigns (`targets`) or a value it assigns (`values`) names and that the target table `table`
+/// does not have, as MySQL refuses it ([`PlanError::UnknownColumn`]): an assigned column is
+/// refused in the select list. The clause and the values are bound as the `WHERE` clause and
+/// the select list of a `SELECT` over the table, so a column is found as a query finds it,
+/// subqueries and their tables included. Only the refusal of a column is taken from that binding:
+/// the statement itself is lowered apart from it.
+///
+/// A table that does not declare every column it has (see [`crate::TableSchema::closed`]) may
+/// hold any column, so nothing is checked over one; nor is a value that is `DEFAULT`.
+fn check_mysql_write_columns(
+	table: &surrealdb_mysql::ast::stmt::TableRef,
+	where_clause: Option<&surrealdb_mysql::ast::expr::Expr>,
+	targets: &[&str],
+	values: &[&surrealdb_mysql::ast::expr::Expr],
+	span: surrealdb_mysql::lexer::span::Span,
+	scope: &IdScope<'_>,
+	catalog: &dyn BinderCatalog,
+) -> Result<(), PlanError> {
+	use surrealdb_mysql::ast::expr::Expr as MyExpr;
+	use surrealdb_mysql::ast::literal::Literal as MyLit;
+	use surrealdb_mysql::ast::stmt::{SelectItem, SelectStmt};
+
+	let Some(described) = catalog
+		.get_table(scope.schema.as_deref(), &scope.table)
+		.filter(|described| described.closed)
+	else {
+		return Ok(());
+	};
+	if let Some(missing) = targets.iter().find(|target| {
+		!described.columns.iter().any(|column| column.name.eq_ignore_ascii_case(target))
+	}) {
+		return Err(PlanError::UnknownColumn {
+			column: (*missing).to_owned(),
+			clause: Some(crate::error::MYSQL_FIELD_LIST),
+		});
+	}
+	let is_default = |value: &MyExpr| {
+		matches!(value, MyExpr::ColumnRef(col)
+			if col.fields.len() == 1 && col.fields[0].eq_ignore_ascii_case("DEFAULT"))
+	};
+	let mut projection: Vec<SelectItem> = values
+		.iter()
+		.filter(|value| !is_default(value))
+		.map(|value| SelectItem::Expr {
+			expr: (*value).clone(),
+			alias: None,
+			span,
+			text: None,
+		})
+		.collect();
+	if projection.is_empty() && where_clause.is_none() {
+		return Ok(());
+	}
+	if projection.is_empty() {
+		projection.push(SelectItem::Expr {
+			expr: MyExpr::Literal(MyLit::Integer(1), span),
+			alias: None,
+			span,
+			text: None,
+		});
+	}
+	let select = SelectStmt {
+		with: None,
+		distinct: false,
+		projection,
+		from: Some(table.clone()),
+		where_clause: where_clause.cloned(),
+		group_by: Vec::new(),
+		with_rollup: false,
+		having: None,
+		window: Vec::new(),
+		order_by: Vec::new(),
+		limit: None,
+		lock: None,
+		set_op: None,
+		group: None,
+		span,
+	};
+	let parent = scope.subqueries.map(|subqueries| std::sync::Arc::new(subqueries.scope.clone()));
+	match crate::binder::mysql::bind_select(
+		&select,
+		catalog,
+		&crate::DialectPolicy::mysql(),
+		parent,
+	) {
+		Err(
+			err @ PlanError::UnknownColumn {
+				..
+			},
+		) => Err(err),
+		Ok(_) | Err(_) => Ok(()),
+	}
+}
+
+/// Bind a MySQL `SELECT` yielding target row keys under `WHERE`, `ORDER BY`, and `LIMIT`,
+/// returning an expression that reconstructs the `Array<RecordId>` of `table_name`.
+fn bind_mysql_target_ids(
+	table_name: &str,
+	table: &surrealdb_mysql::ast::stmt::TableRef,
+	where_clause: Option<&surrealdb_mysql::ast::expr::Expr>,
+	order_by: &[surrealdb_mysql::ast::stmt::OrderByExpr],
+	limit: Option<&surrealdb_mysql::ast::expr::Expr>,
+	span: surrealdb_mysql::lexer::span::Span,
+	subqueries: &Subqueries<'_>,
+) -> Result<Expr, PlanError> {
+	use surrealdb_expr::expr::ClosureExpr;
+	use surrealdb_mysql::ast::expr::Expr as MyExpr;
+	use surrealdb_mysql::ast::literal::Literal as MyLit;
+	use surrealdb_mysql::ast::stmt::{LimitClause, SelectItem, SelectStmt};
+
+	let select = SelectStmt {
+		with: None,
+		distinct: false,
+		projection: vec![SelectItem::Expr {
+			expr: MyExpr::Literal(MyLit::Integer(1), span),
+			alias: Some("__sql_write_id".to_string()),
+			span,
+			text: None,
+		}],
+		from: Some(table.clone()),
+		where_clause: where_clause.cloned(),
+		group_by: Vec::new(),
+		with_rollup: false,
+		having: None,
+		window: Vec::new(),
+		order_by: order_by.to_vec(),
+		limit: limit.map(|count| LimitClause {
+			offset: None,
+			count: count.clone(),
+			span,
+		}),
+		lock: None,
+		set_op: None,
+		group: None,
+		span,
+	};
+	let mut bound = crate::binder::mysql::bind_select(
+		&select,
+		subqueries.catalog,
+		&subqueries.policy,
+		Some(std::sync::Arc::new(subqueries.scope.clone())),
+	)?;
+	let relation_name = match &bound.from {
+		Some(crate::ir::BoundTableSource::Table {
+			alias,
+			..
+		}) => alias.clone(),
+		_ => String::new(),
+	};
+	bound.targets = vec![crate::ir::BoundTarget {
+		expr: BoundExpr::Column(crate::ir::BoundColumnRef {
+			relation_index: 0,
+			relation_name,
+			column: "id".to_string(),
+			declared_type: crate::SqlType::Unknown,
+			correlation_depth: 0,
+			id_table: None,
+			link_table: None,
+			enum_column: None,
+			composite: None,
+			declared_sql: None,
+			collation: None,
+			detached_id: false,
+			aggregate_output: false,
+			key_read: crate::ir::KeyRead::None,
+			also_in: Vec::new(),
+			carried_as: None,
+		}),
+		alias: Some("__sql_write_id".to_string()),
+		is_wildcard: false,
+		table_wildcard: None,
+	}];
+	let keys_var = subqueries.bind_bound_array(bound)?;
+	Ok(call(
+		"array::map",
+		vec![
+			keys_var,
+			Expr::Closure(Box::new(ClosureExpr {
+				args: vec![(Param::from("k".to_string()), Kind::Any)],
+				returns: None,
+				body: call(
+					"type::record",
+					vec![
+						Expr::Literal(Literal::String(Strand::from(table_name))),
+						Expr::Param(Param::from("k".to_string())),
+					],
+				),
+			})),
+		],
+	))
+}
+
+/// Lower a SQL `LIKE` / `NOT LIKE` / `ILIKE` / `NOT ILIKE` predicate inside a write expression
+/// with SQL 3-valued NULL propagation.
+fn lower_write_like(
+	left: Expr,
+	right: Expr,
+	literal_pat: Option<&str>,
+	case_insensitive: bool,
+	negated: bool,
+) -> Result<Expr, PlanError> {
+	let regex = if let Some(pat) = literal_pat {
+		let regex_str = crate::semantics::sql_like_to_regex(pat, case_insensitive);
+		Expr::Literal(Literal::String(Strand::from(regex_str.as_str())))
+	} else {
+		write_like_pattern_regex(right.clone(), case_insensitive)
+	};
+	let matched = call("string::matches", vec![left.clone(), regex]);
+	let result = if negated {
+		Expr::Prefix {
+			op: PrefixOperator::Not,
+			expr: Box::new(matched),
+		}
+	} else {
+		matched
+	};
+	let is_null = |expr: Expr| {
+		sql_null::raw(
+			sql_null::raw(expr.clone(), BinaryOperator::Equal, Expr::Literal(Literal::Null)),
+			BinaryOperator::Or,
+			sql_null::raw(expr, BinaryOperator::Equal, Expr::Literal(Literal::None)),
+		)
+	};
+	let null_check = sql_null::raw(is_null(left), BinaryOperator::Or, is_null(right));
+	Ok(Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![(null_check, Expr::Literal(Literal::Null))],
+		close: Some(result),
+	})))
+}
+
+/// Convert a runtime SQL `LIKE` pattern `Expr` to an anchored regular expression string `Expr`,
+/// matching [`crate::semantics::sql_like_to_regex`].
+fn write_like_pattern_regex(pattern: Expr, case_insensitive: bool) -> Expr {
+	const MARK: &str = "\u{fdd0}";
+	const ESCAPED_MARK: &str = "\u{fdd0}0";
+	const BACKSLASH: &str = "\u{fdd0}1";
+	const PERCENT: &str = "\u{fdd0}2";
+	const UNDERSCORE: &str = "\u{fdd0}3";
+	const REGEX_SYNTAX: [&str; 13] =
+		[".", "^", "$", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|"];
+
+	let s = |text: &str| Expr::Literal(Literal::String(Strand::from(text)));
+	let replace = |subject: Expr, search: &str, replacement: &str| {
+		call("string::replace", vec![subject, s(search), s(replacement)])
+	};
+
+	let mut chain = replace(pattern, MARK, ESCAPED_MARK);
+	chain = replace(chain, "\\\\", BACKSLASH);
+	chain = replace(chain, "\\%", PERCENT);
+	chain = replace(chain, "\\_", UNDERSCORE);
+	// Trailing backslash has nothing to escape and stands for a literal backslash.
+	let trailing = call("string::ends_with", vec![chain.clone(), s("\\")]);
+	let stripped_tail = call(
+		"string::concat",
+		vec![
+			call(
+				"string::slice",
+				vec![
+					chain.clone(),
+					Expr::Literal(Literal::Integer(0)),
+					sql_null::raw(
+						call("string::len", vec![chain.clone()]),
+						BinaryOperator::Subtract,
+						Expr::Literal(Literal::Integer(1)),
+					),
+				],
+			),
+			s(BACKSLASH),
+		],
+	);
+	chain = Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![(trailing, stripped_tail)],
+		close: Some(chain),
+	}));
+	chain = replace(chain, "\\", "");
+	for syntax in REGEX_SYNTAX {
+		chain = replace(chain, syntax, &format!("\\{syntax}"));
+	}
+	chain = replace(chain, "%", ".*");
+	chain = replace(chain, "_", ".");
+	chain = replace(chain, PERCENT, "%");
+	chain = replace(chain, UNDERSCORE, "_");
+	chain = replace(chain, BACKSLASH, "\\\\");
+	chain = replace(chain, ESCAPED_MARK, MARK);
+	let opening = if case_insensitive {
+		"(?is)^"
+	} else {
+		"(?s)^"
+	};
+	call("string::concat", vec![s(opening), chain, s("$")])
 }
 
 /// Lower a MySQL `TruncateStmt` into a SurrealDB `Expr::Delete`.
@@ -4137,7 +7540,16 @@ pub fn lower_mysql_delete(
 pub fn lower_mysql_truncate(
 	truncate: &surrealdb_mysql::ast::stmt::TruncateStmt,
 ) -> Result<Expr, PlanError> {
-	let (_, table_name) = crate::namespace::resolve_mysql_table_name(&truncate.table.parts, None)?;
+	lower_mysql_truncate_with(truncate, &crate::catalog::EmptyCatalog)
+}
+
+/// Lower a MySQL `TruncateStmt` against `catalog` into a SurrealDB `Expr::Delete`.
+pub fn lower_mysql_truncate_with(
+	truncate: &surrealdb_mysql::ast::stmt::TruncateStmt,
+	catalog: &dyn BinderCatalog,
+) -> Result<Expr, PlanError> {
+	let (_, table_name) =
+		crate::namespace::resolve_mysql_table_name(&truncate.table.parts, Some(catalog))?;
 	Ok(Expr::Delete(Box::new(DeleteStatement {
 		what: vec![Expr::Table(TableName::from(table_name))],
 		cond: None,
@@ -4145,6 +7557,9 @@ pub fn lower_mysql_truncate(
 		..Default::default()
 	})))
 }
+
+mod view;
+pub(crate) use view::{ViewQuery, lower_pgsql_view_query};
 
 /// The literal of a numeric constant written to a column: a decimal or a bigdecimal, so that its
 /// digits reach the column exactly.

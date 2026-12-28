@@ -84,6 +84,7 @@ impl Ddl<'_, '_> {
 	/// `ALTER ACCESS`: the method is read before any clause replaces its fields, and the altered
 	/// method is checked against what its type admits before it is written back. On a namespace
 	/// the session's namespace is created when it does not exist; on a database it must exist.
+	#[inline(never)]
 	pub(super) fn alter_access(
 		&mut self,
 		attrs: &AlterAttrs,
@@ -162,6 +163,7 @@ impl Ddl<'_, '_> {
 	/// body reads them, and the scope's ids are created ahead of the existence check. A record
 	/// method's token duration is checked as it is read; ES512 is refused once the statement goes
 	/// on to write.
+	#[inline(never)]
 	pub(super) fn define_access(
 		&mut self,
 		attrs: &DefineAttrs,

@@ -138,7 +138,7 @@ opentelemetry.workspace = true
 opentelemetry-http.workspace = true
 opentelemetry-otlp = { workspace = true, features = ["grpc-tonic", "tls-ring", "tls-roots", "trace", "metrics", "logs", "internal-logs"] }
 opentelemetry-prometheus-text-exporter.workspace = true
-opentelemetry_sdk = { workspace = true, features = ["rt-tokio", "spec_unstable_metrics_views", "experimental_metrics_custom_reader", "experimental_metrics_periodicreader_with_async_runtime", "logs"] }
+opentelemetry_sdk = { workspace = true, features = ["rt-tokio", "spec_unstable_metrics_views", "experimental_metrics_bound_instruments", "experimental_metrics_custom_reader", "experimental_metrics_periodicreader_with_async_runtime", "logs"] }
 rustyline = { workspace = true, features = [
     "derive",
     "with-dirs",
@@ -190,6 +190,7 @@ tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["serde", "js", "v4", "v7"] }
 web-time.workspace = true
+zstd.workspace = true
 
 # Optional crates
 surrealdb-mcp = { workspace = true, optional = true }

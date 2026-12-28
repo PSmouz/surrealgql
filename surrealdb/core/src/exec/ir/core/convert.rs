@@ -7,6 +7,8 @@
 
 use std::cmp::Reverse;
 
+use smallvec::SmallVec;
+
 use super::facts::FactCache;
 use super::ir::{Ir, Walk, WalkOrder};
 use super::pattern::{Limit, await_folds, dialect_of};
@@ -166,12 +168,12 @@ async fn drive(
 		if remaining.is_empty() {
 			break;
 		}
-		let pending: Vec<FoldRequest> = facts.pending_folds().collect();
+		let pending: SmallVec<[FoldRequest; 4]> = facts.pending_folds().collect();
 		if report.converted + report.eliminated == before && pending.is_empty() {
 			report.stopped_by = Some(Limit::Iterations);
 			break;
 		}
-		await_folds(ir, facts, folder, &cx.effects, pending).await;
+		await_folds(ir, facts, folder, &cx.effects, &pending).await;
 	}
 	Ok(report)
 }

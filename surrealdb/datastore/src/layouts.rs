@@ -212,6 +212,12 @@ impl RowGate {
 		Ok(())
 	}
 
+	/// Whether [`RowGate::refresh`] would leave the gate as it is: a gate at a version never
+	/// refreshes, and a current one is until the transaction's layout epoch moves.
+	pub fn is_current(&self, txn: &Transaction) -> bool {
+		self.version.is_some() || txn.layout_epoch() == self.epoch
+	}
+
 	/// The layouts the gate checks against.
 	pub fn layouts(&self) -> &Arc<TableLayouts> {
 		&self.layouts
@@ -329,6 +335,41 @@ impl LayoutSet {
 		}
 		let layouts = self.gates.get(at).map(|(_, gate)| gate.layouts());
 		Ok((Some(generation), layouts))
+	}
+
+	/// Whether this set reads database `db` of namespace `ns` at `version`.
+	pub fn is_for(&self, ns: NamespaceId, db: DatabaseId, version: Option<u64>) -> bool {
+		self.ns == ns && self.db == db && self.version == version
+	}
+
+	/// Admits `value` as [`LayoutSet::admit_with_layouts`] does when that needs no load, so a
+	/// caller that cannot await can admit it: the same answer as `Ok(..)` there, wrapped in
+	/// `Some`. `None` means this needs the table's layouts loaded, reloaded or refreshed, or the
+	/// row is refused; the caller admits it with [`LayoutSet::admit_with_layouts`], which loads
+	/// or refuses.
+	pub fn admit_loaded(
+		&self,
+		txn: &Transaction,
+		table: &TableName,
+		value: &[u8],
+	) -> Option<Option<&Arc<TableLayouts>>> {
+		if value.first() != Some(&StoredRecord::MARKER) {
+			return Some(None);
+		}
+		match StoredRecord::parse(value) {
+			Ok(None) => return Some(None),
+			Ok(Some(stored)) => match stored.generation() {
+				Ok(None) => return Some(None),
+				Ok(Some(_)) => {}
+				Err(_) => return None,
+			},
+			Err(_) => return None,
+		}
+		let (_, gate) = self.gates.iter().find(|(held, _)| held == table)?;
+		if !gate.is_current(txn) {
+			return None;
+		}
+		matches!(gate.admit(value), Admission::Admit).then(|| Some(gate.layouts()))
 	}
 
 	/// The layouts this set holds for `table`: those of the gate a row of `table` naming a nonzero

@@ -16,7 +16,7 @@ use surrealdb_strand::Strand;
 
 use super::access_expr::conjunct_values;
 use crate::exec::ir::core::fxhash::{FxHashMap, FxHashSet};
-use crate::exec::ir::core::ir::Ir;
+use crate::exec::ir::core::ir::{Ir, Walk, WalkOrder};
 use crate::exec::ir::core::op::OpData;
 use crate::exec::ir::core::rewriter::{InsertPoint, OpSpec, Rewriter};
 use crate::exec::ir::core::value::ValueDef;
@@ -36,11 +36,53 @@ struct Copy {
 	from: RegionId,
 	/// The region the copy stands in, which a shared value must be visible from.
 	into: RegionId,
-	/// The value each copied value became.
+	/// The value each copied value became. Written through [`Copy::bind`] only.
 	values: FxHashMap<ValueId, ValueId>,
+	/// Every [`Copy::bind`], with the value the key held before it, oldest first:
+	/// [`Copy::rollback`] unwinds it to a [`Copy::mark`].
+	trail: Vec<(ValueId, Option<ValueId>)>,
 	/// The rows of `from` a rowless copy stands with no value for ([`rowless_value_copy`]): its
 	/// block arguments. Empty for any other copy.
 	rowless: SmallVec<[ValueId; 2]>,
+	/// How many regions whose ops [`copy_region_reading_by_name`] is copying, in order, enclose
+	/// the op being copied. Under one, every value the source defines outside the region being
+	/// copied that an op under it reads is already copied.
+	in_order: usize,
+}
+
+impl Copy {
+	/// A copy from `from` standing in `into`, with nothing copied yet.
+	fn new(from: RegionId, into: RegionId) -> Self {
+		Self {
+			from,
+			into,
+			values: FxHashMap::default(),
+			trail: Vec::new(),
+			rowless: SmallVec::new(),
+			in_order: 0,
+		}
+	}
+
+	/// Records that `old` is copied as `new`.
+	fn bind(&mut self, old: ValueId, new: ValueId) {
+		let before = self.values.insert(old, new);
+		self.trail.push((old, before));
+	}
+
+	/// The point [`Copy::rollback`] returns the copy to.
+	fn mark(&self) -> usize {
+		self.trail.len()
+	}
+
+	/// Forgets every [`Copy::bind`] made since `mark`, restoring what each key held before it.
+	fn rollback(&mut self, mark: usize) {
+		for (old, before) in self.trail.drain(mark..).rev() {
+			match before {
+				Some(held) => self.values.insert(old, held),
+				None => self.values.remove(&old),
+			};
+		}
+	}
 }
 
 /// Builds a `Clause(Where)` region under `owner` that yields the conjunction of the conjuncts of
@@ -129,14 +171,9 @@ pub(super) fn conjunct_region_across(
 		rw.ir().block(block).map(|held| held.args.iter().copied().collect()).unwrap_or_default();
 	let mut copies: Vec<Copy> = Vec::with_capacity(parts.len());
 	for ((src, _), old_args) in parts.iter().zip(&source_args) {
-		let mut copy = Copy {
-			from: *src,
-			into,
-			values: FxHashMap::default(),
-			rowless: SmallVec::new(),
-		};
+		let mut copy = Copy::new(*src, into);
 		for (old, new) in old_args.iter().zip(args.iter()) {
-			copy.values.insert(*old, *new);
+			copy.bind(*old, *new);
 		}
 		copies.push(copy);
 	}
@@ -162,9 +199,9 @@ pub(super) fn conjunct_region_across(
 		let (_, lazy) = rw.create_region(joined, RegionKind::LazyOperand, &[])?;
 		// Copies made inside this lazy operand stand in a region later conjuncts are not nested
 		// in, so a later conjunct sharing one of their values copies it again where it stands.
-		let outside = copies[*part].values.clone();
+		let mark = copies[*part].mark();
 		let right = copy_value(rw, &mut copies[*part], *value, InsertPoint::End(lazy))?;
-		copies[*part].values = outside;
+		copies[*part].rollback(mark);
 		rw.create(
 			InsertPoint::End(lazy),
 			OpSpec {
@@ -242,14 +279,9 @@ pub(super) fn value_region(
 		.block(block)
 		.and_then(|held| held.args.first().copied())
 		.ok_or(IrError::Stale("a region argument"))?;
-	let mut copy = Copy {
-		from: src,
-		into,
-		values: FxHashMap::default(),
-		rowless: SmallVec::new(),
-	};
+	let mut copy = Copy::new(src, into);
 	for old in stands.document {
-		copy.values.insert(*old, arg);
+		copy.bind(*old, arg);
 	}
 	for old in stands.absent {
 		let none = rw.create(
@@ -263,7 +295,7 @@ pub(super) fn value_region(
 				loc: loc.clone(),
 			},
 		)?;
-		copy.values.insert(*old, result_of(rw.ir(), none)?);
+		copy.bind(*old, result_of(rw.ir(), none)?);
 	}
 	let copied = copy_value(rw, &mut copy, value, InsertPoint::End(block))?;
 	rw.create(
@@ -291,12 +323,7 @@ pub(super) fn region_copy(
 	visible_at: OpId,
 	src: RegionId,
 ) -> Result<(), IrError> {
-	let mut copy = Copy {
-		from: src,
-		into: rw.ir().enclosing_region(visible_at),
-		values: FxHashMap::default(),
-		rowless: SmallVec::new(),
-	};
+	let mut copy = Copy::new(src, rw.ir().enclosing_region(visible_at));
 	copy_region(rw, &mut copy, src, owner)
 }
 
@@ -326,10 +353,8 @@ pub(super) fn rowless_value_copy(
 		.map(|block| block.args.to_vec())
 		.unwrap_or_default();
 	let mut copy = Copy {
-		from: src,
-		into: rw.ir().enclosing_region(at),
-		values: FxHashMap::default(),
 		rowless: args.iter().copied().collect(),
+		..Copy::new(src, rw.ir().enclosing_region(at))
 	};
 	if args.is_empty() || !reads_region_args(rw.ir(), src, value) {
 		return copy_value(rw, &mut copy, value, InsertPoint::Before(at));
@@ -351,7 +376,7 @@ pub(super) fn rowless_value_copy(
 	)?;
 	let this = result_of(rw.ir(), read)?;
 	for arg in args {
-		copy.values.insert(arg, this);
+		copy.bind(arg, this);
 	}
 	let copied = copy_value(rw, &mut copy, value, InsertPoint::Before(at))?;
 	// A read nothing takes would run where it stands and refuse the vector.
@@ -375,12 +400,7 @@ pub(super) fn value_copy(
 	value: ValueId,
 	at: OpId,
 ) -> Result<ValueId, IrError> {
-	let mut copy = Copy {
-		from: src,
-		into: rw.ir().enclosing_region(at),
-		values: FxHashMap::default(),
-		rowless: SmallVec::new(),
-	};
+	let mut copy = Copy::new(src, rw.ir().enclosing_region(at));
 	copy_value(rw, &mut copy, value, InsertPoint::Before(at))
 }
 
@@ -672,7 +692,7 @@ fn copy_closure_reading_rows_by_name(
 	let made: SmallVec<[ValueId; 2]> =
 		rw.ir().op(new).map(|held| held.results.clone()).unwrap_or_default();
 	for (old, now) in data.results.iter().zip(made.iter()) {
-		copy.values.insert(*old, *now);
+		copy.bind(*old, *now);
 	}
 	let [body] = data.regions.as_slice() else {
 		return Err(IrError::Stale("a closure literal's body"));
@@ -743,7 +763,7 @@ fn copy_op(
 	let made: SmallVec<[ValueId; 2]> =
 		rw.ir().op(new).map(|held| held.results.clone()).unwrap_or_default();
 	for (old, now) in data.results.iter().zip(made.iter()) {
-		copy.values.insert(*old, *now);
+		copy.bind(*old, *now);
 	}
 	for region in &data.regions {
 		copy_region(rw, copy, *region, new)?;
@@ -766,6 +786,18 @@ fn copy_region(
 /// [`copy_region`], with each block argument of `region` at a position `by_name` lists left out
 /// of the copy's arguments and read instead by an `expr.free_param` of the name it lists, at the
 /// head of the copy's block.
+///
+/// A value the source defines outside `region` that an op under `region` reads, nested regions
+/// included, is copied before `owner`, outside the new region, before the region's ops are. Its
+/// binding outlives the region, so the copied region, its siblings and the ops after `owner` read
+/// that one copy, and each op of the source is copied once. Where `owner` stands where the source
+/// op it copies does, the copy evaluates the value where the source does. Only the copies of
+/// values `region` defines stand in the new region.
+///
+/// A region copied while an enclosing region's ops are copied in order finds every such value
+/// copied already: by the outermost of those regions, or as an op before its owner in a body
+/// copied in order. Only a region that no such copy encloses walks its ops for them, so a copy of
+/// an op walks it once.
 fn copy_region_reading_by_name(
 	rw: &mut Rewriter<'_>,
 	copy: &mut Copy,
@@ -797,8 +829,13 @@ fn copy_region_reading_by_name(
 		.block(new_block)
 		.map(|held| held.args.iter().copied().collect())
 		.unwrap_or_default();
+	if copy.in_order == 0 {
+		for value in read_from_outside(rw.ir(), region) {
+			copy_value(rw, copy, value, InsertPoint::Before(owner))?;
+		}
+	}
 	for (old, now) in kept.iter().zip(new_args.iter()) {
-		copy.values.insert(*old, *now);
+		copy.bind(*old, *now);
 	}
 	if !by_name.is_empty() {
 		let (frame, snapshot, loc) = frame.ok_or(IrError::Stale("op"))?;
@@ -819,13 +856,37 @@ fn copy_region_reading_by_name(
 					},
 				)
 			})?;
-			copy.values.insert(old, result_of(rw.ir(), read)?);
+			copy.bind(old, result_of(rw.ir(), read)?);
 		}
 	}
+	copy.in_order += 1;
 	for member in body {
 		copy_op(rw, copy, member, InsertPoint::End(new_block))?;
 	}
+	copy.in_order -= 1;
 	Ok(())
+}
+
+/// The results of ops outside `region` that the ops under `region`, its nested regions included,
+/// read, each once, in the order the walk first reads them.
+fn read_from_outside(ir: &Ir, region: RegionId) -> Vec<ValueId> {
+	let mut seen = FxHashSet::default();
+	let mut found = Vec::new();
+	ir.walk(region, WalkOrder::PreOrder, &mut |op| {
+		for operand in ir.op(op).map(|data| data.operands.as_slice()).unwrap_or_default() {
+			let outside =
+				region_of(ir, *operand).is_some_and(|defined| !encloses(ir, region, defined));
+			let result = matches!(
+				ir.value(*operand).map(|value| &value.def),
+				Some(ValueDef::OpResult { .. })
+			);
+			if outside && result && seen.insert(*operand) {
+				found.push(*operand);
+			}
+		}
+		Walk::Continue
+	});
+	found
 }
 
 #[cfg(test)]
@@ -841,14 +902,15 @@ mod tests {
 	use crate::exec::function::FunctionRegistry;
 	use crate::exec::ir::core::convert::convert;
 	use crate::exec::ir::core::facts::FactCache;
-	use crate::exec::ir::core::ir::{IrScope, Walk, WalkOrder};
+	use crate::exec::ir::core::ir::IrScope;
 	use crate::exec::ir::core::location::{LocOrigin, Location};
 	use crate::exec::ir::core::rewriter::Provenance;
+	use crate::exec::ir::core::verify::{VerifyAt, VerifyRule, violation_of};
 	use crate::exec::ir::expr::ops::NestedStrategy;
 	use crate::exec::ir::iface::catalog::{
 		CatalogAnswer, EffectCx, PhysCx, PhysicalCatalog, SemanticCatalog, SourceKey,
 	};
-	use crate::exec::ir::iface::conversion::PHYSICAL_PHASE;
+	use crate::exec::ir::iface::conversion::{LOGICAL_PHASE, PHYSICAL_PHASE};
 	use crate::exec::ir::iface::fold::NotYetFolder;
 	use crate::exec::ir::iface::frame::FrameTable;
 	use crate::exec::ir::iface::ids::{FrameId, SnapshotId};
@@ -941,6 +1003,7 @@ mod tests {
 			with: None,
 			for_update: false,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		}
@@ -963,12 +1026,15 @@ mod tests {
 				extend_candidates: false,
 				keep_pruned_connections: false,
 				use_hashed_vector: false,
+				quantizer: Default::default(),
 			}),
 			count_cond: None,
 			comment: None,
 			prepare_remove: false,
 			format_version: 1,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -1500,5 +1566,280 @@ mod tests {
 			let planned_live = plan_as_record(live_sql).await;
 			assert_eq!(planned_live.ir.phase(), Phase::Physical, "{live_sql}");
 		}
+	}
+
+	/// Builds a `Clause(Where)` region under a stand-in filter, its block filled by `body`, which
+	/// answers the value the clause yields, and copies it with `conjunct_region` under a stand-in
+	/// scan.
+	fn copied_clause(body: impl FnOnce(&mut Rewriter<'_>, BlockId) -> ValueId) -> (Ir, RegionId) {
+		let mut ir = Ir::new(
+			IrScope::Request {
+				fragment: None,
+			},
+			RegionKind::Request,
+		);
+		let mut facts = FactCache::new();
+		let top = ir.region(ir.top()).expect("the top region exists").blocks[0];
+		let mut rw = Rewriter::new(&mut ir, &mut facts);
+		let filter = rw
+			.create(InsertPoint::End(top), spec(OpKind::Expr(free("filter")), &[], 1))
+			.expect("the filter stand-in is created");
+		let (src, block) = rw
+			.create_region(filter, RegionKind::Clause(ClauseRole::Where), &[TypeKnowledge::Unknown])
+			.expect("the where clause is created");
+		let yielded = body(&mut rw, block);
+		expr(&mut rw, block, ExprOp::Yield, &[yielded]);
+		let scan = rw
+			.create(InsertPoint::End(top), spec(OpKind::Expr(free("scan")), &[], 1))
+			.expect("the scan stand-in is created");
+		let region = conjunct_region(&mut rw, scan, scan, src, &[0]).expect("the region is built");
+		drop(rw);
+		(ir, region)
+	}
+
+	fn free(name: &str) -> ExprOp {
+		ExprOp::FreeParam {
+			name: Strand::new(name),
+		}
+	}
+
+	/// `left OR <read>`, the right operand a lazy operand yielding the truthiness of `read`.
+	fn or_reading(rw: &mut Rewriter<'_>, block: BlockId, left: ValueId, read: ValueId) -> ValueId {
+		let joined = rw
+			.create(
+				InsertPoint::End(block),
+				spec(
+					OpKind::Expr(ExprOp::ShortCircuit {
+						op: ShortCircuitOp::Or,
+					}),
+					&[left],
+					1,
+				),
+			)
+			.expect("the or is created");
+		let (_, lazy) = rw
+			.create_region(joined, RegionKind::LazyOperand, &[])
+			.expect("the lazy operand is created");
+		let truthy = expr(rw, lazy, ExprOp::Truthy, &[read]);
+		expr(rw, lazy, ExprOp::Yield, &[truthy]);
+		result_of(rw.ir(), joined).expect("the or yields")
+	}
+
+	/// The kind of the region each copy of the `expr.free_param` of `name` under `region` stands
+	/// in.
+	fn copies_of(ir: &Ir, region: RegionId, name: &str) -> Vec<RegionKind> {
+		let mut found = Vec::new();
+		ir.walk(region, WalkOrder::PreOrder, &mut |op| {
+			let named = ir.op(op).is_some_and(|data| {
+				matches!(&data.kind, OpKind::Expr(ExprOp::FreeParam { name: held }) if held.as_str() == name)
+			});
+			if named {
+				found.extend(ir.region(ir.enclosing_region(op)).map(|at| at.kind));
+			}
+			Walk::Continue
+		});
+		found
+	}
+
+	/// The number of expression ops under `region` that `kind` holds for.
+	fn count_of(ir: &Ir, region: RegionId, kind: fn(&ExprOp) -> bool) -> usize {
+		let mut count = 0;
+		ir.walk(region, WalkOrder::PreOrder, &mut |op| {
+			if ir.op(op).is_some_and(|data| matches!(&data.kind, OpKind::Expr(held) if kind(held)))
+			{
+				count += 1;
+			}
+			Walk::Continue
+		});
+		count
+	}
+
+	/// Panics when an operand of `ir` is not defined before its reader or is missing from its use
+	/// list, whatever else the stand-in ops break.
+	#[track_caller]
+	fn assert_dominance_holds(ir: &Ir) {
+		for rule in [VerifyRule::UseList, VerifyRule::Dominance] {
+			let violation = violation_of(
+				ir,
+				&mut FactCache::new(),
+				VerifyAt::AfterPass("test"),
+				&LOGICAL_PHASE,
+				rule,
+			);
+			assert!(
+				violation.is_none(),
+				"the copy breaks {rule:?}: {}",
+				violation.map(|v| v.to_string()).unwrap_or_default()
+			);
+		}
+	}
+
+	/// A value the clause's block defines and only two sibling lazy operands read is copied once,
+	/// where the block defines it, and both operands read that one copy.
+	#[test]
+	fn sibling_lazy_operands_read_one_copy_of_a_value_the_block_defines() {
+		let (ir, region) = copied_clause(|rw, block| {
+			let t = expr(rw, block, free("t"), &[]);
+			let file = expr(rw, block, free("file"), &[]);
+			let first = or_reading(rw, block, t, file);
+			or_reading(rw, block, first, file)
+		});
+		assert_dominance_holds(&ir);
+		assert_eq!(copies_of(&ir, region, "file"), [RegionKind::Clause(ClauseRole::Where)]);
+		assert_eq!(
+			count_of(&ir, region, |op| matches!(op, ExprOp::Truthy)),
+			2,
+			"each operand keeps its read"
+		);
+	}
+
+	/// A value the clause's block defines, read inside a lazy operand and by an op after that
+	/// operand's owner, is copied once, where the block defines it, and both readers read that
+	/// copy.
+	#[test]
+	fn an_op_after_a_lazy_operand_reads_the_copy_the_operand_reads() {
+		let (ir, region) = copied_clause(|rw, block| {
+			let t = expr(rw, block, free("t"), &[]);
+			let file = expr(rw, block, free("file"), &[]);
+			let first = or_reading(rw, block, t, file);
+			expr(
+				rw,
+				block,
+				ExprOp::Binary {
+					op: BinaryOperator::Equal,
+				},
+				&[first, file],
+			)
+		});
+		assert_dominance_holds(&ir);
+		assert_eq!(copies_of(&ir, region, "file"), [RegionKind::Clause(ClauseRole::Where)]);
+	}
+
+	/// A value the clause's block defines and only the two arms of a value `IF` read is copied
+	/// once, where the block defines it, and both arms read that one copy.
+	#[test]
+	fn sibling_if_arms_read_one_copy_of_a_value_the_block_defines() {
+		let (ir, region) = copied_clause(|rw, block| {
+			let cond = expr(rw, block, free("cond"), &[]);
+			let file = expr(rw, block, free("file"), &[]);
+			let branch = rw
+				.create(InsertPoint::End(block), spec(OpKind::Expr(ExprOp::If), &[cond], 1))
+				.expect("the if is created");
+			for _ in 0..2 {
+				let (_, arm) =
+					rw.create_region(branch, RegionKind::ValueIf, &[]).expect("the arm is created");
+				let truthy = expr(rw, arm, ExprOp::Truthy, &[file]);
+				expr(rw, arm, ExprOp::Yield, &[truthy]);
+			}
+			result_of(rw.ir(), branch).expect("the if yields")
+		});
+		assert_dominance_holds(&ir);
+		assert_eq!(copies_of(&ir, region, "file"), [RegionKind::Clause(ClauseRole::Where)]);
+		assert_eq!(
+			count_of(&ir, region, |op| matches!(op, ExprOp::Truthy)),
+			2,
+			"each arm keeps its read"
+		);
+	}
+
+	/// A value the clause's block defines, read two regions deep, inside a lazy operand of an op in
+	/// an `IF` arm, and by the other arm, is copied once, where the block defines it: the arm's
+	/// copy finds it before the arm's owner, and the lazy operand copied inside the arm reads that
+	/// copy.
+	#[test]
+	fn a_value_read_two_regions_deep_is_copied_where_the_block_defines_it() {
+		let (ir, region) = copied_clause(|rw, block| {
+			let cond = expr(rw, block, free("cond"), &[]);
+			let file = expr(rw, block, free("file"), &[]);
+			let branch = rw
+				.create(InsertPoint::End(block), spec(OpKind::Expr(ExprOp::If), &[cond], 1))
+				.expect("the if is created");
+			let (_, deep) =
+				rw.create_region(branch, RegionKind::ValueIf, &[]).expect("the arm is created");
+			let u = expr(rw, deep, free("u"), &[]);
+			let either = or_reading(rw, deep, u, file);
+			expr(rw, deep, ExprOp::Yield, &[either]);
+			let (_, shallow) =
+				rw.create_region(branch, RegionKind::ValueIf, &[]).expect("the arm is created");
+			let truthy = expr(rw, shallow, ExprOp::Truthy, &[file]);
+			expr(rw, shallow, ExprOp::Yield, &[truthy]);
+			result_of(rw.ir(), branch).expect("the if yields")
+		});
+		assert_dominance_holds(&ir);
+		assert_eq!(copies_of(&ir, region, "file"), [RegionKind::Clause(ClauseRole::Where)]);
+		assert_eq!(copies_of(&ir, region, "u"), [RegionKind::ValueIf]);
+		assert_eq!(count_of(&ir, region, |op| matches!(op, ExprOp::Truthy)), 2);
+	}
+
+	/// A chain whose every link is read by two sibling lazy operands, `v(i) = (t OR v(i-1)) OR
+	/// v(i-1)`, is copied with each of its ops once: the copy grows with the chain, not with the
+	/// number of paths through it.
+	#[test]
+	fn a_chain_read_by_sibling_operands_copies_each_op_once() {
+		let measured: Vec<(usize, usize, usize)> = (1..=8)
+			.map(|links| {
+				let (ir, region) = copied_clause(|rw, block| {
+					let t = expr(rw, block, free("t"), &[]);
+					let mut link = expr(rw, block, free("x0"), &[]);
+					for _ in 0..links {
+						let inner = or_reading(rw, block, t, link);
+						link = or_reading(rw, block, inner, link);
+					}
+					link
+				});
+				assert_dominance_holds(&ir);
+				let ors = count_of(&ir, region, |op| {
+					matches!(
+						op,
+						ExprOp::ShortCircuit {
+							op: ShortCircuitOp::Or
+						}
+					)
+				});
+				(links, copies_of(&ir, region, "x0").len(), ors)
+			})
+			.collect();
+		let expected: Vec<(usize, usize, usize)> =
+			(1..=8).map(|links| (links, 1, 2 * links)).collect();
+		assert_eq!(measured, expected, "(links, copies of x0, copied ORs)");
+	}
+
+	/// A rollback forgets every binding made since its mark: a key bound before the mark gets back
+	/// the value it held, and a key first bound after it is no longer bound.
+	#[test]
+	fn a_rollback_restores_what_each_key_held_at_its_mark() {
+		let mut ir = Ir::new(
+			IrScope::Request {
+				fragment: None,
+			},
+			RegionKind::Request,
+		);
+		let mut facts = FactCache::new();
+		let region = ir.top();
+		let top = ir.region(region).expect("the top region exists").blocks[0];
+		let mut rw = Rewriter::new(&mut ir, &mut facts);
+		let mut value = |name: &str| {
+			expr(
+				&mut rw,
+				top,
+				ExprOp::FreeParam {
+					name: Strand::new(name),
+				},
+				&[],
+			)
+		};
+		let (a, b, c, d) = (value("a"), value("b"), value("c"), value("d"));
+
+		let mut copy = Copy::new(region, region);
+		copy.bind(a, b);
+		let mark = copy.mark();
+		copy.bind(a, c);
+		copy.bind(a, d);
+		copy.bind(d, c);
+		assert_eq!(copy.values.get(&a), Some(&d));
+		copy.rollback(mark);
+		assert_eq!(copy.values.get(&a), Some(&b), "an overwritten key gets its value back");
+		assert_eq!(copy.values.get(&d), None, "a key bound after the mark is forgotten");
+		assert_eq!(copy.mark(), mark, "the trail is unwound to the mark");
 	}
 }

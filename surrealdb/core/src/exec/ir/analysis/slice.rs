@@ -93,7 +93,7 @@ pub(crate) enum OnFailure {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Slice {
 	/// The body's ops that may run before the iteration's effects are applied, in body order.
-	pub(crate) compute: SmallVec<[OpId; 8]>,
+	pub(crate) compute: SmallVec<[OpId; 32]>,
 	/// The rest, in body order, each with the first rule that excluded it.
 	pub(crate) residue: SmallVec<[(OpId, SliceExclusion); 8]>,
 }
@@ -103,21 +103,26 @@ pub(crate) struct Slice {
 /// Every op of the body is in exactly one of the two lists, each in body order. An id that names
 /// no live logical loop, and a loop without a body, answer an empty slice.
 pub(crate) fn of(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, loop_op: OpId) -> Slice {
-	if multiplicity::loop_kind(ir, loop_op).is_none() {
+	let Some(loop_kind) = multiplicity::loop_kind(ir, loop_op) else {
 		return Slice::default();
-	}
+	};
 	let Some(body) = multiplicity::loop_body(ir, loop_op) else {
 		return Slice::default();
 	};
+	let is_write_loop = loop_kind == LoopKind::Write;
+	let closure_free = effects::closure_free(ir);
 	let mut ops = Body::default();
 	ops.collect(ir, body);
 	let cut = loop_legality::apply_cut(ir, facts, cx, loop_op);
 	let (stream, key_path) = multiplicity::of_stream(ir, loop_op);
 
-	let judged: Vec<EffectSet> =
-		ops.ops.iter().map(|op| judged_effects(ir, facts, cx, loop_op, *op)).collect();
+	let judged: SmallVec<[EffectSet; 32]> = ops
+		.ops
+		.iter()
+		.map(|op| judged_effects_fast(ir, facts, cx, loop_op, *op, is_write_loop, closure_free))
+		.collect();
 	let touches = EffectSet::READS_DATA.union(WRITES);
-	let prints: Vec<IrFootprint> = ops
+	let prints: SmallVec<[IrFootprint; 32]> = ops
 		.ops
 		.iter()
 		.zip(&judged)
@@ -132,14 +137,16 @@ pub(crate) fn of(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, loop_op: OpI
 			}
 		})
 		.collect();
-	let body_writes: Vec<&IrResource> =
+	let body_writes: SmallVec<[&IrResource; 8]> =
 		prints.iter().flat_map(|print| print.writes.iter()).collect();
 
-	let mut reason: Vec<Option<SliceExclusion>> = vec![None; ops.ops.len()];
+	let mut reason: SmallVec<[Option<SliceExclusion>; 32]> =
+		SmallVec::from_elem(None, ops.ops.len());
+	let mut has_residue = false;
 	for at in 0..ops.ops.len() {
 		let op = ops.ops[at];
 		let set = judged[at];
-		reason[at] = if is_apply_stage(ir, op) {
+		let mut why = if is_apply_stage(ir, op) {
 			Some(SliceExclusion::StageMark)
 		} else if set.intersects(WRITES) {
 			Some(SliceExclusion::Writes)
@@ -150,12 +157,19 @@ pub(crate) fn of(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, loop_op: OpI
 		} else {
 			None
 		};
-		if reason[at].is_none() && locks(ir, op) {
-			reason[at] = Some(SliceExclusion::Locked);
+		if why.is_none() && locks(ir, op) {
+			why = Some(SliceExclusion::Locked);
 		}
+		if why.is_some() {
+			has_residue = true;
+		}
+		reason[at] = why;
 	}
 
-	propagate(ir, &ops, &mut reason);
+	if has_residue {
+		ops.build_index();
+		propagate(ir, &ops, &mut reason);
+	}
 
 	let mut out = Slice::default();
 	for (at, op) in ops.ops.iter().enumerate() {
@@ -178,6 +192,7 @@ pub(crate) fn of(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, loop_op: OpI
 /// flight edits an image that only the iteration holds. Each is judged by what it reads and by the
 /// ops of its regions. The stages of a write nested in the body handle a record its apply loads,
 /// and they, like any other op, are judged by their transitive effects.
+#[allow(dead_code)]
 pub(super) fn judged_effects(
 	ir: &Ir,
 	facts: &mut FactCache,
@@ -185,11 +200,36 @@ pub(super) fn judged_effects(
 	loop_op: OpId,
 	op: OpId,
 ) -> EffectSet {
+	let is_write_loop = multiplicity::loop_kind(ir, loop_op) == Some(LoopKind::Write);
+	let closure_free = effects::closure_free(ir);
+	judged_effects_fast(ir, facts, cx, loop_op, op, is_write_loop, closure_free)
+}
+
+/// [`judged_effects`] given precomputed loop-kind and container closure-freedom flags.
+pub(super) fn judged_effects_fast(
+	ir: &Ir,
+	facts: &mut FactCache,
+	cx: &EffectCx<'_>,
+	loop_op: OpId,
+	op: OpId,
+	is_write_loop: bool,
+	closure_free: bool,
+) -> EffectSet {
+	let summary_set = |ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, op: OpId| {
+		if closure_free {
+			effects::summary_closure_free(ir, facts, cx, op).set
+		} else {
+			effects::summary_with(ir, facts, cx, op).set
+		}
+	};
+	if !is_write_loop {
+		return summary_set(ir, facts, cx, op);
+	}
 	let Some(data) = ir.op(op) else {
-		return effects::summary_with(ir, facts, cx, op).set;
+		return summary_set(ir, facts, cx, op);
 	};
 	if write_loop_of(ir, op) != Some(loop_op) {
-		return effects::summary_with(ir, facts, cx, op).set;
+		return summary_set(ir, facts, cx, op);
 	}
 	let own = match &data.kind {
 		OpKind::Logical(LogOp::WriteStage {
@@ -216,7 +256,7 @@ pub(super) fn judged_effects(
 			},
 		) => EffectSet::READS_ROW.union(EffectSet::MAY_REJECT),
 		OpKind::Logical(_) | OpKind::Expr(_) | OpKind::Phys(_) => {
-			return effects::summary_with(ir, facts, cx, op).set;
+			return summary_set(ir, facts, cx, op);
 		}
 	};
 	let mut set = own;
@@ -228,7 +268,15 @@ pub(super) fn judged_effects(
 			continue;
 		}
 		for inner in ops_in(ir, region) {
-			set = set.union(judged_effects(ir, facts, cx, loop_op, inner));
+			set = set.union(judged_effects_fast(
+				ir,
+				facts,
+				cx,
+				loop_op,
+				inner,
+				is_write_loop,
+				closure_free,
+			));
 		}
 	}
 	set
@@ -316,9 +364,9 @@ pub(crate) fn on_failure(ir: &Ir, loop_op: OpId) -> OnFailure {
 /// The ops of a loop body in body order, with where each op's subtree ends.
 #[derive(Default)]
 struct Body {
-	ops: Vec<OpId>,
+	ops: SmallVec<[OpId; 32]>,
 	/// The index one past the last op of the subtree of the op at the same index.
-	end: Vec<usize>,
+	end: SmallVec<[usize; 32]>,
 	index: FxHashMap<OpId, usize>,
 }
 
@@ -331,7 +379,6 @@ impl Body {
 			let at = self.ops.len();
 			self.ops.push(op);
 			self.end.push(at + 1);
-			self.index.insert(op, at);
 			for inner in data.regions.iter().copied() {
 				let Some(info) = ir.region(inner) else {
 					continue;
@@ -341,6 +388,13 @@ impl Body {
 				}
 			}
 			self.end[at] = self.ops.len();
+		}
+	}
+
+	fn build_index(&mut self) {
+		self.index.reserve(self.ops.len());
+		for (at, op) in self.ops.iter().copied().enumerate() {
+			self.index.insert(op, at);
 		}
 	}
 }

@@ -15,18 +15,29 @@
 #![recursion_limit = "256"]
 
 use std::net::SocketAddr;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
+use opentelemetry_prometheus_text_exporter::PrometheusExporter;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use surrealdb_core::CommunityComposer;
 use surrealdb_core::kvs::Datastore;
 use surrealdb_rpc::capabilities::Capabilities;
-use surrealdb_server::ntw::{RouterOptions, SurrealRouter};
+use surrealdb_server::ntw::{Readiness, RouterOptions, SurrealRouter};
+use surrealdb_server::observe::{MetricsObserver, MetricsState, ObservabilityRuntime};
+use surrealdb_server::rpc::{RpcState, WebsocketConfig};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async, connect_async};
 use tokio_util::sync::CancellationToken;
 
 const USER: &str = "root";
@@ -39,6 +50,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// dropped.
 struct TestServer {
 	address: SocketAddr,
+	http: reqwest::Client,
+	rpc_state: Arc<RpcState>,
+	meter_provider: SdkMeterProvider,
 	canceller: CancellationToken,
 	handle: axum_server::Handle<SocketAddr>,
 }
@@ -47,16 +61,29 @@ impl Drop for TestServer {
 	fn drop(&mut self) {
 		self.canceller.cancel();
 		self.handle.shutdown();
+		let _ = self.meter_provider.shutdown();
 	}
 }
 
 impl TestServer {
 	async fn start() -> Self {
+		Self::start_with_config(WebsocketConfig::from_env()).await
+	}
+
+	async fn start_with_config(ws_config: WebsocketConfig) -> Self {
+		let exporter = PrometheusExporter::new();
+		let meter_provider = SdkMeterProvider::builder().with_reader(exporter.clone()).build();
+		let runtime = ObservabilityRuntime::builder(meter_provider.clone())
+			.with_prometheus_exporter(exporter.clone())
+			.build();
+		let observer = Arc::new(MetricsObserver::new(&runtime).expect("metrics observer"));
+
 		let (send, recv) = surrealdb_core::channel::bounded(128);
 		let datastore = Datastore::builder()
 			.with_capabilities(Capabilities::all())
 			.with_notify(send)
 			.with_auth(true)
+			.with_observer(Arc::clone(&observer) as Arc<dyn surrealdb_observe::ExecutionObserver>)
 			.build_with_path("memory")
 			.await
 			.expect("datastore");
@@ -64,15 +91,27 @@ impl TestServer {
 		let datastore = Arc::new(datastore);
 
 		let canceller = CancellationToken::new();
-		let router = SurrealRouter::build::<CommunityComposer>(
+		let readiness = Readiness {
+			ready: Arc::new(AtomicBool::new(true)),
+			max_heartbeat_age: None,
+		};
+		let metrics = Some(MetricsState {
+			exporter,
+			observer,
+		});
+		let router = SurrealRouter::build_with_metrics::<CommunityComposer>(
 			RouterOptions::default(),
 			Arc::clone(&datastore),
 			recv,
 			canceller.clone(),
 			(),
+			metrics,
+			readiness,
 		)
 		.await
 		.expect("router");
+		let rpc_state = Arc::clone(router.rpc_state());
+		rpc_state.websocket_limiter.set_config(ws_config);
 		router.spawn_notifications();
 
 		let handle = axum_server::Handle::new();
@@ -90,14 +129,26 @@ impl TestServer {
 		let address = handle.listening().await.expect("the server to bind");
 		Self {
 			address,
+			http: reqwest::Client::new(),
+			rpc_state,
+			meter_provider,
 			canceller,
 			handle,
 		}
 	}
 
-	/// Connects a raw Json-format WebSocket client, authenticated as root
-	/// against the `test`/`test` namespace and database.
-	async fn connect(&self) -> WsClient {
+	async fn scrape_metrics(&self, authenticated: bool) -> String {
+		let mut req = self.http.get(format!("http://{}/metrics", self.address));
+		if authenticated {
+			req = req.basic_auth(USER, Some(PASS));
+		}
+		let resp = req.send().await.expect("scrape /metrics");
+		assert_eq!(resp.status(), http::StatusCode::OK);
+		resp.text().await.expect("metrics body")
+	}
+
+	/// Connects an unauthenticated raw Json-format WebSocket client.
+	async fn connect_raw(&self) -> WsClient {
 		let mut request = format!("ws://{}/rpc", self.address)
 			.into_client_request()
 			.expect("a websocket request");
@@ -105,9 +156,15 @@ impl TestServer {
 			.headers_mut()
 			.insert("Sec-WebSocket-Protocol", "json".parse().expect("a protocol header"));
 		let (stream, _) = connect_async(request).await.expect("connect");
-		let mut client = WsClient {
+		WsClient {
 			stream,
-		};
+		}
+	}
+
+	/// Connects a raw Json-format WebSocket client, authenticated as root
+	/// against the `test`/`test` namespace and database.
+	async fn connect(&self) -> WsClient {
+		let mut client = self.connect_raw().await;
 		client
 			.request(serde_json::json!({
 				"id": "auth",
@@ -151,8 +208,61 @@ impl WsClient {
 				Message::Binary(bytes) => {
 					return serde_json::from_slice(&bytes).expect("valid response json");
 				}
-				Message::Ping(_) | Message::Pong(_) | Message::Close(_) | Message::Frame(_) => {
+				Message::Ping(_) => {
+					let _ = self.stream.flush().await;
 					continue;
+				}
+				Message::Pong(_) | Message::Close(_) | Message::Frame(_) => {
+					continue;
+				}
+			}
+		}
+	}
+
+	async fn close(mut self) {
+		let _ = self.stream.close(None).await;
+	}
+
+	/// Reads frames while answering server `Ping`s with `Pong`s (sending zero
+	/// RPCs) until `duration` elapses or the server closes the connection.
+	async fn wait_answering_pings(&mut self, duration: Duration) -> Option<CloseFrame> {
+		let deadline = tokio::time::Instant::now() + duration;
+		loop {
+			match tokio::time::timeout_at(deadline, self.stream.next()).await {
+				Err(_) => return None,
+				Ok(None) => return None,
+				Ok(Some(Err(err))) => panic!("unexpected websocket error: {err}"),
+				Ok(Some(Ok(Message::Ping(_)))) => {
+					let _ = self.stream.flush().await;
+				}
+				Ok(Some(Ok(Message::Close(frame)))) => return frame,
+				Ok(Some(Ok(_))) => {}
+			}
+		}
+	}
+
+	/// Drives `fut` to completion while keeping this WebSocket responsive to
+	/// server `Ping` frames so slow auxiliary work (e.g. Argon2 authentication
+	/// on another connection) never starves keepalive `Pong`s on `self`.
+	async fn while_answering_pings<F: std::future::Future>(&mut self, fut: F) -> F::Output {
+		tokio::pin!(fut);
+		loop {
+			tokio::select! {
+				out = &mut fut => return out,
+				msg = self.stream.next() => match msg {
+					Some(Ok(Message::Ping(_))) => {
+						let _ = self.stream.flush().await;
+					}
+					Some(Ok(Message::Close(frame))) => {
+						panic!("unexpected close while driving auxiliary future: {frame:?}");
+					}
+					Some(Err(err)) => {
+						panic!("unexpected websocket error while driving auxiliary future: {err}");
+					}
+					None => {
+						panic!("websocket ended unexpectedly while driving auxiliary future");
+					}
+					Some(Ok(_)) => {}
 				}
 			}
 		}
@@ -506,5 +616,447 @@ fn a_stream_does_not_block_the_connection() {
 				break;
 			}
 		}
+	});
+}
+
+/// TCP stream wrapper that can silently drop outbound bytes after the HTTP
+/// WebSocket handshake completes, simulating a half-open or wedged peer that
+/// never answers server `Ping` frames with `Pong`.
+struct MuteableTcp {
+	inner: TcpStream,
+	mute_writes: Arc<AtomicBool>,
+}
+
+impl AsyncRead for MuteableTcp {
+	fn poll_read(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &mut ReadBuf<'_>,
+	) -> Poll<std::io::Result<()>> {
+		Pin::new(&mut self.inner).poll_read(cx, buf)
+	}
+}
+
+impl AsyncWrite for MuteableTcp {
+	fn poll_write(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<std::io::Result<usize>> {
+		if self.mute_writes.load(Ordering::Acquire) {
+			return Poll::Ready(Ok(buf.len()));
+		}
+		Pin::new(&mut self.inner).poll_write(cx, buf)
+	}
+
+	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		if self.mute_writes.load(Ordering::Acquire) {
+			return Poll::Ready(Ok(()));
+		}
+		Pin::new(&mut self.inner).poll_flush(cx)
+	}
+
+	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		if self.mute_writes.load(Ordering::Acquire) {
+			return Poll::Ready(Ok(()));
+		}
+		Pin::new(&mut self.inner).poll_shutdown(cx)
+	}
+}
+
+async fn connect_muteable(address: SocketAddr) -> (WebSocketStream<MuteableTcp>, Arc<AtomicBool>) {
+	let tcp = TcpStream::connect(address).await.expect("tcp connect");
+	let mute_writes = Arc::new(AtomicBool::new(false));
+	let mut request = format!("ws://{address}/rpc").into_client_request().expect("ws request");
+	request
+		.headers_mut()
+		.insert("Sec-WebSocket-Protocol", "json".parse().expect("protocol header"));
+	let (ws, _) = client_async(
+		request,
+		MuteableTcp {
+			inner: tcp,
+			mute_writes: Arc::clone(&mute_writes),
+		},
+	)
+	.await
+	.expect("ws handshake");
+	(ws, mute_writes)
+}
+
+#[test]
+fn pong_deadline_closes_unresponsive_peer_and_keeps_responsive_peer_open() {
+	with_big_stack(|| async {
+		let server = TestServer::start_with_config(WebsocketConfig {
+			ping_frequency: Duration::from_millis(80),
+			max_missed_pongs: NonZeroU32::new(3),
+			idle_timeout: None,
+			max_connections: None,
+		})
+		.await;
+
+		let mut responsive = server.connect().await;
+		let (mut unresponsive, mute_writes) =
+			responsive.while_answering_pings(connect_muteable(server.address)).await;
+		// Stop answering server Pings on the leaked socket.
+		mute_writes.store(true, Ordering::Release);
+
+		// Poll both peers concurrently: `unresponsive` drops outbound Pongs and
+		// must be closed after 3 missed pings (~240ms), while `responsive`
+		// answers Pings with Pongs across >2x the pong deadline (550ms) with
+		// zero RPCs and must remain open.
+		let wait_unresponsive = async {
+			let mut saw_pings = 0usize;
+			let close_frame = tokio::time::timeout(Duration::from_secs(5), async {
+				loop {
+					match unresponsive.next().await {
+						Some(Ok(Message::Ping(_))) => {
+							saw_pings += 1;
+							let _ = unresponsive.flush().await;
+						}
+						Some(Ok(Message::Close(frame))) => break frame,
+						Some(Ok(_)) => {}
+						other => panic!("expected Close frame on pong timeout, got {other:?}"),
+					}
+				}
+			})
+			.await
+			.expect("unresponsive peer closed within pong deadline")
+			.expect("server sent close payload");
+			(saw_pings, close_frame)
+		};
+
+		let ((saw_pings, close_frame), responsive_close) = tokio::join!(
+			wait_unresponsive,
+			responsive.wait_answering_pings(Duration::from_millis(550))
+		);
+
+		assert!(saw_pings >= 3, "server sent at least 3 unanswered pings before closing");
+		assert_eq!(close_frame.code, CloseCode::Policy);
+		assert!(
+			close_frame.reason.contains("ping went unanswered"),
+			"unexpected close reason: {}",
+			close_frame.reason
+		);
+		assert!(
+			responsive_close.is_none(),
+			"responsive peer answering Pings with Pongs must remain open, got {responsive_close:?}"
+		);
+
+		let reply = responsive
+			.request(serde_json::json!({ "id": "ok", "method": "query", "params": ["RETURN 42"] }))
+			.await;
+		assert_eq!(reply["result"][0]["result"], 42);
+		responsive.close().await;
+	});
+}
+
+#[test]
+fn idle_timeout_spares_active_live_queries_and_in_flight_rpcs_until_idle() {
+	with_big_stack(|| async {
+		let server = TestServer::start_with_config(WebsocketConfig {
+			ping_frequency: Duration::from_millis(50),
+			max_missed_pongs: NonZeroU32::new(10),
+			idle_timeout: Some(Duration::from_millis(200)),
+			max_connections: None,
+		})
+		.await;
+
+		// 1. An idle socket holding no live queries is closed even though it promptly answers
+		//    keepalive Pings with Pongs.
+		let mut idle_client = server.connect().await;
+		let idle_close = idle_client
+			.wait_answering_pings(Duration::from_secs(5))
+			.await
+			.expect("idle connection without live queries must be closed");
+		assert_eq!(idle_close.code, CloseCode::Normal);
+		assert!(
+			idle_close.reason.contains("idle timeout"),
+			"unexpected close reason: {}",
+			idle_close.reason
+		);
+
+		// 2. A slow in-flight RPC (`SLEEP 450ms`) is NOT killed mid-query by a 200ms idle timeout.
+		let mut busy_client = server.connect().await;
+		let slow = busy_client
+			.request(serde_json::json!({
+				"id": "slow",
+				"method": "query",
+				"params": ["SLEEP 450ms; RETURN 'finished';"],
+			}))
+			.await;
+		assert_eq!(slow["result"][1]["result"], "finished");
+		busy_client.close().await;
+
+		// 3. A connection holding an active LIVE query stays open well past `idle_timeout` with
+		//    zero RPCs, and once `KILL` removes its last live query (even from a separate
+		//    connection), the idle timer starts counting and closes it.
+		let mut live_client = server.connect().await;
+		let live_resp = live_client
+			.request(serde_json::json!({
+				"id": "lq",
+				"method": "query",
+				"params": ["DEFINE TABLE item; LIVE SELECT * FROM item;"],
+			}))
+			.await;
+		let lqid = live_resp["result"][1]["result"].as_str().expect("live query uuid").to_owned();
+
+		// Sit completely RPC-idle for 450ms (> 2x the 200ms idle timeout).
+		assert!(
+			live_client.wait_answering_pings(Duration::from_millis(450)).await.is_none(),
+			"connection holding an active LIVE query must not count as idle"
+		);
+
+		// Connect a second client while keeping `live_client` responsive to Pings
+		// (Argon2 authentication in debug builds can take ~100ms on loaded CI),
+		// then kill the subscription and verify `live_client` begins its idle
+		// countdown from the kill point rather than firing stale immediately.
+		let mut admin = live_client.while_answering_pings(server.connect()).await;
+		let kill_sent_at = tokio::time::Instant::now();
+		let kill_resp = admin
+			.request(serde_json::json!({
+				"id": "kill",
+				"method": "query",
+				"params": [format!("KILL u'{lqid}';")],
+			}))
+			.await;
+		assert!(kill_resp["result"][0].get("error").is_none(), "KILL succeeded: {kill_resp}");
+
+		let post_kill_close = live_client
+			.wait_answering_pings(Duration::from_secs(5))
+			.await
+			.expect("connection must close for idleness once its last live query is killed");
+		admin.close().await;
+		assert_eq!(post_kill_close.code, CloseCode::Normal);
+		assert!(
+			post_kill_close.reason.contains("idle timeout"),
+			"unexpected close reason: {}",
+			post_kill_close.reason
+		);
+		assert!(
+			kill_sent_at.elapsed() >= Duration::from_millis(150),
+			"idle countdown should start when the live query ends, not fire stale immediately"
+		);
+	});
+}
+
+#[test]
+fn max_connections_rejects_excess_upgrades_and_releases_slots_on_disconnect() {
+	with_big_stack(|| async {
+		let server = TestServer::start_with_config(WebsocketConfig {
+			ping_frequency: Duration::from_secs(5),
+			max_missed_pongs: NonZeroU32::new(3),
+			idle_timeout: None,
+			max_connections: NonZeroUsize::new(2),
+		})
+		.await;
+
+		let c1 = server.connect().await;
+		let mut c2 = server.connect().await;
+		assert_eq!(server.rpc_state.websocket_limiter.active_connections(), 2);
+
+		// A third WebSocket upgrade on `/rpc` is refused before upgrading with
+		// HTTP 503 + Retry-After + descriptive JSON error body.
+		let rejected = server
+			.http
+			.get(format!("http://{}/rpc", server.address))
+			.header(http::header::CONNECTION, "Upgrade")
+			.header(http::header::UPGRADE, "websocket")
+			.header(http::header::SEC_WEBSOCKET_VERSION, "13")
+			.header(http::header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+			.header(http::header::SEC_WEBSOCKET_PROTOCOL, "json")
+			.send()
+			.await
+			.expect("upgrade attempt");
+		assert_eq!(rejected.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(rejected.headers().get(http::header::RETRY_AFTER).unwrap(), "1");
+		let body: serde_json::Value = rejected.json().await.expect("json error body");
+		assert_eq!(body["code"], 503);
+		assert!(
+			body["information"]
+				.as_str()
+				.unwrap_or_default()
+				.contains("maximum number of concurrent WebSocket connections (2)"),
+			"unexpected error body: {body}"
+		);
+
+		// `/sql` WebSocket upgrades share the same connection cap.
+		let rejected_sql = server
+			.http
+			.get(format!("http://{}/sql", server.address))
+			.basic_auth(USER, Some(PASS))
+			.header(http::header::CONNECTION, "Upgrade")
+			.header(http::header::UPGRADE, "websocket")
+			.header(http::header::SEC_WEBSOCKET_VERSION, "13")
+			.header(http::header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+			.send()
+			.await
+			.expect("sql upgrade attempt");
+		assert_eq!(rejected_sql.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+
+		// Existing connections continue serving normally.
+		let ok = c2
+			.request(serde_json::json!({ "id": "1", "method": "query", "params": ["RETURN 1"] }))
+			.await;
+		assert_eq!(ok["result"][0]["result"], 1);
+
+		// Disconnecting `c1` releases its permit so a new upgrade succeeds.
+		c1.close().await;
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while server.rpc_state.websocket_limiter.active_connections() >= 2 {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("closed connection releases its slot");
+
+		let mut c3 = server.connect().await;
+		let ok3 = c3
+			.request(serde_json::json!({ "id": "3", "method": "query", "params": ["RETURN 99"] }))
+			.await;
+		assert_eq!(ok3["result"][0]["result"], 99);
+
+		c2.close().await;
+		c3.close().await;
+	});
+}
+
+#[test]
+fn websocket_metrics_record_active_closures_rejections_and_stay_authenticated_only() {
+	with_big_stack(|| async {
+		// Isolate each scenario's timeouts via `set_config` so Argon2 HTTP basic
+		// auth on `/metrics` scrapes cannot race a short pong/idle deadline on
+		// `c1` under slow debug CI load.
+		let server = TestServer::start_with_config(WebsocketConfig {
+			ping_frequency: Duration::from_secs(5),
+			max_missed_pongs: NonZeroU32::new(3),
+			idle_timeout: None,
+			max_connections: NonZeroUsize::new(1),
+		})
+		.await;
+
+		// 1. Open one connection, verify active=1, trigger one max_connections rejection, verify
+		//    public `/metrics` hides `surrealdb_websocket_*`, then close cleanly (`normal`).
+		let mut c1 = server.connect().await;
+		c1.while_answering_pings(async {
+			let active_scrape = server.scrape_metrics(true).await;
+			assert!(
+				active_scrape
+					.lines()
+					.any(|l| l.starts_with("surrealdb_websocket_active") && l.ends_with(" 1")),
+				"expected surrealdb_websocket_active == 1 in:\n{active_scrape}"
+			);
+
+			let public_scrape = server.scrape_metrics(false).await;
+			assert!(
+				!public_scrape.contains("surrealdb_websocket_"),
+				"websocket metrics must not appear on unauthenticated /metrics:\n{public_scrape}"
+			);
+
+			let rejected = server
+				.http
+				.get(format!("http://{}/rpc", server.address))
+				.header(http::header::CONNECTION, "Upgrade")
+				.header(http::header::UPGRADE, "websocket")
+				.header(http::header::SEC_WEBSOCKET_VERSION, "13")
+				.header(http::header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+				.header(http::header::SEC_WEBSOCKET_PROTOCOL, "json")
+				.send()
+				.await
+				.expect("rejected upgrade");
+			assert_eq!(rejected.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+		})
+		.await;
+
+		c1.close().await;
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while server.rpc_state.websocket_limiter.active_connections() != 0 {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("c1 slot released");
+
+		// 2. Trigger one `pong_timeout` closure (`idle_timeout: None` so only pong deadline can
+		//    fire).
+		server.rpc_state.websocket_limiter.set_config(WebsocketConfig {
+			ping_frequency: Duration::from_millis(40),
+			max_missed_pongs: NonZeroU32::new(2),
+			idle_timeout: None,
+			max_connections: NonZeroUsize::new(1),
+		});
+		let (mut muted, mute_writes) = connect_muteable(server.address).await;
+		mute_writes.store(true, Ordering::Release);
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while let Some(Ok(msg)) = muted.next().await {
+				if matches!(msg, Message::Close(_)) {
+					break;
+				}
+			}
+		})
+		.await
+		.expect("muted peer closed on pong timeout");
+		drop(muted);
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while server.rpc_state.websocket_limiter.active_connections() != 0 {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("muted slot released");
+
+		// 3. Trigger one `idle_timeout` closure (`ping_frequency: 5s` so only idle timeout can
+		//    fire).
+		server.rpc_state.websocket_limiter.set_config(WebsocketConfig {
+			ping_frequency: Duration::from_secs(5),
+			max_missed_pongs: NonZeroU32::new(3),
+			idle_timeout: Some(Duration::from_millis(80)),
+			max_connections: NonZeroUsize::new(1),
+		});
+		let mut idle = server.connect_raw().await;
+		let _ = idle.wait_answering_pings(Duration::from_secs(5)).await.expect("idle closed");
+		drop(idle);
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while server.rpc_state.websocket_limiter.active_connections() != 0 {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("idle slot released");
+
+		// 4. Scrape authenticated `/metrics` and verify active=0, closed counts for
+		//    normal/pong_timeout/idle_timeout, age histograms, and rejected.
+		let final_scrape = server.scrape_metrics(true).await;
+		assert!(
+			final_scrape
+				.lines()
+				.any(|l| l.starts_with("surrealdb_websocket_active") && l.ends_with(" 0")),
+			"expected surrealdb_websocket_active == 0 in:\n{final_scrape}"
+		);
+		for reason in ["normal", "pong_timeout", "idle_timeout"] {
+			assert!(
+				final_scrape.lines().any(|l| {
+					l.starts_with("surrealdb_websocket_closed_total{")
+						&& l.contains(&format!("reason=\"{reason}\""))
+						&& l.ends_with(" 1")
+				}),
+				"missing surrealdb_websocket_closed_total for {reason} in:\n{final_scrape}"
+			);
+			assert!(
+				final_scrape.lines().any(|l| {
+					l.starts_with("surrealdb_websocket_age_seconds_count{")
+						&& l.contains(&format!("reason=\"{reason}\""))
+						&& l.ends_with(" 1")
+				}),
+				"missing surrealdb_websocket_age_seconds_count for {reason} in:\n{final_scrape}"
+			);
+		}
+		assert!(
+			final_scrape.lines().any(|l| {
+				l.starts_with("surrealdb_websocket_rejected_total{")
+					&& l.contains("reason=\"max_connections\"")
+					&& l.ends_with(" 1")
+			}),
+			"missing surrealdb_websocket_rejected_total for max_connections in:\n{final_scrape}"
+		);
 	});
 }

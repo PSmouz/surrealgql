@@ -9,6 +9,7 @@ pub mod range;
 pub use range::RecordIdKeyRangeLit;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RecordIdLit {
 	/// Table name
 	pub table: TableName,

@@ -489,7 +489,10 @@ impl McpService {
 	///   `invalid_params`.
 	/// - HTTP, same authenticated subject as binding: allowed.
 	/// - HTTP, different authenticated subject than binding: rejected with `invalid_params`.
-	fn verify_request_subject(&self, ctx: &RequestContext<RoleServer>) -> Result<(), McpError> {
+	async fn verify_request_subject(
+		&self,
+		ctx: &RequestContext<RoleServer>,
+	) -> Result<(), McpError> {
 		let Some(bound) = self.handshake.get() else {
 			// No handshake, so there is no subject to impersonate and nothing
 			// for a replayed session id to reach. A sessionless request
@@ -516,8 +519,15 @@ impl McpService {
 		if self.is_stdio_transport() {
 			return Ok(());
 		}
-		let incoming = auth::incoming_subject(ctx);
-		auth::check_subject(&bound.subject, incoming)
+		let incoming_session = auth::incoming_session(ctx);
+		let incoming_subject = incoming_session.as_ref().map(BoundSubject::from_session);
+		auth::check_subject(&bound.subject, incoming_subject)?;
+		if let Some(ref incoming) = incoming_session
+			&& !incoming.au.is_anon()
+		{
+			bound.session.refresh_token_state(incoming).await;
+		}
+		Ok(())
 	}
 
 	/// Audit label for whoever is making this request.
@@ -722,7 +732,7 @@ impl McpService {
 		// Verification and scope resolution run inside the timed span so a
 		// rejected request still produces exactly one audit record.
 		let resolved = async {
-			self.verify_request_subject(ctx)?;
+			self.verify_request_subject(ctx).await?;
 			self.resolve_session(ctx, scope).await
 		}
 		.await;
@@ -1181,7 +1191,7 @@ impl ServerHandler for McpService {
 		_: Option<PaginatedRequestParams>,
 		ctx: RequestContext<RoleServer>,
 	) -> Result<ListToolsResult, McpError> {
-		self.verify_request_subject(&ctx)?;
+		self.verify_request_subject(&ctx).await?;
 		let supports_cache_hints = Self::claims_sessionless_revision(&ctx);
 		let mut tools = self.tool_router.list_all();
 		crate::tools::input_schemas::object_subschemas(&mut tools);
@@ -1200,7 +1210,7 @@ impl ServerHandler for McpService {
 		_: Option<PaginatedRequestParams>,
 		ctx: RequestContext<RoleServer>,
 	) -> Result<ListResourcesResult, McpError> {
-		self.verify_request_subject(&ctx)?;
+		self.verify_request_subject(&ctx).await?;
 		Ok(ListResourcesResult::with_all_items(resources::list_resources()))
 	}
 
@@ -1209,7 +1219,7 @@ impl ServerHandler for McpService {
 		_: Option<PaginatedRequestParams>,
 		ctx: RequestContext<RoleServer>,
 	) -> Result<ListResourceTemplatesResult, McpError> {
-		self.verify_request_subject(&ctx)?;
+		self.verify_request_subject(&ctx).await?;
 		Ok(ListResourceTemplatesResult::with_all_items(resources::list_resource_templates()))
 	}
 
@@ -1218,7 +1228,7 @@ impl ServerHandler for McpService {
 		request: ReadResourceRequestParams,
 		ctx: RequestContext<RoleServer>,
 	) -> Result<ReadResourceResponse, McpError> {
-		self.verify_request_subject(&ctx)?;
+		self.verify_request_subject(&ctx).await?;
 		// Resolved the way a tool call is, not read straight off the handshake.
 		// A sessionless request has no handshake to read, so `self.session()`
 		// would fail it with "send `initialize` first" — advice it cannot take,
@@ -1235,7 +1245,7 @@ impl ServerHandler for McpService {
 		_: Option<PaginatedRequestParams>,
 		ctx: RequestContext<RoleServer>,
 	) -> Result<ListPromptsResult, McpError> {
-		self.verify_request_subject(&ctx)?;
+		self.verify_request_subject(&ctx).await?;
 		Ok(ListPromptsResult::with_all_items(prompts::list_prompts()))
 	}
 
@@ -1244,7 +1254,7 @@ impl ServerHandler for McpService {
 		request: GetPromptRequestParams,
 		ctx: RequestContext<RoleServer>,
 	) -> Result<GetPromptResponse, McpError> {
-		self.verify_request_subject(&ctx)?;
+		self.verify_request_subject(&ctx).await?;
 		// `request.arguments` is already a `serde_json::Map<String, Value>`,
 		// so we can wrap it directly into a `Value::Object` without a
 		// fallible `to_value` round-trip. When absent, downstream prompt
@@ -1264,7 +1274,7 @@ impl ServerHandler for McpService {
 		request: CompleteRequestParams,
 		ctx: RequestContext<RoleServer>,
 	) -> Result<CompleteResult, McpError> {
-		self.verify_request_subject(&ctx)?;
+		self.verify_request_subject(&ctx).await?;
 		// Resolved rather than read off the handshake, for the reasons in
 		// [`Self::read_resource`]: completions are offered under the sessionless
 		// revision too, and they should suggest names from the scope the request

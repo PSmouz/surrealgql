@@ -797,7 +797,7 @@ async fn a_migration_commits_beside_the_pages_the_job_commits_for_its_table() {
 	let ds = datastore(4).await;
 	untyped_doubling_table(&ds, ROWS).await;
 
-	let txn = Arc::new(ds.transaction(Write).await.unwrap());
+	let txn = ds.transaction(Write).await.unwrap();
 	run_in(
 		&ds,
 		&txn,
@@ -829,7 +829,7 @@ async fn raising_the_compatibility_level_commits_beside_the_pages_the_job_commit
 	let ds = datastore(3).await;
 	untyped_doubling_table(&ds, ROWS).await;
 
-	let txn = Arc::new(ds.transaction(Write).await.unwrap());
+	let txn = ds.transaction(Write).await.unwrap();
 	run_in(&ds, &txn, "ALTER DATABASE COMPATIBILITY 4;").await;
 	drain(&ds).await;
 	assert!(entry(&ds, "tb").await.is_none(), "the rewrite ended");
@@ -915,7 +915,7 @@ async fn a_removal_commits_beside_the_pages_the_job_commits_for_its_table() {
 			txn.commit().await.unwrap();
 		}
 
-		let txn = Arc::new(ds.transaction(Write).await.unwrap());
+		let txn = ds.transaction(Write).await.unwrap();
 		run_in(&ds, &txn, removal).await;
 		drain(&ds).await;
 		let check = entry(&ds, "t").await.and_then(|state| state.undeclared).unwrap();
@@ -979,7 +979,7 @@ async fn a_field_change_commits_beside_the_promotion_the_job_commits_for_its_tab
 	gate.arm();
 	let owner = spawn_pass(&gated);
 	gate.paused().await;
-	let txn = Arc::new(base.transaction(Write).await.unwrap());
+	let txn = base.transaction(Write).await.unwrap();
 	run_in(&base, &txn, "DEFINE FIELD h ON tb TYPE option<int>;").await;
 	gate.release();
 	finish(owner).await;
@@ -1039,7 +1039,7 @@ async fn a_row_committed_by_a_writer_older_than_a_migration_still_reads_migrated
 	.await;
 
 	// The writer begins; the migration commits; the job rewrites every row.
-	let late = Arc::new(ds.transaction(Write).await.unwrap());
+	let late = ds.transaction(Write).await.unwrap();
 	run(&ds, "ALTER FIELD f ON tb MIGRATE EXISTING ROWS AS dbl USING $value * 2 FALLBACK 0;").await;
 	drain(&ds).await;
 	assert_eq!(steps_run(&ds, "tb").await, 1);
@@ -1111,7 +1111,7 @@ async fn a_refused_migration_leaves_no_step_in_a_transaction_its_caller_commits(
 		"ALTER FIELD labels.* ON tb TYPE int MIGRATE EXISTING ROWS AS ints USING <int>$value \
 		 FALLBACK 0;",
 	] {
-		let txn = Arc::new(ds.transaction(Write).await.unwrap());
+		let txn = ds.transaction(Write).await.unwrap();
 		let refusal = ds
 			.run(QueryRequest::new(refused, &session()).with_transaction(Arc::clone(&txn)))
 			.await
@@ -1145,7 +1145,7 @@ async fn a_writer_older_than_a_migration_updating_a_rewritten_row_never_doubles_
 		"DEFINE TABLE tb SCHEMAFULL; DEFINE FIELD f ON tb; CREATE tb:1 SET f = 1 RETURN NONE;",
 	)
 	.await;
-	let late = Arc::new(ds.transaction(Write).await.unwrap());
+	let late = ds.transaction(Write).await.unwrap();
 	run(&ds, "ALTER FIELD f ON tb MIGRATE EXISTING ROWS AS dbl USING $value * 2 FALLBACK 0;").await;
 	drain(&ds).await;
 	assert_row(&ds, 1, 2, 1).await;

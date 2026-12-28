@@ -330,68 +330,146 @@ pub(crate) fn output_field_path(path: &OutputPath) -> FieldPath {
 	)
 }
 
-/// Split `value` on each of `targets` in turn, appending the rows it becomes
-/// to `output`: the cartesian product of the collections the targets read,
-/// in the order of the targets and of each collection's elements. A target
-/// that reads no array or set leaves the rows it is applied to as they are.
-pub(crate) fn split_row(value: Value, targets: &[SplitTarget], output: &mut Vec<Value>) {
-	let mut current = vec![value];
-	for target in targets {
-		let mut next = Vec::with_capacity(current.len());
-		for value in current {
-			let on = target.read(&value);
-			split_value_on_path(value, on, target, &mut next);
-		}
-		current = next;
-	}
-	output.extend(current);
+/// The rows a `SPLIT` on `targets` turns one row into, built one at a time as
+/// they are taken: the cartesian product of the collections the targets read,
+/// in the order of the targets and of each collection's elements, the last
+/// target varying fastest.
+///
+/// A target that reads an array or a set with elements gives one row per
+/// element, a copy of the row it is applied to with the position the target
+/// names set to that element. A target that reads an empty collection, or a
+/// value that is not one, leaves the row it is applied to as one row,
+/// unchanged.
+///
+/// A row is copied only when it is taken, so a consumer that stops taking
+/// rows stops the copying: what the split holds at any time is, for each
+/// target, the row as the targets before it left it and the elements its
+/// target has still to hand out. That is bounded by the number of targets and
+/// the size of the row, never by the size of the product. Each row built
+/// spends a unit of the thread's fuel ([`crate::exec::vm::fuel`]); the
+/// consumer reaches the yield point when it next charges the meter.
+pub(crate) struct SplitRows<'a> {
+	targets: &'a [SplitTarget],
+	/// The row before it is split on any target, until the first row is
+	/// taken.
+	row: Option<Value>,
+	/// One level per target the row has been split on so far, outermost
+	/// first; the last level is the innermost target opened.
+	levels: Vec<Level>,
+	/// The rows built, at every target.
+	#[cfg(test)]
+	built: usize,
 }
 
-/// Split a single value on the collection `on` read at `target`.
-///
-/// If `on` is an array or set, produces one copy of `value` per element, with
-/// the position `target` names set to that element. An empty array or set,
-/// and any other value, leaves `value` as one row, unchanged.
-fn split_value_on_path(value: Value, on: Value, target: &SplitTarget, output: &mut Vec<Value>) {
-	if let Value::Array(arr) = on {
-		if arr.is_empty() {
-			output.push(value);
-		} else {
-			let len = arr.len();
-			for (i, element) in arr.into_iter().enumerate() {
-				if i == len - 1 {
-					// Last element: move value instead of cloning
-					let mut val = value;
-					target.write(&mut val, element);
-					output.push(val);
-					return;
-				}
-				let mut cloned = value.clone();
-				target.write(&mut cloned, element);
-				output.push(cloned);
-			}
+/// A target the row has been split on: the row as the targets before it left
+/// it, and the elements of the collection the target read from that row.
+struct Level {
+	/// The row each element is written into, taken when the last element is
+	/// written so that the last row is the row itself, not a copy.
+	row: Option<Value>,
+	elements: Elements,
+}
+
+/// The elements a level has still to hand out.
+enum Elements {
+	/// The target read no collection or an empty one: the row passes once,
+	/// unchanged.
+	Pass,
+	Array(std::vec::IntoIter<Value>),
+	Set(<crate::val::Set as IntoIterator>::IntoIter),
+}
+
+impl<'a> SplitRows<'a> {
+	/// The rows `row` becomes when split on each of `targets` in turn. No
+	/// targets leave `row` as the one row.
+	pub(crate) fn new(row: Value, targets: &'a [SplitTarget]) -> Self {
+		Self {
+			targets,
+			row: Some(row),
+			levels: Vec::with_capacity(targets.len()),
+			#[cfg(test)]
+			built: 0,
 		}
-	} else if let Value::Set(set) = on {
-		if set.is_empty() {
-			output.push(value);
-		} else {
-			let len = set.len();
-			for (i, element) in set.into_iter().enumerate() {
-				if i == len - 1 {
-					// Last element: move value instead of cloning
-					let mut val = value;
-					target.write(&mut val, element);
-					output.push(val);
-					return;
-				}
-				let mut cloned = value.clone();
-				target.write(&mut cloned, element);
-				output.push(cloned);
+	}
+
+	/// The rows built so far, at every target.
+	#[cfg(test)]
+	pub(crate) fn built(&self) -> usize {
+		self.built
+	}
+
+	/// Split `row` on the next target, reading the collection it names.
+	fn open(&mut self, row: Value) {
+		let target = &self.targets[self.levels.len()];
+		let read = target.read(&row);
+		let elements = if let Value::Array(array) = read {
+			if array.is_empty() {
+				Elements::Pass
+			} else {
+				Elements::Array(array.into_iter())
 			}
+		} else if let Value::Set(set) = read {
+			if set.is_empty() {
+				Elements::Pass
+			} else {
+				Elements::Set(set.into_iter())
+			}
+		} else {
+			Elements::Pass
+		};
+		self.levels.push(Level {
+			row: Some(row),
+			elements,
+		});
+	}
+}
+
+impl Level {
+	/// The next row of this level, `target` written with its next element, or
+	/// `None` once every element is handed out.
+	fn next_row(&mut self, target: &SplitTarget) -> Option<Value> {
+		let (element, rest) = match &mut self.elements {
+			Elements::Pass => return self.row.take(),
+			Elements::Array(elements) => (elements.next()?, elements.len()),
+			Elements::Set(elements) => (elements.next()?, elements.len()),
+		};
+		let mut row = if rest == 0 {
+			self.row.take()?
+		} else {
+			self.row.as_ref()?.clone()
+		};
+		target.write(&mut row, element);
+		Some(row)
+	}
+}
+
+impl Iterator for SplitRows<'_> {
+	type Item = Value;
+
+	fn next(&mut self) -> Option<Value> {
+		if let Some(row) = self.row.take() {
+			if self.targets.is_empty() {
+				return Some(row);
+			}
+			self.open(row);
 		}
-	} else {
-		// Non-array/set values pass through unchanged
-		output.push(value);
+		loop {
+			let depth = self.levels.len();
+			let level = self.levels.last_mut()?;
+			let Some(row) = level.next_row(&self.targets[depth - 1]) else {
+				self.levels.pop();
+				continue;
+			};
+			crate::exec::vm::fuel::charge(1);
+			#[cfg(test)]
+			{
+				self.built += 1;
+			}
+			if depth == self.targets.len() {
+				return Some(row);
+			}
+			self.open(row);
+		}
 	}
 }
 
@@ -400,11 +478,10 @@ mod tests {
 	use super::*;
 	use crate::val::{Array, Object, Set};
 
-	/// Split `value` on the field `name`, reading the collection from that field.
-	fn split_on_field(value: Value, name: &str, output: &mut Vec<Value>) {
-		let target = SplitTarget::At(FieldPath::field(name));
-		let on = target.read(&value);
-		split_value_on_path(value, on, &target, output);
+	/// The rows `value` becomes split on the field `name`.
+	fn split_on_field(value: Value, name: &str) -> Vec<Value> {
+		let targets = [SplitTarget::At(FieldPath::field(name))];
+		SplitRows::new(value, &targets).collect()
 	}
 
 	/// Parses `sql` as an idiom, lowers it, and returns its `SPLIT` target, or
@@ -455,8 +532,7 @@ mod tests {
 			("tags".to_string(), Value::Array(Array::from(vec![1, 2, 3]))),
 		]));
 
-		let mut output = Vec::new();
-		split_on_field(value, "tags", &mut output);
+		let output = split_on_field(value, "tags");
 
 		assert_eq!(output.len(), 3);
 	}
@@ -468,8 +544,7 @@ mod tests {
 			("tags".to_string(), Value::Set(Set::from(vec![1, 2, 3]))),
 		]));
 
-		let mut output = Vec::new();
-		split_on_field(value, "tags", &mut output);
+		let output = split_on_field(value, "tags");
 
 		assert_eq!(output.len(), 3);
 	}
@@ -481,8 +556,7 @@ mod tests {
 			("name".to_string(), Value::from("test")),
 		]));
 
-		let mut output = Vec::new();
-		split_on_field(value.clone(), "name", &mut output);
+		let output = split_on_field(value.clone(), "name");
 
 		assert_eq!(output.len(), 1);
 		assert_eq!(output[0], value);
@@ -495,8 +569,7 @@ mod tests {
 			("tags".to_string(), Value::Array(Array::from(Vec::<Value>::new()))),
 		]));
 
-		let mut output = Vec::new();
-		split_on_field(value, "tags", &mut output);
+		let output = split_on_field(value, "tags");
 
 		assert_eq!(output.len(), 1);
 	}
@@ -508,10 +581,91 @@ mod tests {
 			("tags".to_string(), Value::Set(Set::new())),
 		]));
 
-		let mut output = Vec::new();
-		split_on_field(value, "tags", &mut output);
+		let output = split_on_field(value, "tags");
 
 		assert_eq!(output.len(), 1);
+	}
+
+	/// `{ a: [..a], b: [..b], c: [..c] }` with each field holding the
+	/// integers from zero below its count.
+	fn row(a: i64, b: i64, c: i64) -> Value {
+		let ints = |n: i64| Value::Array(Array::from((0..n).collect::<Vec<_>>()));
+		Value::Object(Object::from_iter([
+			("a".to_string(), ints(a)),
+			("b".to_string(), ints(b)),
+			("c".to_string(), ints(c)),
+		]))
+	}
+
+	/// The fields `a`, `b` and `c` of each row.
+	fn abc(rows: impl IntoIterator<Item = Value>) -> Vec<[Value; 3]> {
+		rows.into_iter()
+			.map(|row| {
+				let field = |name: &str| FieldPath::field(name).extract(&row).into_owned();
+				[field("a"), field("b"), field("c")]
+			})
+			.collect()
+	}
+
+	/// A target at each of the fields `names`, in order.
+	fn on(names: &[&str]) -> Vec<SplitTarget> {
+		names.iter().map(|name| SplitTarget::At(FieldPath::field(*name))).collect()
+	}
+
+	/// Several targets give the cartesian product of their collections, the
+	/// last target varying fastest.
+	#[test]
+	fn several_targets_give_the_product_in_target_order() {
+		let targets = on(&["a", "b"]);
+		let rows = abc(SplitRows::new(row(2, 3, 1), &targets));
+		let c = Value::Array(Array::from(vec![0]));
+		let expected: Vec<[Value; 3]> = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
+			.into_iter()
+			.map(|(a, b)| [Value::from(a), Value::from(b), c.clone()])
+			.collect();
+		assert_eq!(rows, expected);
+	}
+
+	/// A target between others that reads an empty collection leaves the rows
+	/// it is applied to as they are, and the targets after it still split
+	/// them.
+	#[test]
+	fn an_empty_collection_between_targets_passes_its_rows_on() {
+		let targets = on(&["a", "b", "c"]);
+		let rows = abc(SplitRows::new(row(2, 0, 2), &targets));
+		let empty = Value::Array(Array::from(Vec::<Value>::new()));
+		let expected: Vec<[Value; 3]> = [(0, 0), (0, 1), (1, 0), (1, 1)]
+			.into_iter()
+			.map(|(a, c)| [Value::from(a), empty.clone(), Value::from(c)])
+			.collect();
+		assert_eq!(rows, expected);
+	}
+
+	/// No targets leave the row as the one row.
+	#[test]
+	fn no_targets_leave_the_row() {
+		let value = row(2, 2, 2);
+		assert_eq!(SplitRows::new(value.clone(), &[]).collect::<Vec<_>>(), vec![value]);
+	}
+
+	/// A row is built only when it is taken: taking the first rows of a split
+	/// builds those rows and, for each target before the last, the one row the
+	/// last target splits.
+	#[test]
+	fn rows_are_built_as_they_are_taken() {
+		let targets = on(&["a"]);
+		let mut rows = SplitRows::new(row(1000, 1, 1), &targets);
+		assert_eq!(rows.by_ref().take(3).count(), 3);
+		assert_eq!(rows.built(), 3);
+
+		let targets = on(&["a", "b", "c"]);
+		let mut rows = SplitRows::new(row(100, 100, 100), &targets);
+		assert_eq!(abc(rows.next()), vec![[Value::from(0), Value::from(0), Value::from(0)]]);
+		// One row at each target.
+		assert_eq!(rows.built(), 3);
+		assert_eq!(rows.by_ref().take(100).count(), 100);
+		// The rest of the first row of `b`, and the first of the next.
+		assert_eq!(rows.built(), 3 + 99 + 2);
 	}
 
 	#[test]

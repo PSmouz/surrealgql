@@ -25,15 +25,20 @@
 mod collect;
 mod common;
 mod default;
+mod hops;
 mod path;
 mod repeat;
+mod search;
 mod shortest;
 
 pub(crate) use collect::evaluate_recurse_collect_with;
-pub(crate) use common::{DepthBody, RecursionBounds};
+pub(crate) use common::{DepthBody, RecursionBounds, eval_buffered};
 pub(crate) use default::evaluate_recurse_default_with;
 pub(crate) use path::evaluate_recurse_path_with;
 pub(crate) use repeat::{RepeatBody, evaluate_recurse_iterative_with, evaluate_repeat_recurse};
+pub(crate) use search::{
+	HopExpr, HopVars, Mode, Modifiers, Output, Until, evaluate_recurse_search_with,
+};
 pub(crate) use shortest::evaluate_recurse_shortest_with;
 
 #[cfg(test)]

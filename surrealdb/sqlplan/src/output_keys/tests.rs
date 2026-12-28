@@ -171,13 +171,24 @@ fn a_wildcard_select_is_projected_under_the_names_the_engine_gives() {
 
 #[test]
 fn a_derived_table_is_read_by_the_names_its_columns_have() {
-	let LogicalOp::Project(project) = pg_plan("SELECT s.x FROM (SELECT 1 AS x, 2) s") else {
-		panic!("expected Project");
+	let subquery_fields = |sql: &str| {
+		let LogicalOp::Project(project) = pg_plan(sql) else {
+			panic!("expected Project");
+		};
+		let LogicalOp::Subquery(subquery) = project.input.as_ref() else {
+			panic!("expected Subquery, got {:?}", project.input);
+		};
+		fields(&subquery.input)
 	};
-	let LogicalOp::Subquery(subquery) = project.input.as_ref() else {
-		panic!("expected Subquery, got {:?}", project.input);
-	};
-	assert_eq!(fields(&subquery.input), ["1 AS x", "2"]);
+	assert_eq!(
+		subquery_fields("SELECT s.x FROM (SELECT 1 AS x, 2) s"),
+		["1 AS x", "2 AS `?column?`"]
+	);
+	// Columns that share a name are each held under a field of their own.
+	assert_eq!(
+		subquery_fields("SELECT * FROM (SELECT 1 AS x, 2 AS x, 3) s"),
+		["1 AS `?column?1`", "2 AS `?column?2`", "3 AS `?column?`"]
+	);
 }
 
 #[test]
@@ -223,10 +234,7 @@ fn the_clauses_of_an_aggregation_read_the_keys_of_its_columns() {
 	let op = pg_plan(
 		"SELECT k, count(*), count(*) FROM t GROUP BY k HAVING count(*) > 1 ORDER BY count(*)",
 	);
-	let LogicalOp::Project(project) = op else {
-		panic!("expected Project");
-	};
-	let LogicalOp::Sort(sort) = *project.input else {
+	let LogicalOp::Sort(sort) = op else {
 		panic!("expected Sort");
 	};
 	let LogicalOp::Filter(having) = *sort.input else {

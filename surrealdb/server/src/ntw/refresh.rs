@@ -9,7 +9,8 @@ use surrealdb_types::Object;
 
 use super::AppState;
 use super::auth::{
-	CookiePolicy, RefreshCookie, cookie_output, require_allowed_origin, token_cookies,
+	CookiePolicy, RefreshCookie, auth_storage_error, cookie_output, refresh_grant_lifetime_checked,
+	require_allowed_origin, token_cookies_with_lifetime,
 };
 use super::error::ResponseError;
 use super::headers::Accept;
@@ -31,11 +32,12 @@ where
 ///   origin gate does not allow is refused (403), both before any work.
 /// - The refresh cookie is untrusted input: core verifies its key against the stored grant, rotates
 ///   it (single use) and issues a new access token and refresh token, which replace both cookies.
-/// - Any failure (cookie missing or undecodable, key expired, revoked, reused or wrong) is a 401
-///   with no `Set-Cookie`. Rotation is single-use, so concurrent refreshes (two tabs, a reconnect)
-///   race and the loser fails; clearing on failure would wipe the winner's fresh cookies. A dead
-///   refresh cookie is harmless: it is read only here and on `/signout`, and bounded by its
-///   `Max-Age`. Clients must serialise their refreshes.
+/// - Any credential failure (cookie missing or undecodable, key expired, revoked, reused or wrong)
+///   is a 401 with no `Set-Cookie`; storage unavailability is a 503 with no `Set-Cookie`. Rotation
+///   is single-use, so concurrent refreshes (two tabs, a reconnect) race and the loser fails;
+///   clearing on failure would wipe the winner's fresh cookies. A dead refresh cookie is harmless:
+///   it is read only here and on `/signout`, and bounded by its `Max-Age`. Clients must serialise
+///   their refreshes.
 /// - The session is a fresh anonymous one: neither the access cookie nor an expired bearer token
 ///   can block the exchange.
 async fn handler(
@@ -57,6 +59,11 @@ async fn handler(
 		debug!("Refusing a refresh: no usable refresh cookie");
 		return Err(NetError::InvalidAuth.into());
 	};
+	// Resolve the refresh-grant lifetime before rotating the single-use grant so
+	// storage unavailability fails while the presented cookie is still unspent
+	// and post-rotation cookie construction needs no KVS read.
+	let grant_lifetime =
+		refresh_grant_lifetime_checked(kvs, &cookie.ns, &cookie.db, &cookie.ac).await?;
 	let mut vars = Object::new();
 	vars.insert("ns", cookie.ns.clone());
 	vars.insert("db", cookie.db.clone());
@@ -70,12 +77,19 @@ async fn handler(
 	};
 	match signin(kvs, &mut session, vars.into()).await {
 		Ok(token) => {
-			let out =
-				token_cookies(kvs, &token, &session, Some((&cookie.ns, &cookie.db, &cookie.ac)))
-					.await?;
+			let out = token_cookies_with_lifetime(
+				&token,
+				&session,
+				Some((&cookie.ns, &cookie.db, &cookie.ac)),
+				grant_lifetime,
+			)?;
 			Ok((out, cookie_output(accept.as_deref())?))
 		}
-		Err(_) => {
+		Err(err) => {
+			if let Some(unavailable) = auth_storage_error(&err) {
+				debug!("Refresh could not reach storage: {err}");
+				return Err(unavailable.into());
+			}
 			debug!("Refusing a refresh: the refresh token was not accepted");
 			Err(NetError::InvalidAuth.into())
 		}

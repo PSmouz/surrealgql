@@ -68,7 +68,7 @@ pub(crate) const LOOKUP_EVALUATIONS: u32 = 64;
 
 /// An error raised while a statement is planned, before any of the statement
 /// runs: the statement is answered with the error rather than run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Refusal {
 	/// A `LET` of a name no statement may bind.
 	ProtectedParam {
@@ -477,7 +477,8 @@ pub(crate) enum ValuesRead {
 	/// `NONE` and `NULL` are no row; a record id is the record it names, read
 	/// with the caller's permissions and computed fields, and no row where no
 	/// record answers, whatever the limit. A record range or a table the
-	/// expression evaluates to is read as [`Self::Dynamic`] reads it.
+	/// expression evaluates to, or holds among an array's elements, is read as
+	/// [`Self::Dynamic`] reads it.
 	Expression {
 		written: bool,
 	},
@@ -485,9 +486,9 @@ pub(crate) enum ValuesRead {
 	/// read under the caller's table and field permissions, checking only its
 	/// table and permission under a zero limit; a table is read whole under
 	/// them, in key order, and not at all under a zero limit once its
-	/// existence is checked; an array's elements are the rows, its records
-	/// read with the caller's permissions and computed fields; `NONE` and
-	/// `NULL` are no row, and any other value is one row.
+	/// existence is checked; an array's elements are the rows, its records,
+	/// ranges and tables read with the caller's permissions and computed
+	/// fields; `NONE` and `NULL` are no row, and any other value is one row.
 	Dynamic,
 	/// A parameter or a call under `FOR UPDATE`: evaluated in the frame, and
 	/// read as a locked lookup of the record id it is. Any other value is

@@ -117,6 +117,7 @@ type DiskAnnParams struct since=4.0 reserved=[]
   10 l_build int:u16 critical since=4.0 absent=required
   12 alpha number critical since=4.0 absent=required
   14 use_hashed_vector bool critical since=4.0 absent=required
+  16 quantizer Quantizer critical since=4.1 absent=default(Quantizer::default)
 type Distance enum since=4.0 reserved=[]
   1 Chebyshev unit since=4.0
   2 Cosine unit since=4.0
@@ -162,6 +163,9 @@ type FullTextParams struct since=4.0 reserved=[]
   2 analyzer string critical since=4.0 absent=required
   4 highlight bool critical since=4.0 absent=required
   6 scoring Scoring critical since=4.0 absent=required
+type FunctionSecurity enum since=4.1 reserved=[]
+  1 Definer unit since=4.1
+  2 Invoker unit since=4.1
 type GenerationMark struct since=4.0 reserved=[] floor_fixed
   2 head int:u16 critical since=4.0 absent=required
 type Grant enum since=4.0 reserved=[]
@@ -208,6 +212,7 @@ type HnswParams struct since=4.0 reserved=[]
   16 extend_candidates bool critical since=4.0 absent=required
   18 keep_pruned_connections bool critical since=4.0 absent=required
   20 use_hashed_vector bool critical since=4.0 absent=required
+  22 quantizer Quantizer critical since=4.1 absent=default(Quantizer::default)
 type Index enum since=4.0 reserved=[]
   1 Idx unit since=4.0
   2 Uniq unit since=4.0
@@ -354,6 +359,10 @@ type Presence enum since=4.0 reserved=[]
     2 bit int:u32 critical since=4.0 absent=required
   4 OptionalNullable fields since=4.0
     2 bit int:u32 critical since=4.0 absent=required
+type Quantizer enum since=4.1 reserved=[]
+  1 None unit since=4.1
+  2 Binary fields since=4.1
+    2 oversample int:u8 critical since=4.1 absent=required
 type RecordAccess struct since=4.0 reserved=[]
   2 signup option<text:expr> critical since=4.0 absent=none
   4 signin option<text:expr> critical since=4.0 absent=none
@@ -416,6 +425,7 @@ type SequenceDefinition struct since=4.0 reserved=[]
   4 batch int:u32 critical since=4.0 absent=required
   6 start int:i64 critical since=4.0 absent=required
   8 timeout option<duration> critical since=4.0 absent=none
+  10 increment int:i64 critical since=4.1 absent=default(SequenceDefinition::default_increment)
 type SigstoreSigner struct since=4.0 reserved=[]
   2 ca list<string> critical since=4.0 absent=required
   4 log string critical since=4.0 absent=required
@@ -540,6 +550,7 @@ type StoredFunctionDefinition struct since=4.0 reserved=[]
   12 auth_limit AuthLimit critical since=4.0 absent=required
   14 graphql_alias option<string> critical since=4.0 absent=none
   16 graphql_deprecated option<string> critical since=4.0 absent=none
+  18 security FunctionSecurity critical since=4.1 absent=default(FunctionSecurity::default)
 type StoredIndexDefinition struct since=4.0 reserved=[]
   1 comment option<string> ignorable since=4.0 absent=none independent="a comment is text for people and no other field reads it"
   2 index_id int:u32 critical since=4.0 absent=required
@@ -550,6 +561,8 @@ type StoredIndexDefinition struct since=4.0 reserved=[]
   12 prepare_remove bool critical since=4.0 absent=required
   14 format_version int:u16 critical since=4.0 absent=required
   16 nulls_not_distinct bool critical since=4.0 absent=default(bool::default)
+  18 where_cond option<text:cond> critical since=4.1 absent=none
+  20 key_exprs option<list<option<text:expr>>> critical since=4.1 absent=none
 type StoredMaterialize struct since=4.0 reserved=[]
   2 table string critical since=4.0 absent=required
   4 field text:idiom critical since=4.0 absent=required

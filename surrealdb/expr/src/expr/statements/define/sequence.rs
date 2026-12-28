@@ -4,11 +4,14 @@ use super::DefineKind;
 use crate::expr::{CoverStmts, Expr, Literal};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DefineSequenceStatement {
 	pub kind: DefineKind,
 	pub name: Expr,
 	pub batch: Expr,
 	pub start: Expr,
+	/// The step between two values the sequence issues, at least 1.
+	pub increment: Expr,
 	pub timeout: Expr,
 }
 
@@ -19,6 +22,7 @@ impl Default for DefineSequenceStatement {
 			name: Expr::Literal(Literal::None),
 			batch: Expr::Literal(Literal::Integer(0)),
 			start: Expr::Literal(Literal::Integer(0)),
+			increment: Expr::Literal(Literal::Integer(1)),
 			timeout: Expr::Literal(Literal::None),
 		}
 	}
@@ -40,6 +44,9 @@ impl ToSql for DefineSequenceStatement {
 			CoverStmts(&self.batch),
 			CoverStmts(&self.start)
 		);
+		if !matches!(self.increment, Expr::Literal(Literal::Integer(1))) {
+			write_sql!(f, sql_fmt, " INCREMENT {}", CoverStmts(&self.increment));
+		}
 		if !matches!(self.timeout, Expr::Literal(Literal::None)) {
 			write_sql!(f, sql_fmt, " TIMEOUT {}", CoverStmts(&self.timeout));
 		}

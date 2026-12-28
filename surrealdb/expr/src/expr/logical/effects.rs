@@ -21,8 +21,8 @@ use std::fmt::{self, Debug, Formatter};
 use std::ops::{BitOr, BitOrAssign, Bound};
 
 use super::expr::{LogicalCall, LogicalDestructureField, LogicalExpr, LogicalRecordIdKey};
-use super::schema::{Schema, coercion_is_identity, kind_may_be_record};
-use crate::expr::{BinaryOperator, Function, Kind, PrefixOperator};
+use super::schema::{Schema, coercion_is_identity, expr_may_be_object, kind_may_be_record};
+use crate::expr::{BinaryOperator, Function, Kind, Mock, PrefixOperator};
 
 /// The effects of one builtin, as a set of flags.
 ///
@@ -309,6 +309,17 @@ pub trait EffectOracle {
 	/// guaranteed to reach a builtin.
 	fn method_always_dispatches(&self, name: &str) -> bool;
 
+	/// Whether `.name(args)` may run a closure passed at 0-based argument
+	/// position `slot` (receiver not counted) against the row — `array::any` as
+	/// `.any($pred)`, `value::chain` as `.chain($pred)` — or has no known
+	/// definition.
+	///
+	/// Defaults to `true` so an oracle that does not inspect method descriptors
+	/// judges every method argument conservatively.
+	fn method_runs_closure_arg(&self, _name: &str, _slot: usize) -> bool {
+		true
+	}
+
 	/// The effects a call of the user-defined function `fn::name` adds at the
 	/// call site, or `None` for a body the call site cannot see. A summary
 	/// that names the functions it calls rather than folding their bodies in
@@ -347,7 +358,8 @@ pub struct Effects {
 	/// Whether some node forbids evaluating the expression twice in place of
 	/// once, or not at all in place of once: a call that is not
 	/// deterministic, a method, a closure, an applied value, control flow, a
-	/// nested statement, a generated record-id key, or a step that fetches
+	/// nested statement, a generated record-id key, a count mock, or a step
+	/// that fetches
 	/// the record its base may name — a field read, `.*`, `.{ … }` or a
 	/// `[WHERE …]` filter over a base that may hold a record id. Together with
 	/// the expression's read-only classification this is what
@@ -472,6 +484,7 @@ pub fn node_effects(
 	oracle: &dyn EffectOracle,
 ) -> Effects {
 	let joined = children.iter().fold(Effects::INERT, |all, child| all.join(child.effects));
+	let base_kind = Some(children.first().and_then(|child| child.checked_kind.as_ref()));
 	Effects {
 		set: joined.set.union(node_set(expr, oracle)),
 		impure: joined.impure || node_is_impure(expr, children, oracle),
@@ -485,18 +498,19 @@ pub fn node_effects(
 			),
 		may_raise: node_may_raise(expr, children, joined.may_raise, oracle),
 		reads_row: joined.reads_row || node_reads_row(expr, oracle),
-		reads_row_opaquely: joined.reads_row_opaquely || node_reads_row_opaquely(expr, oracle),
+		reads_row_opaquely: joined.reads_row_opaquely
+			|| node_reads_row_opaquely(expr, base_kind, oracle),
 	}
 }
 
 /// Whether `expr` itself invokes a value whose body is not in the
-/// expression: an applied value; a method whose name the registry does not
-/// define, which calls a closure stored under that name on the receiver; or
-/// a call to a builtin that runs a closure it is handed — `array::any`,
-/// `array::map`, `value::chain` and the like — with a value that may be a
-/// closure not written in the call in a position the builtin runs one from.
-/// A registered method that always dispatches is not this: it evaluates
-/// against the receiver, and its arguments are read as written.
+/// expression: an applied value that may hold a closure not written in place;
+/// a method that may fall back to invoking a closure stored in a field of an
+/// object receiver; or a call or method that runs a closure it is handed —
+/// `array::any`, `array::map`, `value::chain` and the like — with a value that
+/// may be a closure not written in the call in a position the builtin runs one
+/// from. A registered method that always dispatches, or whose receiver is
+/// proven not to be an object, cannot fall back to a closure field.
 ///
 /// A body a builtin runs evaluates against the row the call is evaluated
 /// against, exactly as `$pred()` does, so the same judgement applies: when
@@ -504,20 +518,39 @@ pub fn node_effects(
 /// read like any other child; when it arrives any other way — a parameter, a
 /// field of an object, the result of another call — what it reads cannot be
 /// told from the call. Only the positions the builtin declares
-/// ([`EffectOracle::closure_args`]) are judged, so the array `array::any`
-/// searches or the seed `array::fold` starts from may be a field or a
-/// parameter without making the call opaque. A builtin the registry does
-/// not know, or one declaring [`EffectSet::OPAQUE_BODY`] outright, is judged
-/// in every position: nothing says where its body comes from.
+/// ([`EffectOracle::closure_args`], [`EffectOracle::method_runs_closure_arg`])
+/// are judged, so the array `array::any` searches or the seed `array::fold`
+/// starts from may be a field or a parameter without making the call opaque. A
+/// builtin the registry does not know, or one declaring
+/// [`EffectSet::OPAQUE_BODY`] outright, is judged in every position: nothing
+/// says where its body comes from.
 pub fn invokes_unseen_body(expr: &LogicalExpr, oracle: &dyn EffectOracle) -> bool {
+	invokes_unseen_body_with_base(expr, None, oracle)
+}
+
+fn invokes_unseen_body_with_base(
+	expr: &LogicalExpr,
+	known_base_kind: Option<Option<&Kind>>,
+	oracle: &dyn EffectOracle,
+) -> bool {
 	match expr {
 		LogicalExpr::Invoke {
+			target,
 			..
-		} => true,
+		} => may_carry_unseen_closure(target),
 		LogicalExpr::Method {
+			base,
 			name,
-			..
-		} => !oracle.method_always_dispatches(name.as_str()),
+			args,
+		} => {
+			let may_invoke_field = !oracle.method_always_dispatches(name.as_str())
+				&& expr_may_be_object(base, known_base_kind.flatten());
+			may_invoke_field
+				|| args.iter().enumerate().any(|(slot, arg)| {
+					oracle.method_runs_closure_arg(name.as_str(), slot)
+						&& may_carry_unseen_closure(arg)
+				})
+		}
 		LogicalExpr::Call(call) => match &call.receiver {
 			Function::Normal(name) => {
 				let every_position = oracle
@@ -528,7 +561,7 @@ pub fn invokes_unseen_body(expr: &LogicalExpr, oracle: &dyn EffectOracle) -> boo
 						.iter()
 						.filter_map(|&slot| call.args.get(slot))
 						.any(may_carry_unseen_closure),
-					_ => call.args.iter().any(may_carry_unseen_closure),
+					Some(_) | None => call.args.iter().any(may_carry_unseen_closure),
 				}
 			}
 			// A body of these is not one of the arguments: a user-defined,
@@ -615,9 +648,9 @@ pub fn invokes_unseen_body(expr: &LogicalExpr, oracle: &dyn EffectOracle) -> boo
 /// such, a comparison, an arithmetic, containment, range or index operator,
 /// and `!`. Everything else may: a parameter, a field, a path, a call, a
 /// method, an `IF`, a nested statement, and the operators that yield one of
-/// their operands (`??`, `?:`, `AND`, `OR`), which may if an operand may. A
-/// field is included because a row is not always a stored record — a
-/// projection can put a closure in a column — and being wrong here is a
+/// their operands (`??`, `?:`, `AND`, `OR`, unary `+`, a cast), which may if
+/// an operand may. A field is included because a row is not always a stored
+/// record — a projection can put a closure in a column — and being wrong here is a
 /// permission leak, so the unclear cases fall on the opaque side.
 pub fn may_carry_unseen_closure(arg: &LogicalExpr) -> bool {
 	match arg {
@@ -681,11 +714,10 @@ pub fn may_carry_unseen_closure(arg: &LogicalExpr) -> bool {
 			expr,
 		} => match op {
 			PrefixOperator::Not
-			| PrefixOperator::Positive
 			| PrefixOperator::Negate
 			| PrefixOperator::Range
 			| PrefixOperator::RangeInclusive => false,
-			PrefixOperator::Cast(_) => may_carry_unseen_closure(expr),
+			PrefixOperator::Positive | PrefixOperator::Cast(_) => may_carry_unseen_closure(expr),
 		},
 		LogicalExpr::Param(_)
 		| LogicalExpr::Field(_)
@@ -786,13 +818,24 @@ fn node_set(expr: &LogicalExpr, oracle: &dyn EffectOracle) -> EffectSet {
 				..
 			} => EffectSet::OPAQUE_BODY.union(EffectSet::READS_ROW),
 		},
+		// `effects_of` does not enter a statement body (`LogicalExpr::Subquery`),
+		// and IR lowers every applied value and every non-object-dispatching or
+		// closure-running method with `OPAQUE_BODY`, so `Effects::set` keeps
+		// applied values and non-dispatching methods opaque even when an inline
+		// closure or non-object receiver settles `reads_row_opaquely`.
 		LogicalExpr::Invoke {
 			..
-		}
-		| LogicalExpr::Method {
+		} => EffectSet::OPAQUE_BODY,
+		LogicalExpr::Method {
+			name,
+			args,
 			..
 		} => {
-			if invokes_unseen_body(expr, oracle) {
+			if !oracle.method_always_dispatches(name.as_str())
+				|| args.iter().enumerate().any(|(slot, arg)| {
+					oracle.method_runs_closure_arg(name.as_str(), slot)
+						&& may_carry_unseen_closure(arg)
+				}) {
 				EffectSet::OPAQUE_BODY
 			} else {
 				EffectSet::PURE
@@ -889,6 +932,7 @@ fn node_is_impure(expr: &LogicalExpr, children: &[ChildFacts], oracle: &dyn Effe
 			..
 		} => true,
 		LogicalExpr::RecordId(rid) => key_is_generated(&rid.key),
+		LogicalExpr::Mock(mock) => matches!(mock, Mock::Count(..)),
 		// Reading a field off a record id fetches that record, which derives
 		// its `COMPUTED` fields and judges its `PERMISSIONS`. What the read
 		// answers is therefore decided by bodies this expression does not
@@ -949,7 +993,6 @@ fn node_is_impure(expr: &LogicalExpr, children: &[ChildFacts], oracle: &dyn Effe
 		| LogicalExpr::Object(_)
 		| LogicalExpr::Param(_)
 		| LogicalExpr::Table(_)
-		| LogicalExpr::Mock(_)
 		| LogicalExpr::Constant(_)
 		| LogicalExpr::Field(_)
 		| LogicalExpr::Doc
@@ -1007,8 +1050,8 @@ fn node_is_impure(expr: &LogicalExpr, children: &[ChildFacts], oracle: &dyn Effe
 /// (`+ - * / % **`, unary `-`), a binary range, an index step, every call,
 /// method, closure and applied value, `THROW`, `BREAK`, `CONTINUE`, a nested
 /// plan, a lookup, a recursion, a broadcast, a `[WHERE]` filter, a set-field,
-/// a `MATCHES` or `KNN`, a record id with a generated or range key — and
-/// anything this list does not name. A step that fetches the record its base
+/// a `MATCHES` or `KNN`, a mock, a record id with a generated or range key —
+/// and anything this list does not name. A step that fetches the record its base
 /// may name raises where nothing under the step can, since the fetch derives
 /// `COMPUTED` fields and judges `PERMISSIONS`.
 ///
@@ -1028,8 +1071,8 @@ fn node_may_raise(
 		| LogicalExpr::Doc
 		| LogicalExpr::Current
 		| LogicalExpr::Table(_)
-		| LogicalExpr::Mock(_)
 		| LogicalExpr::Constant(_) => false,
+		LogicalExpr::Mock(_) => true,
 		LogicalExpr::RecordId(rid) => match &rid.key {
 			LogicalRecordIdKey::Number(_)
 			| LogicalRecordIdKey::String(_)
@@ -1235,19 +1278,24 @@ pub(super) fn node_reads_row(expr: &LogicalExpr, oracle: &dyn EffectOracle) -> b
 
 /// Whether this node reads the row other than by a field's name; see
 /// [`Effects::reads_row_opaquely`].
-fn node_reads_row_opaquely(expr: &LogicalExpr, oracle: &dyn EffectOracle) -> bool {
+fn node_reads_row_opaquely(
+	expr: &LogicalExpr,
+	base_kind: Option<Option<&Kind>>,
+	oracle: &dyn EffectOracle,
+) -> bool {
 	match expr {
 		LogicalExpr::Doc | LogicalExpr::Subquery(_) => true,
 		LogicalExpr::Param(param) => ITERATION_PARAMS.contains(&param.as_str()),
 		LogicalExpr::Call(call) => {
-			call_evaluates_against_row(call, oracle) || invokes_unseen_body(expr, oracle)
+			call_evaluates_against_row(call, oracle)
+				|| invokes_unseen_body_with_base(expr, base_kind, oracle)
 		}
 		LogicalExpr::Invoke {
 			..
 		}
 		| LogicalExpr::Method {
 			..
-		} => invokes_unseen_body(expr, oracle),
+		} => invokes_unseen_body_with_base(expr, base_kind, oracle),
 		LogicalExpr::Literal(_)
 		| LogicalExpr::Array(_)
 		| LogicalExpr::Set(_)
@@ -1818,5 +1866,102 @@ mod tests {
 		assert!(effects("(<int> a) + 1").may_raise);
 		assert!(effects("-(<float> a)").may_raise);
 		assert!(effects("(<int> a) / 0").may_raise);
+	}
+
+	#[test]
+	fn a_count_mock_draws_keys_and_every_mock_checks_the_allocation_limit() {
+		let count = effects("|t:2|");
+		assert!(count.impure);
+		assert!(!count.pure());
+		assert!(count.may_raise);
+
+		let range = effects("|t:1..3|");
+		assert!(!range.impure);
+		assert!(range.pure());
+		assert!(range.may_raise);
+	}
+
+	#[test]
+	fn an_inline_closure_application_exposes_its_row_reads_while_a_value_stays_opaque() {
+		let inline = effects("(|| 1)()");
+		assert!(!inline.reads_row_opaquely, "{inline:?}");
+		assert!(inline.set.contains(EffectSet::OPAQUE_BODY), "{inline:?}");
+
+		let reads_field = effects("(|| a)()");
+		assert!(reads_field.reads_row);
+		assert!(!reads_field.reads_row_opaquely, "{reads_field:?}");
+
+		let reads_this = effects("(|| $this.a)()");
+		assert!(reads_this.reads_row_opaquely, "{reads_this:?}");
+
+		let unseen = effects("$pred()");
+		assert!(unseen.reads_row_opaquely, "{unseen:?}");
+		assert!(unseen.set.contains(EffectSet::OPAQUE_BODY), "{unseen:?}");
+
+		let positive = effects("(+$pred)()");
+		assert!(positive.reads_row_opaquely, "{positive:?}");
+
+		let forwarded = effects("(|$f| $f())($pred)");
+		assert!(forwarded.reads_row_opaquely, "{forwarded:?}");
+		assert!(forwarded.set.contains(EffectSet::OPAQUE_BODY), "{forwarded:?}");
+	}
+
+	#[test]
+	fn a_method_on_a_non_object_receiver_cannot_degrade_to_a_closure_field() {
+		struct WithMethods;
+		impl EffectOracle for WithMethods {
+			fn builtin(&self, _name: &str) -> Option<EffectSet> {
+				Some(EffectSet::PURE)
+			}
+			fn closure_args(&self, _name: &str) -> Option<&'static [usize]> {
+				Some(&[])
+			}
+			fn method_always_dispatches(&self, name: &str) -> bool {
+				name == "chain" || name == "len"
+			}
+			fn method_runs_closure_arg(&self, name: &str, slot: usize) -> bool {
+				(name == "chain" || name == "any") && slot == 0
+			}
+			fn evaluates_against_row(&self, _name: &str) -> bool {
+				false
+			}
+			fn permission_checked_param(&self, _name: &str) -> bool {
+				false
+			}
+		}
+
+		let eval = |text: &str| {
+			let expr = lower_expr(crate::syn::expr(text).expect("expression parses"))
+				.expect("expression lowers");
+			effects_of(&expr, &WithMethods)
+		};
+
+		// Array-only method on an array literal cannot fall back to an object field.
+		assert!(!eval("[1].first()").reads_row_opaquely);
+		assert!(!eval("\"abc\".trim()").reads_row_opaquely);
+		// The same method on a field or parameter of unknown kind may hit an object.
+		assert!(eval("a.first()").reads_row_opaquely);
+		assert!(eval("$o.first()").reads_row_opaquely);
+		// Unary plus passes its operand through, so it may still be an object.
+		assert!(eval("(+$o).first()").reads_row_opaquely);
+		assert!(!eval("(+[1]).first()").reads_row_opaquely);
+		// A record id receiver is not fetched by method dispatch, so it cannot
+		// reach a closure field either.
+		assert!(!eval("t:1.first()").reads_row_opaquely);
+		assert!(!eval("(<record> $o).first()").reads_row_opaquely);
+		// The receiver's kind is judged, never an argument's.
+		assert!(eval("a.first(1)").reads_row_opaquely);
+		assert!(eval("$o.first('x')").reads_row_opaquely);
+		// A generic method that runs a closure argument checks that argument slot.
+		let inline_chain = eval("(1).chain(|$x| $x + 1)");
+		assert!(!inline_chain.reads_row_opaquely);
+		assert!(!inline_chain.set.contains(EffectSet::OPAQUE_BODY));
+		let unseen_chain = eval("(1).chain($pred)");
+		assert!(unseen_chain.reads_row_opaquely);
+		assert!(unseen_chain.set.contains(EffectSet::OPAQUE_BODY));
+		assert!(eval("[1].any($pred)").reads_row_opaquely);
+		let inline_any = eval("[1].any(|$x| $x = 1)");
+		assert!(!inline_any.reads_row_opaquely);
+		assert!(inline_any.set.contains(EffectSet::OPAQUE_BODY));
 	}
 }

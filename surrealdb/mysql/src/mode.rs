@@ -19,6 +19,7 @@ pub struct SqlMode {
 	pub no_engine_substitution: bool,
 	pub pad_char_to_full_length: bool,
 	pub real_as_float: bool,
+	pub no_auto_value_on_zero: bool,
 }
 
 impl Default for SqlMode {
@@ -44,6 +45,7 @@ impl SqlMode {
 			no_engine_substitution: false,
 			pad_char_to_full_length: false,
 			real_as_float: false,
+			no_auto_value_on_zero: false,
 		}
 	}
 
@@ -65,6 +67,7 @@ impl SqlMode {
 			no_engine_substitution: true,
 			pad_char_to_full_length: false,
 			real_as_float: false,
+			no_auto_value_on_zero: false,
 		}
 	}
 
@@ -85,6 +88,7 @@ impl SqlMode {
 			no_engine_substitution: false,
 			pad_char_to_full_length: false,
 			real_as_float: true,
+			no_auto_value_on_zero: false,
 		}
 	}
 
@@ -106,6 +110,7 @@ impl SqlMode {
 			no_engine_substitution: true,
 			pad_char_to_full_length: false,
 			real_as_float: false,
+			no_auto_value_on_zero: false,
 		}
 	}
 
@@ -129,7 +134,52 @@ impl SqlMode {
 		self
 	}
 
-	/// Parse comma-separated MySQL mode string.
+	/// Parse a comma-separated MySQL `sql_mode` string, returning the first unrecognised mode token
+	/// as `Err`.
+	pub fn parse_strict(s: &str) -> Result<Self, String> {
+		let mut mode = Self::empty();
+		for part in s.split(',') {
+			let trimmed = part.trim();
+			if trimmed.is_empty() {
+				continue;
+			}
+			match trimmed.to_ascii_uppercase().as_str() {
+				"ANSI" => {
+					mode.ansi_quotes = true;
+					mode.pipes_as_concat = true;
+					mode.ignore_space = true;
+					mode.only_full_group_by = true;
+					mode.real_as_float = true;
+				}
+				"TRADITIONAL" => {
+					mode.strict_trans_tables = true;
+					mode.strict_all_tables = true;
+					mode.no_zero_in_date = true;
+					mode.no_zero_date = true;
+					mode.error_for_division_by_zero = true;
+					mode.no_engine_substitution = true;
+				}
+				"ANSI_QUOTES" => mode.ansi_quotes = true,
+				"NO_BACKSLASH_ESCAPES" => mode.no_backslash_escapes = true,
+				"PIPES_AS_CONCAT" => mode.pipes_as_concat = true,
+				"IGNORE_SPACE" => mode.ignore_space = true,
+				"ONLY_FULL_GROUP_BY" => mode.only_full_group_by = true,
+				"STRICT_TRANS_TABLES" => mode.strict_trans_tables = true,
+				"STRICT_ALL_TABLES" => mode.strict_all_tables = true,
+				"NO_ZERO_IN_DATE" => mode.no_zero_in_date = true,
+				"NO_ZERO_DATE" => mode.no_zero_date = true,
+				"ERROR_FOR_DIVISION_BY_ZERO" => mode.error_for_division_by_zero = true,
+				"NO_ENGINE_SUBSTITUTION" => mode.no_engine_substitution = true,
+				"PAD_CHAR_TO_FULL_LENGTH" => mode.pad_char_to_full_length = true,
+				"REAL_AS_FLOAT" => mode.real_as_float = true,
+				"NO_AUTO_VALUE_ON_ZERO" => mode.no_auto_value_on_zero = true,
+				_ => return Err(trimmed.to_owned()),
+			}
+		}
+		Ok(mode)
+	}
+
+	/// Parse comma-separated MySQL mode string, ignoring unrecognised tokens.
 	pub fn from_mode_str(s: &str) -> Self {
 		let mut mode = Self::empty();
 		for part in s.split(',') {
@@ -166,6 +216,7 @@ impl SqlMode {
 				"NO_ENGINE_SUBSTITUTION" => mode.no_engine_substitution = true,
 				"PAD_CHAR_TO_FULL_LENGTH" => mode.pad_char_to_full_length = true,
 				"REAL_AS_FLOAT" => mode.real_as_float = true,
+				"NO_AUTO_VALUE_ON_ZERO" => mode.no_auto_value_on_zero = true,
 				_ => {}
 			}
 		}
@@ -213,6 +264,9 @@ impl SqlMode {
 		}
 		if self.real_as_float {
 			parts.push("REAL_AS_FLOAT");
+		}
+		if self.no_auto_value_on_zero {
+			parts.push("NO_AUTO_VALUE_ON_ZERO");
 		}
 		parts.join(",")
 	}

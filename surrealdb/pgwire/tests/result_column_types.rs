@@ -24,6 +24,7 @@ const OID_INT8: i32 = 20;
 const OID_INT2: i32 = 21;
 const OID_INT4: i32 = 23;
 const OID_TEXT: i32 = 25;
+const OID_VARCHAR: i32 = 1043;
 const OID_FLOAT4: i32 = 700;
 const OID_FLOAT8: i32 = 701;
 const OID_DATE: i32 = 1082;
@@ -299,7 +300,7 @@ fn shown(column: &Column, cell: &Option<Vec<u8>>) -> String {
 		OID_FLOAT4 => f32::from_be_bytes(bytes.as_slice().try_into().expect("4 bytes")).to_string(),
 		OID_FLOAT8 => f64::from_be_bytes(bytes.as_slice().try_into().expect("8 bytes")).to_string(),
 		OID_NUMERIC => numeric_text(bytes),
-		OID_TEXT => String::from_utf8_lossy(bytes).into_owned(),
+		OID_TEXT | OID_VARCHAR => String::from_utf8_lossy(bytes).into_owned(),
 		OID_TIMESTAMPTZ => format!("timestamptz:{}", bytes.len()),
 		OID_DATE => {
 			let days = i32::from_be_bytes(bytes.as_slice().try_into().expect("4 bytes"));
@@ -376,16 +377,16 @@ async fn a_number_function_is_announced_as_the_type_its_results_have() {
 		("SELECT floor(1.5)", OID_NUMERIC, ["1"]),
 		("SELECT ceil(1.2)", OID_NUMERIC, ["2"]),
 		("SELECT ceiling(-1.2)", OID_NUMERIC, ["-1"]),
-		("SELECT floor(1)", OID_INT8, ["1"]),
-		("SELECT ceil(7)", OID_INT8, ["7"]),
+		("SELECT floor(1::bigint)", OID_INT8, ["1"]),
+		("SELECT ceil(7::bigint)", OID_INT8, ["7"]),
 		("SELECT greatest(1, 2.5)", OID_NUMERIC, ["2.5"]),
 		("SELECT greatest(3, 2.5)", OID_NUMERIC, ["3"]),
 		("SELECT least(1, 2.5)", OID_NUMERIC, ["1"]),
 		("SELECT least(4, 2.5)", OID_NUMERIC, ["2.5"]),
-		("SELECT greatest(1, 2, 3)", OID_INT8, ["3"]),
+		("SELECT greatest(1, 2, 3)", OID_INT4, ["3"]),
 		("SELECT coalesce(1, 2.5)", OID_NUMERIC, ["1"]),
 		("SELECT coalesce(NULL, 2.5)", OID_NUMERIC, ["2.5"]),
-		("SELECT coalesce(NULL, NULL, 7)", OID_INT8, ["7"]),
+		("SELECT coalesce(NULL, NULL, 7)", OID_INT4, ["7"]),
 		("SELECT coalesce(NULL, 'a', 1)", OID_TEXT, ["a"]),
 		("SELECT coalesce(NULL, NULL)", OID_TEXT, ["NULL"]),
 	] {
@@ -411,13 +412,259 @@ async fn a_case_is_announced_as_the_type_all_its_branches_have() {
 		("SELECT CASE WHEN false THEN true ELSE 'a' END", OID_TEXT, ["a"]),
 		("SELECT CASE WHEN true THEN true ELSE 1.5 END", OID_TEXT, ["t"]),
 		// A NULL branch has no value of its own.
-		("SELECT CASE WHEN true THEN 1 ELSE NULL END", OID_INT8, ["1"]),
-		("SELECT CASE WHEN false THEN 1 ELSE NULL END", OID_INT8, ["NULL"]),
+		("SELECT CASE WHEN true THEN 1 ELSE NULL END", OID_INT4, ["1"]),
+		("SELECT CASE WHEN false THEN 1 ELSE NULL END", OID_INT4, ["NULL"]),
 		("SELECT CASE WHEN false THEN NULL ELSE 1.5 END", OID_NUMERIC, ["1.5"]),
 		("SELECT CASE WHEN false THEN 1 END", OID_INT4, ["NULL"]),
 	] {
 		assert_answer(&mut stream, sql, oid, &rows).await;
 	}
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn an_integer_constant_is_announced_as_an_integer_when_it_fits_one() {
+	let (addr, shutdown) = start().await;
+	let mut stream = connect(addr).await;
+	for (sql, oid, rows) in [
+		("SELECT 1", OID_INT4, &["1"][..]),
+		("SELECT 2147483647", OID_INT4, &["2147483647"]),
+		("SELECT 2147483648", OID_INT8, &["2147483648"]),
+		("SELECT -2147483648", OID_INT4, &["-2147483648"]),
+		("SELECT -2147483649", OID_INT8, &["-2147483649"]),
+		("SELECT 9223372036854775807", OID_INT8, &["9223372036854775807"]),
+		("SELECT 1 + 1", OID_INT4, &["2"]),
+		("SELECT 2147483648 + 1", OID_INT8, &["2147483649"]),
+		("SELECT 1::bigint", OID_INT8, &["1"]),
+		("SELECT count(*)", OID_INT8, &["1"]),
+		("SELECT sum(1)", OID_INT8, &["1"]),
+		("SELECT 1 WHERE true", OID_INT4, &["1"]),
+	] {
+		assert_answer(&mut stream, sql, oid, rows).await;
+	}
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_column_of_a_derived_relation_is_announced_as_the_type_of_the_constant_it_projects() {
+	let (addr, shutdown) = start().await;
+	let mut stream = connect(addr).await;
+	for (sql, oid, rows) in [
+		("SELECT x.id FROM (SELECT 1 AS id) x", OID_INT4, &["1"][..]),
+		("SELECT id FROM (SELECT 1 AS id, 'John' AS name) x", OID_INT4, &["1"]),
+		("SELECT x.id + 1 FROM (SELECT 1 AS id) x", OID_INT4, &["2"]),
+		("SELECT y.id FROM (SELECT x.id FROM (SELECT 1 AS id) x) y", OID_INT4, &["1"]),
+		("SELECT x.big FROM (SELECT 2147483648 AS big) x", OID_INT8, &["2147483648"]),
+		("SELECT x.big + 1 FROM (SELECT 2147483648 AS big) x", OID_INT8, &["2147483649"]),
+		("WITH c AS (SELECT 1 AS id) SELECT id FROM c", OID_INT4, &["1"]),
+		("WITH c(a) AS (SELECT 1) SELECT a FROM c", OID_INT4, &["1"]),
+		("WITH c AS (SELECT 2147483648 AS big) SELECT big FROM c", OID_INT8, &["2147483648"]),
+		(
+			"SELECT b.id FROM (SELECT 1 AS id) a LEFT JOIN (SELECT 1 AS id) b ON b.id = a.id",
+			OID_INT4,
+			&["1"],
+		),
+	] {
+		assert_answer(&mut stream, sql, oid, rows).await;
+	}
+	// Each column of a `*` over a derived relation that names its columns is announced as its own.
+	for (way, answer) in
+		every_way(&mut stream, "SELECT * FROM (SELECT 1, 2147483648) x(id, big)").await
+	{
+		assert_eq!(answer.error, None, "{way}");
+		assert_eq!(
+			answer.columns.iter().map(|column| column.oid).collect::<Vec<_>>(),
+			[OID_INT4, OID_INT8],
+			"{way}"
+		);
+		let cells: Vec<String> =
+			answer.columns.iter().zip(&answer.rows[0]).map(|(c, cell)| shown(c, cell)).collect();
+		assert_eq!(cells, ["1", "2147483648"], "{way}");
+	}
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_set_operation_is_announced_as_the_widest_type_of_its_queries() {
+	let (addr, shutdown) = start().await;
+	let mut stream = connect(addr).await;
+	for (sql, oid, rows) in [
+		("SELECT 1 AS a UNION ALL SELECT 2", OID_INT4, &["1", "2"][..]),
+		("SELECT 1 AS a UNION SELECT 2 ORDER BY a", OID_INT4, &["1", "2"]),
+		("SELECT 1 AS a EXCEPT SELECT 2", OID_INT4, &["1"]),
+		("SELECT 1 AS a UNION ALL SELECT 2147483648", OID_INT8, &["1", "2147483648"]),
+		("SELECT 2147483648 AS a UNION ALL SELECT 1", OID_INT8, &["2147483648", "1"]),
+		(
+			"SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 2147483648",
+			OID_INT8,
+			&["1", "2", "2147483648"],
+		),
+		("SELECT 1 AS a UNION ALL SELECT NULL", OID_INT4, &["1", "NULL"]),
+		("SELECT NULL AS a UNION ALL SELECT 1", OID_INT4, &["NULL", "1"]),
+		("SELECT x.a FROM (SELECT 1 AS a UNION ALL SELECT 2) x", OID_INT4, &["1", "2"]),
+		(
+			"SELECT x.a FROM (SELECT 1 AS a UNION ALL SELECT 2147483648) x",
+			OID_INT8,
+			&["1", "2147483648"],
+		),
+		(
+			"WITH c AS (SELECT 1 AS a UNION ALL SELECT 2147483648) SELECT a FROM c",
+			OID_INT8,
+			&["1", "2147483648"],
+		),
+	] {
+		assert_answer(&mut stream, sql, oid, rows).await;
+	}
+	shutdown.cancel();
+}
+
+/// Tables that hold the same kind of value in columns of different types: an integer, a bigint, a
+/// decimal, a varchar and a text.
+async fn with_set_operation_tables(stream: &mut TcpStream) {
+	for sql in [
+		"CREATE TABLE sop_int (id INT PRIMARY KEY, v INT)",
+		"INSERT INTO sop_int (id, v) VALUES (1, 1), (2, 2), (3, 2), (4, NULL)",
+		"CREATE TABLE sop_big (id INT PRIMARY KEY, v BIGINT)",
+		"INSERT INTO sop_big (id, v) VALUES (1, 2), (2, 2), (3, 9223372036854775807), (4, NULL)",
+		"CREATE TABLE sop_dec (id INT PRIMARY KEY, v NUMERIC)",
+		"INSERT INTO sop_dec (id, v) VALUES (1, 2), (2, 3)",
+		"CREATE TABLE sop_vc (id INT PRIMARY KEY, v VARCHAR(10))",
+		"INSERT INTO sop_vc (id, v) VALUES (1, 'a'), (2, 'b')",
+		"CREATE TABLE sop_txt (id INT PRIMARY KEY, v TEXT)",
+		"INSERT INTO sop_txt (id, v) VALUES (1, 'b'), (2, 'c')",
+	] {
+		let answer = simple(stream, sql).await;
+		assert_eq!(answer.error, None, "{sql}");
+	}
+}
+
+#[tokio::test]
+async fn a_set_operation_over_columns_is_announced_as_the_widest_type_of_its_columns() {
+	// The rows and the types are those PostgreSQL 18.4 answers. Two types that convert to each
+	// other implicitly (`varchar` and `text`) give the column the type of the first query.
+	let (addr, shutdown) = start().await;
+	let mut stream = connect(addr).await;
+	with_set_operation_tables(&mut stream).await;
+	let big = "9223372036854775807";
+	for (sql, oid, rows) in [
+		(
+			"SELECT v FROM sop_int UNION ALL SELECT v FROM sop_big ORDER BY v",
+			OID_INT8,
+			vec!["1", "2", "2", "2", "2", big, "NULL", "NULL"],
+		),
+		(
+			"SELECT v FROM sop_big UNION ALL SELECT v FROM sop_int ORDER BY v",
+			OID_INT8,
+			vec!["1", "2", "2", "2", "2", big, "NULL", "NULL"],
+		),
+		(
+			"SELECT v FROM sop_int UNION SELECT v FROM sop_big ORDER BY v",
+			OID_INT8,
+			vec!["1", "2", big, "NULL"],
+		),
+		(
+			"SELECT v FROM sop_int INTERSECT SELECT v FROM sop_big ORDER BY v",
+			OID_INT8,
+			vec!["2", "NULL"],
+		),
+		(
+			"SELECT v FROM sop_int INTERSECT ALL SELECT v FROM sop_big ORDER BY v",
+			OID_INT8,
+			vec!["2", "2", "NULL"],
+		),
+		("SELECT v FROM sop_int EXCEPT SELECT v FROM sop_big ORDER BY v", OID_INT8, vec!["1"]),
+		("SELECT v FROM sop_int EXCEPT ALL SELECT v FROM sop_big ORDER BY v", OID_INT8, vec!["1"]),
+		("SELECT v FROM sop_big EXCEPT ALL SELECT v FROM sop_int ORDER BY v", OID_INT8, vec![big]),
+		(
+			"SELECT v FROM sop_int UNION ALL SELECT v FROM sop_dec ORDER BY v",
+			OID_NUMERIC,
+			vec!["1", "2", "2", "2", "3", "NULL"],
+		),
+		(
+			"SELECT v FROM sop_int INTERSECT ALL SELECT v FROM sop_dec ORDER BY v",
+			OID_NUMERIC,
+			vec!["2"],
+		),
+		(
+			"SELECT v FROM sop_dec EXCEPT ALL SELECT v FROM sop_int ORDER BY v",
+			OID_NUMERIC,
+			vec!["3"],
+		),
+		(
+			"SELECT v FROM sop_vc UNION ALL SELECT v FROM sop_txt ORDER BY v",
+			OID_VARCHAR,
+			vec!["a", "b", "b", "c"],
+		),
+		(
+			"SELECT v FROM sop_txt INTERSECT ALL SELECT v FROM sop_vc ORDER BY v",
+			OID_TEXT,
+			vec!["b"],
+		),
+		(
+			"SELECT v FROM sop_vc EXCEPT ALL SELECT v FROM sop_txt ORDER BY v",
+			OID_VARCHAR,
+			vec!["a"],
+		),
+		(
+			"SELECT v FROM sop_int INTERSECT ALL SELECT v FROM sop_int ORDER BY v",
+			OID_INT4,
+			vec!["1", "2", "2", "NULL"],
+		),
+	] {
+		assert_answer(&mut stream, sql, oid, &rows).await;
+	}
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_function_over_integer_constants_is_announced_as_the_type_postgresql_gives_it() {
+	let (addr, shutdown) = start().await;
+	let mut stream = connect(addr).await;
+	for (sql, oid, rows) in [
+		("SELECT length('ab')", OID_INT4, "2"),
+		("SELECT char_length('ab')", OID_INT4, "2"),
+		("SELECT octet_length('ab')", OID_INT4, "2"),
+		("SELECT bit_length('ab')", OID_INT4, "16"),
+		("SELECT position('a' IN 'ab')", OID_INT4, "1"),
+		("SELECT strpos('ab', 'b')", OID_INT4, "2"),
+		("SELECT ascii('a')", OID_INT4, "97"),
+		("SELECT abs(-1)", OID_INT4, "1"),
+		("SELECT abs(2147483648)", OID_INT8, "2147483648"),
+		("SELECT coalesce(1, 2)", OID_INT4, "1"),
+		("SELECT coalesce(NULL, 1)", OID_INT4, "1"),
+		("SELECT coalesce(1, 3000000000)", OID_INT8, "1"),
+		("SELECT greatest(1, 2)", OID_INT4, "2"),
+		("SELECT least(1, 2)", OID_INT4, "1"),
+		("SELECT nullif(1, 2)", OID_INT4, "1"),
+		("SELECT mod(7, 2)", OID_INT4, "1"),
+		("SELECT max(1)", OID_INT4, "1"),
+		("SELECT ntile(2) OVER ()", OID_INT4, "1"),
+		("SELECT row_number() OVER ()", OID_INT8, "1"),
+		("SELECT CASE WHEN true THEN 1 ELSE NULL END", OID_INT4, "1"),
+		("SELECT CASE WHEN true THEN 1 ELSE 2147483648 END", OID_INT8, "1"),
+	] {
+		assert_answer(&mut stream, sql, oid, &[rows]).await;
+	}
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn an_integer_beyond_its_announced_type_is_an_error_and_is_never_wrapped() {
+	let (addr, shutdown) = start().await;
+	let mut stream = connect(addr).await;
+	for sql in [
+		"SELECT 2147483647 + 1",
+		"SELECT x.id + 1 FROM (SELECT 2147483647 AS id) x",
+		"WITH c AS (SELECT 2147483647 AS id) SELECT id + 1 FROM c",
+		"SELECT abs(-2147483648)",
+	] {
+		for (way, answer) in every_way(&mut stream, sql).await {
+			assert!(answer.error.is_some(), "{sql} ({way}) answered {:?}", answer.rows);
+			assert!(answer.rows.is_empty(), "{sql} ({way}) sent {:?}", answer.rows);
+		}
+	}
+	// The connection is usable afterwards.
+	assert_answer(&mut stream, "SELECT 1", OID_INT4, &["1"]).await;
 	shutdown.cancel();
 }
 

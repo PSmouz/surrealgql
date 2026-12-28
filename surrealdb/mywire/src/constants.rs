@@ -23,6 +23,7 @@ pub const CLIENT_PS_MULTI_RESULTS: u32 = 1 << 18;
 pub const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
 pub const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
 pub const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 1 << 21;
+pub const CLIENT_SESSION_TRACK: u32 = 1 << 23;
 pub const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 
 // Default server capabilities advertised in HandshakeV10
@@ -30,6 +31,7 @@ pub const DEFAULT_SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
 	| CLIENT_FOUND_ROWS
 	| CLIENT_LONG_FLAG
 	| CLIENT_CONNECT_WITH_DB
+	| CLIENT_LOCAL_FILES
 	| CLIENT_PROTOCOL_41
 	| CLIENT_TRANSACTIONS
 	| CLIENT_SECURE_CONNECTION
@@ -38,6 +40,7 @@ pub const DEFAULT_SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
 	| CLIENT_PS_MULTI_RESULTS
 	| CLIENT_PLUGIN_AUTH
 	| CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+	| CLIENT_SESSION_TRACK
 	| CLIENT_DEPRECATE_EOF;
 
 // Character sets
@@ -52,6 +55,12 @@ pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
 pub const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008;
 pub const SERVER_STATUS_LAST_ROW_SENT: u16 = 0x0080;
 pub const SERVER_STATUS_CURSOR_EXISTS: u16 = 0x0040;
+pub const SERVER_SESSION_STATE_CHANGED: u16 = 0x4000;
+
+// Session state tracking types (`CLIENT_SESSION_TRACK`)
+pub const SESSION_TRACK_SYSTEM_VARIABLES: u8 = 0x00;
+pub const SESSION_TRACK_SCHEMA: u8 = 0x01;
+pub const SESSION_TRACK_STATE_CHANGE: u8 = 0x02;
 
 // Command bytes
 pub const COM_SLEEP: u8 = 0x00;
@@ -60,7 +69,9 @@ pub const COM_INIT_DB: u8 = 0x02;
 pub const COM_QUERY: u8 = 0x03;
 pub const COM_FIELD_LIST: u8 = 0x04;
 pub const COM_STATISTICS: u8 = 0x09;
+pub const COM_PROCESS_KILL: u8 = 0x0c;
 pub const COM_PING: u8 = 0x0e;
+pub const COM_CHANGE_USER: u8 = 0x11;
 pub const COM_STMT_PREPARE: u8 = 0x16;
 pub const COM_STMT_EXECUTE: u8 = 0x17;
 pub const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
@@ -125,4 +136,5 @@ pub const FAST_AUTH_SUCCESS: u8 = 0x03;
 pub const PERFORM_FULL_AUTHENTICATION: u8 = 0x04;
 pub const EOF_HEADER: u8 = 0xfe;
 pub const ERR_HEADER: u8 = 0xff;
+pub const LOCAL_INFILE_HEADER: u8 = 0xfb;
 pub const NULL_VALUE: u8 = 0xfb;

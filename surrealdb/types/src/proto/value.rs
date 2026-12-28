@@ -62,54 +62,57 @@ impl TryFrom<proto::Value> for Value {
 	type Error = anyhow::Error;
 
 	fn try_from(value: proto::Value) -> Result<Self, Self::Error> {
-		// An unset oneof means an unknown variant from a newer peer, or a
-		// malformed message -- never `NONE`. See the note on `value.proto`'s
-		// `Value` message.
-		let inner = value
-			.value
-			.ok_or_else(|| anyhow!("unrecognised Value variant: this build cannot represent it"))?;
-		match inner {
-			ValueInner::None(_) => Ok(Value::None),
-			ValueInner::Null(_) => Ok(Value::Null),
-			ValueInner::Bool(b) => Ok(Value::Bool(b)),
-			ValueInner::Int64(i) => Ok(Value::Number(Number::Int(i))),
-			ValueInner::Float64(f) => Ok(Value::Number(Number::Float(f))),
-			ValueInner::Decimal(d) => Ok(Value::Number(Number::Decimal(d.try_into()?))),
-			// Sized numbers. Protobuf has no 8- or 16-bit integers or 16-bit floats, so those
-			// travel widened and are refused when out of range; an `f16` is rounded to nearest.
-			ValueInner::I8(v) => Ok(Value::Number(Number::I8(i8::try_from(v)?))),
-			ValueInner::U8(v) => Ok(Value::Number(Number::U8(u8::try_from(v)?))),
-			ValueInner::I16(v) => Ok(Value::Number(Number::I16(i16::try_from(v)?))),
-			ValueInner::U16(v) => Ok(Value::Number(Number::U16(u16::try_from(v)?))),
-			ValueInner::I32(v) => Ok(Value::Number(Number::I32(v))),
-			ValueInner::U32(v) => Ok(Value::Number(Number::U32(v))),
-			ValueInner::U64(v) => Ok(Value::Number(Number::U64(v))),
-			ValueInner::F16(v) => Ok(Value::Number(Number::F16(half::f16::from_f32(v)))),
-			ValueInner::F32(v) => Ok(Value::Number(Number::F32(v))),
-			ValueInner::String(s) => Ok(Value::String(s)),
-			ValueInner::Bytes(b) => Ok(Value::Bytes(Bytes(b))),
-			ValueInner::Duration(d) => Ok(Value::Duration(Duration(d.try_into()?))),
-			ValueInner::Datetime(dt) => {
-				let chrono_dt =
-					dt.to_chrono().ok_or_else(|| anyhow!("Datetime out of representable range"))?;
-				Ok(Value::Datetime(Datetime(chrono_dt)))
+		crate::regex_engine::with_decode_budget(|| {
+			// An unset oneof means an unknown variant from a newer peer, or a
+			// malformed message -- never `NONE`. See the note on `value.proto`'s
+			// `Value` message.
+			let inner = value.value.ok_or_else(|| {
+				anyhow!("unrecognised Value variant: this build cannot represent it")
+			})?;
+			match inner {
+				ValueInner::None(_) => Ok(Value::None),
+				ValueInner::Null(_) => Ok(Value::Null),
+				ValueInner::Bool(b) => Ok(Value::Bool(b)),
+				ValueInner::Int64(i) => Ok(Value::Number(Number::Int(i))),
+				ValueInner::Float64(f) => Ok(Value::Number(Number::Float(f))),
+				ValueInner::Decimal(d) => Ok(Value::Number(Number::Decimal(d.try_into()?))),
+				// Sized numbers. Protobuf has no 8- or 16-bit integers or 16-bit floats, so those
+				// travel widened and are refused when out of range; an `f16` is rounded to nearest.
+				ValueInner::I8(v) => Ok(Value::Number(Number::I8(i8::try_from(v)?))),
+				ValueInner::U8(v) => Ok(Value::Number(Number::U8(u8::try_from(v)?))),
+				ValueInner::I16(v) => Ok(Value::Number(Number::I16(i16::try_from(v)?))),
+				ValueInner::U16(v) => Ok(Value::Number(Number::U16(u16::try_from(v)?))),
+				ValueInner::I32(v) => Ok(Value::Number(Number::I32(v))),
+				ValueInner::U32(v) => Ok(Value::Number(Number::U32(v))),
+				ValueInner::U64(v) => Ok(Value::Number(Number::U64(v))),
+				ValueInner::F16(v) => Ok(Value::Number(Number::F16(half::f16::from_f32(v)))),
+				ValueInner::F32(v) => Ok(Value::Number(Number::F32(v))),
+				ValueInner::String(s) => Ok(Value::String(s)),
+				ValueInner::Bytes(b) => Ok(Value::Bytes(Bytes(b))),
+				ValueInner::Duration(d) => Ok(Value::Duration(Duration(d.try_into()?))),
+				ValueInner::Datetime(dt) => {
+					let chrono_dt = dt
+						.to_chrono()
+						.ok_or_else(|| anyhow!("Datetime out of representable range"))?;
+					Ok(Value::Datetime(Datetime(chrono_dt)))
+				}
+				ValueInner::Uuid(u) => Ok(Value::Uuid(Uuid(u.to_uuid()?))),
+				ValueInner::Geometry(g) => Ok(Value::Geometry(g.try_into()?)),
+				ValueInner::Table(t) => Ok(Value::Table(Table::new(t))),
+				ValueInner::RecordId(r) => Ok(Value::RecordId(r.try_into()?)),
+				// A raw, unparsed record id awaiting server-side parsing. This
+				// build has no "unparsed record id" value to decode it into.
+				ValueInner::StringRecordId(_) => {
+					Err(anyhow!("Unsupported Value type: an unparsed string record id"))
+				}
+				ValueInner::File(f) => Ok(Value::File(File::new(f.bucket, f.key))),
+				ValueInner::Range(r) => Ok(Value::Range(Box::new((*r).try_into()?))),
+				ValueInner::Regex(s) => Ok(Value::Regex(Regex::from_str(&s)?)),
+				ValueInner::Object(o) => Ok(Value::Object(o.try_into()?)),
+				ValueInner::Array(a) => Ok(Value::Array(a.try_into()?)),
+				ValueInner::Set(s) => Ok(Value::Set(s.try_into()?)),
 			}
-			ValueInner::Uuid(u) => Ok(Value::Uuid(Uuid(u.to_uuid()?))),
-			ValueInner::Geometry(g) => Ok(Value::Geometry(g.try_into()?)),
-			ValueInner::Table(t) => Ok(Value::Table(Table::new(t))),
-			ValueInner::RecordId(r) => Ok(Value::RecordId(r.try_into()?)),
-			// A raw, unparsed record id awaiting server-side parsing. This
-			// build has no "unparsed record id" value to decode it into.
-			ValueInner::StringRecordId(_) => {
-				Err(anyhow!("Unsupported Value type: an unparsed string record id"))
-			}
-			ValueInner::File(f) => Ok(Value::File(File::new(f.bucket, f.key))),
-			ValueInner::Range(r) => Ok(Value::Range(Box::new((*r).try_into()?))),
-			ValueInner::Regex(s) => Ok(Value::Regex(Regex::from_str(&s)?)),
-			ValueInner::Object(o) => Ok(Value::Object(o.try_into()?)),
-			ValueInner::Array(a) => Ok(Value::Array(a.try_into()?)),
-			ValueInner::Set(s) => Ok(Value::Set(s.try_into()?)),
-		}
+		})
 	}
 }
 

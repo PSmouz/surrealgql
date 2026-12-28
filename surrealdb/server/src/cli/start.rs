@@ -185,7 +185,7 @@ pub struct StartCommandArguments {
 		long = "username",
 		visible_alias = "user",
 		requires = "password",
-		value_parser = clap::builder::NonEmptyStringValueParser::new()
+		value_parser = super::validator::non_empty_credential
 	)]
 	username: Option<String>,
 	#[arg(
@@ -200,7 +200,7 @@ pub struct StartCommandArguments {
 		long = "password",
 		visible_alias = "pass",
 		requires = "username",
-		value_parser = clap::builder::NonEmptyStringValueParser::new()
+		value_parser = super::validator::non_empty_credential
 	)]
 	password: Option<String>,
 	//
@@ -489,19 +489,27 @@ pub async fn init<
 							ds.prepare_extensions().await;
 						});
 					}
-					// The import and the root credentials, by contrast, leave a
+					// The startup import, if it fails to read or parse, leaves a
 					// running instance that is simply never ready: it keeps
 					// serving `/status`, `/metrics` and the logs an operator needs
 					// to see what the import did.
-					match dbs::finish_startup(&ds, &pending_startup).await {
-						Ok(()) => {
-							ready.store(true, Ordering::SeqCst);
-							info!("Startup complete; instance is now ready to serve");
-						}
-						Err(err) => {
-							error!("Startup failed; instance will not become ready: {err}");
-						}
+					if let Err(err) = dbs::run_startup_import(&ds, &pending_startup).await {
+						error!("Startup failed; instance will not become ready: {err}");
+						return;
 					}
+					// Root credentials, like datastore initialisation, are fatal on
+					// failure: an instance whose bootstrap user could not be
+					// initialised will never accept a sign-in, so keeping `/health`
+					// at 200 would mask a broken start from its supervisor.
+					if let Err(err) = dbs::initialise_credentials(&ds, &pending_startup).await {
+						error!("Failed to initialise credentials: {err}");
+						let _ = failed_tx.send(err);
+						fatal.cancel();
+						fatal_canceller.cancel();
+						return;
+					}
+					ready.store(true, Ordering::SeqCst);
+					info!("Startup complete; instance is now ready to serve");
 				} => {}
 			}
 		})
@@ -774,10 +782,257 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn a_durable_session_ttl_under_one_millisecond_is_refused() {
+	fn a_durable_session_ttl_under_one_millisecond_is_refused() -> Result<()> {
 		for ttl in [Duration::ZERO, Duration::from_nanos(1), Duration::from_micros(999)] {
 			assert!(check_durable_session_ttl(ttl).is_err(), "{ttl:?} must be refused");
 		}
-		check_durable_session_ttl(Duration::from_millis(1)).unwrap();
+		check_durable_session_ttl(Duration::from_millis(1))
+	}
+
+	#[cfg(feature = "storage-mem")]
+	mod storage_mem {
+		use std::borrow::Cow;
+		use std::fs;
+		use std::net::TcpListener;
+
+		use anyhow::anyhow;
+		use axum::Router;
+		use clap::Parser;
+		use common::future::BoxFut;
+		use surrealdb_cnf::ConfigMap;
+		use surrealdb_core::CommunityComposer;
+		use surrealdb_core::kvs::{InvalidInitialCredentialsError, TransactionBuilderParts};
+		use surrealdb_datastore::key::schema::NamespaceKey;
+		use surrealdb_kvs::api::Transactable;
+		use surrealdb_kvs::err::{Error as KvsError, Result as KvsResult};
+		use surrealdb_kvs::key::KVKey;
+		use surrealdb_kvs::{Key, Metrics, TransactionBuilder, TransactionType};
+		use surrealdb_observe::{NoopObserver, ObservabilityProvider as CoreObservabilityProvider};
+		use tempfile::tempdir;
+		use tokio::time::{Instant, timeout};
+
+		use super::super::*;
+		use crate::ntw::community_router;
+		use crate::rpc::RpcState;
+
+		#[derive(Parser, Debug)]
+		struct TestStartCli {
+			#[command(flatten)]
+			args: StartCommandArguments,
+		}
+
+		/// Even if a caller constructs `StartCommandArguments` directly with empty or
+		/// whitespace-only credentials, `start::init` rejects them immediately before
+		/// binding the HTTP listener or spinning for the startup timeout.
+		#[tokio::test(flavor = "multi_thread")]
+		async fn start_init_fails_immediately_on_empty_or_whitespace_credentials() -> Result<()> {
+			for (user, pass) in [("", "secret"), (" ", "secret"), ("root", ""), ("root", " \t\n")] {
+				let mut parsed = TestStartCli::try_parse_from([
+					"surreal",
+					"--bind",
+					"127.0.0.1:0",
+					"--user",
+					"root",
+					"--pass",
+					"secret",
+					"memory",
+				])?
+				.args;
+				parsed.username = Some(user.to_string());
+				parsed.password = Some(pass.to_string());
+
+				let started = Instant::now();
+				let res = timeout(
+					Duration::from_secs(5),
+					init(CommunityComposer(), parsed, ObservabilityRuntime::noop()),
+				)
+				.await
+				.map_err(|_| anyhow::anyhow!("start::init hung for {user:?} / {pass:?}"))?;
+
+				let Err(err) = res else {
+					anyhow::bail!("start::init should have failed for {user:?} / {pass:?}");
+				};
+				assert!(
+					err.chain().any(|cause| cause.is::<InvalidInitialCredentialsError>()),
+					"expected InvalidInitialCredentialsError for {user:?} / {pass:?}, got: {err:?}"
+				);
+				assert!(
+					started.elapsed() < Duration::from_secs(2),
+					"start::init took {:?} instead of failing immediately",
+					started.elapsed()
+				);
+			}
+			Ok(())
+		}
+
+		/// When credential initialisation fails after the listener has already bound
+		/// (for example alongside `--import-file`, which skips the bind grace period),
+		/// `start::init` tears down the listener and returns the error rather than
+		/// leaving `/health` answering 200 indefinitely.
+		#[tokio::test(flavor = "multi_thread")]
+		async fn start_init_exits_when_credential_initialisation_fails_after_early_bind()
+		-> Result<()> {
+			struct FailAfterImportBuilder {
+				inner: Box<dyn TransactionBuilder>,
+				marker_key: Vec<u8>,
+				canceller: CancellationToken,
+			}
+
+			impl TransactionBuilder for FailAfterImportBuilder {
+				fn name(&self) -> &'static str {
+					self.inner.name()
+				}
+
+				fn new_transaction(
+					&self,
+					write: TransactionType,
+				) -> BoxFut<'_, KvsResult<(Box<dyn Transactable>, bool)>> {
+					Box::pin(async move {
+						if matches!(write, TransactionType::Write) && !self.canceller.is_cancelled()
+						{
+							let (probe, _) =
+								self.inner.new_transaction(TransactionType::Read).await?;
+							let imported =
+								probe.exists(Key::from(self.marker_key.as_slice()), None).await?;
+							let _ = probe.cancel().await;
+							if imported {
+								return Err(KvsError::ConnectionFailed(
+									"storage unavailable during credential bootstrap".to_string(),
+								));
+							}
+						}
+						self.inner.new_transaction(write).await
+					})
+				}
+
+				fn shutdown(&self) -> BoxFut<'_, KvsResult<()>> {
+					self.inner.shutdown()
+				}
+
+				fn register_metrics(&self) -> Option<Metrics> {
+					self.inner.register_metrics()
+				}
+
+				fn collect_u64_metric(&self, metric: &str) -> Option<u64> {
+					self.inner.collect_u64_metric(metric)
+				}
+			}
+
+			struct FailingCredentialsComposer {
+				marker_key: Vec<u8>,
+			}
+
+			impl TransactionBuilderFactory for FailingCredentialsComposer {
+				type RouterState = ();
+
+				async fn new_transaction_builder(
+					&self,
+					path: &str,
+					canceller: CancellationToken,
+					config: ConfigMap,
+				) -> Result<TransactionBuilderParts<Self::RouterState>> {
+					let parts = CommunityComposer()
+						.new_transaction_builder(path, canceller.clone(), config)
+						.await?;
+					Ok(TransactionBuilderParts::without_router_state(Box::new(
+						FailAfterImportBuilder {
+							inner: parts.builder,
+							marker_key: self.marker_key.clone(),
+							canceller,
+						},
+					)))
+				}
+
+				fn path_valid(&self, v: &str) -> Result<String> {
+					CommunityComposer().path_valid(v)
+				}
+			}
+
+			impl RouterFactory for FailingCredentialsComposer {
+				fn configure_router(_router_state: Self::RouterState) -> Router<Arc<RpcState>> {
+					community_router(&[])
+				}
+			}
+
+			#[async_trait::async_trait]
+			impl ConfigCheck for FailingCredentialsComposer {
+				async fn check_config(&mut self, _cfg: &Config) -> Result<()> {
+					Ok(())
+				}
+			}
+
+			impl CoreObservabilityProvider for FailingCredentialsComposer {
+				fn create_observer(&self) -> Arc<dyn ExecutionObserver> {
+					Arc::new(NoopObserver)
+				}
+			}
+
+			impl ObservabilityProvider for FailingCredentialsComposer {}
+
+			impl crate::cli::CommandExtension for FailingCredentialsComposer {}
+
+			let dir = tempdir()?;
+			let import_path = dir.path().join("marker.surql");
+			fs::write(&import_path, "DEFINE NAMESPACE imported_marker;")?;
+			let import_str = import_path.to_str().ok_or_else(|| anyhow!("non-utf8 temp path"))?;
+
+			// Pick an available ephemeral port so we can probe `/health` after exit.
+			let probe_listener = TcpListener::bind("127.0.0.1:0")?;
+			let bound_addr = probe_listener.local_addr()?;
+			drop(probe_listener);
+			let bind_arg = bound_addr.to_string();
+
+			let args = TestStartCli::try_parse_from([
+				"surreal",
+				"--bind",
+				&bind_arg,
+				"--no-defaults",
+				"--node-membership-refresh-interval",
+				"60s",
+				"--node-membership-check-interval",
+				"0s",
+				"--node-membership-cleanup-interval",
+				"0s",
+				"--startup-operation-timeout",
+				"50ms",
+				"--import-file",
+				import_str,
+				"--user",
+				"root",
+				"--pass",
+				"secret",
+				"memory",
+			])?
+			.args;
+
+			let marker_key =
+				NamespaceKey::new(Cow::Borrowed("imported_marker")).encode_key()?.into_vec();
+			let composer = FailingCredentialsComposer {
+				marker_key,
+			};
+
+			let res = timeout(
+				Duration::from_secs(10),
+				init(composer, args, ObservabilityRuntime::noop()),
+			)
+			.await
+			.map_err(|_| anyhow::anyhow!("start::init never exited when credential init failed"))?;
+
+			let Err(err) = res else {
+				anyhow::bail!("start::init should return Err when credential initialisation fails");
+			};
+			assert!(
+				err.to_string().contains("initialise_credentials"),
+				"expected initialise_credentials failure, got: {err}"
+			);
+
+			// Confirm the HTTP listener was torn down and `/health` is not serving.
+			let health_url = format!("http://{bound_addr}/health");
+			assert!(
+				reqwest::get(&health_url).await.is_err(),
+				"/health still answered after start::init exited on credential failure"
+			);
+			Ok(())
+		}
 	}
 }

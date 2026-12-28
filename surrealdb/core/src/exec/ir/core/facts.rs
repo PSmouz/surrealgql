@@ -87,6 +87,10 @@ pub(crate) struct FactCache {
 	summaries: SideMap<OpId, ContextSummaries>,
 	/// The facts of erased ops, as they stood when the op was erased, one entry per context.
 	retired: FxHashMap<OpId, ContextFacts>,
+	/// Per op: the generation it was at and whether the answer of its running subtree reads ops
+	/// outside that subtree. A fact of the subtree's structure alone, so it holds under every
+	/// context.
+	reads_outside: SideMap<OpId, (u32, bool)>,
 	/// Per value: the generation of its defining op when the knowledge was computed, and it.
 	types: SideMap<ValueId, (u32, TypeKnowledge)>,
 	/// Per value: the invariance class computed against an op, with the generation of that op.
@@ -108,11 +112,24 @@ impl FactCache {
 			entries: SideMap::new(),
 			summaries: SideMap::new(),
 			retired: FxHashMap::default(),
+			reads_outside: SideMap::new(),
 			types: SideMap::new(),
 			invariance: SideMap::new(),
 			folds: SideMap::new(),
 			legality_snapshot: None,
 			logical_legalities: None,
+		}
+	}
+
+	/// An empty cache whose `entries`, `summaries` and `reads_outside` tables are sized for the
+	/// `ops` ops the container holds when planning starts, the tables every analysis of the
+	/// container fills. Ops created later grow the tables as usual.
+	pub(crate) fn sized_for(ops: usize) -> Self {
+		Self {
+			entries: SideMap::with_capacity(ops),
+			summaries: SideMap::with_capacity(ops),
+			reads_outside: SideMap::with_capacity(ops),
+			..Self::new()
 		}
 	}
 
@@ -166,6 +183,21 @@ impl FactCache {
 		&self.top
 	}
 
+	/// Whether the answer of the running subtree of `op` reads ops outside it, as recorded when
+	/// `op` stood at `generation`, or `None` when absent or stale.
+	pub(crate) fn reads_outside(&self, op: OpId, generation: u32) -> Option<bool> {
+		self.reads_outside
+			.get(op)
+			.filter(|(computed_at, _)| *computed_at == generation)
+			.map(|(_, reads)| *reads)
+	}
+
+	/// Records that the answer of the running subtree of `op` reads ops outside it when `reads`,
+	/// as computed when `op` stood at `generation`.
+	pub(crate) fn set_reads_outside(&mut self, op: OpId, generation: u32, reads: bool) {
+		self.reads_outside.insert(op, (generation, reads));
+	}
+
 	/// Records `facts` of `op` computed at `generation` under the context `key` names. Entries of
 	/// an older generation are dropped.
 	pub(crate) fn insert(&mut self, op: OpId, generation: u32, key: CxKey, facts: OpFacts) {
@@ -174,7 +206,7 @@ impl FactCache {
 		}
 		self.retired.remove(&op);
 		if self.entries.get(op).is_none() {
-			self.entries.insert(op, Vec::new());
+			self.entries.insert(op, Vec::with_capacity(1));
 		}
 		if let Some(held) = self.entries.get_mut(op) {
 			held.retain(|(computed_at, other, _)| *computed_at == generation && *other != key);
@@ -203,6 +235,7 @@ impl FactCache {
 	/// Drops the entry of `op`, which keeps answering [`FactCache::last_under`].
 	pub(crate) fn invalidate(&mut self, op: OpId) {
 		self.summaries.remove(op);
+		self.reads_outside.remove(op);
 		match self.entries.remove(op) {
 			Some(held) if !held.is_empty() => {
 				self.retired.insert(op, held);
@@ -218,6 +251,7 @@ impl FactCache {
 	pub(crate) fn retire(&mut self, op: OpId) {
 		self.entries.remove(op);
 		self.summaries.remove(op);
+		self.reads_outside.remove(op);
 		self.retired.remove(&op);
 	}
 
@@ -411,5 +445,34 @@ mod tests {
 		cache.insert(op, 2, key, new_facts.clone());
 		assert_eq!(cache.summary(op, 1, &key), None);
 		assert_eq!(cache.last_under(op, &key).map(|held| &held.effects), Some(&new_facts.effects));
+	}
+
+	#[test]
+	fn reads_outside_answers_at_its_generation_only() {
+		let mut ops: SlotMap<OpId, ()> = SlotMap::with_key();
+		let op = ops.insert(());
+		let mut cache = FactCache::new();
+		assert_eq!(cache.reads_outside(op, 3), None);
+		cache.set_reads_outside(op, 3, true);
+		assert_eq!(cache.reads_outside(op, 3), Some(true));
+		assert_eq!(cache.reads_outside(op, 4), None);
+		cache.set_reads_outside(op, 4, false);
+		assert_eq!(cache.reads_outside(op, 3), None);
+		assert_eq!(cache.reads_outside(op, 4), Some(false));
+	}
+
+	#[test]
+	fn invalidate_and_retire_drop_reads_outside() {
+		let mut ops: SlotMap<OpId, ()> = SlotMap::with_key();
+		let invalidated = ops.insert(());
+		let retired = ops.insert(());
+		let mut cache = FactCache::new();
+		cache.set_reads_outside(invalidated, 0, true);
+		cache.set_reads_outside(retired, 0, true);
+		cache.invalidate(invalidated);
+		assert_eq!(cache.reads_outside(invalidated, 0), None);
+		assert_eq!(cache.reads_outside(retired, 0), Some(true));
+		cache.retire(retired);
+		assert_eq!(cache.reads_outside(retired, 0), None);
 	}
 }

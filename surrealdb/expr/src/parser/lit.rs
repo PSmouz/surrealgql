@@ -24,14 +24,6 @@ fn parse_as<T: FromStr, U>(_variant: fn(T) -> U, s: &str) -> Option<T> {
 	s.parse().ok()
 }
 
-/// [`parse_as`], keeping the parse error's message.
-fn parse_as_msg<T: FromStr, U>(_variant: fn(T) -> U, s: &str) -> Result<T, String>
-where
-	T::Err: std::fmt::Display,
-{
-	s.parse().map_err(|e: T::Err| e.to_string())
-}
-
 fn normalized_exact_as<T: DecimalExt, U>(_variant: fn(T) -> U, s: &str) -> Result<T, String> {
 	let s = within_scale(s)?;
 	T::from_str_normalized_exact(&s).map_err(|e| e.to_string())
@@ -159,21 +151,97 @@ pub fn decimal_of(op: u8, text: &str) -> R<Literal> {
 	}
 }
 
+#[derive(Default)]
+struct ParseRegexScope {
+	spans: Vec<(u32, u32, String, crate::val::Regex)>,
+}
+
+std::thread_local! {
+	static PARSE_REGEX_SCOPE: std::cell::RefCell<Option<ParseRegexScope>> =
+		const { std::cell::RefCell::new(None) };
+	static LAST_REGEX_ERRORS: std::cell::RefCell<Vec<(String, String)>> =
+		const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` under a per-parse regex compilation budget and deduplicates regex
+/// literals across `is_regex` and lowering by source span.
+pub fn with_parse_regex_scope<T>(f: impl FnOnce() -> T) -> T {
+	struct ScopeGuard(bool);
+	impl Drop for ScopeGuard {
+		fn drop(&mut self) {
+			if self.0 {
+				PARSE_REGEX_SCOPE.with(|s| *s.borrow_mut() = None);
+				LAST_REGEX_ERRORS.with(|errs| errs.borrow_mut().clear());
+			}
+		}
+	}
+	let entered = PARSE_REGEX_SCOPE.with(|s| {
+		let mut slot = s.borrow_mut();
+		if slot.is_none() {
+			*slot = Some(ParseRegexScope::default());
+			true
+		} else {
+			false
+		}
+	});
+	if entered {
+		LAST_REGEX_ERRORS.with(|errs| errs.borrow_mut().clear());
+	}
+	let _guard = ScopeGuard(entered);
+	surrealdb_types::regex_engine::with_decode_budget(f)
+}
+
 /// Whether the regex literal at `start..end` of `src`, with its
 /// delimiters, compiles ([`surrealdb_parser_next::Limits::regex`]).
 pub fn is_regex(src: &str, start: u32, end: u32) -> bool {
-	src.get(start as usize..end as usize).is_some_and(|text| regex(text).is_ok())
+	src.get(start as usize..end as usize).is_some_and(|text| regex_at(text, start, end).is_ok())
 }
 
 /// The message for the regex literal `text` that does not compile.
 pub fn regex_error(text: &str) -> String {
+	if let Some(msg) = LAST_REGEX_ERRORS
+		.with(|errs| errs.borrow().iter().find(|(t, _)| t == text).map(|(_, msg)| msg.clone()))
+	{
+		return msg;
+	}
 	regex(text).err().map(|r| r.msg.into_owned()).unwrap_or_default()
 }
 
 /// A regex literal; a pattern that does not compile is reported over the
 /// literal's span, `start..end`, with the regex engine's message.
 pub fn regex_at(text: &str, start: u32, end: u32) -> R<Literal> {
-	regex(text).map_err(|r| r.at(start, end))
+	if let Some(re) = PARSE_REGEX_SCOPE.with(|scope| {
+		scope.borrow().as_ref().and_then(|s| {
+			s.spans
+				.iter()
+				.find(|(s_start, s_end, s_text, _)| {
+					*s_start == start && *s_end == end && s_text == text
+				})
+				.map(|(_, _, _, re)| re.clone())
+		})
+	}) {
+		return Ok(Literal::Regex(re));
+	}
+	match regex(text) {
+		Ok(Literal::Regex(re)) => {
+			PARSE_REGEX_SCOPE.with(|scope| {
+				if let Some(s) = scope.borrow_mut().as_mut() {
+					s.spans.push((start, end, text.to_owned(), re.clone()));
+				}
+			});
+			Ok(Literal::Regex(re))
+		}
+		Ok(other) => Ok(other),
+		Err(r) => {
+			LAST_REGEX_ERRORS.with(|errs| {
+				let mut errs = errs.borrow_mut();
+				if errs.len() < 16 {
+					errs.push((text.to_owned(), r.msg.clone().into_owned()));
+				}
+			});
+			Err(r.at(start, end))
+		}
+	}
 }
 
 pub fn regex(text: &str) -> R<Literal> {
@@ -195,8 +263,8 @@ pub fn regex(text: &str) -> R<Literal> {
 			None => return Err(Reject::new("invalid escape sequence")),
 		}
 	}
-	parse_as_msg(Literal::Regex, &out)
-		.map(Literal::Regex)
+	crate::val::regex::regex_new(&out)
+		.map(|r| Literal::Regex(crate::val::Regex(r)))
 		.map_err(|e| Reject::new(format!("Invalid regex syntax {e}")))
 }
 
@@ -735,6 +803,21 @@ pub fn is_builtin(src: &str, start: u32, end: u32) -> surrealdb_parser_next::Pat
 	}
 }
 
+/// What the builtin path written at `start..end` of `src` names in query text a client writes:
+/// [`is_builtin`], with every internal path
+/// ([`builtin_paths::is_internal`]) unknown.
+pub fn is_surface_builtin(src: &str, start: u32, end: u32) -> surrealdb_parser_next::PathKind {
+	let internal = src
+		.get(start as usize..end as usize)
+		.and_then(decode_path)
+		.is_some_and(|p| builtin_paths::is_internal(&p));
+	if internal {
+		surrealdb_parser_next::PathKind::Unknown
+	} else {
+		is_builtin(src, start, end)
+	}
+}
+
 /// `, did you maybe mean `…`` for an unknown builtin path written as
 /// `text`, or nothing.
 pub fn suggestion(text: &str) -> String {
@@ -777,7 +860,8 @@ fn levenshtein(a: &[u8], b: &[u8], cut_off: u8) -> u8 {
 }
 
 /// The path suggested for an unknown one: the current name of a
-/// deprecated path, or else the nearest path within edit distance 3, the
+/// deprecated path, or else the nearest path within edit distance 3 that is
+/// not internal ([`builtin_paths::is_internal`]), the
 /// lexicographically least among equally near ones so that the answer does
 /// not depend on the iteration order of [`PATHS`].
 fn find_suggestion(got: &str) -> Option<&'static str> {
@@ -791,6 +875,7 @@ fn find_suggestion(got: &str) -> Option<&'static str> {
 	let best = PATHS
 		.keys()
 		.copied()
+		.filter(|x| !builtin_paths::is_internal(x.into_inner()))
 		.min_by_key(|x| {
 			let d = levenshtein(got.as_bytes(), x.as_bytes(), cut_off);
 			cut_off = d.min(cut_off);
@@ -989,5 +1074,28 @@ mod decimal_tests {
 			shown("1e9223372036854775807dec").unwrap_err(),
 			"Failed to parse decimal: Magnitude exceeds the maximum value allowed: exponent 9223372036854775807 > 1024"
 		);
+	}
+}
+
+#[cfg(test)]
+mod regex_budget_tests {
+	fn literals(prefix: &str, distinct: bool) -> String {
+		(0..300)
+			.map(|i| match distinct {
+				true => format!("/^{prefix}_{i}$/"),
+				false => format!("/^{prefix}$/"),
+			})
+			.collect::<Vec<_>>()
+			.join(", ")
+	}
+
+	#[test]
+	fn one_parse_holds_hundreds_of_regex_literals() {
+		crate::parser::parse(&format!("RETURN [{}];", literals("repeated_literal", false)))
+			.expect("a repeated literal is compiled once");
+		crate::parser::parse(&format!("RETURN [{}];", literals("distinct_literal", true)))
+			.expect("300 distinct small literals fit the parse budget");
+		crate::parser::value(&format!("[{}]", literals("value_literal", true)))
+			.expect("300 distinct small literals fit the value parse budget");
 	}
 }

@@ -82,6 +82,7 @@ pub(crate) mod constants;
 pub(crate) mod effects;
 mod enum_order;
 pub(crate) mod footprint;
+mod id_components;
 mod params;
 pub(crate) mod pipelines;
 pub(crate) mod reads;
@@ -98,8 +99,8 @@ use crate::err::Error;
 use crate::exec::function::FunctionRegistry;
 use crate::expr::With;
 use crate::expr::logical::{
-	LogicalDdl, LogicalDdlStatement, LogicalEval, LogicalExpr, LogicalOp, LogicalSource,
-	LogicalValues, Schema, SourceRef, is_value_literal,
+	LogicalDdl, LogicalDdlStatement, LogicalEval, LogicalExpr, LogicalOp, LogicalSequence,
+	LogicalSource, LogicalValues, Schema, SourceRef, is_value_literal,
 };
 use crate::iam::Auth;
 use crate::kvs::Transaction;
@@ -563,6 +564,38 @@ pub(crate) fn unplannable_write_in_expr(expr: &LogicalExpr) -> Option<String> {
 	found
 }
 
+/// The statement planned for `value`, the value of a top-level `LET`.
+///
+/// The value is planned and run as a statement of its own whose result the
+/// executor binds, and that run cannot change the session. A value that is
+/// itself a `LET`, written bare or in parentheses, is therefore planned as the
+/// one statement of a block, as `LET $a = { LET $b = ... }` is: its value runs
+/// with every effect and error it has, its name is local to the block (so it
+/// refuses the names a block-local `LET` refuses), and the block's value, the
+/// one the outer `LET` binds, is `NONE`. Any other value is planned as it is.
+pub(crate) fn binding_value(value: LogicalOp) -> LogicalOp {
+	let parenthesised_let = matches!(
+		&value,
+		LogicalOp::Eval(LogicalEval {
+			expr: LogicalExpr::Subquery(inner),
+		}) if matches!(**inner, LogicalOp::Let(_))
+	);
+	let stmt = if parenthesised_let
+		&& let LogicalOp::Eval(LogicalEval {
+			expr: LogicalExpr::Subquery(inner),
+		}) = value
+	{
+		*inner
+	} else if matches!(value, LogicalOp::Let(_)) {
+		value
+	} else {
+		return value;
+	};
+	LogicalOp::Sequence(LogicalSequence {
+		stmts: vec![stmt],
+	})
+}
+
 /// The error raised for a `LET` written as an expression.
 pub(crate) const LET_IN_AN_EXPRESSION: &str =
 	"LET statements can only appear at the top level of a query or inside a block expression";
@@ -986,7 +1019,7 @@ pub(super) mod test_fixture {
 			session: &Session,
 			values: Vec<(&str, Value)>,
 		) -> Bound {
-			let txn = Arc::new(self.ds.transaction(TransactionType::Read).await.expect("txn"));
+			let txn = self.ds.transaction(TransactionType::Read).await.expect("txn");
 			let mut ctx = self.ds.setup_ctx().expect("context");
 			ctx.attach_session(session).expect("attach session");
 			ctx.set_transaction(Arc::clone(&txn));
@@ -1313,5 +1346,39 @@ mod tests {
 			plans_in_closures >= 3,
 			"corpus has too few plans in closures: {plans_in_closures}"
 		);
+	}
+
+	/// The value of a top-level `LET` that is itself a `LET`, bare or in
+	/// parentheses, is planned as a block holding that `LET`, so the inner name
+	/// binds locally and is never a session binding; any other value, a block
+	/// among them, is planned as written.
+	#[test]
+	fn a_let_valued_by_a_let_plans_the_inner_let_in_a_block() {
+		let value_of = |sql: &str| {
+			let LogicalOp::Let(binding) = lower_test(sql) else {
+				panic!("`{sql}` is a LET");
+			};
+			*binding.value
+		};
+		let inner = |op: LogicalOp| {
+			let LogicalOp::Sequence(LogicalSequence {
+				mut stmts,
+			}) = op
+			else {
+				panic!("expected a block, found {op:?}");
+			};
+			assert_eq!(stmts.len(), 1, "the block holds one statement");
+			stmts.remove(0)
+		};
+		for sql in ["LET $a = (LET $b = 1)", "LET $a = LET $b = 1"] {
+			let LogicalOp::Let(binding) = inner(binding_value(value_of(sql))) else {
+				panic!("the block of `{sql}` holds the inner LET");
+			};
+			assert_eq!(binding.name, "b");
+		}
+		for sql in ["LET $a = 1", "LET $a = { LET $b = 1 }", "LET $a = (SELECT * FROM t)"] {
+			let value = value_of(sql);
+			assert_eq!(binding_value(value.clone()), value, "`{sql}` is planned as written");
+		}
 	}
 }

@@ -25,7 +25,7 @@ use crate::ctx::reason::Reason;
 use crate::dbs::executor::{
 	Carried, CarryBound, admit_session_let, commit_statement, context_mut,
 	flush_live_query_notifications, install_broker, install_statement_state, lower_statement,
-	planning_failed, spawn_timeout, statement_result,
+	planning_failed, spawn_context_timeout, statement_result,
 };
 use crate::dbs::{Options, QueryResult, QueryType, Session, TopLevelStatement};
 use crate::err::EngineError;
@@ -108,7 +108,7 @@ fn unserved_in(op: &LogicalOp) -> Option<&'static str> {
 fn admit(statement: TopLevelStatement) -> Result<Admitted, TypesError> {
 	let read_only = statement.read_only();
 	let op = match statement {
-		TopLevelStatement::Surreal(statement) => statement.plan,
+		TopLevelStatement::Surreal(statement) => Arc::unwrap_or_clone(statement).plan,
 		TopLevelStatement::Ast(TopLevelExpr::Expr(expr)) => match lower_statement(expr) {
 			Ok(op) => op,
 			Err(error) => {
@@ -244,19 +244,18 @@ impl Datastore {
 		} else {
 			TransactionType::Write
 		};
-		let txn = Arc::new(
-			self.transaction(transaction_type)
-				.await?
-				.with_tenant_identity(ctx.tenant_identity().cloned())
-				.with_write_keys_limit(self.transaction_max_write_keys()),
-		);
+		let txn = self
+			.transaction(transaction_type)
+			.await?
+			.with_tenant_identity(ctx.tenant_identity().cloned())
+			.with_write_keys_limit(self.transaction_max_write_keys());
 		let receiver = match transaction_type {
 			TransactionType::Write => self.live_query_broker().and_then(|delivery| {
 				let source = crate::dbs::live_recheck::RecheckSource {
 					tf: self.transaction_factory().clone(),
 					sequences: self.sequences().clone(),
 				};
-				install_broker(ctx, delivery, source)
+				install_broker(ctx, &txn, delivery, source)
 			}),
 			TransactionType::Read => None,
 		};
@@ -411,7 +410,7 @@ impl Datastore {
 			Some(parent) => parent.child_token(),
 			None => CancellationToken::new(),
 		};
-		let _timer = ctx.timeout().map(|left| spawn_timeout(left, cancellation.clone()));
+		let _timer = spawn_context_timeout(ctx, cancellation.clone());
 		let session = SessionInfo::from_context(ctx).map(Arc::new);
 		let exec_ctx = statement_context(
 			ctx,
@@ -425,18 +424,35 @@ impl Datastore {
 		)
 		.await?;
 
+		let plan_shape = plan.output_shape();
 		let ran = async {
 			let mut stream = plan.execute(&exec_ctx)?;
-			*shape = plan.output_shape();
 			let mut values = Vec::new();
 			while let Some(batch) = stream.next().await {
 				values.extend(batch?.into_values());
 			}
-			shape_statement_value(*shape, values).map_err(ControlFlow::Err)
+			shape_statement_value(plan_shape, values).map_err(ControlFlow::Err)
 		}
 		.await;
+		let returned_rows =
+			exec_ctx.root().returned_rows.load(std::sync::atomic::Ordering::Relaxed);
 		drop(exec_ctx);
 		drop(plan);
+		*shape = match &ran {
+			Err(ControlFlow::Return(_)) => {
+				if returned_rows {
+					OutputShape::Rows
+				} else {
+					OutputShape::Scalar
+				}
+			}
+			Ok(_) if matches!(plan_shape, OutputShape::Scalar) && returned_rows => {
+				OutputShape::Rows
+			}
+			Ok(_) | Err(ControlFlow::Err(_) | ControlFlow::Break | ControlFlow::Continue) => {
+				plan_shape
+			}
+		};
 		let ran = settle_held_creates(txn, ran).await;
 
 		let Some((name, kind, bare_return)) = binding else {

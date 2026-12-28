@@ -253,6 +253,7 @@ impl IndexCountThingIterator {
 
 #[cfg(test)]
 mod tests {
+
 	use surrealdb_kvs::TransactionType::{Read, Write};
 	use uuid::Uuid;
 

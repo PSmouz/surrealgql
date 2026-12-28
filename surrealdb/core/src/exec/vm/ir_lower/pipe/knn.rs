@@ -397,6 +397,8 @@ mod tests {
 			prepare_remove: false,
 			format_version: 1,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 

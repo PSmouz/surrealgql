@@ -5,7 +5,7 @@ pub struct Package;
 
 impl_module_def!(
 	Package,
-	"record",
+	"meta",
 	"id" => run,
 	"tb" => run
 );

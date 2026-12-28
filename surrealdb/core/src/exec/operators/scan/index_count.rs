@@ -104,6 +104,8 @@ mod tests {
 			format_version: 0,
 			comment: None,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 

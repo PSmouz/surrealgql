@@ -143,13 +143,25 @@ impl UserState {
 	}
 
 	/// Replace each `@name` reference in `sql` with its literal. `None` when there is none.
+	///
+	/// A `@host` suffix of a `user@host` account specification (in `CREATE USER`, `GRANT`,
+	/// `DEFINER = ...`, etc.) immediately follows the user identifier or string literal and is
+	/// left untouched.
 	pub(crate) fn substitute(&self, sql: &str) -> Option<String> {
 		if !sql.contains('@') {
 			return None;
 		}
 		let tokens = surrealdb_mysql::tokenize(sql).ok()?;
+		let mut prev: Option<(bool, bool, usize)> = None;
 		splice(sql, &tokens, |t| {
-			if let TokenKind::UserVar(name) = &t.kind {
+			let is_host_suffix =
+				prev.is_some_and(|(is_user, is_kw, end)| is_user || (end == t.span.start && is_kw));
+			prev = Some((
+				matches!(t.kind, TokenKind::Ident(_) | TokenKind::StringLiteral(_)),
+				matches!(t.kind, TokenKind::Keyword(_)),
+				t.span.end,
+			));
+			if !is_host_suffix && let TokenKind::UserVar(name) = &t.kind {
 				Some(self.get(name).0)
 			} else {
 				None

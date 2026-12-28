@@ -526,7 +526,7 @@ fn refused_in_function(
 	match definition.logical_body() {
 		Ok(body) => refused_in_op(body, registry, refused, calls),
 		Err(_) => refused_in_facts(
-			&definition.block.function_facts_with(Some(registry)),
+			&definition.function_facts_with(Some(registry)),
 			registry,
 			refused,
 			calls,

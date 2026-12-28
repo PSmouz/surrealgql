@@ -78,7 +78,8 @@ use crate::val::{
 ///
 /// Equality and hashing are by representation, as for the expression layer's
 /// literal: two floats are equal when their bits are, so `NaN` equals itself
-/// and `-0f` does not equal `0f`.
+/// and `-0f` does not equal `0f`, and two geometries when their coordinates'
+/// bits are ([`Geometry::written_alike`]).
 #[derive(Clone, Debug)]
 pub enum LogicalLiteral {
 	None,
@@ -172,7 +173,7 @@ impl PartialEq for LogicalLiteral {
 			(LogicalLiteral::Timestamp(a), LogicalLiteral::Timestamp(b)) => a == b,
 			(LogicalLiteral::Interval(a), LogicalLiteral::Interval(b)) => a.identical(b),
 			(LogicalLiteral::Uuid(a), LogicalLiteral::Uuid(b)) => a == b,
-			(LogicalLiteral::Geometry(a), LogicalLiteral::Geometry(b)) => a == b,
+			(LogicalLiteral::Geometry(a), LogicalLiteral::Geometry(b)) => a.written_alike(b),
 			(LogicalLiteral::File(a), LogicalLiteral::File(b)) => a == b,
 			(LogicalLiteral::I8(a), LogicalLiteral::I8(b)) => a == b,
 			(LogicalLiteral::U8(a), LogicalLiteral::U8(b)) => a == b,
@@ -620,6 +621,12 @@ pub struct LogicalRecurse {
 	/// itself.
 	pub path: Option<LogicalRecursePath>,
 	pub instruction: Option<LogicalRecurseInstruction>,
+	/// The names the body's markers bind (`->($e = road)`), in the order they are written, when
+	/// the instruction is [`LogicalRecurseInstruction::Modified`]. The body then answers each
+	/// node it reaches as a pair `[node, marks]`, `marks` an object of those names, and the
+	/// modifiers' hop expressions read each name as a parameter. Empty otherwise: the body
+	/// answers nodes, and a marker is read only by the steps written after it.
+	pub marks: Vec<Strand>,
 }
 
 /// The body of a [`LogicalRecurse`], and how it was written. Both evaluate
@@ -683,6 +690,15 @@ pub enum LogicalRecurseInstruction {
 		expects: LogicalExpr,
 		inclusive: bool,
 	},
+	/// A recursion that names a modifier beyond the three instructions above and `+inclusive`.
+	Modified(Box<crate::expr::part::RecurseModifiers<LogicalExpr>>),
+}
+
+impl crate::expr::part::ModifierValue for LogicalExpr {
+	fn is_bare(&self) -> bool {
+		matches!(self, LogicalExpr::Param(_) | LogicalExpr::RecordId(_))
+			|| matches!(self, LogicalExpr::Literal(LogicalLiteral::Integer(i)) if *i >= 0)
+	}
 }
 
 /// A graph or reference lookup, `->edge`, `<-edge`, `<~ref`, with its clauses.
@@ -704,6 +720,22 @@ pub struct LogicalLookup {
 	/// What a query trace does with the lookup ([`super::trace`]). Set only for
 	/// a request that asks for a trace; [`LookupTrace::None`] otherwise.
 	pub trace: super::LookupTrace,
+	/// `($e = edge)` in the body of a recursion that answers its markers
+	/// ([`LogicalRecurse::marks`]): each element the lookup reaches is bound to the marker, and
+	/// the run of lookups it stands in answers each record it reaches as
+	/// `[record, { name: element }]`. Lowering sets it only where the run ends at most one
+	/// lookup after this one; a marker anywhere else is lowered as a body over each element.
+	pub mark: Option<LogicalMark>,
+}
+
+/// The marker of a [`LogicalLookup`] whose run answers its elements.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LogicalMark {
+	/// The name each element is bound to.
+	pub name: Strand,
+	/// Whether the recursion's hop expressions read a field of the element, so the lookup reads
+	/// the records of the elements it binds as one batch.
+	pub reads_fields: bool,
 }
 
 /// What a [`LogicalLookup`] scans: a whole table or a key range on it.
@@ -1261,12 +1293,23 @@ impl LogicalExpr {
 				if let Some(path) = &recurse.path {
 					out(path.body());
 				}
-				if let Some(LogicalRecurseInstruction::Shortest {
-					expects,
-					..
-				}) = &recurse.instruction
-				{
-					out(expects);
+				match &recurse.instruction {
+					Some(LogicalRecurseInstruction::Shortest {
+						expects,
+						..
+					}) => out(expects),
+					Some(LogicalRecurseInstruction::Modified(modifiers)) => {
+						for e in modifiers.exprs() {
+							out(e);
+						}
+					}
+					Some(LogicalRecurseInstruction::Path {
+						..
+					})
+					| Some(LogicalRecurseInstruction::Collect {
+						..
+					})
+					| None => {}
 				}
 			}
 			LogicalExpr::Broadcast {
@@ -1421,12 +1464,21 @@ impl LogicalExpr {
 				if let Some(path) = path {
 					out.push(path.body_mut());
 				}
-				if let Some(LogicalRecurseInstruction::Shortest {
-					expects,
-					..
-				}) = instruction
-				{
-					out.push(expects);
+				match instruction {
+					Some(LogicalRecurseInstruction::Shortest {
+						expects,
+						..
+					}) => out.push(expects),
+					Some(LogicalRecurseInstruction::Modified(modifiers)) => {
+						out.extend(modifiers.exprs_mut());
+					}
+					Some(LogicalRecurseInstruction::Path {
+						..
+					})
+					| Some(LogicalRecurseInstruction::Collect {
+						..
+					})
+					| None => {}
 				}
 			}
 			LogicalExpr::Broadcast {
@@ -2061,22 +2113,24 @@ impl LogicalExpr {
 	}
 }
 
-/// `Some(inclusive)` of an instruction that carries one, and the variant
-/// otherwise: the part of a recursion's instruction that its children do not
-/// hold.
-fn recurse_instruction_tag(instruction: &Option<LogicalRecurseInstruction>) -> Option<(u8, bool)> {
+/// The variant of an instruction, its `inclusive`, and the shape of its modifiers: the part of
+/// a recursion's instruction that its children do not hold.
+fn recurse_instruction_tag(
+	instruction: &Option<LogicalRecurseInstruction>,
+) -> Option<(u8, bool, [u8; 12])> {
 	match instruction {
 		None => None,
 		Some(LogicalRecurseInstruction::Path {
 			inclusive,
-		}) => Some((0, *inclusive)),
+		}) => Some((0, *inclusive, [0; 12])),
 		Some(LogicalRecurseInstruction::Collect {
 			inclusive,
-		}) => Some((1, *inclusive)),
+		}) => Some((1, *inclusive, [0; 12])),
 		Some(LogicalRecurseInstruction::Shortest {
 			inclusive,
 			..
-		}) => Some((2, *inclusive)),
+		}) => Some((2, *inclusive, [0; 12])),
+		Some(LogicalRecurseInstruction::Modified(modifiers)) => Some((3, false, modifiers.shape())),
 	}
 }
 
@@ -3591,6 +3645,104 @@ fn binds_onto_a_broadcast(step: &LogicalExpr) -> bool {
 	!matches!(step, LogicalExpr::Access { .. } | LogicalExpr::Each(_) | LogicalExpr::Flatten { .. })
 }
 
+/// Whether emitting `step` without parenthesising the path to its left would
+/// cause re-parsing to wrap an earlier step in a `Broadcast`.
+fn groups_after_mapping(step: &LogicalExpr, after_mapping: bool, seen_each: bool) -> bool {
+	if matches!(step, LogicalExpr::Each(_)) {
+		seen_each
+	} else {
+		after_mapping && binds_onto_a_broadcast(step)
+	}
+}
+
+/// Update `(after_mapping, seen_each)` after visiting `step` in [`fmt_path`].
+fn advance_mapping_state(
+	step: &LogicalExpr,
+	grouped_here: bool,
+	after_mapping: &mut bool,
+	seen_each: &mut bool,
+) {
+	match step {
+		LogicalExpr::Access {
+			..
+		}
+		| LogicalExpr::Destructure {
+			..
+		} => {
+			*after_mapping = true;
+			if grouped_here {
+				*seen_each = false;
+			}
+		}
+		LogicalExpr::Each(_) => {
+			*after_mapping = true;
+			*seen_each = true;
+		}
+		LogicalExpr::Literal(_)
+		| LogicalExpr::Array(_)
+		| LogicalExpr::Set(_)
+		| LogicalExpr::Object(_)
+		| LogicalExpr::RecordId(_)
+		| LogicalExpr::Param(_)
+		| LogicalExpr::Table(_)
+		| LogicalExpr::Mock(_)
+		| LogicalExpr::Constant(_)
+		| LogicalExpr::Field(_)
+		| LogicalExpr::Doc
+		| LogicalExpr::Current
+		| LogicalExpr::Index {
+			..
+		}
+		| LogicalExpr::First(_)
+		| LogicalExpr::Last(_)
+		| LogicalExpr::Flatten {
+			..
+		}
+		| LogicalExpr::Filter {
+			..
+		}
+		| LogicalExpr::Method {
+			..
+		}
+		| LogicalExpr::Optional {
+			..
+		}
+		| LogicalExpr::Lookup {
+			..
+		}
+		| LogicalExpr::Recurse(_)
+		| LogicalExpr::RepeatRecurse(_)
+		| LogicalExpr::Broadcast {
+			..
+		}
+		| LogicalExpr::SetField {
+			..
+		}
+		| LogicalExpr::Prefix {
+			..
+		}
+		| LogicalExpr::Postfix {
+			..
+		}
+		| LogicalExpr::Invoke {
+			..
+		}
+		| LogicalExpr::Binary {
+			..
+		}
+		| LogicalExpr::Call(_)
+		| LogicalExpr::Closure(_)
+		| LogicalExpr::If(_)
+		| LogicalExpr::Throw(_)
+		| LogicalExpr::Break
+		| LogicalExpr::Continue
+		| LogicalExpr::Subquery(_) => {
+			*after_mapping = false;
+			*seen_each = false;
+		}
+	}
+}
+
 fn fmt_path(expr: &LogicalExpr, f: &mut String, fmt: SqlFormat, root: BodyRoot) {
 	// Where this path's text begins, so a step that must not extend the chain
 	// to its left can parenthesise everything emitted so far.
@@ -3622,7 +3774,7 @@ fn fmt_path(expr: &LogicalExpr, f: &mut String, fmt: SqlFormat, root: BodyRoot) 
 			// parentheses make readable back.
 			&& (matches!(
 				base.as_ref(),
-				LogicalExpr::Access { .. } | LogicalExpr::Destructure { .. }
+				LogicalExpr::Access { .. } | LogicalExpr::Each(_) | LogicalExpr::Destructure { .. }
 			) || matches!(
 				base.as_ref(),
 				LogicalExpr::Broadcast { body, .. } if body.step_base().is_some()
@@ -3655,12 +3807,12 @@ fn fmt_path(expr: &LogicalExpr, f: &mut String, fmt: SqlFormat, root: BodyRoot) 
 	// its body.
 	let mut root = root;
 	let on_current = matches!(root_expr, LogicalExpr::Current);
-	// Whether the step just emitted was a field access. Parsing a step onto a
-	// bare field access broadcasts — `a.b[0]` indexes each element of `a.b`,
-	// not the array it is — so a chain that does *not* broadcast has to group
-	// what came before it or its own text would read back as the broadcasting
-	// form. A body over `Current` is the inside of a broadcast already, so the
-	// question does not arise there.
+	// Whether the chain emitted so far ends in a mapping step (or already
+	// holds an ungrouped `.*`). Parsing a non-mapping step onto a bare mapping
+	// step — or a second `.*` onto an earlier `.*` — broadcasts, so a chain
+	// that does *not* broadcast has to group what came before it or its own
+	// text would read back as the broadcasting form. A body over `Current` is
+	// the inside of a broadcast already, so the question does not arise there.
 	//
 	// Every group a chain needs opens at the same place — each wraps all the
 	// text emitted before it, so the groups nest and their opening
@@ -3670,26 +3822,30 @@ fn fmt_path(expr: &LogicalExpr, f: &mut String, fmt: SqlFormat, root: BodyRoot) 
 	let groups = if on_current {
 		0
 	} else {
-		let mut after_access = false;
+		let mut after_mapping = false;
+		let mut seen_each = false;
 		let mut groups = 0usize;
 		for step in steps.iter().rev() {
-			if after_access && binds_onto_a_broadcast(step) {
+			let grouped_here = groups_after_mapping(step, after_mapping, seen_each);
+			if grouped_here {
 				groups += 1;
 			}
-			after_access = matches!(step, LogicalExpr::Access { .. });
+			advance_mapping_state(step, grouped_here, &mut after_mapping, &mut seen_each);
 		}
 		groups
 	};
 	if groups > 0 {
 		f.insert_str(start, &"(".repeat(groups));
 	}
-	let mut after_access = false;
+	let mut after_mapping = false;
+	let mut seen_each = false;
 	for (i, step) in steps.iter().rev().enumerate() {
 		let innermost = i == 0 && on_current;
-		if after_access && !on_current && binds_onto_a_broadcast(step) {
+		let grouped_here = !on_current && groups_after_mapping(step, after_mapping, seen_each);
+		if grouped_here {
 			f.push(')');
 		}
-		after_access = matches!(step, LogicalExpr::Access { .. });
+		advance_mapping_state(step, grouped_here, &mut after_mapping, &mut seen_each);
 		match step {
 			LogicalExpr::Access {
 				field,
@@ -4050,8 +4206,10 @@ impl ToSql for LogicalExpr {
 
 				// A same-power left child under a left-associative operator
 				// is the default nesting and needs no parentheses; under a
-				// right-associative one (`**`), or a non-associative one, it
-				// only exists because it was written parenthesised.
+				// non-associative one it only exists because it was written
+				// parenthesised. A `**` child of `**` is parenthesised on
+				// either side, so the text never depends on the associativity
+				// the parser gives a bare `a ** b ** c`.
 				if left.needs_parentheses()
 					|| left_bp < op_bp
 					|| left_bp == op_bp
@@ -4092,7 +4250,7 @@ impl ToSql for LogicalExpr {
 							BindingPower::Nullish
 								| BindingPower::Range | BindingPower::Relation
 								| BindingPower::Equality | BindingPower::AddSub
-								| BindingPower::MulDiv
+								| BindingPower::MulDiv | BindingPower::Power
 						) || matches!(op, BinaryOperator::Matches(_))
 					&& right_bp == BindingPower::Relation
 				{
@@ -4269,16 +4427,32 @@ impl ToSql for LogicalRecurseInstruction {
 					f.push_str("+inclusive");
 				}
 			}
+			LogicalRecurseInstruction::Modified(modifiers) => modifiers.fmt_sql(f, fmt),
 		}
 	}
 }
 
 impl ToSql for LogicalLookup {
 	fn fmt_sql(&self, f: &mut String, fmt: SqlFormat) {
+		let Self {
+			kind,
+			expr,
+			only,
+			what,
+			cond,
+			split,
+			group,
+			order,
+			limit,
+			start,
+			alias,
+			mark,
+			trace: _,
+		} = self;
 		// The short form `->edge` is only unambiguous for a single subject
 		// with no clauses, no referencing field and no open-ended range.
-		let short = self.what.len() <= 1
-			&& self.what.iter().all(|subject| {
+		let short = what.len() <= 1
+			&& what.iter().all(|subject| {
 				subject.referencing_field().is_none()
 					&& !matches!(
 						subject,
@@ -4290,53 +4464,63 @@ impl ToSql for LogicalLookup {
 							..
 						}
 					)
-			}) && self.cond.is_none()
-			&& self.alias.is_none()
-			&& self.expr.is_none();
+			}) && !*only
+			&& expr.is_none()
+			&& cond.is_none()
+			&& split.is_none()
+			&& group.is_none()
+			&& order.is_none()
+			&& limit.is_none()
+			&& start.is_none()
+			&& alias.is_none()
+			&& mark.is_none();
 		if short {
-			self.kind.fmt_sql(f, fmt);
-			if self.what.is_empty() {
+			kind.fmt_sql(f, fmt);
+			if what.is_empty() {
 				f.push('?');
 			} else {
-				write_sql!(f, fmt, "{}", Fmt::comma_separated(self.what.iter()));
+				write_sql!(f, fmt, "{}", Fmt::comma_separated(what.iter()));
 			}
 			return;
 		}
-		write_sql!(f, fmt, "{}(", self.kind);
-		if let Some(fields) = &self.expr {
+		write_sql!(f, fmt, "{}(", kind);
+		if let Some(mark) = mark {
+			write_sql!(f, fmt, "${} = ", EscapeKwFreeIdent(mark.name.as_str()));
+		}
+		if let Some(fields) = expr {
 			write_sql!(f, fmt, "SELECT {} FROM ", fields);
-			if self.only {
+			if *only {
 				f.push_str("ONLY ");
 			}
 		}
-		if self.what.is_empty() {
+		if what.is_empty() {
 			f.push('?');
 		} else {
-			write_sql!(f, fmt, "{}", Fmt::comma_separated(&self.what));
+			write_sql!(f, fmt, "{}", Fmt::comma_separated(what));
 		}
-		if let Some(cond) = &self.cond {
+		if let Some(cond) = cond {
 			write_sql!(f, fmt, " WHERE {}", Cover(cond));
 		}
-		if let Some(split) = &self.split {
+		if let Some(split) = split {
 			write_sql!(f, fmt, " SPLIT ON {}", Fmt::comma_separated(split));
 		}
-		if let Some(group) = &self.group {
+		if let Some(group) = group {
 			if group.is_empty() {
 				f.push_str(" GROUP ALL");
 			} else {
 				write_sql!(f, fmt, " GROUP BY {}", Fmt::comma_separated(group));
 			}
 		}
-		if let Some(order) = &self.order {
+		if let Some(order) = order {
 			write_sql!(f, fmt, " {order}");
 		}
-		if let Some(limit) = &self.limit {
+		if let Some(limit) = limit {
 			write_sql!(f, fmt, " LIMIT {}", Cover(limit));
 		}
-		if let Some(start) = &self.start {
+		if let Some(start) = start {
 			write_sql!(f, fmt, " START {}", Cover(start));
 		}
-		if let Some(alias) = &self.alias {
+		if let Some(alias) = alias {
 			write_sql!(f, fmt, " AS {alias}");
 		}
 		f.push(')');
@@ -4844,6 +5028,7 @@ mod tests {
 			LogicalLiteral::Datetime(Datetime::MIN_UTC),
 			LogicalLiteral::Uuid(Uuid::nil()),
 			LogicalLiteral::Geometry(Geometry::Point(geo_types::Point::new(1.0, 2.0))),
+			LogicalLiteral::Geometry(Geometry::Point(geo_types::Point::new(f64::NAN, 1.0))),
 			LogicalLiteral::File(File::new("b".to_owned(), "p".to_owned())),
 			LogicalLiteral::I8(-5),
 			LogicalLiteral::U8(5),
@@ -4861,6 +5046,9 @@ mod tests {
 			assert_eq!(sample, sample.clone(), "{sample:?} must equal itself");
 		}
 		assert_ne!(LogicalLiteral::Float(-0.0), LogicalLiteral::Float(0.0));
+		let point =
+			|x: f64| LogicalLiteral::Geometry(Geometry::Point(geo_types::Point::new(x, 1.0)));
+		assert_ne!(point(-0.0), point(0.0));
 	}
 
 	/// Every subexpression of a corpus covering each variant, and each lookup,

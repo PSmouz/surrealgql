@@ -52,6 +52,7 @@ use crate::idx::kernels::btree::IndexKeyspace;
 #[cfg(test)]
 use crate::idx::kernels::btree::decode_record_id;
 use crate::key::TypedRange;
+#[cfg(test)]
 use crate::kvs::Val;
 #[cfg(test)]
 use crate::kvs::util::{scan, scanr};
@@ -83,13 +84,9 @@ fn decode_record_ids(res: Vec<(Vec<u8>, Val)>) -> Result<Vec<RecordId>> {
 	Ok(records)
 }
 
-/// Decode a batch of KV pairs into entry doc-IDs for bitmap candidate plans.
-///
-/// Doc-IDs found in the entry values are inserted into `docs`. Entries whose
-/// value carries no doc-ID (see
-/// [`crate::idx::entry::IndexEntryValue`]) are pushed onto `missing` so the
-/// caller can resolve their doc-ID through the table's shared `!dj` mapping.
-/// Returns the number of entries decoded.
+/// Decode the doc-IDs of a batch of b-tree index entries, as
+/// [`decode_entry_doc_id`] decodes each. Returns the number of entries decoded.
+#[cfg(test)]
 pub(crate) fn decode_entry_doc_ids(
 	res: Vec<(Vec<u8>, Val)>,
 	docs: &mut roaring::RoaringTreemap,
@@ -97,46 +94,64 @@ pub(crate) fn decode_entry_doc_ids(
 	spatial: bool,
 	point_filter: Option<&crate::exec::index::access_path::SpatialPointFilter>,
 ) -> Result<usize> {
-	use crate::key::KVValue;
-
 	let count = res.len();
-	if let Some(pf) = point_filter {
-		for (_, val) in res {
-			let (doc_id, point) = IndexEntryValue::decode_spatial_trailer(&val)?;
-			let (Some(doc_id), Some((x, y))) = (doc_id, point) else {
-				anyhow::bail!(
-					"Spatial point filter applied to index entry without embedded doc-ID and point coordinates"
-				);
-			};
-			if pf.matches(x, y) {
-				docs.insert(doc_id);
-			}
-		}
-		return Ok(count);
-	}
 	for (_, val) in res {
-		let fast_doc_id = if spatial {
-			IndexEntryValue::decode_spatial_trailer(&val).map(|(doc_id, _)| doc_id)
-		} else {
-			IndexEntryValue::decode_trailer(&val)
-		};
-		if let Ok(Some(doc_id)) = fast_doc_id {
-			docs.insert(doc_id);
-			continue;
-		}
-		let entry = if spatial {
-			IndexEntryValue::decode_spatial(&val)?
-		} else {
-			IndexEntryValue::kv_decode_value(&val, ())?
-		};
-		match entry.doc_id {
-			Some(doc_id) => {
-				docs.insert(doc_id);
-			}
-			None => missing.push(entry.rid),
-		}
+		decode_entry_doc_id(&val, docs, missing, spatial, point_filter)?;
 	}
 	Ok(count)
+}
+
+/// Decode the doc-ID of one b-tree index entry value, `val`, borrowed from the
+/// scan that read it.
+///
+/// A doc-ID found in the value is inserted into `docs`. An entry whose value
+/// carries no doc-ID (see [`crate::idx::entry::IndexEntryValue`]) has its
+/// record id pushed onto `missing`, so the caller can resolve its doc-ID
+/// through the table's shared `!dj` mapping. Under a spatial `point_filter`,
+/// only an entry whose embedded point the filter matches is inserted, and an
+/// entry with no embedded doc-ID and point is an error.
+pub(crate) fn decode_entry_doc_id(
+	val: &[u8],
+	docs: &mut roaring::RoaringTreemap,
+	missing: &mut Vec<RecordId>,
+	spatial: bool,
+	point_filter: Option<&crate::exec::index::access_path::SpatialPointFilter>,
+) -> Result<()> {
+	use crate::key::KVValue;
+
+	if let Some(pf) = point_filter {
+		let (doc_id, point) = IndexEntryValue::decode_spatial_trailer(val)?;
+		let (Some(doc_id), Some((x, y))) = (doc_id, point) else {
+			anyhow::bail!(
+				"Spatial point filter applied to index entry without embedded doc-ID and point coordinates"
+			);
+		};
+		if pf.matches(x, y) {
+			docs.insert(doc_id);
+		}
+		return Ok(());
+	}
+	let fast_doc_id = if spatial {
+		IndexEntryValue::decode_spatial_trailer(val).map(|(doc_id, _)| doc_id)
+	} else {
+		IndexEntryValue::decode_trailer(val)
+	};
+	if let Ok(Some(doc_id)) = fast_doc_id {
+		docs.insert(doc_id);
+		return Ok(());
+	}
+	let entry = if spatial {
+		IndexEntryValue::decode_spatial(val)?
+	} else {
+		IndexEntryValue::kv_decode_value(val, ())?
+	};
+	match entry.doc_id {
+		Some(doc_id) => {
+			docs.insert(doc_id);
+		}
+		None => missing.push(entry.rid),
+	}
+	Ok(())
 }
 
 /// Iterator for equality lookups on non-unique (`Idx`) indexes.

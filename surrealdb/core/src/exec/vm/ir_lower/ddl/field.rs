@@ -70,7 +70,7 @@ fn inline_field_refusal(
 impl Ddl<'_, '_> {
 	/// The path the field name operand `slot` writes, and the slots of the operands that follow it
 	/// for the subscripts it leaves to be evaluated, in the order the path holds them. `None` for
-	/// an operand that is no written text.
+	/// an operand that is no written text or written text that does not parse as a path.
 	fn written_path(
 		&self,
 		slot: OperandSlot,
@@ -134,6 +134,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `DEFINE FIELD`.
+	#[inline(never)]
 	pub(super) fn define_field(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -266,6 +267,7 @@ impl Ddl<'_, '_> {
 			});
 		}
 		self.allow()?;
+		self.allow_written_table(table.as_str(), written_table)?;
 		let (ns, db, database) = self.selected_ids(StatementError::DbNotFound)?;
 		if let Some(refusal) = refused {
 			self.store(StoreInstr::RefuseField {
@@ -511,7 +513,7 @@ impl Ddl<'_, '_> {
 		field: &DefineField,
 	) -> Result<(), IrError> {
 		self.refuse_no_write()?;
-		if field.migrate.is_some() && self.written_field(field.name, field.what)?.is_none() {
+		if self.late_bound_migration(field.migrate.is_some(), field.name, field.what)? {
 			self.refuse_late_bound_migration();
 		}
 		let comment = self.comment(field.comment)?;
@@ -535,6 +537,7 @@ impl Ddl<'_, '_> {
 	/// `REMOVE FIELD`. A statement whose field path and table are written, and whose checks were
 	/// made, is lowered against the table and field as they were planned; any other resolves its
 	/// names when it runs and is removed by the host.
+	#[inline(never)]
 	pub(super) fn remove_field(
 		&mut self,
 		(name, table): (OperandSlot, OperandSlot),
@@ -570,6 +573,7 @@ impl Ddl<'_, '_> {
 		});
 		let was_inline = existing_field.as_ref().is_some_and(|f| f.inline);
 		self.guard()?;
+		self.allow_written_table(table_name.as_str(), written_table)?;
 		if lightweight_table {
 			self.store(StoreInstr::RefuseField {
 				refusal: FieldRefusal::Thrown(
@@ -714,6 +718,7 @@ impl Ddl<'_, '_> {
 	/// names, the `REFERENCE` it sets or keeps over a changed type, `INLINE`'s, then `FLEXIBLE`'s,
 	/// and the stored records against the record id the type names) before it is written. Any
 	/// other statement resolves its names when it runs and is altered by the host.
+	#[inline(never)]
 	pub(super) fn alter_field(
 		&mut self,
 		attrs: &AlterAttrs,
@@ -762,6 +767,7 @@ impl Ddl<'_, '_> {
 		let named = crate::exec::vm::schema_host::field_named_types(&altered);
 
 		self.guard()?;
+		self.allow_written_table(table_name.as_str(), written_table)?;
 		let (ns, db) = self.session_ids()?;
 		// A component of a named record id has no definition to alter.
 		if let Some(refusal) = key_refusal {
@@ -899,6 +905,14 @@ impl Ddl<'_, '_> {
 				},
 			});
 		}
+		if path.field_name().is_some() {
+			self.store(StoreInstr::FieldCheck {
+				check: FieldCheck::ComputedCycles {
+					field: stored,
+					table: table_def,
+				},
+			});
+		}
 		if let Some(key) = scanned {
 			let table_reg = self.load(tb)?;
 			self.store(StoreInstr::ValidateRecordKeys {
@@ -988,7 +1002,7 @@ impl Ddl<'_, '_> {
 		template: &AlterTemplate,
 	) -> Result<(), IrError> {
 		self.guard()?;
-		if field.migrate.is_some() && self.written_field(field.name, field.what)?.is_none() {
+		if self.late_bound_migration(field.migrate.is_some(), field.name, field.what)? {
 			self.refuse_late_bound_migration();
 		}
 		self.session_ids()?;
@@ -1118,6 +1132,22 @@ impl Ddl<'_, '_> {
 		});
 		self.answer_none()?;
 		self.bind(fresh)
+	}
+
+	/// Whether a statement that `migrates` names a field or table that is evaluated. A field name
+	/// written as text that does not parse is not one: resolving it raises its parse error.
+	fn late_bound_migration(
+		&self,
+		migrates: bool,
+		name: OperandSlot,
+		table: OperandSlot,
+	) -> Result<bool, IrError> {
+		if !migrates || self.written_field(name, table)?.is_some() {
+			return Ok(false);
+		}
+		let unparseable = matches!(self.literal(name)?, Some(Value::String(_)))
+			&& self.written_path(name)?.is_none();
+		Ok(!unparseable)
 	}
 
 	/// Refuses a migration whose field or table is evaluated: the checks a migration makes are

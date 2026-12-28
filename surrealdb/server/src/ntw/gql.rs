@@ -61,7 +61,11 @@ async fn post_handler(
 	// Execute the received gql query under the configured wall-clock query
 	// timeout (default off), reusing `--query-timeout` as the guard duration.
 	let request = QueryRequest::new(QuerySource::gql(gql), &session).with_variables(Some(vars));
-	match with_query_timeout(db.query_timeout(), db.run(request)).await {
+	let run = async {
+		let res = db.run_collected(request).await?;
+		Ok(res.into_iter().map(|(r, _)| r).collect::<Vec<_>>())
+	};
+	match with_query_timeout(db.query_timeout(), run).await {
 		Ok(res) => match output.as_deref() {
 			// Simple serialization
 			None | Some(Accept::ApplicationJson) => {

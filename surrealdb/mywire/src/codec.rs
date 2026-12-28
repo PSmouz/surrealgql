@@ -227,19 +227,37 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
 /// Async writer for MySQL wire packets.
 pub struct PacketWriter<W> {
 	writer: W,
+	/// The packets held back while a statement's answer is being read before it is sent.
+	held: Option<Vec<(u8, Vec<u8>)>>,
 }
 
 impl<W: AsyncWrite + Unpin> PacketWriter<W> {
 	pub fn new(writer: W) -> Self {
 		Self {
 			writer,
+			held: None,
 		}
+	}
+
+	/// Holds every packet written from here on, in order, until [`Self::take_held`]; nothing
+	/// reaches the client meanwhile.
+	pub fn hold(&mut self) {
+		self.held = Some(Vec::new());
+	}
+
+	/// Ends [`Self::hold`] and returns the packets it held, each with its sequence id.
+	pub fn take_held(&mut self) -> Vec<(u8, Vec<u8>)> {
+		self.held.take().unwrap_or_default()
 	}
 
 	/// Write a MySQL packet with the given sequence ID and payload.
 	/// If the payload exceeds MAX_PACKET_SIZE (16,777,215 bytes), it is automatically
 	/// fragmented across multiple packets as mandated by the MySQL protocol.
 	pub async fn write_packet(&mut self, mut seq: u8, payload: &[u8]) -> Result<()> {
+		if let Some(held) = &mut self.held {
+			held.push((seq, payload.to_vec()));
+			return Ok(());
+		}
 		if payload.len() < MAX_PACKET_SIZE {
 			let len = payload.len();
 			let header =

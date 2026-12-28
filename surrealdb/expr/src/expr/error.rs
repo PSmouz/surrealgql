@@ -152,6 +152,11 @@ pub enum Error {
 	#[error("Failed to compute: \"{0}\", as the operation results in a negative value.")]
 	ArithmeticNegativeOverflow(String),
 
+	/// Represents an integer or decimal operation that divides by zero, as a zero raised to a
+	/// negative power does
+	#[error("Failed to compute: \"{0}\", as the operation is a division by zero.")]
+	DivisionByZero(String),
+
 	#[error("The string could not be parsed into a bytesize")]
 	InvalidBytesize,
 
@@ -200,6 +205,11 @@ impl LeafError for Error {
 			| Error::TryNeg(_)
 			| Error::TryExtend(_) => TypesError::validation(message, None),
 			Error::TryFrom(..) => TypesError::validation(message, None),
+			// The operands the caller gave, not the engine, made the operation fail:
+			// a result the value's type cannot hold, or a division by zero.
+			Error::ArithmeticOverflow(_)
+			| Error::ArithmeticNegativeOverflow(_)
+			| Error::DivisionByZero(_) => TypesError::validation(message, None),
 
 			// Serialization
 			Error::Serialization(..) => {
@@ -237,8 +247,6 @@ impl LeafError for Error {
 			| Error::UnsupportedDestructure {
 				..
 			}
-			| Error::ArithmeticOverflow(_)
-			| Error::ArithmeticNegativeOverflow(_)
 			| Error::InvalidBytesize => internal_todo(message),
 		}
 	}

@@ -114,6 +114,8 @@ pub(in crate::exec::vm) struct Counts {
 	/// Merges of morsels' groups divided into partitions, and the partitions they ran.
 	pub(in crate::exec::vm) partitioned: usize,
 	pub(in crate::exec::vm) partitions: usize,
+	/// Merges of morsels' groups folded into partitions an earlier merge held.
+	pub(in crate::exec::vm) held_merges: usize,
 	/// The most row ends any one morsel returned, a maximum and not a sum.
 	pub(in crate::exec::vm) most_ends: usize,
 	/// Grants of the fan-out lease the query's memory refused.
@@ -458,6 +460,11 @@ pub(super) fn note_partitioned(ctx: &ExecutionContext, partitions: usize) {
 		counts.partitioned += 1;
 		counts.partitions += partitions;
 	});
+}
+
+/// A merge of morsels' groups folded them into partitions an earlier merge held.
+pub(super) fn note_held_merge(ctx: &ExecutionContext) {
+	bump(ctx, |counts| counts.held_merges += 1);
 }
 
 /// A morsel returned `ends` row ends.

@@ -279,10 +279,13 @@ pub enum Expr {
 		args: Vec<Expr>,
 		/// True if `DISTINCT` modifier was used.
 		distinct: bool,
+		/// The `ORDER BY` inside the parentheses of an aggregate call, which orders the rows the
+		/// aggregate reads. Empty when the call has none.
+		order_by: Vec<OrderByItem>,
 		/// Optional `FILTER (WHERE ...)` clause for aggregate functions.
 		filter: Option<Box<Expr>>,
 		/// Optional `OVER (...)` window specification.
-		over: Option<WindowSpec>,
+		over: Option<Box<WindowSpec>>,
 		/// Source span.
 		span: Span,
 	},
@@ -408,6 +411,16 @@ pub enum Expr {
 		expr: Box<Expr>,
 		/// Collation name.
 		collation: QualifiedName,
+		/// Source span.
+		span: Span,
+	},
+
+	/// `expr AT TIME ZONE zone` expression.
+	AtTimeZone {
+		/// Timestamp, timestamptz, or date expression.
+		expr: Box<Expr>,
+		/// Target time zone expression.
+		zone: Box<Expr>,
 		/// Source span.
 		span: Span,
 	},
@@ -649,6 +662,10 @@ impl Expr {
 			Self::Collate {
 				span,
 				..
+			}
+			| Self::AtTimeZone {
+				span,
+				..
 			} => *span,
 			Self::ArrayConstructor {
 				span,
@@ -760,6 +777,7 @@ impl Expr {
 			Self::FunctionCall {
 				name,
 				args,
+				order_by,
 				filter,
 				over,
 				span,
@@ -769,6 +787,10 @@ impl Expr {
 				name.span = zero;
 				for arg in args {
 					arg.normalize_spans();
+				}
+				for item in order_by {
+					item.expr.normalize_spans();
+					item.span = zero;
 				}
 				if let Some(f) = filter {
 					f.normalize_spans();
@@ -885,6 +907,15 @@ impl Expr {
 				*span = zero;
 				collation.span = zero;
 				expr.normalize_spans();
+			}
+			Self::AtTimeZone {
+				expr,
+				zone,
+				span,
+			} => {
+				*span = zero;
+				expr.normalize_spans();
+				zone.normalize_spans();
 			}
 			Self::ArrayConstructor {
 				elements,
@@ -1017,6 +1048,226 @@ impl Expr {
 				expr.normalize_spans();
 				subquery.normalize_spans();
 			}
+		}
+	}
+
+	/// Recursively rename references to column `old` to `new` inside a single-table expression
+	/// such as a `CHECK` constraint or generated column definition.
+	pub fn rename_column(&mut self, table: &str, old: &str, new: &str) {
+		match self {
+			Self::Literal {
+				..
+			}
+			| Self::Param {
+				..
+			} => {}
+			Self::ColumnRef(col) => match col.fields.as_mut_slice() {
+				[c] if c == old => new.clone_into(c),
+				[t, c] if t == table && c == old => new.clone_into(c),
+				_ => {}
+			},
+			Self::UnaryOp {
+				expr,
+				..
+			}
+			| Self::TypeCast {
+				expr,
+				..
+			}
+			| Self::IsNull {
+				expr,
+				..
+			}
+			| Self::IsTrue {
+				expr,
+				..
+			}
+			| Self::IsFalse {
+				expr,
+				..
+			}
+			| Self::IsUnknown {
+				expr,
+				..
+			}
+			| Self::Collate {
+				expr,
+				..
+			}
+			| Self::Grouping {
+				expr,
+				..
+			}
+			| Self::FieldSelect {
+				expr,
+				..
+			}
+			| Self::IsBound {
+				expr,
+				..
+			}
+			| Self::InSubquery {
+				expr,
+				..
+			}
+			| Self::Quantified {
+				expr,
+				..
+			} => expr.rename_column(table, old, new),
+			Self::BinaryOp {
+				left,
+				right,
+				..
+			}
+			| Self::IsDistinctFrom {
+				left,
+				right,
+				..
+			} => {
+				left.rename_column(table, old, new);
+				right.rename_column(table, old, new);
+			}
+			Self::FunctionCall {
+				args,
+				order_by,
+				filter,
+				..
+			} => {
+				for arg in args {
+					arg.rename_column(table, old, new);
+				}
+				for item in order_by {
+					item.expr.rename_column(table, old, new);
+				}
+				if let Some(f) = filter {
+					f.rename_column(table, old, new);
+				}
+			}
+			Self::Subscript {
+				expr,
+				index,
+				..
+			} => {
+				expr.rename_column(table, old, new);
+				index.rename_column(table, old, new);
+			}
+			Self::Slice {
+				expr,
+				lower,
+				upper,
+				..
+			} => {
+				expr.rename_column(table, old, new);
+				if let Some(l) = lower {
+					l.rename_column(table, old, new);
+				}
+				if let Some(u) = upper {
+					u.rename_column(table, old, new);
+				}
+			}
+			Self::Between {
+				expr,
+				low,
+				high,
+				..
+			} => {
+				expr.rename_column(table, old, new);
+				low.rename_column(table, old, new);
+				high.rename_column(table, old, new);
+			}
+			Self::InList {
+				expr,
+				list,
+				..
+			} => {
+				expr.rename_column(table, old, new);
+				for item in list {
+					item.rename_column(table, old, new);
+				}
+			}
+			Self::Case {
+				operand,
+				branches,
+				else_expr,
+				..
+			} => {
+				if let Some(op) = operand {
+					op.rename_column(table, old, new);
+				}
+				for branch in branches {
+					branch.when.rename_column(table, old, new);
+					branch.then.rename_column(table, old, new);
+				}
+				if let Some(el) = else_expr {
+					el.rename_column(table, old, new);
+				}
+			}
+			Self::AtTimeZone {
+				expr,
+				zone,
+				..
+			} => {
+				expr.rename_column(table, old, new);
+				zone.rename_column(table, old, new);
+			}
+			Self::ArrayConstructor {
+				elements,
+				..
+			}
+			| Self::JsonArray {
+				elements,
+				..
+			} => {
+				for elem in elements {
+					elem.rename_column(table, old, new);
+				}
+			}
+			Self::Row {
+				fields,
+				..
+			} => {
+				for field in fields {
+					field.rename_column(table, old, new);
+				}
+			}
+			Self::JsonObject {
+				fields,
+				..
+			} => {
+				for (k, v) in fields {
+					k.rename_column(table, old, new);
+					v.rename_column(table, old, new);
+				}
+			}
+			Self::JsonExists {
+				context,
+				..
+			}
+			| Self::JsonValue {
+				context,
+				..
+			}
+			| Self::JsonQuery {
+				context,
+				..
+			} => context.rename_column(table, old, new),
+			Self::QuantifiedArray {
+				expr,
+				array,
+				..
+			} => {
+				expr.rename_column(table, old, new);
+				array.rename_column(table, old, new);
+			}
+			Self::Subquery {
+				..
+			}
+			| Self::Exists {
+				..
+			}
+			| Self::ArraySubquery {
+				..
+			} => {}
 		}
 	}
 }

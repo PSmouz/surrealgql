@@ -12,7 +12,7 @@ use super::ser::Serializer;
 use crate::error::Error;
 use crate::number::Number;
 use crate::value::Value;
-use crate::{Array, Object};
+use crate::{Array, Object, Set};
 
 impl serde::de::Error for Error {
 	fn custom<T>(msg: T) -> Self
@@ -116,19 +116,34 @@ macro_rules! deserialize_number {
 	};
 }
 
-fn visit_array<'de, V>(array: Array, visitor: V) -> Result<V::Value, Error>
+fn visit_seq_iter<'de, I, V>(iter: I, expected: &'static str, visitor: V) -> Result<V::Value, Error>
 where
+	I: ExactSizeIterator<Item = Value>,
 	V: Visitor<'de>,
 {
-	let len = array.len();
-	let mut deserializer = SeqDeserializer::new(array);
+	let len = iter.len();
+	let mut deserializer = SeqDeserializer::new(iter);
 	let seq = visitor.visit_seq(&mut deserializer)?;
 	let remaining = deserializer.iter.len();
 	if remaining == 0 {
 		Ok(seq)
 	} else {
-		Err(serde::de::Error::invalid_length(len, &"fewer elements in array"))
+		Err(serde::de::Error::invalid_length(len, &expected))
 	}
+}
+
+fn visit_array<'de, V>(array: Array, visitor: V) -> Result<V::Value, Error>
+where
+	V: Visitor<'de>,
+{
+	visit_seq_iter(array.into_iter(), "fewer elements in array", visitor)
+}
+
+fn visit_set<'de, V>(set: Set, visitor: V) -> Result<V::Value, Error>
+where
+	V: Visitor<'de>,
+{
+	visit_seq_iter(set.into_iter(), "fewer elements in set", visitor)
 }
 
 impl<'de> serde::Deserializer<'de> for Object {
@@ -208,6 +223,7 @@ impl<'de> serde::Deserializer<'de> for Value {
 			Value::Number(n) => deserialize_number(&n, visitor, Fraction::Exact),
 			Value::String(v) => visitor.visit_string(v),
 			Value::Array(v) => visit_array(v, visitor),
+			Value::Set(v) => visit_set(v, visitor),
 			Value::Object(v) => v.deserialize_any(visitor),
 			Value::None => visitor.visit_none(),
 			Value::Bytes(bytes) => visitor.visit_bytes(&bytes),
@@ -252,8 +268,7 @@ impl<'de> serde::Deserializer<'de> for Value {
 			| Value::Table(_)
 			| Value::File(_)
 			| Value::Range(_)
-			| Value::Regex(_)
-			| Value::Set(_) => Err(self.invalid_type(&visitor)),
+			| Value::Regex(_) => Err(self.invalid_type(&visitor)),
 		}
 	}
 
@@ -453,10 +468,29 @@ impl<'de> serde::Deserializer<'de> for Value {
 	where
 		V: Visitor<'de>,
 	{
-		if let Value::Array(v) = self {
-			visit_array(v, visitor)
-		} else {
-			Err(self.invalid_type(&visitor))
+		match self {
+			Value::Array(v) => visit_array(v, visitor),
+			Value::Set(v) => visit_set(v, visitor),
+			Value::None
+			| Value::Null
+			| Value::Bool(_)
+			| Value::Number(_)
+			| Value::String(_)
+			| Value::Bytes(_)
+			| Value::Duration(_)
+			| Value::Datetime(_)
+			| Value::Date(_)
+			| Value::Time(_)
+			| Value::Timestamp(_)
+			| Value::Interval(_)
+			| Value::Uuid(_)
+			| Value::Geometry(_)
+			| Value::Table(_)
+			| Value::RecordId(_)
+			| Value::File(_)
+			| Value::Range(_)
+			| Value::Regex(_)
+			| Value::Object(_) => Err(self.invalid_type(&visitor)),
 		}
 	}
 
@@ -501,6 +535,7 @@ impl<'de> serde::Deserializer<'de> for Value {
 	{
 		match self {
 			Value::Array(v) => visit_array(v, visitor),
+			Value::Set(v) => visit_set(v, visitor),
 			Value::Object(v) => v.deserialize_any(visitor),
 			Value::RecordId(record_id) if name == "RecordId" => {
 				let mut object = Object::new();
@@ -533,8 +568,7 @@ impl<'de> serde::Deserializer<'de> for Value {
 			| Value::RecordId(_)
 			| Value::File(_)
 			| Value::Range(_)
-			| Value::Regex(_)
-			| Value::Set(_) => Err(self.invalid_type(&visitor)),
+			| Value::Regex(_) => Err(self.invalid_type(&visitor)),
 		}
 	}
 
@@ -621,6 +655,7 @@ impl<'de> VariantAccess<'de> for VariantDeserializer {
 					visit_array(v, visitor)
 				}
 			}
+			Some(Value::Set(v)) => visit_set(v, visitor),
 			Some(other) => {
 				Err(serde::de::Error::invalid_type(other.unexpected(), &"tuple variant"))
 			}
@@ -646,19 +681,22 @@ impl<'de> VariantAccess<'de> for VariantDeserializer {
 	}
 }
 
-struct SeqDeserializer {
-	iter: <Array as IntoIterator>::IntoIter,
+struct SeqDeserializer<I> {
+	iter: I,
 }
 
-impl SeqDeserializer {
-	fn new(vec: Array) -> Self {
+impl<I> SeqDeserializer<I> {
+	fn new(iter: I) -> Self {
 		SeqDeserializer {
-			iter: vec.into_iter(),
+			iter,
 		}
 	}
 }
 
-impl<'de> SeqAccess<'de> for SeqDeserializer {
+impl<'de, I> SeqAccess<'de> for SeqDeserializer<I>
+where
+	I: Iterator<Item = Value>,
+{
 	type Error = Error;
 
 	fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Error>

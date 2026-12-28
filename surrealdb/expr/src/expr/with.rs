@@ -2,9 +2,13 @@ use common::fmt::{EscapeKwFreeIdent, Fmt};
 use surrealdb_types::{SqlFormat, ToSql, write_sql};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum With {
 	NoIndex,
-	Index(Vec<String>),
+	Index(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
+		Vec<String>,
+	),
 }
 
 impl ToSql for With {

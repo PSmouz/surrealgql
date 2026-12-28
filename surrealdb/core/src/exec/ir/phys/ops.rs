@@ -594,17 +594,16 @@ pub(crate) enum MaterializeImage {
 // ---------------------------------------------------------------------------------------------
 
 /// What a read of rows keeps of the source it was chosen for, so the source can be stated again:
-/// the schema the catalog declares for the rows and the `WITH` hint.
-///
-/// `FOR UPDATE` is not among them: a locked read of one record is [`PhysOp::RecordScan`]'s own
-/// `for_update`, a locked read of a value is [`ValuesRead::Locked`], and a locked read of a whole
-/// table is a refusal, so no other read holds one.
+/// the schema the catalog declares for the rows, the `WITH` hint, and whether a table or index
+/// scan locks its surviving rows for update.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ReadClauses {
 	/// What the catalog declares for the rows; `None` reads as an open schema.
 	pub(crate) schema: Option<std::sync::Arc<crate::expr::logical::Schema>>,
 	/// The `WITH INDEX` or `WITH NOINDEX` hint, which constrains the access path and not the rows.
 	pub(crate) with: Option<With>,
+	/// Whether surviving rows yielded by this scan are locked for update (`FOR UPDATE`).
+	pub(crate) for_update: bool,
 }
 
 /// The attributes of a table scan.
@@ -679,6 +678,9 @@ pub(crate) struct IndexScanAttrs {
 	pub(crate) rechecked: bool,
 	/// The top-level fields read from each record; `None` reads whole records.
 	pub(crate) decode: Option<DecodeFields>,
+	/// What the scan judges of a listed record's stored bytes before decoding it
+	/// (`prefilter::run`); `None` judges nothing.
+	pub(crate) prefilter: Option<PreDecodeShape>,
 }
 
 impl IndexScanAttrs {
@@ -766,6 +768,9 @@ pub(crate) enum BitmapShape {
 		index: IndexRef,
 		query: String,
 		operator: MatchesOperator,
+		/// The index's column, which a probe of the branch reads
+		/// ([`super::index_answer::answers_search`]).
+		column: Option<crate::expr::Idiom>,
 	},
 	Graph {
 		source: RecordId,
@@ -791,6 +796,11 @@ pub(crate) struct BitmapAttrs {
 	/// overflows: a pipeline whose block ends in a `phys.yield` of the rows of the index union the
 	/// bitmap plan stands in for.
 	pub(crate) fallback: bool,
+	/// Where a bounded sort above orders first by a sum of the scores of clauses the root's `AND`
+	/// answers, the top-k key and the sum: the read scores each batch of the intersection's doc
+	/// ids under every summed clause and passes over those whose sum cannot beat the sort's
+	/// threshold before their records are read.
+	pub(crate) topk: Option<(TopKKey, ScoreSum)>,
 }
 
 /// Where an index lookup's key comes from.
@@ -805,12 +815,12 @@ pub(crate) enum LookupKeyShape {
 	Operand,
 }
 
-/// The attributes of an index lookup.
+/// The attributes of an index lookup (or direct primary-key `id` lookup when `index` is `None`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct IndexLookupAttrs {
 	pub(crate) table: TableName,
 	pub(crate) read: ReadClauses,
-	pub(crate) index: IndexRef,
+	pub(crate) index: Option<IndexRef>,
 	pub(crate) field: Strand,
 	pub(crate) key: LookupKeyShape,
 }
@@ -831,6 +841,24 @@ pub(crate) struct FullTextScanAttrs {
 	/// row the sort keeps is passed over before its record is read. The key is the score the
 	/// scan computes for the hit, so its path is empty.
 	pub(crate) topk: Option<TopKKey>,
+	/// Whether a read at the current version builds the rows from the record ids its hits name,
+	/// reading no record: nothing above the scan reads more of a row than its `id`
+	/// ([`super::knn_ids`]).
+	pub(crate) ids_only: bool,
+	/// Whether, at the current version, every row the scan hands on reaches the sorts above it and
+	/// the loop that reads it, none dropped between them ([`super::knn_ids`]): a sort keeping the
+	/// best `k` scores of the scan's clause then keeps no hit below the `k`-th best of them all.
+	pub(crate) reaches_sort: bool,
+	/// A B-tree index that lists the table's records in the order a bounded sort above asks for,
+	/// read along `order_backward`: where the query matches many records, the scan reads its hits
+	/// in that index's order rather than in doc-id order, and stops once the sort can take no more
+	/// of them ([`Self::order_key`]).
+	pub(crate) order_index: Option<IndexRef>,
+	/// Whether [`Self::order_index`] is read backward.
+	pub(crate) order_backward: bool,
+	/// The first key of the bounded sort [`Self::order_index`] orders by, whose threshold ends a
+	/// read in the index's order.
+	pub(crate) order_key: Option<TopKKey>,
 }
 
 /// One bound of a key-range access.
@@ -1050,6 +1078,26 @@ pub(crate) enum CountShape {
 	},
 }
 
+impl CountShape {
+	/// Whether any B-tree walk in this count carries a runtime query parameter whose resolution
+	/// may fall back to the ordinary plan.
+	pub(crate) fn has_param(&self) -> bool {
+		match self {
+			CountShape::All {
+				..
+			} => false,
+			CountShape::Indexed {
+				btree: Some(walks),
+				..
+			} => walks.iter().any(|(_, access)| access.has_param()),
+			CountShape::Indexed {
+				btree: None,
+				..
+			} => false,
+		}
+	}
+}
+
 /// The attributes of a count.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CountAttrs {
@@ -1146,6 +1194,10 @@ pub(crate) struct LayerAttrs {
 	/// `FieldFrame(Computed)` region per field the shape derives follows the frame regions of the
 	/// columns.
 	pub(crate) judged: Option<ComputedReadsShape>,
+	/// For a pure key-part layer (`ProjectAttrs::key_positions`), the component position of each
+	/// `FieldShape::Single` column in order; `None` otherwise. When `Some`, the op owns no
+	/// regions.
+	pub(crate) key_positions: Option<Box<[u32]>>,
 }
 
 /// The attributes of an aggregation.
@@ -1308,6 +1360,150 @@ pub(crate) enum WriteSubjectsShape {
 pub(crate) struct PhysWriteAttrs {
 	pub(crate) write: WriteAttrs,
 	pub(crate) subjects: WriteSubjectsShape,
+}
+
+impl PhysOp {
+	/// The [`ReadClauses`] carried by a storage scan op, or `None` for any other op.
+	pub(crate) fn read_clauses(&self) -> Option<&ReadClauses> {
+		match self {
+			Self::TableScan(attrs) => Some(&attrs.read),
+			Self::RecordScan(attrs) => Some(&attrs.read),
+			Self::IndexScan(attrs) => Some(&attrs.read),
+			Self::IndexUnion(attrs) => Some(&attrs.read),
+			Self::Bitmap(attrs) => Some(&attrs.read),
+			Self::IndexLookup(attrs) => Some(&attrs.read),
+			Self::FullTextScan(attrs) => Some(&attrs.read),
+			Self::KeyRangeScan(attrs) => Some(&attrs.read),
+			Self::KnnScan(attrs) => Some(&attrs.read),
+			Self::KnnTopK(_)
+			| Self::Count(_)
+			| Self::Vacant {
+				..
+			}
+			| Self::Enforced {
+				..
+			}
+			| Self::Values {
+				..
+			}
+			| Self::Subquery
+			| Self::Probe {
+				..
+			}
+			| Self::Union
+			| Self::Join(_)
+			| Self::Distinct {
+				..
+			}
+			| Self::PermissionFilter(_)
+			| Self::Layer(_)
+			| Self::Filter
+			| Self::Fetch
+			| Self::Split {
+				..
+			}
+			| Self::Sort(_)
+			| Self::Window(_)
+			| Self::Aggregate(_)
+			| Self::Limit {
+				..
+			}
+			| Self::Project(_)
+			| Self::Timeout
+			| Self::VersionScope
+			| Self::Only
+			| Self::Explain {
+				..
+			}
+			| Self::Eval
+			| Self::Request {
+				..
+			}
+			| Self::Txn {
+				..
+			}
+			| Self::Stmt {
+				..
+			}
+			| Self::Statement {
+				..
+			}
+			| Self::Match {
+				..
+			}
+			| Self::MatchStep(_)
+			| Self::DdlGuard {
+				..
+			}
+			| Self::Define(_)
+			| Self::Remove(_)
+			| Self::Alter(_)
+			| Self::Rebuild(_)
+			| Self::Info {
+				..
+			}
+			| Self::Use {
+				..
+			}
+			| Self::Option {
+				..
+			}
+			| Self::Access(_)
+			| Self::Kill
+			| Self::Live(_)
+			| Self::Subscriber(_)
+			| Self::Show(_)
+			| Self::Write(_)
+			| Self::WriteStage {
+				..
+			}
+			| Self::Events(_)
+			| Self::Assign(_)
+			| Self::Unset {
+				..
+			}
+			| Self::Content {
+				..
+			}
+			| Self::Block
+			| Self::Let(_)
+			| Self::Sleep
+			| Self::If {
+				..
+			}
+			| Self::Loop {
+				..
+			}
+			| Self::Pipeline(_)
+			| Self::Choose(_)
+			| Self::Prefetch(_)
+			| Self::Materialize {
+				..
+			}
+			| Self::LoadUnit(_)
+			| Self::Yield
+			| Self::Return
+			| Self::Break
+			| Self::Next => None,
+		}
+	}
+
+	/// Whether this op is a non-point-lookup storage scan whose surviving rows must be locked
+	/// for update by the pipeline host.
+	pub(crate) fn is_for_update_scan(&self) -> bool {
+		!matches!(self, Self::RecordScan(_)) && self.read_clauses().is_some_and(|r| r.for_update)
+	}
+
+	/// Whether this op performs a `FOR UPDATE` locked read (point lookup, locked value, or scan).
+	pub(crate) fn is_for_update_read(&self) -> bool {
+		matches!(self, Self::RecordScan(attrs) if attrs.for_update)
+			|| matches!(
+				self,
+				Self::Values {
+					read: ValuesRead::Locked
+				}
+			) || self.read_clauses().is_some_and(|r| r.for_update)
+	}
 }
 
 // The op storage of a container is dense: no payload widens the op past this bound.

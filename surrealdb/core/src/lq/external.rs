@@ -592,7 +592,7 @@ mod tests {
 
 	/// A read snapshot of the datastore as it stands.
 	async fn snapshot(ds: &Datastore) -> SnapshotReader {
-		Arc::new(ds.transaction(Read).await.unwrap())
+		ds.transaction(Read).await.unwrap()
 	}
 
 	/// The subscriptions on `doc`, as listed from storage.
@@ -813,7 +813,7 @@ mod tests {
 					.await
 					.unwrap()
 					.len();
-				let at: SnapshotReader = Arc::new(txn);
+				let at: SnapshotReader = txn;
 				let subscriptions = ds.node_subscriptions(ds.id(), &at).await.unwrap().len();
 				at.cancel().await.unwrap();
 				Counts {

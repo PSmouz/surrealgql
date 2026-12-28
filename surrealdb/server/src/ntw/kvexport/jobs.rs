@@ -8,6 +8,7 @@
 //! so no outcome leaves a snapshot held.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -21,7 +22,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::object::{
-	Export, Failure, Progress, Retry, Secrets, Sink, Written, chunk_key, manifest_key,
+	Compression, Export, Failure, Progress, Retry, Secrets, Sink, Written, chunk_key, lock_key,
+	manifest_key,
 };
 use super::{MAX_CHUNKS, MAX_MANIFEST_BYTES, RETAIN_FOR, RETAINED};
 
@@ -42,6 +44,8 @@ pub(super) struct Plan {
 	pub(super) datastore: Arc<Datastore>,
 	/// Where the objects go.
 	pub(super) sink: Arc<dyn Sink>,
+	/// How the chunk objects are compressed, which sets the manifest's format.
+	pub(super) compression: Compression,
 	/// The destination, redacted, as the status shows it.
 	pub(super) destination: String,
 	/// What no message may repeat.
@@ -533,12 +537,15 @@ async fn execute(job: &Job, plan: &Plan) -> Outcome {
 		id: &job.spec.id,
 		chunk_bytes: job.spec.chunk_bytes,
 		sink: plan.sink.as_ref(),
+		compression: plan.compression,
 		retry: plan.retry,
 		max_chunks: MAX_CHUNKS,
 		max_manifest_bytes: MAX_MANIFEST_BYTES,
 		stop: &stop,
 		#[cfg(test)]
 		fail_read_after_pieces: None,
+		#[cfg(test)]
+		compress_hook: None,
 	};
 	let record = |progress: Progress| job.record(progress);
 	let mut work = Box::pin(export.run(&tx, &written, &record));
@@ -592,16 +599,23 @@ async fn execute(job: &Job, plan: &Plan) -> Outcome {
 	// The snapshot is released here, whether or not the source confirmed the
 	// close, rather than after the removal.
 	drop(tx);
-	// A finished export keeps what it wrote. A manifest that already exists
-	// belongs to another export: this one wrote nothing, and removes nothing.
-	// Every other end, a stopped export whose work went on to finish included,
-	// removes what it may have written.
-	let keeps = matches!(
-		ended,
-		Ended::Ran(Ok(_) | Err(Failure::Exists)) | Ended::Stopped(_, Some(Err(Failure::Exists)))
-	);
-	if !keeps {
-		remove_written(job, plan, &written, wound_down_by).await;
+	// A finished export releases its id and keeps what it wrote. One refused
+	// because another export holds its id wrote nothing, and the lock it found is
+	// that export's, so it leaves the destination as it found it: its own create
+	// never committed, or the lock would hold its token. Every other end, a
+	// stopped export whose work went on to finish included, removes what it may
+	// have written, and its lock once that is gone. A stopped export whose work was
+	// dropped after it had begun to write chunks or the manifest may still have a
+	// write in flight that completes later, so it keeps its lock: the id stays
+	// fenced, and no other export can start under it and be mixed with that write.
+	let dropped = matches!(ended, Ended::Stopped(_, None));
+	let in_flight = dropped && (written.chunks() > 0 || written.has_manifest());
+	match &ended {
+		Ended::Ran(Ok(_)) => release(job, plan, wound_down_by).await,
+		Ended::Ran(Err(Failure::Taken)) | Ended::Stopped(_, Some(Err(Failure::Taken))) => {}
+		Ended::Ran(Err(_)) | Ended::Stopped(..) => {
+			remove_written(job, plan, &written, wound_down_by, in_flight, dropped).await
+		}
 	}
 	match ended {
 		Ended::Ran(Ok(manifest_key)) => Outcome::Finished(manifest_key),
@@ -619,7 +633,23 @@ async fn execute(job: &Job, plan: &Plan) -> Outcome {
 /// left naming chunks that are gone. If it cannot be removed, nothing else is:
 /// the export may be whole, and its chunks stay beside it. Otherwise the chunks
 /// are removed from the last [`REMOVALS`] at a time.
-async fn remove_written(job: &Job, plan: &Plan, written: &Written, wound_down_by: Instant) {
+///
+/// The lock goes last, and only once everything else is gone: while any object
+/// of the export may remain, the lock keeps every other export off its id, so
+/// none writes over what is left, nor removes it. With `keep_lock`, the lock is
+/// kept even then, because a write of the export may still be in flight and
+/// complete after the removal. `dropped` says the work was dropped rather than
+/// ended, so a create of the lock it was awaiting may still commit after the
+/// removal has found no lock; that is logged, since nothing is left to remove
+/// such a lock.
+async fn remove_written(
+	job: &Job,
+	plan: &Plan,
+	written: &Written,
+	wound_down_by: Instant,
+	keep_lock: bool,
+	dropped: bool,
+) {
 	let removal = async {
 		if written.has_manifest() {
 			let manifest = manifest_key(&job.spec.id);
@@ -633,10 +663,13 @@ async fn remove_written(job: &Job, plan: &Plan, written: &Written, wound_down_by
 				return;
 			}
 		}
+		let kept = AtomicBool::new(false);
+		let kept = &kept;
 		futures::stream::iter((0..written.chunks()).rev())
 			.for_each_concurrent(REMOVALS, |index| async move {
 				let key = chunk_key(&job.spec.id, index);
 				if plan.sink.delete(&key).await.is_err() {
+					kept.store(true, Ordering::Relaxed);
 					// What the destination said is not logged: it can echo a credential.
 					warn!(
 						export_id = job.spec.id,
@@ -646,9 +679,85 @@ async fn remove_written(job: &Job, plan: &Plan, written: &Written, wound_down_by
 				}
 			})
 			.await;
+		let Some(token) = written.token() else {
+			return;
+		};
+		if kept.load(Ordering::Relaxed) {
+			warn!(
+				export_id = job.spec.id,
+				"kvexport kept the lock on its id, since a chunk it wrote remains"
+			);
+			return;
+		}
+		if keep_lock {
+			warn!(
+				export_id = job.spec.id,
+				"kvexport kept the lock on its id, since a write it gave up on may still complete"
+			);
+			return;
+		}
+		let lock = lock_key(&job.spec.id);
+		// The lock is not known to be held when a create failed with no answer,
+		// when a stop abandoned the read after a refused create, or when the work
+		// was dropped because it would not stop. The lock may then be this
+		// export's or another's, and it is this export's only if it holds its
+		// token. A create the work awaited has answered by now, so only a create
+		// still in flight when the work was dropped can commit after this read.
+		if !written.has_lock() {
+			match plan.sink.read(&lock).await {
+				Ok(Some(found)) if found == *token => {}
+				Ok(None) if dropped => {
+					warn!(
+						export_id = job.spec.id,
+						key = lock.as_str(),
+						"kvexport found no lock on its id, but the create it gave up on may still add one"
+					);
+					return;
+				}
+				Ok(_) => return,
+				Err(_) => {
+					// What the destination said is not logged: it can echo a credential.
+					warn!(
+						export_id = job.spec.id,
+						key = lock.as_str(),
+						"kvexport could not read the lock it may have created"
+					);
+					return;
+				}
+			}
+		}
+		if plan.sink.delete(&lock).await.is_err() {
+			// What the destination said is not logged: it can echo a credential.
+			warn!(
+				export_id = job.spec.id,
+				key = lock.as_str(),
+				"kvexport could not remove the lock on its id"
+			);
+		}
 	};
 	if timeout_at(wound_down_by, removal).await.is_err() {
 		warn!(export_id = job.spec.id, "kvexport stopped removing the objects it wrote");
+	}
+}
+
+/// Releases the lock of a finished export by `by`, on a best effort: the
+/// export is whole either way, and a lock left behind only keeps its id, which
+/// the manifest already does.
+async fn release(job: &Job, plan: &Plan, by: Instant) {
+	let lock = lock_key(&job.spec.id);
+	match timeout_at(by, plan.sink.delete(&lock)).await {
+		Ok(Ok(())) => {}
+		Ok(Err(_)) => {
+			// What the destination said is not logged: it can echo a credential.
+			warn!(
+				export_id = job.spec.id,
+				key = lock.as_str(),
+				"kvexport could not release the lock on its id"
+			);
+		}
+		Err(_) => {
+			warn!(export_id = job.spec.id, "kvexport stopped releasing the lock on its id");
+		}
 	}
 }
 

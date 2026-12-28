@@ -1677,6 +1677,9 @@ fn explained_group(
 ///
 /// `topk_sort` is the sort the pipeline being opened feeds, which a scan's top-k key reads the
 /// threshold of.
+///
+/// This is the dispatch: the leaf source and the breaker are lowered by functions of their own,
+/// so a statement compiles only the kind of source it opens.
 fn open_source(
 	em: &mut Emitter,
 	cx: &mut LowerCx<'_>,
@@ -1697,106 +1700,7 @@ fn open_source(
 		return nested::open_union(em, cx, ir, facts, reads, input, topk_sort);
 	}
 	if is_source(tag) {
-		let mut needs = Needs::none();
-		let leaf = lower_source_under(em, cx, ir, input, topk_sort, &mut needs)?;
-		reads.needs = reads.needs.merged(&needs);
-		// A sort that cuts the scan by the second, or that a full-text scan or an index union of
-		// full-text branches passes hits over by the score of, publishes its threshold as soon as
-		// it holds what it keeps: each row the sort takes before then is a record the scan read
-		// in full.
-		let floors_early = match &leaf.source {
-			Source::Scan {
-				topk: Some(topk),
-				..
-			} => topk.coarse.is_some(),
-			Source::FullText {
-				topk,
-				..
-			} => topk.is_some(),
-			Source::IndexUnion {
-				topk,
-				..
-			} => topk.is_some(),
-			Source::Scan {
-				..
-			}
-			| Source::Record {
-				..
-			}
-			| Source::Index {
-				..
-			}
-			| Source::Lookup {
-				..
-			}
-			| Source::Bitmap {
-				..
-			}
-			| Source::Knn {
-				..
-			}
-			| Source::Count {
-				..
-			}
-			| Source::Union(_)
-			| Source::Values {
-				..
-			}
-			| Source::Nested {
-				..
-			}
-			| Source::Probe {
-				..
-			}
-			| Source::Sorted {
-				..
-			}
-			| Source::Groups {
-				..
-			}
-			| Source::Split {
-				..
-			}
-			| Source::Join {
-				..
-			}
-			| Source::Once
-			| Source::Changes {
-				..
-			}
-			| Source::WriteTargets {
-				..
-			}
-			| Source::WriteInserts {
-				..
-			}
-			| Source::WriteEdges {
-				..
-			}
-			| Source::LightweightEdges {
-				..
-			}
-			| Source::Vacant {
-				..
-			} => false,
-		};
-		if let Some(sort) = topk_sort
-			&& floors_early
-			&& let Some(spec) = usize::from(sort)
-				.checked_sub(usize::from(reads.base.sorts))
-				.and_then(|at| reads.sorts.get_mut(at))
-		{
-			spec.floors_at_keep = true;
-		}
-		return Ok(Opened {
-			objects: yields_records(&leaf.source),
-			ids: false,
-			source: leaf.source,
-			source_op: Some(input),
-			table: leaf.table,
-			schema: schema_of(ir, input),
-			feeder: None,
-		});
+		return open_leaf_source(em, cx, ir, reads, input, topk_sort);
 	}
 	let data = ir.op(input).ok_or(IrError::Stale("ir_lower::pipe: op"))?;
 	if tag == PhysTag::MatchStep {
@@ -1816,6 +1720,136 @@ fn open_source(
 	if tag == PhysTag::Probe {
 		return probe::open_probe(em, cx, ir, facts, reads, input);
 	}
+	open_breaker(em, cx, ir, facts, reads, input, data)
+}
+
+/// Opens the source op `input` as a leaf of the pipeline: its source, the needs it reads, and the
+/// top-k threshold a sort it feeds takes. Out of line so a statement that opens no source does not
+/// compile it.
+#[inline(never)]
+fn open_leaf_source(
+	em: &mut Emitter,
+	cx: &mut LowerCx<'_>,
+	ir: &Ir,
+	reads: &mut Reads,
+	input: OpId,
+	topk_sort: Option<u16>,
+) -> Result<Opened, IrError> {
+	let mut needs = Needs::none();
+	let leaf = lower_source_under(em, cx, ir, input, topk_sort, &mut needs)?;
+	reads.needs = reads.needs.merged(&needs);
+	// A sort that cuts the scan by the second, or that a full-text scan or an index union of
+	// full-text branches passes hits over by the score of, publishes its threshold as soon as
+	// it holds what it keeps: each row the sort takes before then is a record the scan read
+	// in full.
+	let floors_early = match &leaf.source {
+		Source::Scan {
+			topk: Some(topk),
+			..
+		} => topk.coarse.is_some(),
+		Source::FullText {
+			topk,
+			..
+		} => topk.is_some(),
+		Source::IndexUnion {
+			topk,
+			..
+		} => topk.is_some(),
+		Source::Scan {
+			..
+		}
+		| Source::Record {
+			..
+		}
+		| Source::Index {
+			..
+		}
+		| Source::Lookup {
+			..
+		}
+		| Source::Bitmap {
+			..
+		}
+		| Source::Knn {
+			..
+		}
+		| Source::Count {
+			..
+		}
+		| Source::Union(_)
+		| Source::Values {
+			..
+		}
+		| Source::Nested {
+			..
+		}
+		| Source::Probe {
+			..
+		}
+		| Source::Sorted {
+			..
+		}
+		| Source::Groups {
+			..
+		}
+		| Source::Split {
+			..
+		}
+		| Source::Join {
+			..
+		}
+		| Source::Once
+		| Source::Changes {
+			..
+		}
+		| Source::WriteTargets {
+			..
+		}
+		| Source::WriteInserts {
+			..
+		}
+		| Source::WriteEdges {
+			..
+		}
+		| Source::LightweightEdges {
+			..
+		}
+		| Source::Vacant {
+			..
+		} => false,
+	};
+	if let Some(sort) = topk_sort
+		&& floors_early
+		&& let Some(spec) = usize::from(sort)
+			.checked_sub(usize::from(reads.base.sorts))
+			.and_then(|at| reads.sorts.get_mut(at))
+	{
+		spec.floors_at_keep = true;
+	}
+	Ok(Opened {
+		objects: yields_records(&leaf.source),
+		ids: false,
+		source: leaf.source,
+		source_op: Some(input),
+		table: leaf.table,
+		schema: schema_of(ir, input),
+		feeder: None,
+	})
+}
+
+/// Opens the breaker `data` (a sort, a window, an aggregate, a KNN top-k or a split), the op
+/// `input`, lowering the pipeline that feeds it first. Out of line so a statement with no breaker
+/// does not compile it.
+#[inline(never)]
+fn open_breaker(
+	em: &mut Emitter,
+	cx: &mut LowerCx<'_>,
+	ir: &Ir,
+	facts: &mut FactCache,
+	reads: &mut Reads,
+	input: OpId,
+	data: &OpData,
+) -> Result<Opened, IrError> {
 	let (feeder, trail) = match (&data.kind, data.operands.first()) {
 		(
 			OpKind::Phys(
@@ -1852,7 +1886,107 @@ fn open_source(
 			return Err(invariant("rows a pipeline opens that no source, breaker or step makes"));
 		}
 	};
-	let (sink, source) = match &data.kind {
+	let (sink, source) = breaker_sink(em, cx, ir, reads, input, data)?;
+	let fed = lower_feeder(em, cx, ir, facts, feeder, &trail, &sink, reads)?;
+	// The rows of a sort are those its feeder handed it, record ids where the feeder's may be.
+	let ids = matches!(source, Source::Sorted { .. }) && reads.fed_ids;
+	// A split rewrites the fields it splits on, and a window appends the fields of its calls, so
+	// their rows are records when the rows they read are and they are no `VALUE` projection. A
+	// sort's rows are the rows its feeder handed it, so they are records when the feeder's are;
+	// the rows of a search or a group are records.
+	let objects = match &source {
+		Source::Split {
+			..
+		} => fed && !data.operands.first().is_some_and(|rows| projects_value(ir, *rows)),
+		Source::Sorted {
+			..
+		} => fed,
+		Source::Scan {
+			..
+		}
+		| Source::Record {
+			..
+		}
+		| Source::Index {
+			..
+		}
+		| Source::Lookup {
+			..
+		}
+		| Source::IndexUnion {
+			..
+		}
+		| Source::Bitmap {
+			..
+		}
+		| Source::FullText {
+			..
+		}
+		| Source::Knn {
+			..
+		}
+		| Source::Count {
+			..
+		}
+		| Source::Union(_)
+		| Source::Values {
+			..
+		}
+		| Source::Nested {
+			..
+		}
+		| Source::Probe {
+			..
+		}
+		| Source::Groups {
+			..
+		}
+		| Source::Join {
+			..
+		}
+		| Source::Once
+		| Source::Changes {
+			..
+		}
+		| Source::WriteTargets {
+			..
+		}
+		| Source::WriteInserts {
+			..
+		}
+		| Source::WriteEdges {
+			..
+		}
+		| Source::LightweightEdges {
+			..
+		}
+		| Source::Vacant {
+			..
+		} => true,
+	};
+	Ok(Opened {
+		source,
+		source_op: None,
+		table: None,
+		schema: None,
+		feeder: reads.pipelines.len().checked_sub(1),
+		objects,
+		ids,
+	})
+}
+
+/// Registers the pooled spec of the breaker `data` in `reads`, and answers the sink that fills it
+/// and the source that reads it back.
+#[inline(never)]
+fn breaker_sink(
+	em: &mut Emitter,
+	cx: &mut LowerCx<'_>,
+	ir: &Ir,
+	reads: &mut Reads,
+	input: OpId,
+	data: &OpData,
+) -> Result<(Sink, Source), IrError> {
+	Ok(match &data.kind {
 		OpKind::Phys(PhysOp::Aggregate(attrs)) => {
 			let id = pool_index(reads.base.aggregates, reads.aggregates.len(), "vm aggregates")?;
 			let plan = aggregate::plan(ir, cx.registry(), data, attrs)?;
@@ -1956,92 +2090,6 @@ fn open_source(
 				"a breaker that is not a sort, a window, an aggregate or a split",
 			));
 		}
-	};
-	let fed = lower_feeder(em, cx, ir, facts, feeder, &trail, &sink, reads)?;
-	// The rows of a sort are those its feeder handed it, record ids where the feeder's may be.
-	let ids = matches!(source, Source::Sorted { .. }) && reads.fed_ids;
-	// A split rewrites the fields it splits on, and a window appends the fields of its calls, so
-	// their rows are records when the rows they read are and they are no `VALUE` projection. A
-	// sort's rows are the rows its feeder handed it, so they are records when the feeder's are;
-	// the rows of a search or a group are records.
-	let objects = match &source {
-		Source::Split {
-			..
-		} => fed && !data.operands.first().is_some_and(|rows| projects_value(ir, *rows)),
-		Source::Sorted {
-			..
-		} => fed,
-		Source::Scan {
-			..
-		}
-		| Source::Record {
-			..
-		}
-		| Source::Index {
-			..
-		}
-		| Source::Lookup {
-			..
-		}
-		| Source::IndexUnion {
-			..
-		}
-		| Source::Bitmap {
-			..
-		}
-		| Source::FullText {
-			..
-		}
-		| Source::Knn {
-			..
-		}
-		| Source::Count {
-			..
-		}
-		| Source::Union(_)
-		| Source::Values {
-			..
-		}
-		| Source::Nested {
-			..
-		}
-		| Source::Probe {
-			..
-		}
-		| Source::Groups {
-			..
-		}
-		| Source::Join {
-			..
-		}
-		| Source::Once
-		| Source::Changes {
-			..
-		}
-		| Source::WriteTargets {
-			..
-		}
-		| Source::WriteInserts {
-			..
-		}
-		| Source::WriteEdges {
-			..
-		}
-		| Source::LightweightEdges {
-			..
-		}
-		| Source::Vacant {
-			..
-		} => true,
-	};
-	Ok(Opened {
-		source,
-		source_op: None,
-		table: None,
-		schema: None,
-		feeder: reads.pipelines.len().checked_sub(1),
-		objects,
-		ids,
 	})
 }
 
@@ -2365,12 +2413,13 @@ fn lower_part(
 		}
 		None => {
 			let opened = open_source(em, cx, ir, facts, reads, head.input, topk_sort)?;
-			// A threshold rejects an entry before the body runs, which only a pipeline that
-			// raises for no row may leave unrun. The source is the first pipeline's, and so is
-			// the placement, which states whether the pipeline prunes. A full-text scan, or an
-			// index union of full-text branches, rejecting by a sum of clause scores may do so
-			// under the narrower verdict that every op a rejected hit skips raises for no row but
-			// the scores the scan already computed.
+			// A threshold rejects an entry before the body runs, which only a pipeline that raises
+			// for no row may leave unrun. The source is the first pipeline's, and so is the
+			// placement, which states whether the pipeline prunes. A full-text scan, or an index
+			// union of full-text branches, rejecting by a sum of clause scores may do so under the
+			// narrower verdict that every op a rejected hit skips raises for no row but the scores
+			// the scan already computed. So may a fused bitmap read rejecting by a sum of the
+			// scores of the clauses its `AND` answers.
 			let first = stages.first().map_or(op, |stage| stage.op);
 			let scored = matches!(
 				opened.source,
@@ -2378,7 +2427,10 @@ fn lower_part(
 					| Source::IndexUnion {
 						topk: Some(_),
 						..
-					}
+					} | Source::Bitmap {
+					topk: Some(_),
+					..
+				}
 			);
 			if opened.source.rejects_by_threshold()
 				&& !ir
@@ -2734,7 +2786,10 @@ fn emit_pipeline(
 		feeding = reads.feeders.get(input).copied().flatten();
 	}
 
+	let for_update = source_op.is_some_and(|op| source_is_for_update_scan(ir, op));
+
 	if enforce.is_none()
+		&& !for_update
 		&& !emitted.reads_record_rows
 		&& !emitted.rebound
 		&& rows_ahead.is_none()
@@ -2745,7 +2800,7 @@ fn emit_pipeline(
 		set_source_decode(&mut source, decode);
 	}
 
-	let mut pipeline = finish(em, source, enforce, pipeline_limits, parallel)?;
+	let mut pipeline = finish(em, source, enforce, pipeline_limits, parallel, for_update)?;
 	pipeline.deref_windows = io.deref_windows;
 	pipeline.frontier_rows = frontier_rows_of(&pipeline, &io, em)?;
 	em.end_hops();
@@ -3078,7 +3133,8 @@ fn union_merge_field(
 }
 
 /// Computes the [`DecodeFields`](crate::exec::operators::scan::common::DecodeFields) that pipeline
-/// lowering attaches to a spatial `PhysOp::IndexScan`, `PhysOp::IndexUnion`, or `PhysOp::Bitmap`
+/// lowering attaches to a spatial `PhysOp::IndexScan` (and to a B-tree one that reads only record
+/// ids), `PhysOp::IndexUnion`, or `PhysOp::Bitmap`
 /// source `source_op`, shared between pipeline lowering (`emit_pipeline`) and `EXPLAIN`.
 pub(super) fn spatial_source_decode(
 	ir: &Ir,
@@ -3096,8 +3152,18 @@ pub(super) fn spatial_source_decode(
 		let Some(resolved) = indexes.resolve(&attrs.index) else {
 			return Ok(None);
 		};
-		if !matches!(resolved.definition().index, crate::catalog::Index::Spatial) {
-			return Ok(None);
+		match resolved.definition().index {
+			crate::catalog::Index::Spatial => {}
+			crate::catalog::Index::Idx | crate::catalog::Index::Uniq => {
+				if crate::exec::index::access_path::access_repeats_records(&resolved, &attrs.access)
+				{
+					return Ok(None);
+				}
+			}
+			crate::catalog::Index::FullText(_)
+			| crate::catalog::Index::Hnsw(_)
+			| crate::catalog::Index::DiskAnn(_)
+			| crate::catalog::Index::Count(_) => return Ok(None),
 		}
 		None
 	} else if let OpKind::Phys(PhysOp::IndexUnion(attrs)) = &source_data.kind {
@@ -3510,6 +3576,7 @@ impl Body<'_, '_, '_> {
 				&attrs.fields,
 				&attrs.computed,
 				attrs.judged.as_ref(),
+				attrs.key_positions.as_deref(),
 			)?,
 			PhysOp::Limit {
 				limit,
@@ -4266,25 +4333,46 @@ impl projection::ProjectionSite for Body<'_, '_, '_> {
 	}
 }
 
+/// Whether `op`, or any branch of a `phys.union`, is a non-point-lookup scan whose surviving rows
+/// must be locked for update.
+fn source_is_for_update_scan(ir: &Ir, op: OpId) -> bool {
+	let Some(data) = ir.op(op) else {
+		return false;
+	};
+	match &data.kind {
+		OpKind::Phys(PhysOp::Union) => data.operands.iter().any(|operand| {
+			producer_of(ir, *operand).is_ok_and(|branch| source_is_for_update_scan(ir, branch))
+		}),
+		OpKind::Phys(phys) => phys.is_for_update_scan(),
+		OpKind::Logical(_) | OpKind::Expr(_) => false,
+	}
+}
+
 /// The finished pipeline: the emitter's code over `source`, with what the plan decided.
 ///
-/// A pipeline that enforces holds values, never stored bytes, so it runs on neither the stored
-/// bytes of a record nor of a sorted row.
+/// A pipeline that enforces or locks rows for update holds values, never stored bytes, so it runs
+/// on neither the stored bytes of a record nor of a sorted row.
 fn finish(
 	em: &mut Emitter,
 	source: Source,
 	enforce: Option<Enforce>,
 	limits: Vec<u16>,
 	parallel: Parallel,
+	for_update: bool,
 ) -> Result<Pipeline, IrError> {
 	let mut pipeline = em.finish_pipeline(source)?;
-	if enforce.is_some() {
+	if enforce.is_some() || for_update {
 		pipeline.in_place = false;
 		pipeline.stored_rows = false;
 	}
+	pipeline.for_update = for_update;
 	pipeline.enforce = enforce;
 	pipeline.limits = limits;
-	pipeline.parallel = parallel;
+	pipeline.parallel = if for_update {
+		Parallel::Serial
+	} else {
+		parallel
+	};
 	Ok(pipeline)
 }
 
@@ -4351,17 +4439,26 @@ fn phys_tag(ir: &Ir, op: OpId) -> Result<PhysTag, IrError> {
 	}
 }
 
+/// The last op of `region` in order.
+fn last_op_in(ir: &Ir, region: RegionId) -> Option<OpId> {
+	let held = ir.region(region)?;
+	held.blocks
+		.last()
+		.and_then(|block| ir.block(*block))
+		.and_then(|block| block.ops.last())
+		.copied()
+}
+
 /// Whether the clause region `region` ends in a throw or a raise, which yields no value.
 fn region_raises(ir: &Ir, region: RegionId) -> bool {
-	ops_in(ir, region)
-		.last()
+	last_op_in(ir, region)
 		.and_then(|last| ir.op(last))
 		.is_some_and(|data| matches!(data.kind, OpKind::Expr(ExprOp::Throw | ExprOp::Raise(_))))
 }
 
 /// The value the clause region `region` yields.
 pub(super) fn yielded_value(ir: &Ir, region: RegionId) -> Result<ValueId, IrError> {
-	let last = ops_in(ir, region).last().ok_or_else(|| invariant("a clause region with no op"))?;
+	let last = last_op_in(ir, region).ok_or_else(|| invariant("a clause region with no op"))?;
 	match ir.op(last).map(|data| (&data.kind, data.operands.as_slice())) {
 		Some((OpKind::Expr(ExprOp::Yield), [yielded])) => Ok(*yielded),
 		_ => Err(invariant("a clause region that does not yield one value")),
@@ -5581,6 +5678,7 @@ pub(super) mod tests {
 				names: Vec::new(),
 				computed: Vec::new(),
 				judged: None,
+				key_positions: None,
 			})),
 			PhysOp::Limit {
 				limit: None,
@@ -5634,6 +5732,7 @@ pub(super) mod tests {
 				read: crate::exec::ir::phys::ops::ReadClauses {
 					schema: Some(Arc::new(schema)),
 					with: None,
+					for_update: false,
 				},
 			}))),
 			&[],
@@ -5669,6 +5768,7 @@ pub(super) mod tests {
 				read: ReadClauses {
 					schema: Some(Arc::new(schema)),
 					with: None,
+					for_update: false,
 				},
 				access: KeyRangeShape {
 					key: key_range_fixtures::pair(),
@@ -7951,6 +8051,7 @@ pub(super) mod tests {
 				page: None,
 				window: false,
 				trace: crate::expr::logical::LookupTrace::None,
+				mark: None,
 			})
 			.expect("a lookup is appended");
 		em.note_hop_lookup(

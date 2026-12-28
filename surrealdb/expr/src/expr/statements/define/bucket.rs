@@ -5,6 +5,7 @@ use crate::expr::permission::Permission;
 use crate::expr::{Base, CoverStmts, Expr, Literal};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DefineBucketStatement {
 	pub kind: DefineKind,
 	pub name: Expr,

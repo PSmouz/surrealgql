@@ -365,6 +365,10 @@ fn is_constant(expr: &BoundExpr) -> bool {
 		| BoundExpr::Cast {
 			expr,
 			..
+		}
+		| BoundExpr::Collate {
+			expr,
+			..
 		} => is_constant(expr),
 		BoundExpr::Binary {
 			left,
@@ -406,19 +410,28 @@ fn is_constant(expr: &BoundExpr) -> bool {
 	}
 }
 
-/// The functions whose every evaluation may answer differently.
+/// The functions whose evaluation may answer differently each time, or has an effect that
+/// evaluating it again repeats.
 const VOLATILE: &[&str] = &[
 	"clock_timestamp",
+	"gen_random_bytes",
 	"gen_random_uuid",
 	"nextval",
+	"pg_advisory_lock",
+	"pg_advisory_unlock",
+	"pg_advisory_unlock_all",
 	"pg_sleep",
+	"pg_try_advisory_lock",
 	"rand",
 	"random",
 	"random_bytes",
+	"set_config",
 	"setseed",
 	"sleep",
+	"sysdate",
 	"timeofday",
 	"uuid",
+	"uuid_generate_v4",
 	"uuid_short",
 ];
 
@@ -441,7 +454,7 @@ fn call_may_be_volatile(call: &BoundExpr) -> bool {
 
 /// Whether `expr` may answer differently each time it is evaluated: it calls a [`VOLATILE`]
 /// function or holds a subquery, which may.
-pub(super) fn may_be_volatile(expr: &BoundExpr) -> bool {
+pub(crate) fn may_be_volatile(expr: &BoundExpr) -> bool {
 	match expr {
 		BoundExpr::FunctionCall {
 			name,
@@ -464,6 +477,10 @@ pub(super) fn may_be_volatile(expr: &BoundExpr) -> bool {
 			..
 		}
 		| BoundExpr::Cast {
+			expr,
+			..
+		}
+		| BoundExpr::Collate {
 			expr,
 			..
 		}
@@ -546,6 +563,10 @@ fn row_column(expr: &BoundExpr) -> Option<String> {
 			..
 		}
 		| BoundExpr::Cast {
+			expr,
+			..
+		}
+		| BoundExpr::Collate {
 			expr,
 			..
 		}
@@ -720,6 +741,10 @@ pub(super) fn aggregate_calls(expr: &BoundExpr, acc: &mut Vec<BoundExpr>) {
 			expr,
 			..
 		}
+		| BoundExpr::Collate {
+			expr,
+			..
+		}
 		| BoundExpr::InSubquery {
 			expr,
 			..
@@ -804,6 +829,10 @@ fn visit_calls(expr: &BoundExpr, out: &mut dyn FnMut(&BoundExpr)) {
 			expr,
 			..
 		}
+		| BoundExpr::Collate {
+			expr,
+			..
+		}
 		| BoundExpr::InSubquery {
 			expr,
 			..
@@ -879,6 +908,8 @@ fn replace_calls(expr: &BoundExpr, windows: &Windows) -> BoundExpr {
 				enum_column: None,
 				composite: None,
 				declared_sql: None,
+				collation: None,
+				detached_id: false,
 				aggregate_output: false,
 				key_read: crate::ir::KeyRead::None,
 				also_in: Vec::new(),
@@ -963,6 +994,13 @@ fn replace_calls(expr: &BoundExpr, windows: &Windows) -> BoundExpr {
 		} => BoundExpr::Cast {
 			expr: replace(expr),
 			target_type: target_type.clone(),
+		},
+		BoundExpr::Collate {
+			expr,
+			collation,
+		} => BoundExpr::Collate {
+			expr: replace(expr),
+			collation: *collation,
 		},
 		BoundExpr::InSubquery {
 			expr,

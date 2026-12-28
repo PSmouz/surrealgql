@@ -34,6 +34,17 @@ const TARGET: &str = "surreal::dbs";
 /// wait is visible without `debug` logging turned on.
 const STARTUP_RETRY_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The longest a single attempt of a retried startup operation may run before
+/// it is abandoned and retried.
+///
+/// An attempt against storage that is still recovering, or against a cluster
+/// whose leader has not yet answered, can block rather than fail. Without a
+/// bound on the attempt, one blocked call would consume the whole startup
+/// budget and the retry loop would never get a second try. The cap is a
+/// fraction of the default `SURREAL_STARTUP_OPERATION_TIMEOUT`, and an attempt
+/// is never given more than the budget that remains.
+const STARTUP_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Args, Debug)]
 pub struct StartCommandDbsOptions {
 	#[arg(help = "Whether strict mode is enabled on this database instance")]
@@ -800,6 +811,9 @@ where
 /// Retry an async operation until it succeeds, the configured timeout is reached,
 /// or a permanent error is detected.
 ///
+/// Each attempt is bounded by [`STARTUP_ATTEMPT_TIMEOUT`]. See
+/// [`retry_with_attempt_timeout`] for how an attempt that exceeds it is handled.
+///
 /// # Parameters
 /// - `operation_name`: Name of the operation for logging purposes
 /// - `timeout_duration`: Total retry budget for this operation
@@ -821,6 +835,50 @@ where
 	E: std::fmt::Display + std::fmt::Debug,
 	P: Fn(&E) -> bool,
 {
+	retry_with_attempt_timeout(
+		operation_name,
+		timeout_duration,
+		STARTUP_ATTEMPT_TIMEOUT,
+		f,
+		is_permanent,
+	)
+	.await
+}
+
+/// Retry an async operation until it succeeds, the total budget is spent, or a
+/// permanent error is detected, bounding each attempt separately.
+///
+/// An attempt runs for at most `attempt_timeout` and never past the remaining
+/// budget. An attempt that is still pending at that point is dropped and counts
+/// as a retryable failure: it is followed by the same back-off as a failed
+/// attempt and then a fresh call to `f`. The operation must therefore be safe
+/// to cancel at any await point and to run again; callers whose operation is
+/// neither pass the whole budget as `attempt_timeout`, which leaves a single
+/// attempt bounded only by the budget.
+///
+/// Once the budget is spent the result is an error naming the operation, the
+/// number of attempts made and the total time taken. A permanent error ends the
+/// loop on the attempt that produced it, whatever budget remains.
+///
+/// # Parameters
+/// - `operation_name`: Name of the operation for logging purposes
+/// - `timeout_duration`: Total retry budget for this operation
+/// - `attempt_timeout`: Longest any one attempt may run
+/// - `f`: The async function to retry
+/// - `is_permanent`: Predicate that returns `true` if an error is permanent
+async fn retry_with_attempt_timeout<F, Fut, T, E, P>(
+	operation_name: &str,
+	timeout_duration: Duration,
+	attempt_timeout: Duration,
+	f: F,
+	is_permanent: P,
+) -> Result<T, anyhow::Error>
+where
+	F: Fn() -> Fut,
+	Fut: Future<Output = Result<T, E>>,
+	E: std::fmt::Display + std::fmt::Debug,
+	P: Fn(&E) -> bool,
+{
 	let start = Instant::now();
 	let mut attempt = 0;
 	let mut last_reported = start;
@@ -828,7 +886,8 @@ where
 	loop {
 		attempt += 1;
 
-		match timeout(timeout_duration.saturating_sub(start.elapsed()), f()).await {
+		let remaining = timeout_duration.saturating_sub(start.elapsed());
+		match timeout(remaining.min(attempt_timeout), f()).await {
 			Ok(Ok(result)) => {
 				if attempt > 1 {
 					info!(target: TARGET, operation = operation_name, attempts = attempt, "Operation succeeded after retry");
@@ -884,24 +943,56 @@ where
 					);
 				}
 
-				// Exponential backoff with jitter: 100ms, 200ms, 400ms, 800ms, 1600ms, capped at 5s
-				// Jitter adds randomness (0.5 to 1.5x) to prevent thundering herd
-				let base_backoff = Duration::from_millis(100 * 2u64.pow((attempt - 1).min(5)));
-				let base_backoff = base_backoff.min(Duration::from_secs(5));
-				let jitter = rand::rng().random_range(0.5..=1.5);
-				let backoff = base_backoff.mul_f64(jitter);
-				sleep(backoff).await;
+				// The pause never outlasts what is left of the budget.
+				sleep(retry_backoff(attempt).min(timeout_duration.saturating_sub(elapsed))).await;
 			}
 			Err(_) => {
-				return Err(anyhow::anyhow!(
-					"Operation '{}' timed out after {} attempts over {:?}",
-					operation_name,
-					attempt,
-					start.elapsed()
-				));
+				let elapsed = start.elapsed();
+				if elapsed >= timeout_duration {
+					return Err(anyhow::anyhow!(
+						"Operation '{}' timed out after {} attempts over {:?}",
+						operation_name,
+						attempt,
+						elapsed
+					));
+				}
+
+				// A hung attempt reports on the same cadence as a failed one.
+				if attempt == 1 || last_reported.elapsed() >= STARTUP_RETRY_LOG_INTERVAL {
+					last_reported = Instant::now();
+					info!(
+						target: TARGET,
+						operation = operation_name,
+						attempt = attempt,
+						elapsed = ?elapsed,
+						budget = ?timeout_duration,
+						attempt_timeout = ?attempt_timeout,
+						"Operation attempt did not complete, still retrying within the startup budget"
+					);
+				} else {
+					debug!(
+						target: TARGET,
+						operation = operation_name,
+						attempt = attempt,
+						"Operation attempt did not complete, retrying..."
+					);
+				}
+
+				// The pause never outlasts what is left of the budget.
+				sleep(retry_backoff(attempt).min(timeout_duration.saturating_sub(elapsed))).await;
 			}
 		}
 	}
+}
+
+/// The delay before retry number `attempt` (1-based): exponential from 100ms,
+/// capped at 5s, scaled by a random factor in 0.5..=1.5 so that nodes started
+/// together do not retry in lockstep.
+fn retry_backoff(attempt: u32) -> Duration {
+	let base_backoff = Duration::from_millis(100 * 2u64.pow((attempt - 1).min(6)));
+	let base_backoff = base_backoff.min(Duration::from_secs(5));
+	let jitter = rand::rng().random_range(0.5..=1.5);
+	base_backoff.mul_f64(jitter)
 }
 
 /// Whether a startup failure is a permanent property of the data on disk.
@@ -975,6 +1066,19 @@ pub async fn init<C: TransactionBuilderFactory>(
 		lazy_surrealism,
 	}: StartCommandDbsOptions,
 ) -> Result<(Arc<Datastore>, Receiver<Notification>, C::RouterState, PendingStartup)> {
+	// Validate initial root credentials upfront before building the datastore or
+	// binding any listener so invalid configuration fails immediately instead of
+	// running inside the deferred startup task.
+	let credentials = match (&opt.user, &opt.pass) {
+		(Some(user), Some(pass)) => {
+			Datastore::validate_initial_credentials(user, pass)?;
+			Some((user.clone(), pass.clone()))
+		}
+		(Some(_), None) | (None, Some(_)) => {
+			anyhow::bail!("Initial root username and password must both be provided");
+		}
+		(None, None) => None,
+	};
 	// Warn about the strict mode flag being unused.
 	if let Some(true) = strict_mode {
 		warn!(
@@ -1092,8 +1196,8 @@ pub async fn init<C: TransactionBuilderFactory>(
 		builder.build_with_factory_path_and_router_state::<C>(&opt.path, composer).await?;
 	// Building the datastore is all this function does: every startup step that
 	// opens a transaction is handed back for the caller to run through
-	// [`initialise_datastore`] and [`finish_startup`] once the HTTP listener is
-	// bound.
+	// [`initialise_datastore`], [`run_startup_import`], and
+	// [`initialise_credentials`] once the HTTP listener is bound.
 	//
 	// This is what lets a composer hand back a datastore that cannot serve a
 	// transaction yet. Nothing here opens one, so a composer whose engine has to
@@ -1108,7 +1212,7 @@ pub async fn init<C: TransactionBuilderFactory>(
 	// otherwise hold the listener for the whole retry budget.
 	let pending_startup = PendingStartup {
 		import_file,
-		credentials: opt.user.clone().zip(opt.pass.clone()),
+		credentials,
 		default_namespace,
 		default_database,
 		no_defaults,
@@ -1179,9 +1283,10 @@ fn spawn_first_node_maintenance_pass(
 }
 
 /// Startup work deferred out of [`init`] so the caller can bind the HTTP
-/// listener first and run it concurrently (via [`initialise_datastore`], then
-/// [`finish_startup`]). Until both have completed the instance is not ready to
-/// serve queries (see the readiness gate in `ntw`).
+/// listener first and run it concurrently (via [`initialise_datastore`],
+/// [`run_startup_import`], and [`initialise_credentials`]). Until those steps
+/// have completed the instance is not ready to serve queries (see the readiness
+/// gate in `ntw`).
 pub(crate) struct PendingStartup {
 	/// SurrealQL file to import on startup, if one was provided.
 	import_file: Option<PathBuf>,
@@ -1323,33 +1428,21 @@ pub(crate) async fn initialise_datastore<C: TransactionBuilderFactory>(
 	Ok(())
 }
 
-/// Run the deferred startup content: execute the import file (if any), then
-/// initialise the root credentials (if provided). Runs after
-/// [`initialise_datastore`], which is what makes the datastore writable.
+/// Execute the configured startup SurrealQL import file, if any.
 ///
-/// The import runs *before* credential initialisation so that an import which
-/// supplies root users suppresses creation of the CLI bootstrap user, matching
-/// the historical (pre-early-bind) ordering.
-///
-/// A datastore that is open read-only refuses both writes, and `retry_with_timeout`
+/// A datastore that is open read-only refuses writes, and `retry_with_timeout`
 /// would retry that permanent refusal until its budget ran out and fail the start.
-/// So each step is skipped, with a warning naming it, and the server serves what
-/// the store already holds.
-pub(crate) async fn finish_startup(ds: &Datastore, pending: &PendingStartup) -> Result<()> {
+/// So the import is skipped with a warning naming it.
+pub(crate) async fn run_startup_import(ds: &Datastore, pending: &PendingStartup) -> Result<()> {
+	let Some(file) = &pending.import_file else {
+		return Ok(());
+	};
 	if ds.is_read_only() {
-		if let Some(file) = &pending.import_file {
-			warn!(
-				target: TARGET,
-				file = ?file,
-				"The datastore is open read-only, so the startup import was skipped"
-			);
-		}
-		if pending.credentials.is_some() {
-			warn!(
-				target: TARGET,
-				"The datastore is open read-only, so the root credentials were not initialised"
-			);
-		}
+		warn!(
+			target: TARGET,
+			file = ?file,
+			"The datastore is open read-only, so the startup import was skipped"
+		);
 		return Ok(());
 	}
 	// Import the startup file.
@@ -1363,44 +1456,62 @@ pub(crate) async fn finish_startup(ds: &Datastore, pending: &PendingStartup) -> 
 	// The failures are not returned: `retry_with_timeout` retries on `Err`, and
 	// re-running a dump that has already applied part of itself is worse than
 	// booting with the loss reported.
-	if let Some(file) = &pending.import_file {
-		info!(target: TARGET, file = ?file, "Importing data from file");
-		let sql = fs::read_to_string(file)?;
-		let results = retry_with_timeout_check(
-			"startup",
-			pending.timeout,
-			|| async {
-				let session = pending.import_session(ds).await?;
-				ds.startup(&sql, &session).await
-			},
-			is_permanent_import_error,
-		)
-		.await?;
-		let failed = results.iter().filter(|r| r.result.is_err()).count();
-		if failed > 0 {
-			error!(
-				target: TARGET,
-				file = ?file,
-				failed,
-				total = results.len(),
-				"Startup import did not apply in full; the database is partially restored"
-			);
-			for result in results.iter() {
-				if let Err(err) = &result.result {
-					error!(target: TARGET, error = %err, "Startup import statement failed");
-				}
+	info!(target: TARGET, file = ?file, "Importing data from file");
+	let sql = fs::read_to_string(file)?;
+	// The import is long-running and not idempotent, so one attempt is
+	// bounded by the whole budget rather than the per-attempt cap.
+	let results = retry_with_attempt_timeout(
+		"startup",
+		pending.timeout,
+		pending.timeout,
+		|| async {
+			let session = pending.import_session(ds).await?;
+			ds.startup(&sql, &session).await
+		},
+		is_permanent_import_error,
+	)
+	.await?;
+	let failed = results.iter().filter(|r| r.result.is_err()).count();
+	if failed > 0 {
+		error!(
+			target: TARGET,
+			file = ?file,
+			failed,
+			total = results.len(),
+			"Startup import did not apply in full; the database is partially restored"
+		);
+		for result in results.iter() {
+			if let Err(err) = &result.result {
+				error!(target: TARGET, error = %err, "Startup import statement failed");
 			}
 		}
 	}
-	// Create the CLI-provided root user if no root user exists yet.
-	if let Some((user, pass)) = &pending.credentials {
-		info!(target: TARGET, user = %user, "Initialising credentials");
-		retry_with_timeout("initialise_credentials", pending.timeout, || async {
-			ds.initialise_credentials(user, pass).await
-		})
-		.await?;
-	}
 	Ok(())
+}
+
+/// Create the CLI-provided root user if no root user exists yet.
+///
+/// Validates the configured credentials directly before entering the retry loop
+/// so invalid empty or whitespace-only credentials fail immediately without
+/// retrying, and skips user creation with a warning when the datastore is open
+/// read-only.
+pub(crate) async fn initialise_credentials(ds: &Datastore, pending: &PendingStartup) -> Result<()> {
+	let Some((user, pass)) = &pending.credentials else {
+		return Ok(());
+	};
+	Datastore::validate_initial_credentials(user, pass)?;
+	if ds.is_read_only() {
+		warn!(
+			target: TARGET,
+			"The datastore is open read-only, so the root credentials were not initialised"
+		);
+		return Ok(());
+	}
+	info!(target: TARGET, "Initialising credentials");
+	retry_with_timeout("initialise_credentials", pending.timeout, || async {
+		ds.initialise_credentials(user, pass).await
+	})
+	.await
 }
 
 #[cfg(test)]
@@ -1539,6 +1650,92 @@ mod tests {
 
 		assert_eq!(err.to_string(), "permanent");
 		assert_eq!(attempts.load(Ordering::SeqCst), 1);
+	}
+
+	/// An attempt that never completes is abandoned at the per-attempt cap and
+	/// the operation is called again, so a later attempt can succeed.
+	#[test(tokio::test(start_paused = true))]
+	async fn startup_retry_retries_a_hung_attempt() {
+		let attempts = Arc::new(AtomicUsize::new(0));
+
+		let result = retry_with_timeout_check(
+			"test operation",
+			Duration::from_secs(60),
+			|| {
+				let attempts = Arc::clone(&attempts);
+				async move {
+					if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+						std::future::pending::<()>().await;
+					}
+					Ok::<_, &'static str>("done")
+				}
+			},
+			|_| false,
+		)
+		.await;
+
+		assert_eq!(result.unwrap(), "done");
+		assert_eq!(attempts.load(Ordering::SeqCst), 2);
+	}
+
+	/// An operation that always hangs is retried until the budget is spent, and
+	/// the error reports the attempts made and the time taken.
+	#[test(tokio::test(start_paused = true))]
+	async fn startup_retry_gives_up_on_a_hanging_operation_after_the_budget() {
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let budget = Duration::from_secs(35);
+		let start = Instant::now();
+
+		let err = retry_with_timeout_check(
+			"test operation",
+			budget,
+			|| {
+				let attempts = Arc::clone(&attempts);
+				async move {
+					attempts.fetch_add(1, Ordering::SeqCst);
+					std::future::pending::<Result<(), &'static str>>().await
+				}
+			},
+			|_| false,
+		)
+		.await
+		.unwrap_err();
+
+		let made = attempts.load(Ordering::SeqCst);
+		assert!(made > 1, "a hung attempt was not retried: {made} attempts");
+		assert!(start.elapsed() >= budget, "gave up before the budget was spent");
+		let message = err.to_string();
+		assert!(
+			message.contains(&format!("timed out after {made} attempts over")),
+			"the error does not report the attempts made: {message}"
+		);
+	}
+
+	/// A single attempt given the whole budget as its cap is not retried when it
+	/// hangs, so a long-running, non-idempotent operation is never run twice.
+	#[test(tokio::test(start_paused = true))]
+	async fn startup_retry_with_a_whole_budget_attempt_does_not_rerun_a_hung_attempt() {
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let budget = Duration::from_secs(60);
+
+		let err = retry_with_attempt_timeout(
+			"test operation",
+			budget,
+			budget,
+			|| {
+				let attempts = Arc::clone(&attempts);
+				async move {
+					attempts.fetch_add(1, Ordering::SeqCst);
+					std::future::pending::<Result<(), &'static str>>().await
+				}
+			},
+			|_| false,
+		)
+		.await
+		.unwrap_err();
+
+		assert_eq!(attempts.load(Ordering::SeqCst), 1);
+		assert!(err.to_string().contains("timed out after 1 attempts"));
 	}
 
 	/// Every storage-state error the version bootstrap can raise is recognised
@@ -3110,5 +3307,235 @@ mod tests {
 		assert!(warnings[0].contains("Guest (anonymous) access is enabled"));
 		assert!(warnings[1].contains("Scripting is enabled"));
 		assert!(warnings[2].contains("Outbound network access is unrestricted"));
+	}
+
+	/// `dbs::init` rejects empty, whitespace-only, or half-specified initial root
+	/// credentials upfront before building the datastore.
+	#[cfg(feature = "storage-mem")]
+	#[test(tokio::test(flavor = "multi_thread"))]
+	async fn dbs_init_refuses_invalid_initial_credentials_before_opening_datastore() -> Result<()> {
+		use surrealdb_core::CommunityComposer;
+		use surrealdb_core::kvs::{InvalidInitialCredentialsError, TransactionBuilderParts};
+		use surrealdb_observe::NoopObserver;
+
+		struct CountingComposer {
+			built: Arc<AtomicUsize>,
+		}
+
+		impl TransactionBuilderFactory for CountingComposer {
+			type RouterState = ();
+
+			async fn new_transaction_builder(
+				&self,
+				path: &str,
+				canceller: CancellationToken,
+				config: ConfigMap,
+			) -> Result<TransactionBuilderParts<Self::RouterState>> {
+				self.built.fetch_add(1, Ordering::SeqCst);
+				CommunityComposer().new_transaction_builder(path, canceller, config).await
+			}
+
+			fn path_valid(&self, v: &str) -> Result<String> {
+				CommunityComposer().path_valid(v)
+			}
+		}
+
+		let built = Arc::new(AtomicUsize::new(0));
+		let composer = CountingComposer {
+			built: Arc::clone(&built),
+		};
+
+		for (user, pass) in [
+			(Some(String::new()), Some("secret".to_string())),
+			(Some("   ".to_string()), Some("secret".to_string())),
+			(Some("root".to_string()), Some(String::new())),
+			(Some("root".to_string()), Some(" \t\n".to_string())),
+			(Some("root".to_string()), None),
+			(None, Some("secret".to_string())),
+		] {
+			let dbs_opts = TestCli::try_parse_from(["surrealdb"])?.dbs;
+			let mut config = node_maintenance_config("memory".to_string(), Duration::ZERO)?;
+			config.user = user.clone();
+			config.pass = pass.clone();
+			let canceller = CancellationToken::new();
+			let res = init(&composer, &config, canceller, Arc::new(NoopObserver), dbs_opts).await;
+			let Err(err) = res else {
+				anyhow::bail!("credentials {user:?} / {pass:?} should have been refused");
+			};
+			if user.is_some() && pass.is_some() {
+				assert!(
+					err.chain().any(|cause| cause.is::<InvalidInitialCredentialsError>()),
+					"expected InvalidInitialCredentialsError for {user:?} / {pass:?}, got: {err:?}"
+				);
+			}
+			assert_eq!(
+				built.load(Ordering::SeqCst),
+				0,
+				"datastore builder must not run when initial credentials are invalid"
+			);
+		}
+		Ok(())
+	}
+
+	/// `initialise_credentials` validates credentials upfront and fails immediately
+	/// without spending the startup retry budget.
+	#[cfg(feature = "storage-mem")]
+	#[test(tokio::test(start_paused = true))]
+	async fn initialise_credentials_does_not_retry_permanent_validation_errors() -> Result<()> {
+		use surrealdb_core::CommunityComposer;
+		use surrealdb_core::kvs::InvalidInitialCredentialsError;
+		use surrealdb_observe::NoopObserver;
+
+		let dbs_opts = TestCli::try_parse_from(["surrealdb"])?.dbs;
+		let config = node_maintenance_config("memory".to_string(), Duration::ZERO)?;
+		let canceller = CancellationToken::new();
+		let (dbs, _recv, _router_state, mut pending) = init(
+			&CommunityComposer(),
+			&config,
+			canceller.clone(),
+			Arc::new(NoopObserver),
+			dbs_opts,
+		)
+		.await?;
+		initialise_datastore(&CommunityComposer(), &dbs, &pending).await?;
+
+		pending.timeout = Duration::from_secs(60);
+		for (user, pass) in [("", "secret"), (" ", "secret"), ("root", ""), ("root", " \t\n")] {
+			pending.credentials = Some((user.to_string(), pass.to_string()));
+			let started = Instant::now();
+			let Err(err) = initialise_credentials(&dbs, &pending).await else {
+				anyhow::bail!("credentials {user:?} / {pass:?} should be refused");
+			};
+			assert!(
+				err.chain().any(|cause| cause.is::<InvalidInitialCredentialsError>()),
+				"unexpected error for {user:?} / {pass:?}: {err:?}"
+			);
+			assert_eq!(
+				started.elapsed(),
+				Duration::ZERO,
+				"permanent credential error for {user:?} / {pass:?} must not sleep or retry"
+			);
+		}
+
+		canceller.cancel();
+		dbs.shutdown().await?;
+		Ok(())
+	}
+
+	/// Transient storage errors during `initialise_credentials` continue to retry
+	/// within the startup budget until the backend becomes available.
+	#[cfg(feature = "storage-mem")]
+	#[test(tokio::test(flavor = "multi_thread"))]
+	async fn initialise_credentials_retries_transient_storage_failures() -> Result<()> {
+		use std::sync::atomic::AtomicBool;
+
+		use common::future::BoxFut;
+		use surrealdb_catalog::providers::UserProvider;
+		use surrealdb_core::CommunityComposer;
+		use surrealdb_core::kvs::TransactionBuilderParts;
+		use surrealdb_kvs::api::Transactable;
+		use surrealdb_kvs::err::{Error as KvsError, Result as KvsResult};
+		use surrealdb_kvs::{Metrics, TransactionBuilder, TransactionType};
+		use surrealdb_observe::NoopObserver;
+
+		struct FlakyCredentialsBuilder {
+			inner: Box<dyn TransactionBuilder>,
+			inject_failures: Arc<AtomicBool>,
+			remaining_failures: Arc<AtomicUsize>,
+		}
+
+		impl TransactionBuilder for FlakyCredentialsBuilder {
+			fn name(&self) -> &'static str {
+				self.inner.name()
+			}
+
+			fn new_transaction(
+				&self,
+				write: TransactionType,
+			) -> BoxFut<'_, KvsResult<(Box<dyn Transactable>, bool)>> {
+				if self.inject_failures.load(Ordering::SeqCst)
+					&& matches!(write, TransactionType::Write)
+					&& self
+						.remaining_failures
+						.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+						.is_ok()
+				{
+					return Box::pin(async {
+						Err(KvsError::ConnectionFailed("transient backend blip".to_string()))
+					});
+				}
+				self.inner.new_transaction(write)
+			}
+
+			fn shutdown(&self) -> BoxFut<'_, KvsResult<()>> {
+				self.inner.shutdown()
+			}
+
+			fn register_metrics(&self) -> Option<Metrics> {
+				self.inner.register_metrics()
+			}
+
+			fn collect_u64_metric(&self, metric: &str) -> Option<u64> {
+				self.inner.collect_u64_metric(metric)
+			}
+		}
+
+		struct FlakyComposer {
+			inject_failures: Arc<AtomicBool>,
+			remaining_failures: Arc<AtomicUsize>,
+		}
+
+		impl TransactionBuilderFactory for FlakyComposer {
+			type RouterState = ();
+
+			async fn new_transaction_builder(
+				&self,
+				path: &str,
+				canceller: CancellationToken,
+				config: ConfigMap,
+			) -> Result<TransactionBuilderParts<Self::RouterState>> {
+				let parts =
+					CommunityComposer().new_transaction_builder(path, canceller, config).await?;
+				Ok(TransactionBuilderParts::without_router_state(Box::new(
+					FlakyCredentialsBuilder {
+						inner: parts.builder,
+						inject_failures: Arc::clone(&self.inject_failures),
+						remaining_failures: Arc::clone(&self.remaining_failures),
+					},
+				)))
+			}
+
+			fn path_valid(&self, v: &str) -> Result<String> {
+				CommunityComposer().path_valid(v)
+			}
+		}
+
+		let inject_failures = Arc::new(AtomicBool::new(false));
+		let remaining_failures = Arc::new(AtomicUsize::new(2));
+		let composer = FlakyComposer {
+			inject_failures: Arc::clone(&inject_failures),
+			remaining_failures: Arc::clone(&remaining_failures),
+		};
+
+		let dbs_opts = TestCli::try_parse_from(["surrealdb"])?.dbs;
+		let mut config = node_maintenance_config("memory".to_string(), Duration::ZERO)?;
+		config.user = Some("root".to_string());
+		config.pass = Some("secret".to_string());
+		let canceller = CancellationToken::new();
+		let (dbs, _recv, _router_state, pending) =
+			init(&composer, &config, canceller.clone(), Arc::new(NoopObserver), dbs_opts).await?;
+		initialise_datastore(&composer, &dbs, &pending).await?;
+
+		inject_failures.store(true, Ordering::SeqCst);
+		initialise_credentials(&dbs, &pending).await?;
+		assert_eq!(remaining_failures.load(Ordering::SeqCst), 0);
+
+		let txn = dbs.transaction(TransactionType::Read).await?;
+		assert!(txn.get_root_user("root", None).await?.is_some());
+		txn.cancel().await?;
+
+		canceller.cancel();
+		dbs.shutdown().await?;
+		Ok(())
 	}
 }

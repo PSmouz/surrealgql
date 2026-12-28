@@ -545,6 +545,24 @@ impl Deref {
 		self.read_with(ctx, &served, raw, unchecked).await
 	}
 
+	/// Whether the unit that reads `table` for the frame `ctx` runs in, waiving permission checks
+	/// when `unchecked`, answers a record as storage holds it ([`Pipeline::hands_row_on`]): the
+	/// table has no permission, computed field or field permission for the frame to apply. `false`
+	/// where no unit serves the table.
+	///
+	/// [`Pipeline::hands_row_on`]: super::program::Pipeline::hands_row_on
+	pub(super) async fn hands_records_on(
+		&self,
+		ctx: &ExecutionContext,
+		table: &TableName,
+		unchecked: bool,
+	) -> FlowResult<bool> {
+		let Some(served) = self.serving(ctx, table, unchecked).await? else {
+			return Ok(false);
+		};
+		Ok(read_pipeline(served.program())?.hands_row_on())
+	}
+
 	/// [`Self::read`] by the unit `served`, admitted for the frame `ctx`
 	/// runs in.
 	async fn read_with(

@@ -81,11 +81,14 @@ fn verifier_options(len: usize) -> flatbuffers::VerifierOptions {
 
 /// Decode a flatbuffers vector to a public value.
 pub fn decode<T: SurrealValue>(value: &[u8]) -> anyhow::Result<T> {
-	let opts = verifier_options(value.len());
-	let value_fb = flatbuffers::root_with_opts::<surrealdb_protocol::fb::v1::Value>(&opts, value)
-		.context("Failed to decode fb value")?;
-	let value = Value::from_fb(value_fb).context("Failed to decode value from fb value")?;
-	T::from_value(value).context("Failed to decode T from value")
+	crate::regex_engine::with_decode_budget(|| {
+		let opts = verifier_options(value.len());
+		let value_fb =
+			flatbuffers::root_with_opts::<surrealdb_protocol::fb::v1::Value>(&opts, value)
+				.context("Failed to decode fb value")?;
+		let value = Value::from_fb(value_fb).context("Failed to decode value from fb value")?;
+		T::from_value(value).context("Failed to decode T from value")
+	})
 }
 
 /// Encode a kind to a flatbuffers vector.

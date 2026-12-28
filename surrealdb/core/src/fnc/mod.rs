@@ -211,6 +211,7 @@ pub fn synchronous(
 		"geo::bearing" => geo::bearing,
 		"geo::centroid" => geo::centroid,
 		"geo::distance" => geo::distance,
+		"geo::hull" => geo::hull,
 		"geo::hash::decode" => geo::hash::decode,
 		"geo::hash::encode" => geo::hash::encode,
 		"geo::is_valid" => geo::is::valid,
@@ -327,16 +328,42 @@ pub fn synchronous(
 		"set::slice" => set::slice,
 		"set::union" => set::union,
 		//
+		"sql::at_time_zone" => sql::at_time_zone,
 		"sql::fit" => sql::fit,
+		"sql::generate_series" => sql::generate_series,
+		"sql::json_array_elements" => sql::json_array_elements,
+		"sql::json_each_values" => sql::json_each_values,
+		"sql::json_object_keys" => sql::json_object_keys,
+		"sql::jsonb_contains" => sql::jsonb_contains,
+		"sql::jsonb_has_all_keys" => sql::jsonb_has_all_keys,
+		"sql::jsonb_has_any_key" => sql::jsonb_has_any_key,
+		"sql::jsonb_has_key" => sql::jsonb_has_key,
+		"sql::jsonb_set" => sql::jsonb_set,
+		"sql::mysql_bin_to_uuid" => sql::mysql_bin_to_uuid,
+		"sql::mysql_hex" => sql::mysql_hex,
+		"sql::mysql_unhex" => sql::mysql_unhex,
+		"sql::mysql_uuid_to_bin" => sql::mysql_uuid_to_bin,
 		"sql::network_key" => sql::network_key,
 		"sql::network_text" => sql::network_text,
+		"sql::pg_decode" => sql::pg_decode,
+		"sql::pg_digest" => sql::pg_digest,
+		"sql::pg_encode" => sql::pg_encode,
+		"sql::pg_gen_random_bytes" => sql::pg_gen_random_bytes,
+		"sql::pg_hmac" => sql::pg_hmac,
+		"sql::pg_timezone" => sql::pg_timezone,
 		"sql::range_contains" => sql::range_contains,
 		"sql::range_lower" => sql::range_lower,
 		"sql::range_overlaps" => sql::range_overlaps,
 		"sql::range_upper" => sql::range_upper,
+		"sql::regexp_replace" => sql::regexp_replace,
+		"sql::st_astext" => sql::st_astext,
+		"sql::st_geomfromtext" => sql::st_geomfromtext,
 		"sql::text" => sql::text,
 		//
 		"string::capitalize" => string::capitalize,
+		"string::collation_key" => string::collation_key,
+		"string::collation_max" => string::collation_max,
+		"string::collation_min" => string::collation_min,
 		"string::concat" => string::concat,
 		"string::contains" => string::contains,
 		"string::ends_with" => string::ends_with,
@@ -656,7 +683,18 @@ pub async fn asynchronous(
 		//
 		"sleep" => sleep::sleep(ctx).await,
 		//
+		"sequence::advance_at_least" => sequence::advance_at_least((ctx, opt)).await,
+		"sequence::currval" => sequence::currval((ctx, opt)).await,
+		"sequence::last_sequence" => sequence::last_sequence((ctx, opt)).await,
+		"sequence::lastval" => sequence::lastval((ctx, opt)).await,
 		"sequence::nextval" => sequence::nextval((ctx, opt)).await,
+		"sequence::setval" => sequence::setval((ctx, opt)).await,
+		"sql::check_fk_delete" => sql::check_fk_delete((ctx, opt)).await,
+		"sql::check_fk_ref" => sql::check_fk_ref((ctx, opt)).await,
+		"sql::check_fk_tuple" => sql::check_fk_tuple((ctx, opt)).await,
+		"sql::check_fk_tuple_delete" => sql::check_fk_tuple_delete((ctx, opt)).await,
+		"sql::foreign_key_checks" => sql::foreign_key_checks((ctx, opt)).await,
+		"sql::mysql_sleep" => sql::mysql_sleep(ctx).await,
 		//
 		"type::field" => r#type::field((ctx, Some(opt), doc)).await,
 		"type::fields" => r#type::fields((ctx, Some(opt), doc)).await,
@@ -708,9 +746,9 @@ mod tests {
 
 			let (quote, _) = line.split_once("=>").unwrap();
 			let name = quote.trim().trim_matches('"');
-			// The `sql::*` functions are reached only from plans the SQL front ends build; they
-			// have no SurrealQL syntax and no JavaScript binding.
-			if name.starts_with("sql::") {
+			// The `sql::*` functions and the internal paths are reached only from plans the SQL
+			// front ends build; they have no SurrealQL syntax and no JavaScript binding.
+			if name.starts_with("sql::") || crate::expr::builtin_paths::is_internal(name) {
 				continue;
 			}
 

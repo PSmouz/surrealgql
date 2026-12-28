@@ -171,7 +171,8 @@ pub(crate) fn route_width(spec: &RunSpec) -> FlowResult<usize> {
 		| BreakerKind::JoinBuild
 		| BreakerKind::JoinProbe
 		| BreakerKind::JoinOut
-		| BreakerKind::WindowBuffer => Err(internal("a breaker of this kind is not partitioned")),
+		| BreakerKind::WindowBuffer
+		| BreakerKind::References => Err(internal("a breaker of this kind is not partitioned")),
 	}
 }
 

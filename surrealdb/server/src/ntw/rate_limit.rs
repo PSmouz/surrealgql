@@ -226,15 +226,81 @@ fn check(limiter: &AuthRateLimiter, key: IpAddr, endpoint: &str) -> Result<(), N
 	}
 }
 
+/// Per-request rate-limiting context recorded by [`auth_rate_limit_middleware`]
+/// for downstream RPC handlers (`POST /rpc` and WebSocket `/rpc` upgrades).
+///
+/// Carrying the resolved client key and the budget the middleware already
+/// charged for this request (e.g. the sign-in budget for an
+/// `Authorization: Basic` header) lets `POST /rpc` and WebSocket `/rpc`
+/// enforce the same per-address authentication budget without re-deriving the
+/// client IP from spoofable session fields or double-charging a budget the
+/// HTTP layer already spent a token from.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RequestRateLimit {
+	pub(crate) key: Option<IpAddr>,
+	pub(crate) charged: Option<&'static str>,
+}
+
+/// Monotonic generation counter for [`WsRateLimitGuard`] entries so a guard drop
+/// only ever removes the exact entry it inserted.
+static WS_CONNECTION_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Active WebSocket connection keys resolved at the HTTP upgrade boundary by
+/// [`auth_rate_limit_middleware`]. Keyed by the `Websocket` instance address
+/// (`usize`) paired with a unique generation token (`u64`), and removed when
+/// the connection closes via [`WsRateLimitGuard`].
+static WS_CONNECTION_KEYS: LazyLock<dashmap::DashMap<usize, (u64, Option<IpAddr>)>> =
+	LazyLock::new(dashmap::DashMap::new);
+
+/// Guard that registers a WebSocket connection's resolved rate-limit key for
+/// its lifetime and removes the entry when dropped.
+pub(crate) struct WsRateLimitGuard {
+	ws_key: usize,
+	generation: Option<u64>,
+}
+
+impl WsRateLimitGuard {
+	pub(crate) fn new(ws_key: usize, ctx: Option<RequestRateLimit>) -> Self {
+		let generation = ctx.map(|ctx| {
+			let generation = WS_CONNECTION_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			WS_CONNECTION_KEYS.insert(ws_key, (generation, ctx.key));
+			generation
+		});
+		Self {
+			ws_key,
+			generation,
+		}
+	}
+}
+
+impl Drop for WsRateLimitGuard {
+	fn drop(&mut self) {
+		if let Some(generation) = self.generation {
+			WS_CONNECTION_KEYS.remove_if(&self.ws_key, |_, (g, _)| *g == generation);
+		}
+	}
+}
+
+pub(crate) fn has_ws_connection_key(ws_key: usize) -> bool {
+	WS_CONNECTION_KEYS.contains_key(&ws_key)
+}
+
 /// Throttles `POST /signin` and `POST /signup` per client address before the
 /// authentication layer performs any credential verification for the
 /// request. Every other method and path — CORS preflights included — passes
 /// through untouched.
-pub(super) async fn auth_rate_limit_middleware(request: Request, next: Next) -> Response {
-	if let Err(err) = admit(&request) {
-		return err.into_response();
+pub(super) async fn auth_rate_limit_middleware(mut request: Request, next: Next) -> Response {
+	let key = request_key(&request);
+	match admit(&request, key) {
+		Ok(charged) => {
+			request.extensions_mut().insert(RequestRateLimit {
+				key,
+				charged,
+			});
+			next.run(request).await
+		}
+		Err(err) => err.into_response(),
 	}
-	next.run(request).await
 }
 
 /// The throttled authentication endpoint a path belongs to. The cookie
@@ -243,10 +309,89 @@ pub(super) async fn auth_rate_limit_middleware(request: Request, next: Next) -> 
 /// budget too.
 fn auth_endpoint(path: &str) -> Option<&'static str> {
 	match path {
-		"/signin" | "/signin/cookie" | "/refresh/cookie" | "/signout" => Some("signin"),
-		"/signup" | "/signup/cookie" => Some("signup"),
+		"/signin"
+		| "/signin/cookie"
+		| "/refresh/cookie"
+		| "/signout"
+		| "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin"
+		| "/surrealdb.protocol.rpc.v1.SurrealDBService/RefreshTokens"
+		| "/surrealdb.protocol.rpc.v1.SurrealDBService/RevokeTokens" => Some("signin"),
+		"/signup" | "/signup/cookie" | "/surrealdb.protocol.rpc.v1.SurrealDBService/Signup" => {
+			Some("signup")
+		}
 		_ => None,
 	}
+}
+
+/// The throttled authentication endpoint an RPC method belongs to.
+#[allow(clippy::wildcard_enum_match_arm)]
+pub(crate) fn rpc_auth_endpoint(method: surrealdb_rpc::Method) -> Option<&'static str> {
+	match method {
+		surrealdb_rpc::Method::Signin
+		| surrealdb_rpc::Method::Refresh
+		| surrealdb_rpc::Method::Revoke => Some("signin"),
+		surrealdb_rpc::Method::Signup => Some("signup"),
+		_ => None,
+	}
+}
+
+/// Applies the authentication rate limiter to a parsed HTTP `POST /rpc` call.
+///
+/// Every auth endpoint draws from the same per-address bucket, so an HTTP
+/// request costs one token. If [`auth_rate_limit_middleware`] already charged
+/// this request (for instance for an `Authorization: Basic` header), the call
+/// is admitted without spending a second token, whichever RPC method it names.
+pub(crate) fn admit_http_rpc(
+	ctx: Option<RequestRateLimit>,
+	session_ip: Option<&str>,
+	method: surrealdb_rpc::Method,
+) -> Result<(), NetError> {
+	let Some(endpoint) = rpc_auth_endpoint(method) else {
+		return Ok(());
+	};
+	if ctx.is_some_and(|c| c.charged.is_some()) {
+		return Ok(());
+	}
+	let Some(limiter) = LIMITER.as_ref() else {
+		return Ok(());
+	};
+	let key = match ctx {
+		Some(c) => c.key,
+		None => session_ip.and_then(derive_key),
+	};
+	let Some(key) = key else {
+		return Ok(());
+	};
+	check(limiter, key, endpoint)
+}
+
+/// Applies the authentication rate limiter to a WebSocket RPC message.
+///
+/// Uses the client key recorded at the HTTP upgrade boundary for `ws_key` (via
+/// [`WsRateLimitGuard`]), or falls back to `fallback_session_ip` when the
+/// connection was constructed directly without the HTTP upgrade path (e.g. in
+/// unit tests).
+pub(crate) fn admit_ws_rpc(
+	ws_key: usize,
+	endpoint: &str,
+	fallback_session_ip: Option<&str>,
+) -> Result<(), surrealdb_types::Error> {
+	let Some(limiter) = LIMITER.as_ref() else {
+		return Ok(());
+	};
+	let key = match WS_CONNECTION_KEYS.get(&ws_key) {
+		Some(entry) => entry.value().1,
+		None => fallback_session_ip.and_then(derive_key),
+	};
+	let Some(key) = key else {
+		return Ok(());
+	};
+	check(limiter, key, endpoint).map_err(|err| {
+		surrealdb_types::Error::not_allowed(
+			err.to_string(),
+			Some(surrealdb_types::NotAllowedError::Auth(surrealdb_types::AuthError::InvalidAuth)),
+		)
+	})
 }
 
 fn has_basic_auth(request: &Request) -> bool {
@@ -260,9 +405,9 @@ fn has_basic_auth(request: &Request) -> bool {
 /// Applies the limiter to `request` when it is an authentication attempt with
 /// a derivable client address and the limiter is enabled. Every other request
 /// is admitted untouched.
-fn admit(request: &Request) -> Result<(), NetError> {
+fn admit(request: &Request, key: Option<IpAddr>) -> Result<Option<&'static str>, NetError> {
 	let Some(limiter) = LIMITER.as_ref() else {
-		return Ok(());
+		return Ok(None);
 	};
 	let endpoint = if request.method() == Method::POST
 		&& let Some(ep) = auth_endpoint(request.uri().path())
@@ -271,12 +416,13 @@ fn admit(request: &Request) -> Result<(), NetError> {
 	} else if has_basic_auth(request) {
 		"signin"
 	} else {
-		return Ok(());
+		return Ok(None);
 	};
-	let Some(key) = request_key(request) else {
-		return Ok(());
+	let Some(key) = key else {
+		return Ok(None);
 	};
-	check(limiter, key, endpoint)
+	check(limiter, key, endpoint)?;
+	Ok(Some(endpoint))
 }
 
 #[cfg(test)]
@@ -290,7 +436,67 @@ mod tests {
 		assert!(auth_endpoint("/signin/cookie").is_some());
 		assert_eq!(auth_endpoint("/refresh/cookie"), auth_endpoint("/signin"));
 		assert_eq!(auth_endpoint("/signout"), auth_endpoint("/signin"));
+		assert_eq!(
+			auth_endpoint("/surrealdb.protocol.rpc.v1.SurrealDBService/Signin"),
+			auth_endpoint("/signin")
+		);
+		assert_eq!(
+			auth_endpoint("/surrealdb.protocol.rpc.v1.SurrealDBService/RefreshTokens"),
+			auth_endpoint("/signin")
+		);
+		assert_eq!(
+			auth_endpoint("/surrealdb.protocol.rpc.v1.SurrealDBService/RevokeTokens"),
+			auth_endpoint("/signin")
+		);
+		assert_eq!(
+			auth_endpoint("/surrealdb.protocol.rpc.v1.SurrealDBService/Signup"),
+			auth_endpoint("/signup")
+		);
 		assert_eq!(auth_endpoint("/signin/other"), None);
+	}
+
+	#[test]
+	fn ws_rate_limit_guard_scopes_removal_to_owned_generation_and_skips_none() {
+		let ws_key = 0xdead_beef_usize;
+		// `None` context never inserts into or removes from the map.
+		let none_guard = WsRateLimitGuard::new(ws_key, None);
+		assert!(!has_ws_connection_key(ws_key));
+		drop(none_guard);
+
+		let first = WsRateLimitGuard::new(
+			ws_key,
+			Some(RequestRateLimit {
+				key: Some(ip("10.0.0.1")),
+				charged: None,
+			}),
+		);
+		let second = WsRateLimitGuard::new(
+			ws_key,
+			Some(RequestRateLimit {
+				key: Some(ip("10.0.0.2")),
+				charged: None,
+			}),
+		);
+		// Dropping the superseded guard must not remove the active guard's entry.
+		drop(first);
+		assert_eq!(
+			WS_CONNECTION_KEYS.get(&ws_key).map(|e| e.value().1),
+			Some(Some(ip("10.0.0.2")))
+		);
+		// Dropping the active guard removes its entry.
+		drop(second);
+		assert!(!has_ws_connection_key(ws_key));
+	}
+
+	#[test]
+	fn rpc_auth_methods_map_to_auth_endpoints() {
+		assert_eq!(rpc_auth_endpoint(surrealdb_rpc::Method::Signin), Some("signin"));
+		assert_eq!(rpc_auth_endpoint(surrealdb_rpc::Method::Refresh), Some("signin"));
+		assert_eq!(rpc_auth_endpoint(surrealdb_rpc::Method::Revoke), Some("signin"));
+		assert_eq!(rpc_auth_endpoint(surrealdb_rpc::Method::Signup), Some("signup"));
+		assert_eq!(rpc_auth_endpoint(surrealdb_rpc::Method::Ping), None);
+		assert_eq!(rpc_auth_endpoint(surrealdb_rpc::Method::Query), None);
+		assert_eq!(rpc_auth_endpoint(surrealdb_rpc::Method::Authenticate), None);
 	}
 
 	fn ip(s: &str) -> IpAddr {

@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use arc_swap::ArcSwap;
 use uuid::Uuid;
 
-use super::program::{ISA_VERSION, UnitFrame};
+use super::program::{FrameRef, ISA_VERSION, UnitFrame};
 use super::units::{CapabilitiesId, ContextDeps};
 use crate::catalog::{DatabaseId, NamespaceId};
 use crate::exec::catalog_deps::CatalogDeps;
@@ -59,11 +59,61 @@ use crate::exec::catalog_deps::CatalogDeps;
 /// and the release, which name the compiler and the instructions together,
 /// and the capabilities the node runs under, which compilation folds where it
 /// can. Two builds, or two configurations of one node, share no unit.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BuildId {
 	isa: u32,
 	release: &'static str,
 	capabilities: CapabilitiesId,
+}
+
+impl std::hash::Hash for BuildId {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		self.as_ref().hash(state);
+	}
+}
+
+/// A [`BuildId`] borrowing the capabilities it names: equal to, and hashing as, the build it
+/// stands for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BuildRef<'a> {
+	isa: u32,
+	release: &'static str,
+	capabilities: &'a Arc<crate::dbs::Capabilities>,
+}
+
+impl<'a> BuildRef<'a> {
+	/// This build, under `capabilities`.
+	pub(crate) fn current(capabilities: &'a Arc<crate::dbs::Capabilities>) -> Self {
+		Self {
+			isa: ISA_VERSION,
+			release: env!("CARGO_PKG_VERSION"),
+			capabilities,
+		}
+	}
+
+	fn into_owned(self) -> BuildId {
+		BuildId {
+			isa: self.isa,
+			release: self.release,
+			capabilities: CapabilitiesId::new(Arc::clone(self.capabilities)),
+		}
+	}
+}
+
+impl PartialEq for BuildRef<'_> {
+	fn eq(&self, other: &Self) -> bool {
+		self.isa == other.isa
+			&& self.release == other.release
+			&& Arc::ptr_eq(self.capabilities, other.capabilities)
+	}
+}
+
+impl std::hash::Hash for BuildRef<'_> {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		self.isa.hash(state);
+		self.release.hash(state);
+		Arc::as_ptr(self.capabilities).hash(state);
+	}
 }
 
 impl BuildId {
@@ -73,6 +123,14 @@ impl BuildId {
 			isa: ISA_VERSION,
 			release: env!("CARGO_PKG_VERSION"),
 			capabilities: CapabilitiesId::new(capabilities),
+		}
+	}
+
+	pub(crate) fn as_ref(&self) -> BuildRef<'_> {
+		BuildRef {
+			isa: self.isa,
+			release: self.release,
+			capabilities: self.capabilities.capabilities(),
 		}
 	}
 }
@@ -119,6 +177,136 @@ impl SourceClass {
 	}
 }
 
+/// A statement's plan as a unit key holds it: shared by every request that runs the statement,
+/// with its hash and the parameters it names taken once.
+///
+/// Two keys of the same shared plan are equal without comparing the plans, and hashing one writes
+/// the hash taken when it was made, so a lookup does not walk the plan.
+#[derive(Clone, Debug)]
+pub(crate) struct KeptOp(Arc<KeptOpInner>);
+
+struct KeptOpInner {
+	op: Arc<crate::expr::logical::LogicalOp>,
+	hash: u64,
+	params: std::sync::OnceLock<std::collections::BTreeSet<String>>,
+	uses: std::sync::OnceLock<super::serve::ParamUses>,
+	/// The unit the plan was last served as by a cache, with what it was served for
+	/// ([`UnitCache::get_or_compile_memo`]).
+	served: arc_swap::ArcSwapOption<Served>,
+}
+
+impl std::fmt::Debug for KeptOpInner {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("KeptOpInner")
+			.field("op", &self.op)
+			.field("hash", &self.hash)
+			.finish_non_exhaustive()
+	}
+}
+
+/// The unit a statement's plan was last served as, and the request it was served for: the cache,
+/// every part of the key but the plan, which is the plan holding it, and the frame.
+///
+/// It names the plan only through the slot that holds it, so the unit kept here keeps no plan
+/// alive that would keep it.
+struct Served {
+	/// The [`UnitCache::id`] of the cache that served it, which a request of another cache does
+	/// not match.
+	cache: u64,
+	ns: String,
+	db: String,
+	ids: (NamespaceId, DatabaseId),
+	depth: u32,
+	import: bool,
+	shadowed: Vec<String>,
+	binds_rows: bool,
+	sources: Vec<(String, SourceClass)>,
+	version: ObjectVersion,
+	build: BuildId,
+	frame: UnitFrame,
+	/// The `Kept<V>` of the cache that served it.
+	unit: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl Served {
+	/// Whether a request of `cache` for the statement under `key` in `frame` asks for what this
+	/// was served for. The plan of `key` is the one holding this, which the caller has matched.
+	fn serves(&self, cache: u64, key: &UnitKeyRef<'_>, frame: FrameRef<'_>) -> bool {
+		let ObjectRef::Statement {
+			depth,
+			import,
+			shadowed,
+			binds_rows,
+			sources,
+			..
+		} = key.object
+		else {
+			return false;
+		};
+		self.cache == cache
+			&& self.ids == key.ids
+			&& self.depth == depth
+			&& self.import == import
+			&& self.binds_rows == binds_rows
+			&& self.version == key.version
+			&& self.ns == key.ns
+			&& self.db == key.db
+			&& self.build.as_ref() == key.build
+			&& frame.is(&self.frame)
+			&& self.shadowed == shadowed
+			&& self.sources == sources
+	}
+}
+
+impl KeptOp {
+	pub(crate) fn new(op: Arc<crate::expr::logical::LogicalOp>) -> Self {
+		use std::hash::{Hash, Hasher};
+		let mut hasher = std::hash::DefaultHasher::new();
+		op.hash(&mut hasher);
+		Self(Arc::new(KeptOpInner {
+			op,
+			hash: hasher.finish(),
+			params: std::sync::OnceLock::new(),
+			uses: std::sync::OnceLock::new(),
+			served: arc_swap::ArcSwapOption::empty(),
+		}))
+	}
+
+	/// The plan.
+	pub(crate) fn op(&self) -> &Arc<crate::expr::logical::LogicalOp> {
+		&self.0.op
+	}
+
+	/// The parameters the plan names, worked out by `names` the first time they are asked for.
+	pub(crate) fn params(
+		&self,
+		names: impl FnOnce(&crate::expr::logical::LogicalOp) -> std::collections::BTreeSet<String>,
+	) -> &std::collections::BTreeSet<String> {
+		self.0.params.get_or_init(|| names(&self.0.op))
+	}
+
+	/// Where the plan reads the variables it names, worked out the first time it is asked for.
+	pub(crate) fn uses(&self) -> &super::serve::ParamUses {
+		self.0.uses.get_or_init(|| super::serve::ParamUses::of(&self.0.op))
+	}
+}
+
+impl PartialEq for KeptOp {
+	fn eq(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.0, &other.0)
+			|| Arc::ptr_eq(&self.0.op, &other.0.op)
+			|| (self.0.hash == other.0.hash && self.0.op == other.0.op)
+	}
+}
+
+impl Eq for KeptOp {}
+
+impl std::hash::Hash for KeptOp {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		state.write_u64(self.0.hash);
+	}
+}
+
 /// The catalog object a unit is compiled from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum UnitObject {
@@ -135,6 +323,9 @@ pub(crate) enum UnitObject {
 	/// A table's `SELECT` permission, with its statements planned, for a read
 	/// at the `VERSION` stamp it names, or the current state.
 	SelectPermission(crate::val::TableName, Option<u64>),
+	/// A table's `UPDATE` permission, with its statements planned, as the guard on the records a
+	/// locked read locks, at the `VERSION` stamp it names, or the current state.
+	UpdatePermission(crate::val::TableName, Option<u64>),
 	/// The unit of a closure's body, for values that capture `captured` and
 	/// the row captures `rows`, lowered at re-entry depth `depth`.
 	Closure {
@@ -160,8 +351,9 @@ pub(crate) enum UnitObject {
 	/// statement reads as its source, each with the class of the value it was
 	/// compiled for ([`SourceClass`]).
 	Statement {
-		op: Arc<crate::expr::logical::LogicalOp>,
+		op: KeptOp,
 		depth: u32,
+		import: bool,
 		shadowed: Vec<String>,
 		binds_rows: bool,
 		sources: Vec<(String, SourceClass)>,
@@ -172,8 +364,9 @@ pub(crate) enum UnitObject {
 	/// whether it is the value of a top-level `LET`, whose rows the statements
 	/// after it read in the order they were bound, which its plan states.
 	SessionStatement {
-		op: Arc<crate::expr::logical::LogicalOp>,
+		op: KeptOp,
 		session: ArgValues,
+		import: bool,
 		shadowed: Vec<String>,
 		binds_rows: bool,
 		sources: Vec<(String, SourceClass)>,
@@ -335,7 +528,7 @@ impl std::hash::Hash for ClosureId {
 }
 
 /// What the node keeps a unit under; see the module.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnitKey {
 	pub(crate) ns: String,
 	pub(crate) db: String,
@@ -343,6 +536,210 @@ pub(crate) struct UnitKey {
 	pub(crate) object: UnitObject,
 	pub(crate) version: ObjectVersion,
 	pub(crate) build: BuildId,
+}
+
+impl UnitKey {
+	/// The key, borrowed.
+	pub(crate) fn as_ref(&self) -> UnitKeyRef<'_> {
+		UnitKeyRef {
+			ns: &self.ns,
+			db: &self.db,
+			ids: self.ids,
+			object: ObjectRef::of(&self.object),
+			version: self.version,
+			build: self.build.as_ref(),
+		}
+	}
+}
+
+impl std::hash::Hash for UnitKey {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		self.as_ref().hash(state);
+	}
+}
+
+/// A [`UnitKey`] borrowing what it holds, which a request looks a unit up by: the owned key is
+/// made only where the cache keeps an entry for a key it did not hold.
+///
+/// A borrowed key hashes as the key it stands for, and is [`quick_cache::Equivalent`] to a key
+/// exactly where it is equal to that key borrowed, so either finds the same entry.
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
+pub(crate) struct UnitKeyRef<'a> {
+	pub(crate) ns: &'a str,
+	pub(crate) db: &'a str,
+	pub(crate) ids: (NamespaceId, DatabaseId),
+	pub(crate) object: ObjectRef<'a>,
+	pub(crate) version: ObjectVersion,
+	pub(crate) build: BuildRef<'a>,
+}
+
+impl UnitKeyRef<'_> {
+	fn into_owned(self) -> UnitKey {
+		UnitKey {
+			ns: self.ns.to_owned(),
+			db: self.db.to_owned(),
+			ids: self.ids,
+			object: self.object.into_owned(),
+			version: self.version,
+			build: self.build.into_owned(),
+		}
+	}
+}
+
+impl quick_cache::Equivalent<UnitKey> for UnitKeyRef<'_> {
+	fn equivalent(&self, key: &UnitKey) -> bool {
+		*self == key.as_ref()
+	}
+}
+
+/// A [`UnitObject`] as a borrowed key holds it: a statement's parts borrowed, so a request for a
+/// statement clones none of the names it is keyed under; any other object as it is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ObjectRef<'a> {
+	/// [`UnitObject::Statement`], borrowed.
+	Statement {
+		op: &'a KeptOp,
+		depth: u32,
+		import: bool,
+		shadowed: &'a [String],
+		binds_rows: bool,
+		sources: &'a [(String, SourceClass)],
+	},
+	/// Any object but a [`UnitObject::Statement`], which is always borrowed as its parts so that
+	/// a statement has one borrowed form ([`ObjectRef::of`]).
+	Other(&'a UnitObject),
+}
+
+impl<'a> ObjectRef<'a> {
+	/// `object`, borrowed.
+	pub(crate) fn of(object: &'a UnitObject) -> Self {
+		match object {
+			UnitObject::Statement {
+				op,
+				depth,
+				import,
+				shadowed,
+				binds_rows,
+				sources,
+			} => Self::Statement {
+				op,
+				depth: *depth,
+				import: *import,
+				shadowed,
+				binds_rows: *binds_rows,
+				sources,
+			},
+			other @ (UnitObject::Function(_)
+			| UnitObject::TableRead(_)
+			| UnitObject::FieldState(..)
+			| UnitObject::SelectPermission(..)
+			| UnitObject::UpdatePermission(..)
+			| UnitObject::Closure {
+				..
+			}
+			| UnitObject::Expr {
+				..
+			}
+			| UnitObject::SessionStatement {
+				..
+			}
+			| UnitObject::FrontEnd {
+				..
+			}
+			| UnitObject::StageBundle {
+				..
+			}
+			| UnitObject::ViewRows {
+				..
+			}
+			| UnitObject::FunctionCall(..)
+			| UnitObject::DynamicTargetArm {
+				..
+			}) => Self::Other(other),
+		}
+	}
+
+	fn into_owned(self) -> UnitObject {
+		match self {
+			Self::Statement {
+				op,
+				depth,
+				import,
+				shadowed,
+				binds_rows,
+				sources,
+			} => UnitObject::Statement {
+				op: op.clone(),
+				depth,
+				import,
+				shadowed: shadowed.to_vec(),
+				binds_rows,
+				sources: sources.to_vec(),
+			},
+			Self::Other(object) => object.clone(),
+		}
+	}
+}
+
+impl PartialEq for ObjectRef<'_> {
+	fn eq(&self, other: &Self) -> bool {
+		match (self, other) {
+			(
+				Self::Statement {
+					op,
+					depth,
+					import,
+					shadowed,
+					binds_rows,
+					sources,
+				},
+				Self::Statement {
+					op: other_op,
+					depth: other_depth,
+					import: other_import,
+					shadowed: other_shadowed,
+					binds_rows: other_binds_rows,
+					sources: other_sources,
+				},
+			) => {
+				depth == other_depth
+					&& import == other_import
+					&& binds_rows == other_binds_rows
+					&& op == other_op
+					&& shadowed == other_shadowed
+					&& sources == other_sources
+			}
+			(Self::Other(object), Self::Other(other)) => object == other,
+			_ => false,
+		}
+	}
+}
+
+impl std::hash::Hash for ObjectRef<'_> {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		match self {
+			Self::Statement {
+				op,
+				depth,
+				import,
+				shadowed,
+				binds_rows,
+				sources,
+			} => {
+				state.write_u8(0);
+				op.hash(state);
+				depth.hash(state);
+				import.hash(state);
+				shadowed.hash(state);
+				binds_rows.hash(state);
+				sources.hash(state);
+			}
+			Self::Other(object) => {
+				state.write_u8(1);
+				object.hash(state);
+			}
+		}
+	}
 }
 
 /// A compiled unit and what else its compilation depended on.
@@ -410,14 +807,14 @@ impl<V> Entry<V> {
 
 	/// Run `f` over the slot for `frame`, made where there is none, and
 	/// publish the slots it leaves.
-	fn with_slot<R>(&self, frame: &UnitFrame, f: impl FnOnce(&mut Slot<V>) -> R) -> R {
+	fn with_slot<R>(&self, frame: FrameRef<'_>, f: impl FnOnce(&mut Slot<V>) -> R) -> R {
 		let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
 		let mut slots: Vec<Slot<V>> = self.slots.load().iter().cloned().collect();
-		let at = match slots.iter().position(|slot| slot.frame == *frame) {
+		let at = match slots.iter().position(|slot| frame.is(&slot.frame)) {
 			Some(at) => at,
 			None => {
 				slots.push(Slot {
-					frame: frame.clone(),
+					frame: frame.into_owned(),
 					flight: Flight::new(),
 					kept: Arc::from(Vec::new()),
 				});
@@ -430,8 +827,8 @@ impl<V> Entry<V> {
 	}
 
 	/// The flight for `frame`, and the units it keeps.
-	fn flight(&self, frame: &UnitFrame) -> (Arc<Flight<V>>, KeptUnits<V>) {
-		if let Some(slot) = self.slots.load().iter().find(|slot| slot.frame == *frame) {
+	fn flight(&self, frame: FrameRef<'_>) -> (Arc<Flight<V>>, KeptUnits<V>) {
+		if let Some(slot) = self.slots.load().iter().find(|slot| frame.is(&slot.frame)) {
 			return (Arc::clone(&slot.flight), Arc::clone(&slot.kept));
 		}
 		self.with_slot(frame, |slot| (Arc::clone(&slot.flight), Arc::clone(&slot.kept)))
@@ -439,7 +836,7 @@ impl<V> Entry<V> {
 
 	/// Replace `stale`, the flight for `frame`, with a new one, unless another
 	/// request replaced it first; the flight that stands for `frame` now.
-	fn replace(&self, frame: &UnitFrame, stale: &Arc<Flight<V>>) -> Arc<Flight<V>> {
+	fn replace(&self, frame: FrameRef<'_>, stale: &Arc<Flight<V>>) -> Arc<Flight<V>> {
 		self.with_slot(frame, |slot| {
 			if Arc::ptr_eq(&slot.flight, stale) {
 				slot.flight = Flight::new();
@@ -449,12 +846,54 @@ impl<V> Entry<V> {
 	}
 
 	/// Keep `unit` for `frame`, dropping the oldest past [`VARIANTS`].
-	fn keep(&self, frame: &UnitFrame, unit: Arc<Kept<V>>) {
+	fn keep(&self, frame: FrameRef<'_>, unit: Arc<Kept<V>>) {
 		self.with_slot(frame, |slot| {
 			let from = (slot.kept.len() + 1).saturating_sub(VARIANTS);
 			slot.kept = slot.kept[from..].iter().cloned().chain([unit]).collect();
 		});
 	}
+}
+
+/// Remember in `op`, the shared plan of the statement `key` names, `unit`, the unit `cache`
+/// served the request for `key` in `frame`.
+fn remember<V: Send + Sync + 'static>(
+	op: &KeptOp,
+	cache: u64,
+	key: &UnitKeyRef<'_>,
+	frame: FrameRef<'_>,
+	unit: Arc<Kept<V>>,
+) {
+	let ObjectRef::Statement {
+		op: of,
+		depth,
+		import,
+		shadowed,
+		binds_rows,
+		sources,
+	} = key.object
+	else {
+		return;
+	};
+	// A plan no other request holds, made for this request alone, is served
+	// to no later one through it.
+	if of != op || Arc::strong_count(&op.0) < 2 {
+		return;
+	}
+	op.0.served.store(Some(Arc::new(Served {
+		cache,
+		ns: key.ns.to_owned(),
+		db: key.db.to_owned(),
+		ids: key.ids,
+		depth,
+		import,
+		shadowed: shadowed.to_vec(),
+		binds_rows,
+		sources: sources.to_vec(),
+		version: key.version,
+		build: key.build.into_owned(),
+		frame: frame.into_owned(),
+		unit,
+	})));
 }
 
 /// What a compilation answers: the unit, and what its compilation depended
@@ -552,7 +991,14 @@ impl<F: std::future::Future> std::future::Future for Leading<F> {
 
 /// The units of one kind of object the node keeps; see the module.
 pub(crate) struct UnitCache<V> {
+	/// Unique to this cache among every cache the process makes, so a unit remembered by a plan
+	/// that outlives its cache is never taken for one of a cache made later, whatever address
+	/// that cache is allocated at.
+	id: u64,
 	entries: Option<quick_cache::sync::Cache<UnitKey, Arc<Entry<V>>>>,
+	/// The most keys `entries` keeps, as it was made with. Held here because
+	/// the cache's own `capacity` takes a read lock on each of its shards.
+	capacity: usize,
 	counters: Counters,
 	totals: &'static Counters,
 }
@@ -588,8 +1034,11 @@ impl<V> Drop for UnitCache<V> {
 impl<V: Clone + Send + Sync + 'static> UnitCache<V> {
 	/// A cache for at most `capacity` keys; one of `0` keeps none.
 	fn new(capacity: usize, totals: &'static Counters) -> Self {
+		static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 		Self {
+			id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
 			entries: (capacity > 0).then(|| quick_cache::sync::Cache::new(capacity)),
+			capacity,
 			counters: Counters::default(),
 			totals,
 		}
@@ -612,7 +1061,7 @@ impl<V: Clone + Send + Sync + 'static> UnitCache<V> {
 
 	/// The most keys this cache keeps; `0` for a cache that keeps none.
 	pub(crate) fn capacity(&self) -> usize {
-		self.entries.as_ref().map_or(0, |entries| entries.capacity() as usize)
+		self.capacity
 	}
 
 	/// The unit for `key` linked into `frame`, as the transaction `txn` and
@@ -632,19 +1081,103 @@ impl<V: Clone + Send + Sync + 'static> UnitCache<V> {
 	where
 		Fut: std::future::Future<Output = Result<Compiled<V>, E>>,
 	{
-		let Some(entries) = &self.entries else {
-			return self.private(compile).await;
+		self.get_or_compile_ref(key.as_ref(), frame.as_ref(), txn, ctx, compile).await
+	}
+
+	/// [`Self::get_or_compile_ref`] for a statement's key, served first from the unit `op`, the
+	/// statement's shared plan, was last served as by this cache, where the request asks for what
+	/// that was served for and its dependencies still hold for `txn` and `ctx`: the checks a unit
+	/// kept by the cache is served under, without hashing the key or reading the cache. Any other
+	/// request is served by the cache, and the unit it is served is the one remembered.
+	pub(crate) async fn get_or_compile_memo<E, Fut>(
+		&self,
+		op: &KeptOp,
+		key: UnitKeyRef<'_>,
+		frame: FrameRef<'_>,
+		txn: &crate::kvs::Transaction,
+		ctx: &crate::ctx::FrozenContext,
+		compile: impl FnOnce() -> Fut,
+	) -> Result<V, E>
+	where
+		Fut: std::future::Future<Output = Result<Compiled<V>, E>>,
+	{
+		let cache = self.id;
+		let held = if let ObjectRef::Statement {
+			op: of,
+			..
+		} = key.object
+			&& of == op
+		{
+			let served = op.0.served.load();
+			served
+				.as_ref()
+				.filter(|served| served.serves(cache, &key, frame))
+				.and_then(|served| Arc::clone(&served.unit).downcast::<Kept<V>>().ok())
+		} else {
+			None
 		};
-		let entry = entries
-			.get_or_insert_with(key, || Ok::<_, std::convert::Infallible>(Arc::new(Entry::new())));
-		let Ok(entry) = entry;
+
+		if let Some(unit) = held
+			&& unit.context.hold(ctx)
+			&& unit.deps.hold(txn).await
+		{
+			self.counters.hits.fetch_add(1, Ordering::Relaxed);
+			return Ok(unit.value.clone());
+		}
+		let (value, unit) = self.get_or_compile_kept(key, frame, txn, ctx, compile).await?;
+		if let Some(unit) = unit {
+			remember(op, cache, &key, frame, unit);
+		}
+		Ok(value)
+	}
+
+	/// [`Self::get_or_compile`] for a key and frame borrowed: the owned key is made only where
+	/// the cache holds no entry for it.
+	pub(crate) async fn get_or_compile_ref<E, Fut>(
+		&self,
+		key: UnitKeyRef<'_>,
+		frame: FrameRef<'_>,
+		txn: &crate::kvs::Transaction,
+		ctx: &crate::ctx::FrozenContext,
+		compile: impl FnOnce() -> Fut,
+	) -> Result<V, E>
+	where
+		Fut: std::future::Future<Output = Result<Compiled<V>, E>>,
+	{
+		Ok(self.get_or_compile_kept(key, frame, txn, ctx, compile).await?.0)
+	}
+
+	/// [`Self::get_or_compile_ref`], with the unit kept that answered, where one did.
+	async fn get_or_compile_kept<E, Fut>(
+		&self,
+		key: UnitKeyRef<'_>,
+		frame: FrameRef<'_>,
+		txn: &crate::kvs::Transaction,
+		ctx: &crate::ctx::FrozenContext,
+		compile: impl FnOnce() -> Fut,
+	) -> Result<(V, Option<Arc<Kept<V>>>), E>
+	where
+		Fut: std::future::Future<Output = Result<Compiled<V>, E>>,
+	{
+		let Some(entries) = &self.entries else {
+			return Ok((self.private(compile).await?, None));
+		};
+		let entry = match entries.get(&key) {
+			Some(entry) => entry,
+			None => {
+				let Ok(entry) = entries.get_or_insert_with(&key.into_owned(), || {
+					Ok::<_, std::convert::Infallible>(Arc::new(Entry::new()))
+				});
+				entry
+			}
+		};
 		let (mut flight, kept) = entry.flight(frame);
 		// A unit kept for another state of what else it depends on serves a
 		// request for which that state holds.
 		for kept in kept.iter().rev() {
 			if kept.context.hold(ctx) && kept.deps.hold(txn).await {
 				self.counters.hits.fetch_add(1, Ordering::Relaxed);
-				return Ok(kept.value.clone());
+				return Ok((kept.value.clone(), Some(Arc::clone(kept))));
 			}
 		}
 		let nested = IN_FLIGHT.with(std::cell::Cell::get) > 0;
@@ -669,26 +1202,27 @@ impl<V: Clone + Send + Sync + 'static> UnitCache<V> {
 						break;
 					}
 				}
-				match deps {
+				let unit = match deps {
 					Some(_) if held => {
 						self.counters.private.fetch_add(1, Ordering::Relaxed);
+						None
 					}
 					Some((deps, context)) => {
-						entry.keep(
-							frame,
-							Arc::new(Kept {
-								value: value.clone(),
-								deps: Arc::new(deps),
-								context: Arc::new(context),
-							}),
-						);
+						let unit = Arc::new(Kept {
+							value: value.clone(),
+							deps: Arc::new(deps),
+							context: Arc::new(context),
+						});
+						entry.keep(frame, Arc::clone(&unit));
 						self.counters.compiles.fetch_add(1, Ordering::Relaxed);
+						Some(unit)
 					}
 					None => {
 						self.counters.private.fetch_add(1, Ordering::Relaxed);
+						None
 					}
-				}
-				return Ok(value);
+				};
+				return Ok((value, unit));
 			}
 			let ready = flight.cell.initialized();
 			let mut led: Option<V> = None;
@@ -728,16 +1262,13 @@ impl<V: Clone + Send + Sync + 'static> UnitCache<V> {
 				return Err(e);
 			}
 			if let Some(value) = led {
-				match held {
-					Some(kept) => {
-						entry.keep(frame, kept);
-						self.counters.compiles.fetch_add(1, Ordering::Relaxed);
-					}
-					None => {
-						self.counters.private.fetch_add(1, Ordering::Relaxed);
-					}
+				if let Some(kept) = &held {
+					entry.keep(frame, Arc::clone(kept));
+					self.counters.compiles.fetch_add(1, Ordering::Relaxed);
+				} else {
+					self.counters.private.fetch_add(1, Ordering::Relaxed);
 				}
-				return Ok(value);
+				return Ok((value, held));
 			}
 			match held {
 				// A unit already judged among those kept is not judged again.
@@ -752,7 +1283,7 @@ impl<V: Clone + Send + Sync + 'static> UnitCache<V> {
 						} else {
 							self.counters.waits.fetch_add(1, Ordering::Relaxed);
 						}
-						return Ok(kept.value.clone());
+						return Ok((kept.value.clone(), Some(kept)));
 					}
 					self.counters.stale.fetch_add(1, Ordering::Relaxed);
 					flight = entry.replace(frame, &flight);
@@ -763,7 +1294,7 @@ impl<V: Clone + Send + Sync + 'static> UnitCache<V> {
 			}
 		}
 		match compile {
-			Some(compile) => self.private(compile).await,
+			Some(compile) => Ok((self.private(compile).await?, None)),
 			None => unreachable!("a request whose compilation ran answered it"),
 		}
 	}
@@ -792,8 +1323,8 @@ impl<V: Clone + Send + Sync + 'static> UnitCache<V> {
 		txn: &crate::kvs::Transaction,
 		ctx: &crate::ctx::FrozenContext,
 	) -> Option<(V, Arc<ContextDeps>)> {
-		let entry = self.entries.as_ref()?.get(key)?;
-		let (flight, kept) = entry.flight(frame);
+		let entry = self.entries.as_ref()?.get(&key.as_ref())?;
+		let (flight, kept) = entry.flight(frame.as_ref());
 		// The unit the flight compiled last is asked first, where it is not
 		// among those kept.
 		let latest = flight
@@ -942,6 +1473,110 @@ mod tests {
 		assert!(!super::same_value(&value("1..2"), &value("1..=2")));
 	}
 
+	/// A cache made after another is dropped, wherever it is allocated, is not that cache: a unit
+	/// a plan remembers from the first is never served for the second.
+	#[test]
+	fn a_cache_made_after_another_is_dropped_is_another_cache() {
+		let mut seen = std::collections::HashSet::new();
+		for _ in 0..64 {
+			let cache: UnitCache<u64> = UnitCache::functions(16);
+			assert!(seen.insert(cache.id), "a cache id is never reused");
+		}
+	}
+
+	/// A borrowed key hashes as the owned key it stands for, and is equivalent to an owned key
+	/// exactly where the owned keys are equal: a lookup by either finds the same entry, and never
+	/// another key's.
+	#[test]
+	fn a_borrowed_key_finds_exactly_its_owned_key() {
+		use std::hash::{BuildHasher, Hash, Hasher};
+
+		use quick_cache::Equivalent;
+
+		use super::{KeptOp, SourceClass};
+
+		let statement = |sql: &str| {
+			let expr = crate::exec::operators::test_util::parse_expr(sql);
+			let crate::expr::logical::LogicalExpr::Subquery(op) = expr else {
+				panic!("not a statement: {expr:?}");
+			};
+			KeptOp::new(Arc::new((*op).clone()))
+		};
+		let caps = Arc::new(crate::dbs::Capabilities::all());
+		let other_caps = Arc::new(crate::dbs::Capabilities::all());
+		let read = statement("(SELECT * FROM $id)");
+		let write = statement("(UPDATE $id CONTENT $content RETURN NULL)");
+		let stmt = |op: &KeptOp, shadowed: &[&str], sources: Vec<(String, SourceClass)>| {
+			UnitObject::Statement {
+				op: op.clone(),
+				depth: 0,
+				import: false,
+				shadowed: shadowed.iter().map(|name| (*name).to_owned()).collect(),
+				binds_rows: false,
+				sources,
+			}
+		};
+		let table = |name: &str| SourceClass::Record(crate::val::TableName::new(name));
+		let key = |ns: &str, object: UnitObject, caps: &Arc<crate::dbs::Capabilities>| UnitKey {
+			ns: ns.into(),
+			db: "db".into(),
+			ids: (NamespaceId(1), DatabaseId(1)),
+			object,
+			version: ObjectVersion::Inline,
+			build: BuildId::current(Arc::clone(caps)),
+		};
+		let keys = [
+			key("ns", stmt(&read, &["id"], vec![("id".into(), table("person"))]), &caps),
+			key("ns", stmt(&read, &["id"], vec![("id".into(), table("user"))]), &caps),
+			key("ns", stmt(&read, &["id", "auth"], vec![("id".into(), table("person"))]), &caps),
+			key("ns", stmt(&write, &["id", "content"], Vec::new()), &caps),
+			key("other", stmt(&write, &["id", "content"], Vec::new()), &caps),
+			key("ns", stmt(&write, &["id", "content"], Vec::new()), &other_caps),
+			key("ns", UnitObject::Function("f".into()), &caps),
+			key("ns", UnitObject::FunctionCall("f".into(), 1), &caps),
+			key("ns", UnitObject::TableRead(crate::val::TableName::new("person")), &caps),
+			key("ns", UnitObject::FieldState(crate::val::TableName::new("person"), None), &caps),
+			key(
+				"ns",
+				UnitObject::Expr {
+					expr: Arc::new(crate::exec::operators::test_util::parse_expr("$a + 1")),
+					depth: 0,
+					shadowed: vec!["a".into()],
+				},
+				&caps,
+			),
+		];
+		let hasher = std::hash::RandomState::new();
+		let hash = |value: &dyn Fn(&mut std::hash::DefaultHasher)| {
+			let mut state = hasher.build_hasher();
+			value(&mut state);
+			state.finish()
+		};
+		for (i, a) in keys.iter().enumerate() {
+			// The same key made again, from a plan parsed again, is the same key.
+			let again = a.clone();
+			assert_eq!(
+				hash(&|state| a.as_ref().hash(state)),
+				hash(&|state| a.hash(state)),
+				"{a:?} hashes as its borrowed form"
+			);
+			assert!(a.as_ref().equivalent(&again), "{a:?} finds itself");
+			assert_eq!(a.as_ref().into_owned(), *a, "{a:?} borrowed and owned again is itself");
+			for (j, b) in keys.iter().enumerate() {
+				assert_eq!(a.as_ref().equivalent(b), i == j, "{a:?} against {b:?}");
+				assert_eq!(a == b, i == j, "{a:?} against {b:?}");
+			}
+		}
+		// A frame borrowed is the frame it borrows, and no other.
+		let frames = [frame(1), frame(2), UnitFrame::unprincipled()];
+		for (i, a) in frames.iter().enumerate() {
+			assert_eq!(a.as_ref().into_owned(), *a);
+			for (j, b) in frames.iter().enumerate() {
+				assert_eq!(a.as_ref().is(b), i == j, "{a:?} against {b:?}");
+			}
+		}
+	}
+
 	fn key(build: &BuildId, version: u64) -> UnitKey {
 		UnitKey {
 			ns: "ns".into(),
@@ -969,7 +1604,6 @@ mod tests {
 	async fn concurrent_requests_compile_once() {
 		let ds = crate::kvs::Datastore::new("memory").await.unwrap();
 		let txn = ds.transaction(crate::kvs::TransactionType::Read).await.unwrap();
-		let txn = Arc::new(txn);
 		let ctx = crate::ctx::Context::new_test().freeze();
 		let cache: Arc<UnitCache<u64>> = Arc::new(UnitCache::functions(16));
 		let build = BuildId::current(Arc::new(crate::dbs::Capabilities::all()));

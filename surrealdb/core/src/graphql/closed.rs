@@ -198,18 +198,23 @@ impl<'a> Closed<'a> {
 		Ok(whole)
 	}
 
+	/// Whether the database may take something out of what the caller writes, so that
+	/// [`Closed::check_records`] has to look at it.
+	pub(crate) fn checks_records(&self) -> bool {
+		self.table.rules.iter().any(|rule| {
+			let is_limited = rule.create != May::Always || rule.update != May::Always;
+			self.is_restricted && is_limited || rule.is_readonly && rule.path.len() > 1
+		})
+	}
+
 	/// Refuse what `writer` has written when it leaves a record that breaks the types of the table.
 	///
 	/// The database looks at the types before it takes out what the caller may not write.
 	pub(crate) async fn check_records(&self, writer: &Writer<'_>) -> Result<(), Failure> {
-		let takes_out = |rule: &Rule| {
-			let is_limited = rule.create != May::Always || rule.update != May::Always;
-			self.is_restricted && is_limited || rule.is_readonly && rule.path.len() > 1
-		};
-		let rules = &self.table.rules;
-		if !rules.iter().any(takes_out) {
+		if !self.checks_records() {
 			return Ok(());
 		}
+		let rules = &self.table.rules;
 		for (rid, record) in writer.written(&self.table.name).await? {
 			let mut broken = misfits(rules, &record);
 			if broken.is_empty() {

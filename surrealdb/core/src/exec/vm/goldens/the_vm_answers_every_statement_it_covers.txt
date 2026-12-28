@@ -1341,7 +1341,7 @@ error: Cannot perform addition with 'string' and 'int'
 ### SELECT n * 2 AS twice FROM mixed WHERE n != NONE
 error: Cannot perform multiplication with 'string' and 'int'
 ### SELECT n - 1 AS prev FROM mixed WHERE n = -9223372036854775808
-error: Cannot perform subtraction with '-9223372036854775808' and '1'
+error: Failed to compute: "-9223372036854775808 - 1", as the operation results in an arithmetic overflow.
 ### SELECT age % 0 AS rem FROM person WHERE age = 30
 error: Cannot perform remainder with '30' and '0'
 ### SELECT age / 0 AS div FROM person

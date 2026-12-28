@@ -1128,17 +1128,24 @@ impl Value {
 		self.is_array_and(|a| a.iter().all(|x| x.can_cast_to_kind(kind)))
 	}
 
+	/// Casting a set casts each element and deduplicates the results, and
+	/// distinct elements can cast to equal ones, so the input's length only
+	/// bounds the result's: the cast decides. Deduplication never grows a
+	/// set, so a set shorter than `len` is refused without casting it.
 	fn can_cast_to_set_len(&self, kind: &Kind, len: u64) -> bool {
-		self.is_set_and(|s| s.len() as u64 == len && s.iter().all(|x| x.can_cast_to_kind(kind)))
+		self.is_set_and(|s| s.len() as u64 >= len)
+			&& self.clone().cast_to_set_type_len(kind, len).is_ok()
 	}
 
 	fn can_cast_to_set(&self, kind: &Kind) -> bool {
 		self.is_set_and(|s| s.iter().all(|x| x.can_cast_to_kind(kind)))
 	}
 
+	/// Agrees with `cast_to_table`: a table, or a string naming a table, is
+	/// castable only when that table is one of `val`.
 	fn can_cast_to_table(&self, val: &[TableName]) -> bool {
-		// Strings can be cast to tables
-		self.is_table_and(|t| t.is_table_type(val)) || self.is_strand()
+		self.is_table_and(|t| t.is_table_type(val))
+			|| self.is_strand_and(|s| TableName::new(s.clone()).is_table_type(val))
 	}
 
 	fn can_cast_to_record(&self, val: &[TableName]) -> bool {
@@ -1588,6 +1595,37 @@ mod tests {
 		let value = Value::Table(surrealdb_strand::TableName::new("posts".to_string()));
 		let kind = Kind::Table(vec!["users".into()]);
 		assert!(!value.can_cast_to_kind(&kind));
+	}
+
+	/// `can_cast_to_kind` holds exactly when `cast_to_kind` succeeds, which
+	/// is what lets a union cast to the first member it admits.
+	#[test]
+	fn can_cast_to_kind_agrees_with_cast_to_kind() {
+		let table = |s: &'static str| Value::Table(surrealdb_strand::TableName::new(s));
+		let string = |s: &'static str| Value::String(Strand::new_static(s));
+		let set = |v: Vec<Value>| Value::Set(v.into_iter().collect());
+		let users = Kind::Table(vec!["users".into()]);
+		let int_pair = Kind::Set(Box::new(Kind::Int), Some(2));
+		let cases = [
+			(string("users"), users.clone()),
+			(string("posts"), users.clone()),
+			(table("users"), users.clone()),
+			(table("posts"), users),
+			(string("posts"), Kind::Table(vec![])),
+			(set(vec![Value::from(1), string("1")]), int_pair.clone()),
+			(set(vec![Value::from(1), Value::from(2)]), int_pair.clone()),
+			(set(vec![Value::from(1), string("1"), Value::from(2)]), int_pair.clone()),
+			(set(vec![Value::from(1)]), int_pair),
+		];
+		for (value, kind) in cases {
+			assert_eq!(
+				value.can_cast_to_kind(&kind),
+				value.clone().cast_to_kind(&kind).is_ok(),
+				"{} as {}",
+				value.to_sql(),
+				kind.to_sql(),
+			);
+		}
 	}
 
 	fn float(f: f64) -> Value {

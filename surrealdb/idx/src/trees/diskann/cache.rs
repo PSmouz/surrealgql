@@ -15,9 +15,10 @@
 //! The doc-ID family maps a compact document ID to its record key, which never changes while the
 //! ID is live, and is served on generation equality alone.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
+use dashmap::DashMap;
 use quick_cache::Weighter;
 use quick_cache::sync::Cache;
 
@@ -27,7 +28,10 @@ use crate::next_compaction_generation;
 use crate::trees::diskann::{
 	DiskAnnElement, DiskAnnElementCode, DiskAnnNode, DiskAnnState, ElementId,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::trees::kernels::prefetch_address;
 use crate::trees::knn::Ids64;
+use crate::trees::slab::Slab;
 use crate::trees::vector::SerializedVector;
 use crate::val::RecordIdKey;
 
@@ -190,6 +194,80 @@ impl<T> Stamped<T> {
 	}
 }
 
+/// A weak handle on a cached graph value, with the stamp the value was published under.
+struct WeakStamped<T> {
+	stamp: Stamp,
+	value: Weak<T>,
+}
+
+impl<T> WeakStamped<T> {
+	fn of(stamp: Stamp, value: &Arc<T>) -> Self {
+		Self {
+			stamp,
+			value: Arc::downgrade(value),
+		}
+	}
+
+	/// The value, when it is still owned and `view` is served it.
+	fn served(&self, view: &CacheView) -> Option<Arc<T>> {
+		if view.serves(self.stamp) {
+			self.value.upgrade()
+		} else {
+			None
+		}
+	}
+
+	/// Asks the CPU to start loading the entry this handle points at, its reference counts and
+	/// the value, so a later [`Self::served`] does not wait on memory; a hint that changes
+	/// nothing, whether or not the value is still owned.
+	///
+	/// The counts are found by the layout `std` gives an `Arc` allocation today: two `usize`
+	/// counts, then the value at the next multiple of its alignment. The layout is not a
+	/// guarantee, but the address is only a hint: were it to change, the hint would land on a
+	/// neighbouring line and cost the speedup, never a wrong read.
+	#[cfg(target_arch = "x86_64")]
+	fn prefetch(&self) {
+		let entry = self.value.as_ptr().cast::<u8>();
+		prefetch_address(
+			entry.wrapping_sub((2 * size_of::<usize>()).next_multiple_of(align_of::<T>())),
+		);
+		prefetch_address(entry.wrapping_add(size_of::<T>().saturating_sub(1)));
+	}
+}
+
+/// One index's element codes and adjacency lists by element id, mirroring the entries the cache
+/// holds for them.
+///
+/// A graph search reads the code and the adjacency list of every node it visits. A slot holds a
+/// weak handle on the entry the cache holds, with its stamp, so a read through the slab is
+/// served under the same stamp rule as one through the cache, and owns nothing: the cache's budget
+/// alone decides what is resident. Every insert and removal of an entry clears its slot, which a
+/// later read through the slab fills again from the cache, and removing the index empties the
+/// slabs without replacing them.
+#[derive(Default)]
+pub(super) struct IndexSlabs {
+	codes: Slab<WeakStamped<DiskAnnElementCode>>,
+	nodes: Slab<WeakStamped<DiskAnnNode>>,
+}
+
+impl IndexSlabs {
+	/// Asks the CPU to start loading the slots of `ids` and then the code entries they hold, so
+	/// the reads of a batch overlap rather than each waiting on the one before it; a hint that
+	/// changes nothing.
+	#[cfg(target_arch = "x86_64")]
+	pub(super) fn prefetch_codes(&self, ids: &[ElementId]) {
+		for &id in ids {
+			self.codes.prefetch(id);
+		}
+		for &id in ids {
+			self.codes.read(id, |held| {
+				held.prefetch();
+				None::<()>
+			});
+		}
+	}
+}
+
 /// A cached doc-ID mapping and the `!dg` generation it was read at.
 #[derive(Clone)]
 struct AtGeneration<T> {
@@ -249,7 +327,7 @@ impl Weighter<DiskAnnCacheKey, DiskAnnCacheValue> for DiskAnnCacheWeighter {
 					+ std::mem::size_of_val(key)) as u64
 			}
 			(DiskAnnCacheKey::Code(key), DiskAnnCacheValue::Code(val)) => {
-				(val.value.code.len()
+				(val.value.heap_bytes()
 					+ std::mem::size_of::<DiskAnnElementCode>()
 					+ std::mem::size_of::<Stamped<Arc<DiskAnnElementCode>>>()
 					+ std::mem::size_of_val(key)) as u64
@@ -293,6 +371,8 @@ pub(crate) struct DiskAnnCache(Arc<Inner>);
 struct Inner {
 	/// Shared weighted budget for all DiskANN cache families.
 	cache: Cache<DiskAnnCacheKey, DiskAnnCacheValue, DiskAnnCacheWeighter>,
+	/// The slabs of each index's element codes and adjacency lists.
+	slabs: DashMap<IndexKey, Arc<IndexSlabs>, ahash::RandomState>,
 	/// The last id [`DiskAnnCache::new_owner`] handed out.
 	owners: AtomicU64,
 	/// How many times an index's entries were cleared, for the tests that pin when a frame
@@ -307,6 +387,7 @@ impl DiskAnnCache {
 		let estimated_items = (cache_size / 256).max(1) as usize;
 		Self(Arc::new(Inner {
 			cache: Cache::with_weighter(estimated_items, cache_size, DiskAnnCacheWeighter),
+			slabs: DashMap::with_hasher(ahash::RandomState::new()),
 			owners: AtomicU64::new(0),
 			#[cfg(test)]
 			clears: AtomicU64::new(0),
@@ -321,6 +402,15 @@ impl DiskAnnCache {
 	/// its own publishers against its own frames, so each is served only the entries it published.
 	pub(super) fn new_owner(&self) -> u64 {
 		self.0.owners.fetch_add(1, Ordering::Relaxed) + 1
+	}
+
+	/// The slabs of `index`'s codes and adjacency lists, created on first use. They stay the ones
+	/// the cache maintains, emptied but never replaced, by [`Self::remove_index`].
+	pub(super) fn slabs(&self, index: IndexKey) -> Arc<IndexSlabs> {
+		if let Some(slabs) = self.0.slabs.get(&index) {
+			return Arc::clone(&slabs);
+		}
+		Arc::clone(&self.0.slabs.entry(index).or_default())
 	}
 
 	fn index_key(
@@ -432,15 +522,44 @@ impl DiskAnnCache {
 		}
 	}
 
+	/// [`Self::get_code`], answered from `slabs` when it holds the code, and otherwise from the
+	/// cache, in which case the slab takes the code it finds. With no `slabs` it is
+	/// [`Self::get_code`].
+	pub(super) fn get_code_in(
+		&self,
+		slabs: Option<&IndexSlabs>,
+		index: IndexKey,
+		element_id: ElementId,
+		view: &CacheView,
+	) -> Option<Arc<DiskAnnElementCode>> {
+		let Some(slabs) = slabs else {
+			return self.get_code(index, element_id, view);
+		};
+		if let Some(code) = slabs.codes.read(element_id, |held| held.served(view)) {
+			return Some(code);
+		}
+		let DiskAnnCacheValue::Code(code) =
+			self.0.cache.get(&DiskAnnCacheKey::Code(Self::element_key(index, element_id)))?
+		else {
+			return None;
+		};
+		let entry = WeakStamped::of(code.stamp, &code.value);
+		let code = code.served(view)?;
+		slabs.codes.set(element_id, entry);
+		Some(code)
+	}
+
 	/// Inserts or replaces an element code and returns the shared cached payload.
 	pub(super) fn insert_code(
 		&self,
+		slabs: &IndexSlabs,
 		index: IndexKey,
 		element_id: ElementId,
 		stamp: Stamp,
 		code: DiskAnnElementCode,
 	) -> Arc<DiskAnnElementCode> {
 		let code = Arc::new(code);
+		slabs.codes.clear(element_id);
 		self.0.cache.insert(
 			DiskAnnCacheKey::Code(Self::element_key(index, element_id)),
 			DiskAnnCacheValue::Code(Stamped {
@@ -452,7 +571,8 @@ impl DiskAnnCache {
 	}
 
 	/// Evicts one element code from the cache.
-	pub(super) fn remove_code(&self, index: IndexKey, element_id: ElementId) {
+	pub(super) fn remove_code(&self, slabs: &IndexSlabs, index: IndexKey, element_id: ElementId) {
+		slabs.codes.clear(element_id);
 		self.0.cache.remove(&DiskAnnCacheKey::Code(Self::element_key(index, element_id)));
 	}
 
@@ -472,25 +592,55 @@ impl DiskAnnCache {
 		}
 	}
 
+	/// [`Self::get_node`], answered from `slabs` when it holds the list, and otherwise from the
+	/// cache, in which case the slab takes the list it finds. With no `slabs` it is
+	/// [`Self::get_node`].
+	pub(super) fn get_node_in(
+		&self,
+		slabs: Option<&IndexSlabs>,
+		index: IndexKey,
+		element_id: ElementId,
+		view: &CacheView,
+	) -> Option<Arc<DiskAnnNode>> {
+		let Some(slabs) = slabs else {
+			return self.get_node(index, element_id, view);
+		};
+		if let Some(node) = slabs.nodes.read(element_id, |held| held.served(view)) {
+			return Some(node);
+		}
+		let DiskAnnCacheValue::Node(node) =
+			self.0.cache.get(&DiskAnnCacheKey::Node(Self::element_key(index, element_id)))?
+		else {
+			return None;
+		};
+		let entry = WeakStamped::of(node.stamp, &node.value);
+		let node = node.served(view)?;
+		slabs.nodes.set(element_id, entry);
+		Some(node)
+	}
+
 	/// Inserts or replaces an adjacency list and returns the shared cached payload.
 	pub(super) fn insert_node(
 		&self,
+		slabs: &IndexSlabs,
 		index: IndexKey,
 		element_id: ElementId,
 		stamp: Stamp,
 		node: DiskAnnNode,
 	) -> Arc<DiskAnnNode> {
-		self.insert_shared_node(index, element_id, stamp, Arc::new(node))
+		self.insert_shared_node(slabs, index, element_id, stamp, Arc::new(node))
 	}
 
 	/// Inserts or replaces an adjacency list already shared elsewhere, and returns it.
 	pub(super) fn insert_shared_node(
 		&self,
+		slabs: &IndexSlabs,
 		index: IndexKey,
 		element_id: ElementId,
 		stamp: Stamp,
 		node: Arc<DiskAnnNode>,
 	) -> Arc<DiskAnnNode> {
+		slabs.nodes.clear(element_id);
 		self.0.cache.insert(
 			DiskAnnCacheKey::Node(Self::element_key(index, element_id)),
 			DiskAnnCacheValue::Node(Stamped {
@@ -502,7 +652,8 @@ impl DiskAnnCache {
 	}
 
 	/// Evicts one adjacency list from the cache.
-	pub(super) fn remove_node(&self, index: IndexKey, element_id: ElementId) {
+	pub(super) fn remove_node(&self, slabs: &IndexSlabs, index: IndexKey, element_id: ElementId) {
+		slabs.nodes.clear(element_id);
 		self.0.cache.remove(&DiskAnnCacheKey::Node(Self::element_key(index, element_id)));
 	}
 
@@ -627,6 +778,12 @@ impl DiskAnnCache {
 		let index = Self::index_key(namespace_id, database_id, table_id, index_id, format_version);
 		#[cfg(test)]
 		self.0.clears.fetch_add(1, Ordering::Relaxed);
+		// The slabs are emptied and kept: whoever holds them, the index's provider included, goes
+		// on reading and filling the ones the cache maintains.
+		if let Some(slabs) = self.0.slabs.get(&index) {
+			slabs.codes.clear_all();
+			slabs.nodes.clear_all();
+		}
 		self.0.cache.retain(|key, _| match key {
 			DiskAnnCacheKey::State(k) => *k != index,
 			DiskAnnCacheKey::Element(k) => (k.0, k.1, k.2, k.3, k.4) != index,
@@ -635,6 +792,30 @@ impl DiskAnnCache {
 			DiskAnnCacheKey::DocSet(k) => (k.0, k.1, k.2, k.3, k.4) != index,
 			DiskAnnCacheKey::DocId(k) => (k.0, k.1, k.2, k.3, k.4) != index,
 		});
+	}
+
+	/// Count of resident cache entries scoped to one DiskANN index at one stored format version.
+	pub(crate) fn entry_count(
+		&self,
+		namespace_id: NamespaceId,
+		database_id: DatabaseId,
+		table_id: TableId,
+		index_id: IndexId,
+		format_version: u16,
+	) -> usize {
+		let index = Self::index_key(namespace_id, database_id, table_id, index_id, format_version);
+		self.0
+			.cache
+			.iter()
+			.filter(|(key, _)| match key {
+				DiskAnnCacheKey::State(k) => *k == index,
+				DiskAnnCacheKey::Element(k)
+				| DiskAnnCacheKey::Code(k)
+				| DiskAnnCacheKey::Node(k)
+				| DiskAnnCacheKey::DocSet(k) => (k.0, k.1, k.2, k.3, k.4) == index,
+				DiskAnnCacheKey::DocId(k) => (k.0, k.1, k.2, k.3, k.4) == index,
+			})
+			.count()
 	}
 
 	/// Every entry this cache holds for one index, whatever its stamp, for the tests that compare
@@ -768,8 +949,8 @@ mod tests {
 	fn fill(cache: &DiskAnnCache, index: IndexKey, generation: Option<u64>) {
 		cache.insert_state(index, stamp(generation), state());
 		cache.insert_element(index, 7, stamp(generation), element());
-		cache.insert_code(index, 7, stamp(generation), code());
-		cache.insert_node(index, 7, stamp(generation), node());
+		cache.insert_code(&cache.slabs(index), index, 7, stamp(generation), code());
+		cache.insert_node(&cache.slabs(index), index, 7, stamp(generation), node());
 		cache.insert_doc_set(index, 7, stamp(generation), Ids64::One(11));
 		cache.insert_doc_id(index, 11, generation, RecordIdKey::Number(17));
 	}
@@ -799,8 +980,8 @@ mod tests {
 				deleted: false,
 			},
 		);
-		cache.insert_code(index, 7, stamp(Some(5)), code());
-		cache.insert_node(index, 7, stamp(Some(5)), node());
+		cache.insert_code(&cache.slabs(index), index, 7, stamp(Some(5)), code());
+		cache.insert_node(&cache.slabs(index), index, 7, stamp(Some(5)), node());
 		cache.insert_doc_set(index, 7, stamp(Some(5)), Ids64::Vec2([11, 12]));
 		cache.insert_doc_id(index, 11, Some(1), RecordIdKey::Number(99));
 
@@ -874,6 +1055,23 @@ mod tests {
 	/// Without a continuity span, every family serves an entry only to a reader at the generation
 	/// the entry holds at, older or newer, and the absent generation is a generation like any
 	/// other. No reader is served another wrapper's entries.
+	/// Prefetching codes through the slabs is a hint: a code the slab holds, one it does not and
+	/// an id beyond the slab are served, or not, as before.
+	#[cfg(target_arch = "x86_64")]
+	#[test]
+	fn diskann_cache_prefetching_codes_changes_nothing_served() {
+		let cache = DiskAnnCache::new(1024 * 1024);
+		let index = index();
+		let slabs = cache.slabs(index);
+		cache.insert_code(&slabs, index, 7, stamp(Some(5)), code());
+		let view = at(Some(5));
+		// The slab takes the code on its first read through it.
+		assert!(cache.get_code_in(Some(&slabs), index, 7, &view).is_some());
+		slabs.prefetch_codes(&[7, 8, u64::MAX]);
+		assert_eq!(cache.get_code_in(Some(&slabs), index, 7, &view).as_deref(), Some(&code()));
+		assert!(cache.get_code_in(Some(&slabs), index, 8, &view).is_none());
+	}
+
 	#[test]
 	fn diskann_cache_serves_an_entry_only_at_its_own_generation() {
 		let cache = DiskAnnCache::new(1024 * 1024);
@@ -890,6 +1088,7 @@ mod tests {
 
 		// A publish from another generation replaces the entry rather than joining it.
 		cache.insert_node(
+			&cache.slabs(index),
 			index,
 			7,
 			stamp(None),
@@ -973,7 +1172,7 @@ mod tests {
 		assert_eq!(frame.commit_generation(), Some(9));
 		let written = frame.write_through().expect("a frame writes through");
 		assert_eq!(written, stamp(Some(9)));
-		cache.insert_node(index, 7, written, node());
+		cache.insert_node(&cache.slabs(index), index, 7, written, node());
 		assert!(cache.get_node(index, 7, &frame).is_some());
 		// Nobody else is served the frame's generation before it commits.
 		assert!(cache.get_node(index, 7, &CacheView::reader(OWNER, Some(8), span(5, 8))).is_none());
@@ -999,8 +1198,8 @@ mod tests {
 
 		cache.remove_state(index);
 		cache.remove_element(index, 7);
-		cache.remove_code(index, 7);
-		cache.remove_node(index, 7);
+		cache.remove_code(&cache.slabs(index), index, 7);
+		cache.remove_node(&cache.slabs(index), index, 7);
 		cache.remove_doc_set(index, 7);
 		cache.remove_doc_id(index, 11);
 

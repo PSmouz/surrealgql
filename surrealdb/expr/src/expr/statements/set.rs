@@ -6,6 +6,7 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 use crate::expr::{CoverStmts, Expr, Kind};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct SetStatement {
 	pub name: Strand,
 	pub what: Expr,

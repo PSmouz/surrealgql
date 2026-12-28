@@ -8,6 +8,7 @@ use crate::expr::{CoverStmts, Expr};
 /// The api configuration as it is received from ast.
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ApiConfig {
 	pub middleware: Vec<Middleware>,
 	pub permissions: Permission,

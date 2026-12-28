@@ -16,9 +16,13 @@ use crate::TransactionType;
 use crate::api::Transactable;
 use crate::err::Result;
 
-/// How much of a transaction's reads join its conflict set at commit.
+/// How much of a transaction's reads join its conflict set at commit, and whether its read
+/// snapshot refreshes between statements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Isolation {
+	/// Each statement reads a fresh committed snapshot overlaid with this transaction's own
+	/// uncommitted writes; commit validates write-write conflicts atomically.
+	ReadCommitted,
 	/// The conflict set is the transaction's writes: two transactions that
 	/// write the same key cannot both commit.
 	Snapshot,
@@ -30,6 +34,7 @@ pub enum Isolation {
 impl fmt::Display for Isolation {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str(match self {
+			Self::ReadCommitted => "READ COMMITTED",
 			Self::Snapshot => "SNAPSHOT",
 			Self::Serializable => "SERIALIZABLE",
 		})

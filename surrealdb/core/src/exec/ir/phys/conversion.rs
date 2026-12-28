@@ -196,10 +196,10 @@ fn read_sources(ir: &Ir, value: ValueId, depth: u8) -> (bool, usize) {
 			for_update,
 			..
 		}) => Some(*for_update),
-		OpKind::Phys(PhysOp::RecordScan(attrs)) => Some(attrs.for_update),
 		OpKind::Phys(PhysOp::Values {
 			read,
 		}) => Some(matches!(read, ValuesRead::Locked)),
+		OpKind::Phys(phys) if phys.read_clauses().is_some() => Some(phys.is_for_update_read()),
 		OpKind::Logical(_) | OpKind::Phys(_) | OpKind::Expr(_) => None,
 	};
 	if let Some(locked) = source {
@@ -903,6 +903,7 @@ fn project(ir: &Ir, data: &OpData, attrs: &ProjectAttrs) -> Result<Option<PhysOp
 			names: attrs.names.clone(),
 			computed: attrs.computed.clone(),
 			judged: attrs.judged.as_deref().cloned(),
+			key_positions: attrs.key_positions.clone(),
 		}))));
 	}
 	let omit = omissions(ir, data, attrs)?;
@@ -2746,6 +2747,7 @@ mod region_tests {
 			computed: Vec::new(),
 			sort_keys: Vec::new(),
 			judged: None,
+			key_positions: None,
 		};
 		let project = fx.op(top, OpKind::Logical(LogOp::Project(Box::new(attrs))), &[rows], 1);
 		for _ in 0..regions {
@@ -2840,6 +2842,7 @@ mod region_tests {
 			computed: Vec::new(),
 			sort_keys: Vec::new(),
 			judged: None,
+			key_positions: None,
 		};
 		let layer = fx.op(top, OpKind::Logical(LogOp::Project(Box::new(attrs))), &[rows], 1);
 		for _ in 0..2 {

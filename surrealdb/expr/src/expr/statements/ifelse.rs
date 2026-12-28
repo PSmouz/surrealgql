@@ -4,9 +4,11 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 use crate::expr::{CoverStmts, Expr};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct IfelseStatement {
 	/// The first if condition followed by a body, followed by any number of
 	/// else if's
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
 	pub exprs: Vec<(Expr, Expr)>,
 	/// the final else body, if there is one
 	pub close: Option<Expr>,
@@ -188,49 +190,40 @@ impl ToSql for IfelseStatement {
 				}
 			}
 		} else {
-			write_sql!(
-				f,
-				fmt,
-				"{}",
-				&Fmt::new(
-					self.exprs.iter().map(|args| {
-						Fmt::new(args, |(cond, then), f, fmt| {
-							if fmt.is_pretty() {
-								write_sql!(f, fmt, "IF {} THEN", CoverStmts(cond));
-								f.push('\n');
-								let fmt = fmt.increment();
-								fmt.write_indent(f);
-								if let Expr::IfElse(then) = then
-									&& then.bracketed()
-								{
-									write_sql!(f, fmt, "({then})");
-								} else {
-									write_sql!(f, fmt, "{then}");
-								}
-							} else {
-								write_sql!(f, fmt, "IF {} THEN ", CoverStmts(cond));
-								// Required to avoid confusion about which else if belongs to which
-								// statement.
-								if let Expr::IfElse(then) = then
-									&& then.bracketed()
-								{
-									write_sql!(f, fmt, "({then})");
-								} else {
-									write_sql!(f, fmt, "{then}");
-								}
-							}
-						})
-					}),
+			for (i, (cond, then)) in self.exprs.iter().enumerate() {
+				if i > 0 {
 					if fmt.is_pretty() {
-						fmt_separated_by("\nELSE ")
+						f.push('\n');
+						fmt.write_indent(f);
+						f.push_str("ELSE ");
 					} else {
-						fmt_separated_by(" ELSE ")
-					},
-				),
-			);
+						f.push_str(" ELSE ");
+					}
+				}
+				let then_fmt = if fmt.is_pretty() {
+					write_sql!(f, fmt, "IF {} THEN", CoverStmts(cond));
+					f.push('\n');
+					let then_fmt = fmt.increment();
+					then_fmt.write_indent(f);
+					then_fmt
+				} else {
+					write_sql!(f, fmt, "IF {} THEN ", CoverStmts(cond));
+					fmt
+				};
+				// Required to avoid confusion about which else if belongs to which
+				// statement.
+				if let Expr::IfElse(inner) = then
+					&& inner.bracketed()
+				{
+					write_sql!(f, then_fmt, "({inner})");
+				} else {
+					write_sql!(f, then_fmt, "{then}");
+				}
+			}
 			if let Some(ref v) = self.close {
 				if fmt.is_pretty() {
 					f.push('\n');
+					fmt.write_indent(f);
 					write_sql!(f, fmt, "ELSE");
 					f.push('\n');
 					let fmt = fmt.increment();
@@ -241,6 +234,8 @@ impl ToSql for IfelseStatement {
 				}
 			}
 			if fmt.is_pretty() {
+				f.push('\n');
+				fmt.write_indent(f);
 				write_sql!(f, fmt, "END");
 			} else {
 				write_sql!(f, fmt, " END");
@@ -261,5 +256,71 @@ mod tests {
 		assert_eq!(query.to_sql(), "IF 1 { 1 } ELSE IF 2 { 2 }");
 		// Single-statement blocks stay inline even in pretty mode
 		assert_eq!(query.to_sql_pretty(), "IF 1 { 1 } ELSE IF 2 { 2 }");
+	}
+
+	#[test]
+	fn format_pretty_then_end() {
+		for (src, expected_pretty) in [
+			("IF true THEN 1 END", "IF true THEN\n\t1\nEND"),
+			("IF true THEN $x END", "IF true THEN\n\t$x\nEND"),
+			("IF true THEN 1h END", "IF true THEN\n\t1h\nEND"),
+			("IF true THEN a.b END", "IF true THEN\n\ta.b\nEND"),
+		] {
+			let expr = syn::expr(src).unwrap();
+			assert_eq!(expr.to_sql(), src);
+			let pretty = expr.to_sql_pretty();
+			assert_eq!(pretty, expected_pretty);
+			assert_eq!(syn::expr(&pretty).unwrap(), expr);
+		}
+	}
+
+	#[test]
+	fn format_pretty_then_else_end() {
+		let src = "IF true THEN 1 ELSE 2 END";
+		let expr = syn::expr(src).unwrap();
+		assert_eq!(expr.to_sql(), src);
+		let pretty = expr.to_sql_pretty();
+		assert_eq!(pretty, "IF true THEN\n\t1\nELSE\n\t2\nEND");
+		assert_eq!(syn::expr(&pretty).unwrap(), expr);
+	}
+
+	#[test]
+	fn format_pretty_else_if_else_end() {
+		let src = "IF $a THEN 1 ELSE IF $b THEN $x ELSE a.b END";
+		let expr = syn::expr(src).unwrap();
+		assert_eq!(expr.to_sql(), src);
+		let pretty = expr.to_sql_pretty();
+		assert_eq!(pretty, "IF $a THEN\n\t1\nELSE IF $b THEN\n\t$x\nELSE\n\ta.b\nEND");
+		assert_eq!(syn::expr(&pretty).unwrap(), expr);
+	}
+
+	#[test]
+	fn format_pretty_nested_indentation() {
+		let nested_if = "IF $a THEN IF $b THEN 1 ELSE IF $c THEN 2 ELSE 3 END ELSE 4 END";
+		let expr = syn::expr(nested_if).unwrap();
+		let pretty = expr.to_sql_pretty();
+		assert_eq!(
+			pretty,
+			"IF $a THEN\n\tIF $b THEN\n\t\t1\n\tELSE IF $c THEN\n\t\t2\n\tELSE\n\t\t3\n\tEND\nELSE\n\t4\nEND"
+		);
+		assert_eq!(syn::expr(&pretty).unwrap(), expr);
+
+		let in_object = "{ x: IF $a THEN $y ELSE IF $b THEN 1h ELSE a.b END }";
+		let expr = syn::expr(in_object).unwrap();
+		let pretty = expr.to_sql_pretty();
+		assert_eq!(
+			pretty,
+			"{\n\tx: (IF $a THEN\n\t\t$y\n\tELSE IF $b THEN\n\t\t1h\n\tELSE\n\t\ta.b\n\tEND)\n}"
+		);
+		assert_eq!(syn::expr(&pretty).unwrap(), expr);
+
+		for src in [
+			"IF $a THEN (IF $b { 1 } ELSE { 2 }) ELSE 3 END",
+			"IF $a THEN 1 ELSE (IF $b THEN 2 ELSE 3 END) END",
+		] {
+			let expr = syn::expr(src).unwrap();
+			let pretty = expr.to_sql_pretty();
+			assert_eq!(syn::expr(&pretty).unwrap(), expr, "{pretty}");
+		}
 	}
 }

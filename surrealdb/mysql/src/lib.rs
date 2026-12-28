@@ -6,12 +6,14 @@
 //! MySQL language front end for SurrealDB.
 
 pub mod ast;
+pub mod index_names;
 pub mod lexer;
+pub mod metadata_table;
 pub mod mode;
 pub mod parser;
 pub mod printer;
+pub mod show;
 pub mod system_vars;
-pub mod translate;
 
 pub use lexer::{Token, TokenKind, tokenize, tokenize_with_settings};
 pub use mode::SqlMode;
@@ -21,7 +23,8 @@ pub use parser::{
 	parse_statement_with_settings, parse_statements, parse_statements_with_settings,
 };
 pub use printer::ToMySql;
-pub use translate::{
-	ParamStyle, ToSurrealQl, TranslationContext, TranslationError, translate_sql,
-	translate_sql_with_context,
+pub use show::{
+	ShowColumn, ShowColumnKind, ShowContext, ShowError, show_columns,
+	translate_create_table_with_ddl, translate_create_view_with_ddl, translate_describe,
+	translate_show,
 };

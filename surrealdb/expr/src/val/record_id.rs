@@ -256,8 +256,36 @@ impl RecordIdentity {
 }
 
 impl PartialEq for RecordIdentity {
+	/// A number, string or uuid key is the same identity exactly when the
+	/// other is a key of the same kind holding the same value, which is what
+	/// comparing their encodings decides, so they are compared directly; any
+	/// other key is compared by its encoding. A number key is an `i64`, which
+	/// compares and hashes as its encoding does: the number kinds that compare
+	/// equal across kinds (an integer and a float or decimal) only occur inside
+	/// an array or object key, which is compared by its encoding.
 	fn eq(&self, other: &Self) -> bool {
-		self.addressed_by() == other.addressed_by()
+		match (&self.0, &other.0) {
+			(RecordIdKey::Number(a), RecordIdKey::Number(b)) => i64::eq(a, b),
+			(RecordIdKey::String(a), RecordIdKey::String(b)) => a == b,
+			(RecordIdKey::Uuid(a), RecordIdKey::Uuid(b)) => a == b,
+			(
+				RecordIdKey::Number(_) | RecordIdKey::String(_) | RecordIdKey::Uuid(_),
+				RecordIdKey::Number(_)
+				| RecordIdKey::String(_)
+				| RecordIdKey::Uuid(_)
+				| RecordIdKey::Array(_)
+				| RecordIdKey::Object(_)
+				| RecordIdKey::Range(_),
+			)
+			| (
+				RecordIdKey::Array(_) | RecordIdKey::Object(_) | RecordIdKey::Range(_),
+				RecordIdKey::Number(_) | RecordIdKey::String(_) | RecordIdKey::Uuid(_),
+			) => false,
+			(
+				RecordIdKey::Array(_) | RecordIdKey::Object(_) | RecordIdKey::Range(_),
+				RecordIdKey::Array(_) | RecordIdKey::Object(_) | RecordIdKey::Range(_),
+			) => self.addressed_by() == other.addressed_by(),
+		}
 	}
 }
 
@@ -276,8 +304,27 @@ impl Ord for RecordIdentity {
 }
 
 impl std::hash::Hash for RecordIdentity {
+	/// Hashes what [`PartialEq`] compares: the kind and value of a number,
+	/// string or uuid key, and the encoding of any other.
 	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-		self.addressed_by().hash(state);
+		match &self.0 {
+			RecordIdKey::Number(n) => {
+				0u8.hash(state);
+				i64::hash(n, state);
+			}
+			RecordIdKey::String(s) => {
+				1u8.hash(state);
+				s.as_str().hash(state);
+			}
+			RecordIdKey::Uuid(u) => {
+				2u8.hash(state);
+				u.hash(state);
+			}
+			RecordIdKey::Array(_) | RecordIdKey::Object(_) | RecordIdKey::Range(_) => {
+				3u8.hash(state);
+				self.addressed_by().hash(state);
+			}
+		}
 	}
 }
 
@@ -1054,6 +1101,42 @@ mod record_identity_comparison_tests {
 					addressed_by(a).cmp(&addressed_by(b)),
 					"{a:?} against {b:?}"
 				);
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod identity_tests {
+	use std::hash::BuildHasher;
+
+	use super::*;
+
+	/// Two identities are equal exactly when their encodings are, whatever
+	/// their kinds, and equal identities hash alike.
+	#[test]
+	fn identities_compare_as_their_encodings_do() {
+		let keys = vec![
+			RecordIdKey::Number(1),
+			RecordIdKey::Number(2),
+			RecordIdKey::String("1".into()),
+			RecordIdKey::String("a".into()),
+			RecordIdKey::Uuid(Uuid::nil()),
+			RecordIdKey::Array(Array::from(vec![Value::from(1i64)])),
+			RecordIdKey::Array(Array::from(vec![Value::from(1.0f64)])),
+			RecordIdKey::Array(Array::from(vec![Value::Number(crate::val::Number::Decimal(
+				rust_decimal::Decimal::ONE,
+			))])),
+			RecordIdKey::Array(Array::from(vec![Value::from("a")])),
+		];
+		let state = std::collections::hash_map::RandomState::new();
+		for a in &keys {
+			for b in &keys {
+				let (ia, ib) = (RecordIdentity(a.clone()), RecordIdentity(b.clone()));
+				assert_eq!(ia == ib, addressed_by(a) == addressed_by(b), "{a:?} vs {b:?}");
+				if ia == ib {
+					assert_eq!(state.hash_one(&ia), state.hash_one(&ib), "{a:?}");
+				}
 			}
 		}
 	}

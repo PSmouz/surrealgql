@@ -304,7 +304,7 @@ mod tests {
 		let facts = |indexes: Vec<IndexCandidate>, withheld: &str, current: bool| PhysTableFacts {
 			table: table(),
 			indexes: SmallVec::from_vec(indexes),
-			withheld_order: FieldSet::Some(SmallVec::from_vec(vec![Strand::new(withheld)])),
+			withheld_order: FieldSet::of(&[Strand::new(withheld)]),
 			hint: None,
 			current_snapshot: current,
 			estimate: None,
@@ -319,10 +319,7 @@ mod tests {
 			vec![(index_ref("by_key"), false)],
 			"only what both admit, unique by both"
 		);
-		assert_eq!(
-			met.withheld_order,
-			FieldSet::Some(SmallVec::from_vec(vec![Strand::new("x"), Strand::new("y")]))
-		);
+		assert_eq!(met.withheld_order, FieldSet::of(&[Strand::new("x"), Strand::new("y")]));
 		assert!(!met.current_snapshot);
 		assert_eq!(inner.meet(&outer).withheld_order, met.withheld_order);
 	}
@@ -374,7 +371,7 @@ mod tests {
 							kind: IndexKindClass::BTree,
 						},
 					]),
-					withheld_order: FieldSet::Some(SmallVec::new()),
+					withheld_order: FieldSet::none(),
 					hint: None,
 					current_snapshot: true,
 					estimate: None,
@@ -488,6 +485,7 @@ mod tests {
 			stated: None,
 			rechecked: false,
 			decode: None,
+			prefilter: None,
 			read: ReadClauses::default(),
 		})))
 	}

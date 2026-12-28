@@ -92,13 +92,6 @@ pub(crate) async fn use_targets(
 		}
 	}
 
-	let create_ns = if let Some(ns_name) = use_ns.as_deref() {
-		txn.get_ns_by_name(ns_name, None).await?.is_some()
-			|| (!ctx.auth_enabled() && opt.auth.is_anon())
-			|| opt.auth.is_allowed(Action::Edit, &ResourceKind::Namespace.on_root()).is_ok()
-	} else {
-		false
-	};
 	let create_db = if let Some(db_name) = use_db.as_deref() {
 		let target_ns = use_ns.as_deref().or(opt.ns.as_deref());
 		if let Some(ns_name) = target_ns {
@@ -131,9 +124,6 @@ pub(crate) async fn use_targets(
 	let mut selected: Option<String> = opt.ns.as_deref().map(str::to_owned);
 
 	if let Some(ns) = use_ns {
-		if create_ns {
-			txn.get_or_add_ns(Some(ctx), &ns).await?;
-		}
 		on_level(SessionEffect::Use {
 			ns: Some(Strand::from(ns.as_str())),
 			db: None,

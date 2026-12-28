@@ -51,6 +51,7 @@ impl Ddl<'_, '_> {
 	/// and refresh the definition alone. A definition without `CONCURRENTLY` that builds is
 	/// refused when the transaction has written records of the table
 	/// ([`Self::refuse_blocking_build`]).
+	#[inline(never)]
 	pub(super) fn define_index(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -89,7 +90,7 @@ impl Ddl<'_, '_> {
 			}
 			match concurrently {
 				true => Ok(()),
-				false => lowering.refuse_blocking_build((ns, db), tb, name.operand),
+				false => lowering.refuse_blocking_build((ns, db), tb, name.operand, None),
 			}
 		};
 		let table_def =
@@ -137,6 +138,9 @@ impl Ddl<'_, '_> {
 			}
 		};
 		for idiom in written.iter().flatten() {
+			if idiom.0.as_slice() == [Part::Doc] {
+				continue;
+			}
 			let fd = crate::catalog::FieldDefinition::storage_name(idiom);
 			let mut next = Vec::new();
 			let checked =
@@ -181,6 +185,7 @@ impl Ddl<'_, '_> {
 				let written: Vec<Value> = written
 					.iter()
 					.flatten()
+					.filter(|idiom| idiom.0.as_slice() != [Part::Doc])
 					.map(|idiom| Value::String(idiom.to_raw_string().into()))
 					.collect();
 				let written = self.constant(Value::Array(written.into()))?;
@@ -193,6 +198,8 @@ impl Ddl<'_, '_> {
 			db,
 			table: migration_table,
 			columns: migration_columns,
+			concurrently,
+			prior: Some((existing, prior_table)),
 		});
 
 		let comment = self.comment(comment)?;
@@ -252,7 +259,7 @@ impl Ddl<'_, '_> {
 		// the statement without a build are not refused; over a table the statement created, the
 		// same writes were judged before the creation, and this judges them again.
 		if !concurrently {
-			self.refuse_blocking_build((ns, db), tb, name.operand)?;
+			self.refuse_blocking_build((ns, db), tb, name.operand, Some((existing, prior_table)))?;
 		}
 		if is_spatial {
 			let format_version =
@@ -328,6 +335,7 @@ impl Ddl<'_, '_> {
 		(ns, db): (Reg, Reg),
 		tb: Operand,
 		index: Operand,
+		prior: Option<(Reg, Reg)>,
 	) -> Result<(), IrError> {
 		let tb = self.load(tb)?;
 		let index = self.load(index)?;
@@ -336,6 +344,7 @@ impl Ddl<'_, '_> {
 			db,
 			tb,
 			index,
+			prior,
 		});
 		Ok(())
 	}
@@ -407,16 +416,24 @@ impl Ddl<'_, '_> {
 	fn written_columns(&mut self, columns: &[IndexColumn]) -> Result<Option<Vec<Idiom>>, IrError> {
 		let mut paths = Vec::with_capacity(columns.len());
 		for column in columns {
-			let IndexColumn::Path(place) = column else {
-				return Ok(None);
-			};
-			let (path, holes) = self.place_path(place)?;
-			if !holes.is_empty() {
-				return Ok(None);
+			match column {
+				IndexColumn::Path(place) => {
+					let (path, holes) = self.place_path(place)?;
+					if !holes.is_empty() {
+						return Ok(None);
+					}
+					paths.push((Some(place), path));
+				}
+				IndexColumn::Expression(_) => {
+					paths.push((None, crate::catalog::IndexDefinition::expr_placeholder_idiom()));
+				}
+				IndexColumn::Stored(_) => return Ok(None),
 			}
-			paths.push((place, path));
 		}
 		for (place, _) in &paths {
+			let Some(place) = place else {
+				continue;
+			};
 			for part in place.parts.iter() {
 				if let PlacePart::Dynamic(slot) = part
 					&& let Some(written) = self.literal(*slot)?
@@ -453,6 +470,10 @@ impl Ddl<'_, '_> {
 					holes,
 				})
 			}
+			IndexColumn::Expression(_) => ColumnSource::Path(PathSource::Written {
+				idiom: crate::catalog::IndexDefinition::expr_placeholder_idiom(),
+				holes: Vec::new(),
+			}),
 			IndexColumn::Stored(slot) => {
 				let region = *self
 					.regions

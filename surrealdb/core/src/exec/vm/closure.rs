@@ -94,8 +94,19 @@ thread_local! {
 /// The most units a run links beyond those its programs lowered.
 pub(super) const LINKED: usize = 64;
 
-/// The arguments an invocation bound, by name.
-type Bound = Vec<(surrealdb_strand::Strand, Value)>;
+/// The arguments an invocation bound, in declared parameter order.
+pub(crate) type Bound = Vec<Value>;
+
+/// A frameless closure unit resolved once for a
+/// [`StreamingClosureEvaluator`](crate::exec::vm::calls::StreamingClosureEvaluator) and reused
+/// across the elements of the builtin call it serves.
+pub(crate) struct CachedSyncUnit {
+	unit: Arc<RunUnit>,
+	logical: Arc<crate::expr::logical::LogicalClosure>,
+	captured: Vec<String>,
+	rows: RowBits,
+	stamps: u64,
+}
 
 /// What a unit's lowering read of the catalog that a transaction's catalog
 /// stamps do not count — functions, parameters and databases — by name, with
@@ -288,7 +299,7 @@ struct Entry {
 
 /// A unit a run's table holds, with the table its nested ids index and what
 /// the run's invocations of it have learned.
-struct RunUnit {
+pub(crate) struct RunUnit {
 	unit: Arc<Program>,
 	table: UnitTable,
 	/// Whether the unit's body has handed the host a step in an invocation
@@ -438,8 +449,18 @@ impl ClosureUnits {
 
 	/// Register the closure units of `table`, if not registered already.
 	fn register(&self, table: &UnitTable) {
-		let mut held = self.table.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+		self.register_in(
+			&mut self.table.write().unwrap_or_else(std::sync::PoisonError::into_inner),
+			table,
+		);
+	}
+
+	fn register_in(&self, held: &mut Table, table: &UnitTable) {
 		for unit in table.iter() {
+			if unit.unit.as_ref().is_some_and(|head| head.entry.is_some()) {
+				self.register_in(held, &unit.units);
+				continue;
+			}
 			let Some(closure) = unit.unit.as_ref().and_then(|head| head.closure.as_ref()) else {
 				continue;
 			};
@@ -536,26 +557,36 @@ impl ClosureUnits {
 	}
 }
 
+fn holds_closures(table: &UnitTable) -> bool {
+	table.iter().any(|unit| {
+		unit.unit.as_ref().is_some_and(|head| {
+			head.closure.is_some() || (head.entry.is_some() && holds_closures(&unit.units))
+		})
+	})
+}
+
 /// The context `program` runs in, when the run around it has no table of
 /// closure-body units yet: one holding the units it lowered, which every
 /// program beneath it shares. `None` for a program whose context carries the
 /// run's table already, into which its units are registered.
 pub(super) fn with_units(program: &Program, ctx: &ExecutionContext) -> Option<ExecutionContext> {
-	let holds = program
-		.units
-		.iter()
-		.any(|unit| unit.unit.as_ref().is_some_and(|head| head.closure.is_some()));
+	let table = if program.units.is_empty() {
+		ctx.vm_units()
+	} else {
+		Some(&program.units)
+	};
+	let holds = table.filter(|units| holds_closures(units));
 	match ctx.vm_closures() {
 		Some(registry) => {
-			if holds {
-				registry.register(&program.units);
+			if let Some(units) = holds {
+				registry.register(units);
 			}
 			None
 		}
 		None => {
 			let registry = Arc::new(ClosureUnits::default());
-			if holds {
-				registry.register(&program.units);
+			if let Some(units) = holds {
+				registry.register(units);
 			}
 			Some(ctx.with_vm_closures(registry))
 		}
@@ -581,12 +612,10 @@ pub(super) fn frame_of(exec: &ExecutionContext) -> UnitFrame {
 	}
 }
 
-/// The namespace and database `exec` runs in, where it runs in one.
+/// The namespace and database `exec` runs in, where it names them.
 pub(super) fn names_of(exec: &ExecutionContext) -> (Option<String>, Option<String>) {
-	match exec.database() {
-		Ok(db) => (Some(db.ns_name().to_owned()), Some(db.db_name().to_owned())),
-		Err(_) => (None, None),
-	}
+	let (ns, db) = super::host::context_names(exec);
+	(ns.map(str::to_owned), db.map(str::to_owned))
 }
 
 /// The re-entry depth a body planned for an invocation in `exec` starts at:
@@ -644,20 +673,31 @@ pub(crate) fn run_unit<'a>(
 
 /// [`run_unit`].
 async fn find_and_run(closure: &CompiledClosure, ctx: &EvalContext<'_>, bound: Bound) -> Invoked {
-	let waived = waived(ctx);
-	let exec = waived.as_ref().unwrap_or(ctx.exec_ctx);
+	let derived = invocation_exec(closure, ctx);
+	let exec = derived.as_ref().unwrap_or(ctx.exec_ctx);
 	let Some(txn) = exec.ctx().try_tx() else {
 		return Invoked::Ran(Err(no_transaction()));
 	};
+	// A body that may write, invoked as a value its statement's classification did not see,
+	// holds the writer fence of the request it runs in before it runs, on a transaction its
+	// caller owns, so a request cut short does not leave the body's writes committable. The arm is
+	// held until the body stops, so a close begun meanwhile waits for it.
+	let _arm = match ctx.exec_ctx.ctx().request_writer() {
+		Some(writer) if closure.writes() => match writer.arm_late() {
+			Ok(arm) => Some(arm),
+			Err(e) => return Invoked::Ran(Err(crate::expr::ControlFlow::Err(e))),
+		},
+		_ => None,
+	};
 	let Some(registry) = exec.vm_closures() else {
-		return Invoked::Ran(run_outside(closure, ctx, txn, bound).await);
+		return Invoked::Ran(run_outside(closure, ctx, exec, txn, bound).await);
 	};
 	let unit = match held(registry, closure, exec, txn).await {
 		Some(Found::Unit(unit, _)) => unit,
 		Some(Found::Failed(failure)) => return Invoked::Ran(Err(reported(failure))),
 		None => return Invoked::Unlinked(bound),
 	};
-	Invoked::Ran(run_held(&unit, closure, ctx, bound, None).await)
+	Invoked::Ran(run_held(&unit, closure, ctx, exec, bound, None).await)
 }
 
 /// The value of `closure`'s body invoked from `ctx` with the arguments
@@ -670,12 +710,11 @@ async fn find_and_run(closure: &CompiledClosure, ctx: &EvalContext<'_>, bound: B
 async fn run_outside(
 	closure: &CompiledClosure,
 	ctx: &EvalContext<'_>,
+	exec: &ExecutionContext,
 	txn: &Arc<Transaction>,
 	bound: Bound,
 ) -> FlowResult<Value> {
 	use futures::StreamExt;
-	let waived = waived(ctx);
-	let exec = waived.as_ref().unwrap_or(ctx.exec_ctx);
 	let registry = Arc::new(ClosureUnits::default());
 	load_unit(&registry, closure, exec, txn).await?;
 	let unit = match registry.find(closure, exec, txn.catalog_stamps(), true) {
@@ -683,7 +722,7 @@ async fn run_outside(
 		Some(Found::Failed(failure)) => return Err(reported(failure)),
 		None => return Err(internal("a closure unit loaded for an invocation was not linked")),
 	};
-	let run = Box::pin(run_held(&unit, closure, ctx, bound, Some(registry)));
+	let run = Box::pin(run_held(&unit, closure, ctx, exec, bound, Some(registry)));
 	let mut driven = crate::exec::trampoline::Trampolined::root(futures::stream::once(run));
 	match driven.next().await {
 		Some(ran) => ran,
@@ -698,22 +737,41 @@ async fn run_held(
 	unit: &RunUnit,
 	closure: &CompiledClosure,
 	ctx: &EvalContext<'_>,
+	exec: &ExecutionContext,
 	bound: Bound,
 	registry: Option<Arc<ClosureUnits>>,
 ) -> FlowResult<Value> {
 	let Some(head) = unit.unit.unit.as_ref().and_then(|head| head.closure.as_ref()) else {
 		return Err(internal("a closure unit with no closure head"));
 	};
-	run_body(unit, head, closure, ctx, bound, registry).await
+	run_body(unit, head, closure, ctx, exec, bound, registry).await
 }
 
-/// The frame of an invocation from `ctx` whose reads waive the checks its
-/// frame applies — a permission predicate's, a gate's — with the waiver, so
-/// the unit is found for, and lowered with, permissions suppressed; `None`
-/// where the frame already states it.
-fn waived(ctx: &EvalContext<'_>) -> Option<ExecutionContext> {
-	(ctx.skip_fetch_perms && !ctx.exec_ctx.root().skip_fetch_perms)
-		.then(|| ctx.exec_ctx.clone().with_skip_fetch_perms(true))
+/// The principal's cap `closure` carries where it narrows the principal
+/// `ctx` runs as: the body then runs, and its unit is found, for the narrowed
+/// principal.
+fn narrowing_limit<'a>(
+	closure: &'a CompiledClosure,
+	ctx: &EvalContext<'_>,
+) -> Option<&'a surrealdb_iam::AuthLimit> {
+	closure.auth_limit().filter(|limit| ctx.exec_ctx.root().auth.is_narrowed_by(limit))
+}
+
+/// The execution context `closure` finds, links and runs its unit in when
+/// invoked from `ctx`: the principal capped by `closure`'s `AUTH LIMIT` where
+/// that narrows it, and reads waived where `ctx` waives the checks its frame
+/// applies (a permission predicate's, a gate's); `None` where `ctx.exec_ctx`
+/// already states both.
+fn invocation_exec(closure: &CompiledClosure, ctx: &EvalContext<'_>) -> Option<ExecutionContext> {
+	let skips = ctx.skip_fetch_perms && !ctx.exec_ctx.root().skip_fetch_perms;
+	match (narrowing_limit(closure, ctx), skips) {
+		(None, false) => None,
+		(Some(limit), false) => Some(ctx.exec_ctx.with_limited_auth(limit)),
+		(None, true) => Some(ctx.exec_ctx.clone().with_skip_fetch_perms(true)),
+		(Some(limit), true) => {
+			Some(ctx.exec_ctx.with_limited_auth(limit).with_skip_fetch_perms(true))
+		}
+	}
 }
 
 /// The failure a closure invoked with no transaction reports: its body is
@@ -799,8 +857,8 @@ async fn held(
 /// after the instruction was taken, which the call cannot hand back to the
 /// instruction.
 pub(crate) async fn link(closure: &CompiledClosure, ctx: &EvalContext<'_>) -> FlowResult<()> {
-	let waived = waived(ctx);
-	let exec = waived.as_ref().unwrap_or(ctx.exec_ctx);
+	let derived = invocation_exec(closure, ctx);
+	let exec = derived.as_ref().unwrap_or(ctx.exec_ctx);
 	if let (Some(registry), Some(txn)) = (exec.vm_closures(), exec.ctx().try_tx()) {
 		// The run-time seal ([`crate::exec::compiles`]) wraps this check:
 		// it confirms what a held unit was lowered against.
@@ -879,8 +937,8 @@ pub(super) fn grants(exec: &ExecutionContext, effects: crate::expr::logical::Eff
 /// those of the closure as written where the run holds no unit of it. Taken
 /// once per closure and frame of a state, with the link.
 pub(super) async fn admit(closure: &CompiledClosure, ctx: &EvalContext<'_>) -> FlowResult<()> {
-	let waived = waived(ctx);
-	let exec = waived.as_ref().unwrap_or(ctx.exec_ctx);
+	let derived = invocation_exec(closure, ctx);
+	let exec = derived.as_ref().unwrap_or(ctx.exec_ctx);
 	let Some(txn) = exec.ctx().try_tx() else {
 		return Ok(());
 	};
@@ -916,6 +974,177 @@ fn captured(closure: &CompiledClosure) -> Vec<String> {
 	closure.captures().0.keys().map(|name| name.as_str().to_owned()).collect()
 }
 
+/// Resolve the frameless unit `closure` runs synchronously for `ctx`, caching
+/// it in `cache` on the first element so subsequent elements of a builtin call
+/// skip the unit table lookup.
+pub(crate) fn resolve_sync_unit<'a>(
+	closure: &CompiledClosure,
+	ctx: &EvalContext<'_>,
+	cache: &'a std::sync::OnceLock<CachedSyncUnit>,
+) -> Option<Result<&'a RunUnit, crate::expr::ControlFlow>> {
+	if ctx.computing_record.is_some()
+		|| (ctx.skip_fetch_perms && !ctx.exec_ctx.root().skip_fetch_perms)
+		|| narrowing_limit(closure, ctx).is_some()
+	{
+		return None;
+	}
+	let exec = ctx.exec_ctx;
+	let Some(txn) = exec.ctx().try_tx() else {
+		return Some(Err(no_transaction()));
+	};
+	let stamps = txn.catalog_stamps();
+	if let Some(cached) = cache.get() {
+		if cached.stamps == stamps
+			&& Arc::ptr_eq(&cached.logical, closure.logical())
+			&& cached.rows == closure.rows()
+			&& cached.captured.len() == closure.captures().0.len()
+			&& cached.captured.iter().zip(closure.captures().0.keys()).all(|(a, b)| a == b.as_str())
+			&& !cached.unit.steps.load(Ordering::Relaxed)
+		{
+			return Some(Ok(&cached.unit));
+		}
+		return None;
+	}
+	let registry = exec.vm_closures()?;
+	match registry.find(closure, exec, stamps, false)? {
+		Found::Failed(failure) => Some(Err(reported(failure))),
+		Found::Unit(unit, _) => {
+			let head = unit.unit.unit.as_ref()?.closure.as_ref()?;
+			if !head.frameless || head.reads.is_some() || unit.steps.load(Ordering::Relaxed) {
+				return None;
+			}
+			let _ = cache.set(CachedSyncUnit {
+				unit,
+				logical: Arc::clone(closure.logical()),
+				captured: captured(closure),
+				rows: closure.rows(),
+				stamps,
+			});
+			let cached = cache.get()?;
+			if Arc::ptr_eq(&cached.logical, closure.logical()) {
+				Some(Ok(&cached.unit))
+			} else {
+				None
+			}
+		}
+	}
+}
+
+/// Resolve and run `closure`'s frameless unit synchronously in place when one
+/// stands in the run's table with no catalog reads to verify; returns
+/// `Err(bound)` when the invocation must run asynchronously.
+pub(crate) fn try_invoke_frameless_sync(
+	closure: &CompiledClosure,
+	ctx: &EvalContext<'_>,
+	bound: Bound,
+) -> Result<FlowResult<Value>, Bound> {
+	if ctx.computing_record.is_some()
+		|| (ctx.skip_fetch_perms && !ctx.exec_ctx.root().skip_fetch_perms)
+		|| narrowing_limit(closure, ctx).is_some()
+	{
+		return Err(bound);
+	}
+	let exec = ctx.exec_ctx;
+	let Some(txn) = exec.ctx().try_tx() else {
+		return Ok(Err(no_transaction()));
+	};
+	let Some(registry) = exec.vm_closures() else {
+		return Err(bound);
+	};
+	let Some(found) = registry.find(closure, exec, txn.catalog_stamps(), false) else {
+		return Err(bound);
+	};
+	match found {
+		Found::Failed(failure) => Ok(Err(reported(failure))),
+		Found::Unit(unit, _) => {
+			let Some(head) = unit.unit.unit.as_ref().and_then(|h| h.closure.as_ref()) else {
+				return Err(bound);
+			};
+			if !head.frameless || head.reads.is_some() || unit.steps.load(Ordering::Relaxed) {
+				return Err(bound);
+			}
+			try_run_frameless_sync(&unit, closure, ctx, bound)
+		}
+	}
+}
+
+/// Run frameless unit `held` synchronously in place for `closure` in `ctx`
+/// with `bound`; returns `Err(bound)` with the arguments recovered when the
+/// body yields or hands the host a step it cannot take synchronously.
+pub(crate) fn try_run_frameless_sync(
+	held: &RunUnit,
+	closure: &CompiledClosure,
+	ctx: &EvalContext<'_>,
+	bound: Bound,
+) -> Result<FlowResult<Value>, Bound> {
+	if let Some(forbidden) = closure.captured_forbidden_row() {
+		return Ok(Err(forbidden.error()));
+	}
+	let Some(head) = held.unit.unit.as_ref().and_then(|head| head.closure.as_ref()) else {
+		return Ok(Err(internal("a closure unit with no closure head")));
+	};
+	if head.rows != closure.rows() {
+		return Ok(Err(internal("a closure unit run for a value holding other row captures")));
+	}
+	let access = ctx.document();
+	if matches!(access, crate::exec::context::RowAccess::Forbidden(_))
+		|| held.steps.load(Ordering::Relaxed)
+	{
+		return Err(bound);
+	}
+	#[cfg(test)]
+	BODIES_RUN.with(|run| run.set(run.get() + 1));
+	let exec = ctx.exec_ctx;
+	if closure.dives() && exec.options().is_some_and(|options| options.dive < 1) {
+		return Ok(Err(crate::exec::Error::ComputationDepthExceeded.into()));
+	}
+	let undocumented = !ctx.root_document().is_present() && ctx.value_in_scope().is_present();
+	let element_row = ctx.in_element() && ctx.root_document().is_present();
+	let root = match element_row {
+		true => ctx.root_document().within_context().cloned(),
+		false => None,
+	};
+	let row = match element_row {
+		true => ctx.value_in_scope().within_context(),
+		false => access.within_context(),
+	};
+	let has_row = row.is_some();
+	let captures = &closure.captures().0;
+	let args = bound.len();
+	let mut slots = Vec::with_capacity(head.slots.len());
+	slots.extend(bound.into_iter().map(Held::Owned));
+	for name in &head.slots[args..] {
+		slots.push(Held::Owned(captures.get(name.as_str()).cloned().unwrap_or(Value::None)));
+	}
+	let program = &held.unit;
+	let mut inline = match super::host::unit_state(program, exec) {
+		Ok(state) => state,
+		Err(e) => return Ok(Err(e.into())),
+	};
+	inline.permissions_bypassed = ctx.skip_fetch_perms;
+	inline.rowless = !has_row;
+	inline.undocumented = undocumented;
+	inline.root = root;
+	inline.slots = slots;
+	if let Err(e) = inline.keep_slots_now(exec) {
+		return Ok(Err(e));
+	}
+	let row = row.map_or(Cow::Owned(Value::None), Cow::Borrowed);
+	let pipeline = &program.pipelines[0];
+	match super::host::run_unit_inline_in(program, pipeline, row, &mut inline, Some(exec)) {
+		Ok(_) => Ok(Ok(inline.output.pop().unwrap_or(Value::None))),
+		Err(unfinished) => {
+			if !unfinished.yielded {
+				held.steps.store(true, Ordering::Relaxed);
+			}
+			#[cfg(test)]
+			BODIES_RUN.with(|run| run.set(run.get() - 1));
+			let bound = inline.slots.drain(..args).map(Held::into_owned).collect();
+			Err(bound)
+		}
+	}
+}
+
 /// Run the unit `held` holds, which `head` stands for, for an invocation from
 /// `ctx` with the arguments `bound`, in a frame holding `registry` where the
 /// invocation brings a table of its own.
@@ -931,6 +1160,7 @@ async fn run_body(
 	head: &ClosureHead,
 	closure: &CompiledClosure,
 	ctx: &EvalContext<'_>,
+	exec: &ExecutionContext,
 	bound: Bound,
 	registry: Option<Arc<ClosureUnits>>,
 ) -> FlowResult<Value> {
@@ -957,11 +1187,7 @@ async fn run_body(
 	};
 	let has_row = row.is_some();
 	let captures = &closure.captures().0;
-	let mut slots = Vec::with_capacity(head.slots.len());
 	let args = bound.len();
-	for name in &head.slots[args..] {
-		slots.push(Held::Owned(captures.get(name.as_str()).cloned().unwrap_or(Value::None)));
-	}
 	#[cfg(test)]
 	BODIES_RUN.with(|run| run.set(run.get() + 1));
 	// An invocation computing a record, or whose reads waive the checks its
@@ -969,20 +1195,22 @@ async fn run_body(
 	// the waiver.
 	if head.frameless
 		&& ctx.computing_record.is_none()
-		&& (!ctx.skip_fetch_perms || ctx.exec_ctx.root().skip_fetch_perms)
+		&& (!ctx.skip_fetch_perms || exec.root().skip_fetch_perms)
 	{
 		// Nothing the unit runs reads the frame or re-enters, so it runs in
 		// place in the caller's frame, over the row where it is; the call
 		// still spends the depth it would.
-		let exec = ctx.exec_ctx;
 		if closure.dives() && exec.options().is_some_and(|options| options.dive < 1) {
 			return Err(crate::exec::Error::ComputationDepthExceeded.into());
 		}
-		slots.splice(0..0, bound.into_iter().map(|(_, value)| Held::Owned(value)));
+		let mut slots = Vec::with_capacity(head.slots.len());
+		slots.extend(bound.into_iter().map(Held::Owned));
+		for name in &head.slots[args..] {
+			slots.push(Held::Owned(captures.get(name.as_str()).cloned().unwrap_or(Value::None)));
+		}
 		let row = row.map_or(Cow::Owned(Value::None), Cow::Borrowed);
 		let state = |slots: Vec<Held<'static>>| -> FlowResult<_> {
 			let mut state = super::host::unit_state(program, exec)?;
-			state.units = Some(Arc::clone(units));
 			state.permissions_bypassed = ctx.skip_fetch_perms;
 			state.rowless = !has_row;
 			state.undocumented = undocumented;
@@ -1002,7 +1230,7 @@ async fn run_body(
 			(row, 0, state(slots)?)
 		} else {
 			let mut inline = state(slots)?;
-			match super::host::run_unit_inline(program, pipeline, row, &mut inline) {
+			match super::host::run_unit_inline_in(program, pipeline, row, &mut inline, Some(exec)) {
 				Ok(_) => return Ok(inline.output.pop().unwrap_or(Value::None)),
 				Err(unfinished) => {
 					if !unfinished.yielded {
@@ -1018,6 +1246,7 @@ async fn run_body(
 				}
 			}
 		};
+		state.units = Some(Arc::clone(units));
 		super::host::host_frames(program, &mut state, exec);
 		return super::host::out_of_line(|| {
 			super::host::run_cow_row_from(program, pipeline, row, &mut state, exec, start)
@@ -1026,7 +1255,11 @@ async fn run_body(
 		.map(|_| state.output.pop().unwrap_or(Value::None));
 	}
 	let row = row.cloned().unwrap_or(Value::None);
-	slots.splice(0..0, bound.iter().map(|(_, value)| Held::Owned(value.clone())));
+	let mut slots = Vec::with_capacity(head.slots.len());
+	slots.extend(bound.iter().cloned().map(Held::Owned));
+	for name in &head.slots[args..] {
+		slots.push(Held::Owned(captures.get(name.as_str()).cloned().unwrap_or(Value::None)));
+	}
 	// The frame holds the unit's table, which the host code it runs — a
 	// function's guard, a nested statement — finds the units it calls in.
 	let running = closure.frame(ctx, bound, registry)?.with_vm_units(Arc::clone(units));

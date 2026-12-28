@@ -28,6 +28,7 @@ const BINARY: OpTag = OpTag::Expr(ExprTag::Binary);
 const LITERAL: OpTag = OpTag::Expr(ExprTag::Literal);
 const SHORT_CIRCUIT: OpTag = OpTag::Expr(ExprTag::ShortCircuit);
 const ARRAY: OpTag = OpTag::Expr(ExprTag::Array);
+const MOCK: OpTag = OpTag::Expr(ExprTag::Mock);
 
 fn count(ir: &Ir, tag: OpTag) -> usize {
 	ops_of_tag(ir, tag).len()
@@ -370,4 +371,26 @@ async fn phys_cse_leaves_a_logical_container_alone() {
 	let report = phys_cse::run(&mut ir, &mut facts, &env.cx()).expect("the pass runs");
 	assert_eq!(report, Default::default());
 	assert_eq!(print(&ir, ir.top(), PrintOpts::default()), before);
+}
+
+/// Distinct mock ranges stay distinct ops, and two identical count mocks stay two evaluations
+/// because each draws fresh random keys; only equal deterministic range mocks merge.
+#[tokio::test]
+async fn cse_keeps_distinct_mock_ranges_and_count_mocks_apart() {
+	let env = Env::new();
+	for sql in [
+		"CREATE |a:5000..5002|, |b:6000..6002| RETURN NONE",
+		"CREATE |e:2000..2100|, |e:900..2000| RETURN NONE",
+		"RETURN [|c:2|, |c:2|]",
+	] {
+		let mut ir = bind(sql).await;
+		assert_eq!(count(&ir, MOCK), 2, "{sql}");
+		run_cse(&mut ir, &env).await;
+		assert_eq!(count(&ir, MOCK), 2, "{sql}");
+	}
+
+	let mut same_range = bind("RETURN [|c:1..3|, |c:1..3|]").await;
+	assert_eq!(count(&same_range, MOCK), 2);
+	assert!(run_cse(&mut same_range, &env).await >= 1);
+	assert_eq!(count(&same_range, MOCK), 1);
 }

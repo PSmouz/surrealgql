@@ -1107,8 +1107,14 @@ const LOADER_CLOSURE_MEMBERS: &[(&str, &str)] = &[
 	("captures", "the values the closure captured"),
 	("frame", "the frame an invocation runs a unit in"),
 	("dives", "whether an invocation spends the computation-depth budget"),
+	("writes", "whether the body may write, which arms the request's writer fence before it runs"),
 	("reading_row", "the value whose body reads the invoking row, made with no body"),
 	("rows", "which rows the value's unit takes, which its unit is found by"),
+	(
+		"limiting_auth",
+		"stamps a value the VM's literal makes with the AUTH LIMIT of the frame that made it",
+	),
+	("auth_limit", "the AUTH LIMIT capping the principal an invocation finds and runs its unit as"),
 	(
 		"capturing_forbidden_row",
 		"marks a value the VM's literal makes as having captured a KNN query vector's row being \

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use roaring::RoaringTreemap;
 use surrealdb_datastore::Transaction;
+use surrealdb_datastore::out_of_line::OutOfLine;
 
 use crate::IndexKeyBase;
 use crate::catalog::{HnswParams, TableId};
@@ -262,6 +263,11 @@ impl HnswFlavor {
 		with_hnsw!(self, h => h.sync_state(env, true).await)
 	}
 
+	/// Whether the graph keeps a binary code of every element beside its vector.
+	pub(super) fn keeps_binary_codes(&self) -> bool {
+		with_hnsw!(self, h => h.binary_codes)
+	}
+
 	/// Draws the level a new element is inserted up to.
 	pub(super) fn draw_level(&mut self) -> usize {
 		with_hnsw!(self, h => h.get_random_level())
@@ -283,18 +289,23 @@ impl HnswFlavor {
 	}
 
 	/// Inserts a vector into the graph and returns its assigned element ID.
+	///
+	/// Each variant's insert is awaited through [`OutOfLine`], so its body is a function of its
+	/// own that a graph of that variant compiles on first use, rather than one of eighteen
+	/// bodies fused into this method. Nothing is allocated.
 	pub(super) async fn insert(
 		&mut self,
 		ctx: &HnswContext<'_>,
 		q_pt: Vector,
 	) -> Result<ElementId> {
-		with_hnsw!(self, h => h.insert(ctx, q_pt).await)
+		with_hnsw!(self, h => OutOfLine::new(h.insert(ctx, q_pt)).await)
 	}
 	/// Removes an element from the graph. Returns `true` if the element was found and removed.
 	pub(super) async fn remove(&mut self, ctx: &HnswContext<'_>, e_id: ElementId) -> Result<bool> {
 		with_hnsw!(self, h => h.remove(ctx, e_id).await)
 	}
 	/// Performs a k-nearest neighbor search on the graph.
+	#[cfg(test)]
 	pub(super) async fn knn_search(
 		&self,
 		ctx: &HnswContext<'_>,
@@ -303,8 +314,19 @@ impl HnswFlavor {
 	) -> Result<Vec<(f64, ElementId)>> {
 		with_hnsw!(self, h => h.knn_search(ctx, search, pending_docs).await)
 	}
+	/// [`knn_search`](Self::knn_search), also reporting whether the walk ran dry. Awaited through
+	/// [`OutOfLine`] per variant, as [`insert`](Self::insert) is.
+	pub(super) async fn knn_search_walked(
+		&self,
+		ctx: &HnswContext<'_>,
+		search: &HnswSearch,
+		pending_docs: Option<&RoaringTreemap>,
+	) -> Result<(Vec<(f64, ElementId)>, bool)> {
+		with_hnsw!(self, h => OutOfLine::new(h.knn_search_walked(ctx, search, pending_docs)).await)
+	}
 	/// Performs a k-nearest neighbor search with a conditional document filter
-	/// and/or an allow-list bitmap gating candidate admission (#548).
+	/// and/or an allow-list bitmap gating candidate admission (#548). Awaited through
+	/// [`OutOfLine`] per variant, as [`insert`](Self::insert) is.
 	pub(super) async fn knn_search_with_filter(
 		&self,
 		ctx: &HnswContext<'_>,
@@ -313,7 +335,10 @@ impl HnswFlavor {
 		pending_docs: Option<&RoaringTreemap>,
 		allow_list: Option<&RoaringTreemap>,
 	) -> Result<Vec<(f64, ElementId)>> {
-		with_hnsw!(self, h => h.knn_search_with_filter(ctx, search, filter, pending_docs, allow_list).await)
+		with_hnsw!(
+			self,
+			h => OutOfLine::new(h.knn_search_with_filter(ctx, search, filter, pending_docs, allow_list)).await
+		)
 	}
 	/// Retrieves the vectors of several element IDs, in input order.
 	pub(super) async fn get_vectors(

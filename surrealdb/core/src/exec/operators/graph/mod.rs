@@ -23,6 +23,7 @@ pub(crate) mod endpoint;
 pub(crate) mod expand;
 pub(crate) mod path_expand;
 pub(crate) mod shortest_path_expand;
+pub(crate) mod walk;
 
 pub use endpoint::EndpointField;
 pub use expand::{EdgeBinding, ExpandDir};

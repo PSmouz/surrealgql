@@ -8,6 +8,7 @@ use crate::val::stored::schema::Stored;
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Filter {
 	#[stored(n = 1)]
 	Ascii,

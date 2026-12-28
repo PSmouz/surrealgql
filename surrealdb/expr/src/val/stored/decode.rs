@@ -118,6 +118,68 @@ pub fn decode_nested(bytes: &[u8], depth: usize) -> Result<Value, Error> {
 	value::<Build>(bytes, depth)
 }
 
+/// How [`decode_root_with_id`] treats a root object's `"id"` entry.
+pub enum RootId {
+	/// Leave `"id"` as stored.
+	AsStored,
+	/// The root is a keyed record's object: refuse a stored `"id"` entry, and merge the record's
+	/// id in when given.
+	Keyed(Option<RecordId>),
+	/// Set the root object's `"id"` to this id, inserting it or replacing a stored `"id"` entry.
+	Set(RecordId),
+}
+
+/// Decodes the root value whose stored encoding is `bytes`, applying `root_id` to a root object
+/// in a single sorted pass over its entries.
+pub fn decode_root_with_id(bytes: &[u8], root_id: RootId) -> Result<Value, Error> {
+	let Some((&t @ 0x1A..=0x1C, p)) = bytes.split_first() else {
+		return value::<Build>(bytes, 0);
+	};
+	let c = Container::split(p, width(t, OBJECT))?;
+	let is_keyed = matches!(root_id, RootId::Keyed(_));
+	let mut entries = Vec::with_capacity(
+		c.n + usize::from(matches!(root_id, RootId::Keyed(Some(_)) | RootId::Set(_))),
+	);
+	let mut pending_id = match root_id {
+		RootId::AsStored | RootId::Keyed(None) => None,
+		RootId::Keyed(Some(rid)) | RootId::Set(rid) => Some(rid),
+	};
+	let mut prev: Option<&[u8]> = None;
+	let mut stored_id = false;
+	c.for_each_entry(|entry| {
+		let (k, v) = split_clen(entry)?;
+		if prev.is_some_and(|prev| prev >= k) {
+			return Err(Error::Malformed("object keys out of order"));
+		}
+		prev = Some(k);
+		let ks = utf8(k)?;
+		let val = value::<Build>(v, 1)?;
+		if ks == "id" {
+			stored_id = true;
+			if let Some(rid) = pending_id.take() {
+				entries.push((Strand::new("id"), Value::RecordId(rid)));
+			} else {
+				entries.push((Strand::new(ks), val));
+			}
+		} else {
+			if ks > "id"
+				&& let Some(rid) = pending_id.take()
+			{
+				entries.push((Strand::new("id"), Value::RecordId(rid)));
+			}
+			entries.push((Strand::new(ks), val));
+		}
+		Ok(())
+	})?;
+	if is_keyed && stored_id {
+		return Err(Error::Malformed("a record keyed by its id that also stores an id"));
+	}
+	if let Some(rid) = pending_id.take() {
+		entries.push((Strand::new("id"), Value::RecordId(rid)));
+	}
+	Ok(Value::Object(Object(VecMap::from_sorted_vec_unchecked(entries))))
+}
+
 /// Whether `bytes` are exactly one value of the stored grammar. Refuses what [`decode`] refuses,
 /// with the same error. It builds no value except where a check needs one: a set, a regex or a
 /// geometry is constructed to be checked.
@@ -884,9 +946,10 @@ fn array<M: Mode>(t: u8, p: &[u8], depth: usize) -> Result<M::Out<Array>, Error>
 fn items<M: Mode>(p: &[u8], w: usize, depth: usize) -> Result<M::Out<Vec<Value>>, Error> {
 	let c = Container::split(p, w)?;
 	let mut out = M::seq::<Value>(c.n);
-	for i in 0..c.n {
-		M::push::<Value>(&mut out, value::<M>(c.entry(i)?, depth + 1)?);
-	}
+	c.for_each_entry(|entry| {
+		M::push::<Value>(&mut out, value::<M>(entry, depth + 1)?);
+		Ok(())
+	})?;
 	Ok(M::finish::<Value>(out))
 }
 
@@ -926,8 +989,8 @@ fn object_with<M: Mode>(
 	let c = Container::split(p, w)?;
 	let mut entries = M::seq::<(Strand, Value)>(c.n);
 	let mut prev: Option<&[u8]> = None;
-	for i in 0..c.n {
-		let (k, v) = split_clen(c.entry(i)?)?;
+	c.for_each_entry(|raw| {
+		let (k, v) = split_clen(raw)?;
 		if prev.is_some_and(|prev| prev >= k) {
 			return Err(Error::Malformed("object keys out of order"));
 		}
@@ -939,7 +1002,8 @@ fn object_with<M: Mode>(
 			entry(ks, tag);
 		}
 		M::push::<(Strand, Value)>(&mut entries, M::zip::<Strand, Value>(name, val));
-	}
+		Ok(())
+	})?;
 	Ok(M::map(M::finish::<(Strand, Value)>(entries), |entries: Vec<(Strand, Value)>| {
 		Object(VecMap::from_sorted_vec_unchecked(entries))
 	}))

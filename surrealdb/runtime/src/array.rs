@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem::{self};
 use std::ops::{Bound, ControlFlow};
 
@@ -10,7 +10,7 @@ use geo_types::{Coord, LineString, Point, Polygon};
 use surrealdb_cnf::GENERATION_ALLOCATION_LIMIT;
 use surrealdb_expr::expr::Error;
 use surrealdb_expr::val::{
-	Array, Closure, ClosureEvaluator, Geometry, RecordIdKey, RecordIdKeyRange, Value,
+	Array, Closure, ClosureEvaluator, Geometry, Number, RecordIdKey, RecordIdKeyRange, Value,
 	check_value_depth,
 };
 use surrealdb_types::ToSql;
@@ -77,10 +77,18 @@ now! {
 async fn distinct_of(values: Vec<Value>) -> Vec<Value> {
 	#[expect(clippy::mutable_key_type)]
 	let mut seen = HashSet::with_capacity(values.len());
-	let mut out = Vec::with_capacity(values.len());
-	fuel::walk(values.iter(), |value| {
-		if seen.insert(value) {
-			out.push(value.clone());
+	// Keep references only while marking the first occurrences, then move their owned values.
+	// Cloning them here would duplicate every retained string, array and object payload.
+	let keep = fuel::map(values.iter(), |value| seen.insert(value)).await;
+	let unique = seen.len();
+	drop(seen);
+	if unique == values.len() {
+		return values;
+	}
+	let mut out = Vec::with_capacity(unique);
+	fuel::walk(values.into_iter().zip(keep), |(value, keep)| {
+		if keep {
+			out.push(value);
 		}
 		ON
 	})
@@ -107,6 +115,47 @@ async fn position<'a>(values: impl IntoIterator<Item = &'a Value>, value: &Value
 	fuel::find(values.into_iter().enumerate(), |&(_, held)| held == value).await.map(|(at, _)| at)
 }
 
+/// How many occurrences remain to match, and how many were matched from the left.
+#[derive(Default)]
+struct Occurrences {
+	remaining: usize,
+	matched: usize,
+}
+
+impl Occurrences {
+	fn take(&mut self) -> bool {
+		if self.remaining == 0 {
+			return false;
+		}
+		self.remaining -= 1;
+		self.matched += 1;
+		true
+	}
+}
+
+/// Borrow the right-hand values rather than copying their payloads into the lookup.
+///
+/// `None` where some value's hash does not agree with `==`
+/// ([`Value::hash_agrees_with_eq`]): a lookup would then miss a value equal
+/// to one it holds, so the caller compares by scanning instead. Where every
+/// value held agrees, a miss proves no held value is `==` to the probe.
+#[expect(clippy::mutable_key_type)]
+async fn occurrences(values: &[Value]) -> Option<HashMap<&Value, Occurrences>> {
+	if fuel::any(values, |value| !value.hash_agrees_with_eq()).await {
+		return None;
+	}
+	let mut counts = HashMap::<&Value, Occurrences>::with_capacity(values.len());
+	fuel::walk(values, |value| {
+		counts.entry(value).or_default().remaining += 1;
+		ON
+	})
+	.await;
+	Some(counts)
+}
+
+/// A short operand already makes a linear search cheap, without a hash-table allocation.
+const SMALL_MULTISET: usize = 8;
+
 /// Returns an error if an array allocation of `n` bytes exceeds the generation limit.
 fn limit(name: &str, n: usize) -> Result<(), Error> {
 	if n > *GENERATION_ALLOCATION_LIMIT {
@@ -129,10 +178,28 @@ fn value_byte_size(value: &Value) -> usize {
 	match value {
 		Value::String(s) => return mem::size_of::<Value>().saturating_add(s.len()),
 		Value::Bytes(b) => return mem::size_of::<Value>().saturating_add(b.len()),
+		Value::Number(Number::BigDecimal(b)) => {
+			return mem::size_of::<Value>()
+				.saturating_add(mem::size_of_val(b.as_ref()))
+				.saturating_add(b.heap_bytes());
+		}
 		Value::None
 		| Value::Null
 		| Value::Bool(_)
-		| Value::Number(_)
+		| Value::Number(
+			Number::Int(_)
+			| Number::Float(_)
+			| Number::Decimal(_)
+			| Number::I8(_)
+			| Number::U8(_)
+			| Number::I16(_)
+			| Number::U16(_)
+			| Number::I32(_)
+			| Number::U32(_)
+			| Number::U64(_)
+			| Number::F16(_)
+			| Number::F32(_),
+		)
 		| Value::Duration(_)
 		| Value::Datetime(_)
 		| Value::Date(_)
@@ -184,7 +251,7 @@ fn value_byte_size(value: &Value) -> usize {
 			Value::File(f) => {
 				total = total.saturating_add(f.bucket.len()).saturating_add(f.key.len());
 			}
-			Value::Regex(r) => total = total.saturating_add(r.0.as_str().len()),
+			Value::Regex(r) => total = total.saturating_add(r.heap_bytes()),
 			Value::Geometry(g) => total = total.saturating_add(geometry_byte_size(g)),
 			Value::Closure(c) => {
 				total = total.saturating_add(mem::size_of::<Closure>());
@@ -204,10 +271,28 @@ fn value_byte_size(value: &Value) -> usize {
 					Closure::Builtin(_) => {}
 				}
 			}
+			Value::Number(Number::BigDecimal(b)) => {
+				total = total
+					.saturating_add(mem::size_of_val(b.as_ref()))
+					.saturating_add(b.heap_bytes());
+			}
 			Value::None
 			| Value::Null
 			| Value::Bool(_)
-			| Value::Number(_)
+			| Value::Number(
+				Number::Int(_)
+				| Number::Float(_)
+				| Number::Decimal(_)
+				| Number::I8(_)
+				| Number::U8(_)
+				| Number::I16(_)
+				| Number::U16(_)
+				| Number::I32(_)
+				| Number::U32(_)
+				| Number::U64(_)
+				| Number::F16(_)
+				| Number::F32(_),
+			)
 			| Value::Duration(_)
 			| Value::Datetime(_)
 			| Value::Date(_)
@@ -509,6 +594,41 @@ pub async fn concat_walk(Rest(arrays): Rest<Array>) -> Result<Value> {
 }
 
 pub async fn difference_walk((array, other): (Array, Array)) -> Result<Value> {
+	if array.len() > SMALL_MULTISET
+		&& other.len() > SMALL_MULTISET
+		&& let Some(mut counts) = occurrences(&other).await
+	{
+		let mut out = Vec::with_capacity(array.len() + other.len());
+		fuel::walk(array, |value| {
+			if !counts.get_mut(&value).is_some_and(|count| count.take()) {
+				out.push(value);
+			}
+			ON
+		})
+		.await;
+		// Remove the earliest matched occurrences from the right. Keeping only its remaining
+		// count would retain the wrong representative when equal values have different kinds.
+		let keep = fuel::map(other.iter(), |value| {
+			// Every right-hand value was counted; one that is absent was never matched.
+			match counts.get_mut(value) {
+				Some(count) if count.matched > 0 => {
+					count.matched -= 1;
+					false
+				}
+				_ => true,
+			}
+		})
+		.await;
+		drop(counts);
+		fuel::walk(other.into_iter().zip(keep), |(value, keep)| {
+			if keep {
+				out.push(value);
+			}
+			ON
+		})
+		.await;
+		return Ok(out.into());
+	}
 	let mut out = Vec::with_capacity(array.len() + other.len());
 	let mut other = VecDeque::from(other.0);
 	for value in array {
@@ -537,6 +657,7 @@ pub async fn fill_walk(
 	),
 ) -> Result<Value> {
 	let Some(range_start) = range_start else {
+		limit("array::fill", value_byte_size(&value).saturating_mul(array.len()))?;
 		fuel::walk(array.iter_mut(), |held| {
 			*held = value.clone();
 			ON
@@ -627,6 +748,14 @@ pub async fn fill_walk(
 
 	if end < start {
 		return Ok(array.into());
+	}
+
+	let fill_count = end.saturating_sub(start).saturating_add(1);
+	let mut total_bytes = value_byte_size(&value).saturating_mul(fill_count);
+	limit("array::fill", total_bytes)?;
+	for v in array[..start].iter().chain(&array[end.saturating_add(1)..]) {
+		total_bytes = total_bytes.saturating_add(value_byte_size(v));
+		limit("array::fill", total_bytes)?;
 	}
 
 	fuel::walk(&mut array[start..=end], |held| {
@@ -805,6 +934,20 @@ pub fn insert((mut array, value, Optional(index)): (Array, Value, Optional<i64>)
 }
 
 pub async fn intersect_walk((array, mut other): (Array, Array)) -> Result<Value> {
+	if array.len() > SMALL_MULTISET
+		&& other.len() > SMALL_MULTISET
+		&& let Some(mut counts) = occurrences(&other).await
+	{
+		let mut out = Vec::with_capacity(array.len().min(other.len()));
+		fuel::walk(array, |value| {
+			if counts.get_mut(&value).is_some_and(|count| count.take()) {
+				out.push(value);
+			}
+			ON
+		})
+		.await;
+		return Ok(out.into());
+	}
 	let mut out = Vec::new();
 	for value in array {
 		if let Some(at) = position(other.iter(), &value).await {
@@ -1426,13 +1569,87 @@ pub mod sort {
 
 #[cfg(test)]
 mod tests {
+	use std::mem;
 	use std::ops::Bound;
 
 	use geo_types::LineString;
-	use surrealdb_expr::val::{Array, Geometry, Range, RecordId, RecordIdKey, TableName, Value};
+	use surrealdb_cnf::GENERATION_ALLOCATION_LIMIT;
+	use surrealdb_expr::val::{
+		Array, Geometry, Number, Object, Range, RecordId, RecordIdKey, TableName, Value,
+	};
 
-	use super::{at, combine, fill, first, join, last, repeat, slice, transpose, windows};
+	use super::{
+		at, combine, fill, first, join, last, repeat, slice, transpose, value_byte_size, windows,
+	};
 	use crate::args::Optional;
+
+	#[test]
+	fn multisets_keep_duplicate_counts_order_and_numeric_representatives() {
+		use surrealdb_expr::val::Number;
+		use surrealdb_types::ToSql;
+
+		use super::{difference, intersect};
+
+		let pool = [
+			Value::None,
+			Value::Null,
+			Value::from("a"),
+			Value::from(vec![Value::from(1), Value::from("nested")]),
+			Value::Number(Number::Int(1)),
+			Value::Number(Number::Float(1.0)),
+			Value::Number(Number::I8(1)),
+			Value::Number(Number::Float(f64::NAN)),
+			Value::Number(Number::Float(-0.0)),
+			Value::from(0),
+			// Not equal to itself, so a hash lookup never finds it again.
+			Value::Geometry(Geometry::Point(geo_types::Point::new(f64::NAN, 0.0))),
+			// Equal to each other, but hashed apart.
+			Value::Geometry(Geometry::Point(geo_types::Point::new(-0.0, 0.0))),
+			Value::Geometry(Geometry::Point(geo_types::Point::new(0.0, 0.0))),
+		];
+		// Cover both sides of the small-operand fast path and differently ordered duplicates.
+		for left_len in [0, 1, 8, 9, 32] {
+			for right_len in [0, 1, 8, 9, 32] {
+				for offset in 0..pool.len() {
+					let left: Vec<_> = (0..left_len)
+						.map(|i| pool[(i * 3 + offset) % pool.len()].clone())
+						.collect();
+					let right: Vec<_> =
+						(0..right_len).map(|i| pool[(i * 7) % pool.len()].clone()).collect();
+					let mut remaining = right.clone();
+					let mut common = Vec::new();
+					let mut different = Vec::new();
+					for value in &left {
+						if let Some(at) = remaining.iter().position(|v| v == value) {
+							remaining.remove(at);
+							common.push(value.clone());
+						} else {
+							different.push(value.clone());
+						}
+					}
+					different.extend(remaining);
+					let got = intersect((left.clone().into(), right.clone().into())).unwrap();
+					assert_eq!(got.to_sql(), Value::from(common).to_sql());
+					let got = difference((left.into(), right.into())).unwrap();
+					assert_eq!(got.to_sql(), Value::from(different).to_sql());
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn large_disjoint_multisets_preserve_order() {
+		let left: Array = (0..4096).map(Value::from).collect::<Vec<_>>().into();
+		let right: Array = (4096..8192).map(Value::from).collect::<Vec<_>>().into();
+		assert_eq!(
+			super::intersect((left.clone(), right.clone())).unwrap(),
+			Value::from(Vec::<Value>::new())
+		);
+		let expected: Vec<_> = left.into_iter().chain(right).collect();
+		let left: Array = expected[..4096].to_vec().into();
+		let right: Array = expected[4096..].to_vec().into();
+		assert_eq!(super::difference((left, right)).unwrap(), Value::from(expected));
+	}
 
 	#[test]
 	fn array_fill_inclusive_bounds() {
@@ -1502,6 +1719,154 @@ mod tests {
 			.collect::<Vec<_>>()
 			.into();
 		assert!(combine((ids.clone(), ids)).is_err());
+
+		// A `BigDecimal` is boxed and owns its coefficient on the heap (~61 KB for 1e147000bigdec).
+		let bigdec: surrealdb_types::BigDecimal = "1e147000".parse().unwrap();
+		let expected_heap = std::mem::size_of_val(&bigdec) + bigdec.heap_bytes();
+		assert!(expected_heap > 60_000);
+		let big_val = Value::Number(Number::BigDecimal(Box::new(bigdec)));
+		assert_eq!(value_byte_size(&big_val), std::mem::size_of::<Value>() + expected_heap);
+		assert!(repeat((big_val.clone(), 32768)).is_err());
+		assert!(repeat((big_val, 1)).is_ok());
+
+		// Even a 1-digit `BigDecimal` allocates a boxed `BigDecimal` on every clone.
+		let small_bigdec = surrealdb_types::BigDecimal::from(1_i64);
+		let small_val = Value::Number(Number::BigDecimal(Box::new(small_bigdec)));
+		assert!(repeat((small_val, 16_384)).is_err());
+
+		// Nested `BigDecimal` values are also charged by `value_byte_size`.
+		let medium_bigdec: surrealdb_types::BigDecimal = "9".repeat(4096).parse().unwrap();
+		let medium_val = Value::Number(Number::BigDecimal(Box::new(medium_bigdec)));
+		assert!(repeat((medium_val.clone(), 1024)).is_err());
+		assert!(repeat((Value::from(vec![medium_val]), 1024)).is_err());
+	}
+
+	#[test]
+	fn array_fill_generation_allocation_limits() {
+		let cap = *GENERATION_ALLOCATION_LIMIT;
+		let val_size = mem::size_of::<Value>();
+		let half_plus_one = (cap / 2).saturating_add(1);
+
+		// 1. Bounded reproduction: string replacement in no-range path rejected just like repeat
+		let text = Value::from("x".repeat(half_plus_one));
+		assert!(repeat((text.clone(), 4)).is_err());
+		let input = Array::from(vec![Value::Null; 4]);
+		assert!(fill((input.clone(), text.clone(), Optional(None), Optional(None))).is_err());
+
+		// 2. Range variants (start..end via start+end args, Value::Range with
+		//    positive/negative/open bounds)
+		// Start + end arguments
+		assert!(
+			fill((input.clone(), text.clone(), Optional(Some(Value::from(0))), Optional(Some(4))))
+				.is_err()
+		);
+		// Open-ended start argument (start..)
+		assert!(
+			fill((input.clone(), text.clone(), Optional(Some(Value::from(0))), Optional(None)))
+				.is_err()
+		);
+		// Negative start argument (-4..)
+		assert!(
+			fill((input.clone(), text.clone(), Optional(Some(Value::from(-4))), Optional(None)))
+				.is_err()
+		);
+		// Value::Range with positive and negative inclusive/exclusive bounds
+		let full_range = Value::Range(Box::new(Range {
+			start: Bound::Included(Value::from(0)),
+			end: Bound::Included(Value::from(-1)),
+		}));
+		assert!(
+			fill((input.clone(), text.clone(), Optional(Some(full_range)), Optional(None)))
+				.is_err()
+		);
+		let unbounded_range = Value::Range(Box::new(Range {
+			start: Bound::Unbounded,
+			end: Bound::Unbounded,
+		}));
+		assert!(
+			fill((input.clone(), text.clone(), Optional(Some(unbounded_range)), Optional(None)))
+				.is_err()
+		);
+
+		// 3. Unaffected elements + selected replacements together exceeding the limit
+		let mixed = vec![text.clone(), Value::Null, Value::Null];
+		// 1 unaffected copy of `text` + 1 filled copy of `text` = 2 copies > cap
+		assert!(
+			fill((Array::from(mixed), text, Optional(Some(Value::from(1))), Optional(Some(2)),))
+				.is_err()
+		);
+
+		// 4. Nested arrays and objects
+		let nested_arr = Value::Array(Array::from(vec![Value::from("y".repeat(half_plus_one))]));
+		assert!(fill((input.clone(), nested_arr, Optional(None), Optional(None))).is_err());
+
+		let mut obj = Object::default();
+		obj.insert("payload".to_string(), Value::from("z".repeat(half_plus_one)));
+		let nested_obj = Value::Object(obj);
+		assert!(fill((input, nested_obj, Optional(None), Optional(None))).is_err());
+
+		// 5. Empty ranges do not replace elements and succeed without amplifying
+		assert!(
+			fill((
+				Array::from(vec![Value::Null; 4]),
+				Value::from("x".repeat(cap)),
+				Optional(Some(Value::from(2))),
+				Optional(Some(2)),
+			))
+			.is_ok()
+		);
+		let empty_neg_range = Value::Range(Box::new(Range {
+			start: Bound::Included(Value::from(2)),
+			end: Bound::Included(Value::from(-3)),
+		}));
+		assert!(
+			fill((
+				Array::from(vec![Value::Null; 4]),
+				Value::from("x".repeat(cap)),
+				Optional(Some(empty_neg_range)),
+				Optional(None),
+			))
+			.is_ok()
+		);
+
+		// 6. Exact boundary checks (at limit succeeds, limit + 1 byte fails)
+		if cap >= val_size * 4 && cap.is_multiple_of(4) {
+			let count = 4usize;
+			let per_elem = cap / count;
+			let exact_str = Value::from("a".repeat(per_elem - val_size));
+			assert_eq!(value_byte_size(&exact_str) * count, cap);
+
+			// No-range exact boundary
+			let four_nulls = Array::from(vec![Value::Null; count]);
+			assert!(
+				fill((four_nulls.clone(), exact_str.clone(), Optional(None), Optional(None)))
+					.is_ok()
+			);
+
+			let over_str = Value::from("a".repeat(per_elem - val_size + 1));
+			assert_eq!(value_byte_size(&over_str) * count, cap + count);
+			assert!(fill((four_nulls, over_str, Optional(None), Optional(None))).is_err());
+
+			// Range path exact boundary (2 existing `exact_str` + 2 filled `exact_str` = cap)
+			let partial_arr =
+				Array::from(vec![exact_str.clone(), exact_str.clone(), Value::Null, Value::Null]);
+			assert!(
+				fill((
+					partial_arr,
+					exact_str.clone(),
+					Optional(Some(Value::from(2))),
+					Optional(Some(4)),
+				))
+				.is_ok()
+			);
+			let one_byte_more_first = Value::from("a".repeat(per_elem - val_size + 1));
+			let partial_over =
+				Array::from(vec![one_byte_more_first, exact_str.clone(), Value::Null, Value::Null]);
+			assert!(
+				fill((partial_over, exact_str, Optional(Some(Value::from(2))), Optional(Some(4)),))
+					.is_err()
+			);
+		}
 	}
 
 	#[test]
@@ -1580,5 +1945,54 @@ mod tests {
 		}
 		test(vec!["hello", "world"].into(), -2, "hello".into());
 		test(vec!["hello", "world"].into(), -3, Value::None);
+	}
+
+	#[test]
+	fn distinct_moves_first_occurrences_and_reuses_unique_input() {
+		let first = Value::from("a".repeat(4096));
+		let second = Value::from("b".repeat(4096));
+		let string_ptr = |value: &Value| {
+			let Value::String(s) = value else {
+				panic!("expected a string");
+			};
+			s.as_str().as_ptr()
+		};
+		let addresses = [string_ptr(&first), string_ptr(&second)];
+		let duplicate = first.clone();
+		let values = vec![first, duplicate, second];
+		let result = crate::fuel::now(super::distinct_of(values));
+		assert_eq!(result.len(), 2);
+		assert_eq!(result.iter().map(string_ptr).collect::<Vec<_>>(), addresses);
+
+		let values = vec![Value::from("a"), Value::from("b"), Value::from("c")];
+		let buffer = values.as_ptr();
+		let result = crate::fuel::now(super::distinct_of(values));
+		assert_eq!(result.as_ptr(), buffer);
+	}
+
+	#[test]
+	fn distinct_union_and_group_keep_first_numeric_and_nested_values() {
+		use surrealdb_expr::val::Number;
+		use surrealdb_types::ToSql;
+
+		let first = Value::Number(Number::Float(1.0));
+		let equal = Value::from(1);
+		let nested = Value::from(vec![Value::from("nested"), Value::from(2)]);
+		let input = vec![first.clone(), equal.clone(), nested.clone(), nested.clone()];
+		let expected = Value::from(vec![first.clone(), nested.clone()]);
+		assert_eq!(super::distinct((input.into(),)).unwrap().to_sql(), expected.to_sql());
+		assert_eq!(
+			super::union((
+				vec![first.clone(), nested.clone()].into(),
+				vec![equal.clone(), nested.clone()].into()
+			))
+			.unwrap()
+			.to_sql(),
+			expected.to_sql()
+		);
+		let input =
+			vec![Value::from(vec![first, nested.clone()]), Value::from(vec![equal, nested])];
+		assert_eq!(super::group((input.into(),)).unwrap().to_sql(), expected.to_sql());
+		assert_eq!(super::distinct((Array::new(),)).unwrap(), Value::from(Vec::<Value>::new()));
 	}
 }

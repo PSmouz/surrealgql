@@ -290,6 +290,8 @@ impl<T> ControlFlowExt<T> for Option<T> {
 }
 
 pub mod api_method;
+#[cfg(feature = "arbitrary")]
+pub mod arbitrary;
 pub mod binding_power;
 pub mod builtin_paths;
 pub mod event_kind;

@@ -4,6 +4,7 @@
 //! stddev, variance, and median.
 
 use anyhow::Result;
+use surrealdb_types::Wide;
 
 use super::Rejected;
 use super::saved::{Loading, Saving};
@@ -43,44 +44,85 @@ impl AggregateFunction for MathSum {
 	}
 }
 
-#[derive(Debug, Clone, Default)]
+/// The running total of `math::sum`. Integers are added exactly: a total that leaves `i64`
+/// continues as a decimal, so the total of a group's integers is the same however its terms are
+/// grouped, and a split run answers what the serial fold does. A group of integers whose total
+/// does not fit an `i64` fails when it is finalised.
+#[derive(Debug, Clone)]
 pub(crate) struct SumAccumulator {
 	sum: Number,
+	/// Whether every term folded is an integer, so the answer is an integer.
+	ints: bool,
 	rejected: Rejected,
+}
+
+impl Default for SumAccumulator {
+	fn default() -> Self {
+		Self {
+			sum: Number::Int(0),
+			ints: true,
+			rejected: Rejected::default(),
+		}
+	}
 }
 
 impl SumAccumulator {
 	/// Fold `other`, a partial state over the same group, into this one.
 	pub(crate) fn absorb(&mut self, other: &Self) -> Result<()> {
 		self.rejected.merge_from(&other.rejected);
-		self.add(other.sum.clone());
+		self.ints &= other.ints;
+		self.add_total(other.sum.clone());
 		Ok(())
 	}
 }
 
 impl SumAccumulator {
-	/// Fold `n` into the total. A total leaving `i64` fails the group when it
-	/// is finalised: wrapping would answer with a number that is not the sum.
+	/// Fold the term `n` into the total.
 	#[allow(
 		clippy::needless_pass_by_value,
 		reason = "Number is not Copy; this takes its operand by value like the arithmetic it feeds"
 	)]
+	#[inline]
 	fn add(&mut self, n: Number) {
-		match self.sum.clone().try_add(n.widened()) {
+		self.ints &= matches!(n.wide(), Wide::Int(_));
+		self.add_total(n);
+	}
+
+	/// Add `n`, a term or a partial total, to the total, exactly where both are integers.
+	#[allow(
+		clippy::needless_pass_by_value,
+		reason = "Number is not Copy; this takes its operand by value like the arithmetic it feeds"
+	)]
+	fn add_total(&mut self, n: Number) {
+		match self.sum.clone().add_exact(n.widened()) {
 			Ok(sum) => self.sum = sum,
 			Err(e) => self.rejected.fail(&e),
 		}
+	}
+
+	/// Fold a known numeric value into the total.
+	#[inline]
+	pub(crate) fn update_number(&mut self, n: Number) {
+		self.rejected.note_folded();
+		self.add(n);
 	}
 }
 
 impl Accumulator for SumAccumulator {
 	fn save(&self) -> Option<Value> {
-		Some(Saving::default().number(self.sum.clone()).rejected(&self.rejected).done())
+		Some(
+			Saving::default()
+				.number(self.sum.clone())
+				.flag(self.ints)
+				.rejected(&self.rejected)
+				.done(),
+		)
 	}
 
 	fn load(&mut self, state: Value) -> Result<()> {
 		let mut state = Loading::new(state)?;
 		self.sum = state.number()?;
+		self.ints = state.flag()?;
 		self.rejected = state.rejected()?;
 		Ok(())
 	}
@@ -112,12 +154,26 @@ impl Accumulator for SumAccumulator {
 
 	fn finalize(&self) -> Result<Value> {
 		self.rejected.check()?;
-		Ok(Value::Number(self.sum.clone()))
+		if !self.ints {
+			return Ok(Value::Number(self.sum.clone()));
+		}
+		match self.sum.as_int_lossless() {
+			Some(total) => Ok(Value::Number(Number::Int(total))),
+			None => {
+				let total = match self.sum.wide() {
+					Wide::Int(total) => total.to_string(),
+					Wide::Float(total) => total.to_string(),
+					Wide::Decimal(total) => total.to_string(),
+					Wide::BigDecimal(total) => total.to_string(),
+				};
+				Err(crate::expr::error::Error::ArithmeticOverflow(format!("math::sum = {total}"))
+					.into())
+			}
+		}
 	}
 
 	fn reset(&mut self) {
-		self.sum = Number::Int(0);
-		self.rejected.reset();
+		*self = Self::default();
 	}
 
 	fn clone_box(&self) -> Box<dyn Accumulator> {
@@ -184,11 +240,26 @@ impl MeanAccumulator {
 		clippy::needless_pass_by_value,
 		reason = "Number is not Copy; this takes its operand by value like the arithmetic it feeds"
 	)]
+	#[inline]
 	fn add(&mut self, n: Number) {
+		if let (Number::Int(a), Number::Int(b)) = (&mut self.sum, &n)
+			&& let Some(sum) = a.checked_add(*b)
+		{
+			*a = sum;
+			return;
+		}
 		match self.sum.clone().add_exact(n.widened()) {
 			Ok(sum) => self.sum = sum,
 			Err(e) => self.rejected.fail(&e),
 		}
+	}
+
+	/// Fold a known numeric value into the mean.
+	#[inline]
+	pub(crate) fn update_number(&mut self, n: Number) {
+		self.rejected.note_folded();
+		self.add(n);
+		self.count += 1;
 	}
 }
 
@@ -310,16 +381,28 @@ impl MinAccumulator {
 	pub(crate) fn absorb(&mut self, other: &Self) {
 		self.rejected.merge_from(&other.rejected);
 		if let Some(other_min) = &other.min {
-			self.min = Some(match &self.min {
-				None => other_min.clone(),
+			match &mut self.min {
+				None => self.min = Some(other_min.clone()),
 				Some(current) => {
 					if *other_min < *current {
-						other_min.clone()
-					} else {
-						current.clone()
+						*current = other_min.clone();
 					}
 				}
-			});
+			}
+		}
+	}
+
+	/// Fold a known numeric value into the minimum.
+	#[inline]
+	pub(crate) fn update_number(&mut self, n: Number) {
+		self.rejected.note_folded();
+		match &mut self.min {
+			None => self.min = Some(n),
+			Some(current) => {
+				if n < *current {
+					*current = n;
+				}
+			}
 		}
 	}
 }
@@ -338,16 +421,7 @@ impl Accumulator for MinAccumulator {
 
 	fn update(&mut self, value: Value) -> Result<()> {
 		if let Some(n) = self.rejected.number("math::min", &value) {
-			self.min = Some(match &self.min {
-				None => n,
-				Some(current) => {
-					if n < *current {
-						n
-					} else {
-						current.clone()
-					}
-				}
-			});
+			self.update_number(n);
 		}
 		Ok(())
 	}
@@ -443,16 +517,28 @@ impl MaxAccumulator {
 	pub(crate) fn absorb(&mut self, other: &Self) {
 		self.rejected.merge_from(&other.rejected);
 		if let Some(other_max) = &other.max {
-			self.max = Some(match &self.max {
-				None => other_max.clone(),
+			match &mut self.max {
+				None => self.max = Some(other_max.clone()),
 				Some(current) => {
 					if *other_max > *current {
-						other_max.clone()
-					} else {
-						current.clone()
+						*current = other_max.clone();
 					}
 				}
-			});
+			}
+		}
+	}
+
+	/// Fold a known numeric value into the maximum.
+	#[inline]
+	pub(crate) fn update_number(&mut self, n: Number) {
+		self.rejected.note_folded();
+		match &mut self.max {
+			None => self.max = Some(n),
+			Some(current) => {
+				if n > *current {
+					*current = n;
+				}
+			}
 		}
 	}
 }
@@ -471,16 +557,7 @@ impl Accumulator for MaxAccumulator {
 
 	fn update(&mut self, value: Value) -> Result<()> {
 		if let Some(n) = self.rejected.number("math::max", &value) {
-			self.max = Some(match &self.max {
-				None => n,
-				Some(current) => {
-					if n > *current {
-						n
-					} else {
-						current.clone()
-					}
-				}
-			});
+			self.update_number(n);
 		}
 		Ok(())
 	}
@@ -891,6 +968,53 @@ mod tests {
 	// -------------------------------------------------------------------------
 	// Sum tests
 	// -------------------------------------------------------------------------
+
+	/// The sum of `terms` folded in order, as one accumulator.
+	fn summed(terms: &[i64]) -> SumAccumulator {
+		let mut acc = SumAccumulator::default();
+		for &term in terms {
+			acc.update(Value::Number(Number::Int(term))).unwrap();
+		}
+		acc
+	}
+
+	/// A sum of integers is exact however its terms are grouped: a total that leaves `i64` on the
+	/// way answers if the final total fits, and every grouping fails when it does not.
+	#[test]
+	fn an_integer_sum_answers_its_final_total_however_its_terms_are_grouped() {
+		for (terms, expected) in [
+			(vec![-i64::MAX, i64::MAX, 1], Some(1)),
+			(vec![i64::MAX, 1, -1], Some(i64::MAX)),
+			(vec![i64::MAX, 0], Some(i64::MAX)),
+			(vec![1 << 62, 1 << 62, 1 << 62], None),
+		] {
+			for cut in 0..=terms.len() {
+				let mut whole = summed(&terms[..cut]);
+				whole.absorb(&summed(&terms[cut..])).unwrap();
+				match expected {
+					Some(total) => assert_eq!(
+						whole.finalize().unwrap(),
+						Value::Number(Number::Int(total)),
+						"{terms:?} cut at {cut}"
+					),
+					None => assert_eq!(
+						whole.finalize().unwrap_err().to_string(),
+						"Failed to compute: \"math::sum = 13835058055282163712\", as the operation \
+						 results in an arithmetic overflow.",
+						"{terms:?} cut at {cut}"
+					),
+				}
+			}
+		}
+		// A float among the terms makes the total a float, and a saved state keeps whether every
+		// term was an integer.
+		let mut mixed = summed(&[i64::MAX, 1]);
+		mixed.update(Value::Number(Number::Float(0.5))).unwrap();
+		assert!(matches!(mixed.finalize().unwrap(), Value::Number(Number::Float(_))));
+		let mut loaded = SumAccumulator::default();
+		loaded.load(summed(&[i64::MAX, 1]).save().unwrap()).unwrap();
+		assert!(loaded.finalize().is_err());
+	}
 
 	#[test]
 	fn sum_zero_items() {

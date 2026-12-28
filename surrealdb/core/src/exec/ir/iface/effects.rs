@@ -4,6 +4,8 @@
 //! Its facts are conservative: a field a producer cannot name is widened to the strongest value,
 //! never omitted.
 
+use std::sync::Arc;
+
 use smallvec::{SmallVec, smallvec};
 use surrealdb_strand::{Strand, TableName};
 
@@ -197,8 +199,8 @@ pub(crate) enum Determinism {
 /// The resources an op reads and writes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct IrFootprint {
-	pub(crate) reads: SmallVec<[IrResource; 2]>,
-	pub(crate) writes: SmallVec<[IrResource; 2]>,
+	pub(crate) reads: SmallVec<[IrResource; 1]>,
+	pub(crate) writes: SmallVec<[IrResource; 1]>,
 }
 
 /// Something an op may read or write.
@@ -244,8 +246,35 @@ pub(crate) enum IrResource {
 pub(crate) enum FieldSet {
 	/// Every field. Used when a producer cannot name the fields it touches.
 	All,
-	Some(SmallVec<[Strand; 4]>),
+	/// Exactly these fields. Shared, so that copying an answer that names fields copies a
+	/// reference, not the names.
+	Some(Arc<[Strand]>),
 }
+
+impl FieldSet {
+	/// The set that names exactly `names`; no names answer [`FieldSet::none`].
+	pub(crate) fn of(names: &[Strand]) -> Self {
+		if names.is_empty() {
+			return Self::none();
+		}
+		Self::Some(Arc::from(names))
+	}
+
+	/// The set that names no field. Every empty set shares one allocation.
+	pub(crate) fn none() -> Self {
+		static EMPTY: std::sync::LazyLock<Arc<[Strand]>> =
+			std::sync::LazyLock::new(|| Arc::from([]));
+		Self::Some(Arc::clone(&EMPTY))
+	}
+}
+
+// Every effect join and every memo insert copies these; the bounds keep each copy small.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(std::mem::size_of::<IrResource>() <= 72);
+	assert!(std::mem::size_of::<IrFootprint>() <= 160);
+	assert!(std::mem::size_of::<OpEffects>() <= 208);
+};
 
 /// The record key an iteration of a loop touches, as a path from the loop's element.
 ///

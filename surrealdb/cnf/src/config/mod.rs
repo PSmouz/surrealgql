@@ -1,18 +1,47 @@
 //! Generic string-pair configuration map used to configure subsystems from
 //! environment variables, connection-string query parameters, or code.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
 use tracing::warn;
 
 mod duration;
 pub use duration::{format_duration, parse_duration};
 
+/// Tracks which keys have been queried on a [`ConfigMap`] (and any maps cloned,
+/// key-mapped, or joined from it) via [`ConfigMap::parse_key_with`] or
+/// [`ConfigMap::has_key`].
+#[derive(Clone, Debug, Default)]
+pub struct ReadTracker {
+	keys: Arc<Mutex<HashSet<String>>>,
+}
+
+impl ReadTracker {
+	/// Creates a new empty tracker.
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// Returns `true` if `key` was queried on any [`ConfigMap`] carrying this tracker.
+	pub fn was_read(&self, key: &str) -> bool {
+		self.keys.lock().unwrap_or_else(|e| e.into_inner()).contains(key)
+	}
+
+	fn record(&self, key: &str) {
+		let mut guard = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+		if !guard.contains(key) {
+			guard.insert(key.to_owned());
+		}
+	}
+}
+
 /// A map with a set of configuration values stored as pairs of strings.
 #[derive(Clone, Debug)]
 pub struct ConfigMap {
 	values: HashMap<String, String>,
+	read_trackers: Vec<ReadTracker>,
 }
 
 impl Default for ConfigMap {
@@ -26,7 +55,15 @@ impl ConfigMap {
 	pub fn empty() -> Self {
 		ConfigMap {
 			values: HashMap::new(),
+			read_trackers: Vec::new(),
 		}
+	}
+
+	/// Attach a [`ReadTracker`] that records every key queried on this map (and
+	/// on maps cloned, key-mapped, or joined with it).
+	pub fn with_read_tracker(mut self, tracker: ReadTracker) -> Self {
+		self.read_trackers.push(tracker);
+		self
 	}
 
 	/// Adds a new key and value into the config map, will overwrite existing values.
@@ -57,6 +94,7 @@ impl ConfigMap {
 		}
 		ConfigMap {
 			values,
+			read_trackers: Vec::new(),
 		}
 	}
 
@@ -64,6 +102,7 @@ impl ConfigMap {
 	pub fn map_keys<F: FnMut(String) -> String>(self, mut f: F) -> Self {
 		Self {
 			values: self.values.into_iter().map(|(k, v)| (f(k), v)).collect(),
+			read_trackers: self.read_trackers,
 		}
 	}
 
@@ -79,6 +118,7 @@ impl ConfigMap {
 
 		ConfigMap {
 			values,
+			read_trackers: Vec::new(),
 		}
 	}
 
@@ -87,6 +127,7 @@ impl ConfigMap {
 		for (k, v) in other.values {
 			self.values.insert(k, v);
 		}
+		self.read_trackers.extend(other.read_trackers);
 		self
 	}
 
@@ -134,6 +175,10 @@ impl ConfigMap {
 		value: &mut R,
 		f: F,
 	) -> &Self {
+		for tracker in &self.read_trackers {
+			tracker.record(key);
+		}
+
 		let Some(v) = self.values.get(key) else {
 			return self;
 		};
@@ -148,6 +193,9 @@ impl ConfigMap {
 	}
 
 	pub fn has_key(&self, key: &str) -> bool {
+		for tracker in &self.read_trackers {
+			tracker.record(key);
+		}
 		self.values.contains_key(key)
 	}
 }
@@ -155,4 +203,51 @@ impl ConfigMap {
 /// Trait for types which contain configureation information.
 pub trait Config: Default {
 	fn parse(&mut self, map: &ConfigMap);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn read_tracker_records_queries_across_join_map_and_clone() {
+		let tracker = ReadTracker::new();
+		let params = ConfigMap::from_config_string("known=42&typo=7")
+			.map_keys(|k| format!("datastore_{k}"))
+			.with_read_tracker(tracker.clone());
+		let merged = ConfigMap::empty()
+			.with_key_value("unrelated", "1")
+			.join(params)
+			.with_key_value("x", "2");
+
+		let mut known = 0u32;
+		let mut absent = 0u32;
+		let cloned = merged.clone().with_key_value("extra", "3");
+		cloned.parse_key("datastore_known", &mut known).parse_key("datastore_absent", &mut absent);
+		let _ = merged.has_key("datastore_probed");
+
+		assert_eq!(known, 42);
+		assert!(tracker.was_read("datastore_known"));
+		assert!(tracker.was_read("datastore_absent"));
+		assert!(tracker.was_read("datastore_probed"));
+		assert!(!tracker.was_read("datastore_typo"));
+	}
+
+	#[test]
+	fn parse_key_bool_is_case_insensitive() {
+		for raw in ["true", "TRUE", "True", "1"] {
+			let mut val = false;
+			ConfigMap::empty().with_key_value("k", raw).parse_key_bool("k", &mut val);
+			assert!(val, "{raw} should parse as true");
+		}
+		for raw in ["false", "FALSE", "False", "0"] {
+			let mut val = true;
+			ConfigMap::empty().with_key_value("k", raw).parse_key_bool("k", &mut val);
+			assert!(!val, "{raw} should parse as false");
+		}
+		// Invalid spellings leave the existing value untouched.
+		let mut val = false;
+		ConfigMap::empty().with_key_value("k", "yes").parse_key_bool("k", &mut val);
+		assert!(!val);
+	}
 }

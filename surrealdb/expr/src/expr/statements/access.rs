@@ -18,6 +18,7 @@ pub static GRANT_BEARER_ID_LENGTH: usize = 12;
 pub static GRANT_BEARER_KEY_LENGTH: usize = 24;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum AccessStatement {
 	Grant(AccessStatementGrant),   // Create access grant.
 	Show(AccessStatementShow),     // Show access grants.
@@ -26,6 +27,7 @@ pub enum AccessStatement {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AccessStatementGrant {
 	pub ac: Strand,
 	pub base: Option<Base>,
@@ -33,6 +35,7 @@ pub struct AccessStatementGrant {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AccessStatementShow {
 	pub ac: Strand,
 	pub base: Option<Base>,
@@ -41,6 +44,7 @@ pub struct AccessStatementShow {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AccessStatementRevoke {
 	pub ac: Strand,
 	pub base: Option<Base>,
@@ -49,6 +53,7 @@ pub struct AccessStatementRevoke {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AccessStatementPurge {
 	pub ac: Strand,
 	pub base: Option<Base>,

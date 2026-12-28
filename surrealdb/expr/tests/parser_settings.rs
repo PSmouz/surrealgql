@@ -1,6 +1,6 @@
 //! The depth budgets each settings profile charges, as queries meet them.
 
-use surrealdb_expr::parser::{ParserSettings, query_with_settings};
+use surrealdb_expr::parser::{ParserSettings, expr_legacy_strand, query_with_settings};
 
 /// `depth` nested object literals, wrapped in the smallest statement that
 /// can hold one.
@@ -186,4 +186,44 @@ fn value_depth_profile_exceeds_the_declared_depth() {
 	assert!(settings.object_recursion_limit > DEPTH);
 	assert!(settings.query_recursion_limit > DEPTH);
 	assert!(settings.expr_recursion_limit > DEPTH);
+}
+
+#[test]
+fn expr_legacy_strand_enforces_depth_limits_without_stack_overflow() {
+	let shallow = expr_legacy_strand("{ a: 'person:alice', nested: { count: 1 } }")
+		.expect("shallow object with legacy strand record id parses");
+	drop(shallow);
+
+	std::thread::Builder::new()
+		.stack_size(2 * 1024 * 1024)
+		.spawn(|| {
+			for depth in [500, 65_000] {
+				let deep_object = format!("{}1{}", "{a:".repeat(depth), "}".repeat(depth));
+				let err = expr_legacy_strand(&deep_object)
+					.expect_err("deeply nested object in expr_legacy_strand must fail");
+				assert!(
+					err.to_string().contains("recursion depth limit"),
+					"unexpected error at depth {depth}: {err}"
+				);
+
+				let deep_block = format!("{}1{}", "{ ".repeat(depth), " }".repeat(depth));
+				let err = expr_legacy_strand(&deep_block)
+					.expect_err("deeply nested block in expr_legacy_strand must fail");
+				assert!(
+					err.to_string().contains("recursion depth limit"),
+					"unexpected block error at depth {depth}: {err}"
+				);
+
+				let deep_ops = format!("{}1", "!".repeat(depth));
+				let err = expr_legacy_strand(&deep_ops)
+					.expect_err("deep operator chain in expr_legacy_strand must fail");
+				assert!(
+					err.to_string().contains("recursion depth limit"),
+					"unexpected operator error at depth {depth}: {err}"
+				);
+			}
+		})
+		.expect("spawn small-stack thread")
+		.join()
+		.expect("expr_legacy_strand must not overflow a 2 MiB thread stack");
 }

@@ -317,6 +317,7 @@ impl<'a, 's> Parser<'a, 's> {
 		self.vals.push(cond);
 		let mut close = NONE;
 		if self.eat_kw(Kw::Then) {
+			self.refuse_nested_txn_control()?;
 			let body = self.expr(inherit)?;
 			self.vals.push(body);
 			self.eat(T::Semi);
@@ -331,10 +332,12 @@ impl<'a, 's> Parser<'a, 's> {
 					let c = self.expr(inherit)?;
 					self.vals.push(c);
 					self.expect_kw(Kw::Then, "THEN")?;
+					self.refuse_nested_txn_control()?;
 					let b = self.expr(inherit)?;
 					self.vals.push(b);
 					self.eat(T::Semi);
 				} else {
+					self.refuse_nested_txn_control()?;
 					close = self.expr(inherit)?;
 					self.eat(T::Semi);
 					self.expect_kw(Kw::End, "END")?;

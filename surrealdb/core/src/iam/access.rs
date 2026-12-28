@@ -119,6 +119,9 @@ pub(crate) async fn compute_access_context(
 			if is_retryable_transaction_conflict(&e) {
 				debug!("Unexpected error found while executing a CONTEXT clause: {e}");
 				Err(anyhow::Error::new(AuthError::UnexpectedAuth))
+			} else if crate::iam::is_storage_unavailable(&e) {
+				debug!("Storage unavailable while executing a CONTEXT clause: {e}");
+				Err(e)
 			} else {
 				// Otherwise, return a generic error unless it should be forwarded
 				debug!("Authentication attempt failed due to an error in the CONTEXT clause: {e}");
@@ -226,6 +229,9 @@ pub(crate) async fn authenticate_record(
 			if is_retryable_transaction_conflict(&e) {
 				debug!("Unexpected error found while executing AUTHENTICATE clause: {e}");
 				Err(anyhow::Error::new(AuthError::UnexpectedAuth))
+			} else if crate::iam::is_storage_unavailable(&e) {
+				debug!("Storage unavailable while executing AUTHENTICATE clause: {e}");
+				Err(e)
 			} else {
 				// Otherwise, return a generic error unless it should be forwarded
 				debug!(
@@ -268,6 +274,9 @@ pub(crate) async fn authenticate_generic(
 			if is_retryable_transaction_conflict(&e) {
 				debug!("Unexpected error found while executing an AUTHENTICATE clause: {e}");
 				Err(anyhow::Error::new(AuthError::UnexpectedAuth))
+			} else if crate::iam::is_storage_unavailable(&e) {
+				debug!("Storage unavailable while executing an AUTHENTICATE clause: {e}");
+				Err(e)
 			} else {
 				// Otherwise, return a generic error unless it should be forwarded
 				debug!(
@@ -295,7 +304,7 @@ pub(crate) async fn create_refresh_token_record(
 	let opt = kvs.setup_options(&sess);
 	// Create a new context with a writeable transaction
 	let mut ctx = kvs.setup_ctx()?;
-	let tx = kvs.transaction(Write).await?.enclose();
+	let tx = kvs.transaction(Write).await?;
 	ctx.set_transaction(Arc::clone(&tx));
 	let ctx = ctx.freeze();
 	// Create a bearer grant to act as the refresh token
@@ -304,11 +313,75 @@ pub(crate) async fn create_refresh_token_record(
 		crate::ddl::create_grant(ac, Some(Base::Db), catalog::Subject::Record(rid), &ctx, &opt)
 			.await
 			.map_err(|e| {
-				warn!("Unexpected error when attempting to create a refresh token: {e}");
-				anyhow::Error::new(AuthError::UnexpectedAuth)
+				if crate::iam::is_storage_unavailable(&e) {
+					debug!("Storage unavailable when attempting to create a refresh token: {e}");
+					e
+				} else {
+					warn!("Unexpected error when attempting to create a refresh token: {e}");
+					anyhow::Error::new(AuthError::UnexpectedAuth)
+				}
 			})
 	)?;
 	// Return the key string from the bearer grant
+	let catalog::Grant::Bearer(bearer) = grant.grant else {
+		return Err(anyhow::Error::new(AuthError::AccessMethodMismatch));
+	};
+	Ok(bearer.key)
+}
+
+/// Atomically revokes the single-use refresh grant `gr` and creates its replacement
+/// bearer refresh grant for `rid` in a single write transaction so a storage
+/// failure before commit never leaves the old refresh grant revoked without a
+/// replacement.
+pub(crate) async fn rotate_refresh_token_record(
+	kvs: &Datastore,
+	gr: String,
+	ac: String,
+	ns: &str,
+	db: &str,
+	rid: RecordId,
+) -> Result<String> {
+	let stmt = access::AccessStatementRevoke {
+		ac: ac.clone().into(),
+		base: Some(Base::Db),
+		gr: Some(gr.into()),
+		cond: None,
+	};
+	let sess = Session::owner().with_ns(ns).with_db(db);
+	let opt = kvs.setup_options(&sess);
+	let mut ctx = kvs.setup_ctx()?;
+	let tx = kvs.transaction(Write).await?;
+	ctx.set_transaction(Arc::clone(&tx));
+	let ctx = ctx.freeze();
+	let exec = crate::ddl::frame(&ctx, &opt, None).await;
+	let grant = run!(
+		tx,
+		async {
+			crate::ddl::revoke_grant(&stmt, &ctx, &opt, &exec).await.map_err(|e| {
+				if crate::iam::is_storage_unavailable(&e) {
+					debug!("Storage unavailable when attempting to revoke a refresh token: {e}");
+					e
+				} else {
+					warn!("Unexpected error when attempting to revoke a refresh token: {e}");
+					anyhow::Error::new(AuthError::UnexpectedAuth)
+				}
+			})?;
+			crate::ddl::create_grant(ac, Some(Base::Db), catalog::Subject::Record(rid), &ctx, &opt)
+				.await
+				.map_err(|e| {
+					if crate::iam::is_storage_unavailable(&e) {
+						debug!(
+							"Storage unavailable when attempting to create a refresh token: {e}"
+						);
+						e
+					} else {
+						warn!("Unexpected error when attempting to create a refresh token: {e}");
+						anyhow::Error::new(AuthError::UnexpectedAuth)
+					}
+				})
+		}
+		.await
+	)?;
 	let catalog::Grant::Bearer(bearer) = grant.grant else {
 		return Err(anyhow::Error::new(AuthError::AccessMethodMismatch));
 	};
@@ -339,7 +412,7 @@ pub async fn verify_and_revoke_refresh_token_record(
 	ns: &str,
 	db: &str,
 ) -> Result<()> {
-	let tx = kvs.transaction(Read).await?;
+	let tx = kvs.transaction(Read).await.map_err(|e| crate::iam::sanitize_storage_error(kvs, e))?;
 	let db_def = match tx.get_db_by_name(ns, db, None).await {
 		Ok(Some(db_def)) => db_def,
 		Ok(None) => {
@@ -349,7 +422,7 @@ pub async fn verify_and_revoke_refresh_token_record(
 		}
 		Err(e) => {
 			let _ = tx.cancel().await;
-			return Err(e);
+			return Err(crate::iam::sanitize_storage_error(kvs, e));
 		}
 	};
 	let grant = match tx
@@ -364,13 +437,15 @@ pub async fn verify_and_revoke_refresh_token_record(
 		}
 		Err(e) => {
 			let _ = tx.cancel().await;
-			return Err(e);
+			return Err(crate::iam::sanitize_storage_error(kvs, e));
 		}
 	};
-	tx.cancel().await?;
+	tx.cancel().await.map_err(|e| crate::iam::sanitize_storage_error(kvs, e))?;
 	// Constant-time comparison of the presented key against the stored grant.
 	crate::iam::signin::verify_grant_bearer(&grant, refresh)?;
-	revoke_refresh_token_record(kvs, gr, ac, ns, db).await
+	revoke_refresh_token_record(kvs, gr, ac, ns, db)
+		.await
+		.map_err(|e| crate::iam::sanitize_storage_error(kvs, e))
 }
 
 /// Revokes the refresh token `key` of the record access `ac` in `ns`/`db`, once
@@ -421,7 +496,7 @@ pub async fn revoke_refresh_token_record(
 	let opt = kvs.setup_options(&sess);
 	// Create a new context with a writeable transaction
 	let mut ctx = kvs.setup_ctx()?;
-	let tx = kvs.transaction(Write).await?.enclose();
+	let tx = kvs.transaction(Write).await?;
 	ctx.set_transaction(Arc::clone(&tx));
 	let ctx = ctx.freeze();
 	// Revoke the bearer grant that acted as the refresh token. The statement
@@ -431,8 +506,13 @@ pub async fn revoke_refresh_token_record(
 	run!(
 		tx,
 		crate::ddl::revoke_grant(&stmt, &ctx, &opt, &exec).await.map_err(|e| {
-			warn!("Unexpected error when attempting to revoke a refresh token: {e}");
-			anyhow::Error::new(AuthError::UnexpectedAuth)
+			if crate::iam::is_storage_unavailable(&e) {
+				debug!("Storage unavailable when attempting to revoke a refresh token: {e}");
+				e
+			} else {
+				warn!("Unexpected error when attempting to revoke a refresh token: {e}");
+				anyhow::Error::new(AuthError::UnexpectedAuth)
+			}
 		})
 	)?;
 	Ok(())

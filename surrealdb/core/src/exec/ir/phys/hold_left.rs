@@ -47,11 +47,13 @@ use crate::exec::ir::core::op::OpData;
 use crate::exec::ir::core::rewriter::Rewriter;
 use crate::exec::ir::core::walk::ops_in;
 use crate::exec::ir::error::IrError;
-use crate::exec::ir::expr::ops::ExprOp;
+use crate::exec::ir::expr::ops::{ExprOp, KeyShape};
 use crate::exec::ir::iface::catalog::{CatalogAnswer, PhysCx, SourceKey};
 use crate::exec::ir::iface::ids::{OpId, RegionId, ValueId};
 use crate::exec::ir::op_kind::OpKind;
 use crate::exec::vm::payload::{CountSelect, JoinBuild, JoinMatch, Spill};
+use crate::expr::{Function, Kind};
+use crate::val::Value;
 
 /// How many ops of a chain a walk follows before it gives up.
 const MAX_DEPTH: usize = 256;
@@ -195,7 +197,7 @@ fn at_most_one_row(ir: &Ir, cx: &PhysCx<'_>, from: ValueId) -> bool {
 			return attrs.groups == 0;
 		}
 		if matches!(kind, PhysOp::RecordScan(_)) {
-			return has_literal_record(ir, data);
+			return has_single_record(ir, data);
 		}
 		if let PhysOp::IndexScan(attrs) = kind {
 			return unique_equality(cx, attrs);
@@ -226,6 +228,80 @@ fn literal_at_most_one(ir: &Ir, data: &OpData, at: usize) -> bool {
 /// Whether the first operand of `data` is the id of one record, written as a literal.
 fn has_literal_record(ir: &Ir, data: &OpData) -> bool {
 	data.operands.first().is_some_and(|record| literal_record(ir, *record).is_some())
+}
+
+/// Whether the first operand of `data` is provably at most one non-range record id (a literal
+/// record, `NONE`/`NULL`, a non-range record-id constructor, a `type::record` call over a
+/// non-range scalar key, or an `IF` whose every branch satisfies the same guarantee).
+fn has_single_record(ir: &Ir, data: &OpData) -> bool {
+	data.operands.first().is_some_and(|record| is_single_record(ir, *record, 0))
+}
+
+fn is_single_record(ir: &Ir, value: ValueId, depth: usize) -> bool {
+	if depth > 8 {
+		return false;
+	}
+	if literal_record(ir, value).is_some() {
+		return true;
+	}
+	let Some(op) = def_op(ir, value) else {
+		return false;
+	};
+	let Some(data) = ir.op(op) else {
+		return false;
+	};
+	match &data.kind {
+		OpKind::Expr(ExprOp::Literal(val)) => matches!(val.as_ref(), Value::None | Value::Null),
+		OpKind::Expr(ExprOp::RecordId(attrs)) => !matches!(attrs.key_shape, KeyShape::Range(_)),
+		OpKind::Expr(ExprOp::Call(call)) => {
+			matches!(&call.function, Function::Normal(name) if name == "type::record")
+				&& data.operands.len() == 2
+				&& is_non_range_record_key(ir, data.operands[1])
+		}
+		OpKind::Expr(ExprOp::If) => {
+			!data.regions.is_empty()
+				&& data.regions.iter().all(|region| {
+					yielded(ir, *region).is_some_and(|y| is_single_record(ir, y, depth + 1))
+				})
+		}
+		OpKind::Expr(_) | OpKind::Logical(_) | OpKind::Phys(_) => false,
+	}
+}
+
+/// Whether `value` cannot evaluate to a range-keyed `RecordId`, so `type::record(table, value)`
+/// can never construct a `RecordIdKey::Range`.
+fn is_non_range_record_key(ir: &Ir, value: ValueId) -> bool {
+	let Some(op) = def_op(ir, value) else {
+		return false;
+	};
+	let Some(data) = ir.op(op) else {
+		return false;
+	};
+	match &data.kind {
+		OpKind::Expr(ExprOp::Literal(val)) => {
+			!matches!(val.as_ref(), Value::RecordId(rid) if rid.key.is_range())
+		}
+		OpKind::Expr(ExprOp::Convert(conv)) => {
+			!matches!(conv.kind, Kind::Record(_) | Kind::Any | Kind::Either(_))
+		}
+		OpKind::Expr(ExprOp::Call(call)) => {
+			matches!(
+				&call.function,
+				Function::Normal(name)
+					if matches!(
+						name.as_str(),
+						"type::uuid"
+							| "type::int"
+							| "type::string"
+							| "type::float"
+							| "type::decimal"
+							| "type::bool"
+							| "type::datetime"
+					)
+			)
+		}
+		OpKind::Expr(_) | OpKind::Logical(_) | OpKind::Phys(_) => false,
+	}
 }
 
 /// The ops that yield at most one row per row they are handed.
@@ -499,6 +575,8 @@ mod tests {
 			prepare_remove: false,
 			format_version: 2,
 			nulls_not_distinct,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -518,6 +596,7 @@ mod tests {
 			stated: None,
 			rechecked: false,
 			decode: None,
+			prefilter: None,
 			read: ReadClauses::default(),
 		}
 	}

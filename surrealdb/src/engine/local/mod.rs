@@ -154,7 +154,6 @@ pub(crate) mod native;
 pub(crate) mod wasm;
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use surrealdb_engine_local::{LocalConfig, Root};
 
@@ -217,9 +216,11 @@ pub struct Mem;
 /// # }
 /// ```
 ///
-/// Capping the engine's memory, either on the connection path or with
-/// [`Config::datastore_option`](crate::opt::Config::datastore_option). The
-/// path wins when both set a value.
+/// Capping the engine's memory, either on a string connection path or with
+/// [`Config::datastore_option`](crate::opt::Config::datastore_option). A
+/// query parameter on a string connection path wins when both set a value;
+/// passing a [`std::path::Path`] or [`std::path::PathBuf`] treats the input
+/// strictly as a literal filesystem path without parsing `?` query parameters.
 ///
 /// ```no_run
 /// # #[tokio::main]
@@ -254,7 +255,7 @@ impl Surreal<Db> {
 	/// static client
 	pub fn connect<P>(&self, address: impl IntoEndpoint<P, Client = Db>) -> Connect<Db, ()> {
 		Connect {
-			surreal: Arc::clone(&self.inner).into(),
+			surreal: self.share_session(),
 			address: address.into_endpoint(),
 			capacity: 0,
 			response_type: PhantomData,
@@ -268,6 +269,8 @@ impl Surreal<Db> {
 /// The path is the one the scheme prefix already carries.
 pub(crate) fn local_config(address: Endpoint) -> LocalConfig {
 	let path = address.path;
+	let literal_path = address.literal_path;
+	let query = address.query;
 	let config = address.config;
 	// `Level::No` means no credentials were configured, and the datastore then
 	// starts with authentication disabled.
@@ -285,6 +288,8 @@ pub(crate) fn local_config(address: Endpoint) -> LocalConfig {
 	let temporary_directory = None;
 	LocalConfig {
 		path,
+		literal_path,
+		query,
 		root,
 		query_timeout: config.query_timeout,
 		transaction_timeout: config.transaction_timeout,

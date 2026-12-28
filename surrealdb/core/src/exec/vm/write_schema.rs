@@ -19,7 +19,7 @@ use anyhow::Context as _;
 use surrealdb_types::ToSql;
 
 use super::data::statement_input;
-use super::{State, WriteState, internal, run_image, spec_of};
+use super::{State, WriteState, internal, run_image, sealed, spec_of};
 use crate::catalog::{DefineDefault, FieldDefinition, TableDefinition};
 use crate::dbs::NoWriteFrame;
 use crate::doc::Error as DocError;
@@ -28,7 +28,7 @@ use crate::exec::operators::write::stages::schema::{
 	clean_none, has_record_observers, normalise_set_elements, optional_and_absent,
 	refuse_undefined_fields,
 };
-use crate::exec::permission::{field_default_frame, should_check_perms};
+use crate::exec::permission::{field_default_frame, field_narrowed_frame, should_check_perms};
 use crate::exec::vm::program::{DataShape, Label, Program};
 use crate::exec::{ExecutionContext, FlowResult};
 use crate::expr::ControlFlow;
@@ -37,7 +37,7 @@ use crate::expr::part::Part;
 use crate::expr::statements::define::declared_type::TypeViolation;
 use crate::expr::statements::define::sql_types;
 use crate::iam::Action;
-use crate::val::{Array, RecordId, Set, TableName, Value};
+use crate::val::{Array, CoerceError, RecordId, Set, TableName, Value};
 
 /// What the schema instructions know of the table, read from the catalog when
 /// the statement was planned: which fields it declared, in the order the
@@ -283,6 +283,13 @@ pub(super) struct SchemaRecord {
 	input: Arc<Value>,
 	/// Whether the record is being created: it has no before-image.
 	creating: bool,
+	/// Whether the write maintains a `MATERIALIZE INTO` list or rewrites a renamed enum's labels,
+	/// either of which may change a `READONLY` field of a record that exists.
+	maintaining: bool,
+	/// Whether `PERMISSIONS` are enforced for a field whose `AUTH LIMIT` does not narrow the
+	/// caller, under the caller's own frame: answered for the first such field, and the same for
+	/// every later one.
+	guarded: Option<bool>,
 	/// The places left empty under a kind admitting `NONE`, as paths within
 	/// the record. A place within one of them is not produced: there is no
 	/// object for its clauses to be about. Each is a place, not a field, so
@@ -309,11 +316,16 @@ struct Deferred {
 	path: Idiom,
 }
 
+/// One raw place collected when opening a field: `(path, current_value, vanished_from_post_image)`.
+type RawPlace = (Idiom, Value, bool);
+
 /// The field of a [`SchemaRecord`] that is open.
 struct FieldCursor {
 	index: usize,
-	/// The frame every clause of the field runs in.
-	frame: ExecutionContext,
+	/// The frame every clause of the field runs in, once built: it is built
+	/// when the field is opened where its `AUTH LIMIT` narrows the caller, and
+	/// otherwise when its first clause runs.
+	frame: Option<ExecutionContext>,
 	/// Whether the field's `PERMISSIONS` are enforced.
 	guarded: bool,
 	/// The field's `PERMISSIONS FOR create` and `update`.
@@ -321,7 +333,7 @@ struct FieldCursor {
 	/// The places the field's path names, as the post-image held them when
 	/// the field was opened, followed by any places present in the pre-image
 	/// whose parent container vanished from the post-image (`true`).
-	places: std::vec::IntoIter<(Idiom, Value, bool)>,
+	places: std::vec::IntoIter<RawPlace>,
 	/// The place stepped to.
 	place: Option<Place>,
 	/// Whether the field landed a value within a set, whose sets are then
@@ -424,7 +436,6 @@ fn read_sql_text(
 async fn fill_type_default(state: &mut State) -> FlowResult<()> {
 	let write = write_state(state)?;
 	let ctx = write.in_flight()?.1;
-	let (exec, table) = (ctx.exec().clone(), Arc::clone(&ctx.table));
 	let schema = record(write)?;
 	if !schema.creating {
 		return Ok(());
@@ -441,9 +452,9 @@ async fn fill_type_default(state: &mut State) -> FlowResult<()> {
 		return Ok(());
 	}
 	let default = crate::exec::vm::schema_host::type_default(
-		&exec,
-		table.namespace_id,
-		table.database_id,
+		ctx.exec(),
+		ctx.table.namespace_id,
+		ctx.table.database_id,
 		kind,
 	)
 	.await
@@ -523,7 +534,8 @@ async fn place_clause(
 	let cursor = record(write)?.cursor()?;
 	let place = cursor.place.as_ref().ok_or_else(|| internal("a clause with no place"))?;
 	let value = value.unwrap_or_else(|| place.val.clone());
-	let bound = clause_frame(&cursor.frame, place, &value).refusing_writes(refusing);
+	let frame = cursor.frame.get_or_insert_with(|| exec.clone().privileged_frame());
+	let bound = clause_frame(frame, place, &value).refusing_writes(refusing);
 	match run_image(program, pipeline, doc, Some(bound), state, exec).await {
 		Err(ControlFlow::Return(value)) => Ok(value),
 		Err(ControlFlow::Break | ControlFlow::Continue) => {
@@ -696,6 +708,170 @@ fn select_value_hidden(
 	}))
 }
 
+/// Fast path for a plain top-level array element field (`foo.*`) when the post-image holds an
+/// `Array` at `foo` and the field has no `READONLY`, `DEFAULT`, `VALUE`, `ASSERT`, named type,
+/// declared SQL type, or restricted write permissions. Coerces elements in place without
+/// allocating per-element [`Idiom`]s or stepping the field's place loop `N` times.
+///
+/// On a coercion failure, returns a single-element place list naming the failing element so
+/// [`SchemaInstr::Coerce`] raises (and redacts, when `SELECT` is restricted) the exact error.
+fn try_fast_wildcard_array_field(
+	write: &mut WriteState,
+	ctx: &WriteCtx,
+	fd: &FieldDefinition,
+	field_idx: usize,
+	guarded: bool,
+	permissions: FieldWrite,
+) -> FlowResult<Option<Vec<RawPlace>>> {
+	let [Part::Field(parent_name), Part::All] = fd.name.0.as_slice() else {
+		return Ok(None);
+	};
+	let (id_field, creating, maintaining, parent_absent) = {
+		let schema = record(write)?;
+		let parent_absent =
+			schema.absent.iter().any(|empty| empty.0.len() == 1 && empty.0[0] == fd.name.0[0]);
+		(schema.table.id_field, schema.creating, schema.maintaining, parent_absent)
+	};
+	if parent_absent
+		|| parent_name.as_str() == "id"
+		|| (fd.readonly && !creating && !maintaining)
+		|| Some(field_idx) == id_field
+		|| !matches!(fd.default, DefineDefault::None)
+		|| fd.value.is_some()
+		|| fd.assert.is_some()
+		|| (guarded && !permissions.admits_all())
+		|| ctx.declared_types().get(field_idx).and_then(Option::as_ref).is_some()
+		|| fd.field_kind.as_ref().is_some_and(crate::expr::Kind::has_named_type)
+	{
+		return Ok(None);
+	}
+	let row = write.row()?;
+	let Value::Object(obj) = &mut row.current else {
+		return Ok(None);
+	};
+	let Some(Value::Array(arr)) = obj.get_mut(parent_name.as_str()) else {
+		return Ok(None);
+	};
+	let Some(kind) = fd.field_kind.as_ref() else {
+		return Ok(Some(Vec::new()));
+	};
+	let mut new_absent: Vec<Idiom> = Vec::new();
+	for (i, elem) in arr.iter_mut().enumerate() {
+		if let (crate::expr::Kind::Record(tables), Value::RecordId(rid)) = (kind, &*elem)
+			&& (tables.is_empty() || tables.contains(&rid.table))
+		{
+			continue;
+		}
+		match elem.clone().coerce_to_kind(kind) {
+			Ok(coerced) => {
+				if optional_and_absent(fd, &coerced) {
+					new_absent.push(Idiom(vec![
+						Part::Field(parent_name.clone()),
+						Part::index_int(i as i64),
+					]));
+				}
+				*elem = coerced;
+			}
+			Err(_) => {
+				let failing_path =
+					Idiom(vec![Part::Field(parent_name.clone()), Part::index_int(i as i64)]);
+				let failing_val = elem.clone();
+				if !new_absent.is_empty() {
+					record(write)?.absent.extend(new_absent);
+				}
+				return Ok(Some(vec![(failing_path, failing_val, false)]));
+			}
+		}
+	}
+	if !new_absent.is_empty() {
+		record(write)?.absent.extend(new_absent);
+	}
+	Ok(Some(Vec::new()))
+}
+
+/// Fast path for a plain top-level field (`foo`) that holds a value in the post-image, when the
+/// field has no `READONLY` (on a record that exists), `DEFAULT`, `VALUE`, `ASSERT`, named type,
+/// declared SQL type, or restricted write permissions. Such a field has one place, its own key,
+/// whose clauses reduce to coercing the value to the field's `TYPE` and landing it, so the value
+/// is coerced in place and the field steps no place.
+///
+/// `None` when the field does not qualify; otherwise whether the coercion succeeded. On a failed
+/// coercion the place holds nothing, and the caller raises the error the write fails with.
+fn try_fast_plain_field(
+	write: &mut WriteState,
+	ctx: &WriteCtx,
+	fd: &FieldDefinition,
+	field_idx: usize,
+	guarded: bool,
+	permissions: FieldWrite,
+) -> Result<Option<Result<(), CoerceError>>, ControlFlow> {
+	let [Part::Field(name)] = fd.name.0.as_slice() else {
+		return Ok(None);
+	};
+	let (id_field, creating, maintaining) = {
+		let schema = record(write)?;
+		(schema.table.id_field, schema.creating, schema.maintaining)
+	};
+	if name.as_str() == "id"
+		|| Some(field_idx) == id_field
+		|| (fd.readonly && !creating && !maintaining)
+		|| !matches!(fd.default, DefineDefault::None)
+		|| fd.value.is_some()
+		|| fd.assert.is_some()
+		|| (guarded && !permissions.admits_all())
+		|| ctx.declared_types().get(field_idx).and_then(Option::as_ref).is_some()
+		|| fd.field_kind.as_ref().is_some_and(crate::expr::Kind::has_named_type)
+	{
+		return Ok(None);
+	}
+	let Value::Object(obj) = &mut write.row()?.current else {
+		return Ok(None);
+	};
+	let Some(slot) = obj.get_mut(name.as_str()) else {
+		return Ok(None);
+	};
+	if slot.is_none() {
+		return Ok(None);
+	}
+	let Some(kind) = fd.field_kind.as_ref() else {
+		return Ok(Some(Ok(())));
+	};
+	match std::mem::take(slot).coerce_to_kind(kind) {
+		Ok(coerced) => {
+			let absent = optional_and_absent(fd, &coerced);
+			*slot = coerced;
+			if absent {
+				record(write)?.absent.push(fd.name.clone());
+			}
+			Ok(Some(Ok(())))
+		}
+		Err(error) => Ok(Some(Err(error))),
+	}
+}
+
+/// The error a write fails with when the value of `fields[index]` on record `record` does not
+/// coerce to the field's `TYPE`: the value is redacted where the caller may not read the field.
+fn coerce_refusal(
+	state: &State,
+	ctx: &WriteCtx,
+	fields: &[FieldDefinition],
+	index: usize,
+	record: String,
+	error: CoerceError,
+) -> ControlFlow {
+	let field_name = fields[index].name.to_sql();
+	let error = match select_value_hidden(state, ctx.exec(), &ctx.table, fields, index) {
+		Ok(true) => error.redact(),
+		Ok(false) => error,
+		Err(flow) => return flow,
+	};
+	fail(DocError::FieldCoerce {
+		record,
+		field_name,
+		error: Box::new(error),
+	})
+}
+
 /// Take `instr` for the record in flight, and answer the instruction the body
 /// continues at: `next`, or a target the instruction holds.
 pub(super) async fn step(
@@ -708,252 +884,23 @@ pub(super) async fn step(
 		SchemaInstr::Begin {
 			table,
 			end,
-		} => {
-			let write = write_state(state)?;
-			let (row, ctx) = write.in_flight()?;
-			// An import replays records as they were exported, and the state a
-			// write derives around them was derived when they were first
-			// written.
-			if ctx.exec().options().is_some_and(|options| options.import) {
-				return Ok(*end as usize);
-			}
-			let rid =
-				row.id.clone().ok_or_else(|| internal("Expected a record id to be present"))?;
-			let creating = row.initial.is_none();
-			// What the statement supplied, derived once per record.
-			let input = statement_input(program, ctx.exec(), state).await?;
-			let fields = table.definitions(&ctx)?;
-			let write = write_state(state)?;
-			write.schema = Some(Box::new(SchemaRecord {
-				table: Arc::clone(table),
-				fields,
-				rid,
-				input,
-				creating,
-				absent: Vec::new(),
-				deferred: Vec::new(),
-				rebuild: Vec::new(),
-				field: None,
-			}));
-			Ok(next)
-		}
+		} => sealed(|| begin_record(program, table, *end, next, state)).await,
 		SchemaInstr::Field {
 			field,
 			write: permissions,
-		} => {
-			let write = write_state(state)?;
-			let ctx = write.in_flight()?.1;
-			let fields = Arc::clone(&record(write)?.fields);
-			let fd = &fields[*field as usize];
-			let places = if fd.name.is_id_subpath() {
-				// A place inside `id` is a part of the record-id key, which the
-				// post-image holds as a record id the walk does not enter. Its
-				// `TYPE` is held to the key where the id is settled, and a
-				// `VALUE`, `DEFAULT` or `PERMISSIONS` has nothing to act on, since
-				// the key is fixed once settled: the field produces no place.
-				// Only its `ASSERT` applies, judged once against the key of a
-				// record being created.
-				let schema = record(write)?;
-				if schema.creating && fd.assert.is_some() {
-					let key = schema.rid.key.clone().into_value();
-					for (path, _) in key.walk(&fd.name.0[1..]) {
-						let path = Idiom([&fd.name.0[..1], path.0.as_slice()].concat());
-						schema.deferred.push(Deferred {
-							index: *field as usize,
-							path,
-						});
-					}
-				}
-				Vec::new()
-			} else {
-				let row = write.row()?;
-				let mut places: Vec<(Idiom, Value, bool)> = row
-					.current
-					.walk(&fd.name)
-					.into_iter()
-					.map(|(path, val)| (path, val, false))
-					.collect();
-				if !row.initial.is_none() {
-					for (path, old) in row.initial.walk(&fd.name) {
-						if !old.is_none() && !places.iter().any(|(p, _, _)| *p == path) {
-							places.push((path, Value::None, true));
-						}
-					}
-				}
-				places
-			};
-			// Every clause of the field, and whether its `PERMISSIONS` are
-			// enforced, is answered under the field's own authority, in a
-			// privileged frame that holds none of the caller's own bindings.
-			let frame = field_default_frame(ctx.exec(), fd).map_err(ControlFlow::Err)?;
-			let db_ctx =
-				frame.database().context("the field kernel requires a database context")?;
-			let guarded =
-				should_check_perms(db_ctx, Action::Edit).map_err(|e| ControlFlow::Err(e.into()))?;
-			let schema = record(write)?;
-			schema.field = Some(FieldCursor {
-				index: *field as usize,
-				frame,
-				guarded,
-				write: *permissions,
-				places: places.into_iter(),
-				place: None,
-				within_set: false,
-			});
-			Ok(next)
-		}
+		} => open_field(*field, *permissions, next, state),
 		SchemaInstr::NextPlace {
 			done,
-		} => {
-			let data = &spec_of(program, state)?.shape.data;
-			let content = matches!(data, Some(DataShape::Content));
-			let replace = matches!(data, Some(DataShape::Replace));
-			loop {
-				let write = write_state(state)?;
-				let ctx = write.in_flight()?.1;
-				// A write that maintains a `MATERIALIZE INTO` list may change its `READONLY`
-				// destination, and the rewrite of a renamed enum's labels any `READONLY` field.
-				let maintaining = crate::exec::materialize::is_marked(ctx.exec());
-				let schema = record(write)?;
-				let creating = schema.creating;
-				let table = Arc::clone(&schema.table);
-				let fields = Arc::clone(&schema.fields);
-				let rid = schema.rid.clone();
-				let cursor = schema.cursor()?;
-				let index = cursor.index;
-				let Some((path, val, vanished)) = cursor.places.next() else {
-					cursor.place = None;
-					return Ok(*done as usize);
-				};
-				let skipped = schema
-					.absent
-					.iter()
-					.any(|empty| path.len() > empty.len() && path.starts_with(empty));
-				let supplied = schema.input.pick(&path);
-				let fd = &fields[index];
-				let row = write.row()?;
-				let old = row.initial.pick(&path);
-				// The key the record is stored under, which this stage only
-				// checks: the id's kind and default were enforced where it was
-				// derived.
-				if Some(index) == table.id_field && !creating {
-					if val != old {
-						return Err(fail(DocError::FieldReadonly {
-							field: fd.name.clone(),
-							record: rid.to_sql(),
-						}));
-					}
-					continue;
-				}
-				// A `READONLY` field may not change once the record exists; a
-				// place a `CONTENT` clause left empty is the clause restating the
-				// record, and is restored. So is the place of a `MATERIALIZE INTO`
-				// destination a `REPLACE` left empty: the engine keeps that list,
-				// and no statement restates it.
-				if fd.readonly && !creating && !maintaining {
-					if val == old {
-						continue;
-					}
-					if val.is_none() && (content || replace && ctx.materialized.contains(&index)) {
-						restore_place(&mut row.current, &row.initial, &path, old);
-						continue;
-					}
-					return Err(fail(DocError::FieldReadonly {
-						field: fd.name.clone(),
-						record: rid.to_sql(),
-					}));
-				}
-				let place = Place {
-					path,
-					val,
-					old,
-					supplied,
-				};
-				// A skipped place (beneath an absent optional parent) or a place
-				// whose parent container vanished from the post-image does not
-				// run `DEFAULT`, `VALUE`, or `TYPE`, which would fabricate a
-				// value beneath an absent parent. Its write permission is still
-				// enforced: when the caller is denied changing `old` to `NONE`,
-				// `old` is restored into the post-image along with its ancestor
-				// container.
-				if skipped || vanished {
-					let schema = record(write)?;
-					let mut place = place;
-					let allowed = match governing(schema)? {
-						None | Some(FieldPermission::Allow) => true,
-						Some(FieldPermission::Deny) => false,
-						Some(FieldPermission::Predicate(pipeline)) => {
-							if skipped || place.val != place.old {
-								let value = place.val.clone();
-								schema.cursor()?.place = Some(place);
-								let allowed = judged(program, pipeline, state, value).await?;
-								place = record(write_state(state)?)?
-									.cursor()?
-									.place
-									.take()
-									.ok_or_else(|| internal("no place"))?;
-								allowed
-							} else {
-								true
-							}
-						}
-					};
-					if !allowed && place.val != place.old {
-						let write = write_state(state)?;
-						let fields = Arc::clone(&record(write)?.fields);
-						let fd = &fields[index];
-						let row = write.row()?;
-						restore_place(&mut row.current, &row.initial, &place.path, place.old);
-						let within_set = row.current.path_crosses_set(&place.path);
-						let schema = record(write)?;
-						if within_set {
-							schema.cursor()?.within_set = true;
-						}
-						if fd.assert.is_some() {
-							schema.deferred.push(Deferred {
-								index,
-								path: place.path,
-							});
-						}
-					}
-					continue;
-				}
-				record(write)?.cursor()?.place = Some(place);
-				return Ok(next);
-			}
-		}
+		} => sealed(|| next_place(program, *done, next, state)).await,
 		SchemaInstr::Default {
 			pipeline,
-		} => {
-			let write = write_state(state)?;
-			// The rewrite of a renamed enum's labels derives nothing a field clause derives.
-			if crate::exec::vm::schema_host::is_relabel(write.in_flight()?.1.exec()) {
-				return Ok(next);
-			}
-			let schema = record(write)?;
-			let creating = schema.creating;
-			// A field that declares no `DEFAULT` is defaulted by its static
-			// `VALUE`, and an effect that body reaches is the `VALUE` clause's.
-			let (always, clause) = match schema.definition()?.default {
-				DefineDefault::None => (false, NoWriteFrame::FieldValue),
-				DefineDefault::Set(_) => (false, NoWriteFrame::FieldDefault),
-				DefineDefault::Always(_) => (true, NoWriteFrame::FieldDefault),
-			};
-			// A place holding a value keeps it, and a plain `DEFAULT` spares a
-			// record that already exists.
-			if !schema.place()?.val.is_none() || (!creating && !always) {
-				return Ok(next);
-			}
-			let value = place_clause(program, *pipeline, state, None, clause).await?;
-			record(write_state(state)?)?.place()?.val = value;
-			Ok(next)
-		}
+		} => sealed(|| default_place(program, *pipeline, next, state)).await,
 		SchemaInstr::JumpIfPlaceNone {
 			target,
 		} => {
 			// A place the type's `DEFAULT` fills holds a value, which the field's `VALUE` reads
 			// as `$value` once it is coerced.
-			fill_type_default(state).await?;
+			sealed(|| fill_type_default(state)).await?;
 			let schema = record(write_state(state)?)?;
 			Ok(if schema.place()?.val.is_none() {
 				*target as usize
@@ -963,98 +910,10 @@ pub(super) async fn step(
 		}
 		SchemaInstr::Coerce {
 			sql_type,
-		} => {
-			fill_type_default(state).await?;
-			let write = write_state(state)?;
-			let ctx = write.in_flight()?.1;
-			let (exec, table) = (ctx.exec().clone(), Arc::clone(&ctx.table));
-			let schema = record(write)?;
-			let fields = Arc::clone(&schema.fields);
-			let index = schema.cursor()?.index;
-			let fd = &fields[index];
-			// The `id` field's kind is enforced where the record id is derived.
-			if fd.name.is_id() {
-				return Ok(next);
-			}
-			let place = schema.place()?;
-			let val = std::mem::take(&mut place.val);
-			// A string written to a field whose declared SQL type has a text form of its own is
-			// that type's text, read before the kind is enforced.
-			let val = match read_sql_text(&ctx, index, val)? {
-				Ok(val) => val,
-				Err((violation, sql_type)) => {
-					return Err(fail(DocError::FieldSqlType {
-						record: schema.rid.to_sql(),
-						field_name: fd.name.to_sql(),
-						sql_type,
-						message: violation.message,
-					}));
-				}
-			};
-			let coerced = match fd.field_kind.as_ref() {
-				None => Ok(val),
-				Some(kind) => {
-					let named = kind.has_named_type();
-					match val.coerce_to_kind(kind) {
-						Ok(val) if named => {
-							crate::exec::vm::schema_host::check_named_types(
-								&exec,
-								table.namespace_id,
-								table.database_id,
-								kind,
-								val,
-							)
-							.await
-						}
-						other => other,
-					}
-				}
-			};
-			match coerced {
-				Ok(val) if !*sql_type => place.val = val,
-				Ok(val) => match check_sql_type(&ctx, index, val)? {
-					Ok(val) => place.val = val,
-					// The declared type's reason and text name the refusal; the value is not
-					// quoted.
-					Err((violation, sql_type)) => {
-						return Err(fail(DocError::FieldSqlType {
-							record: schema.rid.to_sql(),
-							field_name: fd.name.to_sql(),
-							sql_type,
-							message: violation.message,
-						}));
-					}
-				},
-				// The record and field are rendered only for the error.
-				Err(e) => {
-					let record = schema.rid.to_sql();
-					let field_name = fd.name.to_sql();
-					let error = if select_value_hidden(state, &exec, &table, &fields, index)? {
-						e.redact()
-					} else {
-						e
-					};
-					return Err(fail(DocError::FieldCoerce {
-						record,
-						field_name,
-						error: Box::new(error),
-					}));
-				}
-			}
-			Ok(next)
-		}
+		} => sealed(|| coerce_place(*sql_type, next, state)).await,
 		SchemaInstr::Value {
 			pipeline,
-		} => {
-			let write = write_state(state)?;
-			if crate::exec::vm::schema_host::is_relabel(write.in_flight()?.1.exec()) {
-				return Ok(next);
-			}
-			let value =
-				place_clause(program, *pipeline, state, None, NoWriteFrame::FieldValue).await?;
-			record(write_state(state)?)?.place()?.val = value;
-			Ok(next)
-		}
+		} => sealed(|| value_place(program, *pipeline, next, state)).await,
 		SchemaInstr::DeferAssert => {
 			let schema = record(write_state(state)?)?;
 			let index = schema.cursor()?.index;
@@ -1065,22 +924,7 @@ pub(super) async fn step(
 			});
 			Ok(next)
 		}
-		SchemaInstr::Permit => {
-			let schema = record(write_state(state)?)?;
-			let allowed = match governing(schema)? {
-				None | Some(FieldPermission::Allow) => true,
-				Some(FieldPermission::Deny) => false,
-				Some(FieldPermission::Predicate(pipeline)) => {
-					let value = schema.place()?.val.clone();
-					judged(program, pipeline, state, value).await?
-				}
-			};
-			let place = record(write_state(state)?)?.place()?;
-			if !allowed && place.val != place.old {
-				place.val = place.old.clone();
-			}
-			Ok(next)
-		}
+		SchemaInstr::Permit => sealed(|| permit_place(program, next, state)).await,
 		SchemaInstr::Land => {
 			let write = write_state(state)?;
 			let schema = record(write)?;
@@ -1112,94 +956,7 @@ pub(super) async fn step(
 		}
 		SchemaInstr::Asserts {
 			pipelines,
-		} => {
-			let write = write_state(state)?;
-			let schema = record(write)?;
-			let pending = !schema.rebuild.is_empty();
-			let deferred = std::mem::take(&mut schema.deferred);
-			// `$value` is each place's finished value, after its `PERMISSIONS`
-			// may have reverted what the field produced and after any nested
-			// field rewrote within it. It is read before the sets are rebuilt,
-			// while every path still names the element its field wrote, and
-			// with every set within it in the order it is stored.
-			let key = if deferred.iter().any(|place| place.path.is_id_subpath()) {
-				schema.rid.key.clone().into_value()
-			} else {
-				Value::None
-			};
-			let current = &write.row()?.current;
-			let values: Vec<Value> = deferred
-				.iter()
-				.map(|place| {
-					// A place inside `id` is a part of the record-id key.
-					if place.path.is_id_subpath() {
-						return key.pick(&place.path.0[1..]);
-					}
-					let mut val = current.pick(&place.path);
-					if pending {
-						val.normalize_all_sets();
-					}
-					val
-				})
-				.collect();
-			rebuild_sets(write)?;
-			if deferred.is_empty() {
-				return Ok(next);
-			}
-			let schema = record(write_state(state)?)?;
-			let fields = Arc::clone(&schema.fields);
-			let rid = schema.rid.clone();
-			let input = Arc::clone(&schema.input);
-			for (
-				Deferred {
-					index,
-					path,
-				},
-				val,
-			) in deferred.into_iter().zip(values)
-			{
-				let Some(pipeline) = pipelines[index] else {
-					continue;
-				};
-				let fd = &fields[index];
-				let write = write_state(state)?;
-				let (row, ctx) = write.in_flight()?;
-				let exec = ctx.exec();
-				let table = Arc::clone(&ctx.table);
-				let doc = row.current.clone();
-				// An absent optional value is not judged: the field declared
-				// that absence acceptable.
-				if optional_and_absent(fd, &val) {
-					continue;
-				}
-				let place = Place {
-					old: row.initial.pick(&path),
-					supplied: input.pick(&path),
-					path,
-					val: Value::None,
-				};
-				let frame = field_default_frame(exec, fd).map_err(ControlFlow::Err)?;
-				let bound =
-					clause_frame(&frame, &place, &val).refusing_writes(NoWriteFrame::FieldAssert);
-				let answer = run_image(program, pipeline, doc, Some(bound), state, exec).await?;
-				if !answer.is_truthy() {
-					let value = if !val.is_none()
-						&& select_value_hidden(state, exec, &table, &fields, index)?
-					{
-						"[REDACTED]".to_owned()
-					} else {
-						val.to_sql()
-					};
-					return Err(fail(DocError::FieldValue {
-						record: rid.to_sql(),
-						field: fd.name.clone(),
-						check: fd.assert.as_ref().map(ToSql::to_sql).unwrap_or_default(),
-						value,
-					}));
-				}
-			}
-			Ok(next)
-		}
+		} => sealed(|| assert_places(program, pipelines, next, state)).await,
 		SchemaInstr::Finish {
 			computed,
 		} => {
@@ -1228,7 +985,12 @@ pub(super) async fn step(
 			let fields = table.definitions(&ctx)?;
 			let row = write.row()?;
 			if table.schemafull {
-				refuse_undefined_fields(&row.current, &fields, &table.table)?;
+				refuse_undefined_fields(
+					&row.current,
+					&fields,
+					ctx.top_level_names(),
+					&table.table,
+				)?;
 			}
 			// A `NONE` is the absence of a value, and storing one would make the
 			// key present on read.
@@ -1238,33 +1000,7 @@ pub(super) async fn step(
 		SchemaInstr::Derive {
 			pipeline,
 			computed,
-		} => {
-			let write = write_state(state)?;
-			let (pending, fields) = pending_sets(record(write)?);
-			let (row, ctx) = write.in_flight()?;
-			// A record with no id is not addressable, so there is no subject to
-			// derive a body for.
-			if row.id.is_none() {
-				return Ok(next);
-			}
-			let exec = ctx.exec();
-			let mut image = row.current.clone();
-			if pending.is_empty() {
-				let derived = run_image(program, *pipeline, image, None, state, exec).await?;
-				write_state(state)?.row()?.current = derived;
-				return Ok(next);
-			}
-			// The record keeps its sets' positions until their rebuild, so the
-			// derivation reads a rebuilt copy, and only the computed values
-			// it derived are taken back.
-			normalise_set_elements(&mut image, pending.iter().map(|&index| &fields[index]));
-			let derived = run_image(program, *pipeline, image, None, state, exec).await?;
-			let row = write_state(state)?.row()?;
-			for name in computed.iter() {
-				row.current.put(name, derived.pick(name));
-			}
-			Ok(next)
-		}
+		} => sealed(|| derive_computed(program, *pipeline, computed, next, state)).await,
 		SchemaInstr::Cycle {
 			table,
 			fields,
@@ -1274,35 +1010,596 @@ pub(super) async fn step(
 		})),
 		SchemaInstr::Observe {
 			pipelines,
-		} => {
-			let write = write_state(state)?;
-			let (row, ctx) = write.in_flight()?;
-			// A record with no id is not addressable, so there is no subject to
-			// derive a body for.
-			if !has_record_observers(&ctx) || row.id.is_none() {
-				return Ok(next);
+		} => sealed(|| observe_fields(program, pipelines, next, state)).await,
+	}
+}
+
+/// Open the record's schema state and continue at `next`, or at `end` for an import, which
+/// replays records as they were exported.
+async fn begin_record(
+	program: &Program,
+	table: &Arc<SchemaPlan>,
+	end: Label,
+	next: usize,
+	state: &mut State,
+) -> FlowResult<usize> {
+	let write = write_state(state)?;
+	let (row, ctx) = write.in_flight()?;
+	// An import replays records as they were exported, and the state a
+	// write derives around them was derived when they were first
+	// written.
+	if ctx.exec().options().is_some_and(|options| options.import) {
+		return Ok(end as usize);
+	}
+	let rid = row.id.clone().ok_or_else(|| internal("Expected a record id to be present"))?;
+	let creating = row.initial.is_none();
+	// What the statement supplied, derived once per record.
+	let input = statement_input(program, ctx.exec(), state).await?;
+	let fields = table.definitions(&ctx)?;
+	let maintaining = crate::exec::materialize::is_marked(ctx.exec());
+	let write = write_state(state)?;
+	// Computed values populated on the snapshot for `WHERE` / `SET` (and any
+	// supplied for computed fields) are discarded before field clauses run, so
+	// a clause reading `$this` as a whole sees no stale computed value. A
+	// computed field a clause reads is re-derived at its `Derive` step.
+	let row = write.row()?;
+	for fd in fields.iter().filter(|fd| fd.computed.is_some()) {
+		row.current.cut(&fd.name);
+	}
+	row.fields_computed = false;
+	row.current_reduced = None;
+	write.schema = Some(Box::new(SchemaRecord {
+		table: Arc::clone(table),
+		fields,
+		rid,
+		input,
+		creating,
+		maintaining,
+		guarded: None,
+		absent: Vec::new(),
+		deferred: Vec::new(),
+		rebuild: Vec::new(),
+		field: None,
+	}));
+	Ok(next)
+}
+
+/// Open field `field`: the places its clauses run for, and the frame they are answered in.
+#[inline(never)]
+fn open_field(
+	field: u16,
+	permissions: FieldWrite,
+	next: usize,
+	state: &mut State,
+) -> FlowResult<usize> {
+	let field_idx = field as usize;
+	let write = write_state(state)?;
+	let ctx = write.in_flight()?.1;
+	// The definitions `Begin` took from this context. They are read through the statement's
+	// own context rather than cloned: the list is shared by every transaction writing the
+	// table, and a count on it per field contends across them.
+	#[cfg(debug_assertions)]
+	if let Ok(schema) = record(write) {
+		debug_assert!(Arc::ptr_eq(&ctx.fields, &schema.fields));
+	}
+	let fields = &ctx.fields;
+	let fd = &fields[field_idx];
+	// Every clause of the field, and whether its `PERMISSIONS` are
+	// enforced, is answered under the field's own authority, in a
+	// privileged frame that holds none of the caller's own bindings.
+	let frame = field_narrowed_frame(ctx.exec(), fd).map_err(ControlFlow::Err)?;
+	let guarded = |exec: &ExecutionContext| -> Result<bool, ControlFlow> {
+		let db_ctx = exec.database().context("the field kernel requires a database context")?;
+		should_check_perms(db_ctx, Action::Edit).map_err(|e| ControlFlow::Err(e.into()))
+	};
+	let guarded = match &frame {
+		Some(frame) => guarded(frame)?,
+		None => match record(write)?.guarded {
+			Some(answer) => answer,
+			None => {
+				let answer = guarded(ctx.exec())?;
+				record(write)?.guarded = Some(answer);
+				answer
 			}
-			let exec = ctx.exec();
-			let current =
-				(!row.current.is_none() && !row.fields_computed).then(|| row.current.clone());
-			let initial = (!row.initial.is_none()).then(|| row.initial.clone());
-			if let Some(mut image) = current {
-				for pipeline in pipelines.iter() {
-					image = run_image(program, *pipeline, image, None, state, exec).await?;
+		},
+	};
+	let (id_field, creating, maintaining) = {
+		let schema = record(write)?;
+		(schema.table.id_field, schema.creating, schema.maintaining)
+	};
+	let places = if fd.name.is_id_subpath() {
+		// A place inside `id` is a part of the record-id key, which the
+		// post-image holds as a record id the walk does not enter. Its
+		// `TYPE` is held to the key where the id is settled, and a
+		// `VALUE`, `DEFAULT` or `PERMISSIONS` has nothing to act on, since
+		// the key is fixed once settled: the field produces no place.
+		// Only its `ASSERT` applies, judged once against the key of a
+		// record being created.
+		let schema = record(write)?;
+		if schema.creating && fd.assert.is_some() {
+			let key = schema.rid.key.clone().into_value();
+			for (path, _) in key.walk(&fd.name.0[1..]) {
+				let path = Idiom([&fd.name.0[..1], path.0.as_slice()].concat());
+				schema.deferred.push(Deferred {
+					index: field_idx,
+					path,
+				});
+			}
+		}
+		Vec::new()
+	} else if let Some(coerced) =
+		try_fast_plain_field(write, &ctx, fd, field_idx, guarded, permissions)?
+	{
+		if let Err(error) = coerced {
+			let rid = record(write)?.rid.to_sql();
+			return Err(coerce_refusal(state, &ctx, fields, field_idx, rid, error));
+		}
+		Vec::new()
+	} else if let Some(fast_places) =
+		try_fast_wildcard_array_field(write, &ctx, fd, field_idx, guarded, permissions)?
+	{
+		fast_places
+	} else {
+		let row = write.row()?;
+		let mut places: Vec<RawPlace> =
+			row.current.walk(&fd.name).into_iter().map(|(path, val)| (path, val, false)).collect();
+		let needs_vanished = (fd.readonly && !creating && !maintaining)
+			|| Some(field_idx) == id_field
+			|| (guarded && permissions.update != FieldPermission::Allow);
+		if needs_vanished && !row.initial.is_none() {
+			if places.len() <= 8 {
+				for (path, old) in row.initial.walk(&fd.name) {
+					if !old.is_none() && !places.iter().any(|(p, _, _)| *p == path) {
+						places.push((path, Value::None, true));
+					}
 				}
-				let row = write_state(state)?.row()?;
-				row.current = image;
-				row.fields_computed = true;
-			}
-			if let Some(mut image) = initial {
-				for pipeline in pipelines.iter() {
-					image = run_image(program, *pipeline, image, None, state, exec).await?;
+			} else {
+				let present: std::collections::HashSet<Idiom> =
+					places.iter().map(|(p, _, _)| p.clone()).collect();
+				for (path, old) in row.initial.walk(&fd.name) {
+					if !old.is_none() && !present.contains(&path) {
+						places.push((path, Value::None, true));
+					}
 				}
-				let row = write_state(state)?.row()?;
-				row.initial = image;
-				row.initial_fields_computed = true;
 			}
-			Ok(next)
+		}
+		places
+	};
+	let schema = record(write)?;
+	schema.field = Some(FieldCursor {
+		index: field_idx,
+		frame,
+		guarded,
+		write: permissions,
+		places: places.into_iter(),
+		place: None,
+		within_set: false,
+	});
+	Ok(next)
+}
+
+/// Step to the open field's next place that runs its clauses, enforcing `READONLY` and the write
+/// permission of the places it skips, or finish the field at `done`.
+async fn next_place(
+	program: &Program,
+	done: Label,
+	next: usize,
+	state: &mut State,
+) -> FlowResult<usize> {
+	let data = &spec_of(program, state)?.shape.data;
+	let content = matches!(data, Some(DataShape::Content));
+	let replace = matches!(data, Some(DataShape::Replace));
+	loop {
+		let write = write_state(state)?;
+		let ctx = write.in_flight()?.1;
+		let schema = record(write)?;
+		let cursor = schema.cursor()?;
+		let index = cursor.index;
+		let Some((path, val, vanished)) = cursor.places.next() else {
+			cursor.place = None;
+			return Ok(done as usize);
+		};
+		// A write that maintains a `MATERIALIZE INTO` list may change its `READONLY`
+		// destination, and the rewrite of a renamed enum's labels any `READONLY` field.
+		let maintaining = schema.maintaining;
+		let creating = schema.creating;
+		let table = Arc::clone(&schema.table);
+		let fields = Arc::clone(&schema.fields);
+		let rid = schema.rid.clone();
+		let skipped =
+			schema.absent.iter().any(|empty| path.len() > empty.len() && path.starts_with(empty));
+		let supplied = schema.input.pick(&path);
+		let fd = &fields[index];
+		let row = write.row()?;
+		let old = row.initial.pick(&path);
+		// The key the record is stored under, which this stage only
+		// checks: the id's kind and default were enforced where it was
+		// derived.
+		if Some(index) == table.id_field && !creating {
+			if val != old {
+				return Err(fail(DocError::FieldReadonly {
+					field: fd.name.clone(),
+					record: rid.to_sql(),
+				}));
+			}
+			continue;
+		}
+		// A `READONLY` field may not change once the record exists; a
+		// place a `CONTENT` clause left empty is the clause restating the
+		// record, and is restored. So is the place of a `MATERIALIZE INTO`
+		// destination a `REPLACE` left empty: the engine keeps that list,
+		// and no statement restates it.
+		if fd.readonly && !creating && !maintaining {
+			if val == old {
+				continue;
+			}
+			if val.is_none() && (content || replace && ctx.materialized.contains(&index)) {
+				restore_place(&mut row.current, &row.initial, &path, old);
+				continue;
+			}
+			return Err(fail(DocError::FieldReadonly {
+				field: fd.name.clone(),
+				record: rid.to_sql(),
+			}));
+		}
+		let place = Place {
+			path,
+			val,
+			old,
+			supplied,
+		};
+		// A skipped place (beneath an absent optional parent) or a place
+		// whose parent container vanished from the post-image does not
+		// run `DEFAULT`, `VALUE`, or `TYPE`, which would fabricate a
+		// value beneath an absent parent. Its write permission is still
+		// enforced: when the caller is denied changing `old` to `NONE`,
+		// `old` is restored into the post-image along with its ancestor
+		// container.
+		if skipped || vanished {
+			let schema = record(write)?;
+			let mut place = place;
+			let allowed = match governing(schema)? {
+				None | Some(FieldPermission::Allow) => true,
+				Some(FieldPermission::Deny) => false,
+				Some(FieldPermission::Predicate(pipeline)) => {
+					if skipped || place.val != place.old {
+						let value = place.val.clone();
+						schema.cursor()?.place = Some(place);
+						let allowed = judged(program, pipeline, state, value).await?;
+						place = record(write_state(state)?)?
+							.cursor()?
+							.place
+							.take()
+							.ok_or_else(|| internal("no place"))?;
+						allowed
+					} else {
+						true
+					}
+				}
+			};
+			if !allowed && place.val != place.old {
+				let write = write_state(state)?;
+				let fields = Arc::clone(&record(write)?.fields);
+				let fd = &fields[index];
+				let row = write.row()?;
+				restore_place(&mut row.current, &row.initial, &place.path, place.old);
+				let within_set = row.current.path_crosses_set(&place.path);
+				let schema = record(write)?;
+				if within_set {
+					schema.cursor()?.within_set = true;
+				}
+				if fd.assert.is_some() {
+					schema.deferred.push(Deferred {
+						index,
+						path: place.path,
+					});
+				}
+			}
+			continue;
+		}
+		record(write)?.cursor()?.place = Some(place);
+		return Ok(next);
+	}
+}
+
+/// Fill the open place from the field's `DEFAULT`, or its static `VALUE`, where it holds nothing.
+async fn default_place(
+	program: &Program,
+	pipeline: u16,
+	next: usize,
+	state: &mut State,
+) -> FlowResult<usize> {
+	let write = write_state(state)?;
+	// The rewrite of a renamed enum's labels derives nothing a field clause derives.
+	if crate::exec::vm::schema_host::is_relabel(write.in_flight()?.1.exec()) {
+		return Ok(next);
+	}
+	let schema = record(write)?;
+	let creating = schema.creating;
+	// A field that declares no `DEFAULT` is defaulted by its static
+	// `VALUE`, and an effect that body reaches is the `VALUE` clause's.
+	let (always, clause) = match schema.definition()?.default {
+		DefineDefault::None => (false, NoWriteFrame::FieldValue),
+		DefineDefault::Set(_) => (false, NoWriteFrame::FieldDefault),
+		DefineDefault::Always(_) => (true, NoWriteFrame::FieldDefault),
+	};
+	// A place holding a value keeps it, and a plain `DEFAULT` spares a
+	// record that already exists.
+	if !schema.place()?.val.is_none() || (!creating && !always) {
+		return Ok(next);
+	}
+	let value = place_clause(program, pipeline, state, None, clause).await?;
+	record(write_state(state)?)?.place()?.val = value;
+	Ok(next)
+}
+
+/// Enforce the open field's declared type on the open place.
+async fn coerce_place(sql_type: bool, next: usize, state: &mut State) -> FlowResult<usize> {
+	fill_type_default(state).await?;
+	let write = write_state(state)?;
+	let ctx = write.in_flight()?.1;
+	let (exec, table) = (ctx.exec(), &ctx.table);
+	let schema = record(write)?;
+	let fields = Arc::clone(&schema.fields);
+	let index = schema.cursor()?.index;
+	let fd = &fields[index];
+	// The `id` field's kind is enforced where the record id is derived.
+	if fd.name.is_id() {
+		return Ok(next);
+	}
+	let place = schema.place()?;
+	let val = std::mem::take(&mut place.val);
+	// A string written to a field whose declared SQL type has a text form of its own is
+	// that type's text, read before the kind is enforced.
+	let val = match read_sql_text(&ctx, index, val)? {
+		Ok(val) => val,
+		Err((violation, sql_type)) => {
+			return Err(fail(DocError::FieldSqlType {
+				record: schema.rid.to_sql(),
+				field_name: fd.name.to_sql(),
+				sql_type,
+				message: violation.message,
+			}));
+		}
+	};
+	let coerced = match fd.field_kind.as_ref() {
+		None => Ok(val),
+		Some(kind) => {
+			let named = kind.has_named_type();
+			match val.coerce_to_kind(kind) {
+				Ok(val) if named => {
+					crate::exec::vm::schema_host::check_named_types(
+						exec,
+						table.namespace_id,
+						table.database_id,
+						kind,
+						val,
+					)
+					.await
+				}
+				other => other,
+			}
+		}
+	};
+	match coerced {
+		Ok(val) if !sql_type => place.val = val,
+		Ok(val) => match check_sql_type(&ctx, index, val)? {
+			Ok(val) => place.val = val,
+			// The declared type's reason and text name the refusal; the value is not
+			// quoted.
+			Err((violation, sql_type)) => {
+				return Err(fail(DocError::FieldSqlType {
+					record: schema.rid.to_sql(),
+					field_name: fd.name.to_sql(),
+					sql_type,
+					message: violation.message,
+				}));
+			}
+		},
+		// The record and field are rendered only for the error.
+		Err(e) => {
+			let record = schema.rid.to_sql();
+			return Err(coerce_refusal(state, &ctx, &fields, index, record, e));
 		}
 	}
+	Ok(next)
+}
+
+/// Run the open field's `VALUE` clause over the open place.
+async fn value_place(
+	program: &Program,
+	pipeline: u16,
+	next: usize,
+	state: &mut State,
+) -> FlowResult<usize> {
+	let write = write_state(state)?;
+	if crate::exec::vm::schema_host::is_relabel(write.in_flight()?.1.exec()) {
+		return Ok(next);
+	}
+	let value = place_clause(program, pipeline, state, None, NoWriteFrame::FieldValue).await?;
+	record(write_state(state)?)?.place()?.val = value;
+	Ok(next)
+}
+
+/// Judge the open field's write permission over the open place, reverting what the field produced
+/// where it is denied.
+async fn permit_place(program: &Program, next: usize, state: &mut State) -> FlowResult<usize> {
+	let schema = record(write_state(state)?)?;
+	let allowed = match governing(schema)? {
+		None | Some(FieldPermission::Allow) => true,
+		Some(FieldPermission::Deny) => false,
+		Some(FieldPermission::Predicate(pipeline)) => {
+			let value = schema.place()?.val.clone();
+			judged(program, pipeline, state, value).await?
+		}
+	};
+	let place = record(write_state(state)?)?.place()?;
+	if !allowed && place.val != place.old {
+		place.val = place.old.clone();
+	}
+	Ok(next)
+}
+
+/// Rebuild the record's sets, then judge each deferred `ASSERT` against its place's finished value.
+async fn assert_places(
+	program: &Program,
+	pipelines: &[Option<u16>],
+	next: usize,
+	state: &mut State,
+) -> FlowResult<usize> {
+	let write = write_state(state)?;
+	let schema = record(write)?;
+	let pending = !schema.rebuild.is_empty();
+	let deferred = std::mem::take(&mut schema.deferred);
+	// `$value` is each place's finished value, after its `PERMISSIONS`
+	// may have reverted what the field produced and after any nested
+	// field rewrote within it. It is read before the sets are rebuilt,
+	// while every path still names the element its field wrote, and
+	// with every set within it in the order it is stored.
+	let key = if deferred.iter().any(|place| place.path.is_id_subpath()) {
+		schema.rid.key.clone().into_value()
+	} else {
+		Value::None
+	};
+	let current = &write.row()?.current;
+	let values: Vec<Value> = deferred
+		.iter()
+		.map(|place| {
+			// A place inside `id` is a part of the record-id key.
+			if place.path.is_id_subpath() {
+				return key.pick(&place.path.0[1..]);
+			}
+			let mut val = current.pick(&place.path);
+			if pending {
+				val.normalize_all_sets();
+			}
+			val
+		})
+		.collect();
+	rebuild_sets(write)?;
+	if deferred.is_empty() {
+		return Ok(next);
+	}
+	let schema = record(write_state(state)?)?;
+	let fields = Arc::clone(&schema.fields);
+	let rid = schema.rid.clone();
+	let input = Arc::clone(&schema.input);
+	for (
+		Deferred {
+			index,
+			path,
+		},
+		val,
+	) in deferred.into_iter().zip(values)
+	{
+		let Some(pipeline) = pipelines[index] else {
+			continue;
+		};
+		let fd = &fields[index];
+		let write = write_state(state)?;
+		let (row, ctx) = write.in_flight()?;
+		let exec = ctx.exec();
+		let table = Arc::clone(&ctx.table);
+		let doc = row.current.clone();
+		// An absent optional value is not judged: the field declared
+		// that absence acceptable.
+		if optional_and_absent(fd, &val) {
+			continue;
+		}
+		let place = Place {
+			old: row.initial.pick(&path),
+			supplied: input.pick(&path),
+			path,
+			val: Value::None,
+		};
+		let frame = field_default_frame(exec, fd).map_err(ControlFlow::Err)?;
+		let bound = clause_frame(&frame, &place, &val).refusing_writes(NoWriteFrame::FieldAssert);
+		let answer = run_image(program, pipeline, doc, Some(bound), state, exec).await?;
+		if !answer.is_truthy() {
+			let value =
+				if !val.is_none() && select_value_hidden(state, exec, &table, &fields, index)? {
+					"[REDACTED]".to_owned()
+				} else {
+					val.to_sql()
+				};
+			return Err(fail(DocError::FieldValue {
+				record: rid.to_sql(),
+				field: fd.name.clone(),
+				check: fd.assert.as_ref().map(ToSql::to_sql).unwrap_or_default(),
+				value,
+			}));
+		}
+	}
+	Ok(next)
+}
+
+/// Derive the record's computed fields over its post-image.
+async fn derive_computed(
+	program: &Program,
+	pipeline: u16,
+	computed: &[Idiom],
+	next: usize,
+	state: &mut State,
+) -> FlowResult<usize> {
+	let write = write_state(state)?;
+	let (pending, fields) = pending_sets(record(write)?);
+	let (row, ctx) = write.in_flight()?;
+	// A record with no id is not addressable, so there is no subject to
+	// derive a body for.
+	if row.id.is_none() {
+		return Ok(next);
+	}
+	let exec = ctx.exec();
+	let mut image = row.current.clone();
+	if pending.is_empty() {
+		let derived = run_image(program, pipeline, image, None, state, exec).await?;
+		write_state(state)?.row()?.current = derived;
+		return Ok(next);
+	}
+	// The record keeps its sets' positions until their rebuild, so the
+	// derivation reads a rebuilt copy, and only the computed values
+	// it derived are taken back.
+	normalise_set_elements(&mut image, pending.iter().map(|&index| &fields[index]));
+	let derived = run_image(program, pipeline, image, None, state, exec).await?;
+	let row = write_state(state)?.row()?;
+	for name in computed.iter() {
+		row.current.put(name, derived.pick(name));
+	}
+	Ok(next)
+}
+
+/// Run the table's record observers over the record's post-image and pre-image.
+async fn observe_fields(
+	program: &Program,
+	pipelines: &[u16],
+	next: usize,
+	state: &mut State,
+) -> FlowResult<usize> {
+	let write = write_state(state)?;
+	let (row, ctx) = write.in_flight()?;
+	// A record with no id is not addressable, so there is no subject to
+	// derive a body for.
+	if !has_record_observers(&ctx) || row.id.is_none() {
+		return Ok(next);
+	}
+	let exec = ctx.exec();
+	let current = (!row.current.is_none() && !row.fields_computed).then(|| row.current.clone());
+	let initial = (!row.initial.is_none()).then(|| row.initial.clone());
+	if let Some(mut image) = current {
+		for pipeline in pipelines.iter() {
+			image = run_image(program, *pipeline, image, None, state, exec).await?;
+		}
+		let row = write_state(state)?.row()?;
+		row.current = image;
+		row.fields_computed = true;
+	}
+	if let Some(mut image) = initial {
+		for pipeline in pipelines.iter() {
+			image = run_image(program, *pipeline, image, None, state, exec).await?;
+		}
+		let row = write_state(state)?.row()?;
+		row.initial = image;
+		row.initial_fields_computed = true;
+	}
+	Ok(next)
 }

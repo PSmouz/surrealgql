@@ -480,4 +480,84 @@ mod tests {
 		.await;
 		assert!(res.is_err(), "a revoked refresh token must no longer be usable");
 	}
+
+	// Token refresh and revocation decode the expired access token's routing
+	// claims without verification; JOSE headers carrying non-string custom
+	// parameters (integer `oiat`, booleans, arrays, objects, nulls) must decode
+	// cleanly on both paths.
+	#[tokio::test]
+	async fn refresh_and_revoke_accept_access_token_with_non_string_header_fields() {
+		use base64::Engine;
+		use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+		use serde_json::json;
+
+		let (ds, access, refresh_tok) = refresh_token_fixture().await;
+		let decoded = decode_access_token_claims(&access).expect("fixture access token decodes");
+
+		let custom_header = URL_SAFE_NO_PAD.encode(
+			serde_json::to_vec(&json!({
+				"alg": "HS512",
+				"typ": "JWT",
+				"oiat": 1_700_000_000_i64,
+				"flag": true,
+				"arr": [1, "two", false],
+				"meta": {"nested": 42, "opt": null}
+			}))
+			.expect("header serializes"),
+		);
+		let mut expired_claims = decoded.claims;
+		expired_claims.exp = Some(1);
+		let payload =
+			URL_SAFE_NO_PAD.encode(serde_json::to_vec(&expired_claims).expect("claims serialize"));
+		let custom_access = format!("{custom_header}.{payload}.placeholder_sig");
+
+		let mut sess = Session::default();
+		let refreshed = refresh(
+			Token::WithRefresh {
+				access: custom_access.clone(),
+				refresh: refresh_tok,
+			},
+			&ds,
+			&mut sess,
+		)
+		.await
+		.expect("refresh must accept access token with non-string header extras");
+
+		let Token::WithRefresh {
+			refresh: next_refresh,
+			..
+		} = refreshed
+		else {
+			panic!("refresh should return a new refresh token");
+		};
+
+		revoke_refresh_token(
+			Token::WithRefresh {
+				access: custom_access,
+				refresh: next_refresh.clone(),
+			},
+			&ds,
+		)
+		.await
+		.expect("revoke_refresh_token must accept access token with non-string header extras");
+
+		// Confirm the grant was actually revoked.
+		let mut verify_sess = Session {
+			ns: Some("test".to_string()),
+			db: Some("test".to_string()),
+			..Default::default()
+		};
+		let mut vars = PublicVariables::new();
+		vars.insert("refresh", next_refresh);
+		let res = db_access(
+			&ds,
+			&mut verify_sess,
+			"test".to_string(),
+			"test".to_string(),
+			"user".to_string(),
+			vars,
+		)
+		.await;
+		assert!(res.is_err(), "revoked refresh token must be rejected");
+	}
 }

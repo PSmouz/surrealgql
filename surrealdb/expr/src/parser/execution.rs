@@ -96,11 +96,21 @@ impl ToSql for StatementText {
 	}
 }
 
+/// What a request executor derives from a statement's plan once and reuses for every request
+/// that runs the same statement: empty until the first run fills it. Requests that run one
+/// statement share it through the `Arc` that holds the statement; a clone of the statement starts
+/// with what was derived so far, so a change to a clone's plan must give the clone a memo of its
+/// own.
+pub type StatementMemo = std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>;
+
 /// A statement and the metadata required by the request executor.
+#[derive(Clone)]
 pub struct LogicalStatement {
 	pub plan: LogicalOp,
 	pub kind: StatementKind,
 	pub text: StatementText,
+	/// What the executor derived from [`Self::plan`] for the requests that ran it.
+	pub memo: StatementMemo,
 }
 
 impl LogicalStatement {
@@ -138,6 +148,7 @@ impl StatementSource {
 				plan: statement.plan,
 				kind: self.kind,
 				text: self.text.clone(),
+				memo: StatementMemo::default(),
 			}),
 			ExecutionStatement::Surface(_) => None,
 		}

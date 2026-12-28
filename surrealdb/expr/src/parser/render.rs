@@ -723,6 +723,25 @@ impl Lower<'_> {
 		}
 	}
 
+	/// `Expr::is_idiom_on_number`.
+	fn is_idiom_on_number(&self, id: NodeId) -> R<bool> {
+		if let Shape::Idiom(FirstPart::Start(head)) = self.shape(id)? {
+			Ok(matches!(
+				self.n(head).tag,
+				Tag::Int
+					| Tag::Float | Tag::NaN
+					| Tag::Infinity | Tag::Decimal
+					| Tag::I8 | Tag::U8
+					| Tag::I16 | Tag::U16
+					| Tag::I32 | Tag::U32
+					| Tag::U64 | Tag::F16
+					| Tag::F32
+			))
+		} else {
+			Ok(false)
+		}
+	}
+
 	/// `Expr::has_left_idiom`.
 	fn has_left_idiom(&self, mut id: NodeId) -> R<bool> {
 		loop {
@@ -796,7 +815,8 @@ impl Lower<'_> {
 		let paren = s.needs_parentheses()
 			|| bp < op_bp
 			|| bp == op_bp && op_bp == BindingPower::Range
-			|| neg && self.has_left_minus(id)?;
+			|| neg && self.has_left_minus(id)?
+			|| neg && self.is_idiom_on_number(id)?;
 		self.render_parenthesised(paren, id, out)
 	}
 
@@ -860,6 +880,7 @@ impl Lower<'_> {
 							| BindingPower::Equality
 							| BindingPower::AddSub
 							| BindingPower::MulDiv
+							| BindingPower::Power
 					) || matches!(op, BinaryOperator::Matches(_)) && rbp == BindingPower::Relation;
 		self.render_parenthesised(right_paren, right, out)
 	}
@@ -1273,7 +1294,7 @@ impl Lower<'_> {
 	}
 
 	fn render_recurse(&self, pn: &Node, out: &mut String) -> R<()> {
-		let r = slots(self.ast, pn.a, 7);
+		let r = slots(self.ast, pn.a, 17);
 		let num = |id: u32| -> R<Option<u32>> {
 			if id == NONE {
 				return Ok(None);
@@ -1294,17 +1315,21 @@ impl Lower<'_> {
 			}
 		}
 		let inclusive = r[5] == 1;
-		match r[3] {
-			0 => {}
-			1 => out.push_str("+path"),
-			2 => out.push_str("+collect"),
-			_ => {
-				out.push_str("+shortest=");
-				self.render_expr(r[4], out)?;
+		if r[16] == 1 {
+			self.render_recurse_modifiers(r, out)?;
+		} else {
+			match r[3] {
+				0 => {}
+				1 => out.push_str("+path"),
+				2 => out.push_str("+collect"),
+				_ => {
+					out.push_str("+shortest=");
+					self.render_expr(r[4], out)?;
+				}
 			}
-		}
-		if r[3] != 0 && inclusive {
-			out.push_str("+inclusive");
+			if r[3] != 0 && inclusive {
+				out.push_str("+inclusive");
+			}
 		}
 		out.push('}');
 		if r[6] != NONE {
@@ -1313,6 +1338,63 @@ impl Lower<'_> {
 				self.render_part_ref(part, false, out)?;
 			}
 			out.push(')');
+		}
+		Ok(())
+	}
+
+	/// The modifiers of a recursion record that has any beyond the three instructions, in the
+	/// order `RecurseModifiers` prints them.
+	fn render_recurse_modifiers(&self, r: &[u32], out: &mut String) -> R<()> {
+		let value = |this: &Self, id: u32, out: &mut String| -> R<()> {
+			out.push('=');
+			let node = this.n(id);
+			let bare = node.tag == Tag::Param
+				|| node.tag == Tag::RecordId
+				|| (node.tag == Tag::Int && Ast::int(node) >= 0);
+			if bare {
+				this.render_expr(id, out)
+			} else {
+				out.push('(');
+				this.render_expr(id, out)?;
+				out.push(')');
+				Ok(())
+			}
+		};
+		match r[3] {
+			0 => {}
+			1 => out.push_str("+path"),
+			2 => out.push_str("+collect"),
+			4 => out.push_str("+levels"),
+			_ => {
+				out.push_str("+shortest");
+				if r[4] != NONE {
+					value(self, r[4], out)?;
+				}
+			}
+		}
+		match r[7] {
+			0 => {}
+			1 => out.push_str("+walk"),
+			2 => out.push_str("+acyclic"),
+			_ => out.push_str("+simple"),
+		}
+		for (slot, name) in [(8, "+until"), (9, "+prune"), (10, "+limit"), (11, "+ranks")] {
+			if r[slot] != NONE {
+				out.push_str(name);
+				value(self, r[slot], out)?;
+			}
+		}
+		if r[12] == 1 {
+			out.push_str("+each");
+		}
+		for (slot, name) in [(13, "+weight"), (14, "+heuristic"), (15, "+budget")] {
+			if r[slot] != NONE {
+				out.push_str(name);
+				value(self, r[slot], out)?;
+			}
+		}
+		if r[5] == 1 {
+			out.push_str("+inclusive");
 		}
 		Ok(())
 	}
@@ -1356,7 +1438,7 @@ impl Lower<'_> {
 	// ----- lookups -----------------------------------------------------------
 
 	/// A graph or reference lookup part: the short form when it names at most
-	/// one plain subject and carries no projection, condition or alias, the
+	/// one plain subject and carries no projection or clause, the
 	/// parenthesised `SELECT`-shaped form otherwise.
 	fn render_lookup(&self, pn: &Node, out: &mut String) -> R<()> {
 		use ast::select as s;
@@ -1377,7 +1459,14 @@ impl Lower<'_> {
 		if subjects.len() <= 1
 			&& subjects.iter().all(plain)
 			&& rec[s::COND] == NONE
+			&& rec[s::SPLIT] == NONE
+			&& rec[s::GROUP] == NONE
+			&& flags & 2 == 0
+			&& rec[s::ORDER] == NONE
+			&& rec[s::LIMIT] == NONE
+			&& rec[s::START] == NONE
 			&& rec[s::FETCH] == NONE
+			&& rec[ast::lookup::MARK] == NONE
 			&& !has_expr
 		{
 			match subjects.first() {
@@ -1387,6 +1476,11 @@ impl Lower<'_> {
 			return Ok(());
 		}
 		out.push('(');
+		if rec[ast::lookup::MARK] != NONE {
+			out.push('$');
+			put(out, &EscapeKwFreeIdent(&self.param_name(rec[ast::lookup::MARK])?));
+			out.push_str(" = ");
+		}
 		if has_expr {
 			out.push_str("SELECT ");
 			self.render_projection(rec, out)?;
@@ -3255,6 +3349,78 @@ mod tests {
 			let second =
 				crate::parser::expr(&rendered).unwrap_or_else(|e| panic!("{rendered}: {e}"));
 			assert_eq!(first, second, "round-trip AST mismatch for {src:?} -> {rendered:?}");
+		}
+	}
+
+	/// A `**` operand of `**` keeps its parentheses on either side, so the
+	/// text states its grouping and reads back to the same tree whatever
+	/// associativity a bare `a ** b ** c` is given.
+	#[test]
+	fn power_operands_keep_their_parentheses() {
+		for (src, text) in [
+			("(a ** b) ** c", "(a ** b) ** c"),
+			("a ** (b ** c)", "a ** (b ** c)"),
+			("a ** b ** c", "(a ** b) ** c"),
+			("2 ** (3 ** 2)", "2 ** (3 ** 2)"),
+			("(a ** b) ** (c ** d)", "(a ** b) ** (c ** d)"),
+			("a * b ** c", "a * b ** c"),
+			// A prefix operator binds tighter than `**`: `-a ** b` is
+			// `(-a) ** b`, so a negated power keeps its parentheses and a
+			// negated operand needs none.
+			("-a ** b ** c", "(-a ** b) ** c"),
+			("(-a) ** b", "-a ** b"),
+			("-(a ** b)", "-(a ** b)"),
+			("-(a ** b) ** c", "-(a ** b) ** c"),
+			("-(a ** b ** c)", "-((a ** b) ** c)"),
+			("a ** -(b ** c)", "a ** -(b ** c)"),
+			("a ** -b ** c", "(a ** -b) ** c"),
+			("a ** (-b ** c)", "a ** (-b ** c)"),
+			("-(-a ** b)", "-(-a ** b)"),
+			("a ** -b", "a ** -b"),
+			("!a ** b", "!a ** b"),
+			("!(a ** b)", "!(a ** b)"),
+			("<int> a ** b", "<int> a ** b"),
+			("<int> (a ** b)", "<int> (a ** b)"),
+			("a ** <int> b ** c", "(a ** <int> b) ** c"),
+			("-2 ** 2", "-2 ** 2"),
+			("-(2 ** 2)", "-(2 ** 2)"),
+			("2 ** -(3 ** 2)", "2 ** -(3 ** 2)"),
+			// Ranges bind tighter than `**`.
+			("(a ** b)..c", "(a ** b)..c"),
+			("a..(b ** c)", "a..(b ** c)"),
+			("a ** b..c", "a ** b..c"),
+			("(a ** b)..", "(a ** b).."),
+			("..(a ** b)", "..(a ** b)"),
+			("a ** (b ** c)..d", "a ** (b ** c)..d"),
+			// Looser operators around a power.
+			("(a ** b) * c", "a ** b * c"),
+			("a ** (b * c)", "a ** (b * c)"),
+			("a - b ** c ** d", "a - (b ** c) ** d"),
+			("a ?? b ** (c ** d)", "a ?? b ** (c ** d)"),
+		] {
+			let first = crate::parser::expr(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+			let rendered = first.to_sql();
+			assert_eq!(rendered, text, "rendering of {src:?}");
+			assert_eq!(check(src), Ok(()), "renderers disagree on {src:?}");
+			let second =
+				crate::parser::expr(&rendered).unwrap_or_else(|e| panic!("{rendered}: {e}"));
+			assert_eq!(first, second, "round-trip AST mismatch for {src:?} -> {rendered:?}");
+			// The logical expression printer writes the same text, which reads
+			// back to the same logical tree.
+			let logical = |s: &str| {
+				crate::parser::logical_expr_with_settings(
+					s,
+					crate::parser::ParserSettings::all_features(
+						&crate::parser::ParserConfig::default(),
+					),
+					true,
+				)
+				.unwrap_or_else(|e| panic!("{s}: {e}"))
+			};
+			let first = logical(src);
+			let rendered = first.to_sql();
+			assert_eq!(rendered, text, "logical rendering of {src:?}");
+			assert_eq!(first, logical(&rendered), "logical round trip of {src:?} -> {rendered:?}");
 		}
 	}
 }

@@ -40,7 +40,7 @@ use super::util::field_path_from_expr;
 use crate::catalog::providers::TableProvider;
 use crate::catalog::{IndexDefinition, KeyStructure, table_key};
 use crate::exec::index::access_path::{
-	AccessPath, BTreeAccess, BoundOperand, prefixes_are_disjoint,
+	AccessPath, BTreeAccess, BoundOperand, all_prefixes_disjoint,
 };
 use crate::exec::logical::reads::{declared_read_prefix, paths_overlap, reads_at_or_beneath};
 use crate::exec::operators::SortDirection;
@@ -248,6 +248,23 @@ impl<'ctx> Planner<'ctx> {
 				return RestrictedPrefixes::AssumeRestricted;
 			}
 		};
+		self.restricted_select_prefixes_of(&fields)
+	}
+
+	/// [`Self::resolve_restricted_select_prefixes`] over an already-loaded current field list.
+	pub(crate) fn restricted_select_prefixes_of(
+		&self,
+		fields: &[crate::catalog::FieldDefinition],
+	) -> RestrictedPrefixes {
+		let (Some(ns_name), Some(db_name)) = (self.ns.as_deref(), self.db.as_deref()) else {
+			return RestrictedPrefixes::AssumeRestricted;
+		};
+		if !self.should_check_perms_for_view(ns_name, db_name) {
+			return RestrictedPrefixes::None;
+		}
+		if self.txn.is_none() {
+			return RestrictedPrefixes::AssumeRestricted;
+		}
 		// Collect the field paths that are not unconditionally SELECT-able. A
 		// declared name that is not a field path names no position a read can
 		// be matched against, so restriction is assumed rather than missed.
@@ -305,8 +322,26 @@ impl<'ctx> Planner<'ctx> {
 				return None;
 			}
 		};
+		self.with_array_columns_as_elements_of(txn, ns_id, db_id, table_name, indexes, &fields)
+			.await
+	}
+
+	/// [`Self::with_array_columns_as_elements`] over an already-loaded current field list.
+	pub(crate) async fn with_array_columns_as_elements_of(
+		&self,
+		txn: &Transaction,
+		ns_id: crate::catalog::NamespaceId,
+		db_id: crate::catalog::DatabaseId,
+		table_name: &TableName,
+		indexes: Arc<[IndexDefinition]>,
+		fields: &[crate::catalog::FieldDefinition],
+	) -> Option<crate::exec::index::access_path::ElementColumns> {
+		use crate::exec::index::access_path::ElementColumns;
+		if !crate::exec::index::access_path::may_have_array_columns(&indexes) {
+			return Some(ElementColumns::unchanged(indexes));
+		}
 		let sets = match crate::exec::index::access_path::foreign_set_prefixes(
-			txn, ns_id, db_id, table_name, &indexes, &fields, None,
+			txn, ns_id, db_id, table_name, &indexes, fields, None,
 		)
 		.await
 		{
@@ -324,7 +359,7 @@ impl<'ctx> Planner<'ctx> {
 		let shapes = self.index_shapes(txn, ns_id, db_id, table_name, &indexes).await?;
 		Some(
 			crate::exec::index::access_path::with_array_columns_as_elements(
-				indexes, &fields, &shapes,
+				indexes, fields, &shapes,
 			)
 			.withholding_sets_at(&sets),
 		)
@@ -919,10 +954,10 @@ pub(crate) fn detect_order_for_composite_union(
 		if prefix.len() != first_prefix_len {
 			return None;
 		}
-		if !seen_prefixes.iter().all(|earlier| prefixes_are_disjoint(earlier, prefix)) {
-			return None;
-		}
 		seen_prefixes.push(prefix.as_slice());
+	}
+	if !all_prefixes_disjoint(&seen_prefixes) {
+		return None;
 	}
 
 	Some((order_path, direction))

@@ -38,8 +38,6 @@
 //! that erases anything is followed by another, up to the greedy driver's pass bound.
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::collections::HashSet;
-
 use smallvec::{SmallVec, smallvec};
 
 use super::driver::{LoCx, LoPass, PassConfig, PassReport, PassRun};
@@ -63,9 +61,11 @@ use crate::exec::ir::iface::ids::{OpId, RegionId, ValueId};
 use crate::exec::ir::iface::region_kind::{
 	ClauseRole, FieldRole, RegionKind, RegionProperties, StatementCommit, TxnKind,
 };
-use crate::exec::ir::logical::ops::{FieldShape, FieldsShape, LogOp, LoopKind, ProjectAttrs};
+use crate::exec::ir::logical::ops::{
+	DerivedReads, FieldShape, FieldsShape, LogOp, LoopKind, ProjectAttrs,
+};
 use crate::exec::ir::op_kind::OpKind;
-use crate::expr::logical::EffectSet;
+use crate::expr::logical::{EffectSet, EvalMode};
 use crate::val::Value;
 
 /// How many times the sweeps are repeated while they keep erasing.
@@ -105,13 +105,29 @@ impl LoPass for Dce {
 fn run_dce(cx: &mut LoCx<'_>) -> Result<PassReport, IrError> {
 	let mut report = PassReport::default();
 	for round in 0..MAX_ROUNDS {
-		let mut erased = erase_unreachable(cx)?;
-		erased += erase_invisible(cx)?;
-		erased += erase_dead_layer_columns(cx)?;
-		if cx.cfg.dce_certain_error {
-			erased += erase_before_certain_error(cx)?;
+		let mut ops = live_ops(cx.ir);
+		let mut erased = erase_unreachable(cx, &ops)?;
+		if erased > 0 {
+			ops = live_ops(cx.ir);
 		}
-		erased += erase_dead_pure(cx)?;
+		let inv = erase_invisible(cx, &ops)?;
+		erased += inv;
+		if inv > 0 {
+			ops = live_ops(cx.ir);
+		}
+		let layers = erase_dead_layer_columns(cx, &ops)?;
+		erased += layers;
+		if layers > 0 {
+			ops = live_ops(cx.ir);
+		}
+		if cx.cfg.dce_certain_error {
+			let before_err = erase_before_certain_error(cx, &ops)?;
+			erased += before_err;
+			if before_err > 0 {
+				ops = live_ops(cx.ir);
+			}
+		}
+		erased += erase_dead_pure(cx, &ops)?;
 		report.rewrites = report.rewrites.saturating_add(erased);
 		if erased == 0 {
 			return Ok(report);
@@ -133,7 +149,7 @@ fn in_stored_clause(ir: &Ir, op: OpId) -> bool {
 
 /// Every op outside stored clauses, in program order: an op before the ops of its regions.
 fn live_ops(ir: &Ir) -> OpList {
-	ir.collect_ops(ir.top(), WalkOrder::PreOrder, |op| !in_stored_clause(ir, op))
+	ir.collect_ops_outside_stored(ir.top(), WalkOrder::PreOrder)
 }
 
 /// Erases `op` and answers whether it was erased. An op whose results are still read is left
@@ -285,25 +301,27 @@ fn lands_within(ir: &Ir, control: OpId, target: RegionId, owner: OpId) -> bool {
 }
 
 /// Erases the ops that follow a terminator in their block, and answers how many went.
-fn erase_unreachable(cx: &mut LoCx<'_>) -> Result<u32, IrError> {
+fn erase_unreachable(cx: &mut LoCx<'_>, ops: &[OpId]) -> Result<u32, IrError> {
 	let mut tails: Vec<Vec<OpId>> = Vec::new();
 	let mut seen = FxHashSet::default();
-	for op in live_ops(cx.ir) {
+	for &op in ops {
 		let Some(data) = cx.ir.op(op) else {
 			continue;
 		};
-		if !data.kind.is_terminator() || !seen.insert(data.parent) {
+		if !data.kind.is_terminator() {
 			continue;
 		}
 		let Some(block) = cx.ir.block(data.parent) else {
 			continue;
 		};
+		if block.ops.last() == Some(&op) || !seen.insert(data.parent) {
+			continue;
+		}
 		let Some(at) = block.ops.iter().position(|held| *held == op) else {
 			continue;
 		};
-		let tail = block.ops[at + 1..].to_vec();
-		if !tail.is_empty() {
-			tails.push(tail);
+		if at + 1 < block.ops.len() {
+			tails.push(block.ops[at + 1..].to_vec());
 		}
 	}
 	let mut erased = 0;
@@ -319,9 +337,9 @@ fn erase_unreachable(cx: &mut LoCx<'_>) -> Result<u32, IrError> {
 
 /// Erases the computed reads a literal-`false` field guard hides, and answers how many went. The
 /// readers of an erased read see `NONE`.
-fn erase_invisible(cx: &mut LoCx<'_>) -> Result<u32, IrError> {
+fn erase_invisible(cx: &mut LoCx<'_>, ops: &[OpId]) -> Result<u32, IrError> {
 	let mut erased = 0;
-	for read in invisible_reads(cx.ir).into_iter().rev() {
+	for read in invisible_reads(cx.ir, ops).into_iter().rev() {
 		if cx.ir.op(read).is_some() && hide_read(cx, read)? {
 			erased += 1;
 		}
@@ -331,16 +349,20 @@ fn erase_invisible(cx: &mut LoCx<'_>) -> Result<u32, IrError> {
 
 /// The computed reads in the field frames of layer projections whose paired guard is the literal
 /// `false`, in program order.
-fn invisible_reads(ir: &Ir) -> Vec<OpId> {
+fn invisible_reads(ir: &Ir, ops: &[OpId]) -> Vec<OpId> {
 	let mut hidden = Vec::new();
-	for op in live_ops(ir) {
+	for &op in ops {
 		let Some(data) = ir.op(op) else {
 			continue;
 		};
 		let OpKind::Logical(LogOp::Project(attrs)) = &data.kind else {
 			continue;
 		};
-		if !attrs.layer {
+		if !attrs.layer
+			|| !data.regions.iter().any(|region| {
+				ir.region(*region)
+					.is_some_and(|held| matches!(held.kind, RegionKind::PermissionFrame))
+			}) {
 			continue;
 		}
 		let regions_of = |wanted: fn(RegionKind) -> bool| -> Vec<RegionId> {
@@ -438,12 +460,12 @@ enum Demand {
 	/// Every field: a use of the row that is not a read of a named field, and a `*`.
 	Whole,
 	/// These fields and no other.
-	Fields(HashSet<String>),
+	Fields(FxHashSet<String>),
 }
 
 impl Demand {
 	fn none() -> Self {
-		Self::Fields(HashSet::new())
+		Self::Fields(FxHashSet::default())
 	}
 
 	fn join(&mut self, other: Demand) {
@@ -496,11 +518,15 @@ fn demand_of_rows(
 				}
 				| LogOp::Only,
 			) => {
-				demand.join(demand_of_regions(ir, facts, cx, &user.regions));
-				match user.results.first() {
-					Some(result) => demand.join(demand_of_rows(ir, facts, cx, *result, depth + 1)),
-					None => return Demand::Whole,
+				let Some(result) = user.results.first() else {
+					return Demand::Whole;
+				};
+				let downstream = demand_of_rows(ir, facts, cx, *result, depth + 1);
+				if matches!(downstream, Demand::Whole) {
+					return Demand::Whole;
 				}
+				demand.join(downstream);
+				demand.join(demand_of_regions(ir, facts, cx, &user.regions));
 			}
 			// A window passes its input's rows on with a field per call appended: a demand for one
 			// of those fields is met by the window, not by its input.
@@ -517,7 +543,7 @@ fn demand_of_rows(
 							})
 							.collect(),
 					),
-					Demand::Whole => Demand::Whole,
+					Demand::Whole => return Demand::Whole,
 				};
 				demand.join(passed);
 				demand.join(demand_of_regions(ir, facts, cx, &user.regions));
@@ -526,14 +552,21 @@ fn demand_of_rows(
 				let Some(result) = user.results.first() else {
 					return Demand::Whole;
 				};
-				let columns = layer_column_names(attrs);
 				let passed = match demand_of_rows(ir, facts, cx, *result, depth + 1) {
-					Demand::Fields(fields) => Demand::Fields(
-						fields.into_iter().filter(|name| !columns.contains(name)).collect(),
-					),
-					Demand::Whole => Demand::Whole,
+					Demand::Fields(fields) => {
+						let columns = layer_column_names(attrs);
+						Demand::Fields(
+							fields.into_iter().filter(|name| !columns.contains(name)).collect(),
+						)
+					}
+					Demand::Whole => return Demand::Whole,
 				};
 				demand.join(passed);
+				if attrs.key_positions.as_ref().is_some_and(|p| !p.is_empty())
+					&& let Demand::Fields(fields) = &mut demand
+				{
+					fields.insert(String::from("id"));
+				}
 				demand.join(demand_of_regions(ir, facts, cx, &user.regions));
 			}
 			OpKind::Logical(LogOp::Project(attrs)) => {
@@ -648,7 +681,7 @@ fn demand_of_regions(
 
 /// The fields the readers of the row `row` read: every use must be a read of a named field.
 fn reads_of_row(ir: &Ir, row: ValueId) -> Demand {
-	let mut fields = HashSet::new();
+	let mut fields = FxHashSet::default();
 	for held in ir.uses(row) {
 		let name = ir.op(held.user).and_then(|user| match &user.kind {
 			OpKind::Expr(ExprOp::Field {
@@ -674,9 +707,9 @@ fn reads_of_row(ir: &Ir, row: ValueId) -> Demand {
 ///
 /// A layer is judged from the layers above it first, so a column only an erased column read goes
 /// in the next sweep.
-fn erase_dead_layer_columns(cx: &mut LoCx<'_>) -> Result<u32, IrError> {
+fn erase_dead_layer_columns(cx: &mut LoCx<'_>, ops: &[OpId]) -> Result<u32, IrError> {
 	let mut erased = 0;
-	for layer in live_ops(cx.ir).into_iter().rev() {
+	for &layer in ops.iter().rev() {
 		if cx.ir.op(layer).is_some() {
 			erased += prune_layer(cx, layer)?;
 		}
@@ -697,19 +730,104 @@ fn prune_layer(cx: &mut LoCx<'_>, layer: OpId) -> Result<u32, IrError> {
 	let FieldsShape::Select(shape) = &attrs.fields else {
 		return Ok(0);
 	};
-	// A layer whose guards read derived fields is left whole: its regions end with the derivations
-	// those guards read (`ProjectAttrs::judged`).
-	if !attrs.layer || attrs.judged.is_some() {
+	if !attrs.layer {
 		return Ok(0);
 	}
 	let (input, result) = (*input, *result);
-	let names = layer_column_names(attrs);
-	let singles = shape.iter().filter(|field| matches!(field, FieldShape::Single { .. })).count();
-	if singles != names.len() || names.is_empty() {
+	let singles = shape
+		.iter()
+		.filter(|field| matches!(field, FieldShape::Single { alias: Some(path), .. } if path.as_field().is_some()))
+		.count();
+	let all_singles =
+		shape.iter().filter(|field| matches!(field, FieldShape::Single { .. })).count();
+	if singles != all_singles || singles == 0 {
 		return Ok(0);
 	}
+	let omit = usize::from(attrs.omit);
+	if let Some(positions) = &attrs.key_positions {
+		if omit != 0 || !data.regions.is_empty() || positions.len() != singles {
+			return Ok(0);
+		}
+	} else if data.regions.len() != (singles + omit) + singles + attrs.judged_regions() {
+		return Ok(0);
+	}
+	// Check row demand before allocating column names and region vectors: a `SELECT *` demands the
+	// whole row immediately.
+	let Demand::Fields(needed) = demand_of_rows(cx.ir, cx.facts, cx.effects, result, 0) else {
+		return Ok(0);
+	};
+	let Some(data) = cx.ir.op(layer) else {
+		return Ok(0);
+	};
+	let OpKind::Logical(LogOp::Project(attrs)) = &data.kind else {
+		return Ok(0);
+	};
+	let FieldsShape::Select(shape) = &attrs.fields else {
+		return Ok(0);
+	};
+	let names = layer_column_names(attrs);
+	if let Some(positions) = &attrs.key_positions {
+		if positions.len() != names.len() {
+			return Ok(0);
+		}
+		let kept: Vec<bool> = names.iter().map(|name| needed.contains(name)).collect();
+		if kept.iter().all(|held| *held) {
+			return Ok(0);
+		}
+		let ty =
+			cx.ir.value(result).map(|value| value.ty.clone()).ok_or(IrError::Stale("value"))?;
+		if kept.iter().all(|held| !*held) {
+			let mut rw = Rewriter::new(&mut *cx.ir, &mut *cx.facts);
+			rw.replace_all_uses(result, input)?;
+			rw.erase(layer, EliminationReason::DeadLayerColumn)?;
+			return Ok(1);
+		}
+		let mut keep_columns = kept.iter();
+		let new_shape: Vec<FieldShape> = shape
+			.iter()
+			.filter(|field| match field {
+				FieldShape::All => true,
+				FieldShape::Single {
+					..
+				} => keep_columns.next().copied().unwrap_or(true),
+			})
+			.cloned()
+			.collect();
+		let kept_positions: Vec<u32> =
+			positions.iter().zip(&kept).filter_map(|(pos, held)| held.then_some(*pos)).collect();
+		let (frame, snapshot, loc) = (data.frame, data.snapshot, data.loc.clone());
+		let new_attrs = ProjectAttrs {
+			fields: FieldsShape::Select(new_shape.into_boxed_slice()),
+			layer: true,
+			omit: 0,
+			names: attrs.names.clone(),
+			computed: attrs.computed.clone(),
+			sort_keys: attrs.sort_keys.clone(),
+			judged: None,
+			key_positions: Some(kept_positions.into_boxed_slice()),
+		};
+		let mut rw = Rewriter::new(&mut *cx.ir, &mut *cx.facts);
+		let spec = OpSpec {
+			kind: OpKind::Logical(LogOp::Project(Box::new(new_attrs))),
+			operands: smallvec![input],
+			results: smallvec![ty],
+			frame,
+			snapshot,
+			loc,
+		};
+		let replacement = rw.derived(&[layer], |rw| rw.create(InsertPoint::Before(layer), spec))?;
+		let moved = rw
+			.ir()
+			.op(replacement)
+			.and_then(|data| data.results.first().copied())
+			.ok_or(IrError::Stale("op"))?;
+		rw.replace_all_uses(result, moved)?;
+		rw.erase(layer, EliminationReason::DeadLayerColumn)?;
+		return Ok(1);
+	}
 	// The regions pair with the columns: one stored read each, then the `OMIT` paths, then one
-	// field frame each.
+	// field frame each, followed by the derivations `ProjectAttrs::judged` states for the layer's
+	// guards.
 	let omit = usize::from(attrs.omit);
 	let kind_of = |region: RegionId| cx.ir.region(region).map(|held| held.kind);
 	let reads: Vec<RegionId> = data
@@ -718,28 +836,30 @@ fn prune_layer(cx: &mut LoCx<'_>, layer: OpId) -> Result<u32, IrError> {
 		.copied()
 		.filter(|region| kind_of(*region) == Some(RegionKind::Clause(ClauseRole::Projection)))
 		.collect();
-	let frames: Vec<RegionId> = data
+	let all_frames: Vec<RegionId> = data
 		.regions
 		.iter()
 		.copied()
 		.filter(|region| kind_of(*region) == Some(RegionKind::FieldFrame(FieldRole::Computed)))
 		.collect();
 	if reads.len() != names.len() + omit
-		|| frames.len() != names.len()
-		|| data.regions.len() != reads.len() + frames.len()
+		|| all_frames.len().checked_sub(attrs.judged_regions()) != Some(names.len())
+		|| data.regions.len() != reads.len() + all_frames.len()
 	{
 		return Ok(0);
 	}
+	let (frames, judged_frames) = all_frames.split_at(names.len());
 	let Demand::Fields(needed) = demand_of_rows(cx.ir, cx.facts, cx.effects, result, 0) else {
 		return Ok(0);
 	};
 	let mut kept: Vec<bool> = names.iter().map(|name| needed.contains(name)).collect();
+	let mut column_demands: Vec<Option<FxHashSet<String>>> = vec![None; names.len()];
 	// A column another kept column of the layer reads stays: the frame of that column reads the
 	// row with the layer's columns set.
 	loop {
 		let mut grew = false;
 		for (at, frame) in frames.iter().enumerate() {
-			if !kept[at] {
+			if !kept[at] || column_demands[at].is_some() {
 				continue;
 			}
 			match demand_of_regions(cx.ir, cx.facts, cx.effects, std::slice::from_ref(frame)) {
@@ -751,6 +871,7 @@ fn prune_layer(cx: &mut LoCx<'_>, layer: OpId) -> Result<u32, IrError> {
 							grew = true;
 						}
 					}
+					column_demands[at] = Some(read);
 				}
 			}
 		}
@@ -758,7 +879,33 @@ fn prune_layer(cx: &mut LoCx<'_>, layer: OpId) -> Result<u32, IrError> {
 			break;
 		}
 	}
-	if kept.iter().all(|held| *held) {
+	// `ProjectAttrs::judged` builds the copy of the row the layer's guard columns judge. When no
+	// guard column survives — or none of the surviving guards reads a computed field — the copy
+	// has no consumer and goes with the pruned guards.
+	let keep_judged = match attrs.judged.as_deref() {
+		None => false,
+		Some(judged) => {
+			let kept_guards: Vec<usize> = frames
+				.iter()
+				.enumerate()
+				.filter_map(|(at, frame)| (kept[at] && is_guard_frame(cx.ir, *frame)).then_some(at))
+				.collect();
+			if kept_guards.is_empty() {
+				false
+			} else {
+				match &judged.derived {
+					DerivedReads::LateBound | DerivedReads::Unlowerable => true,
+					DerivedReads::Stated(derived) => kept_guards.into_iter().any(|at| {
+						column_demands[at].as_ref().is_none_or(|read| {
+							attrs.computed.iter().any(|name| read.contains(name.as_str()))
+								|| derived.iter().any(|field| read.contains(field.name.as_str()))
+						})
+					}),
+				}
+			}
+		}
+	};
+	if kept.iter().all(|held| *held) && keep_judged == attrs.judged.is_some() {
 		return Ok(0);
 	}
 	let mut keep_columns = kept.iter();
@@ -779,8 +926,12 @@ fn prune_layer(cx: &mut LoCx<'_>, layer: OpId) -> Result<u32, IrError> {
 		.filter_map(|(region, held)| held.then_some(*region))
 		.chain(reads.iter().skip(names.len()).copied())
 		.collect();
-	let kept_frames: Vec<RegionId> =
-		frames.iter().zip(&kept).filter_map(|(region, held)| held.then_some(*region)).collect();
+	let kept_frames: Vec<RegionId> = frames
+		.iter()
+		.zip(&kept)
+		.filter_map(|(region, held)| held.then_some(*region))
+		.chain(keep_judged.then_some(judged_frames).into_iter().flatten().copied())
+		.collect();
 	let (frame, snapshot, loc) = (data.frame, data.snapshot, data.loc.clone());
 	let new_attrs = ProjectAttrs {
 		fields: FieldsShape::Select(new_shape.into_boxed_slice()),
@@ -789,7 +940,12 @@ fn prune_layer(cx: &mut LoCx<'_>, layer: OpId) -> Result<u32, IrError> {
 		names: attrs.names.clone(),
 		computed: attrs.computed.clone(),
 		sort_keys: attrs.sort_keys.clone(),
-		judged: None,
+		judged: if keep_judged {
+			attrs.judged.clone()
+		} else {
+			None
+		},
+		key_positions: None,
 	};
 	let ty = cx.ir.value(result).map(|value| value.ty.clone()).ok_or(IrError::Stale("value"))?;
 	let mut rw = Rewriter::new(&mut *cx.ir, &mut *cx.facts);
@@ -820,15 +976,33 @@ fn prune_layer(cx: &mut LoCx<'_>, layer: OpId) -> Result<u32, IrError> {
 	Ok(1)
 }
 
+/// Whether the field frame `frame` runs in a permission evaluation mode, which is the only kind
+/// of layer column that consumes `ProjectAttrs::judged`.
+fn is_guard_frame(ir: &Ir, frame: RegionId) -> bool {
+	let Some(authority) = ir
+		.region(frame)
+		.and_then(|held| held.blocks.first())
+		.and_then(|block| ir.block(*block))
+		.and_then(|block| block.ops.last())
+		.and_then(|op| ir.op(*op))
+		.and_then(|data| ir.frame(data.frame))
+	else {
+		return true;
+	};
+	match authority.eval.mode {
+		EvalMode::Permission | EvalMode::MutablePermission => true,
+		EvalMode::Caller | EvalMode::Computed => false,
+	}
+}
+
 /// Erases the ops whose results are unread, whose effects are reads and whose failures are none,
 /// and answers how many went.
-fn erase_dead_pure(cx: &mut LoCx<'_>) -> Result<u32, IrError> {
+fn erase_dead_pure(cx: &mut LoCx<'_>, ops: &[OpId]) -> Result<u32, IrError> {
 	let mut erased = 0;
-	let ops = live_ops(cx.ir);
 	let explains = ops.iter().any(|op| {
 		matches!(cx.ir.op(*op).map(|data| &data.kind), Some(OpKind::Logical(LogOp::Explain { .. })))
 	});
-	for op in ops.into_iter().rev() {
+	for &op in ops.iter().rev() {
 		if is_dead_pure(cx, op, explains) && erase(cx, op, EliminationReason::DeadPure)? {
 			erased += 1;
 		}
@@ -839,8 +1013,8 @@ fn erase_dead_pure(cx: &mut LoCx<'_>) -> Result<u32, IrError> {
 /// Whether `op` is pure and unread. `explains` says whether the container holds an `EXPLAIN`,
 /// whose explained statements keep every op.
 fn is_dead_pure(cx: &mut LoCx<'_>, op: OpId, explains: bool) -> bool {
-	if is_pinned(cx.ir, op)
-		|| !results_unused(cx.ir, op)
+	if !results_unused(cx.ir, op)
+		|| is_pinned(cx.ir, op)
 		|| (explains && in_explained_statement(cx.ir, op))
 	{
 		return false;
@@ -884,13 +1058,13 @@ fn shadowed_by_earlier_read(ir: &Ir, op: OpId, attrs: &ComputedReadAttrs) -> boo
 
 /// Erases the predecessors of each certain raise inside the region it cancels, and answers how
 /// many went. A cancelling region is served by its first certain raise.
-fn erase_before_certain_error(cx: &mut LoCx<'_>) -> Result<u32, IrError> {
+fn erase_before_certain_error(cx: &mut LoCx<'_>, ops: &[OpId]) -> Result<u32, IrError> {
 	if !matches!(cx.ir.scope(), IrScope::Request { .. }) {
 		return Ok(0);
 	}
 	let mut served: Vec<RegionId> = Vec::new();
 	let mut erased = 0;
-	for (raise, cancel) in certain_raises(cx.ir) {
+	for (raise, cancel) in certain_raises(cx.ir, ops) {
 		if served.contains(&cancel) {
 			continue;
 		}
@@ -901,9 +1075,9 @@ fn erase_before_certain_error(cx: &mut LoCx<'_>) -> Result<u32, IrError> {
 }
 
 /// The certain raises of the container with the region each cancels, in program order.
-fn certain_raises(ir: &Ir) -> Vec<(OpId, RegionId)> {
+fn certain_raises(ir: &Ir, ops: &[OpId]) -> Vec<(OpId, RegionId)> {
 	let mut raises = Vec::new();
-	for op in live_ops(ir) {
+	for &op in ops {
 		let Some(data) = ir.op(op) else {
 			continue;
 		};

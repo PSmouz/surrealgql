@@ -259,11 +259,19 @@ impl ToSql for Set {
 			return f.push_str("{,}");
 		}
 
-		// Format as Python-style set literal: `{,}`, `{val,}`, `{val, val, val}`
+		// Format as Python-style set literal: `{,}`, `{val,}`, `{val, val, val}`.
+		// A leading record id is parenthesised so `{table:key, ...}` cannot be read
+		// back as an object literal `{ table: key, ... }`.
 		f.push('{');
 		let len = self.len();
 		for (i, v) in self.iter().enumerate() {
-			write_sql!(f, sql_fmt, "{}", v);
+			if i == 0 && v.is_record() {
+				f.push('(');
+				write_sql!(f, sql_fmt, "{}", v);
+				f.push(')');
+			} else {
+				write_sql!(f, sql_fmt, "{}", v);
+			}
 			// If this is not the last element, add a comma.
 			// If this is the first element, add a comma.
 			if len == 1 {
@@ -273,5 +281,52 @@ impl ToSql for Set {
 			}
 		}
 		f.push('}');
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use surrealdb_types::ToSql;
+
+	use super::Set;
+	use crate::syn;
+	use crate::val::convert_public::convert_public_value_to_internal;
+	use crate::val::{Object, RecordId, RecordIdKey, Value};
+
+	/// Every set rendered with `to_sql` must parse back as the same set rather
+	/// than colliding with object syntax (`{table:key, ...}`) or failing to lex
+	/// a digit-leading record-id key (`{user:7abc, ...}`).
+	#[test]
+	fn sets_of_record_ids_render_so_they_parse_back_as_sets() {
+		let cases = [
+			Set::new(),
+			Set::from(vec![Value::RecordId(RecordId::new("user".into(), "yard_lead".to_owned()))]),
+			Set::from(vec![
+				Value::RecordId(RecordId::new("user".into(), "7abc".to_owned())),
+				Value::RecordId(RecordId::new("user".into(), "yard_lead".to_owned())),
+			]),
+			Set::from(vec![
+				Value::RecordId(RecordId::new("user".into(), "a".to_owned())),
+				Value::RecordId(RecordId::new("user".into(), "b".to_owned())),
+			]),
+			Set::from(vec![
+				Value::RecordId(RecordId::new("select".into(), RecordIdKey::Number(1))),
+				Value::RecordId(RecordId::new("1a".into(), "7abc".to_owned())),
+			]),
+			Set::from(vec![Value::Object(Object::default())]),
+			Set::from(vec![Value::Set(Set::from(vec![Value::RecordId(RecordId::new(
+				"user".into(),
+				"7abc".to_owned(),
+			))]))]),
+		];
+
+		for set in cases {
+			let expected = Value::Set(set);
+			let sql = expected.to_sql();
+			let parsed_public = syn::value(&sql)
+				.unwrap_or_else(|e| panic!("`{sql}` failed to parse back as a value: {e}"));
+			let parsed = convert_public_value_to_internal(parsed_public);
+			assert_eq!(parsed, expected, "`{sql}` parsed back as a different value");
+		}
 	}
 }

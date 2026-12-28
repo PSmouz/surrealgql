@@ -218,6 +218,7 @@ fn lower_group_keys(
 	let scope = Scope {
 		registry,
 		allow_aggregates: false,
+		hop_edge: None,
 	};
 	let mut keys = Vec::with_capacity(items.len());
 	for item in items {
@@ -239,6 +240,7 @@ fn lower_return_items(
 	let scope = Scope {
 		registry,
 		allow_aggregates: true,
+		hop_edge: None,
 	};
 	let mut columns: Vec<Column> = Vec::new();
 	match &ret.items {
@@ -343,6 +345,7 @@ fn lower_order_item(
 	let scope = Scope {
 		registry,
 		allow_aggregates: aggregating,
+		hop_edge: None,
 	};
 
 	if distinct {

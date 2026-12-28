@@ -313,7 +313,7 @@ pub(crate) fn snapshot_into(
 	region: RegionId,
 	slot: &mut LegalitySnapshotSlot,
 ) -> Result<(), IrError> {
-	let mut loops = Vec::new();
+	let mut loops: SmallVec<[OpId; 4]> = SmallVec::new();
 	ir.walk(region, WalkOrder::PreOrder, &mut |op| {
 		if matches!(ir.op(op).map(|data| &data.kind), Some(OpKind::Logical(LogOp::Loop { .. }))) {
 			loops.push(op);
@@ -372,20 +372,27 @@ pub(crate) fn of_with(
 	let (multiplicity, key_path) = multiplicity::of_stream(ir, loop_op);
 	let held = slice::of(ir, facts, cx, loop_op);
 	let (consumer_ops, consumer_layer_ops) = consuming_write_ops(ir, loop_op);
-	let mut body_ops = Vec::new();
+	let mut body_ops: SmallVec<[OpId; 32]> = SmallVec::new();
 	if let Some(body) = multiplicity::loop_body(ir, loop_op) {
 		body_order(ir, body, &mut body_ops, 0);
 	}
 	body_ops.extend(consumer_ops.iter().copied());
 
+	let closure_free = effects::closure_free(ir);
+	let is_write_loop = kind == LoopKind::Write;
 	let consumer_effects = transitive_set(ir, facts, cx, consumer_ops.iter().copied());
-	let compute = held
-		.compute
-		.iter()
-		.fold(EffectSet::PURE, |all, op| {
-			all.union(slice::judged_effects(ir, facts, cx, loop_op, *op))
-		})
-		.union(consumer_effects);
+	let compute_slice_effects = held.compute.iter().fold(EffectSet::PURE, |all, op| {
+		all.union(slice::judged_effects_fast(
+			ir,
+			facts,
+			cx,
+			loop_op,
+			*op,
+			is_write_loop,
+			closure_free,
+		))
+	});
+	let compute = compute_slice_effects.union(consumer_effects);
 	let residue = transitive_set(ir, facts, cx, held.residue.iter().map(|(op, _)| *op))
 		.union(consumer_effects);
 	let compute_fallibility = held
@@ -393,14 +400,18 @@ pub(crate) fn of_with(
 		.iter()
 		.chain(consumer_layer_ops.iter())
 		.fold(Fallibility::INFALLIBLE, |all, op| {
-			all.union(fallibility::of_with(ir, facts, cx, *op))
+			let fall = if closure_free {
+				let summary = effects::summary_closure_free(ir, facts, cx, *op);
+				summary.fallibility.union(fallibility::floor(summary.set))
+			} else {
+				fallibility::of_with(ir, facts, cx, *op)
+			};
+			all.union(fall)
 		})
 		.class();
 	let consumers = consumers_of(ir, loop_op);
-	let compute_reads_data =
-		held.compute.iter().any(|op| {
-			slice::judged_effects(ir, facts, cx, loop_op, *op).contains(EffectSet::READS_DATA)
-		}) || transitive_set(ir, facts, cx, consumer_layer_ops.iter().copied())
+	let compute_reads_data = compute_slice_effects.contains(EffectSet::READS_DATA)
+		|| transitive_set(ir, facts, cx, consumer_layer_ops.iter().copied())
 			.contains(EffectSet::READS_DATA);
 	let cut_at_marks = compute_stages_in_slice(ir, facts, cx, loop_op, &held, &consumer_layer_ops);
 	let writes_subjects = matches!(sink, LoopSink::Write(_));
@@ -576,7 +587,12 @@ fn lone_if(ir: &Ir, region: RegionId) -> Option<OpId> {
 
 /// The ops of the region `region` in body order: an op, then the ops of the regions it owns that
 /// run as part of it.
-fn body_order(ir: &Ir, region: RegionId, out: &mut Vec<OpId>, depth: usize) {
+fn body_order<const N: usize>(
+	ir: &Ir,
+	region: RegionId,
+	out: &mut SmallVec<[OpId; N]>,
+	depth: usize,
+) {
 	if depth > MAX_HOPS {
 		return;
 	}
@@ -621,7 +637,7 @@ fn apply_refusal_of(set: EffectSet) -> Option<ChainRefusal> {
 /// that is not the result of an op contributes nothing; a chain longer than the bound answers
 /// [`OpEffects::top`].
 fn value_effects(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, value: ValueId) -> OpEffects {
-	let mut out = effects::bottom();
+	let mut out = effects::EffectJoiner::new();
 	let mut seen: FxHashSet<OpId> = FxHashSet::default();
 	let mut pending = vec![value];
 	while let Some(next) = pending.pop() {
@@ -638,12 +654,12 @@ fn value_effects(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, value: Value
 		if seen.len() > MAX_HOPS {
 			return OpEffects::top();
 		}
-		out = effects::join(&out, &effects::of_with(ir, facts, cx, op));
+		out.join(&effects::of_with(ir, facts, cx, op));
 		if let Some(data) = ir.op(op) {
 			pending.extend(data.operands.iter().copied());
 		}
 	}
-	out
+	out.finish()
 }
 
 /// The source operand of the loop `loop_op`.
@@ -744,13 +760,14 @@ fn split_of(
 
 /// The effects of `op` and of every op it reads, joined.
 fn value_effects_of_op(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, op: OpId) -> OpEffects {
-	let mut out = effects::of_with(ir, facts, cx, op);
+	let mut out = effects::EffectJoiner::new();
+	out.join(&effects::of_with(ir, facts, cx, op));
 	if let Some(data) = ir.op(op) {
 		for operand in data.operands.iter().copied() {
-			out = effects::join(&out, &value_effects(ir, facts, cx, operand));
+			out.join(&value_effects(ir, facts, cx, operand));
 		}
 	}
-	out
+	out.finish()
 }
 
 /// Whether `op` writes data or something outside the database.
@@ -1098,9 +1115,9 @@ fn consuming_write(ir: &Ir, loop_op: OpId) -> Option<OpId> {
 /// The ops in the running regions of the `LogOp::Write` that consumes `loop_op`, in body order:
 /// first all ops across its `RETURN`, `COMPUTED` field and permission regions, and second the
 /// subset in its `COMPUTED` field and permission regions that compute stages snapshot.
-fn consuming_write_ops(ir: &Ir, loop_op: OpId) -> (Vec<OpId>, Vec<OpId>) {
-	let mut all_ops = Vec::new();
-	let mut layer_ops = Vec::new();
+fn consuming_write_ops(ir: &Ir, loop_op: OpId) -> (SmallVec<[OpId; 8]>, SmallVec<[OpId; 8]>) {
+	let mut all_ops = SmallVec::new();
+	let mut layer_ops = SmallVec::new();
 	let Some(write_op) = consuming_write(ir, loop_op) else {
 		return (all_ops, layer_ops);
 	};

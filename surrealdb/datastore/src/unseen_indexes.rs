@@ -280,6 +280,8 @@ mod tests {
 			table_name: tb.clone(),
 			cols: vec![],
 			index: Index::Idx,
+			key_exprs: None,
+			where_cond: None,
 			count_cond: None,
 			comment: None,
 			prepare_remove: false,
@@ -289,7 +291,7 @@ mod tests {
 	}
 
 	async fn view(tf: &TransactionFactory, sq: &Sequences) -> Arc<Transaction> {
-		Arc::new(tf.transaction(TransactionType::Read, sq.clone()).await.unwrap())
+		tf.transaction(TransactionType::Read, sq.clone()).await.unwrap()
 	}
 
 	/// A transaction that defined no index it cannot read reads them all, and
@@ -398,7 +400,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_speculation_cannot_read_what_its_transaction_cannot() {
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq).await.unwrap();
 		let tb = TableName::new("item");
 		tx.mark_index_unseen(NS, DB, &tb, IndexId(1), Unseen::Queued);
 
@@ -416,7 +418,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_speculation_records_into_a_copy_of_the_registry() {
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq).await.unwrap();
 		let tb = TableName::new("item");
 		let created = RecordId::new(tb.clone(), 7_i64);
 		tx.mark_index_unseen(
@@ -471,7 +473,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_speculation_shares_the_created_records_until_it_writes() {
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq).await.unwrap();
 		let tb = TableName::new("item");
 		let created = RecordId::new(tb.clone(), 7_i64);
 		let written = RecordId::new(tb.clone(), 8_i64);
@@ -525,7 +527,7 @@ mod tests {
 		let (tf, sq) = factory().await;
 		let tb = TableName::new("item");
 		for commit in [false, true] {
-			let tx = Arc::new(tf.transaction(TransactionType::Write, sq.clone()).await.unwrap());
+			let tx = tf.transaction(TransactionType::Write, sq.clone()).await.unwrap();
 			let built = view(&tf, &sq).await;
 			tx.mark_index_unseen(
 				NS,
@@ -585,7 +587,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_speculation_of_a_transaction_that_defined_nothing_reads_every_index() {
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq).await.unwrap();
 		let speculation = tx.speculate(Overlay::default()).expect("not a view");
 		assert!(!speculation.txn().defined_unseen_indexes());
 		drop(speculation);

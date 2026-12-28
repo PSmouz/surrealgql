@@ -138,14 +138,55 @@ pub fn surreal_value(input: TokenStream) -> TokenStream {
 
 	match &input.data {
 		syn::Data::Struct(data) => {
-			let fields = Fields::parse(&data.fields, &input.attrs);
+			let fields = Fields::parse(&data.fields, &input.attrs, &crate_path);
 			impl_struct(name, generics, fields, &crate_path)
 		}
 		syn::Data::Enum(data) => {
-			let r#enum = Enum::parse(data, &input.attrs);
+			let r#enum = Enum::parse(data, &input.attrs, &crate_path);
 			impl_enum(name, generics, r#enum, &crate_path)
 		}
 		syn::Data::Union(_) => panic!("SurrealValue cannot be derived for unions"),
+	}
+}
+
+/// Derives the `SurrealDecode` trait for a struct with named fields, whose fields may borrow
+/// from the result they are read from.
+///
+/// Each field is read from the entry of the object under its key, and every field's type must be
+/// `SurrealDecode`. `#[surreal(crate = "...")]`, `#[surreal(rename = "...")]`,
+/// `#[surreal(rename_all = "...")]` and `#[surreal(default)]` (on the struct or on a field) are
+/// read as `#[derive(SurrealValue)]` reads them; `#[surreal(flatten)]` and `#[surreal(wrap)]` are
+/// refused.
+///
+/// ```ignore
+/// use surrealdb_types::{RecordIdRef, SurrealDecode};
+///
+/// #[derive(SurrealDecode)]
+/// struct Person<'a> {
+///     id: RecordIdRef<'a>,
+///     name: &'a str,
+///     age: i64,
+/// }
+/// ```
+#[proc_macro_derive(SurrealDecode, attributes(surreal))]
+pub fn surreal_decode(input: TokenStream) -> TokenStream {
+	let input = parse_macro_input!(input as DeriveInput);
+	let crate_path = CratePath::parse(&input.attrs);
+	let syn::Data::Struct(data) = &input.data else {
+		return syn::Error::new(input.ident.span(), "SurrealDecode is derived only for structs")
+			.to_compile_error()
+			.into();
+	};
+	match Fields::parse(&data.fields, &input.attrs, &crate_path) {
+		Fields::Named(named) => {
+			named.decode_impl(&input.ident, &input.generics, &crate_path).into()
+		}
+		Fields::Unnamed(_) | Fields::Unit(_) => syn::Error::new(
+			input.ident.span(),
+			"SurrealDecode is derived only for structs with named fields",
+		)
+		.to_compile_error()
+		.into(),
 	}
 }
 

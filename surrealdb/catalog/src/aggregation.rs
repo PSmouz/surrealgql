@@ -58,13 +58,11 @@ use crate::expr::statements::{
 	DefineFunctionStatement, DefineIndexStatement, InsertStatement, RelateStatement,
 	UpdateStatement, UpsertStatement,
 };
-use crate::expr::visit::{MutVisitor, VisitMut};
+use crate::expr::visit::{MutVisitor, Visit, VisitMut, Visitor};
 use crate::expr::{
 	Error as ExprError, Expr, Field, Fields, Function, Groups, Idiom, Part, SelectStatement,
 };
-use crate::val::{
-	Array, Datetime, Number, Object, TryAdd as _, TryFloatDiv, TryMul, TrySub as _, Value,
-};
+use crate::val::{Array, Datetime, Number, Object, TryAdd as _, TryMul, TrySub as _, Value};
 
 /// An expression which will be aggregated over for each group.
 #[revisioned(revision = 1)]
@@ -86,6 +84,25 @@ pub enum Aggregation {
 }
 
 impl Aggregation {
+	/// Initial state for a group before any rows are folded into it.
+	///
+	/// Numeric aggregate result types match the ad-hoc `GROUP BY` accumulators:
+	/// - `Count` and `CountValue`: `Number::Int` (`0` when empty).
+	/// - `NumberMax` and `NumberMin`: `Number::Float(-Infinity)` / `Number::Float(Infinity)` when
+	///   no numeric value has been folded; once a numeric value is folded, the exact `Number`
+	///   variant of the winning element (`Int`, `Decimal`, `BigDecimal`, `Float`, or sized
+	///   integer/float).
+	/// - `Sum`: `Number::Int(0)` when empty or when all inputs are integers within `i64` (failing
+	///   on `i64` overflow), `Number::Float` when floating-point inputs are folded without
+	///   decimals, `Number::Decimal` when `Decimal` inputs (or `u64` values above `i64::MAX`) are
+	///   folded without bigdecimals, and `Number::BigDecimal` when any `BigDecimal` input is
+	///   folded.
+	/// - `Mean`: `Number::Float(NaN)` when empty, `Number::BigDecimal` when a `BigDecimal` input is
+	///   folded without floats, and `Number::Float` for integer, decimal, and floating-point
+	///   totals.
+	/// - `StdDev` and `Variance`: `Number::Float(NaN)` when empty, `Number::Float(0.0)` for a
+	///   single numeric input, and shifted sample spread otherwise (`Float` for integer and
+	///   floating-point inputs; `Decimal` variance for `Decimal` inputs).
 	pub fn to_stat(&self) -> AggregationStat {
 		match *self {
 			Aggregation::Count => AggregationStat::Count {
@@ -710,14 +727,18 @@ pub fn group_field_name(idx: usize) -> Strand {
 	format_indexed_strand("_g", idx)
 }
 
-/// One stat an incremental update could not maintain from the change alone,
-/// because the value that left the group was the stored extreme.
+/// One stat an incremental update could not maintain from the change alone.
 ///
-/// The extreme has to be recomputed over the group's remaining rows, which the
-/// caller does — this only names what to recompute and where to put it back.
+/// Extremes cannot be withdrawn when the leaving value was the stored extreme,
+/// and a sum cannot be withdrawn in place when a floating-point total or a
+/// non-integer contribution leaves (because floating-point subtraction is not
+/// invertible and removing a decimal, bigdecimal, or float can narrow the
+/// remaining group back to integers or a narrower exact kind). The caller
+/// recomputes the named aggregate over the group's remaining rows and passes
+/// the result to [`apply_recalculations`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Recalculation {
-	/// The aggregate function that recomputes the extreme.
+	/// The aggregate function that recomputes the stat.
 	pub function: String,
 	/// Index into the stats of the stat to restore.
 	pub stat: usize,
@@ -728,14 +749,13 @@ pub struct Recalculation {
 /// Withdraw one record's contribution from a group's stats.
 ///
 /// The counterpart of [`add_to_aggregation_stats`], for a record leaving the
-/// group: counts and sums move down, and the shifted variance state is
-/// withdrawn in a way that resets an emptied group.
+/// group: counts and invertible sums move down, and the shifted variance state
+/// is withdrawn in a way that resets an emptied group.
 ///
-/// An extreme cannot be withdrawn — the stats hold the maximum, not the values
-/// it was drawn from — so a record carrying the stored extreme leaves the stat
-/// as it stands and is reported in the returned [`Recalculation`]s. Pass the
-/// recomputed values back through [`apply_recalculations`]; a caller that
-/// ignores them leaves the group holding an extreme no member has.
+/// Stats that cannot be inverted from the leaving value alone — an extreme
+/// whose stored value is leaving, or a `Sum` holding a float or losing a
+/// non-integer value — are reported in the returned [`Recalculation`]s. Pass
+/// the recomputed values back through [`apply_recalculations`].
 pub fn remove_from_aggregation_stats(
 	arguments: &[Value],
 	stats: &mut [AggregationStat],
@@ -798,7 +818,16 @@ pub fn remove_from_aggregation_stats(
 				let Value::Number(n) = &arguments[*arg] else {
 					fail!("Old record wasn't a number but was created with a number");
 				};
-				*sum = sum.clone().try_sub(n.widened())?;
+				let before = n.widened();
+				if !matches!(sum.wide(), Wide::Float(_)) && matches!(before.wide(), Wide::Int(_)) {
+					*sum = sum.clone().try_sub(before)?;
+				} else {
+					recalculations.push(Recalculation {
+						function: "math::sum".to_string(),
+						stat: idx,
+						arg: *arg,
+					});
+				}
 			}
 			AggregationStat::Mean {
 				arg,
@@ -921,7 +950,10 @@ pub fn update_aggregation_stats(
 				let Value::Number(before) = &before_args[*arg] else {
 					fail!("Old record wasn't a number but was created with a number");
 				};
-				if after >= *max {
+				if same_number_representation(before, &after) {
+					continue;
+				}
+				if after > *max {
 					*max = after
 				} else if *before == *max {
 					recalculations.push(Recalculation {
@@ -939,7 +971,10 @@ pub fn update_aggregation_stats(
 				let Value::Number(before) = &before_args[*arg] else {
 					fail!("Old record wasn't a number but was created with a number");
 				};
-				if after <= *min {
+				if same_number_representation(before, &after) {
+					continue;
+				}
+				if after < *min {
 					*min = after
 				} else if *before == *min {
 					recalculations.push(Recalculation {
@@ -953,29 +988,54 @@ pub fn update_aggregation_stats(
 				arg,
 				sum,
 			} => {
-				let after = number(&after_args[*arg], "math::sum")?.widened();
+				let after = number(&after_args[*arg], "math::sum")?;
 				let Value::Number(before) = &before_args[*arg] else {
 					fail!("Old record wasn't a number but was created with a number");
 				};
+				if same_number_representation(before, &after) {
+					continue;
+				}
+				let after = after.widened();
 				let before = before.widened();
-				*sum = sum.clone().sub_exact(before.clone())?;
-				*sum = match sum.wide() {
-					Wide::Decimal(d)
-						if matches!(before.wide(), Wide::Int(_))
-							&& matches!(after.wide(), Wide::Int(_)) =>
-					{
-						let total = d
-							.checked_add(after.to_decimal())
-							.ok_or_else(|| ExprError::TryAdd(d.to_string(), after.to_sql()))?;
-						Number::Int(
-							i64::try_from(total)
-								.map_err(|_| ExprError::TryAdd(d.to_string(), after.to_sql()))?,
-						)
+				match (sum.wide(), before.wide(), after.wide()) {
+					(Wide::Int(_), Wide::Int(_), Wide::Int(_)) => {
+						let diff = sum.clone().sub_exact(before)?;
+						*sum = match diff.wide() {
+							Wide::Decimal(d) => {
+								let overflow = || {
+									ExprError::ArithmeticOverflow(format!(
+										"{d} + {}",
+										after.to_sql()
+									))
+								};
+								let total =
+									d.checked_add(after.to_decimal()).ok_or_else(overflow)?;
+								Number::Int(i64::try_from(total).map_err(|_| overflow())?)
+							}
+							Wide::Int(_) | Wide::Float(_) | Wide::BigDecimal(_) => {
+								diff.try_add(after)?
+							}
+						};
 					}
-					Wide::Int(_) | Wide::Float(_) | Wide::Decimal(_) | Wide::BigDecimal(_) => {
-						sum.clone().try_add(after)?
+					(Wide::Int(_) | Wide::Decimal(_) | Wide::BigDecimal(_), Wide::Int(_), _) => {
+						if let Ok(rem) = sum.clone().try_sub(before) {
+							*sum = rem.try_add(after)?;
+						} else {
+							recalculations.push(Recalculation {
+								function: "math::sum".to_string(),
+								stat: idx,
+								arg: *arg,
+							});
+						}
 					}
-				};
+					_ => {
+						recalculations.push(Recalculation {
+							function: "math::sum".to_string(),
+							stat: idx,
+							arg: *arg,
+						});
+					}
+				}
 			}
 			AggregationStat::Mean {
 				arg,
@@ -1046,16 +1106,16 @@ pub fn update_aggregation_stats(
 	Ok(recalculations)
 }
 
-/// Put recomputed extremes back into the stats they were withdrawn from.
+/// Put recomputed aggregates back into the stats they were withdrawn from.
 ///
 /// `values` is positional against `recalculations`, in the order
 /// [`remove_from_aggregation_stats`] or [`update_aggregation_stats`] reported
 /// them.
 ///
 /// A value whose type does not match the stat it is restoring, and a
-/// recalculation naming a stat that holds no extreme, are both disagreements
-/// between the recomputation and the stats it was derived from, and are
-/// reported rather than assumed away.
+/// recalculation naming a stat that never recomputes over remaining rows, are
+/// both disagreements between the recomputation and the stats it was derived
+/// from, and are reported rather than assumed away.
 pub fn apply_recalculations(
 	stats: &mut [AggregationStat],
 	recalculations: &[Recalculation],
@@ -1126,13 +1186,19 @@ pub fn apply_recalculations(
 				};
 				*stat = n;
 			}
+			AggregationStat::Sum {
+				sum,
+				..
+			} => {
+				let Value::Number(n) = value else {
+					fail!("Got wrong recalculation value")
+				};
+				*sum = Number::Int(0).try_add(n.widened())?;
+			}
 			AggregationStat::Count {
 				..
 			}
 			| AggregationStat::CountValue {
-				..
-			}
-			| AggregationStat::Sum {
 				..
 			}
 			| AggregationStat::Mean {
@@ -1373,9 +1439,17 @@ fn fold_out(
 		) => (n == held).then_some((*arg, stat_function(stat))),
 		(
 			AggregationStat::Sum {
-				..
-			}
-			| AggregationStat::Mean {
+				arg,
+				sum,
+			},
+			Value::Number(n),
+		) => {
+			let before = n.widened();
+			(matches!(sum.wide(), Wide::Float(_)) || !matches!(before.wide(), Wide::Int(_)))
+				.then_some((*arg, "math::sum"))
+		}
+		(
+			AggregationStat::Mean {
 				..
 			}
 			| AggregationStat::StdDev {
@@ -1395,7 +1469,7 @@ fn fold_out(
 				..
 			},
 			Value::Number(n),
-		) => *sum = sum.clone().try_sub(n.widened())?,
+		) if held_extreme.is_none() => *sum = sum.clone().try_sub(n.widened())?,
 		(
 			AggregationStat::Mean {
 				sum,
@@ -1434,6 +1508,28 @@ fn fold_out(
 		});
 	}
 	Ok(())
+}
+
+/// Whether two numbers have the exact same variant and representation, so
+/// replacing `a` with `b` in a group changes neither the value nor the kind of
+/// any aggregate over it.
+fn same_number_representation(a: &Number, b: &Number) -> bool {
+	match (a, b) {
+		(Number::Int(x), Number::Int(y)) => x == y,
+		(Number::Float(x), Number::Float(y)) => x.to_bits() == y.to_bits(),
+		(Number::Decimal(x), Number::Decimal(y)) => x == y && x.scale() == y.scale(),
+		(Number::I8(x), Number::I8(y)) => x == y,
+		(Number::U8(x), Number::U8(y)) => x == y,
+		(Number::I16(x), Number::I16(y)) => x == y,
+		(Number::U16(x), Number::U16(y)) => x == y,
+		(Number::I32(x), Number::I32(y)) => x == y,
+		(Number::U32(x), Number::U32(y)) => x == y,
+		(Number::U64(x), Number::U64(y)) => x == y,
+		(Number::F16(x), Number::F16(y)) => x.to_bits() == y.to_bits(),
+		(Number::F32(x), Number::F32(y)) => x.to_bits() == y.to_bits(),
+		(Number::BigDecimal(x), Number::BigDecimal(y)) => x == y && x.scale() == y.scale(),
+		_ => false,
+	}
 }
 
 /// The function a stat of [`skipping_stat`] is the state of.
@@ -1902,21 +1998,13 @@ pub fn create_field_document(group: &[Value], stats: &[AggregationStat]) -> Obje
 					f64::NAN.into()
 				} else {
 					match sum.wide() {
-						// An integer total (or one widened to an integer-scale
-						// decimal on i64 overflow) has a float mean, divided
-						// once in f64 as scalar and ad-hoc math::mean do.
+						// Integer, float, and decimal totals have a float mean, divided
+						// once in f64 as the ad-hoc `math::mean` accumulator does.
 						Wide::Int(x) => Number::Float(x as f64 / *count as f64).into(),
 						Wide::Float(x) => Number::Float(x / *count as f64).into(),
-						Wide::Decimal(d) if d.scale() == 0 => {
-							Number::Float(sum.to_float() / *count as f64).into()
-						}
-						Wide::Decimal(_) => sum
-							.clone()
-							.try_float_div((*count).into())
-							.unwrap_or(f64::NAN.into())
-							.into(),
+						Wide::Decimal(_) => Number::Float(sum.to_float() / *count as f64).into(),
 						// A bigdecimal mean is exact to the digits of its division, as the
-						// scalar math::mean's is.
+						// ad-hoc `math::mean` accumulator's is.
 						Wide::BigDecimal(d) => {
 							match d.div_default(&surrealdb_types::BigDecimal::from(*count)) {
 								Ok(mean) => Number::BigDecimal(Box::new(mean)).into(),
@@ -2466,6 +2554,120 @@ impl MutVisitor for ParentRewritor {
 	}
 }
 
+/// The names of the built-in aggregate functions. The execution planner's function
+/// registry must register exactly these aggregates.
+pub const BUILTIN_AGGREGATE_NAMES: &[&str] = &[
+	"count",
+	"count::present",
+	"math::sum",
+	"math::mean",
+	"math::min",
+	"math::max",
+	"math::stddev",
+	"math::variance",
+	"math::median",
+	"math::sum_distinct",
+	"math::mean_distinct",
+	"time::min",
+	"time::max",
+	"array::group",
+	"array::collect",
+	"array::join",
+	"array::distinct",
+	"array::min",
+	"array::max",
+	"vector::sum",
+];
+
+fn is_builtin_aggregate_name(name: &str) -> bool {
+	BUILTIN_AGGREGATE_NAMES.contains(&name)
+}
+
+struct GroupExprAggregateDetector {
+	found: bool,
+}
+
+impl Visitor for GroupExprAggregateDetector {
+	type Error = std::convert::Infallible;
+
+	fn visit_expr(&mut self, expr: &Expr) -> std::result::Result<(), Self::Error> {
+		if self.found {
+			return Ok(());
+		}
+		match expr {
+			Expr::FunctionCall(call) => {
+				if let Function::Normal(name) = &call.receiver
+					&& is_builtin_aggregate_name(name.as_str())
+				{
+					self.found = true;
+					return Ok(());
+				}
+				call.visit(self)
+			}
+			// Closures and statements in value position run in their own scope,
+			// so aggregate calls inside them do not belong to the outer GROUP BY.
+			Expr::Closure(_)
+			| Expr::Block(_)
+			| Expr::Return(_)
+			| Expr::Select(_)
+			| Expr::Info(_)
+			| Expr::Foreach(_)
+			| Expr::Let(_)
+			| Expr::Sleep(_)
+			| Expr::Explain {
+				..
+			}
+			| Expr::Create(_)
+			| Expr::Update(_)
+			| Expr::Upsert(_)
+			| Expr::Delete(_)
+			| Expr::Relate(_)
+			| Expr::Insert(_)
+			| Expr::Define(_)
+			| Expr::Remove(_)
+			| Expr::Rebuild(_)
+			| Expr::Alter(_) => Ok(()),
+			Expr::Literal(_)
+			| Expr::Param(_)
+			| Expr::Idiom(_)
+			| Expr::Table(_)
+			| Expr::Mock(_)
+			| Expr::Constant(_)
+			| Expr::Prefix {
+				..
+			}
+			| Expr::Postfix {
+				..
+			}
+			| Expr::Binary {
+				..
+			}
+			| Expr::Break
+			| Expr::Continue
+			| Expr::Throw(_)
+			| Expr::IfElse(_) => expr.visit(self),
+		}
+	}
+
+	fn visit_lookup(
+		&mut self,
+		lookup: &crate::expr::Lookup,
+	) -> std::result::Result<(), Self::Error> {
+		if lookup.group.is_some() {
+			return Ok(());
+		}
+		lookup.visit(self)
+	}
+}
+
+fn expr_contains_aggregate_call(expr: &Expr) -> bool {
+	let mut detector = GroupExprAggregateDetector {
+		found: false,
+	};
+	let Ok(()) = detector.visit_expr(expr);
+	detector.found
+}
+
 /// Enum for the field expression of an aggregate.
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -2551,6 +2753,14 @@ impl AggregationAnalysis {
 					if let Some((alias, x)) = alias.as_ref().and_then(|alias| {
 						groups.0.iter().position(|g| g.0 == *alias).map(|x| (alias, x))
 					}) {
+						if expr_contains_aggregate_call(expr) {
+							bail!(Error::Query {
+								message: format!(
+									"GROUP BY cannot use the alias `{}` of an aggregate expression",
+									alias.to_sql()
+								)
+							});
+						}
 						// The alias is used within the group statement, therefore this expression
 						// is a group expression. i.e. year in the statement:
 						// `SELECT time::year(time) as year FROM table GROUP BY year`;
@@ -3042,6 +3252,19 @@ mod analysis_tests {
 		assert_eq!(columns[0], (path("g0"), group_read(0)));
 		assert_eq!(columns[1], (path("g1"), group_read(1)));
 	}
+
+	/// A group key cannot name the alias of a column whose expression holds an aggregate.
+	#[test]
+	fn group_by_refuses_alias_of_aggregate_column() {
+		let fields = Fields::Select(vec![count("num_items")]);
+		let groups = Groups(vec![Group(path("num_items"))]);
+		let err = AggregationAnalysis::analyze_fields_groups(&fields, &groups, true)
+			.expect_err("grouping by an aggregate alias should be refused");
+		assert_eq!(
+			err.to_string(),
+			"Invalid query: GROUP BY cannot use the alias `num_items` of an aggregate expression"
+		);
+	}
 }
 
 #[cfg(test)]
@@ -3396,5 +3619,270 @@ mod backfill_tests {
 		add_to_aggregation_stats(&[Value::None, Value::None], &mut incremental_none).unwrap();
 
 		assert_eq!(all_none, incremental_none);
+	}
+
+	/// `AggregationStat::Sum` keeps exact `Number::Int` for empty, all-`NONE`, and
+	/// integer groups, stays O(1) on integer updates and removals, and requests a
+	/// recalculation when a float, decimal, or bigdecimal contribution leaves.
+	#[test]
+	fn sum_preserves_exact_number_variants_and_recalculates_non_integer_withdrawals() {
+		let rendered = |stats: &[AggregationStat]| -> Number {
+			let doc = create_field_document(&[], stats);
+			let Some(Value::Number(n)) = doc.get(&aggregate_field_name(0)) else {
+				panic!("expected numeric aggregate output");
+			};
+			n.clone()
+		};
+
+		let mut stats = vec![Aggregation::Sum(0).to_stat(), Aggregation::Count.to_stat()];
+		assert!(same_number_representation(&rendered(&stats), &Number::Int(0)));
+
+		// All-NONE rows leave `sum` as exact `Number::Int(0)`.
+		add_to_aggregation_stats(&[Value::None], &mut stats).unwrap();
+		assert!(same_number_representation(&rendered(&stats), &Number::Int(0)));
+
+		// Integers (including values above 2^53 that f64 cannot represent exactly)
+		// stay exact `Number::Int` across adds, updates, and deletes without
+		// requesting recalculations.
+		let above_f64 = 9_007_199_254_740_993_i64;
+		add_to_aggregation_stats(&[Value::from(above_f64)], &mut stats).unwrap();
+		add_to_aggregation_stats(&[Value::from(2i64)], &mut stats).unwrap();
+		assert!(same_number_representation(&rendered(&stats), &Number::Int(above_f64 + 2)));
+
+		let recalcs =
+			update_aggregation_stats(&[Value::from(2i64)], &[Value::from(5i64)], &mut stats)
+				.unwrap();
+		assert!(recalcs.is_empty());
+		assert!(same_number_representation(&rendered(&stats), &Number::Int(above_f64 + 5)));
+
+		let recalcs = remove_from_aggregation_stats(&[Value::from(5i64)], &mut stats).unwrap();
+		assert!(recalcs.is_empty());
+		assert!(same_number_representation(&rendered(&stats), &Number::Int(above_f64)));
+
+		// Adding a float widens the sum to `Number::Float`; leaving the float
+		// unchanged on an update emits no recalculation; removing it emits a
+		// recalculation that restores exact `Number::Int`.
+		add_to_aggregation_stats(&[Value::from(2.5f64)], &mut stats).unwrap();
+		assert!(matches!(rendered(&stats), Number::Float(_)));
+
+		let recalcs =
+			update_aggregation_stats(&[Value::from(2.5f64)], &[Value::from(2.5f64)], &mut stats)
+				.unwrap();
+		assert!(recalcs.is_empty());
+
+		let recalcs = remove_from_aggregation_stats(&[Value::from(2.5f64)], &mut stats).unwrap();
+		assert_eq!(
+			recalcs,
+			vec![Recalculation {
+				function: "math::sum".to_string(),
+				stat: 0,
+				arg: 0,
+			}]
+		);
+		apply_recalculations(&mut stats, &recalcs, vec![Value::from(above_f64)]).unwrap();
+		assert!(same_number_representation(&rendered(&stats), &Number::Int(above_f64)));
+
+		// Adding a decimal widens to `Number::Decimal`; updating that decimal to
+		// `NONE` (`fold_out`) requests a recalculation that restores `Number::Int`.
+		let dec = surrealdb_types::Decimal::new(25, 1);
+		add_to_aggregation_stats(&[Value::Number(Number::Decimal(dec))], &mut stats).unwrap();
+		assert!(matches!(rendered(&stats), Number::Decimal(_)));
+
+		let recalcs = update_aggregation_stats(
+			&[Value::Number(Number::Decimal(dec))],
+			&[Value::None],
+			&mut stats,
+		)
+		.unwrap();
+		assert_eq!(
+			recalcs,
+			vec![Recalculation {
+				function: "math::sum".to_string(),
+				stat: 0,
+				arg: 0,
+			}]
+		);
+		apply_recalculations(&mut stats, &recalcs, vec![Value::from(above_f64)]).unwrap();
+		assert!(same_number_representation(&rendered(&stats), &Number::Int(above_f64)));
+
+		// Integer overflow fails rather than wrapping or silently widening to float.
+		let mut overflow_stats = vec![Aggregation::Sum(0).to_stat()];
+		add_to_aggregation_stats(&[Value::from(i64::MAX)], &mut overflow_stats).unwrap();
+		assert!(add_to_aggregation_stats(&[Value::from(1i64)], &mut overflow_stats).is_err());
+
+		// Updating an integer record inside a group whose running sum is already
+		// `Decimal` preserves the `Decimal` variant, fractional part, and > i64::MAX
+		// range without truncating to `Int` or requesting a recalculation.
+		let mut dec_group = vec![Aggregation::Sum(0).to_stat()];
+		let d_frac = surrealdb_types::Decimal::new(15, 1); // 1.5dec
+		add_to_aggregation_stats(&[Value::Number(Number::Decimal(d_frac))], &mut dec_group)
+			.unwrap();
+		add_to_aggregation_stats(&[Value::from(1i64)], &mut dec_group).unwrap();
+		assert!(same_number_representation(
+			&rendered(&dec_group),
+			&Number::Decimal(surrealdb_types::Decimal::new(25, 1))
+		));
+		let recalcs =
+			update_aggregation_stats(&[Value::from(1i64)], &[Value::from(3i64)], &mut dec_group)
+				.unwrap();
+		assert!(recalcs.is_empty());
+		assert!(same_number_representation(
+			&rendered(&dec_group),
+			&Number::Decimal(surrealdb_types::Decimal::new(45, 1))
+		));
+
+		let mut huge_dec_group = vec![Aggregation::Sum(0).to_stat()];
+		let huge_dec =
+			surrealdb_types::Decimal::from_i128_with_scale(100_000_000_000_000_000_005_i128, 1); // 10_000_000_000_000_000_000.5dec (> i64::MAX)
+		add_to_aggregation_stats(&[Value::Number(Number::Decimal(huge_dec))], &mut huge_dec_group)
+			.unwrap();
+		add_to_aggregation_stats(&[Value::from(1i64)], &mut huge_dec_group).unwrap();
+		let recalcs = update_aggregation_stats(
+			&[Value::from(1i64)],
+			&[Value::from(3i64)],
+			&mut huge_dec_group,
+		)
+		.unwrap();
+		assert!(recalcs.is_empty());
+		assert!(same_number_representation(
+			&rendered(&huge_dec_group),
+			&Number::Decimal(surrealdb_types::Decimal::from_i128_with_scale(
+				100_000_000_000_000_000_035_i128,
+				1,
+			))
+		));
+
+		let mut u64_group = vec![Aggregation::Sum(0).to_stat()];
+		add_to_aggregation_stats(&[Value::Number(Number::U64(u64::MAX))], &mut u64_group).unwrap();
+		add_to_aggregation_stats(&[Value::from(1i64)], &mut u64_group).unwrap();
+		let recalcs =
+			update_aggregation_stats(&[Value::from(1i64)], &[Value::from(3i64)], &mut u64_group)
+				.unwrap();
+		assert!(recalcs.is_empty());
+		assert!(same_number_representation(
+			&rendered(&u64_group),
+			&Number::Decimal(surrealdb_types::Decimal::from(u128::from(u64::MAX) + 3))
+		));
+	}
+
+	/// `NumberMin`, `NumberMax`, and `Mean` preserve exact `Number` variants across
+	/// empty, integer, decimal, and mixed updates, and `AggregationStat` round-trips
+	/// through revisioned binary encoding without changing wire layout.
+	#[test]
+	fn min_max_and_mean_preserve_expected_number_variants() {
+		let mut stats = vec![
+			Aggregation::NumberMin(0).to_stat(),
+			Aggregation::NumberMax(0).to_stat(),
+			Aggregation::Mean(0).to_stat(),
+		];
+		let doc = create_field_document(&[], &stats);
+		assert!(matches!(
+			doc.get(&aggregate_field_name(0)),
+			Some(Value::Number(Number::Float(x))) if x.is_infinite() && x.is_sign_positive()
+		));
+		assert!(matches!(
+			doc.get(&aggregate_field_name(1)),
+			Some(Value::Number(Number::Float(x))) if x.is_infinite() && x.is_sign_negative()
+		));
+		assert!(matches!(
+			doc.get(&aggregate_field_name(2)),
+			Some(Value::Number(Number::Float(x))) if x.is_nan()
+		));
+
+		// Extreme 64-bit integers stay exact `Number::Int` in `min`/`max`, and
+		// `mean` finalizes to `Number::Float`.
+		add_to_aggregation_stats(&[Value::from(i64::MIN)], &mut stats).unwrap();
+		add_to_aggregation_stats(&[Value::from(i64::MAX)], &mut stats).unwrap();
+		let doc = create_field_document(&[], &stats);
+		let Some(Value::Number(lo)) = doc.get(&aggregate_field_name(0)) else {
+			panic!("expected min");
+		};
+		let Some(Value::Number(hi)) = doc.get(&aggregate_field_name(1)) else {
+			panic!("expected max");
+		};
+		let Some(Value::Number(avg)) = doc.get(&aggregate_field_name(2)) else {
+			panic!("expected mean");
+		};
+		assert!(same_number_representation(lo, &Number::Int(i64::MIN)));
+		assert!(same_number_representation(hi, &Number::Int(i64::MAX)));
+		assert!(matches!(avg, Number::Float(_)));
+
+		// Updating a non-extreme integer to an equal-valued float does not flip the
+		// stored `Number::Int` extreme to `Number::Float`.
+		let mut max_stats = vec![Aggregation::NumberMax(0).to_stat()];
+		add_to_aggregation_stats(&[Value::from(5i64)], &mut max_stats).unwrap();
+		add_to_aggregation_stats(&[Value::from(1i64)], &mut max_stats).unwrap();
+		let recalcs =
+			update_aggregation_stats(&[Value::from(1i64)], &[Value::from(5.0f64)], &mut max_stats)
+				.unwrap();
+		assert!(recalcs.is_empty());
+		let doc = create_field_document(&[], &max_stats);
+		let Some(Value::Number(hi)) = doc.get(&aggregate_field_name(0)) else {
+			panic!("expected max");
+		};
+		assert!(same_number_representation(hi, &Number::Int(5)));
+
+		// `Mean` over decimals finalizes to `Number::Float`, matching ad-hoc `GROUP BY`.
+		let mut dec_stats = vec![
+			Aggregation::NumberMin(0).to_stat(),
+			Aggregation::NumberMax(0).to_stat(),
+			Aggregation::Mean(0).to_stat(),
+		];
+		let d1 = surrealdb_types::Decimal::new(15, 1);
+		let d2 = surrealdb_types::Decimal::new(25, 1);
+		add_to_aggregation_stats(&[Value::Number(Number::Decimal(d1))], &mut dec_stats).unwrap();
+		add_to_aggregation_stats(&[Value::Number(Number::Decimal(d2))], &mut dec_stats).unwrap();
+		let doc = create_field_document(&[], &dec_stats);
+		let Some(Value::Number(lo)) = doc.get(&aggregate_field_name(0)) else {
+			panic!("expected decimal min");
+		};
+		let Some(Value::Number(hi)) = doc.get(&aggregate_field_name(1)) else {
+			panic!("expected decimal max");
+		};
+		let Some(Value::Number(avg)) = doc.get(&aggregate_field_name(2)) else {
+			panic!("expected decimal mean");
+		};
+		assert!(same_number_representation(lo, &Number::Decimal(d1)));
+		assert!(same_number_representation(hi, &Number::Decimal(d2)));
+		assert!(same_number_representation(avg, &Number::Float(2.0)));
+
+		// Revisioned binary round-trip preserves exact `Number` variants.
+		let roundtrip_in = vec![
+			AggregationStat::Sum {
+				arg: 0,
+				sum: Number::Int(42),
+			},
+			AggregationStat::NumberMin {
+				arg: 0,
+				min: Number::Decimal(d1),
+			},
+			AggregationStat::NumberMax {
+				arg: 0,
+				max: Number::Int(i64::MAX),
+			},
+		];
+		let bytes = revision::to_vec(&roundtrip_in).unwrap();
+		let roundtrip_out: Vec<AggregationStat> = revision::from_slice(&bytes).unwrap();
+		assert_eq!(roundtrip_in.len(), roundtrip_out.len());
+		let (
+			AggregationStat::Sum {
+				sum: out_sum,
+				..
+			},
+			AggregationStat::NumberMin {
+				min: out_min,
+				..
+			},
+			AggregationStat::NumberMax {
+				max: out_max,
+				..
+			},
+		) = (&roundtrip_out[0], &roundtrip_out[1], &roundtrip_out[2])
+		else {
+			panic!("unexpected deserialized variants");
+		};
+		assert!(same_number_representation(out_sum, &Number::Int(42)));
+		assert!(same_number_representation(out_min, &Number::Decimal(d1)));
+		assert!(same_number_representation(out_max, &Number::Int(i64::MAX)));
 	}
 }

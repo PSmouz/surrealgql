@@ -521,8 +521,9 @@ async fn the_allocation_shapes_compile_to_the_path_they_measure() {
 	// where the scan's filter allows it, and only a document answers that judgement: a packed row
 	// is always decoded. The same statement over the documents of `t` compiles to the same shape.
 	let packed =
-		"SELECT count() AS c, math::max(string::len(s)) AS m FROM p WHERE b = 99 GROUP ALL";
-	let twin = "SELECT count() AS c, math::max(string::len(s)) AS m FROM t WHERE b = 99 GROUP ALL";
+		"SELECT count() AS c, math::max(string::concat(s)) AS m FROM p WHERE b = 99 GROUP ALL";
+	let twin =
+		"SELECT count() AS c, math::max(string::concat(s)) AS m FROM t WHERE b = 99 GROUP ALL";
 	let mut seen = Vec::new();
 	for sql in [packed, twin] {
 		observed::reset();
@@ -687,9 +688,9 @@ async fn the_bench_datasets_are_written_packed() {
 }
 
 /// The bench shapes over packed tables (`bench/scans/packed/*`) reach the filter and the probe over
-/// packed rows: over the bench table with a computed field, a projection that calls a function
-/// decodes its rows, and the pre-decode filter judges a packed row from its columns where its
-/// predicate is selective;
+/// packed rows: over the bench table with a computed field, a projection that calls a builtin the
+/// host calls decodes its rows, and the pre-decode filter judges a packed row from its columns
+/// where its predicate is selective;
 /// the top-k scan of the table without one holds a probe that may refuse a packed row and refuses
 /// them.
 #[tokio::test]
@@ -711,9 +712,15 @@ async fn the_filter_and_top_k_bench_shapes_reach_the_filter_and_the_probe_of_a_p
 	// predicate selective: an equality and a set of integers refuse most rows, which an
 	// inequality does not, so no packed row is checked for it and each is left to the decode.
 	for (sql, judges_packed) in [
-		("SELECT name, age, string::len(name) AS l FROM record WHERE number = 21".to_owned(), true),
-		(format!("SELECT name, string::len(name) AS l FROM record WHERE number IN [{many}]"), true),
-		("SELECT name, string::len(name) AS l FROM record WHERE number != 21".to_owned(), false),
+		(
+			"SELECT name, age, string::concat(name) AS l FROM record WHERE number = 21".to_owned(),
+			true,
+		),
+		(
+			format!("SELECT name, string::concat(name) AS l FROM record WHERE number IN [{many}]"),
+			true,
+		),
+		("SELECT name, string::concat(name) AS l FROM record WHERE number != 21".to_owned(), false),
 	] {
 		observed::reset();
 		for response in db.datastore().execute(&sql, &owner, None).await.expect("runs") {
@@ -749,9 +756,9 @@ async fn the_filter_and_top_k_bench_shapes_reach_the_filter_and_the_probe_of_a_p
 	assert_eq!(held.len(), 1_200);
 	assert!(held.iter().all(|(_, value)| !StoredRecord::is_packed_bytes(value)));
 	for sql in [
-		"SELECT name, age, string::len(name) AS l FROM record WHERE number = 21".to_owned(),
-		format!("SELECT name, string::len(name) AS l FROM record WHERE number IN [{many}]"),
-		"SELECT name, string::len(name) AS l FROM record WHERE number != 21".to_owned(),
+		"SELECT name, age, string::concat(name) AS l FROM record WHERE number = 21".to_owned(),
+		format!("SELECT name, string::concat(name) AS l FROM record WHERE number IN [{many}]"),
+		"SELECT name, string::concat(name) AS l FROM record WHERE number != 21".to_owned(),
 	] {
 		observed::reset();
 		for response in db.datastore().execute(&sql, &owner, None).await.expect("runs") {
@@ -1458,4 +1465,101 @@ async fn the_generations_a_build_mints_are_verified() {
 		}
 	}
 	assert!(documents > 0 && packed > 0, "{documents} documents, {packed} packed rows");
+}
+
+/// A packed row the whole decode refuses raises its error even where a `START` skips it: a body
+/// that reads the fields of its row admits each row before the clause drops it, so a scan that
+/// drops rows as it reads them still raises for one it cannot read.
+#[tokio::test]
+async fn a_refused_packed_row_a_start_skips_still_raises() {
+	let db = serial_db(&dataset()).await;
+	let rows = rows(&db, "p").await;
+	let layouts = layouts_of(&db, "p", &rows).await;
+	// The first packed row, and a damaged copy of it the whole decode refuses.
+	let (at, (key, value)) = rows
+		.iter()
+		.enumerate()
+		.find(|(_, (_, value))| StoredRecord::is_packed_bytes(value))
+		.expect("a packed row");
+	let damaged = (3..value.len())
+		.map(|length| value[..length].to_vec())
+		.find(|damaged| decode_record_value(key, damaged, Some(&layouts)).is_err())
+		.expect("a truncation the whole decode refuses");
+	let write = db.datastore().transaction(TransactionType::Write).await.expect("a write opens");
+	write.set(surrealdb_kvs::Key::from(key.clone()), damaged).await.expect("set");
+	write.commit().await.expect("the damage commits");
+	let run = |sql: String| {
+		let db = &db;
+		async move {
+			let mut answers = db
+				.datastore()
+				.execute(&sql, &TestDb::owner(), None)
+				.await
+				.expect("the request runs");
+			answers.remove(0).result
+		}
+	};
+	let skipped = run(format!("SELECT i FROM p START {} LIMIT 1", at + 1)).await;
+	assert!(skipped.is_err(), "a skipped row the decode refuses raises: {skipped:?}");
+	// A page that ends before the damaged row reads none of it.
+	if at > 0 {
+		let before = run(format!("SELECT i FROM p START 0 LIMIT {at}")).await;
+		assert!(before.is_ok(), "a page that ends before the damaged row: {before:?}");
+	}
+}
+
+/// A body that calls a builtin over a field, or folds an aggregate argument whose error reads as
+/// `NONE`, reads a packed row in place, and answers as the same expressions evaluated over the
+/// rows decoded whole: an argument that raises is `NONE` to the aggregate, and a filter skips the
+/// row.
+#[tokio::test]
+async fn a_builtin_call_and_an_aggregate_argument_read_a_packed_row_in_place() {
+	let db = serial_db(&dataset()).await;
+	let owner = TestDb::owner();
+	let run = |sql: &'static str| {
+		let db = &db;
+		let owner = &owner;
+		async move {
+			observed::reset();
+			let mut responses = db.datastore().execute(sql, owner, None).await.expect("runs");
+			let value = responses.remove(0).result.expect("the statement answers");
+			(value, observed::in_place(), observed::whole())
+		}
+	};
+	let packed_rows = rows(&db, "p")
+		.await
+		.iter()
+		.filter(|(_, value)| StoredRecord::is_packed_bytes(value))
+		.count();
+	assert!(packed_rows >= 8);
+	for (sql, decoded) in [
+		(
+			"SELECT * FROM p WHERE string::len(s) > 4",
+			"SELECT * FROM (SELECT * FROM p) WHERE string::len(s) > 4",
+		),
+		(
+			"SELECT math::sum(string::len(s)) AS n FROM p GROUP ALL",
+			"SELECT math::sum(string::len(s)) AS n FROM (SELECT * FROM p) GROUP ALL",
+		),
+		(
+			"SELECT b, math::sum(i + 1) AS n, count() AS c FROM p GROUP BY b ORDER BY b",
+			"SELECT b, math::sum(i + 1) AS n, count() AS c FROM (SELECT * FROM p) GROUP BY b \
+			 ORDER BY b",
+		),
+		(
+			"SELECT math::sum(string::len(obj)) AS n, count() AS c FROM p GROUP ALL",
+			"SELECT math::sum(string::len(obj)) AS n, count() AS c FROM (SELECT * FROM p) GROUP ALL",
+		),
+		(
+			"SELECT math::sum(o + 1) AS n, count() AS c FROM p GROUP ALL",
+			"SELECT math::sum(o + 1) AS n, count() AS c FROM (SELECT * FROM p) GROUP ALL",
+		),
+	] {
+		let (value, in_place, whole) = run(sql).await;
+		assert_eq!(in_place, packed_rows, "`{sql}` reads every packed row in place");
+		assert_eq!(whole, 0, "`{sql}` decodes no packed row whole before its body");
+		assert_scans_read_in_place(sql);
+		let (expected, ..) = run(decoded).await;
+		assert_eq!(value, expected, "`{sql}` answers as over decoded rows");
+	}
 }

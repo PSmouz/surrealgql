@@ -64,7 +64,7 @@ use crate::exec::index::access_path::{
 	AccessInputs, AccessPath, BTreeAccess, ElementColumns, access_fans_out, admissible_indexes,
 	analysis_condition, decide_access, with_array_columns_as_elements,
 };
-use crate::exec::index::analysis::KnnQueryVectors;
+use crate::exec::index::analysis::{GeoDistanceCenters, KnnQueryVectors};
 use crate::exec::index::id_range::plan_id_range;
 use crate::exec::index::key_range::deferrable;
 use crate::exec::index::probe::probe_set;
@@ -335,6 +335,9 @@ pub(crate) struct SortKeys {
 	pub(crate) limited: bool,
 	/// The literal count `k` of a `LIMIT k` without `START`, when the statement states one.
 	pub(crate) limit: Option<u32>,
+	/// Whether a sort beneath the `LIMIT` orders the rows by keys `ordering` does not state, such
+	/// as a computed value: every row is read before the first is returned, whatever the access.
+	pub(crate) unstated_sort: bool,
 }
 
 /// The conjuncts a `KNN` scan judges itself, by position in the predicate.
@@ -383,6 +386,8 @@ pub(crate) struct DecisionCx<'a> {
 	/// The query vectors of the `KNN` operators whose right operand is a parameter that holds an
 	/// array of numbers at plan time.
 	pub(crate) knn_vectors: &'a KnnQueryVectors,
+	/// The points the parameters of an `ORDER BY geo::distance(..)` key hold at plan time.
+	pub(crate) geo_centers: &'a GeoDistanceCenters,
 	/// Whether a table scan the decision chooses may be narrowed to the record ids the predicate
 	/// bounds: the read is not the subject of a write, whose stages judge each stored record
 	/// themselves.
@@ -453,7 +458,7 @@ pub(crate) fn select_access(
 				table: table.table.clone(),
 				for_update: source.for_update,
 				lightweight: table.lightweight && !source.for_update,
-				read: read_clauses(table, source.with.as_ref()),
+				read: read_clauses(table, source.with.as_ref(), false),
 			}))));
 		}
 		SourceRefShape::Table(name) if *name == table.table => {}
@@ -464,18 +469,7 @@ pub(crate) fn select_access(
 			return Err(IrError::Stale("a source that reads another table or a value"));
 		}
 	}
-	if source.for_update {
-		return Ok(AccessChoice {
-			enforce: None,
-			refusal: Some(Refusal::Query {
-				message: crate::dbs::FOR_UPDATE_TARGETS_ERROR.to_string(),
-			}),
-			..finished(PhysOp::Vacant {
-				table: table.table.clone(),
-			})
-		});
-	}
-	if !table.defined && !source.may_be_defined {
+	if !source.for_update && !table.defined && !source.may_be_defined {
 		return Ok(AccessChoice {
 			enforce: None,
 			..finished(PhysOp::Vacant {
@@ -504,9 +498,9 @@ pub(crate) fn select_access(
 			point_lookup: Some(at),
 			..finished(PhysOp::RecordScan(Box::new(RecordScanAttrs {
 				table: table.table.clone(),
-				for_update: false,
-				lightweight: table.lightweight,
-				read: read_clauses(table, source.with.as_ref()),
+				for_update: source.for_update,
+				lightweight: table.lightweight && !source.for_update,
+				read: read_clauses(table, source.with.as_ref(), false),
 			})))
 		});
 	}
@@ -528,11 +522,63 @@ pub(crate) fn select_access(
 			point_lookup: Some(at),
 			..finished(PhysOp::RecordScan(Box::new(RecordScanAttrs {
 				table: table.table.clone(),
-				for_update: false,
+				for_update: source.for_update,
 				lightweight: false,
-				read: read_clauses(table, source.with.as_ref()),
+				read: read_clauses(table, source.with.as_ref(), false),
 			})))
 		});
+	}
+	// Parameterised SQL primary-key point lookups (`id = type::record(table, $1)` or null-guarded
+	// `IF ... THEN NULL ELSE type::record(table, $1)`) read the target record directly via
+	// `RecordScan` for both plain reads and `FOR UPDATE`, enabling cached compiled plans to hit
+	// 1-hop primary-key lookups without folding parameter values.
+	if cx.id_bounds
+		&& table.defined
+		&& !source.may_meet_change
+		&& !table.lightweight
+		&& table.key.is_none()
+		&& !cond.as_ref().is_some_and(has_knn_operator)
+		&& let Some(at) = predicate.conjuncts.iter().find_map(|(at, conjunct)| {
+			(if source.for_update {
+				dynamic_point_lookup_conjunct(conjunct, &table.table)
+			} else {
+				sql_dynamic_record_lookup_conjunct(conjunct, &table.table)
+			})
+			.then_some(*at)
+		}) {
+		return Ok(AccessChoice {
+			point_lookup: Some(at),
+			..finished(PhysOp::RecordScan(Box::new(RecordScanAttrs {
+				table: table.table.clone(),
+				for_update: source.for_update,
+				lightweight: false,
+				read: read_clauses(table, source.with.as_ref(), false),
+			})))
+		});
+	}
+	if source.for_update {
+		if table.version != ReadVersion::Current {
+			return Ok(AccessChoice {
+				enforce: None,
+				refusal: Some(Refusal::Query {
+					message: crate::dbs::FOR_UPDATE_VERSION_ERROR.to_string(),
+				}),
+				..finished(PhysOp::Vacant {
+					table: table.table.clone(),
+				})
+			});
+		}
+		if table.lightweight {
+			return Ok(AccessChoice {
+				enforce: None,
+				refusal: Some(Refusal::Query {
+					message: crate::dbs::FOR_UPDATE_TARGETS_ERROR.to_string(),
+				}),
+				..finished(PhysOp::Vacant {
+					table: table.table.clone(),
+				})
+			});
+		}
 	}
 	let index_operator =
 		cond.as_ref().is_some_and(|cond| expr_contains_matches(cond) || has_knn_operator(cond));
@@ -540,30 +586,21 @@ pub(crate) fn select_access(
 		return Ok(finished(table_scan(
 			table,
 			Direction::Forward,
-			read_clauses(table, source.with.as_ref()),
+			read_clauses(table, source.with.as_ref(), false),
 		)));
 	}
 	let offered = sort.and_then(|sort| sort.ordering.as_ref());
-	let limited = sort.is_some_and(|sort| sort.limited);
-	let limit = sort.and_then(|sort| sort.limit);
+	let paging = sort.cloned().unwrap_or_default();
 	let prefixes = table.restricted.prefixes();
 	let (ordering, order_withheld) = match offered {
 		Some(order) if prefixes.order_touches(order) => (None, true),
 		other => (other, false),
 	};
-	let read = read_clauses(table, source.with.as_ref());
+	let read = read_clauses(table, source.with.as_ref(), source.for_update);
 	// A read that meets a catalog change when it runs enforces definitions the answers do not
 	// hold, and a read of a table the catalog does not define may find one defined.
 	let id_bounds = cx.id_bounds && table.defined && !source.may_meet_change;
-	match decide_with_limit(
-		table,
-		source.with.as_ref(),
-		cond.as_ref(),
-		ordering,
-		limited,
-		limit,
-		cx,
-	)? {
+	match decide_with_limit(table, source.with.as_ref(), cond.as_ref(), ordering, &paging, cx)? {
 		Some((path, direction)) => {
 			// Only a scan the decision chose for want of an index may become a lookup: the scan an
 			// empty read keeps reads every row for the conjuncts before its `false`.
@@ -584,7 +621,7 @@ pub(crate) fn select_access(
 			if id_bounds
 				&& scanned && matches!(&choice.access, PhysOp::TableScan(scan) if scan.bounds.is_none())
 				&& let Some((lookup, key)) =
-					deferred_lookup(table, source.with.as_ref(), predicate, cx)?
+					deferred_lookup(table, source.with.as_ref(), source.for_update, predicate, cx)?
 			{
 				choice.access = lookup;
 				choice.key_operands = vec![key];
@@ -594,10 +631,55 @@ pub(crate) fn select_access(
 			{
 				attrs.probes = scan_probes(table, cond.as_ref(), cx.registry).map(Box::new);
 			}
+			// A full-text scan under a bounded sort an index orders by may read its hits in that
+			// index's order when it opens, where they are many.
+			if let PhysOp::FullTextScan(attrs) = &mut choice.access
+				&& source.with.is_none()
+				&& paging.limited
+				&& let Some((index, backward)) = order_alternative(table, ordering, &paging, cx)
+			{
+				attrs.order_index = Some(index);
+				attrs.order_backward = backward;
+			}
 			Ok(choice)
 		}
 		None => Ok(finished(table_scan(table, determine_scan_direction(ordering), read))),
 	}
+}
+
+/// A B-tree index of `table` whose whole range lists its records in the order `ordering` asks
+/// for, and whether it is read backward: the index the analysis offers to answer the ordering of a
+/// read with no condition. `None` at a `VERSION`, whose index entries are unstamped, for an
+/// ordering by a collated or numeric key, or where no index covers the ordering.
+fn order_alternative(
+	table: &TableAnswers,
+	ordering: Option<&LogicalOrdering>,
+	paging: &SortKeys,
+	cx: &DecisionCx<'_>,
+) -> Option<(IndexRef, bool)> {
+	if table.version != ReadVersion::Current {
+		return None;
+	}
+	let ordering = ordering?;
+	let LogicalOrdering::Order(keys) = ordering else {
+		return None;
+	};
+	let first = keys.first()?;
+	if first.collate || first.numeric {
+		return None;
+	}
+	let candidates = table
+		.columns
+		.as_ref()?
+		.analyzer(None, cx.registry)
+		.with_limit(paging.limit)
+		.analyze(None, Some(ordering));
+	let whole = BTreeAccess::Range {
+		range: crate::exec::index::access_path::OperandRange::unbounded(),
+	};
+	let candidate =
+		candidates.into_iter().find(|c| c.covers_order && !c.empty && c.access == whole)?;
+	Some((index_ref(&candidate.index_ref), !first.direction))
 }
 
 /// The selectivity probes of a table scan of `table` under the predicate `cond`
@@ -642,22 +724,24 @@ fn scan_probes(
 /// It is chosen only where the decision chose a table scan of a table whose rows it may read by
 /// key: one that declares no key structure and is no lightweight relation, read at the current
 /// version. A `WITH` hint is the allow-list it is for every other read: `WITH NOINDEX` keeps the
-/// scan, and `WITH INDEX` admits only the indexes it names. Under a table permission no parameter
-/// keys a lookup, since the lookup would evaluate it in the caller's frame, not the definer's.
+/// scan, and `WITH INDEX` admits only the indexes it names. A table permission does not prevent
+/// it, but no conjunct of the permission keys one: that is evaluated in the permission's frame,
+/// not the statement's. The permission is judged on every row the lookup yields.
 fn deferred_lookup(
 	table: &TableAnswers,
 	with: Option<&With>,
+	for_update: bool,
 	predicate: &Reconstructed,
 	cx: &DecisionCx<'_>,
 ) -> Result<Option<(PhysOp, LogicalExpr)>, IrError> {
-	if table.key.is_some()
-		|| table.lightweight
-		|| table.version != ReadVersion::Current
-		|| table.permissioned
-	{
+	if table.key.is_some() || table.lightweight || table.version != ReadVersion::Current {
 		return Ok(None);
 	}
-	for (_, conjunct) in &predicate.conjuncts {
+	for (at, conjunct) in &predicate.conjuncts {
+		// A conjunct of a table permission is evaluated in the permission's frame.
+		if predicate.permission.contains(at) {
+			continue;
+		}
 		let LogicalExpr::Binary {
 			left,
 			op: BinaryOperator::Equal | BinaryOperator::ExactEqual,
@@ -697,13 +781,16 @@ fn deferred_lookup(
 		let [column] = index.cols.as_slice() else {
 			continue;
 		};
+		if index.is_partial() || index.has_key_exprs() {
+			continue;
+		}
 		if !matches!(column.0.as_slice(), [Part::Field(name)] if name == field) {
 			continue;
 		}
 		let lookup = PhysOp::IndexLookup(Box::new(IndexLookupAttrs {
 			table: table.table.clone(),
-			read: read_clauses(table, with),
-			index: index_ref(&index),
+			read: read_clauses(table, with, for_update),
+			index: Some(index_ref(&index)),
 			field: field.clone(),
 			key: LookupKeyShape::Operand,
 		}));
@@ -834,6 +921,232 @@ fn projected_field(expr: &LogicalExpr, registry: &FunctionRegistry) -> Option<Lo
 		.filter(LogicalExpr::is_path)
 }
 
+/// Like [`dynamic_point_lookup_conjunct`], restricted to explicit `type::record(table, ...)`
+/// constructors (or null-guarded `IF` wrappers around one) so plain SurrealQL `id = $param` keeps
+/// its exact error/type semantics while SQL parameterised PK lookups hit 1-hop `RecordScan`.
+fn sql_dynamic_record_lookup_conjunct(conjunct: &LogicalExpr, table: &TableName) -> bool {
+	let LogicalExpr::Binary {
+		left,
+		op: BinaryOperator::Equal | BinaryOperator::ExactEqual,
+		right,
+	} = conjunct
+	else {
+		return false;
+	};
+	let target = if idiom_is_id(left) {
+		right
+	} else if idiom_is_id(right) {
+		left
+	} else {
+		return false;
+	};
+	is_explicit_type_record_target(target, table) && expr_reads_no_row(target)
+}
+
+fn is_explicit_type_record_target(expr: &LogicalExpr, table: &TableName) -> bool {
+	if let LogicalExpr::Call(call) = expr {
+		return matches!(&call.receiver, Function::Normal(name) if name == "type::record")
+			&& matches!(
+				call.args.first(),
+				Some(LogicalExpr::Literal(LogicalLiteral::String(t)))
+					if t.as_str() == table.as_str()
+			);
+	}
+	if let LogicalExpr::If(if_expr) = expr {
+		let mut has_target = false;
+		for (_, branch) in &if_expr.branches {
+			if matches!(branch, LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None)) {
+				continue;
+			}
+			if !is_explicit_type_record_target(branch, table) {
+				return false;
+			}
+			has_target = true;
+		}
+		if let Some(otherwise) = &if_expr.otherwise
+			&& !matches!(
+				otherwise,
+				LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None)
+			) {
+			if !is_explicit_type_record_target(otherwise, table) {
+				return false;
+			}
+			has_target = true;
+		}
+		return has_target;
+	}
+	false
+}
+
+/// Whether `conjunct` is a row-independent `id = <record-expr>` or `id INSIDE [<record-expr>, ...]`
+/// comparison targeting `table` (for example the `IF ... THEN NULL ELSE type::record(table, $1)`
+/// expression SQL lowers parameterised `WHERE id = $1` to).
+fn dynamic_point_lookup_conjunct(conjunct: &LogicalExpr, table: &TableName) -> bool {
+	let LogicalExpr::Binary {
+		left,
+		op,
+		right,
+	} = conjunct
+	else {
+		return false;
+	};
+	if matches!(op, BinaryOperator::Equal | BinaryOperator::ExactEqual) {
+		if idiom_is_id(left) {
+			is_dynamic_record_target(right, table) && expr_reads_no_row(right)
+		} else if idiom_is_id(right) {
+			is_dynamic_record_target(left, table) && expr_reads_no_row(left)
+		} else {
+			false
+		}
+	} else if matches!(op, BinaryOperator::Inside) && idiom_is_id(left) {
+		is_dynamic_record_list(right, table)
+	} else if matches!(op, BinaryOperator::Contain) && idiom_is_id(right) {
+		is_dynamic_record_list(left, table)
+	} else {
+		false
+	}
+}
+
+fn is_dynamic_record_list(expr: &LogicalExpr, table: &TableName) -> bool {
+	let (LogicalExpr::Array(items) | LogicalExpr::Set(items)) = expr else {
+		return false;
+	};
+	items.iter().all(|item| {
+		(matches!(item, LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None))
+			|| is_dynamic_record_target(item, table))
+			&& expr_reads_no_row(item)
+	})
+}
+
+fn is_dynamic_record_target(expr: &LogicalExpr, table: &TableName) -> bool {
+	if let LogicalExpr::RecordId(rid) = expr {
+		return rid.table == *table && !matches!(rid.key, LogicalRecordIdKey::Range(_));
+	}
+	if matches!(expr, LogicalExpr::Param(_)) {
+		return true;
+	}
+	if let LogicalExpr::Call(call) = expr {
+		return matches!(&call.receiver, Function::Normal(name) if name == "type::record")
+			&& matches!(
+				call.args.first(),
+				Some(LogicalExpr::Literal(LogicalLiteral::String(t)))
+					if t.as_str() == table.as_str()
+			);
+	}
+	if let LogicalExpr::If(if_expr) = expr {
+		let mut has_target = false;
+		for (_, branch) in &if_expr.branches {
+			if matches!(branch, LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None)) {
+				continue;
+			}
+			if !is_dynamic_record_target(branch, table) {
+				return false;
+			}
+			has_target = true;
+		}
+		if let Some(otherwise) = &if_expr.otherwise
+			&& !matches!(
+				otherwise,
+				LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None)
+			) {
+			if !is_dynamic_record_target(otherwise, table) {
+				return false;
+			}
+			has_target = true;
+		}
+		return has_target;
+	}
+	false
+}
+
+fn expr_reads_no_row(expr: &LogicalExpr) -> bool {
+	match expr {
+		LogicalExpr::Literal(_) | LogicalExpr::Param(_) | LogicalExpr::Constant(_) => true,
+		LogicalExpr::RecordId(rid) => match &rid.key {
+			LogicalRecordIdKey::Array(items) => items.iter().all(expr_reads_no_row),
+			LogicalRecordIdKey::Object(entries) => {
+				entries.iter().all(|(_, item)| expr_reads_no_row(item))
+			}
+			LogicalRecordIdKey::Number(_)
+			| LogicalRecordIdKey::String(_)
+			| LogicalRecordIdKey::Uuid(_)
+			| LogicalRecordIdKey::Generate(_)
+			| LogicalRecordIdKey::Range(_) => true,
+		},
+		LogicalExpr::Array(items) | LogicalExpr::Set(items) => items.iter().all(expr_reads_no_row),
+		LogicalExpr::Object(entries) => entries.iter().all(|(_, item)| expr_reads_no_row(item)),
+		LogicalExpr::Prefix {
+			expr,
+			..
+		}
+		| LogicalExpr::Postfix {
+			expr,
+			..
+		} => expr_reads_no_row(expr),
+		LogicalExpr::Binary {
+			left,
+			right,
+			..
+		} => expr_reads_no_row(left) && expr_reads_no_row(right),
+		LogicalExpr::Call(call) => call.args.iter().all(expr_reads_no_row),
+		LogicalExpr::If(if_expr) => {
+			if_expr
+				.branches
+				.iter()
+				.all(|(cond, body)| expr_reads_no_row(cond) && expr_reads_no_row(body))
+				&& if_expr.otherwise.as_ref().is_none_or(expr_reads_no_row)
+		}
+		LogicalExpr::Table(_)
+		| LogicalExpr::Mock(_)
+		| LogicalExpr::Field(_)
+		| LogicalExpr::Doc
+		| LogicalExpr::Current
+		| LogicalExpr::Access {
+			..
+		}
+		| LogicalExpr::Index {
+			..
+		}
+		| LogicalExpr::First(_)
+		| LogicalExpr::Last(_)
+		| LogicalExpr::Each(_)
+		| LogicalExpr::Flatten {
+			..
+		}
+		| LogicalExpr::Filter {
+			..
+		}
+		| LogicalExpr::Method {
+			..
+		}
+		| LogicalExpr::Destructure {
+			..
+		}
+		| LogicalExpr::Optional {
+			..
+		}
+		| LogicalExpr::Lookup {
+			..
+		}
+		| LogicalExpr::Recurse(_)
+		| LogicalExpr::RepeatRecurse(_)
+		| LogicalExpr::Broadcast {
+			..
+		}
+		| LogicalExpr::SetField {
+			..
+		}
+		| LogicalExpr::Invoke {
+			..
+		}
+		| LogicalExpr::Closure(_)
+		| LogicalExpr::Throw(_)
+		| LogicalExpr::Break
+		| LogicalExpr::Continue
+		| LogicalExpr::Subquery(_) => false,
+	}
+}
+
 /// Whether the key of the record id `record` is fixed for the statement: a scalar key, or a
 /// composite key whose every element is a literal or a parameter.
 fn key_is_fixed(record: &LogicalExpr) -> bool {
@@ -854,10 +1167,11 @@ fn key_is_fixed(record: &LogicalExpr) -> bool {
 }
 
 /// What a read of `table` under `with` keeps of its source.
-fn read_clauses(table: &TableAnswers, with: Option<&With>) -> ReadClauses {
+fn read_clauses(table: &TableAnswers, with: Option<&With>, for_update: bool) -> ReadClauses {
 	ReadClauses {
 		schema: table.schema.clone(),
 		with: with.cloned(),
+		for_update,
 	}
 }
 
@@ -894,7 +1208,11 @@ pub(crate) fn decide(
 	limited: bool,
 	cx: &DecisionCx<'_>,
 ) -> Result<Option<(AccessPath, Direction)>, IrError> {
-	decide_with_limit(table, with, cond, order, limited, None, cx)
+	let paging = SortKeys {
+		limited,
+		..SortKeys::default()
+	};
+	decide_with_limit(table, with, cond, order, &paging, cx)
 }
 
 fn decide_with_limit(
@@ -902,8 +1220,7 @@ fn decide_with_limit(
 	with: Option<&With>,
 	cond: Option<&LogicalExpr>,
 	order: Option<&LogicalOrdering>,
-	limited: bool,
-	limit: Option<u32>,
+	paging: &SortKeys,
 	cx: &DecisionCx<'_>,
 ) -> Result<Option<(AccessPath, Direction)>, IrError> {
 	let prefixes = table.restricted.prefixes();
@@ -913,12 +1230,14 @@ fn decide_with_limit(
 		key: table.key.clone(),
 		columns: table.columns.clone(),
 		knn_vectors: cx.knn_vectors,
+		geo_centers: cx.geo_centers,
 		allows_clock: table.allows_clock,
 		reads_versioned: table.version != ReadVersion::Current,
 		permissioned: table.permissioned,
-		limit,
+		limit: paging.limit,
+		unstated_sort: paging.unstated_sort,
 	};
-	decide_access(&inputs, cond, order, with, limited, cx.registry).map_err(|_| {
+	decide_access(&inputs, cond, order, with, paging.limited, cx.registry).map_err(|_| {
 		IrError::Invariant {
 			what: "access::decide: the access-path decision failed",
 		}
@@ -1141,8 +1460,9 @@ fn map_decision(
 			} else {
 				None
 			};
-			let stated = (!crate::exec::index::derived_columns::range_is_widened(&index, &access))
-				.then(|| index.cols.clone());
+			let stated = (!crate::exec::index::derived_columns::range_is_widened(&index, &access)
+				&& !access.has_param())
+			.then(|| index.cols.clone());
 			choice.access = PhysOp::IndexScan(Box::new(IndexScanAttrs {
 				table: table.table.clone(),
 				index: index_ref(&index),
@@ -1153,6 +1473,7 @@ fn map_decision(
 				stated,
 				rechecked: false,
 				decode: None,
+				prefilter: None,
 				read,
 			}));
 		}
@@ -1198,6 +1519,7 @@ fn map_decision(
 				decode: None,
 				fallback: choice.fallback.is_some(),
 				read,
+				topk: None,
 			}));
 		}
 		AccessPath::FullTextSearch {
@@ -1214,6 +1536,11 @@ fn map_decision(
 				decode: None,
 				read,
 				topk: None,
+				ids_only: false,
+				reaches_sort: false,
+				order_index: None,
+				order_backward: false,
+				order_key: None,
 			}));
 		}
 		AccessPath::KnnSearch {
@@ -1720,7 +2047,7 @@ fn plan_source_choice(ir: &Ir, op: OpId, cx: &PhysCx<'_>) -> Result<Option<Plann
 	let stages = data.results.first().and_then(|rows| knn::stages_over(ir, *rows));
 	let refusal = match stages.as_ref() {
 		Some(stages) => knn::placement_refusal(ir, cx, stages)?,
-		None => None,
+		None => knn::write_placement_refusal(ir, cx, op)?,
 	};
 	if refusal.is_some() {
 		return Ok(Some(planned(AccessChoice {
@@ -1731,6 +2058,26 @@ fn plan_source_choice(ir: &Ir, op: OpId, cx: &PhysCx<'_>) -> Result<Option<Plann
 			point_lookup: None,
 			knn: None,
 			refusal,
+			key_operands: Vec::new(),
+		})));
+	}
+	// A locked read of a record source locks the one record it names: a key range there, written
+	// or folded from a parameter, is refused as the surface check refuses a written one, so the
+	// run reads a key range under a lock only as the key of a point lookup, which names no row.
+	if attrs.for_update
+		&& matches!(attrs.source_ref, SourceRefShape::RecordId)
+		&& data.operands.first().is_some_and(|operand| names_key_range(ir, *operand))
+	{
+		return Ok(Some(planned(AccessChoice {
+			access: PhysOp::Union,
+			fallback: None,
+			enforce: None,
+			residual: Vec::new(),
+			point_lookup: None,
+			knn: None,
+			refusal: Some(Refusal::Query {
+				message: crate::dbs::FOR_UPDATE_TARGETS_ERROR.to_string(),
+			}),
 			key_operands: Vec::new(),
 		})));
 	}
@@ -1841,11 +2188,12 @@ fn plan_source_choice(ir: &Ir, op: OpId, cx: &PhysCx<'_>) -> Result<Option<Plann
 	// An approximate `KNN` operator over a field no vector index serves is refused, where the plan
 	// holds the definitions the read will meet: for a current read every index the table defines,
 	// a concurrent build still running included, and for a versioned one those it had at the
-	// stamp. `WITH NOINDEX` keeps its contract.
+	// stamp. A statement that writes records without changing the catalog defines no index, even
+	// when a write implicitly creates a schemaless table. `WITH NOINDEX` keeps its contract.
 	let unindexed = match (&stages, answers.version) {
 		(Some(stages), version)
 			if known
-				&& !attrs.may_be_defined
+				&& !attrs.catalog_may_change
 				&& !attrs.may_meet_change
 				&& !matches!(attrs.with, Some(With::NoIndex))
 				&& matches!(attrs.source_ref, SourceRefShape::Table(_)) =>
@@ -1865,6 +2213,9 @@ fn plan_source_choice(ir: &Ir, op: OpId, cx: &PhysCx<'_>) -> Result<Option<Plann
 						return Err(IrError::LateBind {
 							what: "access::convert_source: the defined indexes of a table",
 						});
+					}
+					CatalogAnswer::Absent if attrs.may_be_defined => {
+						knn::unindexed_refusal(ir, cx.effects.registry, stages, &[], &exact)?
 					}
 					CatalogAnswer::Absent => None,
 				},
@@ -1918,9 +2269,11 @@ fn plan_source_choice(ir: &Ir, op: OpId, cx: &PhysCx<'_>) -> Result<Option<Plann
 		let predicate = folded.as_ref().unwrap_or(&offer.predicate);
 		let cond = predicate.condition();
 		let knn_vectors = knn_vectors_of(cx, data, &answers, cond.as_ref(), offer.sort.as_ref())?;
+		let geo_centers = geo_centers_of(cx, data, &answers, offer.sort.as_ref())?;
 		let decision = DecisionCx {
 			registry: cx.effects.registry,
 			knn_vectors: &knn_vectors,
+			geo_centers: &geo_centers,
 			id_bounds: !offer.write_subjects && !offer.in_write,
 		};
 		let choice = select_access(attrs, &answers, predicate, offer.sort.as_ref(), &decision)?;
@@ -1928,8 +2281,8 @@ fn plan_source_choice(ir: &Ir, op: OpId, cx: &PhysCx<'_>) -> Result<Option<Plann
 	};
 	// A member of a union of sources whose predicate holds a `KNN` operator is searched when the
 	// predicate over the union's rows gives it a `KNN` scan. The subjects of a write are read by
-	// the access path the write's `WHERE` chooses, as a read under it would be; a write's `KNN`
-	// scan must know its query vector. A `WHERE` that reads no row empties the subjects of a write
+	// the access path the write's `WHERE` chooses, as a read under it would be. A `WHERE` that
+	// reads no row empties the subjects of a write
 	// over a table whose definitions the plan holds. Over any other table the write's subjects stay
 	// the table's: the write still meets the table it names, which raises where it is not defined
 	// and answers for the definitions it finds where a catalog change precedes it. Any other is
@@ -1957,8 +2310,8 @@ fn plan_source_choice(ir: &Ir, op: OpId, cx: &PhysCx<'_>) -> Result<Option<Plann
 		holds_definitions && write_settled_false(predicate, cx.effects.registry)
 	};
 	let searched = |(offer, choice): &(Offer, AccessChoice)| {
-		if let PhysOp::KnnScan(attrs) = &choice.access {
-			!offer.in_write || !attrs.vector.is_empty()
+		if matches!(choice.access, PhysOp::KnnScan(_)) {
+			true
 		} else {
 			offer.in_write && (!matches!(choice.access, PhysOp::Union) || emptied(&offer.predicate))
 		}
@@ -1968,14 +2321,19 @@ fn plan_source_choice(ir: &Ir, op: OpId, cx: &PhysCx<'_>) -> Result<Option<Plann
 		Some(_) | None => decide(united_offer(ir, op, write || ranks)?)?,
 	};
 	// A search judges the source's rows, and a conjunct past a resolver layer reads the rows the
-	// layer resolves: it stays in the filter above the layer and out of the search's regions.
-	if !offer.past_layers.is_empty()
+	// layer resolves: it stays in the filter above the layer and out of the search's regions. A
+	// permission conjunct offered for the allow-list stays in its permission frame and out of the
+	// statement's `WHERE` regions on the search.
+	let in_permission = |at: &usize| {
+		offer.filters.iter().any(|part| part.permission && part.positions.contains(at))
+	};
+	if (!offer.past_layers.is_empty() || offer.filters.iter().any(|part| part.permission))
 		&& let Some(knn) = choice.knn.as_mut()
 	{
 		for positions in
 			[&mut knn.residual, &mut knn.matches_condition, &mut knn.prefilter_residual]
 		{
-			positions.retain(|at| !offer.past_layers.contains(at));
+			positions.retain(|at| !offer.past_layers.contains(at) && !in_permission(at));
 		}
 		if let PhysOp::KnnScan(attrs) = &mut choice.access
 			&& let Some(filter) = attrs.filter.as_mut()
@@ -2051,7 +2409,10 @@ fn plan_source_choice(ir: &Ir, op: OpId, cx: &PhysCx<'_>) -> Result<Option<Plann
 		.collect::<Result<Vec<_>, _>>()?;
 	let run_time = matches!(&choice.access, PhysOp::KnnScan(attrs) if attrs.vector.is_empty());
 	let knn_vector = if run_time {
-		let found = stages.as_ref().and_then(|stages| knn::run_time_vector(ir, stages));
+		let found = stages
+			.as_ref()
+			.and_then(|stages| knn::run_time_vector(ir, stages))
+			.or_else(|| offer.in_write.then(|| knn::offer_run_time_vector(ir, &offer)).flatten());
 		let Some((region, value)) = found else {
 			return Err(IrError::NotYet {
 				what: "access::convert_source: a KNN scan whose run-time vector no stage holds",
@@ -2156,6 +2517,17 @@ pub(crate) fn source_key(
 	};
 	let version = read_version(ir, data, catalog, physical)?;
 	Ok(Some((table, attrs.with.clone(), version)))
+}
+
+/// Whether `value` is a record id whose key is a range, written or folded to a constant.
+fn names_key_range(ir: &Ir, value: ValueId) -> bool {
+	if let Some(ExprOp::RecordId(attrs)) = producer_kind(ir, value) {
+		return matches!(attrs.key_shape, KeyShape::Range(_));
+	}
+	if let Some(ExprOp::Literal(literal)) = producer_kind(ir, value) {
+		return matches!(literal.as_ref(), Value::RecordId(rid) if rid.key.is_range());
+	}
+	false
 }
 
 /// The expression op that defines `value`, when one does.
@@ -2326,6 +2698,71 @@ fn knn_vectors_of(
 	Ok(vectors)
 }
 
+/// The points the parameters of an `ORDER BY geo::distance(a, b)` key hold at plan time, read only
+/// when the table has a `SPATIAL` index. A parameter that holds a point geometry, or a GeoJSON
+/// object that is one, is that point; any other value, and one known only when the statement
+/// runs, is absent, so the key is answered by the sort.
+fn geo_centers_of(
+	cx: &PhysCx<'_>,
+	data: &OpData,
+	answers: &TableAnswers,
+	sort: Option<&SortKeys>,
+) -> Result<GeoDistanceCenters, IrError> {
+	let mut centers = GeoDistanceCenters::new();
+	let Some(columns) = &answers.columns else {
+		return Ok(centers);
+	};
+	if !columns.indexes.iter().any(|ix| matches!(ix.index, Index::Spatial)) {
+		return Ok(centers);
+	}
+	let Some(LogicalOrdering::Order(keys)) = sort.and_then(|s| s.ordering.as_ref()) else {
+		return Ok(centers);
+	};
+	let [key] = keys.as_slice() else {
+		return Ok(centers);
+	};
+	let LogicalExpr::Call(call) = &key.value else {
+		return Ok(centers);
+	};
+	if !matches!(&call.receiver, Function::Normal(name) if name.eq_ignore_ascii_case("geo::distance"))
+	{
+		return Ok(centers);
+	}
+	for arg in &call.args {
+		let LogicalExpr::Param(param) = arg else {
+			continue;
+		};
+		let name = param.as_str();
+		if centers.contains_key(name) {
+			continue;
+		}
+		match cx.effects.catalog.free_value_exact(name, data.frame, FoldConsumer::IndexChoice) {
+			ExactAnswer::Value(value) => {
+				let point = if let Value::Geometry(crate::val::Geometry::Point(point)) = &value {
+					Some(*point)
+				} else if let Value::Object(object) = &value
+					&& let Some(crate::val::Geometry::Point(point)) =
+						crate::val::Geometry::try_from_object(object)
+				{
+					Some(point)
+				} else {
+					None
+				};
+				if let Some(point) = point {
+					centers.insert(name.to_owned(), (point.x(), point.y()));
+				}
+			}
+			ExactAnswer::NotLoaded => {
+				return Err(IrError::NotLoaded {
+					what: "access::convert_source: a stored parameter a geo::distance order reads",
+				});
+			}
+			ExactAnswer::RunTime => {}
+		}
+	}
+	Ok(centers)
+}
+
 /// The value of the deferred key-range bound `bound`, with the region of the filter that computes
 /// it.
 ///
@@ -2419,26 +2856,49 @@ fn point_key(
 		.ok_or_else(not_a_point)?;
 	let Some((
 		ExprOp::Binary {
-			op: BinaryOperator::Equal | BinaryOperator::ExactEqual,
+			op,
 		},
 		data,
 	)) = expr_def(ir, leaf)
 	else {
 		return Err(not_a_point());
 	};
-	let names_record = |value: &ValueId| {
-		let Some((kind, _)) = expr_def(ir, *value) else {
-			return false;
+	let value = if matches!(op, BinaryOperator::Equal | BinaryOperator::ExactEqual) {
+		let names_record = |value: &ValueId| {
+			let Some((kind, _)) = expr_def(ir, *value) else {
+				return false;
+			};
+			if let ExprOp::RecordId(attrs) = kind {
+				return attrs.table == *table;
+			}
+			if let ExprOp::Literal(literal) = kind {
+				return matches!(&**literal, Value::RecordId(record) if record.table == *table);
+			}
+			false
 		};
-		if let ExprOp::RecordId(attrs) = kind {
-			return attrs.table == *table;
-		}
-		if let ExprOp::Literal(literal) = kind {
-			return matches!(&**literal, Value::RecordId(record) if record.table == *table);
-		}
-		false
+		let is_id_field = |value: &ValueId| {
+			matches!(
+				expr_def(ir, *value),
+				Some((ExprOp::Field { name }, _)) if name.as_str() == "id"
+			)
+		};
+		data.operands
+			.iter()
+			.copied()
+			.find(names_record)
+			.or_else(|| match data.operands.as_slice() {
+				[left, right] if is_id_field(left) => Some(*right),
+				[left, right] if is_id_field(right) => Some(*left),
+				_ => None,
+			})
+			.ok_or_else(not_a_point)?
+	} else if matches!(op, BinaryOperator::Inside) {
+		*data.operands.get(1).ok_or_else(not_a_point)?
+	} else if matches!(op, BinaryOperator::Contain) {
+		*data.operands.first().ok_or_else(not_a_point)?
+	} else {
+		return Err(not_a_point());
 	};
-	let value = data.operands.iter().copied().find(names_record).ok_or_else(not_a_point)?;
 	if reads_region_args(ir, region, value) {
 		return Err(not_a_point());
 	}
@@ -2768,8 +3228,10 @@ fn give_knn_conditions(
 		let (operands, frame, snapshot, loc) =
 			(held.operands.clone(), held.frame, held.snapshot, held.loc.clone());
 		let rows = *operands.first().ok_or(IrError::Stale("filter input"))?;
+		let dropped = knn::knn_operands_in(rw.ir(), part.region);
 		if local.is_empty() {
 			rw.replace_op(part.op, &[rows])?;
+			knn::erase_dead_expr_cones(rw, &dropped)?;
 			continue;
 		}
 		let ty = held
@@ -2792,6 +3254,7 @@ fn give_knn_conditions(
 		conjunct_region(rw, narrowed, part.op, part.region, local)?;
 		let produced = first_result(rw.ir(), narrowed)?;
 		rw.replace_op(part.op, &[produced])?;
+		knn::erase_dead_expr_cones(rw, &dropped)?;
 	}
 	Ok(())
 }
@@ -3046,9 +3509,12 @@ impl DecisionCx<'static> {
 			std::sync::LazyLock::new(FunctionRegistry::with_builtins);
 		static NO_VECTORS: std::sync::LazyLock<KnnQueryVectors> =
 			std::sync::LazyLock::new(KnnQueryVectors::new);
+		static NO_CENTERS: std::sync::LazyLock<GeoDistanceCenters> =
+			std::sync::LazyLock::new(GeoDistanceCenters::new);
 		Self {
 			registry: &REGISTRY,
 			knn_vectors: &NO_VECTORS,
+			geo_centers: &NO_CENTERS,
 			id_bounds: true,
 		}
 	}
@@ -3083,6 +3549,8 @@ mod tests {
 			prepare_remove: false,
 			format_version: 1,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -3126,6 +3594,7 @@ mod tests {
 			with: None,
 			for_update: false,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		}
@@ -3179,6 +3648,7 @@ mod tests {
 			ordering: Some(ordering),
 			limited: false,
 			limit: None,
+			unstated_sort: false,
 		});
 		select_access(&source, table, &predicate, sort.as_ref(), &decision())
 	}
@@ -3230,6 +3700,7 @@ mod tests {
 			with: None,
 			for_update: false,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		};
@@ -3250,6 +3721,7 @@ mod tests {
 			with: None,
 			for_update: true,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		};
@@ -3369,6 +3841,7 @@ mod tests {
 		let predicate = Reconstructed {
 			conjuncts: vec![(0, bound)],
 			withheld: Vec::new(),
+			permission: Vec::new(),
 			operands: vec![ValueId::default()],
 		};
 		let choice = select_access(&table_source(), &table, &predicate, None, &decision())
@@ -3404,8 +3877,6 @@ mod tests {
 		for snippet in [
 			// No index over the field alone.
 			"WHERE y = $p",
-			// Not an equality.
-			"WHERE x > $p",
 			// A name bound per row.
 			"WHERE x = $this",
 			"WHERE x = $parent",
@@ -3418,6 +3889,17 @@ mod tests {
 			assert_eq!(tag(&choice), PhysTag::TableScan, "{snippet}");
 			assert!(choice.key_operands.is_empty(), "{snippet}");
 		}
+		// On a schemaless column that may hold arrays, an open-ended range (`x > $p`) reaches the
+		// array band and stays on TableScan; bounded ranges and compound prefix+ranges use a
+		// dynamic IndexScan.
+		let choice = chosen(&table, "WHERE x > $p").expect("a choice");
+		assert_eq!(tag(&choice), PhysTag::TableScan, "schemaless open range stays TableScan");
+		let choice = chosen(&table, "WHERE x >= $lo AND x <= $hi").expect("a choice");
+		assert_eq!(tag(&choice), PhysTag::IndexScan, "bounded range uses dynamic IndexScan");
+		assert!(choice.key_operands.is_empty());
+		// A compound prefix + range against query parameters uses a dynamic compound IndexScan.
+		let choice = chosen(&table, "WHERE y = $p AND z >= $lo AND z <= $hi").expect("a choice");
+		assert_eq!(tag(&choice), PhysTag::IndexScan, "compound range uses dynamic IndexScan");
 		let choice = chosen(&table, "WITH INDEX ix WHERE x = $p").expect("a choice");
 		assert_eq!(tag(&choice), PhysTag::IndexLookup, "the hint admits the index");
 	}
@@ -3462,12 +3944,12 @@ mod tests {
 	}
 
 	#[test]
-	fn a_parameter_keys_no_lookup_under_a_table_permission() {
+	fn a_parameter_keys_a_lookup_under_a_table_permission() {
 		let mut table = answers(vec![idx(1, "ix", &["x"])]);
 		table.permissioned = true;
 		let choice = chosen(&table, "WHERE x = $p").expect("a choice");
-		assert_eq!(tag(&choice), PhysTag::TableScan);
-		assert!(choice.key_operands.is_empty());
+		assert_eq!(tag(&choice), PhysTag::IndexLookup);
+		assert_eq!(choice.key_operands.len(), 1);
 	}
 
 	#[test]
@@ -3566,6 +4048,7 @@ mod tests {
 			extend_candidates: false,
 			keep_pruned_connections: false,
 			use_hashed_vector: false,
+			quantizer: Default::default(),
 		});
 		let mut by_tag = idx(1, "ix_tag", &["tag"]);
 		by_tag.format_version = BTREE_ENTRY_DOC_IDS_FORMAT_VERSION;
@@ -3795,6 +4278,7 @@ mod tests {
 		let predicate = Reconstructed {
 			conjuncts: vec![(0, operand)],
 			withheld: Vec::new(),
+			permission: Vec::new(),
 			operands: vec![ValueId::default()],
 		};
 		let choice = select_access(&table_source(), &table, &predicate, None, &decision())
@@ -3836,6 +4320,36 @@ mod tests {
 		let table = refreshed(table);
 		let choice = chosen(&table, "WHERE x = 1").expect("a choice");
 		assert_eq!(tag(&choice), PhysTag::TableScan);
+	}
+
+	#[test]
+	fn a_conjunct_of_a_permission_keys_no_lookup() {
+		let mut table = answers(vec![idx(1, "ix", &["x"])]);
+		table.permissioned = true;
+		let (cond, _, _) = parts("WHERE x = $p");
+		let predicate = Reconstructed {
+			conjuncts: vec![(0, cond.expect("a condition"))],
+			permission: vec![0],
+			..Reconstructed::default()
+		};
+		let choice = select_access(&table_source(), &table, &predicate, None, &decision())
+			.expect("a choice");
+		assert_eq!(tag(&choice), PhysTag::TableScan);
+		assert!(choice.key_operands.is_empty());
+	}
+
+	#[test]
+	fn a_parameter_keys_no_lookup_over_a_restricted_field() {
+		let mut table = answers(vec![idx(1, "ix", &["x"])]);
+		table.permissioned = true;
+		table.restricted = RestrictedSelect::Fields(vec![
+			crate::expr::logical::FieldPath::from_idiom(&Idiom::from_str("x").expect("idiom"))
+				.expect("a field path"),
+		]);
+		let table = refreshed(table);
+		let choice = chosen(&table, "WHERE x = $p").expect("a choice");
+		assert_eq!(tag(&choice), PhysTag::TableScan);
+		assert!(choice.key_operands.is_empty());
 	}
 
 	#[test]
@@ -3950,16 +4464,63 @@ mod tests {
 	}
 
 	#[test]
-	fn a_locked_read_of_a_whole_table_is_the_refusal_the_planner_raises() {
+	fn a_locked_read_of_a_whole_table_is_a_for_update_scan() {
 		let table = answers(Vec::new());
 		let mut source = table_source();
 		source.for_update = true;
 		let choice = select_access(&source, &table, &Reconstructed::default(), None, &decision())
-			.expect("a refusal is an answer");
+			.expect("a choice");
+		assert!(choice.refusal.is_none(), "{:?}", choice.refusal);
+		assert!(
+			matches!(&choice.access, PhysOp::TableScan(attrs) if attrs.read.for_update),
+			"{:?}",
+			choice.access
+		);
+
+		let mut lightweight = answers(Vec::new());
+		lightweight.lightweight = true;
+		let refusal =
+			select_access(&source, &lightweight, &Reconstructed::default(), None, &decision())
+				.expect("a refusal is an answer");
 		assert!(matches!(
-			choice.refusal,
+			refusal.refusal,
 			Some(Refusal::Query { ref message }) if message == crate::dbs::FOR_UPDATE_TARGETS_ERROR
 		));
+
+		let mut versioned = answers(Vec::new());
+		versioned.version = ReadVersion::Stamped(42);
+		let refusal =
+			select_access(&source, &versioned, &Reconstructed::default(), None, &decision())
+				.expect("a refusal is an answer");
+		assert!(matches!(
+			refusal.refusal,
+			Some(Refusal::Query { ref message }) if message == crate::dbs::FOR_UPDATE_VERSION_ERROR
+		));
+	}
+
+	#[test]
+	fn a_locked_read_with_a_primary_key_lookup_is_a_locked_record_scan() {
+		let table = answers(Vec::new());
+		let mut source = table_source();
+		source.for_update = true;
+		for snippet in [
+			"WHERE id = t:1",
+			"WHERE id IN [t:1, t:2]",
+			"WHERE id = type::record('t', $k)",
+			"WHERE id = (IF $k = '' THEN NULL ELSE type::record('t', $k) END)",
+		] {
+			let (cond, _, _) = parts(snippet);
+			let predicate = cond.as_ref().map(Reconstructed::of_condition).unwrap_or_default();
+			let choice =
+				select_access(&source, &table, &predicate, None, &decision()).expect("a choice");
+			assert!(choice.refusal.is_none(), "{snippet}: {:?}", choice.refusal);
+			assert_eq!(choice.point_lookup, Some(0), "{snippet}");
+			assert!(
+				matches!(&choice.access, PhysOp::RecordScan(attrs) if attrs.for_update),
+				"{snippet}: {:?}",
+				choice.access
+			);
+		}
 	}
 
 	#[test]
@@ -3971,6 +4532,7 @@ mod tests {
 				with: None,
 				for_update: false,
 				may_be_defined: false,
+				catalog_may_change: false,
 				may_meet_change: false,
 				resolved: false,
 			};
@@ -3988,6 +4550,7 @@ mod tests {
 			with: None,
 			for_update,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		};
@@ -4053,7 +4616,7 @@ mod convert_tests {
 	use crate::exec::ir::iface::fold::NotYetFolder;
 	use crate::exec::ir::iface::frame::FrameTable;
 	use crate::exec::ir::iface::ids::{BlockId, FrameId, SnapshotId};
-	use crate::exec::ir::iface::region_kind::{ClauseRole, StatementCommit};
+	use crate::exec::ir::iface::region_kind::{ClauseRole, StatementCommit, StoredRole};
 	use crate::exec::ir::logical::ops::{
 		LoopKind, LoopSink, SourceOrder, WriteStageKind, WriteStages,
 	};
@@ -4091,13 +4654,17 @@ mod convert_tests {
 	}
 
 	impl PhysicalCatalog for Held {
-		/// The defined indexes of a held table are the ones its answers carry, all online.
+		/// The defined indexes of a held table are the ones its answers carry, all online, or
+		/// `Absent` when the table itself is not defined.
 		fn indexes(&self, table: &TableName) -> CatalogAnswer<Arc<[IndexDefinition]>> {
 			if self.unknown {
 				return CatalogAnswer::Unknown;
 			}
 			match self.answers.values().find(|answers| &answers.table == table) {
-				Some(answers) => CatalogAnswer::Found(Arc::clone(&answers.indexes)),
+				Some(answers) if answers.defined => {
+					CatalogAnswer::Found(Arc::clone(&answers.indexes))
+				}
+				Some(_) => CatalogAnswer::Absent,
 				None => CatalogAnswer::NotLoaded,
 			}
 		}
@@ -4125,6 +4692,8 @@ mod convert_tests {
 			prepare_remove: false,
 			format_version: 1,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -4140,6 +4709,7 @@ mod convert_tests {
 			extend_candidates: false,
 			keep_pruned_connections: false,
 			use_hashed_vector: false,
+			quantizer: Default::default(),
 		})
 	}
 
@@ -4173,6 +4743,8 @@ mod convert_tests {
 		LoopOfKnn,
 		/// `<field> = $<param>`: a field against a parameter.
 		IsParam(&'static str, &'static str),
+		/// `<field> <|k,ef|> <table>:<integer>.<vec_field>`.
+		KnnRecordPath(&'static str, &'static str, i64, &'static str, u32, u32),
 	}
 
 	fn spec(kind: OpKind, operands: &[ValueId], results: usize) -> OpSpec {
@@ -4482,6 +5054,36 @@ mod convert_tests {
 					&[element, bound],
 				)
 			}
+			Conjunct::KnnRecordPath(name, table, key, vec_field, k, ef) => {
+				let left = field(rw, name);
+				let record = expr(
+					rw,
+					block,
+					ExprOp::RecordId(Box::new(RecordIdAttrs {
+						table: (*table).into(),
+						key_shape: KeyShape::Number(*key),
+					})),
+					&[],
+				);
+				let right = expr(
+					rw,
+					block,
+					ExprOp::Field {
+						name: Strand::new(vec_field),
+					},
+					&[record],
+				);
+				expr(
+					rw,
+					block,
+					ExprOp::Binary {
+						op: BinaryOperator::NearestNeighbor(Box::new(
+							NearestNeighbor::Approximate(*k, *ef),
+						)),
+					},
+					&[left, right],
+				)
+			}
 			Conjunct::LoopOfKnn => {
 				let xs = expr(rw, block, ExprOp::Literal(Box::new(Value::from(1_i64))), &[]);
 				let looped = rw
@@ -4646,11 +5248,24 @@ mod convert_tests {
 		kind: LoopKind,
 		sink: LoopSink,
 	) -> (Ir, OpId) {
+		looped_statement_in(RegionKind::Request, source, operand, filters, guard, kind, sink)
+	}
+
+	/// As [`looped_statement`], with the statement in a top region of kind `top`.
+	fn looped_statement_in(
+		top: RegionKind,
+		source: SourceAttrs,
+		operand: Option<ExprOp>,
+		filters: &[&[Conjunct]],
+		guard: bool,
+		kind: LoopKind,
+		sink: LoopSink,
+	) -> (Ir, OpId) {
 		let mut ir = Ir::new(
 			IrScope::Request {
 				fragment: None,
 			},
-			RegionKind::Request,
+			top,
 		);
 		let mut facts = FactCache::new();
 		let top = ir.region(ir.top()).expect("the top region exists").blocks[0];
@@ -4736,7 +5351,11 @@ mod convert_tests {
 			let (_, clause) = rw
 				.create_region(
 					filter,
-					RegionKind::Clause(ClauseRole::Where),
+					RegionKind::Clause(if kind == LoopKind::Write {
+						ClauseRole::WriteCond
+					} else {
+						ClauseRole::Where
+					}),
 					&[TypeKnowledge::Unknown],
 				)
 				.expect("the where clause is created");
@@ -4777,6 +5396,7 @@ mod convert_tests {
 			with: None,
 			for_update: false,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		}
@@ -4883,6 +5503,7 @@ mod convert_tests {
 			with: None,
 			for_update: false,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		};
@@ -5020,6 +5641,7 @@ mod convert_tests {
 			with: None,
 			for_update: false,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		};
@@ -5033,11 +5655,25 @@ mod convert_tests {
 	}
 
 	#[tokio::test]
-	async fn a_locked_read_of_a_whole_table_replaces_the_statement_by_its_refusal() {
+	async fn a_locked_read_of_a_table_converts_to_a_for_update_scan_and_lightweight_refuses() {
 		let mut source = table_source();
 		source.for_update = true;
+		let (ir, _) = statement(source.clone(), None, &[]);
+		let ir = converted(ir, &Held::of(vec![plain("t")])).await.expect("a scan is an answer");
+		assert_eq!(logical(&ir, LogTag::Source), 0);
+		assert_eq!(phys(&ir, PhysTag::TableScan), 1);
+		assert_eq!(
+			count(&ir, |kind| matches!(
+				kind,
+				OpKind::Phys(PhysOp::TableScan(attrs)) if attrs.read.for_update
+			)),
+			1
+		);
+
+		let mut lw = plain("t");
+		lw.lightweight = true;
 		let (ir, _) = statement(source, None, &[]);
-		let ir = converted(ir, &Held::of(vec![plain("t")])).await.expect("a refusal is an answer");
+		let ir = converted(ir, &Held::of(vec![lw])).await.expect("a refusal is an answer");
 		assert_eq!(logical(&ir, LogTag::Source), 0);
 		assert_eq!(logical(&ir, LogTag::Loop), 0);
 		assert_eq!(phys(&ir, PhysTag::TableScan), 0);
@@ -5286,6 +5922,263 @@ mod convert_tests {
 		assert_eq!(phys(&ir, PhysTag::RecordScan), 1, "main strips the operator before the lookup");
 		assert_eq!(phys(&ir, PhysTag::TableScan), 0);
 	}
+
+	fn refusal_of(ir: &Ir) -> Option<Refusal> {
+		let mut found = None;
+		ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+			if let Some(data) = ir.op(op)
+				&& let OpKind::Expr(ExprOp::Raise(raise)) = &data.kind
+				&& let RaiseKind::Refused(refusal) = &**raise
+			{
+				found = Some((**refusal).clone());
+			}
+			Walk::Continue
+		});
+		found
+	}
+
+	#[tokio::test]
+	async fn an_approximate_knn_operator_without_a_vector_index_refuses_the_statement() {
+		let fulltext = Index::FullText(crate::catalog::FullTextParams {
+			analyzer: "simple".into(),
+			highlight: false,
+			scoring: crate::catalog::Scoring::Bm {
+				k1: 1.2,
+				b: 0.75,
+			},
+		});
+		let mut removing = index(4, "hn_rm", "v", hnsw());
+		removing.prepare_remove = true;
+
+		for held in [
+			Held::of(vec![plain("t")]),
+			indexed(vec![index(1, "bt", "v", Index::Idx)]),
+			indexed(vec![index(2, "uq", "v", Index::Uniq)]),
+			indexed(vec![index(3, "ft", "v", fulltext)]),
+			indexed(vec![removing]),
+			indexed(vec![index(5, "other_hn", "other", hnsw())]),
+		] {
+			let (ir, _) =
+				statement(table_source(), None, &[Conjunct::Knn("v", vec![1.0, 0.0], 2, 40)]);
+			let ir = converted(ir, &held).await.expect("a refusal is an answer");
+			assert!(refused(&ir));
+			assert!(matches!(
+				refusal_of(&ir),
+				Some(Refusal::Query { message }) if message.contains("`<|2,40|>` needs an HNSW or DiskANN index on `v`")
+			));
+		}
+
+		// A statement that writes records without changing the catalog still refuses an unindexed
+		// approximate KNN read, whether the table is already defined or implicitly created.
+		let mut writing_source = table_source();
+		writing_source.may_be_defined = true;
+		for held in
+			[Held::of(vec![plain("t")]), Held::of(vec![TableAnswers::plain("t".into(), false)])]
+		{
+			let (ir, _) = statement(
+				writing_source.clone(),
+				None,
+				&[Conjunct::Knn("v", vec![1.0, 0.0], 2, 40)],
+			);
+			let ir = converted(ir, &held).await.expect("a refusal is an answer");
+			assert!(refused(&ir));
+		}
+
+		// An undefined table outside a writing statement keeps its `Vacant` table-absence plan.
+		let (ir, _) = statement(table_source(), None, &[Conjunct::Knn("v", vec![1.0, 0.0], 2, 40)]);
+		let ir = converted(ir, &Held::of(vec![TableAnswers::plain("t".into(), false)]))
+			.await
+			.expect("the source converts");
+		assert_eq!(phys(&ir, PhysTag::Vacant), 1);
+
+		// `WITH NOINDEX` and catalog-changing statements are not refused at plan time.
+		let mut noindex = table_source();
+		noindex.with = Some(With::NoIndex);
+		let mut held_noindex = Held::of(Vec::new());
+		held_noindex
+			.answers
+			.insert(("t".into(), Some(With::NoIndex), ReadVersion::Current), Arc::new(plain("t")));
+		let (ir, _) = statement(noindex, None, &[Conjunct::Knn("v", vec![1.0, 0.0], 2, 40)]);
+		let ir = converted(ir, &held_noindex).await.expect("the source converts");
+		assert_eq!(phys(&ir, PhysTag::TableScan), 1);
+
+		let mut changing = table_source();
+		changing.may_be_defined = true;
+		changing.catalog_may_change = true;
+		let (ir, _) = statement(changing, None, &[Conjunct::Knn("v", vec![1.0, 0.0], 2, 40)]);
+		let ir = converted(ir, &Held::of(vec![plain("t")])).await.expect("the source converts");
+		assert_eq!(phys(&ir, PhysTag::TableScan), 1);
+
+		// Brute-force `<|k,EUCLIDEAN|>` needs no index, and an online HNSW index converts to
+		// KnnScan.
+		let (ir, _) = statement(table_source(), None, &[Conjunct::Brute("v", vec![1.0, 0.0], 2)]);
+		let ir = converted(ir, &Held::of(vec![plain("t")])).await.expect("the source converts");
+		assert_eq!(phys(&ir, PhysTag::TableScan), 1);
+
+		let (ir, _) = statement(table_source(), None, &[Conjunct::Knn("v", vec![1.0, 0.0], 2, 40)]);
+		let ir = converted(ir, &indexed(vec![index(1, "hn", "v", hnsw())]))
+			.await
+			.expect("the source converts");
+		assert_eq!(phys(&ir, PhysTag::KnnScan), 1);
+	}
+
+	fn write_where_statement(
+		build_cond: impl FnOnce(&mut Rewriter<'_>, BlockId, ValueId) -> ValueId,
+	) -> Ir {
+		use crate::exec::ir::logical::ops::WriteMark;
+
+		let mut ir = Ir::new(
+			IrScope::Request {
+				fragment: None,
+			},
+			RegionKind::Request,
+		);
+		let mut facts = FactCache::new();
+		let top = ir.region(ir.top()).expect("the top region exists").blocks[0];
+		let mut rw = Rewriter::new(&mut ir, &mut facts);
+		let stmt = rw
+			.create(
+				InsertPoint::End(top),
+				spec(
+					OpKind::Logical(LogOp::Stmt {
+						commit: StatementCommit::Auto,
+						control: None,
+					}),
+					&[],
+					1,
+				),
+			)
+			.expect("the statement is created");
+		let (_, block) = rw
+			.create_region(stmt, RegionKind::Statement(StatementCommit::Auto), &[])
+			.expect("the statement region is created");
+		let source = rw
+			.create(
+				InsertPoint::End(block),
+				spec(OpKind::Logical(LogOp::Source(Box::new(table_source()))), &[], 1),
+			)
+			.expect("the source is created");
+		let rows = rw.ir().op(source).expect("the source exists").results[0];
+		let stages = WriteStages(Box::new([WriteStageKind::CheckWhereCondition]));
+		let looped = rw
+			.create(
+				InsertPoint::End(block),
+				spec(
+					OpKind::Logical(LogOp::Loop {
+						kind: LoopKind::Write,
+						sink: LoopSink::Write(Box::new(stages)),
+						order: SourceOrder::Delivery,
+						step: None,
+					}),
+					&[rows],
+					1,
+				),
+			)
+			.expect("the write loop is created");
+		let (_, body) = rw
+			.create_region(
+				looped,
+				RegionKind::Loop,
+				&[TypeKnowledge::Unknown, TypeKnowledge::Unknown],
+			)
+			.expect("the loop body is created");
+		let element = rw.ir().block(body).expect("the body exists").args[0];
+		let stage = rw
+			.create(
+				InsertPoint::End(body),
+				spec(
+					OpKind::Logical(LogOp::WriteStage {
+						stage: WriteStageKind::CheckWhereCondition,
+						mark: WriteMark::Compute,
+					}),
+					&[element],
+					1,
+				),
+			)
+			.expect("the write stage is created");
+		let (_, clause) = rw
+			.create_region(
+				stage,
+				RegionKind::Clause(ClauseRole::WriteCond),
+				&[TypeKnowledge::Unknown],
+			)
+			.expect("the write condition is created");
+		let judged = rw.ir().block(clause).expect("the clause exists").args[0];
+		let cond = build_cond(&mut rw, clause, judged);
+		emit(&mut rw, clause, OpKind::Expr(ExprOp::Yield), &[cond]);
+		let kept = rw.ir().op(stage).expect("the write stage exists").results[0];
+		emit(&mut rw, body, OpKind::Logical(LogOp::Yield), &[kept]);
+		let output = rw.ir().op(looped).expect("the write loop exists").results[0];
+		emit(&mut rw, block, OpKind::Logical(LogOp::Yield), &[output]);
+		ir
+	}
+
+	#[tokio::test]
+	async fn a_write_where_knn_refuses_ktree_or_nesting_and_invalid_vectors() {
+		for held in [Held::of(vec![plain("t")]), indexed(vec![index(1, "hn", "v", hnsw())])] {
+			// `<|2|>` with a literal vector and with a run-time parameter `$q`.
+			for use_param in [false, true] {
+				let ir = write_where_statement(|rw, clause, row| {
+					let left = expr(
+						rw,
+						clause,
+						ExprOp::Field {
+							name: Strand::new("v"),
+						},
+						&[row],
+					);
+					let right = if use_param {
+						expr(
+							rw,
+							clause,
+							ExprOp::FreeParam {
+								name: Strand::new("q"),
+							},
+							&[],
+						)
+					} else {
+						let vector = Value::Array(vec![Value::from(1.0), Value::from(0.0)].into());
+						expr(rw, clause, ExprOp::Literal(Box::new(vector)), &[])
+					};
+					expr(
+						rw,
+						clause,
+						ExprOp::Binary {
+							op: BinaryOperator::NearestNeighbor(Box::new(NearestNeighbor::KTree(
+								2,
+							))),
+						},
+						&[left, right],
+					)
+				});
+				let ir = converted(ir, &held).await.expect("a refusal is an answer");
+				assert!(refused(&ir));
+				assert!(matches!(
+					refusal_of(&ir),
+					Some(Refusal::Query { message }) if message.contains("`<|k|>` KNN operator")
+				));
+			}
+
+			// `<|2,40|>` nested under `OR`.
+			let ir = write_where_statement(|rw, clause, row| {
+				conjunct(rw, clause, row, &Conjunct::KnnUnderOr("x", 1))
+			});
+			let ir = converted(ir, &held).await.expect("a refusal is an answer");
+			assert!(refused(&ir));
+			assert!(matches!(
+				refusal_of(&ir),
+				Some(Refusal::Query { message }) if message.contains("OR or NOT")
+			));
+
+			// `<|2,40|>` with an empty literal query vector `[]`.
+			let ir = write_where_statement(|rw, clause, row| {
+				conjunct(rw, clause, row, &Conjunct::Knn("v", Vec::new(), 2, 40))
+			});
+			let ir = converted(ir, &held).await.expect("a refusal is an answer");
+			assert!(refused(&ir));
+			assert!(matches!(refusal_of(&ir), Some(Refusal::InvalidKnnVector { .. })));
+		}
+	}
 	/// The predicate of the one filter of `ir`, read as the decision reads it.
 	fn filter_predicate(ir: &Ir) -> Result<Reconstructed, IrError> {
 		let mut region = None;
@@ -5430,5 +6323,227 @@ mod convert_tests {
 	async fn a_matches_operator_beside_a_call_reaches_the_decision() {
 		let (ir, _) = statement(table_source(), None, &[Conjunct::MatchesOrCall("a")]);
 		converted(ir, &Held::of(vec![plain("t")])).await.expect("the decision answers");
+	}
+
+	/// A statement over `source` with a permission filter holding `permission` and a `WHERE` filter
+	/// holding `conjuncts`.
+	fn statement_with_permission(
+		source: SourceAttrs,
+		permission: &[Conjunct],
+		conjuncts: &[Conjunct],
+	) -> (Ir, OpId) {
+		let (mut ir, source_op) = guarded_statement(source, None, conjuncts, true);
+		let mut frame = None;
+		ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+			if let Some(data) = ir.op(op)
+				&& matches!(data.kind, OpKind::Logical(LogOp::PermissionFilter { .. }))
+			{
+				frame = data.regions.first().copied();
+			}
+			Walk::Continue
+		});
+		let region = frame.expect("the permission frame exists");
+		let block = ir.region(region).expect("the permission region exists").blocks[0];
+		let existing: Vec<OpId> = ops_in(&ir, region).collect();
+		let mut facts = FactCache::new();
+		let mut rw = Rewriter::new(&mut ir, &mut facts);
+		for op in existing.into_iter().rev() {
+			rw.erase(op, EliminationReason::DeadPure).expect("the placeholder is erased");
+		}
+		let judged = rw.ir().block(block).expect("the block exists").args[0];
+		let mut acc = conjunct(&mut rw, block, judged, &permission[0]);
+		for next in &permission[1..] {
+			let joined = rw
+				.create(
+					InsertPoint::End(block),
+					spec(
+						OpKind::Expr(ExprOp::ShortCircuit {
+							op: ShortCircuitOp::And,
+						}),
+						&[acc],
+						1,
+					),
+				)
+				.expect("the conjunction is created");
+			let (_, lazy) = rw
+				.create_region(joined, RegionKind::LazyOperand, &[])
+				.expect("the right operand is created");
+			let right = conjunct(&mut rw, lazy, judged, next);
+			emit(&mut rw, lazy, OpKind::Expr(ExprOp::Yield), &[right]);
+			acc = rw.ir().op(joined).expect("the conjunction exists").results[0];
+		}
+		emit(&mut rw, block, OpKind::Expr(ExprOp::Yield), &[acc]);
+		(ir, source_op)
+	}
+
+	#[test]
+	fn a_permission_conjunct_is_offered_to_a_knn_search_and_withheld_from_matches() {
+		let (ir, source) = statement_with_permission(
+			table_source(),
+			&[
+				Conjunct::Equals("tier", 1),
+				Conjunct::IsParam("secret", "caller"),
+				Conjunct::Knn("v", vec![1.0, 2.0], 2, 40),
+			],
+			&[Conjunct::Knn("v", vec![1.0, 2.0], 2, 40)],
+		);
+		let offer = offer_of(&ir, source).expect("an offer");
+		assert_eq!(offer.filters.len(), 2);
+		assert!(offer.filters[1].permission);
+		assert_eq!(offer.predicate.conjuncts.len(), 2, "the KNN conjunct and tier = 1");
+		assert_eq!(
+			offer.predicate.withheld,
+			vec![2, 3],
+			"the parameter and KNN conjunct in the permission stay withheld"
+		);
+
+		let (ir, source) = statement_with_permission(
+			table_source(),
+			&[Conjunct::Equals("tier", 1)],
+			&[Conjunct::MatchesOrCall("a")],
+		);
+		let offer = offer_of(&ir, source).expect("an offer");
+		assert!(offer.filters.iter().all(|part| !part.permission));
+	}
+
+	#[tokio::test]
+	async fn a_knn_scan_builds_its_prefilter_from_an_indexed_permission_conjunct() {
+		let (ir, _) = statement_with_permission(
+			table_source(),
+			&[Conjunct::Equals("tier", 1), Conjunct::Equals("unindexed", 2)],
+			&[Conjunct::Knn("v", vec![1.0, 2.0], 2, 40)],
+		);
+		let current = |id, name, col| IndexDefinition {
+			format_version: crate::catalog::INDEX_FORMAT_VERSION,
+			..index(id, name, col, Index::Idx)
+		};
+		let held = indexed(vec![index(1, "hn", "v", hnsw()), current(2, "idx_tier", "tier")]);
+		let ir = converted(ir, &held).await.expect("the source converts");
+		let (attrs, kinds) = knn_scan_of(&ir);
+		let filter = attrs.filter.expect("the search is gated and prefiltered");
+		assert_eq!(filter.permissions.len(), 1);
+		assert!(!filter.residual, "permission conjuncts stay out of the statement residual");
+		assert!(!filter.matches_condition);
+		let prefilter = filter.prefilter.expect("the permission builds a prefilter");
+		assert!(
+			!prefilter.residual,
+			"uncovered permission conjuncts stay in the permission frame alone"
+		);
+		assert_eq!(kinds, vec![RegionKind::PermissionFrame]);
+		assert_eq!(logical(&ir, LogTag::PermissionFilter), 1);
+		assert_eq!(logical(&ir, LogTag::Filter), 0);
+	}
+
+	#[tokio::test]
+	async fn a_knn_prefilter_combines_permission_and_statement_conjuncts_and_keeps_only_statement_residuals()
+	 {
+		let (ir, _) = statement_with_permission(
+			table_source(),
+			&[Conjunct::Equals("tier", 1), Conjunct::Equals("unindexed", 2)],
+			&[
+				Conjunct::Knn("v", vec![1.0, 2.0], 2, 40),
+				Conjunct::Equals("tag", 10),
+				Conjunct::Equals("extra", 20),
+			],
+		);
+		let current = |id, name, col| IndexDefinition {
+			format_version: crate::catalog::INDEX_FORMAT_VERSION,
+			..index(id, name, col, Index::Idx)
+		};
+		let held = indexed(vec![
+			index(1, "hn", "v", hnsw()),
+			current(2, "idx_tier", "tier"),
+			current(3, "idx_tag", "tag"),
+		]);
+		let ir = converted(ir, &held).await.expect("the source converts");
+		let (attrs, kinds) = knn_scan_of(&ir);
+		let filter = attrs.filter.expect("the search is gated and prefiltered");
+		assert_eq!(filter.permissions.len(), 1);
+		assert!(filter.residual);
+		let prefilter = filter.prefilter.expect("a combined prefilter");
+		assert!(prefilter.residual);
+		assert!(matches!(
+			prefilter.root,
+			crate::exec::ir::phys::ops::BitmapShape::And(ref children) if children.len() == 2
+		));
+		assert_eq!(
+			kinds,
+			vec![
+				RegionKind::PermissionFrame,
+				RegionKind::Clause(ClauseRole::Where),
+				RegionKind::Clause(ClauseRole::Where),
+			]
+		);
+	}
+
+	/// The ops of `ir`, in walk order: a hoist replaces the cone it moves with a copy standing
+	/// before the loop, so the ops differ though their number does not.
+	fn ops_of(ir: &Ir) -> Vec<OpId> {
+		let mut ops = Vec::new();
+		ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+			ops.push(op);
+			Walk::Continue
+		});
+		ops
+	}
+
+	/// A query vector read off the row is hoisted out of a select loop and out of a write loop in
+	/// code the request runs, and out of neither in a stored clause, which is bound and never
+	/// rewritten.
+	#[test]
+	fn a_stored_clause_keeps_its_query_vector_where_it_is() {
+		let conjuncts: &[&[Conjunct]] =
+			&[&[Conjunct::KnnRecordPath("v", "photo", 1, "embedding", 1, 40)]];
+		let write = || {
+			let stages = WriteStages(Box::new([WriteStageKind::CheckUpdatePermissions]));
+			(LoopKind::Write, LoopSink::Write(Box::new(stages)))
+		};
+		let loops: [(LoopKind, LoopSink); 2] = [(LoopKind::Select, LoopSink::Output), write()];
+		for (kind, sink) in loops {
+			for (top, hoisted) in
+				[(RegionKind::Request, true), (RegionKind::StoredClause(StoredRole::Body), false)]
+			{
+				let (mut ir, _) = looped_statement_in(
+					top,
+					table_source(),
+					None,
+					conjuncts,
+					false,
+					kind,
+					sink.clone(),
+				);
+				let before = ops_of(&ir);
+				let mut facts = FactCache::new();
+				knn::hoist_vectors(&mut ir, &mut facts).expect("the hoist runs");
+				assert_eq!(ops_of(&ir) != before, hoisted, "{kind:?} under {top:?}");
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn a_field_path_knn_vector_hoists_and_converts_without_orphaned_expressions() {
+		let (mut ir, _) = statement(
+			table_source(),
+			None,
+			&[Conjunct::KnnRecordPath("v", "photo", 1, "embedding", 1, 40)],
+		);
+		let mut facts = FactCache::new();
+		knn::hoist_vectors(&mut ir, &mut facts).expect("vector hoists");
+		let held = indexed(vec![index(1, "hn", "v", hnsw())]);
+		let ir = converted(ir, &held).await.expect("the source converts");
+		assert_eq!(phys(&ir, PhysTag::KnnScan), 1);
+		ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+			if let Some(data) = ir.op(op)
+				&& matches!(data.kind, OpKind::Expr(_))
+				&& !data.results.is_empty()
+			{
+				assert!(
+					data.results.iter().any(|r| !ir.uses(*r).is_empty()),
+					"no orphaned expression op remains after conversion: {:?}",
+					data.kind
+				);
+			}
+			Walk::Continue
+		});
 	}
 }

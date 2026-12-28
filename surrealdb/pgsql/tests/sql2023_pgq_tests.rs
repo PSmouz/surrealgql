@@ -2,8 +2,8 @@
 
 use surrealdb_pgsql::ast::graph::GraphElementPattern;
 use surrealdb_pgsql::ast::stmt::{Statement, TableRef};
+use surrealdb_pgsql::parse_statement;
 use surrealdb_pgsql::printer::ToPgSql;
-use surrealdb_pgsql::{parse_statement, translate_sql};
 
 fn assert_roundtrip(sql: &str) {
 	let mut ast = parse_statement(sql).unwrap_or_else(|e| panic!("Failed to parse '{sql}': {e}"));
@@ -192,45 +192,4 @@ fn test_sql_json_expressions() {
 fn test_is_bound_predicate() {
 	let sql = "SELECT * FROM t WHERE a IS BOUND AND b IS NOT BOUND";
 	assert_roundtrip(sql);
-}
-
-#[test]
-fn test_translate_sql2023_to_surrealql() {
-	// CREATE PROPERTY GRAPH
-	let translated = translate_sql("CREATE PROPERTY GRAPH g VERTEX TABLES ( users ) EDGE TABLES ( knows SOURCE KEY ( uid ) REFERENCES users ( id ) TARGET KEY ( fid ) REFERENCES users ( id ) )").unwrap();
-	assert!(translated.contains("DEFINE TABLE users TYPE NORMAL;"));
-	assert!(translated.contains("DEFINE TABLE knows TYPE RELATION IN users OUT users;"));
-
-	// DROP PROPERTY GRAPH
-	let translated = translate_sql("DROP PROPERTY GRAPH g").unwrap();
-	assert!(translated.contains("-- DROP PROPERTY GRAPH g;"));
-
-	// GRAPH_TABLE
-	let translated = translate_sql("SELECT * FROM GRAPH_TABLE ( g , MATCH ( a ) -[ e : knows ]-> ( b ) COLUMNS ( a . name AS src , b . name AS dst ) ) AS res").unwrap();
-	assert!(translated.contains("SELECT a.name AS src, b.name AS dst FROM a->knows->b"));
-
-	// JSON_TABLE
-	let translated = translate_sql("SELECT * FROM JSON_TABLE ( doc , '$.items' COLUMNS ( id INT PATH '$.id' , name TEXT PATH '$.name' ) ) AS jt").unwrap();
-	assert!(translated.contains("SELECT id AS id, name AS name FROM doc"));
-
-	// SQL/JSON expressions
-	let translated = translate_sql("SELECT JSON_OBJECT ( 'a' : 1 )").unwrap();
-	assert!(translated.contains("{'a': 1}"));
-
-	let translated = translate_sql("SELECT JSON_ARRAY ( 1 , 2 )").unwrap();
-	assert!(translated.contains("[1, 2]"));
-
-	let translated = translate_sql("SELECT JSON_EXISTS ( doc , '$.user' )").unwrap();
-	assert!(translated.contains("(doc.user != NONE)"));
-
-	let translated = translate_sql("SELECT JSON_VALUE ( doc , '$.name' )").unwrap();
-	assert!(translated.contains("doc.name"));
-
-	let translated = translate_sql("SELECT JSON_QUERY ( doc , '$.data' )").unwrap();
-	assert!(translated.contains("doc.data"));
-
-	// IS BOUND
-	let translated = translate_sql("SELECT * FROM t WHERE x IS BOUND AND y IS NOT BOUND").unwrap();
-	assert!(translated.contains("(x IS NOT NONE)"));
-	assert!(translated.contains("(y IS NONE)"));
 }

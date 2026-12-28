@@ -423,6 +423,7 @@ impl Ir {
 		self.eliminated.clear();
 		self.retired_scope.clear();
 		self.constrained = false;
+		self.importing = false;
 		let ops = &self.ops;
 		self.logical_ids.retain(|id| {
 			ops.get(*id).is_some_and(|data| {

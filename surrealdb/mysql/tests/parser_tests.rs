@@ -7,7 +7,9 @@
 use surrealdb_mysql::ast::expr::Expr;
 use surrealdb_mysql::ast::literal::Literal;
 use surrealdb_mysql::ast::operator::{BinaryOperator, UnaryOperator};
-use surrealdb_mysql::ast::stmt::{SelectItem, Statement, VariableTarget};
+use surrealdb_mysql::ast::stmt::{
+	CreateTableStmt, IndexKind, SelectItem, Statement, VariableTarget,
+};
 use surrealdb_mysql::parser::{parse_expr, parse_statement, parse_statements};
 
 #[test]
@@ -175,6 +177,232 @@ fn test_parse_multi_word_and_serial_column_types() {
 	assert!(serial.not_null && serial.auto_increment && serial.unique);
 	let plain = &create.columns[4];
 	assert!(!plain.not_null && !plain.auto_increment && !plain.unique);
+}
+
+#[test]
+fn test_parse_create_table_null_attribute() {
+	let create = parse_create_table(
+		"CREATE TABLE t (a INT NULL, b INT NOT NULL, c INT, d INT NULL AUTO_INCREMENT, \
+		 e INT NOT NULL NULL, f INT NULL DEFAULT NULL)",
+	);
+	// What each column states: `NULL` is its own attribute, apart from `NOT NULL`.
+	let shape: Vec<_> =
+		create.columns.iter().map(|column| (column.explicit_null, column.not_null)).collect();
+	assert_eq!(
+		shape,
+		[(true, false), (false, true), (false, false), (true, false), (true, true), (true, false)]
+	);
+}
+
+#[test]
+fn test_parse_column_on_update() {
+	let create = parse_create_table(
+		"CREATE TABLE t (a DATETIME ON UPDATE CURRENT_TIMESTAMP, \
+		 b DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6), \
+		 c DATETIME(3) ON UPDATE NOW(3) DEFAULT NOW(3), d DATETIME ON UPDATE LOCALTIME, \
+		 e DATETIME ON UPDATE LOCALTIMESTAMP(), f DATETIME(2) ON UPDATE localtime(2), \
+		 g DATETIME ON UPDATE NOW() ON UPDATE NOW(0), h DATETIME(1) ON UPDATE LOCALTIMESTAMP(1) \
+		 UNIQUE, i INT)",
+	);
+	let on_update: Vec<_> = create
+		.columns
+		.iter()
+		.map(|column| column.on_update.as_ref().map(|u| u.precision))
+		.collect();
+	assert_eq!(
+		on_update,
+		[
+			Some(None),
+			Some(Some(6)),
+			Some(Some(3)),
+			Some(None),
+			Some(None),
+			Some(Some(2)),
+			Some(Some(0)),
+			Some(Some(1)),
+			None,
+		]
+	);
+	// The default is read as it is written, in either order with the attribute.
+	assert!(create.columns[1].default.is_some() && create.columns[2].default.is_some());
+	assert!(create.columns[7].unique);
+}
+
+#[test]
+fn test_parse_column_on_update_in_alter_table() {
+	use surrealdb_mysql::ast::stmt::AlterTableAction;
+	let Statement::AlterTable(alter) = parse_statement(
+		"ALTER TABLE t ADD COLUMN a DATETIME(3) ON UPDATE NOW(3), \
+		 MODIFY COLUMN b DATETIME ON UPDATE CURRENT_TIMESTAMP, \
+		 CHANGE COLUMN c c DATETIME(6) ON UPDATE CURRENT_TIMESTAMP(6)",
+	)
+	.expect("parse") else {
+		panic!("expected ALTER TABLE");
+	};
+	let precisions: Vec<_> = alter
+		.actions
+		.iter()
+		.map(|action| match action {
+			AlterTableAction::AddColumn(column) | AlterTableAction::ModifyColumn(column) => {
+				column.on_update.as_ref().map(|u| u.precision)
+			}
+			AlterTableAction::ChangeColumn {
+				new_def,
+				..
+			} => new_def.on_update.as_ref().map(|u| u.precision),
+			other => panic!("unexpected action {other:?}"),
+		})
+		.collect();
+	assert_eq!(precisions, [Some(Some(3)), Some(None), Some(Some(6))]);
+}
+
+#[test]
+fn test_parse_column_on_update_refuses_other_words() {
+	for column in [
+		"a DATETIME ON UPDATE CURRENT_DATE",
+		"a DATETIME ON UPDATE UTC_TIMESTAMP",
+		"a DATETIME ON UPDATE SYSDATE()",
+		"a DATETIME ON UPDATE 5",
+		"a DATETIME ON UPDATE",
+		"a DATETIME ON UPDATE `now`",
+		"a DATETIME ON UPDATE NOW(-1)",
+		"a DATETIME ON UPDATE NOW(1.5)",
+		"a DATETIME ON UPDATE NOW('3')",
+		"a DATETIME ON UPDATE NOW(3",
+		"a DATETIME ON UPDATE NOW(3) + 1",
+		"a DATETIME ON DELETE NOW",
+	] {
+		let sql = format!("CREATE TABLE t ({column})");
+		assert!(parse_statement(&sql).is_err(), "{sql}");
+	}
+}
+
+fn parse_create_table(sql: &str) -> CreateTableStmt {
+	let Statement::CreateTable(create) = parse_statement(sql).expect("parse") else {
+		panic!("expected CREATE TABLE");
+	};
+	*create
+}
+
+#[test]
+fn test_parse_create_table_indexes() {
+	let create = parse_create_table(
+		"CREATE TABLE t (a INT, b INT, INDEX (a), KEY `by_b` (b), INDEX USING HASH (a, b), \
+		 KEY k (b DESC, a(10)) USING BTREE, UNIQUE KEY u (a), PRIMARY KEY (a))",
+	);
+	assert_eq!(create.columns.len(), 2);
+	assert_eq!(create.constraints.len(), 2);
+	let shape: Vec<_> = create
+		.indexes
+		.iter()
+		.map(|index| {
+			let columns: Vec<_> = index
+				.columns
+				.iter()
+				.map(|part| (part.column.as_str(), part.prefix_length, part.descending))
+				.collect();
+			(index.name.as_deref(), index.kind, index.using.as_deref(), columns)
+		})
+		.collect();
+	assert_eq!(
+		shape,
+		[
+			(None, IndexKind::Plain, None, vec![("a", None, false)]),
+			(Some("by_b"), IndexKind::Plain, None, vec![("b", None, false)]),
+			(None, IndexKind::Plain, Some("HASH"), vec![("a", None, false), ("b", None, false)]),
+			(
+				Some("k"),
+				IndexKind::Plain,
+				Some("BTREE"),
+				vec![("b", None, true), ("a", Some(10), false)]
+			),
+		]
+	);
+}
+
+#[test]
+fn test_parse_create_table_fulltext_and_spatial_indexes() {
+	let create = parse_create_table(
+		"CREATE TABLE t (a TEXT, g POINT, FULLTEXT INDEX ft (a), SPATIAL KEY (g), FULLTEXT (a))",
+	);
+	let kinds: Vec<_> = create.indexes.iter().map(|index| index.kind).collect();
+	assert_eq!(kinds, [IndexKind::Fulltext, IndexKind::Spatial, IndexKind::Fulltext]);
+}
+
+#[test]
+fn test_a_quoted_column_named_like_an_index_word_is_a_column() {
+	let create = parse_create_table("CREATE TABLE t (`key` INT, `index` INT, `fulltext` INT)");
+	let names: Vec<&str> = create.columns.iter().map(|c| c.name.as_str()).collect();
+	assert_eq!(names, ["key", "index", "fulltext"]);
+	assert!(create.indexes.is_empty());
+}
+
+#[test]
+fn test_parse_create_table_refuses_what_an_index_cannot_hold_as_written() {
+	for sql in [
+		"CREATE TABLE t (a INT, INDEX ((a + 1)))",
+		"CREATE TABLE t (a INT, INDEX PRIMARY (a))",
+		"CREATE TABLE t (a INT, INDEX (a) USING RTREE)",
+		"CREATE TABLE t (a INT, CONSTRAINT c INDEX (a))",
+		"CREATE TABLE t (a INT, INDEX ())",
+		"CREATE TABLE t (a INT, INDEX (a(x)))",
+	] {
+		assert!(parse_statement(sql).is_err(), "{sql}");
+	}
+}
+
+#[test]
+fn test_parse_phase2b_mysql_ddl_breadth() {
+	for sql in [
+		"CREATE TABLE t (a INT COMMENT 'alpha', b INT GENERATED ALWAYS AS (a * 2) STORED, c INT AS (a + 1) VIRTUAL) COMMENT = 'table doc'",
+		"CREATE TABLE t (a INT CHECK (a > 0), b INT, CONSTRAINT chk_b CHECK (b >= 0) ENFORCED)",
+		"CREATE TABLE t (a INT, INDEX idx_a (a) COMMENT 'x' INVISIBLE, FULLTEXT idx_f (a) WITH PARSER ngram VISIBLE)",
+		"CREATE TABLE t2 LIKE t",
+		"CREATE TABLE t2 (LIKE t)",
+		"CREATE TABLE t2 AS SELECT 1 AS x",
+		"CREATE TABLE t2 SELECT 1 AS x",
+		"ALTER TABLE t ADD CONSTRAINT chk_a CHECK (a > 0) NOT ENFORCED, DROP CHECK chk_a, COMMENT = 'updated'",
+		"CREATE OR REPLACE ALGORITHM = MERGE DEFINER = `root`@`localhost` SQL SECURITY INVOKER VIEW v AS SELECT 1 WITH CASCADED CHECK OPTION",
+		"RENAME TABLE t TO t_old, t2 TO t",
+	] {
+		let stmt = parse_statement(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+		let printed = surrealdb_mysql::ToMySql::to_mysql_string(&stmt);
+		assert!(!printed.is_empty(), "{sql}");
+	}
+}
+
+#[test]
+fn test_a_column_references_clause_is_read_and_keeps_nothing() {
+	let create = parse_create_table(
+		"CREATE TABLE t (id INT PRIMARY KEY, \
+		 a INT NOT NULL REFERENCES p(id) MATCH FULL ON DELETE CASCADE ON UPDATE SET NULL, \
+		 b INT REFERENCES q, \
+		 c INT DEFAULT 5 REFERENCES s.r (id, k) ON UPDATE NO ACTION ON DELETE SET DEFAULT, \
+		 d INT REFERENCES `no such table` (x) MATCH simple ON DELETE RESTRICT)",
+	);
+	let columns: Vec<_> = create.columns.iter().map(|c| (c.name.as_str(), c.not_null)).collect();
+	assert_eq!(columns, [("id", false), ("a", true), ("b", false), ("c", false), ("d", false)]);
+	assert!(create.constraints.is_empty());
+	assert!(create.columns[3].default.is_some());
+}
+
+#[test]
+fn test_a_column_references_clause_is_refused_where_mysql_refuses_it() {
+	for sql in [
+		"CREATE TABLE t (a INT REFERENCES p(id) NOT NULL)",
+		"CREATE TABLE t (a INT REFERENCES p(id) REFERENCES q(id))",
+		"CREATE TABLE t (a INT REFERENCES p(id) ON DELETE CASCADE ON DELETE RESTRICT)",
+		"CREATE TABLE t (a INT REFERENCES p(id) ON UPDATE CASCADE ON UPDATE RESTRICT)",
+		"CREATE TABLE t (a INT REFERENCES p(id) ON DELETE)",
+		"CREATE TABLE t (a INT REFERENCES p(id) ON DELETE EXPLODE)",
+		"CREATE TABLE t (a INT REFERENCES p(id) ON TRUNCATE CASCADE)",
+		"CREATE TABLE t (a INT REFERENCES p(id) MATCH SOMETIMES)",
+		"CREATE TABLE t (a INT REFERENCES)",
+		"CREATE TABLE t (a INT REFERENCES p())",
+		"CREATE TABLE t (a INT REFERENCES p ON DELETE NO)",
+	] {
+		assert!(parse_statement(sql).is_err(), "{sql}");
+	}
 }
 
 #[test]
@@ -915,5 +1143,251 @@ fn test_keyword_function_forms_are_the_ordinary_calls() {
 			panic!("{sql}: expected a function call");
 		};
 		assert_eq!((parsed.to_lowercase(), args.len()), (name.to_owned(), count), "{sql}");
+	}
+}
+
+#[test]
+fn test_parse_foreign_keys_in_create_and_alter_table() {
+	use surrealdb_mysql::ast::stmt::{AlterTableAction, TableConstraint};
+
+	// A column's own `REFERENCES` clause is read and keeps nothing: only a table-level
+	// `FOREIGN KEY` declares a key, as in MySQL.
+	let Statement::CreateTable(create) = parse_statement(
+		"CREATE TABLE post (
+			id INT PRIMARY KEY,
+			author INT NOT NULL REFERENCES person (id) MATCH SIMPLE ON DELETE CASCADE ON UPDATE NO ACTION,
+			reviewer INT REFERENCES person,
+			CONSTRAINT fk_editor FOREIGN KEY idx_ed (editor) REFERENCES person (id) ON DELETE SET NULL,
+			FOREIGN KEY idx_topic (topic) REFERENCES topic (id) ON UPDATE CASCADE ON DELETE RESTRICT,
+			CONSTRAINT FOREIGN KEY (owner) REFERENCES person
+		)",
+	)
+	.unwrap() else {
+		panic!("expected CreateTable");
+	};
+	assert_eq!(create.constraints.len(), 3);
+	let TableConstraint::ForeignKey {
+		name,
+		columns,
+		ref_table,
+		ref_columns,
+		on_delete,
+		on_update,
+		..
+	} = &create.constraints[0]
+	else {
+		panic!("expected ForeignKey");
+	};
+	assert_eq!(name.as_deref(), Some("fk_editor"));
+	assert_eq!(columns, &vec!["editor"]);
+	assert_eq!(ref_table.parts, vec!["person"]);
+	assert_eq!(ref_columns, &vec!["id"]);
+	assert_eq!((on_delete.as_deref(), on_update.as_deref()), (Some("SET NULL"), None));
+	// The index name does not name the constraint, which has no name without a symbol; the two
+	// `ON` clauses come in either order.
+	assert!(matches!(
+		&create.constraints[1],
+		TableConstraint::ForeignKey { name: None, on_delete: Some(delete), on_update: Some(update), .. }
+			if delete == "RESTRICT" && update == "CASCADE"
+	));
+	assert!(matches!(
+		&create.constraints[2],
+		TableConstraint::ForeignKey { name: None, ref_columns, on_delete: None, on_update: None, .. }
+			if ref_columns.is_empty()
+	));
+
+	let Statement::AlterTable(alter) = parse_statement(
+		"ALTER TABLE post
+			ADD FOREIGN KEY (author) REFERENCES person (id) ON DELETE CASCADE,
+			ADD CONSTRAINT fk_rev FOREIGN KEY (reviewer) REFERENCES person (id) ON DELETE SET DEFAULT,
+			ADD CONSTRAINT FOREIGN KEY idx_topic (topic) REFERENCES topic,
+			DROP FOREIGN KEY fk_rev,
+			DROP CONSTRAINT post_author_fkey",
+	)
+	.unwrap() else {
+		panic!("expected AlterTable");
+	};
+	assert_eq!(alter.actions.len(), 5);
+	assert!(matches!(
+		&alter.actions[0],
+		AlterTableAction::AddConstraint(TableConstraint::ForeignKey {
+			name: None,
+			on_delete: Some(act),
+			..
+		}) if act == "CASCADE"
+	));
+	assert!(matches!(
+		&alter.actions[1],
+		AlterTableAction::AddConstraint(TableConstraint::ForeignKey {
+			name: Some(name),
+			on_delete: Some(act),
+			..
+		}) if name == "fk_rev" && act == "SET DEFAULT"
+	));
+	assert!(matches!(
+		&alter.actions[2],
+		AlterTableAction::AddConstraint(TableConstraint::ForeignKey {
+			name: None,
+			ref_columns,
+			..
+		}) if ref_columns.is_empty()
+	));
+	assert!(matches!(
+		&alter.actions[3],
+		AlterTableAction::DropForeignKey { name } if name == "fk_rev"
+	));
+	assert!(matches!(
+		&alter.actions[4],
+		AlterTableAction::DropConstraint { name } if name == "post_author_fkey"
+	));
+}
+
+#[test]
+fn test_drop_constraint_has_no_if_exists() {
+	// MySQL 8.4 reads `DROP CONSTRAINT IF EXISTS` as a syntax error; only MariaDB has it.
+	assert!(
+		parse_statement("ALTER TABLE post DROP CONSTRAINT IF EXISTS post_author_fkey").is_err()
+	);
+}
+
+/// The keywords MySQL 8.4 does not reserve name a column when written bare, in the spelling they
+/// were written with; the reserved ones still need quoting.
+#[test]
+fn test_non_reserved_keywords_name_columns() {
+	for word in ["collation", "STATUS", "Value", "offset", "user", "mode", "start", "work"] {
+		let e = parse_expr(word).unwrap_or_else(|err| panic!("{word} should name a column: {err}"));
+		let Expr::ColumnRef(col) = e else {
+			panic!("{word} should be a column reference, got {e:?}");
+		};
+		assert_eq!(col.fields, vec![word.to_string()]);
+	}
+
+	let Statement::Select(select) = parse_statement(
+		"SELECT collation AS column_order, s.status FROM information_schema.statistics s",
+	)
+	.unwrap() else {
+		panic!("expected a select");
+	};
+	assert_eq!(select.projection.len(), 2);
+
+	for word in ["select", "from", "key", "order", "group", "index", "interval", "rows", "table"] {
+		assert!(parse_expr(word).is_err(), "{word} is reserved and must not name a column");
+	}
+}
+
+/// A keyword that names a column in a statement keeps the spelling it was written with, as any
+/// other identifier does, so that the column a statement defines is the one a later query names.
+#[test]
+fn test_keyword_column_names_keep_their_spelling() {
+	let Statement::CreateTable(create) =
+		parse_statement("CREATE TABLE t (id INT PRIMARY KEY, status INT, Value INT)").unwrap()
+	else {
+		panic!("expected a create table");
+	};
+	let names: Vec<_> = create.columns.iter().map(|column| column.name.as_str()).collect();
+	assert_eq!(names, ["id", "status", "Value"]);
+
+	let Statement::Insert(insert) = parse_statement(
+		"INSERT INTO t (id, status, Value) VALUES (1, 2, 3) ON DUPLICATE KEY UPDATE status = 4",
+	)
+	.unwrap() else {
+		panic!("expected an insert");
+	};
+	assert_eq!(insert.columns, ["id", "status", "Value"]);
+	assert_eq!(insert.on_duplicate_key_update[0].0, "status");
+}
+
+#[test]
+fn match_against_reads_its_columns_search_string_and_mode() {
+	use surrealdb_mysql::ast::expr::SearchMode;
+	for (sql, columns, mode, expansion) in [
+		("MATCH (a) AGAINST ('x')", vec!["a"], SearchMode::NaturalLanguage, false),
+		(
+			"match(a, b.c) against ('x' in natural language mode)",
+			vec!["a", "b.c"],
+			SearchMode::NaturalLanguage,
+			false,
+		),
+		("MATCH (a) AGAINST ('+x -y' IN BOOLEAN MODE)", vec!["a"], SearchMode::Boolean, false),
+		(
+			"MATCH (a) AGAINST ('x' IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION)",
+			vec!["a"],
+			SearchMode::NaturalLanguage,
+			true,
+		),
+		(
+			"MATCH (a) AGAINST ('x' WITH QUERY EXPANSION)",
+			vec!["a"],
+			SearchMode::NaturalLanguage,
+			true,
+		),
+	] {
+		let Expr::MatchAgainst {
+			columns: parsed,
+			mode: parsed_mode,
+			query_expansion,
+			..
+		} = parse_expr(sql).unwrap_or_else(|error| panic!("{sql}: {error}"))
+		else {
+			panic!("{sql}: not a MATCH ... AGAINST");
+		};
+		let names: Vec<String> = parsed.iter().map(|column| column.fields.join(".")).collect();
+		assert_eq!(names, columns, "{sql}");
+		assert_eq!(parsed_mode, mode, "{sql}");
+		assert_eq!(query_expansion, expansion, "{sql}");
+	}
+	// The search string may be a parameter or an expression of the constants a parser reads.
+	assert!(parse_expr("MATCH (a) AGAINST (?)").is_ok());
+	assert!(parse_expr("MATCH (a) AGAINST (CONCAT('+', 'x') IN BOOLEAN MODE)").is_ok());
+}
+
+#[test]
+fn a_malformed_match_against_is_refused() {
+	for sql in [
+		"MATCH (a)",
+		"MATCH () AGAINST ('x')",
+		"MATCH (a) AGAINST ()",
+		"MATCH (a) AGAINST ('x' IN BOOLEAN)",
+		"MATCH (a) AGAINST ('x' IN MODE)",
+		"MATCH (1) AGAINST ('x')",
+	] {
+		assert!(parse_expr(sql).is_err(), "{sql}");
+	}
+}
+
+#[test]
+fn the_fulltext_forms_of_ddl_are_read() {
+	use surrealdb_mysql::ast::stmt::AlterTableAction;
+
+	let Statement::CreateIndex(index) =
+		parse_statement("CREATE FULLTEXT INDEX ft ON docs (title, body)").unwrap()
+	else {
+		panic!("expected CreateIndex");
+	};
+	assert!(index.fulltext && !index.unique);
+	assert_eq!(index.columns, ["title", "body"]);
+	assert!(!matches!(
+		parse_statement("CREATE INDEX plain ON docs (title)").unwrap(),
+		Statement::CreateIndex(index) if index.fulltext
+	));
+	for sql in [
+		"CREATE FULLTEXT INDEX ON docs (title)",
+		"CREATE FULLTEXT INDEX ft USING BTREE ON docs (title)",
+		"CREATE UNIQUE FULLTEXT INDEX ft ON docs (title)",
+	] {
+		assert!(parse_statement(sql).is_err(), "{sql}");
+	}
+	for sql in [
+		"ALTER TABLE docs ADD FULLTEXT (body)",
+		"ALTER TABLE docs ADD FULLTEXT KEY ft (body)",
+		"ALTER TABLE docs ADD FULLTEXT INDEX ft (title, body)",
+	] {
+		let Statement::AlterTable(alter) = parse_statement(sql).unwrap() else {
+			panic!("{sql}: expected AlterTable");
+		};
+		let AlterTableAction::AddIndex(index) = &alter.actions[0] else {
+			panic!("{sql}: expected AddIndex");
+		};
+		assert_eq!(index.kind, IndexKind::Fulltext, "{sql}");
 	}
 }

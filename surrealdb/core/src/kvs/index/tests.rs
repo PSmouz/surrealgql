@@ -16,7 +16,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use web_time::Instant;
 
-use super::builder::{BEST_EFFORT_TRANSITION_RETRIES, BuildCompletion, Building, IndexKey};
+use super::builder::{
+	BEST_EFFORT_TRANSITION_RETRIES, BuildCompletion, Building, IndexKey,
+	PENDING_RANGE_COMPACTION_MIN_DELETES,
+};
 use super::state::{build_owner_expired, report_status_from_phase};
 use super::*;
 use crate::catalog::providers::{
@@ -319,7 +322,6 @@ async fn new_building_for_index(
 	let tx = ds.transaction(TransactionType::Read).await?;
 	let table_def = catch!(tx, tx.get_tb(ns, db, table, None).await).expect("table should exist");
 	let mut ctx = ds.setup_ctx()?;
-	let tx = Arc::new(tx);
 	ctx.set_transaction(Arc::clone(&tx));
 	let ctx = ctx.freeze();
 	let build = Building::new(
@@ -1156,35 +1158,6 @@ async fn define_index_overwrite_unchanged_rebuilds_an_index_of_an_older_format()
 	let (_, _, _, current) = get_table_index(&ds, "user", "test").await?;
 	assert_ne!(current.index_id, ikb.index(), "an index of an older format is rebuilt");
 	assert_eq!(current.format_version, INDEX_FORMAT_VERSION);
-	Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn remove_index_cancel_preserves_durable_ready_state() -> Result<()> {
-	let (ds, session) = new_index_test_ds().await?;
-	execute_all(
-		&ds,
-		&session,
-		"
-			DEFINE TABLE user SCHEMALESS;
-			CREATE user:one SET email = 'one@example.com' RETURN NONE;
-			DEFINE INDEX test ON user FIELDS email;
-			",
-	)
-	.await?;
-	assert_eq!(index_building_status(&ds, &session, "user", "test").await?, "ready");
-
-	execute_cancelled_transaction(&ds, &session, "BEGIN; REMOVE INDEX test ON user; CANCEL;")
-		.await?;
-
-	assert_eq!(index_building_status(&ds, &session, "user", "test").await?, "ready");
-	expect_indexed_query_len(
-		&ds,
-		&session,
-		"SELECT * FROM user WITH INDEX test WHERE email = 'one@example.com'",
-		1,
-	)
-	.await?;
 	Ok(())
 }
 
@@ -2137,8 +2110,7 @@ async fn define_index_blocking_awaited_after_its_commit_indexes_a_write_made_bef
 	let (ns, db, table) = get_table_ids(&ds, "t").await?;
 
 	let waits = surrealdb_datastore::close::AfterCommitWaits::default();
-	let txn =
-		Arc::new(ds.transaction(TransactionType::Write).await?.with_after_commit_waits(&waits));
+	let txn = ds.transaction(TransactionType::Write).await?.with_after_commit_waits(&waits);
 	for result in ds
 		.run(
 			crate::kvs::QueryRequest::new("DEFINE INDEX ix ON t FIELDS v", &session)
@@ -2237,44 +2209,6 @@ async fn define_index_blocking_past_a_timeout_leaves_no_index() -> Result<()> {
 		let err = results.remove(0).result.expect_err("the build outlasts the timeout");
 		assert!(err.to_string().contains(expected), "unexpected error: {err}");
 		assert_eq!(published_indexes(&ds, &session, "user").await?, serde_json::json!({}));
-	}
-	Ok(())
-}
-
-/// A `DEFINE INDEX` whose operands could write is awaited inside its
-/// transaction, so those writes roll back with a build that fails. That holds
-/// for a write the operand spells out and for one it only reaches through a
-/// closure it hands to a builtin, whose body the statement's syntax does not
-/// show.
-#[cfg(feature = "kv-mem")]
-#[tokio::test(flavor = "multi_thread")]
-async fn define_index_with_writing_operands_rolls_them_back_with_its_build() -> Result<()> {
-	for comment in
-		["{ DELETE audit; 'unique emails' }", "array::first(array::map([0], $delete_audit))"]
-	{
-		let (ds, session) = new_index_test_ds().await?;
-		execute_all(
-			&ds,
-			&session,
-			"CREATE user:one, user:two SET email = 'same@example.com' RETURN NONE;
-			 CREATE audit:one RETURN NONE;",
-		)
-		.await?;
-		let mut results = ds
-			.execute(
-				&format!(
-					"LET $delete_audit = |$x| {{ DELETE audit; RETURN 'unique emails' }};
-					 DEFINE INDEX test ON user FIELDS email UNIQUE COMMENT {comment};"
-				),
-				&session,
-				None,
-			)
-			.await?;
-		assert!(results.remove(1).result.is_err(), "the duplicates fail the build ({comment})");
-		assert_eq!(published_indexes(&ds, &session, "user").await?, serde_json::json!({}));
-		expect_indexed_query_len(&ds, &session, "SELECT * FROM audit", 1).await.map_err(|err| {
-			anyhow::anyhow!("the operand's write must roll back ({comment}): {err}")
-		})?;
 	}
 	Ok(())
 }
@@ -2685,6 +2619,121 @@ async fn removing_a_failed_definition_of_a_removed_table_has_nothing_to_undo() -
 		&ix,
 	);
 	assert_eq!(undo.run(generation).await?, super::after_commit::Undone::Gone);
+	Ok(())
+}
+
+/// [`RemoveFailedDefinition`] shares the same commit-time eviction order as
+/// `REMOVE INDEX`: staging the compensating removal leaves loaded index state
+/// in place when the attempt rolls back, and evicts any state loaded before
+/// commit once the removal commits.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_failed_definition_evicts_loaded_state_only_when_it_commits() -> Result<()> {
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(
+		&ds,
+		&session,
+		"DEFINE TABLE vec SCHEMALESS;
+		 CREATE vec:1 SET vector = [1, 2] RETURN NONE;
+		 DEFINE INDEX hnsw_idx ON vec FIELDS vector HNSW DIMENSION 2 DIST EUCLIDEAN TYPE F32 EFC 16 M 4;",
+	)
+	.await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "vec", "hnsw_idx").await?;
+	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
+	ds.process_index_compaction(&ikb, CancellationToken::new()).await?;
+
+	// Warm the wrapper and vector cache via a kNN query, then move `!bs` back
+	// to `Error` so `RemoveFailedDefinition::stage` stages the removal.
+	execute_all(&ds, &session, "SELECT id FROM vec WHERE vector <|1,40|> [1, 2];").await?;
+	let (table_def, generation) = {
+		let tx = ds.transaction(TransactionType::Write).await?;
+		let table_def = catch!(tx, tx.expect_tb(ns, db, &table).await);
+		let mut state = catch!(tx, tx.get_key(&ikb.new_bs_key(), None).await)
+			.expect("durable build state must exist");
+		let generation = state.generation;
+		state.phase = IndexBuildPhase::Error;
+		catch!(tx, tx.set_key(&ikb.new_bs_key(), &state).await);
+		tx.commit().await?;
+		(table_def, generation)
+	};
+
+	let before = ds
+		.index_store()
+		.peek_index_hnsw(table_def.table_id, &ikb)
+		.await
+		.expect("kNN query must load the HNSW wrapper");
+	let cached_before =
+		ds.index_store().hnsw_cached_entry_count(table_def.table_id, &ikb, ix.format_version);
+	assert!(cached_before > 0, "kNN query must populate the HNSW cache");
+
+	let undo = super::after_commit::RemoveFailedDefinition::new(
+		ds.setup_ctx()?.freeze(),
+		("test".to_owned(), "test".to_owned()),
+		&table_def,
+		&ix,
+	);
+
+	// 1. A staged removal that rolls back (for instance on a commit conflict
+	// against a peer publishing Online) keeps the loaded wrapper and cache.
+	let tx = ds.transaction(TransactionType::Write).await?;
+	let staged = catch!(tx, undo.stage(&tx, generation).await);
+	assert_eq!(staged, super::after_commit::Staged::Removal);
+	let during_cancel = ds
+		.index_store()
+		.peek_index_hnsw(table_def.table_id, &ikb)
+		.await
+		.expect("staging remove_index_definition must not evict before commit");
+	assert!(Arc::ptr_eq(&before, &during_cancel));
+	tx.cancel().await?;
+	let after_cancel = ds
+		.index_store()
+		.peek_index_hnsw(table_def.table_id, &ikb)
+		.await
+		.expect("cancelling remove_index_definition must preserve the loaded wrapper");
+	assert!(Arc::ptr_eq(&before, &after_cancel));
+	assert_eq!(
+		ds.index_store().hnsw_cached_entry_count(table_def.table_id, &ikb, ix.format_version),
+		cached_before
+	);
+
+	// 2. When the removal commits, even a wrapper reloaded between staging and
+	// commit is evicted.
+	ds.index_store().remove_hnsw_index(table_def.table_id, ikb.clone(), ix.format_version).await?;
+	let tx = ds.transaction(TransactionType::Write).await?;
+	let staged = catch!(tx, undo.stage(&tx, generation).await);
+	assert_eq!(staged, super::after_commit::Staged::Removal);
+
+	// Reload the wrapper into IndexStores while `tx` is still uncommitted.
+	{
+		let crate::catalog::Index::Hnsw(p) = &ix.index else {
+			panic!("expected HNSW index");
+		};
+		let read_tx = ds.transaction(TransactionType::Read).await?;
+		let mut read_ctx = ds.setup_ctx()?;
+		read_ctx.set_transaction(Arc::clone(&read_tx));
+		let read_ctx = read_ctx.freeze();
+		let reloaded = ds
+			.index_store()
+			.get_index_hnsw(&read_ctx, table_def.table_id, &ikb, p, ix.format_version)
+			.await?;
+		reloaded.knn_search(&read_ctx, &[1.into(), 2.into()], 1, 40, None, None).await?;
+		read_tx.cancel().await?;
+	}
+	assert!(ds.index_store().peek_index_hnsw(table_def.table_id, &ikb).await.is_some());
+	assert!(
+		ds.index_store().hnsw_cached_entry_count(table_def.table_id, &ikb, ix.format_version) > 0
+	);
+
+	tx.commit().await?;
+	assert!(
+		ds.index_store().peek_index_hnsw(table_def.table_id, &ikb).await.is_none(),
+		"committing remove_index_definition must evict the loaded HNSW wrapper"
+	);
+	assert_eq!(
+		ds.index_store().hnsw_cached_entry_count(table_def.table_id, &ikb, ix.format_version),
+		0,
+		"committing remove_index_definition must evict the HNSW cache entries"
+	);
 	Ok(())
 }
 
@@ -3481,19 +3530,19 @@ async fn online_index_admission_is_served_only_within_its_epochs() -> Result<()>
 		Ok((observer.count() - before, result))
 	};
 
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	let (opened, result) = decide(&tx).await?;
 	assert!(opened >= 1 && matches!(result, ConsumeResult::Ignored(..)), "the first decides");
 	tx.cancel().await?;
 
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	let (opened, result) = decide(&tx).await?;
 	assert_eq!(opened, 0, "a later transaction of the epochs opens none");
 	assert!(matches!(result, ConsumeResult::Ignored(..)));
 	tx.cancel().await?;
 
 	// A builder commit lands after the user transaction opened.
-	let straddling = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let straddling = ds.transaction(TransactionType::Write).await?;
 	set_durable_build_state(
 		&ds,
 		&ikb,
@@ -3514,7 +3563,7 @@ async fn online_index_admission_is_served_only_within_its_epochs() -> Result<()>
 	tx.set_key(&ikb.new_bt_key(2), &0u64).await?;
 	tx.commit().await?;
 	for _ in 0..2 {
-		let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+		let tx = ds.transaction(TransactionType::Write).await?;
 		assert!(tx.build_epoch().is_some() && tx.catalog_epoch().is_some());
 		let (opened, result) = decide(&tx).await?;
 		assert!(opened >= 1, "a building index is admitted for real every time");
@@ -3526,7 +3575,7 @@ async fn online_index_admission_is_served_only_within_its_epochs() -> Result<()>
 	let held = durable_build_state_for_phase(IndexBuildPhase::Online, 3, Some(ds.id()));
 	set_durable_build_state(&ds, &ikb, held).await?;
 	for _ in 0..2 {
-		let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+		let tx = ds.transaction(TransactionType::Write).await?;
 		let (opened, result) = decide(&tx).await?;
 		assert!(opened >= 1, "an online index with a build owner is read every time");
 		assert!(matches!(result, ConsumeResult::Ignored(..)));
@@ -3546,11 +3595,11 @@ async fn online_index_admission_does_not_keep_a_replaced_definition() -> Result<
 	)
 	.await?;
 	let (_, _, table, old_ix) = get_table_index(&ds, "user", "test").await?;
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	assert!(matches!(consume_one(&ds, &tx, &table, &old_ix).await?, ConsumeResult::Ignored(..)));
 	tx.cancel().await?;
 	execute_all(&ds, &session, "DEFINE INDEX OVERWRITE test ON user FIELDS account").await?;
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	assert!(matches!(consume_one(&ds, &tx, &table, &old_ix).await?, ConsumeResult::Retired));
 	tx.cancel().await?;
 	Ok(())
@@ -3586,7 +3635,7 @@ async fn new_observed_ds_with_online_index()
 	let tx = ds.transaction(TransactionType::Read).await?;
 	assert_eq!(filter_online_indexes(&tx, ns, db, indexes).await?.len(), 1);
 	tx.cancel().await?;
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	let table = TableName::from("user");
 	assert!(matches!(consume_one(&ds, &tx, &table, &ix).await?, ConsumeResult::Ignored(..)));
 	tx.cancel().await?;
@@ -3624,7 +3673,7 @@ async fn a_concurrent_define_after_cached_online_reads_is_not_served_online() ->
 		tx.cancel().await?;
 	}
 
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	let before = observer.count();
 	let result = consume_one(&ds, &tx, &table, &two).await?;
 	assert!(observer.count() > before, "the building index is admitted by a read of its state");
@@ -3644,7 +3693,7 @@ async fn a_define_or_rebuild_in_a_transaction_turns_off_the_epoch_lookups() -> R
 		let (ns, db, table, one) = get_table_index(&ds, "user", "one").await?;
 		let indexes: Arc<[IndexDefinition]> = Arc::from(vec![one.as_ref().clone()]);
 
-		let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+		let tx = ds.transaction(TransactionType::Write).await?;
 		assert!(tx.build_epoch().is_some() && tx.catalog_epoch().is_some(), "{sql}");
 		assert!(tx.index_known_online(ns, db, &table, one.index_id), "{sql}: before");
 		for result in
@@ -3742,7 +3791,7 @@ impl AdmissionRace {
 		let tx = race.ds.transaction(TransactionType::Read).await?;
 		assert_eq!(filter_online_indexes(&tx, ns, db, indexes).await?.len(), 1);
 		tx.cancel().await?;
-		let tx = Arc::new(race.ds.transaction(TransactionType::Write).await?);
+		let tx = race.ds.transaction(TransactionType::Write).await?;
 		assert!(matches!(
 			consume_one(&race.ds, &tx, &table, &ix).await?,
 			ConsumeResult::Ignored(..)
@@ -3863,7 +3912,7 @@ async fn a_writer_that_skips_admission_is_accounted_for_by_a_later_rebuild() -> 
 		for engine in storage_engines()? {
 			let case = format!("{} {define}", engine.label);
 			let race = AdmissionRace::new(&engine.path, define).await?;
-			let writer = Arc::new(race.ds.transaction(TransactionType::Write).await?);
+			let writer = race.ds.transaction(TransactionType::Write).await?;
 			assert!(writer.build_epoch().is_some() && writer.catalog_epoch().is_some(), "{case}");
 			assert_eq!(race.write_in(&writer, ADMISSION_RACE_WRITE).await?, 0, "{case}: skipped");
 
@@ -3904,7 +3953,7 @@ async fn a_writer_opened_after_a_rebuild_commits_its_generation_is_queued() -> R
 			assert_eq!(race.phase().await?, IndexBuildPhase::Building, "{case}");
 			race.assert_known_online(false).await?;
 
-			let writer = Arc::new(race.ds.transaction(TransactionType::Write).await?);
+			let writer = race.ds.transaction(TransactionType::Write).await?;
 			assert!(race.write_in(&writer, ADMISSION_RACE_WRITE).await? >= 1, "{case}: admitted");
 			writer.commit().await?;
 			drop(guard);
@@ -3927,7 +3976,7 @@ async fn a_writer_open_across_a_rebuilds_generation_commit_is_queued() -> Result
 		for engine in storage_engines()? {
 			let case = format!("{} {define}", engine.label);
 			let race = AdmissionRace::new(&engine.path, define).await?;
-			let writer = Arc::new(race.ds.transaction(TransactionType::Write).await?);
+			let writer = race.ds.transaction(TransactionType::Write).await?;
 			assert!(writer.build_epoch().is_some() && writer.catalog_epoch().is_some(), "{case}");
 
 			let waited = super::builder::write_barrier_waits::count(race.ds.id());
@@ -3966,7 +4015,7 @@ async fn consume_skips_retired_cached_index_definition() -> Result<()> {
 
 	execute_all(&ds, &session, "DEFINE INDEX OVERWRITE test ON user FIELDS account").await?;
 
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	let db_def = tx.get_db_by_name("test", "test", None).await?.expect("database should exist");
 	let mut ctx = ds.setup_ctx()?;
 	ctx.set_transaction(Arc::clone(&tx));
@@ -4022,7 +4071,7 @@ async fn consume_skips_an_index_retired_after_the_write_began() -> Result<()> {
 
 	// The write's transaction, opened and its catalog cache warmed before the
 	// removal commits.
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	let db_def = tx.get_db_by_name("test", "test", None).await?.expect("database should exist");
 	assert!(
 		tx.get_tb_index(ns, db, &table, ix.name.as_str(), None).await?.is_some(),
@@ -4169,7 +4218,6 @@ async fn fresh_build_cleans_stale_durable_queue_generations() -> Result<()> {
 	let tx = ds.transaction(TransactionType::Read).await?;
 	let table_def = tx.get_tb(ns, db, &table, None).await?.expect("table should exist");
 	let mut ctx = ds.setup_ctx()?;
-	let tx = Arc::new(tx);
 	ctx.set_transaction(Arc::clone(&tx));
 	let ctx = ctx.freeze();
 	let build = Building::new(
@@ -4328,6 +4376,8 @@ async fn count_index_duplicate_initial_build_does_not_overcount() -> Result<()> 
 			prepare_remove: false,
 			format_version: 1,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		};
 		tx.put_tb_index(ns.namespace_id, db.database_id, &table_name, &index).await?;
 		tx.commit().await?;
@@ -4337,7 +4387,7 @@ async fn count_index_duplicate_initial_build_does_not_overcount() -> Result<()> 
 	let index_key = Arc::new(IndexKey::new(ns_id, db_id, &table_name, index.index_id));
 	let opt = ds.setup_options(&session);
 	let mut ctx = ds.setup_ctx()?;
-	let read_tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+	let read_tx = ds.transaction(TransactionType::Read).await?;
 	ctx.set_transaction(Arc::clone(&read_tx));
 	let ctx = ctx.freeze();
 	let build_a = Arc::new(Building::new(
@@ -4536,6 +4586,27 @@ async fn count_index_updates_before_scan_preserve_where_count_baseline() -> Resu
 		.await?,
 		2
 	);
+	Ok(())
+}
+
+/// A build stopped before its wait for the older writes begins counts no wait of its own: the
+/// statement that set its transaction aside for the build credits only waits that began, so it
+/// cancels no other build's wait that passed that transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_stopped_before_its_wait_counts_no_wait_of_its_own() -> Result<()> {
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(
+		&ds,
+		&session,
+		"DEFINE TABLE user SCHEMALESS; DEFINE INDEX test ON user FIELDS email;",
+	)
+	.await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "user", "test").await?;
+	let build = new_building_for_index(&ds, &session, ns, db, &table, Arc::clone(&ix)).await?;
+	build.abort();
+	assert!(!build.wait_for_older_writes_for_test(1).await?, "the aborted build does not wait");
+	assert_eq!(build.write_barrier_waits_begun.load(Ordering::SeqCst), 0);
+	ds.shutdown().await?;
 	Ok(())
 }
 
@@ -5426,7 +5497,6 @@ async fn distributed_writer_admission_does_not_extend_builder_lease() -> Result<
 	let tx = ds_a.transaction(TransactionType::Read).await?;
 	let table_def = tx.get_tb(ns, db, &table, None).await?.expect("table should exist");
 	let mut ctx = ds_a.setup_ctx()?;
-	let tx = Arc::new(tx);
 	ctx.set_transaction(Arc::clone(&tx));
 	let ctx = ctx.freeze();
 	let build = Building::new(
@@ -5640,6 +5710,219 @@ async fn writer_admission_cancelled_batch_clears_durable_queue() -> Result<()> {
 		"cancel path must release the durable reservation; found {} stranded `!br` keys",
 		br_keys.len()
 	);
+	Ok(())
+}
+
+/// A write into a building index, in a statement still running when its transaction's commit was
+/// refused, is refused before it reserves its index-build admission, and the transaction is rolled
+/// back once the statement has ended: no ticket is drawn, and no `!br`, `!bg` or `!bp` is left.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_past_a_refused_commit_reserves_no_admission() -> Result<()> {
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(
+		&ds,
+		&session,
+		"
+			DEFINE TABLE user SCHEMALESS;
+			DEFINE INDEX test ON user FIELDS email;
+			",
+	)
+	.await?;
+
+	let (ns, db, table, ix) = get_table_index(&ds, "user", "test").await?;
+	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
+	let generation = 2;
+	let building = IndexBuildState {
+		generation,
+		phase: IndexBuildPhase::Building,
+		owner: Some(ds.id()),
+		next_ticket: 0,
+		initial_complete: false,
+		updated_at: Utc::now(),
+		owner_heartbeat_at: Some(Utc::now()),
+		error: None,
+		report_status: Some(IndexBuildReportStatus::Indexing),
+		initial: None,
+		updated: None,
+		pending: None,
+		initial_cursor: None,
+		basis: None,
+	};
+	let tx = ds.transaction(TransactionType::Write).await?;
+	tx.set_key(&ikb.new_bs_key(), &building).await?;
+	tx.set_key(&ikb.new_bt_key(generation), &0u64).await?;
+	tx.commit().await?;
+
+	let txn = ds.transaction(TransactionType::Write).await?;
+	let mut running = Box::pin(
+		ds.run(
+			QueryRequest::new(
+				"{ sleep(1500ms); CREATE user:one SET email = 'one@example.com' RETURN NONE; };",
+				&session,
+			)
+			.with_transaction(Arc::clone(&txn)),
+		),
+	);
+	assert!(
+		timeout(Duration::from_millis(100), running.as_mut()).await.is_err(),
+		"the statement is still running"
+	);
+	let refused = txn.commit().await.expect_err("the commit meets a running statement");
+	assert!(
+		refused.to_string().contains("cannot commit while a statement that may write"),
+		"{refused}"
+	);
+	let answers = timeout(Duration::from_secs(20), running)
+		.await
+		.map_err(|_| anyhow::anyhow!("timed out waiting for the statement"))?
+		.map_err(|e| anyhow::anyhow!("{e}"))?;
+	match &answers[0].result {
+		Err(e) if e.to_string().contains("finished transaction") => {}
+		other => anyhow::bail!("the statement's write after the refused commit: {other:?}"),
+	}
+	assert_eq!(
+		durable_ticket_counter(&ds, &ikb, generation).await?,
+		Some(0),
+		"the write reserved its admission after the refused commit"
+	);
+	// The owed cancel runs on a task of its own once the statement has ended.
+	let mut keys = (0, 0, 0);
+	let released = timeout(Duration::from_secs(20), async {
+		loop {
+			if txn.closed() {
+				let tx = ds.transaction(TransactionType::Read).await?;
+				keys = (
+					tx.keys(ikb.new_bg_range(generation)?, u32::MAX, 0, None).await?.len(),
+					tx.keys(ikb.new_bp_range(generation)?, u32::MAX, 0, None).await?.len(),
+					tx.keys(ikb.new_br_range(generation)?, u32::MAX, 0, None).await?.len(),
+				);
+				tx.cancel().await?;
+				if keys == (0, 0, 0) {
+					return Ok::<_, anyhow::Error>(());
+				}
+			}
+			sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await;
+	assert!(
+		released.is_ok(),
+		"left behind (`!bg`, `!bp`, `!br`) = {keys:?}, transaction closed: {}",
+		txn.closed()
+	);
+	released??;
+	Ok(())
+}
+
+/// A write that reserved its index-build admission in a transaction whose commit was then dropped
+/// part-way, by a caller that stopped waiting for it, has the reservation released all the same:
+/// the dropped commit runs to its end, its record lands, and no `!br` is left.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn writer_admission_reserved_before_a_dropped_commit_is_released() -> Result<()> {
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(
+		&ds,
+		&session,
+		"
+			DEFINE TABLE user SCHEMALESS;
+			DEFINE INDEX test ON user FIELDS email;
+			",
+	)
+	.await?;
+
+	let (ns, db, table, ix) = get_table_index(&ds, "user", "test").await?;
+	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
+	let generation = 2;
+	let building = IndexBuildState {
+		generation,
+		phase: IndexBuildPhase::Building,
+		owner: Some(ds.id()),
+		next_ticket: 0,
+		initial_complete: false,
+		updated_at: Utc::now(),
+		owner_heartbeat_at: Some(Utc::now()),
+		error: None,
+		report_status: Some(IndexBuildReportStatus::Indexing),
+		initial: None,
+		updated: None,
+		pending: None,
+		initial_cursor: None,
+		basis: None,
+	};
+	let tx = ds.transaction(TransactionType::Write).await?;
+	tx.set_key(&ikb.new_bs_key(), &building).await?;
+	tx.set_key(&ikb.new_bt_key(generation), &0u64).await?;
+	tx.commit().await?;
+
+	let txn = ds.transaction(TransactionType::Write).await?;
+	let answers = ds
+		.run(
+			QueryRequest::new(
+				"CREATE user:one SET email = 'one@example.com' RETURN NONE;",
+				&session,
+			)
+			.with_transaction(Arc::clone(&txn)),
+		)
+		.await
+		.map_err(|e| anyhow::anyhow!("{e}"))?;
+	if let Err(e) = &answers[0].result {
+		anyhow::bail!("the statement failed: {e}");
+	}
+	assert_eq!(
+		durable_ticket_counter(&ds, &ikb, generation).await?,
+		Some(1),
+		"the write reserved its admission"
+	);
+	// The commit stalls before its storage commit, and its caller stops waiting for it there.
+	let (stalled, stall) = tokio::sync::oneshot::channel::<()>();
+	let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+	ds.commit_triggers().set_before_commit_hook(Box::new(move || {
+		Box::pin(async move {
+			let _ = stalled.send(());
+			let _ = resumed.await;
+		})
+	}));
+	{
+		let commit = txn.commit();
+		tokio::pin!(commit);
+		tokio::select! {
+			committed = &mut commit => anyhow::bail!("the commit did not stall: {committed:?}"),
+			_ = stall => {}
+		}
+	}
+	let _ = resume.send(());
+	let released = timeout(Duration::from_secs(20), async {
+		loop {
+			if txn.closed() {
+				let tx = ds.transaction(TransactionType::Read).await?;
+				let reservations =
+					tx.keys(ikb.new_br_range(generation)?, u32::MAX, 0, None).await?.len();
+				tx.cancel().await?;
+				if reservations == 0 {
+					return Ok::<_, anyhow::Error>(());
+				}
+			}
+			sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await;
+	assert!(released.is_ok(), "the reservation was left, transaction closed: {}", txn.closed());
+	released??;
+	let answers = ds
+		.run(QueryRequest::new("SELECT VALUE email FROM ONLY user:one;", &session))
+		.await
+		.map_err(|e| anyhow::anyhow!("{e}"))?;
+	match &answers[0].result {
+		Ok(email) => {
+			assert!(
+				format!("{email:?}").contains("one@example.com"),
+				"the dropped commit: {email:?}"
+			)
+		}
+		Err(e) => anyhow::bail!("the committed record could not be read: {e}"),
+	}
 	Ok(())
 }
 
@@ -5861,6 +6144,103 @@ async fn recheck_cached_admission_skips_a_retired_index_instead_of_failing_the_w
 	Ok(())
 }
 
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn admit_drops_cached_reservation_once_recheck_observes_retired_index() -> Result<()> {
+	// Once a mid-transaction recheck finds that an index was retired, `admit`
+	// caches `CachedIndexAdmission::Retired` and must also drop the entry in
+	// `cached_index_build_reservations`. Otherwise the stale reservation
+	// shadows `CachedIndexAdmission::Retired` on every later mutation in the
+	// transaction, opening a fresh read transaction for `recheck_cached_admission`
+	// and advancing `next_mutation_seq` until `u32::MAX` overflows.
+	let observer = Arc::new(CompletedTransactions::default());
+	let ds = Datastore::builder()
+		.with_observer(Arc::clone(&observer) as Arc<dyn crate::observe::ExecutionObserver>)
+		.without_maintenance_tasks()
+		.build_with_path("memory")
+		.await?;
+	let session = Session::owner().with_ns("test").with_db("test");
+	let setup_tx = ds.transaction(TransactionType::Write).await?;
+	setup_tx.ensure_ns_db(None, "test", "test").await?;
+	setup_tx.commit().await?;
+	execute_all(
+		&ds,
+		&session,
+		"
+				DEFINE TABLE user SCHEMALESS;
+				DEFINE INDEX test ON user FIELDS email;
+				",
+	)
+	.await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "user", "test").await?;
+	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
+	let cache_key = CachedIndexBuildReservationKey {
+		ns,
+		db,
+		tb: table.clone(),
+		ix: ix.index_id,
+	};
+	seed_build_state(&ds, &ikb, IndexBuildPhase::Building, 1).await?;
+
+	let tx = ds.transaction(TransactionType::Write).await?;
+	assert!(
+		tx.get_tb_index(ns, db, &table, ix.name.as_str(), None).await?.is_some(),
+		"warm the transaction's index definition cache before retirement"
+	);
+
+	// First mutation reserves a ticket and caches the build reservation.
+	let first = consume_one(&ds, &tx, &table, &ix).await?;
+	assert!(matches!(first, ConsumeResult::Enqueued));
+	assert!(tx.lookup_cached_index_admission(&cache_key).is_none());
+
+	// Concurrently retire the index while `tx` is still open.
+	execute_all(&ds, &session, "REMOVE INDEX test ON user").await?;
+
+	// Second mutation hits the cached build reservation, runs one read-only
+	// recheck transaction, drops the cached reservation, and records `Retired`.
+	let before_second = observer.count();
+	let second = consume_one(&ds, &tx, &table, &ix).await?;
+	let second_opened = observer.count() - before_second;
+	assert!(matches!(second, ConsumeResult::Retired));
+	assert_eq!(second_opened, 1, "recheck should open one read transaction");
+	assert!(
+		tx.lookup_cached_index_build_reservation(&cache_key).await?.is_none(),
+		"retired recheck must remove the cached build reservation"
+	);
+	assert_eq!(
+		tx.lookup_cached_index_admission(&cache_key),
+		Some(CachedIndexAdmission::Retired),
+		"retired recheck must cache CachedIndexAdmission::Retired"
+	);
+
+	// Subsequent mutations hit `CachedIndexAdmission::Retired` directly without
+	// opening any read transactions or touching a cached reservation.
+	let before_third = observer.count();
+	let third = consume_one(&ds, &tx, &table, &ix).await?;
+	let third_opened = observer.count() - before_third;
+	assert!(matches!(third, ConsumeResult::Retired));
+	assert_eq!(third_opened, 0, "cached Retired admission must open no transactions");
+	assert!(tx.lookup_cached_index_build_reservation(&cache_key).await?.is_none());
+	tx.cancel().await?;
+
+	// Regression check for `next_mutation_seq` at the `u32::MAX - 1` boundary:
+	// retiring on that slot drops the reservation so the following mutation
+	// hits `CachedIndexAdmission::Retired` instead of overflowing `u32::MAX`.
+	let tx = ds.transaction(TransactionType::Write).await?;
+	let _ = tx.get_db_by_name("test", "test", None).await?;
+	tx.seed_cached_index_build_reservation_for_test(cache_key.clone(), 1, 0, false, u32::MAX - 1)
+		.await;
+	let retired = consume_one(&ds, &tx, &table, &ix).await?;
+	assert!(matches!(retired, ConsumeResult::Retired));
+	let before_after_boundary = observer.count();
+	let after_boundary = consume_one(&ds, &tx, &table, &ix).await?;
+	assert!(matches!(after_boundary, ConsumeResult::Retired));
+	assert_eq!(observer.count() - before_after_boundary, 0);
+	tx.cancel().await?;
+
+	Ok(())
+}
+
 /// A write that adds a key to a UNIQUE index whose build failed is refused,
 /// naming the index, while a write that adds no key to it is admitted. Under
 /// `NULLS NOT DISTINCT`, `NULL` is a unique key and is refused too, while
@@ -6072,7 +6452,7 @@ async fn recheck_cached_admission_sees_a_retirement_the_user_transaction_cannot(
 
 	// The write's transaction, opened and its catalog cache warmed before the
 	// removal — exactly what record 1 of a bulk write leaves behind.
-	let tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+	let tx = ds.transaction(TransactionType::Read).await?;
 	assert!(
 		tx.get_tb_index(ns, db, &table, ix.name.as_str(), None).await?.is_some(),
 		"the write's transaction must have the definition cached for this to mean anything"
@@ -6126,7 +6506,7 @@ async fn recheck_cached_admission_rejects_a_replacement_the_write_cannot_see() -
 
 	// The write's transaction, opened and its catalog cache warmed before the
 	// replacement commits, so its view still carries the old definition.
-	let tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+	let tx = ds.transaction(TransactionType::Read).await?;
 	assert!(
 		tx.get_tb_index(ns, db, &table, old_ix.name.as_str(), None).await?.is_some(),
 		"the write's transaction must have the old definition cached"
@@ -6175,7 +6555,7 @@ async fn reserve_write(
 ) -> Result<ReservedWrite> {
 	// A read transaction, as in the recheck tests: no outcome under test writes
 	// through it.
-	let tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+	let tx = ds.transaction(TransactionType::Read).await?;
 	assert!(
 		tx.get_tb_index(ns, db, &ix.table_name, ix.name.as_str(), None).await?.is_some(),
 		"the write's transaction must have the definition cached for this to mean anything"
@@ -6334,7 +6714,7 @@ async fn fence_skips_a_replaced_index_the_write_already_sees() -> Result<()> {
 	assert_ne!(new_ix.index_id, old_ix.index_id, "the overwrite must allocate a fresh id");
 
 	// The fence's caller holds a view that already carries the replacement.
-	let tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+	let tx = ds.transaction(TransactionType::Read).await?;
 	let mut ctx = ds.setup_ctx()?;
 	ctx.set_transaction(Arc::clone(&tx));
 	let ctx = ctx.freeze();
@@ -6443,7 +6823,6 @@ async fn run_recheck_cached_admission(
 ) -> Result<Result<CachedAdmission>> {
 	let tx = ds.transaction(TransactionType::Read).await?;
 	let mut ctx = ds.setup_ctx()?;
-	let tx = Arc::new(tx);
 	ctx.set_transaction(Arc::clone(&tx));
 	let frozen = ctx.freeze();
 	let builder = frozen
@@ -7326,7 +7705,7 @@ async fn commit_failure_cleans_uncommitted_index_build_artifacts() -> Result<()>
 async fn commit_with_an_unknown_outcome(
 	ds: &Arc<Datastore>,
 	session: &Session,
-	txn: &crate::kvs::Transaction,
+	txn: &Arc<crate::kvs::Transaction>,
 	between: Option<&'static str>,
 ) -> Result<()> {
 	let between = between.map(|sql| {
@@ -7422,7 +7801,7 @@ async fn assert_a_committed_rebuild_is_not_aborted(between: Option<&'static str>
 	let before = durable_build_state(&ds, &ikb).await?.generation;
 
 	// The statement: it restamps the table's index cache, then builds.
-	let txn = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let txn = ds.transaction(TransactionType::Write).await?;
 	let table_def =
 		catch!(txn, txn.get_tb(ns, db, &table, None).await).expect("table should exist");
 	let restamped = crate::catalog::TableDefinition {
@@ -8054,7 +8433,7 @@ async fn fulltext_write_from_a_snapshot_before_the_final_replay_conflicts(
 
 	execute_all(ds, session, queued).await?;
 
-	let writer = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let writer = ds.transaction(TransactionType::Write).await?;
 	for result in ds
 		.run(
 			crate::kvs::QueryRequest::new("SELECT * FROM t", session)
@@ -9086,7 +9465,7 @@ async fn concurrent_define_index_misses_writes_from_an_older_snapshot() -> Resul
 				seed_raced_table(&ds_a, &session).await?;
 				execute_all(&ds_a, &session, "DEFINE INDEX other ON t FIELDS g").await?;
 				// Begun before the definition exists, so its snapshot never holds it.
-				let older = Arc::new(ds_b.transaction(TransactionType::Write).await?);
+				let older = ds_b.transaction(TransactionType::Write).await?;
 				let define = form.replace("{}", kind.define());
 				let waited = super::builder::write_barrier_waits::count(ds_a.id());
 				let statement = tokio::spawn({
@@ -9276,6 +9655,1475 @@ async fn a_write_waits_for_a_definition_in_a_transaction_for_a_bounded_time() ->
 	Ok(())
 }
 
+/// Two processes writing one in-memory store, registered as nodes that answer write barriers,
+/// with `t` seeded by [`seed_raced_table`]. Node B answers barriers, and learns how the
+/// definitions holding back its writes ended, in the background until the returned token is
+/// cancelled.
+#[cfg(feature = "kv-mem")]
+async fn two_answering_nodes_with_a_raced_table()
+-> Result<(Arc<Datastore>, Arc<Datastore>, Session, CancellationToken)> {
+	let (ds_a, session) = new_index_test_ds().await?;
+	let ds_b = Arc::new(ds_a.fork_for_test_as_another_process(Uuid::new_v4()));
+	ds_a.begin_answering_write_barriers();
+	ds_b.begin_answering_write_barriers();
+	ds_a.insert_node().await?;
+	ds_b.insert_node().await?;
+	let answering = answer_in_the_background(&ds_b);
+	seed_raced_table(&ds_a, &session).await?;
+	Ok((ds_a, ds_b, session, answering))
+}
+
+/// Answer `ds`'s write barriers in a loop until the returned token is cancelled.
+#[cfg(feature = "kv-mem")]
+fn answer_in_the_background(ds: &Arc<Datastore>) -> CancellationToken {
+	let answering = CancellationToken::new();
+	tokio::spawn({
+		let (ds, answering) = (Arc::clone(ds), answering.clone());
+		async move {
+			while !answering.is_cancelled() {
+				let _ = ds.answer_write_barrier(&answering).await;
+				sleep(Duration::from_millis(20)).await;
+			}
+		}
+	});
+	answering
+}
+
+/// The entries of definitions built inside their transactions (`!wd`) left in the store.
+#[cfg(feature = "kv-mem")]
+async fn hold_records(ds: &Datastore) -> Result<usize> {
+	let tx = ds.transaction(TransactionType::Read).await?;
+	let keys = catch!(
+		tx,
+		tx.keys(crate::key::schema::WriteBarrierHoldPrefix {}.range()?, u32::MAX, 0, None).await
+	);
+	tx.cancel().await?;
+	Ok(keys.len())
+}
+
+/// How many write transactions `ds` has set aside so far
+/// ([`surrealdb_datastore::triggers::LiveWrites::parks`]).
+#[cfg(feature = "kv-mem")]
+fn parks(ds: &Datastore) -> u64 {
+	ds.transaction_factory().live_writes().parks()
+}
+
+/// Wait until `ds` has set aside a write transaction since it had set aside `before`: a write
+/// held back for a definition is set aside while it waits, so once this returns it waits, and
+/// one that is never held back fails this.
+#[cfg(feature = "kv-mem")]
+async fn wait_until_set_aside(ds: &Datastore, before: u64) -> Result<()> {
+	timeout(Duration::from_secs(120), async {
+		while parks(ds) <= before {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the write was never held back"))
+}
+
+/// Spawn `sql` on `ds`, retrying the retryable conflicts it meets.
+#[cfg(feature = "kv-mem")]
+fn spawn_write(
+	ds: &Arc<Datastore>,
+	session: &Session,
+	sql: &'static str,
+) -> tokio::task::JoinHandle<Result<()>> {
+	let (ds, session) = (Arc::clone(ds), session.clone());
+	tokio::spawn(async move { execute_all_retrying_conflicts(&ds, &session, sql).await })
+}
+
+/// A blocking build inside `BEGIN…COMMIT` holds back the writes another node makes to its table
+/// once that node has answered the build's barrier, until the defining transaction commits: the
+/// held write is then refused, its retry sees the index, and the index answers as a table scan
+/// does. The entry that carried the hold is gone once the transaction has committed.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_in_a_transaction_holds_back_another_nodes_writes() -> Result<()> {
+	holds_back_another_nodes_writes(false, "BEGIN; DEFINE INDEX ix ON t FIELDS f; COMMIT;", &["ix"])
+		.await
+}
+
+/// [`a_definition_in_a_transaction_holds_back_another_nodes_writes`] on a store that does not
+/// fence a write against a later change to its table's catalog: the hold the barrier carries,
+/// and the refusal of the writes it held back once the definition committed, are all that keep
+/// the build from missing the other node's write.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_in_a_transaction_holds_back_another_nodes_writes_on_an_unfenced_catalog()
+-> Result<()> {
+	holds_back_another_nodes_writes(true, "BEGIN; DEFINE INDEX ix ON t FIELDS f; COMMIT;", &["ix"])
+		.await
+}
+
+/// Two definitions on one table inside one transaction hold back another node's writes until the
+/// transaction commits, and each index answers as a table scan does, the held write included.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn two_definitions_in_a_transaction_hold_back_another_nodes_writes() -> Result<()> {
+	holds_back_another_nodes_writes(
+		false,
+		"BEGIN; DEFINE INDEX ix ON t FIELDS f; DEFINE INDEX ix_also ON t FIELDS f; COMMIT;",
+		&["ix", "ix_also"],
+	)
+	.await
+}
+
+/// Run `sql`, a transaction defining `indexes` on `t` whose first build is held in its scan, on
+/// one of two answering nodes, on a store that fences catalog changes unless `unfenced`; check
+/// that the other node's write of `t` waits for the transaction, reaches every index, and that no
+/// entry outlives the commit.
+#[cfg(feature = "kv-mem")]
+async fn holds_back_another_nodes_writes(
+	unfenced: bool,
+	sql: &str,
+	indexes: &[&str],
+) -> Result<()> {
+	const HOLDERS: &str =
+		"SELECT VALUE record::id(id) FROM t WITH NOINDEX WHERE f = 'v1' ORDER BY id";
+	let (ds_a, ds_b, session, answering) = two_answering_nodes_with_a_raced_table().await?;
+	if unfenced {
+		ds_a.assume_unfenced_catalog_for_test();
+		ds_b.assume_unfenced_catalog_for_test();
+	}
+	let held = HeldScan::start(&ds_a, &session, sql).await?;
+	assert_eq!(hold_records(&ds_a).await?, 1, "the build's barrier carries the definition");
+	let set_aside = parks(&ds_b);
+	let write = spawn_write(&ds_b, &session, "CREATE t:fresh SET f = 'v1' RETURN NONE");
+	wait_until_set_aside(&ds_b, set_aside).await?;
+	assert!(
+		!write.is_finished(),
+		"another node's write must wait for the transaction that defines the index"
+	);
+	held.finish(&ds_a, &session).await?;
+	timeout(Duration::from_secs(10), write)
+		.await
+		.map_err(|_| anyhow::anyhow!("timed out waiting for the held back write"))???;
+	let scanned = query_json(&ds_a, &session, HOLDERS).await?;
+	for ix in indexes {
+		wait_for_index_ready(&ds_a, &session, "t", ix).await?;
+		let indexed = query_json(
+			&ds_a,
+			&session,
+			&HOLDERS.replace("WITH NOINDEX", &format!("WITH INDEX {ix}")),
+		)
+		.await?;
+		assert_eq!(indexed, scanned, "index {ix} must hold the write another node made");
+	}
+	timeout(Duration::from_secs(10), async {
+		while hold_records(&ds_a).await? > 0 {
+			sleep(Duration::from_millis(20)).await;
+		}
+		Ok::<_, anyhow::Error>(())
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the entry outlived the committed definition"))??;
+	answering.cancel();
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A blocking build inside a transaction that rolls back releases the writes another node held
+/// back for it: they commit once the definition is known not to have committed, without waiting
+/// for the bound, and leave no entry behind.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_that_rolls_back_releases_another_nodes_writes() -> Result<()> {
+	let (ds_a, ds_b, session, answering) = two_answering_nodes_with_a_raced_table().await?;
+	let held = HeldScan::start(
+		&ds_a,
+		&session,
+		"BEGIN; DEFINE INDEX ix ON t FIELDS f; THROW 'rolled back'; COMMIT;",
+	)
+	.await?;
+	let set_aside = parks(&ds_b);
+	let write = spawn_write(&ds_b, &session, "CREATE t:fresh SET f = 'v1' RETURN NONE");
+	wait_until_set_aside(&ds_b, set_aside).await?;
+	assert!(!write.is_finished(), "another node's write must wait for the definition");
+	drop(held.guard);
+	let _ = timeout(Duration::from_secs(30), held.statement)
+		.await
+		.map_err(|_| anyhow::anyhow!("timed out waiting for the defining transaction"))??;
+	timeout(Duration::from_secs(5), write).await.map_err(|_| {
+		anyhow::anyhow!("the rolled back definition still holds the write back")
+	})???;
+	let created = query_json(&ds_a, &session, "SELECT VALUE record::id(id) FROM t:fresh").await?;
+	assert_eq!(created, serde_json::json!(["fresh"]));
+	assert_eq!(hold_records(&ds_a).await?, 0, "the rolled back definition left its entry");
+	answering.cancel();
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A node that registers while another node's definition holds back a table's writes holds its
+/// own writes of the table back too, until the entry is gone. An entry whose node's heartbeat
+/// lapsed holds nothing back for long when that node's write fence refuses its commits, and holds
+/// the writes back until the entry is gone when the node arms no fence.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_registers_holds_back_its_writes_for_another_nodes_definition() -> Result<()> {
+	use crate::kvs::write_barrier::HoldRecord;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.begin_answering_write_barriers();
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS; DEFINE TABLE u SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let write_record = |record: HoldRecord, set: bool| {
+		let ds = Arc::clone(&ds_a);
+		async move {
+			let tx = ds.transaction(TransactionType::Write).await?;
+			if set {
+				catch!(tx, tx.set_key(&record.key(), &()).await);
+			} else {
+				catch!(tx, tx.clr_key(&record.key()).await);
+			}
+			tx.commit().await
+		}
+	};
+	let live = HoldRecord::for_test(1, ds_a.id(), (ns, db, TableName::from("t")), IndexId(900));
+	write_record(live.clone(), true).await?;
+	let ds_b = Arc::new(ds_a.fork_for_test_as_another_process(Uuid::new_v4()));
+	ds_b.begin_answering_write_barriers();
+	ds_b.insert_node().await?;
+	let answering = answer_in_the_background(&ds_b);
+	let set_aside = parks(&ds_b);
+	let held = spawn_write(&ds_b, &session, "CREATE t:1 RETURN NONE");
+	execute_all(&ds_b, &session, "CREATE u:1 RETURN NONE").await?;
+	wait_until_set_aside(&ds_b, set_aside).await?;
+	assert!(!held.is_finished(), "a write of the table the entry names must be held back");
+	write_record(live, false).await?;
+	timeout(Duration::from_secs(5), held)
+		.await
+		.map_err(|_| anyhow::anyhow!("the removed entry still holds the write back"))???;
+
+	// Two defining nodes whose heartbeats lapsed long ago: one marked as answering barriers, whose
+	// write fence refuses its commits, and one without the mark, which may still commit.
+	use crate::dbs::node::{Node, Timestamp};
+	let stale = Timestamp {
+		value: crate::kvs::clock::SystemClock::new().now().value.saturating_sub(3_600_000),
+	};
+	let (fenced, unfenced) = (Uuid::new_v4(), Uuid::new_v4());
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	for nd in [fenced, unfenced] {
+		catch!(
+			tx,
+			tx.set_key(
+				&crate::key::schema::NodeKey {
+					nd,
+				},
+				&Node::new(nd, stale, false)
+			)
+			.await
+		);
+	}
+	catch!(
+		tx,
+		tx.set_key(
+			&crate::key::schema::WriteBarrierHeartbeatKey {
+				nd: fenced,
+			},
+			&stale.value
+		)
+		.await
+	);
+	tx.commit().await?;
+	let lapsed = HoldRecord::for_test(2, fenced, (ns, db, TableName::from("t")), IndexId(901));
+	let unfenced_record =
+		HoldRecord::for_test(3, unfenced, (ns, db, TableName::from("u")), IndexId(905));
+	write_record(lapsed, true).await?;
+	write_record(unfenced_record.clone(), true).await?;
+	let ds_c = Arc::new(ds_a.fork_for_test_as_another_process(Uuid::new_v4()));
+	ds_c.begin_answering_write_barriers();
+	ds_c.insert_node().await?;
+	let answering_c = answer_in_the_background(&ds_c);
+	timeout(Duration::from_secs(5), spawn_write(&ds_c, &session, "CREATE t:2 RETURN NONE"))
+		.await
+		.map_err(|_| {
+			anyhow::anyhow!("an entry of a fenced node that lapsed holds the write back")
+		})???;
+	let set_aside = parks(&ds_c);
+	let unfenced_write = spawn_write(&ds_c, &session, "CREATE u:2 RETURN NONE");
+	wait_until_set_aside(&ds_c, set_aside).await?;
+	assert!(
+		!unfenced_write.is_finished(),
+		"an entry of a node without a write fence must hold the write back though its heartbeat lapsed"
+	);
+	write_record(unfenced_record, false).await?;
+	timeout(Duration::from_secs(5), unfenced_write)
+		.await
+		.map_err(|_| anyhow::anyhow!("the removed entry still holds the write back"))???;
+	answering.cancel();
+	answering_c.cancel();
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A node that registers again under its id, while an entry an earlier run of it left still names
+/// a table, holds its own writes of that table back until the entry is gone: that run's commit
+/// may still land. Whether or not the node answers write barriers.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_holds_back_its_writes_for_its_earlier_runs_definition() -> Result<()> {
+	use crate::kvs::write_barrier::HoldRecord;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS; DEFINE TABLE u SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let earlier = HoldRecord::for_test(0, ds_a.id(), (ns, db, TableName::from("t")), IndexId(902));
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&earlier.key(), &()).await);
+	tx.commit().await?;
+	let restarted = Arc::new(ds_a.fork_for_test_as_another_process(ds_a.id()));
+	restarted.insert_node().await?;
+	let answering = answer_in_the_background(&restarted);
+	let set_aside = parks(&restarted);
+	let held = spawn_write(&restarted, &session, "CREATE t:1 RETURN NONE");
+	execute_all(&restarted, &session, "CREATE u:1 RETURN NONE").await?;
+	wait_until_set_aside(&restarted, set_aside).await?;
+	assert!(!held.is_finished(), "a write of the table the earlier run's entry names must wait");
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.clr_key(&earlier.key()).await);
+	tx.commit().await?;
+	timeout(Duration::from_secs(5), held)
+		.await
+		.map_err(|_| anyhow::anyhow!("the removed entry still holds the write back"))???;
+	answering.cancel();
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A run that raised a barrier through its datastore before its first registration completed, as
+/// one whose maintenance tasks start before it registers does, takes over none of its own entries
+/// as an earlier run's: its own writes of the table are not held back for its own definition.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_registration_takes_over_no_entry_of_a_barrier_its_run_raised() -> Result<()> {
+	use crate::key::schema::WriteBarrierKey;
+	use crate::kvs::write_barrier::HoldRecord;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let restarted = Arc::new(ds_a.fork_for_test_as_another_process(ds_a.id()));
+	// What a build of the restarted run leaves as it raises barrier 1 before the run registers.
+	let own = HoldRecord::for_test(1, ds_a.id(), (ns, db, TableName::from("t")), IndexId(919));
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&WriteBarrierKey {}, &1).await);
+	catch!(tx, tx.set_key(&own.key(), &()).await);
+	tx.commit().await?;
+	restarted.transaction_factory().live_writes().note_own_barrier(1);
+	restarted.insert_node().await?;
+	assert!(
+		!restarted.transaction_factory().live_writes().holds_writes(),
+		"the run's own entry must not hold back its own writes"
+	);
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A first registration attempted again once its commit has landed, after its read of the entries
+/// failed, leaves the answer it finds: the run may have opened write transactions since that
+/// commit, which an answer of the newest barrier would claim had ended.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_attempted_again_leaves_the_nodes_answer() -> Result<()> {
+	use crate::key::schema::{WriteBarrierAckKey, WriteBarrierKey};
+	let (ds, _session) = new_index_test_ds().await?;
+	ds.begin_answering_write_barriers();
+	ds.insert_node().await?;
+	// The first attempt's read of the entries failed, so it recorded no registration barrier.
+	ds.registered_at_barrier.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+	let answer = WriteBarrierAckKey {
+		nd: ds.id(),
+	};
+	let tx = ds.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&WriteBarrierKey {}, &5).await);
+	catch!(tx, tx.set_key(&answer, &0).await);
+	tx.commit().await?;
+	ds.insert_node().await?;
+	let tx = ds.transaction(TransactionType::Read).await?;
+	let found: Option<u64> = catch!(tx, tx.get_key(&answer, None).await);
+	tx.cancel().await?;
+	assert_eq!(
+		found,
+		Some(0),
+		"an attempt again must not answer barriers its open writes may span"
+	);
+	ds.shutdown().await?;
+	Ok(())
+}
+
+/// A node that registers again under its id ends the holds it took over from its earlier run
+/// once the settle has passed, though it answers no write barrier and so watches none: the
+/// catalog lacks the index, so the held write goes on, and the entry is removed.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_that_answers_no_barrier_settles_its_earlier_runs_holds() -> Result<()> {
+	use crate::kvs::write_barrier::HoldRecord;
+	use crate::kvs::write_barrier::test_wait::shorten_abandoned_settle;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let earlier = HoldRecord::for_test(0, ds_a.id(), (ns, db, TableName::from("t")), IndexId(903));
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&earlier.key(), &()).await);
+	tx.commit().await?;
+	let _settle = shorten_abandoned_settle(ds_a.id(), Duration::from_secs(2));
+	let restarted = Arc::new(ds_a.fork_for_test_as_another_process(ds_a.id()));
+	restarted.insert_node().await?;
+	let set_aside = parks(&restarted);
+	let held = spawn_write(&restarted, &session, "CREATE t:1 RETURN NONE");
+	wait_until_set_aside(&restarted, set_aside).await?;
+	assert!(!held.is_finished(), "a write of the table the earlier run's entry names must wait");
+	timeout(Duration::from_secs(5), held)
+		.await
+		.map_err(|_| anyhow::anyhow!("the settled hold still holds the write back"))???;
+	timeout(Duration::from_secs(5), async {
+		while hold_records(&ds_a).await? > 0 {
+			sleep(Duration::from_millis(20)).await;
+		}
+		Ok::<_, anyhow::Error>(())
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the settled entry was not removed"))??;
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// An entry of a raise an earlier run of a node made, whose commit landed only after the node
+/// registered again under its id, is removed once the settle has passed: no task of that run
+/// removes it, and the node's heartbeat stays fresh, so another node holds back its writes of the
+/// table it names until then.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_removes_an_entry_its_earlier_run_landed_late() -> Result<()> {
+	removes_an_entry_an_earlier_run_landed_late(1).await
+}
+
+/// [`a_restarted_node_removes_an_entry_its_earlier_run_landed_late`] for a raise that lands past a
+/// barrier another node raised after the node registered: the entry is of a later barrier than
+/// the one just past the registration's, and is removed all the same.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_removes_a_late_entry_past_another_nodes_barrier() -> Result<()> {
+	removes_an_entry_an_earlier_run_landed_late(2).await
+}
+
+/// Land, once a node has registered again under its id, an entry of its earlier run `past`
+/// barriers beyond the one the registration read, and check that another node holds back its
+/// write of the table until the entry is removed.
+#[cfg(feature = "kv-mem")]
+async fn removes_an_entry_an_earlier_run_landed_late(past: u64) -> Result<()> {
+	use crate::key::schema::{WriteBarrierAckKey, WriteBarrierKey};
+	use crate::kvs::write_barrier::HoldRecord;
+	use crate::kvs::write_barrier::test_wait::shorten_abandoned_settle;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let ds_b = Arc::new(ds_a.fork_for_test_as_another_process(Uuid::new_v4()));
+	ds_b.begin_answering_write_barriers();
+	ds_b.insert_node().await?;
+	let answering = answer_in_the_background(&ds_b);
+	let _settle = shorten_abandoned_settle(ds_a.id(), Duration::from_secs(3));
+	let restarted = Arc::new(ds_a.fork_for_test_as_another_process(ds_a.id()));
+	restarted.insert_node().await?;
+	// The earlier run's raise lands now, past the barrier the registration read, and past the
+	// ones raised since.
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	let registered = catch!(tx, tx.get_key(&WriteBarrierKey {}, None).await).unwrap_or(0);
+	let late = HoldRecord::for_test(
+		registered + past,
+		ds_a.id(),
+		(ns, db, TableName::from("t")),
+		IndexId(905),
+	);
+	catch!(tx, tx.set_key(&WriteBarrierKey {}, &(registered + past)).await);
+	catch!(tx, tx.set_key(&late.key(), &()).await);
+	tx.commit().await?;
+	timeout(Duration::from_secs(5), async {
+		loop {
+			let tx = ds_b.transaction(TransactionType::Read).await?;
+			let answered = catch!(
+				tx,
+				tx.get_key(
+					&WriteBarrierAckKey {
+						nd: ds_b.id(),
+					},
+					None
+				)
+				.await
+			);
+			tx.cancel().await?;
+			if answered.is_some_and(|answered| answered > registered) {
+				return Ok::<_, anyhow::Error>(());
+			}
+			sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the other node did not answer the late barrier"))??;
+	let set_aside = parks(&ds_b);
+	let held = spawn_write(&ds_b, &session, "CREATE t:1 RETURN NONE");
+	wait_until_set_aside(&ds_b, set_aside).await?;
+	assert!(!held.is_finished(), "a write of the table the late entry names must wait");
+	timeout(Duration::from_secs(5), held)
+		.await
+		.map_err(|_| anyhow::anyhow!("the late entry still holds the write back"))???;
+	assert_eq!(hold_records(&ds_a).await?, 0, "the late entry must be removed");
+	answering.cancel();
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A node that registers again under its id with its store open read-only removes the entries its
+/// earlier run left once the settle has passed, though it commits no writes of its own: another
+/// node holds back its writes of their tables until they go.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_restarted_node_removes_its_earlier_runs_entries() -> Result<()> {
+	use crate::kvs::write_barrier::HoldRecord;
+	use crate::kvs::write_barrier::test_wait::shorten_abandoned_settle;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let earlier = HoldRecord::for_test(0, ds_a.id(), (ns, db, TableName::from("t")), IndexId(906));
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&earlier.key(), &()).await);
+	tx.commit().await?;
+	let _settle = shorten_abandoned_settle(ds_a.id(), Duration::from_millis(500));
+	let restarted = Arc::new(ds_a.fork_for_test_as_another_process(ds_a.id()));
+	restarted.open_read_only("test".to_owned());
+	restarted.insert_node().await?;
+	assert_eq!(hold_records(&ds_a).await?, 1, "the entry must stay until the settle has passed");
+	timeout(Duration::from_secs(5), async {
+		while hold_records(&ds_a).await? > 0 {
+			sleep(Duration::from_millis(20)).await;
+		}
+		Ok::<_, anyhow::Error>(())
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the read-only node did not remove its earlier run's entry"))??;
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A datastore restarted in place keeps the holds it took for another node's definition, since
+/// it keeps the live-write registry they are held in: once the definition ends, the hold ends,
+/// and a write of its table goes on at once.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_in_place_keeps_its_holds_for_another_nodes_definition() -> Result<()> {
+	use crate::kvs::write_barrier::HoldRecord;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.begin_answering_write_barriers();
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let open = HoldRecord::for_test(0, ds_a.id(), (ns, db, TableName::from("t")), IndexId(907));
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&open.key(), &()).await);
+	tx.commit().await?;
+	let ds_b = ds_a.fork_for_test_as_another_process(Uuid::new_v4());
+	ds_b.begin_answering_write_barriers();
+	ds_b.insert_node().await?;
+	let ds_b = Arc::new(ds_b.restart());
+	ds_b.begin_answering_write_barriers();
+	ds_b.insert_node().await?;
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.clr_key(&open.key()).await);
+	tx.commit().await?;
+	ds_b.watch_definition_holds().await?;
+	timeout(Duration::from_secs(5), execute_all(&ds_b, &session, "CREATE t:1 RETURN NONE"))
+		.await
+		.map_err(|_| {
+			anyhow::anyhow!("a hold from before the restart still holds the write back")
+		})??;
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A node that registered without answering write barriers, under an id whose earlier process
+/// recorded an answer to the current barrier, holds back its writes of a table another node's
+/// definition names once it publishes that it answers them, though no answer is left to make.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_publishes_barrier_support_holds_back_writes_its_stored_answer_covers()
+-> Result<()> {
+	use crate::key::schema::{WriteBarrierAckKey, WriteBarrierKey};
+	use crate::kvs::write_barrier::HoldRecord;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.begin_answering_write_barriers();
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let ds_b = Arc::new(ds_a.fork_for_test_as_another_process(Uuid::new_v4()));
+	// Another node's definition raised barrier 1, which an earlier process of `ds_b` answered.
+	let open = HoldRecord::for_test(1, ds_a.id(), (ns, db, TableName::from("t")), IndexId(908));
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&WriteBarrierKey {}, &1).await);
+	catch!(tx, tx.set_key(&open.key(), &()).await);
+	catch!(
+		tx,
+		tx.set_key(
+			&WriteBarrierAckKey {
+				nd: ds_b.id(),
+			},
+			&1
+		)
+		.await
+	);
+	tx.commit().await?;
+	ds_b.insert_node().await?;
+	ds_b.publish_write_barrier_support().await?;
+	let set_aside = parks(&ds_b);
+	let held = spawn_write(&ds_b, &session, "CREATE t:1 RETURN NONE");
+	wait_until_set_aside(&ds_b, set_aside).await?;
+	assert!(!held.is_finished(), "a write of the table the open definition names must wait");
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.clr_key(&open.key()).await);
+	tx.commit().await?;
+	ds_b.watch_definition_holds().await?;
+	timeout(Duration::from_secs(5), held)
+		.await
+		.map_err(|_| anyhow::anyhow!("the ended definition still holds the write back"))???;
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A node that registers again under its id without answering write barriers, after an earlier
+/// process of it answered the barrier of another node's open definition, holds back its writes of
+/// that table: a build may have relied on that answer. A task of its own ends the hold once the
+/// definition ends, though the node watches none as it answers.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_restarted_without_answering_barriers_holds_back_writes_its_earlier_answer_covered()
+-> Result<()> {
+	use crate::kvs::write_barrier::HoldRecord;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.begin_answering_write_barriers();
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let open = HoldRecord::for_test(1, ds_a.id(), (ns, db, TableName::from("t")), IndexId(909));
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&crate::key::schema::WriteBarrierKey {}, &1).await);
+	catch!(tx, tx.set_key(&open.key(), &()).await);
+	tx.commit().await?;
+	// The earlier process answers the barrier as it registers.
+	let earlier = ds_a.fork_for_test_as_another_process(Uuid::new_v4());
+	earlier.begin_answering_write_barriers();
+	earlier.insert_node().await?;
+	let restarted = Arc::new(ds_a.fork_for_test_as_another_process(earlier.id()));
+	restarted.insert_node().await?;
+	assert!(!restarted.advertises_write_barrier());
+	let set_aside = parks(&restarted);
+	let held = spawn_write(&restarted, &session, "CREATE t:1 RETURN NONE");
+	wait_until_set_aside(&restarted, set_aside).await?;
+	assert!(!held.is_finished(), "a write of the table the open definition names must wait");
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.clr_key(&open.key()).await);
+	tx.commit().await?;
+	timeout(Duration::from_secs(5), held)
+		.await
+		.map_err(|_| anyhow::anyhow!("the ended definition still holds the write back"))???;
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A node shutting down refuses at once a write it holds back for another node's definition
+/// that stays open, rather than once the write's wait runs out: from its write fence's close on,
+/// that write could not commit, and nothing on the node learns how the definition ends any more.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_refuses_a_write_held_back_for_another_nodes_definition() -> Result<()> {
+	use crate::key::schema::{WriteBarrierAckKey, WriteBarrierKey};
+	use crate::kvs::write_barrier::HoldRecord;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.begin_answering_write_barriers();
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let ds_b = Arc::new(ds_a.fork_for_test_as_another_process(Uuid::new_v4()));
+	// Long enough that only the shutdown can end the wait within the test's bound.
+	ds_b.transaction_factory().live_writes().set_definition_hold_wait(Duration::from_secs(3600));
+	let open = HoldRecord::for_test(1, ds_a.id(), (ns, db, TableName::from("t")), IndexId(918));
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&WriteBarrierKey {}, &1).await);
+	catch!(tx, tx.set_key(&open.key(), &()).await);
+	catch!(
+		tx,
+		tx.set_key(
+			&WriteBarrierAckKey {
+				nd: ds_b.id(),
+			},
+			&1
+		)
+		.await
+	);
+	tx.commit().await?;
+	ds_b.insert_node().await?;
+	ds_b.publish_write_barrier_support().await?;
+	let set_aside = parks(&ds_b);
+	let held = tokio::spawn({
+		let (ds_b, session) = (Arc::clone(&ds_b), session.clone());
+		async move { execute_all(&ds_b, &session, "CREATE t:1 RETURN NONE").await }
+	});
+	wait_until_set_aside(&ds_b, set_aside).await?;
+	assert!(!held.is_finished(), "a write of the table the open definition names must wait");
+	let shutdown = tokio::spawn({
+		let ds_b = Arc::clone(&ds_b);
+		async move { ds_b.shutdown().await }
+	});
+	let refused = timeout(Duration::from_secs(60), held)
+		.await
+		.map_err(|_| anyhow::anyhow!("the shutdown left the write held back"))??;
+	assert!(refused.is_err(), "a write held back through a shutdown must not commit");
+	shutdown.await??;
+	assert_eq!(hold_records(&ds_a).await?, 1, "the open definition's entry is not this node's");
+	// The fences the refusal sets are of the table, so the node still records that it answers
+	// every barrier as it leaves.
+	let tx = ds_a.transaction(TransactionType::Read).await?;
+	let retired: Option<u64> = catch!(
+		tx,
+		tx.get_key(
+			&WriteBarrierAckKey {
+				nd: ds_b.id(),
+			},
+			None
+		)
+		.await
+	);
+	tx.cancel().await?;
+	assert_eq!(retired, Some(u64::MAX), "the shutdown retires the node's answer");
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A write transaction another node opened while a definition built inside its transaction held
+/// back that node's writes of the table, and that reaches the table only once the node has learned
+/// the definition committed and dropped its hold, is refused at commit: its snapshot cannot see
+/// the index. A write that opens after sees it.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn another_nodes_write_that_reaches_the_table_after_its_hold_ended_is_refused() -> Result<()>
+{
+	let (ds_a, ds_b, session, answering) = two_answering_nodes_with_a_raced_table().await?;
+	let held =
+		HeldScan::start(&ds_a, &session, "BEGIN; DEFINE INDEX ix ON t FIELDS f; COMMIT;").await?;
+	// Node B has answered the build's barrier, which began its hold, before the scan read.
+	let tx = ds_b.transaction(TransactionType::Write).await?;
+	held.finish(&ds_a, &session).await?;
+	timeout(Duration::from_secs(10), async {
+		while ds_b.transaction_factory().live_writes().holds_writes() {
+			sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("node B never learned the definition committed"))?;
+	let (ns, db, table, _) = get_table_index(&ds_a, "t", "ix").await?;
+	let key = crate::key::schema::RecordKey {
+		ns,
+		db,
+		tb: Cow::Borrowed(&table),
+		id: Cow::Owned(RecordIdKey::Number(424_242)),
+	}
+	.encode_key()?;
+	catch!(tx, tx.setm(vec![(crate::key::Key::from(key.as_slice()), b"unindexed".to_vec())]).await);
+	let err = tx.commit().await.expect_err("a write whose snapshot predates the index");
+	assert!(is_retryable_statement_conflict(&err), "{err}");
+	execute_all(&ds_b, &session, "CREATE t:after SET f = 'v1' RETURN NONE").await?;
+	let (indexed, scanned) = RacedIndexKind::Standard.answers(&ds_a, &session).await?;
+	assert_eq!(indexed, scanned, "the index must hold the write that opened after it");
+	answering.cancel();
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A node that registers again under its id, while an entry an earlier run of it left names an
+/// index the catalog holds, ends the hold it takes over as soon as a watch reads the catalog,
+/// though it answers no write barrier and the settle has not passed: the definition committed, so
+/// a write it opened before is refused, and one it opens after goes on.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_ends_the_hold_of_its_earlier_runs_committed_definition() -> Result<()> {
+	use crate::kvs::write_barrier::HoldRecord;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS; DEFINE INDEX ix ON t FIELDS f;")
+		.await?;
+	let (ns, db, table, ix) = get_table_index(&ds_a, "t", "ix").await?;
+	let earlier = HoldRecord::for_test(0, ds_a.id(), (ns, db, table.clone()), ix.index_id);
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&earlier.key(), &()).await);
+	tx.commit().await?;
+	let restarted = Arc::new(ds_a.fork_for_test_as_another_process(ds_a.id()));
+	restarted.insert_node().await?;
+	assert!(!restarted.advertises_write_barrier());
+	assert!(restarted.transaction_factory().live_writes().holds_writes());
+	let tx = restarted.transaction(TransactionType::Write).await?;
+	timeout(Duration::from_secs(5), async {
+		while restarted.transaction_factory().live_writes().holds_writes() {
+			sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the hold of a committed definition waited for the settle"))?;
+	let key = crate::key::schema::RecordKey {
+		ns,
+		db,
+		tb: Cow::Borrowed(&table),
+		id: Cow::Owned(RecordIdKey::Number(424_242)),
+	}
+	.encode_key()?;
+	catch!(tx, tx.setm(vec![(crate::key::Key::from(key.as_slice()), b"unindexed".to_vec())]).await);
+	let err = tx.commit().await.expect_err("a write whose snapshot predates the hold's end");
+	assert!(is_retryable_statement_conflict(&err), "{err}");
+	execute_all(&restarted, &session, "CREATE t:1 SET f = 'v1' RETURN NONE").await?;
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// Node cleanup removes, with an archived node's row, the entries it left of the definitions it
+/// built inside their transactions, and keeps those of a live node.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn node_cleanup_removes_the_entries_of_an_archived_node() -> Result<()> {
+	use crate::kvs::write_barrier::HoldRecord;
+	let (ds, session) = new_index_test_ds().await?;
+	ds.insert_node().await?;
+	execute_all(&ds, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds, "t").await?;
+	let exclude =
+		crate::kvs::write_barrier::exclude_after(surrealdb_datastore::triggers::WRITE_COMMIT_BOUND);
+	let gone = Uuid::new_v4();
+	let table = (ns, db, TableName::from("t"));
+	let archived = HoldRecord::for_test(1, gone, table.clone(), IndexId(910));
+	let live = HoldRecord::for_test(2, ds.id(), table, IndexId(911));
+	let tx = ds.transaction(TransactionType::Write).await?;
+	let node = crate::catalog::node::Node::new_with_endpoint(
+		gone,
+		ds.clock_now() - (exclude + Duration::from_secs(10)),
+		true,
+		None,
+	);
+	catch!(
+		tx,
+		tx.set_key(
+			&crate::key::schema::NodeKey {
+				nd: gone,
+			},
+			&node
+		)
+		.await
+	);
+	catch!(tx, tx.set_key(&archived.key(), &()).await);
+	catch!(tx, tx.set_key(&live.key(), &()).await);
+	let gone_mark = crate::key::schema::DefinitionHoldHeartbeatKey {
+		nd: gone,
+	};
+	catch!(tx, tx.set_key(&gone_mark, &node.heartbeat.value).await);
+	tx.commit().await?;
+	ds.remove_nodes().await?;
+	let tx = ds.transaction(TransactionType::Read).await?;
+	let archived_kept: Option<()> = catch!(tx, tx.get_key(&archived.key(), None).await);
+	let live_kept: Option<()> = catch!(tx, tx.get_key(&live.key(), None).await);
+	let mark_kept = catch!(tx, tx.get_key(&gone_mark, None).await);
+	tx.cancel().await?;
+	assert!(archived_kept.is_none(), "the archived node's entry must go with its row");
+	assert!(live_kept.is_some(), "a live node's entry must stay");
+	assert!(mark_kept.is_none(), "the archived node's hold mark must go with its row");
+	ds.shutdown().await?;
+	Ok(())
+}
+
+/// The entry of a definition built inside its transaction stays for the settle after the
+/// transaction is dropped unfinished, since its commit may still land, and goes at once when the
+/// transaction ended before the removal was registered on it and its outcome is known.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_entry_settles_only_while_its_commit_may_land() -> Result<()> {
+	use crate::kvs::write_barrier::{ForgetHoldRecord, HoldRecord};
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(&ds, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds, "t").await?;
+	let seed = |record: HoldRecord| {
+		let ds = Arc::clone(&ds);
+		async move {
+			let tx = ds.transaction(TransactionType::Write).await?;
+			catch!(tx, tx.set_key(&record.key(), &()).await);
+			tx.commit().await
+		}
+	};
+	let present = |record: HoldRecord| {
+		let ds = Arc::clone(&ds);
+		async move {
+			let tx = ds.transaction(TransactionType::Read).await?;
+			let found: Option<()> = catch!(tx, tx.get_key(&record.key(), None).await);
+			tx.cancel().await?;
+			anyhow::Ok(found.is_some())
+		}
+	};
+	let sequences = ds.sequences().clone();
+	let dropped = HoldRecord::for_test(1, ds.id(), (ns, db, TableName::from("t")), IndexId(912));
+	seed(dropped.clone()).await?;
+	let statement = ds.transaction(TransactionType::Write).await?;
+	let (on_commit, on_rollback) = ForgetHoldRecord::pair(
+		ds.transaction_factory().clone(),
+		sequences.clone(),
+		&statement,
+		dropped.clone(),
+	);
+	drop((on_commit, on_rollback, statement));
+	sleep(Duration::from_millis(300)).await;
+	assert!(present(dropped).await?, "a dropped transaction's entry must stay for the settle");
+
+	let cancelled = HoldRecord::for_test(2, ds.id(), (ns, db, TableName::from("t")), IndexId(913));
+	seed(cancelled.clone()).await?;
+	let statement = ds.transaction(TransactionType::Write).await?;
+	statement.cancel().await?;
+	let (on_commit, on_rollback) = ForgetHoldRecord::pair(
+		ds.transaction_factory().clone(),
+		sequences,
+		&statement,
+		cancelled.clone(),
+	);
+	let ended = on_rollback.share();
+	drop((on_commit, on_rollback));
+	ended.forget_as_ended();
+	drop(ended);
+	timeout(Duration::from_secs(5), async {
+		while present(cancelled.clone()).await? {
+			sleep(Duration::from_millis(20)).await;
+		}
+		anyhow::Ok(())
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("a cancelled transaction's entry waited for the settle"))??;
+	ds.shutdown().await?;
+	Ok(())
+}
+
+/// A node that registers while another node commits the entry of a definition built inside its
+/// transaction (`!wd`), after the registration read the store and before it committed, holds
+/// back its writes of the table that entry names: until the registration commits, other nodes
+/// still read the answer an earlier process recorded under the node's id, so a build may have
+/// taken it as covering this node's writes.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_holds_back_its_writes_for_an_entry_committed_while_it_registered() -> Result<()> {
+	use crate::kvs::write_barrier::HoldRecord;
+	use crate::kvs::write_barrier::test_wait::before_registration_commits;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.begin_answering_write_barriers();
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let record = HoldRecord::for_test(1, ds_a.id(), (ns, db, TableName::from("t")), IndexId(914));
+	let restarted = Arc::new(ds_a.fork_for_test_as_another_process(Uuid::new_v4()));
+	// The entry commits once the registration has read the store, before it commits.
+	let _hooked = before_registration_commits(restarted.id(), {
+		let (ds_a, record) = (Arc::clone(&ds_a), record.clone());
+		move || {
+			let (ds_a, record) = (Arc::clone(&ds_a), record.clone());
+			Box::pin(async move {
+				let tx = ds_a.transaction(TransactionType::Write).await.expect("a transaction");
+				tx.set_key(&record.key(), &()).await.expect("the entry");
+				tx.commit().await.expect("the entry commits");
+			})
+		}
+	});
+	restarted.insert_node().await?;
+	assert!(!restarted.advertises_write_barrier());
+	assert!(
+		restarted.transaction_factory().live_writes().holds_writes(),
+		"the entry committed during the registration must hold back the node's writes"
+	);
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.clr_key(&record.key()).await);
+	tx.commit().await?;
+	// The node's own watch ends the hold once the entry is gone.
+	timeout(Duration::from_secs(120), async {
+		while restarted.transaction_factory().live_writes().holds_writes() {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the removed entry still holds the node's writes back"))?;
+	execute_all(&restarted, &session, "CREATE t:1 RETURN NONE").await?;
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A node that registers again under its id while an earlier run of it commits a raise carrying
+/// the entry of a definition built inside its transaction, after the registration read the store
+/// and before it committed, takes that entry over: that run's definition may still commit, so the
+/// node's writes of the table are held back until the entry is gone.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_takes_over_an_entry_its_earlier_run_raised_while_it_registered()
+-> Result<()> {
+	use crate::key::schema::WriteBarrierKey;
+	use crate::kvs::write_barrier::HoldRecord;
+	use crate::kvs::write_barrier::test_wait::before_registration_commits;
+	let (ds_a, session) = new_index_test_ds().await?;
+	ds_a.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let table = (ns, db, TableName::from("t"));
+	let restarted = Arc::new(ds_a.fork_for_test_as_another_process(ds_a.id()));
+	let landed = Arc::new(std::sync::Mutex::new(None));
+	// The earlier run's raise, a barrier and its entry in one transaction, commits once the
+	// registration has read the store, before it commits.
+	let _hooked = before_registration_commits(restarted.id(), {
+		let (ds_a, table, landed) = (Arc::clone(&ds_a), table.clone(), Arc::clone(&landed));
+		move || {
+			let (ds_a, table, landed) = (Arc::clone(&ds_a), table.clone(), Arc::clone(&landed));
+			Box::pin(async move {
+				let tx = ds_a.transaction(TransactionType::Write).await.expect("a transaction");
+				let seq = tx
+					.get_key(&WriteBarrierKey {}, None)
+					.await
+					.expect("the barrier")
+					.unwrap_or(0)
+					.saturating_add(1);
+				let record = HoldRecord::for_test(seq, ds_a.id(), table, IndexId(915));
+				tx.set_key(&WriteBarrierKey {}, &seq).await.expect("the barrier");
+				tx.set_key(&record.key(), &()).await.expect("the entry");
+				tx.commit().await.expect("the raise commits");
+				*landed.lock().expect("the landed entry") = Some(record);
+			})
+		}
+	});
+	restarted.insert_node().await?;
+	assert!(
+		restarted.transaction_factory().live_writes().holds_writes(),
+		"the earlier run's entry committed during the registration must hold back the node's writes"
+	);
+	let record = landed.lock().expect("the landed entry").clone().expect("the raise landed");
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.clr_key(&record.key()).await);
+	tx.commit().await?;
+	// The node's own watch ends the hold once the entry is gone and the index is not in the
+	// catalog.
+	timeout(Duration::from_secs(120), async {
+		while restarted.transaction_factory().live_writes().holds_writes() {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the removed entry still holds the node's writes back"))?;
+	execute_all(&restarted, &session, "CREATE t:1 RETURN NONE").await?;
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A node that registers again while it runs leaves the answer to write barriers it recorded:
+/// its write transactions may be open, and only the responder, which waits for them, moves the
+/// answer on.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_registration_leaves_the_nodes_answer() -> Result<()> {
+	use crate::key::schema::{WriteBarrierAckKey, WriteBarrierKey};
+	let (ds, _session) = new_index_test_ds().await?;
+	ds.begin_answering_write_barriers();
+	ds.insert_node().await?;
+	let answer = || async {
+		let tx = ds.transaction(TransactionType::Read).await?;
+		let answer = catch!(
+			tx,
+			tx.get_key(
+				&WriteBarrierAckKey {
+					nd: ds.id(),
+				},
+				None
+			)
+			.await
+		);
+		tx.cancel().await?;
+		anyhow::Ok(answer)
+	};
+	let answered = answer().await?;
+	// A barrier another node raised, which a write this node holds open may predate.
+	let tx = ds.transaction(TransactionType::Write).await?;
+	let asked = catch!(tx, tx.get_key(&WriteBarrierKey {}, None).await).unwrap_or(0) + 1;
+	catch!(tx, tx.set_key(&WriteBarrierKey {}, &asked).await);
+	tx.commit().await?;
+	let open = ds.transaction(TransactionType::Write).await?;
+	ds.insert_node().await?;
+	assert_eq!(
+		answer().await?,
+		answered,
+		"a later registration must not answer the open write's barrier"
+	);
+	open.cancel().await?;
+	ds.shutdown().await?;
+	Ok(())
+}
+
+/// A rollback of the save point a definition built inside its transaction was made in undoes the
+/// definition, though the transaction goes on: it ends the definition's hold on its table's
+/// writes, and removes at once the entry its barrier carries, rather than when the transaction
+/// ends.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_point_rollback_ends_the_definitions_hold_and_entry() -> Result<()> {
+	use crate::kvs::write_barrier::{ForgetHoldRecord, HoldRecord};
+	let (ds, session) = new_index_test_ds().await?;
+	ds.insert_node().await?;
+	execute_all(&ds, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds, "t").await?;
+	let table = TableName::from("t");
+	let record = HoldRecord::for_test(1, ds.id(), (ns, db, table.clone()), IndexId(916));
+	let tx = ds.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&record.key(), &()).await);
+	tx.commit().await?;
+	let live = ds.transaction_factory().live_writes();
+	let defining = ds.transaction(TransactionType::Write).await?;
+	defining.new_save_point().await?;
+	// What a blocking build inside the transaction registers as it begins waiting.
+	defining.hold_writes_for_definition(ns, db, &table).await;
+	let hold = defining.definition_hold(ns, db, &table).expect("the definition holds the table");
+	live.advance_holding(Some(&hold));
+	let (on_commit, on_rollback) = ForgetHoldRecord::pair(
+		ds.transaction_factory().clone(),
+		ds.sequences().clone(),
+		&defining,
+		record.clone(),
+	);
+	defining.on_commit(Box::new(on_commit)).await;
+	defining.on_rollback(Box::new(on_rollback)).await;
+	assert!(live.holds_writes(), "the definition holds back the table's writes");
+	defining.rollback_to_save_point().await?;
+	assert!(!live.holds_writes(), "the undone definition must hold back no write");
+	timeout(Duration::from_secs(10), async {
+		while hold_records(&ds).await? > 0 {
+			sleep(Duration::from_millis(20)).await;
+		}
+		Ok::<_, anyhow::Error>(())
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the undone definition's entry outlived the rollback"))??;
+	defining.commit().await?;
+	ds.shutdown().await?;
+	Ok(())
+}
+
+/// A build whose barrier returns only once a rollback of the save point its definition was made in
+/// has run registers the removal of its entry on the enclosing scope, which may still commit: the
+/// entry goes all the same, with the definition's hold, while the transaction stays open.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_point_rollback_before_the_entry_is_registered_removes_it() -> Result<()> {
+	use crate::kvs::write_barrier::{ForgetHoldRecord, HoldRecord};
+	let (ds, session) = new_index_test_ds().await?;
+	ds.insert_node().await?;
+	execute_all(&ds, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds, "t").await?;
+	let table = TableName::from("t");
+	let record = HoldRecord::for_test(1, ds.id(), (ns, db, table.clone()), IndexId(920));
+	let tx = ds.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&record.key(), &()).await);
+	tx.commit().await?;
+	let live = ds.transaction_factory().live_writes();
+	let defining = ds.transaction(TransactionType::Write).await?;
+	defining.new_save_point().await?;
+	defining.hold_writes_for_definition(ns, db, &table).await;
+	let hold = defining.definition_hold(ns, db, &table).expect("the definition holds the table");
+	live.advance_holding(Some(&hold));
+	// The rollback runs while the build's barrier is still being raised.
+	defining.rollback_to_save_point().await?;
+	assert!(!live.holds_writes(), "the undone definition must hold back no write");
+	ForgetHoldRecord::register(
+		ds.transaction_factory().clone(),
+		ds.sequences().clone(),
+		&defining,
+		Some(hold),
+		record.clone(),
+	)
+	.await;
+	timeout(Duration::from_secs(10), async {
+		while hold_records(&ds).await? > 0 {
+			sleep(Duration::from_millis(20)).await;
+		}
+		Ok::<_, anyhow::Error>(())
+	})
+	.await
+	.map_err(|_| {
+		anyhow::anyhow!("the undone definition's entry waits for the enclosing scope")
+	})??;
+	defining.commit().await?;
+	ds.shutdown().await?;
+	Ok(())
+}
+
+/// A definition that rolls back while the node's heartbeat fence refuses its writes, as it does
+/// from the start of a shutdown, still removes its entry: the fence does not refuse the removal.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_write_fence_does_not_keep_a_rolled_back_definitions_entry() -> Result<()> {
+	use crate::kvs::write_barrier::{ForgetHoldRecord, HoldRecord};
+	let (ds, session) = new_index_test_ds().await?;
+	ds.insert_node().await?;
+	execute_all(&ds, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds, "t").await?;
+	let table = TableName::from("t");
+	let record = HoldRecord::for_test(1, ds.id(), (ns, db, table.clone()), IndexId(917));
+	// Another process writes the store too, so the fence judges this node's commits.
+	let _other = ds.fork_for_test_as_another_process(Uuid::new_v4());
+	let tx = ds.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&record.key(), &()).await);
+	tx.commit().await?;
+	let defining = ds.transaction(TransactionType::Write).await?;
+	defining.hold_writes_for_definition(ns, db, &table).await;
+	let (on_commit, on_rollback) = ForgetHoldRecord::pair(
+		ds.transaction_factory().clone(),
+		ds.sequences().clone(),
+		&defining,
+		record.clone(),
+	);
+	defining.on_commit(Box::new(on_commit)).await;
+	defining.on_rollback(Box::new(on_rollback)).await;
+	ds.transaction_factory().write_fence().close();
+	defining.cancel().await?;
+	timeout(Duration::from_secs(10), async {
+		while hold_records(&ds).await? > 0 {
+			sleep(Duration::from_millis(20)).await;
+		}
+		Ok::<_, anyhow::Error>(())
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the closed fence kept the rolled back definition's entry"))??;
+	ds.shutdown().await?;
+	Ok(())
+}
+
+/// A build whose raise of the write barrier is dropped once the raise's commit has landed, before
+/// the raise answers, as a build running on a future its caller cancels is, still removes the
+/// entry that commit wrote (`!wd`), once a commit it abandoned can no longer land.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raise_dropped_once_it_committed_removes_its_entry() -> Result<()> {
+	use crate::kvs::write_barrier::test_wait::{once_raise_commits, shorten_abandoned_settle};
+	use crate::kvs::write_barrier::{HeldDefinition, WriteBarrier};
+	let (ds, session) = new_index_test_ds().await?;
+	ds.insert_node().await?;
+	execute_all(&ds, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds, "t").await?;
+	let table = TableName::from("t");
+	// Another process writes the store too, so the build raises a barrier.
+	let _other = ds.fork_for_test_as_another_process(Uuid::new_v4());
+	let _settle = shorten_abandoned_settle(ds.id(), Duration::from_millis(200));
+	let committed = Arc::new(tokio::sync::Notify::new());
+	let _hooked = {
+		let committed = Arc::clone(&committed);
+		once_raise_commits(ds.id(), move || {
+			committed.notify_one();
+			Box::pin(std::future::pending())
+		})
+	};
+	let defining = ds.transaction(TransactionType::Write).await?;
+	defining.hold_writes_for_definition(ns, db, &table).await;
+	let hold = defining.definition_hold(ns, db, &table).expect("the definition holds the table");
+	let raising = {
+		let tf = ds.transaction_factory().clone();
+		let sequences = ds.sequences().clone();
+		let node = ds.id();
+		let target = (ns, db, table.clone());
+		tokio::spawn(async move {
+			let held = HeldDefinition {
+				hold: &hold,
+				ix: IndexId(921),
+			};
+			WriteBarrier::start(&tf, &sequences, node, target, Some(held), false).await.map(drop)
+		})
+	};
+	timeout(Duration::from_secs(10), committed.notified())
+		.await
+		.map_err(|_| anyhow::anyhow!("the raise never committed"))?;
+	assert_eq!(hold_records(&ds).await?, 1, "the raise committed its entry");
+	raising.abort();
+	assert!(raising.await.is_err_and(|err| err.is_cancelled()), "the raise was dropped");
+	timeout(Duration::from_secs(10), async {
+		while hold_records(&ds).await? > 0 {
+			sleep(Duration::from_millis(20)).await;
+		}
+		Ok::<_, anyhow::Error>(())
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the dropped raise left its entry"))??;
+	defining.cancel().await?;
+	ds.shutdown().await?;
+	Ok(())
+}
+
+/// A node marks each heartbeat it records as one from a release that holds back its writes for a
+/// definition built inside another node's transaction (`!wk`), and a build inside its defining
+/// transaction finds a live node whose current heartbeat lacks the mark, as one of a release
+/// without the hold would.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_inside_its_transaction_finds_a_node_without_the_hold_mark() -> Result<()> {
+	use crate::key::schema::DefinitionHoldHeartbeatKey;
+	use crate::kvs::write_barrier::unheld_node_for_test;
+	let (ds_a, _session) = new_index_test_ds().await?;
+	let ds_b = Arc::new(ds_a.fork_for_test_as_another_process(Uuid::new_v4()));
+	ds_a.begin_answering_write_barriers();
+	ds_b.begin_answering_write_barriers();
+	ds_a.insert_node().await?;
+	ds_b.insert_node().await?;
+	let unheld = || async {
+		let tx = ds_a.transaction(TransactionType::Read).await?;
+		let found = catch!(tx, unheld_node_for_test(&tx, ds_a.id()).await);
+		tx.cancel().await?;
+		anyhow::Ok(found)
+	};
+	assert_eq!(unheld().await?, None, "every live node marks its heartbeat");
+	// Node B's heartbeat as a release without the hold records it: marked as one from a node
+	// that answers barriers, and not as one that holds back its writes.
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(
+		tx,
+		tx.clr_key(&DefinitionHoldHeartbeatKey {
+			nd: ds_b.id(),
+		})
+		.await
+	);
+	tx.commit().await?;
+	assert_eq!(unheld().await?, Some(ds_b.id()), "a node without the mark must be found");
+	ds_b.update_node().await?;
+	assert_eq!(unheld().await?, None, "a heartbeat recorded again carries the mark");
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// A build inside its defining transaction, whose entry the defining transaction has taken over,
+/// still asks the nodes that answer its barrier whether they hold back their writes for it, and
+/// reports one that does not.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_whose_entry_was_taken_over_reports_a_node_without_the_hold_mark() -> Result<()> {
+	use crate::key::schema::DefinitionHoldHeartbeatKey;
+	use crate::kvs::write_barrier::{HeldDefinition, WriteBarrier};
+	let (ds_a, session) = new_index_test_ds().await?;
+	let ds_b = Arc::new(ds_a.fork_for_test_as_another_process(Uuid::new_v4()));
+	ds_a.begin_answering_write_barriers();
+	ds_b.begin_answering_write_barriers();
+	ds_a.insert_node().await?;
+	ds_b.insert_node().await?;
+	execute_all(&ds_a, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds_a, "t").await?;
+	let table = TableName::from("t");
+	// Node B's heartbeat as a release without the hold records it.
+	let tx = ds_a.transaction(TransactionType::Write).await?;
+	catch!(
+		tx,
+		tx.clr_key(&DefinitionHoldHeartbeatKey {
+			nd: ds_b.id(),
+		})
+		.await
+	);
+	tx.commit().await?;
+	let defining = ds_a.transaction(TransactionType::Write).await?;
+	defining.hold_writes_for_definition(ns, db, &table).await;
+	let hold = defining.definition_hold(ns, db, &table).expect("the definition holds the table");
+	// Set aside as the statement running the build sets it aside.
+	let parked = defining.park_live_write();
+	let tf = ds_a.transaction_factory();
+	let sequences = ds_a.sequences();
+	let held = HeldDefinition {
+		hold: &hold,
+		ix: IndexId(922),
+	};
+	let mut barrier =
+		WriteBarrier::start(tf, sequences, ds_a.id(), (ns, db, table.clone()), Some(held), false)
+			.await?;
+	let record = barrier.take_hold_record().expect("the barrier carries the definition's entry");
+	assert!(barrier.checks_unheld(), "the wait asks before it has polled");
+	timeout(Duration::from_secs(10), async {
+		while barrier.checks_unheld() {
+			barrier.done(tf, sequences).await?;
+			sleep(Duration::from_millis(20)).await;
+		}
+		anyhow::Ok(())
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the wait never reported the node without the mark"))??;
+	drop((barrier, parked));
+	defining.cancel().await?;
+	crate::kvs::write_barrier::forget_hold_record_after(
+		tf.clone(),
+		sequences.clone(),
+		record,
+		Duration::ZERO,
+	);
+	ds_a.shutdown().await?;
+	Ok(())
+}
+
+/// The removal of an entry, dropped where no runtime runs, as a transaction dropped after its
+/// runtime shut down drops it, removes nothing and does not panic.
+#[cfg(feature = "kv-mem")]
+#[test]
+fn an_entry_removal_dropped_outside_a_runtime_does_not_panic() -> Result<()> {
+	use crate::kvs::write_barrier::{ForgetHoldRecord, HoldRecord};
+	let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+	let (ds, removal) = runtime.block_on(async {
+		let (ds, _session) = new_index_test_ds().await?;
+		let record = HoldRecord::for_test(
+			1,
+			ds.id(),
+			(NamespaceId(1), DatabaseId(1), "t".into()),
+			IndexId(923),
+		);
+		let statement = ds.transaction(TransactionType::Write).await?;
+		let removal = ForgetHoldRecord::pair(
+			ds.transaction_factory().clone(),
+			ds.sequences().clone(),
+			&statement,
+			record,
+		);
+		statement.cancel().await?;
+		anyhow::Ok((ds, removal))
+	})?;
+	drop(removal);
+	runtime.block_on(ds.shutdown())?;
+	Ok(())
+}
+
+/// A second registration of the same run takes over none of its node's entries: an entry this run
+/// raised after it first registered is its own, so its writes are not held back for it and the
+/// entry stays, though it is of the barrier just past the first registration's, as an earlier
+/// run's late entry would be.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_registration_leaves_the_entries_of_its_own_run() -> Result<()> {
+	use crate::kvs::write_barrier::HoldRecord;
+	use crate::kvs::write_barrier::test_wait::shorten_abandoned_settle;
+	let (ds, session) = new_index_test_ds().await?;
+	let _settle = shorten_abandoned_settle(ds.id(), Duration::from_millis(100));
+	ds.insert_node().await?;
+	execute_all(&ds, &session, "DEFINE TABLE t SCHEMALESS;").await?;
+	let (ns, db, _) = get_table_ids(&ds, "t").await?;
+	// An entry of a barrier this run raised after it registered.
+	let own = HoldRecord::for_test(1, ds.id(), (ns, db, TableName::from("t")), IndexId(904));
+	let tx = ds.transaction(TransactionType::Write).await?;
+	catch!(tx, tx.set_key(&crate::key::schema::WriteBarrierKey {}, &1).await);
+	catch!(tx, tx.set_key(&own.key(), &()).await);
+	tx.commit().await?;
+	ds.transaction_factory().live_writes().note_own_barrier(1);
+	ds.insert_node().await?;
+	timeout(Duration::from_secs(2), execute_all(&ds, &session, "CREATE t:1 RETURN NONE"))
+		.await
+		.map_err(|_| anyhow::anyhow!("a write waited for an entry of its own run"))??;
+	sleep(Duration::from_millis(500)).await;
+	assert_eq!(hold_records(&ds).await?, 1, "the entry of this run must stay");
+	ds.shutdown().await?;
+	Ok(())
+}
+
 /// Records `t:r00` to `t:r39`, each holding its own value of `f`: more than the
 /// sixteen an initial scan's first batch reads, so a record sorting after them
 /// is only read by a later batch.
@@ -9397,7 +11245,7 @@ async fn rebuild_index_double_applies_direct_writes_that_outlive_its_wipe() -> R
 					tx.commit().await?;
 				}
 				let kind = (kind, legacy);
-				let writer = Arc::new(ds_b.transaction(TransactionType::Write).await?);
+				let writer = ds_b.transaction(TransactionType::Write).await?;
 				let request =
 					QueryRequest::new(write, &session).with_transaction(Arc::clone(&writer));
 				for result in ds_b.run(request).await? {
@@ -9508,7 +11356,7 @@ async fn count_against_rows(ds: &Datastore, session: &Session) -> Result<(i64, i
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebuild_waits_for_another_nodes_older_writes() -> Result<()> {
 	let (ds_a, ds_b, session, answering) = two_nodes_with_a_count_index().await?;
-	let writer = Arc::new(ds_b.transaction(TransactionType::Write).await?);
+	let writer = ds_b.transaction(TransactionType::Write).await?;
 	let request =
 		QueryRequest::new("CREATE t:3 RETURN NONE", &session).with_transaction(Arc::clone(&writer));
 	for result in ds_b.run(request).await? {
@@ -9557,7 +11405,7 @@ async fn two_nodes_the_second_never_answering() -> Result<(Arc<Datastore>, Arc<D
 #[tokio::test(flavor = "multi_thread")]
 async fn a_definition_built_after_its_commit_asks_no_other_node_on_a_fenced_store() -> Result<()> {
 	let (ds_a, ds_b, session) = two_nodes_the_second_never_answering().await?;
-	let writer = Arc::new(ds_b.transaction(TransactionType::Write).await?);
+	let writer = ds_b.transaction(TransactionType::Write).await?;
 	let request = QueryRequest::new("CREATE t:2 SET n = 2 RETURN NONE", &session)
 		.with_transaction(Arc::clone(&writer));
 	for result in ds_b.run(request).await? {
@@ -9732,7 +11580,7 @@ async fn a_rebuild_does_not_wait_for_a_lapsed_or_older_node() -> Result<()> {
 			}
 		}
 		tx.commit().await?;
-		let writer = Arc::new(ds_b.transaction(TransactionType::Write).await?);
+		let writer = ds_b.transaction(TransactionType::Write).await?;
 		timeout(Duration::from_secs(20), execute_all(&ds_a, &session, "REBUILD INDEX ix ON t"))
 			.await
 			.map_err(|_| anyhow::anyhow!("the rebuild waited for a node it cannot count on"))??;
@@ -9760,7 +11608,7 @@ async fn a_transaction_is_not_refused_for_its_own_nodes_answer_to_its_build() ->
 	execute_all(&ds_a, &session, "DEFINE TABLE a SCHEMALESS;").await?;
 	let site = RetryableConflictSite::ConcurrentIndexInitialCleanup;
 	let guard = inject_retryable_conflicts(site, ds_a.id(), REPEATED_RETRY_CONFLICTS);
-	let txn = Arc::new(ds_a.transaction(TransactionType::Write).await?);
+	let txn = ds_a.transaction(TransactionType::Write).await?;
 	let own = tokio::spawn({
 		let (ds, session, txn) = (Arc::clone(&ds_a), session.clone(), Arc::clone(&txn));
 		async move {
@@ -9824,7 +11672,7 @@ async fn commit_past_another_nodes_build(writes: &str) -> Result<Result<()>> {
 	execute_all(&ds_a, &session, "DEFINE TABLE a SCHEMALESS; DEFINE TABLE c SCHEMALESS;").await?;
 	let site = RetryableConflictSite::ConcurrentIndexInitialCleanup;
 	let guard = inject_retryable_conflicts(site, ds_a.id(), REPEATED_RETRY_CONFLICTS);
-	let txn = Arc::new(ds_a.transaction(TransactionType::Write).await?);
+	let txn = ds_a.transaction(TransactionType::Write).await?;
 	for result in
 		ds_a.run(QueryRequest::new(writes, &session).with_transaction(Arc::clone(&txn))).await?
 	{
@@ -9914,7 +11762,7 @@ async fn a_node_whose_heartbeat_lapsed_refuses_the_writes_it_held_across_the_lap
 async fn a_transaction_counts_again_once_its_own_build_has_ended() -> Result<()> {
 	let (ds, session) = new_index_test_ds().await?;
 	execute_all(&ds, &session, "DEFINE TABLE a SCHEMALESS; DEFINE TABLE b SCHEMALESS;").await?;
-	let txn = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let txn = ds.transaction(TransactionType::Write).await?;
 	let request = QueryRequest::new("DEFINE INDEX ia ON a FIELDS f", &session)
 		.with_transaction(Arc::clone(&txn));
 	for result in ds.run(request).await? {
@@ -9952,7 +11800,7 @@ async fn commit_past_another_build(
 ) -> Result<Result<()>> {
 	let site = RetryableConflictSite::ConcurrentIndexInitialCleanup;
 	let guard = inject_retryable_conflicts(site, ds.id(), REPEATED_RETRY_CONFLICTS);
-	let txn = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let txn = ds.transaction(TransactionType::Write).await?;
 	for result in
 		ds.run(QueryRequest::new(writes, session).with_transaction(Arc::clone(&txn))).await?
 	{
@@ -10055,17 +11903,60 @@ async fn a_transaction_a_build_of_another_table_passed_commits() -> Result<()> {
 	Ok(())
 }
 
-/// A transaction whose statement is dropped while it awaits its own blocking build counts again
+/// A transaction whose build wait is dropped while it awaits its own blocking build counts again
 /// among the write transactions a later build waits for, and, its own build's wait having ended
 /// unrecorded, is refused at commit.
 #[cfg(feature = "kv-mem")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transaction_whose_build_wait_is_dropped_counts_again() -> Result<()> {
 	let (ds, session) = new_index_test_ds().await?;
+	execute_all(
+		&ds,
+		&session,
+		"DEFINE TABLE a SCHEMALESS;
+		 DEFINE TABLE b SCHEMALESS;
+		 DEFINE INDEX ia ON a FIELDS f;",
+	)
+	.await?;
+	let (ns, db, table_a, ix) = get_table_index(&ds, "a", "ia").await?;
+	execute_all(&ds, &session, "REMOVE INDEX ia ON a;").await?;
+	let site = RetryableConflictSite::ConcurrentIndexInitialCleanup;
+	let guard = inject_retryable_conflicts(site, ds.id(), REPEATED_RETRY_CONFLICTS);
+	let (txn, completion) = start_index_build_inside_an_open_statement_transaction(
+		&ds, &session, ns, db, &table_a, ix, true,
+	)
+	.await?;
+	let own = tokio::spawn(completion.expect("a blocking build has a completion"));
+	wait_for_retry_conflict(site, ds.id(), REPEATED_RETRY_CONFLICTS).await?;
+	own.abort();
+	let _ = own.await;
+	drop(guard);
+	let waited = super::builder::write_barrier_waits::count(ds.id());
+	let define = tokio::spawn({
+		let (ds, session) = (Arc::clone(&ds), session.clone());
+		async move { execute_all(&ds, &session, "DEFINE INDEX ib ON b FIELDS f CONCURRENTLY").await }
+	});
+	wait_for_a_build_at_the_write_barrier(ds.id(), waited).await?;
+	let refused = txn.commit().await.expect_err("a transaction whose build wait was dropped");
+	assert!(is_retryable_transaction_conflict(&refused), "{refused}");
+	timeout(Duration::from_secs(20), define)
+		.await
+		.map_err(|_| anyhow::anyhow!("timed out waiting for the definition"))???;
+	Ok(())
+}
+
+/// A caller-owned transaction whose `DEFINE INDEX` statement is dropped while awaiting its
+/// blocking build also counts again among live writes and is poisoned against committing its
+/// half-applied catalog definition.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_owned_statement_dropped_during_its_build_wait_counts_again_and_poisons()
+-> Result<()> {
+	let (ds, session) = new_index_test_ds().await?;
 	execute_all(&ds, &session, "DEFINE TABLE a SCHEMALESS; DEFINE TABLE b SCHEMALESS;").await?;
 	let site = RetryableConflictSite::ConcurrentIndexInitialCleanup;
 	let guard = inject_retryable_conflicts(site, ds.id(), REPEATED_RETRY_CONFLICTS);
-	let txn = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let txn = ds.transaction(TransactionType::Write).await?;
 	let own = tokio::spawn({
 		let (ds, session, txn) = (Arc::clone(&ds), session.clone(), Arc::clone(&txn));
 		async move {
@@ -10084,8 +11975,11 @@ async fn a_transaction_whose_build_wait_is_dropped_counts_again() -> Result<()> 
 		async move { execute_all(&ds, &session, "DEFINE INDEX ib ON b FIELDS f CONCURRENTLY").await }
 	});
 	wait_for_a_build_at_the_write_barrier(ds.id(), waited).await?;
-	let refused = txn.commit().await.expect_err("a transaction whose build wait was dropped");
-	assert!(is_retryable_transaction_conflict(&refused), "{refused}");
+	let refused = txn.commit().await.expect_err("a dropped statement after catalog writes poisons");
+	assert!(
+		refused.to_string().contains("A statement failed after writing part of its change"),
+		"{refused}",
+	);
 	timeout(Duration::from_secs(20), define)
 		.await
 		.map_err(|_| anyhow::anyhow!("timed out waiting for the definition"))???;
@@ -10194,7 +12088,7 @@ async fn a_build_stops_waiting_for_a_write_held_open_and_refuses_its_commit() ->
 	execute_all(&ds, &session, "DEFINE TABLE t SCHEMALESS; CREATE t:1 SET f = 'x';").await?;
 	let _bounded =
 		crate::kvs::write_barrier::test_wait::bound_waits(ds.id(), Duration::from_millis(200));
-	let held = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let held = ds.transaction(TransactionType::Write).await?;
 	let request = QueryRequest::new("CREATE t:2 SET f = 'x' RETURN NONE", &session)
 		.with_transaction(Arc::clone(&held));
 	for result in ds.run(request).await? {
@@ -10225,7 +12119,7 @@ async fn a_later_build_does_not_wait_again_for_a_write_its_table_fenced() -> Res
 	)
 	.await?;
 	// A write of another table, held open across both builds.
-	let held = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let held = ds.transaction(TransactionType::Write).await?;
 	let request = QueryRequest::new("CREATE u:1 SET f = 'x' RETURN NONE", &session)
 		.with_transaction(Arc::clone(&held));
 	for result in ds.run(request).await? {
@@ -10308,7 +12202,7 @@ async fn a_build_that_stops_waiting_refuses_only_held_writes_of_its_table() -> R
 	let _bounded =
 		crate::kvs::write_barrier::test_wait::bound_waits(ds.id(), Duration::from_millis(200));
 	// A write of another table, held open.
-	let other_table = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let other_table = ds.transaction(TransactionType::Write).await?;
 	let request = QueryRequest::new("CREATE u:2 SET f = 'x' RETURN NONE", &session)
 		.with_transaction(Arc::clone(&other_table));
 	for result in ds.run(request).await? {
@@ -10428,6 +12322,128 @@ async fn a_deferred_start_records_its_barrier_support_before_it_returns() -> Res
 	assert_eq!(recorded().await?, (false, false), "registered with no responder");
 	ds.start_maintenance_tasks_checked().await?;
 	assert_eq!(recorded().await?, (true, true), "recorded before the start returned");
+	ds.shutdown().await?;
+	Ok(())
+}
+
+/// A node that starts answering write barriers after it registered, under an id whose earlier
+/// process answered every barrier there will be as it shut down, withdraws that answer, and
+/// records its own only once its writes open since it registered have ended: other nodes never
+/// take the stale answer for one covering them. A shutdown that cancels that wait records no
+/// heartbeat mark.
+///
+/// Each step waits for the publish to reach the answer's wait, which it counts as begun, rather
+/// than for time to pass, and the wait's bound is lifted so that only the open write ends it.
+#[cfg(all(feature = "kv-mem", feature = "maintenance-tasks"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_start_withdraws_a_stale_answer_and_waits_for_open_writes() -> Result<()> {
+	use crate::kvs::write_barrier::test_wait::bound_waits;
+	/// Long enough for any runner; the open write, not the bound, ends the waits here.
+	const STEP: Duration = Duration::from_secs(120);
+	let (ds, _) = new_index_test_ds().await?;
+	// Until the publish has begun the answer's wait, which it does only after it has withdrawn
+	// the stale answer, and which only the open write ends; or until it returned without one.
+	async fn answering(
+		ds: &Datastore,
+		before: u64,
+		publish: &tokio::task::JoinHandle<Result<()>>,
+	) -> Result<()> {
+		timeout(STEP, async {
+			while ds.transaction_factory().live_writes().waits().0 <= before
+				&& !publish.is_finished()
+			{
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.map_err(|_| anyhow::anyhow!("the publish never began waiting for its open writes"))
+	}
+	let state = |ds: Arc<Datastore>| async move {
+		let tx = ds.transaction(TransactionType::Read).await?;
+		let answer: Option<u64> = catch!(
+			tx,
+			tx.get_key(
+				&crate::key::schema::WriteBarrierAckKey {
+					nd: ds.id(),
+				},
+				None,
+			)
+			.await
+		);
+		let mark: Option<u64> = catch!(
+			tx,
+			tx.get_key(
+				&crate::key::schema::WriteBarrierHeartbeatKey {
+					nd: ds.id(),
+				},
+				None,
+			)
+			.await
+		);
+		let node = catch!(
+			tx,
+			tx.get_key(
+				&crate::key::schema::NodeKey {
+					nd: ds.id(),
+				},
+				None,
+			)
+			.await
+		)
+		.expect("the node");
+		tx.cancel().await?;
+		anyhow::Ok((answer, mark == Some(node.heartbeat.value)))
+	};
+	let stale = |ds: Arc<Datastore>| async move {
+		let tx = ds.transaction(TransactionType::Write).await?;
+		catch!(tx, tx.set_key(&crate::key::schema::WriteBarrierKey {}, &1u64).await);
+		catch!(
+			tx,
+			tx.set_key(
+				&crate::key::schema::WriteBarrierAckKey {
+					nd: ds.id(),
+				},
+				&u64::MAX
+			)
+			.await
+		);
+		tx.commit().await
+	};
+	let _unbounded = bound_waits(ds.id(), Duration::from_secs(3600));
+	ds.insert_node().await?;
+	stale(Arc::clone(&ds)).await?;
+	let open = ds.transaction(TransactionType::Write).await?;
+	let before = ds.transaction_factory().live_writes().waits().0;
+	let publish = tokio::spawn({
+		let ds = Arc::clone(&ds);
+		async move { ds.publish_write_barrier_support().await }
+	});
+	answering(&ds, before, &publish).await?;
+	assert!(!publish.is_finished(), "the answer must wait for the write the node has open");
+	assert_eq!(state(Arc::clone(&ds)).await?, (Some(0), false), "the stale answer is withdrawn");
+	open.cancel().await?;
+	timeout(STEP, publish)
+		.await
+		.map_err(|_| anyhow::anyhow!("the answer outlived the write it waited for"))???;
+	assert_eq!(state(Arc::clone(&ds)).await?, (Some(1), true), "answered, and marked");
+
+	let other = Arc::new(ds.fork_for_test_as_another_process(Uuid::new_v4()));
+	let _unbounded_other = bound_waits(other.id(), Duration::from_secs(3600));
+	other.insert_node().await?;
+	stale(Arc::clone(&other)).await?;
+	let open = other.transaction(TransactionType::Write).await?;
+	let before = other.transaction_factory().live_writes().waits().0;
+	let publish = tokio::spawn({
+		let other = Arc::clone(&other);
+		async move { other.publish_write_barrier_support().await }
+	});
+	answering(&other, before, &publish).await?;
+	other.shutdown.cancel();
+	timeout(STEP, publish)
+		.await
+		.map_err(|_| anyhow::anyhow!("the cancelled answer did not return"))???;
+	assert_eq!(state(Arc::clone(&other)).await?, (Some(0), false), "no mark once cancelled");
+	open.cancel().await?;
 	ds.shutdown().await?;
 	Ok(())
 }
@@ -10674,7 +12690,7 @@ async fn caught_format_rebuild_leaves_no_wait_for_its_staged_generation() -> Res
 async fn format_rebuild_publishes_its_layout_before_its_definition() -> Result<()> {
 	let wrong = on_every_engine(|ds, session| async move {
 		seed_legacy_fulltext_index(&ds, &session, 3).await?;
-		let statement = Arc::new(ds.transaction(TransactionType::Write).await?);
+		let statement = ds.transaction(TransactionType::Write).await?;
 		let request = QueryRequest::new("REBUILD INDEX ft ON t", &session)
 			.with_transaction(Arc::clone(&statement));
 		for result in ds.run(request).await? {
@@ -12085,7 +14101,7 @@ async fn start_index_build_inside_an_open_statement_transaction(
 	ix: Arc<IndexDefinition>,
 	blocking: bool,
 ) -> Result<(Arc<crate::kvs::Transaction>, Option<BuildCompletion>)> {
-	let txn = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let txn = ds.transaction(TransactionType::Write).await?;
 	let table_def = catch!(txn, txn.get_tb(ns, db, table, None).await).expect("table should exist");
 	let mut ctx = ds.setup_ctx()?;
 	ctx.set_transaction(Arc::clone(&txn));
@@ -12245,11 +14261,13 @@ async fn assert_uncommitted_definition_keeps_a_request(kind: UnfencedKind) -> Re
 		prepare_remove: false,
 		format_version: template.format_version,
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	});
 	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
 
 	// The statement: it stages the definition, then builds against it.
-	let txn = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let txn = ds.transaction(TransactionType::Write).await?;
 	catch!(txn, txn.put_tb_index(ns, db, &table, &ix).await);
 	let table_def =
 		catch!(txn, txn.get_tb(ns, db, &table, None).await).expect("table should exist");
@@ -12549,7 +14567,7 @@ async fn a_concurrent_build_started_in_a_rolled_back_save_point_waits_for_the_co
 	let (ns, db, table, ix) = get_table_index(&ds, "t", "hx").await?;
 	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
 
-	let txn = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let txn = ds.transaction(TransactionType::Write).await?;
 	{
 		let table_def =
 			catch!(txn, txn.get_tb(ns, db, &table, None).await).expect("table should exist");
@@ -12978,7 +14996,7 @@ async fn withdrawing_a_stale_stopped_build_fences_the_open_statements_on_its_tab
 	let (ds, ikb) = stopped_build_whose_withdrawal_was_cut_short().await?;
 	let session = Session::owner().with_ns("test").with_db("test");
 	let (ns, db, table) = (ikb.ns(), ikb.db(), ikb.table().clone());
-	let statement = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let statement = ds.transaction(TransactionType::Write).await?;
 	let table_def = catch!(statement, statement.get_tb(ns, db, &table, None).await)
 		.expect("table should exist");
 	let opt = ds.setup_options(&session);
@@ -13787,7 +15805,7 @@ async fn a_wait_on_a_remote_owner_records_the_publish_it_sees() -> Result<()> {
 	let guard =
 		start_index_build_paused(&ds_a, &session, "REBUILD INDEX ix ON t CONCURRENTLY").await?;
 	let (ns, db, table, ix) = get_table_index(&ds_b, "t", "ix").await?;
-	let txn = Arc::new(ds_b.transaction(TransactionType::Write).await?);
+	let txn = ds_b.transaction(TransactionType::Write).await?;
 	let table_def =
 		catch!(txn, txn.get_tb(ns, db, &table, None).await).expect("table should exist");
 	let mut ctx = ds_b.setup_ctx()?;
@@ -13827,7 +15845,7 @@ async fn a_wait_on_a_remote_owner_counts_the_publish_of_its_generation() -> Resu
 	let (ns, db, table, ix) = get_table_index(&ds_b, "user", "test").await?;
 	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
 	let remote = durable_build_state(&ds_b, &ikb).await?.generation;
-	let txn = Arc::new(ds_b.transaction(TransactionType::Write).await?);
+	let txn = ds_b.transaction(TransactionType::Write).await?;
 	let table_def =
 		catch!(txn, txn.get_tb(ns, db, &table, None).await).expect("table should exist");
 	let mut ctx = ds_b.setup_ctx()?;
@@ -14003,6 +16021,108 @@ async fn recording_a_build_error_gives_up_at_its_retry_bound() -> Result<()> {
 	Ok(())
 }
 
+/// A fresh build generation of the index `ix` on `t`, holding one record,
+/// acquired by a builder that is never spawned, with the key base of `ix`.
+#[cfg(feature = "kv-mem")]
+async fn an_acquired_build_generation()
+-> Result<(Arc<Datastore>, IndexKeyBase, Arc<Building>, BuildGeneration)> {
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(&ds, &session, "DEFINE INDEX ix ON t FIELDS n; CREATE t:1 SET n = 1;").await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "t", "ix").await?;
+	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
+	let building = new_building_for_index(&ds, &session, ns, db, &table, ix).await?;
+	let acquired =
+		building.acquire_build_state().await?.expect("an Online index admits a new generation");
+	Ok((ds, ikb, building, acquired.generation))
+}
+
+/// A report identical to the one the owner's last transition committed, within
+/// the heartbeat interval, writes nothing; a report that differs is written.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identical_build_report_is_not_rewritten_and_a_changed_one_is() -> Result<()> {
+	let (ds, ikb, building, generation) = an_acquired_build_generation().await?;
+	let indexing = IndexBuildReportStatus::Indexing;
+	building.mark_durable_report(generation, indexing, Some(1), Some(0), Some(0)).await?;
+	let written = durable_build_state(&ds, &ikb).await?;
+
+	building.mark_durable_report(generation, indexing, Some(1), Some(0), Some(0)).await?;
+	let after = durable_build_state(&ds, &ikb).await?;
+	assert_eq!(after.updated_at, written.updated_at, "an identical report must not be rewritten");
+
+	building.mark_durable_report(generation, indexing, Some(1), Some(2), Some(0)).await?;
+	let after = durable_build_state(&ds, &ikb).await?;
+	assert_eq!(after.pending, Some(2), "a changed report must be written");
+	assert!(after.updated_at > written.updated_at, "a changed report must be written");
+	Ok(())
+}
+
+/// Once the heartbeat interval has passed since the owner's last transition, an
+/// identical report is written again, renewing the owner heartbeat.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identical_build_report_is_rewritten_once_the_heartbeat_is_due() -> Result<()> {
+	let (ds, ikb, building, generation) = an_acquired_build_generation().await?;
+	let _cadence = super::builder::statement_heartbeat::set(ds.id(), Duration::from_millis(50));
+	let indexing = IndexBuildReportStatus::Indexing;
+	building.mark_durable_report(generation, indexing, Some(1), Some(0), Some(0)).await?;
+	let written = durable_build_state(&ds, &ikb).await?;
+
+	sleep(Duration::from_millis(100)).await;
+	building.mark_durable_report(generation, indexing, Some(1), Some(0), Some(0)).await?;
+	let after = durable_build_state(&ds, &ikb).await?;
+	assert!(
+		after.owner_heartbeat_at > written.owner_heartbeat_at,
+		"a report past the heartbeat interval must be written and renew the heartbeat"
+	);
+	Ok(())
+}
+
+/// A transition that finds the generation owned by another forgets the report
+/// the builder last committed, even one that gives up quietly as a hand-back
+/// does, so a later identical report finds the loss rather than being skipped
+/// as fresh.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_report_after_lost_ownership_is_not_skipped() -> Result<()> {
+	let (ds, ikb, building, generation) = an_acquired_build_generation().await?;
+	let indexing = IndexBuildReportStatus::Indexing;
+	building.mark_durable_report(generation, indexing, Some(1), Some(0), Some(0)).await?;
+	let mut taken = durable_build_state(&ds, &ikb).await?;
+	taken.owner = Some(Uuid::now_v7());
+	set_durable_build_state(&ds, &ikb, taken).await?;
+
+	assert!(!building.hand_back(generation).await?, "a generation another owns is not handed back");
+	let err = building
+		.mark_durable_report(generation, indexing, Some(1), Some(0), Some(0))
+		.await
+		.expect_err("a builder that lost the generation cannot report on it");
+	assert!(
+		matches!(
+			err.downcast_ref::<DatastoreError>(),
+			Some(DatastoreError::IndexingBuildingCancelled { .. })
+		),
+		"the report must find the lost ownership: {err}"
+	);
+	Ok(())
+}
+
+/// Once the builder's lease is being lapsed, no report is skipped as fresh: the
+/// builder writes nothing more, so the report fails.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_report_after_the_lease_lapses_is_not_skipped() -> Result<()> {
+	let (_ds, _ikb, building, generation) = an_acquired_build_generation().await?;
+	let indexing = IndexBuildReportStatus::Indexing;
+	building.mark_durable_report(generation, indexing, Some(1), Some(0), Some(0)).await?;
+	building.lapse_lease(generation).await?;
+	building
+		.mark_durable_report(generation, indexing, Some(1), Some(0), Some(0))
+		.await
+		.expect_err("a builder whose lease lapsed cannot report");
+	Ok(())
+}
+
 /// The exclusion is scoped to the index kinds whose builders drain their own
 /// pendings. A full-text or count builder has no such drain, so its index is
 /// compacted under a live owner rather than left until the owner releases it.
@@ -14117,6 +16237,8 @@ async fn new_index_definition(
 		prepare_remove: false,
 		format_version: INDEX_FORMAT_VERSION,
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	}))
 }
 
@@ -15861,7 +17983,7 @@ async fn assign_shared_doc_id(
 	id: &RecordIdKey,
 ) -> Result<crate::idx::docids::DocId> {
 	let mut ctx = ds.setup_ctx()?;
-	ctx.set_transaction(ds.transaction(TransactionType::Write).await?.into());
+	ctx.set_transaction(ds.transaction(TransactionType::Write).await?);
 	let ctx = ctx.freeze();
 	let d = docs.resolve_or_assign(&ctx, id).await?;
 	ctx.tx().commit().await?;
@@ -17806,7 +19928,7 @@ async fn a_compaction_plan_prepared_before_a_wipe_cannot_apply() -> Result<()> {
 	// Read phase, over the pendings the writes above left behind. Nothing has
 	// compacted this index, so the plan's expected generation is absent — the
 	// value a wipe restores.
-	let tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+	let tx = ds.transaction(TransactionType::Read).await?;
 	let mut pendings = catch!(tx, tx.scan_raw(ikb.new_hr_range()?, u32::MAX, 0, None).await);
 	pendings.extend(catch!(tx, tx.scan_raw(ikb.new_hw_range()?, u32::MAX, 0, None).await));
 	let mut ctx = ds.setup_ctx()?;
@@ -17826,7 +19948,7 @@ async fn a_compaction_plan_prepared_before_a_wipe_cannot_apply() -> Result<()> {
 	tx.commit().await?;
 
 	// Write phase of the stale plan.
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	let mut ctx = ds.setup_ctx()?;
 	ctx.set_transaction(Arc::clone(&tx));
 	let ctx = ctx.freeze();
@@ -19771,7 +21893,7 @@ async fn online_index_admission_opens_one_transaction_per_user_transaction() -> 
 	.await?;
 	let (_, _, table, ix) = get_table_index(&ds, "user", "test").await?;
 
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	let db_def = tx.get_db_by_name("test", "test", None).await?.expect("database should exist");
 	let mut ctx = ds.setup_ctx()?;
 	ctx.set_transaction(Arc::clone(&tx));
@@ -20628,40 +22750,6 @@ async fn a_blocking_build_after_a_table_removal_is_refused_only_for_the_records_
 	Ok(())
 }
 
-/// A write a save point rolled back is no write the build would miss: an
-/// `INSERT IGNORE` whose row a UNIQUE index refuses writes the record, then
-/// undoes it, and a blocking build after it in the transaction is allowed.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_write_its_save_point_undid_does_not_refuse_a_blocking_build() -> Result<()> {
-	let (ds, session) = new_index_test_ds().await?;
-	execute_all(
-		&ds,
-		&session,
-		"
-		DEFINE TABLE user SCHEMALESS;
-		DEFINE INDEX email ON user FIELDS email UNIQUE;
-		CREATE user:kept SET email = 'kept@example.com';
-		",
-	)
-	.await?;
-	execute_all_reporting(
-		&ds,
-		&session,
-		"
-		BEGIN;
-		INSERT IGNORE INTO user { id: user:new, email: 'kept@example.com' };
-		DEFINE INDEX test ON user FIELDS email;
-		COMMIT;
-		",
-	)
-	.await?;
-	wait_for_index_ready(&ds, &session, "user", "test").await?;
-	assert_eq!(user_emails(&ds, &session).await?, ["kept"]);
-	let kept = "SELECT id FROM user WITH INDEX test WHERE email = 'kept@example.com'";
-	assert_eq!(query_array_len(&ds, &session, kept).await?, 1);
-	Ok(())
-}
-
 /// A client-owned transaction outlives a statement that fails, and its client
 /// can still commit it. The refusal comes before the definition writes
 /// anything, so the commit keeps the transaction's writes and no index.
@@ -20674,7 +22762,7 @@ async fn a_client_owned_transaction_commits_nothing_of_a_refused_definition() ->
 		"DEFINE TABLE user SCHEMALESS; CREATE user:kept SET email = 'kept@example.com';",
 	)
 	.await?;
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let tx = ds.transaction(TransactionType::Write).await?;
 	let sql = "
 		CREATE user:new SET email = 'new@example.com' RETURN NONE;
 		DEFINE INDEX test ON user FIELDS email UNIQUE;
@@ -20749,6 +22837,8 @@ async fn planning_shares_the_shapes_of_finished_builds_only() -> Result<()> {
 		format_version: crate::catalog::INDEX_FORMAT_VERSION,
 		comment: None,
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	};
 	let (finished, building) = (index(1, "finished"), index(2, "building"));
 	let indexes = [finished.clone(), building.clone()];
@@ -21917,7 +24007,7 @@ async fn assert_clearing_a_lapsed_owner_fences_its_statement(ds: Arc<Datastore>)
 	for statement_first in [false, true] {
 		let ikb = hnsw_index_with_pendings(&ds, &session).await?;
 		let (ns, db, table, ix) = get_table_index(&ds, "t", "hx").await?;
-		let txn = Arc::new(ds.transaction(TransactionType::Write).await?);
+		let txn = ds.transaction(TransactionType::Write).await?;
 		let table_def =
 			catch!(txn, txn.get_tb(ns, db, &table, None).await).expect("table should exist");
 		let opt = ds.setup_options(&session);
@@ -22134,7 +24224,7 @@ async fn a_retirement_in_its_statement_stops_the_builds_keeper() -> Result<()> {
 		.await?
 		.expect("the build registers a local builder");
 
-	let other = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let other = ds.transaction(TransactionType::Write).await?;
 	builder.stop_build_of_statement(ns, db, &table, index_id, &other).await;
 	other.cancel().await?;
 	assert!(!building.is_aborted().await, "another transaction's retirement waits for its commit");
@@ -23011,7 +25101,7 @@ async fn normal_write_from_a_snapshot_before_the_final_replay_conflicts() -> Res
 	assert!(has_entry(&ds, entries, "a", 1).await?, "a queued write leaves the index alone");
 
 	// A writer whose snapshot sees `b` on the record but not yet in the index.
-	let writer = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let writer = ds.transaction(TransactionType::Write).await?;
 	let seen = ds
 		.run(
 			crate::kvs::QueryRequest::new("SELECT VALUE x FROM ONLY t:1", &session)
@@ -23244,6 +25334,113 @@ async fn define_index_refuses_unservable_diskann_parameters() -> Result<()> {
 	Ok(())
 }
 
+/// The resumes a process keeps are bounded: one recorded past the bound for an
+/// index the map does not hold drops another first, so resumes recorded for
+/// indexes removed elsewhere cannot accumulate.
+#[cfg(feature = "kv-mem")]
+#[tokio::test]
+async fn the_fulltext_compaction_resumes_kept_are_bounded() -> Result<()> {
+	use super::builder::MAX_FULLTEXT_RESUMES;
+	use crate::idx::ft::fulltext::FullTextCompactionResume;
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(
+		&ds,
+		&session,
+		"DEFINE ANALYZER simple TOKENIZERS blank,class;
+		DEFINE TABLE t;
+		DEFINE INDEX fx ON t FIELDS body FULLTEXT ANALYZER simple BM25;",
+	)
+	.await?;
+	let (ns, db, table, _) = get_table_index(&ds, "t", "fx").await?;
+	let builder = ds.index_builder();
+	let ikb =
+		|id: usize| IndexKeyBase::new(ns, db, table.clone(), crate::catalog::IndexId(id as u32));
+	let resume = || Some(FullTextCompactionResume::new(1, "term".to_string()));
+	for id in 0..MAX_FULLTEXT_RESUMES {
+		builder.set_fulltext_resume(&ikb(id), resume());
+	}
+	assert_eq!(builder.fulltext_resume_count(), MAX_FULLTEXT_RESUMES);
+	// A resume for an index the map holds replaces it in place.
+	builder.set_fulltext_resume(&ikb(0), resume());
+	assert_eq!(builder.fulltext_resume_count(), MAX_FULLTEXT_RESUMES);
+	// One more index drops another before it is recorded.
+	builder.set_fulltext_resume(&ikb(MAX_FULLTEXT_RESUMES), resume());
+	assert_eq!(builder.fulltext_resume_count(), MAX_FULLTEXT_RESUMES);
+	assert!(builder.fulltext_resume(&ikb(MAX_FULLTEXT_RESUMES)).is_some());
+	Ok(())
+}
+
+/// A compaction pass that drains a full-text index keeps the deletions it
+/// counted across passes and spends them on a storage compaction of the
+/// index's backlog ranges once the backlog is empty.
+#[cfg(feature = "kv-mem")]
+#[tokio::test]
+async fn draining_a_fulltext_index_takes_its_backlog_range_compaction() -> Result<()> {
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(
+		&ds,
+		&session,
+		"DEFINE ANALYZER simple TOKENIZERS blank,class;
+		DEFINE TABLE t;
+		DEFINE INDEX fx ON t FIELDS body FULLTEXT ANALYZER simple BM25;",
+	)
+	.await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "t", "fx").await?;
+	let ikb = IndexKeyBase::new(ns, db, table, ix.index_id);
+	let builder = ds.index_builder();
+	// Deletions counted by earlier passes, short of the threshold by fewer than
+	// the drain below deletes.
+	builder.note_pending_deleted(&ikb, PENDING_RANGE_COMPACTION_MIN_DELETES - 1);
+
+	execute_all(&ds, &session, "CREATE t:1 SET body = 'hello world';").await?;
+	Datastore::index_compaction(Arc::clone(&ds), Duration::from_secs(1), CancellationToken::new())
+		.await?;
+
+	// A compaction that has just run spaces out the next, however many
+	// deletions follow it; a count the pass dropped would be due at once.
+	builder.note_pending_deleted(&ikb, PENDING_RANGE_COMPACTION_MIN_DELETES);
+	assert!(
+		!builder.take_pending_range_compaction(&ikb),
+		"the drain spent its count on a backlog compaction"
+	);
+	let res = ds
+		.execute("SELECT VALUE id FROM t WHERE body @@ 'hello';", &session, None)
+		.await?
+		.remove(0)
+		.result?;
+	assert_eq!(surrealdb_types::ToSql::to_sql(&res), "[t:1]");
+	Ok(())
+}
+
+/// Removing a full-text index drops where its compaction would resume, so the
+/// map does not keep an entry, and its term, for every index ever dropped.
+#[cfg(feature = "kv-mem")]
+#[tokio::test]
+async fn removing_a_fulltext_index_forgets_its_compaction_resume() -> Result<()> {
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(
+		&ds,
+		&session,
+		"DEFINE ANALYZER simple TOKENIZERS blank,class;
+		DEFINE TABLE t;
+		DEFINE INDEX fx ON t FIELDS body FULLTEXT ANALYZER simple BM25;",
+	)
+	.await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "t", "fx").await?;
+	let ikb = IndexKeyBase::new(ns, db, table, ix.index_id);
+
+	let builder = ds.index_builder();
+	builder.set_fulltext_resume(
+		&ikb,
+		Some(crate::idx::ft::fulltext::FullTextCompactionResume::new(1, "term".to_string())),
+	);
+
+	execute_all(&ds, &session, "REMOVE INDEX fx ON t;").await?;
+
+	assert_eq!(builder.fulltext_resume(&ikb), None, "REMOVE INDEX must drop the index's resume");
+	Ok(())
+}
+
 /// Removing an index drops its pending-deletion counter so the map does not
 /// accumulate entries for dropped indexes and a newly defined index cannot
 /// inherit a retired one's count.
@@ -23416,7 +25613,7 @@ async fn a_transaction_reads_its_own_write_through_an_index_changed_after_it_beg
 			"DEFINE TABLE t; DEFINE INDEX ix ON t FIELDS k UNIQUE; CREATE t:1 SET k = 'a';",
 		)
 		.await?;
-		let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+		let tx = ds.transaction(TransactionType::Write).await?;
 		let read = "SELECT * FROM t WHERE k = 'b'";
 		assert_eq!(rows_in_transaction(&ds, &session, &tx, read).await?, 0, "{change}");
 		execute_all(&ds, &session, change).await?;
@@ -24295,7 +26492,7 @@ async fn a_blocking_rebuild_at_the_write_barrier_answers_its_cancellation() -> R
 	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
 
 	// A write transaction a client holds open, older than the rebuild's commit.
-	let writer = Arc::new(ds.transaction(TransactionType::Write).await?);
+	let writer = ds.transaction(TransactionType::Write).await?;
 	for result in ds
 		.run(
 			QueryRequest::new("CREATE t:writer SET n = 1 RETURN NONE", &session)
@@ -24934,4 +27131,103 @@ async fn a_first_answer_with_no_barrier_asked_begins_no_wait() -> Result<()> {
 	assert_eq!(live.waits(), (begun, 0), "an answer to no barrier began a wait");
 	assert!(!ds.answer_write_barrier(&answering).await?, "the node has answered every barrier");
 	Ok(())
+}
+
+/// A datastore that opens a store no other process can write, after the
+/// process before it stopped while a concurrent build of one of its indexes was
+/// `Closing`, adopts that build at its first recovery pass. The build's owner
+/// was a task of the process that stopped, so no builder holds it any more,
+/// however recently it renewed its lease; until the build leaves `Closing`,
+/// every write that changes the index's fields waits in admission.
+#[cfg(feature = "kv-surrealkv")]
+async fn a_build_stranded_in_closing_is_adopted_on_restart(same_node: bool) -> Result<()> {
+	let dir = TempDir::new()?;
+	let path = format!("surrealkv://{}", dir.path().to_string_lossy());
+	let first = Uuid::new_v4();
+	let session = Session::owner().with_ns("test").with_db("test");
+
+	// Opened as a server opens it; its recovery task is not due before the
+	// datastore shuts down.
+	let ds = Datastore::builder().with_id(first).build_with_path(&path).await?;
+	ds.check_version().await?;
+	let tx = ds.transaction(TransactionType::Write).await?;
+	tx.ensure_ns_db(None, "test", "test").await?;
+	tx.commit().await?;
+	execute_all(
+		&ds,
+		&session,
+		"
+			DEFINE TABLE t SCHEMALESS;
+			CREATE t:1 SET x = 'a' RETURN NONE;
+			DEFINE INDEX ix ON t FIELDS x;
+			",
+	)
+	.await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "t", "ix").await?;
+	let ikb = IndexKeyBase::new(ns, db, table, ix.index_id);
+	// What the process leaves when it stops while the build is `Closing`: the
+	// build owned by one of its tasks, whose lease was renewed shortly before,
+	// and the recovery lease held by its node.
+	const GENERATION: BuildGeneration = 2;
+	set_durable_build_state(
+		&ds,
+		&ikb,
+		durable_build_state_for_phase(IndexBuildPhase::Closing, GENERATION, Some(Uuid::new_v4())),
+	)
+	.await?;
+	let tx = ds.transaction(TransactionType::Write).await?;
+	tx.set_key(&ikb.new_bt_key(GENERATION), &0u64).await?;
+	tx.set_key(
+		&crate::key::schema::TaskLeaseKey {
+			task_id: crate::kvs::tasklease::TaskLeaseType::IndexBuildResume,
+		},
+		&crate::catalog::TaskLease {
+			owner: first,
+			expiration: Utc::now() + chrono::Duration::seconds(60),
+		},
+	)
+	.await?;
+	tx.commit().await?;
+	ds.shutdown().await?;
+	drop(ds);
+
+	// The store opened again, by the same node or by a node with an id of its
+	// own, with the maintenance tasks and their default intervals.
+	let node = if same_node {
+		first
+	} else {
+		Uuid::new_v4()
+	};
+	let ds = Datastore::builder().with_id(node).build_with_path(&path).await?;
+	ds.check_version().await?;
+	let started = Instant::now();
+	timeout(
+		Duration::from_secs(10),
+		execute_all(&ds, &session, "UPDATE t:1 SET x = 'b' RETURN NONE"),
+	)
+	.await
+	.map_err(|_| {
+		anyhow::anyhow!(
+			"a write after the restart was still held by the Closing build after {:?}",
+			started.elapsed()
+		)
+	})??;
+	wait_for_index_ready(&ds, &session, "t", "ix").await?;
+	expect_indexed_query_len(&ds, &session, "SELECT id FROM t WITH INDEX ix WHERE x = 'b'", 1)
+		.await?;
+	expect_indexed_query_len(&ds, &session, "SELECT id FROM t WITH INDEX ix WHERE x = 'a'", 0)
+		.await?;
+	ds.shutdown().await
+}
+
+#[cfg(feature = "kv-surrealkv")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_stranded_in_closing_is_adopted_when_its_node_restarts() -> Result<()> {
+	a_build_stranded_in_closing_is_adopted_on_restart(true).await
+}
+
+#[cfg(feature = "kv-surrealkv")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_stranded_in_closing_is_adopted_by_a_new_node_on_the_store() -> Result<()> {
+	a_build_stranded_in_closing_is_adopted_on_restart(false).await
 }

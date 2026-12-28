@@ -144,7 +144,7 @@ async fn http_request(
 		let is_head = matches!(method, reqwest::Method::HEAD);
 
 		// Start the request
-		let mut req = client.request(method, url);
+		let mut req = client.request(method, url)?;
 
 		// Add custom headers from opts
 		for (k, v) in opts.iter() {

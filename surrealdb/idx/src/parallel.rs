@@ -286,7 +286,7 @@ impl ReadView {
 			return Ok(None);
 		};
 		Ok(Some(Self {
-			tx: Arc::new(tx),
+			tx,
 			view,
 		}))
 	}

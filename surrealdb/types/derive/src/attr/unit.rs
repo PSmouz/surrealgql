@@ -3,6 +3,8 @@ use quote::{ToTokens, quote};
 use syn::parse::ParseBuffer;
 use syn::{Attribute, Lit, LitStr};
 
+use crate::CratePath;
+
 #[derive(Debug, Default)]
 pub struct UnitAttributes {
 	pub rename: Option<String>,
@@ -17,13 +19,16 @@ pub struct UnitAttributes {
 }
 
 impl UnitAttributes {
-	pub fn parse(attrs: &[Attribute]) -> Self {
+	pub fn parse(attrs: &[Attribute], crate_path: &CratePath) -> Self {
 		let mut variant_attrs = Self::default();
 
 		for attr in attrs {
 			if attr.path().is_ident("surreal") {
 				attr.parse_nested_meta(|meta| {
-					if meta.path.is_ident("rename") {
+					if meta.path.is_ident("crate") {
+						let value = meta.value()?;
+						let _: LitStr = value.parse()?;
+					} else if meta.path.is_ident("rename") {
 						let Ok(value) = meta.value() else {
 							panic!("Failed to parse rename attribute");
 						};
@@ -36,7 +41,7 @@ impl UnitAttributes {
 							panic!("Failed to parse value attribute");
 						};
 
-						variant_attrs.value = Some(UnitValue::parse(value));
+						variant_attrs.value = Some(UnitValue::parse(value, crate_path));
 					} else if meta.path.is_ident("other") {
 						variant_attrs.other = true;
 					} else if meta.path.is_ident("skip_content") {
@@ -82,7 +87,12 @@ pub struct UnitValue {
 }
 
 impl UnitValue {
-	pub fn parse(buf: &ParseBuffer<'_>) -> Self {
+	pub fn parse(buf: &ParseBuffer<'_>, crate_path: &CratePath) -> Self {
+		let value_ty = crate_path.value();
+		let number_ty = crate_path.number();
+		let kind_ty = crate_path.kind();
+		let kind_literal_ty = crate_path.kind_literal();
+
 		// Check for custom tokens first (null, none)
 		if buf.peek(syn::Ident) {
 			let ident = buf.parse::<syn::Ident>().unwrap();
@@ -90,16 +100,12 @@ impl UnitValue {
 			let inner = ident.to_token_stream();
 
 			let (value, is_value, kind_of) = match ident_str.as_str() {
-				"none" => (
-					quote!(surrealdb_types::Value::None),
-					quote!(value.is_none()),
-					quote!(surrealdb_types::Kind::None),
-				),
-				"null" => (
-					quote!(surrealdb_types::Value::Null),
-					quote!(value.is_null()),
-					quote!(surrealdb_types::Kind::Null),
-				),
+				"none" => {
+					(quote!(#value_ty::None), quote!(value.is_none()), quote!(#kind_ty::None))
+				}
+				"null" => {
+					(quote!(#value_ty::Null), quote!(value.is_null()), quote!(#kind_ty::Null))
+				}
 				_ => panic!(
 					"Invalid identifier: {}. Only null and none identifiers are supported.",
 					ident
@@ -121,41 +127,41 @@ impl UnitValue {
 		let (value, is_value, kind_of) = match lit {
 			// Literal true
 			Lit::Bool(x) if x.value => (
-				quote!(surrealdb_types::Value::Bool(true)),
+				quote!(#value_ty::Bool(true)),
 				quote!(value.is_true()),
-				quote!(surrealdb_types::Kind::Literal(surrealdb_types::KindLiteral::Bool(true))),
+				quote!(#kind_ty::Literal(#kind_literal_ty::Bool(true))),
 			),
 			// Literal false
 			Lit::Bool(x) if !x.value => (
-				quote!(surrealdb_types::Value::Bool(false)),
+				quote!(#value_ty::Bool(false)),
 				quote!(value.is_false()),
-				quote!(surrealdb_types::Kind::Literal(surrealdb_types::KindLiteral::Bool(false))),
+				quote!(#kind_ty::Literal(#kind_literal_ty::Bool(false))),
 			),
 			// Literal string
 			Lit::Str(x) => {
 				let inner = x.value();
 				(
-					quote!(surrealdb_types::Value::String(#inner.to_string())),
+					quote!(#value_ty::String(#inner.to_string())),
 					quote!(value.is_string_and(|s| s == #inner)),
-					quote!(surrealdb_types::Kind::Literal(surrealdb_types::KindLiteral::String(#inner.to_string()))),
+					quote!(#kind_ty::Literal(#kind_literal_ty::String(#inner.to_string()))),
 				)
 			}
 			// Literal integer
 			Lit::Int(x) => {
 				let inner = x.base10_digits().parse::<i64>().unwrap();
 				(
-					quote!(surrealdb_types::Value::Number(surrealdb_types::Number::Int(#inner))),
+					quote!(#value_ty::Number(#number_ty::Int(#inner))),
 					quote!(value.is_int_and(|i| i == &#inner)),
-					quote!(surrealdb_types::Kind::Literal(surrealdb_types::KindLiteral::Integer(#inner))),
+					quote!(#kind_ty::Literal(#kind_literal_ty::Integer(#inner))),
 				)
 			}
 			// Literal float
 			Lit::Float(x) => {
 				let inner = x.base10_digits().parse::<f64>().unwrap();
 				(
-					quote!(surrealdb_types::Value::Number(surrealdb_types::Number::Float(#inner))),
+					quote!(#value_ty::Number(#number_ty::Float(#inner))),
 					quote!(value.is_float_and(|f| f == &#inner)),
-					quote!(surrealdb_types::Kind::Literal(surrealdb_types::KindLiteral::Float(#inner))),
+					quote!(#kind_ty::Literal(#kind_literal_ty::Float(#inner))),
 				)
 			}
 			Lit::ByteStr(_) | Lit::CStr(_) | Lit::Byte(_) | Lit::Char(_) | Lit::Verbatim(_) | _ => {

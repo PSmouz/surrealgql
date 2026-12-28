@@ -153,6 +153,9 @@ pub(super) fn lower_source_under(
 	let OpKind::Phys(kind) = &data.kind else {
 		return Err(invariant("a source that is not a physical op"));
 	};
+	if kind.is_for_update_read() {
+		needs.access_mode = needs.access_mode.combine(crate::exec::AccessMode::ReadWrite);
+	}
 	let indexes = cx.indexes();
 	let resolve = |index: &IndexRef| -> Result<access_path::IndexRef, IrError> {
 		indexes
@@ -209,10 +212,16 @@ pub(super) fn lower_source_under(
 		}
 		PhysOp::IndexScan(attrs) => Ok(Leaf {
 			source: Source::Index {
+				table: attrs.table.clone(),
 				index: resolve(&attrs.index)?,
 				access: plain(attrs.access.clone(), "an index access")?,
 				direction: attrs.direction,
 				decode: attrs.decode.clone(),
+				prefilter: attrs
+					.prefilter
+					.as_ref()
+					.map(|shape| plain(shape.clone(), "an index scan's prefilter"))
+					.transpose()?,
 			},
 			table: Some(attrs.table.clone()),
 		}),
@@ -251,6 +260,13 @@ pub(super) fn lower_source_under(
 					root: plain(bitmap_plan(&attrs.root, &resolve)?, "a bitmap plan")?,
 					fallback,
 					decode: attrs.decode.clone(),
+					topk: match (&attrs.topk, topk_sort) {
+						(Some((key, sum)), Some(sort)) if key.rejects_entries => Some(UnionTopK {
+							scan: TopKScan::new(key, sort),
+							sum: sum.clone(),
+						}),
+						_ => None,
+					},
 				},
 				table: Some(attrs.table.clone()),
 			})
@@ -271,7 +287,7 @@ pub(super) fn lower_source_under(
 			Ok(Leaf {
 				source: Source::Lookup {
 					table: attrs.table.clone(),
-					index: resolve(&attrs.index)?,
+					index: attrs.index.as_ref().map(resolve).transpose()?,
 					key,
 				},
 				table: Some(attrs.table.clone()),
@@ -287,6 +303,22 @@ pub(super) fn lower_source_under(
 				topk: match (&attrs.topk, topk_sort) {
 					(Some(key), Some(sort)) if key.rejects_entries => {
 						Some(TopKScan::new(key, sort))
+					}
+					_ => None,
+				},
+				ids_only: attrs.ids_only,
+				reaches_sort: attrs.reaches_sort,
+				order: match (&attrs.order_index, &attrs.order_key, topk_sort) {
+					(Some(index), Some(key), Some(sort)) if key.rejects_entries => {
+						Some(crate::exec::vm::program::FullTextOrder {
+							index: resolve(index)?,
+							direction: if attrs.order_backward {
+								crate::kvs::Direction::Backward
+							} else {
+								crate::kvs::Direction::Forward
+							},
+							topk: TopKScan::new(key, sort),
+						})
 					}
 					_ => None,
 				},
@@ -982,6 +1014,37 @@ pub(super) fn host_scalar_of(
 			}
 		});
 	}
+	if !em.bound_slots().contains_key(&value)
+		&& let Some(ValueDef::OpResult {
+			op,
+			index: 0,
+		}) = ir.value(value).map(|data| data.def)
+		&& let Some(data) = ir.op(op)
+		&& data.operands.is_empty()
+		&& data.regions.is_empty()
+		&& let OpKind::Expr(
+			ExprOp::FreeParam {
+				name,
+			}
+			| ExprOp::SessionParam {
+				name,
+			}
+			| ExprOp::CatalogParam {
+				name,
+			},
+		) = &data.kind
+	{
+		let top_frame = ir
+			.region(ir.top())
+			.and_then(|region| region.blocks.first())
+			.and_then(|block| ir.block(*block))
+			.and_then(|block| block.ops.first())
+			.and_then(|top_op| ir.op(*top_op))
+			.map_or(crate::exec::ir::iface::ids::FrameId::new(0), |top_data| top_data.frame);
+		if data.frame == top_frame {
+			return Ok(HostScalar::Code(em.host_param(name.clone())?));
+		}
+	}
 	let mut lowerer = Lowerer::in_context(em, ir, cx);
 	let scalar = lowerer.host_scalar(value)?;
 	*needs = needs.merged(&lowerer.needs());
@@ -1194,15 +1257,15 @@ fn lower_count(
 			}
 		}
 	}
-	let ordinary = match (attrs.select, beside) {
-		(super::super::payload::CountSelect::Conditional, Some(region)) => {
-			Some(ordinary_unit(cx, ir, region)?)
+	let needs_ordinary =
+		attrs.select == super::super::payload::CountSelect::Conditional || attrs.shape.has_param();
+	let ordinary = match (needs_ordinary, beside) {
+		(true, Some(region)) => Some(ordinary_unit(cx, ir, region)?),
+		(true, None) => {
+			return Err(invariant("a count requiring an ordinary fallback with no plan beside it"));
 		}
-		(super::super::payload::CountSelect::Conditional, None) => {
-			return Err(invariant("a count under a conditional permission with no plan beside it"));
-		}
-		(_, Some(_)) => return Err(invariant("a plan beside a count no permission judges")),
-		(_, None) => None,
+		(false, Some(_)) => return Err(invariant("a plan beside a count that needs no fallback")),
+		(false, None) => None,
 	};
 	let (table, count, output) = match &attrs.shape {
 		CountShape::All {
@@ -1464,6 +1527,7 @@ pub(super) fn bitmap_plan(
 			index,
 			query,
 			operator,
+			column: _,
 		} => BitmapPlan::FullText {
 			index_ref: resolve(index)?,
 			query: query.clone(),
@@ -1577,6 +1641,8 @@ pub(super) mod tests {
 			prepare_remove: false,
 			format_version: 1,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -1762,6 +1828,11 @@ pub(super) mod tests {
 				decode: None,
 				read: Default::default(),
 				topk: None,
+				ids_only: false,
+				reaches_sort: false,
+				order_index: None,
+				order_backward: false,
+				order_key: None,
 			})),
 		);
 		assert!(matches!(
@@ -1789,6 +1860,7 @@ pub(super) mod tests {
 				stated: None,
 				rechecked: false,
 				decode: None,
+				prefilter: None,
 				read: Default::default(),
 			})),
 		);
@@ -1882,9 +1954,11 @@ pub(super) mod tests {
 					index: named("by_a"),
 					query: "q".to_owned(),
 					operator: matches_operator(),
+					column: None,
 				}]),
 				decode: None,
 				fallback: false,
+				topk: None,
 				read: Default::default(),
 			})),
 		);
@@ -1907,6 +1981,7 @@ pub(super) mod tests {
 				root: BitmapShape::Or(Vec::new()),
 				decode: None,
 				fallback: true,
+				topk: None,
 				read: Default::default(),
 			})),
 		);
@@ -1951,7 +2026,7 @@ pub(super) mod tests {
 		let attrs = |key| {
 			Box::new(IndexLookupAttrs {
 				table: TableName::from("t"),
-				index: named("by_a"),
+				index: Some(named("by_a")),
 				field: Strand::from("a"),
 				key,
 				read: Default::default(),
@@ -2567,6 +2642,7 @@ pub(super) mod tests {
 				read: ReadClauses {
 					schema: Some(std::sync::Arc::clone(&schema)),
 					with: None,
+					for_update: false,
 				},
 				..*attrs
 			})),

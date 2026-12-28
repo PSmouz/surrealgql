@@ -1,8 +1,24 @@
 //! `SHOW` and `DESCRIBE`: what they parse to and what they translate to.
 
 use surrealdb_mysql::ast::stmt::{DescribeStmt, ShowStmt, Statement};
-use surrealdb_mysql::translate::{ShowColumn, ShowColumnKind, show_columns};
-use surrealdb_mysql::{TranslationError, parse_statement, translate_sql};
+use surrealdb_mysql::parse_statement;
+use surrealdb_mysql::show::{
+	ShowColumn, ShowColumnKind, ShowContext, ShowError, field_name_reader, show_columns,
+	translate_describe, translate_show,
+};
+
+fn translate_sql(sql: &str) -> Result<String, ShowError> {
+	let stmt = parse(sql);
+	let mut out = String::new();
+	if let Statement::Show(show) = &stmt {
+		translate_show(show, &ShowContext::default(), &mut out)?;
+	} else if let Statement::Describe(desc) = &stmt {
+		translate_describe(desc, &mut out)?;
+	} else {
+		panic!("expected SHOW or DESCRIBE for `{sql}`, got {stmt:?}");
+	}
+	Ok(out)
+}
 
 fn parse(sql: &str) -> Statement {
 	parse_statement(sql).unwrap_or_else(|e| panic!("`{sql}` did not parse: {e}"))
@@ -153,6 +169,32 @@ fn a_name_reaches_the_expression_only_inside_quotes() {
 }
 
 #[test]
+fn the_statements_that_read_names_from_the_catalog_read_them_through_one_reader() {
+	// The reader is one expression: its literals are closed, and no statement follows in it.
+	let reader = field_name_reader();
+	assert!(reader.starts_with("|$t| "), "{reader}");
+	assert!(!outside_quotes(&reader).contains(';'), "{reader}");
+
+	for sql in [
+		"SHOW INDEX FROM t",
+		"SHOW KEYS FROM t",
+		"SHOW COLUMNS FROM t",
+		"SHOW FULL COLUMNS FROM t",
+		"DESCRIBE t",
+		"DESC t",
+		"SHOW COLUMNS FROM t LIKE 'a%'",
+	] {
+		let surql = translate_sql(sql).unwrap_or_else(|e| panic!("`{sql}`: {e}"));
+		// The reader is bound once, and nothing else cuts the quotes off a name: no literal `'`'`
+		// tests a name for them.
+		let binding = format!("LET $field_name = {reader}; ");
+		assert_eq!(surql.matches(&binding).count(), 1, "`{sql}` translates to {surql}");
+		assert!(!surql.replace(&binding, "").contains("'`'"), "`{sql}` translates to {surql}");
+		assert!(surql.contains("$field_name($"), "`{sql}` translates to {surql}");
+	}
+}
+
+#[test]
 fn like_patterns_match_as_mysql_does() {
 	// `%` is any run, `_` any one character, a backslash makes the next character literal and a
 	// character that is special to a regular expression stands for itself.
@@ -216,12 +258,33 @@ fn show_variables_lists_a_switch_as_on_or_off_and_a_number_as_its_text() {
 }
 
 #[test]
+fn show_variables_lists_the_lock_wait_timeout_of_the_session_and_the_global_default() {
+	let set = ShowContext::default().with_lock_wait_timeout(Some(7));
+	let translate = |sql: &str, ctx: &ShowContext| {
+		let Statement::Show(show) = parse(sql) else {
+			panic!("expected SHOW");
+		};
+		let mut out = String::new();
+		translate_show(&show, ctx, &mut out).expect("translated");
+		out
+	};
+	let listed =
+		|value: &str| format!("{{ Variable_name: 'innodb_lock_wait_timeout', Value: '{value}' }}");
+	let session = translate("SHOW VARIABLES", &set);
+	assert!(session.contains(&listed("7")), "{session}");
+	let session = translate("SHOW SESSION VARIABLES", &ShowContext::default());
+	assert!(session.contains(&listed("50")), "{session}");
+	let global = translate("SHOW GLOBAL VARIABLES", &set);
+	assert!(global.contains(&listed("50")), "{global}");
+}
+
+#[test]
 fn a_like_pattern_is_bounded() {
 	let longest = format!("SHOW TABLES LIKE '{}'", "é".repeat(512));
 	translate_sql(&longest).expect("a pattern of 512 characters is accepted");
 
 	let too_long = format!("SHOW TABLES LIKE '{}'", "é".repeat(513));
-	assert!(matches!(translate_sql(&too_long), Err(TranslationError::Unsupported(_))));
+	assert!(matches!(translate_sql(&too_long), Err(ShowError::Unsupported(_))));
 }
 
 #[test]
@@ -259,7 +322,7 @@ fn a_table_name_with_more_than_a_database_and_a_table_is_refused() {
 	for sql in ["SHOW COLUMNS FROM a.b.c", "DESCRIBE a.b.c", "SHOW CREATE TABLE a.b.c"] {
 		assert_eq!(
 			translate_sql(sql),
-			Err(TranslationError::Unsupported(
+			Err(ShowError::Unsupported(
 				"database qualification depth not supported: a.b.c".to_string()
 			)),
 			"{sql}"
@@ -442,8 +505,9 @@ fn a_select_skips_its_cache_hints() {
 	] {
 		assert!(matches!(parse(sql), Statement::Select(_)), "{sql}");
 	}
+	use surrealdb_mysql::ToMySql;
 	assert_eq!(
-		translate_sql("SELECT SQL_NO_CACHE a FROM t").expect("translates"),
-		translate_sql("SELECT a FROM t").expect("translates")
+		parse("SELECT SQL_NO_CACHE a FROM t").to_mysql_string(),
+		parse("SELECT a FROM t").to_mysql_string()
 	);
 }

@@ -134,6 +134,22 @@ impl Auth {
 		Self::new(self.actor.new_limited(limit))
 	}
 
+	/// Whether [`Self::new_limited`] with `limit` yields a principal other than
+	/// this one: `limit` names a strict sublevel of this principal's level, or a
+	/// role below one this principal holds. Allocates nothing.
+	pub fn is_narrowed_by(&self, limit: &AuthLimit) -> bool {
+		let level = self.level();
+		if level.is_record() || level.is_anonymous() {
+			return false;
+		}
+		let narrows_level = limit.level.sublevel_of(level) && limit.level != *level;
+		let narrows_role = matches!(
+			(self.max_role(), limit.role),
+			(Some(held), Some(cap)) if held > cap
+		);
+		narrows_level || narrows_role
+	}
+
 	pub fn max_role(&self) -> Option<Role> {
 		self.actor.max_role()
 	}
@@ -172,6 +188,38 @@ impl Auth {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn is_narrowed_by_agrees_with_new_limited() {
+		let levels = [
+			Level::No,
+			Level::Root,
+			Level::Namespace("a".into()),
+			Level::Namespace("b".into()),
+			Level::Database("a".into(), "x".into()),
+			Level::Database("a".into(), "y".into()),
+		];
+		let roles = [None, Some(Role::Viewer), Some(Role::Editor), Some(Role::Owner)];
+		let mut auths =
+			vec![Auth::for_record("user:1".to_string(), "a", "x", "ac"), Auth::default()];
+		for level in levels.iter().skip(1) {
+			for held in [vec![], vec![Role::Viewer], vec![Role::Editor, Role::Owner]] {
+				auths.push(Auth::new(Actor::new("u".into(), held, level.clone())));
+			}
+		}
+		for auth in &auths {
+			for level in &levels {
+				for role in roles {
+					let limit = AuthLimit::new(level.clone(), role);
+					assert_eq!(
+						auth.is_narrowed_by(&limit),
+						auth.new_limited(&limit) != *auth,
+						"{auth:?} limited by {limit:?}"
+					);
+				}
+			}
+		}
+	}
 
 	#[test]
 	fn can_access_ns_db_enforces_tenant_boundary() {

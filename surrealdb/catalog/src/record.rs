@@ -749,14 +749,12 @@ fn packed_generation(stored: &StoredRecord<'_>, layouts: &TableLayouts) -> Resul
 /// Decodes the envelope `stored` as it was written, restoring the `"id"` a keyed record left out
 /// from `rid`, which a keyed record is given.
 fn decode_envelope_as_written(stored: &StoredRecord<'_>, rid: Option<RecordId>) -> Result<Record> {
-	let mut record = stored.decode_document()?;
-	if stored.is_keyed()
-		&& let Some(rid) = rid
-		&& let Value::Object(obj) = &mut record.data
-	{
-		obj.0.insert(ID_KEY, Value::RecordId(rid));
-	}
-	Ok(record)
+	let root_id = if stored.is_keyed() {
+		stored::RootId::Keyed(rid)
+	} else {
+		stored::RootId::AsStored
+	};
+	Ok(stored.decode_document_with_id(root_id)?)
 }
 
 /// The metadata a v1 EDGE row stands for.
@@ -1108,14 +1106,20 @@ impl<'a> StoredRecord<'a> {
 		if self.is_packed() {
 			return Ok(None);
 		}
-		stored::validate(self.body)?;
-		if self.is_keyed()
-			&& let Some(root) = stored::ValueRef::new(self.body)?.as_ordered_object()?
-			&& root.get("id")?.is_some()
-		{
-			return Err(stored::Error::Malformed(
-				"a record keyed by its id that also stores an id",
-			));
+		if self.is_keyed() {
+			let mut has_id = false;
+			stored::validate_entries_nested(self.body, 0, |k, _| {
+				if k == "id" {
+					has_id = true;
+				}
+			})?;
+			if has_id {
+				return Err(stored::Error::Malformed(
+					"a record keyed by its id that also stores an id",
+				));
+			}
+		} else {
+			stored::validate(self.body)?;
 		}
 		Ok(Some(CheckedDocument {
 			body: self.body,
@@ -1172,15 +1176,19 @@ impl<'a> StoredRecord<'a> {
 	/// one, and the reader would overwrite it), and a packed row, which only
 	/// [`decode_packed`](Self::decode_packed) reads.
 	pub fn decode_document(&self) -> Result<Record, stored::Error> {
+		let root_id = if self.is_keyed() {
+			stored::RootId::Keyed(None)
+		} else {
+			stored::RootId::AsStored
+		};
+		self.decode_document_with_id(root_id)
+	}
+
+	fn decode_document_with_id(&self, root_id: stored::RootId) -> Result<Record, stored::Error> {
 		let Some(body) = self.document() else {
 			return Err(stored::Error::Malformed("a packed record read as a document"));
 		};
-		let data = stored::decode(body)?;
-		if self.is_keyed() && matches!(&data, Value::Object(obj) if obj.0.contains_key("id")) {
-			return Err(stored::Error::Malformed(
-				"a record keyed by its id that also stores an id",
-			));
-		}
+		let data = stored::decode_root_with_id(body, root_id)?;
 		Ok(Record {
 			metadata: self.metadata(),
 			data,
@@ -1314,18 +1322,25 @@ impl Record {
 		layouts: Option<&TableLayouts>,
 		rid: RecordId,
 	) -> Result<Record> {
-		let mut record = match StoredRecord::parse(bytes)? {
-			Some(stored) if stored.is_packed() => return read_packed(&stored, layouts, rid),
+		match StoredRecord::parse(bytes)? {
+			Some(stored) if stored.is_packed() => read_packed(&stored, layouts, rid),
 			Some(stored) => {
 				admit_generation(stored.stamp(), layouts, &rid.table)?;
-				stored.decode_document()?
+				let root_id = if stored.is_keyed() {
+					stored::RootId::Keyed(Some(rid))
+				} else {
+					stored::RootId::Set(rid)
+				};
+				Ok(stored.decode_document_with_id(root_id)?)
 			}
-			None => revision::from_slice(bytes)?,
-		};
-		if let Value::Object(obj) = &mut record.data {
-			obj.0.insert(ID_KEY, Value::RecordId(rid));
+			None => {
+				let mut record: Record = revision::from_slice(bytes)?;
+				if let Value::Object(obj) = &mut record.data {
+					obj.0.insert(ID_KEY, Value::RecordId(rid));
+				}
+				Ok(record)
+			}
 		}
-		Ok(record)
 	}
 
 	/// Decodes a stored record in either encoding as it was written: an `"id"`
@@ -1373,15 +1388,24 @@ impl Record {
 		layouts: Option<&TableLayouts>,
 		rid: RecordId,
 	) -> Result<Record> {
-		let mut record = match StoredRecord::parse(bytes)? {
-			Some(stored) if stored.is_packed() => return read_packed(&stored, layouts, rid),
-			Some(stored) => stored.decode_document()?,
-			None => revision::from_slice(bytes)?,
-		};
-		if let Value::Object(obj) = &mut record.data {
-			obj.0.insert(ID_KEY, Value::RecordId(rid));
+		match StoredRecord::parse(bytes)? {
+			Some(stored) if stored.is_packed() => read_packed(&stored, layouts, rid),
+			Some(stored) => {
+				let root_id = if stored.is_keyed() {
+					stored::RootId::Keyed(Some(rid))
+				} else {
+					stored::RootId::Set(rid)
+				};
+				Ok(stored.decode_document_with_id(root_id)?)
+			}
+			None => {
+				let mut record: Record = revision::from_slice(bytes)?;
+				if let Value::Object(obj) = &mut record.data {
+					obj.0.insert(ID_KEY, Value::RecordId(rid));
+				}
+				Ok(record)
+			}
 		}
-		Ok(record)
 	}
 
 	/// Decodes bytes whose generation the caller has already admitted, as

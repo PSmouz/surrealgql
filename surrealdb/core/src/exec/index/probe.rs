@@ -198,7 +198,7 @@ fn bound_of(
 /// Whether the entries `access` reads of `index` are at least the records it answers for, and
 /// fewer than the whole index: a B-tree range that is not every entry.
 fn counts_records(index: &IndexRef, access: &BTreeAccess) -> bool {
-	if !matches!(index.definition().index, Index::Idx | Index::Uniq) {
+	if !matches!(index.definition().index, Index::Idx | Index::Uniq) || access.has_param() {
 		return false;
 	}
 	match access {
@@ -263,6 +263,8 @@ mod tests {
 			prepare_remove: false,
 			format_version: crate::catalog::INDEX_FORMAT_VERSION,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 

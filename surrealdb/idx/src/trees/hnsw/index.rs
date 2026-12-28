@@ -519,6 +519,9 @@ pub struct HnswIndex {
 	/// What the kNN pending scans on this index materialised. Zero-sized
 	/// outside test builds.
 	pending_scan_stats: PendingScanStats,
+	/// How many candidates a search ranks exactly per requested neighbour when the index scores
+	/// binary codes, or `None` for an index without a binary quantizer.
+	binary_oversample: Option<u8>,
 }
 
 /// Contextual state passed through HNSW graph operations.
@@ -562,9 +565,21 @@ impl HnswIndex {
 		p: &HnswParams,
 		format_version: u16,
 	) -> Result<Self> {
+		if let crate::catalog::Quantizer::Binary {
+			oversample,
+		} = p.quantizer
+		{
+			crate::quant::check_binary(p.vector_type, oversample)?;
+		}
 		Ok(Self {
 			dim: p.dimension as usize,
 			vector_type: p.vector_type,
+			binary_oversample: match p.quantizer {
+				crate::catalog::Quantizer::None => None,
+				crate::catalog::Quantizer::Binary {
+					oversample,
+				} => Some(oversample),
+			},
 			distance: p.distance.clone(),
 			table_id: tb,
 			hnsw: Arc::new(RwLock::new(ResidentGraph {
@@ -1597,7 +1612,18 @@ impl HnswIndex {
 		// Extract the vector
 		let vector: SharedVector = Vector::try_from_vector(self.vector_type, pt)?.into();
 		vector.check_dimension(self.dim)?;
-		let search = HnswSearch::new(vector, k, ef);
+		// A binary quantizer ranks `k * oversample` candidates exactly, which the walk's list must
+		// be wide enough to hold. A filter or an allow-list walks on the vectors instead, so it
+		// keeps the caller's `ef`.
+		let rerank = self
+			.binary_oversample
+			.filter(|_| filter.is_none() && allow_list.is_none())
+			.map(|o| crate::quant::candidate_count(k, o));
+		let ef = rerank.map_or(ef, |r| ef.max(r));
+		let mut search = HnswSearch::new(vector, k, ef);
+		if let Some(rerank) = rerank {
+			search = search.with_rerank(rerank);
+		}
 		// Doc sets are read as of this search's snapshot.
 		let vec_docs = self.vec_docs.at_snapshot(&env.tx(), compaction_generation);
 		// Get a new HNSW context
@@ -1836,19 +1862,42 @@ impl HnswIndex {
 		let ceiling = search.ef.saturating_mul(OVERQUERY_CEILING_FACTOR);
 		let mut ef = search.ef;
 		loop {
-			let pass = HnswSearch::new(search.pt.clone(), search.k.max(ef), ef);
+			// The re-rank budget widens with `ef`, and by the documents pending suppression
+			// stands in for: their stale elements take candidate slots before the caller drops
+			// them, so the list is at least as wide as the budget. The last pass ranks every
+			// candidate the walk kept.
+			let mut pass_ef = ef;
+			let mut pass_rerank = None;
+			if let Some(rerank) = search.rerank {
+				let pending = pending_docs.as_ref().map_or(0, |d| d.len() as usize);
+				let scaled =
+					rerank.saturating_mul((ef / search.ef.max(1)).max(1)).saturating_add(pending);
+				pass_ef = ef.max(scaled);
+				pass_rerank = Some(if ef >= ceiling {
+					usize::MAX
+				} else {
+					scaled
+				});
+			}
+			let mut pass = HnswSearch::new(search.pt.clone(), search.k.max(pass_ef), pass_ef);
+			if let Some(rerank) = pass_rerank {
+				pass = pass.with_rerank(rerank);
+			}
 			// The allow-list routes through the filtered chain even without a
 			// truthy filter: only that chain admits candidates document by
 			// document, which a bitmap over doc-IDs needs. Both chains expand
 			// through the elements they do not admit and stop on distance only
 			// once `ef` results are held.
-			let neighbours = if filter.is_some() || allow_list.is_some() {
-				hnsw.knn_search_with_filter(ctx, &pass, filter, pending_docs.as_ref(), allow_list)
-					.await?
+			let (neighbours, exhausted) = if filter.is_some() || allow_list.is_some() {
+				let found = hnsw
+					.knn_search_with_filter(ctx, &pass, filter, pending_docs.as_ref(), allow_list)
+					.await?;
+				// The filtered walk hands back every candidate it kept.
+				let dry = found.len() < pass.ef;
+				(found, dry)
 			} else {
-				hnsw.knn_search(ctx, &pass, pending_docs.as_ref()).await?
+				hnsw.knn_search_walked(ctx, &pass, pending_docs.as_ref()).await?
 			};
-			let exhausted = neighbours.len() < ef;
 			self.add_graph_results(
 				ctx,
 				&hnsw,

@@ -2,7 +2,7 @@
 
 use surrealdb_expr::expr::logical::{
 	JoinKind, LogicalDistinct, LogicalExpr, LogicalFields, LogicalJoin, LogicalLiteral, LogicalOp,
-	LogicalProject, LogicalValues,
+	LogicalProject, LogicalValues, WindowFunction,
 };
 use surrealdb_types::ToSql;
 
@@ -96,17 +96,77 @@ fn the_columns_of_a_query_are_one_array_key() {
 	assert!(right.to_sql().contains(".b ?? NULL") && right.to_sql().contains(".c ?? NULL"));
 }
 
+/// The join an `INTERSECT ALL` or an `EXCEPT ALL` of `sql` is answered by, under the projection
+/// that omits the column numbering the copies of a row.
+fn all_join_of(plan: LogicalOp) -> (LogicalJoin, Vec<LogicalExpr>) {
+	let LogicalOp::Project(project) = plan else {
+		panic!("expected Project, got {plan:?}");
+	};
+	let LogicalOp::Join(join) = *project.input else {
+		panic!("expected Join, got {:?}", project.input);
+	};
+	(join, project.omit)
+}
+
 #[test]
-fn an_all_form_is_refused() {
-	for (sql, keyword) in [
-		("SELECT a FROM t INTERSECT ALL SELECT a FROM u", "INTERSECT"),
-		("SELECT a FROM t EXCEPT ALL SELECT a FROM u", "EXCEPT"),
+fn an_all_form_numbers_the_copies_of_a_row_and_joins_on_the_number_too() {
+	for (sql, kind) in [
+		("SELECT a, b FROM t INTERSECT ALL SELECT a, b FROM u", JoinKind::Semi),
+		("SELECT a, b FROM t EXCEPT ALL SELECT a, b FROM u", JoinKind::Anti),
+	] {
+		for plan in [pg_lower(sql), my_lower(sql)] {
+			let (join, omit) = all_join_of(plan.expect("lower"));
+			assert_eq!(join.kind, kind, "{sql}");
+			assert_eq!(omit, [LogicalExpr::Field("__sql_copy".into())], "{sql}");
+			// Both queries are numbered per distinct row, so that a row's copies line up.
+			for input in join.inputs.iter() {
+				let LogicalOp::Subquery(subquery) = input else {
+					panic!("expected a Subquery, got {input:?}");
+				};
+				let LogicalOp::Window(window) = &*subquery.input else {
+					panic!("expected a Window, got {:?}", subquery.input);
+				};
+				assert_eq!(window.partition.len(), 2, "{sql}");
+				assert!(window.order.is_empty(), "{sql}");
+				let [call] = window.calls.as_slice() else {
+					panic!("expected one call, got {:?}", window.calls);
+				};
+				assert_eq!(call.function, WindowFunction::RowNumber, "{sql}");
+				assert_eq!(call.output.as_str(), "__sql_copy", "{sql}");
+			}
+			// The key is the columns and the copy number.
+			let [(left, right)] = join.on.as_slice() else {
+				panic!("expected one key, got {:?}", join.on);
+			};
+			for (key, copy) in [(left, "__sql_copy"), (right, ".__sql_copy")] {
+				let LogicalExpr::Array(columns) = key else {
+					panic!("expected an array key, got {key:?}");
+				};
+				assert_eq!(columns.len(), 3, "{sql}");
+				assert!(columns[2].to_sql().ends_with(copy), "{sql}: {}", columns[2].to_sql());
+			}
+		}
+	}
+}
+
+#[test]
+fn the_column_numbering_the_copies_does_not_take_the_name_of_a_selected_column() {
+	let sql = "SELECT a AS __sql_copy FROM t INTERSECT ALL SELECT a FROM u";
+	for plan in [pg_lower(sql), my_lower(sql)] {
+		let (_, omit) = all_join_of(plan.expect("lower"));
+		assert_eq!(omit, [LogicalExpr::Field("__sql_copy_".into())]);
+	}
+}
+
+#[test]
+fn an_all_form_refuses_what_the_distinct_form_refuses() {
+	for sql in [
+		"SELECT * FROM t INTERSECT ALL SELECT a FROM u",
+		"SELECT a FROM t EXCEPT ALL SELECT * FROM u",
+		"SELECT (SELECT a FROM t EXCEPT ALL SELECT a FROM u)",
 	] {
 		for result in [pg_lower(sql), my_lower(sql)] {
-			assert_eq!(
-				refusal(result),
-				format!("{keyword} ALL is not supported; use {keyword} to answer each row once")
-			);
+			assert!(matches!(result, Err(PlanError::UnsupportedExpression(_))), "{sql}");
 		}
 	}
 }
@@ -125,11 +185,21 @@ fn a_wildcard_in_either_query_is_refused() {
 }
 
 #[test]
-fn a_column_without_a_name_in_a_derived_table_is_refused() {
-	let sql = "SELECT s.x FROM (SELECT a + 1 FROM t EXCEPT SELECT b + 1 FROM u) s";
-	for result in [pg_lower(sql), my_lower(sql)] {
-		assert!(refusal(result).contains("needs a name for every column"), "{sql}");
+fn a_column_without_a_name_in_a_derived_table() {
+	// PostgreSQL names the column `?column?`, which the derived table holds it under.
+	for sql in [
+		"SELECT * FROM (SELECT 'x' FROM t EXCEPT SELECT 'y' FROM u) s",
+		"SELECT * FROM (SELECT 'x' FROM t EXCEPT ALL SELECT 'y' FROM u) s",
+		"SELECT * FROM (SELECT a + 1 FROM t EXCEPT SELECT b + 1 FROM u) s",
+	] {
+		assert!(pg_lower(sql).is_ok(), "{sql}");
 	}
+	// MySQL names an expression by the text it was written as, which a literal shares with no
+	// column of the other query.
+	let sql = "SELECT * FROM (SELECT 'x' FROM t EXCEPT SELECT 'y' FROM u) s";
+	assert!(refusal(my_lower(sql)).contains("needs a name for every column"), "{sql}");
+	let sql = "SELECT * FROM (SELECT a + 1 FROM t EXCEPT SELECT b + 1 FROM u) s";
+	assert!(my_lower(sql).is_ok(), "{sql}");
 	// An alias names it.
 	let sql = "SELECT s.x FROM (SELECT a + 1 AS x FROM t EXCEPT SELECT b + 1 FROM u) s";
 	assert!(pg_lower(sql).is_ok());
@@ -137,11 +207,26 @@ fn a_column_without_a_name_in_a_derived_table_is_refused() {
 }
 
 #[test]
-fn two_columns_of_one_name_in_a_derived_table_are_refused() {
+fn two_columns_of_one_name_in_a_derived_table() {
+	// PostgreSQL holds each under a field of its own, and a reference to the name is ambiguous.
+	let sql = "SELECT * FROM (SELECT a AS x, b AS x FROM t INTERSECT SELECT c, d FROM u) s";
+	assert!(pg_lower(sql).is_ok(), "{sql}");
 	let sql = "SELECT s.x FROM (SELECT a AS x, b AS x FROM t INTERSECT SELECT c, d FROM u) s";
-	for result in [pg_lower(sql), my_lower(sql)] {
-		assert!(refusal(result).contains("a different name"), "{sql}");
-	}
+	let stmts = surrealdb_pgsql::parse_statements(sql).expect("parse");
+	let surrealdb_pgsql::ast::stmt::Statement::Select(select) = &stmts[0] else {
+		panic!("expected SELECT");
+	};
+	let error = binder::pgsql::bind_select(select, &EmptyCatalog, &DialectPolicy::postgres(), None)
+		.unwrap_err();
+	assert_eq!(error, PlanError::AmbiguousColumn("x".into()));
+	// MySQL refuses the derived table before its set operation is planned.
+	let stmts = surrealdb_mysql::parse_statements(sql).expect("parse");
+	let surrealdb_mysql::ast::stmt::Statement::Select(select) = &stmts[0] else {
+		panic!("expected SELECT");
+	};
+	let error = binder::mysql::bind_select(select, &EmptyCatalog, &DialectPolicy::mysql(), None)
+		.unwrap_err();
+	assert_eq!(error, PlanError::DuplicateColumn("x".into()));
 }
 
 #[test]
@@ -197,4 +282,25 @@ fn rows_are_objects_when_the_query_projects_fields_and_not_when_it_projects_a_va
 	assert!(!super::answers_objects(&project(value.clone())));
 	assert!(!super::answers_objects(&distinct(project(value))));
 	assert!(!super::answers_objects(&values()));
+}
+
+#[test]
+fn rows_are_objects_through_the_operators_that_keep_the_rows_of_a_query() {
+	for sql in [
+		"SELECT a FROM t INTERSECT SELECT a FROM u INTERSECT SELECT a FROM u",
+		"SELECT a FROM t EXCEPT SELECT a FROM u EXCEPT SELECT a FROM u",
+		"SELECT a FROM t INTERSECT SELECT a FROM u INTERSECT SELECT a FROM u INTERSECT SELECT a FROM t",
+		"SELECT a FROM t EXCEPT SELECT a FROM u EXCEPT SELECT a FROM u EXCEPT SELECT a FROM t",
+		"SELECT a FROM t INTERSECT ALL SELECT a FROM u INTERSECT ALL SELECT a FROM u",
+		"SELECT a FROM t EXCEPT ALL SELECT a FROM u EXCEPT ALL SELECT a FROM u",
+		"(SELECT a FROM t LIMIT 1) INTERSECT (SELECT a FROM u)",
+		"(SELECT a FROM t ORDER BY a) EXCEPT ALL (SELECT a FROM u)",
+		"((SELECT a FROM t) INTERSECT (SELECT a FROM u)) INTERSECT (SELECT a FROM u)",
+		"((SELECT a FROM t) EXCEPT ALL (SELECT a FROM u)) EXCEPT ALL (SELECT a FROM u)",
+		"((SELECT a FROM t) UNION ALL (SELECT a FROM u)) EXCEPT (SELECT a FROM u)",
+		"((SELECT a FROM t) UNION (SELECT a FROM u)) INTERSECT ALL (SELECT a FROM u)",
+	] {
+		assert!(pg_lower(sql).is_ok(), "{sql}");
+		assert!(my_lower(sql).is_ok(), "{sql}");
+	}
 }

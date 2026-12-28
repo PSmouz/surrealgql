@@ -21,7 +21,6 @@ impl<'a> Parser<'a> {
 			self.eat(&TokenKind::Keyword(Keyword::Transaction))?;
 			let mut read_only = false;
 			let mut isolation = None;
-			let mut deferrable = false;
 			let unsupported = |span, message: &'static str| {
 				crate::error::ParseError::new(
 					span,
@@ -80,23 +79,19 @@ impl<'a> Parser<'a> {
 					if !self.eat(&TokenKind::Keyword(Keyword::Deferrable))? {
 						return Err(unsupported(self.peek().span, "expected DEFERRABLE after NOT"));
 					}
-					deferrable = false;
-				} else if self.eat(&TokenKind::Keyword(Keyword::Deferrable))? {
-					deferrable = true;
-				} else if self.eat(&TokenKind::Comma)? {
+				} else if self.eat(&TokenKind::Keyword(Keyword::Deferrable))?
+					|| self.eat(&TokenKind::Comma)?
+				{
+					// Read and dropped, as the comment below says of `DEFERRABLE`; a comma only
+					// separates two modes.
 				} else {
 					break;
 				}
 			}
-			// `DEFERRABLE` only means something on a serializable read-only
-			// transaction, where it has no effect here; anywhere else it is
-			// refused rather than accepted and ignored.
-			if deferrable && !(read_only && isolation == Some(IsolationLevel::Serializable)) {
-				return Err(unsupported(
-					self.peek().span,
-					"DEFERRABLE needs SERIALIZABLE READ ONLY",
-				));
-			}
+			// `[NOT] DEFERRABLE` is read and dropped: PostgreSQL accepts it on any transaction
+			// and acts on it only for a serializable read-only one, where it makes the
+			// transaction wait for a snapshot that cannot fail serialization. The datastore
+			// never waits for one, so the mode has no effect to carry.
 			self.expect_tx_stmt_end()?;
 			let span = start_tok.span.merge(self.peek().span);
 			Ok(TransactionStmt::Begin {

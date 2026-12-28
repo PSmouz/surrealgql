@@ -3,6 +3,7 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 use crate::expr::{Expr, Literal};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DefaultConfig {
 	pub namespace: Expr,
 	pub database: Expr,

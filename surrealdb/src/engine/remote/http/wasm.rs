@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{Client, RouterState};
-use crate::conn::{Route, Router};
+use crate::conn::{Reply, Route, Router};
 use crate::engine::{SessionError, session_error_to_error};
 use crate::method::BoxFuture;
 use crate::opt::{Endpoint, WaitFor};
@@ -100,18 +100,18 @@ pub(crate) async fn run_router(
 				}
 
 				let session_id = route.request.session_id;
-				let command = route.request.command.clone();
+				let command = super::replay_copy(&route.request.command);
 
 				// Get session state for this session_id
 				let session_state = match state.sessions.get(&session_id) {
 					Some(Ok(state)) => state,
 					Some(Err(error)) => {
-						route.response.send(Err(session_error_to_error(error))).await.ok();
+						route.response.send(Err(session_error_to_error(error))).ok();
 						continue;
 					}
 					None => {
 						let error = session_error_to_error(SessionError::NotFound(session_id));
-						route.response.send(Err(error)).await.ok();
+						route.response.send(Err(error)).ok();
 						continue;
 					}
 				};
@@ -137,16 +137,17 @@ pub(crate) async fn run_router(
 
 					match result {
 						Ok(value) => {
-							route.response.send(Ok(value)).await.ok();
+							route.response.send(Ok(Reply::from(value))).ok();
 						}
 						Err(error) => {
-							route.response.send(Err(error)).await.ok();
+							route.response.send(Err(error)).ok();
 						}
 					}
 				});
 			}
 		}
 	}
+	route_rx.close();
 	// The loop only ends once the SDK has closed its session channel, so no
 	// further `Drop` events will arrive to detach what is left.
 	state.detach_all().await;

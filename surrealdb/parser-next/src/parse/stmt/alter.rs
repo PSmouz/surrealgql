@@ -330,12 +330,12 @@ impl<'a, 's> Parser<'a, 's> {
 			let t = self.tok;
 			// `SECURITY` may be set once: a second one ends the clauses, so it is
 			// refused where the statement must end.
-			if kind == k(D::Api)
+			if (kind == k(D::Api) || kind == k(D::Function))
 				&& t.kind == T::Ident
 				&& t.kw == Kw::Security
 				&& self.vals[mark..].iter().any(|&c| {
 					let n = &self.ast.nodes[c as usize];
-					n.tag == Tag::Clause && n.op == Cl::ApiSecurity as u8
+					n.tag == Tag::Clause && n.op == Cl::Security as u8
 				}) {
 				return Ok(());
 			}
@@ -589,13 +589,15 @@ impl<'a, 's> Parser<'a, 's> {
 			self.expr_clause(Cl::Authenticate)?;
 		} else if t.kw == Kw::Context && is(D::Access) {
 			self.expr_clause(Cl::Context)?;
+		} else if is(D::Sequence) && self.is_word(t, "INCREMENT") {
+			self.expr_clause(Cl::Increment)?;
 		} else if t.kw == Kw::Timeout && is(D::Sequence) {
 			self.expr_clause(Cl::Timeout)?;
 			return Ok(false);
 		} else if t.kw == Kw::For && is(D::Api) {
 			self.alter_api_for()?;
-		} else if t.kw == Kw::Security && is(D::Api) {
-			self.api_security_clause()?;
+		} else if t.kw == Kw::Security && (is(D::Api) || is(D::Function)) {
+			self.security_clause()?;
 		} else {
 			return Ok(false);
 		}

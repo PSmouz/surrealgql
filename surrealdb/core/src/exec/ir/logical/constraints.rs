@@ -15,8 +15,9 @@
 //!
 //! - Only code the request writes is judged. A frame that holds persisted catalog code (a
 //!   permission or field frame, an event or subscriber frame, a write stage, a function body, a
-//!   catalog unit) is not entered, so a definition stored before a row existed keeps working. The
-//!   exception is a region the walk is started on.
+//!   catalog unit) is not entered, so a definition stored before a row existed keeps working; under
+//!   `OPTION IMPORT`, a stored clause of a catalog definition is persisted code being restored and
+//!   is not entered either. The exception is a region the walk is started on.
 //! - A stored clause is constrained only under the definition that stores it: a table's and a
 //!   field's permissions, a field's assertion, value, default and computed clauses, an index's
 //!   columns.
@@ -37,20 +38,26 @@ use crate::exec::ir::build::membership::is_membership_key;
 use crate::exec::ir::core::facts::FactCache;
 use crate::exec::ir::core::ir::{Ir, IrScope};
 use crate::exec::ir::core::location::Location;
+use crate::exec::ir::core::value::ValueDef;
 use crate::exec::ir::core::walk::ops_in;
 use crate::exec::ir::error::IrError;
 use crate::exec::ir::expr::ops::ExprOp;
 use crate::exec::ir::iface::catalog::EffectCx;
 use crate::exec::ir::iface::effects::OpEffects;
-use crate::exec::ir::iface::ids::{OpId, RegionId};
+use crate::exec::ir::iface::ids::{OpId, RegionId, ValueId};
 use crate::exec::ir::iface::region_kind::{
 	Admission, ClauseRole, Construct, ErrorScope, FieldRole, RegionKind, Section4bRow, StoredRole,
+	statement_passes_return,
 };
 use crate::exec::ir::iface::statements::{DefineObject, WriteForm};
+use crate::exec::ir::iface::types::TypeKnowledge;
 use crate::exec::ir::logical::ops::LogOp;
 use crate::exec::ir::op_kind::OpKind;
+use crate::exec::ir::phys::ops::PhysOp;
 use crate::exec::vm::payload::Refusal;
 use crate::expr::logical::EffectSet;
+use crate::expr::{Function, Kind};
+use crate::val::Value;
 
 /// One row of the constraint table.
 struct Row {
@@ -409,6 +416,81 @@ pub(crate) fn known_non_deterministic(effects: &OpEffects) -> bool {
 	is_known(effects) && effects.set.intersects(NON_DETERMINISTIC_EFFECTS)
 }
 
+/// The effects a stored index column or predicate may not have beyond
+/// [`NON_DETERMINISTIC_EFFECTS`]: a read of the session (`session::rd()`, `session::db()`), which
+/// takes the writer's session when the row is written, so the entry differs from one a reader of
+/// the row would compute.
+const INDEX_SESSION_EFFECTS: EffectSet = EffectSet::READS_SESSION;
+
+/// Whether `effects` is known to make an index column or predicate answer differently for the
+/// same record: [`known_non_deterministic`], or a read of the session.
+fn known_unstable_in_index(effects: &OpEffects) -> bool {
+	known_non_deterministic(effects)
+		|| (is_known(effects) && effects.set.intersects(INDEX_SESSION_EFFECTS))
+}
+
+/// Whether `effects` is known to read records through the transaction (`record::exists`): what
+/// it answers for a record follows other records, which writing them does not re-index.
+fn known_record_read(effects: &OpEffects) -> bool {
+	is_known(effects) && effects.set.contains(EffectSet::READS_DATA)
+}
+
+/// Whether a call runs a body stored in the catalog or run outside it (`fn::`, a script, a module
+/// or a silo function) rather than a builtin the registry declares the effects of. Its body is
+/// not judged where the index is defined, and a later `DEFINE FUNCTION OVERWRITE` replaces it
+/// without re-indexing, so an index column or predicate refuses it.
+fn calls_stored_body(op: &ExprOp) -> bool {
+	matches!(
+		op,
+		ExprOp::Call(call) if matches!(
+			call.function,
+			Function::Custom(_) | Function::Script(..) | Function::Module(..) | Function::Silo { .. }
+		)
+	)
+}
+
+/// Whether a field step (a field access, `.*`, or a destructure) over the value `base` is known
+/// to fetch a record: the language makes the base a record id (a record id literal, or a value the
+/// language types as one). A field read is taken to hold an object, whatever kind its field
+/// declares, so a step off a stored field is admitted.
+fn step_fetches(ir: &Ir, base: Option<ValueId>) -> bool {
+	let Some(base) = base else {
+		return false;
+	};
+	if let Some(ValueDef::OpResult {
+		op,
+		..
+	}) = ir.value(base).map(|data| &data.def)
+		&& let Some(OpKind::Expr(producer)) = ir.op(*op).map(|data| &data.kind)
+	{
+		if let ExprOp::RecordId(_) = producer {
+			return true;
+		}
+		if let ExprOp::Literal(literal) = producer {
+			return matches!(literal.as_ref(), Value::RecordId(_));
+		}
+	}
+	if let TypeKnowledge::Fact {
+		kind,
+		..
+	} = crate::exec::ir::analysis::types::classify_value(ir, base)
+	{
+		return kind_names_record(&kind);
+	}
+	false
+}
+
+/// Whether `kind` names a record id: `record<…>`, or a union, array or set holding one.
+fn kind_names_record(kind: &Kind) -> bool {
+	if let Kind::Either(kinds) = kind {
+		kinds.iter().any(kind_names_record)
+	} else if let Kind::Array(element, _) | Kind::Set(element, _) = kind {
+		kind_names_record(element)
+	} else {
+		matches!(kind, Kind::Record(_))
+	}
+}
+
 /// The first op of a region the table rejects, with where it stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RegionRejection {
@@ -710,6 +792,129 @@ struct Active {
 	closures: u32,
 }
 
+/// Whether `kind`, owned by `owner`, is a clause a catalog definition stores: under `OPTION
+/// IMPORT` the statement restores a definition already stored, so the clause is persisted code.
+fn restores_stored_clause(kind: RegionKind, owner: Option<&OpKind>) -> bool {
+	matches!(
+		(kind, owner),
+		(
+			RegionKind::StoredClause(_),
+			Some(
+				OpKind::Logical(LogOp::Define(_) | LogOp::Alter(_))
+					| OpKind::Phys(PhysOp::Define(_) | PhysOp::Alter(_))
+			),
+		)
+	)
+}
+
+/// Whether `region` is a top-level statement of the request or of a transaction, where an
+/// `OPTION` statement runs.
+fn is_request_statement(ir: &Ir, region: RegionId) -> bool {
+	let Some(data) = ir.region(region) else {
+		return false;
+	};
+	if !matches!(data.kind, RegionKind::Statement(_)) {
+		return false;
+	}
+	let outer = data.parent.and_then(|op| ir.region(ir.enclosing_region(op))).map(|r| r.kind);
+	!statement_passes_return(outer)
+}
+
+/// What `kind` sets `OPTION IMPORT` to, when it is an `OPTION IMPORT` statement.
+fn option_import_change(kind: &OpKind) -> Option<bool> {
+	match kind {
+		OpKind::Logical(LogOp::Option {
+			name,
+			value,
+		})
+		| OpKind::Phys(PhysOp::Option {
+			name,
+			value,
+		}) if name.eq_ignore_ascii_case("IMPORT") => Some(*value),
+		OpKind::Expr(_) | OpKind::Logical(_) | OpKind::Phys(_) => None,
+	}
+}
+
+/// Apply any `OPTION IMPORT` changes inside `region`, in pre-order.
+///
+/// Only `Request`, `Transaction` and top-level or transaction `Statement` regions can hold an
+/// `OPTION` statement (`!statement_passes_return`), so expression and clause subtrees are not
+/// entered.
+fn apply_import_in_region(ir: &Ir, region: RegionId, import: &mut bool) -> Result<(), IrError> {
+	let data = ir.region(region).ok_or(IrError::Stale("region"))?;
+	if is_request_statement(ir, region) {
+		for op in ops_in(ir, region) {
+			let op_data = ir.op(op).ok_or(IrError::Stale("op"))?;
+			if let Some(value) = option_import_change(&op_data.kind) {
+				*import = value;
+			}
+		}
+	} else if matches!(data.kind, RegionKind::Request | RegionKind::Transaction(_)) {
+		for op in ops_in(ir, region) {
+			let op_data = ir.op(op).ok_or(IrError::Stale("op"))?;
+			for &nested in &op_data.regions {
+				apply_import_in_region(ir, nested, import)?;
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Whether `OPTION IMPORT` is in force when control reaches `target` from `ir.top()`.
+///
+/// Persisted catalog frames (`holds_persisted_code`) are not part of an import stream, so starting
+/// a check on or inside one answers `false`. Otherwise the container's initial [`Ir::importing`]
+/// state is stepped across every preceding `OPTION IMPORT` statement along the path from
+/// `ir.top()` down to `target`.
+fn import_at(ir: &Ir, target: RegionId) -> Result<bool, IrError> {
+	let mut path: SmallVec<[(RegionId, OpId, RegionId); 4]> = SmallVec::new();
+	let mut cur = target;
+	loop {
+		let data = ir.region(cur).ok_or(IrError::Stale("region"))?;
+		if holds_persisted_code(data.kind) {
+			return Ok(false);
+		}
+		let Some(parent_op) = data.parent else {
+			break;
+		};
+		let enclosing = ir.enclosing_region(parent_op);
+		path.push((enclosing, parent_op, cur));
+		cur = enclosing;
+	}
+	let mut import = cur == ir.top() && ir.importing();
+	for &(enclosing, boundary_op, child_region) in path.iter().rev() {
+		let data = ir.region(enclosing).ok_or(IrError::Stale("region"))?;
+		if is_request_statement(ir, enclosing) {
+			for op in ops_in(ir, enclosing) {
+				let op_data = ir.op(op).ok_or(IrError::Stale("op"))?;
+				if let Some(value) = option_import_change(&op_data.kind) {
+					import = value;
+				}
+				if op == boundary_op {
+					break;
+				}
+			}
+		} else if matches!(data.kind, RegionKind::Request | RegionKind::Transaction(_)) {
+			for op in ops_in(ir, enclosing) {
+				let op_data = ir.op(op).ok_or(IrError::Stale("op"))?;
+				if op == boundary_op {
+					for &nested in &op_data.regions {
+						if nested == child_region {
+							break;
+						}
+						apply_import_in_region(ir, nested, &mut import)?;
+					}
+					break;
+				}
+				for &nested in &op_data.regions {
+					apply_import_in_region(ir, nested, &mut import)?;
+				}
+			}
+		}
+	}
+	Ok(import)
+}
+
 /// The walk of one container.
 struct Walk<'a, 'cx> {
 	ir: &'a Ir,
@@ -720,6 +925,8 @@ struct Walk<'a, 'cx> {
 	active: Vec<Active>,
 	/// The closure bodies that enclose the op being judged.
 	closures: u32,
+	/// Whether `OPTION IMPORT` is in force at the op being judged.
+	import: bool,
 }
 
 impl Walk<'_, '_> {
@@ -734,10 +941,13 @@ impl Walk<'_, '_> {
 	) -> Result<Option<RegionRejection>, IrError> {
 		let ir = self.ir;
 		let data = ir.region(region).ok_or(IrError::Stale("region"))?;
-		if !start && holds_persisted_code(data.kind) {
+		let owner = ir.parent_op(region).and_then(|op| ir.op(op)).map(|op| &op.kind);
+		if !start
+			&& (holds_persisted_code(data.kind)
+				|| (self.import && restores_stored_clause(data.kind, owner)))
+		{
 			return Ok(None);
 		}
-		let owner = ir.parent_op(region).and_then(|op| ir.op(op)).map(|op| &op.kind);
 		let judged = constrained_as(data.kind, owner);
 		let is_closure = matches!(data.kind, RegionKind::ClosureBody);
 		if let Some(kind) = judged {
@@ -762,11 +972,15 @@ impl Walk<'_, '_> {
 	/// The first rejection among the ops of `region`, each op before the regions it owns.
 	fn ops(&mut self, region: RegionId) -> Result<Option<RegionRejection>, IrError> {
 		let ir = self.ir;
+		let request_statement = is_request_statement(ir, region);
 		for op in ops_in(ir, region) {
 			if let Some(rejection) = self.op(op)? {
 				return Ok(Some(rejection));
 			}
 			let data = ir.op(op).ok_or(IrError::Stale("op"))?;
+			if request_statement && let Some(value) = option_import_change(&data.kind) {
+				self.import = value;
+			}
 			for nested in &data.regions {
 				if let Some(rejection) = self.region(*nested, false)? {
 					return Ok(Some(rejection));
@@ -821,7 +1035,32 @@ impl Walk<'_, '_> {
 			OpKind::Expr(ExprOp::Deref {
 				..
 			}) => out.push(Construct::OtherRecordRead),
+			// An index column or predicate is evaluated when a row is written, so a session
+			// parameter (`$auth`, `$session`, `$token`, `$access`) in it would take the writer's
+			// session. A request parameter of a `DEFINE INDEX` is resolved when it is defined.
+			OpKind::Expr(ExprOp::SessionParam {
+				..
+			}) if self.is_active(Section4bRow::IndexColumn) => out.push(Construct::NonDeterministic),
+			// A field step off a record link reads the linked record when the row is written, so
+			// the entry would not follow a later write of that record.
+			OpKind::Expr(
+				ExprOp::Access {
+					..
+				}
+				| ExprOp::Each
+				| ExprOp::Destructure {
+					..
+				},
+			) if self.is_active(Section4bRow::IndexColumn) => {
+				let base = self.ir.op(op).and_then(|data| data.operands.first().copied());
+				if step_fetches(self.ir, base) {
+					out.push(Construct::OtherRecordRead);
+				}
+			}
 			OpKind::Expr(call) if is_call(call) => {
+				if self.is_active(Section4bRow::IndexColumn) && calls_stored_body(call) {
+					out.push(Construct::NonDeterministic);
+				}
 				if let Some(cx) = self.cx {
 					if self.judges_call_writes()
 						&& known_write(&effects::of_with(
@@ -832,10 +1071,14 @@ impl Walk<'_, '_> {
 						)) {
 						out.push(Construct::Write);
 					}
-					if self.is_active(Section4bRow::IndexColumn)
-						&& known_non_deterministic(&kind.local_effects(cx))
-					{
-						out.push(Construct::NonDeterministic);
+					if self.is_active(Section4bRow::IndexColumn) {
+						let local = kind.local_effects(cx);
+						if known_unstable_in_index(&local) {
+							out.push(Construct::NonDeterministic);
+						}
+						if known_record_read(&local) {
+							out.push(Construct::OtherRecordRead);
+						}
 					}
 				}
 			}
@@ -888,6 +1131,7 @@ fn first_rejection(
 		facts: FactCache::new(),
 		active: Vec::new(),
 		closures: 0,
+		import: import_at(ir, region)?,
 	};
 	walk.region(region, true)
 }
@@ -963,6 +1207,7 @@ mod tests {
 				})
 				.collect(),
 			closures: 0,
+			import: false,
 		};
 		walk.judges_call_writes()
 	}
@@ -1030,5 +1275,31 @@ mod tests {
 			"a statement is not allowed here (statement x)".to_owned(),
 		));
 		assert_eq!(request_rejection(&positioned), None);
+	}
+
+	/// `OPTION IMPORT` changes only on an `IMPORT` option op, case-insensitively, in either the
+	/// logical or the physical dialect; other option names leave it unchanged.
+	#[test]
+	fn option_import_change_tracks_import_option_only() {
+		use surrealdb_strand::Strand;
+		for name in ["IMPORT", "import", "Import"] {
+			for value in [true, false] {
+				let logical = OpKind::Logical(LogOp::Option {
+					name: Strand::new(name),
+					value,
+				});
+				let physical = OpKind::Phys(PhysOp::Option {
+					name: Strand::new(name),
+					value,
+				});
+				assert_eq!(option_import_change(&logical), Some(value), "logical {name}={value}");
+				assert_eq!(option_import_change(&physical), Some(value), "physical {name}={value}");
+			}
+		}
+		let force = OpKind::Logical(LogOp::Option {
+			name: Strand::new("FORCE"),
+			value: true,
+		});
+		assert_eq!(option_import_change(&force), None);
 	}
 }

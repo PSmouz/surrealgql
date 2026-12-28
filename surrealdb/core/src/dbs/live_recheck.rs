@@ -44,7 +44,7 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use surrealdb_datastore::close::CommitAction;
+use surrealdb_datastore::close::{CommitAction, SavePointBuffer};
 use surrealdb_datastore::triggers::CommitTriggers;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -59,11 +59,21 @@ use crate::kvs::sequences::Sequences;
 use crate::kvs::{TransactionFactory, TransactionType};
 use crate::val::{RecordId, TableName, Value};
 
+/// The per-table writes and open save point frames of a [`LiveRecheck`].
+#[derive(Default)]
+struct RecheckState {
+	tables: Vec<TableWrites>,
+	/// For each open save point, the `(records.len(), seen.len())` of every
+	/// table in `tables` when that save point opened. Tables pushed since are
+	/// past the mark's slice and are dropped on rollback.
+	marks: Vec<Vec<(usize, usize)>>,
+}
+
 /// What one transaction wrote, per table, for the subscriptions it may have
 /// missed to be told of once it commits.
 #[derive(Default)]
 pub(crate) struct LiveRecheck {
-	tables: Mutex<Vec<TableWrites>>,
+	state: Mutex<RecheckState>,
 	/// Set once the transaction has asked, or will never ask: nothing written
 	/// after is noted.
 	closed: std::sync::atomic::AtomicBool,
@@ -126,7 +136,7 @@ struct TableWrites {
 
 impl std::fmt::Debug for LiveRecheck {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("LiveRecheck").field("tables", &self.tables.lock().len()).finish()
+		f.debug_struct("LiveRecheck").field("tables", &self.state.lock().tables.len()).finish()
 	}
 }
 
@@ -170,7 +180,8 @@ impl LiveRecheck {
 		}
 		let ns = ctx.ns.namespace_id;
 		let db = ctx.db.database_id;
-		let mut tables = self.tables.lock();
+		let mut state = self.state.lock();
+		let tables = &mut state.tables;
 		let index = match tables
 			.iter()
 			.position(|table| table.ns == ns && table.db == db && table.tb == ctx.table.name)
@@ -211,7 +222,7 @@ impl LiveRecheck {
 	/// Whether the transaction wrote anything a missed subscription could be
 	/// owed.
 	pub(crate) fn is_empty(&self) -> bool {
-		self.tables.lock().is_empty()
+		self.state.lock().tables.iter().all(|table| table.records.is_empty())
 	}
 
 	/// Note nothing more, and let go of what was noted: its pins, and the
@@ -220,8 +231,53 @@ impl LiveRecheck {
 		self.closed.store(true, std::sync::atomic::Ordering::Release);
 		// Dropped outside the lock: a context dropped here may be the last
 		// reference to the transaction's.
-		let tables = std::mem::take(&mut *self.tables.lock());
+		let tables = {
+			let mut state = self.state.lock();
+			state.marks.clear();
+			std::mem::take(&mut state.tables)
+		};
 		drop(tables);
+	}
+}
+
+impl SavePointBuffer for LiveRecheck {
+	fn push_save_point(&self) {
+		let mut state = self.state.lock();
+		let mark =
+			state.tables.iter().map(|table| (table.records.len(), table.seen.len())).collect();
+		state.marks.push(mark);
+	}
+
+	fn release_save_point(&self) {
+		self.state.lock().marks.pop();
+	}
+
+	fn rollback_save_point(&self) {
+		// Drop undone table contexts, pins and record images outside the lock:
+		// a `TableCtx::Live` may hold a reference to the transaction's context.
+		let (dropped_tables, dropped_records) = {
+			let mut state = self.state.lock();
+			let Some(mark) = state.marks.pop() else {
+				return;
+			};
+			let keep = mark.len().min(state.tables.len());
+			let dropped_tables: Vec<TableWrites> = state.tables.drain(keep..).collect();
+			let mut dropped_records = Vec::new();
+			for (table, (records_len, seen_len)) in state.tables.iter_mut().zip(mark) {
+				if table.records.len() > records_len {
+					dropped_records.extend(table.records.drain(records_len..));
+				}
+				table.seen.truncate(seen_len.min(table.seen.len()));
+				table.merged = None;
+			}
+			(dropped_tables, dropped_records)
+		};
+		drop(dropped_records);
+		drop(dropped_tables);
+	}
+
+	fn clear(&self) {
+		self.close();
 	}
 }
 
@@ -305,7 +361,11 @@ pub(crate) fn spawn(handle: RecheckHandle, delivery: Arc<dyn MessageBroker>) {
 	if missed.iter().all(Vec::is_empty) {
 		return;
 	}
-	let tables = std::mem::take(&mut *recheck.tables.lock());
+	let tables = {
+		let mut state = recheck.state.lock();
+		state.marks.clear();
+		std::mem::take(&mut state.tables)
+	};
 	let owed: Vec<(TableWrites, Vec<Uuid>)> = tables
 		.into_iter()
 		.zip(missed)
@@ -331,8 +391,9 @@ pub(crate) fn spawn(handle: RecheckHandle, delivery: Arc<dyn MessageBroker>) {
 /// may have missed.
 fn missed(recheck: &LiveRecheck, triggers: &CommitTriggers) -> Vec<Vec<Uuid>> {
 	recheck
-		.tables
+		.state
 		.lock()
+		.tables
 		.iter()
 		.map(|table| {
 			triggers
@@ -378,8 +439,7 @@ async fn recheck_table(
 	source: &RecheckSource,
 	delivery: &Arc<dyn MessageBroker>,
 ) -> anyhow::Result<()> {
-	let txn =
-		Arc::new(source.tf.transaction(TransactionType::Read, source.sequences.clone()).await?);
+	let txn = source.tf.transaction(TransactionType::Read, source.sequences.clone()).await?;
 	let outcome = Box::pin(notify_table(table, missed, &txn, delivery)).await;
 	let _ = txn.cancel().await;
 	outcome

@@ -531,7 +531,8 @@ fn subquery_strategy_in_physical_phase(ir: &Ir, strategy: &NestedStrategy) -> Ru
 
 /// V-E12: a call passes no more row names than it has operands, and only a function that reads the
 /// row may receive them. A callee's facts belong to a user-defined function and are
-/// read only in the physical phase.
+/// read only in the physical phase. A call whose body reads its arguments alone is of a
+/// user-defined function and passes no row names.
 fn call_row_names_and_callee(ir: &Ir, data: &OpData, call: &CallAttrs, cx: &EffectCx<'_>) -> Rule {
 	let takes_row = passes_row_names(&call.function, cx.registry);
 	if call.row_names > 0 && !takes_row {
@@ -539,6 +540,12 @@ fn call_row_names_and_callee(ir: &Ir, data: &OpData, call: &CallAttrs, cx: &Effe
 	}
 	if usize::from(call.row_names) > data.operands.len() {
 		return Err("V-E12: a call passes more row names than it has operands".into());
+	}
+	if call.argument_only && (!matches!(call.function, Function::Custom(_)) || call.row_names > 0) {
+		return Err(
+			"V-E12: a call whose body reads its arguments alone is not of a user-defined function, or passes row names"
+				.into(),
+		);
 	}
 	if call.callee.is_some()
 		&& (!matches!(call.function, Function::Custom(_)) || ir.phase() < Phase::Physical)
@@ -1332,6 +1339,7 @@ mod tests {
 				function,
 				row_names,
 				callee,
+				argument_only: false,
 			}))
 		};
 		let custom = || Function::Custom("f".to_owned());
@@ -1354,6 +1362,27 @@ mod tests {
 			.expect("the phase advances");
 		fx.passes(custom_facts);
 		fx.fails(builtin_facts, "V-E12");
+	}
+
+	#[test]
+	fn a_call_whose_body_reads_its_arguments_alone_is_of_a_user_defined_function() {
+		let mut fx = Fixture::new();
+		let block = fx.statement();
+		let row = fx.literal(block);
+		let call = |function: Function, row_names: u8| {
+			ExprOp::Call(Box::new(CallAttrs {
+				function,
+				row_names,
+				callee: None,
+				argument_only: true,
+			}))
+		};
+		let argument_only = fx.expr(block, call(Function::Custom("f".to_owned()), 0), &[row]);
+		let with_row_names = fx.expr(block, call(Function::Custom("f".to_owned()), 1), &[row]);
+		let builtin = fx.expr(block, call(Function::Normal("math::abs".to_owned()), 0), &[row]);
+		fx.passes(argument_only);
+		fx.fails(with_row_names, "V-E12");
+		fx.fails(builtin, "V-E12");
 	}
 
 	#[test]

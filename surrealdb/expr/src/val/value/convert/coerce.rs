@@ -743,7 +743,12 @@ impl Value {
 			(Value::Object(_), Kind::Geometry(_)) => true,
 			(
 				Value::Number(Number::Int(_) | Number::Float(_) | Number::Decimal(_)),
-				Kind::Int | Kind::Float | Kind::Decimal,
+				Kind::Int
+				| Kind::Float
+				| Kind::Decimal
+				| Kind::Literal(
+					KindLiteral::Integer(_) | KindLiteral::Float(_) | KindLiteral::Decimal(_),
+				),
 			) => false,
 			(Value::Number(Number::I8(_)), Kind::I8)
 			| (Value::Number(Number::U8(_)), Kind::U8)
@@ -769,7 +774,10 @@ impl Value {
 				| Kind::U32
 				| Kind::U64
 				| Kind::F16
-				| Kind::F32,
+				| Kind::F32
+				| Kind::Literal(
+					KindLiteral::Integer(_) | KindLiteral::Float(_) | KindLiteral::Decimal(_),
+				),
 			) => true,
 			// A date, a datetime and a timestamp coerce to one another, each changing kind.
 			(Value::Date(_) | Value::Timestamp(_), Kind::Datetime)
@@ -890,10 +898,13 @@ impl Value {
 	}
 
 	fn can_coerce_to_set_len(&self, kind: &Kind, len: u64) -> bool {
-		// An array becomes a set by deduplicating its converted elements, so
-		// its length says nothing about the set's: the conversion decides.
-		self.is_set_and(|s| s.len() as u64 == len && s.iter().all(|x| x.can_coerce_to_kind(kind)))
-			|| (self.is_array() && self.clone().coerce_to_set_kind_len(kind, len).is_ok())
+		// A set or array becomes a set by deduplicating its converted
+		// elements, and distinct elements can convert to equal ones, so the
+		// input's length only bounds the result's: the conversion decides.
+		// Deduplication never grows the result, so a set or array shorter
+		// than `len` is refused without converting it.
+		(self.is_set_and(|s| s.len() as u64 >= len) || self.is_array_and(|a| a.len() as u64 >= len))
+			&& self.clone().coerce_to_set_kind_len(kind, len).is_ok()
 	}
 
 	fn can_coerce_to_set(&self, kind: &Kind) -> bool {
@@ -1075,10 +1086,12 @@ impl Value {
 	/// Try to coerce this value to a Literal, returns a `Value` with the
 	/// coerced value
 	///
-	/// Array and object literals convert their members to the member kinds,
-	/// as `array<T>` converts its elements, so `[1.0]` coerced to `[int]` is
-	/// `[1]`. `validate_value` admits exactly the values whose members all
-	/// coerce, so the conversion below cannot fail once it has passed.
+	/// Numeric literals return the declared literal representation, so `1.0`
+	/// coerced to `1` is `1`. Array and object literals convert their members
+	/// to the member kinds, as `array<T>` converts its elements, so `[1.0]`
+	/// coerced to `[int]` is `[1]`. `validate_value` admits exactly the values
+	/// whose members all coerce, so the conversion below cannot fail once it
+	/// has passed.
 	pub fn coerce_to_literal(self, literal: &KindLiteral) -> Result<Value, CoerceError> {
 		if !literal.validate_value(&self) {
 			return Err(CoerceError::InvalidKind {
@@ -1087,6 +1100,9 @@ impl Value {
 			});
 		}
 		match (literal, self) {
+			(KindLiteral::Integer(v), _) => Ok(Value::Number(Number::Int(*v))),
+			(KindLiteral::Float(v), _) => Ok(Value::Number(Number::Float(*v))),
+			(KindLiteral::Decimal(v), _) => Ok(Value::Number(Number::Decimal(*v))),
 			(KindLiteral::Array(kinds), Value::Array(array)) => array
 				.into_iter()
 				.zip(kinds)
@@ -1102,7 +1118,14 @@ impl Value {
 				}
 				Ok(Value::Object(object))
 			}
-			(_, value) => Ok(value),
+			(
+				KindLiteral::String(_)
+				| KindLiteral::Duration(_)
+				| KindLiteral::Bool(_)
+				| KindLiteral::Array(_)
+				| KindLiteral::Object(_),
+				value,
+			) => Ok(value),
 		}
 	}
 
@@ -1523,6 +1546,28 @@ mod tests {
 	}
 
 	#[test]
+	fn test_can_coerce_agrees_with_coerce_for_fixed_length_sets() {
+		let table = |s: &'static str| Value::Table(surrealdb_strand::TableName::new(s));
+		let string = |s: &'static str| Value::String(s.into());
+		let set = |v: Vec<Value>| Value::Set(v.into_iter().collect());
+		let pair = Kind::Set(Box::new(Kind::Table(vec!["a".into(), "b".into()])), Some(2));
+		for value in [
+			set(vec![table("a"), string("a")]),
+			set(vec![table("a"), string("a"), string("b")]),
+			set(vec![table("a"), string("b")]),
+			set(vec![table("a")]),
+			Value::Array(vec![table("a"), string("a")].into()),
+		] {
+			assert_eq!(
+				value.can_coerce_to_kind(&pair),
+				value.clone().coerce_to_kind(&pair).is_ok(),
+				"can_coerce and coerce disagree for {value:?} into {}",
+				pair.to_sql()
+			);
+		}
+	}
+
+	#[test]
 	fn test_can_coerce_agrees_with_coerce_for_numbers() {
 		// A union kind coerces to the first member `can_coerce_to_kind`
 		// accepts and treats a failure there as unreachable, so the two must
@@ -1603,5 +1648,45 @@ mod tests {
 		}
 		let either = Kind::Either(vec![Kind::Datetime, Kind::Date]);
 		assert!(matches!(date.coerce_to_kind(&either).unwrap(), Value::Date(_)));
+	}
+
+	#[test]
+	fn test_numeric_literal_coerces_to_declared_number_variant() {
+		let lit_int = Kind::Literal(KindLiteral::Integer(5));
+		assert!(matches!(
+			float(5.0).coerce_to_kind(&lit_int).unwrap(),
+			Value::Number(Number::Int(5))
+		));
+		assert!(matches!(
+			decimal(5, 0).coerce_to_kind(&lit_int).unwrap(),
+			Value::Number(Number::Int(5))
+		));
+		assert!(matches!(
+			Value::Number(Number::U8(5)).coerce_to_kind(&lit_int).unwrap(),
+			Value::Number(Number::Int(5))
+		));
+
+		let lit_float = Kind::Literal(KindLiteral::Float(5.0));
+		assert!(matches!(
+			Value::Number(Number::Int(5)).coerce_to_kind(&lit_float).unwrap(),
+			Value::Number(Number::Float(v)) if v == 5.0
+		));
+
+		let lit_dec = Kind::Literal(KindLiteral::Decimal(rust_decimal::Decimal::new(5, 0)));
+		assert!(matches!(
+			Value::Number(Number::Int(5)).coerce_to_kind(&lit_dec).unwrap(),
+			Value::Number(Number::Decimal(d)) if d == rust_decimal::Decimal::new(5, 0)
+		));
+
+		// In a union with a sized numeric type, an exact sized value keeps its width.
+		let sized_either = Kind::Either(vec![lit_int, Kind::I8]);
+		assert!(matches!(
+			Value::Number(Number::I8(5)).coerce_to_kind(&sized_either).unwrap(),
+			Value::Number(Number::I8(5))
+		));
+		assert!(matches!(
+			float(5.0).coerce_to_kind(&sized_either).unwrap(),
+			Value::Number(Number::Int(5))
+		));
 	}
 }

@@ -172,16 +172,24 @@ impl PhysOp {
 				});
 				encoder.bool(attrs.lightweight);
 				encoder.bool(attrs.id_order);
+				encoder.bool(attrs.read.for_update);
 			}
 			PhysOp::IndexLookup(attrs) => {
 				encoder.str(attrs.table.as_str());
-				encoder.index(&attrs.index);
+				match &attrs.index {
+					Some(index) => {
+						encoder.u8(1);
+						encoder.index(index);
+					}
+					None => encoder.u8(0),
+				}
 				encoder.str(attrs.field.as_str());
 				encoder.u8(match attrs.key {
 					LookupKeyShape::Parent => 0,
 					LookupKeyShape::Probe => 1,
 					LookupKeyShape::Operand => 2,
 				});
+				encoder.bool(attrs.read.for_update);
 			}
 			PhysOp::RecordScan(attrs) => {
 				encoder.str(attrs.table.as_str());
@@ -374,12 +382,12 @@ mod tests {
 	fn lookup(index: &str) -> PhysOp {
 		PhysOp::IndexLookup(Box::new(IndexLookupAttrs {
 			table: table("t"),
-			index: IndexRef {
+			index: Some(IndexRef {
 				table: table("t"),
 				index: Strand::new(index),
 				position: 0,
 				scalar: Box::default(),
-			},
+			}),
 			field: Strand::new("a"),
 			key: LookupKeyShape::Parent,
 			read: ReadClauses::default(),

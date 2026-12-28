@@ -324,6 +324,8 @@ impl<'a> ChunkSource<'a> {
 		limit: u32,
 		f: &mut dyn ValVisitor,
 	) -> Result<ScanChunkStats> {
+		#[cfg(test)]
+		super::host::note_cursor_chunk(limit);
 		#[cfg(not(target_family = "wasm"))]
 		if let Mode::Ahead(ahead) = &mut self.mode {
 			#[cfg(test)]
@@ -1364,12 +1366,11 @@ mod tests {
 		use crate::exec::operators::test_util::TestDb;
 		let db =
 			TestDb::new("FOR $i IN 0..600 { CREATE type::record('t', $i) SET n = $i; };").await;
-		let txn = Arc::new(
-			db.datastore()
-				.transaction(crate::kvs::TransactionType::Read)
-				.await
-				.expect("a transaction"),
-		);
+		let txn = db
+			.datastore()
+			.transaction(crate::kvs::TransactionType::Read)
+			.await
+			.expect("a transaction");
 		let reader: Arc<dyn Reader> = Arc::clone(&txn) as Arc<dyn Reader>;
 		for dir in [Direction::Forward, Direction::Backward] {
 			let mut direct =

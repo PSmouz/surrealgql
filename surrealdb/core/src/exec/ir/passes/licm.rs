@@ -17,18 +17,20 @@
 
 use std::cmp::Reverse;
 
+use smallvec::SmallVec;
+
 use super::driver::{LoCx, LoPass, PassConfig, PassReport, PassRun};
 use super::rehome::{and_chain, can_rehome, rebuild_lazy_and_chain};
 use crate::exec::ir::analysis::multiplicity::is_loop_body;
-use crate::exec::ir::analysis::row_dep::{Invariance, invariant_in, outermost_scope};
+use crate::exec::ir::analysis::row_dep::{Invariance, ScopeQuery, invariant_in, outermost_scope};
 use crate::exec::ir::analysis::{effects, fallibility};
 use crate::exec::ir::core::census::Census;
 use crate::exec::ir::core::facts::FactCache;
 use crate::exec::ir::core::fxhash::FxHashSet;
-use crate::exec::ir::core::ir::{Ir, OpList, Walk, WalkOrder};
+use crate::exec::ir::core::ir::{Ir, Walk, WalkOrder};
 use crate::exec::ir::core::rewriter::{InsertPoint, Rewriter};
 use crate::exec::ir::core::value::ValueDef;
-use crate::exec::ir::core::walk::{ancestors, enclosing_statement, ops_in};
+use crate::exec::ir::core::walk::{ancestors, ops_in};
 use crate::exec::ir::egraph::guards;
 use crate::exec::ir::error::IrError;
 use crate::exec::ir::expr::ops::{ExprOp, ShortCircuitOp};
@@ -89,9 +91,7 @@ pub(crate) fn candidates(
 	for scope_loop in loops_in(ir, stmt) {
 		let mut sweep = Sweep {
 			ir,
-			facts: &mut *facts,
-			cx,
-			scope: scope_loop,
+			row_dep: ScopeQuery::new(ir, scope_loop),
 			roots: Vec::new(),
 		};
 		for body in body_regions(ir, scope_loop) {
@@ -190,19 +190,6 @@ impl LoPass for HoistLeadingConjuncts {
 // Container walks
 // ---------------------------------------------------------------------------------------------
 
-/// Whether `op` stands inside a stored clause, whose code is bound and analysed but never
-/// rewritten.
-fn in_stored_clause(ir: &Ir, op: OpId) -> bool {
-	ancestors(ir, op).any(|(region, _)| {
-		ir.region(region).is_some_and(|held| matches!(held.kind, RegionKind::StoredClause(_)))
-	})
-}
-
-/// Every op outside stored clauses, in program order: an op before the ops of its regions.
-fn live_ops(ir: &Ir) -> OpList {
-	ir.collect_ops(ir.top(), WalkOrder::PreOrder, |op| !in_stored_clause(ir, op))
-}
-
 /// The op that defines `value`, or `None` for a block argument and for a dangling id.
 fn def_op(ir: &Ir, value: ValueId) -> Option<OpId> {
 	match ir.value(value)?.def {
@@ -222,9 +209,9 @@ fn is_loop(ir: &Ir, op: OpId) -> bool {
 }
 
 /// The per-row body regions of the loop `loop_op`.
-fn body_regions(ir: &Ir, loop_op: OpId) -> Vec<RegionId> {
+fn body_regions(ir: &Ir, loop_op: OpId) -> SmallVec<[RegionId; 2]> {
 	let Some(data) = ir.op(loop_op) else {
-		return Vec::new();
+		return SmallVec::new();
 	};
 	data.regions
 		.iter()
@@ -234,14 +221,14 @@ fn body_regions(ir: &Ir, loop_op: OpId) -> Vec<RegionId> {
 }
 
 /// The loops of the statement `stmt` outside stored clauses, innermost first.
-fn loops_in(ir: &Ir, stmt: OpId) -> Vec<OpId> {
-	let mut loops = Vec::new();
+fn loops_in(ir: &Ir, stmt: OpId) -> SmallVec<[OpId; 4]> {
+	let mut loops = SmallVec::new();
 	let Some(data) = ir.op(stmt) else {
 		return loops;
 	};
 	for region in data.regions.iter().copied() {
-		ir.walk(region, WalkOrder::PostOrder, &mut |op| {
-			if is_loop(ir, op) && !in_stored_clause(ir, op) {
+		ir.walk_outside_stored(region, WalkOrder::PostOrder, &mut |op| {
+			if is_loop(ir, op) {
 				loops.push(op);
 			}
 			Walk::Continue
@@ -251,14 +238,28 @@ fn loops_in(ir: &Ir, stmt: OpId) -> Vec<OpId> {
 }
 
 /// The statements that no other statement encloses, outside stored clauses.
-fn outermost_statements(ir: &Ir) -> Vec<OpId> {
-	live_ops(ir)
-		.into_iter()
-		.filter(|op| {
-			ir.op(*op).is_some_and(|data| data.kind.tag() == OpTag::Logical(LogTag::Stmt))
-				&& enclosing_statement(ir, *op).is_none()
-		})
-		.collect()
+fn outermost_statements(ir: &Ir) -> SmallVec<[OpId; 4]> {
+	fn collect(ir: &Ir, region: RegionId, out: &mut SmallVec<[OpId; 4]>) {
+		for op in ops_in(ir, region) {
+			let Some(data) = ir.op(op) else {
+				continue;
+			};
+			if data.kind.tag() == OpTag::Logical(LogTag::Stmt) {
+				out.push(op);
+				continue;
+			}
+			for nested in data.regions.iter().copied() {
+				if ir.region(nested).is_some_and(|held| {
+					!matches!(held.kind, RegionKind::Statement(_) | RegionKind::StoredClause(_))
+				}) {
+					collect(ir, nested, out);
+				}
+			}
+		}
+	}
+	let mut out = SmallVec::new();
+	collect(ir, ir.top(), &mut out);
+	out
 }
 
 /// The nearest loop whose per-row body holds `op`.
@@ -279,15 +280,13 @@ fn invariant(ir: &Ir, value: ValueId, scope: OpId) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// One sweep over the per-row body of a loop, collecting the maximal invariant expression ops.
-struct Sweep<'a, 'b> {
+struct Sweep<'a> {
 	ir: &'a Ir,
-	facts: &'a mut FactCache,
-	cx: &'a EffectCx<'b>,
-	scope: OpId,
+	row_dep: ScopeQuery<'a>,
 	roots: Vec<OpId>,
 }
 
-impl Sweep<'_, '_> {
+impl Sweep<'_> {
 	fn region(&mut self, region: RegionId) {
 		let ir = self.ir;
 		for op in ops_in(ir, region) {
@@ -302,13 +301,28 @@ impl Sweep<'_, '_> {
 		let Some(data) = ir.op(op) else {
 			return;
 		};
-		if let (OpKind::Expr(_), [result]) = (&data.kind, data.results.as_slice())
-			&& invariant(ir, *result, self.scope)
-		{
-			if self.is_maximal(*result) {
-				self.roots.push(op);
+		if let (OpKind::Expr(kind), [result]) = (&data.kind, data.results.as_slice()) {
+			if matches!(
+				kind,
+				ExprOp::Literal(_)
+					| ExprOp::Table { .. }
+					| ExprOp::Constant { .. }
+					| ExprOp::SessionParam { .. }
+					| ExprOp::FreeParam { .. }
+					| ExprOp::CatalogParam { .. }
+					| ExprOp::Now { .. }
+					| ExprOp::Yield
+			) && data.operands.is_empty()
+				&& data.regions.is_empty()
+			{
+				return;
 			}
-			return;
+			if matches!(self.row_dep.invariant(*result), Invariance::Invariant) {
+				if self.is_maximal(*result) {
+					self.roots.push(op);
+				}
+				return;
+			}
 		}
 		for region in data.regions.iter().copied() {
 			if self.admits(region) {
@@ -338,8 +352,7 @@ impl Sweep<'_, '_> {
 	/// Whether some reader of `result` varies with the loop.
 	fn is_maximal(&mut self, result: ValueId) -> bool {
 		let ir = self.ir;
-		let readers: Vec<OpId> = ir.uses(result).iter().map(|held| held.user).collect();
-		readers.into_iter().any(|reader| self.varies(reader))
+		ir.uses(result).iter().any(|held| self.varies(held.user))
 	}
 
 	/// Whether the value `reader` hands on varies with the loop. A `yield` hands on the value of
@@ -360,7 +373,9 @@ impl Sweep<'_, '_> {
 			return true;
 		};
 		match (&carried.kind, carried.results.as_slice()) {
-			(OpKind::Expr(_), [result]) => !invariant(ir, *result, self.scope),
+			(OpKind::Expr(_), [result]) => {
+				!matches!(self.row_dep.invariant(*result), Invariance::Invariant)
+			}
 			(OpKind::Expr(_), _) | (OpKind::Logical(_) | OpKind::Phys(_), _) => true,
 		}
 	}
@@ -522,12 +537,15 @@ fn nested_ops(ir: &Ir, op: OpId) -> usize {
 
 fn run_licm(cx: &mut LoCx<'_>) -> Result<PassReport, IrError> {
 	let mut report = PassReport::default();
-	let selected: Vec<Vec<MemoCandidate>> = outermost_statements(cx.ir)
-		.into_iter()
-		.map(|stmt| candidates(&*cx.ir, &mut *cx.facts, cx.effects, stmt))
-		.collect();
+	let mut selected: SmallVec<[MemoCandidate; 4]> = SmallVec::new();
+	for stmt in outermost_statements(cx.ir) {
+		selected.extend(candidates(&*cx.ir, &mut *cx.facts, cx.effects, stmt));
+	}
+	if selected.is_empty() {
+		return Ok(report);
+	}
 	let mut rw = Rewriter::new(&mut *cx.ir, &mut *cx.facts);
-	for candidate in selected.iter().flatten() {
+	for candidate in &selected {
 		if place_memo(&mut rw, candidate)? {
 			report.rewrites = report.rewrites.saturating_add(1);
 		} else {
@@ -669,7 +687,7 @@ fn judge(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, value: ValueId) -> V
 		pure: true,
 	};
 	for op in computing_ops(ir, value) {
-		let answer = effects::of_with(ir, facts, cx, op);
+		let answer = effects::summary_with(ir, facts, cx, op);
 		let class = answer.fallibility.union(fallibility::floor(answer.set));
 		verdict.infallible &= guards::infallible(class);
 		verdict.pure &= guards::pure(answer.set);
@@ -686,6 +704,9 @@ fn hoisted_order(
 	site: &Site,
 	chain: &[ValueId],
 ) -> Option<Vec<ValueId>> {
+	if chain.len() < 2 || !chain.iter().skip(1).any(|value| invariant(ir, *value, site.loop_op)) {
+		return None;
+	}
 	let mut moved: Vec<usize> = Vec::new();
 	let mut stays = false;
 	for (position, value) in chain.iter().enumerate() {
@@ -785,7 +806,16 @@ fn hoist_at(cx: &mut LoCx<'_>, op: OpId) -> Result<bool, IrError> {
 
 fn run_hoist(cx: &mut LoCx<'_>) -> Result<PassReport, IrError> {
 	let mut report = PassReport::default();
-	for op in live_ops(cx.ir) {
+	let mut candidates: SmallVec<[OpId; 4]> = SmallVec::new();
+	cx.ir.walk_outside_stored(cx.ir.top(), WalkOrder::PreOrder, &mut |op| {
+		if cx.ir.op(op).is_some_and(|data| {
+			matches!(data.kind, OpKind::Logical(LogOp::Filter | LogOp::PermissionFilter { .. }))
+		}) {
+			candidates.push(op);
+		}
+		Walk::Continue
+	});
+	for op in candidates {
 		if cx.ir.op(op).is_some() && hoist_at(cx, op)? {
 			report.rewrites = report.rewrites.saturating_add(1);
 		}

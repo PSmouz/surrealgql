@@ -98,6 +98,28 @@ use crate::val::Value;
 /// as, and the kind that renders them.
 type Part = (&'static str, &'static str, Definitions);
 
+/// The parts of `INFO FOR NS`.
+const NS_PARTS: [(&str, Part); 4] = [
+	("accesses", ("NsAccessMethodPrefix", "StoredAccessDefinition", Definitions::Access)),
+	("buckets", ("NsBucketPrefix", "StoredBucketDefinition", Definitions::NsBucket)),
+	("databases", ("DatabasePrefix", "DatabaseDefinition", Definitions::Database)),
+	("users", ("NsUserPrefix", "UserDefinition", Definitions::User)),
+];
+
+/// The `INFO FOR NS` answer for a namespace that does not exist: every part empty, as an array
+/// when `structured` and an object otherwise.
+fn empty_ns_info(structured: bool) -> Value {
+	let parts = NS_PARTS.iter().map(|(name, _)| {
+		let empty = if structured {
+			Value::Array(crate::val::Array::new())
+		} else {
+			Value::Object(crate::val::Object::default())
+		};
+		(crate::val::Strand::from(*name), empty)
+	});
+	Value::Object(crate::val::Object::from(parts.collect::<std::collections::BTreeMap<_, _>>()))
+}
+
 /// What lowering a `phys.info` produced.
 pub(crate) struct InfoLowered {
 	/// The one pipeline of the statement, over no source.
@@ -827,8 +849,9 @@ impl InfoLowerer<'_, '_> {
 		Ok(())
 	}
 
-	/// The session's namespace id, which the executor resolved.
-	fn ns_id(&mut self) -> Result<Reg, IrError> {
+	/// The session's namespace definition, read by name, in a register: `NONE` when the namespace
+	/// does not exist.
+	fn session_namespace(&mut self) -> Result<Reg, IrError> {
 		let ns_name = self.em.reg()?;
 		self.store(StoreInstr::SessionNs {
 			dst: ns_name,
@@ -841,6 +864,11 @@ impl InfoLowerer<'_, '_> {
 			ty: TypeId::named("NamespaceDefinition"),
 			dst: namespace,
 		});
+		Ok(namespace)
+	}
+
+	/// A register holding the id of the namespace definition in `namespace`.
+	fn namespace_id(&mut self, namespace: Reg) -> Result<Reg, IrError> {
 		let ns = self.em.reg()?;
 		let name = self.em.field("namespace_id")?;
 		self.store(StoreInstr::GetField {
@@ -849,6 +877,31 @@ impl InfoLowerer<'_, '_> {
 			dst: ns,
 		});
 		Ok(ns)
+	}
+
+	/// The session's namespace id, which the executor resolved.
+	fn ns_id(&mut self) -> Result<Reg, IrError> {
+		let namespace = self.session_namespace()?;
+		self.namespace_id(namespace)
+	}
+
+	/// The id of the session's namespace, read by name, for a statement the executor resolved no
+	/// namespace for. When the namespace does not exist, `absent` emits the code that runs instead,
+	/// which must end the pipeline or jump away rather than fall through.
+	fn session_ns_id(
+		&mut self,
+		absent: impl FnOnce(&mut Self) -> Result<(), IrError>,
+	) -> Result<Reg, IrError> {
+		let namespace = self.session_namespace()?;
+		let present = self.em.label()?;
+		self.emit(Instr::JumpIf {
+			cond: Operand::Reg(namespace),
+			truthy: true,
+			target: present,
+		});
+		absent(self)?;
+		self.em.bind(present)?;
+		self.namespace_id(namespace)
 	}
 
 	/// The session's namespace and database ids, which the executor resolved.
@@ -883,51 +936,21 @@ impl InfoLowerer<'_, '_> {
 	}
 
 	/// The id of the session's namespace, read by name, for a statement the executor resolved no
-	/// namespace for. One that does not exist raises what `user` names when it is set (the user's
-	/// not-found error, naming the session's namespace and database), and otherwise the
-	/// namespace's not-found error.
-	fn found_ns_id(&mut self, user: Option<Reg>) -> Result<Reg, IrError> {
-		let ns_name = self.em.reg()?;
-		self.store(StoreInstr::SessionNs {
-			dst: ns_name,
-		});
-		let key = self.object(&[("ns", Operand::Reg(ns_name))])?;
-		let namespace = self.em.reg()?;
-		self.store(StoreInstr::Get {
-			route: RouteId::named("NamespaceKey"),
-			key,
-			ty: TypeId::named("NamespaceDefinition"),
-			dst: namespace,
-		});
-		let present = self.em.label()?;
-		self.emit(Instr::JumpIf {
-			cond: Operand::Reg(namespace),
-			truthy: true,
-			target: present,
-		});
-		match user {
-			Some(user) => self.missing_user(Base::Db, user, StatementError::UserDbNotFound)?,
-			None => self.store(StoreInstr::Raise {
-				error: StatementError::NsNotFound,
-				arg: ns_name,
-			}),
-		}
-		self.em.bind(present)?;
-		let ns = self.em.reg()?;
-		let name = self.em.field("namespace_id")?;
-		self.store(StoreInstr::GetField {
-			src: namespace,
-			name,
-			dst: ns,
-		});
-		Ok(ns)
+	/// namespace for. One that does not exist raises `missing` for `user` at `base`.
+	fn found_ns_id(
+		&mut self,
+		base: Base,
+		user: Reg,
+		missing: StatementError,
+	) -> Result<Reg, IrError> {
+		self.session_ns_id(|this| this.missing_user(base, user, missing))
 	}
 
 	/// The ids of the session's namespace and database, read by name, for a statement the executor
 	/// resolved neither for. Either not existing raises the not-found error of user `user`, naming
 	/// the session's namespace and database.
 	fn found_ids(&mut self, user: Reg) -> Result<(Reg, Reg), IrError> {
-		let ns = self.found_ns_id(Some(user))?;
+		let ns = self.found_ns_id(Base::Db, user, StatementError::UserDbNotFound)?;
 		let db_name = self.em.reg()?;
 		self.store(StoreInstr::SessionDb {
 			dst: db_name,
@@ -958,24 +981,28 @@ impl InfoLowerer<'_, '_> {
 		Ok((ns, db))
 	}
 
-	/// `INFO FOR NS`.
+	/// `INFO FOR NS`: the namespace's definitions, or empty ones when the namespace does not
+	/// exist, as the store stood at the version stamp when there is one.
 	fn ns(&mut self, structured: bool, version: Option<ValueId>) -> Result<(), IrError> {
-		self.delegate = self.delegate.max(ContextLevel::Namespace);
 		self.allowed(Base::Ns);
-		let ns = self.ns_id()?;
 		let version = self.version(version)?;
+		let done = self.em.label()?;
+		let ns = self.session_ns_id(|this| {
+			let empty = this.constant(empty_ns_info(structured))?;
+			let empty = this.load(empty)?;
+			this.answer(empty);
+			this.emit(Instr::Jump {
+				target: done,
+			});
+			Ok(())
+		})?;
 		let out = self.new_object()?;
 		let scope = [("ns", Operand::Reg(ns))];
-		let parts: [(&str, Part); 4] = [
-			("accesses", ("NsAccessMethodPrefix", "StoredAccessDefinition", Definitions::Access)),
-			("buckets", ("NsBucketPrefix", "StoredBucketDefinition", Definitions::NsBucket)),
-			("databases", ("DatabasePrefix", "DatabaseDefinition", Definitions::Database)),
-			("users", ("NsUserPrefix", "UserDefinition", Definitions::User)),
-		];
-		for (name, part) in parts {
+		for (name, part) in NS_PARTS {
 			self.part(out, name, part, &scope, structured, None, version)?;
 		}
 		self.answer(out);
+		self.em.bind(done)?;
 		Ok(())
 	}
 
@@ -1111,7 +1138,7 @@ impl InfoLowerer<'_, '_> {
 				let ns = if written {
 					self.ns_id()?
 				} else {
-					self.found_ns_id(None)?
+					self.found_ns_id(Base::Ns, name, StatementError::UserNsNotFound)?
 				};
 				(
 					"NsUserKey",
@@ -1464,7 +1491,7 @@ mod tests {
 	fn the_permission_check_comes_first_and_the_context_follows_the_subject() {
 		for (subject, base, context) in [
 			(InfoSubject::Root, Base::Root, ContextLevel::Root),
-			(InfoSubject::Ns, Base::Ns, ContextLevel::Namespace),
+			(InfoSubject::Ns, Base::Ns, ContextLevel::Root),
 			(InfoSubject::Db, Base::Db, ContextLevel::Database),
 		] {
 			let program = info(subject, true, |_| Vec::new());

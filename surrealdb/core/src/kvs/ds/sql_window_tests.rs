@@ -67,8 +67,15 @@ async fn datastore(dialect: Dialect) -> Arc<Datastore> {
 		"INSERT INTO nl (n, p) VALUES (1, NULL), (2, NULL), (3, 'x'), (4, NULL), (5, 'x')",
 		"INSERT INTO nk (n, v) VALUES (1, 1), (2, NULL), (3, 3), (4, NULL), (5, 2)",
 	] {
-		if let Err(error) = rows(&ds, dialect, insert).await {
-			panic!("{dialect:?}: `{insert}` failed: {error}");
+		let session = session();
+		let results = ds
+			.run(QueryRequest::new(dialect.source(insert), &session))
+			.await
+			.unwrap_or_else(|error| panic!("{dialect:?}: `{insert}` failed: {error}"));
+		for response in results {
+			if let Err(error) = response.result {
+				panic!("{dialect:?}: `{insert}` failed: {error}");
+			}
 		}
 	}
 	ds

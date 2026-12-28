@@ -68,7 +68,8 @@ pub mod api;
 mod execution;
 mod query;
 pub use execution::{
-	ExecutionStatement, LogicalStatement, StatementKind, StatementSource, StatementText,
+	ExecutionStatement, LogicalStatement, StatementKind, StatementMemo, StatementSource,
+	StatementText,
 };
 pub use query::{BeginOptions, IsolationLevel, Query, ReadOnly, Staleness, TopLevelExpr};
 mod define;
@@ -85,7 +86,7 @@ mod stream;
 mod support;
 
 pub use api::*;
-pub use lit::{is_builtin, is_regex};
+pub use lit::{is_builtin, is_regex, is_surface_builtin};
 pub use settings::{ParserConfig, ParserSettings};
 pub use stream::StatementStream;
 pub mod value;
@@ -458,7 +459,9 @@ impl<'a> Lower<'a> {
 		Ok(expr)
 	}
 
-	/// [`Self::expr`] for everything else.
+	/// [`Self::expr`] for everything else. A node kind whose lowering is more than a few lines is
+	/// lowered by a function of its own that is never inlined here, so a call compiles only the
+	/// lowerings it reaches.
 	#[inline(never)]
 	fn other(&self, id: NodeId) -> R<Expr> {
 		let n = self.n(id);
@@ -512,27 +515,7 @@ impl<'a> Lower<'a> {
 				.ok_or(Reject::new("duration overflow"))?;
 			Expr::Literal(Literal::Duration(Duration::new(s, ns).into()))
 		} else if n.tag == Tag::Str {
-			match n.op {
-				0 | b's' => {
-					let mut s = String::new();
-					if !decode::unescape(decode::strip_delims(self.text(id)), &mut s) {
-						return Err(Reject::new("invalid escape"));
-					}
-					if self.opts.legacy_strands {
-						return Ok(Expr::Literal(lit::legacy_strand(s)));
-					}
-					Expr::Literal(Literal::String(Strand::new(s)))
-				}
-				b'f' => {
-					let mut s = String::new();
-					if !decode::unescape(decode::strip_delims(self.text(id)), &mut s) {
-						return Err(Reject::new("invalid escape"));
-					}
-					let f = lit::file(&s).map_err(|r| lit::in_token(r, self.text(id), n.start))?;
-					Expr::Literal(Literal::File(f.into()))
-				}
-				_ => self.prefixed(id)?,
-			}
+			self.other_str(id, n)?
 		} else if n.tag == Tag::Param {
 			Expr::Param(Param::from(Strand::new(self.param_name(id)?)))
 		} else if n.tag == Tag::Field {
@@ -558,34 +541,7 @@ impl<'a> Lower<'a> {
 				},
 			}
 		} else if n.tag == Tag::Call {
-			let callee = self.n(n.a);
-			let receiver = match callee.op {
-				0 => {
-					// Builtin names are resolved against the function
-					// registry when the tree is lowered, not while parsing.
-					let path = self.path_name(n.a)?;
-					if !CHECK_NAMES.with(|c| c.get()) {
-						Function::Normal(path.to_lowercase())
-					} else {
-						match lit::builtin(&path, callee.start, callee.end)? {
-							lit::Builtin::Function(f) => Function::Normal(f),
-							// A constant followed by arguments is a call of
-							// its value.
-							lit::Builtin::Constant(c) => {
-								return Ok(Expr::Postfix {
-									expr: Box::new(Expr::Constant(c)),
-									op: PostfixOperator::Call(self.exprs(n.b)?),
-								});
-							}
-						}
-					}
-				}
-				_ => self.function_ref(n.a)?,
-			};
-			Expr::FunctionCall(Box::new(FunctionCall {
-				receiver,
-				arguments: self.exprs(n.b)?,
-			}))
+			self.other_call(n)?
 		} else if n.tag == Tag::Script {
 			Expr::FunctionCall(Box::new(FunctionCall {
 				receiver: Function::Script(Script(self.text(n.a).to_owned())),
@@ -693,57 +649,9 @@ impl<'a> Lower<'a> {
 		} else if n.tag == Tag::Define {
 			Expr::Define(Box::new(self.define(n)?))
 		} else if n.tag == Tag::Closure {
-			let r = &self.ast.extra[n.a as usize..n.a as usize + 3];
-			let args = self
-				.list(r[0])
-				.chunks(2)
-				.map(|pk| {
-					Ok((
-						Param::from(Strand::new(self.param_name(pk[0])?)),
-						if pk[1] == NONE {
-							Kind::Any
-						} else {
-							self.kind(pk[1])?
-						},
-					))
-				})
-				.collect::<R<_>>()?;
-			Expr::Closure(Box::new(Closure {
-				args,
-				returns: if r[1] == NONE {
-					None
-				} else {
-					Some(self.kind(r[1])?)
-				},
-				body: self.expr(r[2])?,
-			}))
+			self.other_closure(n)?
 		} else if n.tag == Tag::Mock {
-			let r = &self.ast.extra[n.b as usize..n.b as usize + 3];
-			let table = TableName::new(Strand::new(self.name(n.a)?));
-			let int = |id: u32| Ast::int(self.n(id));
-			Expr::Mock(if r[2] & 1 == 0 {
-				Mock::Count(table, int(r[0]))
-			} else {
-				Mock::Range(
-					table,
-					TypedRange {
-						start: if r[0] == NONE {
-							Bound::Unbounded
-						} else if r[2] & 2 != 0 {
-							Bound::Excluded(int(r[0]))
-						} else {
-							Bound::Included(int(r[0]))
-						},
-						end: if r[1] == NONE {
-							Bound::Unbounded
-						} else if r[2] & 4 != 0 {
-							Bound::Included(int(r[1]))
-						} else {
-							Bound::Excluded(int(r[1]))
-						},
-					},
-				)
-			})
+			self.other_mock(n)?
 		} else if n.tag == Tag::Sleep {
 			let (s, ns) = decode_duration(self.text(n.a).as_bytes())
 				.ok_or(Reject::new("duration overflow"))?;
@@ -757,22 +665,7 @@ impl<'a> Lower<'a> {
 		} else if n.tag == Tag::Continue {
 			Expr::Continue
 		} else if n.tag == Tag::Info {
-			use surrealdb_parser_next::ast::{InfoTarget as I, info};
-			let rec = &self.ast.extra[n.a as usize..n.a as usize + info::LEN];
-			let structure = rec[info::FLAGS] & 1 != 0;
-			let version = self.opt(rec[info::VERSION])?;
-			let what = || self.expr(rec[info::WHAT]);
-			Expr::Info(Box::new(match n.op {
-				x if x == I::Root as u8 => InfoStatement::Root(structure, version),
-				x if x == I::Ns as u8 => InfoStatement::Ns(structure, version),
-				x if x == I::Db as u8 => InfoStatement::Db(structure, version),
-				x if x == I::Table as u8 => InfoStatement::Tb(what()?, structure, version),
-				x if x == I::User as u8 => {
-					let base = rec[info::FLAGS] >> 1;
-					InfoStatement::User(what()?, (base != 0).then(|| Self::base(base)), structure)
-				}
-				_ => InfoStatement::Index(what()?, self.expr(rec[info::TABLE])?, structure),
-			}))
+			self.other_info(n)?
 		} else if n.tag == Tag::Rebuild {
 			let rec = &self.ast.extra[n.a as usize..n.a as usize + 3];
 			Expr::Rebuild(Box::new(RebuildStatement::Index(RebuildIndexStatement {
@@ -785,6 +678,146 @@ impl<'a> Lower<'a> {
 			panic!("not an expression: {:?}", n.tag)
 		};
 		Ok(expr)
+	}
+
+	/// A string literal: its text unescaped, a file path, or a prefixed string.
+	#[inline(never)]
+	fn other_str(&self, id: NodeId, n: &Node) -> R<Expr> {
+		Ok(match n.op {
+			0 | b's' => {
+				let mut s = String::new();
+				if !decode::unescape(decode::strip_delims(self.text(id)), &mut s) {
+					return Err(Reject::new("invalid escape"));
+				}
+				if self.opts.legacy_strands {
+					return Ok(Expr::Literal(lit::legacy_strand(s)));
+				}
+				Expr::Literal(Literal::String(Strand::new(s)))
+			}
+			b'f' => {
+				let mut s = String::new();
+				if !decode::unescape(decode::strip_delims(self.text(id)), &mut s) {
+					return Err(Reject::new("invalid escape"));
+				}
+				let f = lit::file(&s).map_err(|r| lit::in_token(r, self.text(id), n.start))?;
+				Expr::Literal(Literal::File(f.into()))
+			}
+			_ => self.prefixed(id)?,
+		})
+	}
+
+	/// A call of a function by name or by reference.
+	#[inline(never)]
+	fn other_call(&self, n: &Node) -> R<Expr> {
+		let callee = self.n(n.a);
+		let receiver = match callee.op {
+			0 => {
+				// Builtin names are resolved against the function
+				// registry when the tree is lowered, not while parsing.
+				let path = self.path_name(n.a)?;
+				if !CHECK_NAMES.with(|c| c.get()) {
+					Function::Normal(path.to_lowercase())
+				} else {
+					match lit::builtin(&path, callee.start, callee.end)? {
+						lit::Builtin::Function(f) => Function::Normal(f),
+						// A constant followed by arguments is a call of
+						// its value.
+						lit::Builtin::Constant(c) => {
+							return Ok(Expr::Postfix {
+								expr: Box::new(Expr::Constant(c)),
+								op: PostfixOperator::Call(self.exprs(n.b)?),
+							});
+						}
+					}
+				}
+			}
+			_ => self.function_ref(n.a)?,
+		};
+		Ok(Expr::FunctionCall(Box::new(FunctionCall {
+			receiver,
+			arguments: self.exprs(n.b)?,
+		})))
+	}
+
+	/// A closure with its arguments, return type and body.
+	#[inline(never)]
+	fn other_closure(&self, n: &Node) -> R<Expr> {
+		let r = &self.ast.extra[n.a as usize..n.a as usize + 3];
+		let args = self
+			.list(r[0])
+			.chunks(2)
+			.map(|pk| {
+				Ok((
+					Param::from(Strand::new(self.param_name(pk[0])?)),
+					if pk[1] == NONE {
+						Kind::Any
+					} else {
+						self.kind(pk[1])?
+					},
+				))
+			})
+			.collect::<R<_>>()?;
+		Ok(Expr::Closure(Box::new(Closure {
+			args,
+			returns: if r[1] == NONE {
+				None
+			} else {
+				Some(self.kind(r[1])?)
+			},
+			body: self.expr(r[2])?,
+		})))
+	}
+
+	/// A mock record range or count, `|table:1..5|`.
+	#[inline(never)]
+	fn other_mock(&self, n: &Node) -> R<Expr> {
+		let r = &self.ast.extra[n.b as usize..n.b as usize + 3];
+		let table = TableName::new(Strand::new(self.name(n.a)?));
+		let int = |id: u32| Ast::int(self.n(id));
+		Ok(Expr::Mock(if r[2] & 1 == 0 {
+			Mock::Count(table, int(r[0]))
+		} else {
+			Mock::Range(
+				table,
+				TypedRange {
+					start: if r[0] == NONE {
+						Bound::Unbounded
+					} else if r[2] & 2 != 0 {
+						Bound::Excluded(int(r[0]))
+					} else {
+						Bound::Included(int(r[0]))
+					},
+					end: if r[1] == NONE {
+						Bound::Unbounded
+					} else if r[2] & 4 != 0 {
+						Bound::Included(int(r[1]))
+					} else {
+						Bound::Excluded(int(r[1]))
+					},
+				},
+			)
+		}))
+	}
+
+	/// An `INFO FOR` statement.
+	#[inline(never)]
+	fn other_info(&self, n: &Node) -> R<Expr> {
+		use surrealdb_parser_next::ast::{InfoTarget as I, info};
+		let rec = &self.ast.extra[n.a as usize..n.a as usize + info::LEN];
+		let structure = rec[info::FLAGS] & 1 != 0;
+		let version = self.opt(rec[info::VERSION])?;
+		let what = || self.expr(rec[info::WHAT]);
+		Ok(Expr::Info(Box::new(match n.op {
+			x if x == I::Root as u8 => InfoStatement::Root(structure, version),
+			x if x == I::Ns as u8 => InfoStatement::Ns(structure, version),
+			x if x == I::Db as u8 => InfoStatement::Db(structure, version),
+			x if x == I::Table as u8 => InfoStatement::Tb(what()?, structure, version),
+			x if x == I::User as u8 => {
+				let base = rec[info::FLAGS] >> 1;
+				InfoStatement::User(what()?, (base != 0).then(|| Self::base(base)), structure)
+			}
+			_ => InfoStatement::Index(what()?, self.expr(rec[info::TABLE])?, structure),
+		})))
 	}
 
 	pub fn kind(&self, id: NodeId) -> R<Kind> {
@@ -1320,7 +1353,8 @@ impl<'a> Lower<'a> {
 			} else if pn.tag == Tag::PartRepeat {
 				Part::RepeatRecurse
 			} else if pn.tag == Tag::PartRecurse {
-				let r = &self.ast.extra[pn.a as usize..pn.a as usize + 7];
+				let mut r = [0u32; 17];
+				r.copy_from_slice(&self.ast.extra[pn.a as usize..pn.a as usize + 17]);
 				let num = |id: u32| -> R<Option<u32>> {
 					if id == NONE {
 						return Ok(None);
@@ -1333,18 +1367,28 @@ impl<'a> Lower<'a> {
 					Recurse::Range(num(r[1])?, num(r[2])?)
 				};
 				let inclusive = r[5] == 1;
-				let instruction = match r[3] {
-					0 => None,
-					1 => Some(RecurseInstruction::Path {
-						inclusive,
-					}),
-					2 => Some(RecurseInstruction::Collect {
-						inclusive,
-					}),
-					_ => Some(RecurseInstruction::Shortest {
-						expects: self.expr(r[4])?,
-						inclusive,
-					}),
+				let instruction = if r[16] == 1 {
+					let mut vals: [Option<Expr>; 17] = Default::default();
+					for i in [4, 8, 9, 10, 11, 13, 14, 15] {
+						if r[i] != NONE {
+							vals[i] = Some(self.expr(r[i])?);
+						}
+					}
+					Some(RecurseInstruction::Modified(Box::new(recurse_modifiers(&r, vals))))
+				} else {
+					match r[3] {
+						0 => None,
+						1 => Some(RecurseInstruction::Path {
+							inclusive,
+						}),
+						2 => Some(RecurseInstruction::Collect {
+							inclusive,
+						}),
+						_ => Some(RecurseInstruction::Shortest {
+							expects: self.expr(r[4])?,
+							inclusive,
+						}),
+					}
 				};
 				let nest = if r[6] == NONE {
 					None
@@ -1449,6 +1493,11 @@ impl<'a> Lower<'a> {
 				None
 			} else {
 				Some(self.idiom(rec[s::FETCH])?)
+			},
+			mark: if rec[ast::lookup::MARK] == NONE {
+				None
+			} else {
+				Some(Param::from(Strand::new(self.param_name(rec[ast::lookup::MARK])?)))
 			},
 		})
 	}
@@ -1919,5 +1968,40 @@ fn projected(fields: &Fields, g: &Idiom, group: bool) -> bool {
 			Field::All => true,
 			Field::Single(sel) => ok(sel),
 		}),
+	}
+}
+
+/// The modifiers of a recursion record (`PartRecurse`, see parser-next's `recurse_part`), with
+/// `vals` holding the expression of each filled expression slot.
+pub(crate) fn recurse_modifiers<E>(
+	r: &[u32; 17],
+	mut vals: [Option<E>; 17],
+) -> crate::expr::part::RecurseModifiers<E> {
+	use crate::expr::part::{RecurseMode, RecurseOutput};
+	let output = match r[3] {
+		0 => RecurseOutput::Last,
+		1 => RecurseOutput::Path,
+		2 => RecurseOutput::Collect,
+		4 => RecurseOutput::Levels,
+		_ => RecurseOutput::Shortest(vals[4].take()),
+	};
+	let mode = match r[7] {
+		0 => None,
+		1 => Some(RecurseMode::Walk),
+		2 => Some(RecurseMode::Acyclic),
+		_ => Some(RecurseMode::Simple),
+	};
+	crate::expr::part::RecurseModifiers {
+		output,
+		mode,
+		until: vals[8].take(),
+		prune: vals[9].take(),
+		limit: vals[10].take(),
+		ranks: vals[11].take(),
+		each: r[12] == 1,
+		weight: vals[13].take(),
+		heuristic: vals[14].take(),
+		budget: vals[15].take(),
+		inclusive: r[5] == 1,
 	}
 }

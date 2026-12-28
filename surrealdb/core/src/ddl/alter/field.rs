@@ -424,6 +424,12 @@ async fn alter_field_write(
 		crate::exec::field_rules::flexible_restrictions(&df, tb.as_deref())?;
 	}
 
+	// The merged definition's value-producing clauses (`DEFAULT`, `VALUE` and `COMPUTED`) must
+	// not form a dependency cycle with the producing clauses of the table's other fields, as
+	// `DEFINE FIELD` requires.
+	crate::ddl::define_field_statement_validate_computed_cycles(ns, db, Arc::clone(&txn), &df)
+		.await?;
+
 	// A `TYPE` the statement alters follows the rules `DEFINE FIELD` applies to a new one.
 	// The fields nested in the field are checked against it, and the definitions it implies
 	// for the elements of an array or set are written with it. Import skips this check, so

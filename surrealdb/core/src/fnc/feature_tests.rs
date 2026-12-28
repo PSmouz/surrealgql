@@ -202,6 +202,7 @@ async fn geometry_operations_name_the_missing_feature() {
 			"RETURN geo::bearing((0, 0), (1, 1))",
 			"RETURN geo::centroid((0, 0))",
 			"RETURN geo::distance((0, 0), (1, 1))",
+			"RETURN geo::hull([(0, 0), (1, 0), (0, 1)])",
 			"RETURN (0, 0) INSIDE { type: 'Polygon', coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]] }",
 			"RETURN { type: 'Polygon', coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]] } CONTAINS (0, 0)",
 			"RETURN (0, 0) INTERSECTS (0, 0)",

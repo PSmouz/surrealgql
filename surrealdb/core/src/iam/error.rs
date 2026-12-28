@@ -104,6 +104,12 @@ pub(crate) enum Error {
 	/// The supplied bearer grant does not have the expected shape
 	#[error("This bearer access grant has an invalid format")]
 	AccessGrantBearerInvalid,
+
+	/// Storage could not serve an authentication operation
+	#[error("The storage engine is temporarily unavailable")]
+	StorageUnavailable {
+		retryable: bool,
+	},
 }
 
 /// A token whose payload cannot be base64-decoded is an opaque authentication
@@ -156,6 +162,18 @@ impl LeafError for Error {
 			| Error::AccessInvalidExpiration
 			| Error::AccessBearerMissingKey
 			| Error::AccessGrantBearerInvalid => internal_todo(message),
+			Error::StorageUnavailable {
+				retryable,
+			} => {
+				if retryable {
+					TypesError::connection(
+						message,
+						surrealdb_types::ConnectionError::ConnectionFailed,
+					)
+				} else {
+					TypesError::internal(message)
+				}
+			}
 		}
 	}
 }

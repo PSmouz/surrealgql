@@ -1,7 +1,7 @@
 //! Per-phase timers of a compile, emitted as tracing events under the `compile-timers` feature.
 //!
-//! Four targets carry the report, each at `DEBUG`, the highest level the workspace's tracing
-//! configuration keeps in a release build (`release_max_level_debug`):
+//! Four targets carry the report, each at `DEBUG`, the highest level the `surreal` binary's
+//! tracing configuration keeps in a release build (`release_max_level_debug`):
 //!
 //! - `surrealdb::compile::phase` with `phase` (a name in [`COMPILE_PHASES`]) and `nanos`: the wall
 //!   time of one stretch of the compile. A phase may be reported many times in one compile; the

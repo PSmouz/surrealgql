@@ -23,12 +23,15 @@ pub(crate) mod resolved;
 mod union_index;
 
 pub(crate) use bitmap::{
-	BitmapTally, FusedCandidates, RESOLVE_BATCH_SIZE, evaluate_fusion_plan,
+	BitmapTally, FusedCandidates, PagedBitmapStream, RESOLVE_BATCH_SIZE, evaluate_fusion_plan,
 	exact_bitmap_cardinality, knn_allow_list,
 };
 pub use count::CountOutput;
 pub(crate) use count::record_key_range;
-pub(crate) use fulltext::{FULL_TEXT_BATCH_SIZE, FullTextHits, open_full_text_index};
+pub(crate) use fulltext::{
+	FULL_TEXT_BATCH_SIZE, FULL_TEXT_LISTING_BATCH_SIZE, FULL_TEXT_SCORED_BATCH_SIZE, FullTextHits,
+	open_full_text_index,
+};
 pub use graph::EdgeTableSpec;
 pub(crate) use graph::{PayloadTableSpec, payload_fields};
 pub(crate) use knn::{

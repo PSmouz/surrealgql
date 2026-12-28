@@ -223,7 +223,10 @@ where
 	let limit = Limit::of(datastore);
 	let mut attempt = 1;
 	loop {
-		let transaction = datastore.transaction(TransactionType::Write).await?.enclose();
+		let transaction = datastore.transaction(TransactionType::Write).await?;
+		if closed.checks_records() {
+			transaction.keep_written_record_ids();
+		}
 		let writer = Writer {
 			datastore,
 			session,

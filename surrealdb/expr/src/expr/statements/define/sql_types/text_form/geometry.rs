@@ -146,18 +146,37 @@ pub fn parse_box(text: &str) -> Result<(Point, Point)> {
 	}
 }
 
-/// Parses the text form of a line `{A,B,C}`.
+/// Parses the text form of a line `{A,B,C}` or PostgreSQL's two-point form `[(x1,y1),(x2,y2)]`.
 pub fn parse_line(text: &str) -> Result<(f64, f64, f64)> {
-	let inner = text
-		.trim()
-		.strip_prefix('{')
-		.and_then(|rest| rest.strip_suffix('}'))
-		.ok_or_else(|| anyhow::anyhow!("a line is written {{A,B,C}}: {text:?}"))?;
-	let parts = inner.split(',').map(parse_number).collect::<Result<Vec<f64>>>()?;
-	match parts.as_slice() {
-		[a, b, c] => Ok((*a, *b, *c)),
-		_ => bail!("a line has three coefficients, found {}", parts.len()),
+	let trimmed = text.trim();
+	if let Some(inner) = trimmed.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+		let parts = inner.split(',').map(parse_number).collect::<Result<Vec<f64>>>()?;
+		return match parts.as_slice() {
+			[a, b, c] => Ok((*a, *b, *c)),
+			_ => bail!("a line has three coefficients, found {}", parts.len()),
+		};
 	}
+	if let Ok(points) = parse_points(trimmed)
+		&& let [(x1, y1), (x2, y2)] = points.as_slice()
+	{
+		let norm = |v: f64| {
+			if v == 0.0 {
+				0.0
+			} else {
+				v
+			}
+		};
+		if x1 == x2 {
+			if y1 == y2 {
+				bail!("cannot construct a line from identical points: {text:?}");
+			}
+			return Ok((1.0, 0.0, norm(-x1)));
+		}
+		let a = norm((y2 - y1) / (x2 - x1));
+		let c = norm(y1 - a * x1);
+		return Ok((a, -1.0, c));
+	}
+	bail!("a line is written {{A,B,C}}: {text:?}")
 }
 
 /// Parses the text form of a circle `<(x,y),r>`, with the angle brackets or the parentheses of

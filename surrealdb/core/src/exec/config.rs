@@ -41,6 +41,11 @@ const DEFAULT_MORSEL_SPLIT_ROWS: usize = 256;
 /// morsels. Overridable per deployment via the `morsel_split_pass_ppm` key.
 const DEFAULT_MORSEL_SPLIT_PASS_PPM: u32 = 50_000;
 
+/// Default fewest rows passed for every group an aggregate holds for a range whose rows end in it
+/// to be cut into morsels: none, so such a range is cut whatever its groups. Overridable per
+/// deployment via the `morsel_split_rows_per_group` key.
+const DEFAULT_MORSEL_SPLIT_ROWS_PER_GROUP: u64 = 0;
+
 /// Default bytes a morsel over a key range aims at. Overridable per deployment
 /// via the `morsel_target_bytes` key.
 const DEFAULT_MORSEL_TARGET_BYTES: usize = 1 << 20;
@@ -212,8 +217,16 @@ pub(crate) struct ExecConfig {
 	/// bound by reading them, which morsels do not speed up, and starting them costs latency; a
 	/// selective scan is bound by judging rows, which workers share. The share is measured from
 	/// the entries the coordinator has read, or known before the scan opens; a scan whose share
-	/// is not known is not cut. `1000000` cuts whatever passes.
+	/// is not known is not cut. `1000000` cuts whatever passes. A range whose rows end in an
+	/// aggregate or a sort is bound by the work done on them, and is judged by
+	/// [`Self::morsel_split_rows_per_group`] instead.
 	pub morsel_split_pass_ppm: u32,
+	/// The fewest rows a range's filters must have passed for every group its aggregates hold for
+	/// a range whose rows end in an aggregate or a sort to be cut into morsels (default: 0,
+	/// whatever the groups). Each morsel holds groups of its own and the merge folds them
+	/// partition by partition, so a bound above `0` keeps whole a scan that groups fewer rows
+	/// together.
+	pub morsel_split_rows_per_group: u64,
 	/// The bytes a morsel over a key range aims at (default: 1 MiB). `1` makes
 	/// every entry a morsel of its own.
 	pub morsel_target_bytes: usize,
@@ -363,6 +376,7 @@ impl Default for ExecConfig {
 			morsel_split_rows: DEFAULT_MORSEL_SPLIT_ROWS,
 			morsel_needs_view: true,
 			morsel_split_pass_ppm: DEFAULT_MORSEL_SPLIT_PASS_PPM,
+			morsel_split_rows_per_group: DEFAULT_MORSEL_SPLIT_ROWS_PER_GROUP,
 			morsel_target_bytes: DEFAULT_MORSEL_TARGET_BYTES,
 			morsel_places: usize::MAX,
 			morsel_loopback_places: 0,
@@ -410,6 +424,7 @@ impl cnf::Config for ExecConfig {
 			.parse_key("morsel_split_rows", &mut self.morsel_split_rows)
 			.parse_key_bool("morsel_needs_view", &mut self.morsel_needs_view)
 			.parse_key("morsel_split_pass_ppm", &mut self.morsel_split_pass_ppm)
+			.parse_key("morsel_split_rows_per_group", &mut self.morsel_split_rows_per_group)
 			.parse_key_with("morsel_target_bytes", &mut self.morsel_target_bytes, |x| {
 				x.parse_bytes::<usize>().ok().filter(|&n| n > 0)
 			})

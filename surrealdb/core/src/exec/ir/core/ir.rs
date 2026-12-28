@@ -73,12 +73,12 @@ pub(crate) enum Walk {
 }
 
 /// The arena capacities a new container starts with: enough for a small statement.
-const INITIAL_OPS: usize = 32;
-const INITIAL_VALUES: usize = 48;
-const INITIAL_REGIONS: usize = 16;
+const INITIAL_OPS: usize = 64;
+const INITIAL_VALUES: usize = 64;
+const INITIAL_REGIONS: usize = 24;
 
 /// A list of op ids collected from a walk, held inline for a small program.
-pub(crate) type OpList = SmallVec<[OpId; 32]>;
+pub(crate) type OpList = SmallVec<[OpId; 64]>;
 
 /// One program: a request's or a fragment's, or one catalog version's definitions.
 ///
@@ -103,9 +103,13 @@ pub(crate) struct Ir {
 	pub(super) snapshots: Vec<Snapshot>,
 	pub(super) eliminated: Vec<(OpId, EliminationReason)>,
 	pub(super) generations: SideMap<OpId, u32>,
+	/// Per-op generation for mutations that may change effect-token threading.
+	pub(super) token_generations: SideMap<OpId, u32>,
 	pub(super) placement: PlacementTable,
 	/// What the physical plan decided for each `MATCHES` operator; never identity.
 	pub(super) matches: MatchesTable,
+	/// The watched table when this container is a subscription notification unit; never identity.
+	pub(super) subscription_table: Option<crate::val::TableName>,
 	/// The key condition the physical plan decided for each graph hop; never identity.
 	pub(super) hop_keys: HopKeyTable,
 	/// For each op id, the number of live ops whose provenance holds it. `Bound` holds the op's
@@ -130,6 +134,9 @@ pub(crate) struct Ir {
 	/// Whether the container holds code the request wrote, which the region constraints judge
 	/// ([`Ir::judges_constraints`]).
 	pub(super) constrained: bool,
+	/// Whether the container starts under `OPTION IMPORT`, which restores definitions as stored
+	/// ([`Ir::importing`]).
+	pub(super) importing: bool,
 	/// The effect tokens each op takes and produces, apart from its operands and results.
 	pub(super) op_tokens: SideMap<OpId, OpTokens>,
 	/// Whether effect tokens are threaded through the container ([`Ir::is_threaded`]).
@@ -200,8 +207,10 @@ impl Ir {
 			snapshots: vec![Snapshot::Current],
 			eliminated: Vec::new(),
 			generations: SideMap::new(),
+			token_generations: SideMap::new(),
 			placement: PlacementTable::new(),
 			matches: MatchesTable::new(),
+			subscription_table: None,
 			hop_keys: HopKeyTable::new(),
 			holders: FxHashMap::default(),
 			logical_ids: Vec::new(),
@@ -210,6 +219,7 @@ impl Ir {
 			sealed: SideMap::new(),
 			sealed_regions: SideMap::new(),
 			constrained: false,
+			importing: false,
 			op_tokens: SideMap::new(),
 			threaded: false,
 			untokened: SideMap::new(),
@@ -226,6 +236,17 @@ impl Ir {
 	/// States that the region constraints judge the container ([`Ir::judges_constraints`]).
 	pub(crate) fn judge_constraints(&mut self) {
 		self.constrained = true;
+	}
+
+	/// Whether the container starts under `OPTION IMPORT`, so catalog definitions it restores
+	/// carry persisted clauses rather than freshly written ones.
+	pub(crate) fn importing(&self) -> bool {
+		self.importing
+	}
+
+	/// States whether the container starts under `OPTION IMPORT` ([`Ir::importing`]).
+	pub(crate) fn set_importing(&mut self, importing: bool) {
+		self.importing = importing;
 	}
 
 	/// What the container holds the program of.
@@ -327,6 +348,13 @@ impl Ir {
 		self.generations.get(op).copied().unwrap_or(0)
 	}
 
+	/// The token-threading generation of `op`: bumped by every rewriter mutation of `op` or of a
+	/// descendant except removals and replacements of regionless, token-free expression ops that
+	/// leave every remaining op's and block's required tokens unchanged.
+	pub(crate) fn token_generation(&self, op: OpId) -> u32 {
+		self.token_generations.get(op).copied().unwrap_or(0)
+	}
+
 	/// The placement of the pipeline `pipeline`, or `None` when it has none.
 	pub(crate) fn placement(&self, pipeline: OpId) -> Option<&PlacementAttr> {
 		self.placement.get(pipeline)
@@ -377,6 +405,26 @@ impl Ir {
 	/// as that operator does.
 	pub(crate) fn knn_unanswered(&self, op: OpId) -> bool {
 		self.matches.knn_unanswered(op)
+	}
+
+	/// Whether `op` is a `KNN` operator held directly by a `LIVE SELECT` subscriber clause.
+	pub(crate) fn subscriber_knn(&self, op: OpId) -> bool {
+		self.matches.subscriber_knn(op)
+	}
+
+	/// Whether `op` is an index function call held directly by a `LIVE SELECT` subscriber clause.
+	pub(crate) fn subscriber_call(&self, op: OpId) -> bool {
+		self.matches.subscriber_call(op)
+	}
+
+	/// The watched table when this container is a subscription notification unit.
+	pub(crate) fn subscription_table(&self) -> Option<&crate::val::TableName> {
+		self.subscription_table.as_ref()
+	}
+
+	/// Records the watched table of a subscription notification unit.
+	pub(crate) fn set_subscription_table(&mut self, table: crate::val::TableName) {
+		self.subscription_table = Some(table);
 	}
 
 	/// The `MATCHES` decisions. Like placement, they are not identity and never bump a generation.
@@ -522,6 +570,12 @@ impl Ir {
 		self.walk_region(r, order, false, f);
 	}
 
+	/// The op slots the container's arena can hold without growing, live or free: an upper bound
+	/// on the slot of every op it holds now.
+	pub(crate) fn op_capacity(&self) -> usize {
+		self.ops.capacity()
+	}
+
 	/// The ops of `r` and of every region beneath them, in `order`, that `keep` admits.
 	///
 	/// The list is sized for every op of the container, so it grows at most once, and a program
@@ -545,13 +599,24 @@ impl Ir {
 	/// [`Ir::walk`] without the ops inside a [`RegionKind::StoredClause`] region: stored code
 	/// is bound and analysed, never offered to a rewrite. When `r` is itself a stored clause the
 	/// walk visits nothing.
-	pub(super) fn walk_outside_stored(
+	pub(crate) fn walk_outside_stored(
 		&self,
 		r: RegionId,
 		order: WalkOrder,
 		f: &mut dyn FnMut(OpId) -> Walk,
 	) {
 		self.walk_region(r, order, true, f);
+	}
+
+	/// The ops of `r` and of every region beneath them outside [`RegionKind::StoredClause`]
+	/// regions, in `order`.
+	pub(crate) fn collect_ops_outside_stored(&self, r: RegionId, order: WalkOrder) -> OpList {
+		let mut out = OpList::with_capacity(self.ops.len());
+		self.walk_outside_stored(r, order, &mut |op| {
+			out.push(op);
+			Walk::Continue
+		});
+		out
 	}
 
 	/// Walks one region; answers `false` once `f` has answered [`Walk::Stop`]. With
@@ -636,8 +701,19 @@ impl Ir {
 		self.regions.get(r).is_some_and(|held| matches!(held.kind, RegionKind::StoredClause(_)))
 	}
 
-	/// Bumps the generation of the live op `op`. A dangling id changes nothing.
+	/// Bumps the generation and token generation of the live op `op`. A dangling id changes
+	/// nothing.
 	pub(super) fn bump(&mut self, op: OpId) {
+		if self.ops.contains_key(op) {
+			let next = self.generation(op).wrapping_add(1);
+			self.generations.insert(op, next);
+			let next_token = self.token_generation(op).wrapping_add(1);
+			self.token_generations.insert(op, next_token);
+		}
+	}
+
+	/// Bumps the fact generation of the live op `op` without advancing its token generation.
+	pub(super) fn bump_facts_only(&mut self, op: OpId) {
 		if self.ops.contains_key(op) {
 			let next = self.generation(op).wrapping_add(1);
 			self.generations.insert(op, next);
@@ -661,11 +737,38 @@ impl Ir {
 		}
 	}
 
+	/// Bumps the fact generation of every op that owns a region enclosing `block`, innermost
+	/// first, without advancing token generations.
+	pub(super) fn bump_enclosing_facts_only(&mut self, block: BlockId) {
+		let mut block = block;
+		while let Some(owner) = self
+			.blocks
+			.get(block)
+			.and_then(|block| self.regions.get(block.parent))
+			.and_then(|region| region.parent)
+		{
+			self.bump_facts_only(owner);
+			match self.ops.get(owner) {
+				Some(op) => block = op.parent,
+				None => break,
+			}
+		}
+	}
+
 	/// Bumps the generation of `op` and of every op that owns a region enclosing it.
 	pub(super) fn bump_with_ancestors(&mut self, op: OpId) {
 		self.bump(op);
 		if let Some(parent) = self.ops.get(op).map(|op| op.parent) {
 			self.bump_enclosing(parent);
+		}
+	}
+
+	/// Bumps the fact generation of `op` and of every op that owns a region enclosing it without
+	/// advancing token generations.
+	pub(super) fn bump_with_ancestors_facts_only(&mut self, op: OpId) {
+		self.bump_facts_only(op);
+		if let Some(parent) = self.ops.get(op).map(|op| op.parent) {
+			self.bump_enclosing_facts_only(parent);
 		}
 	}
 
@@ -732,6 +835,7 @@ impl Ir {
 		}
 		self.sealed.remove(op);
 		self.generations.remove(op);
+		self.token_generations.remove(op);
 		forget(Freed::Op(op));
 		for value in &data.results {
 			self.values.remove(*value);

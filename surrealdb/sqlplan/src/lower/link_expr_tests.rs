@@ -180,6 +180,8 @@ fn a_link_in_a_concatenation_is_its_key() {
 #[test]
 fn a_link_matched_with_like_is_its_key() {
 	let op = pg_select("SELECT name FROM emp WHERE dept LIKE '1%'");
+	assert!(predicate(&op).contains(&format!("string::starts_with({KEY}, ")), "{}", predicate(&op));
+	let op = pg_select("SELECT name FROM emp WHERE dept LIKE '1_'");
 	assert!(predicate(&op).contains(&format!("string::matches({KEY}, ")), "{}", predicate(&op));
 }
 
@@ -311,7 +313,8 @@ fn a_link_between_bounds_is_compared_by_its_key() {
 #[test]
 fn a_link_of_a_joined_table_in_an_ordering_comparison_is_compared_by_its_key() {
 	let op = pg_select("SELECT e.name FROM emp e JOIN task t ON e.age = t.age WHERE t.dept > 1");
-	assert!(predicate(&op).contains(&format!("ELSE {JOINED_KEY} > 1 END")), "{}", predicate(&op));
+	// The right-only filter is pushed below the join onto `task`, where `t.dept` reads as `dept`.
+	assert!(predicate(&op).contains(&format!("ELSE {KEY} > 1 END")), "{}", predicate(&op));
 }
 
 #[test]

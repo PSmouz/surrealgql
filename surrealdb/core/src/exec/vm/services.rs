@@ -70,6 +70,23 @@ pub(super) trait Services {
 		limit: u32,
 	) -> FlowResult<Vec<(Vec<u8>, Vec<u8>)>>;
 
+	/// As [`Services::read_range`], lending each entry to `visit` as it is read
+	/// instead of answering owned copies. The key and value are borrowed for the
+	/// duration of the call. Answers how many entries `visit` was given.
+	async fn read_range_with(
+		&self,
+		range: &mut RawRange,
+		direction: Direction,
+		limit: u32,
+		visit: &mut crate::kvs::util::EntryVisitor<'_>,
+	) -> FlowResult<usize> {
+		let entries = self.read_range(range, direction, limit).await?;
+		for (key, value) in &entries {
+			visit(key, value).map_err(ControlFlow::Err)?;
+		}
+		Ok(entries.len())
+	}
+
 	/// As [`Services::read_range`], answering the stored keys alone: no value
 	/// is read, for a caller that needs only what the keys spell or how many
 	/// there are.
@@ -80,8 +97,10 @@ pub(super) trait Services {
 		limit: u32,
 	) -> FlowResult<Vec<Vec<u8>>>;
 
-	/// The doc-IDs of `table` that bitmap plan `plan` leaves, or an overflow
-	/// of its branch budget.
+	/// The doc-IDs of `table` that bitmap plan `plan` leaves, a streaming
+	/// B-tree fallback when every branch of a paged (`LIMIT` without
+	/// `ORDER BY`) plan exceeds its budget, or an overflow of its branch
+	/// budget.
 	///
 	/// With `anchored`, an overflowing conjunct is dropped and the plan never
 	/// overflows; without it, a branch that cannot be dropped overflows the
@@ -92,15 +111,16 @@ pub(super) trait Services {
 		table: &TableName,
 		plan: &BitmapPlan,
 		anchored: bool,
+		paged: bool,
 	) -> FlowResult<FusedCandidates>;
 
-	/// The record ids of `table` that doc-IDs `doc_ids` name, in their order;
-	/// a doc-ID with no record names none.
+	/// The record ids of `table` that doc-IDs `doc_ids` name, in their order,
+	/// each with the doc-ID that names it; a doc-ID with no record names none.
 	async fn resolve_doc_ids(
 		&self,
 		table: &TableName,
 		doc_ids: &[u64],
-	) -> FlowResult<Vec<RecordId>>;
+	) -> FlowResult<Vec<(u64, RecordId)>>;
 
 	/// The values stored at `keys`, in their order; `None` where no value
 	/// is stored. A read of the keyspace alone.
@@ -162,6 +182,7 @@ pub(super) trait Services {
 	/// its row with the record id in place; a record that does not exist is
 	/// passed over. Fails with the process memory threshold's error when the
 	/// process is past `SURREAL_MEMORY_THRESHOLD` once they are decoded.
+	#[allow(dead_code)]
 	async fn read_records(
 		&self,
 		rids: &[RecordId],
@@ -388,6 +409,22 @@ impl Services for EngineServices<'_> {
 		.map_err(ControlFlow::Err)
 	}
 
+	async fn read_range_with(
+		&self,
+		range: &mut RawRange,
+		direction: Direction,
+		limit: u32,
+		visit: &mut crate::kvs::util::EntryVisitor<'_>,
+	) -> FlowResult<usize> {
+		#[cfg(test)]
+		super::morsel::note_txn_read_on_worker();
+		check_cancelled(self.ctx)?;
+		let txn = self.ctx.txn();
+		crate::kvs::util::scan_with(range, &txn, direction, limit, visit)
+			.await
+			.map_err(ControlFlow::Err)
+	}
+
 	async fn read_range_keys(
 		&self,
 		range: &mut RawRange,
@@ -410,15 +447,16 @@ impl Services for EngineServices<'_> {
 		table: &TableName,
 		plan: &BitmapPlan,
 		anchored: bool,
+		paged: bool,
 	) -> FlowResult<FusedCandidates> {
-		evaluate_fusion_plan(self.ctx, table, plan, anchored).await
+		evaluate_fusion_plan(self.ctx, table, plan, anchored, paged).await
 	}
 
 	async fn resolve_doc_ids(
 		&self,
 		table: &TableName,
 		doc_ids: &[u64],
-	) -> FlowResult<Vec<RecordId>> {
+	) -> FlowResult<Vec<(u64, RecordId)>> {
 		let db_ctx = self.ctx.database()?;
 		let (ns, db) = (db_ctx.ns_ctx.ns.namespace_id, db_ctx.db.database_id);
 		let keys = doc_ids
@@ -427,16 +465,20 @@ impl Services for EngineServices<'_> {
 			.collect::<anyhow::Result<Vec<_>>>()
 			.map_err(ControlFlow::Err)?;
 		let values = self.read_values(keys).await?;
-		values
-			.into_iter()
-			.flatten()
-			.map(|bytes| {
+		doc_ids
+			.iter()
+			.zip(values)
+			.filter_map(|(doc_id, bytes)| Some((*doc_id, bytes?)))
+			.map(|(doc_id, bytes)| {
 				let key = docids::decode_record_key(&bytes)
 					.map_err(|e| e.context("Failed to resolve doc-IDs to record IDs"))?;
-				Ok(RecordId {
-					table: table.clone(),
-					key,
-				})
+				Ok((
+					doc_id,
+					RecordId {
+						table: table.clone(),
+						key,
+					},
+				))
 			})
 			.collect::<anyhow::Result<Vec<_>>>()
 			.map_err(ControlFlow::Err)
@@ -544,7 +586,31 @@ impl Services for EngineServices<'_> {
 		rids: Vec<RecordId>,
 		version: Option<u64>,
 	) -> FlowResult<(usize, usize)> {
+		#[cfg(test)]
+		super::morsel::note_txn_read_on_worker();
 		let db_ctx = self.ctx.database().context("the VM requires a database context")?;
+		if ahead.has_prefilter() {
+			// A record of a table with no migration step is judged as it is read; the table of
+			// each record is looked up once for the batch
+			let mut judgeable: Vec<TableName> = Vec::new();
+			let mut behind: Vec<&TableName> = Vec::new();
+			for rid in &rids {
+				if judgeable.contains(&rid.table) || behind.contains(&&rid.table) {
+					continue;
+				}
+				match crate::exec::migrate::replay_for(
+					self.ctx,
+					&rid.table,
+					self.ctx.version_stamp(),
+				)
+				.await?
+				{
+					None => judgeable.push(rid.table.clone()),
+					Some(_) => behind.push(&rid.table),
+				}
+			}
+			ahead.set_judgeable(judgeable);
+		}
 		ahead
 			.read(
 				&self.ctx.txn(),

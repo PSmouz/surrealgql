@@ -29,6 +29,7 @@ use crate::codec::{
 };
 use crate::encode::{self, mismatch};
 use crate::error::PgError;
+use crate::time_zone::Zone;
 use crate::typing::PgType;
 
 /// A coordinate pair, as the geometric codecs take it.
@@ -178,8 +179,14 @@ fn invalid(ty: &PgType, detail: impl std::fmt::Display) -> PgError {
 	PgError::invalid_text(format!("invalid value for type oid {}: {detail}", ty.oid()))
 }
 
-/// The text form of `value` in a column of the family's type `ty`.
-pub(crate) fn encode_text(family: &Family, value: Value, ty: &PgType) -> Result<Vec<u8>, PgError> {
+/// The text form of `value` in a column of the family's type `ty`. The bounds of a range of
+/// `timestamptz` are written in the session `zone`.
+pub(crate) fn encode_text(
+	family: &Family,
+	value: Value,
+	ty: &PgType,
+	zone: Zone,
+) -> Result<Vec<u8>, PgError> {
 	if let Value::String(text) = value {
 		return Ok(text.into_bytes());
 	}
@@ -204,12 +211,12 @@ pub(crate) fn encode_text(family: &Family, value: Value, ty: &PgType) -> Result<
 				let ranges = multirange_of(&value).ok_or_else(|| mismatch(&value, ty))?;
 				let ranges = ranges
 					.into_iter()
-					.map(|range| text_bounds(range, element))
+					.map(|range| text_bounds(range, element, zone))
 					.collect::<Result<Vec<_>, PgError>>()?;
 				range_text::encode_multirange_text(&ranges, String::clone)
 			} else {
 				let range = range_of(&value).ok_or_else(|| mismatch(&value, ty))?;
-				range_text::encode_text(&text_bounds(range, element)?, String::clone)
+				range_text::encode_text(&text_bounds(range, element, zone)?, String::clone)
 			}
 		}
 	};
@@ -237,7 +244,7 @@ pub(crate) fn encode_binary(
 				..
 			}
 			| Family::Geometric(_)
-			| Family::Range(..) => decode_text(family, &text, ty)?,
+			| Family::Range(..) => decode_text(family, &text, ty, Zone::UTC)?,
 		}
 	} else {
 		value
@@ -308,8 +315,14 @@ pub(crate) fn encode_binary(
 }
 
 /// The value a text parameter of the family's type reads as. A network, MAC or bit-string text
-/// is kept as written, for the write path to check and canonicalise.
-pub(crate) fn decode_text(family: &Family, text: &str, ty: &PgType) -> Result<Value, PgError> {
+/// is kept as written, for the write path to check and canonicalise. A bound of a range of
+/// `timestamptz` that has no offset is a time of the session `zone`.
+pub(crate) fn decode_text(
+	family: &Family,
+	text: &str,
+	ty: &PgType,
+	zone: Zone,
+) -> Result<Value, PgError> {
 	match family {
 		Family::Inet
 		| Family::Cidr
@@ -342,7 +355,7 @@ pub(crate) fn decode_text(family: &Family, text: &str, ty: &PgType) -> Result<Va
 		}
 		Family::Range(element, multi) => {
 			let element_oid = element.oid();
-			let parse = |bound: &str| encode::decode_text(bound, element_oid).ok();
+			let parse = |bound: &str| encode::decode_text_in(bound, element_oid, zone).ok();
 			if *multi {
 				range_text::decode_multirange_text(text, parse)
 					.map(|ranges| multirange_value(ranges, element))
@@ -800,9 +813,10 @@ fn map_bounds<T>(
 fn text_bounds(
 	range: range::Range<Value>,
 	element: &PgType,
+	zone: Zone,
 ) -> Result<range::Range<String>, PgError> {
 	map_bounds(range, |value| {
-		let bytes = encode::encode_text(value, element)?;
+		let bytes = encode::encode_text_in(value, element, zone)?;
 		String::from_utf8(bytes).map_err(|_| PgError::internal("a range bound is not UTF-8"))
 	})
 }
@@ -846,7 +860,7 @@ fn element_zero(element: &PgType) -> Value {
 	} else {
 		"0"
 	};
-	encode::decode_text(text, element.oid()).unwrap_or(Value::Null)
+	encode::decode_text_in(text, element.oid(), Zone::UTC).unwrap_or(Value::Null)
 }
 
 #[cfg(test)]

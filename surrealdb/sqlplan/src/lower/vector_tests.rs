@@ -24,22 +24,28 @@ fn lower_ddl(sql: &str, dimensions: Option<usize>) -> Result<Vec<Expr>, PlanErro
 /// The index `sql` defines, over a column of `dimensions` dimensions.
 fn hnsw(sql: &str, dimensions: Option<usize>) -> Result<Index, PlanError> {
 	let exprs = lower_ddl(sql, dimensions)?;
-	let [Expr::Block(block)] = exprs.as_slice() else {
-		let [Expr::Define(define)] = exprs.as_slice() else {
-			panic!("expected one definition, got {exprs:?}");
-		};
-		let DefineStatement::Index(index) = &**define else {
-			panic!("expected an index, got {define:?}");
-		};
-		return Ok(index.index.clone());
+	let defined = |exprs: &[Expr]| -> Vec<Index> {
+		exprs
+			.iter()
+			.filter_map(|expr| {
+				let Expr::Define(define) = expr else {
+					return None;
+				};
+				let DefineStatement::Index(index) = &**define else {
+					panic!("expected an index, got {define:?}");
+				};
+				Some(index.index.clone())
+			})
+			.collect()
 	};
-	let [Expr::Define(define)] = block.0.as_slice() else {
-		panic!("expected one definition, got {block:?}");
+	let indexes = match exprs.as_slice() {
+		[Expr::Block(block)] => defined(&block.0),
+		other => defined(other),
 	};
-	let DefineStatement::Index(index) = &**define else {
-		panic!("expected an index, got {define:?}");
+	let [index] = indexes.as_slice() else {
+		panic!("expected one index definition, got {exprs:?}");
 	};
-	Ok(index.index.clone())
+	Ok(index.clone())
 }
 
 fn hnsw_params(index: Index) -> surrealdb_expr::expr::index::HnswParams {
@@ -272,9 +278,10 @@ fn the_dimensions_are_those_of_the_column_the_index_names() {
 #[test]
 fn an_index_of_another_access_method_takes_no_operator_class_or_parameter() {
 	assert!(lower_ddl("CREATE INDEX ON t USING btree (a)", None).is_ok());
+	assert!(lower_ddl("CREATE INDEX ON t (a) WITH (fillfactor = 70)", None).is_ok());
 	for sql in [
 		"CREATE INDEX ON t USING btree (a text_pattern_ops)",
-		"CREATE INDEX ON t (a) WITH (fillfactor = 70)",
+		"CREATE INDEX ON t (a) WITH (m = 16)",
 	] {
 		assert!(matches!(lower_ddl(sql, None), Err(PlanError::UnsupportedStatement(_))), "{sql}");
 	}
@@ -590,13 +597,13 @@ fn an_operator_names_its_column_as_postgresql_does_and_a_function_by_its_name() 
 #[test]
 fn text_selected_into_a_vector_column_is_the_vector_it_spells() {
 	let catalog = MemoryCatalog::new().with_vector("items", "e", 3);
-	let stmt = statement("INSERT INTO items (id, e) SELECT 1, '[1,2,3]'");
+	let stmt = statement("INSERT INTO items (id, e) SELECT 1, '[1,2,3]' FROM staging");
 	let Statement::Insert(insert) = &stmt else {
 		panic!("expected an insert");
 	};
 	let text = format!("{:?}", super::write::lower_pgsql_insert(insert, &catalog).expect("lower"));
 	assert!(text.contains("Float(2.0)"), "{text}");
-	let wrong = statement("INSERT INTO items (id, e) SELECT 1, '[1,2]'");
+	let wrong = statement("INSERT INTO items (id, e) SELECT 1, '[1,2]' FROM staging");
 	let Statement::Insert(insert) = &wrong else {
 		panic!("expected an insert");
 	};

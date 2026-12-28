@@ -18,10 +18,10 @@ ReadWrite
 []
 ### { LET $r = [1]; SELECT * FROM $r FOR UPDATE }
 ReadWrite
-error: Invalid query: SELECT ... FOR UPDATE requires record ids as targets
+error: Invalid query: SELECT ... FOR UPDATE requires record ids or tables as targets
 ### { LET $r = person:1..3; SELECT * FROM $r FOR UPDATE }
 ReadWrite
-error: Invalid query: SELECT ... FOR UPDATE requires record ids as targets
+error: Invalid query: SELECT ... FOR UPDATE requires record ids or tables as targets
 ### { LET $r = person; SELECT * FROM $r FOR UPDATE }
 ReadWrite
-error: Invalid query: SELECT ... FOR UPDATE requires record ids as targets
+error: Invalid query: SELECT ... FOR UPDATE requires record ids or tables as targets

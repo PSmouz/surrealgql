@@ -126,6 +126,9 @@ pub(crate) struct RequestInput<'a> {
 	/// binds no table's definitions, and takes them for the catalog version each record's write
 	/// meets.
 	pub(crate) late_bound: bool,
+	/// Whether the container starts under `OPTION IMPORT`, which restores catalog definitions as
+	/// stored rather than judging their clauses as freshly written.
+	pub(crate) import: bool,
 }
 
 impl<'a> RequestInput<'a> {
@@ -137,6 +140,7 @@ impl<'a> RequestInput<'a> {
 			unit: UnitKind::Request,
 			serves_late: false,
 			late_bound: false,
+			import: false,
 		}
 	}
 

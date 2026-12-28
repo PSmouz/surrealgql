@@ -135,9 +135,9 @@ mod tests;
 pub mod varint;
 
 pub use decode::{
-	bigdecimal_payload, decimal_payload, decode, decode_datetime_payload, decode_duration_payload,
-	decode_key, decode_key_nested, decode_nested, validate, validate_entries_nested,
-	validate_key_nested, validate_nested,
+	RootId, bigdecimal_payload, decimal_payload, decode, decode_datetime_payload,
+	decode_duration_payload, decode_key, decode_key_nested, decode_nested, decode_root_with_id,
+	validate, validate_entries_nested, validate_key_nested, validate_nested,
 };
 pub use encode::{
 	Encoder, Open, encode, put_bigdecimal_payload, put_decimal_payload, with_encoder,
@@ -308,8 +308,46 @@ pub fn split_clen(b: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 }
 
 #[inline(always)]
-pub(crate) fn utf8(b: &[u8]) -> Result<&str, Error> {
+fn is_ascii_fast(b: &[u8]) -> bool {
+	let n = b.len();
+	match n {
+		0 => true,
+		1..=3 => (b[0] | b[n >> 1] | b[n - 1]) < 0x80,
+		4..=8 => {
+			let lo = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+			let hi = u32::from_ne_bytes([b[n - 4], b[n - 3], b[n - 2], b[n - 1]]);
+			(lo | hi) & 0x8080_8080 == 0
+		}
+		9..=16 => {
+			let lo = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+			let hi = u64::from_ne_bytes([
+				b[n - 8],
+				b[n - 7],
+				b[n - 6],
+				b[n - 5],
+				b[n - 4],
+				b[n - 3],
+				b[n - 2],
+				b[n - 1],
+			]);
+			(lo | hi) & 0x8080_8080_8080_8080 == 0
+		}
+		_ => b.is_ascii(),
+	}
+}
+
+#[cold]
+fn utf8_non_ascii(b: &[u8]) -> Result<&str, Error> {
 	std::str::from_utf8(b).map_err(|_| Error::Malformed("a string is not valid UTF-8"))
+}
+
+#[inline(always)]
+pub(crate) fn utf8(b: &[u8]) -> Result<&str, Error> {
+	if is_ascii_fast(b) {
+		// SAFETY: every byte in `b` is below 0x80, which is valid UTF-8.
+		return Ok(unsafe { std::str::from_utf8_unchecked(b) });
+	}
+	utf8_non_ascii(b)
 }
 
 /// A little-endian unsigned integer of width `w` (1, 2 or 4) at `at`.

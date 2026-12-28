@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use common::future::stream::Yielder;
 use futures::StreamExt;
+use surrealdb_datastore::row_locks::{RowLockChange, RowLockMode, RowLockOutcome, RowLockWait};
 use surrealdb_strand::Strand;
 
 use super::batch::RecordReader;
@@ -43,7 +44,8 @@ use crate::exec::operators::scan::pipeline::{
 	ScalarRows, decode_record_value, kv_scan_stream, read_by_id,
 };
 use crate::exec::operators::scan::{
-	FULL_TEXT_BATCH_SIZE, FusedCandidates, MergeMode, RESOLVE_BATCH_SIZE, record_key_range,
+	FULL_TEXT_BATCH_SIZE, FULL_TEXT_LISTING_BATCH_SIZE, FULL_TEXT_SCORED_BATCH_SIZE,
+	FusedCandidates, MergeMode, PagedBitmapStream, RESOLVE_BATCH_SIZE, record_key_range,
 };
 use crate::exec::packed_view::AdmittedRow;
 use crate::exec::permission::validate_record_user_access;
@@ -70,6 +72,10 @@ pub(crate) struct VmOperator {
 	/// The program's late-bound statements, as written, which its blocks
 	/// serve when they reach them.
 	served: Option<super::ServedStatements>,
+	/// Whether the program is a point read ([`point_read`]), whose rows leave encoded from the
+	/// record's stored bytes without the program running where the record's table answers it as
+	/// stored.
+	point: bool,
 }
 
 impl VmOperator {
@@ -78,6 +84,7 @@ impl VmOperator {
 
 	pub(super) fn new(program: Program) -> Self {
 		Self {
+			point: point_read(&program).is_some(),
 			program: Arc::new(program),
 			metrics: Arc::new(OperatorMetrics::new()),
 			held: None,
@@ -163,7 +170,10 @@ impl VmOperator {
 			}
 			None => ctx,
 		};
-		let stream = execute_program_in(&self.program, ctx, None, format)?;
+		let stream = match format {
+			Some(format) if self.point => point_read_stream(&self.program, ctx, format),
+			_ => execute_program_in(&self.program, ctx, None, format)?,
+		};
 		let stream: ValueBatchStream = match &self.held {
 			Some(held) => Box::pin(Holding {
 				stream,
@@ -172,6 +182,148 @@ impl VmOperator {
 			None => stream,
 		};
 		Ok(monitor_stream(stream, "Bytecode", &self.metrics))
+	}
+}
+
+/// The pipeline and source value of `program` where it is a point read: a statement that hands on
+/// the rows of one value found when it runs, as they are, with nothing else to do — no write, tail,
+/// block, paging, sort, split, join, aggregate or fetch — and whose value is a constant or a
+/// parameter read in the statement's own frame. Such a statement reading a record id answers that
+/// record, which [`point_read_stream`] reads on its stored bytes.
+fn point_read(program: &Program) -> Option<(&Pipeline, &super::program::HostScalar)> {
+	use super::program::HostScalar;
+	if program.write.is_some()
+		|| program.tail.is_some()
+		|| program.request.is_some()
+		|| program.scalar
+		|| program.rows
+		|| program.dispatch.is_none()
+		|| !program.groups.is_empty()
+		|| !program.limits.is_empty()
+		|| !program.sorts.is_empty()
+		|| !program.splits.is_empty()
+		|| !program.joins.is_empty()
+		|| !program.aggregates.is_empty()
+		|| !program.fetches.is_empty()
+		|| !program.served.is_empty()
+	{
+		return None;
+	}
+	let pipeline = program.own_pipeline()?;
+	let Source::Values {
+		value,
+		read: super::payload::ValuesRead::Dynamic,
+	} = &pipeline.source
+	else {
+		return None;
+	};
+	if !pipeline.stored_rows || !pipeline.hands_row_on() || !pipeline.limits.is_empty() {
+		return None;
+	}
+	match value {
+		HostScalar::Const(_) => Some((pipeline, value)),
+		HostScalar::Code(code) => {
+			bare_param(&program.host_code[*code as usize].code).map(|_| (pipeline, value))
+		}
+	}
+}
+
+/// The parameter a host scalar's pipeline `code` answers as it is, read in the statement's own
+/// frame: the pipeline loads the parameter and hands it on unchanged, as its last value or as its
+/// one row.
+fn bare_param(code: &[Instr]) -> Option<u32> {
+	use super::program::Operand;
+	match code {
+		[
+			Instr::LoadParam {
+				param,
+				dst,
+				frame: None,
+			},
+			Instr::EmitEnd {
+				src: Operand::Reg(src),
+			},
+			Instr::StopPipeline,
+		] if src == dst => Some(*param),
+		[
+			Instr::LoadParam {
+				param,
+				dst,
+				frame: None,
+			},
+			Instr::Load {
+				dst: held,
+				src: Operand::Reg(src),
+			},
+			Instr::Emit {
+				src: out,
+			},
+			Instr::EndRow,
+		] if src == dst && out == held => Some(*param),
+		_ => None,
+	}
+}
+
+/// The rows of `program`, a point read ([`point_read`]), encoded in `format`: the record its value
+/// names read on its stored bytes where [`super::nested::point_read`] reads it so, and the
+/// program's run otherwise. Nothing is handed on before that is decided, so a run that answers
+/// instead answers alone.
+fn point_read_stream(
+	program: &Arc<Program>,
+	ctx: &ExecutionContext,
+	format: surrealdb_rpc::RowFormat,
+) -> ValueBatchStream {
+	let program = Arc::clone(program);
+	let ctx = ctx.clone();
+	let stream = common::future::stream::try_async_stream(async move |mut stream: Yielder<_>| {
+		if let Some((pipeline, value)) = point_read(&program)
+			&& let Some(rows) =
+				super::nested::point_read(&program, pipeline, value, &ctx, format).await?
+		{
+			if !rows.is_empty() {
+				stream.emit(ValueBatch::encoded(rows)).await;
+			}
+			return Ok(());
+		}
+		// A point read has no tail: its run is the untailed one, within this stream's run
+		// boundary.
+		let unitted = super::closure::with_units(&program, &ctx);
+		let ctx = unitted.as_ref().unwrap_or(&ctx);
+		let dispatched = super::dispatch::with_dispatch(&program, ctx);
+		let ctx = dispatched.as_ref().unwrap_or(ctx);
+		let mut rows = untailed_run(&program, ctx, None, Some(format))?;
+		while let Some(batch) = rows.next().await {
+			stream.emit(batch?).await;
+		}
+		Ok(())
+	});
+	// The read runs within the boundary every program's run does, under the run-time seal.
+	crate::exec::compiles::while_running(Box::pin(stream))
+}
+
+/// The value of a point read's source ([`point_read`]) where it is a constant or a parameter the
+/// statement's frame binds: `None` for a parameter read from its definition, which the program's
+/// run reads itself, so that its definition and permission are read once.
+pub(super) fn point_read_value(
+	program: &Program,
+	scalar: &super::program::HostScalar,
+	ctx: &ExecutionContext,
+) -> FlowResult<Option<Value>> {
+	use super::function::FrameBinding;
+	use super::program::HostScalar;
+	match scalar {
+		HostScalar::Const(value) => Ok(Some(Value::clone(value))),
+		HostScalar::Code(pipeline) => {
+			let Some(param) = bare_param(&program.host_code[*pipeline as usize].code) else {
+				return Ok(None);
+			};
+			let spec = &program.params[param as usize];
+			Ok(match super::function::frame_binding(spec, &EvalContext::from_exec_ctx(ctx))? {
+				Some(FrameBinding::Borrowed(value)) => Some(value.clone()),
+				Some(FrameBinding::Shared(value)) => Some(Value::clone(value)),
+				None => None,
+			})
+		}
 	}
 }
 
@@ -235,7 +387,7 @@ pub(super) fn execute_program_in(
 	let dispatched = super::dispatch::with_dispatch(program, ctx);
 	let ctx = dispatched.as_ref().unwrap_or(ctx);
 	match &program.tail {
-		Some(_) => Ok(execute_tailed(program, ctx, format)),
+		Some(_) => Ok(execute_tailed(program, ctx, reads, format)),
 		None => execute_untailed(program, ctx, reads, format),
 	}
 }
@@ -251,6 +403,7 @@ pub(super) fn execute_program_in(
 fn execute_tailed(
 	program: &Arc<Program>,
 	ctx: &ExecutionContext,
+	reads: Option<u32>,
 	format: Option<surrealdb_rpc::RowFormat>,
 ) -> ValueBatchStream {
 	let program = Arc::clone(program);
@@ -301,7 +454,7 @@ fn execute_tailed(
 		};
 		let input = crate::exec::buffer_stream(
 			// `ONLY` reads its one row back, so it is never encoded.
-			execute_untailed(&program, &ctx, None, format.filter(|_| !tail.only))?,
+			execute_untailed(&program, &ctx, reads, format.filter(|_| !tail.only))?,
 			program.access_mode,
 			cardinality,
 			ctx.root().ctx.config.exec.operator_buffer_size,
@@ -352,6 +505,7 @@ fn execute_tailed(
 			}
 		}
 		if tail.only {
+			ctx.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
 			yielder.emit(ValueBatch::new(vec![one.pop().unwrap_or(Value::None)])).await;
 		}
 		Ok(())
@@ -367,6 +521,17 @@ fn execute_untailed(
 	reads: Option<u32>,
 	format: Option<surrealdb_rpc::RowFormat>,
 ) -> FlowResult<ValueBatchStream> {
+	Ok(crate::exec::compiles::while_running(untailed_run(program, ctx, reads, format)?))
+}
+
+/// [`execute_untailed`]'s stream, outside the run boundary
+/// ([`crate::exec::compiles::while_running`]) its caller puts it in.
+fn untailed_run(
+	program: &Arc<Program>,
+	ctx: &ExecutionContext,
+	reads: Option<u32>,
+	format: Option<surrealdb_rpc::RowFormat>,
+) -> FlowResult<ValueBatchStream> {
 	{
 		// The bound plan carries the statement's table and field permissions
 		// as nodes, and the VM runs only plans that have none to apply.
@@ -375,10 +540,9 @@ fn execute_untailed(
 		// checks it per record, as the head of every order.
 		if let Some(spec) = &program.write {
 			refuse_unwritable(spec, ctx)?;
+			ctx.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
 			let stream = write::stream(Arc::clone(program), ctx.clone());
-			return Ok(crate::exec::compiles::while_running(Box::pin(
-				crate::exec::trampoline::Trampolined::root(stream),
-			)));
+			return Ok(Box::pin(crate::exec::trampoline::Trampolined::root(stream)));
 		}
 		// An expression statement reads nothing a scan would, and may run
 		// outside any database.
@@ -397,6 +561,10 @@ fn execute_untailed(
 				let mut state =
 					out_of_line(|| run_untailed(&program, &ctx, &mut yielder, reads, format))
 						.await?;
+				ctx.root().returned_rows.store(
+					program.scalar && state.output_is_rows,
+					std::sync::atomic::Ordering::Relaxed,
+				);
 				if let Some(rows) = state.framed_output().map_err(ControlFlow::Err)? {
 					if !rows.is_empty() {
 						stream.emit(ValueBatch::encoded(rows)).await;
@@ -411,8 +579,7 @@ fn execute_untailed(
 			});
 		// The statements it nests — subqueries, a block's statements, the
 		// bodies they call — run on this stream's frame stack.
-		let stream = crate::exec::trampoline::Trampolined::root(Box::pin(stream));
-		Ok(crate::exec::compiles::while_running(Box::pin(stream)))
+		Ok(Box::pin(crate::exec::trampoline::Trampolined::root(Box::pin(stream))))
 	}
 }
 
@@ -452,6 +619,9 @@ async fn run_untailed(
 		});
 	}
 	let mut flush_at = ctx.root().ctx.config.exec.scan_batch_size.max(1);
+	if program.tail.as_ref().is_some_and(|tail| tail.only) {
+		flush_at = flush_at.clamp(1, 2);
+	}
 	if let Some(reads) = reads {
 		flush_at = flush_at.min(reads as usize).max(1);
 	}
@@ -482,13 +652,20 @@ async fn run_untailed(
 	state.permissions_bypassed = ctx.root().skip_fetch_perms;
 	state.frames = program.permissions.iter().map(|spec| spec.context(ctx)).collect();
 	bound_breakers(program, &mut state, ctx);
-	run_pipelines(program, None, version, &mut state, ctx, yielder, flush_at).await?;
+	out_of_line(|| run_pipelines(program, None, version, &mut state, ctx, yielder, flush_at))
+		.await?;
 	Ok(state)
 }
 
 /// A block statement's rows, and how it ended.
 pub(super) type GroupRun<'a> =
 	std::pin::Pin<Box<dyn std::future::Future<Output = (Vec<Value>, FlowResult<()>)> + Send + 'a>>;
+
+/// [`GroupRun`], also answering whether a scalar group's emitted value is an
+/// array-of-rows envelope.
+pub(super) type ShapedGroupRun<'a> = std::pin::Pin<
+	Box<dyn std::future::Future<Output = (Vec<Value>, FlowResult<()>, bool)> + Send + 'a>,
+>;
 
 /// Run block statement `group` of `program` over `state`, in `frame`: its
 /// pipelines, with its paging, sorts, aggregates and permission frames
@@ -504,7 +681,21 @@ pub(super) fn run_group<'a>(
 	frame: &'a ExecutionContext,
 ) -> GroupRun<'a> {
 	crate::exec::vm::host::out_of_line_boxed(|| async move {
-		let (out, mut ran, output) =
+		let (rows, ran, _) = run_group_shaped(program, group, state, frame).await;
+		(rows, ran)
+	})
+}
+
+/// [`run_group`], also answering whether a scalar group's emitted value is an
+/// array-of-rows envelope.
+pub(super) fn run_group_shaped<'a>(
+	program: &'a Arc<Program>,
+	group: u16,
+	state: &'a mut State,
+	frame: &'a ExecutionContext,
+) -> ShapedGroupRun<'a> {
+	crate::exec::vm::host::out_of_line_boxed(|| async move {
+		let (out, mut ran, output, mut group_rows) =
 			run_group_out(program, group, state, frame, Out::Gather(Vec::new())).await;
 		let mut rows = match out {
 			Out::Gather(rows) => rows,
@@ -512,10 +703,13 @@ pub(super) fn run_group<'a>(
 		};
 		if ran.is_ok() {
 			rows.append(&mut state.output);
+		} else {
+			group_rows = false;
 		}
 		state.output = output;
 		// `ONLY` hands on the one row, or `NONE`, and nothing when it fails.
 		if program.groups.get(group as usize).is_some_and(|spec| spec.only) {
+			group_rows = false;
 			if rows.len() > 1 {
 				ran = Err(ControlFlow::Err(anyhow::anyhow!(crate::exec::Error::SingleOnlyOutput)));
 			}
@@ -525,7 +719,7 @@ pub(super) fn run_group<'a>(
 				Err(_) => rows.clear(),
 			}
 		}
-		(rows, ran)
+		(rows, ran, group_rows)
 	})
 }
 
@@ -541,7 +735,8 @@ pub(super) fn run_group_into<'a>(
 	sink: &'a mut (dyn RowSink + Send),
 ) -> crate::exec::BoxFut<'a, FlowResult<()>> {
 	crate::exec::vm::host::out_of_line_boxed(|| async move {
-		let (out, ran, output) = run_group_out(program, group, state, frame, Out::Sink(sink)).await;
+		let (out, ran, output, _) =
+			run_group_out(program, group, state, frame, Out::Sink(sink)).await;
 		let rest = std::mem::replace(&mut state.output, output);
 		ran?;
 		if let Out::Sink(sink) = out {
@@ -561,7 +756,7 @@ fn run_group_out<'a, 'o>(
 	state: &'a mut State,
 	frame: &'a ExecutionContext,
 	mut out: Out<'o, 'o>,
-) -> crate::exec::BoxFut<'a, (Out<'o, 'o>, FlowResult<()>, Vec<Value>)>
+) -> crate::exec::BoxFut<'a, (Out<'o, 'o>, FlowResult<()>, Vec<Value>, bool)>
 where
 	'o: 'a,
 {
@@ -570,6 +765,7 @@ where
 			state.program = Some(Arc::clone(program));
 		}
 		let output = state.take_output();
+		let output_is_rows = std::mem::replace(&mut state.output_is_rows, false);
 		let write = state.write.take();
 		let rowless = std::mem::replace(&mut state.rowless, false);
 		let undocumented = std::mem::replace(&mut state.undocumented, false);
@@ -589,13 +785,14 @@ where
 		if let Some(slot) = state.group_writes.get_mut(group as usize) {
 			*slot = state.write.take();
 		}
+		let group_rows = std::mem::replace(&mut state.output_is_rows, output_is_rows);
 		state.write = write;
 		state.rowless = rowless;
 		state.undocumented = undocumented;
 		state.root = root;
 		state.read_in_place_permission_errors = in_place;
 		state.sorted_keys = sorted_keys;
-		(out, ran, output)
+		(out, ran, output, group_rows)
 	})
 }
 
@@ -629,15 +826,20 @@ pub(super) fn unit_state(
 	program: &Program,
 	ctx: &ExecutionContext,
 ) -> anyhow::Result<interp::PooledState> {
-	let paging = program
-		.limits
-		.iter()
-		.map(|_| Paging {
-			skip: 0,
-			remaining: None,
-		})
-		.collect();
-	let mut state = State::new(program, paging, ctx.function_registry())?;
+	let mut state =
+		if program.small_leaf() && program.verdicts.is_empty() && program.reservations.is_empty() {
+			State::new_leaf(program, ctx.function_registry())
+		} else {
+			let paging = program
+				.limits
+				.iter()
+				.map(|_| Paging {
+					skip: 0,
+					remaining: None,
+				})
+				.collect();
+			State::new(program, paging, ctx.function_registry())?
+		};
 	inherit_knn(program, &mut state, ctx);
 	state.build_budget = ctx.root().ctx.config.exec.gql_max_join_build_rows;
 	state.permissions_bypassed = ctx.root().skip_fetch_perms;
@@ -741,6 +943,7 @@ fn inherit_knn(program: &Program, state: &mut State, ctx: &ExecutionContext) {
 /// Give `state`, a [`unit_state`], the permission frames and the sorts'
 /// spill of `program` in `ctx`, which the host's steps read.
 pub(super) fn host_frames(program: &Program, state: &mut State, ctx: &ExecutionContext) {
+	state.inline_leaf = false;
 	state.frames = program.permissions.iter().map(|spec| spec.context(ctx)).collect();
 	bound_breakers(program, state, ctx);
 }
@@ -931,7 +1134,12 @@ async fn start_group(
 				.await
 				.map_err(|err| write::hide_conflict_record(err, hide_index_conflict))
 		}
-		None => run_pipelines(program, Some(group), version, state, frame, out, flush_at).await,
+		None => {
+			out_of_line(|| {
+				run_pipelines(program, Some(group), version, state, frame, out, flush_at)
+			})
+			.await
+		}
 	}
 }
 
@@ -953,9 +1161,13 @@ pub(super) async fn evaluate_knn_query(
 			host_scalar(program, scalar, &forbidden, None).await?
 		}
 	};
-	let values = value
-		.coerce_to::<Vec<crate::val::Number>>()
-		.map_err(|e| ControlFlow::Err(anyhow::Error::new(e)))?;
+	let values = value.coerce_to::<Vec<crate::val::Number>>().map_err(|e| {
+		ControlFlow::Err(anyhow::Error::new(crate::err::Error::Exec(
+			crate::exec::Error::UncoercibleKnnVector {
+				message: e.to_string(),
+			},
+		)))
+	})?;
 	if !crate::exec::planner::util::is_rankable_query_vector(&values) {
 		return Err(ControlFlow::Err(anyhow::Error::new(crate::exec::Error::InvalidKnnVector {
 			vector: vector.text.to_string(),
@@ -1054,17 +1266,57 @@ pub(super) fn forget_knn_queries(program: &Program, group: Option<u16>, state: &
 }
 
 /// Whether this run of `pipeline` runs its body on the stored row: the pipeline is planned so
-/// ([`Pipeline::in_place`]), and [`measures_on_host`] is clear. A run that does not reads its rows
+/// ([`Pipeline::in_place`]), and [`hands_host`] is clear. A run that does not reads its rows
 /// decoded, as a pipeline planned to does: in morsels of batches where the plan parallelises it,
 /// and with bulk copies that may stop for a yield.
 pub(super) fn runs_in_place(pipeline: &Pipeline, state: &State) -> bool {
-	pipeline.in_place && !measures_on_host(pipeline, state)
+	pipeline.in_place && !hands_host(pipeline, state)
+}
+
+/// Whether this run of `pipeline` hands the host a step for each row that its plan leaves to the
+/// body: a vector measure it settled for the host ([`measures_on_host`]), or a call of a builtin
+/// the body would call ([`CallSpec::inline`](super::program::CallSpec)) that it did not settle
+/// ([`calls_on_host`]).
+pub(super) fn hands_host(pipeline: &Pipeline, state: &State) -> bool {
+	measures_on_host(pipeline, state) || calls_on_host(pipeline, state)
+}
+
+/// Whether `pipeline` calls, in the frame its body runs in, a builtin the body would call
+/// ([`CallSpec::inline`](super::program::CallSpec)) that this run has not settled into
+/// [`State::builtins`]: the session may not call it, or the run settled nothing.
+fn calls_on_host(pipeline: &Pipeline, state: &State) -> bool {
+	pipeline
+		.code
+		.iter()
+		.filter_map(body_call)
+		.any(|call| state.builtins.get(call as usize).copied().flatten().is_none())
+}
+
+/// The builtin call site `instr` checks or calls in the frame the body runs in, against the row: a
+/// [`Instr::CallAllowed`] or an [`Instr::Call`] with no frame and no element; `None` for any other
+/// instruction.
+fn body_call(instr: &Instr) -> Option<u32> {
+	if let Instr::Call {
+		call,
+		frame: None,
+		elem: None,
+		..
+	}
+	| Instr::CallAllowed {
+		call,
+		frame: None,
+	} = instr
+	{
+		Some(*call)
+	} else {
+		None
+	}
 }
 
 /// Whether `pipeline` holds a vector measure this run settled for the host to answer
 /// ([`MeasureSettled::Host`](super::measure::MeasureSettled)), which hands the host a step for
 /// each row.
-fn measures_on_host(pipeline: &Pipeline, state: &State) -> bool {
+pub(super) fn measures_on_host(pipeline: &Pipeline, state: &State) -> bool {
 	use super::measure::MeasureSettled;
 	let host = |cell: Option<&MeasureSettled>| matches!(cell, Some(MeasureSettled::Host));
 	state.measures.iter().any(|cell| host(cell.as_deref()))
@@ -1088,6 +1340,44 @@ fn holds_measures(program: &Program, group: Option<u16>) -> bool {
 		.iter()
 		.filter(|pipeline| pipeline.group == group)
 		.any(|pipeline| pipeline.code.iter().any(|instr| matches!(instr, Instr::Measure { .. })))
+}
+
+/// Settle, for this run of the pipelines `group` owns, each builtin their bodies call in the frame
+/// they run in that answers from its arguments alone ([`CallSpec::inline`]): the session's
+/// capabilities are checked once, and a call they allow is called in the body
+/// ([`State::builtins`]). A call they refuse is left to the host, which raises the refusal at the
+/// first row that reaches it, so settling raises nothing.
+///
+/// [`CallSpec::inline`]: super::program::CallSpec
+fn settle_calls(program: &Program, group: Option<u16>, state: &mut State, ctx: &ExecutionContext) {
+	let eval_ctx = frame_eval(program, state, ctx, None);
+	let mut settled = Vec::new();
+	for pipeline in program.pipelines.iter().filter(|pipeline| pipeline.group == group) {
+		for call in pipeline.code.iter().filter_map(body_call) {
+			if let Some(spec) = program.calls.get(call as usize)
+				&& spec.inline
+			{
+				settled.push((call as usize, measured_builtin(&spec.name, &eval_ctx)));
+			}
+		}
+	}
+	for (at, function) in settled {
+		if state.builtins.len() <= at {
+			state.builtins.resize(at + 1, None);
+		}
+		state.builtins[at] = function;
+	}
+}
+
+/// Whether a pipeline `group` owns calls a builtin the body would call
+/// ([`CallSpec::inline`](super::program::CallSpec)).
+fn holds_inline_calls(program: &Program, group: Option<u16>) -> bool {
+	program
+		.pipelines
+		.iter()
+		.filter(|pipeline| pipeline.group == group)
+		.flat_map(|pipeline| pipeline.code.iter().filter_map(body_call))
+		.any(|call| program.calls.get(call as usize).is_some_and(|spec| spec.inline))
 }
 
 /// Settle the vector measures of the pipelines `group` owns for this run of
@@ -1172,6 +1462,35 @@ fn measured_builtin(
 	plain.then_some(function)
 }
 
+/// Whether a read of parameter `name` that the context's chain answers may stand for every later
+/// row read in the same frame ([`State::settled_params`]). The names a row, a write or a lookup
+/// binds are read for each row, even where the chain answers them.
+fn settles_param(name: &str) -> bool {
+	!matches!(
+		name,
+		"this" | "self" | "parent" | "before" | "after" | "value" | "input" | "event" | "reference"
+	)
+}
+
+/// Forget the parameters [`State::settled_params`] holds unless the statement's frame a body is
+/// entered in holds the context they were read in, and note that context as the one later reads
+/// are kept for. Every binding a block or a run makes derives a new context, so a parameter
+/// bound since the reads were kept is read afresh. The body may read them until it hands the
+/// host its next step ([`State::params_scoped`]).
+#[inline]
+fn settle_param_scope(state: &mut State, ctx: &ExecutionContext) {
+	if state.settled_params.is_empty() {
+		return;
+	}
+	let scope = &frame_ctx(state, ctx, None).root().ctx;
+	if !state.param_scope.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, scope)) {
+		let scope = Arc::clone(scope);
+		state.settled_params.iter_mut().for_each(|cell| *cell = None);
+		state.param_scope = Some(scope);
+	}
+	state.params_scoped = true;
+}
+
 /// Run the pipelines of `program` that `group` owns — the program's own for
 /// `None` — in order, over `state`, handing their rows to `yielder`.
 #[allow(clippy::too_many_arguments)]
@@ -1188,6 +1507,9 @@ pub(super) async fn run_pipelines(
 	// Settled out of line, so the future of a run of the pipelines holds none of the evaluation.
 	if holds_measures(program, group) {
 		out_of_line(|| settle_measures(program, group, state, ctx)).await;
+	}
+	if holds_inline_calls(program, group) {
+		settle_calls(program, group, state, ctx);
 	}
 	// A ranking's vector a parameter holds is evaluated before any row is read, so an unrankable
 	// one refuses the statement whatever rows it reads.
@@ -1525,7 +1847,7 @@ pub(super) async fn run_pipelines(
 				// sort hands the host no step, runs a row held as stored bytes
 				// on those bytes, a unit each, charged a stretch at a time.
 				if pipeline.stored_rows
-					&& !measures_on_host(pipeline, state)
+					&& !hands_host(pipeline, state)
 					&& state.row_frame.is_some()
 					&& spec.knn_slot.is_none()
 				{
@@ -1855,6 +2177,11 @@ pub(super) async fn run_storage_source(
 	flush_at: usize,
 ) -> FlowResult<bool> {
 	let db_ctx = ctx.database().context("the VM requires a database context")?;
+	if pipeline.for_update && version.is_some() {
+		return Err(ControlFlow::Err(anyhow::anyhow!(crate::exec::Error::Query {
+			message: crate::dbs::FOR_UPDATE_VERSION_ERROR.to_string(),
+		})));
+	}
 	// A write reading its subjects begins its read of each table the source
 	// opens before any row of it runs.
 	if let Some(write) = state.write.as_deref_mut() {
@@ -1864,970 +2191,99 @@ pub(super) async fn run_storage_source(
 			write.read_table(table)?;
 		}
 	}
+	// Each kind of source runs in a function of its own, behind `out_of_line`: a source
+	// opens once per statement, and a query compiles only the handler of the kinds it
+	// reads.
 	match source {
 		Source::Scan {
-			table,
-			direction,
-			range: key_range,
 			..
 		} => {
-			let descriptor = crate::exec::vm::descriptor::table_at(ctx, table, version)
-				.await
-				.map_err(ControlFlow::Err)?;
-			if absence_hidden(&descriptor, db_ctx)? {
-				return Ok(false);
-			}
-			let def = descriptor.defined().map_err(ControlFlow::Err)?;
-			refuse_lightweight(table, def)?;
-			let range = RecordPrefix {
-				ns: db_ctx.ns_ctx.ns.namespace_id,
-				db: db_ctx.db.database_id,
-				tb: Cow::Borrowed(table),
-			}
-			.range()?;
-			match key_range {
-				None => {
-					let gate = descriptor.row_gate().map_err(ControlFlow::Err)?;
-					scan_range(
-						program,
-						pipeline,
-						range,
-						gate,
-						descriptor.replay(),
-						*direction,
-						version,
-						state,
-						ctx,
-						yielder,
-						flush_at,
-						None,
-					)
-					.await
-				}
-				Some(key_range) => {
-					out_of_line(|| {
-						scan_key_ranges(
-							program,
-							pipeline,
-							&descriptor,
-							table,
-							key_range,
-							range,
-							*direction,
-							version,
-							state,
-							ctx,
-							yielder,
-							flush_at,
-						)
-					})
-					.await
-				}
-			}
+			out_of_line(|| {
+				source_scan(
+					program, pipeline, source, db_ctx, version, state, ctx, yielder, flush_at,
+				)
+			})
+			.await
 		}
 		Source::Vacant {
 			table,
 		} => {
-			require_defined(ctx, table, version).await?;
+			out_of_line(|| require_defined(ctx, table, version)).await?;
 			Ok(false)
 		}
 		Source::Record {
-			table,
-			record,
-			for_update,
+			..
 		} => {
-			let descriptor = crate::exec::vm::descriptor::table_at(ctx, table, version)
-				.await
-				.map_err(ControlFlow::Err)?;
-			// A list stands for the scan of the table it names records of, so an absent table
-			// reads as empty to a caller from whom the absence is hidden, as the scan does
-			// ([`absence_hidden`]); a record read by its id raises the absence.
-			let def = match descriptor.defined() {
-				Ok(def) => def,
-				Err(error) if absence_hidden(&descriptor, db_ctx)? => {
-					let val = host_scalar(program, record, ctx, None).await?;
-					return if val.is_array() {
-						Ok(false)
-					} else {
-						Err(ControlFlow::Err(error))
-					};
-				}
-				Err(error) => return Err(ControlFlow::Err(error)),
-			};
-			match host_scalar(program, record, ctx, None).await? {
-				// A locked read is of one record, and of no historical version.
-				Value::RecordId(rid) if *for_update && rid.key.is_range() => {
-					Err(ControlFlow::Err(anyhow::Error::new(crate::exec::Error::Query {
-						message: crate::dbs::FOR_UPDATE_TARGETS_ERROR.to_string(),
-					})))
-				}
-				Value::RecordId(_) if *for_update && version.is_some() => {
-					Err(ControlFlow::Err(anyhow::Error::new(crate::exec::Error::Query {
-						message: crate::dbs::FOR_UPDATE_VERSION_ERROR.to_string(),
-					})))
-				}
-				// A range reads its records in key order, as a scan.
-				Value::RecordId(rid) if rid.key.is_range() => {
-					refuse_lightweight(table, def)?;
-					let RecordIdKey::Range(bounds) = &rid.key else {
-						unreachable!("checked a range above")
-					};
-					let range = record_key_range(
-						db_ctx.ns_ctx.ns.namespace_id,
-						db_ctx.db.database_id,
-						table,
-						bounds,
-					)?;
-					// A write over the records of a range begins reading them
-					// once its bounds are known, so a record evaluating them
-					// created is one the read begins with.
-					if let Some(write) = state.write.as_deref_mut() {
-						write.read_table(table)?;
-					}
-					let gate = descriptor.row_gate().map_err(ControlFlow::Err)?;
-					scan_range(
-						program,
-						pipeline,
-						range,
-						gate,
-						descriptor.replay(),
-						crate::kvs::Direction::Forward,
-						version,
-						state,
-						ctx,
-						yielder,
-						flush_at,
-						None,
-					)
-					.await
-				}
-				// A record that does not exist is no row.
-				Value::RecordId(rid) => {
-					let row = if *for_update {
-						crate::exec::operators::fetch::fetch_raw_record_for_update(ctx, &rid)
-							.await?
-					} else {
-						fetch_raw_record(ctx, &rid, version).await?
-					};
-					let Some(row) = row else {
-						return Ok(false);
-					};
-					let row = write_subject_row(state.write.is_some(), &rid, row);
-					let named = state.write.as_deref_mut().map(|write| write.row_named(true));
-					let step = run_value_row(program, pipeline, row, state, ctx).await;
-					if let (Some(named), Some(write)) = (named, state.write.as_deref_mut()) {
-						write.row_named(named);
-					}
-					let step = step?;
-					flush(state, yielder, flush_at, ctx).await?;
-					Ok(step == Ended::Stop)
-				}
-				// The records a list names, in its order, each run as the record of a record id:
-				// the planner reads `id IN <list>` this way, the list holding record ids of the
-				// table in key order. A record that does not exist is no row.
-				Value::Array(records) if !*for_update => {
-					refuse_lightweight(table, def)?;
-					for record in records.iter() {
-						super::fuel::tick(ctx, 1).await?;
-						let Value::RecordId(rid) = record else {
-							return Err(ControlFlow::Err(anyhow::anyhow!(
-								"a record source listed {record:?}, not a record id"
-							)));
-						};
-						if rid.key.is_range() {
-							return Err(ControlFlow::Err(anyhow::anyhow!(
-								"a record source listed the range {rid:?}"
-							)));
-						}
-						let Some(row) = fetch_raw_record(ctx, rid, version).await? else {
-							continue;
-						};
-						let row = write_subject_row(state.write.is_some(), rid, row);
-						let named = state.write.as_deref_mut().map(|write| write.row_named(true));
-						let step = run_value_row(program, pipeline, row, state, ctx).await;
-						if let (Some(named), Some(write)) = (named, state.write.as_deref_mut()) {
-							write.row_named(named);
-						}
-						let stop = step? == Ended::Stop;
-						flush(state, yielder, flush_at, ctx).await?;
-						if stop {
-							return Ok(true);
-						}
-					}
-					Ok(false)
-				}
-				other @ (Value::None
-				| Value::Null
-				| Value::Bool(_)
-				| Value::Number(_)
-				| Value::String(_)
-				| Value::Duration(_)
-				| Value::Datetime(_)
-				| Value::Date(_)
-				| Value::Time(_)
-				| Value::Timestamp(_)
-				| Value::Interval(_)
-				| Value::Uuid(_)
-				| Value::Array(_)
-				| Value::Set(_)
-				| Value::Object(_)
-				| Value::Geometry(_)
-				| Value::Bytes(_)
-				| Value::Table(_)
-				| Value::File(_)
-				| Value::Regex(_)
-				| Value::Range(_)
-				| Value::Closure(_)) => Err(ControlFlow::Err(anyhow::anyhow!(
-					"a record source evaluated to {other:?}, not a record id"
-				))),
-			}
-		}
-		// An index lists record ids in its key order; each record is read and
-		// run, and an id whose record is gone is no row, as the index scan
-		// operator reads them.
-		Source::Index {
-			index,
-			access,
-			direction,
-			decode,
-		} => {
-			let distinct = access_repeats_records(index, access);
-			let id_only = crate::exec::index::access_path::index_scan_is_id_only(
-				distinct,
-				access,
-				version.is_some(),
-				decode.as_ref(),
-			);
-			let mut records = IndexRecords::open(
-				ctx,
-				index,
-				access,
-				*direction,
-				version,
-				distinct,
-				decode.as_ref(),
-			)?
-			.with_id_only(id_only);
-			let paged = super::morsel::body_breakers(&pipeline.code).paged;
-			if !id_only && index_runs_in_place(pipeline, state) {
-				return index_in_place(
-					program,
-					pipeline,
-					&mut records,
-					paged,
-					state,
-					ctx,
-					yielder,
-					flush_at,
+			out_of_line(|| {
+				source_record(
+					program, pipeline, source, db_ctx, version, state, ctx, yielder, flush_at,
 				)
-				.await;
-			}
-			let mut rows = Rows::of(program, pipeline, ctx);
-			loop {
-				records.paged = rows.wanted(paged, state);
-				let row = match records.next(ctx).await {
-					Ok(Some(row)) => row,
-					Ok(None) => break,
-					Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
-				};
-				if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
-					return Ok(true);
-				}
-			}
-			rows.finish(state, ctx, yielder, flush_at).await
-		}
-		// The records the index lists under the key, where it lists every
-		// record whose field equals the key; otherwise the table whole. The
-		// index is the one the plan read from the catalog under the
-		// snapshot this run reads.
-		Source::Lookup {
-			table,
-			index,
-			key,
-		} => {
-			let descriptor = crate::exec::vm::descriptor::table_at(ctx, table, version)
-				.await
-				.map_err(ControlFlow::Err)?;
-			let def = descriptor.defined().map_err(ControlFlow::Err)?;
-			refuse_lightweight(table, def)?;
-			let key = match key {
-				super::program::LookupKey::Parent(outer) => {
-					super::nested::key_at(ctx.value("parent"), outer).cloned()
-				}
-				super::program::LookupKey::Join => state.lookup_key.clone(),
-				super::program::LookupKey::Scalar(scalar) => {
-					Some(host_scalar(program, scalar, ctx, None).await?)
-				}
-			};
-			let key = key.filter(|key| version.is_none() && lookup_key(key));
-			let Some(key) = key else {
-				let range = RecordPrefix {
-					ns: db_ctx.ns_ctx.ns.namespace_id,
-					db: db_ctx.db.database_id,
-					tb: Cow::Borrowed(table),
-				}
-				.range()?;
-				let gate = descriptor.row_gate().map_err(ControlFlow::Err)?;
-				return scan_range(
-					program,
-					pipeline,
-					range,
-					gate,
-					descriptor.replay(),
-					crate::kvs::Direction::Forward,
-					version,
-					state,
-					ctx,
-					yielder,
-					flush_at,
-					None,
-				)
-				.await;
-			};
-			let access = crate::exec::index::access_path::BTreeAccess::literal_equality(key);
-			let mut records = IndexRecords::open(
-				ctx,
-				index,
-				&access,
-				crate::kvs::Direction::Forward,
-				version,
-				false,
-				None,
-			)?;
-			if index_runs_in_place(pipeline, state) {
-				return index_in_place(
-					program,
-					pipeline,
-					&mut records,
-					None,
-					state,
-					ctx,
-					yielder,
-					flush_at,
-				)
-				.await;
-			}
-			let mut rows = Rows::of(program, pipeline, ctx);
-			loop {
-				let row = match records.next(ctx).await {
-					Ok(Some(row)) => row,
-					Ok(None) => break,
-					Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
-				};
-				if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
-					return Ok(true);
-				}
-			}
-			rows.finish(state, ctx, yielder, flush_at).await
-		}
-		// Each record once, as the union index operator combines its
-		// branches: drained in branch order, or merged by the key each branch
-		// is sorted by, the earlier branch first between equal keys. A branch
-		// that reaches a record through several entries lists it once, below
-		// the merge, unless the merge already admits each record once.
-		Source::IndexUnion {
-			branches,
-			merge,
-			decode,
-			topk,
-		} => {
-			out_of_line(|| async move {
-				let branch_distinct =
-					matches!(merge, Some(MergeMode::ById(_) | MergeMode::ByIndexKey { .. }));
-				// A merge by id follows the order its branches list records in: an
-				// index spelling its entries' ids as identities lists the records of
-				// one value as a table scan does, one stamped earlier by their ids'
-				// values.
-				let by_encoding = branches
-					.iter()
-					.all(|b| crate::catalog::spells_identity_entry_ids(b.index.format_version));
-				// Each full-text branch's clause context, shared with the program's calls on it.
-				let mut contexts: Vec<Option<super::interp::ScanMatch>> = branches
-					.iter()
-					.map(|b| match &b.read {
-						super::payload::BranchRead::FullText {
-							query,
-							..
-						} => {
-							let definition = b.index.definition();
-							state.scan_match_context(
-								program,
-								&definition.table_name,
-								definition,
-								query,
-							)
-						}
-						super::payload::BranchRead::BTree(_) => None,
-					})
-					.collect();
-				// Where the sort above orders by a sum of the branches' clause scores, every
-				// full-text branch passes over the hits whose sum cannot enter its top k. Every
-				// clause of the sum is scored in its own context, read before any branch lists
-				// a hit; a clause no call scores leaves the branches rejecting nothing.
-				let union_scores = match topk {
-					Some(topk) => {
-						let mut scored = Vec::new();
-						topk.sum.clauses(&mut scored);
-						let clauses = scored
-							.iter()
-							.map(|clause| {
-								branches.iter().zip(&contexts).find_map(|(b, context)| {
-									let super::payload::BranchRead::FullText {
-										query,
-										operator,
-									} = &b.read
-									else {
-										return None;
-									};
-									let context =
-										context.as_ref().filter(|context| context.scored)?;
-									(operator.rf == Some(*clause)).then(|| {
-										super::fulltext::UnionClause {
-											clause: *clause,
-											table: b.index.definition().table_name.clone(),
-											index: b.index.clone(),
-											query: query.clone(),
-											context: std::sync::Arc::clone(&context.context),
-										}
-									})
-								})
-							})
-							.collect::<Option<Vec<_>>>();
-						let cell = state.topk_cells.get(topk.scan.sort as usize).cloned().flatten();
-						match (clauses, cell) {
-							(Some(clauses), Some(cell)) => {
-								Some(std::sync::Arc::new(super::fulltext::UnionScores {
-									cell,
-									direction: topk.scan.direction,
-									single_key: topk.scan.single_key,
-									sum: topk.sum.clone(),
-									clauses,
-								}))
-							}
-							_ => None,
-						}
-					}
-					None => None,
-				};
-				if let Some(union_scores) = &union_scores {
-					let services = EngineServices::new(ctx);
-					if let Err(e) = union_scores.prepare(ctx, &services).await {
-						let mut rows = Rows::of(program, pipeline, ctx);
-						return rows.fail(e, state, ctx, yielder, flush_at).await;
-					}
-				}
-				if merge.is_none()
-					&& !branches.is_empty()
-					&& branches.iter().all(|b| {
-						matches!(b.index.definition().index, crate::catalog::Index::Spatial)
-							&& matches!(b.read, super::payload::BranchRead::BTree(_))
-					}) {
-					// Point-only `SPATIAL` index union branches over the same index with
-					// strictly disjoint ascending integer cell ranges contain at most one entry
-					// per record across all branches, so cross-branch `HashSet` deduplication is
-					// unnecessary; when only `id` is needed at the current version, rows can also
-					// be constructed directly from the index's `RecordId`s.
-					let disjoint_point_ranges =
-						crate::exec::index::access_path::disjoint_spatial_point_union_filter(
-							branches.iter().map(|b| {
-								let access = match &b.read {
-									super::payload::BranchRead::BTree(access) => Some(&**access),
-									super::payload::BranchRead::FullText {
-										..
-									} => None,
-								};
-								(b.index.definition().index_id, access)
-							}),
-						)
-						.is_some();
-					let scans = branches
-						.iter()
-						.map(|b| match &b.read {
-							super::payload::BranchRead::BTree(access) => {
-								super::entries::EntryScan::open(ctx, &b.index, access, b.direction)
-							}
-							super::payload::BranchRead::FullText {
-								..
-							} => unreachable!("checked all BTree"),
-						})
-						.collect::<FlowResult<Vec<_>>>()?;
-					let id_only = crate::exec::index::access_path::spatial_union_is_id_only(
-						disjoint_point_ranges,
-						version.is_some(),
-						decode.as_ref(),
-					);
-					let mut records = IndexRecords::chain(
-						ctx,
-						scans,
-						version,
-						!disjoint_point_ranges,
-						decode.as_ref(),
-						id_only,
-					);
-					let mut rows = Rows::of(program, pipeline, ctx);
-					let paged = super::morsel::body_breakers(&pipeline.code).paged;
-					loop {
-						records.paged = rows.wanted(paged, state);
-						let row = match records.next(ctx).await {
-							Ok(Some(row)) => row,
-							Ok(None) => break,
-							Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
-						};
-						if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
-							return Ok(true);
-						}
-					}
-					return rows.finish(state, ctx, yielder, flush_at).await;
-				}
-				// The first batch of a branch rejecting by the sum is as large as the sort keeps.
-				let first_batch = topk
-					.as_ref()
-					.and_then(|topk| program.sorts.get(topk.scan.sort as usize)?.keep)
-					.map_or(FULL_TEXT_BATCH_SIZE, |keep| keep.clamp(1, FULL_TEXT_BATCH_SIZE));
-				let mut branches = branches
-					.iter()
-					.zip(contexts.iter_mut())
-					.map(|(b, context)| match &b.read {
-						super::payload::BranchRead::BTree(access) => {
-							let distinct =
-								branch_distinct && access_repeats_records(&b.index, access);
-							IndexRecords::open(
-								ctx,
-								&b.index,
-								access,
-								b.direction,
-								version,
-								distinct,
-								decode.as_ref(),
-							)
-						}
-						super::payload::BranchRead::FullText {
-							query,
-							operator,
-						} => Ok(IndexRecords::full_text(
-							ctx,
-							&b.index,
-							query,
-							operator,
-							context.take(),
-							version,
-							decode.as_ref(),
-							union_scores.clone(),
-							first_batch,
-						)),
-					})
-					.collect::<FlowResult<Vec<_>>>()?;
-				let mut rows = Rows::of(program, pipeline, ctx);
-				// A failure to read is raised after the batches before it merge.
-				macro_rules! read {
-					($read:expr) => {
-						match $read {
-							Ok(value) => value,
-							Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
-						}
-					};
-				}
-				// A record is passed once whichever branches list it, told apart by
-				// the record it addresses (`RecordAddress`), not by `RecordId`'s
-				// equality, under which `k:[1]` and `k:[1dec]` are one.
-				let Some(merge) = merge else {
-					let mut seen = HashSet::new();
-					for branch in &mut branches {
-						while let Some(row) = read!(branch.next(ctx).await) {
-							if let Some(rid) = record_id(&row)
-								&& !seen.insert(crate::val::RecordAddress(rid))
-							{
-								continue;
-							}
-							if rows
-								.row(program, pipeline, row, state, ctx, yielder, flush_at)
-								.await?
-							{
-								return Ok(true);
-							}
-						}
-					}
-					return rows.finish(state, ctx, yielder, flush_at).await;
-				};
-				let descending = matches!(merge.direction(), SortDirection::Desc);
-				let mut last = None;
-				let mut seen = HashSet::new();
-				loop {
-					let mut best: Option<(usize, MergeKey)> = None;
-					for (i, branch) in branches.iter_mut().enumerate() {
-						// A row with no key is passed over, as the union
-						// operator passes over it.
-						let Some(key) = read!(branch.peek(ctx).await)
-							.and_then(|row| merge_key(merge, row, by_encoding))
-						else {
-							continue;
-						};
-						let better = best.as_ref().is_none_or(|(_, prev)| {
-							let ordering = key.cmp(prev);
-							if descending {
-								ordering.is_gt()
-							} else {
-								ordering.is_lt()
-							}
-						});
-						if better {
-							best = Some((i, key));
-						}
-					}
-					let Some((i, key)) = best else {
-						return rows.finish(state, ctx, yielder, flush_at).await;
-					};
-					let row =
-						read!(branches[i].next(ctx).await).expect("the branch's head was peeked");
-					// Merged by id, a record listed by several branches arrives
-					// once per branch in succession.
-					if let MergeKey::Rid(rid) = &key {
-						if last.as_ref() == Some(&rid.address) {
-							continue;
-						}
-						last = Some(rid.address.clone());
-					}
-					if matches!(merge, MergeMode::ByIndexKeyDedup { .. })
-						&& let Some(rid) = record_id(&row)
-						&& !seen.insert(crate::val::RecordAddress(rid))
-					{
-						continue;
-					}
-					if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
-						return Ok(true);
-					}
-				}
 			})
 			.await
 		}
-		// The doc-IDs a fused plan leaves, resolved and read in batches as the
-		// bitmap resolve operator reads them; on an overflow, its fallback.
+		Source::Index {
+			..
+		} => {
+			out_of_line(|| {
+				source_index(
+					program, pipeline, source, db_ctx, version, state, ctx, yielder, flush_at,
+				)
+			})
+			.await
+		}
+		Source::Lookup {
+			..
+		} => {
+			out_of_line(|| {
+				source_lookup(
+					program, pipeline, source, db_ctx, version, state, ctx, yielder, flush_at,
+				)
+			})
+			.await
+		}
+		Source::IndexUnion {
+			..
+		} => {
+			out_of_line(|| {
+				source_index_union(
+					program, pipeline, source, version, state, ctx, yielder, flush_at,
+				)
+			})
+			.await
+		}
 		Source::Bitmap {
-			table,
-			root,
-			fallback,
-			decode,
+			..
 		} => {
-			let services = EngineServices::new(ctx);
-			let bitmap = match services.evaluate_bitmap(table, root, fallback.is_none()).await? {
-				FusedCandidates::Bitmap(bitmap) => bitmap,
-				FusedCandidates::Overflow => {
-					let Some(fallback) = fallback else {
-						return Err(ControlFlow::Err(anyhow::anyhow!(
-							"an anchored bitmap plan overflowed its branch budget"
-						)));
-					};
-					return out_of_line(|| {
-						run_storage_source(
-							program, pipeline, fallback, version, state, ctx, yielder, flush_at,
-						)
-					})
-					.await;
-				}
-			};
-			let mut doc_ids = bitmap.into_iter();
-			let mut rows = Rows::of(program, pipeline, ctx);
-			macro_rules! read {
-				($read:expr) => {
-					match $read {
-						Ok(value) => value,
-						Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
-					}
-				};
-			}
-			// The first read is a probe and each later one is sized from the
-			// stored bytes of the read before it; the records each read finds
-			// are decoded a byte budget at a time.
-			let mut reader = RecordReader::stored(ctx, RESOLVE_BATCH_SIZE, None, decode.clone());
-			loop {
-				if reader.is_drained() {
-					let chunk: Vec<u64> = doc_ids.by_ref().take(reader.read_len()).collect();
-					if chunk.is_empty() {
-						return rows.finish(state, ctx, yielder, flush_at).await;
-					}
-					reader.push(read!(services.resolve_doc_ids(table, &chunk).await));
-					// The ids resolved are a unit each, whether or not their
-					// records still exist; each record read is a row of its own.
-					read!(super::fuel::tick(ctx, super::fuel::units(chunk.len())).await);
-				}
-				let records = read!(reader.next_rows(ctx).await);
-				for row in records {
-					if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
-						return Ok(true);
-					}
-				}
-			}
+			out_of_line(|| {
+				source_bitmap(program, pipeline, source, version, state, ctx, yielder, flush_at)
+			})
+			.await
 		}
-		// The hits of a full-text query, read a batch at a time: the table's
-		// permission and fields are the program's, applied to the rows.
 		Source::FullText {
-			table,
-			index,
-			query,
-			operator,
-			decode,
-			topk,
+			..
 		} => {
-			let services = EngineServices::new(ctx);
-			let mut rows = Rows::of(program, pipeline, ctx);
-			macro_rules! read {
-				($read:expr) => {
-					match $read {
-						Ok(value) => value,
-						Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
-					}
-				};
-			}
-			// The calls of the program that name this scan's clause read the
-			// terms the scan reads, through the context they share.
-			let shared = state.scan_match_context(program, table, index.definition(), query);
-			let Some(mut listing) = read!(
-				super::fulltext::candidates(
-					ctx,
-					&services,
-					table,
-					index,
-					query,
-					operator,
-					shared.as_ref().map(|shared| &*shared.context)
-				)
-				.await
-			) else {
-				return rows.finish(state, ctx, yielder, flush_at).await;
-			};
-			let mut reader = RecordReader::stored(ctx, RESOLVE_BATCH_SIZE, version, decode.clone());
-			// A scan passing hits over by the sort's threshold starts with batches as
-			// large as the sort keeps and doubles them, so it reads the threshold
-			// often while it is still loose, which is when it is tightening fastest.
-			let mut limit = topk
-				.as_ref()
-				.and_then(|topk| program.sorts.get(topk.sort as usize)?.keep)
-				.map_or(FULL_TEXT_BATCH_SIZE, |keep| keep.clamp(1, FULL_TEXT_BATCH_SIZE));
-			loop {
-				// The hits whose score cannot enter the sort's top k are passed
-				// over before anything else is read of them.
-				let threshold = topk.as_ref().and_then(|topk| {
-					let cell = state.topk_cells.get(topk.sort as usize)?.as_ref()?;
-					Some(super::fulltext::Threshold::Single(topk, cell.snapshot()?))
-				});
-				// Until the sort publishes a threshold, a batch stays as large as the
-				// sort keeps, so it publishes one after as few records as it can.
-				let batch = limit;
-				if threshold.is_some() {
-					limit = limit.saturating_mul(2).min(FULL_TEXT_BATCH_SIZE);
-				}
-				let Some(rids) = read!(
-					super::fulltext::next_records(
-						ctx,
-						&mut listing,
-						batch,
-						shared.as_ref(),
-						index.definition().index_id,
-						threshold,
-					)
-					.await
-				) else {
-					return rows.finish(state, ctx, yielder, flush_at).await;
-				};
-				if rids.is_empty() {
-					continue;
-				}
-				reader.push(rids);
-				while !reader.is_drained() {
-					let records = read!(reader.next_rows(ctx).await);
-					for row in records {
-						if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
-							return Ok(true);
-						}
-					}
-				}
-			}
+			out_of_line(|| {
+				source_full_text(program, pipeline, source, version, state, ctx, yielder, flush_at)
+			})
+			.await
 		}
-		// The nearest records of a vector, nearest first: the table's
-		// permission and fields are the program's, applied to the rows.
 		Source::Knn {
-			table,
-			index,
-			vector,
-			vector_query,
-			k,
-			ef,
-			slot,
-			gate,
-			ids_only,
+			..
 		} => {
-			let mut rows = Rows::of(program, pipeline, ctx);
-			macro_rules! read {
-				($read:expr) => {
-					match $read {
-						Ok(value) => value,
-						Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
-					}
-				};
-			}
-			// A vector computed when the statement runs is evaluated as the
-			// source opens, before the search reads anything.
-			let vector = match vector_query {
-				Some(query) => read!(evaluate_knn_search(program, query, state, ctx).await),
-				None => Arc::clone(vector),
-			};
-			let candidates = read!(
-				super::knn::search(
-					program,
-					ctx,
-					table,
-					index,
-					&vector,
-					*k,
-					*ef,
-					version,
-					gate.as_ref(),
-				)
-				.await
-			);
-			// The distances are published before any record is yielded, so
-			// a projection reading them finds them.
-			if let Some(slot) = slot {
-				state
-					.knn_context(*slot)
-					.insert_all(
-						candidates.iter().map(|(rid, distance)| {
-							(rid.clone(), crate::val::Number::Float(*distance))
-						}),
-					)
-					.await;
-			}
-			let rids: Vec<crate::val::RecordId> =
-				candidates.into_iter().map(|(rid, _distance)| rid).collect();
-			// A read at the current version, the one the index describes,
-			// returns ids of records that exist in the transaction's snapshot;
-			// a row nothing reads more of than its id is built from the id.
-			if *ids_only && version.is_none() {
-				for rid in rids {
-					// A single entry is sorted by construction.
-					let row = crate::val::Object(crate::VecMap::from_sorted_vec_unchecked(vec![(
-						"id".into(),
-						Value::RecordId(rid),
-					)]));
-					if rows
-						.row(program, pipeline, Value::Object(row), state, ctx, yielder, flush_at)
-						.await?
-					{
-						return Ok(true);
-					}
-				}
-				return rows.finish(state, ctx, yielder, flush_at).await;
-			}
-			let mut reader = RecordReader::new(
-				ctx,
-				RESOLVE_BATCH_SIZE,
-				version,
-				crate::kvs::CachePolicy::ReadWrite,
-			);
-			reader.push(rids);
-			while !reader.is_drained() {
-				let records = read!(reader.next_rows(ctx).await);
-				for row in records {
-					if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
-						return Ok(true);
-					}
-				}
-			}
-			rows.finish(state, ctx, yielder, flush_at).await
+			out_of_line(|| {
+				source_knn(program, pipeline, source, version, state, ctx, yielder, flush_at)
+			})
+			.await
 		}
-		// The edges of a lightweight relation, walked over adjacency: each
-		// edge's record is synthesized from its id, as a stored record is
-		// read.
 		Source::LightweightEdges {
-			table,
-			record,
-			direction,
+			..
 		} => {
-			let descriptor = crate::exec::vm::descriptor::table_at(ctx, table, version)
-				.await
-				.map_err(ControlFlow::Err)?;
-			let def = descriptor.defined().map_err(ControlFlow::Err)?;
-			if crate::kvs::lightweight::lightweight_relation(&def.table_type).is_none() {
-				return Err(ControlFlow::Err(anyhow::anyhow!(
-					"`{table}` was planned as a lightweight relation and is not one"
-				)));
-			}
-			let wanted = match record {
-				None => None,
-				Some(record) => match host_scalar(program, record, ctx, None).await? {
-					Value::RecordId(rid) if rid.key.is_range() => Some(rid.key),
-					// An edge named by its id is read as a record is.
-					Value::RecordId(rid) => {
-						let Some(row) = fetch_raw_record(ctx, &rid, version).await? else {
-							return Ok(false);
-						};
-						let named = state.write.as_deref_mut().map(|write| write.row_named(true));
-						let step = run_value_row(program, pipeline, row, state, ctx).await;
-						if let (Some(named), Some(write)) = (named, state.write.as_deref_mut()) {
-							write.row_named(named);
-						}
-						let step = step?;
-						flush(state, yielder, flush_at, ctx).await?;
-						return Ok(step == Ended::Stop);
-					}
-					other @ (Value::None
-					| Value::Null
-					| Value::Bool(_)
-					| Value::Number(_)
-					| Value::String(_)
-					| Value::Duration(_)
-					| Value::Datetime(_)
-					| Value::Date(_)
-					| Value::Time(_)
-					| Value::Timestamp(_)
-					| Value::Interval(_)
-					| Value::Uuid(_)
-					| Value::Array(_)
-					| Value::Set(_)
-					| Value::Object(_)
-					| Value::Geometry(_)
-					| Value::Bytes(_)
-					| Value::Table(_)
-					| Value::File(_)
-					| Value::Regex(_)
-					| Value::Range(_)
-					| Value::Closure(_)) => {
-						return Err(ControlFlow::Err(anyhow::anyhow!(
-							"a record source evaluated to {other:?}, not a record id"
-						)));
-					}
-				},
-			};
-			// A write over the edges of a range begins reading them once its
-			// bounds are known, as it reads a record range.
-			if wanted.is_some()
-				&& let Some(write) = state.write.as_deref_mut()
-			{
-				write.read_table(table)?;
-			}
-			let services = EngineServices::new(ctx);
-			let mut edges = services.scan_lightweight_edges(table, wanted, *direction, version);
-			let mut rows = Rows::of(program, pipeline, ctx);
-			while let Some(batch) = edges.next().await {
-				let rids = match batch {
-					Ok(rids) => rids,
-					Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
-				};
-				for rid in rids {
-					if let Err(e) = super::fuel::tick(ctx, 1).await {
-						return rows.fail(e, state, ctx, yielder, flush_at).await;
-					}
-					let row = match services.read_record(&rid, version).await {
-						Ok(Some(row)) => row,
-						Ok(None) => continue,
-						Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
-					};
-					if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
-						return Ok(true);
-					}
-				}
-			}
-			rows.finish(state, ctx, yielder, flush_at).await
+			out_of_line(|| {
+				source_lightweight_edges(
+					program, pipeline, source, version, state, ctx, yielder, flush_at,
+				)
+			})
+			.await
 		}
 		Source::Union(sources) => {
 			for source in sources {
@@ -2906,6 +2362,1647 @@ pub(super) async fn run_storage_source(
 		}
 		| Source::Once => unreachable!("a source that is not a storage read"),
 	}
+}
+
+/// The rows of a table scan, whole or over key ranges.
+#[allow(clippy::too_many_arguments)]
+async fn source_scan(
+	program: &Arc<Program>,
+	pipeline: &Pipeline,
+	source: &Source,
+	db_ctx: &crate::exec::DatabaseContext,
+	version: Option<u64>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	let Source::Scan {
+		table,
+		direction,
+		range: key_range,
+		..
+	} = source
+	else {
+		unreachable!("`source_scan` runs a `Source::Scan`")
+	};
+	let descriptor = crate::exec::vm::descriptor::table_at(ctx, table, version)
+		.await
+		.map_err(ControlFlow::Err)?;
+	if absence_hidden(&descriptor, db_ctx)? {
+		return Ok(false);
+	}
+	let def = descriptor.defined().map_err(ControlFlow::Err)?;
+	refuse_lightweight(table, def)?;
+	let range = RecordPrefix {
+		ns: db_ctx.ns_ctx.ns.namespace_id,
+		db: db_ctx.db.database_id,
+		tb: Cow::Borrowed(table),
+	}
+	.range()?;
+	match key_range {
+		None => {
+			let gate = descriptor.row_gate().map_err(ControlFlow::Err)?;
+			scan_range(
+				program,
+				pipeline,
+				range,
+				gate,
+				descriptor.replay(),
+				*direction,
+				version,
+				state,
+				ctx,
+				yielder,
+				flush_at,
+				None,
+			)
+			.await
+		}
+		Some(key_range) => {
+			out_of_line(|| {
+				scan_key_ranges(
+					program,
+					pipeline,
+					&descriptor,
+					table,
+					key_range,
+					range,
+					*direction,
+					version,
+					state,
+					ctx,
+					yielder,
+					flush_at,
+				)
+			})
+			.await
+		}
+	}
+}
+
+/// The rows of a record source: one record, the records of a range, or the records a list names.
+#[allow(clippy::too_many_arguments)]
+async fn source_record(
+	program: &Arc<Program>,
+	pipeline: &Pipeline,
+	source: &Source,
+	db_ctx: &crate::exec::DatabaseContext,
+	version: Option<u64>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	let Source::Record {
+		table,
+		record,
+		for_update,
+	} = source
+	else {
+		unreachable!("`source_record` runs a `Source::Record`")
+	};
+	let descriptor = crate::exec::vm::descriptor::table_at(ctx, table, version)
+		.await
+		.map_err(ControlFlow::Err)?;
+	// A list stands for the scan of the table it names records of, so an absent table
+	// reads as empty to a caller from whom the absence is hidden, as the scan does
+	// ([`absence_hidden`]); a record read by its id raises the absence.
+	let def = match descriptor.defined() {
+		Ok(def) => def,
+		Err(error) if absence_hidden(&descriptor, db_ctx)? => {
+			let val = host_scalar(program, record, ctx, None).await?;
+			return if val.is_array() {
+				Ok(false)
+			} else {
+				Err(ControlFlow::Err(error))
+			};
+		}
+		Err(error) => return Err(ControlFlow::Err(error)),
+	};
+	match host_scalar(program, record, ctx, None).await? {
+		// A locked read is of one record, and of no historical version. A locked point lookup can
+		// take its key from a value known only at run time; a record id whose key is a range
+		// equals no stored record id, so it names no row, as `WHERE id = <value>` does without
+		// `FOR UPDATE`.
+		Value::RecordId(rid) if *for_update && rid.key.is_range() => Ok(false),
+		Value::RecordId(_) if *for_update && version.is_some() => {
+			Err(ControlFlow::Err(anyhow::Error::new(crate::exec::Error::Query {
+				message: crate::dbs::FOR_UPDATE_VERSION_ERROR.to_string(),
+			})))
+		}
+		// A range reads its records in key order, as a scan.
+		Value::RecordId(rid) if rid.key.is_range() => {
+			refuse_lightweight(table, def)?;
+			let RecordIdKey::Range(bounds) = &rid.key else {
+				unreachable!("checked a range above")
+			};
+			let range = record_key_range(
+				db_ctx.ns_ctx.ns.namespace_id,
+				db_ctx.db.database_id,
+				table,
+				bounds,
+			)?;
+			// A write over the records of a range begins reading them
+			// once its bounds are known, so a record evaluating them
+			// created is one the read begins with.
+			if let Some(write) = state.write.as_deref_mut() {
+				write.read_table(table)?;
+			}
+			let gate = descriptor.row_gate().map_err(ControlFlow::Err)?;
+			scan_range(
+				program,
+				pipeline,
+				range,
+				gate,
+				descriptor.replay(),
+				crate::kvs::Direction::Forward,
+				version,
+				state,
+				ctx,
+				yielder,
+				flush_at,
+				None,
+			)
+			.await
+		}
+		// A record that does not exist (or a dynamic lookup key that evaluated to a
+		// different table or NULL/NONE) is no row.
+		Value::None | Value::Null => Ok(false),
+		Value::RecordId(rid) => {
+			if rid.table != *table {
+				return Ok(false);
+			}
+			let (row, mut taken) = if *for_update {
+				let Some(locked) = fetch_for_update_record(ctx, &rid, version).await? else {
+					return Ok(false);
+				};
+				locked
+			} else {
+				let Some(row) = fetch_raw_record(ctx, &rid, version).await? else {
+					return Ok(false);
+				};
+				(row, None)
+			};
+			let row = write_subject_row(state.write.is_some(), &rid, row);
+			let named = state.write.as_deref_mut().map(|write| write.row_named(true));
+			let prev_survived = if *for_update {
+				std::mem::replace(&mut state.row_survived, false)
+			} else {
+				false
+			};
+			let step = run_value_row(program, pipeline, row, state, ctx).await;
+			if let (Some(named), Some(write)) = (named, state.write.as_deref_mut()) {
+				write.row_named(named);
+			}
+			if *for_update {
+				let survived = std::mem::replace(&mut state.row_survived, prev_survived);
+				if step.is_err() || !survived {
+					restore_row_lock(ctx, taken.take());
+				}
+			}
+			let step = step?;
+			flush(state, yielder, flush_at, ctx).await?;
+			Ok(step == Ended::Stop)
+		}
+		// The records a list names, in its order, each run as the record of a record id:
+		// the planner reads `id IN <list>` this way, the list holding record ids of the
+		// table in key order. A record that does not exist (or a NULL/NONE element from
+		// an invalid dynamic key) is no row.
+		Value::Array(records) => {
+			if *for_update && version.is_some() {
+				return Err(ControlFlow::Err(anyhow::Error::new(crate::exec::Error::Query {
+					message: crate::dbs::FOR_UPDATE_VERSION_ERROR.to_string(),
+				})));
+			}
+			refuse_lightweight(table, def)?;
+			for record in records.iter() {
+				super::fuel::tick(ctx, 1).await?;
+				if matches!(record, Value::None | Value::Null) {
+					continue;
+				}
+				// A locked lookup's list can come from a value known only at run time; an
+				// element that is no record id names no row, as `WHERE id = <value>` does.
+				let Value::RecordId(rid) = record else {
+					if *for_update {
+						continue;
+					}
+					return Err(ControlFlow::Err(anyhow::anyhow!(
+						"a record source listed {record:?}, not a record id"
+					)));
+				};
+				if rid.table != *table {
+					continue;
+				}
+				if rid.key.is_range() {
+					return Err(ControlFlow::Err(anyhow::anyhow!(
+						"a record source listed the range {rid:?}"
+					)));
+				}
+				let (row, mut taken) = if *for_update {
+					let Some(locked) = fetch_for_update_record(ctx, rid, version).await? else {
+						continue;
+					};
+					locked
+				} else {
+					let Some(row) = fetch_raw_record(ctx, rid, version).await? else {
+						continue;
+					};
+					(row, None)
+				};
+				let row = write_subject_row(state.write.is_some(), rid, row);
+				let named = state.write.as_deref_mut().map(|write| write.row_named(true));
+				let prev_survived = if *for_update {
+					std::mem::replace(&mut state.row_survived, false)
+				} else {
+					false
+				};
+				let step = run_value_row(program, pipeline, row, state, ctx).await;
+				if let (Some(named), Some(write)) = (named, state.write.as_deref_mut()) {
+					write.row_named(named);
+				}
+				if *for_update {
+					let survived = std::mem::replace(&mut state.row_survived, prev_survived);
+					if step.is_err() || !survived {
+						restore_row_lock(ctx, taken.take());
+					}
+				}
+				let stop = step? == Ended::Stop;
+				flush(state, yielder, flush_at, ctx).await?;
+				if stop {
+					return Ok(true);
+				}
+			}
+			Ok(false)
+		}
+		other @ (Value::Bool(_)
+		| Value::Number(_)
+		| Value::String(_)
+		| Value::Duration(_)
+		| Value::Datetime(_)
+		| Value::Date(_)
+		| Value::Time(_)
+		| Value::Timestamp(_)
+		| Value::Interval(_)
+		| Value::Uuid(_)
+		| Value::Set(_)
+		| Value::Object(_)
+		| Value::Geometry(_)
+		| Value::Bytes(_)
+		| Value::Table(_)
+		| Value::File(_)
+		| Value::Regex(_)
+		| Value::Range(_)
+		| Value::Closure(_)) => {
+			// A locked point lookup can take its key from a value known only at run time (a
+			// function argument, a `FOR` variable). A value that is no record id names no row,
+			// as `WHERE id = <value>` does without `FOR UPDATE`.
+			if *for_update {
+				return Ok(false);
+			}
+			Err(ControlFlow::Err(anyhow::anyhow!(
+				"a record source evaluated to {other:?}, not a record id"
+			)))
+		}
+	}
+}
+
+/// The rows of an index scan, each record read from the ids the index lists in its key order.
+#[allow(clippy::too_many_arguments)]
+async fn source_index(
+	program: &Arc<Program>,
+	pipeline: &Pipeline,
+	source: &Source,
+	db_ctx: &crate::exec::DatabaseContext,
+	version: Option<u64>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	let Source::Index {
+		table,
+		index,
+		access,
+		direction,
+		decode,
+		..
+	} = source
+	else {
+		unreachable!("`source_index` runs a `Source::Index`")
+	};
+	let scan = match super::entries::EntryScan::open_checked(ctx, index, access, *direction)? {
+		super::entries::OpenEntryScan::Scan(scan) => scan,
+		super::entries::OpenEntryScan::Empty => {
+			return Rows::of(program, pipeline, ctx).finish(state, ctx, yielder, flush_at).await;
+		}
+		super::entries::OpenEntryScan::FallbackToTableScan => {
+			let descriptor = crate::exec::vm::descriptor::table_at(ctx, table, version)
+				.await
+				.map_err(ControlFlow::Err)?;
+			let def = descriptor.defined().map_err(ControlFlow::Err)?;
+			refuse_lightweight(table, def)?;
+			let range = RecordPrefix {
+				ns: db_ctx.ns_ctx.ns.namespace_id,
+				db: db_ctx.db.database_id,
+				tb: Cow::Borrowed(table),
+			}
+			.range()?;
+			let gate = descriptor.row_gate().map_err(ControlFlow::Err)?;
+			return scan_range(
+				program,
+				pipeline,
+				range,
+				gate,
+				descriptor.replay(),
+				crate::kvs::Direction::Forward,
+				version,
+				state,
+				ctx,
+				yielder,
+				flush_at,
+				None,
+			)
+			.await;
+		}
+	};
+	let prefilter = in_place_prefilter(pipeline, ctx);
+	let distinct = access_repeats_records(index, access);
+	let id_only = crate::exec::index::access_path::index_scan_is_id_only(
+		distinct,
+		version.is_some(),
+		decode.as_ref(),
+	);
+	let mut records = IndexRecords::from_scan(ctx, scan, version, distinct, decode.as_ref())
+		.with_id_only(id_only)
+		.with_prefilter(prefilter.clone());
+	let paged = super::morsel::body_breakers(&pipeline.code).paged;
+	if !id_only && index_runs_in_place(pipeline, state) {
+		return out_of_line(|| {
+			index_in_place(
+				program,
+				pipeline,
+				&mut records,
+				prefilter.as_deref(),
+				paged,
+				state,
+				ctx,
+				yielder,
+				flush_at,
+			)
+		})
+		.await;
+	}
+	let mut rows = Rows::of(program, pipeline, ctx);
+	loop {
+		records.paged = rows.wanted(paged, state);
+		let row = match records.next(ctx).await {
+			Ok(Some(row)) => row,
+			Ok(None) => break,
+			Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
+		};
+		if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+			return Ok(true);
+		}
+	}
+	rows.finish(state, ctx, yielder, flush_at).await
+}
+
+/// The rows of an index lookup under a key, or of the table whole where the key is not one the
+/// index lists.
+#[allow(clippy::too_many_arguments)]
+async fn source_lookup(
+	program: &Arc<Program>,
+	pipeline: &Pipeline,
+	source: &Source,
+	db_ctx: &crate::exec::DatabaseContext,
+	version: Option<u64>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	let Source::Lookup {
+		table,
+		index,
+		key,
+	} = source
+	else {
+		unreachable!("`source_lookup` runs a `Source::Lookup`")
+	};
+	let descriptor = crate::exec::vm::descriptor::table_at(ctx, table, version)
+		.await
+		.map_err(ControlFlow::Err)?;
+	let def = descriptor.defined().map_err(ControlFlow::Err)?;
+	refuse_lightweight(table, def)?;
+	let key = match key {
+		super::program::LookupKey::Parent(outer) => {
+			super::nested::key_at(ctx.value("parent"), outer).cloned()
+		}
+		super::program::LookupKey::Join => state.lookup_key.clone(),
+		super::program::LookupKey::Scalar(scalar) => {
+			Some(host_scalar(program, scalar, ctx, None).await?)
+		}
+	};
+	let key = key.filter(|key| version.is_none() && lookup_key(key));
+	let Some(key) = key else {
+		let range = RecordPrefix {
+			ns: db_ctx.ns_ctx.ns.namespace_id,
+			db: db_ctx.db.database_id,
+			tb: Cow::Borrowed(table),
+		}
+		.range()?;
+		let gate = descriptor.row_gate().map_err(ControlFlow::Err)?;
+		return scan_range(
+			program,
+			pipeline,
+			range,
+			gate,
+			descriptor.replay(),
+			crate::kvs::Direction::Forward,
+			version,
+			state,
+			ctx,
+			yielder,
+			flush_at,
+			None,
+		)
+		.await;
+	};
+	let Some(index) = index else {
+		let Value::RecordId(rid) = key else {
+			return Ok(false);
+		};
+		if rid.table != *table || rid.key.is_range() {
+			return Ok(false);
+		}
+		let Some(row) = fetch_raw_record(ctx, &rid, version).await? else {
+			return Ok(false);
+		};
+		let mut rows = Rows::of(program, pipeline, ctx);
+		if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+			return Ok(true);
+		}
+		return rows.finish(state, ctx, yielder, flush_at).await;
+	};
+	let access = if index.cols.len() > 1 {
+		crate::exec::index::access_path::BTreeAccess::literal_compound(vec![key], None)
+	} else {
+		crate::exec::index::access_path::BTreeAccess::literal_equality(key)
+	};
+	let mut records = IndexRecords::open(
+		ctx,
+		index,
+		&access,
+		crate::kvs::Direction::Forward,
+		version,
+		false,
+		None,
+	)?;
+	if index_runs_in_place(pipeline, state) {
+		return out_of_line(|| {
+			index_in_place(
+				program,
+				pipeline,
+				&mut records,
+				None,
+				None,
+				state,
+				ctx,
+				yielder,
+				flush_at,
+			)
+		})
+		.await;
+	}
+	let mut rows = Rows::of(program, pipeline, ctx);
+	loop {
+		let row = match records.next(ctx).await {
+			Ok(Some(row)) => row,
+			Ok(None) => break,
+			Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
+		};
+		if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+			return Ok(true);
+		}
+	}
+	rows.finish(state, ctx, yielder, flush_at).await
+}
+
+/// The rows of a union of index branches, drained in branch order or merged by key.
+#[allow(clippy::too_many_arguments)]
+async fn source_index_union(
+	program: &Arc<Program>,
+	pipeline: &Pipeline,
+	source: &Source,
+	version: Option<u64>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	let Source::IndexUnion {
+		branches,
+		merge,
+		decode,
+		topk,
+	} = source
+	else {
+		unreachable!("`source_index_union` runs a `Source::IndexUnion`")
+	};
+	let branch_distinct = matches!(merge, Some(MergeMode::ById(_) | MergeMode::ByIndexKey { .. }));
+	// A merge by id follows the order its branches list records in: an
+	// index spelling its entries' ids as identities lists the records of
+	// one value as a table scan does, one stamped earlier by their ids'
+	// values.
+	let by_encoding =
+		branches.iter().all(|b| crate::catalog::spells_identity_entry_ids(b.index.format_version));
+	// Each full-text branch's clause context, shared with the program's calls on it.
+	let mut contexts: Vec<Option<super::interp::ScanMatch>> = branches
+		.iter()
+		.map(|b| match &b.read {
+			super::payload::BranchRead::FullText {
+				query,
+				..
+			} => {
+				let definition = b.index.definition();
+				state.scan_match_context(program, &definition.table_name, definition, query)
+			}
+			super::payload::BranchRead::BTree(_) => None,
+		})
+		.collect();
+	// Where the sort above orders by a sum of the branches' clause scores, every
+	// full-text branch passes over the hits whose sum cannot enter its top k. Every
+	// clause of the sum is scored in its own context, read before any branch lists
+	// a hit; a clause no call scores leaves the branches rejecting nothing.
+	let union_scores = match topk {
+		Some(topk) => {
+			let mut scored = Vec::new();
+			topk.sum.clauses(&mut scored);
+			let clauses = scored
+				.iter()
+				.map(|clause| {
+					branches.iter().zip(&contexts).find_map(|(b, context)| {
+						let super::payload::BranchRead::FullText {
+							query,
+							operator,
+						} = &b.read
+						else {
+							return None;
+						};
+						let context = context.as_ref().filter(|context| context.scored)?;
+						(operator.rf == Some(*clause)).then(|| super::fulltext::UnionClause {
+							clause: *clause,
+							table: b.index.definition().table_name.clone(),
+							index: b.index.clone(),
+							query: query.clone(),
+							context: std::sync::Arc::clone(&context.context),
+							listed: Some(operator.operator),
+						})
+					})
+				})
+				.collect::<Option<Vec<_>>>();
+			let cell = state.topk_cells.get(topk.scan.sort as usize).cloned().flatten();
+			match (clauses, cell) {
+				(Some(clauses), Some(cell)) => {
+					Some(std::sync::Arc::new(super::fulltext::UnionScores {
+						cell,
+						direction: topk.scan.direction,
+						single_key: topk.scan.single_key,
+						sum: topk.sum.clone(),
+						clauses,
+						all_carry: false,
+					}))
+				}
+				_ => None,
+			}
+		}
+		None => None,
+	};
+	if let Some(union_scores) = &union_scores {
+		let services = EngineServices::new(ctx);
+		if let Err(e) = union_scores.prepare(ctx, &services).await {
+			let mut rows = Rows::of(program, pipeline, ctx);
+			return rows.fail(e, state, ctx, yielder, flush_at).await;
+		}
+	}
+	if merge.is_none()
+		&& !branches.is_empty()
+		&& branches.iter().all(|b| {
+			matches!(b.index.definition().index, crate::catalog::Index::Spatial)
+				&& matches!(b.read, super::payload::BranchRead::BTree(_))
+		}) {
+		// Point-only `SPATIAL` index union branches over the same index with
+		// strictly disjoint ascending integer cell ranges contain at most one entry
+		// per record across all branches, so cross-branch `HashSet` deduplication is
+		// unnecessary; when only `id` is needed at the current version, rows can also
+		// be constructed directly from the index's `RecordId`s.
+		let disjoint_point_ranges =
+			crate::exec::index::access_path::disjoint_spatial_point_union_filter(
+				branches.iter().map(|b| {
+					let access = match &b.read {
+						super::payload::BranchRead::BTree(access) => Some(&**access),
+						super::payload::BranchRead::FullText {
+							..
+						} => None,
+					};
+					(b.index.definition().index_id, access)
+				}),
+			)
+			.is_some();
+		let scans = branches
+			.iter()
+			.map(|b| match &b.read {
+				super::payload::BranchRead::BTree(access) => {
+					super::entries::EntryScan::open(ctx, &b.index, access, b.direction)
+				}
+				super::payload::BranchRead::FullText {
+					..
+				} => unreachable!("checked all BTree"),
+			})
+			.collect::<FlowResult<Vec<_>>>()?;
+		let id_only = crate::exec::index::access_path::spatial_union_is_id_only(
+			disjoint_point_ranges,
+			version.is_some(),
+			decode.as_ref(),
+		);
+		let mut records = IndexRecords::chain(
+			ctx,
+			scans,
+			version,
+			!disjoint_point_ranges,
+			decode.as_ref(),
+			id_only,
+		);
+		let paged = super::morsel::body_breakers(&pipeline.code).paged;
+		if !id_only && index_runs_in_place(pipeline, state) {
+			return index_in_place(
+				program,
+				pipeline,
+				&mut records,
+				None,
+				paged,
+				state,
+				ctx,
+				yielder,
+				flush_at,
+			)
+			.await;
+		}
+		let mut rows = Rows::of(program, pipeline, ctx);
+		loop {
+			records.paged = rows.wanted(paged, state);
+			let row = match records.next(ctx).await {
+				Ok(Some(row)) => row,
+				Ok(None) => break,
+				Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
+			};
+			if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+				return Ok(true);
+			}
+		}
+		return rows.finish(state, ctx, yielder, flush_at).await;
+	}
+	// Branches of B-tree entries drained in branch order, each record passed
+	// once whichever branches list it, run on their stored bytes where the body
+	// runs in place. A body that reads nothing but record ids keeps to the
+	// id-only reads below.
+	if merge.is_none()
+		&& !decode.as_ref().is_some_and(DecodeFields::is_id_only)
+		&& !branches.is_empty()
+		&& branches.iter().all(|b| matches!(b.read, super::payload::BranchRead::BTree(_)))
+		&& index_runs_in_place(pipeline, state)
+	{
+		let scans = branches
+			.iter()
+			.map(|b| match &b.read {
+				super::payload::BranchRead::BTree(access) => {
+					super::entries::EntryScan::open(ctx, &b.index, access, b.direction)
+				}
+				super::payload::BranchRead::FullText {
+					..
+				} => unreachable!("checked all BTree"),
+			})
+			.collect::<FlowResult<Vec<_>>>()?;
+		let mut records = IndexRecords::chain(ctx, scans, version, true, decode.as_ref(), false);
+		let paged = super::morsel::body_breakers(&pipeline.code).paged;
+		return index_in_place(
+			program,
+			pipeline,
+			&mut records,
+			None,
+			paged,
+			state,
+			ctx,
+			yielder,
+			flush_at,
+		)
+		.await;
+	}
+	// The first batch of a branch rejecting by the sum is as large as the sort keeps.
+	let first_batch = topk
+		.as_ref()
+		.and_then(|topk| program.sorts.get(topk.scan.sort as usize)?.keep)
+		.map_or(FULL_TEXT_BATCH_SIZE, |keep| keep.clamp(1, FULL_TEXT_BATCH_SIZE));
+	let mut branches = branches
+		.iter()
+		.zip(contexts.iter_mut())
+		.map(|(b, context)| match &b.read {
+			super::payload::BranchRead::BTree(access) => {
+				let distinct = branch_distinct && access_repeats_records(&b.index, access);
+				IndexRecords::open(
+					ctx,
+					&b.index,
+					access,
+					b.direction,
+					version,
+					distinct,
+					decode.as_ref(),
+				)
+			}
+			super::payload::BranchRead::FullText {
+				query,
+				operator,
+			} => Ok(IndexRecords::full_text(
+				ctx,
+				&b.index,
+				query,
+				operator,
+				context.take(),
+				version,
+				decode.as_ref(),
+				union_scores.clone(),
+				first_batch,
+			)),
+		})
+		.collect::<FlowResult<Vec<_>>>()?;
+	let mut rows = Rows::of(program, pipeline, ctx);
+	// A failure to read is raised after the batches before it merge.
+	macro_rules! read {
+		($read:expr) => {
+			match $read {
+				Ok(value) => value,
+				Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
+			}
+		};
+	}
+	// A record is passed once whichever branches list it, told apart by
+	// the record it addresses (`RecordAddress`), not by `RecordId`'s
+	// equality, under which `k:[1]` and `k:[1dec]` are one.
+	let Some(merge) = merge else {
+		let mut seen = HashSet::new();
+		for branch in &mut branches {
+			while let Some(row) = read!(branch.next(ctx).await) {
+				if let Some(rid) = record_id(&row)
+					&& !seen.insert(crate::val::RecordAddress(rid))
+				{
+					continue;
+				}
+				if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+					return Ok(true);
+				}
+			}
+		}
+		return rows.finish(state, ctx, yielder, flush_at).await;
+	};
+	let descending = matches!(merge.direction(), SortDirection::Desc);
+	let mut last = None;
+	let mut seen = HashSet::new();
+	loop {
+		let mut best: Option<(usize, MergeKey)> = None;
+		for (i, branch) in branches.iter_mut().enumerate() {
+			// A row with no key is passed over, as the union
+			// operator passes over it.
+			let Some(key) =
+				read!(branch.peek(ctx).await).and_then(|row| merge_key(merge, row, by_encoding))
+			else {
+				continue;
+			};
+			let better = best.as_ref().is_none_or(|(_, prev)| {
+				let ordering = key.cmp(prev);
+				if descending {
+					ordering.is_gt()
+				} else {
+					ordering.is_lt()
+				}
+			});
+			if better {
+				best = Some((i, key));
+			}
+		}
+		let Some((i, key)) = best else {
+			return rows.finish(state, ctx, yielder, flush_at).await;
+		};
+		let row = read!(branches[i].next(ctx).await).expect("the branch's head was peeked");
+		// Merged by id, a record listed by several branches arrives
+		// once per branch in succession.
+		if let MergeKey::Rid(rid) = &key {
+			if last.as_ref() == Some(&rid.address) {
+				continue;
+			}
+			last = Some(rid.address.clone());
+		}
+		if matches!(merge, MergeMode::ByIndexKeyDedup { .. })
+			&& let Some(rid) = record_id(&row)
+			&& !seen.insert(crate::val::RecordAddress(rid))
+		{
+			continue;
+		}
+		if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+			return Ok(true);
+		}
+	}
+}
+
+/// The rows of a fused bitmap plan, read in batches of resolved doc-ids; its fallback source on an
+/// overflow.
+#[allow(clippy::too_many_arguments)]
+async fn source_bitmap(
+	program: &Arc<Program>,
+	pipeline: &Pipeline,
+	source: &Source,
+	version: Option<u64>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	let Source::Bitmap {
+		table,
+		root,
+		fallback,
+		decode,
+		topk,
+	} = source
+	else {
+		unreachable!("`source_bitmap` runs a `Source::Bitmap`")
+	};
+	let services = EngineServices::new(ctx);
+	// Where the sort above orders by a sum of the scores of clauses the root's `AND`
+	// answers, each batch of the intersection passes over the doc ids whose sum cannot
+	// enter its top k before their records are read. Every clause is scored in the
+	// context the program's calls on it share; a clause no call scores leaves the
+	// read rejecting nothing.
+	let union_scores = match (topk, scored_leaves(root)) {
+		(Some(topk), Some(children)) => {
+			let mut scored = Vec::new();
+			topk.sum.clauses(&mut scored);
+			let clauses = scored
+				.iter()
+				.map(|clause| {
+					children.iter().find_map(|child| {
+						let crate::exec::index::access_path::BitmapPlan::FullText {
+							index_ref,
+							query,
+							operator,
+						} = child
+						else {
+							return None;
+						};
+						if operator.rf != Some(*clause) {
+							return None;
+						}
+						let definition = index_ref.definition();
+						let context = state
+							.scan_match_context(program, &definition.table_name, definition, query)
+							.filter(|context| context.scored)?;
+						Some(super::fulltext::UnionClause {
+							clause: *clause,
+							table: definition.table_name.clone(),
+							index: index_ref.clone(),
+							query: query.clone(),
+							context: context.context,
+							listed: None,
+						})
+					})
+				})
+				.collect::<Option<Vec<_>>>();
+			let cell = state.topk_cells.get(topk.scan.sort as usize).cloned().flatten();
+			match (clauses, cell) {
+				(Some(clauses), Some(cell)) => Some(super::fulltext::UnionScores {
+					cell,
+					direction: topk.scan.direction,
+					single_key: topk.scan.single_key,
+					sum: topk.sum.clone(),
+					clauses,
+					// Each doc id of an intersection is a member of every child's
+					// posting bitmap, so it carries a term of each clause the sum adds.
+					all_carry: matches!(
+						&**root,
+						crate::exec::index::access_path::BitmapPlan::And(_)
+					),
+				}),
+				_ => None,
+			}
+		}
+		_ => None,
+	};
+	let paged = super::morsel::body_breakers(&pipeline.code).paged;
+	let paged_limit =
+		fallback.is_none() && pipeline.code.iter().any(|instr| matches!(instr, Instr::Take { .. }));
+	let bitmap =
+		match services.evaluate_bitmap(table, root, fallback.is_none(), paged_limit).await? {
+			FusedCandidates::Bitmap(bitmap) => bitmap,
+			FusedCandidates::PagedStream(stream) => {
+				let prefilter = in_place_prefilter(pipeline, ctx);
+				let mut records = match *stream {
+					PagedBitmapStream::Single {
+						index_ref,
+						access,
+					} => {
+						let distinct = access_repeats_records(&index_ref, &access);
+						IndexRecords::open(
+							ctx,
+							&index_ref,
+							&access,
+							crate::kvs::Direction::Forward,
+							version,
+							distinct,
+							decode.as_ref(),
+						)?
+						.with_prefilter(prefilter)
+					}
+					PagedBitmapStream::Union(branches) => {
+						let scans = branches
+							.iter()
+							.map(|(index_ref, access)| {
+								super::entries::EntryScan::open(
+									ctx,
+									index_ref,
+									access,
+									crate::kvs::Direction::Forward,
+								)
+							})
+							.collect::<FlowResult<Vec<_>>>()?;
+						IndexRecords::chain(ctx, scans, version, true, decode.as_ref(), false)
+							.with_prefilter(prefilter)
+					}
+				};
+				let mut rows = Rows::of(program, pipeline, ctx);
+				loop {
+					records.paged = rows.wanted(paged, state);
+					let row = match records.next(ctx).await {
+						Ok(Some(row)) => row,
+						Ok(None) => break,
+						Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
+					};
+					if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+						return Ok(true);
+					}
+				}
+				return rows.finish(state, ctx, yielder, flush_at).await;
+			}
+			FusedCandidates::Overflow => {
+				let Some(fallback) = fallback else {
+					return Err(ControlFlow::Err(anyhow::anyhow!(
+						"an anchored bitmap plan overflowed its branch budget"
+					)));
+				};
+				return out_of_line(|| {
+					run_storage_source(
+						program, pipeline, fallback, version, state, ctx, yielder, flush_at,
+					)
+				})
+				.await;
+			}
+		};
+	// The clauses' terms are read once the intersection has a candidate: an empty
+	// intersection opens no clause the bitmap's evaluation did not.
+	if !bitmap.is_empty()
+		&& let Some(union_scores) = &union_scores
+		&& let Err(e) = union_scores.prepare(ctx, &services).await
+	{
+		let mut rows = Rows::of(program, pipeline, ctx);
+		return rows.fail(e, state, ctx, yielder, flush_at).await;
+	}
+	let mut doc_ids = bitmap.into_iter();
+	let mut rows = Rows::of(program, pipeline, ctx);
+	macro_rules! read {
+		($read:expr) => {
+			match $read {
+				Ok(value) => value,
+				Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
+			}
+		};
+	}
+	// The first read is a probe and each later one is sized from the
+	// stored bytes of the read before it; the records each read finds
+	// are decoded a byte budget at a time.
+	let mut reader = RecordReader::stored(ctx, RESOLVE_BATCH_SIZE, None, decode.clone());
+	// Where the run is read-only and judges a `MATCHES` per row, or calls a full-text
+	// function of the table that reads a row's doc id, the doc ids of the records
+	// resolved are kept for it: a fused bitmap names the table's shared doc ids.
+	let reads_doc_ids = !program.matches.is_empty()
+		|| program.calls.iter().any(|call| {
+			matches!(
+				&call.index,
+				Some(super::program::IndexBinding::FullText { table: called, .. })
+					if called == table
+			)
+		});
+	state.doc_id_hint = (state.read_only && reads_doc_ids)
+		.then(|| Arc::new(super::fulltext::DocIdHints::new(table.clone())));
+	let doc_id_hints = state.doc_id_hint.clone();
+	// A read passing doc ids over by the sort's threshold takes batches as large as the
+	// sort keeps until it has one, so it publishes one after as few records as it can,
+	// and doubles them once it does.
+	let mut scored_limit = union_scores.as_ref().map(|_| {
+		topk.as_ref()
+			.and_then(|topk| program.sorts.get(topk.scan.sort as usize)?.keep)
+			.map_or(FULL_TEXT_BATCH_SIZE, |keep| keep.clamp(1, FULL_TEXT_BATCH_SIZE))
+	});
+	loop {
+		if reader.is_drained() {
+			let take = match (&union_scores, scored_limit) {
+				(Some(union_scores), Some(limit)) => {
+					if union_scores.cell.snapshot().is_some() {
+						scored_limit =
+							Some(limit.saturating_mul(2).min(FULL_TEXT_SCORED_BATCH_SIZE));
+					}
+					limit.min(reader.read_len())
+				}
+				_ => reader
+					.read_len()
+					.min(rows.wanted(paged, state).max(super::entries::MIN_ENTRY_READ as usize)),
+			};
+			let chunk: Vec<u64> = doc_ids.by_ref().take(take).collect();
+			if chunk.is_empty() {
+				return rows.finish(state, ctx, yielder, flush_at).await;
+			}
+			let taken = chunk.len();
+			let (chunk, scored) = match &union_scores {
+				Some(union_scores) => read!(union_scores.admit(ctx, chunk).await),
+				None => (chunk, None),
+			};
+			if chunk.is_empty() {
+				read!(super::fuel::tick(ctx, super::fuel::units(taken)).await);
+				continue;
+			}
+			#[cfg(test)]
+			BITMAP_RESOLVED.with(|resolved| resolved.set(resolved.get() + chunk.len()));
+			let resolved = read!(services.resolve_doc_ids(table, &chunk).await);
+			if let Some(hints) = &doc_id_hints {
+				hints.remember(resolved.iter().map(|(doc_id, rid)| (rid, *doc_id)));
+			}
+			// The clause scores the batch was judged by are the scores the rows' calls
+			// ask for: each is kept for the rows that resolved, in the clause's
+			// context.
+			if let (Some(union_scores), Some(scored)) = (&union_scores, scored) {
+				let at: std::collections::HashMap<_, _> =
+					chunk.iter().enumerate().map(|(at, doc_id)| (*doc_id, at)).collect();
+				let positions: Vec<usize> =
+					resolved.iter().filter_map(|(doc_id, _)| at.get(doc_id).copied()).collect();
+				let scored: Vec<_> = scored
+					.into_iter()
+					.map(|(clause, values)| {
+						(clause, positions.iter().map(|at| values[*at]).collect())
+					})
+					.collect();
+				let rows: Vec<_> =
+					resolved.iter().map(|(doc_id, rid)| (rid.clone(), *doc_id)).collect();
+				union_scores.remember_clause_scores(&scored, &rows);
+			}
+			reader.push(resolved.into_iter().map(|(_, rid)| rid).collect());
+			// The ids taken are a unit each, whether passed over, resolved or gone;
+			// each record read is a row of its own.
+			read!(super::fuel::tick(ctx, super::fuel::units(taken)).await);
+		}
+		let records = read!(reader.next_rows(ctx).await);
+		for row in records {
+			if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+				return Ok(true);
+			}
+		}
+	}
+}
+
+/// The rows of a full-text query, read a batch of hits at a time.
+#[allow(clippy::too_many_arguments)]
+async fn source_full_text(
+	program: &Arc<Program>,
+	pipeline: &Pipeline,
+	source: &Source,
+	version: Option<u64>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	let Source::FullText {
+		table,
+		index,
+		query,
+		operator,
+		decode,
+		topk,
+		ids_only,
+		reaches_sort,
+		order,
+	} = source
+	else {
+		unreachable!("`source_full_text` runs a `Source::FullText`")
+	};
+	let services = EngineServices::new(ctx);
+	let mut rows = Rows::of(program, pipeline, ctx);
+	macro_rules! read {
+		($read:expr) => {
+			match $read {
+				Ok(value) => value,
+				Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
+			}
+		};
+	}
+	// The calls of the program that name this scan's clause read the
+	// terms the scan reads, through the context they share.
+	let shared = state.scan_match_context(program, table, index.definition(), query);
+	let Some(mut listing) = read!(
+		super::fulltext::candidates(
+			ctx,
+			&services,
+			table,
+			index,
+			query,
+			operator,
+			shared.as_ref().map(|shared| &*shared.context)
+		)
+		.await
+	) else {
+		return rows.finish(state, ctx, yielder, flush_at).await;
+	};
+	let mut reader = RecordReader::stored(ctx, RESOLVE_BATCH_SIZE, version, decode.clone());
+	// Where the run is read-only and judges a `MATCHES` per row, the doc ids
+	// of each batch's records are kept for it, over an index on the table's
+	// shared doc-id mapping alone.
+	let hints =
+		state.read_only && !program.matches.is_empty() && index.definition().uses_shared_doc_ids();
+	state.doc_id_hint = hints.then(|| Arc::new(super::fulltext::DocIdHints::new(table.clone())));
+	let doc_id_hints = state.doc_id_hint.clone();
+	// Where the hits are many and an index lists the table's records in the order the
+	// bounded sort above asks for, the hits are read in that index's order: the sort fills
+	// from the first of them, and the read ends at the first record that cannot beat its
+	// threshold.
+	if let Some(order) = order
+		&& version.is_none()
+		&& let Some(cell) = state.topk_cells.get(order.topk.sort as usize).cloned().flatten()
+		&& let Some(keep) = program.sorts.get(order.topk.sort as usize).and_then(|sort| sort.keep)
+	{
+		let hits = listing.hits_mut().hit_count();
+		let fti = read!(services.open_full_text(table, index).await);
+		let docs = read!(fti.doc_count(&ctx.txn()).await.map_err(ControlFlow::Err));
+		if super::fulltext::reads_in_order(hits, keep, docs) {
+			#[cfg(test)]
+			super::fulltext::ORDERED_READS.with(|reads| reads.set(reads.get() + 1));
+			let whole = crate::exec::index::access_path::BTreeAccess::Range {
+				range: crate::exec::index::access_path::OperandRange::unbounded(),
+			};
+			let mut entries =
+				read!(super::entries::EntryScan::open(ctx, &order.index, &whole, order.direction,));
+			let Some(column) = order.index.definition().cols.first().cloned() else {
+				return rows.finish(state, ctx, yielder, flush_at).await;
+			};
+			loop {
+				let batch =
+					read!(entries.next_batch(ctx, &services, reader.read_len(), usize::MAX).await);
+				if batch.is_empty() {
+					return rows.finish(state, ctx, yielder, flush_at).await;
+				}
+				let doc_ids = read!(
+					listing
+						.hits_mut()
+						.doc_ids_of(&ctx.txn(), &batch)
+						.await
+						.map_err(ControlFlow::Err)
+				);
+				let held = listing.hits_mut();
+				let hits: Vec<_> = batch
+					.into_iter()
+					.zip(doc_ids)
+					.filter_map(|(rid, doc_id)| {
+						let doc_id = doc_id.filter(|doc_id| held.holds(*doc_id))?;
+						Some((rid, doc_id, None))
+					})
+					.collect();
+				if hits.is_empty() {
+					continue;
+				}
+				// The doc id each hit was found by, for the clause's calls that read it.
+				if let Some(shared) = shared.as_ref() {
+					shared.context.remember(index.definition().index_id, &hits);
+				}
+				if let Some(hints) = doc_id_hints.as_deref() {
+					hints.remember(hits.iter().map(|(rid, doc_id, _)| (rid, *doc_id)));
+				}
+				reader.push(hits.into_iter().map(|(rid, _, _)| rid).collect());
+				while !reader.is_drained() {
+					let records = read!(reader.next_rows(ctx).await);
+					for row in records {
+						if let Some(threshold) = cell.snapshot()
+							&& crate::exec::topk_pushdown::cannot_beat(
+								&threshold,
+								&row.pick(&column),
+								order.topk.direction,
+								order.topk.single_key,
+							) {
+							return rows.finish(state, ctx, yielder, flush_at).await;
+						}
+						if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+							return Ok(true);
+						}
+					}
+				}
+			}
+		}
+	}
+	// A scan passing hits over by the sort's threshold starts with batches as
+	// large as the sort keeps and doubles them, so it reads the threshold
+	// often while it is still loose, which is when it is tightening fastest.
+	let keep = topk.as_ref().and_then(|topk| program.sorts.get(topk.sort as usize)?.keep);
+	let mut limit = keep.map_or(FULL_TEXT_BATCH_SIZE, |keep| keep.clamp(1, FULL_TEXT_BATCH_SIZE));
+	// Where every row the source hands on at the current version reaches the sort above
+	// (`reaches_sort`): the plan holds no filter, permission or layer between them, and
+	// every hit's id names a record of the snapshot. A sort keeping the best `keep`
+	// scores then keeps no hit scoring below the `keep`-th best of all of them.
+	//
+	// Where rows may be dropped between them, as by a filter, but each reaches the sort as
+	// it is read (`Rows::Serial`), the floor is the `keep * SPECULATIVE_SEED`-th best
+	// score instead: a guess at how many hits it takes for `keep` rows to reach the sort.
+	// Once the hits at or above it are taken, a sort holding `keep` rows has published its
+	// threshold, every row it holds scoring the floor or above, and no hit passed over can
+	// enter it; a sort that has not is short of rows the floor passed over, and the floor
+	// is lifted, the hits it passed over taken again under the sort's threshold.
+	let speculative = !*reaches_sort && matches!(rows, Rows::Serial);
+	// How many hits the speculative floor was last lowered to the best score of.
+	let mut speculated: Option<usize> = None;
+	let seed = keep
+		.filter(|keep| {
+			*keep <= super::fulltext::MOST_SEEDED
+				&& (*reaches_sort || speculative)
+				&& version.is_none()
+				&& topk.as_ref().is_some_and(|topk| topk.direction == SortDirection::Desc)
+		})
+		.map(|keep| {
+			if *reaches_sort {
+				keep
+			} else {
+				keep.saturating_mul(super::fulltext::SPECULATIVE_SEED)
+					.min(super::fulltext::MOST_SEEDED)
+			}
+		});
+	// How many hits a scan no sort bounds has asked for so far.
+	let mut listed = 0usize;
+	// Where the rows read more of a record than its id, at the current version, and the
+	// body runs on stored bytes, the records run in place, as an index read runs them
+	// ([`index_in_place`]): a record the body emits unchanged is transcoded from its bytes
+	// and never decoded. A read under `VERSION` decodes each record, migrated as of its
+	// stamp.
+	let in_place = !*ids_only && version.is_none() && index_runs_in_place(pipeline, state);
+	// The migration steps of the table the previous record belongs to.
+	let mut steps: Option<(crate::val::TableName, Option<Replay>)> = None;
+	// What an in-place run leaves behind of the links and graph hops it read ahead.
+	let settle = |state: &mut State| {
+		if let Some(ahead) = &mut state.link_ahead {
+			ahead.clear();
+		}
+		state.frontier_rows.clear();
+	};
+	loop {
+		// The hits whose score cannot enter the sort's top k are passed
+		// over before anything else is read of them.
+		let threshold = topk.as_ref().and_then(|topk| {
+			let cell = state.topk_cells.get(topk.sort as usize)?.as_ref()?;
+			Some(super::fulltext::Threshold::Single(topk, cell.snapshot()?))
+		});
+		// Until the sort publishes a threshold, a batch stays as large as the
+		// sort keeps, so it publishes one after as few records as it can.
+		let batch = limit;
+		if threshold.is_some() {
+			limit = limit.saturating_mul(2).min(FULL_TEXT_SCORED_BATCH_SIZE);
+		} else if topk.is_none() {
+			// A scan no sort bounds keeps small batches over its first hits, for a
+			// limit that takes few records, and past them grows so that a long
+			// listing reads its records in fewer, larger batches.
+			listed = listed.saturating_add(batch);
+			if listed >= FULL_TEXT_LISTING_BATCH_SIZE {
+				limit = limit.saturating_mul(2).min(FULL_TEXT_LISTING_BATCH_SIZE);
+			}
+		}
+		let Some(rids) = read!(
+			super::fulltext::next_records(
+				ctx,
+				&mut listing,
+				batch,
+				shared.as_ref(),
+				index.definition().index_id,
+				threshold,
+				doc_id_hints.as_deref(),
+				seed,
+			)
+			.await
+		) else {
+			// Every hit at or above a speculative floor is taken; a sort that publishes
+			// no threshold holds fewer rows than it keeps. The floor is lowered to the
+			// best score of `SPECULATIVE_STEP` times as many hits, `MOST_SEEDED` at most,
+			// the hits between the two floors taken again; once at `MOST_SEEDED`, or where
+			// no lower floor is found, it is lifted.
+			let short = speculative
+				&& listing.hits_mut().floored()
+				&& topk
+					.as_ref()
+					.and_then(|topk| state.topk_cells.get(topk.sort as usize)?.as_ref())
+					.is_some_and(|cell| cell.snapshot().is_none());
+			if let Some(seeded) = seed
+				&& short
+			{
+				let held = speculated.unwrap_or(seeded);
+				let deeper = held
+					.saturating_mul(super::fulltext::SPECULATIVE_STEP)
+					.min(super::fulltext::MOST_SEEDED);
+				let lowered = deeper > held
+					&& match shared.as_ref() {
+						Some(shared) => read!(
+							shared
+								.context
+								.lower_floor(
+									ctx,
+									index.definition().index_id,
+									listing.hits_mut(),
+									deeper,
+								)
+								.await
+								.map_err(ControlFlow::Err)
+						),
+						None => false,
+					};
+				if lowered {
+					#[cfg(test)]
+					super::fulltext::SPECULATIVE_LOWERS.with(|lowers| lowers.set(lowers.get() + 1));
+					speculated = Some(deeper);
+				} else {
+					#[cfg(test)]
+					super::fulltext::SPECULATIVE_LIFTS.with(|lifts| lifts.set(lifts.get() + 1));
+					listing.hits_mut().lift_floor();
+				}
+				continue;
+			}
+			if in_place {
+				settle(state);
+			}
+			return rows.finish(state, ctx, yielder, flush_at).await;
+		};
+		if rids.is_empty() {
+			continue;
+		}
+		if in_place {
+			reader.push(rids);
+			while !reader.is_drained() {
+				let records = read!(reader.next_stored(ctx).await);
+				// The records read are a unit each, which a batch whose records are all
+				// gone spends too.
+				super::fuel::tick(ctx, super::fuel::units(records.len()).max(1)).await?;
+				let stop = read!(
+					run_stored_records(
+						program, pipeline, records, None, &mut steps, state, ctx, yielder,
+						flush_at,
+					)
+					.await
+				);
+				if stop {
+					settle(state);
+					return Ok(true);
+				}
+			}
+			continue;
+		}
+		// A read at the current version resolves each hit through the record's doc-id
+		// mapping, which the record's deletion removes, so every id names a record of the
+		// transaction's snapshot; a row nothing reads more of than its id is built from the
+		// id.
+		if *ids_only && version.is_none() {
+			#[cfg(test)]
+			ID_BUILT_ROWS.with(|built| built.set(built.get() + rids.len()));
+			for rid in rids {
+				// A single entry is sorted by construction.
+				let row = crate::val::Object(crate::VecMap::from_sorted_vec_unchecked(vec![(
+					"id".into(),
+					Value::RecordId(rid),
+				)]));
+				if rows
+					.row(program, pipeline, Value::Object(row), state, ctx, yielder, flush_at)
+					.await?
+				{
+					return Ok(true);
+				}
+			}
+			continue;
+		}
+		reader.push(rids);
+		while !reader.is_drained() {
+			let records = read!(reader.next_rows(ctx).await);
+			for row in records {
+				if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+					return Ok(true);
+				}
+			}
+		}
+	}
+}
+
+/// The rows of a nearest-neighbour search, nearest first.
+#[allow(clippy::too_many_arguments)]
+async fn source_knn(
+	program: &Arc<Program>,
+	pipeline: &Pipeline,
+	source: &Source,
+	version: Option<u64>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	let Source::Knn {
+		table,
+		index,
+		vector,
+		vector_query,
+		k,
+		ef,
+		slot,
+		gate,
+		ids_only,
+	} = source
+	else {
+		unreachable!("`source_knn` runs a `Source::Knn`")
+	};
+	let mut rows = Rows::of(program, pipeline, ctx);
+	macro_rules! read {
+		($read:expr) => {
+			match $read {
+				Ok(value) => value,
+				Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
+			}
+		};
+	}
+	// A vector computed when the statement runs is evaluated as the
+	// source opens, before the search reads anything.
+	let vector = match vector_query {
+		Some(query) => read!(evaluate_knn_search(program, query, state, ctx).await),
+		None => Arc::clone(vector),
+	};
+	let candidates = read!(
+		super::knn::search(program, ctx, table, index, &vector, *k, *ef, version, gate.as_ref(),)
+			.await
+	);
+	// The distances are published before any record is yielded, so
+	// a projection reading them finds them.
+	if let Some(slot) = slot {
+		state
+			.knn_context(*slot)
+			.insert_all(
+				candidates
+					.iter()
+					.map(|(rid, distance)| (rid.clone(), crate::val::Number::Float(*distance))),
+			)
+			.await;
+	}
+	let rids: Vec<crate::val::RecordId> =
+		candidates.into_iter().map(|(rid, _distance)| rid).collect();
+	// A read at the current version, the one the index describes,
+	// returns ids of records that exist in the transaction's snapshot;
+	// a row nothing reads more of than its id is built from the id.
+	if *ids_only && version.is_none() {
+		for rid in rids {
+			// A single entry is sorted by construction.
+			let row = crate::val::Object(crate::VecMap::from_sorted_vec_unchecked(vec![(
+				"id".into(),
+				Value::RecordId(rid),
+			)]));
+			if rows
+				.row(program, pipeline, Value::Object(row), state, ctx, yielder, flush_at)
+				.await?
+			{
+				return Ok(true);
+			}
+		}
+		return rows.finish(state, ctx, yielder, flush_at).await;
+	}
+	let mut reader = RecordReader::stored(ctx, RESOLVE_BATCH_SIZE, version, None);
+	reader.push(rids);
+	while !reader.is_drained() {
+		let records = read!(reader.next_rows(ctx).await);
+		for row in records {
+			if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+				return Ok(true);
+			}
+		}
+	}
+	rows.finish(state, ctx, yielder, flush_at).await
+}
+
+/// The rows of the edges of a lightweight relation, walked over adjacency.
+#[allow(clippy::too_many_arguments)]
+async fn source_lightweight_edges(
+	program: &Arc<Program>,
+	pipeline: &Pipeline,
+	source: &Source,
+	version: Option<u64>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	let Source::LightweightEdges {
+		table,
+		record,
+		direction,
+	} = source
+	else {
+		unreachable!("`source_lightweight_edges` runs a `Source::LightweightEdges`")
+	};
+	let descriptor = crate::exec::vm::descriptor::table_at(ctx, table, version)
+		.await
+		.map_err(ControlFlow::Err)?;
+	let def = descriptor.defined().map_err(ControlFlow::Err)?;
+	if crate::kvs::lightweight::lightweight_relation(&def.table_type).is_none() {
+		return Err(ControlFlow::Err(anyhow::anyhow!(
+			"`{table}` was planned as a lightweight relation and is not one"
+		)));
+	}
+	let wanted = match record {
+		None => None,
+		Some(record) => match host_scalar(program, record, ctx, None).await? {
+			Value::RecordId(rid) if rid.key.is_range() => Some(rid.key),
+			// An edge named by its id is read as a record is.
+			Value::RecordId(rid) => {
+				let Some(row) = fetch_raw_record(ctx, &rid, version).await? else {
+					return Ok(false);
+				};
+				let named = state.write.as_deref_mut().map(|write| write.row_named(true));
+				let step = run_value_row(program, pipeline, row, state, ctx).await;
+				if let (Some(named), Some(write)) = (named, state.write.as_deref_mut()) {
+					write.row_named(named);
+				}
+				let step = step?;
+				flush(state, yielder, flush_at, ctx).await?;
+				return Ok(step == Ended::Stop);
+			}
+			other @ (Value::None
+			| Value::Null
+			| Value::Bool(_)
+			| Value::Number(_)
+			| Value::String(_)
+			| Value::Duration(_)
+			| Value::Datetime(_)
+			| Value::Date(_)
+			| Value::Time(_)
+			| Value::Timestamp(_)
+			| Value::Interval(_)
+			| Value::Uuid(_)
+			| Value::Array(_)
+			| Value::Set(_)
+			| Value::Object(_)
+			| Value::Geometry(_)
+			| Value::Bytes(_)
+			| Value::Table(_)
+			| Value::File(_)
+			| Value::Regex(_)
+			| Value::Range(_)
+			| Value::Closure(_)) => {
+				return Err(ControlFlow::Err(anyhow::anyhow!(
+					"a record source evaluated to {other:?}, not a record id"
+				)));
+			}
+		},
+	};
+	// A write over the edges of a range begins reading them once its
+	// bounds are known, as it reads a record range.
+	if wanted.is_some()
+		&& let Some(write) = state.write.as_deref_mut()
+	{
+		write.read_table(table)?;
+	}
+	let services = EngineServices::new(ctx);
+	let mut edges = services.scan_lightweight_edges(table, wanted, *direction, version);
+	let mut rows = Rows::of(program, pipeline, ctx);
+	while let Some(batch) = edges.next().await {
+		let rids = match batch {
+			Ok(rids) => rids,
+			Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
+		};
+		for rid in rids {
+			if let Err(e) = super::fuel::tick(ctx, 1).await {
+				return rows.fail(e, state, ctx, yielder, flush_at).await;
+			}
+			let row = match services.read_record(&rid, version).await {
+				Ok(Some(row)) => row,
+				Ok(None) => continue,
+				Err(e) => return rows.fail(e, state, ctx, yielder, flush_at).await,
+			};
+			if rows.row(program, pipeline, row, state, ctx, yielder, flush_at).await? {
+				return Ok(true);
+			}
+		}
+	}
+	rows.finish(state, ctx, yielder, flush_at).await
 }
 
 /// The records an index lists, in its order: each batch of record ids is
@@ -3019,17 +4116,32 @@ impl IndexRecords {
 		distinct: bool,
 		decode: Option<&DecodeFields>,
 	) -> FlowResult<Self> {
-		Ok(Self {
-			listing: Listing::BTree(super::entries::EntryScan::open(
-				ctx, index, access, direction,
-			)?),
+		let scan = super::entries::EntryScan::open(ctx, index, access, direction)?;
+		Ok(Self::from_scan(ctx, scan, version, distinct, decode))
+	}
+
+	fn from_scan(
+		ctx: &ExecutionContext,
+		scan: super::entries::EntryScan,
+		version: Option<u64>,
+		distinct: bool,
+		decode: Option<&DecodeFields>,
+	) -> Self {
+		Self {
+			listing: Listing::BTree(scan),
 			reader: RecordReader::stored(ctx, RESOLVE_BATCH_SIZE, version, decode.cloned()),
 			rows: Default::default(),
 			exhausted: false,
 			seen: distinct.then(HashSet::new),
 			id_only: false,
 			paged: usize::MAX,
-		})
+		}
+	}
+
+	/// Judge each record's stored bytes by `filter` before it is decoded.
+	fn with_prefilter(mut self, filter: Option<Arc<PreDecodeFilter>>) -> Self {
+		self.reader = self.reader.with_prefilter(filter);
+		self
 	}
 
 	fn with_id_only(mut self, id_only: bool) -> Self {
@@ -3182,7 +4294,7 @@ impl IndexRecords {
 					});
 					let batch = *limit;
 					if threshold.is_some() {
-						*limit = limit.saturating_mul(2).min(FULL_TEXT_BATCH_SIZE);
+						*limit = limit.saturating_mul(2).min(FULL_TEXT_SCORED_BATCH_SIZE);
 					}
 					let next = super::fulltext::next_records(
 						ctx,
@@ -3191,6 +4303,8 @@ impl IndexRecords {
 						shared.as_ref(),
 						index.definition().index_id,
 						threshold,
+						None,
+						None,
 					)
 					.await?;
 					match next {
@@ -3307,11 +4421,69 @@ fn index_runs_in_place(pipeline: &Pipeline, state: &State) -> bool {
 	in_place
 }
 
+/// The members of the bitmap plan `root` whose clauses a score-ordered top k sums: the children of
+/// an intersection, or every leaf of a union whose leaves are all full-text posting bitmaps joined
+/// by unions and intersections. The plan's physical form chose the same members.
+fn scored_leaves(
+	root: &crate::exec::index::access_path::BitmapPlan,
+) -> Option<Vec<&crate::exec::index::access_path::BitmapPlan>> {
+	use crate::exec::index::access_path::BitmapPlan;
+	fn postings<'a>(plan: &'a BitmapPlan, into: &mut Vec<&'a BitmapPlan>) -> bool {
+		match plan {
+			BitmapPlan::FullText {
+				..
+			} => {
+				into.push(plan);
+				true
+			}
+			BitmapPlan::And(children) | BitmapPlan::Or(children) => {
+				children.iter().all(|child| postings(child, into))
+			}
+			BitmapPlan::BTree {
+				..
+			}
+			| BitmapPlan::Graph {
+				..
+			}
+			| BitmapPlan::AndNot {
+				..
+			} => false,
+		}
+	}
+	match root {
+		BitmapPlan::And(children) => Some(children.iter().collect()),
+		BitmapPlan::Or(_) => {
+			let mut leaves = Vec::new();
+			postings(root, &mut leaves).then_some(leaves)
+		}
+		BitmapPlan::FullText {
+			..
+		}
+		| BitmapPlan::BTree {
+			..
+		}
+		| BitmapPlan::Graph {
+			..
+		}
+		| BitmapPlan::AndNot {
+			..
+		} => None,
+	}
+}
+
+#[cfg(test)]
+thread_local! {
+	/// How many doc ids a fused bitmap read has resolved to records on this thread.
+	pub(crate) static BITMAP_RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 thread_local! {
 	/// Whether this thread's index reads decode their records even where their body runs in place,
 	/// for tests that hold the two paths to the same answer.
 	pub(super) static INDEX_DECODES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	/// How many records on this thread a pre-decode filter refused from their stored bytes.
+	pub(super) static PREFILTER_REJECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 	/// How many index reads on this thread ran their records on their stored bytes.
 	pub(super) static INDEX_IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -3338,101 +4510,28 @@ async fn index_in_place(
 	program: &Program,
 	pipeline: &Pipeline,
 	records: &mut IndexRecords,
+	prefilter: Option<&PreDecodeFilter>,
 	paged: Option<u16>,
 	state: &mut State,
 	ctx: &ExecutionContext,
 	yielder: &mut Out<'_, '_>,
 	flush_at: usize,
 ) -> FlowResult<bool> {
-	use surrealdb_kvs::key::KVKey;
-	let db_ctx = ctx.database().context("the VM requires a database context")?;
-	let (ns, db) = (db_ctx.ns_ctx.ns.namespace_id, db_ctx.db.database_id);
 	// The migration steps of the table the previous record belongs to, which the next record of
 	// that table reuses.
 	let mut steps: Option<(crate::val::TableName, Option<Replay>)> = None;
-	let stopped = 'scan: loop {
+	let stopped = loop {
 		records.paged = Rows::Serial.wanted(paged, state);
 		let Some(batch) = records.next_stored(ctx).await? else {
 			break false;
 		};
-		for (rid, record) in batch {
-			let stop = match record {
-				ReadAheadRecord::Stored(value, layouts) => {
-					let replay = match &steps {
-						Some((table, replay)) if *table == rid.table => replay.clone(),
-						_ => {
-							let replay = crate::exec::migrate::replay_for(
-								ctx,
-								&rid.table,
-								ctx.version_stamp(),
-							)
-							.await?;
-							steps = Some((rid.table.clone(), replay.clone()));
-							replay
-						}
-					};
-					let key = crate::key::schema::RecordKey {
-						ns,
-						db,
-						tb: Cow::Borrowed(&rid.table),
-						id: Cow::Borrowed(&rid.key),
-					}
-					.encode_key()
-					.map_err(ControlFlow::Err)?;
-					match replay.filter(|replay| !replay.current(&value)) {
-						Some(replay) => {
-							let mut row = decode_record_value(&key, &value, layouts.as_deref())
-								.map_err(ControlFlow::Err)?;
-							replay.apply(ctx, &mut row, stamp_of(&value)).await?;
-							run_resolved(program, pipeline, row, state)?
-						}
-						None => scan_row(
-							program,
-							pipeline,
-							None,
-							None,
-							None,
-							&key,
-							&value,
-							layouts.as_deref(),
-							state,
-						)
-						.map_err(ControlFlow::Err)?,
-					}
-				}
-				ReadAheadRecord::Resolved(record) => {
-					let row = match Arc::try_unwrap(record) {
-						Ok(record) => record.data,
-						Err(record) => record.data.clone(),
-					};
-					if row.is_none() {
-						continue;
-					}
-					run_resolved(program, pipeline, row, state)?
-				}
-				ReadAheadRecord::Pending => {
-					return Err(ControlFlow::Err(anyhow::anyhow!(
-						crate::err::EngineError::Internal(
-							"a read-ahead record was left unresolved".into()
-						)
-					)));
-				}
-			};
-			// The rows are handed on as each reaches `flush_at`, as a run of decoded rows hands
-			// them on, however many records the storage read took at once.
-			flush(state, yielder, flush_at, ctx).await?;
-			if stop {
-				break 'scan true;
-			}
-			// Each record run spends a unit of fuel, as a decoded row does, on the meter the body
-			// charged its own work to; once the meter is spent the run reaches a yield point,
-			// which checks the statement's deadline and cancellation, before the next record.
-			if super::fuel::charge(1) {
-				out_of_line(|| super::fuel::yield_point(ctx)).await?;
-			}
+		if run_stored_records(
+			program, pipeline, batch, prefilter, &mut steps, state, ctx, yielder, flush_at,
+		)
+		.await?
+		{
+			break true;
 		}
-		// A process past its memory threshold fails here rather than reading on.
-		ensure_below_memory_threshold()?;
 	};
 	if let Some(ahead) = &mut state.link_ahead {
 		ahead.clear();
@@ -3440,6 +4539,211 @@ async fn index_in_place(
 	state.frontier_rows.clear();
 	Ok(stopped)
 }
+
+/// Run `pipeline`'s body over each of `batch`'s records on its stored bytes, in order, as
+/// [`index_in_place`] runs the records an index lists: admitted against its table's layouts and run
+/// in place, or decoded and brought through the migration steps it has not passed (`steps` holds
+/// those of the table the previous record belongs to) and run as a value; a resolved record with no
+/// data is no row. The rows are handed on whenever they reach `flush_at`, after each record; each
+/// record spends a unit of fuel. Answers whether the pipeline takes no more rows.
+#[allow(clippy::too_many_arguments)]
+async fn run_stored_records(
+	program: &Program,
+	pipeline: &Pipeline,
+	batch: std::collections::VecDeque<(RecordId, ReadAheadRecord)>,
+	prefilter: Option<&PreDecodeFilter>,
+	steps: &mut Option<(crate::val::TableName, Option<Replay>)>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	for (rid, record) in batch {
+		let stop = match record {
+			ReadAheadRecord::Stored(value, layouts, key) => {
+				let replay = match &*steps {
+					Some((table, replay)) if *table == rid.table => replay.clone(),
+					_ => {
+						let replay =
+							crate::exec::migrate::replay_for(ctx, &rid.table, ctx.version_stamp())
+								.await?;
+						*steps = Some((rid.table.clone(), replay.clone()));
+						replay
+					}
+				};
+				match replay.filter(|replay| !replay.current(&value)) {
+					Some(replay) => {
+						let mut row = decode_record_value(&key, &value, layouts.as_deref())
+							.map_err(ControlFlow::Err)?;
+						replay.apply(ctx, &mut row, stamp_of(&value)).await?;
+						run_resolved(program, pipeline, row, state)?
+					}
+					None => scan_row(
+						program,
+						pipeline,
+						prefilter,
+						None,
+						None,
+						&key,
+						&value,
+						layouts.as_deref(),
+						state,
+					)
+					.map_err(ControlFlow::Err)?,
+				}
+			}
+			ReadAheadRecord::Resolved(record) => {
+				let row = match Arc::try_unwrap(record) {
+					Ok(record) => record.data,
+					Err(record) => record.data.clone(),
+				};
+				if row.is_none() {
+					continue;
+				}
+				run_resolved(program, pipeline, row, state)?
+			}
+			ReadAheadRecord::Pending => {
+				return Err(ControlFlow::Err(anyhow::anyhow!(crate::err::EngineError::Internal(
+					"a read-ahead record was left unresolved".into()
+				))));
+			}
+		};
+		// The rows are handed on as each reaches `flush_at`, as a run of decoded rows hands
+		// them on, however many records the storage read took at once.
+		flush(state, yielder, flush_at, ctx).await?;
+		if stop {
+			return Ok(true);
+		}
+		// Each record run spends a unit of fuel, as a decoded row does, on the meter the body
+		// charged its own work to; once the meter is spent the run reaches a yield point,
+		// which checks the statement's deadline and cancellation, before the next record.
+		if super::fuel::charge(1) {
+			out_of_line(|| super::fuel::yield_point(ctx)).await?;
+		}
+	}
+	// A process past its memory threshold fails here rather than reading on.
+	ensure_below_memory_threshold()?;
+	Ok(false)
+}
+
+/// Run `pipeline`'s body over the record `rid` names, read on its stored bytes as a scan reads
+/// the records of a range ([`index_in_place`] reads those of an index the same way): admitted
+/// against its table's layouts, run in place, or decoded and brought through the migration steps
+/// it has not passed and run as a value. Answers whether the pipeline takes no more rows, or
+/// `None` where storage holds no value under the record's key — a record that does not exist, or a
+/// lightweight edge — which the caller reads as it reads any record.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stored_record_in_place(
+	program: &Program,
+	pipeline: &Pipeline,
+	rid: &RecordId,
+	version: Option<u64>,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<Option<bool>> {
+	use surrealdb_kvs::key::KVKey;
+	let db_ctx = ctx.database().context("the VM requires a database context")?;
+	let (ns, db) = (db_ctx.ns_ctx.ns.namespace_id, db_ctx.db.database_id);
+	let key = crate::key::schema::RecordKey {
+		ns,
+		db,
+		tb: Cow::Borrowed(&rid.table),
+		id: Cow::Borrowed(&rid.key),
+	}
+	.encode_key()
+	.map_err(ControlFlow::Err)?;
+	let txn = ctx.txn();
+	let Some(value) = txn.get(key.clone(), version).await.map_err(ControlFlow::Err)? else {
+		return Ok(None);
+	};
+	let mut layouts = crate::kvs::LayoutSet::new(ns, db, version);
+	let (_, admitted) =
+		layouts.admit_with_layouts(&txn, &rid.table, &value).await.map_err(ControlFlow::Err)?;
+	let layouts = admitted.map(Arc::clone);
+	let replay = crate::exec::migrate::replay_for(ctx, &rid.table, ctx.version_stamp()).await?;
+	let stop = match replay.filter(|replay| !replay.current(&value)) {
+		Some(replay) => {
+			let mut row =
+				decode_record_value(&key, &value, layouts.as_deref()).map_err(ControlFlow::Err)?;
+			replay.apply(ctx, &mut row, stamp_of(&value)).await?;
+			run_resolved(program, pipeline, row, state)?
+		}
+		None => {
+			scan_row(program, pipeline, None, None, None, &key, &value, layouts.as_deref(), state)
+				.map_err(ControlFlow::Err)?
+		}
+	};
+	#[cfg(test)]
+	STORED_RECORD_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	flush(state, yielder, flush_at, ctx).await?;
+	Ok(Some(stop))
+}
+
+/// The record `rid` names encoded in `format` on its stored bytes, for a point read
+/// ([`point_read`]) whose checks [`super::nested::point_read`] made: `None` where storage holds no
+/// record under its key, which the program's run answers, and where the record is behind its
+/// table's migration, which the run replays.
+pub(super) async fn point_read_stored(
+	program: &Program,
+	rid: &RecordId,
+	ctx: &ExecutionContext,
+	format: surrealdb_rpc::RowFormat,
+) -> FlowResult<Option<surrealdb_rpc::EncodedRows>> {
+	use surrealdb_kvs::key::KVKey;
+	let db_ctx = ctx.database().context("the VM requires a database context")?;
+	let (ns, db) = (db_ctx.ns_ctx.ns.namespace_id, db_ctx.db.database_id);
+	let key = crate::key::schema::RecordKey {
+		ns,
+		db,
+		tb: Cow::Borrowed(&rid.table),
+		id: Cow::Borrowed(&rid.key),
+	}
+	.encode_key()
+	.map_err(ControlFlow::Err)?;
+	let txn = ctx.txn();
+	let Some(value) = txn.get(key.clone(), None).await.map_err(ControlFlow::Err)? else {
+		return Ok(None);
+	};
+	let mut layouts = crate::kvs::LayoutSet::new(ns, db, None);
+	let (_, admitted) =
+		layouts.admit_with_layouts(&txn, &rid.table, &value).await.map_err(ControlFlow::Err)?;
+	let layouts = admitted.map(Arc::clone);
+	let replay = crate::exec::migrate::replay_for(ctx, &rid.table, None).await?;
+	if replay.is_some_and(|replay| !replay.current(&value)) {
+		return Ok(None);
+	}
+	let mut frame = super::row_frame::RowFrame::with_format(format).expecting(1);
+	#[cfg(feature = "shaped")]
+	if let (Some(table), Some(seed)) = (&program.table, &program.shaped_seed) {
+		frame.seed(table.as_str(), Arc::clone(seed));
+	}
+	#[cfg(not(feature = "shaped"))]
+	let _ = program;
+	let layouts = layouts.as_deref().filter(|_| StoredRecord::is_packed_bytes(&value));
+	frame.push_stored(&key, &value, layouts).map_err(ControlFlow::Err)?;
+	#[cfg(test)]
+	POINT_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	Ok(Some(frame.take_encoded()))
+}
+
+#[cfg(test)]
+thread_local! {
+	/// How many rows a full-text scan on this thread has built from the record ids of its hits,
+	/// reading no record.
+	pub(crate) static ID_BUILT_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many records [`point_read_stored`] has read on their stored bytes, process-wide.
+#[cfg(test)]
+pub(crate) static POINT_READS: std::sync::atomic::AtomicUsize =
+	std::sync::atomic::AtomicUsize::new(0);
+
+/// How many records [`stored_record_in_place`] has read on their stored bytes, process-wide.
+#[cfg(test)]
+pub(crate) static STORED_RECORD_READS: std::sync::atomic::AtomicUsize =
+	std::sync::atomic::AtomicUsize::new(0);
 
 /// Run `pipeline`'s in-place body over `row`, a record decoded rather than read on its stored
 /// bytes, and settle the row it leaves pending as the value. Answers whether the pipeline takes no
@@ -3589,6 +4893,48 @@ fn record_id(row: &Value) -> Option<crate::val::RecordId> {
 /// for a scan with no pushdown or whose sort holds no cell, and for a
 /// key-range scan cut by the second of a datetime component, which reads no
 /// stored bytes for the key ([`CoarseGate`]).
+/// The paging clause whose `START` drops rows of `pipeline`'s scan as the scan reads them, without
+/// running the body: where the body's first instruction is that clause's [`Instr::Skip`], and every
+/// row the scan admits reaches it — the scan reads the whole table, with no key range, top-k
+/// threshold or pre-decode filter, and nothing is enforced on a row before the body. A row it drops
+/// is one the body's first instruction would drop, counted down from the same `START` in the same
+/// order. `None` on a worker's batch, whose paging the merge replays.
+pub(super) fn leading_skip(pipeline: &Pipeline, state: &State) -> Option<usize> {
+	let Some(Instr::Skip {
+		limit,
+		..
+	}) = pipeline.code.first()
+	else {
+		return None;
+	};
+	let plain = matches!(
+		&pipeline.source,
+		Source::Scan {
+			topk: None,
+			prefilter: None,
+			range: None,
+			..
+		}
+	);
+	(plain && pipeline.enforce.is_none() && state.batch_paging.is_none()).then_some(*limit as usize)
+}
+
+/// Whether a row [`leading_skip`]'s clause drops may be dropped without running the body: a body
+/// that reads the fields of its row admits a packed row before it runs, and raises the error of
+/// one the whole decode refuses, so such a row is left to the body.
+pub(super) fn skips_admitted(
+	pipeline: &Pipeline,
+	key: &[u8],
+	value: &[u8],
+	layouts: Option<&TableLayouts>,
+) -> bool {
+	!pipeline.reads_row
+		|| !matches!(
+			crate::exec::packed_view::AdmittedRow::of(key, value, layouts),
+			crate::exec::packed_view::AdmittedRow::Refused
+		)
+}
+
 pub(super) fn armed_probe(
 	pipeline: &Pipeline,
 	state: &State,
@@ -3817,10 +5163,12 @@ async fn scan_range(
 	flush_at: usize,
 	coarse: Option<&mut CoarseGate>,
 ) -> FlowResult<bool> {
-	let ended = scan_rows(
-		program, pipeline, range, gate, replay, direction, version, state, ctx, yielder, flush_at,
-		coarse,
-	)
+	let ended = out_of_line(|| {
+		scan_rows(
+			program, pipeline, range, gate, replay, direction, version, state, ctx, yielder,
+			flush_at, coarse,
+		)
+	})
 	.await;
 	#[cfg(test)]
 	if !state.frontier_rows.is_empty() {
@@ -3844,6 +5192,39 @@ fn write_subject_row(writing: bool, rid: &RecordId, row: Value) -> Value {
 	}
 }
 
+/// Initial cursor chunk size for `pipeline`: the smallest bound among an
+/// enclosing reader's `hint`, the pipeline's own `START` + `LIMIT` clauses,
+/// and `2` when `ONLY` judges the pipeline's emitted rows directly without an
+/// intervening sort or aggregate. Applies only to the first storage chunk so
+/// selective predicates continue reading full batches afterwards.
+#[inline(never)]
+pub(in crate::exec::vm) fn initial_scan_reads(
+	program: &Program,
+	pipeline: &Pipeline,
+	hint: Option<u32>,
+	state: &State,
+) -> Option<u32> {
+	let only = match pipeline.group {
+		None => {
+			program.tail.as_ref().is_some_and(|tail| tail.only)
+				&& program.sorts.is_empty()
+				&& program.aggregates.is_empty()
+				&& program.pipelines.len() == 1
+		}
+		Some(group) => {
+			program.groups.get(group as usize).is_some_and(|spec| {
+				spec.only && spec.sorts.is_empty() && spec.aggregates.is_empty()
+			}) && program.pipelines.iter().filter(|p| p.group == Some(group)).count() == 1
+		}
+	}
+	.then_some(2u32);
+	let mut bound = hint;
+	for candidate in [super::nested::paged_reads(pipeline, state), only].into_iter().flatten() {
+		bound = Some(bound.map_or(candidate, |cur| cur.min(candidate)));
+	}
+	bound
+}
+
 /// [`scan_range`] without the emptying of the windows the scan filled.
 #[allow(clippy::too_many_arguments)]
 async fn scan_rows(
@@ -3860,9 +5241,10 @@ async fn scan_rows(
 	flush_at: usize,
 	coarse: Option<&mut CoarseGate>,
 ) -> FlowResult<bool> {
-	// The first read of storage of a run whose reader says how many rows it
-	// takes reads no more records than that before it hands its rows on.
-	let first = state.scan_hint.take();
+	// The first read of storage of a run whose reader or own paging bounds how
+	// many rows it takes reads no more records than that before handing rows on.
+	let hint = state.scan_hint.take();
+	let first = initial_scan_reads(program, pipeline, hint, state);
 	// A body holding a measure the host answers hands the host a step per row, so the run reads
 	// its rows decoded.
 	let in_place = runs_in_place(pipeline, state);
@@ -3880,27 +5262,31 @@ async fn scan_rows(
 			let mut gate = gate;
 			gate.refresh(&ctx.txn()).await.map_err(ControlFlow::Err)?;
 			let layouts = Some(Arc::clone(gate.layouts()));
-			return super::morsel::scan_range_in_place(
-				program, pipeline, range, direction, version, first, layouts, state, ctx, yielder,
-				flush_at,
-			)
+			return out_of_line(|| {
+				super::morsel::scan_range_in_place(
+					program, pipeline, range, direction, version, hint, layouts, state, ctx,
+					yielder, flush_at,
+				)
+			})
 			.await;
 		}
-		return scan_in_place(
-			program,
-			pipeline,
-			range,
-			gate,
-			replay.as_ref(),
-			direction,
-			version,
-			first,
-			state,
-			ctx,
-			yielder,
-			flush_at,
-			coarse,
-		)
+		return out_of_line(|| {
+			scan_in_place(
+				program,
+				pipeline,
+				range,
+				gate,
+				replay.as_ref(),
+				direction,
+				version,
+				first,
+				state,
+				ctx,
+				yielder,
+				flush_at,
+				coarse,
+			)
+		})
 		.await;
 	}
 	if let Some(coarse) = coarse {
@@ -3963,7 +5349,7 @@ async fn scan_rows(
 			ctx.root().ctx.config.exec.operator_buffer_size,
 		);
 	}
-	let mut rows = Rows::of_run(program, pipeline, in_place, ctx).reading(first);
+	let mut rows = Rows::of_run(program, pipeline, in_place, ctx).reading(hint);
 	while let Some(batch) = source.next().await {
 		// The source spends the records it reads and refuses before decoding
 		// them, and hands on an empty batch once that spends the fuel; the
@@ -4001,6 +5387,17 @@ thread_local! {
 	/// How many records this thread's scans of a table's range read from
 	/// storage, for tests that must know how far a scan read.
 	pub(super) static RECORDS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+	/// The `limit` requested by each storage cursor `for_each` call on this
+	/// thread, in order.
+	pub(in crate::exec) static CURSOR_CHUNKS: std::cell::RefCell<Vec<u32>> =
+		const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+#[inline(never)]
+pub(crate) fn note_cursor_chunk(limit: u32) {
+	CURSOR_CHUNKS.with(|chunks| chunks.borrow_mut().push(limit));
 }
 
 /// The register file of a body run inside the storage cursor that holds no
@@ -4071,6 +5468,8 @@ async fn scan_decoded_cut(
 		// step.
 		gate.refresh(&txn).await.map_err(ControlFlow::Err)?;
 		let layouts: &TableLayouts = gate.layouts();
+		#[cfg(test)]
+		note_cursor_chunk(size);
 		let stats = cursor
 			.for_each(size, &mut |key, value| {
 				if coarse.passes_stored(key) {
@@ -4214,6 +5613,7 @@ async fn scan_in_place(
 ) -> FlowResult<bool> {
 	let topk_probe = armed_probe(pipeline, state);
 	let prefilter = in_place_prefilter(pipeline, ctx);
+	let skipping = leading_skip(pipeline, state);
 	let txn = ctx.txn();
 	let reader: Arc<dyn super::read_ahead::Reader> = Arc::clone(&txn) as _;
 	let budget = pipeline.read_ahead.then(|| ctx.root().ctx.config.exec.scan_batch_bytes);
@@ -4285,6 +5685,13 @@ async fn scan_in_place(
 					if replay.is_some_and(|replay| !replay.current(value)) {
 						stale = Some((key.to_vec(), value.to_vec()));
 						return Ok(std::ops::ControlFlow::Break(()));
+					}
+					if let Some(limit) = skipping
+						&& let Some(paging) = state.paging.get_mut(limit)
+						&& paging.skip > 0 && skips_admitted(pipeline, key, value, Some(layouts))
+					{
+						paging.skip -= 1;
+						return Ok(next);
 					}
 					match super::fuel::measure(&mut body_spent, quantum, || {
 						scan_row(
@@ -4442,7 +5849,7 @@ pub(super) fn in_place_prefilter(
 /// document of an unverified generation is walked once, by the body's
 /// admission, rather than once for the filter and again for the body.
 #[inline]
-pub(super) fn in_place_rejects(
+pub(crate) fn in_place_rejects(
 	filter: &PreDecodeFilter,
 	admitted: &AdmittedRow<'_>,
 	layouts: Option<&TableLayouts>,
@@ -4460,6 +5867,10 @@ pub(super) fn in_place_rejects(
 		AdmittedRow::Refused => false,
 	};
 	let rejects = judged && filter.apply_in(admitted, layouts) == PreDecodeFilterOutcome::Reject;
+	#[cfg(test)]
+	if rejects {
+		PREFILTER_REJECTS.with(|rejects| rejects.set(rejects.get() + 1));
+	}
 	// A packed row the filter refuses has been read in place, by the filter rather than the body.
 	#[cfg(test)]
 	if rejects && matches!(admitted, AdmittedRow::Packed { .. }) {
@@ -4569,11 +5980,18 @@ pub(super) fn in_place_row_admitted(
 		}
 		return Ok(stop);
 	}
-	let row = StoredRow::admitted(key, value, layouts);
+	let row = if pipeline.reads_row {
+		StoredRow::admitted_reading_row(key, value, layouts)
+	} else {
+		StoredRow::admitted(key, value, layouts)
+	};
 	let stop = finish_in_place(run_in_place(program, pipeline, &row, state))?;
 	if state.pending.is_some() {
 		state.decoded += 1;
-		state.settle_stored(program, key, value)?;
+		match row.into_decoded() {
+			Some(decoded) => state.settle(program, decoded),
+			None => state.settle_stored(program, key, value, layouts)?,
+		}
 	}
 	Ok(stop)
 }
@@ -4590,7 +6008,7 @@ fn run_in_place<'r>(
 	// size: the file is made and dropped for every record.
 	if pipeline.registers <= SMALL_REGISTERS {
 		let mut regs: [Scalar<'_>; SMALL_REGISTERS] = std::array::from_fn(|_| Scalar::None);
-		interp::run_row(program, pipeline, row, &mut regs[..pipeline.registers], state, 0)
+		run_in_place_caught(program, pipeline, row, &mut regs[..pipeline.registers], state)
 	} else {
 		let mut stack;
 		let mut spilled;
@@ -4601,7 +6019,64 @@ fn run_in_place<'r>(
 			spilled = (0..pipeline.registers).map(|_| Scalar::None).collect::<Vec<_>>();
 			&mut spilled[..]
 		};
-		interp::run_row(program, pipeline, row, regs, state, 0)
+		run_in_place_caught(program, pipeline, row, regs, state)
+	}
+}
+
+/// Run `pipeline`'s in-place body over `row` in `regs`, an error the innermost
+/// [`Instr::TryNone`] region the body opened reads as `NONE` setting its
+/// register to `NONE` and resuming the body where the region continues, as the
+/// host's run of a body does. An in-place body runs no statement, block or
+/// `fn::` call, so every region it opens catches. An error no region catches
+/// leaves the body's regions closed.
+fn run_in_place_caught<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	row: &'r dyn RowReader,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+) -> anyhow::Result<Step> {
+	let base = state.tries.len();
+	let mut pc = 0;
+	loop {
+		match interp::run_row(program, pipeline, row, regs, state, pc) {
+			Ok(step) => {
+				state.tries.truncate(base);
+				return Ok(step);
+			}
+			Err(error) => match state.tries.last().copied() {
+				Some(Region::Try {
+					catch,
+					dst,
+					..
+				}) if state.tries.len() > base
+					&& error
+						.downcast_ref::<crate::expr::Error>()
+						.is_some_and(crate::expr::Error::is_ignorable) =>
+				{
+					state.tries.pop();
+					if let Some(dst) = dst {
+						regs[dst as usize] = Scalar::None;
+					}
+					pc = catch;
+				}
+				Some(
+					Region::Try {
+						..
+					}
+					| Region::Method {
+						..
+					}
+					| Region::Permission {
+						..
+					},
+				)
+				| None => {
+					state.tries.truncate(base);
+					return Err(error);
+				}
+			},
+		}
 	}
 }
 
@@ -4826,8 +6301,21 @@ pub(super) struct Unfinished<'r> {
 pub(super) fn run_unit_inline<'r>(
 	program: &Program,
 	pipeline: &Pipeline,
+	row: Cow<'r, Value>,
+	state: &mut State,
+) -> Result<Step, Unfinished<'r>> {
+	run_unit_inline_in(program, pipeline, row, state, None)
+}
+
+/// [`run_unit_inline`], servicing a pure synchronous builtin call and its
+/// capability check in place when `ctx` is supplied and no `TRY` region is
+/// open across the call.
+pub(super) fn run_unit_inline_in<'r>(
+	program: &Program,
+	pipeline: &Pipeline,
 	mut row: Cow<'r, Value>,
 	state: &mut State,
+	ctx: Option<&ExecutionContext>,
 ) -> Result<Step, Unfinished<'r>> {
 	/// The registers of a body small enough to run in place, in two sizes,
 	/// so that the most common bodies, the smallest, set up the fewest.
@@ -4840,7 +6328,7 @@ pub(super) fn run_unit_inline<'r>(
 	// A row the pipeline enforces the table's permissions, computed fields
 	// and field permissions on is enforced by the host before the body runs
 	// ([`run_cow_row_from`]), so the body is run whole there.
-	if pipeline.enforce.is_some() {
+	if pipeline.enforce.is_some() || pipeline.for_update {
 		return Err(Unfinished {
 			row,
 			resume: None,
@@ -4864,18 +6352,98 @@ pub(super) fn run_unit_inline<'r>(
 		let step = {
 			let reader = ValueRow(&row);
 			let registers = pipeline.registers;
-			if registers <= FEW {
-				let mut regs = [const { Scalar::None }; FEW];
-				interp::run_row(program, pipeline, &reader, &mut regs[..registers], state, start)
+			let mut few;
+			let mut many;
+			let regs: &mut [Scalar<'_>] = if registers <= FEW {
+				few = [const { Scalar::None }; FEW];
+				&mut few[..registers]
 			} else if registers <= MANY {
-				let mut regs = [const { Scalar::None }; MANY];
-				interp::run_row(program, pipeline, &reader, &mut regs[..registers], state, start)
+				many = [const { Scalar::None }; MANY];
+				&mut many[..registers]
 			} else {
 				return Err(Unfinished {
 					row,
 					resume: resumable.then_some(0),
 					yielded: false,
 				});
+			};
+			let mut pc = start;
+			loop {
+				let step = interp::run_row(program, pipeline, &reader, regs, state, pc);
+				if let Some(ctx) = ctx
+					&& state.tries.len() == tries
+				{
+					if let Ok(Step::CallAllowed {
+						call,
+						frame: None,
+						resume,
+					}) = &step
+					{
+						if EvalContext::from_exec_ctx(ctx)
+							.check_allowed_function(&program.calls[*call as usize].name)
+							.is_ok()
+						{
+							if super::fuel::charge(1) {
+								break Ok(Step::Yield {
+									resume: *resume,
+								});
+							}
+							pc = *resume;
+							continue;
+						}
+					} else if let Ok(Step::Call {
+						at,
+					}) = &step
+					{
+						let at = *at;
+						if let Instr::Call {
+							call,
+							args,
+							dst,
+							frame: None,
+							elem: None,
+						} = &pipeline.code[at]
+						{
+							let spec = &program.calls[*call as usize];
+							let registry = ctx.function_registry();
+							if registry.get_projection(&spec.name).is_none()
+								&& let Some(func) = registry.get(&spec.name)
+								&& func.is_pure() && !func.is_async()
+								&& func.metered().is_none()
+								&& refuse_mutating_builtin(func.name(), func.effects(), ctx).is_ok()
+								&& let Ok(call_args) = args
+									.iter()
+									.map(|arg| interp::read_operand(regs, &reader, program, *arg))
+									.collect::<anyhow::Result<Vec<_>>>()
+							{
+								let cost = call_args
+									.iter()
+									.map(super::fuel::weight)
+									.fold(0, u32::saturating_add);
+								if cost > 0 && cost >= super::fuel::left() {
+									break Ok(Step::Yield {
+										resume: at,
+									});
+								}
+								if cost > 0 {
+									super::fuel::charge(cost);
+								}
+								if let Ok(value) = func.invoke(call_args) {
+									super::fuel::charge(super::fuel::weight(&value));
+									regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+									if super::fuel::charge(1) {
+										break Ok(Step::Yield {
+											resume: at + 1,
+										});
+									}
+									pc = at + 1;
+									continue;
+								}
+							}
+						}
+					}
+				}
+				break step;
 			}
 		};
 		match step {
@@ -4930,27 +6498,33 @@ fn land(state: &mut State, row: &mut Cow<'_, Value>) {
 	}
 }
 
-pub(super) async fn run_value_row(
-	program: &Program,
-	pipeline: &Pipeline,
+/// [`run_cow_row`] over a row the body owns.
+///
+/// This and [`run_cow_row`] are plain functions returning the future of
+/// [`run_cow_row_from`], not `async fn`s of their own: an `async fn` that only
+/// awaits another holds that future in a state machine of its own, so each
+/// call would copy the body's whole future once more on its way in.
+pub(super) fn run_value_row<'a>(
+	program: &'a Program,
+	pipeline: &'a Pipeline,
 	row: Value,
-	state: &mut State,
-	ctx: &ExecutionContext,
-) -> FlowResult<Ended> {
-	run_cow_row(program, pipeline, Cow::Owned(row), state, ctx).await
+	state: &'a mut State,
+	ctx: &'a ExecutionContext,
+) -> impl std::future::Future<Output = FlowResult<Ended>> + 'a {
+	run_cow_row(program, pipeline, Cow::Owned(row), state, ctx)
 }
 
 /// [`run_value_row`] over `row`, which is copied only where the body changes
 /// it or hands it on: a host pipeline evaluated over a row it only reads runs
 /// over the row where it is.
-pub(super) async fn run_cow_row(
-	program: &Program,
-	pipeline: &Pipeline,
-	row: Cow<'_, Value>,
-	state: &mut State,
-	ctx: &ExecutionContext,
-) -> FlowResult<Ended> {
-	run_cow_row_from(program, pipeline, row, state, ctx, 0).await
+pub(super) fn run_cow_row<'a>(
+	program: &'a Program,
+	pipeline: &'a Pipeline,
+	row: Cow<'a, Value>,
+	state: &'a mut State,
+	ctx: &'a ExecutionContext,
+) -> impl std::future::Future<Output = FlowResult<Ended>> + 'a {
+	run_cow_row_from(program, pipeline, row, state, ctx, 0)
 }
 
 /// [`run_cow_row`] from instruction `start` of the body, with fresh
@@ -4965,6 +6539,60 @@ pub(super) async fn run_cow_row_from(
 	start: usize,
 ) -> FlowResult<Ended> {
 	let mut row = row;
+	let lock_spec = ctx.options().and_then(|o| o.row_lock.as_deref());
+	let lock_target =
+		(pipeline.for_update && start == 0).then(|| record_id(&row)).flatten().and_then(|rid| {
+			let mode = lock_spec
+				.map_or(Some(RowLockMode::Exclusive), |s| s.mode_for(rid.table.as_str()))?;
+			Some((rid, mode))
+		});
+	let lock_mode = lock_target.as_ref().map_or(RowLockMode::Exclusive, |(_, mode)| *mode);
+	let lock_rid = lock_target.map(|(rid, _)| rid);
+	let lock_wait = lock_spec.map_or(RowLockWait::Wait(None), |s| s.wait);
+
+	// A caller that may not lock a record of the table is refused before any lock is taken; one
+	// whose table `PERMISSIONS` gate the lock record by record is judged against the record as
+	// stored, where the lock is taken.
+	let lock_authority = match &lock_rid {
+		Some(rid) => Some(crate::exec::operators::fetch::lock_authority(ctx, &rid.table).await?),
+		None => None,
+	};
+	let judged_row = match &lock_authority {
+		Some(crate::exec::operators::fetch::LockAuthority::Judge(_)) => {
+			Some(row.clone().into_owned())
+		}
+		Some(crate::exec::operators::fetch::LockAuthority::Granted) | None => None,
+	};
+
+	// Under `SKIP LOCKED`, probe the pessimistic row lock BEFORE running `WHERE` / `LIMIT` so a
+	// locked row is skipped without consuming a `LIMIT` slot. A row the permission or `WHERE`
+	// then rejects is given back the lock the transaction held on it before the probe: none, or
+	// the `Shared` lock the probe raised.
+	let mut pre_locked: Option<(Vec<u8>, RowLockChange)> = None;
+	if matches!(lock_wait, RowLockWait::SkipLocked)
+		&& let Some(rid) = &lock_rid
+	{
+		if let (Some(authority), Some(stored)) = (&lock_authority, &judged_row) {
+			authority.admit(ctx, rid, stored).await?;
+		}
+		let encoded = encoded_record_key(ctx, rid)?;
+		let db_ctx = ctx.database().context("FOR UPDATE requires a database context")?;
+		match db_ctx
+			.txn()
+			.acquire_row_lock(encoded.clone(), lock_mode, RowLockWait::SkipLocked)
+			.await
+			.map_err(ControlFlow::Err)?
+		{
+			RowLockOutcome::Skipped => return Ok(Ended::Next),
+			RowLockOutcome::Acquired {
+				change,
+				..
+			} => {
+				pre_locked = change.map(|change| (encoded, change));
+			}
+		}
+	}
+
 	// A source whose rows no node of the plan enforces the table's
 	// permission, computed fields and field permissions on is put through
 	// them first, as the table's scan does: a row the permission refuses is
@@ -4974,6 +6602,7 @@ pub(super) async fn run_cow_row_from(
 	{
 		let mut enforced = row.into_owned();
 		if !enforce_row(enforce, &mut enforced, state, ctx).await? {
+			restore_row_lock(ctx, pre_locked.take());
 			// A row the permission refuses never enters the body, which spends
 			// the unit of a row that does.
 			super::fuel::tick(ctx, 1).await?;
@@ -4981,10 +6610,233 @@ pub(super) async fn run_cow_row_from(
 		}
 		row = Cow::Owned(enforced);
 	}
+	let prev_survived = if pipeline.for_update && start == 0 {
+		std::mem::replace(&mut state.row_survived, false)
+	} else {
+		false
+	};
+	let out_len = state.output.len();
 	let base = state.tries.len();
-	let stepped = run_body(program, pipeline, row, state, ctx, base, start).await;
+	let stepped = out_of_line(|| run_body(program, pipeline, row, state, ctx, base, start)).await;
 	state.tries.truncate(base);
+	if pipeline.for_update && start == 0 {
+		let survived = std::mem::replace(&mut state.row_survived, prev_survived);
+		if stepped.is_ok()
+			&& survived
+			&& let Some(rid) = lock_rid
+		{
+			if matches!(lock_wait, RowLockWait::SkipLocked) {
+				if locks_read(ctx, lock_mode)? {
+					register_commit_conflict_key(ctx, &rid).await?;
+				}
+			} else {
+				if let (Some(authority), Some(stored)) = (&lock_authority, &judged_row) {
+					authority.admit(ctx, &rid, stored).await?;
+				}
+				let (encoded, waited, change) =
+					lock_record_for_update(ctx, &rid, lock_mode, lock_wait).await?;
+				// When a blocking lock waited on a concurrent transaction under `READ COMMITTED`,
+				// re-fetch the newly committed row image and re-evaluate the pipeline so the
+				// emitted row reflects the committed update (PostgreSQL EvalPlanQual semantics).
+				if waited && state.row_frame.is_none() && state.output.len() > out_len {
+					state.output.truncate(out_len);
+					let fresh = if locks_read(ctx, lock_mode)? {
+						crate::exec::operators::fetch::fetch_raw_record_for_update(ctx, &rid)
+							.await?
+					} else {
+						crate::exec::operators::fetch::fetch_raw_record(ctx, &rid, None).await?
+					};
+					let mut re_survived = false;
+					if let Some(mut fresh_row) = fresh {
+						let permitted = if let Some(enforce) = &pipeline.enforce {
+							enforce_row(enforce, &mut fresh_row, state, ctx).await?
+						} else {
+							true
+						};
+						if permitted {
+							let prev2 = std::mem::replace(&mut state.row_survived, false);
+							let base2 = state.tries.len();
+							let re_stepped = out_of_line(|| {
+								run_body(
+									program,
+									pipeline,
+									Cow::Owned(fresh_row),
+									state,
+									ctx,
+									base2,
+									start,
+								)
+							})
+							.await;
+							state.tries.truncate(base2);
+							re_survived = std::mem::replace(&mut state.row_survived, prev2);
+							re_stepped?;
+						}
+					}
+					// A lock this read took new on a row the committed image no longer qualifies
+					// is released. A lock the transaction already held stays at the strength this
+					// read raised it to, as the row met the statement's conditions as of its
+					// snapshot.
+					if !re_survived && change == Some(RowLockChange::New) {
+						restore_row_lock(ctx, Some((encoded, RowLockChange::New)));
+					}
+				}
+			}
+		} else {
+			restore_row_lock(ctx, pre_locked.take());
+		}
+	}
 	stepped
+}
+
+/// Give back the lock a locking read took or raised on a row it does not return
+/// ([`crate::kvs::Transaction::restore_row_lock`]): `taken` is the row's encoded key and what the
+/// acquisition changed, or `None` when it changed nothing.
+fn restore_row_lock(ctx: &ExecutionContext, taken: Option<(Vec<u8>, RowLockChange)>) {
+	if let Some((key, change)) = taken
+		&& let Ok(db_ctx) = ctx.database()
+	{
+		db_ctx.txn().restore_row_lock(&key, change);
+	}
+}
+
+/// Acquire the active pessimistic row lock (if applicable) and fetch `rid` for a `Source::Record`
+/// locked read (`FOR UPDATE` / `FOR SHARE` / `NOWAIT` / `SKIP LOCKED`).
+///
+/// A caller that may not lock the record is refused
+/// ([`crate::exec::operators::fetch::lock_authority`]): before the lock is taken where it may lock
+/// no record of the table, and with the lock given back ([`restore_row_lock`]) where the table's
+/// `UPDATE` guard refuses the record as read.
+///
+/// Returns `Ok(Some((row, taken)))` when the lock was acquired and the record exists, where
+/// `taken` is the record's encoded key and what the acquisition changed in the transaction's lock
+/// on it, for [`restore_row_lock`] when the row is not returned; or `Ok(None)` when the row was
+/// skipped (`SKIP LOCKED`) or does not exist, the lock then held as it was before.
+async fn fetch_for_update_record(
+	ctx: &ExecutionContext,
+	rid: &crate::val::RecordId,
+	version: Option<u64>,
+) -> FlowResult<Option<(Value, Option<(Vec<u8>, RowLockChange)>)>> {
+	let lock_spec = ctx.options().and_then(|o| o.row_lock.as_deref());
+	let table_mode =
+		lock_spec.map_or(Some(RowLockMode::Exclusive), |s| s.mode_for(rid.table.as_str()));
+	let applies = table_mode.is_some();
+	let lock_mode = table_mode.unwrap_or(RowLockMode::Exclusive);
+	let lock_wait = lock_spec.map_or(RowLockWait::Wait(None), |s| s.wait);
+	let authority = if applies {
+		Some(crate::exec::operators::fetch::lock_authority(ctx, &rid.table).await?)
+	} else {
+		None
+	};
+	let mut taken: Option<(Vec<u8>, RowLockChange)> = None;
+	if applies && let Ok(db_ctx) = ctx.database() {
+		let encoded = encoded_record_key(ctx, rid)?;
+		let txn = db_ctx.txn();
+		match ctx
+			.row_lock_wait(txn.acquire_row_lock(encoded.clone(), lock_mode, lock_wait))
+			.await
+			.map_err(ControlFlow::Err)?
+		{
+			RowLockOutcome::Skipped => return Ok(None),
+			RowLockOutcome::Acquired {
+				waited,
+				change,
+			} => {
+				taken = change.map(|change| (encoded, change));
+				if waited {
+					let _ = db_ctx.txn().refresh_read_snapshot().await;
+				}
+			}
+		}
+	}
+	let row = if applies && locks_read(ctx, lock_mode)? {
+		crate::exec::operators::fetch::fetch_raw_record_for_update(ctx, rid).await?
+	} else {
+		fetch_raw_record(ctx, rid, version).await?
+	};
+	let Some(row) = row else {
+		restore_row_lock(ctx, taken);
+		return Ok(None);
+	};
+	if let Some(authority) = &authority
+		&& let Err(refused) = authority.admit(ctx, rid, &row).await
+	{
+		restore_row_lock(ctx, taken);
+		return Err(refused);
+	}
+	Ok(Some((row, taken)))
+}
+
+fn encoded_record_key(ctx: &ExecutionContext, rid: &crate::val::RecordId) -> FlowResult<Vec<u8>> {
+	use crate::key::KVKey;
+
+	let db_ctx = ctx.database().context("FOR UPDATE requires a database context")?;
+	let key = crate::key::schema::RecordKey {
+		ns: db_ctx.ns_ctx.ns.namespace_id,
+		db: db_ctx.db.database_id,
+		tb: Cow::Borrowed(&rid.table),
+		id: Cow::Borrowed(&rid.key),
+	};
+	Ok(key.encode_key().map_err(ControlFlow::Err)?.to_vec())
+}
+
+async fn register_commit_conflict_key(
+	ctx: &ExecutionContext,
+	rid: &crate::val::RecordId,
+) -> FlowResult<()> {
+	let db_ctx = ctx.database().context("FOR UPDATE requires a database context")?;
+	let key = crate::key::schema::RecordKey {
+		ns: db_ctx.ns_ctx.ns.namespace_id,
+		db: db_ctx.db.database_id,
+		tb: Cow::Borrowed(&rid.table),
+		id: Cow::Borrowed(&rid.key),
+	};
+	db_ctx.txn().getu_key_raw(&key).await.map(drop).map_err(ControlFlow::Err)
+}
+
+/// Acquire a pessimistic row lock on `rid` and register `rid`'s storage key for commit-time
+/// conflict detection in the enclosing transaction where the lock's mode reads it locked
+/// ([`locks_read`]).
+///
+/// The caller has established that it may lock the record
+/// ([`crate::exec::operators::fetch::lock_authority`]).
+///
+/// Returns `(encoded_key, waited, change)`, `change` being what the acquisition changed in the
+/// transaction's lock on the record ([`RowLockOutcome::Acquired`]).
+async fn lock_record_for_update(
+	ctx: &ExecutionContext,
+	rid: &crate::val::RecordId,
+	mode: RowLockMode,
+	wait: RowLockWait,
+) -> FlowResult<(Vec<u8>, bool, Option<RowLockChange>)> {
+	let encoded = encoded_record_key(ctx, rid)?;
+	let db_ctx = ctx.database().context("FOR UPDATE requires a database context")?;
+	let txn = db_ctx.txn();
+	let outcome = ctx
+		.row_lock_wait(txn.acquire_row_lock(encoded.clone(), mode, wait))
+		.await
+		.map_err(ControlFlow::Err)?;
+	let (waited, change) = match outcome {
+		RowLockOutcome::Acquired {
+			waited,
+			change,
+		} => (waited, change),
+		RowLockOutcome::Skipped => (false, None),
+	};
+	if waited {
+		let _ = db_ctx.txn().refresh_read_snapshot().await;
+	}
+	if locks_read(ctx, mode)? {
+		register_commit_conflict_key(ctx, rid).await?;
+	}
+	Ok((encoded, waited, change))
+}
+
+/// Whether a locking read in `mode` registers its row for commit-time conflict detection
+/// ([`crate::exec::operators::fetch::locked_read_registers`]).
+fn locks_read(ctx: &ExecutionContext, mode: RowLockMode) -> FlowResult<bool> {
+	let db_ctx = ctx.database().context("FOR UPDATE requires a database context")?;
+	Ok(crate::exec::operators::fetch::locked_read_registers(&db_ctx.txn(), mode))
 }
 
 /// Put `row` through the enforcement `enforce` names, in place, and answer
@@ -5112,17 +6964,16 @@ async fn run_body(
 					&value_row
 				}
 			};
+			// The register file is held across the body's awaits, so it is part of the future
+			// every row builds and moves: only a small file is held inline, and a larger one is
+			// allocated for the row.
 			let mut small;
-			let mut stack;
 			let mut spilled;
 			let regs: &mut [Scalar<'_>] = if pipeline.registers <= SMALL_REGISTERS {
-				small = std::array::from_fn::<Scalar<'_>, SMALL_REGISTERS, _>(|_| Scalar::None);
+				small = [const { Scalar::None }; SMALL_REGISTERS];
 				&mut small[..pipeline.registers]
-			} else if pipeline.registers <= STACK_REGISTERS {
-				stack = std::array::from_fn::<Scalar<'_>, STACK_REGISTERS, _>(|_| Scalar::None);
-				&mut stack[..pipeline.registers]
 			} else {
-				spilled = (0..pipeline.registers).map(|_| Scalar::None).collect::<Vec<_>>();
+				spilled = vec![Scalar::None; pipeline.registers];
 				&mut spilled[..]
 			};
 			let mut pc = start;
@@ -5144,8 +6995,10 @@ async fn run_body(
 						}
 						// A region the body opens records the count as it stands now.
 						state.nested_mark = ctx.nested_runs();
-						let step = interp::run_row(program, pipeline, reader, regs, state, pc)
-							.map_err(ControlFlow::Err)?;
+						settle_param_scope(state, ctx);
+						let step = interp::run_row(program, pipeline, reader, regs, state, pc);
+						state.params_scoped = false;
+						let step = step.map_err(ControlFlow::Err)?;
 						if runs_nested_statement(program, pipeline, &step) {
 							ctx.note_nested_run();
 						}
@@ -5156,85 +7009,84 @@ async fn run_body(
 								out_of_line(|| super::fuel::yield_point(ctx)).await?;
 								pc = resume;
 							}
-							Step::KnnQuery {
-								at,
-							} => {
-								let Instr::KnnRank {
-									rank,
-									..
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a KNN query step at a KNN ranking instruction")
-								};
-								let super::program::KnnVector::Query(sort) = rank.vector else {
-									unreachable!("a KNN query step for a literal query vector")
-								};
-								out_of_line(|| evaluate_knn_query_of(program, sort, state, ctx))
-									.await?;
-								pc = at;
+							// The steps a body reaches through a feature of its own are served out
+							// of line, in one function: a query compiles the handlers of the
+							// steps it takes.
+							step @ (Step::KnnQuery {
+								..
 							}
-							Step::Measure {
-								at,
-							} => {
-								let Instr::Measure {
-									measure,
-									field,
-									dst,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a measure step at a measure instruction")
-								};
-								let settled = state
-									.measures
-									.get(measure.call as usize)
-									.is_some_and(Option::is_some);
-								if !settled {
-									out_of_line(|| settle_measure(program, measure, state, ctx))
-										.await;
-									pc = at;
-								} else {
-									// The host answers the row as the call's own instructions
-									// do: the capability check, the query read with the row in
-									// scope, then the registry's builtin over the query and the
-									// row's field.
-									let spec = &program.calls[measure.call as usize];
-									frame_eval(program, state, ctx, None)
-										.check_allowed_function(&spec.name)
-										.map_err(ControlFlow::Err)?;
-									let eval_ctx = frame_eval(program, state, ctx, None);
-									let eval_ctx = row_eval(state, eval_ctx, &row);
-									let query = match measure.query {
-										super::measure::MeasureQuery::Const(index) => {
-											program.consts[index as usize].clone()
-										}
-										super::measure::MeasureQuery::Param(param) => {
-											let param = &program.params[param as usize];
-											match super::function::frame_param(param, &eval_ctx)? {
-												Some(value) => value,
-												None => {
-													out_of_line(|| {
-														super::function::stored_param(
-															program, param, &eval_ctx,
-														)
-													})
-													.await?
-												}
-											}
-										}
-									};
-									let value = interp::read_operand(
-										regs,
-										reader,
-										program,
-										super::program::Operand::Field(*field),
-									)
-									.map_err(ControlFlow::Err)?;
-									let args = measure.args(value, query);
-									let measured =
-										out_of_line(|| call_builtin(spec, args, eval_ctx)).await?;
-									regs[*dst as usize] = Scalar::Value(Held::Owned(measured));
-									pc = at + 1;
-								}
+							| Step::Measure {
+								..
+							}
+							| Step::Each {
+								..
+							}
+							| Step::FetchRow {
+								..
+							}
+							| Step::Fetch {
+								..
+							}
+							| Step::IndexFn {
+								..
+							}
+							| Step::Matches {
+								..
+							}
+							| Step::Function {
+								..
+							}
+							| Step::Subquery {
+								..
+							}
+							| Step::Closure {
+								..
+							}
+							| Step::NeedUnit {
+								..
+							}
+							| Step::Lookup {
+								..
+							}
+							| Step::Recurse {
+								..
+							}
+							| Step::Omit {
+								..
+							}
+							| Step::Destructure {
+								..
+							}
+							| Step::JudgeCopy {
+								..
+							}
+							| Step::Block {
+								..
+							}
+							| Step::Store {
+								..
+							}
+							| Step::WriteProjection {
+								..
+							}
+							| Step::External {
+								..
+							}
+							| Step::Degree {
+								..
+							}) => {
+								pc = serve_step(
+									&step,
+									program,
+									pipeline,
+									reader,
+									&row,
+									regs,
+									state,
+									ctx,
+									&mut relinked,
+								)
+								.await?;
 							}
 							Step::Param {
 								param,
@@ -5242,1739 +7094,66 @@ async fn run_body(
 								frame,
 								resume,
 							} => {
-								let eval_ctx = frame_eval(program, state, ctx, frame);
-								let eval_ctx = row_eval(state, eval_ctx, &row);
-								let spec = &program.params[param as usize];
-								// A bound value is held, not copied: the row is
-								// borrowed, as the registers already borrow it,
-								// `NONE` is borrowed from the constant, and a
-								// parameter of the context's chain shares the
-								// allocation the context holds it in, so a path
-								// into any of them reads it in place. Any other
-								// binding the frame holds is copied.
-								use super::function::FrameBinding;
-								let held = match super::function::frame_binding(spec, &eval_ctx)? {
-									Some(FrameBinding::Borrowed(value))
-										if std::ptr::eq(value, &*row) =>
-									{
-										Held::Borrowed(&row)
-									}
-									Some(FrameBinding::Borrowed(Value::None)) => {
-										Held::Borrowed(&Value::NONE)
-									}
-									Some(FrameBinding::Borrowed(value)) => {
-										Held::Owned(value.clone())
-									}
-									Some(FrameBinding::Shared(value)) => {
-										Held::Shared(Arc::clone(value))
-									}
-									None => Held::Owned(
-										out_of_line(|| {
-											super::function::stored_param(program, spec, &eval_ctx)
-										})
-										.await?,
-									),
-								};
-								regs[dst as usize] = Scalar::Value(held);
-								pc = resume;
+								pc = out_of_line(|| {
+									host_param(
+										program, &row, regs, state, ctx, param, dst, frame, resume,
+									)
+								})
+								.await?;
 							}
 							Step::Access {
 								at,
 							} => {
-								let Instr::Access {
-									src,
-									field,
-									dst,
-									frame,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("an access step at an access instruction")
-								};
-								// The base is read in place, never copied to read it.
-								let base = interp::operand_value(regs, reader, program, *src)
-									.map_err(ControlFlow::Err)?;
-								let eval_ctx = frame_eval(program, state, ctx, *frame);
-								let mut eval_ctx = row_eval(state, eval_ctx, &row);
-								if pipeline.deref_windows {
-									eval_ctx.link_windows = Some(&state.link_pool);
-								}
-								// Every access of a pipeline whose plan reads dereferences ahead
-								// is offered the window, not only those of the keyed fields. The
-								// window is keyed by record id and holds bytes that no principal's
-								// permissions have touched, so an access of another field, or of a
-								// record the window does not hold, reads for itself or takes bytes
-								// it would have read, and judges them in its own frame.
-								eval_ctx.link_ahead = state.link_ahead.as_ref().filter(|_| {
-									pipeline
-										.rows_ahead
-										.as_ref()
-										.is_some_and(|spec| spec.fetch.is_none())
-								});
-								let value = out_of_line(|| {
-									crate::exec::vm::access::field::evaluate_field(
-										&base,
-										program.fields[*field as usize].as_str(),
-										eval_ctx,
+								pc = out_of_line(|| {
+									host_access(
+										program, pipeline, reader, &row, regs, state, ctx, at,
 									)
 								})
 								.await?;
-								regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-								pc = at + 1;
-							}
-							Step::Each {
-								at,
-							} => {
-								let Instr::Each {
-									src,
-									dst,
-									frame,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("an each step at an each instruction")
-								};
-								// The base is read in place, never copied to read it.
-								let base = interp::operand_value(regs, reader, program, *src)
-									.map_err(ControlFlow::Err)?;
-								let eval_ctx = frame_eval(program, state, ctx, *frame);
-								let mut eval_ctx = row_eval(state, eval_ctx, &row);
-								if pipeline.deref_windows {
-									eval_ctx.link_windows = Some(&state.link_pool);
-								}
-								let value = out_of_line(|| {
-									crate::exec::vm::access::array_ops::evaluate_all(
-										&base, eval_ctx,
-									)
-								})
-								.await?;
-								regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-								pc = at + 1;
-							}
-							Step::FetchRow {
-								at,
-							} => {
-								let Instr::FetchRow {
-									dst,
-									none,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a row fetch step at a row fetch instruction")
-								};
-								let Value::RecordId(rid) = &*row else {
-									unreachable!("a row fetch step over a row that is a record id")
-								};
-								let frame = frame_ctx(state, ctx, None);
-								let fetched = out_of_line(|| {
-									crate::exec::operators::fetch::fetch_record(frame, rid)
-								})
-								.await?;
-								if matches!(fetched, Value::None) {
-									pc = *none as usize;
-								} else {
-									regs[*dst as usize] = Scalar::Value(Held::Owned(fetched));
-									pc = at + 1;
-								}
-							}
-							Step::Fetch {
-								at,
-							} => {
-								let Instr::Fetch {
-									fetch,
-									src,
-									dst,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a fetch step at a fetch instruction")
-								};
-								let value = if *src == super::program::ROW {
-									Value::clone(&row)
-								} else {
-									std::mem::replace(&mut regs[*src as usize], Scalar::None)
-										.into_value()
-								};
-								let index = ProgramIndex {
-									program,
-								};
-								let plan = &program.fetches[*fetch as usize];
-								let links = crate::exec::operators::fetch::FetchLinks {
-									pool: plan.windows.then_some(&state.link_pool),
-									// Only the `FETCH` the plan read ahead for takes the links of
-									// the batch.
-									ahead: state.link_ahead.as_ref().filter(|_| {
-										pipeline
-											.rows_ahead
-											.as_ref()
-											.is_some_and(|spec| spec.fetch == Some(*fetch))
-									}),
-								};
-								let fetched = out_of_line(|| {
-									crate::exec::operators::fetch::fetch_fields_with(
-										ctx,
-										value,
-										&plan.paths,
-										&index,
-										links,
-									)
-								})
-								.await?;
-								regs[*dst as usize] = Scalar::Value(Held::Owned(fetched));
-								pc = at + 1;
 							}
 							Step::CallAllowed {
 								call,
 								frame,
 								resume,
 							} => {
-								frame_eval(program, state, ctx, frame)
-									.check_allowed_function(&program.calls[call as usize].name)
-									.map_err(ControlFlow::Err)?;
-								pc = resume;
+								pc = host_call_allowed(program, state, ctx, call, frame, resume)?;
 							}
 							Step::FieldTypes {
 								at,
 							} => {
-								let Instr::CoerceField {
-									reg,
-									kind,
-									field,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a field-types step at a field coercion")
-								};
-								let value =
-									std::mem::replace(&mut regs[*reg as usize], Scalar::None)
-										.into_value();
-								let judged = super::schema_host::check_types_held(
-									ctx,
-									&program.kinds[*kind as usize],
-									value,
-								)
-								.await;
-								match judged {
-									Ok(value) => {
-										regs[*reg as usize] = Scalar::Value(Held::Owned(value));
-									}
-									Err(error) => {
-										return Err(ControlFlow::Err(
-											interp::field_coerce(program, reader, *field, error)
-												.map_err(ControlFlow::Err)?,
-										));
-									}
-								}
-								pc = at + 1;
+								pc = out_of_line(|| {
+									host_field_types(program, pipeline, reader, regs, ctx, at)
+								})
+								.await?;
 							}
 							Step::Call {
 								at,
 							} => {
-								let Instr::Call {
-									call,
-									args,
-									dst,
-									frame,
-									elem,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a call step at a call instruction")
-								};
-								let args = args
-									.iter()
-									.map(|arg| interp::read_operand(regs, reader, program, *arg))
-									.collect::<anyhow::Result<Vec<_>>>()
-									.map_err(ControlFlow::Err)?;
-								let element = elem.map(|elem| regs[elem as usize].to_value());
-								let eval_ctx = frame_eval(program, state, ctx, *frame);
-								let eval_ctx = row_eval(state, eval_ctx, &row);
-								let eval_ctx = match &element {
-									Some(element) => eval_ctx.with_element(element),
-									None => eval_ctx,
-								};
-								let spec = &program.calls[*call as usize];
-								let value =
-									out_of_line(|| call_builtin(spec, args, eval_ctx)).await?;
-								regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-								pc = at + 1;
-							}
-							Step::IndexFn {
-								at,
-							} => {
-								let Instr::CallIndexFn {
-									call,
-									args,
-									dst,
-									frame,
-								} = &pipeline.code[at]
-								else {
-									unreachable!(
-										"an index-function step at an index-function instruction"
-									)
-								};
-								if let Some(value) = knn_read(
-									program,
-									state,
-									ctx,
-									*frame,
-									&row,
-									&program.calls[*call as usize],
-								)
-								.await
-								{
-									regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-									pc = at + 1;
-								} else {
-									let mut args = args
-										.iter()
-										.map(|arg| {
-											interp::read_operand(regs, reader, program, *arg)
-										})
-										.collect::<anyhow::Result<Vec<_>>>()
-										.map_err(ControlFlow::Err)?;
-									let spec = &program.calls[*call as usize];
-									let queries = interp::runtime_queries(spec, &mut args)
-										.map_err(ControlFlow::Err)?;
-									let run = state
-										.index_run_for(
-											*call,
-											spec,
-											ctx.function_registry(),
-											queries.as_deref(),
-										)
-										.map_err(ControlFlow::Err)?;
-									let eval_ctx = frame_eval(program, state, ctx, *frame);
-									let eval_ctx = row_eval(state, eval_ctx, &row);
-									let value = out_of_line(|| async {
-										run.function
-											.invoke_async(&eval_ctx, &run.context, args)
-											.await
-											.map_err(ControlFlow::Err)
-									})
-									.await?;
-									regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-									pc = at + 1;
-								}
-							}
-							Step::Matches {
-								at,
-							} => {
-								let Instr::Matches {
-									matches,
-									query,
-									left,
-									dst,
-									frame,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a matches step at a matches instruction")
-								};
-								let query = match query {
-									Some(query) => Some(
-										interp::read_operand(regs, reader, program, *query)
-											.map_err(ControlFlow::Err)?,
-									),
-									None => None,
-								};
-								let left = match left {
-									Some(left) => Some(
-										interp::read_operand(regs, reader, program, *left)
-											.map_err(ControlFlow::Err)?,
-									),
-									None => None,
-								};
-								let spec = &program.matches[*matches as usize];
-								let eval = state.matches_eval(*matches, spec);
-								let eval_ctx = frame_eval(program, state, ctx, *frame);
-								let eval_ctx = row_eval(state, eval_ctx, &row);
-								let value = out_of_line(|| {
-									eval.evaluate(
-										&eval_ctx,
-										|| async {
-											match (spec.left, left) {
-												(Some(code), _) => {
-													host_scalar(
-														program,
-														&super::program::HostScalar::Code(code),
-														ctx,
-														Some(&*row),
-													)
-													.await
-												}
-												(None, Some(value)) => Ok(value),
-												(None, None) => {
-													Err(ControlFlow::Err(anyhow::anyhow!(
-														"a MATCHES read an operand it was lowered without"
-													)))
-												}
-											}
-										},
-										|| async {
-											query.ok_or_else(|| {
-												ControlFlow::Err(anyhow::anyhow!(
-													"a MATCHES read a query it was lowered without"
-												))
-											})
-										},
-									)
+								pc = out_of_line(|| {
+									host_call(program, pipeline, reader, &row, regs, state, ctx, at)
 								})
 								.await?;
-								regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-								pc = at + 1;
 							}
 							Step::Method {
 								at,
 							} => {
-								let (method_index, recv, args, dst, frame, closure) =
-									if let Instr::Method {
-										method,
-										recv,
-										args,
-										dst,
-										frame,
-									} = &pipeline.code[at]
-									{
-										(method, recv, args, dst, frame, false)
-									} else if let Instr::MethodClosure {
-										method,
-										recv,
-										args,
-										dst,
-										frame,
-									} = &pipeline.code[at]
-									{
-										(method, recv, args, dst, frame, true)
-									} else {
-										unreachable!("a method step at a method instruction")
-									};
-								let recv = interp::read_operand(regs, reader, program, *recv)
-									.map_err(ControlFlow::Err)?;
-								let args = args
-									.iter()
-									.map(|arg| interp::read_operand(regs, reader, program, *arg))
-									.collect::<anyhow::Result<Vec<_>>>()
-									.map_err(ControlFlow::Err)?;
-								let method = &program.methods[*method_index as usize];
-								let descriptor = state.method_descriptor(
-									*method_index,
-									method,
-									ctx.function_registry(),
-								);
-								let eval_ctx = frame_eval(program, state, ctx, *frame);
-								let eval_ctx = row_eval(state, eval_ctx, &row);
-								let value = out_of_line(|| {
-									call_method(method, descriptor, recv, args, closure, eval_ctx)
-								})
-								.await?;
-								regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-								pc = at + 1;
-							}
-							Step::Function {
-								at,
-							} => {
-								use super::program::CALL_FRAME;
-								match &pipeline.code[at] {
-									Instr::FunctionEnter {
-										function,
-										frame,
-										outer,
-										elem,
-									} => {
-										if state.functions.len() <= *function as usize {
-											state.functions.resize_with(
-												*function as usize + 1,
-												Default::default,
-											);
-										}
-										let mut known = std::mem::take(
-											&mut state.functions[*function as usize],
-										);
-										let element =
-											elem.map(|elem| regs[elem as usize].to_value());
-										let eval_ctx = frame_eval(program, state, ctx, *outer);
-										let eval_ctx = row_eval(state, eval_ctx, &row);
-										let eval_ctx = match &element {
-											Some(element) => eval_ctx.with_value(element),
-											None => eval_ctx,
-										};
-										let spec = &program.functions[*function as usize];
-										// Only a guard lowered as a unit reads the table.
-										let units = match spec.guard {
-											Some((_, super::program::GuardCode::Unit(_), _)) => {
-												Some(unit_table(program, state, eval_ctx.exec_ctx)?)
-											}
-											Some((_, super::program::GuardCode::Host(_), _))
-											| None => None,
-										};
-										let entered = out_of_line(|| {
-											super::function::enter(
-												program, spec, &mut known, &eval_ctx, units,
-											)
-										})
-										.await;
-										state.functions[*function as usize] = known;
-										let (entered, principal) = entered?;
-										let slot = (*frame - CALL_FRAME) as usize;
-										if state.calls.len() <= slot {
-											state.calls.resize_with(slot + 1, || None);
-											state.call_principals.resize(slot + 1, 0);
-										}
-										state.calls[slot] = Some(entered);
-										state.call_principals[slot] = principal;
-									}
-									Instr::FunctionBind {
-										function,
-										frame,
-										args,
-										params,
-									} => {
-										let args = args
-											.iter()
-											.map(|arg| {
-												interp::read_operand(regs, reader, program, *arg)
-											})
-											.collect::<anyhow::Result<Vec<_>>>()
-											.map_err(ControlFlow::Err)?;
-										let entered = state.calls[(*frame - CALL_FRAME) as usize]
-											.as_ref()
-											.expect("a function bound after it is entered");
-										let spec = &program.functions[*function as usize];
-										let bound =
-											super::function::bind_args(spec, entered, args)?;
-										// The re-entry a call of the body would take.
-										entered.limited.check_dive().map_err(ControlFlow::Err)?;
-										for (i, value) in bound.into_iter().enumerate() {
-											regs[*params as usize + i] =
-												Scalar::Value(Held::Owned(value));
-										}
-									}
-									Instr::FunctionReturn {
-										function,
-										frame,
-										src,
-										dst,
-									} => {
-										let value =
-											interp::read_operand(regs, reader, program, *src)
-												.map_err(ControlFlow::Err)?;
-										let entered = state.calls[(*frame - CALL_FRAME) as usize]
-											.take()
-											.expect("a function returned from after it is entered");
-										let spec = &program.functions[*function as usize];
-										regs[*dst as usize] = Scalar::Value(Held::Owned(
-											super::function::returned(spec, &entered, value)?,
-										));
-									}
-									Instr::FunctionCall {
-										function,
-										frame,
-										args,
-										dst,
-										outer,
-										elem,
-									} => {
-										let args = args
-											.iter()
-											.map(|arg| {
-												interp::read_operand(regs, reader, program, *arg)
-											})
-											.collect::<anyhow::Result<Vec<_>>>()
-											.map_err(ControlFlow::Err)?;
-										let element =
-											elem.map(|elem| regs[elem as usize].to_value());
-										let entered = state.calls[(*frame - CALL_FRAME) as usize]
-											.take()
-											.expect("a function called after it is entered");
-										let spec = &program.functions[*function as usize];
-										// A redefined function runs the call unit of the definition
-										// the transaction reads now, from the caller's evaluation.
-										let value = if entered.redefined {
-											let mut linked = state
-												.functions
-												.get_mut(*function as usize)
-												.and_then(|known| known.linked.take());
-											let eval_ctx = frame_eval(program, state, ctx, *outer);
-											let eval_ctx = row_eval(state, eval_ctx, &row);
-											let eval_ctx = match &element {
-												Some(element) => eval_ctx.with_value(element),
-												None => eval_ctx,
-											};
-											let value = out_of_line(|| {
-												super::call_unit::call(
-													&spec.name,
-													spec.plan_depth,
-													args,
-													&eval_ctx,
-													&mut linked,
-												)
-											})
-											.await;
-											if let Some(known) =
-												state.functions.get_mut(*function as usize)
-											{
-												known.linked = linked;
-											}
-											value?
-										} else {
-											let eval_ctx = frame_eval(program, state, ctx, *outer);
-											let eval_ctx = row_eval(state, eval_ctx, &row);
-											let eval_ctx = match &element {
-												Some(element) => eval_ctx.with_value(element),
-												None => eval_ctx,
-											};
-											let units =
-												unit_table(program, state, eval_ctx.exec_ctx)?;
-											let principal = state.call_principals
-												[(*frame - CALL_FRAME) as usize];
-											out_of_line(|| {
-												super::function::call(
-													units, spec, &entered, principal, &eval_ctx,
-													args,
-												)
-											})
-											.await?
-										};
-										regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-									}
-									Instr::Dive {
-										frame,
-									} => {
-										frame_ctx(state, ctx, *frame)
-											.dive()
-											.map_err(ControlFlow::Err)?;
-									}
-									Instr::CoerceField {
-										..
-									}
-									| Instr::BeginComputing {
-										..
-									}
-									| Instr::LandRow {
-										..
-									}
-									| Instr::BindRow {
-										..
-									}
-									| Instr::JumpIfPermissionsBypassed {
-										..
-									}
-									| Instr::CompareFieldInt {
-										..
-									}
-									| Instr::JumpIfFieldInt {
-										..
-									}
-									| Instr::JumpIfCompare {
-										..
-									}
-									| Instr::Compare {
-										..
-									}
-									| Instr::Arith {
-										..
-									}
-									| Instr::Unary {
-										..
-									}
-									| Instr::NewArray {
-										..
-									}
-									| Instr::ArrayPush {
-										..
-									}
-									| Instr::LoadParam {
-										..
-									}
-									| Instr::LoadSlot {
-										..
-									}
-									| Instr::SortKey {
-										..
-									}
-									| Instr::Fetch {
-										..
-									}
-									| Instr::Access {
-										..
-									}
-									| Instr::Each {
-										..
-									}
-									| Instr::Throw {
-										..
-									}
-									| Instr::FilterBegin {
-										..
-									}
-									| Instr::MapBegin {
-										..
-									}
-									| Instr::CollectPush {
-										..
-									}
-									| Instr::Nav {
-										..
-									}
-									| Instr::CallAllowed {
-										..
-									}
-									| Instr::Call {
-										..
-									}
-									| Instr::ArrayArg {
-										..
-									}
-									| Instr::ElemNext {
-										..
-									}
-									| Instr::ClosureBind {
-										..
-									}
-									| Instr::ClosureReturn {
-										..
-									}
-									| Instr::Subquery {
-										..
-									}
-									| Instr::MakeClosure {
-										..
-									}
-									| Instr::ClosureField {
-										..
-									}
-									| Instr::RequireClosure {
-										..
-									}
-									| Instr::Invoke {
-										..
-									}
-									| Instr::Lookup {
-										..
-									}
-									| Instr::Signal {
-										..
-									}
-									| Instr::Extract {
-										..
-									}
-									| Instr::KnnRank {
-										..
-									}
-									| Instr::Measure {
-										..
-									}
-									| Instr::Mock {
-										..
-									}
-									| Instr::Recurse {
-										..
-									}
-									| Instr::Destructure {
-										..
-									}
-									| Instr::RecordId {
-										..
-									}
-									| Instr::MethodResolve {
-										..
-									}
-									| Instr::Method {
-										..
-									}
-									| Instr::MethodClosure {
-										..
-									}
-									| Instr::JumpIfNullish {
-										..
-									}
-									| Instr::JumpIfNone {
-										..
-									}
-									| Instr::JumpIf {
-										..
-									}
-									| Instr::Skip {
-										..
-									}
-									| Instr::Take {
-										..
-									}
-									| Instr::JumpIfLimitReached {
-										..
-									}
-									| Instr::NewObject {
-										..
-									}
-									| Instr::SeedObject {
-										..
-									}
-									| Instr::BuildObject {
-										..
-									}
-									| Instr::LoadPath {
-										..
-									}
-									| Instr::LoadRow {
-										..
-									}
-									| Instr::FetchRow {
-										..
-									}
-									| Instr::RemoveField {
-										..
-									}
-									| Instr::RemovePath {
-										..
-									}
-									| Instr::Omit {
-										..
-									}
-									| Instr::SetField {
-										..
-									}
-									| Instr::WriteProjection {
-										..
-									}
-									| Instr::Load {
-										..
-									}
-									| Instr::Emit {
-										..
-									}
-									| Instr::EmitEnd {
-										..
-									}
-									| Instr::BuildObjectEmit {
-										..
-									}
-									| Instr::FilterFieldInt {
-										..
-									}
-									| Instr::FilterCompare {
-										..
-									}
-									| Instr::Filter {
-										..
-									}
-									| Instr::SplitPush {
-										..
-									}
-									| Instr::SortPush {
-										..
-									}
-									| Instr::Distinct {
-										..
-									}
-									| Instr::JoinProbe {
-										..
-									}
-									| Instr::VerdictJump {
-										..
-									}
-									| Instr::VerdictSet {
-										..
-									}
-									| Instr::JoinPair {
-										..
-									}
-									| Instr::GroupKey {
-										..
-									}
-									| Instr::GroupSelect {
-										..
-									}
-									| Instr::AccUpdate {
-										..
-									}
-									| Instr::Jump {
-										..
-									}
-									| Instr::Next {
-										..
-									}
-									| Instr::Write(_)
-									| Instr::Store(_)
-									| Instr::Block(_)
-									| Instr::EndRow
-									| Instr::StopPipeline
-									| Instr::TryNone {
-										..
-									}
-									| Instr::TryEnd
-									| Instr::MethodRegion {
-										..
-									}
-									| Instr::PermissionRegion {
-										..
-									}
-									| Instr::GroupFirstNeeded {
-										..
-									}
-									| Instr::GroupFirstSet {
-										..
-									}
-									| Instr::CallIndexFn {
-										..
-									}
-									| Instr::Matches {
-										..
-									}
-									| Instr::ExternalEnter {
-										..
-									}
-									| Instr::ExternalCall {
-										..
-									}
-									| Instr::NewSet {
-										..
-									}
-									| Instr::Degree {
-										..
-									}
-									| Instr::RepeatRecurse {
-										..
-									}
-									| Instr::JumpIfNotObject {
-										..
-									}
-									| Instr::JumpIfOpaque {
-										..
-									}
-									| Instr::InvalidControlFlow
-									| Instr::JumpIfNotRecordId {
-										..
-									}
-									| Instr::DocumentRoot {
-										..
-									}
-									| Instr::JudgeCopy {
-										..
-									}
-									| Instr::Ir(_) => unreachable!("a function step at a function instruction"),
-								}
-								pc = at + 1;
-							}
-							Step::Subquery {
-								at,
-							} => {
-								let Instr::Subquery {
-									subquery,
-									dst,
-									frame,
-									caught,
-									doc,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a subquery step at a subquery instruction")
-								};
-								let over = doc
-									.map(|doc| {
-										interp::read_operand(
-											regs,
-											reader,
-											program,
-											super::program::Operand::Reg(doc),
-										)
-									})
-									.transpose()
-									.map_err(ControlFlow::Err)?;
-								let eval_ctx = frame_eval(program, state, ctx, *frame);
-								let eval_ctx = match &over {
-									Some(over) => eval_ctx.with_value_and_doc(over),
-									None => row_eval(state, eval_ctx, &row),
-								};
-								let spec = &program.subqueries[*subquery as usize];
-								let inputs = unit_inputs(regs, reader, program, &spec.inputs)
-									.map_err(ControlFlow::Err)?;
-								let units = unit_table(program, state, ctx)?;
-								// The distances the search of the statement holding the
-								// subquery publishes, in the slot of its group.
-								let knn = state
-									.knn_contexts
-									.get(pipeline.group.map_or(0, |group| usize::from(group) + 1))
-									.cloned()
-									.flatten();
-								let evaluated = out_of_line(|| {
-									run_subprogram(&units, spec, eval_ctx, inputs, knn)
-								})
-								.await;
-								match (evaluated, caught) {
-									(Ok(value), _) => {
-										regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-										pc = at + 1;
-									}
-									(
-										Err(ControlFlow::Return(value)),
-										Some(super::program::Catch {
-											on_return: Some(catch),
-											..
-										}),
-									) => {
-										regs[catch.value as usize] =
-											Scalar::Value(Held::Owned(value));
-										pc = catch.label as usize;
-									}
-									(Err(ControlFlow::Err(e)), _) => {
-										return Err(ControlFlow::Err(e));
-									}
-									(
-										Err(ControlFlow::Break | ControlFlow::Continue),
-										Some(super::program::Catch {
-											loops_fail: true,
-											..
-										}),
-									) => {
-										return Err(ControlFlow::Err(anyhow::Error::new(
-											crate::exec::Error::InvalidControlFlow,
-										)));
-									}
-									(
-										Err(ControlFlow::Break),
-										Some(super::program::Catch {
-											on_break: Some(target),
-											..
-										}),
-									) => {
-										pc = *target as usize;
-									}
-									(
-										Err(ControlFlow::Continue),
-										Some(super::program::Catch {
-											on_continue: Some(target),
-											..
-										}),
-									) => {
-										pc = *target as usize;
-									}
-									(Err(signal), _) => {
-										return Err(escaped_signal(program, *frame, signal));
-									}
-								}
-							}
-							Step::Closure {
-								at,
-							} => {
-								let (value, dst) = if let Instr::MakeClosure {
-									closure,
-									slots,
-									dst,
-								} = &pipeline.code[at]
-								{
-									let index = *closure as usize;
-									let spec = &program.closure_values[index];
-									let mut captures = crate::dbs::Variables::new();
-									for (name, slot) in spec.slots.iter().zip(slots) {
-										let value =
-											interp::read_operand(regs, reader, program, *slot)
-												.map_err(ControlFlow::Err)?;
-										captures.insert(name.as_str(), value);
-									}
-									let eval_ctx = frame_eval(program, state, ctx, spec.frame);
-									// A parameter the body reads that is bound to a KNN
-									// query vector's row being scanned has no value to
-									// capture: the closure captures the refusal, which an
-									// invocation raises.
-									let mut forbidden = None;
-									for name in &spec.framed {
-										let bound = match eval_ctx.write_binding(name) {
-											Some(value) => Some(value),
-											None => match eval_ctx.exec_ctx.lexical_binding(name) {
-												Some(crate::ctx::Binding::Value(value)) => {
-													Some(value.as_ref())
-												}
-												Some(crate::ctx::Binding::Forbidden(row)) => {
-													forbidden = Some(Arc::clone(row));
-													None
-												}
-												None => None,
-											},
-										};
-										if let Some(value) = bound {
-											captures.insert(name.as_str(), value.clone());
-										}
-									}
-									let compiled =
-										crate::exec::vm::calls::CompiledClosure::planned(
-											&spec.closure,
-											spec.digest,
-											captures,
-										)
-										.reading_row(spec.reads_row);
-									let compiled = match forbidden {
-										Some(row) => compiled.capturing_forbidden_row(row),
-										None => compiled,
-									};
-									(
-										Value::Closure(Box::new(crate::val::Closure::Builtin(
-											Arc::new(compiled),
-										))),
-										*dst,
+								pc = out_of_line(|| {
+									host_method(
+										program, pipeline, reader, &row, regs, state, ctx, at,
 									)
-								} else if let Instr::Invoke {
-									target,
-									args,
-									dst,
-									frame,
-									elem,
-								} = &pipeline.code[at]
-								{
-									let target =
-										interp::read_operand(regs, reader, program, *target)
-											.map_err(ControlFlow::Err)?;
-									let Value::Closure(closure) = &target else {
-										unreachable!("an invocation's target was checked a closure")
-									};
-									let mut values = Vec::with_capacity(args.len());
-									for arg in args {
-										values.push(
-											interp::read_operand(regs, reader, program, *arg)
-												.map_err(ControlFlow::Err)?,
-										);
-									}
-									let element = elem.map(|elem| regs[elem as usize].to_value());
-									let eval_ctx = frame_eval(program, state, ctx, *frame);
-									let eval_ctx = row_eval(state, eval_ctx, &row);
-									let eval_ctx = match &element {
-										Some(element) => eval_ctx.with_element(element),
-										None => eval_ctx,
-									};
-									// A unit the instruction linked runs; one the run's
-									// table no longer holds standing is linked again.
-									let relinking = relinked == Some(at);
-									let value = match super::closure::compiled_of(&target) {
-										Some(compiled) => {
-											let ran = out_of_line(|| {
-												compiled.invoke_linked(&eval_ctx, values, relinking)
-											})
-											.await;
-											let Some(ran) = ran else {
-												let digest = compiled.digest();
-												state.forget_linked(*frame, digest);
-												pc = at;
-												continue;
-											};
-											ran?
-										}
-										None => {
-											out_of_line(|| {
-												crate::exec::vm::calls::helpers::invoke_uncompiled_closure(
-														closure, values, &eval_ctx,
-													)
-											})
-											.await?
-										}
-									};
-									(value, *dst)
-								} else {
-									unreachable!("a closure step at a closure instruction")
-								};
-								regs[dst as usize] = Scalar::Value(Held::Owned(value));
-								relinked = None;
-								pc = at + 1;
-							}
-							Step::NeedUnit {
-								at,
-							} => {
-								let (frame, closures) =
-									closures_handed(program, &pipeline.code[at], regs, reader)
-										.map_err(ControlFlow::Err)?;
-								let mut linked = Vec::with_capacity(closures.len());
-								{
-									let eval_ctx = frame_eval(program, state, ctx, frame);
-									let eval_ctx = row_eval(state, eval_ctx, &row);
-									for closure in &closures {
-										let Some(compiled) = super::closure::compiled_of(closure)
-										else {
-											continue;
-										};
-										if !state.has_linked(frame, compiled.digest()) {
-											out_of_line(|| {
-												super::closure::link(compiled, &eval_ctx)
-											})
-											.await?;
-											linked.push(compiled.digest());
-										}
-									}
-								}
-								for digest in linked {
-									state.note_linked(frame, digest);
-								}
-								relinked = Some(at);
-								pc = at;
-							}
-							Step::Lookup {
-								at,
-							} => {
-								let Instr::Lookup {
-									lookup,
-									src,
-									dst,
-									frame,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a lookup step at a lookup instruction")
-								};
-								let origin = interp::read_operand(regs, reader, program, *src)
-									.map_err(ControlFlow::Err)?;
-								let spec = &program.lookups[*lookup as usize];
-								let doc = if state.rowless {
-									None
-								} else {
-									Some(&*row)
-								};
-								// What a write's gate, or a computed field derived for a
-								// permission, reads is not permission-checked.
-								let gate = frame.is_some_and(|frame| {
-									super::program::is_permission_frame(Some(frame))
-										&& matches!(
-											program.permissions[frame as usize].mode,
-											super::program::FrameMode::Gate(_)
-												| super::program::FrameMode::Derived
-										)
-								});
-								let frame = frame_ctx(state, ctx, *frame).clone();
-								let frame = if gate {
-									frame.with_skip_fetch_perms(true)
-								} else {
-									frame
-								};
-								let value = out_of_line(|| {
-									super::graph::lookup(program, spec, origin, doc, state, &frame)
 								})
 								.await?;
-								regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-								pc = at + 1;
-							}
-							Step::Recurse {
-								at,
-							} => {
-								let (src, spec, target, dst) = if let Instr::Recurse {
-									src,
-									spec,
-									target,
-									dst,
-								} = &pipeline.code[at]
-								{
-									(src, spec, target, dst)
-								} else if let Instr::RepeatRecurse {
-									src,
-									dst,
-								} = &pipeline.code[at]
-								{
-									let value = interp::read_operand(regs, reader, program, *src)
-										.map_err(ControlFlow::Err)?;
-									let eval_ctx = frame_eval(program, state, ctx, None);
-									let eval_ctx = match &state.recursion {
-										Some(recursion) => {
-											eval_ctx.with_recursion_ctx(recursion.clone())
-										}
-										None => eval_ctx,
-									};
-									let value = out_of_line(|| {
-										crate::exec::operators::recursion::evaluate_repeat_recurse(
-											&value, eval_ctx,
-										)
-									})
-									.await?;
-									regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-									pc = at + 1;
-									continue;
-								} else {
-									unreachable!("a recursion step at a recursion instruction")
-								};
-								let value = interp::read_operand(regs, reader, program, *src)
-									.map_err(ControlFlow::Err)?;
-								let target = target
-									.map(|target| {
-										interp::read_operand(regs, reader, program, target)
-									})
-									.transpose()
-									.map_err(ControlFlow::Err)?;
-								let skip = frame_eval(program, state, ctx, None).skip_fetch_perms;
-								let frame = frame_ctx(state, ctx, None).clone();
-								let frame = if skip {
-									frame.with_skip_fetch_perms(true)
-								} else {
-									frame
-								};
-								// Every depth reads the inputs, evaluated once, from the frame it
-								// runs in.
-								let frame = match spec.inputs.is_empty() {
-									true => frame,
-									false => frame.with_params(
-										unit_inputs(regs, reader, program, &spec.inputs)
-											.map_err(ControlFlow::Err)?,
-									),
-								};
-								let units = match spec.body {
-									Some(_) => Some(unit_table(program, state, ctx)?),
-									None => None,
-								};
-								let value = out_of_line(|| {
-									recurse(spec, units, &value, target.as_ref(), &frame)
-								})
-								.await?;
-								regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-								pc = at + 1;
 							}
 							Step::Signal {
 								at,
 							} => {
-								let Instr::Signal {
-									brk,
-									frame,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a signal step at a signal instruction")
-								};
-								let signal = if *brk {
-									ControlFlow::Break
-								} else {
-									ControlFlow::Continue
-								};
-								return Err(escaped_signal(program, *frame, signal));
-							}
-							Step::Omit {
-								at,
-							} => {
-								let Instr::Omit {
-									object,
-									walk,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("an omit step at an omit instruction")
-								};
-								let mut value =
-									std::mem::replace(&mut regs[*object as usize], Scalar::None)
-										.into_value();
-								let frame = frame_ctx(state, ctx, None).clone();
-								out_of_line(|| {
-									super::omit::apply(program, walk, &mut value, state, &frame)
-								})
-								.await?;
-								regs[*object as usize] = Scalar::Value(Held::Owned(value));
-								pc = at + 1;
-							}
-							Step::Destructure {
-								at,
-							} => {
-								let Instr::Destructure {
-									src,
-									fields,
-									dst,
-									frame,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a destructure step at a destructure instruction")
-								};
-								let value = interp::read_operand(regs, reader, program, *src)
-									.map_err(ControlFlow::Err)?;
-								let skip = frame_eval(program, state, ctx, *frame).skip_fetch_perms;
-								let frame = frame_ctx(state, ctx, *frame).clone();
-								let value = out_of_line(|| {
-									destructure(program, fields, value, skip, state, &frame)
-								})
-								.await?;
-								regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-								pc = at + 1;
-							}
-							Step::JudgeCopy {
-								at,
-							} => {
-								let Instr::JudgeCopy {
-									pipeline: judge,
-									src,
-									dst,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a judge step at a judge instruction")
-								};
-								let value = interp::read_operand(
-									regs,
-									reader,
-									program,
-									super::program::Operand::Reg(*src),
-								)
-								.map_err(ControlFlow::Err)?;
-								let frame = state.frame.clone();
-								let verdict = out_of_line(|| {
-									super::write::run_image(
-										program, *judge, value, frame, state, ctx,
-									)
-								})
-								.await?;
-								regs[*dst as usize] = Scalar::Value(Held::Owned(verdict));
-								pc = at + 1;
-							}
-							Step::Block {
-								at,
-							} => {
-								let Instr::Block(instr) = &pipeline.code[at] else {
-									unreachable!("a block step at a block instruction")
-								};
-								// Entering a block evaluated in place did its work when the
-								// step was counted.
-								if let super::program::BlockInstr::Enter = instr {
-									pc = at + 1;
-									continue;
-								}
-								if let super::program::BlockInstr::Nested {
-									dst,
-									caught,
-									frame,
-									..
-								}
-								| super::program::BlockInstr::Member {
-									dst,
-									caught,
-									frame,
-									..
-								} = instr
-								{
-									let doc = (!state.rowless).then_some(&*row);
-									let evaluated = if let super::program::BlockInstr::Member {
-										probe,
-										..
-									} = instr
-									{
-										let probe = regs[*probe as usize].to_value();
-										out_of_line(|| {
-											super::nested::member(
-												program, instr, doc, &probe, state, ctx,
-											)
-										})
-										.await
-										.map(Scalar::Bool)
-									} else {
-										out_of_line(|| {
-											super::nested::statement(
-												program, instr, doc, state, ctx,
-											)
-										})
-										.await
-										.map(|value| Scalar::Value(Held::Owned(value)))
-									};
-									match (evaluated, caught) {
-										(Ok(value), _) => {
-											regs[*dst as usize] = value;
-											pc = at + 1;
-										}
-										(
-											Err(ControlFlow::Return(value)),
-											Some(super::program::Catch {
-												on_return: Some(catch),
-												..
-											}),
-										) => {
-											regs[catch.value as usize] =
-												Scalar::Value(Held::Owned(value));
-											pc = catch.label as usize;
-										}
-										(
-											Err(ControlFlow::Break | ControlFlow::Continue),
-											Some(super::program::Catch {
-												loops_fail: true,
-												..
-											}),
-										) => {
-											return Err(ControlFlow::Err(anyhow::Error::new(
-												crate::exec::Error::InvalidControlFlow,
-											)));
-										}
-										(
-											Err(ControlFlow::Break),
-											Some(super::program::Catch {
-												on_break: Some(target),
-												..
-											}),
-										) => {
-											pc = *target as usize;
-										}
-										(
-											Err(ControlFlow::Continue),
-											Some(super::program::Catch {
-												on_continue: Some(target),
-												..
-											}),
-										) => {
-											pc = *target as usize;
-										}
-										(Err(signal), _) => {
-											return Err(escaped_signal(program, *frame, signal));
-										}
-									}
-									continue;
-								}
-								// Boxed: a block step runs a statement's group, whose
-								// pipelines run beneath it.
-								pc = match out_of_line(|| {
-									super::block::step(program, instr, regs, state, ctx)
-								})
-								.await?
-								{
-									Some(target) => target,
-									None => at + 1,
-								};
-							}
-							Step::Store {
-								at,
-							} => {
-								let Instr::Store(instr) = &pipeline.code[at] else {
-									unreachable!("a store step at a store instruction")
-								};
-								// Boxed: a store step's future is large, and this one
-								// is part of every row's.
-								let target = if instr.is_dml() {
-									out_of_line(|| {
-										super::store::step_dml(
-											program,
-											instr,
-											regs,
-											&mut state.reserved_taken,
-											ctx,
-										)
-									})
-									.await?
-								} else {
-									// The runtime of every other store instruction is the
-									// surface's: an entry that serves data statements alone
-									// holds none.
-									let Some(schema) = ctx.ctx().surface().schema_steps else {
-										return Err(ControlFlow::Err(anyhow::Error::new(
-											crate::exec::Error::PlannerUnsupported {
-												reason: super::ir_lower::NOT_SERVED.into(),
-											},
-										)));
-									};
-									if matches!(
-										instr,
-										StoreInstr::EvaluateOver { .. }
-											| StoreInstr::BackfillRow { .. }
-											| StoreInstr::BackfillGroup { .. }
-											| StoreInstr::BackfillGroupRow { .. }
-											| StoreInstr::RetireViewRows { .. }
-									) {
-										// The surface's steps answer a boxed future already.
-										schema.backfill(program, instr, regs, state, ctx).await?
-									} else {
-										// A blocking build lends the statement's registration
-										// with the node's place pool to the build it waits on.
-										let lent = if let StoreInstr::BuildIndex {
-											blocking: true,
-											..
-										} = instr
-										{
-											Some(super::morsel::places::of(state).clone())
-										} else {
-											None
-										};
-										schema
-											.step(
-												program,
-												instr,
-												regs,
-												&mut state.reserved_taken,
-												ctx,
-												lent,
-											)
-											.await?
-									}
-								};
-								pc = match target {
-									Some(target) => target,
-									None => at + 1,
-								};
-							}
-							Step::WriteProjection {
-								at,
-							} => {
-								let Instr::WriteProjection {
-									call,
-									args,
-									object,
-									path,
-									aliased,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a projection step at a projection instruction")
-								};
-								let args = args
-									.iter()
-									.map(|arg| interp::read_operand(regs, reader, program, *arg))
-									.collect::<anyhow::Result<Vec<_>>>()
-									.map_err(ControlFlow::Err)?;
-								let eval_ctx = frame_eval(program, state, ctx, None);
-								let eval_ctx = row_eval(state, eval_ctx, &row);
-								let bindings = out_of_line(|| {
-									project_call(&program.calls[*call as usize], args, eval_ctx)
-								})
-								.await?;
-								let mut writes = Vec::new();
-								crate::exec::operators::projection_writes(
-									bindings,
-									*aliased,
-									&program.paths[*path as usize],
-									&mut writes,
-								);
-								if let Scalar::Value(held) = &mut regs[*object as usize] {
-									let object = held.to_mut();
-									for (path, value) in writes {
-										object.set_at_field_path_owned(&path, value);
-									}
-								}
-								pc = at + 1;
-							}
-							Step::External {
-								at,
-							} => {
-								if let Instr::ExternalEnter {
-									external,
-									frame,
-								} = &pipeline.code[at]
-								{
-									let spec = &program.externals[*external as usize];
-									let eval_ctx = frame_eval(program, state, ctx, *frame);
-									let eval_ctx = row_eval(state, eval_ctx, &row);
-									let entered = out_of_line(|| {
-										super::external::enter(program, spec, &eval_ctx)
-									})
-									.await?;
-									let at = *external as usize;
-									if state.externals.len() <= at {
-										state.externals.resize_with(at + 1, || None);
-									}
-									state.externals[at] = Some(entered);
-								} else if let Instr::ExternalCall {
-									external,
-									args,
-									this,
-									dst,
-									frame,
-								} = &pipeline.code[at]
-								{
-									let spec = &program.externals[*external as usize];
-									let args = args
-										.iter()
-										.map(|arg| {
-											interp::read_operand(regs, reader, program, *arg)
-										})
-										.collect::<anyhow::Result<Vec<_>>>()
-										.map_err(ControlFlow::Err)?;
-									let this = this
-										.map(|this| {
-											interp::read_operand(regs, reader, program, this)
-										})
-										.transpose()
-										.map_err(ControlFlow::Err)?;
-									let entered = state
-										.externals
-										.get_mut(*external as usize)
-										.and_then(Option::take)
-										.ok_or_else(|| {
-											ControlFlow::Err(anyhow::Error::new(
-												crate::err::EngineError::Internal(
-													"an external call made before it was entered"
-														.to_owned(),
-												),
-											))
-										})?;
-									let site = *external as usize;
-									let mut held =
-										state.call_units.get_mut(site).and_then(Option::take);
-									let value = {
-										let eval_ctx = frame_eval(program, state, ctx, *frame);
-										let eval_ctx = row_eval(state, eval_ctx, &row);
-										let eval_ctx = match &this {
-											Some(this) => eval_ctx.with_value(this),
-											None => eval_ctx,
-										};
-										out_of_line(|| {
-											super::external::call(
-												spec, entered, args, &eval_ctx, &mut held,
-											)
-										})
-										.await
-									};
-									if held.is_some() {
-										if state.call_units.len() <= site {
-											state.call_units.resize_with(site + 1, || None);
-										}
-										state.call_units[site] = held;
-									}
-									let value = value?;
-									regs[*dst as usize] = Scalar::Value(Held::Owned(value));
-								} else {
-									unreachable!("an external step at an external instruction")
-								}
-								pc = at + 1;
-							}
-							Step::Degree {
-								at,
-							} => {
-								let Instr::Degree {
-									degree,
-									src,
-									dst,
-									done,
-								} = &pipeline.code[at]
-								else {
-									unreachable!("a degree step at a degree instruction")
-								};
-								let current = interp::read_operand(regs, reader, program, *src)
-									.map_err(ControlFlow::Err)?;
-								// The adjacency's storage answers for a run whose reads go
-								// unchecked, may read the database and read the current state;
-								// any other run takes the call, which reads what the run may see
-								// as it stood or refuses the read as the lookup does.
-								let counts = ctx.version_stamp().is_none()
-									&& !ctx
-										.should_check_perms(crate::iam::Action::View)
-										.map_err(|e| ControlFlow::Err(anyhow::Error::new(e)))?
-									&& ctx.database().is_ok_and(|db_ctx| {
-										crate::exec::permission::validate_record_user_access(db_ctx)
-											.is_ok()
-									});
-								let source =
-									DegreeCounter::source(Some(&current)).filter(|_| counts);
-								let counted = match source {
-									Some(rid) => {
-										let counter = state
-											.degree_counter(
-												*degree,
-												&program.degrees[*degree as usize],
-											)
-											.map_err(ControlFlow::Err)?;
-										let eval_ctx = frame_eval(program, state, ctx, None);
-										out_of_line(|| async {
-											counter
-												.degree(&eval_ctx, &rid)
-												.await
-												.map_err(ControlFlow::Err)
-										})
-										.await?
-									}
-									None => None,
-								};
-								pc = match counted {
-									Some(count) => {
-										regs[*dst as usize] =
-											Scalar::Value(Held::Owned(Value::Number(count.into())));
-										*done as usize
-									}
-									None => at + 1,
-								};
+								pc = host_signal(program, pipeline, at)?;
 							}
 							Step::Ir {
 								at,
 							} => {
-								let Instr::Ir(instr) = &pipeline.code[at] else {
-									unreachable!("an IR step at an IR instruction")
-								};
-								let services = EngineServices::new(ctx);
-								let Some(host) = services.ir_host() else {
-									return Err(ControlFlow::Err(anyhow::anyhow!(
-										"an IR instruction ran on a host with no IR service"
-									)));
-								};
 								match out_of_line(|| {
-									super::ir_host::run(
-										host, instr, at, program, reader, regs, state,
-									)
+									host_ir(program, pipeline, reader, regs, state, ctx, at)
 								})
 								.await?
 								{
@@ -7003,60 +7182,9 @@ async fn run_body(
 				.await;
 				match attempt {
 					Ok(step) => break step,
-					Err(mut error) => loop {
-						match state.tries.last().copied() {
-							// An error leaving a method's body is the method's,
-							// in the frame that names it so.
-							Some(Region::Method {
-								method,
-							}) if state.tries.len() > base => {
-								state.tries.pop();
-								if !ctx.root().writing
-									&& !program.methods[method as usize].writing
-									&& let ControlFlow::Err(e) = &error
-									&& let Some(crate::expr::Error::InvalidFunctionArguments {
-										message,
-										..
-									}) = e.downcast_ref::<crate::expr::Error>()
-								{
-									error = ControlFlow::Err(method_arguments_error(
-										&program.methods[method as usize].name,
-										message,
-									));
-								}
-							}
-							Some(Region::Permission {
-								check,
-							}) if state.tries.len() > base => {
-								state.tries.pop();
-								if let ControlFlow::Err(e) = &mut error {
-									let raised = std::mem::replace(e, anyhow::anyhow!(""));
-									*e = if state.read_in_place_permission_errors
-										&& check == super::program::PermissionCheck::Table
-									{
-										raised.context("Permission check failed")
-									} else {
-										anyhow::anyhow!("{}: {raised}", check.prefix())
-									};
-								}
-							}
-							Some(Region::Try {
-								catch,
-								dst,
-								nested,
-							}) if state.tries.len() > base
-								&& error.is_ignorable() && ctx.nested_runs() == nested =>
-							{
-								state.tries.pop();
-								if let Some(dst) = dst {
-									regs[dst as usize] = Scalar::None;
-								}
-								pc = catch;
-								break;
-							}
-							_ => return Err(error),
-						}
-					},
+					Err(error) => {
+						pc = recover(program, ctx, state, regs, base, error)?;
+					}
 				}
 			}
 		};
@@ -7109,9 +7237,2212 @@ async fn run_body(
 	Ok(step)
 }
 
+/// Where a body resumes after `error` left a stretch, or the error to raise. The innermost
+/// region the body opened at or above `base` answers it: a method's region names the error
+/// after its arguments, a permission region prefixes the check it judged, and a `TryNone`
+/// region that the error's kind and nested runs allow it to catch clears its register and
+/// resumes at the instruction it names. An error no region answers is raised.
+#[inline(never)]
+fn recover(
+	program: &Program,
+	ctx: &ExecutionContext,
+	state: &mut State,
+	regs: &mut [Scalar<'_>],
+	base: usize,
+	mut error: ControlFlow,
+) -> FlowResult<usize> {
+	loop {
+		match state.tries.last().copied() {
+			// An error leaving a method's body is the method's,
+			// in the frame that names it so.
+			Some(Region::Method {
+				method,
+			}) if state.tries.len() > base => {
+				state.tries.pop();
+				if !ctx.root().writing
+					&& !program.methods[method as usize].writing
+					&& let ControlFlow::Err(e) = &error
+					&& let Some(crate::expr::Error::InvalidFunctionArguments {
+						message,
+						..
+					}) = e.downcast_ref::<crate::expr::Error>()
+				{
+					error = ControlFlow::Err(method_arguments_error(
+						&program.methods[method as usize].name,
+						message,
+					));
+				}
+			}
+			Some(Region::Permission {
+				check,
+			}) if state.tries.len() > base => {
+				state.tries.pop();
+				if let ControlFlow::Err(e) = &mut error {
+					let raised = std::mem::replace(e, anyhow::anyhow!(""));
+					*e = if state.read_in_place_permission_errors
+						&& check == super::program::PermissionCheck::Table
+					{
+						raised.context("Permission check failed")
+					} else {
+						anyhow::anyhow!("{}: {raised}", check.prefix())
+					};
+				}
+			}
+			Some(Region::Try {
+				catch,
+				dst,
+				nested,
+			}) if state.tries.len() > base
+				&& error.is_ignorable()
+				&& ctx.nested_runs() == nested =>
+			{
+				state.tries.pop();
+				if let Some(dst) = dst {
+					regs[dst as usize] = Scalar::None;
+				}
+				return Ok(catch);
+			}
+			_ => return Err(error),
+		}
+	}
+}
+
+/// A host step's future, boxed and behind a trait object, so that the step loop awaits
+/// every step [`serve_step`] serves at one site.
+type Served<'a> =
+	std::pin::Pin<Box<dyn std::future::Future<Output = FlowResult<usize>> + Send + 'a>>;
+
+/// Serves the host steps a body reaches only through a feature of its own: builds the future
+/// of the step's handler in a frame of its own ([`out_of_line_boxed`]) and boxes it as a trait
+/// object. The step loop polls it through one await and takes the instruction the row resumes
+/// at. The handler of a step is compiled only once a query takes that step. `step` is one of
+/// the steps the loop hands here; any other is a bug in the loop.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn serve_step<'a, 'r: 'a>(
+	step: &Step,
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &'a mut [Scalar<'r>],
+	state: &'a mut State,
+	ctx: &'a ExecutionContext,
+	relinked: &'a mut Option<usize>,
+) -> Served<'a> {
+	match step {
+		Step::KnnQuery {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_knn_query(program, pipeline, state, ctx, at))
+		}
+		Step::Measure {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_measure(program, pipeline, reader, row, regs, state, ctx, at))
+		}
+		Step::Each {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_each(program, pipeline, reader, row, regs, state, ctx, at))
+		}
+		Step::FetchRow {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_fetch_row(pipeline, row, regs, state, ctx, at))
+		}
+		Step::Fetch {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_fetch(program, pipeline, row, regs, state, ctx, at))
+		}
+		Step::IndexFn {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| {
+				host_index_fn(program, pipeline, reader, row, regs, state, ctx, at)
+			})
+		}
+		Step::Matches {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_matches(program, pipeline, reader, row, regs, state, ctx, at))
+		}
+		Step::Function {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| {
+				host_function(program, pipeline, reader, row, regs, state, ctx, at)
+			})
+		}
+		Step::Subquery {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| {
+				host_subquery(program, pipeline, reader, row, regs, state, ctx, at)
+			})
+		}
+		Step::Closure {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| {
+				host_closure(program, pipeline, reader, row, regs, state, ctx, relinked, at)
+			})
+		}
+		Step::NeedUnit {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| {
+				host_need_unit(program, pipeline, reader, row, regs, state, ctx, relinked, at)
+			})
+		}
+		Step::Lookup {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_lookup(program, pipeline, reader, row, regs, state, ctx, at))
+		}
+		Step::Recurse {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_recurse(program, pipeline, reader, regs, state, ctx, at))
+		}
+		Step::Omit {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_omit(program, pipeline, regs, state, ctx, at))
+		}
+		Step::Destructure {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_destructure(program, pipeline, reader, regs, state, ctx, at))
+		}
+		Step::JudgeCopy {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_judge_copy(program, pipeline, reader, regs, state, ctx, at))
+		}
+		Step::Block {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_block(program, pipeline, row, regs, state, ctx, at))
+		}
+		Step::Store {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_store(program, pipeline, regs, state, ctx, at))
+		}
+		Step::WriteProjection {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| {
+				host_write_projection(program, pipeline, reader, row, regs, state, ctx, at)
+			})
+		}
+		Step::External {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| {
+				host_external(program, pipeline, reader, row, regs, state, ctx, at)
+			})
+		}
+		Step::Degree {
+			at,
+		} => {
+			let at = *at;
+			out_of_line_boxed(|| host_degree(program, pipeline, reader, regs, state, ctx, at))
+		}
+		Step::Next
+		| Step::Stop
+		| Step::LandRow {
+			..
+		}
+		| Step::BindRow {
+			..
+		}
+		| Step::Access {
+			..
+		}
+		| Step::Ir {
+			..
+		}
+		| Step::CallAllowed {
+			..
+		}
+		| Step::Call {
+			..
+		}
+		| Step::FieldTypes {
+			..
+		}
+		| Step::Method {
+			..
+		}
+		| Step::Signal {
+			..
+		}
+		| Step::Param {
+			..
+		}
+		| Step::Write {
+			..
+		}
+		| Step::Yield {
+			..
+		} => unreachable!("a step the loop serves in place: {step:?}"),
+	}
+}
+
+/// Serves [`Step::KnnQuery`]: evaluates a KNN ranking's query vector, then takes the ranking again.
+async fn host_knn_query(
+	program: &Program,
+	pipeline: &Pipeline,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::KnnRank {
+		rank,
+		..
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a KNN query step at a KNN ranking instruction")
+	};
+	let super::program::KnnVector::Query(sort) = rank.vector else {
+		unreachable!("a KNN query step for a literal query vector")
+	};
+	out_of_line(|| evaluate_knn_query_of(program, sort, state, ctx)).await?;
+	Ok(at)
+}
+
+/// Serves [`Step::Measure`]: settles a vector measure's call, or answers the measure for the row.
+#[allow(clippy::too_many_arguments)]
+async fn host_measure<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Measure {
+		measure,
+		field,
+		dst,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a measure step at a measure instruction")
+	};
+	let settled = state.measures.get(measure.call as usize).is_some_and(Option::is_some);
+	if !settled {
+		out_of_line(|| settle_measure(program, measure, state, ctx)).await;
+		Ok(at)
+	} else {
+		// The host answers the row as the call's own instructions
+		// do: the capability check, the query read with the row in
+		// scope, then the registry's builtin over the query and the
+		// row's field.
+		let spec = &program.calls[measure.call as usize];
+		frame_eval(program, state, ctx, None)
+			.check_allowed_function(&spec.name)
+			.map_err(ControlFlow::Err)?;
+		let eval_ctx = frame_eval(program, state, ctx, None);
+		let eval_ctx = row_eval(state, eval_ctx, row);
+		let query = match measure.query {
+			super::measure::MeasureQuery::Const(index) => program.consts[index as usize].clone(),
+			super::measure::MeasureQuery::Param(param) => {
+				let param = &program.params[param as usize];
+				match super::function::frame_param(param, &eval_ctx)? {
+					Some(value) => value,
+					None => {
+						out_of_line(|| super::function::stored_param(program, param, &eval_ctx))
+							.await?
+					}
+				}
+			}
+		};
+		let value =
+			interp::read_operand(regs, reader, program, super::program::Operand::Field(*field))
+				.map_err(ControlFlow::Err)?;
+		let args = measure.args(value, query);
+		let measured = out_of_line(|| call_builtin(spec, args, eval_ctx)).await?;
+		regs[*dst as usize] = Scalar::Value(Held::Owned(measured));
+		Ok(at + 1)
+	}
+}
+
+/// Serves [`Step::Param`]: reads a parameter into its register.
+#[allow(clippy::too_many_arguments)]
+async fn host_param<'r>(
+	program: &'r Program,
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	param: u32,
+	dst: super::program::Reg,
+	frame: Option<u16>,
+	resume: usize,
+) -> FlowResult<usize> {
+	let eval_ctx = frame_eval(program, state, ctx, frame);
+	let eval_ctx = row_eval(state, eval_ctx, row);
+	let spec = &program.params[param as usize];
+	// A bound value is held, not copied: the row is
+	// borrowed, as the registers already borrow it,
+	// `NONE` is borrowed from the constant, and a
+	// parameter of the context's chain shares the
+	// allocation the context holds it in, so a path
+	// into any of them reads it in place. Any other
+	// binding the frame holds is copied.
+	use super::function::FrameBinding;
+	let binding = super::function::frame_binding(spec, &eval_ctx)?;
+	// A parameter of the context's chain read in the statement's frame
+	// stands for every later row read in it ([`settle_param_scope`]).
+	let chained = matches!(binding, Some(FrameBinding::Shared(_)));
+	let settles = chained && frame.is_none() && state.parent.is_none() && settles_param(&spec.name);
+	let held = match binding {
+		Some(FrameBinding::Borrowed(value)) if std::ptr::eq(value, row) => Held::Borrowed(row),
+		Some(FrameBinding::Borrowed(Value::None)) => Held::Borrowed(&Value::NONE),
+		Some(FrameBinding::Borrowed(value)) => Held::Owned(value.clone()),
+		Some(FrameBinding::Shared(value)) => Held::Shared(Arc::clone(value)),
+		None => Held::Owned(
+			out_of_line(|| super::function::stored_param(program, spec, &eval_ctx)).await?,
+		),
+	};
+	if settles
+		&& let Held::Shared(value) = &held
+		&& let Some(cell) = state.settled_params.get_mut(param as usize)
+	{
+		*cell = Some(Arc::clone(value));
+	}
+	regs[dst as usize] = Scalar::Value(held);
+	Ok(resume)
+}
+
+/// Serves [`Step::Access`]: takes an access instruction over a record id, array or geometry.
+#[allow(clippy::too_many_arguments)]
+async fn host_access<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Access {
+		src,
+		field,
+		dst,
+		frame,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("an access step at an access instruction")
+	};
+	// The base is read in place, never copied to read it.
+	let base = interp::operand_value(regs, reader, program, *src).map_err(ControlFlow::Err)?;
+	let eval_ctx = frame_eval(program, state, ctx, *frame);
+	let mut eval_ctx = row_eval(state, eval_ctx, row);
+	if pipeline.deref_windows {
+		eval_ctx.link_windows = Some(&state.link_pool);
+	}
+	// Every access of a pipeline whose plan reads dereferences ahead
+	// is offered the window, not only those of the keyed fields. The
+	// window is keyed by record id and holds bytes that no principal's
+	// permissions have touched, so an access of another field, or of a
+	// record the window does not hold, reads for itself or takes bytes
+	// it would have read, and judges them in its own frame.
+	eval_ctx.link_ahead = state
+		.link_ahead
+		.as_ref()
+		.filter(|_| pipeline.rows_ahead.as_ref().is_some_and(|spec| spec.fetch.is_none()));
+	let value = out_of_line(|| {
+		crate::exec::vm::access::field::evaluate_field(
+			&base,
+			program.fields[*field as usize].as_str(),
+			eval_ctx,
+		)
+	})
+	.await?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+	Ok(at + 1)
+}
+
+/// Serves [`Step::Each`]: takes an each instruction over a record id or an array holding one.
+#[allow(clippy::too_many_arguments)]
+async fn host_each<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Each {
+		src,
+		dst,
+		frame,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("an each step at an each instruction")
+	};
+	// The base is read in place, never copied to read it.
+	let base = interp::operand_value(regs, reader, program, *src).map_err(ControlFlow::Err)?;
+	let eval_ctx = frame_eval(program, state, ctx, *frame);
+	let mut eval_ctx = row_eval(state, eval_ctx, row);
+	if pipeline.deref_windows {
+		eval_ctx.link_windows = Some(&state.link_pool);
+	}
+	let value =
+		out_of_line(|| crate::exec::vm::access::array_ops::evaluate_all(&base, eval_ctx)).await?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+	Ok(at + 1)
+}
+
+/// Serves [`Step::FetchRow`]: reads the record the row names.
+async fn host_fetch_row<'r>(
+	pipeline: &'r Pipeline,
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::FetchRow {
+		dst,
+		none,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a row fetch step at a row fetch instruction")
+	};
+	let Value::RecordId(rid) = row else {
+		unreachable!("a row fetch step over a row that is a record id")
+	};
+	let frame = frame_ctx(state, ctx, None);
+	let fetched = out_of_line(|| crate::exec::operators::fetch::fetch_record(frame, rid)).await?;
+	if matches!(fetched, Value::None) {
+		Ok(*none as usize)
+	} else {
+		regs[*dst as usize] = Scalar::Value(Held::Owned(fetched));
+		Ok(at + 1)
+	}
+}
+
+/// Serves [`Step::Fetch`]: takes a fetch instruction.
+async fn host_fetch<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Fetch {
+		fetch,
+		src,
+		dst,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a fetch step at a fetch instruction")
+	};
+	let (was_rows, value) = if *src == super::program::ROW {
+		(false, Value::clone(row))
+	} else {
+		let taken = std::mem::replace(&mut regs[*src as usize], Scalar::None);
+		(taken.is_rows(), taken.into_value())
+	};
+	let index = ProgramIndex {
+		program,
+	};
+	let plan = &program.fetches[*fetch as usize];
+	let links = crate::exec::operators::fetch::FetchLinks {
+		pool: plan.windows.then_some(&state.link_pool),
+		// Only the `FETCH` the plan read ahead for takes the links of
+		// the batch.
+		ahead: state.link_ahead.as_ref().filter(|_| {
+			pipeline.rows_ahead.as_ref().is_some_and(|spec| spec.fetch == Some(*fetch))
+		}),
+	};
+	let fetched = out_of_line(|| {
+		crate::exec::operators::fetch::fetch_fields_with(ctx, value, &plan.paths, &index, links)
+	})
+	.await?;
+	regs[*dst as usize] = if was_rows {
+		Scalar::rows(fetched)
+	} else {
+		Scalar::Value(Held::Owned(fetched))
+	};
+	Ok(at + 1)
+}
+
+/// Serves [`Step::CallAllowed`]: checks a builtin is allowed in its frame.
+#[inline(never)]
+fn host_call_allowed(
+	program: &Program,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	call: u32,
+	frame: Option<u16>,
+	resume: usize,
+) -> FlowResult<usize> {
+	frame_eval(program, state, ctx, frame)
+		.check_allowed_function(&program.calls[call as usize].name)
+		.map_err(ControlFlow::Err)?;
+	Ok(resume)
+}
+
+/// Serves [`Step::FieldTypes`]: judges a coerced field against the named types its kind holds.
+async fn host_field_types<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	regs: &mut [Scalar<'r>],
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::CoerceField {
+		reg,
+		kind,
+		field,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a field-types step at a field coercion")
+	};
+	let value = std::mem::replace(&mut regs[*reg as usize], Scalar::None).into_value();
+	let judged =
+		super::schema_host::check_types_held(ctx, &program.kinds[*kind as usize], value).await;
+	match judged {
+		Ok(value) => {
+			regs[*reg as usize] = Scalar::Value(Held::Owned(value));
+		}
+		Err(error) => {
+			return Err(ControlFlow::Err(
+				interp::field_coerce(program, reader, *field, error).map_err(ControlFlow::Err)?,
+			));
+		}
+	}
+	Ok(at + 1)
+}
+
+/// Serves [`Step::Call`]: takes a builtin call instruction.
+#[allow(clippy::too_many_arguments)]
+async fn host_call<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Call {
+		call,
+		args,
+		dst,
+		frame,
+		elem,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a call step at a call instruction")
+	};
+	let args = args
+		.iter()
+		.map(|arg| interp::read_operand(regs, reader, program, *arg))
+		.collect::<anyhow::Result<Vec<_>>>()
+		.map_err(ControlFlow::Err)?;
+	let element = elem.map(|elem| regs[elem as usize].to_value());
+	let eval_ctx = frame_eval(program, state, ctx, *frame);
+	let eval_ctx = row_eval(state, eval_ctx, row);
+	let eval_ctx = match &element {
+		Some(element) => eval_ctx.with_element(element),
+		None => eval_ctx,
+	};
+	let spec = &program.calls[*call as usize];
+	let value = out_of_line(|| call_builtin(spec, args, eval_ctx)).await?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+	Ok(at + 1)
+}
+
+/// Serves [`Step::IndexFn`]: takes an index-function instruction.
+#[allow(clippy::too_many_arguments)]
+async fn host_index_fn<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::CallIndexFn {
+		call,
+		args,
+		dst,
+		frame,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("an index-function step at an index-function instruction")
+	};
+	if let Some(value) =
+		knn_read(program, state, ctx, *frame, row, &program.calls[*call as usize]).await
+	{
+		regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+		Ok(at + 1)
+	} else {
+		let mut args = args
+			.iter()
+			.map(|arg| interp::read_operand(regs, reader, program, *arg))
+			.collect::<anyhow::Result<Vec<_>>>()
+			.map_err(ControlFlow::Err)?;
+		let spec = &program.calls[*call as usize];
+		let queries = interp::runtime_queries(spec, &mut args).map_err(ControlFlow::Err)?;
+		let run = state
+			.index_run_for(*call, spec, ctx.function_registry(), queries.as_deref())
+			.map_err(ControlFlow::Err)?;
+		// The doc ids the run's scan resolved its records to serve the
+		// call's reads of a row's doc id.
+		if let (Some(hints), crate::exec::function::IndexContext::FullText(context)) =
+			(&state.doc_id_hint, &run.context)
+		{
+			context.adopt_hints(hints);
+		}
+		let eval_ctx = frame_eval(program, state, ctx, *frame);
+		let eval_ctx = row_eval(state, eval_ctx, row);
+		let value = out_of_line(|| async {
+			run.function.invoke_async(&eval_ctx, &run.context, args).await.map_err(ControlFlow::Err)
+		})
+		.await?;
+		regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+		Ok(at + 1)
+	}
+}
+
+/// Serves [`Step::Matches`]: takes a `MATCHES` instruction.
+#[allow(clippy::too_many_arguments)]
+async fn host_matches<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Matches {
+		matches,
+		query,
+		left,
+		dst,
+		frame,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a matches step at a matches instruction")
+	};
+	let query = match query {
+		Some(query) => {
+			Some(interp::read_operand(regs, reader, program, *query).map_err(ControlFlow::Err)?)
+		}
+		None => None,
+	};
+	let left = match left {
+		Some(left) => {
+			Some(interp::read_operand(regs, reader, program, *left).map_err(ControlFlow::Err)?)
+		}
+		None => None,
+	};
+	let spec = &program.matches[*matches as usize];
+	let eval = state.matches_eval(*matches, spec);
+	let eval_ctx = frame_eval(program, state, ctx, *frame);
+	let eval_ctx = row_eval(state, eval_ctx, row);
+	let value = out_of_line(|| {
+		eval.evaluate(
+			&eval_ctx,
+			state.doc_id_hint.as_deref(),
+			|| async {
+				match (spec.left, left) {
+					(Some(code), _) => {
+						host_scalar(
+							program,
+							&super::program::HostScalar::Code(code),
+							ctx,
+							Some(row),
+						)
+						.await
+					}
+					(None, Some(value)) => Ok(value),
+					(None, None) => Err(ControlFlow::Err(anyhow::anyhow!(
+						"a MATCHES read an operand it was lowered without"
+					))),
+				}
+			},
+			|| async {
+				query.ok_or_else(|| {
+					ControlFlow::Err(anyhow::anyhow!(
+						"a MATCHES read a query it was lowered without"
+					))
+				})
+			},
+		)
+	})
+	.await?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+	Ok(at + 1)
+}
+
+/// Serves [`Step::Method`]: takes a method or method-closure instruction.
+#[allow(clippy::too_many_arguments)]
+async fn host_method<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let (method_index, recv, args, dst, frame, closure) = if let Instr::Method {
+		method,
+		recv,
+		args,
+		dst,
+		frame,
+	} = &pipeline.code[at]
+	{
+		(method, recv, args, dst, frame, false)
+	} else if let Instr::MethodClosure {
+		method,
+		recv,
+		args,
+		dst,
+		frame,
+	} = &pipeline.code[at]
+	{
+		(method, recv, args, dst, frame, true)
+	} else {
+		unreachable!("a method step at a method instruction")
+	};
+	let recv = interp::read_operand(regs, reader, program, *recv).map_err(ControlFlow::Err)?;
+	let args = args
+		.iter()
+		.map(|arg| interp::read_operand(regs, reader, program, *arg))
+		.collect::<anyhow::Result<Vec<_>>>()
+		.map_err(ControlFlow::Err)?;
+	let method = &program.methods[*method_index as usize];
+	let descriptor = state.method_descriptor(*method_index, method, ctx.function_registry());
+	let eval_ctx = frame_eval(program, state, ctx, *frame);
+	let eval_ctx = row_eval(state, eval_ctx, row);
+	let value =
+		out_of_line(|| call_method(method, descriptor, recv, args, closure, eval_ctx)).await?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+	Ok(at + 1)
+}
+
+/// Serves [`Step::Function`]: takes a function-entry, bind, return, call or dive instruction.
+#[allow(clippy::too_many_arguments)]
+async fn host_function<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	use super::program::CALL_FRAME;
+	match &pipeline.code[at] {
+		Instr::FunctionEnter {
+			function,
+			frame,
+			outer,
+			elem,
+		} => {
+			if state.functions.len() <= *function as usize {
+				state.functions.resize_with(*function as usize + 1, Default::default);
+			}
+			let mut known = std::mem::take(&mut state.functions[*function as usize]);
+			let element = elem.map(|elem| regs[elem as usize].to_value());
+			let eval_ctx = frame_eval(program, state, ctx, *outer);
+			let eval_ctx = row_eval(state, eval_ctx, row);
+			let eval_ctx = match &element {
+				Some(element) => eval_ctx.with_value(element),
+				None => eval_ctx,
+			};
+			let spec = &program.functions[*function as usize];
+			// Only a guard lowered as a unit reads the table.
+			let units = match spec.guard {
+				Some((_, super::program::GuardCode::Unit(_), _)) => {
+					Some(unit_table(program, state, eval_ctx.exec_ctx)?)
+				}
+				Some((_, super::program::GuardCode::Host(_), _)) | None => None,
+			};
+			let entered =
+				out_of_line(|| super::function::enter(program, spec, &mut known, &eval_ctx, units))
+					.await;
+			state.functions[*function as usize] = known;
+			let (entered, principal) = entered?;
+			let slot = (*frame - CALL_FRAME) as usize;
+			if state.calls.len() <= slot {
+				state.calls.resize_with(slot + 1, || None);
+				state.call_principals.resize(slot + 1, 0);
+			}
+			state.calls[slot] = Some(entered);
+			state.call_principals[slot] = principal;
+		}
+		Instr::FunctionBind {
+			function,
+			frame,
+			args,
+			params,
+		} => {
+			let args = args
+				.iter()
+				.map(|arg| interp::read_operand(regs, reader, program, *arg))
+				.collect::<anyhow::Result<Vec<_>>>()
+				.map_err(ControlFlow::Err)?;
+			let entered = state.calls[(*frame - CALL_FRAME) as usize]
+				.as_ref()
+				.expect("a function bound after it is entered");
+			let spec = &program.functions[*function as usize];
+			let bound = super::function::bind_args(spec, entered, args)?;
+			// The re-entry a call of the body would take.
+			entered.limited.check_dive().map_err(ControlFlow::Err)?;
+			for (i, value) in bound.into_iter().enumerate() {
+				regs[*params as usize + i] = Scalar::Value(Held::Owned(value));
+			}
+		}
+		Instr::FunctionReturn {
+			function,
+			frame,
+			src,
+			dst,
+		} => {
+			let value =
+				interp::read_operand(regs, reader, program, *src).map_err(ControlFlow::Err)?;
+			let entered = state.calls[(*frame - CALL_FRAME) as usize]
+				.take()
+				.expect("a function returned from after it is entered");
+			let spec = &program.functions[*function as usize];
+			regs[*dst as usize] =
+				Scalar::Value(Held::Owned(super::function::returned(spec, &entered, value)?));
+		}
+		Instr::FunctionCall {
+			function,
+			frame,
+			args,
+			dst,
+			outer,
+			elem,
+		} => {
+			let args = args
+				.iter()
+				.map(|arg| interp::read_operand(regs, reader, program, *arg))
+				.collect::<anyhow::Result<Vec<_>>>()
+				.map_err(ControlFlow::Err)?;
+			let element = elem.map(|elem| regs[elem as usize].to_value());
+			let entered = state.calls[(*frame - CALL_FRAME) as usize]
+				.take()
+				.expect("a function called after it is entered");
+			let spec = &program.functions[*function as usize];
+			// A redefined function runs the call unit of the definition
+			// the transaction reads now, from the caller's evaluation.
+			let value = if entered.redefined {
+				let mut linked = state
+					.functions
+					.get_mut(*function as usize)
+					.and_then(|known| known.linked.take());
+				let eval_ctx = frame_eval(program, state, ctx, *outer);
+				let eval_ctx = row_eval(state, eval_ctx, row);
+				let eval_ctx = match &element {
+					Some(element) => eval_ctx.with_value(element),
+					None => eval_ctx,
+				};
+				let value = out_of_line(|| {
+					super::call_unit::call(
+						&spec.name,
+						spec.plan_depth,
+						args,
+						&eval_ctx,
+						&mut linked,
+					)
+				})
+				.await;
+				if let Some(known) = state.functions.get_mut(*function as usize) {
+					known.linked = linked;
+				}
+				value?
+			} else {
+				let eval_ctx = frame_eval(program, state, ctx, *outer);
+				let eval_ctx = row_eval(state, eval_ctx, row);
+				let eval_ctx = match &element {
+					Some(element) => eval_ctx.with_value(element),
+					None => eval_ctx,
+				};
+				let units = unit_table(program, state, eval_ctx.exec_ctx)?;
+				let principal = state.call_principals[(*frame - CALL_FRAME) as usize];
+				out_of_line(|| {
+					super::function::call(units, spec, &entered, principal, &eval_ctx, args)
+				})
+				.await?
+			};
+			regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+		}
+		Instr::Dive {
+			frame,
+		} => {
+			frame_ctx(state, ctx, *frame).dive().map_err(ControlFlow::Err)?;
+		}
+		Instr::CoerceField {
+			..
+		}
+		| Instr::BeginComputing {
+			..
+		}
+		| Instr::LandRow {
+			..
+		}
+		| Instr::BindRow {
+			..
+		}
+		| Instr::JumpIfPermissionsBypassed {
+			..
+		}
+		| Instr::CompareFieldInt {
+			..
+		}
+		| Instr::JumpIfFieldInt {
+			..
+		}
+		| Instr::JumpIfCompare {
+			..
+		}
+		| Instr::Compare {
+			..
+		}
+		| Instr::Arith {
+			..
+		}
+		| Instr::Unary {
+			..
+		}
+		| Instr::NewArray {
+			..
+		}
+		| Instr::ArrayPush {
+			..
+		}
+		| Instr::LoadParam {
+			..
+		}
+		| Instr::LoadSlot {
+			..
+		}
+		| Instr::SortKey {
+			..
+		}
+		| Instr::Fetch {
+			..
+		}
+		| Instr::Access {
+			..
+		}
+		| Instr::Each {
+			..
+		}
+		| Instr::Throw {
+			..
+		}
+		| Instr::FilterBegin {
+			..
+		}
+		| Instr::MapBegin {
+			..
+		}
+		| Instr::CollectPush {
+			..
+		}
+		| Instr::Nav {
+			..
+		}
+		| Instr::CallAllowed {
+			..
+		}
+		| Instr::Call {
+			..
+		}
+		| Instr::ArrayArg {
+			..
+		}
+		| Instr::ElemNext {
+			..
+		}
+		| Instr::ClosureBind {
+			..
+		}
+		| Instr::ClosureReturn {
+			..
+		}
+		| Instr::Subquery {
+			..
+		}
+		| Instr::MakeClosure {
+			..
+		}
+		| Instr::ClosureField {
+			..
+		}
+		| Instr::RequireClosure {
+			..
+		}
+		| Instr::Invoke {
+			..
+		}
+		| Instr::Lookup {
+			..
+		}
+		| Instr::Signal {
+			..
+		}
+		| Instr::Extract {
+			..
+		}
+		| Instr::KnnRank {
+			..
+		}
+		| Instr::Measure {
+			..
+		}
+		| Instr::Mock {
+			..
+		}
+		| Instr::Recurse {
+			..
+		}
+		| Instr::Destructure {
+			..
+		}
+		| Instr::RecordId {
+			..
+		}
+		| Instr::MethodResolve {
+			..
+		}
+		| Instr::Method {
+			..
+		}
+		| Instr::MethodClosure {
+			..
+		}
+		| Instr::JumpIfNullish {
+			..
+		}
+		| Instr::JumpIfNone {
+			..
+		}
+		| Instr::JumpIf {
+			..
+		}
+		| Instr::Skip {
+			..
+		}
+		| Instr::Take {
+			..
+		}
+		| Instr::JumpIfLimitReached {
+			..
+		}
+		| Instr::NewObject {
+			..
+		}
+		| Instr::SeedObject {
+			..
+		}
+		| Instr::BuildObject {
+			..
+		}
+		| Instr::LoadPath {
+			..
+		}
+		| Instr::LoadRow {
+			..
+		}
+		| Instr::FetchRow {
+			..
+		}
+		| Instr::RemoveField {
+			..
+		}
+		| Instr::RemovePath {
+			..
+		}
+		| Instr::Omit {
+			..
+		}
+		| Instr::SetField {
+			..
+		}
+		| Instr::WriteProjection {
+			..
+		}
+		| Instr::Load {
+			..
+		}
+		| Instr::Emit {
+			..
+		}
+		| Instr::EmitEnd {
+			..
+		}
+		| Instr::BuildObjectEmit {
+			..
+		}
+		| Instr::FilterFieldInt {
+			..
+		}
+		| Instr::FilterCompare {
+			..
+		}
+		| Instr::Filter {
+			..
+		}
+		| Instr::SplitPush {
+			..
+		}
+		| Instr::SortPush {
+			..
+		}
+		| Instr::Distinct {
+			..
+		}
+		| Instr::JoinProbe {
+			..
+		}
+		| Instr::VerdictJump {
+			..
+		}
+		| Instr::VerdictSet {
+			..
+		}
+		| Instr::JoinPair {
+			..
+		}
+		| Instr::GroupKey {
+			..
+		}
+		| Instr::GroupSelect {
+			..
+		}
+		| Instr::AccUpdate {
+			..
+		}
+		| Instr::Jump {
+			..
+		}
+		| Instr::Next {
+			..
+		}
+		| Instr::Write(_)
+		| Instr::Store(_)
+		| Instr::Block(_)
+		| Instr::EndRow
+		| Instr::StopPipeline
+		| Instr::TryNone {
+			..
+		}
+		| Instr::TryEnd
+		| Instr::MethodRegion {
+			..
+		}
+		| Instr::PermissionRegion {
+			..
+		}
+		| Instr::GroupFirstNeeded {
+			..
+		}
+		| Instr::GroupFirstSet {
+			..
+		}
+		| Instr::CallIndexFn {
+			..
+		}
+		| Instr::Matches {
+			..
+		}
+		| Instr::ExternalEnter {
+			..
+		}
+		| Instr::ExternalCall {
+			..
+		}
+		| Instr::NewSet {
+			..
+		}
+		| Instr::Degree {
+			..
+		}
+		| Instr::RepeatRecurse {
+			..
+		}
+		| Instr::JumpIfNotObject {
+			..
+		}
+		| Instr::JumpIfOpaque {
+			..
+		}
+		| Instr::InvalidControlFlow
+		| Instr::JumpIfNotRecordId {
+			..
+		}
+		| Instr::DocumentRoot {
+			..
+		}
+		| Instr::JudgeCopy {
+			..
+		}
+		| Instr::Ir(_) => unreachable!("a function step at a function instruction"),
+	}
+	Ok(at + 1)
+}
+
+/// Serves [`Step::Subquery`]: takes a subquery instruction.
+#[allow(clippy::too_many_arguments)]
+async fn host_subquery<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Subquery {
+		subquery,
+		dst,
+		frame,
+		caught,
+		doc,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a subquery step at a subquery instruction")
+	};
+	let over = doc
+		.map(|doc| interp::read_operand(regs, reader, program, super::program::Operand::Reg(doc)))
+		.transpose()
+		.map_err(ControlFlow::Err)?;
+	let eval_ctx = frame_eval(program, state, ctx, *frame);
+	let eval_ctx = match &over {
+		Some(over) => eval_ctx.with_value_and_doc(over),
+		None => row_eval(state, eval_ctx, row),
+	};
+	let spec = &program.subqueries[*subquery as usize];
+	let inputs = unit_inputs(regs, reader, program, &spec.inputs).map_err(ControlFlow::Err)?;
+	let units = unit_table(program, state, ctx)?;
+	// The distances the search of the statement holding the
+	// subquery publishes, in the slot of its group.
+	let knn = state
+		.knn_contexts
+		.get(pipeline.group.map_or(0, |group| usize::from(group) + 1))
+		.cloned()
+		.flatten();
+	let skips = state.permissions_bypassed;
+	let returned_rows = &eval_ctx.exec_ctx.root().returned_rows;
+	returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+	let evaluated =
+		out_of_line(|| run_subprogram(&units, spec, eval_ctx, inputs, knn, skips)).await;
+	match (evaluated, caught) {
+		(Ok((value, is_rows)), _) => {
+			returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+			regs[*dst as usize] = if is_rows {
+				Scalar::rows(value)
+			} else {
+				Scalar::Value(Held::Owned(value))
+			};
+			Ok(at + 1)
+		}
+		(
+			Err(ControlFlow::Return(value)),
+			Some(super::program::Catch {
+				on_return: Some(catch),
+				..
+			}),
+		) => {
+			let is_rows = returned_rows.swap(false, std::sync::atomic::Ordering::Relaxed);
+			regs[catch.value as usize] = if is_rows {
+				Scalar::rows(value)
+			} else {
+				Scalar::Value(Held::Owned(value))
+			};
+			Ok(catch.label as usize)
+		}
+		(Err(ControlFlow::Err(e)), _) => Err(ControlFlow::Err(e)),
+		(
+			Err(ControlFlow::Break | ControlFlow::Continue),
+			Some(super::program::Catch {
+				loops_fail: true,
+				..
+			}),
+		) => Err(ControlFlow::Err(anyhow::Error::new(crate::exec::Error::InvalidControlFlow))),
+		(
+			Err(ControlFlow::Break),
+			Some(super::program::Catch {
+				on_break: Some(target),
+				..
+			}),
+		) => Ok(*target as usize),
+		(
+			Err(ControlFlow::Continue),
+			Some(super::program::Catch {
+				on_continue: Some(target),
+				..
+			}),
+		) => Ok(*target as usize),
+		(Err(signal), _) => Err(escaped_signal(program, *frame, signal)),
+	}
+}
+
+/// Serves [`Step::Closure`]: makes a closure value or invokes one.
+#[allow(clippy::too_many_arguments)]
+async fn host_closure<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	relinked: &mut Option<usize>,
+	at: usize,
+) -> FlowResult<usize> {
+	let (value, dst) = if let Instr::MakeClosure {
+		closure,
+		slots,
+		dst,
+	} = &pipeline.code[at]
+	{
+		let index = *closure as usize;
+		let spec = &program.closure_values[index];
+		let mut captures = crate::dbs::Variables::new();
+		for (name, slot) in spec.slots.iter().zip(slots) {
+			let value =
+				interp::read_operand(regs, reader, program, *slot).map_err(ControlFlow::Err)?;
+			captures.insert(name.as_str(), value);
+		}
+		let eval_ctx = frame_eval(program, state, ctx, spec.frame);
+		// A parameter the body reads that is bound to a KNN
+		// query vector's row being scanned has no value to
+		// capture: the closure captures the refusal, which an
+		// invocation raises.
+		let mut forbidden = None;
+		for name in &spec.framed {
+			let bound = match eval_ctx.write_binding(name) {
+				Some(value) => Some(value),
+				None => match eval_ctx.exec_ctx.lexical_binding(name) {
+					Some(crate::ctx::Binding::Value(value)) => Some(value.as_ref()),
+					Some(crate::ctx::Binding::Forbidden(row)) => {
+						forbidden = Some(Arc::clone(row));
+						None
+					}
+					None => None,
+				},
+			};
+			if let Some(value) = bound {
+				captures.insert(name.as_str(), value.clone());
+			}
+		}
+		let compiled =
+			crate::exec::vm::calls::CompiledClosure::planned(&spec.closure, spec.digest, captures)
+				.reading_row(spec.reads_row);
+		let compiled = match effective_closure_limit(&eval_ctx.exec_ctx.root().auth) {
+			Some(limit) => compiled.limiting_auth(limit),
+			None => compiled,
+		};
+		let compiled = match forbidden {
+			Some(row) => compiled.capturing_forbidden_row(row),
+			None => compiled,
+		};
+		(Value::Closure(Box::new(crate::val::Closure::Builtin(Arc::new(compiled)))), *dst)
+	} else if let Instr::Invoke {
+		target,
+		args,
+		dst,
+		frame,
+		elem,
+	} = &pipeline.code[at]
+	{
+		let target =
+			interp::read_operand(regs, reader, program, *target).map_err(ControlFlow::Err)?;
+		let Value::Closure(closure) = &target else {
+			unreachable!("an invocation's target was checked a closure")
+		};
+		let mut values = Vec::with_capacity(args.len());
+		for arg in args {
+			values
+				.push(interp::read_operand(regs, reader, program, *arg).map_err(ControlFlow::Err)?);
+		}
+		let element = elem.map(|elem| regs[elem as usize].to_value());
+		let eval_ctx = frame_eval(program, state, ctx, *frame);
+		let eval_ctx = row_eval(state, eval_ctx, row);
+		let eval_ctx = match &element {
+			Some(element) => eval_ctx.with_element(element),
+			None => eval_ctx,
+		};
+		// A unit the instruction linked runs; one the run's
+		// table no longer holds standing is linked again.
+		let relinking = *relinked == Some(at);
+		let value = match super::closure::compiled_of(&target) {
+			Some(compiled) => {
+				let ran =
+					out_of_line(|| compiled.invoke_linked(&eval_ctx, values, relinking)).await;
+				let Some(ran) = ran else {
+					let digest = compiled.digest();
+					state.forget_linked(*frame, digest);
+					return Ok(at);
+				};
+				ran?
+			}
+			None => {
+				out_of_line(|| {
+					crate::exec::vm::calls::helpers::invoke_uncompiled_closure(
+						closure, values, &eval_ctx,
+					)
+				})
+				.await?
+			}
+		};
+		(value, *dst)
+	} else {
+		unreachable!("a closure step at a closure instruction")
+	};
+	regs[dst as usize] = Scalar::Value(Held::Owned(value));
+	*relinked = None;
+	Ok(at + 1)
+}
+
+/// Serves [`Step::NeedUnit`]: links a unit for each closure value the instruction hands a callee.
+#[allow(clippy::too_many_arguments)]
+async fn host_need_unit<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	relinked: &mut Option<usize>,
+	at: usize,
+) -> FlowResult<usize> {
+	let (frame, closures) =
+		closures_handed(program, &pipeline.code[at], regs, reader).map_err(ControlFlow::Err)?;
+	let mut linked = Vec::with_capacity(closures.len());
+	{
+		let eval_ctx = frame_eval(program, state, ctx, frame);
+		let eval_ctx = row_eval(state, eval_ctx, row);
+		for closure in &closures {
+			let Some(compiled) = super::closure::compiled_of(closure) else {
+				continue;
+			};
+			if !state.has_linked(frame, compiled.digest()) {
+				out_of_line(|| super::closure::link(compiled, &eval_ctx)).await?;
+				linked.push(compiled.digest());
+			}
+		}
+	}
+	for digest in linked {
+		state.note_linked(frame, digest);
+	}
+	*relinked = Some(at);
+	Ok(at)
+}
+
+/// Serves [`Step::Lookup`]: takes a graph lookup instruction.
+#[allow(clippy::too_many_arguments)]
+async fn host_lookup<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Lookup {
+		lookup,
+		src,
+		dst,
+		frame,
+		bounds,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a lookup step at a lookup instruction")
+	};
+	let origin = interp::read_operand(regs, reader, program, *src).map_err(ControlFlow::Err)?;
+	let bounds = bounds
+		.iter()
+		.map(|bound| interp::read_operand(regs, reader, program, *bound))
+		.collect::<anyhow::Result<Vec<_>>>()
+		.map_err(ControlFlow::Err)?;
+	let spec = &program.lookups[*lookup as usize];
+	let doc = if state.rowless {
+		None
+	} else {
+		Some(row)
+	};
+	// What a write's gate, or a computed field derived for a
+	// permission, reads is not permission-checked.
+	let gate = frame.is_some_and(|frame| {
+		super::program::is_permission_frame(Some(frame))
+			&& matches!(
+				program.permissions[frame as usize].mode,
+				super::program::FrameMode::Gate(_) | super::program::FrameMode::Derived
+			)
+	});
+	let frame = frame_ctx(state, ctx, *frame).clone();
+	let frame = if gate {
+		frame.with_skip_fetch_perms(true)
+	} else {
+		frame
+	};
+	let value =
+		out_of_line(|| super::graph::lookup(program, spec, origin, doc, &bounds, state, &frame))
+			.await?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+	Ok(at + 1)
+}
+
+/// Serves [`Step::Recurse`]: takes a recursion instruction.
+async fn host_recurse<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let (src, spec, target, values, dst) = if let Instr::Recurse {
+		src,
+		spec,
+		target,
+		values,
+		dst,
+	} = &pipeline.code[at]
+	{
+		(src, spec, target, values, dst)
+	} else if let Instr::RepeatRecurse {
+		src,
+		dst,
+	} = &pipeline.code[at]
+	{
+		let value = interp::read_operand(regs, reader, program, *src).map_err(ControlFlow::Err)?;
+		let eval_ctx = frame_eval(program, state, ctx, None);
+		let eval_ctx = match &state.recursion {
+			Some(recursion) => eval_ctx.with_recursion_ctx(recursion.clone()),
+			None => eval_ctx,
+		};
+		let value = out_of_line(|| {
+			crate::exec::operators::recursion::evaluate_repeat_recurse(&value, eval_ctx)
+		})
+		.await?;
+		regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+		return Ok(at + 1);
+	} else {
+		unreachable!("a recursion step at a recursion instruction")
+	};
+	let value = interp::read_operand(regs, reader, program, *src).map_err(ControlFlow::Err)?;
+	let target = target
+		.map(|target| interp::read_operand(regs, reader, program, target))
+		.transpose()
+		.map_err(ControlFlow::Err)?;
+	let values = values
+		.iter()
+		.map(|value| interp::read_operand(regs, reader, program, *value))
+		.collect::<Result<Vec<_>, _>>()
+		.map_err(ControlFlow::Err)?;
+	let skip = frame_eval(program, state, ctx, None).skip_fetch_perms;
+	let base = frame_ctx(state, ctx, None).clone();
+	let base = if skip {
+		base.with_skip_fetch_perms(true)
+	} else {
+		base
+	};
+	// Every depth reads the inputs, evaluated once, from the frame it
+	// runs in; each hop unit reads its own inputs from a frame of its
+	// own, as two units name their inputs alike.
+	let frame = match spec.inputs.is_empty() {
+		true => base.clone(),
+		false => base.with_params(
+			unit_inputs(regs, reader, program, &spec.inputs).map_err(ControlFlow::Err)?,
+		),
+	};
+	let mut hop_frames = Vec::with_capacity(spec.hops.len());
+	for hop in &spec.hops {
+		hop_frames.push(match hop.inputs.is_empty() {
+			true => base.clone(),
+			false => base.with_params(
+				unit_inputs(regs, reader, program, &hop.inputs).map_err(ControlFlow::Err)?,
+			),
+		});
+	}
+	let units = match spec.body.is_some() || !spec.hops.is_empty() {
+		true => Some(unit_table(program, state, ctx)?),
+		false => None,
+	};
+	let value = out_of_line(|| {
+		recurse(
+			spec,
+			units,
+			&value,
+			target.as_ref(),
+			RecurseValues {
+				values: &values,
+				hop_frames: &hop_frames,
+			},
+			&frame,
+		)
+	})
+	.await?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+	Ok(at + 1)
+}
+
+/// Serves [`Step::Signal`]: raises the `BREAK` or `CONTINUE` of a signal instruction.
+#[inline(never)]
+fn host_signal(program: &Program, pipeline: &Pipeline, at: usize) -> FlowResult<usize> {
+	let Instr::Signal {
+		brk,
+		frame,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a signal step at a signal instruction")
+	};
+	let signal = if *brk {
+		ControlFlow::Break
+	} else {
+		ControlFlow::Continue
+	};
+	Err(escaped_signal(program, *frame, signal))
+}
+
+/// Serves [`Step::Omit`]: takes an omit instruction.
+async fn host_omit<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Omit {
+		object,
+		walk,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("an omit step at an omit instruction")
+	};
+	let mut value = std::mem::replace(&mut regs[*object as usize], Scalar::None).into_value();
+	let frame = frame_ctx(state, ctx, None).clone();
+	out_of_line(|| super::omit::apply(program, walk, &mut value, state, &frame)).await?;
+	regs[*object as usize] = Scalar::Value(Held::Owned(value));
+	Ok(at + 1)
+}
+
+/// Serves [`Step::Destructure`]: takes a destructure instruction.
+async fn host_destructure<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Destructure {
+		src,
+		fields,
+		dst,
+		frame,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a destructure step at a destructure instruction")
+	};
+	let value = interp::read_operand(regs, reader, program, *src).map_err(ControlFlow::Err)?;
+	let skip = frame_eval(program, state, ctx, *frame).skip_fetch_perms;
+	let frame = frame_ctx(state, ctx, *frame).clone();
+	let value = out_of_line(|| destructure(program, fields, value, skip, state, &frame)).await?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+	Ok(at + 1)
+}
+
+/// Serves [`Step::JudgeCopy`]: takes a judge instruction.
+async fn host_judge_copy<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::JudgeCopy {
+		pipeline: judge,
+		src,
+		dst,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a judge step at a judge instruction")
+	};
+	let value = interp::read_operand(regs, reader, program, super::program::Operand::Reg(*src))
+		.map_err(ControlFlow::Err)?;
+	let frame = state.frame.clone();
+	let verdict =
+		out_of_line(|| super::write::run_image(program, *judge, value, frame, state, ctx)).await?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(verdict));
+	Ok(at + 1)
+}
+
+/// Serves [`Step::Block`]: takes a block instruction.
+async fn host_block<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Block(instr) = &pipeline.code[at] else {
+		unreachable!("a block step at a block instruction")
+	};
+	// Entering a block evaluated in place did its work when the
+	// step was counted.
+	if let super::program::BlockInstr::Enter = instr {
+		return Ok(at + 1);
+	}
+	if let super::program::BlockInstr::Nested {
+		dst,
+		caught,
+		frame,
+		..
+	}
+	| super::program::BlockInstr::Member {
+		dst,
+		caught,
+		frame,
+		..
+	} = instr
+	{
+		let doc = (!state.rowless).then_some(row);
+		let evaluated = if let super::program::BlockInstr::Member {
+			probe,
+			..
+		} = instr
+		{
+			let probe = regs[*probe as usize].to_value();
+			out_of_line(|| super::nested::member(program, instr, doc, &probe, state, ctx))
+				.await
+				.map(Scalar::Bool)
+		} else {
+			ctx.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+			out_of_line(|| super::nested::statement(program, instr, doc, state, ctx)).await.map(
+				|(value, is_rows)| {
+					if is_rows {
+						Scalar::rows(value)
+					} else {
+						Scalar::Value(Held::Owned(value))
+					}
+				},
+			)
+		};
+		match (evaluated, caught) {
+			(Ok(value), _) => {
+				regs[*dst as usize] = value;
+				return Ok(at + 1);
+			}
+			(
+				Err(ControlFlow::Return(value)),
+				Some(super::program::Catch {
+					on_return: Some(catch),
+					..
+				}),
+			) => {
+				let is_rows =
+					ctx.root().returned_rows.swap(false, std::sync::atomic::Ordering::Relaxed);
+				regs[catch.value as usize] = if is_rows {
+					Scalar::rows(value)
+				} else {
+					Scalar::Value(Held::Owned(value))
+				};
+				return Ok(catch.label as usize);
+			}
+			(
+				Err(ControlFlow::Break | ControlFlow::Continue),
+				Some(super::program::Catch {
+					loops_fail: true,
+					..
+				}),
+			) => {
+				return Err(ControlFlow::Err(anyhow::Error::new(
+					crate::exec::Error::InvalidControlFlow,
+				)));
+			}
+			(
+				Err(ControlFlow::Break),
+				Some(super::program::Catch {
+					on_break: Some(target),
+					..
+				}),
+			) => {
+				return Ok(*target as usize);
+			}
+			(
+				Err(ControlFlow::Continue),
+				Some(super::program::Catch {
+					on_continue: Some(target),
+					..
+				}),
+			) => {
+				return Ok(*target as usize);
+			}
+			(Err(signal), _) => {
+				return Err(escaped_signal(program, *frame, signal));
+			}
+		}
+	}
+	// Boxed: a block step runs a statement's group, whose
+	// pipelines run beneath it.
+	Ok(match out_of_line(|| super::block::step(program, instr, regs, state, ctx)).await? {
+		Some(target) => target,
+		None => at + 1,
+	})
+}
+
+/// Serves [`Step::Store`]: services a store instruction.
+async fn host_store<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Store(instr) = &pipeline.code[at] else {
+		unreachable!("a store step at a store instruction")
+	};
+	// Boxed: a store step's future is large, and this one
+	// is part of every row's.
+	let target = if instr.is_dml() {
+		out_of_line(|| super::store::step_dml(program, instr, regs, &mut state.reserved_taken, ctx))
+			.await?
+	} else {
+		// The runtime of every other store instruction is the
+		// surface's: an entry that serves data statements alone
+		// holds none.
+		let Some(schema) = ctx.ctx().surface().schema_steps else {
+			return Err(ControlFlow::Err(anyhow::Error::new(
+				crate::exec::Error::PlannerUnsupported {
+					reason: super::ir_lower::NOT_SERVED.into(),
+				},
+			)));
+		};
+		if matches!(
+			instr,
+			StoreInstr::EvaluateOver { .. }
+				| StoreInstr::BackfillRow { .. }
+				| StoreInstr::BackfillGroup { .. }
+				| StoreInstr::BackfillGroupRow { .. }
+				| StoreInstr::RetireViewRows { .. }
+		) {
+			// The surface's steps answer a boxed future already.
+			schema.backfill(program, instr, regs, state, ctx).await?
+		} else {
+			// A blocking build lends the statement's registration
+			// with the node's place pool to the build it waits on.
+			let lent = if let StoreInstr::BuildIndex {
+				blocking: true,
+				..
+			} = instr
+			{
+				Some(super::morsel::places::of(state).clone())
+			} else {
+				None
+			};
+			schema.step(program, instr, regs, &mut state.reserved_taken, ctx, lent).await?
+		}
+	};
+	Ok(match target {
+		Some(target) => target,
+		None => at + 1,
+	})
+}
+
+/// Serves [`Step::WriteProjection`]: takes a projection-writing instruction.
+#[allow(clippy::too_many_arguments)]
+async fn host_write_projection<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::WriteProjection {
+		call,
+		args,
+		object,
+		path,
+		aliased,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a projection step at a projection instruction")
+	};
+	let args = args
+		.iter()
+		.map(|arg| interp::read_operand(regs, reader, program, *arg))
+		.collect::<anyhow::Result<Vec<_>>>()
+		.map_err(ControlFlow::Err)?;
+	let eval_ctx = frame_eval(program, state, ctx, None);
+	let eval_ctx = row_eval(state, eval_ctx, row);
+	let bindings =
+		out_of_line(|| project_call(&program.calls[*call as usize], args, eval_ctx)).await?;
+	let mut writes = Vec::new();
+	crate::exec::operators::projection_writes(
+		bindings,
+		*aliased,
+		&program.paths[*path as usize],
+		&mut writes,
+	);
+	if let Scalar::Value(held) = &mut regs[*object as usize] {
+		let object = held.to_mut();
+		for (path, value) in writes {
+			object.set_at_field_path_owned(&path, value);
+		}
+	}
+	Ok(at + 1)
+}
+
+/// Serves [`Step::External`]: takes an external-call instruction.
+#[allow(clippy::too_many_arguments)]
+async fn host_external<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	row: &'r Value,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	if let Instr::ExternalEnter {
+		external,
+		frame,
+	} = &pipeline.code[at]
+	{
+		let spec = &program.externals[*external as usize];
+		let eval_ctx = frame_eval(program, state, ctx, *frame);
+		let eval_ctx = row_eval(state, eval_ctx, row);
+		let entered = out_of_line(|| super::external::enter(program, spec, &eval_ctx)).await?;
+		let at = *external as usize;
+		if state.externals.len() <= at {
+			state.externals.resize_with(at + 1, || None);
+		}
+		state.externals[at] = Some(entered);
+	} else if let Instr::ExternalCall {
+		external,
+		args,
+		this,
+		dst,
+		frame,
+	} = &pipeline.code[at]
+	{
+		let spec = &program.externals[*external as usize];
+		let args = args
+			.iter()
+			.map(|arg| interp::read_operand(regs, reader, program, *arg))
+			.collect::<anyhow::Result<Vec<_>>>()
+			.map_err(ControlFlow::Err)?;
+		let this = this
+			.map(|this| interp::read_operand(regs, reader, program, this))
+			.transpose()
+			.map_err(ControlFlow::Err)?;
+		let entered =
+			state.externals.get_mut(*external as usize).and_then(Option::take).ok_or_else(
+				|| {
+					ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+						"an external call made before it was entered".to_owned(),
+					)))
+				},
+			)?;
+		let site = *external as usize;
+		let mut held = state.call_units.get_mut(site).and_then(Option::take);
+		let value = {
+			let eval_ctx = frame_eval(program, state, ctx, *frame);
+			let eval_ctx = row_eval(state, eval_ctx, row);
+			let eval_ctx = match &this {
+				Some(this) => eval_ctx.with_value(this),
+				None => eval_ctx,
+			};
+			out_of_line(|| super::external::call(spec, entered, args, &eval_ctx, &mut held)).await
+		};
+		if held.is_some() {
+			if state.call_units.len() <= site {
+				state.call_units.resize_with(site + 1, || None);
+			}
+			state.call_units[site] = held;
+		}
+		let value = value?;
+		regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+	} else {
+		unreachable!("an external step at an external instruction")
+	}
+	Ok(at + 1)
+}
+
+/// Serves [`Step::Degree`]: takes a degree instruction.
+async fn host_degree<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<usize> {
+	let Instr::Degree {
+		degree,
+		src,
+		dst,
+		done,
+	} = &pipeline.code[at]
+	else {
+		unreachable!("a degree step at a degree instruction")
+	};
+	let current = interp::read_operand(regs, reader, program, *src).map_err(ControlFlow::Err)?;
+	// The adjacency's storage answers for a run whose reads go
+	// unchecked, may read the database and read the current state;
+	// any other run takes the call, which reads what the run may see
+	// as it stood or refuses the read as the lookup does.
+	let counts = ctx.version_stamp().is_none()
+		&& !ctx
+			.should_check_perms(crate::iam::Action::View)
+			.map_err(|e| ControlFlow::Err(anyhow::Error::new(e)))?
+		&& ctx.database().is_ok_and(|db_ctx| {
+			crate::exec::permission::validate_record_user_access(db_ctx).is_ok()
+		});
+	let source = DegreeCounter::source(Some(&current)).filter(|_| counts);
+	let counted = match source {
+		Some(rid) => {
+			let counter = state
+				.degree_counter(*degree, &program.degrees[*degree as usize])
+				.map_err(ControlFlow::Err)?;
+			let eval_ctx = frame_eval(program, state, ctx, None);
+			out_of_line(|| async {
+				counter.degree(&eval_ctx, &rid).await.map_err(ControlFlow::Err)
+			})
+			.await?
+		}
+		None => None,
+	};
+	Ok(match counted {
+		Some(count) => {
+			regs[*dst as usize] = Scalar::Value(Held::Owned(Value::Number(count.into())));
+			*done as usize
+		}
+		None => at + 1,
+	})
+}
+
+/// Serves [`Step::Ir`]: runs an IR instruction on the host, which answers where the row resumes.
+async fn host_ir<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	reader: &'r (dyn RowReader + Sync),
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	ctx: &ExecutionContext,
+	at: usize,
+) -> FlowResult<IrResume> {
+	let Instr::Ir(instr) = &pipeline.code[at] else {
+		unreachable!("an IR step at an IR instruction")
+	};
+	let services = EngineServices::new(ctx);
+	let Some(host) = services.ir_host() else {
+		return Err(ControlFlow::Err(anyhow::anyhow!(
+			"an IR instruction ran on a host with no IR service"
+		)));
+	};
+	super::ir_host::run(host, instr, at, program, reader, regs, state).await
+}
+
+/// The rows splits built at every target ([`SplitRows::built`]), by the
+/// database of the session they served. A test reads the count of a database
+/// only it uses, whichever thread a run took and whatever other tests run
+/// beside it.
+///
+/// [`SplitRows::built`]: crate::exec::operators::SplitRows::built
+#[cfg(test)]
+pub(super) static SPLIT_ROWS_BUILT: std::sync::LazyLock<
+	std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Counts `rows` built by a split against the database of the session `ctx`
+/// serves ([`SPLIT_ROWS_BUILT`]).
+#[cfg(test)]
+fn note_split_rows(ctx: &ExecutionContext, rows: usize) {
+	let Some(db) = ctx
+		.ctx()
+		.value("session")
+		.and_then(|session| session.as_object())
+		.and_then(|session| session.get("db"))
+		.map(Value::to_raw_string)
+	else {
+		return;
+	};
+	let mut built = SPLIT_ROWS_BUILT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+	*built.entry(db).or_insert(0) += rows;
+}
+
 /// Run the rows split `split` turns `row` into through the split's pipeline,
 /// in order: `Stop` once that pipeline takes no more rows, so the pipeline
 /// that handed over `row` takes no more of its own.
+///
+/// A split on targets builds each row as the pipeline takes it
+/// ([`SplitRows`](crate::exec::operators::SplitRows)), so a pipeline that
+/// stops, at a `LIMIT` for one, stops the split copying `row`: what the split
+/// holds is bounded by `row` and its number of targets, not by how many rows it
+/// would yield.
 async fn run_split(
 	program: &Program,
 	split: u16,
@@ -7127,28 +9458,11 @@ async fn run_split(
 	};
 	match &spec.kind {
 		super::program::SplitKind::Targets(targets) => {
-			if targets.len() <= 1 {
-				let mut rows = Vec::new();
-				crate::exec::operators::split_row(row, targets, &mut rows);
-				return below.run(rows, state).await;
-			}
-			let mut stack = vec![(0usize, row)];
-			let mut rows = Vec::new();
-			while let Some((idx, current)) = stack.pop() {
-				if idx + 1 >= targets.len() {
-					crate::exec::operators::split_row(current, &targets[idx..], &mut rows);
-					if matches!(below.run(std::mem::take(&mut rows), state).await?, Ended::Stop) {
-						return Ok(Ended::Stop);
-					}
-				} else {
-					crate::exec::operators::split_row(current, &targets[idx..idx + 1], &mut rows);
-					super::fuel::tick(ctx, rows.len().clamp(1, u32::MAX as usize) as u32).await?;
-					for next in rows.drain(..).rev() {
-						stack.push((idx + 1, next));
-					}
-				}
-			}
-			Ok(Ended::Next)
+			let mut rows = crate::exec::operators::SplitRows::new(row, targets);
+			let ended = below.run(&mut rows, state).await;
+			#[cfg(test)]
+			note_split_rows(ctx, rows.built());
+			ended
 		}
 		super::program::SplitKind::Step(step) => {
 			let row = match super::binding::keep_row(step, split, row, state) {
@@ -7183,9 +9497,18 @@ struct Below<'a> {
 impl Below<'_> {
 	/// `rows`, in order, through the pipeline: `Stop` once it takes no more.
 	///
+	/// A row is taken from `rows` only once the pipeline has answered for the
+	/// row before it, and none is taken after it stops, so rows that are built
+	/// as they are taken ([`SplitRows`](crate::exec::operators::SplitRows))
+	/// are built no further than the pipeline reads.
+	///
 	/// The rows of a call share one future, built out of line, whose size is
 	/// moved once, and not once for each row.
-	async fn run(&self, rows: Vec<Value>, state: &mut State) -> FlowResult<Ended> {
+	async fn run<I>(&self, rows: I, state: &mut State) -> FlowResult<Ended>
+	where
+		I: IntoIterator<Item = Value>,
+		I::IntoIter: Send,
+	{
 		let mut rows = rows.into_iter();
 		let Some(split) = forwarded_split(self.pipeline) else {
 			return out_of_line(|| self.each(rows, state)).await;
@@ -7211,7 +9534,10 @@ impl Below<'_> {
 	}
 
 	/// `rows` through the pipeline, one row at a time.
-	async fn each(&self, rows: std::vec::IntoIter<Value>, state: &mut State) -> FlowResult<Ended> {
+	async fn each<I>(&self, rows: I, state: &mut State) -> FlowResult<Ended>
+	where
+		I: Iterator<Item = Value> + Send,
+	{
 		for row in rows {
 			if run_value_row(self.program, self.pipeline, row, state, self.ctx).await?
 				== Ended::Stop
@@ -7224,13 +9550,16 @@ impl Below<'_> {
 
 	/// `first` and `rest` to split `split`, which the pipeline forwards its
 	/// rows to.
-	async fn forward(
+	async fn forward<I>(
 		&self,
 		split: u16,
 		first: Value,
-		rest: std::vec::IntoIter<Value>,
+		rest: I,
 		state: &mut State,
-	) -> FlowResult<Ended> {
+	) -> FlowResult<Ended>
+	where
+		I: Iterator<Item = Value> + Send,
+	{
 		for row in std::iter::once(first).chain(rest) {
 			super::fuel::tick(self.ctx, 1).await?;
 			if run_split(self.program, split, row, state, self.ctx).await? == Ended::Stop {
@@ -8479,7 +10808,9 @@ pub(super) async fn spill_breakers(state: &mut State, ctx: &ExecutionContext) ->
 		if account.memory().is_none() || !groups.spillable() {
 			continue;
 		}
-		account.hold(groups.bytes());
+		// Groups that absorbed another account's groups hold less than the two reserved, so
+		// what they no longer need is given back.
+		account.settle(groups.bytes());
 		if !account.wants_spill() {
 			continue;
 		}
@@ -8688,6 +11019,25 @@ pub(super) async fn host_scalar(
 	match scalar {
 		HostScalar::Const(value) => Ok(Value::clone(value)),
 		HostScalar::Code(pipeline) => {
+			// A pipeline that answers a parameter as an expression reads it, in the frame the
+			// statement runs in and over no row, is the parameter's value as the host's step
+			// reads it for that pipeline over a state just made: no block frame, local parameter
+			// or write input is held there, so the step reads in the statement's own context.
+			if row.is_none()
+				&& let Some(param) = bare_param(&program.host_code[*pipeline as usize].code)
+			{
+				let spec = &program.params[param as usize];
+				let eval_ctx = EvalContext::from_exec_ctx(ctx);
+				use super::function::FrameBinding;
+				return match super::function::frame_binding(spec, &eval_ctx)? {
+					Some(FrameBinding::Borrowed(value)) => Ok(value.clone()),
+					Some(FrameBinding::Shared(value)) => Ok(Value::clone(value)),
+					None => {
+						out_of_line(|| super::function::stored_param(program, spec, &eval_ctx))
+							.await
+					}
+				};
+			}
 			// The pipeline's host steps read in the program's frames, a
 			// lookup's records shown through their tables' views among them.
 			let mut state = statement_state(program, ctx)?;
@@ -8846,7 +11196,9 @@ pub(super) fn frame_eval<'c>(
 		&& super::program::is_permission_frame(Some(frame))
 	{
 		match program.permissions[frame as usize].mode {
-			super::program::FrameMode::Computed | super::program::FrameMode::IndexEntry => {
+			super::program::FrameMode::Computed
+			| super::program::FrameMode::IndexEntry
+			| super::program::FrameMode::IndexPredicate => {
 				eval_ctx.computing_record.clone_from(&state.computing);
 			}
 			super::program::FrameMode::Gate(_) => eval_ctx.skip_fetch_perms = true,
@@ -9094,15 +11446,35 @@ pub(super) fn class_digest(ctx: &ExecutionContext, frame: &super::program::UnitF
 	class_digest_in(ctx, frame.ns.as_deref(), frame.db.as_deref())
 }
 
-/// The digest of the class of the principal `ctx` runs under in the database
-/// it runs in.
+/// The namespace and database `ctx` runs in: the resolved context's own names,
+/// and for a level not resolved in the catalog, the names `ctx`'s options or
+/// `$session` select.
+pub(super) fn context_names(ctx: &ExecutionContext) -> (Option<&str>, Option<&str>) {
+	if let Ok(db) = ctx.database() {
+		return (Some(db.ns_name()), Some(db.db_name()));
+	}
+	let resolved_ns = ctx.namespace().ok().map(|ns| ns.ns_name());
+	if let Some(options) = ctx.options() {
+		return (resolved_ns.or_else(|| options.ns().ok()), options.db().ok());
+	}
+	let session = ctx.ctx().value("session").and_then(|v| v.as_object());
+	let read = |key: &str| {
+		session.and_then(|o| o.get(key)).and_then(|v| {
+			if let Value::String(s) = v {
+				Some(s.as_str())
+			} else {
+				None
+			}
+		})
+	};
+	(resolved_ns.or_else(|| read("ns")), read("db"))
+}
+
+/// The digest of the class of the principal `ctx` runs under in the namespace
+/// and database it runs in.
 pub(super) fn class_digest_here(ctx: &ExecutionContext) -> u64 {
-	let database = ctx.database().ok();
-	class_digest_in(
-		ctx,
-		database.as_ref().map(|db| db.ns_name()),
-		database.as_ref().map(|db| db.db_name()),
-	)
+	let (ns, db) = context_names(ctx);
+	class_digest_in(ctx, ns, db)
 }
 
 /// Whether the frame `ctx` runs in is one `frame`, the frame a unit was
@@ -9114,6 +11486,27 @@ pub(super) fn frame_admits(frame: &super::program::UnitFrame, ctx: &ExecutionCon
 	frame_admits_as(frame, ctx, ctx.root().skip_fetch_perms, |frame| class_digest(ctx, frame))
 }
 
+/// The `AUTH LIMIT` a closure value made by a frame running as `auth` carries
+/// onto every invocation: the cap of a system principal below uncapped root
+/// (a definer's ceiling over a clause or function body, or a narrower session
+/// principal), so the value never runs above it when a wider caller invokes it.
+/// A system principal holding no role is capped at the lowest role. Record,
+/// anonymous and uncapped root principals make values that carry no limit.
+pub(super) fn effective_closure_limit(auth: &crate::iam::Auth) -> Option<surrealdb_iam::AuthLimit> {
+	let capped = match auth.level() {
+		crate::iam::Level::Namespace(_) | crate::iam::Level::Database(..) => true,
+		crate::iam::Level::Root => auth.max_role() != Some(crate::iam::Role::Owner),
+		crate::iam::Level::No | crate::iam::Level::Record(..) => false,
+	};
+	capped.then(|| {
+		let mut limit = surrealdb_iam::AuthLimit::new_from_auth(auth);
+		if limit.role.is_none() {
+			limit.role = Some(crate::iam::Role::Viewer);
+		}
+		limit
+	})
+}
+
 /// [`frame_admits`], for a run that skips permission checks when `skips`,
 /// with the digest of the class of the principal `ctx` runs under answered by
 /// `principal` for the frame, which is asked only of a frame that names one.
@@ -9123,15 +11516,15 @@ pub(super) fn frame_admits_as(
 	skips: bool,
 	principal: impl FnOnce(&super::program::UnitFrame) -> u64,
 ) -> bool {
-	let database = ctx.database().ok();
+	let (ns, db) = context_names(ctx);
 	let names = |held: &Option<String>, running: Option<&str>| match held {
 		Some(held) => running == Some(held.as_str()),
 		None => true,
 	};
 	let root = ctx.root();
 	(frame.class_digest == 0 || frame.class_digest == principal(frame))
-		&& names(&frame.ns, database.as_ref().map(|db| db.ns_name()))
-		&& names(&frame.db, database.as_ref().map(|db| db.db_name()))
+		&& names(&frame.ns, ns)
+		&& names(&frame.db, db)
 		&& (!frame.perms_suppressed || root.perms_suppressed || skips)
 		&& (frame.checked || skips)
 }
@@ -9206,14 +11599,17 @@ fn unit_inputs(
 /// lowered for. `inputs` are the values of the spec's
 /// [`UnitInput`](super::program::UnitInput)s, bound under their names in that
 /// context, and `knn` the distances the search of the statement holding the
-/// subquery publishes, which the unit inherits ([`inherit_knn`]).
+/// subquery publishes, which the unit inherits ([`inherit_knn`]). `skips` is whether the
+/// program holding the subquery runs with permission checks waived, as a table's read unit does
+/// for a read a permission predicate makes; the unit is admitted as it is for such a run.
 async fn run_subprogram(
 	units: &super::UnitTable,
 	spec: &super::program::SubquerySpec,
 	eval_ctx: EvalContext<'_>,
 	inputs: Vec<(Strand, Value)>,
 	knn: Option<Arc<crate::exec::function::KnnContext>>,
-) -> FlowResult<Value> {
+	skips: bool,
+) -> FlowResult<(Value, bool)> {
 	let ctx = crate::exec::vm::subquery::subquery_context(&eval_ctx, spec.inherits_row);
 	let ctx = match knn {
 		Some(knn) => ctx.with_inherited_knn(knn),
@@ -9223,7 +11619,13 @@ async fn run_subprogram(
 		true => ctx,
 		false => ctx.with_params(inputs),
 	};
-	let unit = Arc::clone(admitted_unit(units, spec.unit, &ctx)?);
+	let unit = Arc::clone(admitted_unit_as(
+		units,
+		spec.unit,
+		&ctx,
+		skips || ctx.root().skip_fetch_perms,
+		|frame| class_digest(&ctx, frame),
+	)?);
 	// A unit that holds no arena of its own finds the units its ids name in
 	// the table it was found in.
 	let ctx =
@@ -9232,7 +11634,7 @@ async fn run_subprogram(
 		} else {
 			ctx
 		};
-	crate::exec::trampoline::nest(gather_program(unit, ctx)).await
+	crate::exec::trampoline::nest(gather_program_shaped(unit, ctx)).await
 }
 
 /// The rows of `program` run in `ctx`, or its one value when its value is one
@@ -9248,7 +11650,19 @@ pub(super) fn gather_program(
 	ctx: ExecutionContext,
 ) -> crate::exec::BoxFut<'static, FlowResult<Value>> {
 	crate::exec::vm::host::out_of_line_boxed(|| async move {
-		let mut values = if program.write.is_none() && program.tail.is_none() {
+		let (value, _) = gather_program_shaped(program, ctx).await?;
+		Ok(value)
+	})
+}
+
+/// [`gather_program`], also answering whether the gathered value is an
+/// array-of-rows envelope.
+fn gather_program_shaped(
+	program: Arc<Program>,
+	ctx: ExecutionContext,
+) -> crate::exec::BoxFut<'static, FlowResult<(Value, bool)>> {
+	crate::exec::vm::host::out_of_line_boxed(|| async move {
+		let (mut values, scalar_is_rows) = if program.write.is_none() && program.tail.is_none() {
 			let unitted = super::closure::with_units(&program, &ctx);
 			let ctx = unitted.as_ref().unwrap_or(&ctx);
 			let dispatched = super::dispatch::with_dispatch(&program, ctx);
@@ -9258,25 +11672,30 @@ pub(super) fn gather_program(
 				validate_record_user_access(ctx.database()?)?;
 			}
 			let mut out = Out::Gather(Vec::new());
-			let mut state = run_untailed(&program, ctx, &mut out, None, None).await?;
+			let mut state =
+				out_of_line(|| run_untailed(&program, ctx, &mut out, None, None)).await?;
 			let mut values = match out {
 				Out::Gather(values) => values,
 				Out::Stream(_) | Out::Sink(_) => Vec::new(),
 			};
 			values.append(&mut state.output);
-			values
+			(values, state.output_is_rows)
 		} else {
+			ctx.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
 			let mut stream = execute_program(&program, &ctx)?;
 			let mut values = Vec::new();
 			while let Some(batch) = stream.next().await {
 				values.extend(batch?.into_values());
 			}
-			values
+			let is_rows =
+				ctx.root().returned_rows.swap(false, std::sync::atomic::Ordering::Relaxed);
+			(values, is_rows)
 		};
 		if output_shape(&program).is_scalar() {
-			Ok(values.pop().unwrap_or(Value::None))
+			let is_rows = !values.is_empty() && scalar_is_rows;
+			Ok((values.pop().unwrap_or(Value::None), is_rows))
 		} else {
-			Ok(Value::Array(crate::val::Array(values)))
+			Ok((Value::Array(crate::val::Array(values)), true))
 		}
 	})
 }
@@ -9327,13 +11746,52 @@ async fn run_unit_in(
 	state.keep_slots(ctx).await?;
 	state.recursion = recursion;
 	let row = row.cloned().unwrap_or(Value::None);
-	let pipeline = program.own_pipeline().ok_or_else(|| {
+	let pipeline = own_pipeline(program)?;
+	run_value_row(program, pipeline, row, &mut state, ctx).await?;
+	Ok(state.output.pop().unwrap_or(Value::None))
+}
+
+/// The pipeline a unit runs.
+fn own_pipeline(program: &Program) -> FlowResult<&Pipeline> {
+	program.own_pipeline().ok_or_else(|| {
 		ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
 			"a unit holds no pipeline of its own".to_owned(),
 		)))
+	})
+}
+
+/// [`run_unit`] over each of `rows` in turn, a unit that takes no arguments, as one future: each
+/// row still runs on a state of its own, but the rows share the future they are awaited in,
+/// rather than each building, boxing and moving one.
+async fn run_unit_rows(
+	program: &Program,
+	units: &Arc<[Arc<Program>]>,
+	ctx: &ExecutionContext,
+	rows: Vec<&Value>,
+) -> FlowResult<Vec<Value>> {
+	let head = program.unit.as_ref().ok_or_else(|| {
+		ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+			"a unit holds no frame it was lowered for".to_owned(),
+		)))
 	})?;
-	run_value_row(program, pipeline, row, &mut state, ctx).await?;
-	Ok(state.output.pop().unwrap_or(Value::None))
+	if !head.sig.params.is_empty() {
+		return Err(ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+			format!("a unit takes {} arguments and was called with 0", head.sig.params.len()),
+		))));
+	}
+	let pipeline = own_pipeline(program)?;
+	let mut answers = Vec::with_capacity(rows.len());
+	for row in rows {
+		// A depth is a unit, whatever its body runs.
+		super::fuel::tick(ctx, 1).await?;
+		let mut state = statement_state(program, ctx)?;
+		state.units = Some(Arc::clone(units));
+		state.rowless = !head.sig.takes_row;
+		state.keep_slots(ctx).await?;
+		run_cow_row(program, pipeline, Cow::Borrowed(row), &mut state, ctx).await?;
+		answers.push(state.output.pop().unwrap_or(Value::None));
+	}
+	Ok(answers)
 }
 
 /// The units of a root program, shared by the runs that execute them.
@@ -9360,6 +11818,193 @@ impl crate::exec::operators::recursion::DepthBody for RecurseBody<'_> {
 			}
 		})
 	}
+
+	fn eval_batch<'a>(
+		&'a self,
+		values: Vec<&'a Value>,
+	) -> crate::exec::BoxFut<'a, FlowResult<Vec<Value>>> {
+		// Off a statement's driver the bodies overlap their reads, a future each; under one
+		// they run in turn either way, so they share one future.
+		if !crate::exec::trampoline::under_driver() {
+			return Box::pin(crate::exec::operators::recursion::eval_buffered(
+				values.into_iter().map(|value| self.eval(value)).collect(),
+			));
+		}
+		crate::exec::vm::host::out_of_line_boxed(|| async move {
+			match self.unit {
+				Some((program, units)) => run_unit_rows(program, units, self.ctx, values).await,
+				None => {
+					let mut answers = Vec::with_capacity(values.len());
+					for value in values {
+						super::fuel::tick(self.ctx, 1).await?;
+						answers.push(value.clone());
+					}
+					Ok(answers)
+				}
+			}
+		})
+	}
+
+	fn eval_on_path<'a>(
+		&'a self,
+		value: &'a Value,
+		path: Value,
+	) -> crate::exec::BoxFut<'a, FlowResult<Value>> {
+		crate::exec::vm::host::out_of_line_boxed(|| async move {
+			super::fuel::tick(self.ctx, 1).await?;
+			match self.unit {
+				Some((program, units)) => {
+					let ctx =
+						self.ctx.with_params([(crate::exec::ir::logical::ops::HOP_PATH, path)]);
+					run_unit(program, units, &ctx, Some(value), Vec::new()).await
+				}
+				None => Ok(value.clone()),
+			}
+		})
+	}
+}
+
+/// What a recursion's modifiers read beyond its body: the values [`Instr::Recurse`] names for
+/// them, and the frame each hop unit runs in.
+struct RecurseValues<'a> {
+	values: &'a [Value],
+	hop_frames: &'a [ExecutionContext],
+}
+
+/// A recursion modifier evaluated per hop: its unit, run over the hop's row
+/// ([`HopRow`](crate::exec::ir::logical::ops::HopRow)) in the frame the recursion names for it.
+struct HopUnitExpr<'a> {
+	program: &'a Arc<Program>,
+	units: &'a UnitTable,
+	ctx: &'a ExecutionContext,
+	reads_path: bool,
+}
+
+impl HopUnitExpr<'_> {
+	/// The row a hop region is evaluated over, its parts at the positions of
+	/// [`HopRow`](crate::exec::ir::logical::ops::HopRow).
+	fn row(vars: crate::exec::operators::recursion::HopVars) -> Value {
+		Value::Array(
+			vec![
+				vars.next,
+				vars.from,
+				vars.path.unwrap_or(Value::None),
+				vars.target.unwrap_or(Value::None),
+				vars.marks.unwrap_or(Value::None),
+			]
+			.into(),
+		)
+	}
+
+	/// The value of the expression over `row`. A hop expression is a value, as a block is: a
+	/// `RETURN` in it is its value, and a `BREAK` or `CONTINUE` has no loop to target.
+	async fn answer(&self, pipeline: &Pipeline, takes_row: bool, row: &Value) -> FlowResult<Value> {
+		super::fuel::tick(self.ctx, 1).await?;
+		let mut state = statement_state(self.program, self.ctx)?;
+		state.units = Some(Arc::clone(self.units));
+		state.rowless = !takes_row;
+		state.keep_slots(self.ctx).await?;
+		match run_cow_row(self.program, pipeline, Cow::Borrowed(row), &mut state, self.ctx).await {
+			Ok(_) => Ok(state.output.pop().unwrap_or(Value::None)),
+			Err(ControlFlow::Return(value)) => Ok(value),
+			Err(ControlFlow::Break | ControlFlow::Continue) => {
+				Err(ControlFlow::Err(anyhow::Error::new(crate::exec::Error::InvalidControlFlow)))
+			}
+			Err(err) => Err(err),
+		}
+	}
+
+	/// The unit's own pipeline, and whether it reads its row.
+	fn pipeline(&self) -> FlowResult<(&Pipeline, bool)> {
+		let head = self.program.unit.as_ref().ok_or_else(|| {
+			ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+				"a unit holds no frame it was lowered for".to_owned(),
+			)))
+		})?;
+		Ok((own_pipeline(self.program)?, head.sig.takes_row))
+	}
+}
+
+impl crate::exec::operators::recursion::HopExpr for HopUnitExpr<'_> {
+	fn reads_path(&self) -> bool {
+		self.reads_path
+	}
+
+	fn eval<'a>(
+		&'a self,
+		vars: crate::exec::operators::recursion::HopVars,
+	) -> crate::exec::BoxFut<'a, FlowResult<Value>> {
+		crate::exec::vm::host::out_of_line_boxed(|| async move {
+			let (pipeline, takes_row) = self.pipeline()?;
+			self.answer(pipeline, takes_row, &Self::row(vars)).await
+		})
+	}
+
+	fn eval_batch<'a>(
+		&'a self,
+		vars: Vec<crate::exec::operators::recursion::HopVars>,
+	) -> crate::exec::BoxFut<'a, FlowResult<Vec<Value>>> {
+		crate::exec::vm::host::out_of_line_boxed(|| async move {
+			let (pipeline, takes_row) = self.pipeline()?;
+			let mut answers = Vec::with_capacity(vars.len());
+			for vars in vars {
+				answers.push(self.answer(pipeline, takes_row, &Self::row(vars)).await?);
+			}
+			Ok(answers)
+		})
+	}
+}
+
+/// A hop expression whose value is known before the recursion runs: a `+until` given as a
+/// boolean parameter.
+struct ConstHop(Value);
+
+impl crate::exec::operators::recursion::HopExpr for ConstHop {
+	fn reads_path(&self) -> bool {
+		false
+	}
+
+	fn eval<'a>(
+		&'a self,
+		_: crate::exec::operators::recursion::HopVars,
+	) -> crate::exec::BoxFut<'a, FlowResult<Value>> {
+		let value = self.0.clone();
+		Box::pin(async move { Ok(value) })
+	}
+}
+
+/// A count a recursion modifier names (`+limit`, `+ranks`): a whole number of zero or more.
+fn modifier_count(modifier: &'static str, value: &Value) -> FlowResult<u64> {
+	if let Value::Number(crate::val::Number::Int(n)) = value
+		&& *n >= 0
+	{
+		return Ok(*n as u64);
+	}
+	Err(crate::exec::Error::InvalidRecursionModifier {
+		modifier,
+		expected: "a whole number of zero or more",
+		value: surrealdb_types::ToSql::to_sql(value),
+	}
+	.into())
+}
+
+/// The cost a recursion modifier names (`+budget`): a finite number of zero or more.
+fn modifier_cost(modifier: &'static str, value: &Value) -> FlowResult<f64> {
+	let cost = if let Value::Number(n) = value {
+		n.to_float()
+	} else {
+		f64::NAN
+	};
+	if cost.is_finite() && cost >= 0.0 {
+		Ok(cost)
+	} else {
+		Err(crate::exec::Error::InvalidRecursionModifier {
+			modifier,
+			expected: "a number of zero or more",
+			value: surrealdb_types::ToSql::to_sql(value),
+		}
+		.into())
+	}
 }
 
 /// Recursion `spec` from `value`: its body, a unit of the root, evaluated with each depth's value
@@ -9370,6 +12015,7 @@ async fn recurse(
 	units: Option<Arc<[Arc<Program>]>>,
 	value: &Value,
 	target: Option<&Value>,
+	extra: RecurseValues<'_>,
 	ctx: &ExecutionContext,
 ) -> FlowResult<Value> {
 	use super::program::RecurseCollect;
@@ -9429,6 +12075,105 @@ async fn recurse(
 			recursion::evaluate_recurse_shortest_with(value, target, &body, bounds, *inclusive)
 				.await
 		}
+		RecurseCollect::Modified {
+			shape,
+		} => {
+			use crate::exec::ir::logical::ops::{RecurseModeShape, RecurseOutputShape};
+			let units = units.as_ref();
+			let mut values = extra.values.iter();
+			let mut next_value = || {
+				values.next().ok_or_else(|| {
+					ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+						"a recursion modifier with no value".to_owned(),
+					)))
+				})
+			};
+			let target = if shape.target {
+				Some(next_value()?.clone())
+			} else {
+				None
+			};
+			let limit = if shape.limit {
+				Some(modifier_count("limit", next_value()?)?)
+			} else {
+				None
+			};
+			let ranks = if shape.ranks {
+				Some(modifier_count("ranks", next_value()?)?)
+			} else {
+				None
+			};
+			let budget = if shape.budget {
+				Some(modifier_cost("budget", next_value()?)?)
+			} else {
+				None
+			};
+			let mut hops = Vec::with_capacity(spec.hops.len());
+			for (hop, frame) in spec.hops.iter().zip(extra.hop_frames) {
+				let units = units.ok_or_else(|| {
+					ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+						"a recursion hop is called and no unit table is held".to_owned(),
+					)))
+				})?;
+				hops.push(HopUnitExpr {
+					program: admitted_unit(units, hop.unit, frame)?,
+					units,
+					ctx: frame,
+					reads_path: shape.hops_read_path,
+				});
+			}
+			let mut hops = hops.iter();
+			let mut next_hop = |given: bool| -> Option<&dyn recursion::HopExpr> {
+				if given {
+					hops.next().map(|h| h as &dyn recursion::HopExpr)
+				} else {
+					None
+				}
+			};
+			let until_condition = next_hop(shape.until);
+			let prune = next_hop(shape.prune);
+			let weight = next_hop(shape.weight);
+			let heuristic = next_hop(shape.heuristic);
+			let constant;
+			let until = match (target, until_condition) {
+				(Some(Value::Bool(b)), _) => {
+					constant = ConstHop(Value::Bool(b));
+					Some(recursion::Until::Condition(&constant))
+				}
+				(Some(Value::Array(targets)), _) => Some(recursion::Until::Targets(targets.0)),
+				(Some(target), _) => Some(recursion::Until::Targets(vec![target])),
+				(None, Some(condition)) => Some(recursion::Until::Condition(condition)),
+				(None, None) => None,
+			};
+			let modifiers = recursion::Modifiers {
+				output: match shape.output {
+					RecurseOutputShape::Last => recursion::Output::Last,
+					RecurseOutputShape::Path => recursion::Output::Path,
+					RecurseOutputShape::Collect => recursion::Output::Collect,
+					RecurseOutputShape::Levels => recursion::Output::Levels,
+					RecurseOutputShape::Shortest => recursion::Output::Shortest,
+				},
+				mode: shape.mode.map(|mode| match mode {
+					RecurseModeShape::Walk => recursion::Mode::Walk,
+					RecurseModeShape::Acyclic => recursion::Mode::Acyclic,
+					RecurseModeShape::Simple => recursion::Mode::Simple,
+				}),
+				until,
+				prune,
+				limit,
+				ranks,
+				each: shape.each,
+				weight,
+				heuristic,
+				budget,
+				inclusive: shape.inclusive,
+				memo: shape.memo,
+				stable: shape.memo && shape.hops_pure,
+				body_path: shape.body_reads_path,
+				marks: shape.marks,
+			};
+			recursion::evaluate_recurse_search_with(value, &body, bounds, modifiers).await
+		}
 	}
 }
 
@@ -9455,7 +12200,7 @@ impl crate::exec::operators::recursion::RepeatBody for RepeatUnit<'_> {
 }
 
 /// The computed indexes of a program's `FETCH` steps: each the value of its
-/// host pipeline.
+/// host pipeline over the row the fetch is taken over.
 pub(super) struct ProgramIndex<'a> {
 	pub(super) program: &'a Program,
 }
@@ -9480,6 +12225,7 @@ impl crate::exec::operators::fetch::FetchIndex<super::program::FetchStepSpec> fo
 	fn index<'a>(
 		&'a self,
 		ctx: &'a ExecutionContext,
+		row: &'a Value,
 		step: &'a super::program::FetchStepSpec,
 	) -> crate::exec::BoxFut<'a, FlowResult<Value>> {
 		crate::exec::vm::host::out_of_line_boxed(|| async move {
@@ -9488,7 +12234,7 @@ impl crate::exec::operators::fetch::FetchIndex<super::program::FetchStepSpec> fo
 			} = step
 			{
 				let scalar = super::program::HostScalar::Code(*pipeline);
-				host_scalar(self.program, &scalar, ctx, None).await
+				host_scalar(self.program, &scalar, ctx, Some(row)).await
 			} else {
 				Ok(Value::None)
 			}
@@ -9794,8 +12540,8 @@ pub(super) fn method_arguments_error(name: &str, message: &str) -> anyhow::Error
 	})
 }
 
-/// Refuse a write the frame or the transaction cannot hold, before any of the
-/// statement's work begins, as the write operator refuses one.
+/// Refuse a write the frame, the transaction, or the caller's role cannot hold,
+/// before any of the statement's work begins, as the write operator refuses one.
 fn refuse_unwritable(spec: &super::program::WriteSpec, ctx: &ExecutionContext) -> FlowResult<()> {
 	if let Some(frame) = ctx.root().no_write {
 		let construct = crate::exec::clause_effects::write_text(spec.form.kind());
@@ -9811,6 +12557,7 @@ fn refuse_unwritable(spec: &super::program::WriteSpec, ctx: &ExecutionContext) -
 			format!("Cannot run {} on a read only transaction", spec.form.kind())
 		))));
 	}
+	crate::exec::operators::write::ctx::require_authority_to_write(ctx)?;
 	Ok(())
 }
 
@@ -9891,5 +12638,166 @@ mod knn_query_cell {
 			assert_eq!(&*vector, &[crate::val::Number::Int(5)]);
 		}
 		assert_eq!(calls.load(Ordering::SeqCst), 1);
+	}
+}
+
+#[cfg(test)]
+mod unit_frame_admission {
+	use std::sync::Arc;
+
+	use super::{class_digest_here, context_names, frame_admits};
+	use crate::catalog::{NamespaceDefinition, NamespaceId};
+	use crate::exec::ExecutionContext;
+	use crate::exec::operators::test_util::{root_ctx, root_ctx_with_options};
+	use crate::exec::vm::program::UnitFrame;
+	use crate::iam::{Actor, Auth, Level, Role};
+	use crate::val::{Object, Value};
+
+	fn namespace_def(name: &str) -> Arc<NamespaceDefinition> {
+		Arc::new(NamespaceDefinition {
+			namespace_id: NamespaceId(1),
+			name: name.into(),
+			comment: None,
+		})
+	}
+
+	fn with_auth_and_selection(auth: Auth, ns: Option<&str>, db: Option<&str>) -> ExecutionContext {
+		let ExecutionContext::Root(mut root) = root_ctx_with_options() else {
+			panic!("expected a root context");
+		};
+		let auth = Arc::new(auth);
+		root.auth = Arc::clone(&auth);
+		if let Some(options) = root.options.as_mut() {
+			options.set_ns(ns.map(Arc::from));
+			options.set_db(db.map(Arc::from));
+			options.auth = auth;
+		}
+		ExecutionContext::Root(root)
+	}
+
+	#[test]
+	fn namespace_context_without_database_admits_units_lowered_for_that_namespace() {
+		let root_auth = Auth::for_root(Role::Owner);
+		let ctx = with_auth_and_selection(root_auth.clone(), Some("main"), None)
+			.with_namespace(namespace_def("main"));
+
+		assert_eq!(context_names(&ctx), (Some("main"), None));
+
+		let frame = UnitFrame::from_parts(
+			UnitFrame::digest(ctx.auth_enabled(), Some(&root_auth), Some("main"), None),
+			Some("main".to_owned()),
+			None,
+			false,
+			true,
+		);
+		assert!(frame_admits(&frame, &ctx));
+		assert_eq!(class_digest_here(&ctx), frame.class_digest);
+
+		let other_ns =
+			UnitFrame::from_parts(frame.class_digest, Some("other".to_owned()), None, false, true);
+		assert!(!frame_admits(&other_ns, &ctx));
+
+		let requires_db = UnitFrame::from_parts(
+			frame.class_digest,
+			Some("main".to_owned()),
+			Some("main".to_owned()),
+			false,
+			true,
+		);
+		assert!(!frame_admits(&requires_db, &ctx));
+	}
+
+	#[test]
+	fn namespace_viewer_without_database_matches_lowered_principal_class() {
+		let viewer = Auth::new(Actor::new(
+			"viewer".to_owned(),
+			vec![Role::Viewer],
+			Level::Namespace("main".to_owned()),
+		));
+		let ctx = with_auth_and_selection(viewer.clone(), Some("main"), None)
+			.with_namespace(namespace_def("main"));
+
+		let digest = UnitFrame::digest(ctx.auth_enabled(), Some(&viewer), Some("main"), None);
+		assert_eq!(class_digest_here(&ctx), digest);
+
+		let frame = UnitFrame::from_parts(digest, Some("main".to_owned()), None, false, true);
+		assert!(frame_admits(&frame, &ctx));
+	}
+
+	#[test]
+	fn opportunistic_fallback_keeps_uncreated_session_names_for_admission() {
+		let root_auth = Auth::for_root(Role::Owner);
+		// Root context when the session selected an uncreated namespace and database.
+		let root_fallback =
+			with_auth_and_selection(root_auth.clone(), Some("missing_ns"), Some("missing_db"));
+		assert_eq!(context_names(&root_fallback), (Some("missing_ns"), Some("missing_db")));
+		let root_frame = UnitFrame::from_parts(
+			UnitFrame::digest(
+				root_fallback.auth_enabled(),
+				Some(&root_auth),
+				Some("missing_ns"),
+				Some("missing_db"),
+			),
+			Some("missing_ns".to_owned()),
+			Some("missing_db".to_owned()),
+			false,
+			true,
+		);
+		assert!(frame_admits(&root_frame, &root_fallback));
+
+		// Namespace context when the namespace exists and the selected database does not.
+		let ns_fallback =
+			with_auth_and_selection(root_auth.clone(), Some("main"), Some("missing_db"))
+				.with_namespace(namespace_def("main"));
+		assert_eq!(context_names(&ns_fallback), (Some("main"), Some("missing_db")));
+		let ns_frame = UnitFrame::from_parts(
+			UnitFrame::digest(
+				ns_fallback.auth_enabled(),
+				Some(&root_auth),
+				Some("main"),
+				Some("missing_db"),
+			),
+			Some("main".to_owned()),
+			Some("missing_db".to_owned()),
+			false,
+			true,
+		);
+		assert!(frame_admits(&ns_frame, &ns_fallback));
+	}
+
+	fn without_options_and_with_session(session: Vec<(&str, Value)>) -> ExecutionContext {
+		let ExecutionContext::Root(mut root) = root_ctx() else {
+			panic!("expected a root context");
+		};
+		let mut ctx = crate::ctx::Context::new_test();
+		let entries = session.into_iter().map(|(key, value)| (key.into(), value)).collect();
+		ctx.add_value(
+			"session",
+			Arc::new(Value::Object(Object(crate::VecMap::from_sorted_vec_unchecked(entries)))),
+		);
+		root.ctx = ctx.freeze();
+		ExecutionContext::Root(root)
+	}
+
+	#[test]
+	fn context_without_options_reads_names_from_session_value() {
+		let ctx = without_options_and_with_session(vec![
+			("db", Value::from("app")),
+			("ns", Value::from("main")),
+		]);
+		assert!(ctx.options().is_none());
+		assert_eq!(context_names(&ctx), (Some("main"), Some("app")));
+
+		// A resolved namespace takes precedence over the session's namespace.
+		let resolved = ctx.with_namespace(namespace_def("resolved"));
+		assert_eq!(context_names(&resolved), (Some("resolved"), Some("app")));
+
+		// Names that are not strings are not names.
+		let not_strings =
+			without_options_and_with_session(vec![("db", Value::from(1)), ("ns", Value::None)]);
+		assert_eq!(context_names(&not_strings), (None, None));
+
+		// No `$session` at all names nothing.
+		assert_eq!(context_names(&root_ctx()), (None, None));
 	}
 }

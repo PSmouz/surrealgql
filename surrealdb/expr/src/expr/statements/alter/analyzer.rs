@@ -7,11 +7,14 @@ use crate::expr::tokenizer::write_tokenizers_sql;
 use crate::expr::{CoverStmts, Expr, Filter, Literal, Tokenizer};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterAnalyzerStatement {
 	pub name: Expr,
 	pub if_exists: bool,
 	pub function: AlterKind<String>,
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_alter_vec1))]
 	pub tokenizers: AlterKind<Vec<Tokenizer>>,
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_alter_vec1))]
 	pub filters: AlterKind<Vec<Filter>>,
 	pub comment: AlterKind<String>,
 }

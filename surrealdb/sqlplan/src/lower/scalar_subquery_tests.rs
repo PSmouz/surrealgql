@@ -168,7 +168,7 @@ fn a_subquery_used_as_a_value_with_several_columns_is_refused() {
 		"SELECT (SELECT 1, 2)",
 	] {
 		let err = pg(sql).expect_err(sql).to_string();
-		assert_eq!(err, "planning error: subquery must return only one column", "{sql}");
+		assert_eq!(err, "subquery must return only one column", "{sql}");
 		let err = my(sql).expect_err(sql).to_string();
 		assert_eq!(err, "planning error: Operand should contain 1 column(s)", "{sql}");
 	}

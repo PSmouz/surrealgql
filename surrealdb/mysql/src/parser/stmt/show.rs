@@ -134,17 +134,45 @@ impl<'a> Parser<'a> {
 			});
 		}
 
-		if self.peek_keyword() == Some(Keyword::Create)
-			&& self.peek_nth_keyword(1) == Some(Keyword::Table)
-		{
-			self.bump(); // CREATE
-			self.bump(); // TABLE
-			let table = self.parse_qualified_name()?;
-			let end = self.peek().span;
-			return Ok(ShowStmt::CreateTable {
-				table,
-				span: start.merge(end),
-			});
+		if self.peek_keyword() == Some(Keyword::Create) {
+			if self.peek_nth_keyword(1) == Some(Keyword::Table) {
+				self.bump(); // CREATE
+				self.bump(); // TABLE
+				let table = self.parse_qualified_name()?;
+				let end = self.peek().span;
+				return Ok(ShowStmt::CreateTable {
+					table,
+					span: start.merge(end),
+				});
+			}
+			if self.peek_nth_keyword(1) == Some(Keyword::View) {
+				self.bump(); // CREATE
+				self.bump(); // VIEW
+				let view = self.parse_qualified_name()?;
+				let end = self.peek().span;
+				return Ok(ShowStmt::CreateView {
+					view,
+					span: start.merge(end),
+				});
+			}
+			if matches!(self.peek_nth_keyword(1), Some(Keyword::Database | Keyword::Schema)) {
+				self.bump(); // CREATE
+				self.bump(); // DATABASE | SCHEMA
+				let if_not_exists = if self.peek_keyword() == Some(Keyword::If) {
+					self.bump();
+					self.expect_keyword(Keyword::Not, "NOT")?;
+					self.expect_keyword(Keyword::Exists, "EXISTS")?;
+					true
+				} else {
+					false
+				};
+				let (database, end) = self.parse_ident()?;
+				return Ok(ShowStmt::CreateDatabase {
+					if_not_exists,
+					database,
+					span: start.merge(end),
+				});
+			}
 		}
 
 		if self.peek_keyword() == Some(Keyword::Processlist) {
@@ -222,6 +250,32 @@ impl<'a> Parser<'a> {
 			let end = self.peek().span;
 			return Ok(ShowStmt::Charset {
 				like,
+				span: start.merge(end),
+			});
+		}
+
+		if self.peek_is_word("GRANTS") {
+			self.bump();
+			let target = if self.peek_keyword() == Some(Keyword::For) {
+				self.bump();
+				if self.peek_is_word("CURRENT_USER") {
+					self.bump();
+					if self.peek().kind == TokenKind::LParen {
+						self.bump();
+						self.expect(&TokenKind::RParen, "')'")?;
+					}
+					None
+				} else {
+					let (user, host) = self.parse_user_host()?;
+					let host = host.unwrap_or_else(|| "%".to_owned());
+					Some(format!("'{user}'@'{host}'"))
+				}
+			} else {
+				None
+			};
+			let end = self.peek().span;
+			return Ok(ShowStmt::Grants {
+				target,
 				span: start.merge(end),
 			});
 		}

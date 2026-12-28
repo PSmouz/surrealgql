@@ -35,7 +35,6 @@ impl Object {
 	}
 
 	/// An object of `entries`, which must be in strictly ascending key order.
-	#[cfg(feature = "cbor")]
 	pub(crate) fn from_sorted(entries: Vec<(String, Value)>) -> Self {
 		Object(VecMap::from_sorted_vec_unchecked(entries))
 	}

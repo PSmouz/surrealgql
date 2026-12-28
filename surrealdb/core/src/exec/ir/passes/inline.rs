@@ -10,8 +10,9 @@
 //! answers that over the body's region; it rewrites nothing. What a site must satisfy beyond it,
 //! so that the moved body evaluates to what the call would have:
 //!
-//! - The call supplies every argument, or every argument it leaves out is one whose kind admits
-//!   `NONE`; a missing argument is bound to `NONE`, as the call leaves it unbound.
+//! - The call names no more arguments than the function declares, and supplies every argument, or
+//!   every argument it leaves out is one whose kind admits `NONE`; a missing argument is bound to
+//!   `NONE`, as the call leaves it unbound.
 //! - Every argument is pure and cannot raise. A call evaluates and coerces every argument before
 //!   its body; keeping that order for an argument that may raise would take proving that the body
 //!   evaluates it on every path, so such an argument keeps the call and the error the call would
@@ -27,6 +28,26 @@
 //!
 //! The call also keeps its site when it is not under the current catalog state or runs in code the
 //! catalog stores.
+//!
+//! A call in a region of an aggregate — a group key, a field, an aggregate's argument, with no
+//! statement, subquery or block between them — whose body [`inline_admits`] admits stays a call,
+//! and what its site satisfies does not matter. The requirements above only decide whether the body
+//! can run in the caller; under an aggregate it never does, so the decision rests on the callee,
+//! its definition and its body, and never on how the call's arguments are spelled. It does rest on
+//! the binder having bound the body beneath the call, which the binder declines for a call after
+//! one of a function whose body may not stand in the caller, and for every call of a statement that
+//! calls a closure, since it cannot know their effects on the catalog: such a call is collected per
+//! row. A graph lookup with a `GROUP` clause is bound as the statement of its clauses over the
+//! records it reaches (`exec::ir::build::lookup`), and that statement's aggregate holds its group
+//! keys and columns, so the rule covers them. An aggregate reads an error about the shape of the
+//! data as `NONE` only where its evaluation ran no `fn::` call (`exec::vm::interp::Region::Try`),
+//! and a body moved into the caller would erase that mark: the value computed from the call's
+//! result would be read so where the same query ungrouped fails. The kept call passes no row names
+//! and holds no body, and is marked [`crate::exec::ir::expr::ops::CallAttrs::argument_only`]: a
+//! body [`inline_admits`] admits reads its arguments alone, so the call takes nothing from the row,
+//! as the inlined body would not, and the grouping analysis judges it by its operands. The call
+//! still evaluates and coerces its arguments and its result, and binds a parameter it leaves out to
+//! `NONE` or raises the error of a missing or a surplus argument, as any call does.
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::sync::Arc;
@@ -98,10 +119,13 @@ fn call_with_body(ir: &Ir, op: OpId) -> Option<RegionId> {
 		.find(|region| ir.region(*region).is_some_and(|held| held.kind == RegionKind::FunctionBody))
 }
 
-/// What an admitted call is replaced by: the value each parameter takes, in order, `None` for a
-/// parameter the call leaves out, which is `NONE`.
-struct Site {
-	args: SmallVec<[Option<ValueId>; 4]>,
+/// What a call whose body the callee admits is replaced by.
+enum Site {
+	/// The call stays a call ([`keep_call`]).
+	Kept,
+	/// The body runs in the caller, with the value each parameter takes, in order: `None` for a
+	/// parameter the call leaves out, which is `NONE`.
+	Inline(SmallVec<[Option<ValueId>; 4]>),
 }
 
 fn run_inline(cx: &mut LoCx<'_>) -> Result<PassReport, IrError> {
@@ -123,7 +147,8 @@ fn run_inline(cx: &mut LoCx<'_>) -> Result<PassReport, IrError> {
 			admitted(cx, op, region)
 		};
 		match site {
-			Some(site) => inline_at(cx, op, region, &site)?,
+			Some(Site::Kept) => keep_call(cx, op, region)?,
+			Some(Site::Inline(args)) => inline_at(cx, op, region, &args)?,
 			None => {
 				Rewriter::new(&mut *cx.ir, &mut *cx.facts)
 					.erase_region(region, EliminationReason::DeadPure)?;
@@ -152,8 +177,10 @@ fn known_kind(ir: &Ir, value: ValueId) -> Kind {
 	}
 }
 
-/// The site of the call `op`, whose body is `region`, when it qualifies; see the module
-/// documentation.
+/// The site of the call `op`, whose body is `region`, when the callee admits its body; see the
+/// module documentation. Under an aggregate that is [`Site::Kept`] whatever the arguments are;
+/// elsewhere the site is [`Site::Inline`] only when it satisfies the requirements the module
+/// documentation lists.
 fn admitted(cx: &mut LoCx<'_>, op: OpId, region: RegionId) -> Option<Site> {
 	let data = cx.ir.op(op)?;
 	let OpKind::Expr(ExprOp::Call(attrs)) = &data.kind else {
@@ -165,23 +192,25 @@ fn admitted(cx: &mut LoCx<'_>, op: OpId, region: RegionId) -> Option<Site> {
 	if !matches!(cx.ir.snapshot(data.snapshot), Some(Snapshot::Current)) {
 		return None;
 	}
-	let given: SmallVec<[ValueId; 4]> = data
-		.operands
-		.iter()
-		.copied()
-		.take(data.operands.len().checked_sub(usize::from(attrs.row_names))?)
-		.collect();
+	let arguments = data.operands.len().checked_sub(usize::from(attrs.row_names))?;
 	let CatalogAnswer::Found(definition) = cx.effects.catalog.function(name) else {
 		return None;
 	};
-	if given.len() > definition.args.len() {
-		return None;
-	}
 	let formals = formals_of(cx.ir, region)?;
 	if formals.len() != definition.args.len() {
 		return None;
 	}
 	if !inline_admits(cx.ir, cx.facts, cx.effects, region) {
+		return None;
+	}
+	// Under an aggregate the call stays a call whatever the call site is, including one that
+	// passes too many arguments, which the kept call raises when it runs: the checks below only
+	// decide whether the body can run in the caller, and a kept call does not run it there.
+	if under_aggregate(cx.ir, op) {
+		return Some(Site::Kept);
+	}
+	let given: SmallVec<[ValueId; 4]> = data.operands.iter().copied().take(arguments).collect();
+	if given.len() > definition.args.len() {
 		return None;
 	}
 	let mut args: SmallVec<[Option<ValueId>; 4]> = SmallVec::new();
@@ -219,8 +248,75 @@ fn admitted(cx: &mut LoCx<'_>, op: OpId, region: RegionId) -> Option<Site> {
 			return None;
 		}
 	}
-	Some(Site {
-		args,
+	Some(Site::Inline(args))
+}
+
+/// Whether `op` stands in a region of an aggregate: a group key, a field, or an aggregate's
+/// argument, with no statement, subquery or block between them. Entering one of those is itself a
+/// nested run, so an aggregate already fails on an error raised beneath it, and a call there
+/// inlines as it would outside the aggregate. The pass runs on the logical form alone, where an
+/// aggregate is a `LogOp::Aggregate` or an `ExprOp::Agg`.
+fn under_aggregate(ir: &Ir, op: OpId) -> bool {
+	ancestors(ir, op)
+		.take_while(|(region, _)| {
+			!ir.region(*region).is_some_and(|held| {
+				matches!(
+					held.kind,
+					RegionKind::Statement(_)
+						| RegionKind::Subquery
+						| RegionKind::Block
+						| RegionKind::ValueBlock
+				)
+			})
+		})
+		.any(|(_, owner)| {
+			owner.and_then(|owner| ir.op(owner)).is_some_and(|owner| {
+				matches!(
+					owner.kind,
+					OpKind::Logical(crate::exec::ir::logical::ops::LogOp::Aggregate(_))
+						| OpKind::Expr(ExprOp::Agg { .. })
+				)
+			})
+		})
+}
+
+/// Keeps the call `op`, whose site admits its body `region`, as a call that passes no row names
+/// and holds no body (see the module documentation).
+fn keep_call(cx: &mut LoCx<'_>, op: OpId, region: RegionId) -> Result<(), IrError> {
+	let mut rw = Rewriter::new(&mut *cx.ir, &mut *cx.facts);
+	rw.erase_region(region, EliminationReason::DeadPure)?;
+	let data = rw.ir().op(op).ok_or(IrError::Stale("op"))?.clone();
+	let OpKind::Expr(ExprOp::Call(attrs)) = &data.kind else {
+		return Err(IrError::Stale("op"));
+	};
+	let arguments = data
+		.operands
+		.len()
+		.checked_sub(usize::from(attrs.row_names))
+		.ok_or(IrError::Stale("op"))?;
+	let mut attrs = attrs.as_ref().clone();
+	attrs.row_names = 0;
+	attrs.argument_only = true;
+	let results: SmallVec<[TypeKnowledge; 2]> = data
+		.results
+		.iter()
+		.map(|result| {
+			rw.ir().value(*result).map_or(TypeKnowledge::Unknown, |value| value.ty.clone())
+		})
+		.collect();
+	let spec = OpSpec {
+		kind: OpKind::Expr(ExprOp::Call(Box::new(attrs))),
+		operands: data.operands.iter().take(arguments).copied().collect(),
+		results,
+		frame: data.frame,
+		snapshot: data.snapshot,
+		loc: data.loc.clone(),
+	};
+	rw.derived(&[op], |rw| {
+		let call = rw.create(InsertPoint::Before(op), spec)?;
+		let values: SmallVec<[ValueId; 2]> =
+			rw.ir().op(call).ok_or(IrError::Stale("created op"))?.results.iter().copied().collect();
+		rw.replace_op(op, &values)
 	})
 }
 
@@ -293,8 +389,13 @@ fn timestamp_at(ir: &Ir, op: OpId) -> Option<ValueId> {
 	})
 }
 
-/// Replaces the call `op` by its body `region`, bound to the arguments of `site`.
-fn inline_at(cx: &mut LoCx<'_>, op: OpId, region: RegionId, site: &Site) -> Result<(), IrError> {
+/// Replaces the call `op` by its body `region`, bound to `given`: the value each parameter takes.
+fn inline_at(
+	cx: &mut LoCx<'_>,
+	op: OpId,
+	region: RegionId,
+	given: &[Option<ValueId>],
+) -> Result<(), IrError> {
 	let Some(timestamp) = timestamp_at(cx.ir, op) else {
 		Rewriter::new(&mut *cx.ir, &mut *cx.facts)
 			.erase_region(region, EliminationReason::DeadPure)?;
@@ -306,7 +407,7 @@ fn inline_at(cx: &mut LoCx<'_>, op: OpId, region: RegionId, site: &Site) -> Resu
 	let mut rw = Rewriter::new(&mut *cx.ir, &mut *cx.facts);
 	rw.derived(&[op], |rw| {
 		let mut args: SmallVec<[ValueId; 5]> = smallvec![timestamp];
-		for arg in &site.args {
+		for arg in given {
 			match arg {
 				Some(arg) => args.push(*arg),
 				None => {

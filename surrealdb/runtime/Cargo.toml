@@ -18,7 +18,7 @@ default = ["collate", "crypto-digest", "crypto-password", "geo", "html-sanitize"
 # `array::sort_lexical`, `array::sort_natural_lexical` and `string::slug`,
 # which transliterate to ASCII.
 collate = ["dep:deunicode", "surrealdb-expr/collate"]
-# `geo::area`, `geo::bearing`, `geo::centroid`, `geo::distance`, and the
+# `geo::area`, `geo::bearing`, `geo::centroid`, `geo::distance`, `geo::hull`, and the
 # spatial `CONTAINS`, `INSIDE`, `INTERSECTS` and `OUTSIDE` family on
 # geometries. `geo::hash::*` and `geo::is_valid` do not need it.
 geo = ["dep:geo", "surrealdb-expr/geo"]
@@ -49,6 +49,8 @@ deunicode = { workspace = true, optional = true }
 fuzzy-matcher.workspace = true
 geo = { workspace = true, optional = true }
 geo-types = { workspace = true }
+icu_normalizer.workspace = true
+icu_properties.workspace = true
 md-5 = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, features = ["simple"], optional = true }
 rand.workspace = true

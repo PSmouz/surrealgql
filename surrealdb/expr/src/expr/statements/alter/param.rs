@@ -7,6 +7,7 @@ use crate::expr::permission::Permission;
 use crate::expr::{CoverStmts, Expr};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterParamStatement {
 	pub name: Strand,
 	pub if_exists: bool,

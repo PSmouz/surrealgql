@@ -19,6 +19,8 @@ use crate::ir::{BoundExpr, BoundLiteral};
 use crate::lower::expr::{is_not_null_expr, is_null_expr, lower_bound_expr};
 use crate::lower::temporal::static_type;
 
+mod catalog;
+pub(crate) use catalog::text_of_oid;
 mod dates;
 mod json;
 mod strings;
@@ -164,6 +166,7 @@ enum Trim {
 
 /// `trim`, `ltrim` and `rtrim`, which remove spaces (or the given characters) and no other white
 /// space. The characters are a PostgreSQL argument only, and may be any text expression.
+#[inline(never)]
 fn lower_trim(
 	name: &str,
 	side: Trim,
@@ -252,16 +255,25 @@ fn trim_runtime(side: Trim, string: &LogicalExpr, set: &LogicalExpr) -> LogicalE
 	}
 }
 
+/// Coerce a text-encoded untyped parameter to an integer for PostgreSQL `substring` positions.
+fn pg_int_arg(value: LogicalExpr) -> LogicalExpr {
+	when(
+		call("type::is_string", vec![value.clone()]),
+		call("type::int", vec![value.clone()]),
+		value,
+	)
+}
+
 /// PostgreSQL `substring(s, start[, count])`. Positions count from 1, and a start before 1 uses up
 /// the count; a negative count is an error.
 fn pgsql_substring(values: &[LogicalExpr], counted: bool) -> LogicalExpr {
-	let (string, start) = (values[0].clone(), values[1].clone());
+	let (string, start) = (values[0].clone(), pg_int_arg(values[1].clone()));
 	let first = max2(start.clone(), int(1));
 	let from = binary(first.clone(), BinaryOperator::Subtract, int(1));
 	if !counted {
 		return call("string::slice", vec![string, from]);
 	}
-	let count = values[2].clone();
+	let count = pg_int_arg(values[2].clone());
 	let kept = max2(
 		binary(binary(count.clone(), BinaryOperator::Add, start), BinaryOperator::Subtract, first),
 		int(0),
@@ -316,6 +328,7 @@ fn mysql_substring(values: &[LogicalExpr], counted: bool) -> LogicalExpr {
 	when(empty, text(""), slice)
 }
 
+#[inline(never)]
 fn lower_substring(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let counted = args.len() == 3;
 	if policy.dialect == SqlDialect::Postgres && string_literal(&args[1]).is_some() {
@@ -329,6 +342,7 @@ fn lower_substring(args: &[BoundExpr], policy: &DialectPolicy) -> Result<Logical
 }
 
 /// `concat(a, b, ...)`: PostgreSQL skips NULL arguments, MySQL answers NULL if there is one.
+#[inline(never)]
 fn lower_concat(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let texts = lower_args(args, policy)?
 		.into_iter()
@@ -342,6 +356,7 @@ fn lower_concat(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExp
 
 /// `concat_ws(separator, a, b, ...)`: NULL when the separator is, and NULL arguments are skipped.
 /// The separator joins as its text, as the arguments do.
+#[inline(never)]
 fn lower_concat_ws(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let mut values = lower_args(args, policy)?.into_iter();
 	let separator = as_text(policy.dialect, values.next().expect("concat_ws takes a separator"))?;
@@ -354,6 +369,7 @@ fn lower_concat_ws(args: &[BoundExpr], policy: &DialectPolicy) -> Result<Logical
 }
 
 /// MySQL `length(s)`, the bytes of the text of the value.
+#[inline(never)]
 fn lower_mysql_length(
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
@@ -416,6 +432,7 @@ fn undefined(dialect: SqlDialect, message: &str) -> LogicalExpr {
 
 /// `mod(a, b)`: a remainder with the sign of `a`. A zero divisor is an error in PostgreSQL and NULL
 /// in MySQL.
+#[inline(never)]
 fn lower_mod(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let dialect = policy.dialect;
 	Ok(strict(lower_args(args, policy)?, |v| {
@@ -441,6 +458,7 @@ fn log_domain(dialect: SqlDialect, value: &LogicalExpr, defined: LogicalExpr) ->
 }
 
 /// `ln(x)`, and PostgreSQL `log(x)` (base 10) and MySQL `log(x)` (natural), and `log(base, x)`.
+#[inline(never)]
 fn lower_log(
 	name: &str,
 	args: &[BoundExpr],
@@ -489,6 +507,7 @@ fn lower_log(
 }
 
 /// `exp(x)`.
+#[inline(never)]
 fn lower_exp(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	Ok(strict(lower_args(args, policy)?, |v| {
 		call("math::pow", vec![float(std::f64::consts::E), v[0].clone()])
@@ -497,6 +516,7 @@ fn lower_exp(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, 
 
 /// MySQL `truncate(x, d)`: `x` toward zero at `d` decimal places, and at `-d` places to the left of
 /// the point when `d` is negative.
+#[inline(never)]
 fn lower_truncate(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	Ok(truncate_values(lower_args(args, policy)?))
 }
@@ -539,12 +559,14 @@ fn truncate_values(values: Vec<LogicalExpr>) -> LogicalExpr {
 
 /// `round(x, d)`, half away from zero, computed on decimals so that a halfway case is not decided
 /// by binary rounding.
+#[inline(never)]
 fn lower_round(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	Ok(strict(lower_args(args, policy)?, |v| round_half_away(&v[0], &v[1])))
 }
 
 /// `round(x)`: an exact numeric (a decimal or an arbitrary-precision decimal) rounds half away
 /// from zero, as `round(x, 0)` does; a float or an integer keeps the engine's `math::round`.
+#[inline(never)]
 fn lower_round_whole(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	Ok(strict(lower_args(args, policy)?, |v| {
 		when(
@@ -584,6 +606,7 @@ fn round_half_away(x: &LogicalExpr, d: &LogicalExpr) -> LogicalExpr {
 
 /// `left(s, n)` and `right(s, n)`. A negative `n` is all but the last (first) `-n` characters in
 /// PostgreSQL, and the empty string in MySQL, where zero is also the empty string.
+#[inline(never)]
 fn lower_left_right(
 	name: &str,
 	args: &[BoundExpr],
@@ -617,6 +640,7 @@ fn lower_left_right(
 
 /// PostgreSQL `overlay(s PLACING r FROM n [FOR m])`: `s` with the `m` characters (the length of
 /// `r` when there is no count) from position `n` replaced by `r`.
+#[inline(never)]
 fn lower_overlay(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	Ok(strict(lower_args(args, policy)?, |v| {
 		let (s, replacement, start) = (&v[0], &v[1], &v[2]);
@@ -637,6 +661,7 @@ fn lower_overlay(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalEx
 
 /// `split_part(s, delimiter, n)`: the `n`th field from the start, or from the end when negative;
 /// the empty string when there is none. Position zero is an error.
+#[inline(never)]
 fn lower_split_part(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	Ok(strict(lower_args(args, policy)?, |v| {
 		let (s, delimiter, n) = (&v[0], &v[1], &v[2]);
@@ -671,6 +696,7 @@ fn lower_split_part(args: &[BoundExpr], policy: &DialectPolicy) -> Result<Logica
 /// `instr(s, sub)`, `locate(sub, s[, pos])` and `position(sub IN s)`: the 1-based position of the
 /// first occurrence, or 0. MySQL's comparison ignores case, as its default collation does;
 /// PostgreSQL's does not.
+#[inline(never)]
 fn lower_locate(
 	name: &str,
 	args: &[BoundExpr],
@@ -717,6 +743,7 @@ fn lower_locate(
 
 /// The first byte of the string, as MySQL `ascii` answers, or the code point of its first
 /// character, as PostgreSQL does.
+#[inline(never)]
 fn lower_ascii(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let dialect = policy.dialect;
 	let bytes = LogicalExpr::Prefix {
@@ -787,6 +814,7 @@ fn literal_char(name: &str, code: &BoundExpr) -> Result<char, PlanError> {
 		.ok_or_else(|| PlanError::Custom(format!("{name}: code point out of range")))
 }
 
+#[inline(never)]
 fn lower_chr(name: &str, args: &[BoundExpr]) -> Result<LogicalExpr, PlanError> {
 	let mut out = String::new();
 	for arg in args {
@@ -800,6 +828,7 @@ fn lower_chr(name: &str, args: &[BoundExpr]) -> Result<LogicalExpr, PlanError> {
 }
 
 /// `date_part(field, ts)` and `extract(field FROM ts)`, for a field given as a literal.
+#[inline(never)]
 fn lower_date_part(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let field = string_literal(&args[0])
 		.ok_or_else(|| {
@@ -992,6 +1021,7 @@ fn mysql_week(date: LogicalExpr) -> LogicalExpr {
 /// of its own kind can equal it. A bare text literal is refused, as PostgreSQL finds the call
 /// ambiguous, and so is an operand of any other known type. A NULL operand gives NULL, as in
 /// PostgreSQL.
+#[inline(never)]
 fn lower_isfinite(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let [arg] = args else {
 		return Err(PlanError::UnsupportedExpression("isfinite takes one argument".to_owned()));
@@ -1029,6 +1059,7 @@ fn lower_isfinite(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalE
 
 /// `date_trunc(unit, v)`: a timestamp and a timestamptz keep their type, and a date is a
 /// timestamptz as PostgreSQL's promotion makes it.
+#[inline(never)]
 fn lower_date_trunc(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let unit = string_literal(&args[0])
 		.ok_or_else(|| {
@@ -1160,12 +1191,14 @@ fn literal_format(args: &[BoundExpr], name: &str) -> Result<String, PlanError> {
 		.ok_or_else(|| PlanError::UnsupportedExpression(format!("a format specifier of {name}")))
 }
 
+#[inline(never)]
 fn lower_date_format(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let format = literal_format(args, "date_format")?;
 	let value = mysql_datetime(lower_bound_expr(&args[0], policy)?);
 	Ok(strict(vec![value], |v| call("time::format", vec![v[0].clone(), text(&format)])))
 }
 
+#[inline(never)]
 fn lower_from_unixtime(
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
@@ -1179,6 +1212,7 @@ fn lower_from_unixtime(
 	Ok(strict(vec![value], |v| datetime(v)))
 }
 
+#[inline(never)]
 fn lower_unix_timestamp(
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
@@ -1190,6 +1224,7 @@ fn lower_unix_timestamp(
 	Ok(strict(vec![value], |v| call("time::unix", vec![v[0].clone()])))
 }
 
+#[inline(never)]
 fn lower_datediff(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let day = |value: &LogicalExpr| call("time::group", vec![value.clone(), text("day")]);
 	let values = vec![
@@ -1201,6 +1236,7 @@ fn lower_datediff(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalE
 	}))
 }
 
+#[inline(never)]
 fn lower_sha2(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let Some(bits) = integer_literal(&args[1]) else {
 		return Err(PlanError::UnsupportedExpression(
@@ -1220,6 +1256,7 @@ fn lower_sha2(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr,
 }
 
 /// `pg_typeof(x)`, from the engine's name for the type of the value.
+#[inline(never)]
 fn lower_pg_typeof(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let names = [
 		("bool", "boolean"),
@@ -1259,6 +1296,7 @@ fn lower_pg_typeof(args: &[BoundExpr], policy: &DialectPolicy) -> Result<Logical
 }
 
 /// `json_build_object`, `json_object`: the keys are the text of the arguments in key position.
+#[inline(never)]
 fn lower_json_object(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	if !args.len().is_multiple_of(2) {
 		return Err(PlanError::UnsupportedExpression(
@@ -1315,6 +1353,7 @@ fn json_document(value: LogicalExpr) -> LogicalExpr {
 /// MySQL `json_extract(doc, path[, path ...])` for paths of keys and indexes (`$.a[1].b`): the
 /// value at the path, NULL where there is none, and for several paths the array of the values
 /// found.
+#[inline(never)]
 fn lower_json_extract(
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
@@ -1397,6 +1436,7 @@ fn json_path(path: &str) -> Result<Vec<JsonStep>, PlanError> {
 /// the repeated `fill` (a space by default) on the left or the right. A negative length is the
 /// empty string in PostgreSQL and NULL in MySQL, and so is an empty fill that would have to pad
 /// in MySQL, where PostgreSQL gives `s` unpadded.
+#[inline(never)]
 fn lower_pad(
 	name: &str,
 	args: &[BoundExpr],
@@ -1467,6 +1507,7 @@ fn lower_pad(
 /// PostgreSQL `translate(s, from, to)` for literal sets: each character of `from` becomes the
 /// character of `to` at its position, or goes if `to` is shorter. The characters are replaced one
 /// after another, so a set where one replacement is another's source is refused.
+#[inline(never)]
 fn lower_translate(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let (Some(from), Some(to)) = (string_literal(&args[1]), string_literal(&args[2])) else {
 		return Err(PlanError::UnsupportedExpression(
@@ -1508,6 +1549,7 @@ fn lower_translate(args: &[BoundExpr], policy: &DialectPolicy) -> Result<Logical
 
 /// `array_length(array, dimension)`: the number of elements of a one-dimensional array, NULL for
 /// an empty array and for any other dimension.
+#[inline(never)]
 fn lower_array_length(
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
@@ -1527,6 +1569,7 @@ fn lower_array_length(
 
 /// `string_to_array(s, delimiter)`: the fields of `s`. An empty `s` has none, an empty delimiter
 /// leaves `s` whole, and a NULL delimiter gives the characters.
+#[inline(never)]
 fn lower_string_to_array(
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
@@ -1565,6 +1608,7 @@ fn lower_string_to_array(
 }
 
 /// `quote_literal(s)`, and `quote_nullable(s)` where NULL is the text `NULL`.
+#[inline(never)]
 fn lower_quote_literal(
 	name: &str,
 	args: &[BoundExpr],
@@ -1596,6 +1640,7 @@ fn lower_quote_literal(
 }
 
 /// `to_timestamp(seconds)`: the instant that many seconds after the epoch.
+#[inline(never)]
 fn lower_to_timestamp(
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
@@ -1616,6 +1661,7 @@ fn lower_to_timestamp(
 
 /// MySQL `year(d)`, `month(d)`, `day(d)`, `hour(d)`, `minute(d)`, `second(d)`, `dayofyear(d)`,
 /// `dayofweek(d)` (Sunday is 1), `date(d)` and `last_day(d)`, over a date or a datetime.
+#[inline(never)]
 fn lower_mysql_date_part(
 	name: &str,
 	args: &[BoundExpr],
@@ -1662,6 +1708,7 @@ fn lower_mysql_date_part(
 }
 
 /// MySQL `strcmp(a, b)`, which compares without regard to case as the default collation does.
+#[inline(never)]
 fn lower_strcmp(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let texts = lower_args(args, policy)?
 		.into_iter()
@@ -1679,6 +1726,7 @@ fn lower_strcmp(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExp
 }
 
 /// MySQL `isnull(x)`: 1 for NULL and 0 otherwise.
+#[inline(never)]
 fn lower_isnull(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let value = lower_bound_expr(&args[0], policy)?;
 	Ok(bind(vec![value], |v| when(is_null_expr(v[0].clone()), int(1), int(0))))
@@ -1686,6 +1734,7 @@ fn lower_isnull(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExp
 
 /// MySQL `find_in_set(s, list)`: the 1-based position of `s` among the comma separated entries of
 /// `list`, or 0. The comparison ignores case.
+#[inline(never)]
 fn lower_find_in_set(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	Ok(strict(lower_args(args, policy)?, |v| {
 		let lower = |value: &LogicalExpr| call("string::lowercase", vec![value.clone()]);
@@ -1709,6 +1758,7 @@ fn lower_find_in_set(args: &[BoundExpr], policy: &DialectPolicy) -> Result<Logic
 
 /// MySQL `timestampdiff(unit, a, b)`: the whole units from `a` to `b`, counted toward zero, for the
 /// units of a fixed length.
+#[inline(never)]
 fn lower_timestampdiff(
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
@@ -1757,6 +1807,7 @@ fn lower_timestampdiff(
 
 /// MySQL `json_length(doc[, path])`: the elements of an array, the members of an object, and 1 for
 /// any other value.
+#[inline(never)]
 fn lower_json_length(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let steps = match args.get(1) {
 		None => Vec::new(),
@@ -1812,6 +1863,7 @@ fn lower_json_length(args: &[BoundExpr], policy: &DialectPolicy) -> Result<Logic
 
 /// A sample `stddev` or `variance`: NULL for a group with fewer than two values, where the engine
 /// answers NaN or 0.
+#[inline(never)]
 fn lower_sample_aggregate(
 	name: &str,
 	args: &[BoundExpr],
@@ -1837,6 +1889,7 @@ fn lower_sample_aggregate(
 /// A population `stddev_pop`/`std` or `var_pop` (MySQL's `stddev` and `variance` are these too):
 /// NULL for a group with no value, and 0 for a group with one, where the engine's sample
 /// statistics answer NaN.
+#[inline(never)]
 fn lower_population_aggregate(
 	name: &str,
 	args: &[BoundExpr],
@@ -1875,6 +1928,7 @@ fn lower_population_aggregate(
 }
 
 /// MySQL `json_unquote(s)`: text that is a JSON string is the string it holds.
+#[inline(never)]
 fn lower_json_unquote(
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
@@ -1919,6 +1973,7 @@ fn one_day() -> LogicalExpr {
 /// makes of `DATE_ADD(date, INTERVAL amount UNIT)` and `date + INTERVAL amount UNIT`. Units from a
 /// microsecond to a week add a duration; a month, a quarter and a year move the calendar and keep
 /// the day of the month, or the last day of a shorter month.
+#[inline(never)]
 fn lower_date_add(
 	name: &str,
 	args: &[BoundExpr],
@@ -2081,9 +2136,14 @@ fn lower_date_add(
 }
 
 /// The patterns that tell what a datetime written as text still needs to be read by the engine.
-const DATE_ONLY: &str = r"^\d{4}-\d{2}-\d{2}$";
+/// Whether `text` is a date written `YYYY-MM-DD`.
+pub(crate) fn is_date_text(text: &str) -> bool {
+	regex::Regex::new(DATE_ONLY).is_ok_and(|re| re.is_match(text))
+}
+
+pub(crate) const DATE_ONLY: &str = r"^\d{4}-\d{2}-\d{2}$";
 const TIME_TO_MINUTES: &str = r"T\d{2}:\d{2}$";
-const TIME_WITHOUT_ZONE: &str = r"T\d{2}:\d{2}:\d{2}(\.\d+)?$";
+pub(crate) const TIME_WITHOUT_ZONE: &str = r"T\d{2}:\d{2}:\d{2}(\.\d+)?$";
 const HOURS_ONLY_ZONE: &str = r"T[0-9:.]+[+-]\d{2}$";
 
 /// The declared PostgreSQL interval type a cast target names when it bounds the value: one with
@@ -2271,7 +2331,8 @@ pub(crate) fn timetz_cast_operand(target: &str, value: LogicalExpr) -> LogicalEx
 }
 
 /// The lowering of `name` called with `args`, or `None` when the engine function the registry
-/// names does the whole job.
+/// names does the whole job. Each arm's lowering is a function of its own that is never inlined
+/// here, so a call compiles only the lowerings it reaches.
 pub(super) fn lower_function(
 	name: &str,
 	args: &[BoundExpr],
@@ -2279,6 +2340,7 @@ pub(super) fn lower_function(
 ) -> Result<Option<LogicalExpr>, PlanError> {
 	let lowered = match (name, policy.dialect) {
 		_ if dates::handles(name, policy.dialect, args.len()) => dates::lower(name, args, policy)?,
+		_ if catalog::handles(name) => catalog::lower(name, args, policy)?,
 		_ if strings::handles(name) => strings::lower(name, args, policy)?,
 		_ if json::handles(name, policy.dialect) => json::lower(name, args, policy)?,
 		("substring" | "substr" | "mid", _) => lower_substring(args, policy)?,
@@ -2288,12 +2350,32 @@ pub(super) fn lower_function(
 		("concat", _) => lower_concat(args, policy)?,
 		("concat_ws", _) => lower_concat_ws(args, policy)?,
 		("length", SqlDialect::MySql) => lower_mysql_length(args, policy)?,
-		("current_date" | "curdate", _) => call("type::date", vec![call("time::now", Vec::new())]),
-		("current_time" | "curtime", SqlDialect::Postgres) => {
-			call("type::time", vec![call("time::now", Vec::new())])
+		("current_date" | "curdate", SqlDialect::Postgres) => call(
+			"type::date",
+			vec![call(
+				"sql::at_time_zone",
+				vec![call("time::now", Vec::new()), super::expr::pg_session_timezone()],
+			)],
+		),
+		("current_date" | "curdate", SqlDialect::MySql) => {
+			call("type::date", vec![call("time::now", Vec::new())])
 		}
-		("current_time" | "curtime", _) => {
+		("current_time" | "curtime" | "localtime", SqlDialect::Postgres) => call(
+			"type::time",
+			vec![call(
+				"sql::at_time_zone",
+				vec![call("time::now", Vec::new()), super::expr::pg_session_timezone()],
+			)],
+		),
+		("localtimestamp", SqlDialect::Postgres) => call(
+			"sql::at_time_zone",
+			vec![call("time::now", Vec::new()), super::expr::pg_session_timezone()],
+		),
+		("current_time" | "curtime", SqlDialect::MySql) => {
 			call("type::interval", vec![call("type::time", vec![call("time::now", Vec::new())])])
+		}
+		("localtime" | "localtimestamp", SqlDialect::MySql) => {
+			call("type::timestamp", vec![call("time::now", Vec::new())])
 		}
 		("mod", _) => lower_mod(args, policy)?,
 		("pi", _) => float(std::f64::consts::PI),
@@ -2349,6 +2431,28 @@ pub(super) fn lower_function(
 		("json_extract", _) => lower_json_extract(args, policy)?,
 		("json_unquote", _) => lower_json_unquote(args, policy)?,
 		("uuid", _) => call("type::string", vec![call("rand::uuid::v4", Vec::new())]),
+		("uuid_to_bin", SqlDialect::MySql) => {
+			let mut lowered = lower_args(args, policy)?;
+			if lowered.len() == 1 {
+				lowered.push(int(0));
+			}
+			call("sql::mysql_uuid_to_bin", lowered)
+		}
+		("bin_to_uuid", SqlDialect::MySql) => {
+			let mut lowered = lower_args(args, policy)?;
+			if lowered.len() == 1 {
+				lowered.push(int(0));
+			}
+			call("sql::mysql_bin_to_uuid", lowered)
+		}
+		("st_geomfromtext", SqlDialect::MySql) => {
+			let mut lowered = lower_args(args, policy)?;
+			if lowered.len() == 1 {
+				lowered.push(LogicalExpr::Literal(LogicalLiteral::None));
+			}
+			call("sql::st_geomfromtext", lowered)
+		}
+		("st_astext", SqlDialect::MySql) => call("sql::st_astext", lower_args(args, policy)?),
 		_ => return Ok(None),
 	};
 	Ok(Some(lowered))

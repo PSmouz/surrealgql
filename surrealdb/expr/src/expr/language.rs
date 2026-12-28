@@ -9,6 +9,7 @@ use crate::val::stored::schema::Stored;
 #[revisioned(revision = 1)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Language {
 	#[stored(n = 1)]
 	Arabic,

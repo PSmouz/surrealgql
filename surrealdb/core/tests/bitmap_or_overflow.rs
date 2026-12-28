@@ -73,5 +73,56 @@ async fn bitmap_or_overflow_falls_back_to_streaming_union() -> anyhow::Result<()
 		"[docs:1, docs:2, docs:3]",
 		"fallback results must match the bitmap plan's"
 	);
+
+	// #2337 / surrealdb#7631: under `LIMIT` without `ORDER BY`, when every positive
+	// B-tree branch exceeds `paged_bitmap_branch_budget()` (clamped here to 1),
+	// `Source::Bitmap` switches to `FusedCandidates::PagedStream` and streams the
+	// smallest-estimated positive B-tree (`Single`) or B-tree-union (`Union`) branch
+	// through the residual filter with exact results and clean EXPLAIN ANALYZE output.
+	let mut results = ds
+		.execute(
+			"EXPLAIN ANALYZE SELECT id FROM docs WHERE category = 'a' AND flag = true LIMIT 10",
+			&session,
+			None,
+		)
+		.await?;
+	let Value::String(and_plan) = results.remove(0).result? else {
+		anyhow::bail!("unexpected EXPLAIN result for paged AND overflow");
+	};
+	assert!(and_plan.contains("BitmapAnd"), "expected fused AND plan:\n{and_plan}");
+	assert!(
+		and_plan.contains("dropped: true"),
+		"expected dropped branch metric on paged overflow:\n{and_plan}"
+	);
+
+	let mut results = ds
+		.execute(
+			"SELECT VALUE id FROM docs WHERE category = 'a' AND flag = true LIMIT 10",
+			&session,
+			None,
+		)
+		.await?;
+	assert_eq!(results.remove(0).result?.to_sql(), "[docs:2]");
+
+	// Multi-branch `IN` (`BitmapOr` child inside `BitmapAnd`) overflowing under `LIMIT`
+	// exercises `PagedBitmapStream::Union` with cross-branch deduplication and residual
+	// filtering.
+	let mut results = ds
+		.execute(
+			"RETURN array::sort(SELECT VALUE id FROM docs WHERE category IN ['a', 'b'] AND flag = true LIMIT 10);",
+			&session,
+			None,
+		)
+		.await?;
+	assert_eq!(results.remove(0).result?.to_sql(), "[docs:2, docs:3]");
+
+	let mut results = ds
+		.execute(
+			"RETURN count(SELECT VALUE id FROM docs WHERE category IN ['a', 'b'] AND flag = true LIMIT 1);",
+			&session,
+			None,
+		)
+		.await?;
+	assert_eq!(results.remove(0).result?.to_sql(), "1");
 	Ok(())
 }

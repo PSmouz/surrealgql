@@ -324,6 +324,7 @@ async fn write_batch(
 
 #[cfg(test)]
 mod tests {
+
 	use super::*;
 	use crate::idx::docids::TableDocIds;
 	use crate::val::{Number, Value};

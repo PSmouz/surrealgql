@@ -54,11 +54,13 @@ pub(crate) fn root_ctx() -> ExecutionContext {
 		caller_perms_suppressed: false,
 		computing_record: None,
 		no_write: None,
+		index_predicate: false,
 		version_stamp: None,
 		guard_verdicts: Default::default(),
 		writing: false,
 		caller_view_checked: false,
 		nested_runs: Default::default(),
+		returned_rows: Default::default(),
 		session_effects: None,
 	})
 }
@@ -451,7 +453,7 @@ impl TestDb {
 		broker: bool,
 		scheduler: Option<Arc<dyn crate::exec::scheduler::Scheduler>>,
 	) -> ExecutionContext {
-		let txn = Arc::new(self.ds.transaction(mode).await.expect("transaction"));
+		let txn = self.ds.transaction(mode).await.expect("transaction");
 		let mut ctx = self.ds.setup_ctx().expect("context from datastore");
 		if broker {
 			ctx.set_broker(
@@ -483,11 +485,13 @@ impl TestDb {
 			caller_perms_suppressed: false,
 			computing_record: None,
 			no_write: None,
+			index_predicate: false,
 			version_stamp: None,
 			guard_verdicts: Default::default(),
 			writing: false,
 			caller_view_checked: false,
 			nested_runs: Default::default(),
+			returned_rows: Default::default(),
 			session_effects: None,
 		};
 
@@ -497,10 +501,8 @@ impl TestDb {
 				ns,
 			},
 			db,
-			field_state_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
 			table_def_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
 			index_def_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-			select_permission_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
 		})
 	}
 }

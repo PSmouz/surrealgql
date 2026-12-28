@@ -448,6 +448,7 @@ async fn erase_page(
 
 #[cfg(test)]
 mod tests {
+
 	use super::*;
 	use crate::catalog::providers::{DatabaseProvider, NamespaceProvider};
 	use crate::idx::docids::TableDocIds;

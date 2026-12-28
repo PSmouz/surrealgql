@@ -1,11 +1,13 @@
 //! The `FOR UPDATE` admission rules and their rejection messages.
 
-/// Rejection message for a `FOR UPDATE` FROM target that is not a
-/// specific record id. Shared by the plan-time guards and the runtime
-/// re-validation in the scan operators so both executors report the same
-/// error for the same query.
+/// Rejection message for a `FOR UPDATE` FROM target that is neither a
+/// specific (non-range) record id nor a table: a range, a subquery, a mock,
+/// an array, a literal, or a value a parameter or call resolves to that is
+/// not one of the two. Shared by the plan-time guards and the runtime
+/// re-validation in the scan operators so every path reports the same error
+/// for the same query.
 pub(crate) const FOR_UPDATE_TARGETS_ERROR: &str =
-	"SELECT ... FOR UPDATE requires record ids as targets";
+	"SELECT ... FOR UPDATE requires record ids or tables as targets";
 
 /// Rejection message for a `FOR UPDATE` read combined with a version,
 /// whether from a statement-level VERSION clause or an enclosing version
@@ -25,10 +27,11 @@ pub(crate) const FOR_UPDATE_LIMIT_ERROR: &str =
 
 /// Validate the clause combinations a `FOR UPDATE` SELECT permits.
 ///
-/// `FOR UPDATE` locks the selected records for the duration of the
-/// enclosing transaction, so it only supports plain reads of specific
-/// records: VERSION, GROUP BY, and SPLIT are rejected, and every FROM
-/// target must be a record id (see [`check_for_update_targets`]).
+/// `FOR UPDATE` locks the records it reads for the duration of the
+/// enclosing transaction, so it only supports plain reads of stored records:
+/// VERSION, GROUP BY, and SPLIT are rejected, and every FROM target must be a
+/// specific (non-range) record id or a table, whose every record the read
+/// locks (see [`check_for_update_targets`]).
 ///
 /// LIMIT is also rejected alongside more than one FROM target: the executor
 /// stops pulling from the sources once the limit is filled, so the targets
@@ -38,10 +41,10 @@ pub(crate) const FOR_UPDATE_LIMIT_ERROR: &str =
 ///
 /// The executor validates before lowering, so the surface statement is the
 /// form the rules are checked on. A `SELECT` in `FROM` position is a
-/// statement in its own right, with its own clauses to validate: lowering
-/// flattens the two into one plan and distributes `FOR UPDATE` onto the
-/// stored sources it finds, so a statement whose only source is a subquery
-/// leaves no trace of the clause in the plan.
+/// statement in its own right, with its own clauses to validate, and is
+/// validated first: lowering flattens the two into one plan, so its clauses
+/// leave no trace of their own there. As a target of a `FOR UPDATE` read it
+/// is then refused like every target that is not a record id or a table.
 ///
 /// A no-op when the statement does not carry `FOR UPDATE`.
 pub(crate) fn validate_for_update(
@@ -75,7 +78,7 @@ pub(crate) fn validate_for_update(
 }
 
 /// Check that every statically-classifiable FROM target of a `FOR UPDATE`
-/// SELECT is a specific (non-range) record id.
+/// SELECT is a specific (non-range) record id or a table.
 ///
 /// Targets whose shape is only known at runtime — params, function calls, and
 /// call/method postfix expressions — pass this check and must be re-validated
@@ -89,14 +92,13 @@ fn check_for_update_targets<'a>(
 		match expr {
 			Expr::Literal(Literal::RecordId(rid))
 				if !matches!(rid.key, RecordIdKeyLit::Range(_)) => {}
-			Expr::Param(_) | Expr::FunctionCall(_) => {}
+			Expr::Table(_) | Expr::Param(_) | Expr::FunctionCall(_) => {}
 			Expr::Postfix {
 				op: PostfixOperator::MethodCall(..) | PostfixOperator::Call(..),
 				..
 			} => {}
 			Expr::Literal(_)
 			| Expr::Idiom(_)
-			| Expr::Table(_)
 			| Expr::Mock(_)
 			| Expr::Block(_)
 			| Expr::Constant(_)

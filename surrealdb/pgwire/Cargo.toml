@@ -23,7 +23,9 @@ tls = ["dep:tokio-rustls", "dep:ring", "dep:rustls-pki-types"]
 [dependencies]
 surrealdb-catalog = { workspace = true }
 common = { workspace = true }
-surrealdb-core = { workspace = true, features = ["postgres"] }
+# `encoding`: a `json` or `jsonb` value is written, and read by `->>`, through the engine's `encoding::json`
+# functions, which fail at run time in a build of the engine without it.
+surrealdb-core = { workspace = true, features = ["postgres", "encoding"] }
 surrealdb-datastore = { workspace = true }
 surrealdb-iam = { workspace = true }
 surrealdb-kvs = { workspace = true }
@@ -36,6 +38,7 @@ anyhow = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
 dashmap = { workspace = true }
 rand = { workspace = true }
 rust_decimal = { workspace = true }

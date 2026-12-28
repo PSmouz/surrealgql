@@ -18,6 +18,7 @@ use crate::expr::{CoverStmts, Expr, Kind, KindLiteral, Literal};
 /// `DEFINE TYPE name AS kind [[CONSTRAINT name] ASSERT expr]… [DEFAULT expr]
 /// [SQL TYPE POSTGRESQL 'text'] [COMMENT expr] [PERMISSIONS …]`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DefineTypeStatement {
 	pub kind: DefineKind,
 	pub name: Strand,
@@ -28,6 +29,7 @@ pub struct DefineTypeStatement {
 	/// The value a field of the type takes when a write gives it none.
 	pub default: Option<Expr>,
 	/// The type as the PostgreSQL front end declares it, opaque to SurrealQL.
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_opt_ident))]
 	pub sql_type: Option<String>,
 	pub comment: Expr,
 	pub permissions: Permission,
@@ -51,6 +53,7 @@ impl Default for DefineTypeStatement {
 /// One check of a type: an expression over `$value` that holds unless it is false, with the
 /// constraint name it was declared with, when it was.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct TypeAssert {
 	pub name: Option<String>,
 	pub check: Expr,

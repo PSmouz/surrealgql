@@ -57,9 +57,9 @@ impl MatchPlan {
 		self.stages.iter().any(|s| matches!(s, MatchStage::Mutate(_)))
 	}
 
-	/// Every scalar the plan evaluates, in execution order: each clause
-	/// predicate and mutation value stage by stage, then the output's grouping
-	/// keys, columns, ordering and paging.
+	/// Every scalar the plan evaluates, in execution order: each clause's
+	/// pattern costs and predicates and each mutation value, stage by stage,
+	/// then the output's grouping keys, columns, ordering and paging.
 	///
 	/// The plan's own structure — bindings, patterns, labels, property names
 	/// and column names — holds no scalar and is skipped. Mutation *targets*
@@ -71,6 +71,7 @@ impl MatchPlan {
 		for stage in &self.stages {
 			match stage {
 				MatchStage::Read(clause) => {
+					out.extend(clause.patterns.iter().filter_map(|pattern| pattern.cost.as_ref()));
 					out.extend(clause.predicates.iter().map(|predicate| &predicate.expr));
 				}
 				MatchStage::Mutate(MutationStage::Update {
@@ -108,6 +109,9 @@ impl MatchPlan {
 		for stage in &mut self.stages {
 			match stage {
 				MatchStage::Read(clause) => {
+					out.extend(
+						clause.patterns.iter_mut().filter_map(|pattern| pattern.cost.as_mut()),
+					);
 					out.extend(clause.predicates.iter_mut().map(|predicate| &mut predicate.expr));
 				}
 				MatchStage::Mutate(MutationStage::Update {
@@ -292,6 +296,11 @@ pub struct PatternPlan {
 	pub start: NodeStep,
 	/// Multi-hop chain: each step is an edge followed by the node it reaches.
 	pub steps: Vec<(EdgeStep, NodeStep)>,
+	/// The hop cost of a weighted search (`COST <expr>`), set exactly when
+	/// [`Self::search`] is one of the `CHEAPEST` searches. It is scoped to a row
+	/// that binds the quantified edge's binding name to one hop's edge record and
+	/// nothing else; it reads no other binding.
+	pub cost: Option<LogicalExpr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -352,6 +361,33 @@ pub enum PathSearch {
 	ShortestGroups {
 		count: u32,
 	},
+	/// Every path of the minimum total cost (`ALL CHEAPEST`). The cheapest
+	/// family ranks paths by the sum of [`PatternPlan::cost`] over their hops.
+	AllCheapest,
+	/// One path of the minimum total cost (`ANY CHEAPEST`).
+	AnyCheapest,
+	/// The `count` cheapest paths (`CHEAPEST k`).
+	CheapestCounted {
+		count: u32,
+	},
+	/// Every path in the `count` smallest total-cost groups
+	/// (`CHEAPEST [k] GROUP(S)`).
+	CheapestGroups {
+		count: u32,
+	},
+}
+
+impl PathSearch {
+	/// Whether this search ranks paths by their total cost rather than by length.
+	pub fn is_weighted(self) -> bool {
+		matches!(
+			self,
+			PathSearch::AllCheapest
+				| PathSearch::AnyCheapest
+				| PathSearch::CheapestCounted { .. }
+				| PathSearch::CheapestGroups { .. }
+		)
+	}
 }
 
 /// The lowered path mode. `Walk` and `Trail` are equivalent under SurrealDB's
@@ -644,6 +680,10 @@ impl MatchPlan {
 			self.render_edge(f, edge);
 			self.render_node(f, node);
 		}
+		if let Some(cost) = &pattern.cost {
+			f.push_str(" COST ");
+			cost.fmt_sql(f, SqlFormat::SingleLine);
+		}
 	}
 
 	/// Render a path-search / path-mode prefix in canonical form, trailing a
@@ -674,6 +714,25 @@ impl MatchPlan {
 				count,
 			} => {
 				f.push_str("SHORTEST ");
+				f.push_str(&count.to_string());
+				f.push_str(if count == 1 {
+					" GROUP"
+				} else {
+					" GROUPS"
+				});
+			}
+			PathSearch::AllCheapest => f.push_str("ALL CHEAPEST"),
+			PathSearch::AnyCheapest => f.push_str("ANY CHEAPEST"),
+			PathSearch::CheapestCounted {
+				count,
+			} => {
+				f.push_str("CHEAPEST ");
+				f.push_str(&count.to_string());
+			}
+			PathSearch::CheapestGroups {
+				count,
+			} => {
+				f.push_str("CHEAPEST ");
 				f.push_str(&count.to_string());
 				f.push_str(if count == 1 {
 					" GROUP"
@@ -819,6 +878,7 @@ mod tests {
 		let pattern = PatternPlan {
 			path_var: None,
 			search: None,
+			cost: None,
 			start: NodeStep {
 				binding: 0,
 				label: Some(TableName::new("person".to_string())),
@@ -931,6 +991,32 @@ mod tests {
 	}
 
 	#[test]
+	fn to_sql_renders_cheapest_prefix_and_cost() {
+		let mut plan = sample_plan();
+		plan.bindings[1].kind = BindingKind::EdgeGroup;
+		clause_mut(&mut plan, 0).patterns[0].steps[0].0.quantifier = Some(EdgeQuantifier {
+			min: 1,
+			max: None,
+		});
+		clause_mut(&mut plan, 0).patterns[0].search = Some(PathPrefixPlan {
+			search: PathSearch::CheapestGroups {
+				count: 2,
+			},
+			mode: PathMode::Acyclic,
+		});
+		clause_mut(&mut plan, 0).patterns[0].cost = Some(field_path("k", "km"));
+		clause_mut(&mut plan, 0).predicates.clear();
+		plan.output.as_mut().unwrap().columns.truncate(1);
+		assert_eq!(
+			plan.to_sql(),
+			"MATCH CHEAPEST 2 GROUPS ACYCLIC (a:person)-[k:knows]->{1,}(b:person) COST k.km \
+			 RETURN a.name AS a_name"
+		);
+		// The cost is a scalar of the plan, read before the clause's predicates.
+		assert_eq!(plan.scalars().first(), Some(&&field_path("k", "km")));
+	}
+
+	#[test]
 	fn to_sql_omits_default_search_prefix() {
 		// `search: None` (no prefix written) renders nothing — keeping unprefixed
 		// plans byte-identical.
@@ -1018,6 +1104,7 @@ mod tests {
 				optional_group: None,
 				patterns: vec![PatternPlan {
 					search: None,
+					cost: None,
 					path_var: None,
 					start: NodeStep {
 						binding: 0,

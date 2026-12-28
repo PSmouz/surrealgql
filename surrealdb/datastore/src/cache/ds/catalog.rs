@@ -512,11 +512,11 @@ mod tests {
 			store
 		}
 
-		async fn write(&self) -> Transaction {
+		async fn write(&self) -> Arc<Transaction> {
 			self.tf.transaction(TransactionType::Write, self.sequences.clone()).await.unwrap()
 		}
 
-		async fn read(&self) -> Transaction {
+		async fn read(&self) -> Arc<Transaction> {
 			self.tf.transaction(TransactionType::Read, self.sequences.clone()).await.unwrap()
 		}
 
@@ -659,6 +659,8 @@ mod tests {
 				table_name: person.clone(),
 				cols: vec![Idiom::field("name")],
 				index: Index::Idx,
+				key_exprs: None,
+				where_cond: None,
 				count_cond: None,
 				comment: None,
 				prepare_remove: false,

@@ -23,6 +23,18 @@ use crate::val::{RecordId, TableName};
 /// from the bytes the read before it held, as the other record scans do.
 pub(crate) const FULL_TEXT_BATCH_SIZE: usize = 100;
 
+/// The most hits a full-text scan scores at once once the sort above it publishes a threshold:
+/// every hit of such a batch is scored and judged against the threshold before any record is read,
+/// so a larger batch reads no more records than the threshold admits, and pays the batch's fixed
+/// costs fewer times.
+pub(crate) const FULL_TEXT_SCORED_BATCH_SIZE: usize = 512;
+
+/// The hits a full-text scan no sort bounds lists in batches of
+/// [`FULL_TEXT_BATCH_SIZE`] before its batches grow, doubling, to as many: a limit
+/// up to this many reads no record past it, and a long listing maps and reads its
+/// records in fewer, larger batches.
+pub(crate) const FULL_TEXT_LISTING_BATCH_SIZE: usize = 1000;
+
 /// The hits of a full-text query, in the order the index lists them, read a
 /// batch of record IDs at a time.
 pub(crate) struct FullTextHits {

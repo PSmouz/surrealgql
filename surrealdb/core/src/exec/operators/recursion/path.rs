@@ -57,147 +57,96 @@
 //! state:texas], [planet:earth, country:canada, province:ontario], [planet:earth, country:canada,
 //! province:bc], ...]`.
 
-use surrealdb_types::ToSql;
-
-use super::common::{DepthBody, RecursionBounds, eval_buffered, is_recursion_target};
+use super::common::{DepthBody, RecursionBounds};
+use super::hops::{BodyExpander, Collector, Hop, HopPolicy, Walk, limit_exceeded};
 use crate::exec::FlowResult;
-use crate::exec::parts::is_final;
+use crate::exec::operators::traverse::arena::{PathArena, PathRef};
+use crate::exec::operators::traverse::{Gather, Levels, traverse};
 use crate::val::Value;
 
 /// Path recursion: return all paths as arrays of arrays.
 ///
 /// Tracks all possible paths through the graph, returning each complete
-/// path as an array. Paths terminate at dead ends or max depth.
-///
-/// Fully iterative -- BFS loop over active paths.
+/// path as an array. Paths terminate at dead ends or max depth. A path may
+/// revisit a node.
 pub(crate) async fn evaluate_recurse_path_with(
 	start: &Value,
 	body: &impl DepthBody,
 	bounds: RecursionBounds,
 	inclusive: bool,
 ) -> FlowResult<Value> {
-	let min_depth = bounds.min;
-	let max_depth = bounds.cap();
-	let mut completed_paths: Vec<Value> = Vec::new();
-	let mut active_paths: Vec<Vec<Value>> = if inclusive {
-		vec![vec![start.clone()]]
-	} else {
-		vec![vec![]]
+	let policy = HopPolicy {
+		collector: Paths {
+			bounds,
+			inclusive,
+			arena: PathArena::default(),
+		},
+		admit: Walk,
 	};
+	let mut gather = Gather::default();
+	let outcome =
+		traverse::<_, Levels<_>>(start, &mut BodyExpander(body), policy, bounds.cap(), &mut gather)
+			.await?;
+	Ok(outcome.gathered(gather))
+}
 
-	let mut depth = 0u32;
+/// Emits each path once it is complete: when it reaches no further node, or the maximum depth.
+struct Paths {
+	bounds: RecursionBounds,
+	inclusive: bool,
+	arena: PathArena,
+}
 
-	while depth < max_depth && !active_paths.is_empty() {
-		let mut next_paths = Vec::new();
-
-		// Phase 1: Evaluate all active path tips concurrently (bounded).
-		// Uses `buffered` (ordered) so results align with `active_paths` for zip.
-		let futures: Vec<_> = active_paths
-			.iter()
-			.map(|current_path| {
-				let current_value = current_path.last().unwrap_or(start);
-				body.eval(current_value)
-			})
-			.collect();
-		let eval_results = eval_buffered(futures).await?;
-
-		// Phase 2: Pair results with path prefixes and aggregate sequentially.
-		for (mut current_path, result) in active_paths.into_iter().zip(eval_results) {
-			// Destructure directly into the inner Vec.
-			let values = match result {
-				Value::Array(arr) => arr.0,
-				Value::None | Value::Null => {
-					if depth >= min_depth && !current_path.is_empty() {
-						completed_paths.push(Value::Array(current_path.into()));
-					}
-					continue;
-				}
-				other @ (Value::Bool(_)
-				| Value::Number(_)
-				| Value::String(_)
-				| Value::Duration(_)
-				| Value::Datetime(_)
-				| Value::Date(_)
-				| Value::Time(_)
-				| Value::Timestamp(_)
-				| Value::Interval(_)
-				| Value::Uuid(_)
-				| Value::Set(_)
-				| Value::Object(_)
-				| Value::Geometry(_)
-				| Value::Bytes(_)
-				| Value::Table(_)
-				| Value::RecordId(_)
-				| Value::File(_)
-				| Value::Regex(_)
-				| Value::Range(_)
-				| Value::Closure(_)) => vec![other],
-			};
-
-			// Single pass: extend paths for valid recursion targets, detect dead ends.
-			// On the last valid value we move current_path instead of cloning
-			// to save one allocation per branch point.
-			let mut valid_targets = Vec::new();
-			for v in values {
-				// Dead ends (None, Null, empty arrays) silently terminate this branch.
-				if is_final(&v) {
-					continue;
-				}
-
-				// Non-RecordId values during recursion are an error --
-				// recursion is intended purely for record graph traversal.
-				if !is_recursion_target(&v) {
-					return Err(crate::exec::Error::InvalidRecursionTarget {
-						value: v.to_sql(),
-					}
-					.into());
-				}
-
-				valid_targets.push(v);
-			}
-
-			if valid_targets.is_empty() {
-				// All values were dead ends
-				if depth >= min_depth && !current_path.is_empty() {
-					completed_paths.push(Value::Array(current_path.into()));
-				}
-			} else {
-				let mut iter = valid_targets.into_iter().peekable();
-				while let Some(v) = iter.next() {
-					if iter.peek().is_some() {
-						// More successors to come -- clone the path prefix
-						let mut new_path = current_path.clone();
-						new_path.push(v);
-						next_paths.push(new_path);
-					} else {
-						// Last successor -- move the path prefix (saves a clone)
-						current_path.push(v);
-						next_paths.push(current_path);
-						break;
-					}
-				}
-			}
+impl Paths {
+	/// Emit `path`, at `depth`, when it is long enough and holds a node.
+	fn complete(&self, path: PathRef, depth: u32, out: &mut Vec<Value>) {
+		if depth < self.bounds.min {
+			return;
 		}
-
-		active_paths = next_paths;
-		depth += 1;
-	}
-
-	// Unbounded recursion truncated at the system limit with paths still
-	// active: hard error (see `RecursionBounds`).
-	if bounds.errors_on_limit() && !active_paths.is_empty() {
-		return Err(crate::exec::Error::IdiomRecursionLimitExceeded {
-			limit: bounds.system_limit,
-		}
-		.into());
-	}
-
-	// Add remaining active paths that reached max depth
-	for p in active_paths {
-		if !p.is_empty() && depth >= min_depth {
-			completed_paths.push(Value::Array(p.into()));
+		let nodes = self.arena.materialise(path, self.inclusive);
+		if !nodes.is_empty() {
+			out.push(Value::Array(nodes.into()));
 		}
 	}
+}
 
-	Ok(Value::Array(completed_paths.into()))
+impl Collector for Paths {
+	type Entry = PathRef;
+
+	fn roots(&mut self, start: &Value, _: &mut Vec<Value>) -> Vec<PathRef> {
+		vec![self.arena.root(start.clone())]
+	}
+
+	fn node<'a>(&'a self, entry: &'a PathRef) -> &'a Value {
+		self.arena.node(*entry)
+	}
+
+	fn path(&self, entry: &PathRef) -> Option<PathRef> {
+		Some(*entry)
+	}
+
+	fn arena(&self) -> &PathArena {
+		&self.arena
+	}
+
+	fn extend(&mut self, entry: &PathRef, hop: Hop) -> PathRef {
+		self.arena.extend(*entry, hop.value)
+	}
+
+	fn on_dead_end(&mut self, entry: PathRef, depth: u32, out: &mut Vec<Value>) {
+		self.complete(entry, depth, out);
+	}
+
+	fn finish(self, kept: Vec<(PathRef, u32)>, out: &mut Vec<Value>) -> FlowResult<Option<Value>> {
+		// Unbounded recursion truncated at the system limit with paths still
+		// active: hard error (see `RecursionBounds`).
+		if self.bounds.errors_on_limit() && !kept.is_empty() {
+			return Err(limit_exceeded(self.bounds));
+		}
+		// Paths that reached max depth are complete too.
+		for (path, depth) in kept {
+			self.complete(path, depth, out);
+		}
+		Ok(None)
+	}
 }

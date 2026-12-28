@@ -1,9 +1,8 @@
 //! Value numbering within one statement.
 
-use std::collections::HashMap;
-
 use smallvec::SmallVec;
 
+use crate::exec::ir::core::fxhash::FxHashMap;
 use crate::exec::ir::iface::identity::{AttrDigest, ValueKey};
 use crate::exec::ir::iface::ids::{OpId, RegionId, ValueId};
 
@@ -30,7 +29,7 @@ use crate::exec::ir::iface::ids::{OpId, RegionId, ValueId};
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ValueTable {
 	statement: Option<OpId>,
-	values: HashMap<ValueKey, SmallVec<[ValueId; 2]>>,
+	values: FxHashMap<ValueKey, SmallVec<[ValueId; 2]>>,
 	/// The regions entered within the statement, outermost first, each with the keys and values
 	/// inserted while it was the innermost.
 	scopes: Vec<(RegionId, Vec<(ValueKey, ValueId)>)>,

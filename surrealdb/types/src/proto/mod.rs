@@ -29,8 +29,10 @@ pub fn encode(value: &Value) -> anyhow::Result<Vec<u8>> {
 /// Decode a protobuf-encoded byte vector into a value.
 pub fn decode(bytes: &[u8]) -> anyhow::Result<Value> {
 	use prost::Message;
-	let proto_value = proto::Value::decode(bytes)?;
-	Value::try_from(proto_value)
+	crate::regex_engine::with_decode_budget(|| {
+		let proto_value = proto::Value::decode(bytes)?;
+		Value::try_from(proto_value)
+	})
 }
 
 #[cfg(test)]

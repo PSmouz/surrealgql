@@ -25,7 +25,14 @@ pub async fn init(
 	}: IsReadyCommandArguments,
 ) -> Result<()> {
 	// Connect to the database engine
-	connect(endpoint.as_str()).await.map_err(|error| {
+	let client = connect(endpoint.as_str()).await.map_err(|error| {
+		if json {
+			json::network(error)
+		} else {
+			error.into()
+		}
+	})?;
+	client.shutdown().await.map_err(|error| {
 		if json {
 			json::network(error)
 		} else {

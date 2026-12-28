@@ -28,6 +28,7 @@ const fn user_route(base: Base) -> &'static str {
 impl Ddl<'_, '_> {
 	/// `DEFINE USER`. Reads the durations and the comment before the name, and creates the scope
 	/// ids before the existence check.
+	#[inline(never)]
 	pub(super) fn define_user(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -133,6 +134,7 @@ impl Ddl<'_, '_> {
 
 	/// `ALTER USER`: the user is read before any clause replaces its fields. On a namespace the
 	/// session's namespace is created when it does not exist; on a database it must exist.
+	#[inline(never)]
 	pub(super) fn alter_user(
 		&mut self,
 		attrs: &AlterAttrs,

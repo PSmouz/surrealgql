@@ -55,6 +55,54 @@ fn test_round_trip_update_delete() {
 }
 
 #[test]
+fn test_round_trip_create_table_indexes() {
+	let sql = "CREATE TABLE `t` (`a` INT, `b` INT, INDEX (`a`), KEY `by_b` (`b`), \
+		 INDEX USING HASH (`a`, `b`), KEY `k` (`b` DESC, `a`(10)) USING BTREE, \
+		 FULLTEXT INDEX `ft` (`a`), SPATIAL INDEX (`b`), UNIQUE KEY (`a`), PRIMARY KEY (`a`))";
+	let stmt = parse_statement(sql).unwrap();
+	let printed = stmt.to_mysql_string();
+	let stmt2 = parse_statement(&printed).unwrap();
+	let mut s1 = stmt;
+	let mut s2 = stmt2;
+	s1.normalize_spans();
+	s2.normalize_spans();
+	assert_eq!(s1, s2, "{printed}");
+}
+
+#[test]
+fn test_round_trip_create_table_null_attribute() {
+	let sql = "CREATE TABLE `t` (`a` INT NULL, `b` INT NOT NULL, `c` INT NULL AUTO_INCREMENT, \
+	           `d` INT NOT NULL NULL)";
+	let stmt = parse_statement(sql).unwrap();
+	let printed = stmt.to_mysql_string();
+	assert!(printed.contains("a INT NULL, "), "{printed}");
+	let stmt2 = parse_statement(&printed).unwrap();
+	let mut s1 = stmt;
+	let mut s2 = stmt2;
+	s1.normalize_spans();
+	s2.normalize_spans();
+	assert_eq!(s1, s2, "{printed}");
+}
+
+#[test]
+fn test_round_trip_create_table_on_update() {
+	let sql = "CREATE TABLE `t` (`a` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE \
+	           CURRENT_TIMESTAMP(6), `b` DATETIME ON UPDATE NOW() UNIQUE, `c` TIMESTAMP(3) ON UPDATE \
+	           LOCALTIMESTAMP(3) DEFAULT NOW(3))";
+	let stmt = parse_statement(sql).unwrap();
+	let printed = stmt.to_mysql_string();
+	assert!(printed.contains("a DATETIME(6) NOT NULL DEFAULT"), "{printed}");
+	assert!(printed.contains(" ON UPDATE CURRENT_TIMESTAMP(6)"), "{printed}");
+	assert!(printed.contains("b DATETIME ON UPDATE CURRENT_TIMESTAMP UNIQUE"), "{printed}");
+	let stmt2 = parse_statement(&printed).unwrap();
+	let mut s1 = stmt;
+	let mut s2 = stmt2;
+	s1.normalize_spans();
+	s2.normalize_spans();
+	assert_eq!(s1, s2, "{printed}");
+}
+
+#[test]
 fn test_round_trip_ddl_tx() {
 	let sql =
 		"CREATE TABLE IF NOT EXISTS `users` (`id` INT PRIMARY KEY, `name` VARCHAR(255) NOT NULL)";
@@ -109,6 +157,10 @@ fn test_round_trip_m01_extended() {
 		"CREATE INDEX `idx_user` ON `users` (`email`, `created_at`)",
 		"CREATE UNIQUE INDEX `uq_email` ON `users` (`email`)",
 		"DROP INDEX `idx_user` ON `users`",
+		"CREATE FULLTEXT INDEX `ft` ON `users` (`name`, `bio`)",
+		"SELECT `id` FROM `docs` WHERE MATCH (`title`, `body`) AGAINST ('database tutorial' IN NATURAL LANGUAGE MODE)",
+		"SELECT MATCH (`body`) AGAINST ('+mysql -oracle' IN BOOLEAN MODE) AS `score` FROM `docs`",
+		"SELECT MATCH (`body`) AGAINST ('x' IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION) FROM `docs`",
 		"CREATE VIEW `my_view` AS SELECT `id` FROM `t`",
 		"CREATE OR REPLACE VIEW `my_view` AS SELECT `id` FROM `t`",
 		"DROP VIEW IF EXISTS `v1`, `v2`",
@@ -148,6 +200,11 @@ fn test_round_trip_wide_integer_literals() {
 		"SELECT `id` FROM `ledger` WHERE `amount` > -9223372036854775808",
 		"SELECT `id` FROM `ledger` WHERE `amount` - -9223372036854775808 > 10000000000000000000",
 		"SELECT - -9223372036854775808",
+		"CREATE TABLE post (id INT PRIMARY KEY, author INT NOT NULL, CONSTRAINT fk_rev FOREIGN KEY (author) REFERENCES person (id) ON DELETE SET NULL ON UPDATE CASCADE)",
+		"CREATE TABLE post (id INT PRIMARY KEY, author INT NOT NULL, FOREIGN KEY (author) REFERENCES person)",
+		"ALTER TABLE post ADD FOREIGN KEY (author) REFERENCES person (id) ON DELETE CASCADE",
+		"ALTER TABLE post ADD CONSTRAINT fk_author FOREIGN KEY (author) REFERENCES person (id) ON DELETE NO ACTION",
+		"ALTER TABLE post DROP FOREIGN KEY fk_author, DROP CONSTRAINT post_author_fkey",
 	] {
 		let mut s1 = parse_statement(sql).unwrap();
 		let printed = s1.to_mysql_string();
@@ -157,4 +214,29 @@ fn test_round_trip_wide_integer_literals() {
 		s2.normalize_spans();
 		assert_eq!(s1, s2, "{sql}");
 	}
+}
+
+#[test]
+fn test_round_trip_natural_join() {
+	for sql in [
+		"SELECT * FROM `a` NATURAL JOIN `b`",
+		"SELECT * FROM `a` NATURAL INNER JOIN `b`",
+		"SELECT * FROM `a` NATURAL LEFT JOIN `b`",
+		"SELECT * FROM `a` NATURAL LEFT OUTER JOIN `b`",
+		"SELECT * FROM `a` NATURAL RIGHT JOIN `b` NATURAL JOIN `c`",
+	] {
+		let stmt = parse_statement(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+		let printed = stmt.to_mysql_string();
+		assert!(printed.contains("NATURAL"), "{printed}");
+		let stmt2 = parse_statement(&printed).unwrap();
+		let mut s1 = stmt;
+		let mut s2 = stmt2;
+		s1.normalize_spans();
+		s2.normalize_spans();
+		assert_eq!(s1, s2, "{sql}");
+	}
+	// NATURAL names no condition: an ON or USING after it is not part of the join.
+	assert!(parse_statement("SELECT * FROM `a` NATURAL JOIN `b` ON a.id = b.id").is_err());
+	assert!(parse_statement("SELECT * FROM `a` NATURAL JOIN `b` USING (id)").is_err());
+	assert!(parse_statement("SELECT * FROM `a` NATURAL CROSS JOIN `b`").is_err());
 }

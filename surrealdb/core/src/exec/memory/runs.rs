@@ -156,6 +156,7 @@ pub(crate) enum BreakerKind {
 	JoinProbe = 7,
 	JoinOut = 8,
 	WindowBuffer = 9,
+	References = 10,
 }
 
 impl BreakerKind {
@@ -171,6 +172,7 @@ impl BreakerKind {
 			7 => Self::JoinProbe,
 			8 => Self::JoinOut,
 			9 => Self::WindowBuffer,
+			10 => Self::References,
 			_ => return None,
 		})
 	}
@@ -1023,6 +1025,7 @@ mod tests {
 		let base = spec(BreakerKind::Sort);
 		let others = [
 			spec(BreakerKind::Groups),
+			spec(BreakerKind::References),
 			RunSpec {
 				index: 4,
 				..base.clone()

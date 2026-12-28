@@ -16,6 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 type Cell = Option<String>;
 
+/// A statement, the names of the columns it answers and the rows it answers.
+type Case<'a> = (&'a str, &'a [&'a str], Vec<Vec<Cell>>);
+
 /// A result set: the name of each column and the text of each cell.
 #[derive(Debug, PartialEq)]
 struct Rows {
@@ -283,6 +286,81 @@ async fn a_join_selecting_a_column_two_tables_share_answers_each_tables_value() 
 	shutdown.cancel();
 }
 
+/// `SELECT *` over a join lists the tables in the order of the statement, the columns a `USING`
+/// join merges once ahead of the rest, as PostgreSQL does; `tbl.*` lists the one table.
+#[tokio::test]
+async fn star_over_a_join_lists_the_columns_in_the_order_postgresql_does() {
+	let (addr, shutdown) = start_server().await;
+	let mut stream = connect(addr).await;
+	for sql in [
+		"CREATE TABLE star_a (id int, k int, x int)",
+		"INSERT INTO star_a (id, k, x) VALUES (1, 1, 10), (2, 2, 20)",
+		"CREATE TABLE star_b (id int, k int, y int)",
+		"INSERT INTO star_b (id, k, y) VALUES (2, 2, 200), (3, 3, 300)",
+	] {
+		run(&mut stream, sql).await;
+	}
+
+	let cases: [Case; 7] = [
+		(
+			"SELECT * FROM star_a RIGHT JOIN star_b ON star_a.id = star_b.id ORDER BY star_b.id",
+			&["id", "k", "x", "id", "k", "y"],
+			cells(&[
+				&[Some("2"), Some("2"), Some("20"), Some("2"), Some("2"), Some("200")],
+				&[None, None, None, Some("3"), Some("3"), Some("300")],
+			]),
+		),
+		(
+			"SELECT * FROM star_a JOIN star_b USING (id)",
+			&["id", "k", "x", "k", "y"],
+			cells(&[&[Some("2"), Some("2"), Some("20"), Some("2"), Some("200")]]),
+		),
+		(
+			"SELECT * FROM star_a LEFT JOIN star_b USING (id) ORDER BY id",
+			&["id", "k", "x", "k", "y"],
+			cells(&[
+				&[Some("1"), Some("1"), Some("10"), None, None],
+				&[Some("2"), Some("2"), Some("20"), Some("2"), Some("200")],
+			]),
+		),
+		// The merged column of a RIGHT JOIN is the right table's; the left table's columns still
+		// come first.
+		(
+			"SELECT * FROM star_a RIGHT JOIN star_b USING (id) ORDER BY id",
+			&["id", "k", "x", "k", "y"],
+			cells(&[
+				&[Some("2"), Some("2"), Some("20"), Some("2"), Some("200")],
+				&[Some("3"), None, None, Some("3"), Some("300")],
+			]),
+		),
+		// The merged columns are listed as `USING` lists them.
+		(
+			"SELECT * FROM star_a JOIN star_b USING (k, id)",
+			&["k", "id", "x", "y"],
+			cells(&[&[Some("2"), Some("2"), Some("20"), Some("200")]]),
+		),
+		(
+			"SELECT star_a.* FROM star_a JOIN star_b USING (id)",
+			&["id", "k", "x"],
+			cells(&[&[Some("2"), Some("2"), Some("20")]]),
+		),
+		(
+			"SELECT star_b.*, star_a.x FROM star_a LEFT JOIN star_b USING (id) ORDER BY star_a.id",
+			&["id", "k", "y", "x"],
+			cells(&[
+				&[None, None, None, Some("10")],
+				&[Some("2"), Some("2"), Some("200"), Some("20")],
+			]),
+		),
+	];
+	for (sql, columns, rows) in cases {
+		let answer = query(&mut stream, sql).await.unwrap_or_else(|error| panic!("{sql}: {error}"));
+		assert_eq!(names(&answer), columns, "{sql}");
+		assert_eq!(answer.rows, rows, "{sql}");
+	}
+	shutdown.cancel();
+}
+
 #[tokio::test]
 async fn columns_that_repeat_a_name_answer_their_own_values() {
 	let (addr, shutdown) = start_server().await;
@@ -466,5 +544,159 @@ async fn a_select_of_a_wildcard_and_a_column_still_answers_from_its_rows() {
 	for ((name, cell), (expected_name, expected_cell)) in answered.into_iter().zip(expected) {
 		assert_eq!((name.as_str(), cell.as_deref()), (expected_name, Some(expected_cell)));
 	}
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_command_that_fails_ends_its_string_and_undoes_the_ones_before_it() {
+	let (addr, shutdown) = start_server().await;
+	let mut stream = connect(addr).await;
+	run(&mut stream, "CREATE TABLE blk (id int PRIMARY KEY, v int)").await;
+
+	// The third command fails: the fourth does not run and the first two are not kept.
+	query_all(
+		&mut stream,
+		"INSERT INTO blk (id, v) VALUES (1, 1); INSERT INTO blk (id, v) VALUES (2, 2); \
+		 INSERT INTO blk (id, v) VALUES (1, 3); INSERT INTO blk (id, v) VALUES (4, 4)",
+	)
+	.await
+	.expect_err("a key that is taken");
+	let rows = query(&mut stream, "SELECT id FROM blk ORDER BY id").await.expect("nothing kept");
+	assert!(rows.rows.is_empty(), "{rows:?}");
+
+	// Commands that all run are kept, and answer as each command does.
+	let answered = query_all(
+		&mut stream,
+		"INSERT INTO blk (id, v) VALUES (1, 1); INSERT INTO blk (id, v) VALUES (2, 2); \
+		 SELECT id FROM blk ORDER BY id",
+	)
+	.await
+	.expect("every command runs");
+	assert_eq!(answered.len(), 1, "{answered:?}");
+	assert_eq!(answered[0].rows, cells(&[&[Some("1")], &[Some("2")]]));
+	let rows = query(&mut stream, "SELECT id FROM blk ORDER BY id").await.expect("kept");
+	assert_eq!(rows.rows, cells(&[&[Some("1")], &[Some("2")]]));
+
+	// A string that holds a transaction control of its own is that transaction, as written.
+	query_all(
+		&mut stream,
+		"BEGIN; INSERT INTO blk (id, v) VALUES (7, 7); COMMIT; INSERT INTO blk (id, v) VALUES (8, 8)",
+	)
+	.await
+	.expect("a block of its own");
+	let rows = query(&mut stream, "SELECT id FROM blk ORDER BY id").await.expect("kept");
+	assert_eq!(
+		rows.rows,
+		cells(&[&[Some("1")], &[Some("2")], &[Some("7")], &[Some("8")]]),
+		"{rows:?}"
+	);
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_derived_table_answers_each_column_under_the_name_postgresql_gives_it() {
+	let (addr, shutdown) = start_server().await;
+	let mut stream = connect(addr).await;
+	seed(&mut stream).await;
+
+	let rows = query(&mut stream, "SELECT * FROM (SELECT 1, 2) s").await.expect("literals");
+	assert_eq!(names(&rows), ["?column?", "?column?"]);
+	assert_eq!(rows.rows, cells(&[&[Some("1"), Some("2")]]));
+
+	let rows = query(&mut stream, "SELECT s.* FROM (SELECT 1, 'a', 2 + 3) s").await.expect("s.*");
+	assert_eq!(names(&rows), ["?column?"; 3]);
+	assert_eq!(rows.rows, cells(&[&[Some("1"), Some("a"), Some("5")]]));
+
+	let rows = query(&mut stream, "SELECT * FROM (SELECT now(), now()) s").await.expect("now");
+	assert_eq!(names(&rows), ["now", "now"]);
+	assert_eq!(rows.rows[0].len(), 2);
+	assert_eq!(rows.rows[0][0], rows.rows[0][1]);
+
+	let rows =
+		query(&mut stream, "SELECT * FROM (SELECT count(*), count(v), sum(n) FROM okey_a) s")
+			.await
+			.expect("aggregates");
+	assert_eq!(names(&rows), ["count", "count", "sum"]);
+	assert_eq!(rows.rows, cells(&[&[Some("3"), Some("2"), Some("30")]]));
+
+	let rows =
+		query(&mut stream, "SELECT * FROM (SELECT 1 AS x, 2 AS x, k FROM okey_a) s ORDER BY k")
+			.await
+			.expect("one alias twice");
+	assert_eq!(names(&rows), ["x", "x", "k"]);
+	assert_eq!(rows.rows[0], cells(&[&[Some("1"), Some("2"), Some("1")]])[0]);
+
+	let rows = query(
+		&mut stream,
+		"SELECT * FROM (SELECT a.k, b.k, b.w FROM okey_a a LEFT JOIN okey_b b ON a.k = b.k) s \
+		 ORDER BY 1, 3",
+	)
+	.await
+	.expect("a column two tables share");
+	assert_eq!(names(&rows), ["k", "k", "w"]);
+	assert_eq!(
+		rows.rows,
+		cells(&[
+			&[Some("1"), Some("1"), Some("100")],
+			&[Some("1"), Some("1"), Some("200")],
+			&[Some("2"), Some("2"), Some("300")],
+			&[Some("3"), None, None],
+		])
+	);
+
+	let rows = query(&mut stream, "SELECT * FROM (SELECT 1, 2) s(x)").await.expect("one alias");
+	assert_eq!(names(&rows), ["x", "?column?"]);
+	assert_eq!(rows.rows, cells(&[&[Some("1"), Some("2")]]));
+
+	let rows = query(&mut stream, "SELECT * FROM (SELECT * FROM (SELECT 1, 2) a) b")
+		.await
+		.expect("nested");
+	assert_eq!(names(&rows), ["?column?", "?column?"]);
+	assert_eq!(rows.rows, cells(&[&[Some("1"), Some("2")]]));
+
+	let rows = extended(&mut stream, "SELECT * FROM (SELECT now(), now(), 1, 2) s", &[]).await;
+	assert_eq!(names(&rows), ["now", "now", "?column?", "?column?"]);
+	assert_eq!(rows.rows[0][2..], cells(&[&[Some("1"), Some("2")]])[0][..]);
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_common_table_expression_answers_each_column_under_the_name_postgresql_gives_it() {
+	let (addr, shutdown) = start_server().await;
+	let mut stream = connect(addr).await;
+	seed(&mut stream).await;
+
+	let rows =
+		query(&mut stream, "WITH c AS (SELECT 1, 2) SELECT * FROM c").await.expect("literals");
+	assert_eq!(names(&rows), ["?column?", "?column?"]);
+	assert_eq!(rows.rows, cells(&[&[Some("1"), Some("2")]]));
+
+	let rows =
+		query(&mut stream, "WITH c AS (SELECT now(), now()) SELECT * FROM c").await.expect("now");
+	assert_eq!(names(&rows), ["now", "now"]);
+	assert_eq!(rows.rows[0].len(), 2);
+
+	let rows = query(
+		&mut stream,
+		"WITH c AS (SELECT k, count(*), count(v) FROM okey_a GROUP BY k) \
+		 SELECT * FROM c ORDER BY k",
+	)
+	.await
+	.expect("aggregates");
+	assert_eq!(names(&rows), ["k", "count", "count"]);
+	assert_eq!(
+		rows.rows,
+		cells(&[
+			&[Some("1"), Some("1"), Some("1")],
+			&[Some("2"), Some("1"), Some("0")],
+			&[Some("3"), Some("1"), Some("1")],
+		])
+	);
+
+	let rows = query(&mut stream, "WITH c AS (SELECT 1, 2, 3) SELECT * FROM c AS d(x)")
+		.await
+		.expect("one alias");
+	assert_eq!(names(&rows), ["x", "?column?", "?column?"]);
+	assert_eq!(rows.rows, cells(&[&[Some("1"), Some("2"), Some("3")]]));
 	shutdown.cancel();
 }

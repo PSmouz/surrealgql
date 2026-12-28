@@ -104,8 +104,9 @@ use surrealdb_strand::TableName;
 use super::dispatch::{Reach, TableDispatch, reach_of};
 use super::ir_lower::{
 	ClosureTemplate, ContainerId, IndexResolver, LowerCx, LowerLimits, Mark, Needed, Slot,
-	UnitRequest, UseOperand, lower_closure_body, lower_request_statement, lower_serving,
-	lower_subscription, lower_unit, request_program, request_slots, request_steps,
+	UnitRequest, UseOperand, bundle_program, call_limit, empty_program, lower_closure_body,
+	lower_request_statement, lower_serving, lower_subscription, lower_unit, request_program,
+	request_slots, request_steps,
 };
 use super::live::LiveUnit;
 use super::program::{
@@ -122,7 +123,7 @@ use crate::exec::ir::analysis::cx::structural_cx;
 use crate::exec::ir::analysis::effects;
 use crate::exec::ir::build::phys::index_ref;
 use crate::exec::ir::core::facts::FactCache;
-use crate::exec::ir::core::ir::{Ir, Walk, WalkOrder};
+use crate::exec::ir::core::ir::{Ir, IrScope, Walk, WalkOrder};
 use crate::exec::ir::core::value::ValueDef;
 use crate::exec::ir::core::walk::ops_in;
 use crate::exec::ir::error::IrError;
@@ -203,6 +204,11 @@ impl PlanSession {
 		self.bound.contains_key(name)
 	}
 
+	/// Whether any preceding `LET` in this request bound a constant or computed parameter.
+	pub(crate) fn has_lets(&self) -> bool {
+		!self.bound.is_empty() || !self.computed.is_empty()
+	}
+
 	/// The context a statement of the request running in `base` is bound in, in `txn`: a
 	/// snapshot of `base` holding the transaction, the `$session` value and the constants of this
 	/// session.
@@ -224,7 +230,11 @@ impl PlanSession {
 		}
 		let mut ctx = Context::snapshot(base);
 		ctx.set_transaction(Arc::clone(txn));
-		ctx.add_value("session", Arc::clone(&self.session));
+		// A base that already holds this `$session` keeps its values shared rather than copied to
+		// bind it again.
+		if !base.shared_value("session").is_some_and(|held| Arc::ptr_eq(held, &self.session)) {
+			ctx.add_value("session", Arc::clone(&self.session));
+		}
 		for (name, value) in &self.bound {
 			ctx.add_value(name.clone(), value.clone().into());
 		}
@@ -672,6 +682,9 @@ pub(crate) enum Resolved {
 	Closure {
 		planned: Box<Planned>,
 		template: Box<ClosureTemplate>,
+		/// The frame and depth the body is lowered for where it differs from the requester's:
+		/// the principal the literal's `AUTH LIMIT` caps.
+		scope: Option<UnitScope>,
 	},
 	/// A late-bound statement, as written, which the program plans when it reaches it. Only the
 	/// root container of a compile holds served statements.
@@ -681,6 +694,8 @@ pub(crate) enum Resolved {
 	Table(Option<Reach>),
 	/// The bundle of a linked write's stages, which the write's stage tables hold.
 	Linked(Arc<Program>),
+	/// A pre-compiled unit bundle served from the compile cache (`UnitHead::entry = Some(...)`).
+	CachedUnit(Arc<Program>),
 }
 
 /// The container that made a request, which the planner reads.
@@ -986,6 +1001,38 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 				statements,
 			},
 		)
+	}
+
+	/// Compiles `request` as a standalone unit bundle (`UnitHead::entry = Some(UnitId(0))`),
+	/// closing and folding every unit reachable from it into its own unit table.
+	pub(crate) async fn function_bundle(
+		mut self,
+		request: UnitRequest,
+	) -> Result<Program, NotCovered> {
+		if self.cx.slots() != 0 {
+			return Err(NotCovered::internal("a bundle compiled over a table that holds units"));
+		}
+		let root_ir = Planned::new(
+			Ir::new(
+				IrScope::Request {
+					fragment: None,
+				},
+				RegionKind::Request,
+			),
+			FactCache::new(),
+		);
+		let root = self.take(root_ir, Arc::from([]), None, Arc::from([]))?;
+		let entry = self.cx.unit_for(request)?;
+		let needs = self.cx.take_needed();
+		let mut dummy = empty_program()?;
+		let mut served: Vec<Option<Arc<LogicalOp>>> = Vec::new();
+		self.close(root, needs, &mut served).await?;
+		if !served.is_empty() {
+			return Err(NotCovered::not_yet("a function bundle that serves late-bound statements"));
+		}
+		while self.fold_subqueries(root, &mut dummy)? | self.fold_functions(0, &mut dummy)? {}
+		self.folds.clear();
+		bundle_program(self.table(), entry)
 	}
 
 	/// Compiles the statements of `request`, a request container, into the program of the
@@ -1415,7 +1462,8 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 				Resolved::Closure {
 					planned,
 					template,
-				} => (planned, Shape::Closure(template), None),
+					scope,
+				} => (planned, Shape::Closure(template), scope),
 				Resolved::Served(op) => {
 					let UnitRequest::ServedStatement {
 						position,
@@ -1443,6 +1491,22 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 					return Err(NotCovered::internal(
 						"a linked bundle answered a request for a unit",
 					));
+				}
+				Resolved::CachedUnit(bundle) => {
+					let Some(id) = need.id else {
+						return Err(NotCovered::internal(
+							"a cached unit answered a request with no slot",
+						));
+					};
+					let slot = id.0 as usize;
+					if self.programs.len() <= slot {
+						self.programs.resize(slot + 1, None);
+					}
+					if self.programs[slot].is_some() {
+						return Err(NotCovered::internal("a unit lowered into a slot twice"));
+					}
+					self.programs[slot] = Some(bundle);
+					continue;
 				}
 			};
 			let Some(id) = need.id else {
@@ -1619,6 +1683,9 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 						"a function body folded before it was lowered",
 					));
 				};
+				if held.unit.as_ref().is_some_and(|head| head.entry.is_some()) {
+					continue;
+				}
 				let program = Arc::get_mut(held).ok_or_else(|| {
 					NotCovered::internal("a unit program shared before the compile closed")
 				})?;
@@ -1722,7 +1789,8 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 				..
 			}
 			| Resolved::Served(_)
-			| Resolved::Linked(_) => {
+			| Resolved::Linked(_)
+			| Resolved::CachedUnit(_) => {
 				Err(NotCovered::internal("a request for a table unit answered another unit"))
 			}
 		}
@@ -1782,6 +1850,7 @@ pub(crate) fn held_for(
 		UnitRequest::ClosureBody {
 			digest,
 			captures,
+			limit,
 		} => {
 			let mut sites = Vec::new();
 			ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
@@ -1790,6 +1859,7 @@ pub(crate) fn held_for(
 					&& let Some(literal) = attrs.literal.0.as_ref()
 					&& ClosureDigest::of(literal) == *digest
 					&& captures_named(attrs, captures)
+					&& call_limit(ir, data).ok().as_ref() == Some(limit)
 				{
 					sites.push(ir.enclosing_region(op));
 				}
@@ -2083,6 +2153,7 @@ pub(crate) fn closure_unit(
 	let UnitRequest::ClosureBody {
 		digest,
 		captures,
+		limit,
 	} = ask.request
 	else {
 		return Ok(None);
@@ -2095,6 +2166,7 @@ pub(crate) fn closure_unit(
 			&& let Some(literal) = attrs.literal.0.as_ref()
 			&& ClosureDigest::of(literal) == *digest
 			&& captures_named(attrs, captures)
+			&& call_limit(ir, data).ok().as_ref() == Some(limit)
 		{
 			made.push((
 				op,
@@ -2120,6 +2192,7 @@ pub(crate) fn closure_unit(
 		*other.closure == *template.closure
 			&& other.captures == template.captures
 			&& other.row == template.row
+			&& other.root == template.root
 	});
 	if !agree {
 		return Err(NotCovered::unsupported(
@@ -2147,6 +2220,7 @@ pub(crate) fn closure_unit(
 	Ok(Some(Resolved::Closure {
 		planned: Box::new(Planned::new(unit.ir, FactCache::new())),
 		template: Box::new(template.clone()),
+		scope: None,
 	}))
 }
 
@@ -2941,6 +3015,8 @@ mod tests {
 			prepare_remove: false,
 			format_version: 1,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -3199,9 +3275,7 @@ mod tests {
 		use crate::dbs::Variables;
 
 		let ds = crate::kvs::Datastore::new("memory").await.expect("a datastore");
-		let txn = Arc::new(
-			ds.transaction(crate::kvs::TransactionType::Read).await.expect("a transaction"),
-		);
+		let txn = ds.transaction(crate::kvs::TransactionType::Read).await.expect("a transaction");
 		let mut request = Context::new_test();
 		let mut vars = Variables::new();
 		for i in 0..1000_i64 {
@@ -3242,9 +3316,7 @@ mod tests {
 		assert_eq!(session.bound_context(&request, &txn).value("k"), None);
 
 		// Another transaction is another context.
-		let other = Arc::new(
-			ds.transaction(crate::kvs::TransactionType::Read).await.expect("a transaction"),
-		);
+		let other = ds.transaction(crate::kvs::TransactionType::Read).await.expect("a transaction");
 		let held = session.bound_context(&request, &txn);
 		assert!(!Arc::ptr_eq(&session.bound_context(&request, &other), &held));
 	}

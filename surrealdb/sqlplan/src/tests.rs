@@ -171,11 +171,8 @@ fn test_positional_group_by_and_order_by() {
 
 	// Lowering should produce an Aggregate node rather than failing or creating array literal
 	let op = lower_bound_select(&bound, &policy).expect("lower failed");
-	let LogicalOp::Project(proj) = op else {
-		panic!("expected LogicalOp::Project, got {op:?}");
-	};
-	let LogicalOp::Sort(sort) = &*proj.input else {
-		panic!("expected LogicalOp::Sort inside project, got {:?}", proj.input);
+	let LogicalOp::Sort(sort) = op else {
+		panic!("expected LogicalOp::Sort, got {op:?}");
 	};
 	let LogicalOp::Aggregate(agg) = &*sort.input else {
 		panic!("expected LogicalOp::Aggregate inside sort, got {:?}", sort.input);
@@ -188,17 +185,19 @@ fn test_positional_group_by_and_order_by() {
 fn test_an_aggregate_in_group_by_is_refused() {
 	let catalog = MemoryCatalog::new();
 	let policy = DialectPolicy::postgres();
+	// An aggregate written in the clause is refused when it is bound; one it names by its position
+	// is refused when the plan is lowered.
 	for sql in [
 		"SELECT count(*) FROM t GROUP BY count(*);",
-		"SELECT sum(max(x)) AS s FROM t GROUP BY sum(max(x));",
 		"SELECT x FROM t GROUP BY x, max(x);",
+		"SELECT count(*) FROM t GROUP BY 1;",
 	] {
 		let stmts = surrealdb_pgsql::parse_statements(sql).unwrap();
 		let surrealdb_pgsql::ast::stmt::Statement::Select(select) = &stmts[0] else {
 			panic!("expected SELECT");
 		};
-		let bound = binder::pgsql::bind_select(select, &catalog, &policy, None).unwrap();
-		let refused = lower_bound_select(&bound, &policy);
+		let refused = binder::pgsql::bind_select(select, &catalog, &policy, None)
+			.and_then(|bound| lower_bound_select(&bound, &policy));
 		assert!(
 			matches!(refused, Err(crate::error::PlanError::AggregateNotAllowed(ref place)) if place == "GROUP BY"),
 			"{sql}: {refused:?}"
@@ -352,7 +351,7 @@ fn test_result_descriptor_basic_select() {
 	assert_eq!(desc.columns[1].ty.to_pg_oid(), 25);
 
 	assert_eq!(desc.columns[2].name, "?column?");
-	assert_eq!(desc.columns[2].ty, SqlType::Int8);
+	assert_eq!(desc.columns[2].ty, SqlType::Int4);
 
 	assert_eq!(desc.columns[3].name, "total_count");
 	assert_eq!(desc.columns[3].ty, SqlType::Int8);
@@ -374,10 +373,10 @@ fn test_result_descriptor_duplicate_columns() {
 
 	assert_eq!(desc.columns.len(), 3);
 	assert_eq!(desc.columns[0].name, "a");
-	assert_eq!(desc.columns[0].ty, SqlType::Int8);
+	assert_eq!(desc.columns[0].ty, SqlType::Int4);
 
 	assert_eq!(desc.columns[1].name, "a");
-	assert_eq!(desc.columns[1].ty, SqlType::Int8);
+	assert_eq!(desc.columns[1].ty, SqlType::Int4);
 
 	assert_eq!(desc.columns[2].name, "a");
 	assert_eq!(desc.columns[2].ty, SqlType::Text);
@@ -442,6 +441,358 @@ fn a_quantified_array_parameter_is_described_as_an_array_of_the_compared_type() 
 		let params = bound.describe_parameters(&catalog);
 		assert_eq!(params.param_types.len(), 1, "{sql}");
 		assert_eq!(params.param_types[0].to_pg_oid(), expected_oid, "{sql}");
+	}
+}
+
+fn bind_where(sql: &str, catalog: &MemoryCatalog) -> BoundSelect {
+	let stmts = surrealdb_pgsql::parse_statements(sql).unwrap();
+	let surrealdb_pgsql::ast::stmt::Statement::Select(select) = &stmts[0] else {
+		panic!("expected SELECT");
+	};
+	binder::pgsql::bind_select(select, catalog, &DialectPolicy::postgres(), None).unwrap()
+}
+
+fn where_operator(bound: &BoundSelect) -> BoundBinaryOp {
+	let Some(BoundExpr::Binary {
+		op,
+		..
+	}) = &bound.where_clause
+	else {
+		panic!("expected a binary operation, got {:?}", bound.where_clause);
+	};
+	*op
+}
+
+#[test]
+fn the_array_operators_read_an_operand_that_is_not_typed_otherwise_as_an_array() {
+	let mut typed = MemoryCatalog::new();
+	typed.add_table(
+		TableSchema::new(
+			"posts",
+			vec![
+				ColumnInfo::new("id", 0).with_type("int8"),
+				ColumnInfo::new("tags", 1).with_type("text[]"),
+				ColumnInfo::new("doc", 2).with_type("jsonb"),
+			],
+		)
+		.with_schema("public"),
+	);
+	let mut untyped = MemoryCatalog::new();
+	untyped.define_table(None, "posts", &["id", "tags", "doc"]);
+	for (sql, expected) in [
+		("SELECT id FROM posts WHERE tags @> $1", BoundBinaryOp::ArrayContains),
+		("SELECT id FROM posts WHERE tags <@ $1", BoundBinaryOp::ArrayContainedBy),
+		("SELECT id FROM posts WHERE tags && $1", BoundBinaryOp::ArrayOverlaps),
+		("SELECT id FROM posts WHERE $1 @> tags", BoundBinaryOp::ArrayContains),
+		("SELECT id FROM posts WHERE $1::int[] @> $2::int[]", BoundBinaryOp::ArrayContains),
+		(
+			"SELECT id FROM posts WHERE tags @> (SELECT tags FROM posts WHERE id = 1)",
+			BoundBinaryOp::ArrayContains,
+		),
+	] {
+		for catalog in [&typed, &untyped] {
+			assert_eq!(where_operator(&bind_where(sql, catalog)), expected, "{sql}");
+		}
+	}
+
+	// A JSON operand is no array, and `@>` over one is the JSON containment.
+	for sql in [
+		"SELECT id FROM posts WHERE doc @> $1",
+		"SELECT id FROM posts WHERE $1::jsonb @> doc",
+		"SELECT id FROM posts WHERE doc @> (SELECT doc FROM posts WHERE id = 1)",
+	] {
+		assert_eq!(where_operator(&bind_where(sql, &typed)), BoundBinaryOp::JsonContains, "{sql}");
+	}
+}
+
+#[test]
+fn a_parameter_of_an_array_operator_is_an_array_of_the_type_of_the_column() {
+	let mut catalog = MemoryCatalog::new();
+	catalog.add_table(
+		TableSchema::new(
+			"posts",
+			vec![
+				ColumnInfo::new("id", 0).with_type("int8"),
+				ColumnInfo::new("tags", 1).with_type("text[]"),
+				ColumnInfo::new("scores", 2).with_type("int4[]"),
+			],
+		)
+		.with_schema("public"),
+	);
+	for (sql, expected_oid) in [
+		("SELECT id FROM posts WHERE tags @> $1", 1009),
+		("SELECT id FROM posts WHERE $1 <@ tags", 1009),
+		("SELECT id FROM posts WHERE scores && $1", 1007),
+	] {
+		let bound = bind_where(sql, &catalog);
+		let params = bound.describe_parameters(&catalog);
+		assert_eq!(params.param_types.len(), 1, "{sql}");
+		assert_eq!(params.param_types[0].to_pg_oid(), expected_oid, "{sql}");
+		let described = bound.describe_static(&catalog, &DialectPolicy::postgres()).unwrap();
+		assert_eq!(described.columns[0].ty, SqlType::Int8, "{sql}");
+	}
+}
+
+/// Binds a `SELECT` whose `WHERE` clause is the one under test.
+fn try_bind_where(sql: &str, catalog: &MemoryCatalog) -> Result<BoundSelect, PlanError> {
+	let stmts = surrealdb_pgsql::parse_statements(sql).unwrap();
+	let surrealdb_pgsql::ast::stmt::Statement::Select(select) = &stmts[0] else {
+		panic!("expected SELECT");
+	};
+	binder::pgsql::bind_select(select, catalog, &DialectPolicy::postgres(), None)
+}
+
+/// A table with a column of each array type, each declared with its PostgreSQL type, and the name
+/// PostgreSQL gives the element type of each in its error messages.
+const ARRAY_COLUMNS: &[(&str, &str, &str)] = &[
+	("i2", "int2[]", "smallint"),
+	("i4", "int4[]", "integer"),
+	("i8", "int8[]", "bigint"),
+	("nu", "numeric(10,2)[]", "numeric"),
+	("f4", "float4[]", "real"),
+	("f8", "float8[]", "double precision"),
+	("tx", "text[]", "text"),
+	("vc", "varchar(5)[]", "character varying"),
+	("bp", "char(3)[]", "character"),
+	("jb", "jsonb[]", "jsonb"),
+	("bo", "bool[]", "boolean"),
+	("dt", "date[]", "date"),
+	("ts", "timestamp[]", "timestamp without time zone"),
+	("tz", "timestamptz[]", "timestamp with time zone"),
+	("uu", "uuid[]", "uuid"),
+	("by", "bytea[]", "bytea"),
+	("m4", "int4[][]", "integer"),
+];
+
+fn declared_array_catalog() -> MemoryCatalog {
+	use surrealdb_expr::expr::statements::define::SqlTypeDialect;
+
+	use crate::declared_type::DeclaredSqlType;
+	let columns = ARRAY_COLUMNS
+		.iter()
+		.enumerate()
+		.map(|(ordinal, (name, declared, _))| {
+			let declared = DeclaredSqlType::parse(SqlTypeDialect::PostgreSql, declared).unwrap();
+			ColumnInfo::new(*name, ordinal).with_declared(declared)
+		})
+		.collect();
+	let mut catalog = MemoryCatalog::new();
+	catalog.add_table(TableSchema::new("ae", columns).with_schema("public"));
+	catalog
+}
+
+fn array_element_name(column: &str) -> &'static str {
+	ARRAY_COLUMNS.iter().find(|(name, ..)| *name == column).map(|(.., element)| *element).unwrap()
+}
+
+#[test]
+fn the_array_operators_refuse_two_columns_of_different_element_types() {
+	let catalog = declared_array_catalog();
+	// Every pair PostgreSQL 18.4 was asked: it accepts the columns of one element type only, and
+	// refuses `integer[]` against `bigint[]`, `numeric[]` or `double precision[]`, and `text[]`
+	// against `character varying[]`, as it refuses `text[]` against `integer[]`.
+	for (left, right) in [
+		("i2", "i4"),
+		("i4", "i2"),
+		("i4", "i8"),
+		("i8", "i4"),
+		("i4", "nu"),
+		("nu", "i4"),
+		("i4", "f8"),
+		("f4", "f8"),
+		("nu", "f8"),
+		("f8", "nu"),
+		("i4", "tx"),
+		("tx", "i4"),
+		("tx", "vc"),
+		("vc", "tx"),
+		("tx", "bp"),
+		("bp", "vc"),
+		("jb", "tx"),
+		("tx", "jb"),
+		("bo", "i4"),
+		("dt", "ts"),
+		("ts", "tz"),
+		("dt", "tz"),
+		("uu", "tx"),
+		("by", "tx"),
+	] {
+		for symbol in ["@>", "<@", "&&"] {
+			let sql = format!("SELECT count(*) FROM ae WHERE {left} {symbol} {right}");
+			let expected =
+				format!("{}[] {symbol} {}[]", array_element_name(left), array_element_name(right));
+			assert_eq!(
+				try_bind_where(&sql, &catalog).unwrap_err(),
+				PlanError::UndefinedOperator(expected),
+				"{sql}"
+			);
+		}
+	}
+	// The columns of one element type are compared, whatever their dimensions.
+	for (left, right) in [("i4", "i4"), ("tx", "tx"), ("jb", "jb"), ("i4", "m4"), ("m4", "i4")] {
+		for symbol in ["@>", "<@", "&&"] {
+			let sql = format!("SELECT count(*) FROM ae WHERE {left} {symbol} {right}");
+			assert!(try_bind_where(&sql, &catalog).is_ok(), "{sql}");
+		}
+	}
+}
+
+#[test]
+fn the_array_operators_refuse_casts_and_subqueries_of_different_element_types() {
+	let catalog = declared_array_catalog();
+	for (sql, expected) in [
+		("SELECT $1::int[] @> $2::text[]", "integer[] @> text[]"),
+		("SELECT $1::int[] @> $2::bigint[]", "integer[] @> bigint[]"),
+		("SELECT $1::bigint[] <@ $2::int[]", "bigint[] <@ integer[]"),
+		("SELECT $1::int[] && $2::text[]", "integer[] && text[]"),
+		("SELECT $1::numeric[] @> $2::int[]", "numeric[] @> integer[]"),
+		("SELECT $1::int[] @> $2::numeric[]", "integer[] @> numeric[]"),
+		("SELECT $1::text[] @> $2::varchar[]", "text[] @> character varying[]"),
+		("SELECT $1::varchar[] @> $2::text[]", "character varying[] @> text[]"),
+		("SELECT $1::jsonb[] @> $2::text[]", "jsonb[] @> text[]"),
+		("SELECT $1::int[] @> $2::int2[]", "integer[] @> smallint[]"),
+		("SELECT $1::bool[] @> $2::int[]", "boolean[] @> integer[]"),
+		("SELECT count(*) FROM ae WHERE i4 @> $1::text[]", "integer[] @> text[]"),
+		("SELECT count(*) FROM ae WHERE i4 @> $1::bigint[]", "integer[] @> bigint[]"),
+		("SELECT count(*) FROM ae WHERE $1::text[] @> i4", "text[] @> integer[]"),
+		("SELECT count(*) FROM ae WHERE nu <@ $1::int[]", "numeric[] <@ integer[]"),
+		("SELECT count(*) FROM ae WHERE i4 @> (SELECT tx FROM ae LIMIT 1)", "integer[] @> text[]"),
+		(
+			"SELECT count(*) FROM ae WHERE i4 @> (SELECT i8 FROM ae LIMIT 1)",
+			"integer[] @> bigint[]",
+		),
+	] {
+		assert_eq!(
+			try_bind_where(sql, &catalog).unwrap_err(),
+			PlanError::UndefinedOperator(expected.to_owned()),
+			"{sql}"
+		);
+	}
+	// An operand of unknown type takes the type of the other, and a cast names the type.
+	for sql in [
+		"SELECT $1::int[] @> $2",
+		"SELECT $1 @> $2::int[]",
+		"SELECT $1::int[] @> $2::int[]",
+		"SELECT $1::int[] @> $2::integer[]",
+		"SELECT $1::text[] @> $2::text[]",
+		"SELECT count(*) FROM ae WHERE i4 @> $1",
+		"SELECT count(*) FROM ae WHERE $1 && tx",
+		"SELECT count(*) FROM ae WHERE i4 @> $1::int[]",
+		"SELECT count(*) FROM ae WHERE i4 @> (SELECT tx FROM ae LIMIT 1)::int[]",
+		"SELECT count(*) FROM ae WHERE i4 @> (SELECT i4 FROM ae LIMIT 1)",
+	] {
+		assert!(try_bind_where(sql, &catalog).is_ok(), "{sql}");
+	}
+}
+
+#[test]
+fn the_array_operators_do_not_refuse_what_the_catalog_does_not_declare() {
+	// Without the declared types of its columns a statement cannot be told to mix element types.
+	let mut catalog = MemoryCatalog::new();
+	catalog.define_table(None, "ae", &["id", "i4", "tx"]);
+	for sql in [
+		"SELECT count(*) FROM ae WHERE i4 @> tx",
+		"SELECT count(*) FROM ae WHERE i4 <@ tx",
+		"SELECT count(*) FROM ae WHERE i4 && tx",
+		"SELECT count(*) FROM ae WHERE i4 @> $1",
+	] {
+		assert!(try_bind_where(sql, &catalog).is_ok(), "{sql}");
+	}
+	// A cast states a type whatever the catalog declares.
+	assert_eq!(
+		try_bind_where(
+			"SELECT count(*) FROM ae WHERE i4 @> $1::int[] AND $2::int[] @> $3::text[]",
+			&catalog
+		)
+		.unwrap_err(),
+		PlanError::UndefinedOperator("integer[] @> text[]".to_owned())
+	);
+}
+
+#[test]
+fn an_array_operator_is_lowered_to_the_engine_containment_operators() {
+	let catalog = MemoryCatalog::new();
+	let policy = DialectPolicy::postgres();
+	for (sql, operator) in [
+		("SELECT id FROM posts WHERE tags @> $1", "ContainAll"),
+		("SELECT id FROM posts WHERE tags <@ $1", "ContainAll"),
+		("SELECT id FROM posts WHERE tags && $1", "ContainAny"),
+	] {
+		let bound = bind_where(sql, &catalog);
+		let op = lower_bound_select(&bound, &policy).expect("lower failed");
+		let plan = format!("{op:?}");
+		assert!(plan.contains(operator), "{sql}: {plan}");
+		assert!(plan.contains("type::is_array"), "{sql}: {plan}");
+	}
+}
+
+#[test]
+fn the_dimensions_of_an_array_operand_are_checked_unless_its_elements_may_be_arrays() {
+	let mut typed = MemoryCatalog::new();
+	typed.add_table(
+		TableSchema::new(
+			"posts",
+			vec![
+				ColumnInfo::new("id", 0).with_type("int8"),
+				ColumnInfo::new("tags", 1).with_type("text[]"),
+				ColumnInfo::new("items", 2).with_type("jsonb[]"),
+			],
+		)
+		.with_schema("public"),
+	);
+	let mut untyped = MemoryCatalog::new();
+	untyped.define_table(None, "posts", &["id", "tags", "items"]);
+	let policy = DialectPolicy::postgres();
+	// The check flattens an operand one level to see whether an array is among its members.
+	let checked = |sql: &str, catalog: &MemoryCatalog| {
+		let bound = bind_where(sql, catalog);
+		let op = lower_bound_select(&bound, &policy).expect("lower failed");
+		format!("{op:?}").contains("array::flatten")
+	};
+	for (sql, expected) in [
+		("SELECT id FROM posts WHERE tags @> $1", true),
+		("SELECT id FROM posts WHERE $1 && tags", true),
+		("SELECT id FROM posts WHERE $1::text[] @> $2::text[]", true),
+		("SELECT id FROM posts WHERE $1::int[] @> $2", true),
+		("SELECT id FROM posts WHERE items @> $1", false),
+		("SELECT id FROM posts WHERE $1 <@ items", false),
+		("SELECT id FROM posts WHERE items && items", false),
+		("SELECT id FROM posts WHERE $1::jsonb[] @> $2::jsonb[]", false),
+		("SELECT id FROM posts WHERE $1::json[] && tags", false),
+		("SELECT id FROM posts WHERE tags @> (SELECT items FROM posts WHERE id = 1)", false),
+		("SELECT id FROM posts WHERE items @> (SELECT tags FROM posts WHERE id = 1)", false),
+	] {
+		assert_eq!(checked(sql, &typed), expected, "{sql}");
+	}
+	// Without the types of its columns an operand is checked by its shape.
+	for sql in [
+		"SELECT id FROM posts WHERE items @> $1",
+		"SELECT id FROM posts WHERE $1 <@ items",
+		"SELECT id FROM posts WHERE tags && $1",
+	] {
+		assert!(checked(sql, &untyped), "{sql}");
+	}
+	// The cast gives the type with or without the types of the columns.
+	assert!(!checked("SELECT id FROM posts WHERE items @> $1::jsonb[]", &untyped));
+}
+
+#[test]
+fn an_array_operator_over_a_text_literal_is_refused() {
+	let catalog = MemoryCatalog::new();
+	let policy = DialectPolicy::postgres();
+	for (sql, symbol) in [
+		("SELECT id FROM posts WHERE tags @> '{a}'", "@>"),
+		("SELECT id FROM posts WHERE tags <@ '{a}'::text[]", "<@"),
+		("SELECT id FROM posts WHERE '{a}' && tags", "&&"),
+	] {
+		let bound = bind_where(sql, &catalog);
+		assert_eq!(
+			lower_bound_select(&bound, &policy).unwrap_err(),
+			PlanError::UnsupportedExpression(format!(
+				"the {symbol} operator over a text literal: pass the array as a parameter"
+			)),
+			"{sql}"
+		);
 	}
 }
 
@@ -669,45 +1020,10 @@ fn test_a_chain_of_set_operations() {
 	let sql = "SELECT a FROM t1 UNION SELECT b FROM t2 UNION SELECT 3;";
 	assert_eq!(inputs(lower(sql).unwrap()), 3);
 
-	let refusal = |sql: &str| match lower(sql) {
-		Err(PlanError::UnsupportedExpression(message)) => message,
-		other => panic!("expected a refusal of {sql}, got {other:?}"),
-	};
-	// A chain that mixes UNION and UNION ALL reads differently under different groupings, so it is
-	// refused with advice to group it.
-	for sql in [
-		"SELECT a FROM t1 UNION ALL SELECT b FROM t2 UNION SELECT 3;",
-		"SELECT a FROM t1 UNION SELECT b FROM t2 UNION ALL SELECT 3;",
-	] {
-		assert!(refusal(sql).contains("group a mix with subqueries"), "{sql}");
-	}
-	// A chain with an INTERSECT or EXCEPT link is refused as a chain, mixed or not.
-	for sql in [
-		"SELECT a FROM t1 UNION ALL SELECT b FROM t2 EXCEPT SELECT 3;",
-		"SELECT a FROM t1 INTERSECT SELECT b FROM t2 INTERSECT SELECT 3;",
-		"SELECT a FROM t1 EXCEPT SELECT b FROM t2 EXCEPT SELECT 3;",
-	] {
-		assert!(refusal(sql).ends_with("supported only with UNION or UNION ALL"), "{sql}");
-	}
-	// So is a query inside a chain that orders or limits only itself.
-	let sql =
-		"SELECT a FROM t1 UNION ALL (SELECT b FROM t2 UNION ALL SELECT 3 ORDER BY 1 LIMIT 1);";
-	assert!(matches!(lower(sql), Err(PlanError::UnsupportedExpression(_))));
 	// Queries of one set operation have the same number of columns, unless a wildcard hides it.
 	let sql = "SELECT a FROM t1 UNION ALL SELECT b, b FROM t2;";
 	assert!(matches!(lower(sql), Err(PlanError::Custom(_))));
 	assert!(lower("SELECT * FROM t1 UNION ALL SELECT b FROM t2;").is_ok());
-}
-
-#[test]
-fn test_a_set_operation_cannot_be_the_left_operand_of_another() {
-	for sql in ["(SELECT 1 UNION SELECT 2) UNION SELECT 3;", "VALUES (1), (2) UNION ALL SELECT 3;"]
-	{
-		assert!(surrealdb_pgsql::parse_statements(sql).is_err(), "{sql}");
-	}
-	assert!(
-		surrealdb_mysql::parse_statements("(SELECT 1 UNION SELECT 2) UNION SELECT 3;").is_err()
-	);
 }
 
 #[test]
@@ -820,6 +1136,9 @@ fn folded_pgsql(sql: &str) -> Result<BoundLiteral, PlanError> {
 		| other @ BoundExpr::WindowFunction {
 			..
 		}
+		| other @ BoundExpr::Collate {
+			..
+		}
 		| other @ BoundExpr::UserVar(_)
 		| other @ BoundExpr::SystemVar {
 			..
@@ -878,6 +1197,9 @@ fn folded_mysql(sql: &str) -> Result<BoundLiteral, PlanError> {
 		}
 		| other @ BoundExpr::ArraySubquery(_)
 		| other @ BoundExpr::WindowFunction {
+			..
+		}
+		| other @ BoundExpr::Collate {
 			..
 		}
 		| other @ BoundExpr::UserVar(_)
@@ -1213,13 +1535,13 @@ fn test_a_column_alias_list_names_the_columns_of_a_derived_table() {
 			..
 		}) => {
 			assert_eq!(query.targets[0].alias.as_deref(), Some("x"));
-			assert_eq!(query.targets[1].alias, None);
+			assert_eq!(query.targets[1].alias.as_deref(), Some("b"));
 		}
 		other => panic!("expected a derived table, got {other:?}"),
 	}
 
 	// A quoted name keeps its case, as every other quoted identifier does.
-	let bound = bind("SELECT x FROM (SELECT a FROM t) AS v(\"X\")").unwrap();
+	let bound = bind("SELECT \"X\" FROM (SELECT a FROM t) AS v(\"X\")").unwrap();
 	match bound.from.as_ref() {
 		Some(BoundTableSource::Subquery {
 			query,
@@ -1402,8 +1724,26 @@ fn test_aggregate_subquery_keeps_bare_rows_unless_it_has_having_or_order_by() {
 	// aggregated field of a row that is not an object. As a statement of its own the result keeps
 	// its column.
 	let (subquery, statement) = lower("SELECT max(total) FROM orders;");
-	assert!(matches!(subquery, LogicalOp::Aggregate(_)), "got {subquery:?}");
-	assert!(matches!(statement, LogicalOp::Project(_)), "got {statement:?}");
+	assert!(
+		matches!(
+			subquery,
+			LogicalOp::Aggregate(surrealdb_expr::expr::logical::LogicalAggregate {
+				fields: surrealdb_expr::expr::logical::LogicalFields::Value { .. },
+				..
+			})
+		),
+		"got {subquery:?}"
+	);
+	assert!(
+		matches!(
+			statement,
+			LogicalOp::Aggregate(surrealdb_expr::expr::logical::LogicalAggregate {
+				fields: surrealdb_expr::expr::logical::LogicalFields::Select(_),
+				..
+			})
+		),
+		"got {statement:?}"
+	);
 
 	// With a HAVING or an ORDER BY the rows stay objects until those clauses have run, and the
 	// subquery projects its one column last.
@@ -2113,10 +2453,12 @@ fn test_functions_and_security_isolation() {
 	assert!(FunctionRegistry::lookup("system_exec", SqlDialect::Postgres).is_none());
 	assert!(FunctionRegistry::lookup("nonexistent_func", SqlDialect::Postgres).is_none());
 
-	// 3. Dialect scoping: generate_series in PG, not in MySQL; ifnull in MySQL
+	// 3. Dialect scoping: generate_series in PG, not in MySQL; ifnull/sleep in MySQL
 	assert!(FunctionRegistry::lookup("generate_series", SqlDialect::Postgres).is_some());
 	assert!(FunctionRegistry::lookup("generate_series", SqlDialect::MySql).is_none());
 	assert!(FunctionRegistry::lookup("ifnull", SqlDialect::MySql).is_some());
+	let my_sleep = FunctionRegistry::lookup("sleep", SqlDialect::MySql).unwrap();
+	assert_eq!(my_sleep.internal_name, Some("sql::mysql_sleep"));
 	assert!(FunctionRegistry::lookup("coalesce", SqlDialect::Postgres).is_some());
 	assert!(FunctionRegistry::lookup("coalesce", SqlDialect::MySql).is_some());
 
@@ -2131,13 +2473,13 @@ fn test_functions_and_security_isolation() {
 	assert_eq!(err.pg_sqlstate(), "42883");
 
 	// 5. MySQL binding: reject undefined function with error code 1305
-	let sql = "SELECT sleep(5) FROM users;";
+	let sql = "SELECT nonexistent_func(5) FROM users;";
 	let stmts = surrealdb_mysql::parse_statements(sql).unwrap();
 	let surrealdb_mysql::ast::stmt::Statement::Select(select) = &stmts[0] else {
 		panic!("expected SELECT");
 	};
 	let err = binder::mysql::bind_select(select, &catalog, &my_policy, None).unwrap_err();
-	assert!(matches!(err, PlanError::UndefinedFunction(ref f) if f == "sleep"));
+	assert!(matches!(err, PlanError::UndefinedFunction(ref f) if f == "nonexistent_func"));
 	assert_eq!(err.mysql_error_code(), 1305);
 
 	// 6. Arity mismatch: min_args check
@@ -2414,13 +2756,13 @@ fn test_pg_class_join_pg_namespace() {
 	let LogicalOp::Project(proj) = op else {
 		panic!("expected Project, got {op:?}");
 	};
-	let LogicalOp::Filter(filter) = *proj.input else {
-		panic!("expected Filter, got {:?}", proj.input);
+	let LogicalOp::Join(join) = *proj.input else {
+		panic!("expected Join with pushed-down left Filter, got {:?}", proj.input);
 	};
-	let LogicalOp::Join(join) = *filter.input else {
-		panic!("expected Join, got {:?}", filter.input);
+	let LogicalOp::Filter(left_filter) = join.left() else {
+		panic!("expected left Filter pushed below Join, got {:?}", join.left());
 	};
-	assert!(matches!(*join.left(), LogicalOp::Values(_)));
+	assert!(matches!(*left_filter.input, LogicalOp::Values(_)));
 	assert!(matches!(*join.right(), LogicalOp::Values(_)));
 }
 
@@ -2787,29 +3129,99 @@ fn a_lateral_subquery_of_set_returning_targets_splits_the_rows_it_extends() {
 	.unwrap();
 	let plan = format!("{lowered:?}");
 	assert!(plan.contains("Split"), "{plan}");
-	assert!(plan.contains("__lateral0_0") && plan.contains("__lateral0_1"), "{plan}");
+	assert!(plan.contains("slot0") && plan.contains("slot1"), "{plan}");
 	// The columns of the relation are read from the object under the alias of its join.
 	assert!(plan.contains("_join0"), "{plan}");
 }
 
 #[test]
-fn a_lateral_subquery_is_a_select_of_expressions_joined_inner_or_cross() {
+fn a_lateral_subquery_of_expressions_is_joined_inner_cross_or_left_on_true() {
 	let catalog = MemoryCatalog::new();
 	for sql in [
-		"SELECT 1 FROM pg_index i LEFT JOIN LATERAL (SELECT unnest(i.indkey)) AS k(a) ON true",
-		"SELECT 1 FROM pg_index i CROSS JOIN LATERAL (SELECT * FROM pg_class) AS k",
-		"SELECT 1 FROM pg_index i CROSS JOIN LATERAL (SELECT i.indkey WHERE true) AS k(a)",
+		"SELECT 1 FROM pg_index i LEFT JOIN LATERAL (SELECT unnest(i.indkey)) AS k(a) ON k.a = 1",
+		"SELECT 1 FROM pg_index i RIGHT JOIN LATERAL (SELECT unnest(i.indkey)) AS k(a) ON true",
 		"SELECT 1 FROM pg_index i CROSS JOIN LATERAL (SELECT lower(unnest(i.indkey))) AS k(a)",
 	] {
 		assert!(lower_pgsql_select(&catalog, sql).is_err(), "{sql}");
 	}
-	assert!(
-		lower_pgsql_select(
-			&catalog,
-			"SELECT k.a FROM pg_index i CROSS JOIN LATERAL (SELECT i.indrelid + 1) AS k(a)"
-		)
-		.is_ok()
-	);
+	for sql in [
+		"SELECT k.a FROM pg_index i CROSS JOIN LATERAL (SELECT i.indrelid + 1) AS k(a)",
+		"SELECT 1 FROM pg_index i LEFT JOIN LATERAL (SELECT unnest(i.indkey)) AS k(a) ON true",
+	] {
+		assert!(lower_pgsql_select(&catalog, sql).is_ok(), "{sql}");
+	}
+}
+
+#[test]
+fn a_lateral_subquery_with_other_clauses_is_a_nested_query() {
+	let catalog = MemoryCatalog::new();
+	for sql in [
+		"SELECT 1 FROM pg_index i CROSS JOIN LATERAL (SELECT * FROM pg_class) AS k",
+		"SELECT 1 FROM pg_index i CROSS JOIN LATERAL (SELECT i.indkey WHERE true) AS k(a)",
+		"SELECT 1 FROM pg_index i JOIN LATERAL (SELECT relname FROM pg_class WHERE oid = i.indrelid) AS k ON k.relname = 'a'",
+		"SELECT k.n FROM pg_index i LEFT JOIN LATERAL (SELECT count(*) AS n FROM pg_class WHERE oid = i.indrelid) AS k ON true",
+	] {
+		assert!(lower_pgsql_select(&catalog, sql).is_ok(), "{sql}");
+	}
+	for sql in [
+		// A left join takes only `ON TRUE`; a right or full join and USING are refused.
+		"SELECT 1 FROM pg_index i LEFT JOIN LATERAL (SELECT relname FROM pg_class WHERE oid = i.indrelid) AS k ON k.relname = 'a'",
+		"SELECT 1 FROM pg_index i RIGHT JOIN LATERAL (SELECT relname FROM pg_class WHERE oid = i.indrelid) AS k ON true",
+		"SELECT 1 FROM pg_index i JOIN LATERAL (SELECT relname FROM pg_class WHERE oid = i.indrelid) AS k USING (relname)",
+	] {
+		assert!(lower_pgsql_select(&catalog, sql).is_err(), "{sql}");
+	}
+}
+
+#[test]
+fn a_lateral_subquery_reading_a_relation_to_its_left_other_than_the_first_is_refused() {
+	let catalog = MemoryCatalog::new();
+	let left = "pg_index i JOIN pg_class c ON c.oid = i.indrelid";
+	for sql in [
+		format!(
+			"SELECT d.n FROM {left} CROSS JOIN LATERAL \
+			 (SELECT count(*) AS n FROM pg_attribute a WHERE a.attrelid = c.oid) AS d"
+		),
+		format!(
+			"SELECT d.n FROM {left} LEFT JOIN LATERAL \
+			 (SELECT count(*) AS n FROM pg_attribute a WHERE a.attrelid = c.oid) AS d ON true"
+		),
+		format!(
+			"SELECT d.r FROM {left} CROSS JOIN LATERAL \
+			 (SELECT c.relname AS r FROM pg_attribute a WHERE a.attrelid = i.indrelid) AS d"
+		),
+		// Beneath a subquery of the lateral subquery.
+		format!(
+			"SELECT d.n FROM {left} CROSS JOIN LATERAL (SELECT count(*) AS n FROM pg_attribute a \
+			 WHERE EXISTS (SELECT 1 FROM pg_attribute b WHERE b.attrelid = c.oid)) AS d"
+		),
+		// A lateral relation to the left is a relation other than the first as well.
+		"SELECT e.m FROM pg_class c CROSS JOIN LATERAL \
+		 (SELECT count(*) AS n FROM pg_attribute a WHERE a.attrelid = c.oid) AS d \
+		 CROSS JOIN LATERAL (SELECT count(*) AS m FROM pg_attribute b WHERE b.attnum = d.n) AS e"
+			.to_owned(),
+	] {
+		let err = lower_pgsql_select(&catalog, &sql).unwrap_err();
+		assert_eq!(err.pg_sqlstate(), "0A000", "{sql}");
+		assert!(err.to_string().contains("other than the first"), "{sql}: {err}");
+	}
+}
+
+#[test]
+fn a_lateral_subquery_reading_only_the_first_relation_to_its_left_is_bound() {
+	let catalog = MemoryCatalog::new();
+	let left = "pg_index i JOIN pg_class c ON c.oid = i.indrelid";
+	for sql in [
+		format!(
+			"SELECT d.n FROM {left} CROSS JOIN LATERAL \
+			 (SELECT count(*) AS n FROM pg_attribute a WHERE a.attrelid = i.indrelid) AS d"
+		),
+		// A lateral subquery of expressions reads a later relation as a column of the row it
+		// extends.
+		format!("SELECT k.a FROM {left} CROSS JOIN LATERAL (SELECT c.oid + 1) AS k(a)"),
+	] {
+		assert!(lower_pgsql_select(&catalog, &sql).is_ok(), "{sql}");
+	}
 }
 
 #[test]
@@ -2866,6 +3278,30 @@ fn pg_matviews_lowers_to_no_rows_however_it_is_named_and_whatever_tables_exist()
 		let op = lower_pgsql_select(&catalog, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
 		assert!(rows_of_the_synthesised_relation(&op).is_empty(), "{sql}");
 	}
+}
+
+#[test]
+fn pg_tables_and_pg_indexes_lower_however_they_are_named_and_whatever_tables_exist() {
+	let mut catalog = MemoryCatalog::new().with_parameter_types(&[1009]);
+	catalog.define_table(None, "orders", &["id", "amount"]);
+	for sql in [
+		"SELECT * FROM pg_tables",
+		"SELECT * FROM pg_catalog.pg_tables",
+		"SELECT * FROM \"pg_catalog\".\"pg_tables\" AS t WHERE t.tableowner = 'root' AND t.hasindexes",
+		"SELECT quote_ident(schemaname) || '.' || quote_ident(tablename) as \"name\" \
+		 FROM \"pg_tables\" WHERE \"schemaname\" = ANY($1) AND \"tablename\" NOT IN ('spatial_ref_sys')",
+		"SELECT * FROM pg_indexes",
+		"SELECT schemaname, tablename, indexname, tablespace, indexdef FROM pg_catalog.pg_indexes \
+		 WHERE schemaname = 'public' AND tablename = 'orders'",
+		"SELECT t.tablename, i.indexname FROM pg_tables t \
+		 JOIN pg_indexes i ON i.tablename = t.tablename AND i.schemaname = t.schemaname",
+	] {
+		lower_pgsql_select(&catalog, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+	}
+	let tables = lower_pgsql_select(&catalog, "SELECT * FROM pg_tables").unwrap();
+	assert_eq!(rows_of_the_synthesised_relation(&tables).len(), 1);
+	let indexes = lower_pgsql_select(&catalog, "SELECT * FROM pg_catalog.pg_indexes").unwrap();
+	assert_eq!(rows_of_the_synthesised_relation(&indexes).len(), 1, "the key index of orders");
 }
 
 #[test]
@@ -2937,6 +3373,196 @@ fn pg_get_serial_sequence_reads_the_sequences_the_catalog_lists() {
 	assert!(with.contains("Item_id_seq"), "{with}");
 	let without = plan(&MemoryCatalog::new());
 	assert!(!without.contains("Item_id_seq"), "{without}");
+}
+
+/// `note`, a table with a comment and a column with one, and `plain`, which has none.
+fn commented_tables() -> MemoryCatalog {
+	MemoryCatalog::new().with_listed_tables(vec![
+		TableSchema::new(
+			"note",
+			vec![
+				ColumnInfo::new("id", 0),
+				ColumnInfo::new("body", 1).with_comment("the body text"),
+				ColumnInfo::new("tag", 2),
+			],
+		)
+		.with_schema("public")
+		.with_comment("the table of notes"),
+		TableSchema::new("plain", vec![ColumnInfo::new("id", 0)]).with_schema("public"),
+	])
+}
+
+#[test]
+fn the_comment_functions_lower_whether_or_not_the_catalog_lists_a_comment() {
+	for catalog in [&commented_tables(), &MemoryCatalog::new()] {
+		for sql in [
+			"SELECT obj_description('note'::regclass, 'pg_class')",
+			"SELECT obj_description('public.note'::regclass)",
+			"SELECT col_description('note'::regclass, 2)",
+			"SELECT obj_description(16384, 'pg_class')",
+		] {
+			assert!(lower_pgsql_select(catalog, sql).is_ok(), "{sql}");
+		}
+	}
+}
+
+#[test]
+fn the_comment_functions_are_null_when_the_catalog_lists_no_comment() {
+	let uncommented = MemoryCatalog::new().with_listed_tables(vec![
+		TableSchema::new("plain", vec![ColumnInfo::new("id", 0)]).with_schema("public"),
+	]);
+	for catalog in [&MemoryCatalog::new(), &uncommented] {
+		for sql in [
+			"SELECT obj_description('plain'::regclass, 'pg_class')",
+			"SELECT col_description('plain'::regclass, 1)",
+			"SELECT obj_description(NULL::oid, 'pg_class')",
+		] {
+			assert!(lower_pgsql_select(catalog, sql).is_ok(), "{sql}");
+		}
+	}
+}
+
+/// `count` tables, each with a comment and a column with one.
+fn many_commented_tables(count: usize) -> MemoryCatalog {
+	MemoryCatalog::new().with_listed_tables(
+		(0..count)
+			.map(|i| {
+				TableSchema::new(
+					format!("table_{i}"),
+					vec![ColumnInfo::new("id", 0), ColumnInfo::new("body", 1).with_comment("c")],
+				)
+				.with_schema("public")
+				.with_comment("t")
+			})
+			.collect(),
+	)
+}
+
+#[test]
+fn a_comment_lookup_reads_the_table_it_is_given_once_however_many_tables_have_a_comment() {
+	let sql = "SELECT col_description('marker-table'::regclass, 2)";
+	let sizes: Vec<(usize, usize)> = [1, 20, 40]
+		.into_iter()
+		.map(|count| {
+			let plan =
+				format!("{:?}", lower_pgsql_select(&many_commented_tables(count), sql).unwrap());
+			assert_eq!(plan.matches("marker-table").count(), 1, "{count} commented tables: {plan}");
+			(count, plan.len())
+		})
+		.collect();
+	// What the lookup holds for each table is a constant number of names and comments, so the
+	// size grows by the same amount for each table that has a comment.
+	let (first, second) = ((sizes[1].1 - sizes[0].1) / 19, (sizes[2].1 - sizes[1].1) / 20);
+	assert!(
+		second <= first + first / 10,
+		"the size grows by a constant amount per table: {sizes:?}"
+	);
+}
+
+/// `count` tables, each with a serial column and a constraint, whose names and oids the catalog
+/// functions look up.
+fn many_serial_tables(count: usize) -> MemoryCatalog {
+	MemoryCatalog::new().with_listed_tables(
+		(0..count)
+			.map(|i| {
+				TableSchema::new(
+					format!("table_{i}"),
+					vec![
+						ColumnInfo::new("id", 0).with_sequence(format!("table_{i}_id_seq")),
+						ColumnInfo::new("n", 1),
+					],
+				)
+				.with_schema("public")
+			})
+			.collect(),
+	)
+}
+
+/// The lookups that the functions answering from the catalog are bound to read the argument that
+/// names the object as often as the expression that holds the call does, whatever the number of
+/// tables the catalog lists.
+#[test]
+fn a_catalog_function_reads_the_argument_that_names_the_object_once_whatever_the_tables() {
+	for (sql, reads, what) in [
+		// A comparison reads each of its operands three times: the two tests for NULL and the
+		// comparison itself.
+		(
+			"SELECT relkind FROM pg_catalog.pg_class WHERE oid = 'marker-argument'::regclass",
+			3,
+			"the regclass of an oid column",
+		),
+		("SELECT pg_get_serial_sequence('marker-argument', 'id')", 1, "pg_get_serial_sequence"),
+		("SELECT pg_get_constraintdef('marker-argument')", 1, "pg_get_constraintdef"),
+		("SELECT pg_get_indexdef('marker-argument')", 1, "pg_get_indexdef"),
+	] {
+		for count in [1, 20, 40] {
+			let plan =
+				format!("{:?}", lower_pgsql_select(&many_serial_tables(count), sql).unwrap());
+			assert_eq!(
+				plan.matches("marker-argument").count(),
+				reads,
+				"{what}, {count} tables: {plan}"
+			);
+		}
+	}
+}
+
+#[test]
+fn a_comment_lookup_names_its_column_after_the_function_that_was_called() {
+	let plan = format!(
+		"{:?}",
+		lower_pgsql_select(&commented_tables(), "SELECT col_description('note'::regclass, 2)")
+			.unwrap()
+	);
+	assert!(plan.contains("Field(\"col_description\")"), "{plan}");
+	assert!(!plan.contains("__sql_catalog_comment"), "{plan}");
+}
+
+#[test]
+fn a_chain_of_concatenations_reads_each_operand_as_often_however_long_it_is() {
+	let mut catalog = MemoryCatalog::new();
+	let columns = ["a", "b", "c", "d", "e", "f", "g", "h"];
+	catalog.add_table(TableSchema::new(
+		"t",
+		columns.iter().enumerate().map(|(i, column)| ColumnInfo::new(*column, i)).collect(),
+	));
+	let plan = |sql: &str| format!("{:?}", lower_pgsql_select(&catalog, sql).unwrap());
+	let two = plan("SELECT a || b FROM t");
+	let eight = plan(&format!("SELECT {} FROM t", columns.join(" || ")));
+	// Each operand is read by its own tests for NULL and once by the concatenation.
+	for (column, plan) in [("a", &two), ("b", &two), ("a", &eight), ("h", &eight)] {
+		assert_eq!(plan.matches(&format!("Field(\"{column}\")")).count(), 3, "{column}: {plan}");
+	}
+	assert!(eight.len() < 4 * two.len(), "{} and {}", eight.len(), two.len());
+	// The operands of a chain are the same however the chain is grouped.
+	assert_eq!(plan("SELECT (a || b) || (c || d) FROM t"), plan("SELECT a || b || c || d FROM t"));
+	// A concatenation is NULL when any operand is, and concatenates the text of each.
+	assert!(eight.contains("string::concat"), "{eight}");
+	assert!(eight.contains("Literal(Null)"), "{eight}");
+}
+
+#[test]
+fn pg_description_lists_a_row_for_each_comment_of_a_listed_table() {
+	let catalog = commented_tables();
+	let plan = format!(
+		"{:?}",
+		lower_pgsql_select(
+			&catalog,
+			"SELECT objoid, classoid, objsubid, description FROM pg_description"
+		)
+		.unwrap()
+	);
+	assert!(plan.contains("the table of notes"), "{plan}");
+	assert!(plan.contains("the body text"), "{plan}");
+	// The comment of a table is at position 0 and a column's at its 1-based position; the
+	// catalog the objects belong to is `pg_class`.
+	assert!(plan.contains("1259"), "{plan}");
+	let empty = format!(
+		"{:?}",
+		lower_pgsql_select(&MemoryCatalog::new(), "SELECT description FROM pg_description")
+			.unwrap()
+	);
+	assert!(!empty.contains("the table of notes"), "{empty}");
 }
 
 #[test]
@@ -3058,11 +3684,8 @@ fn test_sum_and_avg_fold_their_column_as_written() {
 	let policy = DialectPolicy::postgres();
 	let bound = binder::pgsql::bind_select(select, &catalog, &policy, None).expect("bind failed");
 	let op = lower_bound_select(&bound, &policy).expect("lower failed");
-	let LogicalOp::Project(proj) = op else {
-		panic!("expected LogicalOp::Project, got {op:?}");
-	};
-	let LogicalOp::Aggregate(agg) = &*proj.input else {
-		panic!("expected LogicalOp::Aggregate inside project, got {:?}", proj.input);
+	let LogicalOp::Aggregate(agg) = op else {
+		panic!("expected LogicalOp::Aggregate, got {op:?}");
 	};
 	let fields = format!("{:?}", agg.fields);
 	assert!(fields.contains("array::min"), "no empty-group witness in {fields}");
@@ -3086,11 +3709,8 @@ fn test_count_of_a_column_folds_the_column_as_written() {
 	let policy = DialectPolicy::postgres();
 	let bound = binder::pgsql::bind_select(select, &catalog, &policy, None).expect("bind failed");
 	let op = lower_bound_select(&bound, &policy).expect("lower failed");
-	let LogicalOp::Project(proj) = op else {
-		panic!("expected LogicalOp::Project, got {op:?}");
-	};
-	let LogicalOp::Aggregate(agg) = &*proj.input else {
-		panic!("expected LogicalOp::Aggregate inside project, got {:?}", proj.input);
+	let LogicalOp::Aggregate(agg) = op else {
+		panic!("expected LogicalOp::Aggregate, got {op:?}");
 	};
 	let fields = format!("{:?}", agg.fields);
 	assert!(fields.contains("count::present"), "COUNT(column) is not count::present: {fields}");
@@ -3167,6 +3787,52 @@ fn generate_series_over_fractional_bounds_is_refused_when_planned() {
 	assert!(lower("SELECT generate_series(1, 3)").is_ok());
 	assert!(lower("SELECT generate_series(1.5, 3.5)").is_err());
 	assert!(lower("SELECT generate_series(1, 3.5)").is_err());
+}
+
+/// What binding `sql`, a PostgreSQL SELECT over `users(id, name)`, refuses it with.
+fn pg_bind_error(sql: &str) -> PlanError {
+	let mut catalog = MemoryCatalog::new();
+	catalog.define_table(None, "users", &["id", "name"]);
+	let stmts = surrealdb_pgsql::parse_statements(sql).expect("parse");
+	let surrealdb_pgsql::ast::stmt::Statement::Select(select) = &stmts[0] else {
+		panic!("expected SELECT");
+	};
+	binder::pgsql::bind_select(select, &catalog, &DialectPolicy::postgres(), None).expect_err(sql)
+}
+
+#[test]
+fn an_order_by_in_the_call_of_a_function_that_is_not_an_aggregate_is_the_wrong_object_type() {
+	for (sql, function) in [
+		("SELECT lower(name ORDER BY id) FROM users", "lower"),
+		("SELECT lower(name ORDER BY id) OVER () FROM users", "lower"),
+		("SELECT upper(name ORDER BY id) OVER (PARTITION BY id) FROM users", "upper"),
+	] {
+		let err = pg_bind_error(sql);
+		assert_eq!(err, PlanError::OrderByOnNonAggregate(function.to_string()), "{sql}");
+		assert_eq!(err.pg_sqlstate(), "42809", "{sql}");
+		assert_eq!(
+			err.to_string(),
+			format!("ORDER BY specified, but {function} is not an aggregate function")
+		);
+	}
+}
+
+#[test]
+fn an_aggregate_with_an_order_by_cannot_be_called_as_a_window_function() {
+	for sql in [
+		"SELECT sum(id ORDER BY id) OVER () FROM users",
+		"SELECT string_agg(name, ',' ORDER BY id) OVER (PARTITION BY id) FROM users",
+	] {
+		let err = pg_bind_error(sql);
+		assert_eq!(
+			err,
+			PlanError::UnsupportedExpression(
+				"aggregate ORDER BY is not implemented for window functions".to_string()
+			),
+			"{sql}"
+		);
+		assert_eq!(err.pg_sqlstate(), "0A000", "{sql}");
+	}
 }
 
 #[test]
@@ -3332,10 +3998,12 @@ fn overlap_between_operands_that_are_not_ranges_is_not_a_range_overlap() {
 	};
 	let mut catalog = MemoryCatalog::new();
 	catalog.define_table(None, "t", &["id", "a", "b"]);
+	catalog.add_column_type("t", "a", SqlType::Int4);
+	catalog.add_column_type("t", "b", SqlType::Int4);
 	let policy = DialectPolicy::postgres();
 	let error = binder::pgsql::bind_select(select, &catalog, &policy, None)
-		.expect_err("&& between non-ranges is not supported");
-	assert!(matches!(error, PlanError::UnsupportedExpression(_)), "{error:?}");
+		.expect_err("&& between integers is not an operator");
+	assert!(matches!(error, PlanError::UndefinedOperator(_)), "{error:?}");
 }
 
 #[test]
@@ -3362,7 +4030,7 @@ fn a_cidr_literal_with_host_bits_is_refused() {
 }
 
 #[test]
-fn range_operators_between_different_range_types_are_not_supported() {
+fn range_operators_between_different_range_types_are_refused() {
 	for sql in [
 		"SELECT id FROM t WHERE r && d;",
 		"SELECT id FROM t WHERE r @> d;",
@@ -3379,7 +4047,7 @@ fn range_operators_between_different_range_types_are_not_supported() {
 		let policy = DialectPolicy::postgres();
 		let refused = binder::pgsql::bind_select(select, &catalog, &policy, None)
 			.and_then(|bound| lower_bound_select(&bound, &policy).map(|_| ()));
-		assert!(matches!(refused, Err(PlanError::UnsupportedExpression(_))), "{sql}: {refused:?}");
+		assert!(matches!(refused, Err(PlanError::UndefinedOperator(_))), "{sql}: {refused:?}");
 	}
 }
 
@@ -3993,5 +4661,43 @@ fn a_numeric_power_past_the_numeric_integer_digits_is_out_of_range() {
 		let mut bound =
 			binder::pgsql::bind_select(select, &MemoryCatalog::new(), &policy, None).expect(sql);
 		fold_select(&mut bound, &policy).expect(sql);
+	}
+}
+
+/// A MySQL column named by its database and table, `db.tbl.col`, reads the table of the `FROM`
+/// clause that is that table, whether or not the clause wrote the database, and the relations of
+/// `information_schema` are in the database of that name. A table that has an alias is named by
+/// the alias alone.
+#[test]
+fn a_mysql_column_qualified_by_database_and_table_reads_that_relation() {
+	let mut catalog = MemoryCatalog::new().with_database("rv");
+	catalog.add_table(
+		TableSchema::new("dk_p", vec![ColumnInfo::new("id", 0), ColumnInfo::new("name", 1)])
+			.as_closed(),
+	);
+	let policy = DialectPolicy::mysql();
+	let lower = |sql: &str| {
+		let stmts = surrealdb_mysql::parse_statements(sql).unwrap();
+		let surrealdb_mysql::ast::stmt::Statement::Select(select) = &stmts[0] else {
+			panic!("expected SELECT");
+		};
+		bind_and_lower_mysql(select, &catalog, &policy)
+	};
+	for sql in [
+		"SELECT information_schema.statistics.table_schema FROM information_schema.statistics",
+		"SELECT * FROM INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'rv' AND INFORMATION_SCHEMA.STATISTICS.INDEX_NAME != 'PRIMARY'",
+		"SELECT rv.dk_p.id FROM dk_p",
+		"SELECT RV.DK_P.id FROM rv.dk_p",
+		"SELECT * FROM dk_p WHERE rv.dk_p.name = 'a' ORDER BY rv.dk_p.id",
+	] {
+		lower(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+	}
+	for sql in [
+		"SELECT other.dk_p.id FROM dk_p",
+		"SELECT rv.dk_p.id FROM dk_p AS x",
+		"SELECT rv.dk_p.nosuch FROM dk_p",
+		"SELECT rv.missing.id FROM dk_p",
+	] {
+		assert!(lower(sql).is_err(), "{sql}");
 	}
 }

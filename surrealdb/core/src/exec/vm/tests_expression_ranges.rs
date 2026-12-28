@@ -698,3 +698,118 @@ async fn a_write_over_mixed_targets_reads_records_through_their_migration_steps(
 		assert_eq!(answer, vec![Value::from(written)], "{mixed} against {alone}");
 	}
 }
+
+#[tokio::test]
+async fn an_array_in_from_reads_the_tables_and_ranges_it_names() {
+	let db = TestDb::new_with_auth(&format!(
+		"{GUARDED} DEFINE FIELD tag ON rr COMPUTED 'v' + <string>id[0];"
+	))
+	.await;
+	for (source, owner_expected, user_expected) in [
+		("[rr]", "[rr:[1], rr:[2], rr:[5], rr:[6], rr:[7]]", "[rr:[1], rr:[2], rr:[5], rr:[7]]"),
+		(
+			"[type::table('rr')]",
+			"[rr:[1], rr:[2], rr:[5], rr:[6], rr:[7]]",
+			"[rr:[1], rr:[2], rr:[5], rr:[7]]",
+		),
+		("[rr:[5]..]", "[rr:[5], rr:[6], rr:[7]]", "[rr:[5], rr:[7]]"),
+		("[[rr]]", "[rr:[1], rr:[2], rr:[5], rr:[6], rr:[7]]", "[rr:[1], rr:[2], rr:[5], rr:[7]]"),
+		("[[rr:[5]..]]", "[rr:[5], rr:[6], rr:[7]]", "[rr:[5], rr:[7]]"),
+		(
+			"[rr:[1], rr:[5].., rr:[2]]",
+			"[rr:[1], rr:[5], rr:[6], rr:[7], rr:[2]]",
+			"[rr:[1], rr:[5], rr:[7], rr:[2]]",
+		),
+	] {
+		let sql = format!("SELECT VALUE id FROM {source}");
+		assert_eq!(last(&db, &sql).await, value(owner_expected), "owner: {sql}");
+		assert_eq!(
+			values_as(&db, &record_user(), &sql).await.pop().expect("a statement"),
+			value(user_expected),
+			"user: {sql}"
+		);
+	}
+	// Computed fields and field permissions apply to records read from a table
+	// or range inside a FROM array, whether written or bound to a parameter.
+	for sql in [
+		"SELECT * FROM [rr:[5]..]",
+		"SELECT * FROM [[rr:[5]..]]",
+		"LET $src = [rr:[5]..]; SELECT * FROM $src",
+		"LET $src = [type::table('rr')]; SELECT * FROM $src WHERE id >= rr:[5]",
+	] {
+		assert_eq!(
+			values_as(&db, &record_user(), sql).await.pop().expect("a statement"),
+			value("[{ id: rr:[5], open: true, tag: 'v5' }, { id: rr:[7], open: true, tag: 'v7' }]"),
+			"{sql}"
+		);
+	}
+	// Paging over an array mixing point records, ranges and tables.
+	assert_eq!(
+		last(&db, "SELECT VALUE id FROM [rr:[2], rr:[5].., rr] START 1 LIMIT 3").await,
+		value("[rr:[5], rr:[6], rr:[7]]")
+	);
+	assert_eq!(last(&db, "SELECT VALUE id FROM [rr, rr:[5]..] LIMIT 0").await, value("[]"));
+	// An undefined table inside an array raises TbNotFound before any row runs,
+	// even under LIMIT 0 or LIMIT 1.
+	for sql in [
+		"SELECT * FROM [nope]",
+		"SELECT * FROM [nope:[1]..]",
+		"SELECT * FROM [rr:[1], nope] LIMIT 1",
+		"SELECT * FROM [rr, nope:[1]..] LIMIT 0",
+		"LET $src = [rr:[1], type::table('nope')]; SELECT * FROM $src LIMIT 1",
+		"LET $src = [rr:[1], nope:[1]..]; SELECT * FROM $src LIMIT 0",
+	] {
+		assert_eq!(
+			last(&db, sql).await,
+			Value::from("The table 'nope' does not exist".to_string()),
+			"{sql}"
+		);
+	}
+	// A write whose expression or parameter array holds a table or range
+	// writes the stored records in order, and a point record after a table or
+	// range reads the record as the earlier scan left it.
+	let db = TestDb::new(SETUP).await;
+	let write = "UPDATE rr:[1]..=[1], (IF rand::int(1, 1) = 1 { [rr:[5].., rr:[2]] } ELSE { NONE })
+		SET touched = true RETURN VALUE id";
+	assert_eq!(last(&db, write).await, value("[rr:[1], rr:[5], rr:[6], rr:[2]]"));
+	for write in [
+		"UPDATE [rr, rr:1] SET n += 1 WHERE true RETURN VALUE [id, n]",
+		"UPDATE (IF true { [type::table('rr'), rr:1] } ELSE { NONE }) SET n += 1 RETURN VALUE [id, n]",
+		"UPDATE (IF true { [rr:1.., rr:1] } ELSE { NONE }) SET n += 1 RETURN VALUE [id, n]",
+	] {
+		let db = TestDb::new("CREATE rr:1 SET n = 0; CREATE rr:2 SET n = 0;").await;
+		assert_eq!(last(&db, write).await, value("[[rr:1, 1], [rr:2, 1], [rr:1, 2]]"), "{write}");
+		assert_eq!(
+			last(&db, "SELECT id, n FROM rr ORDER BY id").await,
+			value("[{ id: rr:1, n: 2 }, { id: rr:2, n: 1 }]"),
+			"{write}"
+		);
+	}
+	// Nested arrays, tables and record ranges in FROM each read the records
+	// they name.
+	let db = TestDb::new(
+		"DEFINE TABLE person SCHEMAFULL;
+		 DEFINE FIELD name ON person TYPE string;
+		 CREATE person:alice SET name = 'Alice';
+		 CREATE person:bob SET name = 'Bob';
+		 CREATE person:carol SET name = 'Carol';
+		 RELATE person:alice->knows:1->person:bob;",
+	)
+	.await;
+	for (sql, expected) in [
+		("SELECT VALUE name FROM [person]", "['Alice', 'Bob', 'Carol']"),
+		("SELECT VALUE name FROM [type::table('person')]", "['Alice', 'Bob', 'Carol']"),
+		("SELECT VALUE name FROM [person:bob..]", "['Bob', 'Carol']"),
+		("SELECT VALUE name FROM [person:alice->knows->person]", "['Bob']"),
+		(
+			"SELECT VALUE name FROM [person:alice->knows->person, person:carol..]",
+			"['Bob', 'Carol']",
+		),
+		(
+			"LET $ranged = [person:alice, person:bob..]; SELECT VALUE name FROM $ranged",
+			"['Alice', 'Bob', 'Carol']",
+		),
+	] {
+		assert_eq!(last(&db, sql).await, value(expected), "{sql}");
+	}
+}

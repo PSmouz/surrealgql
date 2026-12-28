@@ -124,6 +124,24 @@ pub enum Expr {
 		unit: String,
 		span: Span,
 	},
+	/// `MATCH (column, ...) AGAINST (query [modifier])`.
+	MatchAgainst {
+		columns: Vec<ColumnRef>,
+		query: Box<Expr>,
+		mode: SearchMode,
+		/// `WITH QUERY EXPANSION` was written.
+		query_expansion: bool,
+		span: Span,
+	},
+}
+
+/// How `MATCH ... AGAINST` reads its search string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+	/// `IN NATURAL LANGUAGE MODE`, which is the mode when none is written.
+	NaturalLanguage,
+	/// `IN BOOLEAN MODE`.
+	Boolean,
 }
 
 /// Quantifier for subquery comparison (`ANY`, `SOME`, `ALL`).
@@ -213,6 +231,10 @@ impl Expr {
 				..
 			} => *span,
 			Self::Interval {
+				span,
+				..
+			} => *span,
+			Self::MatchAgainst {
 				span,
 				..
 			} => *span,
@@ -380,6 +402,145 @@ impl Expr {
 				*span = zero;
 				expr.normalize_spans();
 			}
+			Self::MatchAgainst {
+				columns,
+				query,
+				span,
+				..
+			} => {
+				*span = zero;
+				for column in columns {
+					column.span = zero;
+				}
+				query.normalize_spans();
+			}
+		}
+	}
+
+	/// Recursively rename references to column `old` (case-insensitive) to `new` inside a
+	/// single-table expression such as a `CHECK` constraint or generated column definition.
+	pub fn rename_column(&mut self, table: &str, old: &str, new: &str) {
+		match self {
+			Self::Literal(_, _)
+			| Self::UserVar(_, _)
+			| Self::SystemVar {
+				..
+			}
+			| Self::Param(_, _) => {}
+			Self::ColumnRef(c) => match c.fields.as_mut_slice() {
+				[col] if col.eq_ignore_ascii_case(old) => new.clone_into(col),
+				[tbl, col] if tbl.eq_ignore_ascii_case(table) && col.eq_ignore_ascii_case(old) => {
+					new.clone_into(col);
+				}
+				_ => {}
+			},
+			Self::UnaryOp {
+				expr,
+				..
+			}
+			| Self::Cast {
+				expr,
+				..
+			}
+			| Self::IsNull {
+				expr,
+				..
+			}
+			| Self::IsTruthValue {
+				expr,
+				..
+			}
+			| Self::Collate {
+				expr,
+				..
+			}
+			| Self::Interval {
+				expr,
+				..
+			}
+			| Self::InSubquery {
+				expr,
+				..
+			}
+			| Self::Quantified {
+				expr,
+				..
+			} => expr.rename_column(table, old, new),
+			Self::BinaryOp {
+				left,
+				right,
+				..
+			} => {
+				left.rename_column(table, old, new);
+				right.rename_column(table, old, new);
+			}
+			Self::FunctionCall {
+				args,
+				..
+			} => {
+				for arg in args {
+					arg.rename_column(table, old, new);
+				}
+			}
+			Self::Case {
+				operand,
+				branches,
+				else_expr,
+				..
+			} => {
+				if let Some(op) = operand {
+					op.rename_column(table, old, new);
+				}
+				for b in branches {
+					b.when.rename_column(table, old, new);
+					b.then.rename_column(table, old, new);
+				}
+				if let Some(el) = else_expr {
+					el.rename_column(table, old, new);
+				}
+			}
+			Self::InList {
+				expr,
+				list,
+				..
+			} => {
+				expr.rename_column(table, old, new);
+				for item in list {
+					item.rename_column(table, old, new);
+				}
+			}
+			Self::Between {
+				expr,
+				low,
+				high,
+				..
+			} => {
+				expr.rename_column(table, old, new);
+				low.rename_column(table, old, new);
+				high.rename_column(table, old, new);
+			}
+			Self::MatchAgainst {
+				columns,
+				query,
+				..
+			} => {
+				for col in columns {
+					match col.fields.as_mut_slice() {
+						[c] if c.eq_ignore_ascii_case(old) => new.clone_into(c),
+						[t, c] if t.eq_ignore_ascii_case(table) && c.eq_ignore_ascii_case(old) => {
+							new.clone_into(c);
+						}
+						_ => {}
+					}
+				}
+				query.rename_column(table, old, new);
+			}
+			Self::Exists {
+				..
+			}
+			| Self::Subquery {
+				..
+			} => {}
 		}
 	}
 }

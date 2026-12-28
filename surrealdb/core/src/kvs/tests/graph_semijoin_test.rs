@@ -259,7 +259,7 @@ async fn a_hub_anchor_drops_the_graph_branch_against_a_small_intersection() {
 /// layout `Document::store_edges_data` migrates away from. It cannot be
 /// produced through SurrealQL.
 async fn seed_v1_edge(ds: &Datastore, edge: &RecordId, l: &RecordId, r: &RecordId) {
-	let txn = Arc::new(ds.transaction(Write).await.unwrap());
+	let txn = ds.transaction(Write).await.unwrap();
 	let db = txn.get_db_by_name("test", "test", None).await.unwrap().unwrap();
 	let (ns, dbid) = (db.namespace_id, db.database_id);
 	let ltr = GraphKey {

@@ -10,13 +10,14 @@ pub(crate) mod native;
 pub(crate) mod wasm;
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_channel::Sender;
 use futures::{Sink, SinkExt};
-use surrealdb_rpc::{DbResponse, DbResult, QueryResult, QueryResultBuilder, Token};
+use parking_lot::Mutex;
+use surrealdb_rpc::{DbResponse, DbResult, QueryResultBuilder, Token};
 use surrealdb_types::{
 	AuthError, ConnectionError, Error as TypesError, NotAllowedError, SerializationError,
 	ValidationError,
@@ -24,7 +25,7 @@ use surrealdb_types::{
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::conn::{Command, RequestData, Route};
+use crate::conn::{Command, Reply, RequestData, Route};
 use crate::engine::remote::{RemoteCommand, RouterRequest};
 use crate::engine::{SessionError, session_error_to_error};
 use crate::opt::IntoEndpoint;
@@ -38,18 +39,75 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 // Core Types
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PendingRequest {
 	/// The command to register for replay on success
 	command: Option<Command>,
 	/// The channel to send the result of the request into.
-	response_channel: Sender<Result<Vec<QueryResult>, TypesError>>,
+	response_channel: crate::conn::ResponseSender,
+}
+
+/// The requests of a session sent and not yet answered, by request id.
+///
+/// Only the router task reads or writes it, so its lock is never contended.
+#[derive(Default)]
+struct PendingRequests(Mutex<std::collections::HashMap<i64, PendingRequest>>);
+
+impl PendingRequests {
+	fn requests(
+		&self,
+	) -> parking_lot::MutexGuard<'_, std::collections::HashMap<i64, PendingRequest>> {
+		self.0.lock()
+	}
+
+	fn contains_key(&self, id: i64) -> bool {
+		self.requests().contains_key(&id)
+	}
+
+	fn insert(&self, id: i64, request: PendingRequest) {
+		self.requests().insert(id, request);
+	}
+
+	fn take(&self, id: i64) -> Option<PendingRequest> {
+		self.requests().remove(&id)
+	}
+
+	/// The request `id`, taken where `keep` does not hold of it.
+	#[cfg(not(target_family = "wasm"))]
+	fn take_unless(
+		&self,
+		id: i64,
+		keep: impl FnOnce(&PendingRequest) -> bool,
+	) -> Option<PendingRequest> {
+		match self.requests().entry(id) {
+			std::collections::hash_map::Entry::Occupied(entry) if !keep(entry.get()) => {
+				Some(entry.remove())
+			}
+			std::collections::hash_map::Entry::Occupied(_)
+			| std::collections::hash_map::Entry::Vacant(_) => None,
+		}
+	}
+
+	/// Every request, taken.
+	fn drain(&self) -> Vec<PendingRequest> {
+		self.requests().drain().map(|(_, request)| request).collect()
+	}
+
+	#[cfg(test)]
+	fn len(&self) -> usize {
+		self.requests().len()
+	}
+
+	#[cfg(not(target_family = "wasm"))]
+	fn is_empty(&self) -> bool {
+		self.requests().is_empty()
+	}
 }
 
 /// Per-session state for WebSocket connections
 struct SessionState {
 	/// Send requests which are still awaiting an answer.
-	pending_requests: HashMap<i64, PendingRequest>,
+	pending_requests: PendingRequests,
 	/// Pending live queries
 	live_queries: HashMap<Uuid, Sender<crate::Result<Notification>>>,
 	/// Messages which ought to be replayed on a reconnect for this session
@@ -100,7 +158,7 @@ struct ReplayCursor {
 impl Default for SessionState {
 	fn default() -> Self {
 		Self {
-			pending_requests: HashMap::new(),
+			pending_requests: PendingRequests::default(),
 			live_queries: HashMap::new(),
 			replay: boxcar::Vec::new(),
 			replay_cursor: Mutex::new(None),
@@ -115,7 +173,7 @@ impl Clone for SessionState {
 	fn clone(&self) -> Self {
 		Self {
 			replay: self.replay.clone(),
-			pending_requests: HashMap::new(),
+			pending_requests: PendingRequests::default(),
 			live_queries: HashMap::new(),
 			// The clone runs its own replay and parks its own requests; the
 			// parent's in-flight setup and backlog belong to the parent.
@@ -167,8 +225,33 @@ trait WsMessage: Sized + Clone + Unpin + Send {
 fn serialize_request<M: WsMessage>(request: RouterRequest) -> M {
 	let request_value = request.into_value();
 	let payload =
-		surrealdb_rpc::wire::encode(request_value).expect("router request should serialize");
+		surrealdb_rpc::wire::encode(&request_value).expect("router request should serialize");
 	M::binary(payload)
+}
+
+/// The request `command` sends as request `id` on `session_id`, encoded as a WebSocket message
+/// carries it; `None` where the protocol has no request for it
+/// ([`RemoteCommand::into_router_request`]).
+///
+/// A query, the request sent most, is written straight from its text and variables
+/// ([`surrealdb_rpc::wire::encode_query`]); any other request, and a query holding a value plain
+/// `cbor` has no form for, is built as a [`RouterRequest`] and encoded.
+fn encode_command(command: Command, id: i64, session_id: Uuid) -> Option<Vec<u8>> {
+	if let Command::Query {
+		txn,
+		query,
+		variables,
+	} = &command
+		&& let Some(payload) =
+			surrealdb_rpc::wire::encode_query(Some(id), Some(session_id), *txn, query, variables)
+	{
+		return Some(payload);
+	}
+	let request = command.into_router_request(Some(id), Some(session_id))?;
+	Some(
+		surrealdb_rpc::wire::encode(&request.into_value())
+			.expect("router request should serialize"),
+	)
 }
 
 /// Create a ping message for keep-alive.
@@ -198,6 +281,35 @@ where
 	sink.write().await.send(message).await
 }
 
+/// When a request written to the sink is flushed to the socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flush {
+	/// With the request.
+	Now,
+	/// By the caller, once it has written the requests it holds: the request is only queued in
+	/// the sink, and reaches the server at the caller's next flush.
+	#[cfg(not(target_family = "wasm"))]
+	Later,
+}
+
+/// How many queued requests the router writes before it flushes them and turns to the
+/// connection's other work.
+#[cfg(not(target_family = "wasm"))]
+const ROUTE_BATCH: usize = 64;
+
+/// Write a request to the sink, flushing it as `flush` says.
+async fn write_request<M, S, E>(sink: &RwLock<S>, message: M, flush: Flush) -> Result<(), E>
+where
+	M: WsMessage,
+	S: Sink<M, Error = E> + Unpin,
+{
+	match flush {
+		Flush::Now => sink.write().await.send(message).await,
+		#[cfg(not(target_family = "wasm"))]
+		Flush::Later => sink.write().await.feed(message).await,
+	}
+}
+
 // ============================================================================
 // Request Handling
 // ============================================================================
@@ -206,11 +318,14 @@ where
 ///
 /// This is the core logic for processing commands from the SDK client.
 /// It's shared between native and WASM implementations.
+///
+/// A request it writes is flushed as `flush` says.
 async fn handle_route<M, S, E>(
 	route: Route,
 	max_message_size: Option<usize>,
 	sessions: &HashMap<Uuid, Result<Arc<SessionState>, SessionError>>,
 	sink: &RwLock<S>,
+	flush: Flush,
 ) -> HandleResult
 where
 	M: WsMessage,
@@ -223,14 +338,14 @@ where
 	let session_state = match sessions.get(&session_id) {
 		Some(Ok(state)) => state,
 		Some(Err(error)) => {
-			if route.response.send(Err(session_error_to_error(error))).await.is_err() {
+			if route.response.send(Err(session_error_to_error(error))).is_err() {
 				trace!("Receiver dropped");
 			}
 			return HandleResult::Ok;
 		}
 		None => {
 			let error = session_error_to_error(SessionError::NotFound(session_id));
-			if route.response.send(Err(error)).await.is_err() {
+			if route.response.send(Err(error)).is_err() {
 				trace!("Receiver dropped");
 			}
 			return HandleResult::Ok;
@@ -252,10 +367,11 @@ where
 		return HandleResult::Ok;
 	}
 
-	dispatch_route::<M, S, E>(route, max_message_size, &session_state, sink).await
+	dispatch_route::<M, S, E>(route, max_message_size, &session_state, sink, flush).await
 }
 
-/// Send a request for a session whose setup the server has already applied.
+/// Send a request for a session whose setup the server has already applied, flushing it as
+/// `flush` says.
 async fn dispatch_route<M, S, E>(
 	Route {
 		request,
@@ -264,6 +380,7 @@ async fn dispatch_route<M, S, E>(
 	max_message_size: Option<usize>,
 	session_state: &Arc<SessionState>,
 	sink: &RwLock<S>,
+	flush: Flush,
 ) -> HandleResult
 where
 	M: WsMessage,
@@ -279,12 +396,12 @@ where
 	let id = session_state.last_id.fetch_add(1, Ordering::SeqCst);
 
 	// Check for duplicate request IDs
-	if session_state.pending_requests.contains_key(&id) {
+	if session_state.pending_requests.contains_key(id) {
 		let error = Error::validation(
 			format!("Duplicate request ID: {id}"),
 			ValidationError::InvalidParams,
 		);
-		if response.send(Err(error)).await.is_err() {
+		if response.send(Err(error)).is_err() {
 			trace!("Receiver dropped");
 		}
 		return HandleResult::Ok;
@@ -297,7 +414,7 @@ where
 			ref notification_sender,
 		} => {
 			session_state.live_queries.insert(*uuid, notification_sender.clone());
-			if response.send(Ok(vec![QueryResultBuilder::instant_none()])).await.is_err() {
+			if response.send(Ok(vec![QueryResultBuilder::instant_none()].into())).is_err() {
 				trace!("Receiver dropped");
 			}
 			return HandleResult::Ok;
@@ -366,20 +483,19 @@ where
 		} => {}
 	}
 
-	// Serialize the request
-	let Some(router_request) = command.clone().into_router_request(Some(id), Some(session_id))
-	else {
+	// Keep a copy only of a command the replay log needs, and serialize the request
+	let replay = command.replayable().then(|| command.clone());
+	let Some(payload) = encode_command(command, id, session_id) else {
 		response
 			.send(Err(Error::internal(
 				"The protocol or storage engine does not support backups on this architecture"
 					.to_string(),
 			)))
-			.await
 			.ok();
 		return HandleResult::Ok;
 	};
 
-	let message: M = serialize_request(router_request);
+	let message = M::binary(payload);
 
 	// Check message size
 	if let Some(max_size) = max_message_size
@@ -391,7 +507,6 @@ where
 				format!("Message too long: {}", binary.len()),
 				ValidationError::InvalidParams,
 			)))
-			.await
 			.is_err()
 		{
 			trace!("Receiver dropped");
@@ -400,16 +515,12 @@ where
 	}
 
 	// Send the message
-	match send_message(sink, message).await {
+	match write_request(sink, message, flush).await {
 		Ok(_) => {
 			session_state.pending_requests.insert(
 				id,
 				PendingRequest {
-					command: if command.replayable() {
-						Some(command)
-					} else {
-						None
-					},
+					command: replay,
 					response_channel: response,
 				},
 			);
@@ -419,7 +530,7 @@ where
 				format!("WebSocket error: {:?}", error),
 				ConnectionError::ConnectionFailed,
 			);
-			if response.send(Err(err)).await.is_err() {
+			if response.send(Err(err)).is_err() {
 				trace!("Receiver dropped");
 			}
 			return HandleResult::Disconnected;
@@ -603,7 +714,7 @@ where
 		return flush_deferred_routes::<M, S, E>(session_state, max_message_size, sink).await;
 	}
 
-	let Some(mut pending) = session_state.pending_requests.take(&id) else {
+	let Some(mut pending) = session_state.pending_requests.take(id) else {
 		warn!("got response for request with id '{id}', which was not in pending requests");
 		return HandleResult::Ok;
 	};
@@ -620,7 +731,7 @@ where
 			if let Some(command) = pending.command {
 				super::record_replayable(&session_state.replay, command);
 			}
-			if let Err(err) = pending.response_channel.send(Ok(results)).await {
+			if let Err(err) = pending.response_channel.send(Ok(results.into())) {
 				tracing::error!("Failed to send query results to channel: {err:?}");
 			}
 		}
@@ -653,7 +764,7 @@ where
 				}
 			}
 			let result = QueryResultBuilder::started_now().finish_with_result(Ok(value));
-			if let Err(err) = pending.response_channel.send(Ok(vec![result])).await {
+			if let Err(err) = pending.response_channel.send(Ok(vec![result].into())) {
 				tracing::error!("Failed to send query results to channel: {err:?}");
 			}
 		}
@@ -682,7 +793,7 @@ where
 				match send_message(sink, message).await {
 					Err(send_error) => {
 						trace!("failed to send refresh query to the server; {send_error:?}");
-						pending.response_channel.send(Err(error)).await.ok();
+						pending.response_channel.send(Err(error)).ok();
 					}
 					Ok(..) => {
 						// Keep request pending for retry after refresh
@@ -694,7 +805,7 @@ where
 			}
 
 			// Return error to caller
-			pending.response_channel.send(Err(error)).await.ok();
+			pending.response_channel.send(Err(error)).ok();
 		}
 	}
 
@@ -731,28 +842,20 @@ async fn answer(pending: PendingRequest, result: Result<DbResult, TypesError>) {
 		}
 		Err(error) => Err(error),
 	};
-	if let Err(err) = pending.response_channel.send(answer).await {
+	if let Err(err) = pending.response_channel.send(answer.map(Reply::from)) {
 		tracing::error!("Failed to send query results to channel: {err:?}");
 	}
 }
 
-/// How large a response must be for its result to be decoded on a task of its own, so that the
-/// router reads on while it is decoded.
+/// The request the response `binary` answers, taken from its session to be answered with the
+/// response as it arrived ([`Reply::Frame`]), which the caller reads on its own task: a response to
+/// a request with no command to replay. `None` leaves every other response, and any whose envelope
+/// does not read as one addressed to a pending request, to [`handle_response`].
 #[cfg(not(target_family = "wasm"))]
-const DECODE_APART: usize = 64 * 1024;
-
-/// The request the response `binary` answers, taken from its session to be answered apart from
-/// the router ([`answer_encoded`]): a response larger than [`DECODE_APART`] to a request with no
-/// command to replay. `None` leaves every other response, and any whose envelope does not read
-/// as one addressed to a pending request, to [`handle_response`].
-#[cfg(not(target_family = "wasm"))]
-fn take_for_decoding_apart(
+fn take_for_caller(
 	binary: &[u8],
 	sessions: &HashMap<Uuid, Result<Arc<SessionState>, SessionError>>,
 ) -> Option<PendingRequest> {
-	if binary.len() <= DECODE_APART {
-		return None;
-	}
 	let route = surrealdb_rpc::wire::response_route(binary)?;
 	let Some(Value::Number(Number::Int(id))) = route.id else {
 		return None;
@@ -763,31 +866,21 @@ fn take_for_decoding_apart(
 	if replay_cursor(&session_state).is_some_and(|cursor| cursor.awaiting == id) {
 		return None;
 	}
-	if session_state.pending_requests.get(&id)?.command.is_some() {
-		return None;
-	}
-	session_state.pending_requests.take(&id)
+	session_state.pending_requests.take_unless(id, |pending| pending.command.is_some())
 }
 
-/// Answer `pending` with the response `binary` holds, decoded where this runs: the answer
-/// [`handle_response`] gives the request it takes.
+/// Answer `pending` with the response `frame`, unread: the caller reads it ([`Reply::opened`])
+/// into the answer [`handle_response`] would have given.
 #[cfg(not(target_family = "wasm"))]
-async fn answer_encoded(binary: &[u8], pending: PendingRequest) {
-	let result = match surrealdb_rpc::db_response_from_bytes(binary) {
-		Ok(response) => response.result,
-		Err(error) => {
-			Err(Error::serialization(error.to_string(), SerializationError::Deserialization))
-		}
-	};
-	answer(pending, result).await;
+fn answer_frame(frame: surrealdb_rpc::raw::Bytes, pending: PendingRequest) {
+	if let Err(err) = pending.response_channel.send(Ok(Reply::Frame(frame))) {
+		trace!("Receiver dropped: {err:?}");
+	}
 }
 
 /// Park a request behind a session's in-flight setup.
 fn park_route(session_state: &SessionState, route: Route) {
-	match session_state.deferred.lock() {
-		Ok(mut deferred) => deferred.push(route),
-		Err(poisoned) => poisoned.into_inner().push(route),
-	}
+	session_state.deferred.lock().push(route);
 }
 
 /// Take everything parked behind a session's setup.
@@ -795,10 +888,7 @@ fn park_route(session_state: &SessionState, route: Route) {
 /// The lock is released before the caller awaits on any of the routes, and only
 /// the router task ever touches the queue.
 fn take_deferred_routes(session_state: &SessionState) -> Vec<Route> {
-	match session_state.deferred.lock() {
-		Ok(mut deferred) => std::mem::take(&mut *deferred),
-		Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-	}
+	std::mem::take(&mut *session_state.deferred.lock())
 }
 
 /// Dispatch the requests parked while a session's setup was in flight.
@@ -815,7 +905,8 @@ where
 	let mut outcome = HandleResult::Ok;
 	for route in take_deferred_routes(session_state) {
 		if let HandleResult::Disconnected =
-			dispatch_route::<M, S, E>(route, max_message_size, session_state, sink).await
+			dispatch_route::<M, S, E>(route, max_message_size, session_state, sink, Flush::Now)
+				.await
 		{
 			outcome = HandleResult::Disconnected;
 		}
@@ -826,7 +917,7 @@ where
 /// Fail the requests parked behind a session setup that did not complete.
 async fn fail_deferred_routes(session_state: &SessionState, error: TypesError) {
 	for route in take_deferred_routes(session_state) {
-		route.response.send(Err(error.clone())).await.ok();
+		route.response.send(Err(error.clone())).ok();
 	}
 }
 
@@ -921,8 +1012,8 @@ async fn handle_parse_error(
 
 			match id {
 				Some(Value::Number(Number::Int(id_num))) => {
-					if let Some(pending) = session_state.pending_requests.take(&id_num) {
-						let _ = pending.response_channel.send(Err(error)).await;
+					if let Some(pending) = session_state.pending_requests.take(id_num) {
+						let _ = pending.response_channel.send(Err(error));
 					} else if replay_cursor(&session_state).is_some_and(|c| c.awaiting == id_num) {
 						// A replayed setup command whose reply we cannot read. The
 						// session's state on the server is now unknown, so poison it
@@ -975,10 +1066,8 @@ async fn fail_all_pending_requests(
 		let Ok(session_state) = session else {
 			continue;
 		};
-		for (id, _) in session_state.pending_requests.to_vec() {
-			if let Some(pending) = session_state.pending_requests.take(&id) {
-				pending.response_channel.send(Err(error.clone())).await.ok();
-			}
+		for pending in session_state.pending_requests.drain() {
+			pending.response_channel.send(Err(error.clone())).ok();
 		}
 		// The unreadable frame may have been the acknowledgement a replay was
 		// waiting on. A session mid-replay would otherwise park every later
@@ -1075,17 +1164,11 @@ where
 
 /// The replay command this session is currently waiting to have acknowledged.
 fn replay_cursor(session_state: &SessionState) -> Option<ReplayCursor> {
-	match session_state.replay_cursor.lock() {
-		Ok(cursor) => *cursor,
-		Err(poisoned) => *poisoned.into_inner(),
-	}
+	*session_state.replay_cursor.lock()
 }
 
 fn set_replay_cursor(session_state: &SessionState, cursor: Option<ReplayCursor>) {
-	match session_state.replay_cursor.lock() {
-		Ok(mut slot) => *slot = cursor,
-		Err(poisoned) => *poisoned.into_inner() = cursor,
-	}
+	*session_state.replay_cursor.lock() = cursor;
 }
 
 /// Handle new session registration.
@@ -1200,48 +1283,110 @@ async fn handle_session<M, S, E>(
 	}
 }
 
-/// Clear all pending requests on connection reset.
+fn connection_reset_error() -> crate::Error {
+	crate::Error::connection("Connection reset".to_string(), ConnectionError::ConnectionFailed)
+}
+
+/// Format the error surfaced when an inbound WebSocket frame or message
+/// exceeds the client's configured `max_message_size`.
+#[cfg(not(target_family = "wasm"))]
+fn message_too_long_error(size: usize, max_size: usize) -> crate::Error {
+	crate::Error::connection(
+		format!(
+			"Incoming WebSocket message ({size} bytes) exceeds the configured maximum of \
+			 {max_size} bytes; raise or disable the limit with `Config::websocket` and \
+			 `WebsocketConfig::max_message_size`"
+		),
+		ConnectionError::ConnectionFailed,
+	)
+}
+
+/// Clear all pending requests on connection reset or transport failure.
 ///
 /// Requests still parked behind a session's setup are failed the same way as
 /// ones already on the wire: the connection they were waiting on is gone.
-async fn clear_pending_requests(sessions: &HashMap<Uuid, Result<Arc<SessionState>, SessionError>>) {
+async fn clear_pending_requests(
+	sessions: &HashMap<Uuid, Result<Arc<SessionState>, SessionError>>,
+	error: &crate::Error,
+) {
 	for state in sessions.values().into_iter().flatten() {
-		for request in state.pending_requests.values() {
-			let err = crate::Error::connection(
-				"Connection reset".to_string(),
-				surrealdb_types::ConnectionError::ConnectionFailed,
-			);
-			request.response_channel.send(Err(err)).await.ok();
-			request.response_channel.close();
+		for request in state.pending_requests.drain() {
+			request.response_channel.send(Err(error.clone())).ok();
 		}
-		state.pending_requests.clear();
 
-		let err = crate::Error::connection(
-			"Connection reset".to_string(),
-			surrealdb_types::ConnectionError::ConnectionFailed,
-		);
-		fail_deferred_routes(&state, err).await;
+		fail_deferred_routes(&state, error.clone()).await;
 	}
 }
 
-/// Clear all live queries on connection reset.
-async fn clear_live_queries(sessions: &HashMap<Uuid, Result<Arc<SessionState>, SessionError>>) {
+/// Clear all live queries on connection reset or transport failure.
+async fn clear_live_queries(
+	sessions: &HashMap<Uuid, Result<Arc<SessionState>, SessionError>>,
+	error: &crate::Error,
+) {
 	for state in sessions.values().into_iter().flatten() {
 		for sender in state.live_queries.values() {
-			let err = crate::Error::connection(
-				"Connection reset".to_string(),
-				surrealdb_types::ConnectionError::ConnectionFailed,
-			);
-			sender.send(Err(err)).await.ok();
+			sender.send(Err(error.clone())).await.ok();
 			sender.close();
 		}
 		state.live_queries.clear();
 	}
 }
 
+/// Reset all sessions with a specific connection/transport error.
+async fn reset_sessions_with_error(
+	sessions: &HashMap<Uuid, Result<Arc<SessionState>, SessionError>>,
+	error: &crate::Error,
+) {
+	futures::join!(clear_pending_requests(sessions, error), clear_live_queries(sessions, error));
+}
+
 /// Reset all sessions on disconnect.
 async fn reset_sessions(sessions: &HashMap<Uuid, Result<Arc<SessionState>, SessionError>>) {
-	tokio::join!(clear_pending_requests(sessions), clear_live_queries(sessions));
+	reset_sessions_with_error(sessions, &connection_reset_error()).await;
+}
+
+/// Fail all in-flight work across `sessions` when an inbound WebSocket
+/// message exceeds `max_message_size`.
+///
+/// Because `tungstenite` rejects the oversized frame or fragment before a
+/// complete payload is assembled, the router cannot inspect the CBOR envelope
+/// to attribute the failure to a single request ID, and the underlying stream
+/// must be reconnected.
+///
+/// If no request or live query was active on the wire and a session was
+/// mid-replay (for example, `max_message_size` was set smaller than the
+/// `Attach` acknowledgement itself), that session's replay is poisoned so its
+/// parked callers receive this error immediately and the router does not spin
+/// reconnecting and re-sending the same setup command.
+#[cfg(not(target_family = "wasm"))]
+async fn reset_sessions_on_oversized_message(
+	sessions: &HashMap<Uuid, Result<Arc<SessionState>, SessionError>>,
+	size: usize,
+	max_size: usize,
+) -> crate::Error {
+	let error = message_too_long_error(size, max_size);
+	let any_active = sessions
+		.values()
+		.into_iter()
+		.flatten()
+		.any(|state| !state.pending_requests.is_empty() || !state.live_queries.is_empty());
+	if !any_active {
+		let replaying: Vec<_> = sessions
+			.to_vec()
+			.into_iter()
+			.filter_map(|(session_id, session)| {
+				session
+					.ok()
+					.filter(|state| replay_cursor(state).is_some())
+					.map(|state| (session_id, state))
+			})
+			.collect();
+		for (session_id, session_state) in replaying {
+			fail_replay(&session_state, sessions, session_id, error.clone()).await;
+		}
+	}
+	reset_sessions_with_error(sessions, &error).await;
+	error
 }
 
 // ============================================================================
@@ -1285,7 +1430,7 @@ impl Surreal<Client> {
 		address: impl IntoEndpoint<P, Client = Client>,
 	) -> Connect<Client, ()> {
 		Connect {
-			surreal: Arc::clone(&self.inner).into(),
+			surreal: self.share_session(),
 			address: address.into_endpoint(),
 			capacity: 0,
 			response_type: PhantomData,
@@ -1301,18 +1446,19 @@ impl Surreal<Client> {
 mod tests {
 	use std::sync::Arc;
 
-	use surrealdb_rpc::{DbResponse, DbResult, QueryResult, Token};
+	use futures::Sink;
+	use surrealdb_rpc::{DbResponse, DbResult, Token};
 	use surrealdb_types::{AuthError, Error as TypesError, NotAllowedError};
 	use tokio::sync::RwLock;
 	use uuid::Uuid;
 
-	#[cfg(not(target_family = "wasm"))]
-	use super::{DECODE_APART, answer_encoded, take_for_decoding_apart};
 	use super::{
-		HandleResult, PendingRequest, SessionState, WsMessage, fail_all_pending_requests,
+		Flush, HandleResult, PendingRequest, SessionState, WsMessage, fail_all_pending_requests,
 		handle_db_response, handle_live_notification, handle_parse_error, handle_response_with_id,
 		handle_route, handle_session_clone, handle_session_drop, replay_cursor, replay_session,
 	};
+	#[cfg(not(target_family = "wasm"))]
+	use super::{answer_frame, reset_sessions_on_oversized_message, take_for_caller};
 	use crate::conn::{Command, RequestData, Route};
 	use crate::engine::SessionError;
 	use crate::types::{Action, Array, HashMap, Notification, Number, SurrealValue, Value};
@@ -1347,7 +1493,7 @@ mod tests {
 		let request_id: i64 = 1;
 
 		// Insert a pending request
-		let (sender, receiver) = async_channel::bounded(1);
+		let (sender, receiver) = tokio::sync::oneshot::channel();
 		session_state.pending_requests.insert(
 			request_id,
 			PendingRequest {
@@ -1378,7 +1524,7 @@ mod tests {
 		);
 
 		// Response should have been delivered to the receiver
-		let response = receiver.recv().await.unwrap();
+		let response = receiver.await.unwrap();
 		assert!(response.is_ok());
 	}
 
@@ -1396,21 +1542,27 @@ mod tests {
 			Some(session),
 			DbResult::Query(vec![result]),
 		);
-		surrealdb_rpc::wire::encode(response.into_value()).unwrap()
+		surrealdb_rpc::wire::encode(&response.into_value()).unwrap()
 	}
 
 	#[cfg(not(target_family = "wasm"))]
 	#[tokio::test]
-	async fn a_large_response_is_answered_apart_as_the_router_answers_it() {
+	async fn a_response_is_answered_by_its_caller_as_the_router_answers_it() {
+		for rows in [1, 2000] {
+			a_response_of_rows_is_answered_by_its_caller_as_the_router_answers_it(rows).await;
+		}
+	}
+
+	#[cfg(not(target_family = "wasm"))]
+	async fn a_response_of_rows_is_answered_by_its_caller_as_the_router_answers_it(rows: usize) {
 		let session_id = Uuid::new_v4();
 		let session_state = Arc::new(SessionState::default());
 		let sessions = no_sessions();
 		sessions.insert(session_id, Ok(Arc::clone(&session_state)));
-		let bytes = large_response(1, session_id, 2000);
-		assert!(bytes.len() > DECODE_APART);
+		let bytes = large_response(1, session_id, rows);
 
 		// The router's own answer.
-		let (sender, by_router) = async_channel::bounded(1);
+		let (sender, by_router) = tokio::sync::oneshot::channel();
 		session_state.pending_requests.insert(
 			1,
 			PendingRequest {
@@ -1421,10 +1573,10 @@ mod tests {
 		let response = surrealdb_rpc::db_response_from_bytes(&bytes).unwrap();
 		let sink = RwLock::new(futures::sink::drain::<MockMessage>());
 		handle_db_response::<MockMessage, _, _>(response, None, &sessions, &sink).await;
-		let expected = by_router.recv().await.unwrap().unwrap();
+		let expected = by_router.await.unwrap().unwrap().into_results().unwrap();
 
-		// The answer decoded apart.
-		let (sender, apart) = async_channel::bounded(1);
+		// The answer its caller reads.
+		let (sender, apart) = tokio::sync::oneshot::channel();
 		session_state.pending_requests.insert(
 			1,
 			PendingRequest {
@@ -1432,10 +1584,16 @@ mod tests {
 				response_channel: sender,
 			},
 		);
-		let pending = take_for_decoding_apart(&bytes, &sessions).expect("taken to decode apart");
+		let pending = take_for_caller(&bytes, &sessions).expect("taken for its caller");
 		assert!(session_state.pending_requests.is_empty());
-		answer_encoded(&bytes, pending).await;
-		let answered = apart.recv().await.unwrap().unwrap();
+		answer_frame(surrealdb_rpc::raw::Bytes::from(bytes.clone()), pending);
+		// The router hands the response on unread; a query response whose statements all
+		// succeeded is then held as it arrived.
+		let answered = apart.await.unwrap().unwrap();
+		assert!(matches!(answered, crate::conn::Reply::Frame(_)), "{answered:?}");
+		let answered = answered.opened().unwrap();
+		assert!(matches!(answered, crate::conn::Reply::Raw(_)), "{answered:?}");
+		let answered = answered.into_results().unwrap();
 		assert_eq!(format!("{answered:?}"), format!("{expected:?}"));
 	}
 
@@ -1446,14 +1604,15 @@ mod tests {
 		let session_state = Arc::new(SessionState::default());
 		let sessions = no_sessions();
 		sessions.insert(session_id, Ok(Arc::clone(&session_state)));
-		let (sender, _receiver) = async_channel::bounded(1);
+		let (sender, _receiver) = tokio::sync::oneshot::channel();
 		session_state.pending_requests.insert(
 			1,
 			PendingRequest {
 				command: Some(set_cmd("k", 1)),
-				response_channel: sender.clone(),
+				response_channel: sender,
 			},
 		);
+		let (sender, _receiver) = tokio::sync::oneshot::channel();
 		session_state.pending_requests.insert(
 			2,
 			PendingRequest {
@@ -1462,14 +1621,10 @@ mod tests {
 			},
 		);
 		// A command to replay.
-		assert!(take_for_decoding_apart(&large_response(1, session_id, 2000), &sessions).is_none());
-		// A small response.
-		assert!(take_for_decoding_apart(&large_response(2, session_id, 1), &sessions).is_none());
+		assert!(take_for_caller(&large_response(1, session_id, 1), &sessions).is_none());
 		// An unknown session, and an unknown request.
-		assert!(
-			take_for_decoding_apart(&large_response(2, Uuid::new_v4(), 2000), &sessions).is_none()
-		);
-		assert!(take_for_decoding_apart(&large_response(3, session_id, 2000), &sessions).is_none());
+		assert!(take_for_caller(&large_response(2, Uuid::new_v4(), 1), &sessions).is_none());
+		assert!(take_for_caller(&large_response(3, session_id, 1), &sessions).is_none());
 		assert_eq!(session_state.pending_requests.len(), 2);
 	}
 
@@ -1481,7 +1636,7 @@ mod tests {
 		let request_id: i64 = 1;
 
 		// Insert a pending request (no replayable command, so no token refresh path)
-		let (sender, receiver) = async_channel::bounded(1);
+		let (sender, receiver) = tokio::sync::oneshot::channel();
 		session_state.pending_requests.insert(
 			request_id,
 			PendingRequest {
@@ -1513,7 +1668,7 @@ mod tests {
 		);
 
 		// Error should have been delivered to the receiver
-		let response = receiver.recv().await.unwrap();
+		let response = receiver.await.unwrap();
 		assert!(response.is_err());
 	}
 
@@ -1527,7 +1682,7 @@ mod tests {
 		// Insert many pending requests
 		let mut receivers = Vec::new();
 		for id in 0..100i64 {
-			let (sender, receiver) = async_channel::bounded(1);
+			let (sender, receiver) = tokio::sync::oneshot::channel();
 			session_state.pending_requests.insert(
 				id,
 				PendingRequest {
@@ -1561,8 +1716,8 @@ mod tests {
 		);
 
 		// All responses should have been delivered
-		for receiver in &receivers {
-			let response = receiver.recv().await.unwrap();
+		for receiver in receivers {
+			let response = receiver.await.unwrap();
 			assert!(response.is_ok());
 		}
 	}
@@ -1611,10 +1766,71 @@ mod tests {
 		.await;
 	}
 
+	/// A sink that counts the messages written to it and the flushes asked of it.
+	#[derive(Default)]
+	struct CountingSink {
+		written: usize,
+		flushes: usize,
+	}
+
+	impl Sink<MockMessage> for CountingSink {
+		type Error = ();
+
+		fn poll_ready(
+			self: std::pin::Pin<&mut Self>,
+			_: &mut std::task::Context<'_>,
+		) -> std::task::Poll<Result<(), ()>> {
+			std::task::Poll::Ready(Ok(()))
+		}
+
+		fn start_send(mut self: std::pin::Pin<&mut Self>, _: MockMessage) -> Result<(), ()> {
+			self.written += 1;
+			Ok(())
+		}
+
+		fn poll_flush(
+			mut self: std::pin::Pin<&mut Self>,
+			_: &mut std::task::Context<'_>,
+		) -> std::task::Poll<Result<(), ()>> {
+			self.flushes += 1;
+			std::task::Poll::Ready(Ok(()))
+		}
+
+		fn poll_close(
+			self: std::pin::Pin<&mut Self>,
+			_: &mut std::task::Context<'_>,
+		) -> std::task::Poll<Result<(), ()>> {
+			std::task::Poll::Ready(Ok(()))
+		}
+	}
+
+	/// A request written to flush later is queued in the sink, unflushed, and pending; one
+	/// written to flush now is flushed with it.
+	#[tokio::test]
+	async fn a_request_is_flushed_as_its_route_says() {
+		let session_id = Uuid::new_v4();
+		let session_state = Arc::new(SessionState::default());
+		let sessions = no_sessions();
+		sessions.insert(session_id, Ok(Arc::clone(&session_state)));
+		let sink = RwLock::new(CountingSink::default());
+		for _ in 0..3 {
+			let (route, _receiver) = route_for(session_id);
+			let outcome =
+				handle_route::<MockMessage, _, _>(route, None, &sessions, &sink, Flush::Later)
+					.await;
+			assert_eq!(outcome, HandleResult::Ok);
+		}
+		assert_eq!((sink.read().await.written, sink.read().await.flushes), (3, 0));
+		assert_eq!(session_state.pending_requests.len(), 3);
+		let (route, _receiver) = route_for(session_id);
+		handle_route::<MockMessage, _, _>(route, None, &sessions, &sink, Flush::Now).await;
+		assert_eq!((sink.read().await.written, sink.read().await.flushes), (4, 1));
+	}
+
 	fn route_for(
 		session_id: Uuid,
-	) -> (Route, async_channel::Receiver<Result<Vec<QueryResult>, TypesError>>) {
-		let (response, receiver) = async_channel::bounded(1);
+	) -> (Route, tokio::sync::oneshot::Receiver<Result<crate::conn::Reply, TypesError>>) {
+		let (response, receiver) = tokio::sync::oneshot::channel();
 		let route = Route {
 			request: RequestData {
 				command: Command::Health,
@@ -1640,7 +1856,7 @@ mod tests {
 
 		let (route, _receiver) = route_for(session_id);
 		assert_eq!(
-			handle_route::<MockMessage, _, _>(route, None, &sessions, &sink).await,
+			handle_route::<MockMessage, _, _>(route, None, &sessions, &sink, Flush::Now).await,
 			HandleResult::Ok
 		);
 		assert_eq!(
@@ -1648,7 +1864,7 @@ mod tests {
 			1,
 			"request must not reach the wire before the session's setup is acknowledged"
 		);
-		assert_eq!(session_state.deferred.lock().unwrap().len(), 1, "request should be parked");
+		assert_eq!(session_state.deferred.lock().len(), 1, "request should be parked");
 
 		// The acknowledgement lands, completing the session's setup.
 		ack_replay(session_id, &session_state, &sessions, &sink, Ok(DbResult::Other(Value::None)))
@@ -1656,7 +1872,7 @@ mod tests {
 
 		assert!(replay_cursor(&session_state).is_none(), "replay should be finished");
 		assert!(
-			session_state.deferred.lock().unwrap().is_empty(),
+			session_state.deferred.lock().is_empty(),
 			"parked request should be released once setup is acknowledged"
 		);
 		assert_eq!(sink.read().await.len(), 2, "released request should be sent");
@@ -1701,9 +1917,9 @@ mod tests {
 		let clone_state = sessions.get(&clone).unwrap().unwrap();
 
 		let (route, _receiver) = route_for(clone);
-		handle_route::<MockMessage, _, _>(route, None, &sessions, &sink).await;
+		handle_route::<MockMessage, _, _>(route, None, &sessions, &sink, Flush::Now).await;
 		assert_eq!(sink.read().await.len(), 1, "only the first setup command is in flight");
-		assert_eq!(clone_state.deferred.lock().unwrap().len(), 1, "the request parks behind it");
+		assert_eq!(clone_state.deferred.lock().len(), 1, "the request parks behind it");
 
 		ack_replay(clone, &clone_state, &sessions, &sink, Ok(DbResult::Other(Value::None))).await;
 		ack_replay(clone, &clone_state, &sessions, &sink, Ok(DbResult::Other(Value::None))).await;
@@ -1835,21 +2051,21 @@ mod tests {
 
 		replay_session::<MockMessage, _, _>(session_id, &session_state, &sink).await.unwrap();
 		let (route, receiver) = route_for(session_id);
-		handle_route::<MockMessage, _, _>(route, None, &sessions, &sink).await;
-		assert_eq!(session_state.deferred.lock().unwrap().len(), 1);
+		handle_route::<MockMessage, _, _>(route, None, &sessions, &sink, Flush::Now).await;
+		assert_eq!(session_state.deferred.lock().len(), 1);
 
 		// An error envelope naming the session but with no id at all.
 		let mut envelope = crate::types::Object::new();
 		envelope.insert("id".to_string(), Value::None);
 		envelope.insert("session".to_string(), Value::Uuid(session_id.into()));
-		let binary = surrealdb_rpc::wire::encode(Value::Object(envelope)).unwrap();
+		let binary = surrealdb_rpc::wire::encode(&Value::Object(envelope)).unwrap();
 
 		handle_parse_error(TypesError::internal("unreadable".to_string()), &binary, &sessions)
 			.await;
 
 		assert!(replay_cursor(&session_state).is_none(), "the stuck replay should be abandoned");
 		assert!(
-			receiver.recv().await.unwrap().is_err(),
+			receiver.await.unwrap().is_err(),
 			"the parked request should be failed, not left hanging"
 		);
 	}
@@ -1865,14 +2081,14 @@ mod tests {
 		replay_session::<MockMessage, _, _>(session_id, &session_state, &sink).await.unwrap();
 
 		let (route, receiver) = route_for(session_id);
-		handle_route::<MockMessage, _, _>(route, None, &sessions, &sink).await;
-		assert_eq!(session_state.deferred.lock().unwrap().len(), 1);
+		handle_route::<MockMessage, _, _>(route, None, &sessions, &sink, Flush::Now).await;
+		assert_eq!(session_state.deferred.lock().len(), 1);
 
 		fail_all_pending_requests(&sessions, TypesError::internal("undecodable".to_string())).await;
 
 		assert!(replay_cursor(&session_state).is_none(), "the stuck replay should be abandoned");
 		assert!(
-			receiver.recv().await.unwrap().is_err(),
+			receiver.await.unwrap().is_err(),
 			"the parked request should be failed, not left hanging"
 		);
 		assert!(
@@ -1893,8 +2109,8 @@ mod tests {
 		let sent_during_replay = sink.read().await.len();
 
 		let (route, receiver) = route_for(session_id);
-		handle_route::<MockMessage, _, _>(route, None, &sessions, &sink).await;
-		assert_eq!(session_state.deferred.lock().unwrap().len(), 1);
+		handle_route::<MockMessage, _, _>(route, None, &sessions, &sink, Flush::Now).await;
+		assert_eq!(session_state.deferred.lock().len(), 1);
 
 		ack_replay(
 			session_id,
@@ -1911,7 +2127,7 @@ mod tests {
 			"a rejected setup must not release the request"
 		);
 		assert!(
-			receiver.recv().await.unwrap().is_err(),
+			receiver.await.unwrap().is_err(),
 			"the parked request should be failed, not left hanging"
 		);
 		assert!(
@@ -1966,5 +2182,95 @@ mod tests {
 
 		assert!(delivered, "the change reaches the subscriber");
 		assert!(registered, "the subscription is still running and still the session's");
+	}
+
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test]
+	async fn oversized_inbound_message_surfaces_limit_to_pending_requests_without_poisoning_session()
+	 {
+		let session_id = Uuid::new_v4();
+		let session_state = Arc::new(SessionState::default());
+		let sessions = no_sessions();
+		sessions.insert(session_id, Ok(Arc::clone(&session_state)));
+
+		let (sender, receiver) = tokio::sync::oneshot::channel();
+		session_state.pending_requests.insert(
+			1,
+			PendingRequest {
+				command: None,
+				response_channel: sender,
+			},
+		);
+
+		reset_sessions_on_oversized_message(&sessions, 4096, 1024).await;
+
+		let err = receiver.await.unwrap().unwrap_err();
+		assert!(err.is_connection());
+		let msg = err.to_string();
+		assert!(msg.contains("4096 bytes"), "{msg}");
+		assert!(msg.contains("1024 bytes"), "{msg}");
+		assert!(msg.contains("Config::websocket"), "{msg}");
+		assert!(msg.contains("WebsocketConfig::max_message_size"), "{msg}");
+		assert!(!msg.contains("Connection reset"), "{msg}");
+		assert!(session_state.pending_requests.is_empty());
+		assert!(
+			matches!(sessions.get(&session_id), Some(Ok(_))),
+			"session must remain usable so reconnect can replay it"
+		);
+	}
+
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test]
+	async fn oversized_inbound_message_during_idle_replay_poisons_session_and_fails_deferred() {
+		let (session_id, session_state, sessions) = session_with_replay(vec![set_cmd("x", 1)]);
+		let sink = RwLock::new(Vec::<MockMessage>::new());
+
+		replay_session::<MockMessage, _, _>(session_id, &session_state, &sink).await.unwrap();
+		let (route, receiver) = route_for(session_id);
+		handle_route::<MockMessage, _, _>(route, None, &sessions, &sink, Flush::Now).await;
+		assert_eq!(session_state.deferred.lock().len(), 1);
+
+		reset_sessions_on_oversized_message(&sessions, 64, 8).await;
+
+		let err = receiver.await.unwrap().unwrap_err();
+		let msg = err.to_string();
+		assert!(msg.contains("64 bytes"), "{msg}");
+		assert!(msg.contains("8 bytes"), "{msg}");
+		assert!(msg.contains("WebsocketConfig::max_message_size"), "{msg}");
+		assert!(replay_cursor(&session_state).is_none());
+		assert!(
+			matches!(sessions.get(&session_id), Some(Err(_))),
+			"session whose own setup reply exceeded the limit must be poisoned"
+		);
+	}
+
+	/// A query is written straight to the bytes its router request encodes to.
+	#[test]
+	fn a_query_is_written_as_its_router_request_encodes() {
+		use super::encode_command;
+		use crate::conn::Command;
+		use crate::engine::remote::RemoteCommand;
+		use crate::types::{Regex, SurrealValue, Value, Variables};
+
+		let session = Uuid::new_v4();
+		let vars = |value: Value| -> Variables {
+			[("a".to_owned(), Value::from_t(1)), ("id".to_owned(), value)].into_iter().collect()
+		};
+		for (txn, variables) in [
+			(None, Variables::new()),
+			(Some(Uuid::new_v4()), vars(Value::from_t("x"))),
+			(None, vars(Value::Object([("k".to_owned(), Value::None)].into_iter().collect()))),
+			// Plain `cbor` has no form for a regex, so this one is built and encoded.
+			(None, vars(Value::Regex("a+".parse::<Regex>().unwrap()))),
+		] {
+			let query = || Command::Query {
+				txn,
+				query: "SELECT * FROM $id WHERE a = $a".into(),
+				variables: variables.clone(),
+			};
+			let request = query().into_router_request(Some(7), Some(session)).unwrap();
+			let expected = surrealdb_rpc::wire::encode(&request.into_value()).unwrap();
+			assert_eq!(encode_command(query(), 7, session).unwrap(), expected);
+		}
 	}
 }

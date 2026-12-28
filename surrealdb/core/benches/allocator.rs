@@ -241,22 +241,6 @@ impl LockFreeAllocator {
 	fn add(&self, size: usize) {
 		thread_local! {
 			static THREAD_STATE: LockFreeThreadState = const { LockFreeThreadState::new() };
-			static RECURSION_DEPTH: Cell<u32> = const { Cell::new(0) };
-		}
-
-		const MAX_DEPTH: u32 = 3;
-
-		let depth = RECURSION_DEPTH.with(|d| {
-			let current = d.get();
-			if current >= MAX_DEPTH {
-				return MAX_DEPTH;
-			}
-			d.set(current + 1);
-			current
-		});
-
-		if depth >= MAX_DEPTH {
-			return;
 		}
 
 		let global_ptr = &self.global_total_bytes as *const AtomicI64;
@@ -272,8 +256,6 @@ impl LockFreeAllocator {
 				state.flush_to_global();
 			}
 		});
-
-		RECURSION_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
 	}
 
 	// Mirrors the actual TrackAlloc::sub() implementation
@@ -281,22 +263,6 @@ impl LockFreeAllocator {
 	fn sub(&self, size: usize) {
 		thread_local! {
 			static THREAD_STATE: LockFreeThreadState = const { LockFreeThreadState::new() };
-			static RECURSION_DEPTH: Cell<u32> = const { Cell::new(0) };
-		}
-
-		const MAX_DEPTH: u32 = 3;
-
-		let depth = RECURSION_DEPTH.with(|d| {
-			let current = d.get();
-			if current >= MAX_DEPTH {
-				return MAX_DEPTH;
-			}
-			d.set(current + 1);
-			current
-		});
-
-		if depth >= MAX_DEPTH {
-			return;
 		}
 
 		let global_ptr = &self.global_total_bytes as *const AtomicI64;
@@ -312,8 +278,6 @@ impl LockFreeAllocator {
 				state.flush_to_global();
 			}
 		});
-
-		RECURSION_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
 	}
 }
 

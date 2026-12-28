@@ -64,6 +64,11 @@ pub(crate) fn classify_with(
 	classify_at(ir, value, 0)
 }
 
+/// What is known about the type of `value`, derived from the container alone.
+pub(crate) fn classify_value(ir: &Ir, value: ValueId) -> TypeKnowledge {
+	classify_at(ir, value, 0)
+}
+
 /// The knowledge held in the value itself, which analysis has not derived and does not compute:
 /// the value's own language-level knowledge, or `Unknown`.
 pub(crate) fn known(ir: &Ir, _facts: &FactCache, value: ValueId) -> TypeKnowledge {

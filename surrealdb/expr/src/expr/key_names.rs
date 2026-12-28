@@ -20,6 +20,7 @@ use crate::expr::Kind;
 /// field names.
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct KeyNames(Box<[Strand]>);
 
 /// Why a list of component names is not a valid [`KeyNames`].

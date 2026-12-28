@@ -11,7 +11,7 @@ use tokio::time;
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::error::Error as WsError;
+use tokio_tungstenite::tungstenite::error::{CapacityError, Error as WsError};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -19,9 +19,9 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
 use super::{
-	HandleResult, PATH, PING_INTERVAL, SessionState, WsMessage, answer_encoded,
+	Flush, HandleResult, PATH, PING_INTERVAL, ROUTE_BATCH, SessionState, WsMessage, answer_frame,
 	create_ping_message, handle_response, handle_route, handle_session, replay_session,
-	reset_sessions, take_for_decoding_apart,
+	reset_sessions, reset_sessions_on_oversized_message, take_for_caller,
 };
 use crate::conn::{self, Route, Router};
 use crate::engine::{IntervalStream, SessionError};
@@ -276,23 +276,53 @@ pub(crate) async fn run_router(
 						break 'router;
 					};
 
-					// Apply any session-lifecycle events that were enqueued before this
-					// query. The session channel is separate from the route channel, so a
-					// freshly registered or cloned session may not have been processed yet;
-					// receiving this route establishes a happens-before with the sender, so
-					// those earlier events are now observable and one drain pass suffices.
-					while let Ok(session_id) = session_rx.try_recv() {
-						handle_session::<Message, _, _>(session_id, &state.sessions, &state.sink).await;
-					}
-
-					match handle_route::<Message, _, _>(
-						route, config.max_message_size, &state.sessions, &state.sink
-					).await {
-						HandleResult::Ok => {}
-						HandleResult::Disconnected => {
-							router_reconnect(&maybe_connector, &config, &state, &endpoint).await;
-							continue 'router;
+					// The requests already queued are written together and flushed once, so
+					// a burst of requests costs one write to the socket rather than one each.
+					let mut route = route;
+					let mut written = 1;
+					loop {
+						// Apply any session-lifecycle events that were enqueued before this
+						// query. The session channel is separate from the route channel, so a
+						// freshly registered or cloned session may not have been processed
+						// yet; receiving this route establishes a happens-before with the
+						// sender, so those earlier events are now observable and one drain
+						// pass suffices.
+						while let Ok(session_id) = session_rx.try_recv() {
+							handle_session::<Message, _, _>(session_id, &state.sessions, &state.sink).await;
 						}
+
+						match handle_route::<Message, _, _>(
+							route, config.max_message_size, &state.sessions, &state.sink, Flush::Later
+						).await {
+							HandleResult::Ok => {}
+							HandleResult::Disconnected => {
+								// The requests already written in this batch are lost with the
+								// connection: their callers are answered now, not after a
+								// reconnection that may take as long as the outage.
+								reset_sessions(&state.sessions).await;
+								router_reconnect(&maybe_connector, &config, &state, &endpoint).await;
+								continue 'router;
+							}
+						}
+						if written == ROUTE_BATCH {
+							break;
+						}
+						match route_rx.try_recv() {
+							Ok(next) => {
+								route = next;
+								written += 1;
+							}
+							Err(_) => break,
+						}
+					}
+					if let Err(error) = state.sink.write().await.flush().await {
+						trace!("failed to flush requests to the server; {error:?}");
+						// The batch was written to the sink but never reached the server: its
+						// callers, and every other request in flight on the connection, are
+						// answered with the connection's failure before it is re-established.
+						reset_sessions(&state.sessions).await;
+						router_reconnect(&maybe_connector, &config, &state, &endpoint).await;
+						continue 'router;
 					}
 				}
 				result = async { state.stream.write().await.next().await } => {
@@ -303,13 +333,13 @@ pub(crate) async fn run_router(
 
 					match result {
 						Ok(message) => {
-							// A large result is decoded on a task of its own, so that the
-							// connection's other responses are not held behind it.
+							// A response to a request with nothing to replay goes to its caller
+							// as it arrived, and is read on the caller's task, so the router
+							// decodes none of it.
 							if let Message::Binary(bytes) = &message
-								&& let Some(pending) = take_for_decoding_apart(bytes, &state.sessions)
+								&& let Some(pending) = take_for_caller(bytes, &state.sessions)
 							{
-								let bytes = bytes.clone();
-								tokio::spawn(async move { answer_encoded(&bytes, pending).await });
+								answer_frame(bytes.clone(), pending);
 								continue;
 							}
 							match handle_response::<Message, _, _>(
@@ -323,11 +353,25 @@ pub(crate) async fn run_router(
 							}
 						}
 						Err(error) => {
-							reset_sessions(&state.sessions).await;
-							if matches!(error, WsError::ConnectionClosed) {
-								trace!("Connection successfully closed on the server");
+							if let WsError::Capacity(CapacityError::MessageTooLong {
+								size,
+								max_size,
+							}) = error
+							{
+								let surfaced = reset_sessions_on_oversized_message(
+									&state.sessions,
+									size,
+									max_size,
+								)
+								.await;
+								warn!("{surfaced}");
 							} else {
-								trace!("{error}");
+								reset_sessions(&state.sessions).await;
+								if matches!(error, WsError::ConnectionClosed) {
+									trace!("Connection successfully closed on the server");
+								} else {
+									trace!("{error}");
+								}
 							}
 							router_reconnect(&maybe_connector, &config, &state, &endpoint).await;
 							continue 'router;
@@ -353,14 +397,283 @@ pub(crate) async fn run_router(
 
 #[cfg(test)]
 mod tests {
+	use std::collections::BTreeMap;
 	use std::io::Write;
+	use std::net::SocketAddr;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	use flate2::Compression;
 	use flate2::write::GzEncoder;
+	use futures::{SinkExt, StreamExt};
 	use rand::Rng;
+	use surrealdb_rpc::{DbResponse, DbResult, QueryResultBuilder};
+	use tokio::net::TcpListener;
+	use tokio::task::JoinHandle;
+	use tokio_tungstenite::accept_hdr_async;
+	use tokio_tungstenite::tungstenite::Message;
+	use tokio_tungstenite::tungstenite::handshake::server::{
+		Callback, ErrorResponse, Request, Response,
+	};
+	use tokio_tungstenite::tungstenite::http::HeaderValue;
+	use tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
+	use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+	use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+	use uuid::Uuid;
 	use web_time::SystemTime;
 
-	use crate::types::{Array, Value};
+	use super::super::Ws;
+	use crate::Surreal;
+	use crate::opt::{Config, WebsocketConfig};
+	use crate::types::{Array, SurrealValue, Value};
+
+	#[derive(SurrealValue)]
+	#[surreal(crate = "crate::types")]
+	struct IncomingRpc {
+		id: Option<Value>,
+		method: String,
+		params: Option<Vec<Value>>,
+		#[surreal(rename = "session")]
+		session_id: Option<Uuid>,
+	}
+
+	struct CborSubprotocol;
+
+	impl Callback for CborSubprotocol {
+		#[allow(clippy::result_large_err)]
+		fn on_request(
+			self,
+			_request: &Request,
+			mut response: Response,
+		) -> Result<Response, ErrorResponse> {
+			response.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("cbor"));
+			Ok(response)
+		}
+	}
+
+	async fn spawn_mock_ws_server() -> (SocketAddr, Arc<AtomicUsize>, JoinHandle<()>) {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let accepted = Arc::new(AtomicUsize::new(0));
+		let accepted_counter = Arc::clone(&accepted);
+
+		let handle = tokio::spawn(async move {
+			while let Ok((tcp, _)) = listener.accept().await {
+				accepted_counter.fetch_add(1, Ordering::SeqCst);
+				tokio::spawn(async move {
+					let Ok(mut ws) = accept_hdr_async(tcp, CborSubprotocol).await else {
+						return;
+					};
+
+					// Per-connection state: only populated if `let` is sent on
+					// THIS connection, proving session replay ran after reconnect.
+					let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+
+					while let Some(Ok(msg)) = ws.next().await {
+						let Message::Binary(bytes) = msg else {
+							continue;
+						};
+						let Ok(val) = surrealdb_rpc::wire::decode(&bytes) else {
+							continue;
+						};
+						let Ok(req) = IncomingRpc::from_value(val) else {
+							continue;
+						};
+						let Some(id) = req.id else {
+							// Fire-and-forget commands (`ping` keepalive, `detach`).
+							continue;
+						};
+
+						let mut fragment_64k = false;
+						let db_result = match req.method.as_str() {
+							"version" => DbResult::Other(Value::String("4.0.0".to_string())),
+							"attach" | "use" => DbResult::Other(Value::None),
+							"let" => {
+								if let Some(params) = req.params {
+									let mut iter = params.into_iter();
+									if let (Some(Value::String(key)), Some(value)) =
+										(iter.next(), iter.next())
+									{
+										vars.insert(key, value);
+									}
+								}
+								DbResult::Other(Value::None)
+							}
+							"query" => {
+								let sql = req
+									.params
+									.as_ref()
+									.and_then(|p| p.first())
+									.and_then(|v| {
+										if let Value::String(s) = v {
+											Some(s.as_str())
+										} else {
+											None
+										}
+									})
+									.unwrap_or("");
+								let out = match sql {
+									"RETURN 'big'" => Value::String("x".repeat(4096)),
+									"RETURN 'fragmented'" => {
+										fragment_64k = true;
+										Value::String("x".repeat(160 * 1024))
+									}
+									"RETURN $greeting" => {
+										vars.get("greeting").cloned().unwrap_or(Value::None)
+									}
+									_ => Value::String("ok".to_string()),
+								};
+								let qr =
+									QueryResultBuilder::started_now().finish_with_result(Ok(out));
+								DbResult::Query(vec![qr])
+							}
+							_ => DbResult::Other(Value::None),
+						};
+
+						let response = DbResponse::success(Some(id), req.session_id, db_result);
+						let encoded = surrealdb_rpc::wire::encode(&response.into_value()).unwrap();
+
+						if fragment_64k {
+							const FRAGMENT: usize = 64 * 1024;
+							let payload = tokio_tungstenite::tungstenite::Bytes::from(encoded);
+							let mut at = 0;
+							while at < payload.len() {
+								let end = (at + FRAGMENT).min(payload.len());
+								let opcode = if at == 0 {
+									OpCode::Data(Data::Binary)
+								} else {
+									OpCode::Data(Data::Continue)
+								};
+								let frame = Frame::message(
+									payload.slice(at..end),
+									opcode,
+									end == payload.len(),
+								);
+								if ws.send(Message::Frame(frame)).await.is_err() {
+									break;
+								}
+								at = end;
+							}
+						} else if ws.send(Message::Binary(encoded.into())).await.is_err() {
+							break;
+						}
+					}
+				});
+			}
+		});
+
+		(addr, accepted, handle)
+	}
+
+	#[test_log::test(tokio::test)]
+	async fn oversized_single_frame_response_names_limit_and_reconnects_cleanly() {
+		let (addr, accepted, server) = spawn_mock_ws_server().await;
+
+		let config =
+			Config::new().websocket(WebsocketConfig::new().max_message_size(1024)).unwrap();
+		let db = Surreal::new::<Ws>((addr, config)).await.unwrap();
+		db.set("greeting", "hello").await.unwrap();
+
+		let err = db.query("RETURN 'big'").await.unwrap_err();
+		assert!(err.is_connection(), "expected connection error, got {err:?}");
+		let msg = err.to_string();
+		assert!(msg.contains("1024 bytes"), "expected configured limit in error: {msg}");
+		assert!(msg.contains("Config::websocket"), "expected Config::websocket in error: {msg}");
+		assert!(
+			msg.contains("WebsocketConfig::max_message_size"),
+			"expected WebsocketConfig::max_message_size in error: {msg}"
+		);
+		assert!(!msg.contains("Connection reset"), "must not degrade to Connection reset: {msg}");
+
+		// Subsequent small query must succeed after automatic reconnect and replay.
+		let mut res = db.query("RETURN $greeting").await.unwrap();
+		let greeting: Option<String> = res.take(0).unwrap();
+		assert_eq!(greeting.as_deref(), Some("hello"));
+		assert!(
+			accepted.load(Ordering::SeqCst) >= 2,
+			"expected router to reconnect onto a fresh socket"
+		);
+
+		drop(db);
+		server.abort();
+	}
+
+	#[test_log::test(tokio::test)]
+	async fn oversized_fragmented_response_names_limit_and_reconnects_cleanly() {
+		let (addr, accepted, server) = spawn_mock_ws_server().await;
+
+		let limit = 100 * 1024;
+		let config =
+			Config::new().websocket(WebsocketConfig::new().max_message_size(limit)).unwrap();
+		let db = Surreal::new::<Ws>((addr, config)).await.unwrap();
+
+		let err = db.query("RETURN 'fragmented'").await.unwrap_err();
+		assert!(err.is_connection(), "expected connection error, got {err:?}");
+		let msg = err.to_string();
+		assert!(msg.contains(&format!("{limit} bytes")), "expected limit in error: {msg}");
+		assert!(
+			msg.contains(&format!("{} bytes", 128 * 1024)),
+			"expected accumulated fragment size in error: {msg}"
+		);
+		assert!(msg.contains("Config::websocket"), "expected Config::websocket in error: {msg}");
+		assert!(
+			msg.contains("WebsocketConfig::max_message_size"),
+			"expected WebsocketConfig::max_message_size in error: {msg}"
+		);
+		assert!(!msg.contains("Connection reset"), "must not degrade to Connection reset: {msg}");
+
+		let mut res = db.query("RETURN 'small'").await.unwrap();
+		let small: Option<String> = res.take(0).unwrap();
+		assert_eq!(small.as_deref(), Some("ok"));
+		assert!(accepted.load(Ordering::SeqCst) >= 2);
+
+		drop(db);
+		server.abort();
+	}
+
+	#[test_log::test(tokio::test)]
+	async fn any_engine_ws_oversized_response_names_limit_and_reconnects_cleanly() {
+		let (addr, accepted, server) = spawn_mock_ws_server().await;
+
+		let config =
+			Config::new().websocket(WebsocketConfig::new().max_message_size(1024)).unwrap();
+		let db = crate::engine::any::connect((format!("ws://{addr}"), config)).await.unwrap();
+
+		let err = db.query("RETURN 'big'").await.unwrap_err();
+		let msg = err.to_string();
+		assert!(msg.contains("1024 bytes"), "expected configured limit in error: {msg}");
+		assert!(msg.contains("Config::websocket"), "expected Config::websocket in error: {msg}");
+		assert!(
+			msg.contains("WebsocketConfig::max_message_size"),
+			"expected WebsocketConfig::max_message_size in error: {msg}"
+		);
+
+		let mut res = db.query("RETURN 'small'").await.unwrap();
+		let small: Option<String> = res.take(0).unwrap();
+		assert_eq!(small.as_deref(), Some("ok"));
+		assert!(accepted.load(Ordering::SeqCst) >= 2);
+
+		drop(db);
+		server.abort();
+	}
+
+	#[test_log::test(tokio::test)]
+	async fn max_message_size_smaller_than_handshake_reply_surfaces_limit_instead_of_reset() {
+		let (addr, _accepted, server) = spawn_mock_ws_server().await;
+
+		let config = Config::new().websocket(WebsocketConfig::new().max_message_size(8)).unwrap();
+		let err = Surreal::new::<Ws>((addr, config)).await.unwrap_err();
+		let msg = err.to_string();
+		assert!(msg.contains("8 bytes"), "expected 8-byte limit in error: {msg}");
+		assert!(msg.contains("Config::websocket"), "expected Config::websocket in error: {msg}");
+		assert!(
+			msg.contains("WebsocketConfig::max_message_size"),
+			"expected WebsocketConfig::max_message_size in error: {msg}"
+		);
+		assert!(!msg.contains("Connection reset"), "must not degrade to Connection reset: {msg}");
+
+		server.abort();
+	}
 
 	#[test_log::test]
 	fn large_vector_serialisation_bench() {
@@ -391,8 +704,7 @@ mod tests {
 		const CBOR: &str = "CBOR Vec<Value>";
 		const CBOR_COMPRESSED: &str = "CBOR Compressed Vec<Value>";
 		{
-			let (duration, payload) =
-				timed(&|| surrealdb_rpc::wire::encode(vector.clone()).unwrap());
+			let (duration, payload) = timed(&|| surrealdb_rpc::wire::encode(&vector).unwrap());
 			results.push((payload.len(), CBOR, duration, 1.0));
 
 			let (compression_duration, payload) = timed(&|| compress(&payload));

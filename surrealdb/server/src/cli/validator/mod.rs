@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use surrealdb_core::kvs::InvalidInitialCredentialsError;
 use surrealdb_rpc::capabilities::{
 	ArbitraryQueryTarget, EvalQueryTarget, ExperimentalTarget, FuncTarget, McpToolTarget,
 	MethodTarget, NetTarget, RouteTarget, Targets,
@@ -245,6 +246,17 @@ pub(crate) fn retired_planner_strategy(v: &str) -> Result<String, String> {
 	}
 }
 
+/// Validate a CLI initial root credential (`--user` / `--pass` and their
+/// environment variables) so empty and whitespace-only values are refused at
+/// argument-parse time with the same rule [`Datastore::initialise_credentials`]
+/// enforces.
+pub(crate) fn non_empty_credential(value: &str) -> Result<String, String> {
+	if value.trim().is_empty() {
+		return Err(InvalidInitialCredentialsError.to_string());
+	}
+	Ok(value.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -423,5 +435,14 @@ mod tests {
 	#[test]
 	fn an_unknown_strategy_is_refused() {
 		assert!(retired_planner_strategy("nonsense").is_err());
+	}
+
+	#[test]
+	fn empty_or_whitespace_credentials_are_refused() {
+		for blank in ["", " ", "   ", "\t", "\n", " \t\r\n "] {
+			assert!(non_empty_credential(blank).is_err(), "{blank:?} should be refused");
+		}
+		assert_eq!(non_empty_credential("root").as_deref(), Ok("root"));
+		assert_eq!(non_empty_credential(" secret ").as_deref(), Ok(" secret "));
 	}
 }

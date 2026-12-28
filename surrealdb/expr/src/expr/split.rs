@@ -38,6 +38,7 @@ impl surrealdb_types::ToSql for Splits {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Split(pub Idiom);
 
 impl Split {

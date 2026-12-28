@@ -40,7 +40,8 @@ use crate::val::{RecordId, RecordIdKey, Value};
 /// registered on the storage engine for commit-time conflict detection,
 /// including when the record does not exist. It is incompatible with a
 /// `version` and with range keys — both are rejected here so a locked read
-/// is never silently downgraded.
+/// is never silently downgraded. A caller that may not lock the record is refused
+/// ([`crate::exec::operators::fetch::lock_authority`]).
 ///
 /// `mode` says who enforces what the table declares — the lookup per record
 /// under [`EnforcementMode::Runtime`], the plan above under
@@ -211,10 +212,68 @@ pub(crate) async fn execute_record_lookup(
 		Ok(results)
 	} else {
 		// --- Point lookup ---
+		use std::borrow::Cow;
+
+		use surrealdb_datastore::row_locks::{
+			RowLockChange, RowLockMode, RowLockOutcome, RowLockWait,
+		};
+
+		use crate::key::KVKey;
+
+		let mut taken: Option<(Vec<u8>, RowLockChange)> = None;
+		let mut lock_authority = None;
 		let fetched = if for_update {
-			let fetched =
-				crate::exec::operators::fetch::fetch_raw_record_for_update(ctx, rid).await?;
+			let lock_spec = ctx.options().and_then(|o| o.row_lock.as_deref());
+			let table_mode =
+				lock_spec.map_or(Some(RowLockMode::Exclusive), |s| s.mode_for(rid.table.as_str()));
+			let applies = table_mode.is_some();
+			let lock_mode = table_mode.unwrap_or(RowLockMode::Exclusive);
+			let lock_wait = lock_spec.map_or(RowLockWait::Wait(None), |s| s.wait);
+			if applies {
+				lock_authority =
+					Some(crate::exec::operators::fetch::lock_authority(ctx, &rid.table).await?);
+			}
+			if applies && let Ok(db_ctx) = ctx.database() {
+				let key = crate::key::schema::RecordKey {
+					ns: db_ctx.ns_ctx.ns.namespace_id,
+					db: db_ctx.db.database_id,
+					tb: Cow::Borrowed(&rid.table),
+					id: Cow::Borrowed(&rid.key),
+				};
+				let encoded = key.encode_key().map_err(ControlFlow::Err)?.to_vec();
+				let txn = db_ctx.txn();
+				match ctx
+					.row_lock_wait(txn.acquire_row_lock(encoded.clone(), lock_mode, lock_wait))
+					.await
+					.map_err(ControlFlow::Err)?
+				{
+					RowLockOutcome::Skipped => return Ok(vec![]),
+					RowLockOutcome::Acquired {
+						waited,
+						change,
+					} => {
+						taken = change.map(|change| (encoded, change));
+						if waited {
+							let _ = db_ctx.txn().refresh_read_snapshot().await;
+						}
+					}
+				}
+			}
+			let locked_read = applies
+				&& ctx.database().is_ok_and(|db_ctx| {
+					crate::exec::operators::fetch::locked_read_registers(&db_ctx.txn(), lock_mode)
+				});
+			let fetched = if locked_read {
+				crate::exec::operators::fetch::fetch_raw_record_for_update(ctx, rid).await?
+			} else {
+				crate::exec::operators::fetch::fetch_raw_record(ctx, rid, version).await?
+			};
 			if limit == Some(0) {
+				if let Some((key, change)) = taken.take()
+					&& let Ok(db_ctx) = ctx.database()
+				{
+					db_ctx.txn().restore_row_lock(&key, change);
+				}
 				return Ok(vec![]);
 			}
 			fetched
@@ -222,8 +281,23 @@ pub(crate) async fn execute_record_lookup(
 			crate::exec::operators::fetch::fetch_raw_record(ctx, rid, version).await?
 		};
 		let Some(value) = fetched else {
+			if let Some((key, change)) = taken.take()
+				&& let Ok(db_ctx) = ctx.database()
+			{
+				db_ctx.txn().restore_row_lock(&key, change);
+			}
 			return Ok(vec![]);
 		};
+		if let Some(authority) = &lock_authority
+			&& let Err(refused) = authority.admit(ctx, rid, &value).await
+		{
+			if let Some((key, change)) = taken.take()
+				&& let Ok(db_ctx) = ctx.database()
+			{
+				db_ctx.txn().restore_row_lock(&key, change);
+			}
+			return Err(refused);
+		}
 
 		let mut batch = vec![value];
 		if needs_processing {
@@ -245,6 +319,12 @@ pub(crate) async fn execute_record_lookup(
 		}
 		if !batch.is_empty() && limit == Some(0) {
 			batch.clear();
+		}
+		if batch.is_empty()
+			&& let Some((key, change)) = taken.take()
+			&& let Ok(db_ctx) = ctx.database()
+		{
+			db_ctx.txn().restore_row_lock(&key, change);
 		}
 		Ok(batch)
 	}

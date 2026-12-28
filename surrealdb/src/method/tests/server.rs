@@ -9,6 +9,9 @@ use crate::types::{SurrealValue, Value};
 /// The transaction ids the mock has been asked to roll back, in order.
 pub(super) static ROLLED_BACK: Mutex<Vec<uuid::Uuid>> = Mutex::new(Vec::new());
 
+/// The `(txn, query)` pairs seen by the mock for `LIVE SELECT` queries.
+pub(super) static LIVE_QUERIES: Mutex<Vec<(Option<uuid::Uuid>, String)>> = Mutex::new(Vec::new());
+
 pub(super) fn mock(route_rx: Receiver<Route>) {
 	tokio::spawn(async move {
 		while let Ok(Route {
@@ -51,9 +54,7 @@ pub(super) fn mock(route_rx: Receiver<Route>) {
 				} => query_result,
 				Command::SubscribeLive {
 					..
-				} => query_result.with_result(Ok(Value::String(
-					"c6c0e36c-e2cf-42cb-b2d5-75415249b261".to_string(),
-				))),
+				} => query_result,
 				Command::Version => {
 					query_result.with_result(Ok(Value::String("1.0.0".to_string())))
 				}
@@ -70,8 +71,22 @@ pub(super) fn mock(route_rx: Receiver<Route>) {
 					..
 				} => query_result,
 				Command::Query {
+					txn,
+					query,
 					..
-				} => query_result,
+				} => {
+					if query.starts_with("LIVE SELECT") {
+						LIVE_QUERIES
+							.lock()
+							.expect("live query log")
+							.push((txn, query.into_owned()));
+						query_result
+							.with_query_type(surrealdb_rpc::QueryType::Live)
+							.with_result(Ok(Value::Uuid(uuid::Uuid::now_v7().into())))
+					} else {
+						query_result
+					}
+				}
 				Command::Run {
 					..
 				} => query_result,
@@ -95,7 +110,7 @@ pub(super) fn mock(route_rx: Receiver<Route>) {
 			let result = query_result.finish();
 
 			// A caller that cancelled its request has dropped the receiver.
-			response.send(Ok(vec![result])).await.ok();
+			response.send(Ok(vec![result].into())).ok();
 		}
 	});
 }

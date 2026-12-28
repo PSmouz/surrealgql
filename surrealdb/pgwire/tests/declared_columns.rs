@@ -227,9 +227,9 @@ async fn extended(stream: &mut TcpStream, sql: &str) -> Reply {
 }
 
 /// The `(name, type oid)` of the columns of `typed_cols` and `empty_cols`, which are declared
-/// `id INT PRIMARY KEY, name TEXT, score FLOAT, ok BOOLEAN`: the key first, then by name.
+/// `id INT PRIMARY KEY, name TEXT, score FLOAT, ok BOOLEAN`: in declared column order.
 fn typed_columns() -> Vec<(String, i32)> {
-	[("id", 23), ("name", 25), ("ok", 16), ("score", 701)]
+	[("id", 23), ("name", 25), ("score", 701), ("ok", 16)]
 		.map(|(name, oid)| (name.to_owned(), oid))
 		.to_vec()
 }
@@ -254,7 +254,7 @@ async fn a_star_is_told_as_the_columns_the_table_declares() {
 
 	let reply = simple(&mut stream, sql).await;
 	assert_eq!(reply.columns, Some(typed_columns()));
-	assert_eq!(reply.rows, [["1", "a", "t", "2.5"].map(|cell| Some(cell.to_owned())).to_vec()]);
+	assert_eq!(reply.rows, [["1", "a", "2.5", "t"].map(|cell| Some(cell.to_owned())).to_vec()]);
 
 	// What a driver is told before it binds anything is what the rows then have.
 	let reply = prepared(&mut stream, "star", sql).await;

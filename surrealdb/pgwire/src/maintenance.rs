@@ -1,15 +1,17 @@
 //! `VACUUM` and `ANALYZE`, which a client sends to reclaim space and refresh planner statistics.
 //!
 //! The datastore keeps no dead tuples and no planner statistics for a client to refresh, so both
-//! commands succeed without effect, and answer with their command tag as PostgreSQL does.
+//! commands succeed without effect, and answer with their command tag as PostgreSQL does. The
+//! connection refuses `VACUUM` where PostgreSQL does, inside a transaction block and in a string of
+//! several commands, by the rule that holds for every command PostgreSQL refuses there.
 
-use super::sqlprepare::first_keyword;
+use super::statements::first_word;
 
 /// The command tag `stmt` completes with when it is a `VACUUM` or `ANALYZE` command, and `None`
 /// for any other statement. Only a command made of words, names, commas, dots and parentheses is
 /// accepted, so a statement of another shape falls through to the parser and its error.
 pub(crate) fn command_tag(stmt: &str) -> Option<&'static str> {
-	let first = first_keyword(stmt);
+	let first = first_word(stmt);
 	let tag = if first.eq_ignore_ascii_case("vacuum") {
 		"VACUUM"
 	} else if first.eq_ignore_ascii_case("analyze") || first.eq_ignore_ascii_case("analyse") {

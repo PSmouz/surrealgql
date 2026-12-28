@@ -28,10 +28,13 @@ use std::pin::Pin;
 use async_channel::Sender;
 pub use surrealdb_rpc::QUERY_STREAM_BUFFER;
 pub use surrealdb_rpc::export::Config as DbExportConfig;
-use surrealdb_rpc::{QueryResult, QueryStreamItem, Token, items_for_result};
+use surrealdb_rpc::{
+	DbResult, QueryResult, QueryResultBuilder, QueryStreamItem, RawQueryResults, Token,
+	items_for_result,
+};
 use surrealdb_types::{
-	Array, ConnectionError, Error, NotFoundError, Notification, Object, SurrealValue, Value,
-	Variables,
+	Array, ConnectionError, Error, NotFoundError, Notification, Object, SerializationError,
+	SurrealValue, Value, Variables,
 };
 use uuid::Uuid;
 
@@ -58,13 +61,72 @@ pub struct RequestData {
 	pub session_id: Uuid,
 }
 
+/// The channel a [`Route`]'s outcome is sent on.
+pub type ResponseSender = tokio::sync::oneshot::Sender<Result<Reply, Error>>;
+
 /// A request paired with the channel its response must be sent on.
 #[derive(Debug)]
 pub struct Route {
 	/// The request to execute.
 	pub request: RequestData,
-	/// Where the engine sends the outcome. Exactly one message is expected.
-	pub response: Sender<Result<Vec<QueryResult>, Error>>,
+	/// Where the engine sends the outcome, once.
+	pub response: ResponseSender,
+}
+
+/// What an engine answers a request with: its statements' results, decoded or, for a query
+/// response the engine holds as it arrived, still in their encoding.
+#[derive(Debug)]
+pub enum Reply {
+	Results(Vec<QueryResult>),
+	Raw(RawQueryResults),
+	/// A whole response as it arrived from a server, not yet read. It is read by whoever takes
+	/// it ([`Reply::opened`]), so that the task reading the connection never decodes it.
+	Frame(surrealdb_rpc::raw::Bytes),
+}
+
+impl Reply {
+	/// The statements' results, decoded: what the engine would have answered with
+	/// [`Reply::Results`].
+	pub fn into_results(self) -> Result<Vec<QueryResult>, Error> {
+		match self {
+			Reply::Results(results) => Ok(results),
+			Reply::Raw(raw) => raw.decode(),
+			Reply::Frame(_) => self.opened()?.into_results(),
+		}
+	}
+
+	/// The reply with a [`Reply::Frame`] read: a query response whose statements all succeeded
+	/// held as [`Reply::Raw`], and any other response decoded into [`Reply::Results`] or the
+	/// error it carries. Every other reply is answered as it is.
+	pub fn opened(self) -> Result<Reply, Error> {
+		let Reply::Frame(frame) = self else {
+			return Ok(self);
+		};
+		if let Some(raw) = RawQueryResults::new(&frame) {
+			return Ok(Reply::Raw(raw));
+		}
+		let response = surrealdb_rpc::db_response_from_bytes(&frame).map_err(|error| {
+			Error::serialization(error.to_string(), SerializationError::Deserialization)
+		})?;
+		match response.result? {
+			DbResult::Query(results) => Ok(Reply::Results(results)),
+			DbResult::Encoded(results) => Ok(Reply::Results(
+				results.into_iter().map(|result| result.into_query_result()).collect(),
+			)),
+			DbResult::Other(value) => Ok(Reply::Results(vec![
+				QueryResultBuilder::started_now().finish_with_result(Ok(value)),
+			])),
+			DbResult::Live(_) => {
+				Err(Error::internal("Unexpected live query result in response".to_string()))
+			}
+		}
+	}
+}
+
+impl From<Vec<QueryResult>> for Reply {
+	fn from(results: Vec<QueryResult>) -> Self {
+		Reply::Results(results)
+	}
 }
 
 /// A session-lifetime event. Engines keep per-session state (the authenticated
@@ -449,6 +511,21 @@ pub trait SurrealEngine: Debug + Send + Sync + 'static {
 		variables: Variables,
 	) -> EngineFuture<'_, Vec<QueryResult>>;
 
+	/// Executes SurrealQL, answering as [`Self::query`] does but leaving the results in their
+	/// encoding where the engine received them encoded, so that a caller reads each result into
+	/// the type it wants without decoding it first.
+	///
+	/// [`Reply::into_results`] answers what [`Self::query`] answers. The default is
+	/// [`Self::query`].
+	fn query_reply(
+		&self,
+		ctx: EngineContext,
+		query: Cow<'static, str>,
+		variables: Variables,
+	) -> EngineFuture<'_, Reply> {
+		Box::pin(async move { self.query(ctx, query, variables).await.map(Reply::Results) })
+	}
+
 	/// Executes SurrealQL, sending results into `items` as they are produced.
 	///
 	/// The returned future is the execution: drive it while draining `items`,
@@ -678,9 +755,15 @@ impl RouteChannelEngine {
 		single_result(self.results(command, session).await?)
 	}
 
-	/// Sends one command and awaits its single response.
+	/// Sends one command and awaits its single response, decoded.
 	async fn results(&self, command: Command, session: Uuid) -> Result<Vec<QueryResult>, Error> {
-		let (response, receiver) = async_channel::bounded(1);
+		self.reply(command, session).await?.into_results()
+	}
+
+	/// Sends one command and awaits its single response, as the engine answers it, reading a
+	/// [`Reply::Frame`] here, on the caller's task ([`Reply::opened`]).
+	async fn reply(&self, command: Command, session: Uuid) -> Result<Reply, Error> {
+		let (response, receiver) = tokio::sync::oneshot::channel();
 		let route = Route {
 			request: RequestData {
 				command,
@@ -697,12 +780,15 @@ impl RouteChannelEngine {
 				ConnectionError::ConnectionFailed,
 			)
 		})?;
-		receiver.recv().await.map_err(|_| {
-			Error::connection(
-				"The engine dropped the request without answering".to_string(),
-				ConnectionError::ConnectionFailed,
-			)
-		})?
+		receiver
+			.await
+			.map_err(|_| {
+				Error::connection(
+					"The engine dropped the request without answering".to_string(),
+					ConnectionError::ConnectionFailed,
+				)
+			})?
+			.and_then(Reply::opened)
 	}
 
 	/// Sends one command whose response carries nothing of interest.
@@ -774,6 +860,22 @@ fn value_to_token(value: Value) -> Result<Token, Error> {
 }
 
 impl SurrealEngine for RouteChannelEngine {
+	fn query_reply(
+		&self,
+		ctx: EngineContext,
+		query: Cow<'static, str>,
+		variables: Variables,
+	) -> EngineFuture<'_, Reply> {
+		Box::pin(self.reply(
+			Command::Query {
+				txn: ctx.transaction,
+				query,
+				variables,
+			},
+			ctx.session,
+		))
+	}
+
 	fn query(
 		&self,
 		ctx: EngineContext,
@@ -1077,14 +1179,12 @@ mod tests {
 		);
 		let serve = async {
 			let route = routes.recv().await.expect("a route");
-			let _ = route
-				.response
-				.send(Ok(vec![QueryResult {
-					time: std::time::Duration::ZERO,
-					result: Ok(Value::Array(vec![Value::Bool(true)].into())),
-					query_type: surrealdb_rpc::QueryType::Other,
-				}]))
-				.await;
+			let _ = route.response.send(Ok(vec![QueryResult {
+				time: std::time::Duration::ZERO,
+				result: Ok(Value::Array(vec![Value::Bool(true)].into())),
+				query_type: surrealdb_rpc::QueryType::Other,
+			}]
+			.into()));
 		};
 		let (outcome, ()) = futures::future::join(stream, serve).await;
 		outcome.expect("the engine answered");

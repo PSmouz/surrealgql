@@ -16,7 +16,6 @@ use surrealdb_core::mem::RefusalSite;
 use surrealdb_core::rpc::format::{Format, PROTOCOLS};
 use surrealdb_rpc::DbResponse;
 use surrealdb_rpc::capabilities::RouteTarget;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::request_id::RequestId;
 use uuid::Uuid;
@@ -24,7 +23,6 @@ use uuid::Uuid;
 use super::AppState;
 use super::error::ResponseError;
 use super::headers::{Accept, ContentType, SurrealId};
-use crate::cnf;
 use crate::cnf::HTTP_MAX_RPC_BODY_SIZE;
 use crate::ntw::error::Error as NetError;
 use crate::rpc::RpcState;
@@ -39,11 +37,13 @@ pub fn router() -> Router<Arc<RpcState>> {
 		.layer(RequestBodyLimitLayer::new(*HTTP_MAX_RPC_BODY_SIZE))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn get_handler(
 	ws: RpcUpgrade,
 	Extension(state): Extension<AppState>,
 	Extension(id): Extension<RequestId>,
 	Extension(mut session): Extension<Session>,
+	rate_limit: Option<Extension<super::rate_limit::RequestRateLimit>>,
 	cookie_policy: Option<Extension<super::auth::CookiePolicy>>,
 	State(rpc_state): State<Arc<RpcState>>,
 	headers: HeaderMap,
@@ -119,29 +119,29 @@ async fn get_handler(
 	if rpc_state.web_sockets.read().await.contains_key(&id) {
 		return Err(NetError::Request);
 	}
-	// The WebSocket's limits and buffers
-	let config = WebSocketConfig::default()
-		// The largest frame accepted, to prevent oversized frames
-		.max_frame_size(Some(*cnf::WEBSOCKET_MAX_MESSAGE_SIZE))
-		// The largest message accepted, to prevent memory exhaustion
-		.max_message_size(Some(*cnf::WEBSOCKET_MAX_MESSAGE_SIZE))
-		// The read buffer for incoming data
-		.read_buffer_size(*cnf::WEBSOCKET_READ_BUFFER_SIZE)
-		// The write buffer for outgoing data
-		.write_buffer_size(*cnf::WEBSOCKET_WRITE_BUFFER_SIZE)
-		// The write buffer past which backpressure applies
-		.max_write_buffer_size(*cnf::WEBSOCKET_MAX_WRITE_BUFFER_SIZE);
+	let permit =
+		rpc_state.websocket_limiter.try_acquire().map_err(NetError::TooManyWebSocketConnections)?;
+	let rate_limit = rate_limit.map(|Extension(r)| r);
 	// Now let's upgrade the WebSocket connection
 	Ok(ws
 		// Set the potential WebSocket protocols (JSON, CBOR, etc.)
 		.protocols(PROTOCOLS)
 		// Handle the WebSocket upgrade and process messages
 		.on_upgrade(
-			config,
+			crate::rpc::socket::config(),
 			// Handle WebSocket upgrade failures with appropriate logging
 			|err| warn!("Failed to upgrade WebSocket connection: {err}"),
-			move |socket| {
-				handle_socket(Arc::clone(&state.datastore), rpc_state, socket, session, id)
+			move |socket| async move {
+				let _permit = permit;
+				handle_socket(
+					Arc::clone(&state.datastore),
+					rpc_state,
+					socket,
+					session,
+					id,
+					rate_limit,
+				)
+				.await;
 			},
 		))
 }
@@ -152,6 +152,7 @@ async fn handle_socket(
 	ws: RpcSocket,
 	session: Session,
 	id: Uuid,
+	rate_limit: Option<super::rate_limit::RequestRateLimit>,
 ) {
 	// Check if there is a WebSocket protocol specified
 	let format = match ws.protocol().and_then(|h| h.to_str().ok()) {
@@ -161,12 +162,13 @@ async fn handle_socket(
 		_ => Format::Json,
 	};
 	// Serve the socket connection requests
-	Websocket::serve(id, ws, format, session, datastore, state).await;
+	Websocket::serve(id, ws, format, session, datastore, state, rate_limit).await;
 }
 
 async fn post_handler(
 	Extension(state): Extension<AppState>,
 	Extension(session): Extension<Session>,
+	rate_limit: Option<Extension<super::rate_limit::RequestRateLimit>>,
 	State(rpc_state): State<Arc<RpcState>>,
 	accept: Option<TypedHeader<Accept>>,
 	TypedHeader(content_type): TypedHeader<ContentType>,
@@ -207,6 +209,12 @@ async fn post_handler(
 	}
 	// Parse the HTTP request body
 	let req = in_fmt.req_http(body, rec_limit)?;
+	// Enforce per-address authentication rate limiting on RPC authentication methods.
+	super::rate_limit::admit_http_rpc(
+		rate_limit.map(|Extension(r)| r),
+		session.ip.as_deref(),
+		req.method,
+	)?;
 	// Echo back the request id and client-supplied session id (if any) so
 	// HTTP responses match the WebSocket convention.
 	let req_id = req.id;

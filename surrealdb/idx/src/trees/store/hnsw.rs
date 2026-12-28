@@ -75,6 +75,12 @@ impl HnswIndexes {
 		Ok(ix.expect("wrapper is always present after creation"))
 	}
 
+	/// Returns the cached HNSW index wrapper when one is already resident.
+	pub(super) async fn peek(&self, tb: TableId, ikb: &IndexKeyBase) -> Option<SharedHnswIndex> {
+		let key = (ikb.ns(), ikb.db(), tb, ikb.index());
+		self.0.read().await.get(&key).cloned()
+	}
+
 	/// Removes an HNSW index from the registry.
 	pub(super) async fn remove(&self, tb: TableId, ikb: &IndexKeyBase) -> Result<()> {
 		let key = (ikb.ns(), ikb.db(), tb, ikb.index());

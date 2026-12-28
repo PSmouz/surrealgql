@@ -565,8 +565,9 @@ pub(super) fn write_copy_in_response(buf: &mut BytesMut, format: u8, num_columns
 	frame(buf, b'G', |buf| {
 		buf.put_u8(format);
 		buf.put_i16(num_columns);
+		let col_fmt = i16::from(format);
 		for _ in 0..num_columns {
-			buf.put_i16(0);
+			buf.put_i16(col_fmt);
 		}
 	});
 }
@@ -575,8 +576,9 @@ pub(super) fn write_copy_out_response(buf: &mut BytesMut, format: u8, num_column
 	frame(buf, b'H', |buf| {
 		buf.put_u8(format);
 		buf.put_i16(num_columns);
+		let col_fmt = i16::from(format);
 		for _ in 0..num_columns {
-			buf.put_i16(0);
+			buf.put_i16(col_fmt);
 		}
 	});
 }
@@ -589,6 +591,20 @@ pub(super) fn write_copy_data(buf: &mut BytesMut, data: &[u8]) {
 
 pub(super) fn write_copy_done(buf: &mut BytesMut) {
 	frame(buf, b'c', |_| {});
+}
+
+/// NotificationResponse (tag `A`): asynchronous `LISTEN`/`NOTIFY` delivery.
+pub(super) fn write_notification_response(
+	buf: &mut BytesMut,
+	pid: i32,
+	channel: &str,
+	payload: &str,
+) {
+	frame(buf, b'A', |buf| {
+		buf.put_i32(pid);
+		put_cstr(buf, channel);
+		put_cstr(buf, payload);
+	});
 }
 
 #[cfg(test)]

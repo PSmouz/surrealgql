@@ -77,6 +77,7 @@ use crate::exec::ir::logical::ddl as statement;
 use crate::exec::ir::logical::ops::{AlterAttrs, DefineAttrs, LoopKind, RebuildAttrs, RemoveAttrs};
 use crate::exec::ir::op_kind::OpKind;
 use crate::exec::ir::phys::ops::PhysOp;
+use crate::exec::operators::write::ctx::SQL_METADATA_TABLE;
 use crate::expr::Base;
 use crate::expr::module::ModuleExecutable;
 use crate::expr::statements::alter::AlterKind;
@@ -831,10 +832,20 @@ impl Ddl<'_, '_> {
 	/// caller reads it at the point the statement's body resolves it, which fixes which of its
 	/// failures, and of the checks around it, is raised first.
 	fn name(&mut self, slot: OperandSlot, into: NameClause) -> Result<Name, IrError> {
+		// The table a schema statement acts on is checked against the name it resolves to
+		// ([`StoreInstr::AllowTableSchema`]): an evaluated name always, a written one when it is
+		// the one table that check holds to more than the statement's own permission check.
+		let names_table = matches!(
+			into,
+			NameClause::Table | NameClause::What | NameClause::IndexTable | NameClause::TargetTable
+		);
 		if let Some(Value::String(written)) = self.literal(slot)? {
 			let written = written.as_str().to_owned();
 			let operand = self.constant(Value::String(written.as_str().into()))?;
 			self.read.insert(slot, operand);
+			if names_table {
+				self.allow_written_table(&written, operand)?;
+			}
 			return Ok(Name {
 				written: Some(written),
 				operand,
@@ -847,10 +858,28 @@ impl Ddl<'_, '_> {
 			into,
 			optional: false,
 		});
+		if names_table {
+			self.store(StoreInstr::AllowTableSchema {
+				tb: value,
+			});
+		}
 		Ok(Name {
 			written: None,
 			operand: Operand::Reg(value),
 		})
+	}
+
+	/// The check of [`StoreInstr::AllowTableSchema`] on the table `operand` holds, written as
+	/// `table`: emitted only for the one table that check holds to more than the statement's own
+	/// permission check, since it passes every other written name.
+	fn allow_written_table(&mut self, table: &str, operand: Operand) -> Result<(), IrError> {
+		if table == SQL_METADATA_TABLE {
+			let tb = self.load(operand)?;
+			self.store(StoreInstr::AllowTableSchema {
+				tb,
+			});
+		}
+		Ok(())
 	}
 
 	/// The comment operand `slot` gives, a string or `NONE`. A written comment emits nothing.
@@ -1948,6 +1977,8 @@ impl Ddl<'_, '_> {
 	// DEFINE
 	// -----------------------------------------------------------------------------------------
 
+	/// Dispatches `DEFINE` to the lowering of its object. Each lowering is a function that is never
+	/// inlined, so a statement compiles only the one it names.
 	fn define(&mut self, attrs: &DefineAttrs) -> Result<(), IrError> {
 		let mode = &attrs.mode;
 		match &attrs.object {
@@ -2001,6 +2032,7 @@ impl Ddl<'_, '_> {
 				what,
 				columns,
 				index,
+				where_cond: _,
 				comment,
 				concurrently,
 			} => self.define_index(
@@ -2033,8 +2065,9 @@ impl Ddl<'_, '_> {
 				name,
 				batch,
 				start,
+				increment,
 				timeout,
-			} => self.define_sequence(attrs, *name, (*batch, *start, *timeout)),
+			} => self.define_sequence(attrs, *name, (*batch, *start, *increment, *timeout)),
 			DefineObject::Type {
 				name,
 				comment,
@@ -2044,6 +2077,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `DEFINE NAMESPACE`: the namespace's id is the existing definition's, or a fresh one.
+	#[inline(never)]
 	fn define_namespace(
 		&mut self,
 		mode: &DefineKind,
@@ -2099,6 +2133,7 @@ impl Ddl<'_, '_> {
 	/// clause's, else the level the redefined database stands at, else the level a new database
 	/// takes; a redefinition that raises the level holds the stored rows to the rules of the new
 	/// one.
+	#[inline(never)]
 	fn define_database(
 		&mut self,
 		mode: &DefineKind,
@@ -2202,6 +2237,7 @@ impl Ddl<'_, '_> {
 
 	/// `DEFINE PARAM`: the value is evaluated before the database is resolved, and the session's
 	/// namespace and database are created when they do not exist.
+	#[inline(never)]
 	fn define_param(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -2285,6 +2321,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `DEFINE FUNCTION`: the definition is stamped with the session's authority.
+	#[inline(never)]
 	fn define_function(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -2336,6 +2373,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `DEFINE MODEL`.
+	#[inline(never)]
 	fn define_model(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -2386,6 +2424,7 @@ impl Ddl<'_, '_> {
 	/// `DEFINE EVENT`: the names are resolved between the no-write refusal and the authority
 	/// check. The event's table is created when it does not exist, and refused when it is a
 	/// lightweight relation. The definition is stamped with the session's authority.
+	#[inline(never)]
 	fn define_event(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -2449,6 +2488,7 @@ impl Ddl<'_, '_> {
 
 	/// `DEFINE ANALYZER`: the comment is evaluated before the name and the existence check, and the
 	/// analyzer is loaded for the process, with its mappers, before it is written.
+	#[inline(never)]
 	fn define_analyzer(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -2491,13 +2531,15 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `DEFINE SEQUENCE`: the definition, and the batches and state of the sequence it replaces,
-	/// dropped. The timeout is read before the database is resolved; the batch and the start are
-	/// converted after the existence check, and a batch out of range is refused there.
+	/// dropped. The timeout is read before the database is resolved; the batch, the start and the
+	/// increment are converted after the existence check, and a batch out of range or an increment
+	/// below 1 is refused there.
+	#[inline(never)]
 	fn define_sequence(
 		&mut self,
 		attrs: &DefineAttrs,
 		name: OperandSlot,
-		(batch, start, timeout): (OperandSlot, OperandSlot, OperandSlot),
+		(batch, start, increment, timeout): (OperandSlot, OperandSlot, OperandSlot, OperandSlot),
 	) -> Result<(), IrError> {
 		self.guard()?;
 		let name = self.name(name, NameClause::Sequence)?;
@@ -2533,10 +2575,18 @@ impl Ddl<'_, '_> {
 			}
 			None => Some(self.converted(start, ClauseConversion::Integer)?),
 		};
+		let increment = match written_integer(self.literal(increment)?) {
+			Some(written) if written >= 1 => {
+				let written = self.constant(Value::from(written))?;
+				self.read_as(increment, written)?;
+				None
+			}
+			Some(_) | None => Some(self.converted(increment, ClauseConversion::Increment)?),
+		};
 		let template = self.constant(attrs.template.value.clone())?;
 		let definition = self.load(template)?;
 		self.set_name(definition, "name", &name)?;
-		for (field, value) in [("batch", batch), ("start", start)] {
+		for (field, value) in [("batch", batch), ("start", start), ("increment", increment)] {
 			if let Some(value) = value {
 				self.set_field(definition, field, Operand::Reg(value))?;
 			}
@@ -2576,6 +2626,7 @@ impl Ddl<'_, '_> {
 	/// `DEFINE TYPE`: the type's id is the existing definition's, or a fresh one, so a
 	/// redefinition keeps the identity the database knows it by. The definition is refused when
 	/// its body names a type the database does not define, or leads back to itself.
+	#[inline(never)]
 	fn define_type(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -2710,6 +2761,7 @@ impl Ddl<'_, '_> {
 	/// `DEFINE BUCKET`: a definition that exists is refused under the name it holds. The backend
 	/// is converted, and the bucket connected to it, before the comment is evaluated. A statement
 	/// with no backend is refused outside an import; an import stores the bucket with none.
+	#[inline(never)]
 	fn define_bucket(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -2822,6 +2874,7 @@ impl Ddl<'_, '_> {
 	/// from the process, and the new one is loaded after it is written. `trust_stated` is whether
 	/// the statement names a `SIGNER` or says `UNSIGNED`: a definition with neither is refused
 	/// outside an import; an import stores it as a legacy row, the way a 3.x catalog row reads.
+	#[inline(never)]
 	fn define_module(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -2919,6 +2972,8 @@ impl Ddl<'_, '_> {
 	// REMOVE
 	// -----------------------------------------------------------------------------------------
 
+	/// Dispatches `REMOVE` to the lowering of its object. Each lowering is a function that is never
+	/// inlined, so a statement compiles only the one it names.
 	fn remove(&mut self, attrs: &RemoveAttrs) -> Result<(), IrError> {
 		let (if_exists, expunge) = (attrs.if_exists, attrs.expunge);
 		match &attrs.object {
@@ -2999,6 +3054,7 @@ impl Ddl<'_, '_> {
 
 	/// `REMOVE NAMESPACE`: every database's indexes are retired, its subscriptions are killed and
 	/// its sequences evicted before the definition goes and its data is enqueued for reclaim.
+	#[inline(never)]
 	fn remove_namespace(
 		&mut self,
 		name: OperandSlot,
@@ -3038,6 +3094,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `REMOVE DATABASE`: a database of a namespace that does not exist is missing.
+	#[inline(never)]
 	fn remove_database(
 		&mut self,
 		name: OperandSlot,
@@ -3109,6 +3166,7 @@ impl Ddl<'_, '_> {
 
 	/// `REMOVE PARAM`, `REMOVE FUNCTION` and `REMOVE BUCKET`: a database-level definition deleted
 	/// at the key its definition names.
+	#[inline(never)]
 	fn remove_db_definition(
 		&mut self,
 		(route, field, ty): (&'static str, &str, &'static str),
@@ -3153,6 +3211,7 @@ impl Ddl<'_, '_> {
 
 	/// `REMOVE TYPE`: refused when `object` is set and the stored type is not that kind of SQL
 	/// object, and while a field, a function or another type names the type.
+	#[inline(never)]
 	fn remove_type(
 		&mut self,
 		name: &str,
@@ -3193,6 +3252,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `REMOVE BUCKET`: the definition at `base`, deleted under the name it is stored by.
+	#[inline(never)]
 	fn remove_bucket(
 		&mut self,
 		name: OperandSlot,
@@ -3225,6 +3285,7 @@ impl Ddl<'_, '_> {
 
 	/// `ALTER TYPE`: the stored definition's labels edited by the statement's changes and written
 	/// back.
+	#[inline(never)]
 	fn alter_type(
 		&mut self,
 		attrs: &AlterAttrs,
@@ -3270,6 +3331,7 @@ impl Ddl<'_, '_> {
 
 	/// `REMOVE EXTENSION`: the definition, at its storage name, and the process's loaded runtime
 	/// for it.
+	#[inline(never)]
 	fn remove_module(&mut self, storage: &str, if_exists: bool) -> Result<(), IrError> {
 		self.guard()?;
 		let (ns, db) = self.session_ids()?;
@@ -3300,6 +3362,7 @@ impl Ddl<'_, '_> {
 
 	/// `REMOVE SEQUENCE`: the service's state, the batches and the state keys, then the
 	/// definition.
+	#[inline(never)]
 	fn remove_sequence(&mut self, name: OperandSlot, if_exists: bool) -> Result<(), IrError> {
 		self.guard()?;
 		let name = self.name(name, NameClause::Sequence)?.operand;
@@ -3338,6 +3401,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `REMOVE CONFIG`: the config of the kind, at the base the kind lives at.
+	#[inline(never)]
 	fn remove_config(&mut self, kind: &ConfigKind, if_exists: bool) -> Result<(), IrError> {
 		let base = crate::ddl::define::config::config_kind_base(kind);
 		let cg = match kind {
@@ -3378,6 +3442,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `REMOVE MODEL`: the definition and the stored artifact it names.
+	#[inline(never)]
 	fn remove_model(&mut self, model: &str, version: &str, if_exists: bool) -> Result<(), IrError> {
 		self.guard()?;
 		let name = self.constant(Value::String(model.into()))?;
@@ -3407,6 +3472,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `REMOVE INDEX`: the index is retired, and the table's version is bumped.
+	#[inline(never)]
 	fn remove_index(
 		&mut self,
 		name: OperandSlot,
@@ -3439,6 +3505,7 @@ impl Ddl<'_, '_> {
 
 	/// `REMOVE EVENT`: the event is deleted at the key its definition names, and the table is
 	/// rewritten with its events stamp refreshed.
+	#[inline(never)]
 	fn remove_event(
 		&mut self,
 		name: OperandSlot,
@@ -3486,6 +3553,7 @@ impl Ddl<'_, '_> {
 	/// `REMOVE ANALYZER`: the session's database is resolved before the authority check, and an
 	/// analyzer that a full-text index of any table names is refused. The mappers no analyzer
 	/// names are dropped from the process afterwards.
+	#[inline(never)]
 	fn remove_analyzer(&mut self, name: OperandSlot, if_exists: bool) -> Result<(), IrError> {
 		self.refuse_no_write()?;
 		let (ns, db) = self.session_ids()?;
@@ -3564,6 +3632,7 @@ impl Ddl<'_, '_> {
 
 	/// `REMOVE ACCESS`: the method's definition and everything beneath its root, its grants among
 	/// them.
+	#[inline(never)]
 	fn remove_access(
 		&mut self,
 		name: OperandSlot,
@@ -3645,6 +3714,7 @@ impl Ddl<'_, '_> {
 
 	/// `REMOVE USER`: the user's definition, and every subscription running as the user in its
 	/// scope, removed and told.
+	#[inline(never)]
 	fn remove_user(
 		&mut self,
 		name: OperandSlot,
@@ -3736,6 +3806,7 @@ impl Ddl<'_, '_> {
 
 	/// `REMOVE API`, for an API whose path renders as the name it is removed by: the definition
 	/// is deleted at its path's rendering, which is not always the name the statement gives.
+	#[inline(never)]
 	fn remove_api(&mut self, name: OperandSlot, if_exists: bool) -> Result<(), IrError> {
 		self.guard()?;
 		let name = self.name(name, NameClause::Api)?.operand;
@@ -3775,6 +3846,8 @@ impl Ddl<'_, '_> {
 	// ALTER
 	// -----------------------------------------------------------------------------------------
 
+	/// Dispatches `ALTER` to the lowering of its object. Each lowering is a function that is never
+	/// inlined, so a statement compiles only the one it names.
 	fn alter(&mut self, attrs: &AlterAttrs) -> Result<(), IrError> {
 		match &attrs.object {
 			AlterObject::Namespace {
@@ -3806,8 +3879,9 @@ impl Ddl<'_, '_> {
 			} => self.alter_index(attrs.if_exists, (*name, *table), *prepare_remove, comment),
 			AlterObject::Sequence {
 				name,
+				increment,
 				timeout,
-			} => self.alter_sequence(attrs.if_exists, *name, *timeout),
+			} => self.alter_sequence(attrs.if_exists, *name, *increment, *timeout),
 			AlterObject::Field(field) => self.alter_field(attrs, field),
 			AlterObject::Param {
 				name,
@@ -3851,6 +3925,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `ALTER NAMESPACE`: the session's namespace, which must exist, compacted.
+	#[inline(never)]
 	fn alter_namespace(&mut self, compact: bool) -> Result<(), IrError> {
 		self.guard()?;
 		let ns_name = self.reg()?;
@@ -3882,6 +3957,7 @@ impl Ddl<'_, '_> {
 	/// database, which must exist: compacted, and set to a compatibility level. Raising the level
 	/// to 4 is a change of the definition alone, and queues a verification of the stored rows of
 	/// each table that comes to enforce migrations; lowering it changes nothing else.
+	#[inline(never)]
 	fn alter_database(
 		&mut self,
 		name: Option<OperandSlot>,
@@ -3934,6 +4010,7 @@ impl Ddl<'_, '_> {
 	/// `ALTER SYSTEM`: the compaction runs first, and the timeout is evaluated and cast to a
 	/// duration once it has; then the compatibility level databases created later take by
 	/// default is set.
+	#[inline(never)]
 	fn alter_system(
 		&mut self,
 		query_timeout: &AlterKind<OperandSlot>,
@@ -3970,11 +4047,14 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `ALTER SEQUENCE`: a timeout written as a duration or `NONE` is a constant; any other is
-	/// evaluated once the sequence is read, and cast to a duration or none.
+	/// evaluated once the sequence is read, and cast to a duration or none. An increment is
+	/// evaluated after it, and refused below 1.
+	#[inline(never)]
 	fn alter_sequence(
 		&mut self,
 		if_exists: bool,
 		name: OperandSlot,
+		increment: Option<OperandSlot>,
 		timeout: Option<OperandSlot>,
 	) -> Result<(), IrError> {
 		self.guard()?;
@@ -3991,18 +4071,38 @@ impl Ddl<'_, '_> {
 			let (timeout, _) = self.duration(slot, false)?;
 			self.set_field(sequence, "timeout", timeout)?;
 		}
+		// A new step leaves the position where it is: the definition is rewritten and its
+		// windows and cursors kept. This node drops the allocator it cached, and resumes from its
+		// cursor under the new step; a peer's allocator finds its next claim refused by the new
+		// definition and does the same once it has served the window it holds.
+		if let Some(slot) = increment {
+			let increment = self.converted(slot, ClauseConversion::Increment)?;
+			self.set_field(sequence, "increment", Operand::Reg(increment))?;
+		}
 		self.store(StoreInstr::Put {
 			route: RouteId::named("SequenceKey"),
 			key,
 			ty: TypeId::named("SequenceDefinition"),
 			value: sequence,
 		});
+		if increment.is_some() {
+			let altered = self.load(sq)?;
+			self.with_service(Service::Sequences, |l| {
+				l.store(StoreInstr::EvictSequence {
+					ns,
+					db,
+					name: altered,
+				});
+				Ok(())
+			})?;
+		}
 		self.store(StoreInstr::ClearCache);
 		self.answer_none()
 	}
 
 	/// `ALTER INDEX`: the definition and its id's name lookup are rewritten, and the table is
 	/// rewritten with its indexes stamp refreshed.
+	#[inline(never)]
 	fn alter_index(
 		&mut self,
 		if_exists: bool,
@@ -4111,6 +4211,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `ALTER PARAM`: a value is evaluated once the parameter is read.
+	#[inline(never)]
 	fn alter_param(
 		&mut self,
 		attrs: &AlterAttrs,
@@ -4159,6 +4260,7 @@ impl Ddl<'_, '_> {
 	/// `ALTER EVENT`: the clauses the template names replace the event's, which is stamped with
 	/// the session's authority, and the table, when it exists, is rewritten with its events
 	/// stamp refreshed.
+	#[inline(never)]
 	fn alter_event(
 		&mut self,
 		attrs: &AlterAttrs,
@@ -4213,6 +4315,7 @@ impl Ddl<'_, '_> {
 		self.answer_none()
 	}
 
+	#[inline(never)]
 	fn alter_function(&mut self, attrs: &AlterAttrs, function: &str) -> Result<(), IrError> {
 		let template = Self::alter_template(attrs)?;
 		self.guard()?;
@@ -4246,6 +4349,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `ALTER BUCKET`: the session's database is resolved before the name.
+	#[inline(never)]
 	fn alter_bucket(
 		&mut self,
 		attrs: &AlterAttrs,
@@ -4309,6 +4413,7 @@ impl Ddl<'_, '_> {
 
 	/// `ALTER ANALYZER`: the altered analyzer is loaded for the process, without its mappers,
 	/// before it is written.
+	#[inline(never)]
 	fn alter_analyzer(&mut self, attrs: &AlterAttrs, name: OperandSlot) -> Result<(), IrError> {
 		let template = Self::alter_template(attrs)?;
 		self.guard()?;
@@ -4337,6 +4442,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `ALTER EXTENSION`: the extension at its storage name, rewritten at that name.
+	#[inline(never)]
 	fn alter_module(&mut self, attrs: &AlterAttrs, storage: &str) -> Result<(), IrError> {
 		let template = Self::alter_template(attrs)?;
 		self.guard()?;
@@ -4476,10 +4582,15 @@ where
 	D::Stored: crate::key::KVValue<KeyContext = ()>,
 {
 	use crate::key::KVValue as _;
-	let bytes = crate::exec::vm::codec::encode(&crate::exec::vm::codec::FULL_CODEC, ty, template)
-		.map_err(|_| {
-		IrError::Stale("ir_lower::ddl: a definition template that does not encode")
-	})?;
+	// At this build's release, as `stored_value` plans the template: the definition is read here,
+	// not written.
+	let bytes = crate::exec::vm::codec::encode_at(
+		&crate::exec::vm::codec::FULL_CODEC,
+		ty,
+		template,
+		&surrealdb_kvs::EncodeContext::CURRENT,
+	)
+	.map_err(|_| IrError::Stale("ir_lower::ddl: a definition template that does not encode"))?;
 	let stored = D::Stored::kv_decode_value(&bytes, ())
 		.map_err(|_| IrError::Stale("ir_lower::ddl: a definition template that does not decode"))?;
 	D::from_stored(&stored)
@@ -4527,5 +4638,52 @@ mod tests {
 			answer(&db, "(INFO FOR TABLE c).fields.f").await,
 			"\"DEFINE FIELD f ON c DEFAULT { 1 } COMMENT 'z' PERMISSIONS FULL\""
 		);
+	}
+
+	/// A parenthesised `FOR` read as a clause's value is evaluated as the operand's expression,
+	/// whether the schema statement is the program's top statement, one statement of a block or
+	/// a subquery: its body runs before the definition is stored, and its value is `NONE`. A
+	/// `RETURN` in its body ends the schema statement with its value, so nothing is defined.
+	#[tokio::test]
+	async fn a_parenthesised_for_is_a_clause_value_of_a_schema_statement() {
+		let db = TestDb::new("").await;
+		db.run(
+			"DEFINE PARAM $c VALUE (FOR $x IN [1, 2] { CREATE t SET v = $x });
+			DEFINE TABLE a COMMENT (FOR $x IN [] {;});
+			ALTER PARAM IF EXISTS $p VALUE (FOR $x IN NONE {;});
+			DEFINE PARAM $r VALUE (FOR $x IN [1] { RETURN 5 });
+			{ DEFINE TABLE b COMMENT (FOR $x IN [1] {;}) };
+			IF true { DEFINE PARAM $d VALUE [(FOR $x IN [1] {;})] };",
+		)
+		.await;
+		assert_eq!(answer(&db, "SELECT VALUE v FROM t ORDER BY v").await, "[1, 2]");
+		assert_eq!(
+			answer(&db, "(INFO FOR DB).params").await,
+			"{ c: 'DEFINE PARAM $c VALUE NONE PERMISSIONS FULL', \
+			 d: 'DEFINE PARAM $d VALUE [NONE] PERMISSIONS FULL' }"
+		);
+		assert_eq!(
+			answer(&db, "(INFO FOR DB).tables").await,
+			"{ a: 'DEFINE TABLE a TYPE ANY SCHEMALESS PERMISSIONS NONE', \
+			 b: 'DEFINE TABLE b TYPE ANY SCHEMALESS PERMISSIONS NONE', \
+			 t: 'DEFINE TABLE t TYPE ANY SCHEMALESS PERMISSIONS NONE' }"
+		);
+		assert_eq!(
+			answer(&db, "SELECT (REMOVE SEQUENCE IF EXISTS (FOR $x IN NONE {;})) FROM NONE").await,
+			"[]"
+		);
+		// A `THROW` in the body is the statement's error, and nothing is defined.
+		let mut responses = db
+			.datastore()
+			.execute(
+				"DEFINE PARAM $e VALUE (FOR $x IN [1] { THROW 'boom' })",
+				&TestDb::owner(),
+				None,
+			)
+			.await
+			.expect("the query runs");
+		let error = responses.remove(0).result.expect_err("the THROW fails the statement");
+		assert!(error.to_string().contains("boom"), "{error}");
+		assert_eq!(answer(&db, "(INFO FOR DB).params.e").await, "NONE");
 	}
 }

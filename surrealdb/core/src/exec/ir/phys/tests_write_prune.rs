@@ -425,6 +425,7 @@ fn only_ops_that_lower_without_refusal_are_accepted() {
 			function,
 			row_names: 0,
 			callee: None,
+			argument_only: false,
 		}))
 	};
 	let convert = |mode, on_fail| {
@@ -634,6 +635,7 @@ async fn dormant_events(setup: &str, action: Action) -> Vec<bool> {
 		},
 		serves_late: false,
 		late_bound: false,
+		import: false,
 	};
 	let planned = plan_on(&db, &input).await.expect("the events plan");
 	let ir = &planned.ir;

@@ -334,11 +334,15 @@ struct Subject {
 /// Every builtin of `kind` named by [`FALLIBILITY`] that the registry holds and SurrealQL text can
 /// call, with its signature and effects. A projection or index function carries no effects
 /// declaration. A builtin the parser's path table does not hold, such as `array::collect`, which
-/// only the planner and the GQL lowering name, cannot be written in a probe and is not a subject.
+/// only the planner and the GQL lowering name, cannot be written in a probe and is not a subject;
+/// nor can an internal path (`builtin_paths::is_internal`), which only the SQL front ends name.
 fn subjects(registry: &FunctionRegistry, kind: FnKind) -> Vec<Subject> {
 	let mut out = Vec::new();
 	for &(row_kind, name, class) in FALLIBILITY {
-		if row_kind != kind || crate::expr::builtin_paths::lookup(name).is_none() {
+		if row_kind != kind
+			|| crate::expr::builtin_paths::lookup(name).is_none()
+			|| crate::expr::builtin_paths::is_internal(name)
+		{
 			continue;
 		}
 		let (effects, signature) = match kind {

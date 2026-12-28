@@ -43,6 +43,7 @@ pub use user::AlterUserStatement;
 /// - `None`: leave the current value unchanged
 /// - `Set(T)`: set/replace the current value to `T`
 /// - `Drop`: remove/clear the current value
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum AlterKind<T> {
 	#[default]
 	None,
@@ -105,6 +106,7 @@ impl<T: Revisioned + DeserializeRevisioned> DeserializeRevisioned for AlterKind<
 ///
 /// Variants map to specific resources and delegate execution to their
 /// corresponding implementations.
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum AlterStatement {
 	System(AlterSystemStatement),
 	Namespace(AlterNamespaceStatement),

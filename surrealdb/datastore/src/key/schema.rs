@@ -174,6 +174,10 @@ keyspace! {
 		/// A lease over one of the singleton background tasks.
 		task_lease = ["!tl", @, task_id: TaskLeaseType] => surrealdb_catalog::TaskLease;
 
+		/// A cluster-wide named advisory or user-level lock lease (PostgreSQL advisory locks and
+		/// MySQL `GET_LOCK`), keyed by scope and normalized lock name.
+		named_lease = ["!nl", @, scope: Str, @, name: Str] => crate::values::named_lease::NamedLease;
+
 		/// The newest write barrier a build has asked of every node: a build that must read only
 		/// once every write transaction older than one of its commits has ended raises it past
 		/// that commit, and waits for every live node to answer it ([`write_barrier_ack`]).
@@ -202,6 +206,23 @@ keyspace! {
 		/// that table. Kept for a bounded run of the newest barriers.
 		write_barrier_target = ["!wt", @, seq: u64, @, ns: NamespaceId, db: DatabaseId, tb: Table]
 			=> ();
+
+		/// A definition of index `ix` on a table, which node `nd` builds inside the transaction
+		/// that defines it, and whose build raised write barrier `seq`. Every node that answers
+		/// the barrier holds back its writes of the table from that answer on, until the
+		/// definition's index is in the committed catalog, this entry is gone, or node `nd`'s
+		/// heartbeat, marked as one from a node whose write fence is armed (`!wh`), is too old for a
+		/// commit it admitted to land. Written with the barrier, and
+		/// removed by node `nd` once the defining transaction's commit can no longer land, or
+		/// with node `nd`'s row.
+		write_barrier_hold = ["!wd", @, seq: u64, @, nd: Uuid, ns: NamespaceId, db: DatabaseId,
+							  tb: Table, ix: IndexId] => ();
+
+		/// The heartbeat node `nd` last recorded as a release that holds back its writes for the
+		/// definitions other nodes build inside their transactions (`!wd`), in the transaction of
+		/// that heartbeat. A build inside its defining transaction warns while a live node's
+		/// current heartbeat (`!nd`) lacks it: that node's writes are not held back.
+		definition_hold_heartbeat = ["!wk", @, nd: Uuid] => u64;
 
 		/// A durable session.
 		session = ["!se", @, id: Uuid] => crate::values::session::DurableSession;
@@ -918,6 +939,12 @@ keyspace! {
 						/// format version or later.
 						hnsw_element_docs = ["!hm", @, element_id: ElementId]
 							=> crate::values::ids::Ids64;
+						/// A graph element's vector as a binary code, which a query
+						/// walk scores in place of the vector. Written with the element
+						/// and deleted with it. Kept only by indexes defined with a
+						/// binary quantizer.
+						hnsw_element_code = ["!hq", @, element_id: ElementId]
+							=> crate::values::hnsw::HnswElementCode;
 						hnsw_layer = ["!hl", layer: u16, @, chunk: u32] => Vec<u8>;
 						hnsw_node = ["!hn", layer: u16, @, node: ElementId] => Vec<u8>;
 
@@ -996,11 +1023,13 @@ keyspace! {
 						#[cfg(diskann)]
 						diskann_element = ["!de", @, element_id: ElementId]
 							=> crate::values::diskann::DiskAnnElement;
-						/// An element's vector as a per-vector 8-bit code, which a query
-						/// walk scores in place of the vector. Written with the element,
-						/// never rewritten, and deleted with it. Kept only by indexes of
-						/// `F32` and `F16` vectors stamped with the element-codes format
-						/// version or later.
+						/// An element's vector as a compact code, which a query walk
+						/// scores in place of the vector: a per-vector 8-bit code, or a
+						/// sign-bit code under a binary quantizer. Written with the
+						/// element, never rewritten, and deleted with it. Kept only by
+						/// indexes stamped with the element-codes format version or
+						/// later: by `F32` and `F16` indexes as 8-bit codes, and by
+						/// indexes of any signed vector type as sign-bit codes.
 						#[cfg(diskann)]
 						diskann_element_code = ["!da", @, element_id: ElementId]
 							=> crate::values::diskann::DiskAnnElementCode;
@@ -2585,7 +2614,15 @@ mod tests {
 		assert_eq!(matched, 3);
 		assert_eq!(
 			candidates,
-			["/!ns{ns}", "/!nd{nd}", "/!nq{nd}", "/!nr{nd}", "/!nh{start}", "/!ni{nid}"]
+			[
+				"/!ns{ns}",
+				"/!nd{nd}",
+				"/!nq{nd}",
+				"/!nr{nd}",
+				"/!nl{scope}{name}",
+				"/!nh{start}",
+				"/!ni{nid}"
+			]
 		);
 
 		// A well-formed table-level prefix with an undeclared tag after it. The

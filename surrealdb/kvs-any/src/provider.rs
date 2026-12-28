@@ -41,6 +41,15 @@ pub trait BackendProvider: Send + Sync {
 		false
 	}
 
+	/// Connection-path query parameter names this provider accepts for `scheme`,
+	/// used to suggest valid names when an unrecognised parameter is supplied.
+	///
+	/// Returning `None` (the default) still warns on parameters the provider did
+	/// not read from [`ConnectContext::config`], without listing expected names.
+	fn accepted_params(&self, _scheme: &str) -> Option<&'static [&'static str]> {
+		None
+	}
+
 	/// Construct the backend.
 	///
 	/// This may perform arbitrarily heavy asynchronous startup; the returned

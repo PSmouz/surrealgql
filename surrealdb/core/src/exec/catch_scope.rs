@@ -37,9 +37,13 @@
 //! `NONE`, and goes on, but only for a value whose evaluation ran no nested
 //! statement — no subquery, block, `fn::` call, embedded script, module or
 //! builtin that runs a statement, however deep beneath a closure, a computed
-//! field or a lookup (`ExecutionContext::nested_runs`). Any other value's
-//! error fails the statement as it does where nothing catches it. What the
-//! aggregate catches ran nothing that could write, so it needs no scope.
+//! field or a lookup (`ExecutionContext::nested_runs`). A `fn::` call under an
+//! aggregate stays a call even where its body could run in the caller
+//! (`exec::ir::passes::inline`), so it counts too. A graph lookup with a `GROUP` clause is bound as
+//! the aggregate of a statement over the records it reaches, so the same holds in its group keys
+//! and columns. Any other value's error fails the
+//! statement as it does where nothing catches it. What the aggregate catches ran
+//! nothing that could write, so it needs no scope.
 //!
 //! Savepoints are a stack with no handle, so a caller opens a scope only where
 //! no other unit runs on the transaction until the scope closes: an API
@@ -137,7 +141,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_scope_dropped_while_open_refuses_the_commit() {
 		let ds = ds().await.unwrap();
-		let txn = Arc::new(ds.transaction(Write).await.unwrap());
+		let txn = ds.transaction(Write).await.unwrap();
 		let scope = CatchScope::open(Some(&txn), true).await.unwrap();
 		drop(scope);
 		assert!(txn.commit().await.is_err());
@@ -146,7 +150,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_closed_scope_leaves_the_commit_alone() {
 		let ds = ds().await.unwrap();
-		let txn = Arc::new(ds.transaction(Write).await.unwrap());
+		let txn = ds.transaction(Write).await.unwrap();
 		let kept = CatchScope::open(Some(&txn), true).await.unwrap();
 		kept.end(false).await.unwrap();
 		let undone = CatchScope::open(Some(&txn), true).await.unwrap();
@@ -157,7 +161,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_unit_that_only_reads_needs_a_scope_once_its_transaction_defines_a_sequence() {
 		let ds = ds().await.unwrap();
-		let txn = Arc::new(ds.transaction(Write).await.unwrap());
+		let txn = ds.transaction(Write).await.unwrap();
 		assert!(!CatchScope::needed(Some(&txn), false));
 		assert!(CatchScope::needed(Some(&txn), true));
 		txn.sequence_defined_here(
@@ -170,7 +174,7 @@ mod tests {
 		// The scope it opens is a real one: dropped open, it refuses the commit.
 		drop(CatchScope::open(Some(&txn), false).await.unwrap());
 		assert!(txn.commit().await.is_err());
-		let read = Arc::new(ds.transaction(surrealdb_kvs::TransactionType::Read).await.unwrap());
+		let read = ds.transaction(surrealdb_kvs::TransactionType::Read).await.unwrap();
 		assert!(!CatchScope::needed(Some(&read), true));
 		assert!(!CatchScope::needed(None, true));
 		read.cancel().await.unwrap();
@@ -179,7 +183,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_unit_that_cannot_write_opens_no_savepoint() {
 		let ds = ds().await.unwrap();
-		let txn = Arc::new(ds.transaction(Write).await.unwrap());
+		let txn = ds.transaction(Write).await.unwrap();
 		drop(CatchScope::open(Some(&txn), false).await.unwrap());
 		drop(CatchScope::open(None, true).await.unwrap());
 		txn.commit().await.unwrap();

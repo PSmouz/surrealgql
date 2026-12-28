@@ -424,14 +424,26 @@ impl Building {
 						.map_err(crate::exec::migrate::into_error)?;
 				}
 				let image = entry_image(&val.data, &rid, entry.reads_record_id());
-				let opt_values = entry.values(&image, &exec).await?;
-				let count_cond_match =
-					entry.guard_matches(&image, &exec).await?.map(|matches| (false, matches));
-				records.push(PreparedRecord {
-					rid,
-					opt_values,
-					count_cond_match,
-				});
+				if self.ix.is_partial() {
+					if !entry.guard_matches(&image, &exec).await?.unwrap_or(true) {
+						continue;
+					}
+					let opt_values = entry.values(&image, &exec).await?;
+					records.push(PreparedRecord {
+						rid,
+						opt_values,
+						count_cond_match: None,
+					});
+				} else {
+					let opt_values = entry.values(&image, &exec).await?;
+					let count_cond_match =
+						entry.guard_matches(&image, &exec).await?.map(|matches| (false, matches));
+					records.push(PreparedRecord {
+						rid,
+						opt_values,
+						count_cond_match,
+					});
+				}
 			}
 			Ok(Prepared::Records(records))
 		}

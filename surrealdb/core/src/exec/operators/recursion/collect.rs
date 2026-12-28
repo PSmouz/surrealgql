@@ -56,139 +56,129 @@
 
 use std::collections::HashSet;
 
-use surrealdb_types::ToSql;
-
-use super::common::{DepthBody, RecursionBounds, eval_buffered, is_recursion_target};
+use super::common::{DepthBody, RecursionBounds};
+use super::hops::{Admit, BodyExpander, Collector, Hop, HopPolicy, limit_exceeded};
 use crate::exec::FlowResult;
-use crate::exec::parts::is_final;
+use crate::exec::operators::traverse::arena::{PathArena, PathRef};
+use crate::exec::operators::traverse::{Gather, Levels, traverse};
 use crate::exec::parts::recurse::value_hash;
 use crate::val::Value;
 
 /// Collect recursion: gather all unique nodes encountered during BFS traversal.
 ///
 /// Collects every distinct node reachable by a walk whose length falls in
-/// `[min_depth, max_depth]`. Walks may
-/// revisit nodes, so cycle pruning must not lose nodes whose only in-range
-/// walk passes through an already-visited node:
-///
-/// - Below `min_depth`, the frontier is deduplicated per level only. A node visited here is not
-///   collected, so it must remain collectable (and expandable) when re-reached at a depth within
-///   range via a cycle.
-/// - At or beyond `min_depth`, a node is collected once and expanded once (`expanded`): any walk
-///   through a later occurrence reaches the same nodes at shallower, still-in-range depths via the
-///   first occurrence. This also bounds unbounded recursion on cyclic graphs.
-///
-/// Fully iterative -- frontier-based BFS loop.
+/// `[min_depth, max_depth]`. Walks may revisit nodes, so cycle pruning must not
+/// lose nodes whose only in-range walk passes through an already-visited node
+/// (see [`CollectAdmit`]).
 pub(crate) async fn evaluate_recurse_collect_with(
 	start: &Value,
 	body: &impl DepthBody,
 	bounds: RecursionBounds,
 	inclusive: bool,
 ) -> FlowResult<Value> {
-	let min_depth = bounds.min;
-	let max_depth = bounds.cap();
-	let mut collected = Vec::new();
-	// Nodes already collected (output dedup). The inclusive start is seeded
-	// here so it is not collected again if re-reached through a cycle.
-	let mut seen: HashSet<u64> = HashSet::new();
-	// Nodes already expanded at a depth >= min_depth. Deliberately separate
-	// from `seen`: the inclusive start sits in `seen` from depth 0 but must
-	// still be expanded when re-reached at a depth within range.
-	let mut expanded: HashSet<u64> = HashSet::new();
-	let mut frontier = vec![start.clone()];
+	let policy = HopPolicy {
+		collector: Collect {
+			bounds,
+			inclusive,
+			seen: HashSet::new(),
+			arena: PathArena::default(),
+		},
+		admit: CollectAdmit {
+			min: bounds.min,
+			collecting: false,
+			expanded: HashSet::new(),
+			level: HashSet::new(),
+		},
+	};
+	let mut gather = Gather::default();
+	let outcome =
+		traverse::<_, Levels<_>>(start, &mut BodyExpander(body), policy, bounds.cap(), &mut gather)
+			.await?;
+	Ok(outcome.gathered(gather))
+}
 
-	if inclusive {
-		collected.push(start.clone());
-		seen.insert(value_hash(start));
-	}
+/// Emits each node reached at a depth within `[min, max]` once, in the order reached.
+struct Collect {
+	bounds: RecursionBounds,
+	inclusive: bool,
+	/// Nodes already collected. The inclusive start is seeded here so it is not
+	/// collected again if re-reached through a cycle.
+	seen: HashSet<u64>,
+	/// Unused: collecting reads no paths.
+	arena: PathArena,
+}
 
-	let mut depth = 0u32;
+impl Collector for Collect {
+	type Entry = Value;
 
-	while depth < max_depth && !frontier.is_empty() {
-		let mut next_frontier = Vec::new();
-		// Nodes discovered in this iteration sit at depth + 1.
-		let collecting = depth + 1 >= min_depth;
-		// Per-level frontier dedup for the below-min phase.
-		let mut level_seen: HashSet<u64> = HashSet::new();
-
-		// Phase 1: Evaluate all frontier values concurrently (bounded).
-		let futures: Vec<_> = frontier.iter().map(|value| body.eval(value)).collect();
-		let eval_results = eval_buffered(futures).await?;
-
-		// Phase 2: Aggregate results sequentially (fast, no I/O).
-		for result in eval_results {
-			// Destructure directly into the inner Vec to avoid
-			// iterator + collect overhead.
-			let values = match result {
-				Value::Array(arr) => arr.0,
-				Value::None | Value::Null => continue,
-				other @ (Value::Bool(_)
-				| Value::Number(_)
-				| Value::String(_)
-				| Value::Duration(_)
-				| Value::Datetime(_)
-				| Value::Date(_)
-				| Value::Time(_)
-				| Value::Timestamp(_)
-				| Value::Interval(_)
-				| Value::Uuid(_)
-				| Value::Set(_)
-				| Value::Object(_)
-				| Value::Geometry(_)
-				| Value::Bytes(_)
-				| Value::Table(_)
-				| Value::RecordId(_)
-				| Value::File(_)
-				| Value::Regex(_)
-				| Value::Range(_)
-				| Value::Closure(_)) => vec![other],
-			};
-
-			for v in values {
-				// Dead ends (None, Null, empty arrays) silently terminate this branch.
-				if is_final(&v) {
-					continue;
-				}
-
-				// Non-RecordId values during recursion are an error --
-				// recursion is intended purely for record graph traversal.
-				if !is_recursion_target(&v) {
-					return Err(crate::exec::Error::InvalidRecursionTarget {
-						value: v.to_sql(),
-					}
-					.into());
-				}
-
-				let hash = value_hash(&v);
-				if collecting {
-					if seen.insert(hash) {
-						collected.push(v.clone());
-					}
-					if expanded.insert(hash) {
-						next_frontier.push(v);
-					}
-				} else {
-					// Below min_depth: dedupe within this level only, so the
-					// node stays collectable when re-reached within range.
-					if level_seen.insert(hash) {
-						next_frontier.push(v);
-					}
-				}
-			}
+	fn roots(&mut self, start: &Value, out: &mut Vec<Value>) -> Vec<Value> {
+		if self.inclusive {
+			out.push(start.clone());
+			self.seen.insert(value_hash(start));
 		}
-
-		frontier = next_frontier;
-		depth += 1;
+		vec![start.clone()]
 	}
 
-	// Unbounded recursion truncated at the system limit with the frontier still
-	// non-empty: hard error (see `RecursionBounds`).
-	if bounds.errors_on_limit() && !frontier.is_empty() {
-		return Err(crate::exec::Error::IdiomRecursionLimitExceeded {
-			limit: bounds.system_limit,
+	fn node<'a>(&'a self, entry: &'a Value) -> &'a Value {
+		entry
+	}
+
+	fn arena(&self) -> &PathArena {
+		&self.arena
+	}
+
+	fn on_hop(&mut self, _: &Value, hop: &Hop, depth: u32, out: &mut Vec<Value>) -> Option<Value> {
+		if depth >= self.bounds.min && self.seen.insert(hop.hash) {
+			out.push(hop.value.clone());
 		}
-		.into());
+		None
 	}
 
-	Ok(Value::Array(collected.into()))
+	fn extend(&mut self, _: &Value, hop: Hop) -> Value {
+		hop.value
+	}
+
+	fn finish(self, kept: Vec<(Value, u32)>, _: &mut Vec<Value>) -> FlowResult<Option<Value>> {
+		// Unbounded recursion truncated at the system limit with the frontier
+		// still non-empty: hard error (see `RecursionBounds`).
+		if self.bounds.errors_on_limit() && !kept.is_empty() {
+			return Err(limit_exceeded(self.bounds));
+		}
+		Ok(None)
+	}
+}
+
+/// Which nodes a collect recursion expands from.
+///
+/// - Below `min`, the frontier is deduplicated per level only. A node visited there is not
+///   collected, so it must remain collectable (and expandable) when re-reached at a depth within
+///   range via a cycle.
+/// - At or beyond `min`, a node is expanded once: any walk through a later occurrence reaches the
+///   same nodes at shallower, still-in-range depths via the first occurrence. This also bounds
+///   unbounded recursion on cyclic graphs.
+struct CollectAdmit {
+	min: u32,
+	/// Whether the level being judged reaches depths within range.
+	collecting: bool,
+	/// Nodes already expanded at a depth >= `min`. Deliberately separate from the collector's
+	/// `seen`: the inclusive start sits there from depth 0 but must still be expanded when
+	/// re-reached at a depth within range.
+	expanded: HashSet<u64>,
+	/// Nodes of the level being judged, below `min`.
+	level: HashSet<u64>,
+}
+
+impl Admit for CollectAdmit {
+	fn begin_level(&mut self, depth: u32) {
+		self.collecting = depth + 1 >= self.min;
+		self.level.clear();
+	}
+
+	fn admit(&mut self, hop: &Hop, _: u32, _: &PathArena, _: Option<PathRef>) -> bool {
+		if self.collecting {
+			self.expanded.insert(hop.hash)
+		} else {
+			self.level.insert(hop.hash)
+		}
+	}
 }

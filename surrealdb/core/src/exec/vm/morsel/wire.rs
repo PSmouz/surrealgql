@@ -512,6 +512,7 @@ pub(in crate::exec::vm) fn decode_unit(bytes: &[u8]) -> Result<LeafUnit> {
 		read_ahead: false,
 		rows_ahead: None,
 		unit: None,
+		for_update: false,
 	};
 	let consts = ValueData::new(consts, "a morsel unit's constants")
 		.map_err(|_| anyhow::anyhow!("a morsel unit's constants hold a closure"))?;

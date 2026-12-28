@@ -2,21 +2,70 @@
 
 use std::sync::Arc;
 
-use futures::TryStreamExt;
+use bytes::Bytes;
+use futures::{Stream, StreamExt, stream};
 use js::function::Opt;
 use js::{Class, Ctx, Exception, Result, Value};
 use reqwest::Body as ReqBody;
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 
 use super::classes::Headers;
 use crate::expr::logical::EffectSet;
-use crate::fnc::script::fetch::RequestError;
-use crate::fnc::script::fetch::body::{Body, BodyData, BodyKind};
+use crate::fnc::script::fetch::body::{Body, BodyData, BodyKind, StreamItem};
 use crate::fnc::script::fetch::classes::{
 	Request, RequestInit, RequestRedirect, Response, ResponseInit, ResponseType,
 };
+use crate::fnc::script::fetch::{FetchGuard, RequestError, SyncStream, util};
 use crate::fnc::script::modules::surrealdb::query::QueryContext;
 use crate::http::HttpClient;
+
+fn guarded_byte_stream<S>(
+	inner: S,
+	guard: FetchGuard,
+) -> impl Stream<Item = StreamItem> + Send + Sync + 'static
+where
+	S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + 'static,
+{
+	let state = (Some(Box::pin(inner)), 0u64, guard);
+	let unfolded =
+		Box::pin(stream::unfold(state, |(mut inner_opt, mut total, guard)| async move {
+			let mut inner = inner_opt.take()?;
+			loop {
+				match guard.run(inner.next()).await {
+					Err(err) => {
+						// Drop `inner` immediately so the underlying HTTP stream/socket closes.
+						return Some((Err(err), (None, total, guard)));
+					}
+					Ok(None) => return None,
+					Ok(Some(Err(e))) => {
+						return Some((
+							Err(RequestError::Reqwest(Arc::new(e))),
+							(None, total, guard),
+						));
+					}
+					Ok(Some(Ok(chunk))) => {
+						if chunk.is_empty() {
+							yield_now!();
+							continue;
+						}
+						let next_total = total.saturating_add(chunk.len() as u64);
+						if next_total > guard.max_bytes {
+							return Some((
+								Err(RequestError::ResponseTooLarge {
+									actual: None,
+									max_bytes: guard.max_bytes,
+								}),
+								(None, total, guard),
+							));
+						}
+						total = next_total;
+						return Some((Ok(chunk), (Some(inner), total, guard)));
+					}
+				}
+			}
+		}));
+	SyncStream::new(unfolded)
+}
 
 #[js::function]
 pub async fn fetch<'js>(
@@ -28,15 +77,23 @@ pub async fn fetch<'js>(
 	let js_req = Request::new(ctx.clone(), input, init)?;
 
 	let url = js_req.url;
+	let is_head = js_req.init.method == reqwest::Method::HEAD;
 
-	// Check if the url is allowed to be fetched.
-	let (query_ctx, no_write) = if let Some(query_ctx) = ctx.userdata::<QueryContext<'js>>() {
-		(Arc::clone(query_ctx.context), query_ctx.opt.no_write)
+	// Check if the url is allowed to be fetched and capture execution limits.
+	let (query_ctx, no_write, guard) = if let Some(query_ctx) = ctx.userdata::<QueryContext<'js>>()
+	{
+		(
+			Arc::clone(query_ctx.context),
+			query_ctx.opt.no_write,
+			FetchGuard::from_query_context(&query_ctx),
+		)
 	} else {
 		panic!(
 			"Trying to fetch a URL but no QueryContext is present. QueryContext is required for checking if the URL is allowed to be fetched."
 		)
 	};
+
+	guard.check_active().map_err(|e| e.into_js_exception(&ctx))?;
 
 	// A frame that refuses an external write (a LIVE clause, and every other
 	// no-write frame) refuses a fetch that sends data out, the way it refuses
@@ -55,9 +112,10 @@ pub async fn fetch<'js>(
 	crate::fnc::script::refuse_builtin_in_frame(no_write, "fetch", fetch_effects)
 		.map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
 
-	query_ctx
-		.check_allowed_net(&url)
+	guard
+		.run(query_ctx.check_allowed_net(&url))
 		.await
+		.map_err(|e| e.into_js_exception(&ctx))?
 		.map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
 
 	// SurrealDB Implementation keeps all javascript parts inside the context::with
@@ -104,7 +162,9 @@ pub async fn fetch<'js>(
 		}
 	};
 
-	let mut req_builder = client.request(js_req.init.method, url.clone());
+	let mut req_builder = client.request(js_req.init.method, url.clone()).map_err(|e| {
+		Exception::throw_internal(&ctx, &format!("Could not initialize http client: {e}"))
+	})?;
 	// Set the body for the request.
 	if let Some(body) = js_req.init.body {
 		match body.data.replace(BodyData::Used) {
@@ -113,7 +173,7 @@ pub async fn fetch<'js>(
 				req_builder = req_builder.body(body);
 			}
 			BodyData::Buffer(x) => {
-				let body = ReqBody::from(x);
+				let body = ReqBody::from(x.bytes);
 				req_builder = req_builder.body(body);
 			}
 			BodyData::Used => return Err(Exception::throw_type(&ctx, "Body unusable")),
@@ -137,27 +197,42 @@ pub async fn fetch<'js>(
 		}
 	}
 
-	// make the request
-	let response = req_builder
-		.headers(headers)
-		.send()
+	// Make the request under the active query/script deadline and cancellation.
+	let response = guard
+		.run(req_builder.headers(headers).send())
 		.await
+		.map_err(|e| e.into_js_exception(&ctx))?
 		.map_err(|e| Exception::throw_type(&ctx, &e.to_string()))?;
+
+	// Reject oversized Content-Length responses immediately before reading any body bytes.
+	let status = response.status().as_u16();
+	if !is_head && !util::is_null_body_status(status) {
+		let declared_len = response.content_length().or_else(|| {
+			response.headers().get(CONTENT_LENGTH)?.to_str().ok()?.trim().parse::<u64>().ok()
+		});
+		if let Some(len) = declared_len
+			&& len > guard.max_bytes
+		{
+			return Err(RequestError::ResponseTooLarge {
+				actual: Some(len),
+				max_bytes: guard.max_bytes,
+			}
+			.into_js_exception(&ctx));
+		}
+	}
 
 	// Extract the headers
 	let headers = Headers::from_map(response.headers().clone());
 	let headers = Class::instance(ctx, headers)?;
 	let init = ResponseInit {
 		headers,
-		status: response.status().as_u16(),
+		status,
 		status_text: response.status().canonical_reason().unwrap_or("").to_owned(),
 	};
 
-	// Extract the body
-	let body = Body::stream(
-		BodyKind::Buffer,
-		response.bytes_stream().map_err(Arc::new).map_err(RequestError::Reqwest),
-	);
+	// Extract the body, enforcing max_bytes, timeout, and cancellation per chunk.
+	let stream = guarded_byte_stream(response.bytes_stream(), guard.clone());
+	let body = Body::stream_with_guard(BodyKind::Buffer, stream, guard);
 	let response = Response {
 		body,
 		init,

@@ -31,24 +31,43 @@ fn pg_in(sql: &str, catalog: &dyn BinderCatalog) -> Expr {
 		surrealdb_pgsql::ast::stmt::Statement::Update(s) => lower_pgsql_update(s, catalog),
 		surrealdb_pgsql::ast::stmt::Statement::Delete(s) => lower_pgsql_delete(s, catalog),
 		surrealdb_pgsql::ast::stmt::Statement::Copy(_)
+		| surrealdb_pgsql::ast::stmt::Statement::Unsupported(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Select(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Truncate(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateTable(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CreateTableAs(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateIndex(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateView(_)
+		| surrealdb_pgsql::ast::stmt::Statement::RefreshMaterializedView(_)
 		| surrealdb_pgsql::ast::stmt::Statement::AlterTable(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateSchema(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CreateDatabase(_)
+		| surrealdb_pgsql::ast::stmt::Statement::DropDatabase(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateExtension(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateType(_)
 		| surrealdb_pgsql::ast::stmt::Statement::AlterType(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateDomain(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CreateSequence(_)
+		| surrealdb_pgsql::ast::stmt::Statement::AlterSequence(_)
 		| surrealdb_pgsql::ast::stmt::Statement::AlterDomain(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateCompositeType(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Drop(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CommentOn(_)
+		| surrealdb_pgsql::ast::stmt::Statement::Grant(_)
+		| surrealdb_pgsql::ast::stmt::Statement::Revoke(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CreatePolicy(_)
+		| surrealdb_pgsql::ast::stmt::Statement::AlterPolicy(_)
+		| surrealdb_pgsql::ast::stmt::Statement::DropPolicy(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CreateRole(_)
+		| surrealdb_pgsql::ast::stmt::Statement::AlterRole(_)
+		| surrealdb_pgsql::ast::stmt::Statement::DropRole(_)
+		| surrealdb_pgsql::ast::stmt::Statement::Do(_)
+		| surrealdb_pgsql::ast::stmt::Statement::AlterIndex(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Transaction(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Set(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Show(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Reset(_)
+		| surrealdb_pgsql::ast::stmt::Statement::Discard(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Explain(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Prepare(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Execute(_)
@@ -82,6 +101,9 @@ fn my_in(sql: &str, catalog: &dyn BinderCatalog) -> Expr {
 		| surrealdb_mysql::ast::stmt::Statement::CreateView(_)
 		| surrealdb_mysql::ast::stmt::Statement::DropView(_)
 		| surrealdb_mysql::ast::stmt::Statement::AlterTable(_)
+		| surrealdb_mysql::ast::stmt::Statement::RenameTable {
+			..
+		}
 		| surrealdb_mysql::ast::stmt::Statement::CreateUser(_)
 		| surrealdb_mysql::ast::stmt::Statement::DropUser(_)
 		| surrealdb_mysql::ast::stmt::Statement::Grant(_)
@@ -378,13 +400,15 @@ fn an_insert_select_converts_the_item_written_to_a_link_by_position() {
 }
 
 #[test]
-fn an_insert_select_item_keeps_its_alias() {
+fn an_insert_select_item_is_named_by_the_column_it_is_written_to_and_not_by_its_alias() {
 	let text =
 		source(pg("INSERT INTO emp (id, name, dept) SELECT id, name, dept_id AS foo FROM staging"));
 	assert_eq!(
 		text,
-		format!("record::id(id) AS id | name | ({}) AS foo", written("dept", "dept_id"))
+		format!("record::id(id) AS id | name | ({}) AS dept", written("dept", "dept_id"))
 	);
+	let text = source(pg("INSERT INTO emp (name, id) SELECT id, name FROM staging"));
+	assert_eq!(text, "record::id(id) AS name | name AS id");
 }
 
 #[test]
@@ -803,9 +827,19 @@ fn a_link_in_an_expression_of_a_where_clause_is_its_key() {
 			assert!(text.contains(KEY) || text.contains(MENTOR_KEY), "{clause}: {text}");
 			assert!(!reads_a_link_as_stored(&text), "{clause}: {text}");
 		}
-		let expected = keyed(expected);
-		assert_eq!(cond(my(&format!("UPDATE emp SET name = 'x' WHERE {clause}"))), expected);
-		assert_eq!(cond(my(&format!("DELETE FROM emp WHERE {clause}"))), expected);
+		if clause.contains("BETWEEN") {
+			for text in [
+				cond(my(&format!("UPDATE emp SET name = 'x' WHERE {clause}"))),
+				cond(my(&format!("DELETE FROM emp WHERE {clause}"))),
+			] {
+				check_fragments(&text, &[KEY, "THEN NULL"], &[]);
+				assert!(!reads_a_link_as_stored(&text), "{clause}: {text}");
+			}
+		} else {
+			let expected = keyed(expected);
+			assert_eq!(cond(my(&format!("UPDATE emp SET name = 'x' WHERE {clause}"))), expected);
+			assert_eq!(cond(my(&format!("DELETE FROM emp WHERE {clause}"))), expected);
+		}
 	}
 	check_fragments(
 		&cond(pg("DELETE FROM emp WHERE dept NOT BETWEEN 1 AND 3")),
@@ -889,8 +923,11 @@ fn a_link_that_stands_alone_in_a_write_is_the_link_as_stored() {
 		"!(mentor = NULL OR mentor = NONE)"
 	);
 	assert_eq!(cond(pg("DELETE FROM emp WHERE (dept) IS NULL")), "dept = NULL OR dept = NONE");
-	assert_eq!(cond(my("DELETE FROM emp WHERE dept IS NULL")), "dept = NULL");
-	assert_eq!(cond(my("UPDATE emp SET name = 'x' WHERE mentor IS NOT NULL")), "mentor != NULL");
+	assert_eq!(cond(my("DELETE FROM emp WHERE dept IS NULL")), "dept = NULL OR dept = NONE");
+	assert_eq!(
+		cond(my("UPDATE emp SET name = 'x' WHERE mentor IS NOT NULL")),
+		"!(mentor = NULL OR mentor = NONE)"
+	);
 }
 
 #[test]

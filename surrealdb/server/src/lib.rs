@@ -49,7 +49,10 @@ pub mod tls;
 use std::future::Future;
 use std::process::ExitCode;
 
-pub use cli::{Config, ConfigCheck};
+/// The `clap` that [`CommandExtension`] is written against. Implementors use
+/// this rather than depending on `clap` themselves.
+pub use clap;
+pub use cli::{CommandExtension, Config, ConfigCheck};
 /// Re-export `RouterFactory` for convenience so embedders can `use
 /// surrealdb_server::RouterFactory`.
 #[doc(inline)]
@@ -87,8 +90,13 @@ use surrealdb_core::kvs::TransactionBuilderFactory;
 ///   - `TransactionBuilderFactory` (selects/validates the datastore backend)
 ///   - `RouterFactory` (constructs the HTTP router)
 ///   - `ConfigCheck` (validates configuration before initialization)
+///   - `CommandExtension` (adds subcommands to the command line)
 pub fn init<
-	C: TransactionBuilderFactory + RouterFactory + ConfigCheck + observe::ObservabilityProvider,
+	C: TransactionBuilderFactory
+		+ RouterFactory
+		+ ConfigCheck
+		+ CommandExtension
+		+ observe::ObservabilityProvider,
 >(
 	composer: C,
 ) -> ExitCode {

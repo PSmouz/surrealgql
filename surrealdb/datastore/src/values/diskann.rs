@@ -119,39 +119,49 @@ impl KVValue for DiskAnnElement {
 	}
 }
 
-/// A DiskANN element's vector as a per-vector symmetric 8-bit code (`!da`).
+/// A DiskANN element's vector as a compact code (`!da`), scored by a kNN walk in place of the
+/// vector.
 ///
-/// Each component `x` is stored as `round(x / scale)`, clamped to ±127, with
-/// `scale = max|x| / 127`, so the code needs no codebook shared with any other
-/// element: it is a function of its own vector alone, written once in the
-/// transaction that writes the element and never rewritten. `norm` is the L2
-/// norm of the integer code, so a query scores an element with one integer dot
-/// product and two float operations whatever the metric.
+/// A code is a function of its own vector alone, written once in the transaction that writes the
+/// element and never rewritten, so it needs no codebook shared with any other element.
 ///
-/// Stored as a version byte (`1`), `scale` and `norm` as little-endian `f32`,
-/// then one byte per component.
+/// [`Self::Int8`] stores each component `x` as `round(x / scale)`, clamped to ±127, with
+/// `scale = max|x| / 127`. `norm` is the L2 norm of the integer code, so a query scores an
+/// element with one integer dot product and two float operations whatever the metric. It is
+/// stored as a version byte (`1`), `scale` and `norm` as little-endian `f32`, then one byte per
+/// component.
+///
+/// [`Self::Binary`] stores one sign bit per component, packed least-significant bit first into
+/// 64-bit words, and is scored by Hamming distance. It is stored as a version byte (`2`) then the
+/// words as little-endian bytes.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DiskAnnElementCode {
-	/// The width of one code step in the vector's units.
-	pub scale: f32,
-	/// The L2 norm of `code`, as integers.
-	pub norm: f32,
-	/// One signed byte per vector component.
-	pub code: Vec<i8>,
+pub enum DiskAnnElementCode {
+	/// A symmetric 8-bit code.
+	Int8 {
+		/// The width of one code step in the vector's units.
+		scale: f32,
+		/// The L2 norm of `code`, as integers.
+		norm: f32,
+		/// One signed byte per vector component.
+		code: Vec<i8>,
+	},
+	/// A sign-bit code.
+	Binary(Vec<u64>),
 }
 
 impl DiskAnnElementCode {
 	const VERSION: u8 = 1;
+	const BINARY_VERSION: u8 = 2;
 	const HEADER: usize = 9;
 
-	/// Encodes `vector`. A zero vector gets an all-zero code and a zero norm, and
-	/// so does one whose scale is not a positive finite `f32`: a non-finite
-	/// component, or components so small that `max / 127` underflows to zero.
+	/// Encodes `vector` as an 8-bit code. A zero vector gets an all-zero code and a zero norm, and
+	/// so does one whose scale is not a positive finite `f32`: a non-finite component, or
+	/// components so small that `max / 127` underflows to zero.
 	pub fn encode(vector: &[f32]) -> Self {
 		let max = vector.iter().fold(0f32, |m, x| m.max(x.abs()));
 		let scale = max / 127.0;
 		if scale == 0.0 || !scale.is_finite() {
-			return Self {
+			return Self::Int8 {
 				scale: 0.0,
 				norm: 0.0,
 				code: vec![0; vector.len()],
@@ -160,10 +170,21 @@ impl DiskAnnElementCode {
 		let code: Vec<i8> =
 			vector.iter().map(|x| (x / scale).round().clamp(-127.0, 127.0) as i8).collect();
 		let norm = (code.iter().map(|c| (*c as i32 * *c as i32) as i64).sum::<i64>() as f32).sqrt();
-		Self {
+		Self::Int8 {
 			scale,
 			norm,
 			code,
+		}
+	}
+
+	/// The bytes of heap the code's backing buffer holds.
+	pub fn heap_bytes(&self) -> usize {
+		match self {
+			Self::Int8 {
+				code,
+				..
+			} => code.len(),
+			Self::Binary(words) => words.len() * std::mem::size_of::<u64>(),
 		}
 	}
 }
@@ -172,21 +193,49 @@ impl KVValue for DiskAnnElementCode {
 	type KeyContext = ();
 
 	fn kv_encode_value(&self) -> anyhow::Result<Vec<u8>> {
-		let mut val = Vec::with_capacity(Self::HEADER + self.code.len());
-		val.push(Self::VERSION);
-		val.extend_from_slice(&self.scale.to_le_bytes());
-		val.extend_from_slice(&self.norm.to_le_bytes());
-		val.extend(self.code.iter().map(|c| *c as u8));
-		Ok(val)
+		match self {
+			Self::Int8 {
+				scale,
+				norm,
+				code,
+			} => {
+				let mut val = Vec::with_capacity(Self::HEADER + code.len());
+				val.push(Self::VERSION);
+				val.extend_from_slice(&scale.to_le_bytes());
+				val.extend_from_slice(&norm.to_le_bytes());
+				val.extend(code.iter().map(|c| *c as u8));
+				Ok(val)
+			}
+			Self::Binary(words) => {
+				let mut val = Vec::with_capacity(1 + words.len() * 8);
+				val.push(Self::BINARY_VERSION);
+				for w in words {
+					val.extend_from_slice(&w.to_le_bytes());
+				}
+				Ok(val)
+			}
+		}
 	}
 
 	fn kv_decode_value(val: &[u8], _: ()) -> anyhow::Result<Self> {
+		if val.first() == Some(&Self::BINARY_VERSION) {
+			anyhow::ensure!(
+				(val.len() - 1).is_multiple_of(8),
+				"unsupported DiskANN element code encoding"
+			);
+			return Ok(Self::Binary(
+				val[1..]
+					.chunks_exact(8)
+					.map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+					.collect(),
+			));
+		}
 		anyhow::ensure!(
 			val.len() >= Self::HEADER && val[0] == Self::VERSION,
 			"unsupported DiskANN element code encoding"
 		);
 		let f = |at: usize| f32::from_le_bytes([val[at], val[at + 1], val[at + 2], val[at + 3]]);
-		Ok(Self {
+		Ok(Self::Int8 {
 			scale: f(1),
 			norm: f(5),
 			code: val[Self::HEADER..].iter().map(|b| *b as i8).collect(),
@@ -529,21 +578,47 @@ mod element_code_tests {
 
 	use super::DiskAnnElementCode;
 
+	fn zero(len: usize) -> DiskAnnElementCode {
+		DiskAnnElementCode::Int8 {
+			scale: 0.0,
+			norm: 0.0,
+			code: vec![0; len],
+		}
+	}
+
 	#[test]
 	fn an_element_code_round_trips_and_spans_the_byte() {
 		let code = DiskAnnElementCode::encode(&[0.5, -1.0, 0.25, 0.0]);
-		assert_eq!(code.code, vec![64, -127, 32, 0]);
-		assert_eq!(code.scale, 1.0 / 127.0);
+		let DiskAnnElementCode::Int8 {
+			scale,
+			code: bytes,
+			..
+		} = &code
+		else {
+			panic!("an 8-bit code");
+		};
+		assert_eq!(bytes, &vec![64, -127, 32, 0]);
+		assert_eq!(*scale, 1.0 / 127.0);
 		let encoded = code.kv_encode_value().unwrap();
 		assert_eq!(encoded.len(), 9 + 4);
 		assert_eq!(DiskAnnElementCode::kv_decode_value(&encoded, ()).unwrap(), code);
 	}
 
 	#[test]
+	fn a_binary_code_round_trips_and_a_ragged_one_is_refused() {
+		let code = DiskAnnElementCode::Binary(vec![0b1011, u64::MAX]);
+		let encoded = code.kv_encode_value().unwrap();
+		assert_eq!(encoded.len(), 1 + 16);
+		assert_eq!(encoded[0], 2);
+		assert_eq!(DiskAnnElementCode::kv_decode_value(&encoded, ()).unwrap(), code);
+		assert_eq!(code.heap_bytes(), 16);
+		assert!(DiskAnnElementCode::kv_decode_value(&encoded[..10], ()).is_err());
+	}
+
+	#[test]
 	fn a_zero_vector_codes_to_zero_and_an_unknown_encoding_is_refused() {
-		let code = DiskAnnElementCode::encode(&[0.0; 3]);
-		assert_eq!((code.scale, code.norm, code.code), (0.0, 0.0, vec![0; 3]));
-		assert!(DiskAnnElementCode::kv_decode_value(&[2, 0, 0, 0, 0, 0, 0, 0, 0], ()).is_err());
+		assert_eq!(DiskAnnElementCode::encode(&[0.0; 3]), zero(3));
+		assert!(DiskAnnElementCode::kv_decode_value(&[3, 0, 0, 0, 0, 0, 0, 0, 0], ()).is_err());
 		assert!(DiskAnnElementCode::kv_decode_value(&[1, 0], ()).is_err());
 	}
 
@@ -553,9 +628,7 @@ mod element_code_tests {
 	fn a_vector_whose_scale_underflows_codes_to_zero() {
 		let tiny = f32::from_bits(1);
 		assert_eq!(tiny / 127.0, 0.0, "the scale underflows");
-		let code = DiskAnnElementCode::encode(&[tiny, -f32::from_bits(2), 0.0]);
-		assert_eq!((code.scale, code.norm, code.code), (0.0, 0.0, vec![0; 3]));
-		let code = DiskAnnElementCode::encode(&[f32::INFINITY, 1.0]);
-		assert_eq!((code.scale, code.norm, code.code), (0.0, 0.0, vec![0; 2]));
+		assert_eq!(DiskAnnElementCode::encode(&[tiny, -f32::from_bits(2), 0.0]), zero(3));
+		assert_eq!(DiskAnnElementCode::encode(&[f32::INFINITY, 1.0]), zero(2));
 	}
 }

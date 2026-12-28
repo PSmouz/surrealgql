@@ -53,6 +53,7 @@ fn plan_read(schema: &Option<std::sync::Arc<crate::expr::logical::Schema>>) -> R
 	ReadClauses {
 		schema: schema.clone(),
 		with: None,
+		for_update: false,
 	}
 }
 
@@ -184,6 +185,7 @@ pub(crate) fn bitmap_shape(plan: &BitmapPlan) -> BitmapShape {
 			index: index_ref(index),
 			query: query.clone(),
 			operator: operator.clone(),
+			column: index.cols.first().cloned(),
 		},
 		BitmapPlan::Graph {
 			source,

@@ -317,7 +317,10 @@ pub(crate) enum AlterDefaultShape {
 pub(crate) enum IndexColumn {
 	/// A plain path, whose subscripts are operands the statement evaluates when it runs.
 	Path(Place),
-	/// Any other expression: a `StoredClause(IndexColumn)` region.
+	/// An expression key (`EXPRESSION (<expr>)`), stored as a `StoredClause(IndexColumn)` region
+	/// and evaluated against each record at write/backfill time.
+	Expression(RegionSlot),
+	/// Any other expression: a `StoredClause(IndexColumn)` region resolved at DDL time.
 	Stored(RegionSlot),
 }
 
@@ -544,6 +547,8 @@ pub(crate) enum DefineObject {
 		what: OperandSlot,
 		columns: Box<[IndexColumn]>,
 		index: IndexSpec,
+		/// Optional partial-index `WHERE` predicate held as a stored region.
+		where_cond: Option<RegionSlot>,
 		comment: OperandSlot,
 		concurrently: bool,
 	},
@@ -581,6 +586,7 @@ pub(crate) enum DefineObject {
 		name: OperandSlot,
 		batch: OperandSlot,
 		start: OperandSlot,
+		increment: OperandSlot,
 		timeout: OperandSlot,
 	},
 	/// A named type, whose whole definition but its id and comment is the op's template.
@@ -835,6 +841,7 @@ pub(crate) enum AlterObject {
 	},
 	Sequence {
 		name: OperandSlot,
+		increment: Option<OperandSlot>,
 		timeout: Option<OperandSlot>,
 	},
 	Field(Box<AlterField>),
@@ -1106,7 +1113,8 @@ pub(crate) struct BindExpandShape {
 }
 
 /// A quantified expansion off the node bound at `source`: every path the pattern admits, or the
-/// ones a shortest-path selector keeps.
+/// ones a shortest-path selector keeps. A search ranked by total cost holds its hop cost as a
+/// `Clause(Projection)` region, evaluated against a row binding `group_binding` to one hop's edge.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BindPathShape {
 	pub(crate) source: String,
@@ -1123,6 +1131,9 @@ pub(crate) struct BindPathShape {
 	pub(crate) mode: PathMode,
 	/// `None` enumerates every path.
 	pub(crate) selector: Option<ShortestSelector>,
+	/// The selector ranks paths by the total of the hop cost region (`CHEAPEST`) rather than by
+	/// hop count.
+	pub(crate) cost: bool,
 	/// The pattern was anchored on its far node, so the paths are reversed to read in the order
 	/// the pattern is written.
 	pub(crate) reversed: bool,
@@ -1285,6 +1296,9 @@ impl BindStepShape {
 			BindStepShape::Join(join) => {
 				join.residual.then(|| clause(ClauseRole::Where)).into_iter().collect()
 			}
+			BindStepShape::Path(path) => {
+				path.cost.then(|| clause(ClauseRole::Projection)).into_iter().collect()
+			}
 			BindStepShape::Update {
 				data,
 				..
@@ -1306,7 +1320,6 @@ impl BindStepShape {
 			| BindStepShape::Endpoint {
 				..
 			}
-			| BindStepShape::Path(_)
 			| BindStepShape::DistinctEdges {
 				..
 			}

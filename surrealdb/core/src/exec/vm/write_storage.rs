@@ -23,7 +23,7 @@ use surrealdb_datastore::values::graph::{AdjacencyValue, GraphFoldScope};
 use surrealdb_kvs::value::KVValue;
 use surrealdb_types::ToSql;
 
-use super::{State, internal};
+use super::{State, internal, sealed};
 use crate::catalog::providers::TableProvider;
 use crate::catalog::{IndexDefinition, LATEST_EDGE_VARIANT, Record, Relation, TableType};
 use crate::doc::{Error as DocError, encode_inline_section, inline_fields};
@@ -194,9 +194,14 @@ pub(in crate::exec::vm) enum IndexPlan {
 	/// The catalog has marked the index for removal; it is not maintained.
 	Removed,
 	/// A B-tree or `UNIQUE` index, whose entries the host writes from the
-	/// values host pipeline `columns` answers for an image.
+	/// values host pipeline `columns` answers for an image, or directly from
+	/// top-level object fields when `plain_fields` is present. For a partial
+	/// index (`WHERE`), `guard` decides whether each image participates in
+	/// the index.
 	Entries {
 		columns: u16,
+		plain_fields: Option<Box<[surrealdb_strand::Strand]>>,
+		guard: Option<u16>,
 	},
 	/// An index of a kind that keeps its own structure, moved through the
 	/// kind's implementation from the values host pipeline `columns` answers
@@ -389,7 +394,7 @@ pub(super) async fn step(
 		return Ok(next);
 	}
 	if let StorageInstr::References(instr) = instr {
-		return super::cascade::step(program, instr, next, state).await;
+		return sealed(|| super::cascade::step(program, instr, next, state)).await;
 	}
 	let write =
 		state.write.as_deref_mut().ok_or_else(|| internal("a write body with no write state"))?;
@@ -410,29 +415,8 @@ pub(super) async fn step(
 		| StorageInstr::IndexNative {
 			..
 		} => Err(internal("an index maintained without its images")),
-		StorageInstr::MarkDocIdPending => {
-			let rid = indexed_record(row)?;
-			let key = codec::key::encode_fields(
-				"DocPendingKey",
-				&[
-					("ns", KeyField::Int(ctx.db.namespace_id.0 as i64)),
-					("db", KeyField::Int(ctx.db.database_id.0 as i64)),
-					("tb", KeyField::Str(rid.table.as_str())),
-					("id", KeyField::Id(&rid.key)),
-				],
-			)
-			.map_err(ControlFlow::Err)?;
-			ctx.txn().set_key(&Encoded::<()>::new(key), &()).await.map_err(ControlFlow::Err)?;
-			Ok(next)
-		}
-		StorageInstr::ReleaseDocId => {
-			let rid = indexed_record(row)?;
-			TableDocIds::new(ctx.db.namespace_id, ctx.db.database_id, rid.table.clone())
-				.remove(&ctx.txn(), &rid.key)
-				.await
-				.map_err(ControlFlow::Err)?;
-			Ok(next)
-		}
+		StorageInstr::MarkDocIdPending => sealed(|| mark_doc_id_pending(row, &ctx, next)).await,
+		StorageInstr::ReleaseDocId => sealed(|| release_doc_id(row, &ctx, next)).await,
 		StorageInstr::JumpIf {
 			fact,
 			when,
@@ -548,199 +532,291 @@ pub(super) async fn step(
 			store(row, &ctx, *create, *cache).await?;
 			Ok(next)
 		}
-		StorageInstr::RequireEndpoints => {
-			let (l, r) = related(row)?;
-			let txn = ctx.txn();
-			for endpoint in [&l, &r] {
-				let exists = txn
-					.record_exists(
-						ctx.ns.namespace_id,
-						ctx.db.database_id,
-						&endpoint.table,
-						&endpoint.key,
-						ctx.exec().version_stamp(),
-					)
-					.await
-					.map_err(ControlFlow::Err)?;
-				if !exists {
-					return Err(ControlFlow::Err(anyhow::Error::new(DocError::IdNotFound {
-						rid: endpoint.to_sql(),
-					})));
-				}
-			}
-			Ok(next)
-		}
+		StorageInstr::RequireEndpoints => sealed(|| require_endpoints(row, &ctx, next)).await,
 		StorageInstr::RefuseLightweightEndpoints => {
-			let (l, r) = related(row)?;
-			for endpoint in [&l, &r] {
-				let def = crate::exec::vm::descriptor::table_at(ctx.exec(), &endpoint.table, None)
-					.await
-					.map_err(ControlFlow::Err)?;
-				if def.definition.as_ref().is_some_and(|def| table_is_lightweight(def)) {
-					return Err(ControlFlow::Err(anyhow::Error::new(ExecError::Thrown(format!(
-						"a LIGHTWEIGHT relation's edges cannot be graph endpoints: {}",
-						endpoint.to_sql()
-					)))));
-				}
-			}
-			Ok(next)
+			sealed(|| refuse_lightweight_endpoints(row, &ctx, next)).await
 		}
 		StorageInstr::DeleteLegacyPointers => {
-			let (l, r) = related(row)?;
-			let rid = record_id(row)?;
-			let txn = ctx.txn();
-			let (ltr, rtl) =
-				(graph_key(&ctx, &l, Dir::Out, &rid)?, graph_key(&ctx, &r, Dir::In, &rid)?);
-			futures::try_join!(txn.del(ltr.into()), txn.del(rtl.into()))
-				.map_err(ControlFlow::Err)?;
-			Ok(next)
+			sealed(|| delete_legacy_pointers(row, &ctx, next)).await
 		}
 		StorageInstr::WriteEdgeKeys {
 			lightweight,
-		} => {
-			let (l, r) = related(row)?;
-			let rid = record_id(row)?;
-			let live = if *lightweight {
-				AdjacencyValue::live()
-			} else {
-				inline_payload(row, &ctx)?
-			}
-			.kv_encode_value()
-			.map_err(ControlFlow::Err)?;
-			let txn = ctx.txn();
-			let ltr = pointer_key(&ctx, &l, Dir::Out, &rid, &r)?;
-			let rtl = pointer_key(&ctx, &r, Dir::In, &rid, &l)?;
-			if *lightweight {
-				// A lightweight edge is stored as these keys alone, so the
-				// edge they create is noted as `store` notes a record it
-				// creates: one relating an edge that exists creates nothing.
-				// Whether it exists is read only while its relation is
-				// watched.
-				let (ns, db) = (ctx.ns.namespace_id, ctx.db.database_id);
-				let noted = if txn.creations_watched(ns, db, &rid.table)
-					&& !txn
-						.record_exists(ns, db, &rid.table, &rid.key, None)
-						.await
-						.map_err(ControlFlow::Err)?
-				{
-					Some(record_key(ns, db, &rid)?)
-				} else {
-					None
-				};
-				futures::try_join!(txn.set(ltr.into(), live.clone()), txn.set(rtl.into(), live),)
-					.map_err(ControlFlow::Err)?;
-				if let Some(key) = noted {
-					txn.note_creation(ns, db, &rid.table, key);
-				}
-			} else {
-				let etl = graph_key(&ctx, &rid, Dir::In, &l)?;
-				let etr = graph_key(&ctx, &rid, Dir::Out, &r)?;
-				futures::try_join!(
-					txn.set(ltr.into(), live.clone()),
-					txn.set(etl.into(), Vec::new()),
-					txn.set(etr.into(), Vec::new()),
-					txn.set(rtl.into(), live),
-				)
-				.map_err(ControlFlow::Err)?;
-			}
-			Ok(next)
-		}
-		StorageInstr::CacheEdge => {
-			let (l, r) = related(row)?;
-			let rid = record_id(row)?;
-			let txn = ctx.txn();
-			let resolve = Some(ctx.exec().root().ctx.get_index_stores().adjacency_resolve());
-			for (vertex, dir, target) in [(&l, Dir::Out, &r), (&r, Dir::In, &l)] {
-				crate::idx::inline_cache::record_edge_write(
-					&txn,
-					ctx.ns.namespace_id,
-					ctx.db.database_id,
-					vertex,
-					dir,
-					&rid,
-					target,
-					resolve,
-				)
-				.await
-				.map_err(ControlFlow::Err)?;
-			}
-			Ok(next)
-		}
+		} => sealed(|| write_edge_keys(row, &ctx, *lightweight, next)).await,
+		StorageInstr::CacheEdge => sealed(|| cache_edge(row, &ctx, next)).await,
 		StorageInstr::PinEndpoints => {
 			let (l, r) = related(row)?;
 			row.current.put(&IN, Value::RecordId(l));
 			row.current.put(&OUT, Value::RecordId(r));
 			Ok(next)
 		}
-		StorageInstr::RequireUnmovedEndpoints => {
-			let (l, r) = stored_endpoints(row)?;
-			let in_moved = endpoint_moved(&row.current, &IN, &l);
-			let out_moved = endpoint_moved(&row.current, &OUT, &r);
-			let checked = ctx
-				.exec()
-				.should_check_perms(Action::View)
-				.map_err(|err| ControlFlow::Err(anyhow::Error::new(err)))?;
-			if let Some(error) = endpoint_override(checked, in_moved, out_moved) {
-				return Err(ControlFlow::Err(anyhow::Error::new(error)));
-			}
-			Ok(next)
-		}
-		StorageInstr::DeleteRecord => {
-			let rid = record_id(row)?;
-			let ns = ctx.ns.namespace_id;
-			let db = ctx.db.database_id;
-			let key = record_key(ns, db, &rid)?;
-			let txn = ctx.txn();
-			txn.del(key.into()).await.map_err(ControlFlow::Err)?;
-			txn.forget_record(ns, db, &rid.table, &rid.key);
-			crate::idx::inline_cache::purge_record_caches(&txn, ns, db, &rid)
-				.await
-				.map_err(ControlFlow::Err)?;
-			row.mutated = true;
-			Ok(next)
-		}
-		StorageInstr::PurgePointers => {
-			let (l, r) = stored_endpoints(row)?;
-			let variant = edge_variant(&row.initial_metadata).unwrap_or_default();
-			let rid = record_id(row)?;
-			purge_pointers(&ctx, &rid, &l, &r, variant).await?;
-			Ok(next)
-		}
+		StorageInstr::RequireUnmovedEndpoints => require_unmoved_endpoints(row, &ctx, next),
+		StorageInstr::DeleteRecord => sealed(|| delete_record(row, &ctx, next)).await,
+		StorageInstr::PurgePointers => sealed(|| purge_stored_pointers(row, &ctx, next)).await,
 		StorageInstr::References(_) => Err(internal("a cascade step taken without its program")),
 		StorageInstr::SyncReferences {
 			fields,
 			release,
-		} => {
-			let rid = record_id(row)?;
-			for field in fields.iter() {
-				let name = field.to_sql();
-				for (place, value) in row.current.walk(field) {
-					if *release {
-						// A place holding nothing links to nothing.
-						if value.is_none() || value.is_empty_array() {
-							continue;
-						}
-						sync_reference(&ctx, &rid, &name, &value, &Value::None).await?;
-					} else {
-						let previous = row.initial.pick(&place);
-						sync_reference(&ctx, &rid, &name, &previous, &value).await?;
-					}
-				}
-			}
-			Ok(next)
-		}
+		} => sealed(|| sync_references(row, &ctx, fields, *release, next)).await,
 		StorageInstr::RewriteInlinePointers => {
-			let (l, r) = stored_endpoints(row)?;
-			let rid = record_id(row)?;
-			let value = inline_payload(row, &ctx)?.kv_encode_value().map_err(ControlFlow::Err)?;
-			let txn = ctx.txn();
-			let ltr = pointer_key(&ctx, &l, Dir::Out, &rid, &r)?;
-			let rtl = pointer_key(&ctx, &r, Dir::In, &rid, &l)?;
-			futures::try_join!(txn.set(ltr.into(), value.clone()), txn.set(rtl.into(), value))
-				.map_err(ControlFlow::Err)?;
-			Ok(next)
+			sealed(|| rewrite_inline_pointers(row, &ctx, next)).await
 		}
 	}
+}
+
+/// Mark the record's document id pending, for the index stages that follow.
+async fn mark_doc_id_pending(row: &mut WriteRow, ctx: &WriteCtx, next: usize) -> FlowResult<usize> {
+	let rid = indexed_record(row)?;
+	let key = codec::key::encode_fields(
+		"DocPendingKey",
+		&[
+			("ns", KeyField::Int(ctx.db.namespace_id.0 as i64)),
+			("db", KeyField::Int(ctx.db.database_id.0 as i64)),
+			("tb", KeyField::Str(rid.table.as_str())),
+			("id", KeyField::Id(&rid.key)),
+		],
+	)
+	.map_err(ControlFlow::Err)?;
+	ctx.txn().set_key(&Encoded::<()>::new(key), &()).await.map_err(ControlFlow::Err)?;
+	Ok(next)
+}
+
+/// Release the record's document id.
+async fn release_doc_id(row: &mut WriteRow, ctx: &WriteCtx, next: usize) -> FlowResult<usize> {
+	let rid = indexed_record(row)?;
+	TableDocIds::new(ctx.db.namespace_id, ctx.db.database_id, rid.table.clone())
+		.remove(&ctx.txn(), &rid.key)
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(next)
+}
+
+/// Fail unless both endpoints of the relation in flight exist.
+async fn require_endpoints(row: &mut WriteRow, ctx: &WriteCtx, next: usize) -> FlowResult<usize> {
+	let (l, r) = related(row)?;
+	let txn = ctx.txn();
+	for endpoint in [&l, &r] {
+		let exists = txn
+			.record_exists(
+				ctx.ns.namespace_id,
+				ctx.db.database_id,
+				&endpoint.table,
+				&endpoint.key,
+				ctx.exec().version_stamp(),
+			)
+			.await
+			.map_err(ControlFlow::Err)?;
+		if !exists {
+			return Err(ControlFlow::Err(anyhow::Error::new(DocError::IdNotFound {
+				rid: endpoint.to_sql(),
+			})));
+		}
+	}
+	Ok(next)
+}
+
+/// Fail when either endpoint of the relation in flight is a lightweight relation's edge.
+async fn refuse_lightweight_endpoints(
+	row: &mut WriteRow,
+	ctx: &WriteCtx,
+	next: usize,
+) -> FlowResult<usize> {
+	let (l, r) = related(row)?;
+	for endpoint in [&l, &r] {
+		let def = crate::exec::vm::descriptor::table_at(ctx.exec(), &endpoint.table, None)
+			.await
+			.map_err(ControlFlow::Err)?;
+		if def.definition.as_ref().is_some_and(|def| table_is_lightweight(def)) {
+			return Err(ControlFlow::Err(anyhow::Error::new(ExecError::Thrown(format!(
+				"a LIGHTWEIGHT relation's edges cannot be graph endpoints: {}",
+				endpoint.to_sql()
+			)))));
+		}
+	}
+	Ok(next)
+}
+
+/// Delete the legacy graph pointers of the relation in flight.
+async fn delete_legacy_pointers(
+	row: &mut WriteRow,
+	ctx: &WriteCtx,
+	next: usize,
+) -> FlowResult<usize> {
+	let (l, r) = related(row)?;
+	let rid = record_id(row)?;
+	let txn = ctx.txn();
+	let (ltr, rtl) = (graph_key(ctx, &l, Dir::Out, &rid)?, graph_key(ctx, &r, Dir::In, &rid)?);
+	futures::try_join!(txn.del(ltr.into()), txn.del(rtl.into())).map_err(ControlFlow::Err)?;
+	Ok(next)
+}
+
+/// Write the graph keys of the relation in flight, as a lightweight edge's alone or with the edge's
+/// own keys.
+async fn write_edge_keys(
+	row: &mut WriteRow,
+	ctx: &WriteCtx,
+	lightweight: bool,
+	next: usize,
+) -> FlowResult<usize> {
+	let (l, r) = related(row)?;
+	let rid = record_id(row)?;
+	let live = if lightweight {
+		AdjacencyValue::live()
+	} else {
+		inline_payload(row, ctx)?
+	}
+	.kv_encode_value()
+	.map_err(ControlFlow::Err)?;
+	let txn = ctx.txn();
+	let ltr = pointer_key(ctx, &l, Dir::Out, &rid, &r)?;
+	let rtl = pointer_key(ctx, &r, Dir::In, &rid, &l)?;
+	if lightweight {
+		// A lightweight edge is stored as these keys alone, so the
+		// edge they create is noted as `store` notes a record it
+		// creates: one relating an edge that exists creates nothing.
+		// Whether it exists is read only while its relation is
+		// watched.
+		let (ns, db) = (ctx.ns.namespace_id, ctx.db.database_id);
+		let noted = if txn.creations_watched(ns, db, &rid.table)
+			&& !txn
+				.record_exists(ns, db, &rid.table, &rid.key, None)
+				.await
+				.map_err(ControlFlow::Err)?
+		{
+			Some(record_key(ns, db, &rid)?)
+		} else {
+			None
+		};
+		futures::try_join!(txn.set(ltr.into(), live.clone()), txn.set(rtl.into(), live),)
+			.map_err(ControlFlow::Err)?;
+		if let Some(key) = noted {
+			txn.note_creation(ns, db, &rid.table, key);
+		}
+	} else {
+		let etl = graph_key(ctx, &rid, Dir::In, &l)?;
+		let etr = graph_key(ctx, &rid, Dir::Out, &r)?;
+		futures::try_join!(
+			txn.set(ltr.into(), live.clone()),
+			txn.set(etl.into(), Vec::new()),
+			txn.set(etr.into(), Vec::new()),
+			txn.set(rtl.into(), live),
+		)
+		.map_err(ControlFlow::Err)?;
+	}
+	Ok(next)
+}
+
+/// Record the edge write of the relation in flight with each endpoint's inline cache.
+async fn cache_edge(row: &mut WriteRow, ctx: &WriteCtx, next: usize) -> FlowResult<usize> {
+	let (l, r) = related(row)?;
+	let rid = record_id(row)?;
+	let txn = ctx.txn();
+	let resolve = Some(ctx.exec().root().ctx.get_index_stores().adjacency_resolve());
+	for (vertex, dir, target) in [(&l, Dir::Out, &r), (&r, Dir::In, &l)] {
+		crate::idx::inline_cache::record_edge_write(
+			&txn,
+			ctx.ns.namespace_id,
+			ctx.db.database_id,
+			vertex,
+			dir,
+			&rid,
+			target,
+			resolve,
+		)
+		.await
+		.map_err(ControlFlow::Err)?;
+	}
+	Ok(next)
+}
+
+/// Fail an update that moved an endpoint of the relation in flight.
+#[inline(never)]
+fn require_unmoved_endpoints(row: &mut WriteRow, ctx: &WriteCtx, next: usize) -> FlowResult<usize> {
+	let (l, r) = stored_endpoints(row)?;
+	let in_moved = endpoint_moved(&row.current, &IN, &l);
+	let out_moved = endpoint_moved(&row.current, &OUT, &r);
+	let checked = ctx
+		.exec()
+		.should_check_perms(Action::View)
+		.map_err(|err| ControlFlow::Err(anyhow::Error::new(err)))?;
+	if let Some(error) = endpoint_override(checked, in_moved, out_moved) {
+		return Err(ControlFlow::Err(anyhow::Error::new(error)));
+	}
+	Ok(next)
+}
+
+/// Delete the record in flight and the caches that hold it.
+async fn delete_record(row: &mut WriteRow, ctx: &WriteCtx, next: usize) -> FlowResult<usize> {
+	let rid = record_id(row)?;
+	let ns = ctx.ns.namespace_id;
+	let db = ctx.db.database_id;
+	let key = record_key(ns, db, &rid)?;
+	let txn = ctx.txn();
+	acquire_sql_write_row_lock(ctx.exec(), &txn, &key).await?;
+	txn.del(key.into()).await.map_err(ControlFlow::Err)?;
+	txn.forget_record(ns, db, &rid.table, &rid.key);
+	crate::idx::inline_cache::purge_record_caches(&txn, ns, db, &rid)
+		.await
+		.map_err(ControlFlow::Err)?;
+	row.mutated = true;
+	Ok(next)
+}
+
+/// Purge the graph pointers the stored relation holds.
+async fn purge_stored_pointers(
+	row: &mut WriteRow,
+	ctx: &WriteCtx,
+	next: usize,
+) -> FlowResult<usize> {
+	let (l, r) = stored_endpoints(row)?;
+	let variant = edge_variant(&row.initial_metadata).unwrap_or_default();
+	let rid = record_id(row)?;
+	purge_pointers(ctx, &rid, &l, &r, variant).await?;
+	Ok(next)
+}
+
+/// Bring the reference keys of `fields` from the before-image's links to the post-image's, or
+/// release them.
+async fn sync_references(
+	row: &mut WriteRow,
+	ctx: &WriteCtx,
+	fields: &[crate::expr::Idiom],
+	release: bool,
+	next: usize,
+) -> FlowResult<usize> {
+	let rid = record_id(row)?;
+	for field in fields.iter() {
+		let name = field.to_sql();
+		for (place, value) in row.current.walk(field) {
+			if release {
+				// A place holding nothing links to nothing.
+				if value.is_none() || value.is_empty_array() {
+					continue;
+				}
+				sync_reference(ctx, &rid, &name, &value, &Value::None).await?;
+			} else {
+				let previous = row.initial.pick(&place);
+				sync_reference(ctx, &rid, &name, &previous, &value).await?;
+			}
+		}
+	}
+	Ok(next)
+}
+
+/// Rewrite the inline pointers of the stored relation with its current payload.
+async fn rewrite_inline_pointers(
+	row: &mut WriteRow,
+	ctx: &WriteCtx,
+	next: usize,
+) -> FlowResult<usize> {
+	let (l, r) = stored_endpoints(row)?;
+	let rid = record_id(row)?;
+	let value = inline_payload(row, ctx)?.kv_encode_value().map_err(ControlFlow::Err)?;
+	let txn = ctx.txn();
+	let ltr = pointer_key(ctx, &l, Dir::Out, &rid, &r)?;
+	let rtl = pointer_key(ctx, &r, Dir::In, &rid, &l)?;
+	futures::try_join!(txn.set(ltr.into(), value.clone()), txn.set(rtl.into(), value))
+		.map_err(ControlFlow::Err)?;
+	Ok(next)
 }
 
 /// The record the index stages maintain entries for, which every order naming
@@ -808,10 +884,12 @@ async fn index_step(
 	else {
 		return Err(internal("an index maintained without a lowered plan"));
 	};
-	let (columns, guard, native) = match plan {
+	let (columns, plain_fields, guard, native) = match plan {
 		IndexPlan::Entries {
 			columns,
-		} => (*columns, None, false),
+			plain_fields,
+			guard,
+		} => (*columns, plain_fields.as_deref(), *guard, false),
 		IndexPlan::Native {
 			kind,
 			columns,
@@ -820,7 +898,7 @@ async fn index_step(
 			if NativeIndexKind::of(&ix.index) != Some(*kind) {
 				return Err(internal("a native index of a kind other than the one lowered"));
 			}
-			(*columns, *guard, true)
+			(*columns, None, *guard, true)
 		}
 		IndexPlan::Removed => return Err(internal("an index marked for removal maintained")),
 	};
@@ -830,46 +908,81 @@ async fn index_step(
 		state.write.as_deref_mut().ok_or_else(|| internal("a write body with no write state"))?;
 	let (row, ctx) = write.in_flight()?;
 	let rid = indexed_record(row)?.clone();
-	let initial = row.initial.clone();
-	let current = row.current.clone();
-	let exec = ctx.exec();
 	let mut values = [None, None];
-	for (image, values) in [&initial, &current].into_iter().zip(values.iter_mut()) {
-		if !image.is_nullish() {
-			let res = super::run_image(program, columns, image.clone(), None, state, exec).await?;
-			let Value::Array(vals) = res else {
-				return Err(internal("an index's columns that answered no list"));
-			};
-			*values = Some(vals.0);
+	let mut used_fast = false;
+	if let Some(fields) = plain_fields
+		&& guard.is_none()
+		&& (row.initial.is_nullish() || matches!(row.initial, Value::Object(_)))
+		&& (row.current.is_nullish() || matches!(row.current, Value::Object(_)))
+	{
+		for (image, slot) in [&row.initial, &row.current].into_iter().zip(values.iter_mut()) {
+			if let Value::Object(map) = image {
+				let mut cols = Vec::with_capacity(fields.len());
+				for field in fields {
+					cols.push(map.get(field.as_str()).cloned().unwrap_or(Value::None));
+				}
+				*slot = Some(cols);
+			}
+		}
+		used_fast = true;
+	}
+	let mut matches = None;
+	if !used_fast {
+		let initial = row.initial.clone();
+		let current = row.current.clone();
+		let exec = ctx.exec();
+		if let Some(guard) = guard {
+			let mut answers = [false, false];
+			for (image, answer) in [&initial, &current].into_iter().zip(answers.iter_mut()) {
+				// For a partial B-tree index, a nullish image represents the
+				// record's absence (before INSERT or after DELETE) and never
+				// participates in the index, even if the predicate checks
+				// `field IS NULL` or `field IS NONE`.
+				if !native && image.is_nullish() {
+					*answer = false;
+					continue;
+				}
+				// The image names itself: a self-dereference in the guard answers
+				// from the image under test, and an image with no id binds nothing.
+				let computing = if let Value::Object(object) = image {
+					if let Some(Value::RecordId(rid)) = object.get("id") {
+						Some(Arc::new(crate::exec::eval_context::ComputingRecord {
+							rid: rid.clone(),
+							stored: Some(image.clone()),
+						}))
+					} else {
+						None
+					}
+				} else {
+					None
+				};
+				let outer = std::mem::replace(&mut state.computing, computing);
+				let verdict =
+					super::run_image(program, guard, image.clone(), None, state, exec).await;
+				state.computing = outer;
+				*answer = verdict?.is_truthy();
+			}
+			matches = Some((answers[0], answers[1]));
+		}
+		let include = match (native, matches) {
+			(false, Some((old_ok, new_ok))) => [old_ok, new_ok],
+			_ => [true, true],
+		};
+		for ((image, slot), included) in
+			[&initial, &current].into_iter().zip(values.iter_mut()).zip(include)
+		{
+			if !image.is_nullish() && included {
+				let res =
+					super::run_image(program, columns, image.clone(), None, state, exec).await?;
+				let Value::Array(vals) = res else {
+					return Err(internal("an index's columns that answered no list"));
+				};
+				*slot = Some(vals.0);
+			}
 		}
 	}
 	let [o, n] = values;
-	let mut matches = None;
-	if let Some(guard) = guard {
-		let mut answers = [false, false];
-		for (image, answer) in [&initial, &current].into_iter().zip(answers.iter_mut()) {
-			// The image names itself: a self-dereference in the guard answers
-			// from the image under test, and an image with no id binds nothing.
-			let computing = if let Value::Object(object) = image {
-				if let Some(Value::RecordId(rid)) = object.get("id") {
-					Some(Arc::new(crate::exec::eval_context::ComputingRecord {
-						rid: rid.clone(),
-						stored: Some(image.clone()),
-					}))
-				} else {
-					None
-				}
-			} else {
-				None
-			};
-			let outer = std::mem::replace(&mut state.computing, computing);
-			let verdict = super::run_image(program, guard, image.clone(), None, state, exec).await;
-			state.computing = outer;
-			*answer = verdict?.is_truthy();
-		}
-		matches = Some((answers[0], answers[1]));
-	}
-	let guard_changed = matches!(matches, Some((o, n)) if o != n);
+	let guard_changed = native && matches!(matches, Some((o, n)) if o != n);
 	if o == n && !guard_changed {
 		return Ok(());
 	}
@@ -1066,15 +1179,20 @@ async fn record_shapes(ctx: &WriteCtx, ix: &IndexDefinition, n: &[Value]) -> Flo
 	if known.is_some_and(|known| known.records_all(recorded_shapes(n, ix))) {
 		return Ok(());
 	}
-	// The context's shapes were read before this statement. The transaction's
-	// shapes are the current set, and answer every write after the first of a
-	// shape without a write of their own.
+	// The context's shapes were read before this statement. Check the per-statement
+	// epoch-gated cache before hitting storage so multi-row bulk inserts pay at most
+	// one KVS read/write per newly observed shape per index.
 	let txn = ctx.txn();
+	let epoch = (txn.layout_epoch(), txn.shape_epoch());
+	if ctx.cached_shapes_record_all(ix.index_id, epoch, recorded_shapes(n, ix)) {
+		return Ok(());
+	}
 	let current = txn
 		.index_shapes(ctx.db.namespace_id, ctx.db.database_id, &ix.table_name, ix.index_id)
 		.await
 		.map_err(ControlFlow::Err)?;
 	if current.records_all(recorded_shapes(n, ix)) {
+		ctx.cache_recorded_shapes(ix.index_id, epoch, (*current).clone());
 		return Ok(());
 	}
 	let shapes: Vec<_> = recorded_shapes(n, ix).collect();
@@ -1087,7 +1205,11 @@ async fn record_shapes(ctx: &WriteCtx, ix: &IndexDefinition, n: &[Value]) -> Flo
 		surrealdb_datastore::index_shapes::ShapeRecorder::Write,
 	)
 	.await
-	.map_err(ControlFlow::Err)
+	.map_err(ControlFlow::Err)?;
+	let updated =
+		current.with_recorded(&shapes, surrealdb_datastore::index_shapes::ShapeRecorder::Write);
+	ctx.cache_recorded_shapes(ix.index_id, epoch, updated);
+	Ok(())
 }
 
 /// Whether `e` is a conditional write refused because the key did not hold
@@ -1462,7 +1584,32 @@ pub(in crate::exec::vm) fn encode_ahead(row: &mut WriteRow, ctx: &WriteCtx) {
 	});
 }
 
-/// Write the record in flight at its key, as [`StorageInstr::Store`] states.
+/// Wait for any conflicting pessimistic row lock (`FOR UPDATE` / `FOR SHARE`) held by another
+/// transaction on `key` before applying a SQL write (`UPDATE` / `DELETE`), honoring the active
+/// lock wait timeout and the statement's cancellation and deadline
+/// ([`crate::exec::ExecutionContext::row_lock_wait`]).
+///
+/// The write's post-image and its index changes were computed from the record as the statement's
+/// snapshot holds it, so the snapshot is not refreshed after a wait: under `READ COMMITTED` the
+/// key's base value is then recorded from that same snapshot, so a change to the record that the
+/// lock holder committed in the meantime fails this transaction's commit as a write conflict,
+/// instead of being overwritten by an image computed from the record it replaced.
+async fn acquire_sql_write_row_lock(
+	exec: &crate::exec::ExecutionContext,
+	txn: &crate::kvs::Transaction,
+	key: &[u8],
+) -> FlowResult<()> {
+	let Some(opt) = exec.options() else {
+		return Ok(());
+	};
+	if !opt.defer_sql_index_builds {
+		return Ok(());
+	}
+	let timeout = opt.row_lock.as_deref().and_then(|s| s.write_timeout);
+	exec.row_lock_wait(txn.wait_if_row_locked(key, timeout)).await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
 async fn store(
 	row: &mut WriteRow,
 	ctx: &crate::exec::operators::write::ctx::WriteCtx,
@@ -1478,6 +1625,7 @@ async fn store(
 	let db = ctx.db.database_id;
 	let key = record_key(ns, db, &rid)?;
 	let txn = ctx.txn();
+	acquire_sql_write_row_lock(ctx.exec(), &txn, &key).await?;
 	let resolved = record_format(ctx, &txn, &rid).await?;
 	// The generation the encoded bytes carry, which the transaction's cache holds the row under.
 	let generation = crate::catalog::written_generation(resolved.format(), row.metadata.as_ref());

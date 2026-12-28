@@ -1,4 +1,4 @@
-use surrealdb_types::{SurrealValue, Value};
+use surrealdb_types::{SurrealValue, Value, object};
 
 ////////////////////////////////////////////////////
 ////////////////// Enum untagged ///////////////////
@@ -172,4 +172,83 @@ fn test_enum_untagged_uppercase_bar() {
 	// is_value
 	assert!(EnumUntaggedUppercase::is_value(&value));
 	assert!(value.is::<EnumUntaggedUppercase>());
+}
+
+////////////////////////////////////////////////////
+///// Enum untagged struct per-field defaults //////
+////////////////////////////////////////////////////
+
+fn default_tag_code() -> i64 {
+	42
+}
+
+#[derive(SurrealValue, Debug, PartialEq)]
+#[surreal(crate = "surrealdb_types")]
+#[surreal(untagged)]
+enum EnumUntaggedWithFieldDefaults {
+	Specific {
+		#[surreal(default)]
+		x: Option<String>,
+		#[surreal(default = "default_tag_code")]
+		code: i64,
+		y: i64,
+	},
+	Fallback {
+		y: i64,
+	},
+}
+
+#[test]
+fn test_enum_untagged_per_field_default_missing_keys() {
+	let value = Value::Object(object! { y: 1 });
+	assert!(EnumUntaggedWithFieldDefaults::is_value(&value));
+	assert!(value.is::<EnumUntaggedWithFieldDefaults>());
+
+	let decoded = EnumUntaggedWithFieldDefaults::from_value(value).unwrap();
+	assert_eq!(
+		decoded,
+		EnumUntaggedWithFieldDefaults::Specific {
+			x: None,
+			code: 42,
+			y: 1,
+		}
+	);
+}
+
+#[test]
+fn test_enum_untagged_per_field_default_present_keys() {
+	let value = Value::Object(object! {
+		x: "hello".to_string(),
+		code: 99,
+		y: 2,
+	});
+	assert!(EnumUntaggedWithFieldDefaults::is_value(&value));
+
+	let decoded = EnumUntaggedWithFieldDefaults::from_value(value).unwrap();
+	assert_eq!(
+		decoded,
+		EnumUntaggedWithFieldDefaults::Specific {
+			x: Some("hello".to_string()),
+			code: 99,
+			y: 2,
+		}
+	);
+}
+
+#[test]
+fn test_enum_untagged_per_field_default_wrong_type_falls_through() {
+	// `code` has wrong type for `Specific`, so `Specific` does not match and `Fallback` matches
+	let value = Value::Object(object! {
+		code: "not_an_int".to_string(),
+		y: 3,
+	});
+	assert!(EnumUntaggedWithFieldDefaults::is_value(&value));
+
+	let decoded = EnumUntaggedWithFieldDefaults::from_value(value).unwrap();
+	assert_eq!(
+		decoded,
+		EnumUntaggedWithFieldDefaults::Fallback {
+			y: 3,
+		}
+	);
 }

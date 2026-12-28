@@ -89,6 +89,16 @@ impl Analyzer {
 		}))
 	}
 
+	/// Validates the filter parameters declared by `az`.
+	///
+	/// Called by `DEFINE ANALYZER` and `ALTER ANALYZER` before storing the
+	/// definition so invalid `NGRAM` or `EDGENGRAM` bounds (`min == 0`,
+	/// `min > max`, or `min > MAX_NGRAM_SIZE`) are rejected up front rather
+	/// than silently dropping tokens at indexing or query time.
+	pub fn validate_filters(az: &catalog::AnalyzerDefinition) -> Result<()> {
+		Filter::validate(&az.filters)
+	}
+
 	pub(in crate::ft) async fn analyze_content(
 		&self,
 		az_fn: &dyn AnalyzerFunction,
@@ -259,7 +269,7 @@ mod tests {
 	/// carried across unchanged. `name` is not one of them — nothing on the
 	/// tokenizing path reads it — so it is fixed to the name every clause here
 	/// uses.
-	fn analyzer_definition(def: &str) -> AnalyzerDefinition {
+	pub(super) fn analyzer_definition(def: &str) -> AnalyzerDefinition {
 		let Expr::Define(d) = syn::expr(&format!("DEFINE {def}")).unwrap() else {
 			panic!()
 		};

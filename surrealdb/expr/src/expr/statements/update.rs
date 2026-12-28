@@ -4,8 +4,10 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 use crate::expr::{Cond, CoverStmts, Data, Explain, Expr, Literal, Output, With};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct UpdateStatement {
 	pub only: bool,
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
 	pub what: Vec<Expr>,
 	pub with: Option<With>,
 	pub data: Option<Data>,

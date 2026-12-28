@@ -256,7 +256,11 @@ pub(crate) fn cannot_beat(
 ) -> bool {
 	// Same comparison the sort heap uses (collate/numeric keys are
 	// ineligible for pushdown, so plain Value ordering applies).
-	let ord = compare_values(candidate, threshold, false, false);
+	cannot_beat_by(compare_values(candidate, threshold, false, false), direction, single_key)
+}
+
+/// [`cannot_beat`] of a candidate that compares with the threshold as `ord` in plain value order.
+pub(crate) fn cannot_beat_by(ord: Ordering, direction: SortDirection, single_key: bool) -> bool {
 	let ord = match direction {
 		SortDirection::Asc => ord,
 		SortDirection::Desc => ord.reverse(),

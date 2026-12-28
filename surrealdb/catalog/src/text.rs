@@ -569,6 +569,7 @@ impl Hash for LogicalBody {
 pub struct LogicalBlockBody {
 	text: LogicalBlockText,
 	compiled: OnceLock<Result<LogicalOp, String>>,
+	facts: OnceLock<crate::expr::function_facts::BlockFacts>,
 }
 
 impl LogicalBlockBody {
@@ -577,6 +578,7 @@ impl LogicalBlockBody {
 		Self {
 			text: text.to_logical(),
 			compiled: OnceLock::new(),
+			facts: OnceLock::new(),
 		}
 	}
 
@@ -601,6 +603,12 @@ impl LogicalBlockBody {
 			.as_ref()
 			.map_err(|message| anyhow::anyhow!("{message}"))
 	}
+
+	/// Cached [`BlockFacts`](crate::expr::function_facts::BlockFacts) for `block`,
+	/// computed at most once for the life of this definition body.
+	pub fn block_facts(&self, block: &Block) -> &crate::expr::function_facts::BlockFacts {
+		self.facts.get_or_init(|| block.block_facts())
+	}
 }
 
 impl Clone for LogicalBlockBody {
@@ -609,6 +617,7 @@ impl Clone for LogicalBlockBody {
 		Self {
 			text: self.text.clone(),
 			compiled: OnceLock::new(),
+			facts: OnceLock::new(),
 		}
 	}
 }

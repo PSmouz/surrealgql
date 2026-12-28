@@ -7,6 +7,7 @@ use super::AlterKind;
 use crate::expr::{Base, CoverStmts, Expr, Literal};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterAccessStatement {
 	pub name: Expr,
 	pub base: Base,

@@ -64,6 +64,14 @@ pub enum QuerySource<'src> {
 	/// surface syntax behind a plan, so nothing converts it, and each runs on
 	/// the engine or fails.
 	Plan(Vec<LogicalOp>),
+	/// Already-parsed PostgreSQL statements, skipping lexing and parsing on
+	/// repeated executions of prepared statements.
+	#[cfg(feature = "postgres")]
+	PgSqlAst(Arc<[surrealdb_pgsql::ast::stmt::Statement]>),
+	/// Already-parsed MySQL statements, skipping lexing and parsing on repeated
+	/// executions of prepared statements.
+	#[cfg(feature = "mysql")]
+	MySqlAst(Arc<[surrealdb_mysql::ast::stmt::Statement]>),
 }
 
 impl<'src> QuerySource<'src> {
@@ -91,12 +99,24 @@ impl<'src> QuerySource<'src> {
 		}
 	}
 
+	/// Already-parsed PostgreSQL statements.
+	#[cfg(feature = "postgres")]
+	pub fn pgsql_ast(stmts: Arc<[surrealdb_pgsql::ast::stmt::Statement]>) -> Self {
+		QuerySource::PgSqlAst(stmts)
+	}
+
 	/// MySQL SQL text.
 	pub fn mysql(text: &'src str) -> Self {
 		QuerySource::Text {
 			text,
 			dialect: Dialect::MySql,
 		}
+	}
+
+	/// Already-parsed MySQL statements.
+	#[cfg(feature = "mysql")]
+	pub fn mysql_ast(stmts: Arc<[surrealdb_mysql::ast::stmt::Statement]>) -> Self {
+		QuerySource::MySqlAst(stmts)
 	}
 
 	/// Text in `dialect`, for a caller that reads the dialect from its client
@@ -230,6 +250,19 @@ pub struct QueryRequest<'a> {
 	/// Whether the consumer gathers the whole answer before any of it reaches
 	/// a client, as a buffered answer does. Visible to the datastore only.
 	pub(super) collected: bool,
+	/// Whether an [`Ast`](QuerySource::Ast) may call the builtin paths only the SQL front ends
+	/// emit ([`builtin_paths::is_internal`](crate::expr::builtin_paths::is_internal)). Set only
+	/// for an AST read from an import, whose parser admits them; a syntax tree built any other
+	/// way is refused if it calls one. Visible to the datastore only.
+	pub(super) internal_paths: bool,
+	/// The type OIDs a client declared for the parameters of the PostgreSQL statement it
+	/// prepared, by position, when this request runs that statement. Visible to the datastore
+	/// only; see [`Self::with_parameter_types`].
+	pub(super) parameter_types: Option<Vec<i32>>,
+	/// Effective PostgreSQL OIDs used to decode bound parameter values on the wire, combining
+	/// client-declared and server-inferred OIDs. Visible to the datastore only; see
+	/// [`Self::with_bound_parameter_types`].
+	pub(super) bound_parameter_types: Option<Vec<i32>>,
 }
 
 impl<'a> QueryRequest<'a> {
@@ -247,6 +280,9 @@ impl<'a> QueryRequest<'a> {
 			read_only: None,
 			held_transactions: false,
 			collected: false,
+			internal_paths: false,
+			parameter_types: None,
+			bound_parameter_types: None,
 		}
 	}
 
@@ -307,6 +343,23 @@ impl<'a> QueryRequest<'a> {
 	#[doc(hidden)]
 	pub fn with_held_transactions(mut self) -> Self {
 		self.held_transactions = true;
+		self
+	}
+
+	/// Run PostgreSQL text as the statement a client prepared with parameters of the declared
+	/// types `oids`, by position: an OID of zero leaves the type to the server, and a parameter
+	/// past the end is left to it too. A parameter is then read as the type declared where the
+	/// statement resolves an operator or a function by the type of its operands, as the
+	/// statement was when it was analysed to answer the client's `Describe`. Text of another
+	/// dialect ignores it.
+	pub fn with_parameter_types(mut self, oids: Vec<i32>) -> Self {
+		self.parameter_types = Some(oids);
+		self
+	}
+
+	/// Record the effective PostgreSQL OIDs used when decoding bound parameter values on the wire.
+	pub fn with_bound_parameter_types(mut self, oids: Vec<i32>) -> Self {
+		self.bound_parameter_types = Some(oids);
 		self
 	}
 

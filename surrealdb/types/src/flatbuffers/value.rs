@@ -129,7 +129,7 @@ impl FromFlatbuffers for Value {
 
 	#[inline]
 	fn from_fb(input: Self::Input<'_>) -> anyhow::Result<Self> {
-		match input.value_type() {
+		crate::regex_engine::with_decode_budget(|| match input.value_type() {
 			// `NONE` is the union's implicit-unset sentinel; `None` (tag 21)
 			// is the explicit variant a newer peer may send instead. Both
 			// read as `Value::None`; only encoding chooses between them.
@@ -242,7 +242,7 @@ impl FromFlatbuffers for Value {
 				"Unsupported value type for Flatbuffers deserialization: {:?}",
 				input.value_type()
 			)),
-		}
+		})
 	}
 }
 

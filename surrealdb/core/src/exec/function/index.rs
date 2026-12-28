@@ -227,9 +227,30 @@ pub struct MatchContext {
 	/// ([`QueryTerms::block_bounds`]), `None` where they bound nothing. Built
 	/// with the scorer, once, by a scan rejecting hits by the clause's score.
 	bounds: std::sync::OnceLock<Option<BlockBounds>>,
+	/// The `k`-th best score of a lone term's hits, with the `k` a sort above its scan keeps
+	/// where every hit reaches it ([`Self::take_scored_within_bounds`]). Scans sharing the
+	/// context may keep different counts, so the score is held with the count it is for.
+	floor: std::sync::Mutex<Option<(usize, Option<f32>)>>,
 	/// The documents carrying any of the terms ([`Self::carriers`]), built once,
 	/// by the first branch of an index union to pass hits over by them.
-	carriers: std::sync::OnceLock<roaring::RoaringTreemap>,
+	carriers: std::sync::OnceLock<std::sync::Arc<roaring::RoaringTreemap>>,
+	/// Whether the terms hold uncompacted state for a document carrying them that does not match
+	/// them ([`Self::holds_unlisted`]), found once.
+	unlisted: std::sync::OnceLock<bool>,
+	/// The documents matching the terms under an operator ([`Self::matching`]),
+	/// built once for the operator first asked for.
+	matching: std::sync::OnceLock<(
+		crate::expr::operator::BooleanOperator,
+		std::sync::Arc<roaring::RoaringTreemap>,
+	)>,
+	/// The doc ids, in the table's shared record ↔ doc-ID mapping, of the records a scan of the
+	/// run resolved ([`DocIdHints`](crate::exec::vm::DocIdHints)), handed over by the first call
+	/// that runs over a row of such a scan ([`Self::adopt_hints`]). [`Self::doc_id`] takes a
+	/// row's doc id from them where the context's index reads that mapping.
+	hints: std::sync::OnceLock<Arc<crate::exec::vm::DocIdHints>>,
+	/// The inverse document frequency of each of the terms' scored terms under the scorer
+	/// ([`Scorer::idfs`]), worked out once for every row the context scores.
+	idfs: std::sync::OnceLock<Vec<f64>>,
 	/// The doc ids, and the scores where the scan scored them, of the hits the
 	/// scan answering the clause listed last, so a call on a row the scan
 	/// produced finds its document without reading the record's id mapping
@@ -256,6 +277,12 @@ pub struct MatchContext {
 	/// read afresh for it would, and scores rows the statement wrote earlier
 	/// against the corpus those writes left.
 	read_only: bool,
+	/// Whether a call of the run may score the clause, so its terms are read
+	/// with their postings. Where none does, they are read as their documents
+	/// alone ([`FullTextIndex::extract_membership_terms`]), which the node's
+	/// cache holds for a term whose postings it cannot; a document is then
+	/// scored, if at all, from what it stores.
+	scores: bool,
 }
 
 /// What a full-text scan resolved for one record it listed: its doc id, and
@@ -310,6 +337,25 @@ pub struct FullTextResources {
 	pub index_id: crate::catalog::IndexId,
 }
 
+/// Whether a bound on a clause's score may beat `threshold`, the first key of the worst row a
+/// sort ordering by the score in descending order keeps. A score's threshold is a float, compared
+/// as the sort compares it: a bound below it cannot beat it, nor can one equal to it where the
+/// order has a single key. Any other threshold is compared as a value.
+fn bound_beats(threshold: &crate::val::Value, single_key: bool, bound: f32) -> bool {
+	if let crate::val::Value::Number(crate::val::Number::Float(threshold)) = threshold {
+		let bound = f64::from(bound);
+		bound > *threshold || (bound == *threshold && !single_key)
+	} else {
+		let bound = crate::val::Value::Number(crate::val::Number::Float(f64::from(bound)));
+		!crate::exec::topk_pushdown::cannot_beat(
+			threshold,
+			&bound,
+			crate::exec::operators::SortDirection::Desc,
+			single_key,
+		)
+	}
+}
+
 impl MatchContext {
 	/// Create a new MatchContext from resolved MATCHES clause info. It keeps
 	/// no score, since nothing says the statement it serves is read-only.
@@ -337,10 +383,29 @@ impl MatchContext {
 			ft_cache: tokio::sync::OnceCell::new(),
 			scorer: tokio::sync::OnceCell::new(),
 			bounds: std::sync::OnceLock::new(),
+			floor: std::sync::Mutex::new(None),
 			carriers: std::sync::OnceLock::new(),
+			unlisted: std::sync::OnceLock::new(),
+			matching: std::sync::OnceLock::new(),
+			hints: std::sync::OnceLock::new(),
+			idfs: std::sync::OnceLock::new(),
 			recent: parking_lot::Mutex::new(RecentDocIds::default()),
 			read_only,
+			scores: true,
 		}
+	}
+
+	/// This context, with its terms read with their postings only where
+	/// `scores` ([`Self::reads_postings`]).
+	pub fn scoring(mut self, scores: bool) -> Self {
+		self.scores = scores;
+		self
+	}
+
+	/// Whether the context's terms are read with their postings, for a run in
+	/// which a call may score the clause.
+	pub fn reads_postings(&self) -> bool {
+		self.scores
 	}
 
 	/// The full-text index the clause is answered from, with the column of it
@@ -476,7 +541,10 @@ impl MatchContext {
 		// The terms are read through the node's cache, keyed by the table's
 		// catalog version, which the run reads as it reads the version a
 		// compiled unit is kept under.
-		if self.read_only {
+		if self.read_only && !self.scores {
+			crate::exec::compiles::seam(fti.extract_membership_terms(frozen, &az_fn, query, false))
+				.await
+		} else if self.read_only {
 			crate::exec::compiles::seam(fti.extract_querying_terms(frozen, &az_fn, query)).await
 		} else {
 			crate::exec::compiles::seam(fti.extract_judging_terms(frozen, &az_fn, query)).await
@@ -573,6 +641,24 @@ impl MatchContext {
 		Ok(Some(scorer.score_batch(&ft.index, &exec_ctx.txn(), &ft.terms, doc_ids).await?))
 	}
 
+	/// [`Self::scores`] of doc ids the scan of index `index_id` listed from this context's own
+	/// terms ([`FullTextHits`](crate::exec::vm::fulltext::FullTextHits) built from them), every one
+	/// of which carries a word of the query ([`Scorer::score_hits`]).
+	pub async fn scores_of_hits(
+		&self,
+		exec_ctx: &crate::exec::ExecutionContext,
+		index_id: crate::catalog::IndexId,
+		doc_ids: &[crate::idx::docids::DocId],
+	) -> Result<Option<Vec<f32>>> {
+		let Some(ft) = self.answering(index_id) else {
+			return Ok(None);
+		};
+		let Some(scorer) = self.scorer_in(exec_ctx, ft).await? else {
+			return Ok(None);
+		};
+		Ok(Some(scorer.score_hits(&ft.index, &exec_ctx.txn(), &ft.terms, doc_ids).await?))
+	}
+
 	/// Upper bounds on the clause's score for each of `doc_ids`, in order, for
 	/// a scan of index `index_id`, from its terms' posting blocks: zero for a
 	/// document carrying none of the terms, which scores zero, and `None` for one
@@ -590,6 +676,29 @@ impl MatchContext {
 		index_id: crate::catalog::IndexId,
 		doc_ids: &[crate::idx::docids::DocId],
 	) -> Result<Option<Vec<Option<f32>>>> {
+		self.bounds_of(exec_ctx, index_id, doc_ids, false).await
+	}
+
+	/// [`Self::score_bounds`] of doc ids every one of which carries a term of the clause, as the
+	/// members of an intersection holding the clause's posting bitmap do: none is asked first.
+	pub async fn score_bounds_of_hits(
+		&self,
+		exec_ctx: &crate::exec::ExecutionContext,
+		index_id: crate::catalog::IndexId,
+		doc_ids: &[crate::idx::docids::DocId],
+	) -> Result<Option<Vec<Option<f32>>>> {
+		self.bounds_of(exec_ctx, index_id, doc_ids, true).await
+	}
+
+	/// [`Self::score_bounds`], where `hits` says every one of `doc_ids` carries a term of the
+	/// clause.
+	async fn bounds_of(
+		&self,
+		exec_ctx: &crate::exec::ExecutionContext,
+		index_id: crate::catalog::IndexId,
+		doc_ids: &[crate::idx::docids::DocId],
+		hits: bool,
+	) -> Result<Option<Vec<Option<f32>>>> {
 		let Some(ft) = self.answering(index_id) else {
 			return Ok(None);
 		};
@@ -599,16 +708,19 @@ impl MatchContext {
 		let Some(bounds) = self.bounds.get_or_init(|| ft.terms.block_bounds(scorer)) else {
 			return Ok(None);
 		};
+		// The doc ids of a batch ascend, so each bound is found from the range of the one before
+		// it.
+		let mut cursor = 0;
 		Ok(Some(
 			doc_ids
 				.iter()
 				.map(|doc_id| {
-					if !ft.terms.carries_any(*doc_id) {
+					if !hits && !ft.terms.carries_any(*doc_id) {
 						Some(0.0)
 					} else if ft.terms.is_uncompacted(*doc_id) {
 						None
 					} else {
-						bounds.bound(*doc_id)
+						bounds.bound_at(&mut cursor, *doc_id)
 					}
 				})
 				.collect(),
@@ -637,6 +749,26 @@ impl MatchContext {
 		Ok(Some(bounds.ceiling().unwrap_or(0.0)))
 	}
 
+	/// The lowest bound of any range of the clause's posting blocks, for a scan of index
+	/// `index_id` ([`BlockBounds::floor`]): no range's bound falls below it. `None` where the
+	/// context bounds no score, as for [`Self::score_bounds`], or no range is bounded.
+	pub async fn score_floor(
+		&self,
+		exec_ctx: &crate::exec::ExecutionContext,
+		index_id: crate::catalog::IndexId,
+	) -> Result<Option<f32>> {
+		let Some(ft) = self.answering(index_id) else {
+			return Ok(None);
+		};
+		let Some(scorer) = self.scorer_in(exec_ctx, ft).await? else {
+			return Ok(None);
+		};
+		let Some(bounds) = self.bounds.get_or_init(|| ft.terms.block_bounds(scorer)) else {
+			return Ok(None);
+		};
+		Ok(bounds.floor())
+	}
+
 	/// The documents carrying any of the clause's terms, which it scores above
 	/// zero, and those its terms hold uncompacted state for, which no bound
 	/// covers, where the context's resources read index `index_id`.
@@ -645,7 +777,72 @@ impl MatchContext {
 		index_id: crate::catalog::IndexId,
 	) -> Option<(&roaring::RoaringTreemap, &roaring::RoaringTreemap)> {
 		let ft = self.answering(index_id)?;
-		Some((self.carriers.get_or_init(|| ft.terms.carriers()), ft.terms.uncompacted()))
+		Some((&**self.carriers.get_or_init(|| ft.terms.carriers()), ft.terms.uncompacted()))
+	}
+
+	/// Whether the clause's terms hold uncompacted state for a document that carries some of them
+	/// without matching them under `op`, where the context's resources read index `index_id`: a
+	/// document a branch listing the clause's matches does not list, and whose score of the clause
+	/// no ceiling bounds. Never under `OR`, where carrying a term is matching. Found once, as the
+	/// terms are read once.
+	pub fn holds_unlisted(
+		&self,
+		index_id: crate::catalog::IndexId,
+		op: crate::expr::operator::BooleanOperator,
+	) -> Option<bool> {
+		if op == crate::expr::operator::BooleanOperator::Or {
+			return Some(false);
+		}
+		if let Some(held) = self.unlisted.get() {
+			return Some(*held);
+		}
+		let (carriers, uncompacted) = self.carriers(index_id)?;
+		let held = if uncompacted.is_empty() {
+			false
+		} else {
+			let matching = self.matching(index_id, op)?;
+			uncompacted.iter().any(|doc_id| carriers.contains(doc_id) && !matching.contains(doc_id))
+		};
+		Some(*self.unlisted.get_or_init(|| held))
+	}
+
+	/// How many documents the clause's most widely carried word is carried by, where the
+	/// context's resources read index `index_id` ([`QueryTerms::widest_word`]).
+	pub fn widest_word(&self, index_id: crate::catalog::IndexId) -> Option<u64> {
+		Some(self.answering(index_id)?.terms.widest_word())
+	}
+
+	/// The documents the clause's terms hold uncompacted state for, which no bound covers, where
+	/// the context's resources read index `index_id`.
+	pub fn uncompacted(
+		&self,
+		index_id: crate::catalog::IndexId,
+	) -> Option<&roaring::RoaringTreemap> {
+		Some(self.answering(index_id)?.terms.uncompacted())
+	}
+
+	/// The documents matching the clause's terms under `op`, where the
+	/// context's resources read index `index_id`: those a full-text scan of
+	/// the clause under `op` lists.
+	pub fn matching(
+		&self,
+		index_id: crate::catalog::IndexId,
+		op: crate::expr::operator::BooleanOperator,
+	) -> Option<std::borrow::Cow<'_, roaring::RoaringTreemap>> {
+		let ft = self.answering(index_id)?;
+		// Under `OR` the documents matching the terms are those carrying any of
+		// them, which the context keeps already.
+		if op == crate::expr::operator::BooleanOperator::Or {
+			return Some(std::borrow::Cow::Borrowed(
+				&**self.carriers.get_or_init(|| ft.terms.carriers()),
+			));
+		}
+		let (held, matching) = self.matching.get_or_init(|| (op, ft.terms.matching(op)));
+		Some(if *held == op {
+			std::borrow::Cow::Borrowed(&**matching)
+		} else {
+			std::borrow::Cow::Owned(std::sync::Arc::unwrap_or_clone(ft.terms.matching(op)))
+		})
 	}
 
 	/// The doc ids of up to `limit` of the hits `hits` has not yet taken whose
@@ -679,24 +876,213 @@ impl MatchContext {
 		let Some(bounds) = self.bounds.get_or_init(|| ft.terms.block_bounds(scorer)) else {
 			return Ok(None);
 		};
-		// A score's threshold is a float, compared as the sort compares it: a bound
-		// below it cannot beat it, nor can one equal to it where the order has a
-		// single key. Any other threshold is compared as a value.
-		let beats = |bound: f32| {
-			if let crate::val::Value::Number(crate::val::Number::Float(threshold)) = threshold {
-				let bound = f64::from(bound);
-				bound > *threshold || (bound == *threshold && !single_key)
-			} else {
-				let bound = crate::val::Value::Number(crate::val::Number::Float(f64::from(bound)));
-				!crate::exec::topk_pushdown::cannot_beat(
-					threshold,
-					&bound,
-					crate::exec::operators::SortDirection::Desc,
-					single_key,
-				)
+		Ok(Some(hits.take_doc_ids_within(limit, &ft.terms, bounds, |bound| {
+			bound_beats(threshold, single_key, bound)
+		})))
+	}
+
+	/// Lowers the floor `hits` hold to the `keep`-th best score of a lone term's hits
+	/// ([`FullTextHitsIterator::lower_floor`]), found as [`Self::take_scored_within_bounds`]
+	/// seeds one, within the same budget. Answers whether it was lowered: `false`, with nothing
+	/// changed, where the context's resources read another index, the hits are not a lone
+	/// term's its postings answer, fewer than `keep` hits exist or the budget runs out, or the
+	/// score found is no lower than the floor held.
+	pub async fn lower_floor(
+		&self,
+		exec_ctx: &crate::exec::ExecutionContext,
+		index_id: crate::catalog::IndexId,
+		hits: &mut FullTextHitsIterator,
+		keep: usize,
+	) -> Result<bool> {
+		let Some(ft) = self.answering(index_id) else {
+			return Ok(false);
+		};
+		let Some(scorer) = self.scorer_in(exec_ctx, ft).await? else {
+			return Ok(false);
+		};
+		let Some(bounds) = self.bounds.get_or_init(|| ft.terms.block_bounds(scorer)) else {
+			return Ok(false);
+		};
+		let idfs = self.idfs(scorer, ft);
+		let [idf] = idfs else {
+			return Ok(false);
+		};
+		let score = |frequency, length| scorer.lone_term_score(*idf, frequency, length);
+		let mut entries = Vec::with_capacity(crate::idx::kernels::postings::POSTING_BLOCK_SIZE * 2);
+		let budget = keep.saturating_mul(512);
+		Ok(match hits.kth_score(keep, &ft.terms, bounds, score, &mut entries, budget) {
+			Some(floor) => hits.lower_floor(floor),
+			None => false,
+		})
+	}
+
+	/// [`Self::take_within_bounds`] of a clause of one term, with each doc id's score, read from
+	/// the term's postings as the hits are taken ([`FullTextHitsIterator::take_scored_within`]).
+	/// `None`, with nothing taken, where the context's resources read another index, the index
+	/// scores nothing, or the hits are not a lone term's its postings answer.
+	#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+	pub async fn take_scored_within_bounds(
+		&self,
+		exec_ctx: &crate::exec::ExecutionContext,
+		index_id: crate::catalog::IndexId,
+		hits: &mut FullTextHitsIterator,
+		limit: usize,
+		threshold: Option<&crate::val::Value>,
+		single_key: bool,
+		seed: Option<usize>,
+	) -> Result<Option<(Vec<crate::idx::docids::DocId>, Vec<Option<f32>>, u64)>> {
+		let Some(ft) = self.answering(index_id) else {
+			return Ok(None);
+		};
+		let Some(scorer) = self.scorer_in(exec_ctx, ft).await? else {
+			return Ok(None);
+		};
+		let Some(bounds) = self.bounds.get_or_init(|| ft.terms.block_bounds(scorer)) else {
+			return Ok(None);
+		};
+		let idfs = self.idfs(scorer, ft);
+		let [idf] = idfs else {
+			return Ok(None);
+		};
+		let score = |frequency, length| scorer.lone_term_score(*idf, frequency, length);
+		// A block holds up to twice the block size before it is split.
+		let mut entries = Vec::with_capacity(crate::idx::kernels::postings::POSTING_BLOCK_SIZE * 2);
+		// Where every hit reaches a sort keeping the best `keep` scores, none scoring below the
+		// `keep`-th best of all of them can be kept, so those are passed over from the start.
+		if let Some(keep) = seed
+			&& !hits.floor_settled()
+		{
+			let mut held = self.floor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+			let floor = match *held {
+				Some((counted, floor)) if counted == keep => floor,
+				_ => {
+					// Finding the floor decodes some hundreds of entries for each row kept; the
+					// budget allows twice that, a bounded slice of work for at most
+					// `MOST_SEEDED` rows.
+					let budget = keep.saturating_mul(512);
+					let floor =
+						hits.kth_score(keep, &ft.terms, bounds, score, &mut entries, budget);
+					*held = Some((keep, floor));
+					floor
+				}
+			};
+			drop(held);
+			match floor {
+				Some(floor) => hits.set_floor(floor),
+				None => hits.settle_floor(),
 			}
+		}
+		Ok(hits.take_scored_within(
+			limit,
+			&ft.terms,
+			bounds,
+			|bound| threshold.is_none_or(|threshold| bound_beats(threshold, single_key, bound)),
+			|_| true,
+			score,
+			&mut entries,
+		))
+	}
+
+	/// [`Self::take_within_bounds_by`] of a clause of one term, each hit taken with its score
+	/// read from the term's postings, and kept only where `beats` accepts that score as it
+	/// accepts the bound of the hit's block. `None`, with nothing taken, where the hits are not
+	/// a lone term's its postings answer ([`FullTextHitsIterator::take_scored_within`]).
+	#[allow(clippy::type_complexity)]
+	pub async fn take_scored_within_by(
+		&self,
+		exec_ctx: &crate::exec::ExecutionContext,
+		index_id: crate::catalog::IndexId,
+		hits: &mut FullTextHitsIterator,
+		limit: usize,
+		beats: impl Fn(f32) -> bool,
+	) -> Result<Option<(Vec<crate::idx::docids::DocId>, Vec<Option<f32>>, u64)>> {
+		let Some(ft) = self.answering(index_id) else {
+			return Ok(None);
+		};
+		let Some(scorer) = self.scorer_in(exec_ctx, ft).await? else {
+			return Ok(None);
+		};
+		let Some(bounds) = self.bounds.get_or_init(|| ft.terms.block_bounds(scorer)) else {
+			return Ok(None);
+		};
+		let [idf] = self.idfs(scorer, ft) else {
+			return Ok(None);
+		};
+		let score = |frequency, length| scorer.lone_term_score(*idf, frequency, length);
+		let mut entries = Vec::with_capacity(crate::idx::kernels::postings::POSTING_BLOCK_SIZE * 2);
+		Ok(hits.take_scored_within(limit, &ft.terms, bounds, &beats, &beats, score, &mut entries))
+	}
+
+	/// The doc ids of `doc_ids`, hits a scan of index `index_id` took, whose score may still beat
+	/// `threshold`, the first key of the worst row a sort ordering by the clause's score in
+	/// descending order keeps ([`Scorer::within_term_bounds`]): `doc_ids` whole where the
+	/// context's resources read another index or the index scores nothing.
+	pub async fn within_term_bounds(
+		&self,
+		exec_ctx: &crate::exec::ExecutionContext,
+		index_id: crate::catalog::IndexId,
+		doc_ids: Vec<crate::idx::docids::DocId>,
+		threshold: &crate::val::Value,
+		single_key: bool,
+	) -> Result<Vec<crate::idx::docids::DocId>> {
+		let Some(ft) = self.answering(index_id) else {
+			return Ok(doc_ids);
+		};
+		let Some(scorer) = self.scorer_in(exec_ctx, ft).await? else {
+			return Ok(doc_ids);
+		};
+		let idfs = self.idfs(scorer, ft);
+		Ok(scorer.within_term_bounds(&ft.terms, idfs, doc_ids, |bound| {
+			bound_beats(threshold, single_key, bound)
+		}))
+	}
+
+	/// [`Self::take_within_bounds`], a bound on the clause's score kept or passed over by `beats`
+	/// rather than by a threshold on the score alone: for a sort keeping the best sums of several
+	/// clauses' scores, `beats` answers whether a sum this clause adds to may still beat it.
+	pub async fn take_within_bounds_by(
+		&self,
+		exec_ctx: &crate::exec::ExecutionContext,
+		index_id: crate::catalog::IndexId,
+		hits: &mut FullTextHitsIterator,
+		limit: usize,
+		beats: impl Fn(f32) -> bool,
+	) -> Result<Option<(Vec<crate::idx::docids::DocId>, u64)>> {
+		let Some(ft) = self.answering(index_id) else {
+			return Ok(None);
+		};
+		let Some(scorer) = self.scorer_in(exec_ctx, ft).await? else {
+			return Ok(None);
+		};
+		let Some(bounds) = self.bounds.get_or_init(|| ft.terms.block_bounds(scorer)) else {
+			return Ok(None);
 		};
 		Ok(Some(hits.take_doc_ids_within(limit, &ft.terms, bounds, beats)))
+	}
+
+	/// [`Self::within_term_bounds`], with the score of each doc id kept where the bound read it
+	/// from the postings ([`Scorer::scored_within_term_bounds`]), `None` where it did not; no
+	/// scores where no doc id was bounded, as where the context's resources read another index
+	/// or the index scores nothing.
+	pub async fn scored_within_term_bounds(
+		&self,
+		exec_ctx: &crate::exec::ExecutionContext,
+		index_id: crate::catalog::IndexId,
+		doc_ids: Vec<crate::idx::docids::DocId>,
+		threshold: &crate::val::Value,
+		single_key: bool,
+	) -> Result<(Vec<crate::idx::docids::DocId>, Option<Vec<Option<f32>>>)> {
+		let unscored = |doc_ids: Vec<crate::idx::docids::DocId>| (doc_ids, None);
+		let Some(ft) = self.answering(index_id) else {
+			return Ok(unscored(doc_ids));
+		};
+		let Some(scorer) = self.scorer_in(exec_ctx, ft).await? else {
+			return Ok(unscored(doc_ids));
+		};
+		let idfs = self.idfs(scorer, ft);
+		Ok(scorer.scored_within_term_bounds(&ft.terms, idfs, doc_ids, |bound| {
+			bound_beats(threshold, single_key, bound)
+		}))
 	}
 
 	/// Records what a scan of index `index_id` resolved for the hits it hands
@@ -727,6 +1113,21 @@ impl MatchContext {
 				);
 			}
 		}
+	}
+
+	/// Takes `hints`, the doc ids a scan of a read-only run resolved its records to, for
+	/// [`Self::doc_id`] to read. The first hints handed over are kept: another scan's hints name
+	/// the doc ids of other records, which [`Self::doc_id`] then reads from the index.
+	pub(crate) fn adopt_hints(&self, hints: &Arc<crate::exec::vm::DocIdHints>) {
+		if self.read_only {
+			let _ = self.hints.set(Arc::clone(hints));
+		}
+	}
+
+	/// [`Scorer::idfs`] of the terms of `ft` under `scorer`, the context's own scorer and
+	/// resources, worked out on first use.
+	pub fn idfs(&self, scorer: &Scorer, ft: &FullTextResources) -> &[f64] {
+		self.idfs.get_or_init(|| scorer.idfs(&ft.terms))
 	}
 
 	/// The context's resources, where they read the index `index_id`.
@@ -775,6 +1176,14 @@ impl MatchContext {
 			&& let Some(remembered) = self.recent.lock().get(&RecordIdentity(rid.key.clone()))
 		{
 			return Ok(Some(remembered.doc_id));
+		}
+		// A scan of the run resolved the row's record through the table's shared mapping, which is
+		// the mapping the index reads where it reads the shared one.
+		if self.read_only
+			&& ft.index.uses_shared_doc_ids()
+			&& let Some(doc_id) = self.hints.get().and_then(|hints| hints.doc_id(rid))
+		{
+			return Ok(Some(doc_id));
 		}
 		#[cfg(test)]
 		DOC_ID_READS.with(|reads| reads.set(reads.get() + 1));

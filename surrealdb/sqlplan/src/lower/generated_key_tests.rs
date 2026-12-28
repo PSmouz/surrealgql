@@ -186,7 +186,8 @@ fn the_restart_reads_the_table_it_names_and_redefines_the_sequences_named_for_it
 		loop_of(&mysql_truncate("TRUNCATE TABLE t")),
 		"FOR $column IN (INFO FOR TABLE t STRUCTURE).fields { IF $column.default CONTAINS \
 		 '::nextval(' AND (INFO FOR DATABASE).sequences['t.' + $column.name] != NONE { DEFINE \
-		 SEQUENCE OVERWRITE 't.' + $column.name BATCH 1000 START 1 } }"
+		 SEQUENCE OVERWRITE 't.' + $column.name BATCH 1000 START 1 INCREMENT (INFO FOR DATABASE \
+		 STRUCTURE).sequences[WHERE name = 't.' + $column.name][0].increment ?? 1 } }"
 	);
 	// The table's name is used as it is, so a schema-qualified PostgreSQL table reads and names
 	// the table the way its `CREATE TABLE` did.

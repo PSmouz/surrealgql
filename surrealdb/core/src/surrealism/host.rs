@@ -639,7 +639,7 @@ mod tests {
 		for (kind, label, sequence) in
 			[(Write, "write", false), (Read, "read", false), (Write, "write", true)]
 		{
-			let txn = ds.transaction(kind).await.unwrap().enclose();
+			let txn = ds.transaction(kind).await.unwrap();
 			if sequence {
 				txn.sequence_defined_here(NamespaceId(1), DatabaseId(1), "sq".to_owned()).await;
 			}

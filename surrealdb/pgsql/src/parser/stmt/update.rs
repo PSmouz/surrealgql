@@ -9,6 +9,17 @@ use crate::lexer::token::TokenKind;
 use crate::parser::Parser;
 
 impl<'a> Parser<'a> {
+	/// Parse the optional alias after the target table of an `UPDATE` or `DELETE`: `[AS] name`.
+	/// The alias renames the table only, so a column list is not part of it.
+	pub(crate) fn parse_write_alias(&mut self) -> ParseResult<Option<String>> {
+		let has_as = self.eat(&TokenKind::Keyword(Keyword::As))?;
+		if has_as || self.is_table_or_col_alias_start() {
+			Ok(Some(self.parse_ident()?.0))
+		} else {
+			Ok(None)
+		}
+	}
+
 	/// Parse a PostgreSQL `UPDATE` statement.
 	///
 	/// gram.y: UpdateStmt
@@ -24,6 +35,7 @@ impl<'a> Parser<'a> {
 
 		// Target table name
 		let relation = self.parse_qualified_name()?;
+		let alias = self.parse_write_alias()?;
 
 		// SET col = val, ...
 		self.expect(&TokenKind::Keyword(Keyword::Set), "'SET'")?;
@@ -70,6 +82,7 @@ impl<'a> Parser<'a> {
 		Ok(UpdateStmt {
 			with,
 			relation,
+			alias,
 			assignments,
 			from,
 			where_clause,

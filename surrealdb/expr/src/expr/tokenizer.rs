@@ -17,6 +17,7 @@ use crate::val::stored::schema::Stored;
 #[revisioned(revision = 1)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum SegmentLanguage {
 	#[stored(n = 1)]
 	Chinese,
@@ -45,6 +46,7 @@ impl Display for SegmentLanguage {
 #[revisioned(revision = 2)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Tokenizer {
 	#[stored(n = 1)]
 	Blank,

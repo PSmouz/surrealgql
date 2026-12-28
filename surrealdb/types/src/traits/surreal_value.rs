@@ -10,12 +10,14 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use surrealdb_cbor::{SIMPLE, TAG};
 
 use crate::error::{ConversionError, LengthMismatchError, OutOfRangeError, SerializationError};
 use crate::traits::ser::Serializer;
 use crate::{
-	Array, Bytes, Date, Datetime, Duration, Error, File, Geometry, Interval, Kind, Number, Object,
-	Range, RecordId, Set, SurrealNone, SurrealNull, Table, Time, Timestamp, Uuid, Value, kind,
+	Array, Bytes, CborReader, Date, Datetime, Duration, Error, File, Geometry, Interval, Kind,
+	Number, Object, Range, RecordId, Set, SurrealNone, SurrealNull, Table, Time, Timestamp, Uuid,
+	Value, kind,
 };
 
 /// Trait for converting between SurrealDB values and Rust types
@@ -39,6 +41,17 @@ pub trait SurrealValue {
 	fn from_value(value: Value) -> Result<Self, Error>
 	where
 		Self: Sized;
+	/// Reads this type from the CBOR item at the reader's position.
+	///
+	/// Answers what decoding the item into a [`Value`] and converting it with
+	/// [`SurrealValue::from_value`] answers. A type may read the item directly instead, through
+	/// [`CborReader::read_with`], for the forms whose conversion it knows.
+	fn from_cbor(reader: &mut CborReader<'_>) -> Result<Self, Error>
+	where
+		Self: Sized,
+	{
+		Self::from_value(reader.value()?)
+	}
 }
 
 impl<T: SurrealValue> SurrealValue for Box<T> {
@@ -56,6 +69,10 @@ impl<T: SurrealValue> SurrealValue for Box<T> {
 
 	fn from_value(value: Value) -> Result<Self, Error> {
 		T::from_value(value).map(Box::new)
+	}
+
+	fn from_cbor(reader: &mut CborReader<'_>) -> Result<Self, Error> {
+		T::from_cbor(reader).map(Box::new)
 	}
 }
 
@@ -104,6 +121,7 @@ macro_rules! impl_surreal_value {
         $($into_fnc:ident<$($into_generic:ident),*>)? ($value_into:ident) => $from:expr
 		$(, as_ty => $as_fnc:ident<$($as_generic:ident),*> ($self_as:ident) => $as_expr:expr)?
 		$(, is_ty_and => $is_and_fnc:ident<$($is_and_generic:ident),*> ($self_is_and:ident, $is_and_callback:ident) => $is_and:expr)?
+		$(, cbor => ($reader:ident) => $direct:expr)?
     ) => {
         impl<$($generic: SurrealValue),*> SurrealValue for $type {
             fn kind_of() -> Kind {
@@ -121,6 +139,12 @@ macro_rules! impl_surreal_value {
             fn from_value($value_into: Value) -> Result<Self, Error> {
                 $from
             }
+
+            $(
+                fn from_cbor($reader: &mut CborReader<'_>) -> Result<Self, Error> {
+                    $reader.read_with(|$reader| $direct)
+                }
+            )?
         }
 
         $(
@@ -185,6 +209,7 @@ macro_rules! impl_surreal_value {
         $($into_fnc:ident),* ($value_into:ident) => $from:expr
 		$(, as_ty => $($as_fnc:ident),+ ($self_as:ident) => $as_expr:expr)?
 		$(, is_ty_and => $($is_and_fnc:ident),+($self_is_and:ident, $is_and_callback:ident) => $is_and:expr)?
+		$(, cbor => ($reader:ident) => $direct:expr)?
     ) => {
         impl SurrealValue for $type {
             fn kind_of() -> Kind {
@@ -202,6 +227,12 @@ macro_rules! impl_surreal_value {
             fn from_value($value_into: Value) -> Result<Self, Error> {
                 $from
             }
+
+            $(
+                fn from_cbor($reader: &mut CborReader<'_>) -> Result<Self, Error> {
+                    $reader.read_with(|$reader| $direct)
+                }
+            )?
         }
 
         $(
@@ -333,6 +364,11 @@ impl_surreal_value!(
 		} else {
 			false
 		}
+	},
+	cbor => (reader) => match reader.decoder().head_of(SIMPLE)?.info {
+		surrealdb_cbor::FALSE => Some(false),
+		surrealdb_cbor::TRUE => Some(true),
+		_ => None,
 	}
 );
 
@@ -446,7 +482,8 @@ impl_surreal_value!(
 		} else {
 			false
 		}
-	}
+	},
+	cbor => (reader) => reader.decoder().int()
 );
 
 impl Value {
@@ -493,7 +530,8 @@ impl_surreal_value!(
 		} else {
 			false
 		}
-	}
+	},
+	cbor => (reader) => reader.decoder().float()
 );
 
 impl Value {
@@ -557,7 +595,8 @@ impl_surreal_value!(
 		} else {
 			false
 		}
-	}
+	},
+	cbor => (reader) => reader.decoder().text().map(str::to_owned)
 );
 
 impl<T: ToOwned + ?Sized> SurrealValue for Cow<'_, T>
@@ -663,6 +702,17 @@ impl_surreal_value!(
 		} else {
 			false
 		}
+	},
+	cbor => (reader) => {
+		// `[seconds, nanoseconds]` under tag 12, a tag and an array deep.
+		(reader.decoder().tag()? == 12).then_some(())?;
+		reader.enter()?;
+		(reader.array()? == 2).then_some(())?;
+		let seconds = reader.decoder().int()?;
+		let nanos = reader.decoder().head_of(surrealdb_cbor::UNSIGNED)?.arg;
+		reader.leave();
+		reader.leave();
+		Datetime::try_from((seconds, u32::try_from(nanos).ok()?)).ok()
 	}
 );
 
@@ -851,6 +901,14 @@ impl_surreal_value!(
 		} else {
 			false
 		}
+	},
+	cbor => (reader) => {
+		// The 16 bytes of a uuid under tag 37.
+		(reader.decoder().tag()? == 37).then_some(())?;
+		reader.enter()?;
+		let bytes: [u8; 16] = reader.decoder().byte_string()?.try_into().ok()?;
+		reader.leave();
+		Some(Uuid::from(uuid::Uuid::from_bytes(bytes)))
 	}
 );
 
@@ -1193,6 +1251,21 @@ impl_surreal_value!(
 			.map(|v| T::from_value(v))
 			.collect::<Result<Vec<T>, Error>>()
 			.map_err(|e| Error::internal(format!("Failed to convert to {}: {}", Self::kind_of(), e)))
+	},
+	cbor => (reader) => {
+		let count = reader.array()?;
+		// A count is not trusted to reserve more than the input could hold (each item takes a
+		// byte at least) nor more than `RESERVE_BYTES` up front; the vector grows past that only
+		// as items are read.
+		const RESERVE_BYTES: usize = 1 << 20;
+		let left = reader.decoder().rest().len();
+		let fits = RESERVE_BYTES / std::mem::size_of::<T>().max(1);
+		let mut items = Vec::with_capacity((count.min(left as u64) as usize).min(fits));
+		for _ in 0..count {
+			items.push(reader.item::<T>()?);
+		}
+		reader.leave();
+		Some(items)
 	}
 );
 
@@ -1204,6 +1277,18 @@ impl_surreal_value!(
 		Ok(None)
 	} else {
 		T::from_value(value).map(Some).map_err(|e| Error::internal(format!("Failed to convert to {}: {}", Self::kind_of(), e)))
+	},
+	cbor => (reader) => {
+		// `NONE` is `null` under tag 6, a tag deep; anything else is a `T`.
+		let start = reader.checkpoint();
+		if reader.decoder().head_of(TAG).is_some_and(|h| h.arg == 6) {
+			reader.enter()?;
+			reader.decoder().head_of(SIMPLE).filter(|h| h.info == surrealdb_cbor::NULL)?;
+			reader.leave();
+			return Some(None);
+		}
+		reader.restore(start);
+		reader.item::<T>().map(Some)
 	}
 );
 

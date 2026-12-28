@@ -672,8 +672,8 @@ async fn placement_plans_the_pipelines_of_the_corpus() {
 		}),
 		"no in-place pipeline is refused"
 	);
-	// A float fold is the serial fold's: a fold of one group over numbers runs as morsels that keep
-	// their terms for the merge, in the order of the serial run, and any other is refused.
+	// A fold of one group over numbers runs as morsels that keep their terms for the merge, in the
+	// order of the serial run; any other float fold keeps no terms and regroups them.
 	let float = |d: &Decided| {
 		matches!(&d.attr.legality().sink, SinkCombine::Aggregate(combines)
 			if combines.contains(&AggregateCombine::InexactFloat))
@@ -686,13 +686,10 @@ async fn placement_plans_the_pipelines_of_the_corpus() {
 					&& !d.attr.ordered_fold().is_empty()
 					&& d.attr.merge() == MergeOrder::Serial
 			} else {
-				!planned(d)
-					&& d.attr.ordered_fold().is_empty()
-					&& d.refusal.as_deref()
-						== Some("a float fold depends on how its terms are grouped")
+				d.attr.ordered_fold().is_empty()
 			}
 		}),
-		"a float fold runs as morsels that keep their terms, or is refused for another reason"
+		"a float fold keeps its terms exactly where it is folded in order"
 	);
 	assert!(
 		decisions.iter().any(|d| float(d) && planned(d)),
@@ -992,22 +989,18 @@ fn the_policy_refuses_each_fact_on_its_own() {
 		| SinkCombine::NotSplittable
 		| SinkCombine::OrderedApply => SinkKind::Split,
 	};
-	// A float fold's states combine and the logical plan says so, but the answer must equal the
-	// serial fold bit for bit, so the policy declines it unless the plan states its terms may be
-	// replayed in order.
+	// A float fold's states combine and the logical plan says so, so the policy splits it; where
+	// the plan states its terms may be replayed in order the morsels keep them.
 	for (sink, expected) in [
 		(SinkCombine::NotSplittable, Err("the logical plan does not allow the pipeline to split")),
 		(
 			SinkCombine::Aggregate(vec![AggregateCombine::Exact, AggregateCombine::Appending]),
 			Ok(()),
 		),
-		(
-			SinkCombine::Aggregate(vec![AggregateCombine::InexactFloat]),
-			Err("a float fold depends on how its terms are grouped"),
-		),
+		(SinkCombine::Aggregate(vec![AggregateCombine::InexactFloat]), Ok(())),
 		(
 			SinkCombine::Aggregate(vec![AggregateCombine::Exact, AggregateCombine::InexactFloat]),
-			Err("a float fold depends on how its terms are grouped"),
+			Ok(()),
 		),
 		(
 			SinkCombine::Aggregate(vec![AggregateCombine::NotDecomposable]),
@@ -1077,6 +1070,7 @@ fn the_effective_mode_narrows_by_the_emitted_body() {
 			read_ahead: false,
 			rows_ahead: None,
 			unit: None,
+			for_update: false,
 		};
 		assert_eq!(effective_input(&pipeline(Parallel::Serial)), None);
 		let range = Parallel::Morsels(MorselPlan {
@@ -1579,11 +1573,11 @@ async fn a_read_only_pipeline_is_admitted_by_its_shape() {
 		),
 		(
 			"SELECT k, math::sum(f) FROM t GROUP BY k",
-			vec![("serial: a float fold depends on how its terms are grouped".to_owned(), false)],
+			vec![("Range Aggregate".to_owned(), false)],
 		),
 		(
 			"SELECT vector::sum(v) FROM t GROUP ALL",
-			vec![("serial: a float fold depends on how its terms are grouped".to_owned(), false)],
+			vec![("Range Aggregate".to_owned(), false)],
 		),
 		(
 			"SELECT n, [n].find(|$x| { CREATE u SET n = $x; RETURN true }) AS f FROM t",

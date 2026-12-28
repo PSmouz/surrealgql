@@ -279,6 +279,30 @@ impl ToSql for Part {
 				}
 			}
 			Part::Optional => f.push_str(".?"),
+			// The pretty layout breaks a recursion whose modifiers `breaks`: one modifier per line,
+			// and a parenthesised body on a line of its own. A body without parentheses is the
+			// rest of the path, which runs up to a `.@` and differs from a nested body in what
+			// follows it, so it stays where it is, after the closing brace.
+			Part::Recurse(v, nest, Some(RecurseInstruction::Modified(modifiers)))
+				if fmt.is_pretty() && modifiers.breaks() =>
+			{
+				let inner = fmt.increment();
+				write_sql!(f, fmt, ".{{{v}");
+				modifiers.fmt_sql_lines(f, inner);
+				f.push('\n');
+				fmt.write_indent(f);
+				f.push('}');
+				if let Some(nest) = nest {
+					f.push_str("(\n");
+					inner.write_indent(f);
+					for p in nest.0.iter() {
+						p.fmt_sql(f, inner);
+					}
+					f.push('\n');
+					fmt.write_indent(f);
+					f.push(')');
+				}
+			}
 			Part::Recurse(v, nest, instruction) => {
 				write_sql!(f, fmt, ".{{{v}");
 				if let Some(instruction) = instruction {
@@ -463,14 +487,24 @@ impl<'a> NextMethod<'a> for &'a Idiom {
 // ------------------------------
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum DestructurePart {
 	All(Strand),
 	Field(Strand),
-	Aliased(Strand, Idiom),
-	Destructure(Strand, Vec<DestructurePart>),
+	Aliased(
+		Strand,
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_aliased_idiom))]
+		 Idiom,
+	),
+	Destructure(
+		Strand,
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_destructure))]
+		 Vec<DestructurePart>,
+	),
 	/// `...`: every field of the destructured object not named by another
 	/// entry in the same pattern, kept as-is. Only valid as the pattern's
 	/// last entry.
+	#[cfg_attr(feature = "arbitrary", arbitrary(skip))]
 	Rest,
 }
 
@@ -593,6 +627,288 @@ pub enum RecurseInstruction {
 		// Do we include the starting point in the collection?
 		inclusive: bool,
 	},
+	/// A recursion that names a modifier beyond the three instructions above and `+inclusive`.
+	Modified(Box<RecurseModifiers<Expr>>),
+}
+
+/// What a recursion with modifiers returns.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum RecurseOutput<E> {
+	/// The value of the last depth reached: no output modifier.
+	Last,
+	Path,
+	Collect,
+	Levels,
+	/// The paths to a target: the target of `+shortest=X`, or the `+until` of `+shortest+until=X`.
+	Shortest(Option<E>),
+}
+
+/// Which nodes a path may revisit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RecurseMode {
+	/// `+walk`: nodes may repeat; a repeated frontier counts toward the depth.
+	Walk,
+	/// `+acyclic`: no node repeats within a path.
+	Acyclic,
+	/// `+simple`: acyclic, except a path may close back on its start.
+	Simple,
+}
+
+/// Every modifier of a recursion (`.{min..max+modifier…}`), over expressions of type `E`.
+///
+/// The parser admits only the combinations that have a meaning (`check_recurse` in
+/// parser-next), so a value of this type names no modifier its output ignores.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct RecurseModifiers<E> {
+	pub output: RecurseOutput<E>,
+	pub mode: Option<RecurseMode>,
+	/// The goal: a path ends at a match, and only the paths that do are answers. A record, an
+	/// array of records, or a condition.
+	pub until: Option<E>,
+	/// A barrier: a path ends at a node the condition holds for, and stays an answer.
+	pub prune: Option<E>,
+	/// Selects at most this many answer paths, shortest first.
+	pub limit: Option<E>,
+	/// Selects the answer paths of this many least lengths, ties included.
+	pub ranks: Option<E>,
+	/// The selection applies per target rather than over all targets.
+	pub each: bool,
+	pub weight: Option<E>,
+	pub heuristic: Option<E>,
+	pub budget: Option<E>,
+	pub inclusive: bool,
+}
+
+/// An expression a recursion modifier holds, as it prints after `=`.
+pub trait ModifierValue {
+	/// Whether the expression prints as one token the parser reads back after `=` (a parameter,
+	/// a non-negative number, a record id). Any other expression prints in parentheses.
+	fn is_bare(&self) -> bool;
+}
+
+impl ModifierValue for Expr {
+	fn is_bare(&self) -> bool {
+		use crate::expr::literal::Literal;
+		matches!(self, Expr::Param(_) | Expr::Literal(Literal::RecordId(_)))
+			|| matches!(self, Expr::Literal(Literal::Integer(i)) if *i >= 0)
+	}
+}
+
+impl<E> RecurseModifiers<E> {
+	/// Every expression the modifiers hold, in the order they print.
+	pub fn exprs(&self) -> impl Iterator<Item = &E> {
+		let target = if let RecurseOutput::Shortest(target) = &self.output {
+			target.as_ref()
+		} else {
+			None
+		};
+		target.into_iter().chain(
+			[
+				&self.until,
+				&self.prune,
+				&self.limit,
+				&self.ranks,
+				&self.weight,
+				&self.heuristic,
+				&self.budget,
+			]
+			.into_iter()
+			.flatten(),
+		)
+	}
+
+	/// Every expression the modifiers hold, mutably, in the order they print.
+	pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut E> {
+		let target = if let RecurseOutput::Shortest(target) = &mut self.output {
+			target.as_mut()
+		} else {
+			None
+		};
+		target.into_iter().chain(
+			[
+				&mut self.until,
+				&mut self.prune,
+				&mut self.limit,
+				&mut self.ranks,
+				&mut self.weight,
+				&mut self.heuristic,
+				&mut self.budget,
+			]
+			.into_iter()
+			.flatten(),
+		)
+	}
+
+	/// The same modifiers over the expressions `f` makes of these.
+	pub fn try_map<G, X>(
+		self,
+		mut f: impl FnMut(E) -> Result<G, X>,
+	) -> Result<RecurseModifiers<G>, X> {
+		let mut opt = |e: Option<E>| e.map(&mut f).transpose();
+		let output = match self.output {
+			RecurseOutput::Last => RecurseOutput::Last,
+			RecurseOutput::Path => RecurseOutput::Path,
+			RecurseOutput::Collect => RecurseOutput::Collect,
+			RecurseOutput::Levels => RecurseOutput::Levels,
+			RecurseOutput::Shortest(target) => RecurseOutput::Shortest(opt(target)?),
+		};
+		Ok(RecurseModifiers {
+			output,
+			mode: self.mode,
+			until: opt(self.until)?,
+			prune: opt(self.prune)?,
+			limit: opt(self.limit)?,
+			ranks: opt(self.ranks)?,
+			each: self.each,
+			weight: opt(self.weight)?,
+			heuristic: opt(self.heuristic)?,
+			budget: opt(self.budget)?,
+			inclusive: self.inclusive,
+		})
+	}
+
+	/// The modifiers apart from their expressions: one byte per flag and output, and whether each
+	/// expression slot is filled, so two recursions of one shape compare equal.
+	pub fn shape(&self) -> [u8; 12] {
+		let output = match &self.output {
+			RecurseOutput::Last => 0,
+			RecurseOutput::Path => 1,
+			RecurseOutput::Collect => 2,
+			RecurseOutput::Levels => 3,
+			RecurseOutput::Shortest(None) => 4,
+			RecurseOutput::Shortest(Some(_)) => 5,
+		};
+		let mode = match self.mode {
+			None => 0,
+			Some(RecurseMode::Walk) => 1,
+			Some(RecurseMode::Acyclic) => 2,
+			Some(RecurseMode::Simple) => 3,
+		};
+		[
+			output,
+			mode,
+			u8::from(self.until.is_some()),
+			u8::from(self.prune.is_some()),
+			u8::from(self.limit.is_some()),
+			u8::from(self.ranks.is_some()),
+			u8::from(self.each),
+			u8::from(self.weight.is_some()),
+			u8::from(self.heuristic.is_some()),
+			u8::from(self.budget.is_some()),
+			u8::from(self.inclusive),
+			0,
+		]
+	}
+}
+
+impl<E: ModifierValue> RecurseModifiers<E> {
+	/// Whether the pretty layout prints these modifiers one per line: there are two or more, and
+	/// at least one holds an expression that prints in parentheses. A recursion of flags and bare
+	/// values prints on one line.
+	pub fn breaks(&self) -> bool {
+		let words = usize::from(!matches!(self.output, RecurseOutput::Last))
+			+ usize::from(self.mode.is_some())
+			+ usize::from(self.each)
+			+ usize::from(self.inclusive)
+			+ [
+				&self.until,
+				&self.prune,
+				&self.limit,
+				&self.ranks,
+				&self.weight,
+				&self.heuristic,
+				&self.budget,
+			]
+			.into_iter()
+			.filter(|e| e.is_some())
+			.count();
+		words > 1 && self.exprs().any(|e| !e.is_bare())
+	}
+}
+
+impl<E: ToSql + ModifierValue> RecurseModifiers<E> {
+	/// The modifiers one per line, each on a new line at `fmt`'s indentation with its own leading
+	/// `+`, in the order `fmt_sql` prints them.
+	pub fn fmt_sql_lines(&self, f: &mut String, fmt: SqlFormat) {
+		self.write(f, fmt, true);
+	}
+
+	fn write(&self, f: &mut String, fmt: SqlFormat, lines: bool) {
+		let mut first = true;
+		let mut word = |f: &mut String, w: &str| {
+			if lines {
+				f.push('\n');
+				fmt.write_indent(f);
+				f.push('+');
+			} else if !first {
+				f.push('+');
+			}
+			first = false;
+			f.push_str(w);
+		};
+		let value = |f: &mut String, e: &E| {
+			f.push('=');
+			if e.is_bare() {
+				e.fmt_sql(f, fmt);
+			} else {
+				f.push('(');
+				e.fmt_sql(f, fmt);
+				f.push(')');
+			}
+		};
+		match &self.output {
+			RecurseOutput::Last => {}
+			RecurseOutput::Path => word(f, "path"),
+			RecurseOutput::Collect => word(f, "collect"),
+			RecurseOutput::Levels => word(f, "levels"),
+			RecurseOutput::Shortest(target) => {
+				word(f, "shortest");
+				if let Some(target) = target {
+					value(f, target);
+				}
+			}
+		}
+		match self.mode {
+			None => {}
+			Some(RecurseMode::Walk) => word(f, "walk"),
+			Some(RecurseMode::Acyclic) => word(f, "acyclic"),
+			Some(RecurseMode::Simple) => word(f, "simple"),
+		}
+		for (name, e) in [
+			("until", &self.until),
+			("prune", &self.prune),
+			("limit", &self.limit),
+			("ranks", &self.ranks),
+		] {
+			if let Some(e) = e {
+				word(f, name);
+				value(f, e);
+			}
+		}
+		if self.each {
+			word(f, "each");
+		}
+		for (name, e) in
+			[("weight", &self.weight), ("heuristic", &self.heuristic), ("budget", &self.budget)]
+		{
+			if let Some(e) = e {
+				word(f, name);
+				value(f, e);
+			}
+		}
+		if self.inclusive {
+			word(f, "inclusive");
+		}
+	}
+}
+
+impl<E: ToSql + ModifierValue> ToSql for RecurseModifiers<E> {
+	/// The modifiers in canonical order, joined by `+`, without the leading `+` the recursion
+	/// part prints: output, mode, `until`, `prune`, `limit`, `ranks`, `each`, `weight`,
+	/// `heuristic`, `budget`, `inclusive`.
+	fn fmt_sql(&self, f: &mut String, fmt: SqlFormat) {
+		self.write(f, fmt, false);
+	}
 }
 
 impl RecurseInstruction {
@@ -610,6 +926,7 @@ impl RecurseInstruction {
 				expects,
 				..
 			} => expects.read_only(),
+			RecurseInstruction::Modified(modifiers) => modifiers.exprs().all(Expr::read_only),
 		}
 	}
 }
@@ -645,6 +962,7 @@ impl ToSql for RecurseInstruction {
 					f.push_str("+inclusive");
 				}
 			}
+			Self::Modified(modifiers) => modifiers.fmt_sql(f, fmt),
 		}
 	}
 }

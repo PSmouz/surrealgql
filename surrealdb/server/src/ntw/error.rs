@@ -30,6 +30,11 @@ pub enum Error {
 	#[error("There was a problem connecting with the storage engine")]
 	InvalidStorage,
 
+	#[error("The storage engine is temporarily unavailable")]
+	StorageUnavailable {
+		retryable: bool,
+	},
+
 	#[error(
 		"Tracked memory has been beyond SURREAL_MEMORY_THRESHOLD for {0}s, so every request is being refused"
 	)]
@@ -58,6 +63,9 @@ pub enum Error {
 
 	#[error("Too many authentication attempts, please try again later")]
 	TooManyRequests(u64),
+
+	#[error("The maximum number of concurrent WebSocket connections ({0}) has been reached")]
+	TooManyWebSocketConnections(usize),
 }
 
 impl IntoResponse for Error {
@@ -110,6 +118,28 @@ impl IntoResponse for Error {
 					description: Some("The database health check for this instance failed. There was an issue with the underlying storage engine.".to_string()),
 					information: Some(self.to_string()),
 				}.into_response(),
+			Error::StorageUnavailable {
+				retryable,
+			} => {
+				let description = if retryable {
+					"The storage engine cannot serve this request right now. Retry shortly."
+				} else {
+					"The storage engine could not settle this request."
+				};
+				let mut response = ErrorMessage {
+					code: StatusCode::SERVICE_UNAVAILABLE,
+					details: Some("Service unavailable".to_string()),
+					description: Some(description.to_string()),
+					information: Some(self.to_string()),
+				}.into_response();
+				if retryable {
+					response.headers_mut().insert(
+						http::header::RETRY_AFTER,
+						HeaderValue::from_static("1"),
+					);
+				}
+				response
+			}
 			Error::MemoryGuardEngaged(_) =>
 				ErrorMessage {
 					code: StatusCode::SERVICE_UNAVAILABLE,
@@ -125,6 +155,19 @@ impl IntoResponse for Error {
 					information: Some(self.to_string()),
 				}.into_response();
 				// The refusal is transient: hint clients to retry once memory is released.
+				response.headers_mut().insert(
+					http::header::RETRY_AFTER,
+					HeaderValue::from_static("1"),
+				);
+				response
+			}
+			Error::TooManyWebSocketConnections(_) => {
+				let mut response = ErrorMessage {
+					code: StatusCode::SERVICE_UNAVAILABLE,
+					details: Some("Service unavailable".to_string()),
+					description: Some("The server has reached SURREAL_WEBSOCKET_MAX_CONNECTIONS and refused this WebSocket upgrade. Retry once an active connection closes.".to_string()),
+					information: Some(self.to_string()),
+				}.into_response();
 				response.headers_mut().insert(
 					http::header::RETRY_AFTER,
 					HeaderValue::from_static("1"),
@@ -356,6 +399,13 @@ mod tests {
 	fn server_overloaded_renders_503_with_retry_after() {
 		// Exercise the path the RPC handler takes: `NetError` wrapped in `ResponseError`.
 		let res = ResponseError::from(Error::ServerOverloaded).into_response();
+		assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(res.headers().get(http::header::RETRY_AFTER).unwrap(), "1");
+	}
+
+	#[test]
+	fn too_many_websocket_connections_renders_503_with_retry_after() {
+		let res = Error::TooManyWebSocketConnections(64).into_response();
 		assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
 		assert_eq!(res.headers().get(http::header::RETRY_AFTER).unwrap(), "1");
 	}

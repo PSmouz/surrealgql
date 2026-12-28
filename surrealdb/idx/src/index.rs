@@ -33,7 +33,7 @@ use crate::entry::IndexEntryValue;
 use crate::env::{IndexEnv, expect_not_done};
 use crate::expr::Part;
 use crate::ft::analyzer::AnalyzerFunction;
-use crate::ft::fulltext::{FullTextCompactionPlan, FullTextIndex};
+use crate::ft::fulltext::{FullTextCompactionPlan, FullTextCompactionResume, FullTextIndex};
 use crate::kernels::btree::{IndexKeyspace, StoredKey};
 #[cfg(diskann)]
 use crate::trees::diskann::index::{DiskAnnCompactionPlan, DiskAnnIndex};
@@ -703,7 +703,8 @@ impl<'a> IndexOperation<'a> {
 		Ok(())
 	}
 
-	/// Creates the read-phase plan for full-text compaction.
+	/// Creates the read-phase plan for full-text compaction, its term scans
+	/// starting at `resume` where that still holds ([`FullTextCompactionResume`]).
 	///
 	/// The caller owns the transaction split so this can run in a read-only
 	/// transaction and be applied later with a short write transaction.
@@ -714,9 +715,10 @@ impl<'a> IndexOperation<'a> {
 		p: &FullTextParams,
 		allow_list: &[PathBuf],
 		format_version: u16,
+		resume: Option<&FullTextCompactionResume>,
 	) -> Result<FullTextCompactionPlan> {
 		let ft = FullTextIndex::new(ixs, tx, ikb.clone(), p, allow_list, format_version).await?;
-		ft.prepare_compaction(tx).await
+		ft.prepare_compaction(tx, resume).await
 	}
 
 	/// Applies a prepared full-text compaction plan.
@@ -1436,6 +1438,7 @@ mod interrupted_fan_out {
 	//! and those entries must reach no committed state even when the caller
 	//! commits anyway, as a client-owned transaction can.
 
+	use std::sync::Arc;
 	use std::time::Duration;
 
 	use anyhow::Result;
@@ -1489,6 +1492,8 @@ mod interrupted_fan_out {
 			format_version: INDEX_FORMAT_VERSION,
 			comment: None,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -1553,7 +1558,7 @@ mod interrupted_fan_out {
 
 	/// Commits the stopped write's transaction as a caller that carries on past
 	/// the failed statement would, and asserts the commit is refused.
-	async fn assert_commit_refused(tx: &Transaction) {
+	async fn assert_commit_refused(tx: &Arc<Transaction>) {
 		let err = tx.commit().await.unwrap_err();
 		assert!(
 			matches!(
@@ -1633,6 +1638,8 @@ mod interrupted_fan_out {
 			format_version: INDEX_FORMAT_VERSION,
 			comment: None,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		};
 		let points: Vec<Value> = (0..ENTRIES)
 			.map(|i| Value::Geometry(crate::val::Geometry::Point((i as f64, 0.0).into())))
@@ -1692,6 +1699,8 @@ mod interrupted_fan_out {
 			format_version: INDEX_FORMAT_VERSION,
 			comment: None,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		};
 		let cfg = crate::spatial::CoverConfig::default_index();
 		let old_geom = crate::val::Geometry::Polygon(geo::Polygon::new(
@@ -1814,6 +1823,8 @@ mod value_shapes {
 			format_version: INDEX_FORMAT_VERSION,
 			comment: None,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -1992,6 +2003,7 @@ mod value_shapes {
 				extend_candidates: false,
 				keep_pruned_connections: false,
 				use_hashed_vector: false,
+				quantizer: Default::default(),
 			}),
 			..index(vec![Idiom::field("v")])
 		};

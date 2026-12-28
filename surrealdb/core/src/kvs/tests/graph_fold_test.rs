@@ -40,7 +40,7 @@ async fn run(ds: &Datastore, ses: &Session, sql: &str) -> Vec<Value> {
 async fn fold_vertex(ds: &Datastore, rid: &RecordId) {
 	for dir in [Dir::In, Dir::Out] {
 		loop {
-			let txn = Arc::new(ds.transaction(Write).await.unwrap());
+			let txn = ds.transaction(Write).await.unwrap();
 			let db = txn.get_db_by_name("test", "test", None).await.unwrap().unwrap();
 			let mut env = ds.setup_ctx().unwrap();
 			env.set_transaction(Arc::clone(&txn));
@@ -1052,7 +1052,7 @@ async fn delete_racing_a_folds_flag_set_conflicts() {
 
 	// Delete an unrelated record on a transaction that reads the unset
 	// flag, but hold its commit back.
-	let tx_del = Arc::new(ds.transaction(Write).await.unwrap());
+	let tx_del = ds.transaction(Write).await.unwrap();
 	ds.run(QueryRequest::new("DELETE person:p9;", &ses).with_transaction(Arc::clone(&tx_del)))
 		.await
 		.unwrap();
@@ -1103,7 +1103,7 @@ async fn multi_record_delete_racing_a_folds_flag_set_conflicts() {
 
 	// Delete three unrelated records on a transaction that reads the unset
 	// flag, but hold its commit back.
-	let tx_del = Arc::new(ds.transaction(Write).await.unwrap());
+	let tx_del = ds.transaction(Write).await.unwrap();
 	ds.run(
 		QueryRequest::new("DELETE person:p7, person:p8, person:p9;", &ses)
 			.with_transaction(Arc::clone(&tx_del)),
@@ -1270,7 +1270,7 @@ async fn a_stale_catalog_refresh_cannot_unset_graph_folded() {
 	assert!(!before.graph_folded, "table must start unfolded");
 
 	// A fold flips `graph_folded` and commits.
-	let txn_a = Arc::new(ds.transaction(Write).await.unwrap());
+	let txn_a = ds.transaction(Write).await.unwrap();
 	let mut env_a = ds.setup_ctx().unwrap();
 	env_a.set_transaction(Arc::clone(&txn_a));
 	let env_a = env_a.freeze();
@@ -1494,4 +1494,305 @@ fn the_fold_queue_predicate_matches_only_queue_keys() {
 	let (tq, _) = Datastore::table_migration_request_bounds().unwrap();
 	assert!(!Datastore::is_graph_fold_queue_key(&tq));
 	assert!(!Datastore::is_graph_fold_queue_key(b"/!gx"));
+}
+
+/// A chain `edge<-vertex<-table` fuses its two hops into one read that takes the
+/// vertex's own adjacency as the far end of the edge's. That vertex may have
+/// folded, and its folded entries must be reached.
+#[tokio::test]
+async fn a_fused_hop_through_a_folded_vertex_reaches_its_folded_edges() {
+	let ds = ds().await;
+	let ses = Session::owner().with_ns("test").with_db("test");
+	run(
+		&ds,
+		&ses,
+		"DEFINE NAMESPACE test; DEFINE DATABASE test;
+		 DEFINE TABLE e3 TYPE RELATION IN n1 OUT n3;
+		 DEFINE TABLE e8 TYPE RELATION IN n3 OUT n1;
+		 CREATE n1:a, n3:r0, n3:r9;
+		 RELATE n1:a->e3:x1->n3:r0;
+		 FOR $i IN 1..=100 { RELATE n3:r9->e8->n1:a; };",
+	)
+	.await;
+	let queries = [
+		"RETURN array::len(e3:x1<-n1<-e8);",
+		"RETURN array::len(n3:r0<-e3[WHERE true]<-n1<-e8);",
+		"RETURN array::len(n3:r0<-e3<-n1<-e8);",
+	];
+	let hundred = vec![Value::Number(surrealdb_types::Number::Int(100))];
+	for sql in queries {
+		assert_eq!(run(&ds, &ses, sql).await, hundred, "{sql} before the fold");
+	}
+	fold_vertex(&ds, &RecordId::new("n1".into(), "a".to_string())).await;
+	for sql in queries {
+		assert_eq!(run(&ds, &ses, sql).await, hundred, "{sql} after the fold");
+	}
+}
+
+async fn lone_client_delete_transactions_do_not_conflict_with_background_graph_fold(path: &str) {
+	let ds = Datastore::builder().with_graph_fold_threshold(4).build_with_path(path).await.unwrap();
+	let ses = Session::owner().with_ns("test").with_db("test");
+
+	let num_hubs = 12usize;
+	let fanout = 8usize;
+	let num_targets = 240usize;
+
+	let mut setup = String::from(
+		"DEFINE NAMESPACE test; DEFINE DATABASE test;
+		 DEFINE TABLE person;
+		 DEFINE TABLE knows TYPE RELATION;",
+	);
+	for h in 0..num_hubs {
+		setup.push_str(&format!("CREATE person:h{h};"));
+		for b in 0..4 {
+			setup.push_str(&format!(
+				"CREATE person:b_{h}_{b}; RELATE person:h{h}->knows->person:b_{h}_{b};"
+			));
+		}
+	}
+	run(&ds, &ses, &setup).await;
+
+	// Warm-up reads observe the hubs (>= threshold) so the background graph fold
+	// packs them and marks `person` as `graph_folded`.
+	for h in 0..num_hubs {
+		run(&ds, &ses, &format!("SELECT VALUE ->knows->person FROM person:h{h};")).await;
+	}
+	let deadline = web_time::Instant::now() + std::time::Duration::from_secs(10);
+	loop {
+		let hub0 = RecordId::new("person".into(), "h0".to_string());
+		if chunk_count(&ds, &hub0).await > 0 && fold_queue_len(&ds).await == 0 {
+			break;
+		}
+		assert!(web_time::Instant::now() < deadline, "warm-up fold did not drain within 10s");
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	}
+
+	// Relate each target vertex `n{w}` to `fanout` already-folded hubs so each
+	// hub holds many unfolded live pointer keys in its delta layer, and each
+	// client DELETE touches multiple hubs across repeated 250ms debounce windows.
+	for chunk_start in (0..num_targets).step_by(40) {
+		let mut batch_relate = String::new();
+		for w in chunk_start..(chunk_start + 40).min(num_targets) {
+			batch_relate.push_str(&format!("CREATE person:n{w};"));
+			for f in 0..fanout {
+				let h = (w + f) % num_hubs;
+				batch_relate.push_str(&format!("RELATE person:h{h}->knows->person:n{w};"));
+			}
+		}
+		run(&ds, &ses, &batch_relate).await;
+	}
+
+	// Lone sequential client deleting each target vertex and its incident edges
+	// inside `BEGIN ... COMMIT` while background graph fold wakes repeatedly.
+	let is_mem = path == "memory";
+	for w in 0..num_targets {
+		if is_mem && w > 0 && w % 8 == 0 {
+			// Give in-memory iterations RPC-like pacing (~1.5s total across 240
+			// transactions) so several 250ms graph-fold debounce cycles overlap
+			// the lone client's `BEGIN ... COMMIT` stream, matching disk/RPC timing.
+			tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+		}
+		let sql = format!(
+			"BEGIN TRANSACTION;
+			 DELETE person:n{w}<->knows;
+			 DELETE person:n{w};
+			 COMMIT TRANSACTION;"
+		);
+		let responses = ds.execute(&sql, &ses, None).await.unwrap_or_else(|e| {
+			panic!("lone client transaction {w} failed at execute: {e}");
+		});
+		if let Some((idx, err)) = responses
+			.iter()
+			.enumerate()
+			.find_map(|(idx, r)| r.result.as_ref().err().map(|e| (idx, e)))
+		{
+			panic!("lone client transaction {w} statement {idx} failed ({err}): {responses:?}");
+		}
+	}
+
+	// Wait for the background graph fold task to drain all queued tombstones.
+	let deadline = web_time::Instant::now() + std::time::Duration::from_secs(10);
+	loop {
+		let mut all_clean = fold_queue_len(&ds).await == 0;
+		if all_clean {
+			for h in 0..num_hubs {
+				let hub = RecordId::new("person".into(), format!("h{h}"));
+				if delta_count(&ds, &hub).await != 0 {
+					all_clean = false;
+					break;
+				}
+			}
+		}
+		if all_clean {
+			break;
+		}
+		assert!(
+			web_time::Instant::now() < deadline,
+			"background graph fold did not finish draining deltas within 10s"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+	}
+
+	for h in 0..num_hubs {
+		let remaining = run(
+			&ds,
+			&ses,
+			&format!("RETURN array::len(SELECT VALUE ->knows->person FROM ONLY person:h{h});"),
+		)
+		.await;
+		assert_eq!(
+			remaining,
+			vec![Value::Number(surrealdb_types::Number::Int(4))],
+			"hub h{h} must retain only its 4 baseline neighbours"
+		);
+	}
+	ds.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lone_client_deletes_do_not_conflict_with_background_graph_fold_mem() {
+	lone_client_delete_transactions_do_not_conflict_with_background_graph_fold("memory").await;
+}
+
+#[cfg(feature = "kv-surrealkv")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lone_client_deletes_do_not_conflict_with_background_graph_fold_surrealkv() {
+	let dir = temp_dir::TempDir::new().unwrap();
+	let path = format!("surrealkv://{}", dir.path().to_string_lossy());
+	lone_client_delete_transactions_do_not_conflict_with_background_graph_fold(&path).await;
+}
+
+/// An interactive write transaction held open across the background fold's
+/// debounce and wait window must neither head-of-line block other writers nor
+/// lose a write conflict to background graph fold; once the open transaction
+/// commits, the deferred wake-up drains the queued fold debt automatically.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_held_interactive_write_defers_background_fold_without_blocking_other_writers() {
+	let ds =
+		Datastore::builder().with_graph_fold_threshold(4).build_with_path("memory").await.unwrap();
+	let ses = Session::owner().with_ns("test").with_db("test");
+
+	run(
+		&ds,
+		&ses,
+		"DEFINE NAMESPACE test; DEFINE DATABASE test;
+		 DEFINE TABLE person;
+		 DEFINE TABLE knows TYPE RELATION;
+		 CREATE person:hub, person:p0, person:p1, person:p2, person:p3, person:p4;
+		 RELATE person:hub->knows:k0->person:p0;
+		 RELATE person:hub->knows:k1->person:p1;
+		 RELATE person:hub->knows:k2->person:p2;
+		 RELATE person:hub->knows:k3->person:p3;",
+	)
+	.await;
+	run(&ds, &ses, "SELECT VALUE ->knows->person FROM person:hub;").await;
+	let hub = RecordId::new("person".into(), "hub".to_string());
+	let deadline = web_time::Instant::now() + std::time::Duration::from_secs(10);
+	while chunk_count(&ds, &hub).await == 0 || fold_queue_len(&ds).await != 0 {
+		assert!(web_time::Instant::now() < deadline, "warm-up fold did not finish");
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	}
+
+	// Add an unfolded edge on the hub, then open an interactive write
+	// transaction BEFORE triggering a fold via another edge delete.
+	run(&ds, &ses, "RELATE person:hub->knows:k4->person:p4;").await;
+	let (interactive_tx, _) = ds.begin_transaction(None, None).await.unwrap();
+	let interactive_tx = Arc::new(interactive_tx);
+
+	// Another client deletes `knows:k0`, queuing `person:hub` for background
+	// graph fold while `interactive_tx` stays open.
+	run(&ds, &ses, "DELETE knows:k0;").await;
+	assert!(fold_queue_len(&ds).await > 0);
+
+	// Wait past `GRAPH_FOLD_TRIGGER_DEBOUNCE` (250ms) + writer wait (25ms) so
+	// the background slice attempts to fold and defers to `interactive_tx`.
+	tokio::time::sleep(std::time::Duration::from_millis(340)).await;
+
+	// Concurrent ordinary writers must proceed promptly without blocking behind
+	// `interactive_tx`.
+	tokio::time::timeout(std::time::Duration::from_secs(2), run(&ds, &ses, "CREATE person:other;"))
+		.await
+		.expect("concurrent writers must not block behind a long-held transaction");
+
+	// `interactive_tx` now deletes `person:p4`'s incident edge on `person:hub`
+	// from its pre-trigger snapshot and commits cleanly without conflict.
+	for resp in ds
+		.run(
+			QueryRequest::new("DELETE person:p4<->knows; DELETE person:p4;", &ses)
+				.with_transaction(Arc::clone(&interactive_tx)),
+		)
+		.await
+		.unwrap()
+	{
+		resp.result.expect("interactive delete must succeed");
+	}
+	interactive_tx.commit().await.expect("interactive transaction must commit without conflict");
+	drop(interactive_tx);
+
+	// Closing `interactive_tx` fires the deferred wake-up so the background
+	// fold drains the queue and consumes all deltas automatically.
+	let deadline = web_time::Instant::now() + std::time::Duration::from_secs(10);
+	while fold_queue_len(&ds).await != 0 || delta_count(&ds, &hub).await != 0 {
+		assert!(web_time::Instant::now() < deadline, "deferred fold did not drain after commit");
+		tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+	}
+	ds.shutdown().await.unwrap();
+}
+
+/// A fold pass draws doc-IDs for the vertices it has not numbered, and claiming a window of
+/// them opens a write transaction while the pass holds the fold gate. That transaction must not
+/// wait for the pass, or the pass and every later writer wait forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_fold_claims_doc_id_windows_while_holding_the_fold_gate() {
+	use surrealdb_cnf::ConfigMap;
+	use tokio_util::sync::CancellationToken;
+
+	let ds = Datastore::builder()
+		.without_maintenance_tasks()
+		.with_graph_fold_threshold(4)
+		.with_config(ConfigMap::empty().with_key_value("graph_numeric_ids", "true"))
+		.build_with_path("memory")
+		.await
+		.unwrap();
+	let ses = Session::owner().with_ns("test").with_db("test");
+	run(
+		&ds,
+		&ses,
+		"DEFINE NAMESPACE test; DEFINE DATABASE test;
+		 DEFINE TABLE person;
+		 DEFINE TABLE knows TYPE RELATION;
+		 CREATE person:hub, person:p0, person:p1, person:p2, person:p3;
+		 RELATE person:hub->knows:k0->person:p0;
+		 RELATE person:hub->knows:k1->person:p1;
+		 RELATE person:hub->knows:k2->person:p2;
+		 RELATE person:hub->knows:k3->person:p3;",
+	)
+	.await;
+	let before = run(&ds, &ses, "SELECT VALUE ->knows->person FROM person:hub;").await;
+	let hub = RecordId::new("person".into(), "hub".to_string());
+
+	let pass = Datastore::graph_fold(
+		Arc::clone(&ds),
+		std::time::Duration::from_secs(5),
+		CancellationToken::new(),
+	);
+	let (iterations, errors) = tokio::time::timeout(std::time::Duration::from_secs(30), pass)
+		.await
+		.expect("a fold pass that draws doc-ID windows must not deadlock on the fold gate")
+		.unwrap();
+	assert!(iterations > 0);
+	assert_eq!(errors, 0);
+	assert!(chunk_count(&ds, &hub).await > 0, "the hot scope must have folded");
+
+	tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		run(&ds, &ses, "CREATE person:after; RELATE person:hub->knows:k4->person:after;"),
+	)
+	.await
+	.expect("writes must proceed after a numeric fold pass");
+	assert_eq!(
+		run(&ds, &ses, "SELECT VALUE ->knows->person FROM person:hub;").await.len(),
+		before.len()
+	);
+	ds.shutdown().await.unwrap();
 }

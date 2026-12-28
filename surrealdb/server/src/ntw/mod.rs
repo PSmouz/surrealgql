@@ -20,7 +20,7 @@ pub mod mcp;
 pub(crate) mod memory_guard;
 pub(crate) mod output;
 mod params;
-mod rate_limit;
+pub(crate) mod rate_limit;
 mod ready;
 pub mod refresh;
 pub mod rpc;
@@ -226,6 +226,8 @@ pub struct AppState {
 	/// metrics reader is attached, in which case the recording sites
 	/// short-circuit.
 	pub metrics_observer: Option<Arc<crate::observe::metrics::MetricsObserver>>,
+	/// Shared WebSocket connection cap and keepalive/idle runtime settings.
+	pub websocket_limiter: Arc<crate::rpc::WebsocketLimiter>,
 	/// Readiness signals (the startup-complete flag and heartbeat staleness
 	/// limit) read by the `/ready` handler.
 	pub readiness: Readiness,
@@ -463,6 +465,10 @@ impl SurrealRouter {
 		if opt.cookie_auth && opt.allow_origin.iter().any(|o| o == "*") {
 			anyhow::bail!("cookie authentication refuses a wildcard --allow-origin");
 		}
+		// An export setting that would change the format of what an export writes is
+		// refused here, before anything is served, rather than read as a default, on
+		// a server whose export routes are enabled.
+		kvexport::check_settings(&ds)?;
 		// Clone the readiness flag for the gate layer before moving `readiness`
 		// into the shared app state.
 		let gate = ready::Gate {
@@ -473,10 +479,26 @@ impl SurrealRouter {
 			enabled: opt.cookie_auth,
 			origins: allow_origin_values(&opt.allow_origin)?.into(),
 		};
+		// Clone the community observer once up-front so the RPC state can
+		// adjust the LIVE-query gauge / notification counter and WebSocket
+		// lifecycle metrics without going through the fan-out.
+		let prometheus_observer = metrics.as_ref().map(|m| Arc::clone(&m.observer));
+		let mut rpc_state = RpcState::new_with_options(
+			Arc::clone(&ds),
+			prometheus_observer,
+			opt.durable_session_ttl,
+		);
+		// The exports the routes start run in tasks of their own, and are tied to
+		// the router's token so that they end with it, and before the datastore is
+		// closed.
+		rpc_state.kvexports = kvexport::Shutdown::new(&ct);
+		let rpc_state = Arc::new(rpc_state);
+
 		let app_state = AppState {
 			client_ip: opt.client_ip,
 			datastore: Arc::clone(&ds),
 			metrics_observer: metrics.as_ref().map(|m| Arc::clone(&m.observer)),
+			websocket_limiter: Arc::clone(&rpc_state.websocket_limiter),
 			readiness,
 		};
 
@@ -550,10 +572,6 @@ impl SurrealRouter {
 			)
 		};
 
-		// Clone the community observer once up-front so the RPC state can
-		// adjust the LIVE-query gauge / notification counter without going
-		// through the fan-out (those are community-side only).
-		let prometheus_observer = metrics.as_ref().map(|m| Arc::clone(&m.observer));
 		// Source the HTTP tower layer's observer from the datastore so
 		// `NetworkBytesEvent`s reach whichever observer the embedder
 		// installed -- audit composers in particular contribute a
@@ -643,21 +661,6 @@ impl SurrealRouter {
 
 		// Apply middleware
 		let axum_app = axum_app.layer(service);
-
-		// Create RpcState with persistent HTTP handler. The Prometheus observer
-		// (if metrics are enabled) is threaded through so the WebSocket I/O
-		// paths can increment per-protocol byte counters without grabbing any
-		// global state.
-		let mut rpc_state = RpcState::new_with_options(
-			Arc::clone(&ds),
-			prometheus_observer,
-			opt.durable_session_ttl,
-		);
-		// The exports the routes start run in tasks of their own, and are tied to
-		// the router's token so that they end with it, and before the datastore is
-		// closed.
-		rpc_state.kvexports = kvexport::Shutdown::new(&ct);
-		let rpc_state = Arc::new(rpc_state);
 
 		// Apply state
 		let axum_app = axum_app.with_state(Arc::clone(&rpc_state));

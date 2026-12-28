@@ -140,9 +140,7 @@ fn canonical(
 		Shape::TsQuery => text_search::check_tsquery(text)
 			.map(|()| text.trim().to_string())
 			.map_err(|err| syntax_violation(err.reason)),
-		Shape::JsonPath => jsonpath::check(text)
-			.map(|()| text.trim().to_string())
-			.map_err(|err| syntax_violation(err.reason)),
+		Shape::JsonPath => jsonpath::canonical(text).map_err(|err| syntax_violation(err.reason)),
 		Shape::Tid => parse_tid(text)
 			.map(|(block, offset)| format!("({block},{offset})"))
 			.ok_or_else(|| invalid_input(declared, text, "")),
@@ -489,10 +487,11 @@ mod tests {
 	}
 
 	#[test]
-	fn tsquery_and_jsonpath_are_checked_and_kept_trimmed() {
+	fn tsquery_and_jsonpath_are_checked_and_canonicalized() {
 		accepts("tsquery", "  fat & rat  ", "fat & rat");
 		refuses("tsquery", "fat &", SYNTAX_ERROR);
-		accepts("jsonpath", " lax $.a[*] ", "lax $.a[*]");
+		accepts("jsonpath", " lax $.a[*] ", "$.\"a\"[*]");
+		accepts("jsonpath", "strict $.a[*]", "strict $.\"a\"[*]");
 		refuses("jsonpath", "$.", SYNTAX_ERROR);
 	}
 

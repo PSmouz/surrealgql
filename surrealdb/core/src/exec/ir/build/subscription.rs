@@ -114,6 +114,7 @@ pub(crate) fn bind_subscription(
 		table: input.table.clone(),
 	};
 	let mut ir = Ir::with_top_args(input.scope.clone(), unit.top_region(), &unit.top_args());
+	ir.set_subscription_table(input.table.clone());
 	let mut facts = FactCache::new();
 	{
 		let mut cx = BindCx::new(&mut ir, &mut facts, *effects)?;

@@ -60,6 +60,11 @@ use crate::key::schema::{
 };
 use crate::val::{RecordIdKey, RecordIdentity, TableName};
 
+/// The most doc ids a span may hold for each doc id of a batch for the batch's
+/// record ids to be read by one scan of the span
+/// ([`TableDocIds::get_record_ids_batch_at`]).
+const DENSE_DOC_IDS: u64 = 4;
+
 /// The table-level document-ID allocator and record ↔ doc-ID mapping store.
 ///
 /// Cheap to construct (holds only the table scope); all state lives in the
@@ -750,8 +755,59 @@ impl TableDocIds {
 		doc_ids: &[DocId],
 		version: Option<u64>,
 	) -> Result<Vec<Option<RecordIdKey>>> {
+		if let Some(mapped) = self.get_dense_record_ids_at(tx, doc_ids, version).await? {
+			return Ok(mapped);
+		}
 		let keys: Vec<DocKeyKey<'_>> = doc_ids.iter().map(|&doc_id| self.doc_key(doc_id)).collect();
 		tx.get_many_key(keys, version).await
+	}
+
+	/// [`Self::get_record_ids_batch_at`] of doc ids that ascend and fill a span of
+	/// doc ids at least as densely as [`DENSE_DOC_IDS`] says, read as one scan of the
+	/// span's mappings rather than a lookup of each: a scan steps from one key to the
+	/// next where a lookup seeks each afresh. `None` for doc ids that do not.
+	async fn get_dense_record_ids_at(
+		&self,
+		tx: &Transaction,
+		doc_ids: &[DocId],
+		version: Option<u64>,
+	) -> Result<Option<Vec<Option<RecordIdKey>>>> {
+		let (Some(&first), Some(&last)) = (doc_ids.first(), doc_ids.last()) else {
+			return Ok(None);
+		};
+		if doc_ids.len() < 2 || !doc_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+			return Ok(None);
+		}
+		// Ascending, so `last` is at or above `first`; a span past `u64` is no dense one.
+		let Some(span) = (last - first).checked_add(1) else {
+			return Ok(None);
+		};
+		if span > DENSE_DOC_IDS.saturating_mul(doc_ids.len() as u64) {
+			return Ok(None);
+		}
+		let Ok(limit) = u32::try_from(span) else {
+			return Ok(None);
+		};
+		let mut range = DocKeyPrefix::new(self.ns, self.db, Cow::Borrowed(&self.tb)).range()?;
+		if let Some(before) = first.checked_sub(1) {
+			range = crate::key::Resumable::resume_after(
+				range,
+				&self.doc_key(before).encode_key()?,
+				surrealdb_kvs::Direction::Forward,
+			);
+		}
+		// The span's mappings, in doc-id order, are its keys in key order, which a doc id
+		// wanted is matched with by its key: the mappings of doc ids gone from the span are
+		// missing, so the scan may run past it, by as many mappings as are missing.
+		let mapped = tx.scan(range, limit, 0, version).await?;
+		let mut mapped = mapped.into_iter().peekable();
+		let mut found = Vec::with_capacity(doc_ids.len());
+		for &doc_id in doc_ids {
+			let key = self.doc_key(doc_id).encode_key()?;
+			while mapped.next_if(|(held, _)| held.as_slice() < key.as_slice()).is_some() {}
+			found.push(mapped.next_if(|(held, _)| held.as_slice() == &*key).map(|(_, id)| id));
+		}
+		Ok(Some(found))
 	}
 
 	/// Resolves many record keys to their doc-IDs in one batched read,
@@ -835,6 +891,7 @@ impl TableDocIds {
 
 #[cfg(test)]
 mod tests {
+
 	use surrealdb_kvs::TransactionType;
 	use surrealdb_kvs::TransactionType::{Read, Write};
 
@@ -1192,6 +1249,37 @@ mod tests {
 		let put_before = tx.metrics_snapshot_for_test().ops_put;
 		assert_eq!(d.resolve_or_assign(&ctx, &rid("a")).await.unwrap(), first, "idempotent");
 		assert_eq!(tx.metrics_snapshot_for_test().ops_put, put_before);
+		tx.cancel().await.unwrap();
+	}
+
+	/// A batch of doc ids filling their span densely is read by one scan of the span, and
+	/// answers as a lookup of each does, gaps and removed mappings among them, as does a sparse
+	/// batch, an unordered one, and one starting at doc id zero.
+	#[tokio::test]
+	async fn a_dense_batch_maps_its_doc_ids_as_a_lookup_of_each_does() {
+		let ds = TestIndexStore::new().await;
+		let (ctx, d) = new_op(&ds, Write).await;
+		let mut ids = Vec::new();
+		for i in 0..1000 {
+			ids.push(d.resolve_or_assign(&ctx, &rid(&format!("r{i:04}"))).await.unwrap());
+		}
+		for i in (3..1000).step_by(7) {
+			d.remove(&ctx.tx(), &rid(&format!("r{i:04}"))).await.unwrap();
+		}
+		let tx = ctx.tx();
+		let dense: Vec<DocId> = (0..400).filter(|at| at % 3 != 1).map(|at| ids[at]).collect();
+		let sparse: Vec<DocId> = (0..1000).step_by(50).map(|at| ids[at]).collect();
+		let from_one: Vec<DocId> = (1..300).map(|at| ids[at]).collect();
+		let mut unordered = dense.clone();
+		unordered.reverse();
+		let past: Vec<DocId> = (990..1000).map(|at| ids[at]).chain([ids[999] + 5]).collect();
+		for batch in [dense, sparse, from_one, unordered, past] {
+			let mut each = Vec::new();
+			for doc_id in &batch {
+				each.push(d.get_record_id(&tx, *doc_id).await.unwrap());
+			}
+			assert_eq!(d.get_record_ids_batch(&tx, &batch).await.unwrap(), each);
+		}
 		tx.cancel().await.unwrap();
 	}
 

@@ -36,8 +36,10 @@
 //! ([`Transaction::reference_fields`]), and stand under a catalog epoch as a
 //! listing does.
 //!
-//! The tables are not read again by a transaction under the catalog epoch
-//! they were last found to hold under, as a listing is not.
+//! The tables, and the databases read by name, are not read again by a
+//! transaction under the catalog epoch they were last found to hold under, as
+//! a listing is not. Functions and parameters are: a write of their
+//! definitions does not move the epoch.
 //!
 //! A recording that read anything its names cannot identify
 //! ([`CatalogReads::opaque`](crate::kvs::catalog_reads::CatalogReads))
@@ -93,6 +95,11 @@ pub(crate) struct CatalogDeps {
 	tables_seen: SeenAt,
 	/// Tables read by name whose database did not exist.
 	missing_databases: Vec<(String, String)>,
+	/// The catalog epoch [`Self::databases`] and [`Self::missing_databases`]
+	/// were last found to hold under; every transaction under that epoch finds
+	/// them so, since a write of a namespace's or a database's definition
+	/// moves the epoch.
+	databases_seen: SeenAt,
 	functions: Vec<(NamespaceId, DatabaseId, String, Option<FunctionState>)>,
 	params: Vec<(NamespaceId, DatabaseId, String, Option<Arc<ParamDefinition>>)>,
 	databases: Vec<(String, String, Option<Arc<DatabaseDefinition>>)>,
@@ -279,6 +286,7 @@ impl CatalogDeps {
 		// The epoch is asked after the reads, which it then covers.
 		if let Some(epoch) = txn.catalog_epoch() {
 			deps.tables_seen.set(epoch);
+			deps.databases_seen.set(epoch);
 		}
 		Some(deps)
 	}
@@ -286,56 +294,83 @@ impl CatalogDeps {
 	/// Whether every entry is, as `txn` reads it, in the state it was
 	/// resolved in.
 	///
-	/// A transaction under the catalog epoch the tables were last found to
-	/// hold under reads them so, and reads none of them: every table the store
-	/// defines is in the state that epoch's transactions see
-	/// ([`Transaction::catalog_epoch`]). The entries beyond tables — functions,
-	/// parameters, databases — are read again whatever the epoch, since a
-	/// change to one of them does not move it.
+	/// A transaction under the catalog epoch the entries were last found to
+	/// hold under reads them so, and reads none of them: every table,
+	/// function, parameter and database the store defines moves the catalog
+	/// epoch when written or removed ([`Transaction::catalog_epoch`]). The
+	/// tables, functions and parameters are held by one epoch and the databases
+	/// by another, each refreshed when its entries are read again.
 	pub(crate) async fn hold(&self, txn: &Transaction) -> bool {
-		if txn.catalog_epoch().is_some_and(|epoch| self.tables_seen.is(epoch)) {
-			// What a compilation holding this one compiles depends on the
-			// same tables.
-			for (ns, db, tb, _) in &self.tables {
-				txn.note_table_read(*ns, *db, tb);
-			}
-		} else {
+		let epoch = txn.catalog_epoch();
+		let tables_hold = epoch.is_some_and(|epoch| self.tables_seen.is(epoch));
+		let databases_hold = epoch.is_some_and(|epoch| self.databases_seen.is(epoch));
+		if tables_hold {
+			self.note_tables_functions_params(txn);
+		}
+		if databases_hold {
+			self.note_databases(txn);
+		}
+		if tables_hold && databases_hold && self.listings.is_empty() && self.references.is_empty() {
+			return true;
+		}
+		crate::exec::vm::out_of_line(|| self.hold_slow(txn, tables_hold, databases_hold)).await
+	}
+
+	/// Note the reads of the tables, functions and parameters, as a
+	/// compilation holding this one compiles depending on the same entries.
+	fn note_tables_functions_params(&self, txn: &Transaction) {
+		for (ns, db, tb, _) in &self.tables {
+			txn.note_table_read(*ns, *db, tb);
+		}
+		for (ns, db, name, _) in &self.functions {
+			txn.note_function_read(*ns, *db, name);
+		}
+		for (ns, db, name, _) in &self.params {
+			txn.note_param_read(*ns, *db, name);
+		}
+	}
+
+	/// Note the reads of the databases, defined or not, as a compilation
+	/// holding this one compiles depending on the same databases.
+	fn note_databases(&self, txn: &Transaction) {
+		for (ns, db) in &self.missing_databases {
+			txn.note_database_read(ns, db);
+		}
+		for (ns, db, _) in &self.databases {
+			txn.note_database_read(ns, db);
+		}
+	}
+
+	async fn hold_slow(&self, txn: &Transaction, tables_hold: bool, databases_hold: bool) -> bool {
+		if !tables_hold {
 			for (ns, db, tb, state) in &self.tables {
 				if table_state(txn, *ns, *db, tb).await.as_ref() != Some(state) {
 					return false;
+				}
+			}
+			for (ns, db, name, state) in &self.functions {
+				if !function_holds(txn, *ns, *db, name, state.as_ref()).await {
+					return false;
+				}
+			}
+			for (ns, db, name, state) in &self.params {
+				match param_state(txn, *ns, *db, name).await {
+					Some(now) if now.as_deref() == state.as_deref() => {}
+					_ => return false,
 				}
 			}
 			if let Some(epoch) = txn.catalog_epoch() {
 				self.tables_seen.set(epoch);
 			}
 		}
-		self.hold_beyond_tables(txn).await
+		if !databases_hold && !self.hold_databases(txn).await {
+			return false;
+		}
+		self.hold_listings_and_references(txn).await
 	}
 
-	/// Whether every entry but the tables read by name holds.
-	async fn hold_beyond_tables(&self, txn: &Transaction) -> bool {
-		for (ns, db) in &self.missing_databases {
-			if !matches!(txn.get_db_by_name(ns, db, None).await, Ok(None)) {
-				return false;
-			}
-		}
-		for (ns, db, name, state) in &self.functions {
-			if !function_holds(txn, *ns, *db, name, state.as_ref()).await {
-				return false;
-			}
-		}
-		for (ns, db, name, state) in &self.params {
-			match param_state(txn, *ns, *db, name).await {
-				Some(now) if now.as_deref() == state.as_deref() => {}
-				_ => return false,
-			}
-		}
-		for (ns, db, state) in &self.databases {
-			match txn.get_db_by_name(ns, db, None).await {
-				Ok(now) if now.as_deref() == state.as_deref() => {}
-				_ => return false,
-			}
-		}
+	/// Whether every listing and `REFERENCE` entry holds.
+	async fn hold_listings_and_references(&self, txn: &Transaction) -> bool {
 		for (ns, db, state) in &self.listings {
 			// A transaction under the epoch the state was read under reads
 			// it so, with no read; any other reads it, and where it finds it
@@ -380,6 +415,27 @@ impl CatalogDeps {
 			if let Some(epoch) = txn.catalog_epoch() {
 				state.seen.set(epoch);
 			}
+		}
+		true
+	}
+
+	/// Whether every database read by name, defined or not, is as `txn` reads
+	/// it; where it is under an epoch, that epoch's transactions read them so.
+	async fn hold_databases(&self, txn: &Transaction) -> bool {
+		for (ns, db) in &self.missing_databases {
+			if !matches!(txn.get_db_by_name(ns, db, None).await, Ok(None)) {
+				return false;
+			}
+		}
+		for (ns, db, state) in &self.databases {
+			match txn.get_db_by_name(ns, db, None).await {
+				Ok(now) if now.as_deref() == state.as_deref() => {}
+				_ => return false,
+			}
+		}
+		// The epoch is asked after the reads, which it then covers.
+		if let Some(epoch) = txn.catalog_epoch() {
+			self.databases_seen.set(epoch);
 		}
 		true
 	}
@@ -494,6 +550,7 @@ async fn param_state(
 
 #[cfg(test)]
 mod tests {
+
 	use surrealdb_strand::TableName;
 
 	use super::CatalogDeps;
@@ -524,6 +581,88 @@ mod tests {
 		assert_eq!(reads.tables.len(), 1, "the table is noted as read either way: {reads:?}");
 		txn.cancel().await.expect("cancelled");
 		held
+	}
+
+	/// The catalog deps of a read of database `db` of namespace `test` by
+	/// name, resolved in a fresh read transaction of `test_db`.
+	async fn database_deps(test_db: &TestDb, db: &str) -> CatalogDeps {
+		let txn =
+			test_db.datastore().transaction(TransactionType::Read).await.expect("a transaction");
+		let recording = txn.record_catalog_reads();
+		txn.get_db_by_name("test", db, None).await.expect("read");
+		let reads = recording.finish();
+		let deps = CatalogDeps::resolve(&txn, &reads).await.expect("resolved");
+		txn.cancel().await.expect("cancelled");
+		deps
+	}
+
+	async fn holds_database(test_db: &TestDb, deps: &CatalogDeps) -> bool {
+		let txn =
+			test_db.datastore().transaction(TransactionType::Read).await.expect("a transaction");
+		let recording = txn.record_catalog_reads();
+		let held = deps.hold(&txn).await;
+		let reads = recording.finish();
+		assert_eq!(reads.databases.len(), 1, "the database is noted as read either way: {reads:?}");
+		txn.cancel().await.expect("cancelled");
+		held
+	}
+
+	#[tokio::test]
+	async fn databases_held_under_an_epoch_are_not_read_again_until_the_catalog_changes() {
+		let db = TestDb::new("DEFINE TABLE person SCHEMALESS").await;
+		let deps = database_deps(&db, "test").await;
+		let txn = db.datastore().transaction(TransactionType::Read).await.expect("a transaction");
+		let epoch = txn.catalog_epoch().expect("a sole writer's transaction names its epoch");
+		txn.cancel().await.expect("cancelled");
+		assert!(
+			deps.databases_seen.is(epoch),
+			"resolving records the epoch the databases were read under"
+		);
+		assert!(holds_database(&db, &deps).await);
+		assert!(holds_database(&db, &deps).await, "held again under the same epoch");
+
+		db.run("DEFINE DATABASE OVERWRITE test COMMENT 'changed'").await;
+		assert!(!holds_database(&db, &deps).await, "a database redefined is a change");
+
+		let deps = database_deps(&db, "other").await;
+		assert!(holds_database(&db, &deps).await);
+		db.run("DEFINE DATABASE other").await;
+		assert!(!holds_database(&db, &deps).await, "a database defined where none was is a change");
+
+		let deps = database_deps(&db, "other").await;
+		assert!(holds_database(&db, &deps).await);
+		db.run("REMOVE DATABASE other").await;
+		assert!(!holds_database(&db, &deps).await, "a database removed is a change");
+	}
+
+	/// A function or parameter defined after its absence was read is a change
+	/// under any epoch, since its definition does not move the epoch.
+	#[tokio::test]
+	async fn functions_and_params_are_read_again_whatever_the_epoch() {
+		let db = TestDb::new("DEFINE TABLE person SCHEMALESS").await;
+		for statement in ["DEFINE FUNCTION fn::f() { 1 }", "DEFINE PARAM $p VALUE 1"] {
+			let txn =
+				db.datastore().transaction(TransactionType::Read).await.expect("a transaction");
+			let def =
+				txn.get_db_by_name("test", "test", None).await.expect("read").expect("defined");
+			let (ns, dbid) = (def.namespace_id, def.database_id);
+			let recording = txn.record_catalog_reads();
+			let _ = txn.get_db_function(ns, dbid, "f", None).await;
+			let _ = txn.get_db_param(ns, dbid, "p", None).await;
+			let reads = recording.finish();
+			let deps = CatalogDeps::resolve(&txn, &reads).await.expect("resolved");
+			txn.cancel().await.expect("cancelled");
+			let held = async |deps: &CatalogDeps| {
+				let txn =
+					db.datastore().transaction(TransactionType::Read).await.expect("a transaction");
+				let held = deps.hold(&txn).await;
+				txn.cancel().await.expect("cancelled");
+				held
+			};
+			assert!(held(&deps).await);
+			db.run(statement).await;
+			assert!(!held(&deps).await, "{statement} is a change");
+		}
 	}
 
 	#[tokio::test]

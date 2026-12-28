@@ -17,6 +17,7 @@ use crate::val::{TableName, Value};
 #[revisioned(revision = 3)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct GraphQLConfig {
 	#[stored(n = 2)]
 	pub tables: GraphQLTablesConfig,
@@ -52,6 +53,7 @@ impl InfoStructure for GraphQLConfig {
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum GraphQLTablesConfig {
 	#[default]
 	#[stored(n = 1)]
@@ -59,9 +61,15 @@ pub enum GraphQLTablesConfig {
 	#[stored(n = 2)]
 	Auto,
 	#[stored(n = 3)]
-	Include(Vec<TableName>),
+	Include(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
+		Vec<TableName>,
+	),
 	#[stored(n = 4)]
-	Exclude(Vec<TableName>),
+	Exclude(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
+		Vec<TableName>,
+	),
 }
 
 impl InfoStructure for GraphQLTablesConfig {
@@ -82,6 +90,7 @@ impl InfoStructure for GraphQLTablesConfig {
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum GraphQLFunctionsConfig {
 	#[default]
 	#[stored(n = 1)]
@@ -89,9 +98,15 @@ pub enum GraphQLFunctionsConfig {
 	#[stored(n = 2)]
 	Auto,
 	#[stored(n = 3)]
-	Include(Vec<Strand>),
+	Include(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
+		Vec<Strand>,
+	),
 	#[stored(n = 4)]
-	Exclude(Vec<Strand>),
+	Exclude(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
+		Vec<Strand>,
+	),
 }
 
 impl InfoStructure for GraphQLFunctionsConfig {
@@ -112,6 +127,7 @@ impl InfoStructure for GraphQLFunctionsConfig {
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum GraphQLIntrospectionConfig {
 	#[default]
 	#[stored(n = 1)]

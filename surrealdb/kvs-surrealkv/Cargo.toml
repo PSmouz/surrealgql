@@ -32,5 +32,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 surrealdb-kvs-test = { workspace = true }
 wasm-bindgen-test = { workspace = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
 [lints]
 workspace = true

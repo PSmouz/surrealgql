@@ -721,6 +721,56 @@ pub async fn live_select_ignores_cancelled_client_side_transaction(new_db: impl 
 	drop(permit);
 }
 
+/// A `LIVE SELECT` registered through `Transaction::select` is rolled back
+/// when the transaction is cancelled, so later writes deliver nothing.
+pub async fn live_select_registered_in_cancelled_transaction_is_discarded(new_db: impl CreateDb) {
+	let config = Config::new();
+	let (permit, db) = new_db.create_db(config).await;
+
+	db.use_ns(Ulid::new().to_string()).use_db(Ulid::new().to_string()).await.unwrap();
+
+	let table = format!("table_{}", Ulid::new());
+	db.query(format!("DEFINE TABLE {table}")).await.unwrap();
+
+	let tx = db.begin().await.unwrap();
+	let mut stream = tx.select(Resource::from(&table)).live().await.unwrap();
+	let db = tx.cancel().await.unwrap();
+
+	let _: Value = db.create(Resource::from(&table)).await.unwrap();
+
+	assert!(
+		tokio::time::timeout(LQ_TIMEOUT, stream.next()).await.is_err(),
+		"a live query registered in a cancelled transaction delivered a notification",
+	);
+
+	drop(permit);
+}
+
+/// A `LIVE SELECT` registered through `Transaction::select` persists once the
+/// transaction commits and receives notifications from later writes.
+pub async fn live_select_registered_in_committed_transaction_persists(new_db: impl CreateDb) {
+	let config = Config::new();
+	let (permit, db) = new_db.create_db(config).await;
+
+	db.use_ns(Ulid::new().to_string()).use_db(Ulid::new().to_string()).await.unwrap();
+
+	let table = format!("table_{}", Ulid::new());
+	db.query(format!("DEFINE TABLE {table}")).await.unwrap();
+
+	let tx = db.begin().await.unwrap();
+	let mut stream = tx.select(&table).live().await.unwrap();
+	let db = tx.commit().await.unwrap();
+
+	let created: Option<ApiRecordId> = db.create(&table).await.unwrap();
+
+	let notification: Notification<ApiRecordId> =
+		tokio::time::timeout(LQ_TIMEOUT, stream.next()).await.unwrap().unwrap().unwrap();
+	assert_eq!(created, Some(notification.data));
+	assert_eq!(notification.action, Action::Create);
+
+	drop(permit);
+}
+
 /// A `KILL` the server refuses is reported like any other failed statement.
 pub async fn kill_of_an_unknown_live_query_reports_its_error(new_db: impl CreateDb) {
 	let config = Config::new();
@@ -786,6 +836,10 @@ define_include_tests!(live => {
 	live_select_sees_client_side_transaction,
 	#[test_log::test(tokio::test)]
 	live_select_ignores_cancelled_client_side_transaction,
+	#[test_log::test(tokio::test)]
+	live_select_registered_in_cancelled_transaction_is_discarded,
+	#[test_log::test(tokio::test)]
+	live_select_registered_in_committed_transaction_persists,
 	#[test_log::test(tokio::test)]
 	kill_of_an_unknown_live_query_reports_its_error,
 	#[test_log::test(tokio::test)]

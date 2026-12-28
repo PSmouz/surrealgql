@@ -29,11 +29,7 @@ use anyhow::Result;
 use surrealdb_datastore::unseen_indexes::Unseen;
 
 use super::{IndexBuilder, IndexMutation};
-use crate::catalog::{
-	DatabaseDefinition, DatabaseId, Index, IndexDefinition, NamespaceId, TableId,
-};
-use crate::ctx::FrozenContext;
-use crate::dbs::Options;
+use crate::catalog::{DatabaseDefinition, DatabaseId, Index, IndexDefinition, NamespaceId};
 use crate::idx::Error as IdxError;
 use crate::kvs::{Transaction, TransactionType};
 
@@ -43,13 +39,24 @@ impl IndexBuilder {
 	///
 	/// A `CONCURRENTLY` build has not read anything: it waits for `txn` to
 	/// close, so `txn` reads the index empty however much the table holds. A
-	/// blocking build wrote entries `txn`'s snapshot predates, unless the
-	/// store held no record of the table and no entry of the index for it to
-	/// touch; `txn` then reads the index as its snapshot has it. For a fresh
-	/// blocking definition, any records `txn` created before `DEFINE INDEX`
-	/// (absent from the committed store) are indexed directly into `txn` here
-	/// and recorded in [`Unseen::Built::created`] so later writes in `txn` can
-	/// update or delete them.
+	/// blocking build wrote entries `txn`'s snapshot predates, unless neither
+	/// the store nor `txn`'s snapshot held a record of the table and the store
+	/// held no entry of the index for it to touch; `txn` then reads the index
+	/// as its snapshot has it. A `fresh` definition has no entries of an
+	/// earlier index to touch, so only a record the store or `txn`'s snapshot
+	/// holds counts for it.
+	///
+	/// A blocking `DEFINE INDEX` is refused in a transaction that has written
+	/// records of the table (`Transaction::wrote_records_of`), so any record
+	/// `txn` holds when the definition runs is a committed record in `txn`'s
+	/// snapshot (including one another transaction deleted before the build
+	/// read the store).
+	/// A blocking `REBUILD INDEX` is not refused there (`rebuild()` emits no
+	/// `RefuseBlockingBuild`): one that builds inside a transaction that has
+	/// written records of the table reads the table as last committed, without
+	/// those records, and [`judge_write`] judges them as records the build
+	/// indexed. [`Unseen::Built::created`] starts empty and holds the records
+	/// `txn` creates afterwards ([`judge_write`]).
 	///
 	/// The store is read through a view opened after the build, which says
 	/// whether it held a record or index entry and is kept only for a `unique`
@@ -58,27 +65,21 @@ impl IndexBuilder {
 	/// The future is built here and returned boxed, so that a caller on a deep
 	/// path holds a pointer to it, not its size.
 	#[inline(never)]
-	#[expect(clippy::too_many_arguments)]
 	pub(crate) fn note_unseen_definition<'a>(
 		&'a self,
-		ctx: &'a FrozenContext,
-		opt: &'a Options,
 		txn: &'a Transaction,
-		at: (NamespaceId, DatabaseId, TableId),
+		at: (NamespaceId, DatabaseId),
 		ix: &'a Arc<IndexDefinition>,
 		fresh: bool,
 		blocking: bool,
 	) -> Pin<Box<impl Future<Output = Result<()>> + 'a>> {
-		Box::pin(self.note_unseen_definition_body(ctx, opt, txn, at, ix, fresh, blocking))
+		Box::pin(self.note_unseen_definition_body(txn, at, ix, fresh, blocking))
 	}
 
-	#[expect(clippy::too_many_arguments)]
 	async fn note_unseen_definition_body(
 		&self,
-		ctx: &FrozenContext,
-		opt: &Options,
 		txn: &Transaction,
-		(ns, db, tb): (NamespaceId, DatabaseId, TableId),
+		(ns, db): (NamespaceId, DatabaseId),
 		ix: &Arc<IndexDefinition>,
 		fresh: bool,
 		blocking: bool,
@@ -95,10 +96,11 @@ impl IndexBuilder {
 			txn.mark_index_unseen(ns, db, table, ix_id, Unseen::Queued);
 			return Ok(());
 		}
-		let view = Arc::new(self.tf.transaction(TransactionType::Read, txn.sequences()).await?);
+		let view = self.tf.transaction(TransactionType::Read, txn.sequences()).await?;
 		let res: Result<bool> = async {
-			let _ = (ctx, opt, tb);
-			let holds_record = view.holds_record(ns, db, table).await?;
+			let holds_record = view.holds_record(ns, db, table).await?
+				|| (!txn.wrote_records_of(ns, db, table)?
+					&& txn.holds_record(ns, db, table).await?);
 			let holds_index = !fresh && view.holds_index(ns, db, table, ix_id).await?;
 			if !holds_record && !holds_index {
 				return Ok(false);
@@ -154,13 +156,14 @@ impl IndexBuilder {
 /// deltas, never anything of a record, so none of its writes touches what the
 /// build wrote.
 ///
-/// A record the transaction wrote before the definition is neither kind: the
-/// build read the table as last committed, so it never saw the record and wrote
-/// nothing for it. Nothing here tells it from a record the build indexed, so it
-/// is judged as one and its change is refused, naming an entry that is not
-/// there. A definition over a table the transaction has written records of
-/// builds an index that does not hold them; this check, which judges the writes
-/// that follow a definition, does not make that definition sound.
+/// A blocking `DEFINE INDEX` is refused in a transaction that has written
+/// records of the table, so every record of the table the transaction can see
+/// when the definition runs is one the build read and wrote an entry for, and a
+/// record the transaction creates afterwards is not. A blocking `REBUILD INDEX`
+/// is not refused there: a record the transaction wrote before such a rebuild
+/// was not committed when the build read the table, so the build wrote nothing
+/// for it, yet it is judged here as a record the build wrote, and a later
+/// change to it is refused.
 ///
 /// A record stays remembered as the transaction's own until the transaction
 /// ends, deleted or not: the registry does not roll back with the storage, and a

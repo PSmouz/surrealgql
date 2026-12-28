@@ -24,9 +24,9 @@ use surrealdb_core::kvs::copy;
 
 use super::jobs::{Jobs, Plan, Shutdown, Spec, Start};
 use super::object::{
-	Retry, Secrets, StoreSink, names_empty, names_memory_backend, names_miscased_setting,
-	names_unread_flag, names_unread_folder_flag, names_unread_setting, names_windows_root,
-	query_names, repeats_setting, settings_read_by, shown_destination,
+	Compression, Retry, Secrets, StoreSink, names_drive, names_empty, names_memory_backend,
+	names_miscased_setting, names_unread_flag, names_unread_folder_flag, names_unread_setting,
+	query_names, repeats_setting, shown_destination,
 };
 use super::{
 	AppState, MAX_CHUNK_BYTES, MAX_START_BYTES, MIN_CHUNK_BYTES, ResponseError, WIND_DOWN,
@@ -39,6 +39,9 @@ use crate::cnf;
 pub(super) struct Settings {
 	/// The bucket backend URL exports are written to, if one is configured.
 	pub(super) destination: Option<String>,
+	/// How exports compress their chunk objects, or what is wrong with the
+	/// setting, which refuses every export.
+	pub(super) compression: Result<Compression, String>,
 	/// The size a chunk closes at when a request names none.
 	pub(super) chunk_bytes: usize,
 	/// How long an export may run.
@@ -59,13 +62,19 @@ impl Settings {
 	///
 	/// A destination that every start would refuse, or that no backend can read,
 	/// is reported when the settings are read, at startup, rather than first when
-	/// an export is asked for.
+	/// an export is asked for. A compression setting that names no compression
+	/// refuses the start of a server whose export routes are enabled
+	/// ([`super::check_settings`]); anywhere else, every export is refused.
 	pub(super) fn from_env() -> Self {
 		if let Some(problem) = cnf::KVEXPORT_DESTINATION.as_deref().and_then(destination_problem) {
 			warn!("SURREAL_KVEXPORT_DESTINATION {problem}; every export will be refused");
 		}
+		if let Err(problem) = &*cnf::KVEXPORT_COMPRESSION {
+			warn!("{problem}; every export will be refused");
+		}
 		Self {
 			destination: cnf::KVEXPORT_DESTINATION.clone(),
+			compression: cnf::KVEXPORT_COMPRESSION.clone(),
 			chunk_bytes: *cnf::KVEXPORT_CHUNK_BYTES,
 			lease: *cnf::KVEXPORT_MAX_DURATION,
 			retry: Retry::default(),
@@ -92,9 +101,7 @@ impl Settings {
 /// reads them, undecoded: a credential written after a single slash
 /// (`s3:/KEY:SECRET@host`) is otherwise read as a bucket and shown as one. A
 /// setting the destination shows, such as `prefix` or `region`, is read only in
-/// lowercase, so one written in another case is refused rather than ignored, and
-/// each backend reads only some of them (see [`settings_read_by`]), so one its
-/// backend does not read is refused too.
+/// lowercase, so one written in another case is refused rather than ignored.
 fn destination_problem(url: &str) -> Option<&'static str> {
 	if names_memory_backend(url) {
 		return Some(
@@ -112,29 +119,34 @@ fn destination_problem(url: &str) -> Option<&'static str> {
 	if parsed.query.as_deref().is_some_and(repeats_setting) {
 		return Some("names a setting more than once, of which its backend reads only one");
 	}
-	let read = settings_read_by(&parsed.scheme);
-	if parsed.query.as_deref().is_some_and(|query| names_unread_flag(query, read)) {
+	let query = parsed.query.as_deref().unwrap_or_default();
+	let scheme = parsed.scheme.as_str();
+	if names_unread_flag(query, scheme) {
 		return Some("gives a flag setting a value the backend does not read; write true or false");
 	}
 	let has_host = parsed.host.as_deref().is_some_and(|host| !host.is_empty());
 	let host = parsed.host.as_deref().unwrap_or("");
 	let segments = parsed.path.split('/').filter(|segment| !segment.is_empty()).count();
 	let first_segment = parsed.path.split('/').find(|segment| !segment.is_empty()).unwrap_or("");
-	match parsed.scheme.as_str() {
+	match scheme {
 		"file" if has_host => {
 			Some("names a host in a file:// URL; use file:///path for a local folder")
 		}
-		"file" if parsed.query.as_deref().is_some_and(|query| query_names(query, "prefix")) => {
-			Some(
-				"names a prefix, which a file:// destination does not apply; put the folder in the path",
-			)
+		"file" if query_names(query, "prefix") => Some(
+			"names a prefix, which a file:// destination does not apply; put the folder in the path",
+		),
+		// Each backend reads only some of the shown settings, and ignores the
+		// others, which the status would still show as if they applied.
+		scheme if DESTINATION_SCHEMES.contains(&scheme) && names_unread_setting(query, scheme) => {
+			Some("names a setting its backend does not read")
 		}
-		"file" if parsed.query.as_deref().is_some_and(names_unread_folder_flag) => Some(
+		"file" if names_unread_folder_flag(query) => Some(
 			"gives lowercase_paths a value the folder backend does not read; write true or false",
 		),
-		"file" if cfg!(windows) && !names_windows_root(&parsed.path) => Some(
-			"names no drive or share, which a folder on Windows needs; use file:///C:/path or file:////server/share/path",
-		),
+		"file" if cfg!(windows) && !names_drive(&parsed.path) => {
+			Some("names no drive, which a folder on Windows needs; use file:///C:/path")
+		}
+		"file" => None,
 		"s3" | "s3+http" | "s3+https"
 			if parsed.query.as_deref().is_some_and(|query| names_empty(query, "region")) =>
 		{
@@ -174,15 +186,6 @@ fn destination_problem(url: &str) -> Option<&'static str> {
 		}
 		"az" | "azure" if !is_azure_container_name(first_segment) => {
 			Some("names a container that is not a valid container name")
-		}
-		scheme
-			if DESTINATION_SCHEMES.contains(&scheme)
-				&& parsed
-					.query
-					.as_deref()
-					.is_some_and(|query| names_unread_setting(query, read)) =>
-		{
-			Some("names a setting its backend does not read")
 		}
 		_ if refuses_settings(url) => Some(
 			"gives credentials its backend refuses, such as half a key pair or one with anonymous",
@@ -389,6 +392,13 @@ async fn start(
 			&format!("the configured export destination {problem}"),
 		));
 	}
+	let compression = match &settings.compression {
+		Ok(compression) => *compression,
+		Err(problem) => {
+			warn!(problem, "kvexport refused its compression setting");
+			return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, problem));
+		}
+	};
 	let spec = Spec {
 		id,
 		chunk_bytes,
@@ -476,6 +486,7 @@ async fn start(
 	let plan = Plan {
 		datastore: Arc::clone(db),
 		sink: Arc::new(StoreSink::new(store)),
+		compression,
 		destination: shown,
 		secrets,
 		began,
@@ -698,12 +709,6 @@ mod tests {
 			// A container ending with a hyphen, or with two in a row
 			"az://account/abc-",
 			"az://account/ab--cd",
-			// A Cloud Storage bucket or an Azure account name its service refuses
-			"gs://x",
-			"gs://-bucket",
-			"az://a/container",
-			"az://bad-account/container",
-			"az://account/Bad_Container",
 			// A shown setting the scheme's backend does not read, which it would ignore
 			"file:///var/exports?region=eu",
 			"file:///var/exports?anonymous",
@@ -712,8 +717,14 @@ mod tests {
 			"s3:/bucket?use_emulator=true",
 			"gs://bucket?region=eu",
 			"gs://bucket?lowercase_paths=true",
-			"az://account/container?lowercase_paths=true",
 			"az://account/container?region=eu",
+			"az://account/container?lowercase_paths=true",
+			// A Cloud Storage bucket or an Azure account name its service refuses
+			"gs://x",
+			"gs://-bucket",
+			"az://a/container",
+			"az://bad-account/container",
+			"az://account/Bad_Container",
 			// A region with no value, which names none
 			"s3:/bucket?region=",
 			"s3:/bucket?region",
@@ -770,15 +781,15 @@ mod tests {
 			"s3:/abc..def",
 			"s3:/bucket?anonymous",
 			"az://account/container?use_emulator=false",
+			// The shown settings each scheme's backend reads
+			"s3:/bucket?region=eu&anonymous",
+			"gs://bucket?anonymous",
+			"az://account/container?use_emulator",
+			"az://account/container?anonymous&prefix=exports",
 			// The root container
 			"az://account/$root",
 			// The static website container
 			"az://account/$web",
-			// Shown settings the scheme's backend reads
-			"s3:/bucket?region=eu&anonymous",
-			"gs://bucket?anonymous",
-			"az://account/container?use_emulator",
-			"azure://account/container?prefix=exports&anonymous=true",
 			"s3://key:secret@minio.local/bucket?anonymous=false",
 			"s3:/bucket?access_key=key&secret_key=secret",
 			"gs://bucket?service_account=/sa.json",
@@ -788,25 +799,18 @@ mod tests {
 		}
 	}
 
-	/// A folder on Windows is named from a drive or a UNC share, which the
-	/// folder backend needs there to open it.
+	/// A folder on Windows is named from a drive. A UNC share in a `file://`
+	/// URL reaches the backend as a path with no share in it, so it names none.
 	#[test]
-	fn a_windows_folder_is_named_from_a_drive_or_a_share() {
-		for path in ["/C:/exports", "/c:/", "/Z:/a/b", "//server/share", "//server/share/exports"] {
-			assert!(super::names_windows_root(path), "{path}");
+	fn a_windows_folder_is_named_from_a_drive() {
+		for path in ["/C:/exports", "/c:/", "/Z:/a/b"] {
+			assert!(super::names_drive(path), "{path}");
 		}
-		for path in [
-			"/",
-			"/var/exports",
-			"/C:",
-			"C:/exports",
-			"/1:/exports",
-			"//",
-			"//server",
-			"//server/",
-			"///share",
-		] {
-			assert!(!super::names_windows_root(path), "{path}");
+		for path in ["/", "/var/exports", "/C:", "C:/exports", "/1:/exports", "//server/share"] {
+			assert!(!super::names_drive(path), "{path}");
 		}
+		let unc = super::BackendUrl::parse("file:////server/share/exports").expect("a file URL");
+		assert_eq!(unc.path, "/server/share/exports");
+		assert!(!super::names_drive(&unc.path));
 	}
 }

@@ -265,11 +265,7 @@ async fn lives(action: Action, state: &mut State) -> FlowResult<()> {
 		}
 		return Ok(());
 	}
-	let images = Images {
-		initial: Arc::new(row.initial.clone()),
-		current: Arc::new(row.current.clone()),
-		action,
-	};
+	let images = Images::of(&rid, row.initial.clone(), row.current.clone(), action);
 	if let Some(recheck) = recheck {
 		recheck.record(&ctx, rid.clone(), action, keep.then(|| images.clone()));
 	}

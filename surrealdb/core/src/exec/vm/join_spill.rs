@@ -500,7 +500,8 @@ impl SpilledJoin {
 			| BreakerKind::DistinctKept
 			| BreakerKind::JoinBuild
 			| BreakerKind::JoinProbe
-			| BreakerKind::WindowBuffer => self.width + 1,
+			| BreakerKind::WindowBuffer
+			| BreakerKind::References => self.width + 1,
 		};
 		RunSpec::new(kind, self.index, arity, RunOrder::Plain)
 	}

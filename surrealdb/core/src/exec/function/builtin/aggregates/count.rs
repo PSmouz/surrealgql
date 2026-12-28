@@ -53,6 +53,12 @@ impl CountAccumulator {
 	pub(crate) fn absorb(&mut self, other: &Self) {
 		self.count += other.count;
 	}
+
+	/// Count one row.
+	#[inline]
+	pub(crate) fn inc(&mut self) {
+		self.count += 1;
+	}
 }
 
 impl Accumulator for CountAccumulator {
@@ -142,6 +148,14 @@ impl CountFieldAccumulator {
 	/// Fold `other`, a partial state over the same group, into this one.
 	pub(crate) fn absorb(&mut self, other: &Self) {
 		self.count += other.count;
+	}
+
+	/// Count one value when `truthy`.
+	#[inline]
+	pub(crate) fn update_truthy(&mut self, truthy: bool) {
+		if truthy {
+			self.count += 1;
+		}
 	}
 }
 
@@ -238,6 +252,14 @@ impl CountPresentAccumulator {
 	/// Fold `other`, a partial state over the same group, into this one.
 	pub(crate) fn absorb(&mut self, other: &Self) {
 		self.count += other.count;
+	}
+
+	/// Count one value when `present` (neither `NULL` nor `NONE`).
+	#[inline]
+	pub(crate) fn update_present(&mut self, present: bool) {
+		if present {
+			self.count += 1;
+		}
 	}
 }
 

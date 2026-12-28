@@ -7,6 +7,7 @@
 //! compared across graphs.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use smallvec::SmallVec;
 use surrealdb_strand::{Strand, TableName};
@@ -191,10 +192,15 @@ impl PhysTableFacts {
 			.collect();
 		let withheld_order = match (&self.withheld_order, &other.withheld_order) {
 			(FieldSet::Some(left), FieldSet::Some(right)) => {
-				let mut fields = left.clone();
-				fields.extend(right.iter().filter(|field| !left.contains(field)).cloned());
-				fields.sort_unstable();
-				FieldSet::Some(fields)
+				if left.is_sorted() && right.iter().all(|field| left.contains(field)) {
+					// The union is `left` itself, which is already in order
+					FieldSet::Some(Arc::clone(left))
+				} else {
+					let mut fields: Vec<Strand> = left.to_vec();
+					fields.extend(right.iter().filter(|field| !left.contains(field)).cloned());
+					fields.sort_unstable();
+					FieldSet::of(&fields)
+				}
 			}
 			(FieldSet::All, _) | (_, FieldSet::All) => FieldSet::All,
 		};

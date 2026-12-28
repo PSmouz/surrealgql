@@ -8,7 +8,7 @@ macro_rules! create_test_context{
 		ctx.async_with(async |$ctx| {
 			super::register(&$ctx).unwrap();
 			$($t)*
-		}).await;
+		}).await.unwrap();
 	};
 }
 

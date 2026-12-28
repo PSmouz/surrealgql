@@ -321,6 +321,13 @@ fn program_step(
 			label: label.clone(),
 		}),
 		BindStepShape::Path(path) => BindingStep::Path(PathStep {
+			cost: match (path.cost, regions) {
+				(false, []) => None,
+				(true, [region]) => Some(Box::new(scalar(*region)?)),
+				_ => {
+					return Err(invariant("a path search whose cost disagrees with its regions"));
+				}
+			},
 			source: path.source.clone(),
 			direction: path.direction,
 			edge_tables: path.edge_tables.to_vec(),

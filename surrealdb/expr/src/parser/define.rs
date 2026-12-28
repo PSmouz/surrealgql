@@ -22,7 +22,11 @@ use crate::expr::graphql_config::{
 	GraphQLConfig, GraphQLFunctionsConfig as FunctionsConfig,
 	GraphQLIntrospectionConfig as IntrospectionConfig, GraphQLTablesConfig as TablesConfig,
 };
-use crate::expr::index::{DiskAnnParams, Distance, FullTextParams, HnswParams, VectorType};
+use crate::expr::idiom::Idiom;
+use crate::expr::index::{
+	DEFAULT_BINARY_OVERSAMPLE, DiskAnnParams, Distance, FullTextParams, HnswParams, Quantizer,
+	VectorType,
+};
 use crate::expr::index_kind::Index;
 use crate::expr::language::Language;
 use crate::expr::module::ModuleName;
@@ -46,8 +50,8 @@ use crate::expr::statements::define::{
 	DefineBucketStatement, DefineConfigStatement, DefineDatabaseStatement, DefineDefault,
 	DefineEventStatement, DefineFieldStatement, DefineFunctionStatement, DefineIndexStatement,
 	DefineKind, DefineNamespaceStatement, DefineParamStatement, DefineSequenceStatement,
-	DefineStatement, DefineTableStatement, DefineTypeStatement, MigrateClause, SqlType,
-	SqlTypeDialect, TypeAssert, kind_contains_object,
+	DefineStatement, DefineTableStatement, DefineTypeStatement, FunctionSecurity, MigrateClause,
+	SqlType, SqlTypeDialect, TypeAssert, kind_contains_object,
 };
 use crate::expr::statements::remove::{
 	RemoveAccessStatement, RemoveAnalyzerStatement, RemoveApiStatement, RemoveBucketStatement,
@@ -62,12 +66,21 @@ use crate::expr::tokenizer::{SegmentLanguage, Tokenizer};
 use crate::expr::user::PendingPassword;
 use crate::expr::{
 	AccessType, Algorithm, ApiMethod, ApiSecurity, Base, Cond, EventKind, Expr, Fields, Literal,
-	ModuleExecutable, Scoring, SiloExecutable, SurrealismExecutable, View, table_type,
+	ModuleExecutable, Part, Scoring, SiloExecutable, SurrealismExecutable, View, table_type,
 };
 use crate::iam::ScramCredential;
 
 fn table(s: String) -> TableName {
 	TableName::new(Strand::new(s))
+}
+
+/// The mode a [`Cl::Security`] clause of a function names: `a` 0 for `DEFINER`, 1 for `INVOKER`.
+fn function_security(a: u32) -> FunctionSecurity {
+	if a == 1 {
+		FunctionSecurity::Invoker
+	} else {
+		FunctionSecurity::Definer
+	}
 }
 
 impl Lower<'_> {
@@ -271,6 +284,8 @@ impl Lower<'_> {
 		self.path_name(id)
 	}
 
+	/// The `DEFINE` statement of `n`. Each statement kind's lowering is a function of its own that
+	/// is never inlined here, so a statement compiles only the lowering of its own kind.
 	pub fn define(&self, n: &Node) -> R<DefineStatement> {
 		let rec = self.rec(n.a, define::LEN);
 		let kind = match rec[define::EXIST] {
@@ -280,7 +295,6 @@ impl Lower<'_> {
 		};
 		let clauses: Vec<&Node> =
 			self.list(rec[define::CLAUSES]).iter().map(|&c| self.n(c)).collect();
-		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
 		let name = || self.expr(rec[define::NAME]);
 		let kd = n.op;
 		self.gate_kind(kd)?;
@@ -296,573 +310,718 @@ impl Lower<'_> {
 				}
 				DefineStatement::Namespace(s)
 			}
-			x if x == K::Database as u8 => {
-				let mut s = DefineDatabaseStatement {
-					kind,
-					name: name()?,
-					..Default::default()
-				};
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::Comment {
-						s.comment = self.expr(c.a)?;
-					} else if kind == Cl::Changefeed {
-						s.changefeed = Some(self.changefeed(c)?);
-					} else if kind == Cl::Compatibility {
-						s.compatibility = Some(self.compatibility(c)?);
-					} else {
-						s.strict = true;
-					}
-				}
-				DefineStatement::Database(s)
-			}
-			x if x == K::Function as u8 => {
-				let args = self
-					.list(rec[define::X1])
-					.chunks(2)
-					.map(|pk| Ok((self.param_name(pk[0])?, self.kind(pk[1])?)))
-					.collect::<R<_>>()?;
-				let Expr::Block(block) = self.expr(rec[define::X3])? else {
-					return Err(Reject::new("not a block"));
-				};
-				let block = *block;
-				let mut s = DefineFunctionStatement {
-					name: Strand::new(self.path(rec[define::NAME])?),
-					args,
-					block,
-					kind,
-					returns: if rec[define::X2] == NONE {
-						None
-					} else {
-						Some(self.kind(rec[define::X2])?)
-					},
-					comment: Expr::Literal(Literal::None),
-					permissions: Permission::default(),
-					graphql_alias: None,
-					graphql_deprecated: None,
-				};
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::Comment {
-						s.comment = self.expr(c.a)?;
-					} else if kind == Cl::PermValue {
-						s.permissions = self.perm(c.a)?;
-					} else if kind == Cl::GraphqlAlias {
-						s.graphql_alias = Some(self.string(c.a)?);
-					} else {
-						s.graphql_deprecated = Some(self.string(c.a)?);
-					}
-				}
-				DefineStatement::Function(s)
-			}
+			x if x == K::Database as u8 => self.define_database(kind, rec, clauses)?,
+			x if x == K::Function as u8 => self.define_function(kind, rec, clauses)?,
 
-			x if x == K::User as u8 => {
-				let mut s = DefineUserStatement {
-					kind,
-					name: name()?,
-					base: Self::base(rec[define::ON]),
-					roles: vec!["Viewer".to_owned()],
-					..Default::default()
-				};
-				let mut pass_kind = 0;
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::Comment {
-						s.comment = self.expr(c.a)?;
-					} else if kind == Cl::Password {
-						if pass_kind == 2 {
-							return Err(Reject::new("both a passhash and a password"));
-						}
-						pass_kind = 1;
-						s.pending_password = Some(PendingPassword(self.string(c.a)?));
-					} else if kind == Cl::Passhash {
-						if pass_kind == 1 {
-							return Err(Reject::new("both a passhash and a password"));
-						}
-						pass_kind = 2;
-						s.hash = self.string(c.a)?;
-						s.hash_is_set = true;
-					} else if kind == Cl::Passscram {
-						s.scram = Some(self.scram_credential(&self.string(c.a)?, c.start)?)
-					} else if kind == Cl::Roles {
-						let mut roles = Vec::new();
-						for &r in self.list(c.a) {
-							let role = self.name(r)?;
-							if !matches!(
-								role.to_lowercase().as_str(),
-								"viewer" | "editor" | "owner"
-							) {
-								return Err(Reject::new("not an existent role"));
-							}
-							roles.push(role);
-						}
-						s.roles = roles;
-					} else if kind == Cl::DurToken {
-						s.duration.token = self.expr(c.a)?;
-					} else {
-						s.duration.session = self.expr(c.a)?;
-					}
-				}
-				DefineStatement::User(s)
-			}
+			x if x == K::User as u8 => self.define_user(kind, rec, clauses)?,
 			x if x == K::Access as u8 => DefineStatement::Access(self.access(kind, rec, &clauses)?),
-			x if x == K::Param as u8 => {
-				let mut s = DefineParamStatement {
-					name: Ident::new(Strand::new(self.param_name(rec[define::NAME])?)),
-					kind,
-					value: Expr::Literal(Literal::None),
-					comment: Expr::Literal(Literal::None),
-					permissions: Permission::default(),
-				};
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::Value {
-						s.value = self.expr(c.a)?;
-					} else if kind == Cl::Comment {
-						s.comment = self.expr(c.a)?;
-					} else {
-						s.permissions = self.perm(c.a)?;
-					}
-				}
-				DefineStatement::Param(s)
-			}
-			x if x == K::Table as u8 => {
-				let mut s = DefineTableStatement {
-					name: name()?,
-					permissions: Permissions {
-						select: Permission::None,
-						create: Permission::None,
-						update: Permission::None,
-						delete: Permission::None,
-					},
-					kind,
-					..Default::default()
-				};
-				let mut set_type = false;
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::Comment {
-						s.comment = self.expr(c.a)?;
-					} else if kind == Cl::Drop {
-						s.drop = true;
-					} else if kind == Cl::TypeNormal {
-						s.table_type = TableType::Normal;
-						set_type = true;
-					} else if kind == Cl::TypeAny {
-						s.table_type = TableType::Any;
-						set_type = true;
-					} else if kind == Cl::TypeRelation {
-						let r = self.rec(c.a, 3);
-						let names = |l: u32| -> R<Vec<TableName>> {
-							if l == NONE {
-								return Ok(Vec::new());
-							}
-							self.list(l).iter().map(|&t| self.name(t).map(table)).collect()
-						};
-						s.table_type = TableType::Relation(table_type::Relation {
-							from: names(r[0])?,
-							to: names(r[1])?,
-							enforced: r[2] & 1 != 0,
-							lightweight: r[2] & 2 != 0,
-						});
-						set_type = true;
-					} else if kind == Cl::Schemaless {
-						s.full = false;
-					} else if kind == Cl::Schemafull {
-						s.full = true;
-						if !set_type {
-							s.table_type = TableType::Normal;
-						}
-					} else if kind == Cl::Permissions {
-						s.permissions = self.permissions(c)?;
-					} else if kind == Cl::Changefeed {
-						s.changefeed = Some(self.changefeed(c)?);
-					} else if kind == Cl::View {
-						s.view = Some(self.view(c.a)?);
-					} else if kind == Cl::GraphqlAlias {
-						s.graphql_alias = Some(self.string(c.a)?);
-					} else if kind == Cl::GraphqlDeprecated {
-						s.graphql_deprecated = Some(self.string(c.a)?);
-					} else if kind == Cl::InlineEdges {
-						s.inline_edges_cap = Some(self.uint(c.a)?);
-					} else {
-						s.inline_refs_cap = Some(self.uint(c.a)?);
-					}
-				}
-				DefineStatement::Table(s)
-			}
-			x if x == K::Api as u8 => {
-				let mut s = DefineApiStatement {
-					path: name()?,
-					kind,
-					actions: Vec::new(),
-					fallback: None,
-					config: ApiConfig {
-						middleware: Vec::new(),
-						permissions: Permission::Full,
-					},
-					security: ApiSecurity::default(),
-					comment: Expr::Literal(Literal::None),
-				};
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::ApiSecurity {
-						s.security = if c.a == 1 {
-							ApiSecurity::Invoker
-						} else {
-							ApiSecurity::Definer
-						};
-					} else if kind == Cl::ApiAny {
-						s.config = self.api_config(c.a)?;
-						if c.b != NONE {
-							s.fallback = Some(self.expr(c.b)?);
-						}
-					} else if kind == Cl::ApiMethods {
-						let r = self.rec(c.a, 3);
-						let methods = self
-							.list(r[0])
-							.iter()
-							.map(|&m| match self.text(m).to_ascii_uppercase().as_str() {
-								"DELETE" => ApiMethod::Delete,
-								"GET" => ApiMethod::Get,
-								"PATCH" => ApiMethod::Patch,
-								"POST" => ApiMethod::Post,
-								"PUT" => ApiMethod::Put,
-								_ => ApiMethod::Trace,
-							})
-							.collect();
-						s.actions.push(ApiAction {
-							methods,
-							config: self.api_config(r[1])?,
-							action: self.expr(r[2])?,
-						});
-					} else {
-						s.comment = self.expr(c.a)?;
-					}
-				}
-				DefineStatement::Api(s)
-			}
-			x if x == K::Event as u8 => {
-				let mut s = DefineEventStatement {
-					kind,
-					name: name()?,
-					target_table: self.expr(rec[define::ON])?,
-					when: Expr::Literal(Literal::Bool(true)),
-					then: Vec::new(),
-					comment: Expr::Literal(Literal::None),
-					event_kind: EventKind::Sync,
-				};
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::When {
-						s.when = self.expr(c.a)?;
-					} else if kind == Cl::Then {
-						s.then = self.exprs(c.a)?;
-					} else if kind == Cl::Comment {
-						s.comment = self.expr(c.a)?;
-					} else if kind == Cl::Async {
-						s.event_kind = EventKind::Async {
-							retry: EventKind::DEFAULT_RETRY,
-							max_depth: EventKind::DEFAULT_MAX_DEPTH,
-						};
-					} else if kind == Cl::Retry {
-						if let EventKind::Async {
-							retry,
-							..
-						} = &mut s.event_kind
-						{
-							*retry = self.uint(c.a)?;
-						} else {
-							return Err(after_async(c, "RETRY"));
-						}
-					} else if let EventKind::Async {
-						max_depth,
-						..
-					} = &mut s.event_kind
-					{
-						*max_depth = self.uint(c.a)?;
-					} else {
-						return Err(after_async(c, "MAXDEPTH"));
-					}
-				}
-				DefineStatement::Event(s)
-			}
-			x if x == K::Field as u8 => {
-				let mut s = DefineFieldStatement {
-					name: name()?,
-					what: self.expr(rec[define::ON])?,
-					kind,
-					..Default::default()
-				};
-				// Only the field `id` may name the components of its tuple type.
-				let is_id = matches!(&s.name, Expr::Idiom(i) if i.is_id());
-				let mut materialize: Option<(Materialize, &Node)> = None;
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::FieldType {
-						let (k, names) = self.field_type(c.a, is_id)?;
-						if c.b == 1 {
-							if !kind_contains_object(&k) {
-								let (a, b) = self.last_tok(c.start, c.end);
-								return Err(Reject::new(
-									"FLEXIBLE can only be used with types containing object",
-								)
-								.at(a, b));
-							}
-							s.flexible = true;
-						}
-						// Each `TYPE` clause replaces the names along with the kind.
-						s.set_type(Some(k), names)
-							.map_err(|e| Reject::new(e.to_string()).at(c.start, c.end))?;
-					} else if kind == Cl::Readonly {
-						s.readonly = true;
-					} else if kind == Cl::Inline {
-						s.inline = true;
-					} else if kind == Cl::Value {
-						s.value = Some(self.expr(c.a)?);
-					} else if kind == Cl::Assert {
-						s.assert = Some(self.expr(c.a)?);
-					} else if kind == Cl::Default {
-						let e = self.expr(c.a)?;
-						s.default = if c.b == 1 {
-							DefineDefault::Always(e)
-						} else {
-							DefineDefault::Set(e)
-						};
-					} else if kind == Cl::Permissions {
-						s.permissions = self.permissions(c)?;
-					} else if kind == Cl::Comment {
-						s.comment = self.expr(c.a)?;
-					} else if kind == Cl::Reference {
-						s.reference = Some(Reference {
-							on_delete: match c.a {
-								0 => ReferenceDeleteStrategy::Reject,
-								1 => ReferenceDeleteStrategy::Cascade,
-								3 => ReferenceDeleteStrategy::Unset,
-								4 => ReferenceDeleteStrategy::Custom(self.expr(c.b)?),
-								_ => ReferenceDeleteStrategy::Ignore,
-							},
-							materialize: None,
-						});
-					} else if kind == Cl::Materialize {
-						if materialize.is_some() {
-							return Err(Reject::new(
-								"a field definition takes one MATERIALIZE clause",
-							)
-							.at(c.start, c.end));
-						}
-						materialize = Some((self.materialize(c)?, c));
-					} else if kind == Cl::Computed {
-						s.computed = Some(self.expr(c.a)?);
-					} else if kind == Cl::GraphqlAlias {
-						s.graphql_alias = Some(self.string(c.a)?);
-					} else if kind == Cl::Migrate {
-						if s.migrate.is_some() {
-							return Err(second_migrate(
-								c,
-								"a field definition takes one MIGRATE clause",
-							));
-						}
-						s.migrate = Some(self.migrate(c)?);
-					} else if kind == Cl::SqlType {
-						s.sql_type = Some(self.sql_type(c)?);
-					} else {
-						s.graphql_deprecated = Some(self.string(c.a)?);
-					}
-				}
-				if let Some((m, c)) = materialize {
-					match s.reference.as_mut() {
-						Some(reference) => reference.materialize = Some(m),
-						None => {
-							return Err(Reject::new("MATERIALIZE requires a REFERENCE clause")
-								.at(c.start, c.end));
-						}
-					}
-				}
-				DefineStatement::Field(Box::new(s))
-			}
+			x if x == K::Param as u8 => self.define_param(kind, rec, clauses)?,
+			x if x == K::Table as u8 => self.define_table(kind, rec, clauses)?,
+			x if x == K::Api as u8 => self.define_api(kind, rec, clauses)?,
+			x if x == K::Event as u8 => self.define_event(kind, rec, clauses)?,
+			x if x == K::Field as u8 => self.define_field(kind, rec, clauses)?,
 			x if x == K::Index as u8 => DefineStatement::Index(self.index(kind, rec, &clauses)?),
-			x if x == K::Analyzer as u8 => {
-				let mut s = DefineAnalyzerStatement {
-					name: name()?,
-					kind,
-					..Default::default()
-				};
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::Filters {
-						s.filters = Some(self.filters(c)?);
-					} else if kind == Cl::Tokenizers {
-						s.tokenizers = Some(self.tokenizers(c));
-					} else if kind == Cl::Function {
-						s.function = Some(Strand::new(self.analyzer_function(c)?));
-					} else {
-						s.comment = self.expr(c.a)?;
-					}
-				}
-				DefineStatement::Analyzer(s)
+			x if x == K::Analyzer as u8 => self.define_analyzer(kind, rec, clauses)?,
+			x if x == K::Config as u8 => self.define_config(kind, rec, clauses)?,
+			x if x == K::Bucket as u8 => self.define_bucket(kind, rec, clauses)?,
+			x if x == K::Type as u8 => self.define_type(n, kind, rec, clauses)?,
+			x if x == K::Sequence as u8 => self.define_sequence(kind, rec, clauses)?,
+			_ => self.define_module(n, kind, rec, clauses)?,
+		})
+	}
+
+	/// `DEFINE DATABASE`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_database(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let name = || self.expr(rec[define::NAME]);
+		let mut s = DefineDatabaseStatement {
+			kind,
+			name: name()?,
+			..Default::default()
+		};
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::Comment {
+				s.comment = self.expr(c.a)?;
+			} else if kind == Cl::Changefeed {
+				s.changefeed = Some(self.changefeed(c)?);
+			} else if kind == Cl::Compatibility {
+				s.compatibility = Some(self.compatibility(c)?);
+			} else {
+				s.strict = true;
 			}
-			x if x == K::Config as u8 => {
-				let inner = match rec[define::ON] {
-					0 => ConfigInner::Api(self.api_config(self.list(rec[define::CLAUSES])[0])?),
-					1 => ConfigInner::GraphQL(self.graphql(&clauses)?),
-					_ => {
-						let mut d = DefaultConfig::default();
-						for c in clauses {
-							let kind = cl(c);
-							if kind == Cl::DefaultNs {
-								d.namespace = self.expr(c.a)?;
-							} else {
-								d.database = self.expr(c.a)?;
-							}
-						}
-						ConfigInner::Default(d)
-					}
-				};
-				DefineStatement::Config(DefineConfigStatement {
-					inner,
-					kind,
-				})
+		}
+		Ok(DefineStatement::Database(s))
+	}
+
+	/// `DEFINE FUNCTION`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_function(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let args = self
+			.list(rec[define::X1])
+			.chunks(2)
+			.map(|pk| Ok((self.param_name(pk[0])?, self.kind(pk[1])?)))
+			.collect::<R<_>>()?;
+		let Expr::Block(block) = self.expr(rec[define::X3])? else {
+			return Err(Reject::new("not a block"));
+		};
+		let block = *block;
+		let mut s = DefineFunctionStatement {
+			name: Strand::new(self.path(rec[define::NAME])?),
+			args,
+			block,
+			kind,
+			returns: if rec[define::X2] == NONE {
+				None
+			} else {
+				Some(self.kind(rec[define::X2])?)
+			},
+			comment: Expr::Literal(Literal::None),
+			permissions: Permission::default(),
+			graphql_alias: None,
+			graphql_deprecated: None,
+			security: FunctionSecurity::default(),
+		};
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::Comment {
+				s.comment = self.expr(c.a)?;
+			} else if kind == Cl::Security {
+				s.security = function_security(c.a);
+			} else if kind == Cl::PermValue {
+				s.permissions = self.perm(c.a)?;
+			} else if kind == Cl::GraphqlAlias {
+				s.graphql_alias = Some(self.string(c.a)?);
+			} else {
+				s.graphql_deprecated = Some(self.string(c.a)?);
 			}
-			x if x == K::Bucket as u8 => {
-				let mut s = DefineBucketStatement {
-					name: name()?,
-					kind,
-					base: Self::bucket_base(rec[define::ON]),
-					..Default::default()
-				};
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::Backend {
-						s.backend = Some(self.expr(c.a)?);
-					} else if kind == Cl::PermValue {
-						s.permissions = self.perm(c.a)?;
-					} else if kind == Cl::Readonly {
-						s.readonly = true;
-					} else {
-						s.comment = self.expr(c.a)?;
-					}
+		}
+		Ok(DefineStatement::Function(s))
+	}
+
+	/// `DEFINE USER`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_user(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let name = || self.expr(rec[define::NAME]);
+		let mut s = DefineUserStatement {
+			kind,
+			name: name()?,
+			base: Self::base(rec[define::ON]),
+			roles: vec!["Viewer".to_owned()],
+			..Default::default()
+		};
+		let mut pass_kind = 0;
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::Comment {
+				s.comment = self.expr(c.a)?;
+			} else if kind == Cl::Password {
+				if pass_kind == 2 {
+					return Err(Reject::new("both a passhash and a password"));
 				}
-				DefineStatement::Bucket(s)
+				pass_kind = 1;
+				s.pending_password = Some(PendingPassword(self.string(c.a)?));
+			} else if kind == Cl::Passhash {
+				if pass_kind == 1 {
+					return Err(Reject::new("both a passhash and a password"));
+				}
+				pass_kind = 2;
+				s.hash = self.string(c.a)?;
+				s.hash_is_set = true;
+			} else if kind == Cl::Passscram {
+				s.scram = Some(self.scram_credential(&self.string(c.a)?, c.start)?)
+			} else if kind == Cl::Roles {
+				let mut roles = Vec::new();
+				for &r in self.list(c.a) {
+					let role = self.name(r)?;
+					if !matches!(role.to_lowercase().as_str(), "viewer" | "editor" | "owner") {
+						return Err(Reject::new("not an existent role"));
+					}
+					roles.push(role);
+				}
+				s.roles = roles;
+			} else if kind == Cl::DurToken {
+				s.duration.token = self.expr(c.a)?;
+			} else {
+				s.duration.session = self.expr(c.a)?;
 			}
-			x if x == K::Type as u8 => {
-				let name = self.name(rec[define::NAME])?;
-				if surrealdb_parser_next::is_builtin_kind_name(&name) {
-					return Err(Reject::new(format!(
-						"The type name '{name}' is a built-in type and cannot be defined"
-					))
-					.at(n.start, n.end));
-				}
-				let mut s = DefineTypeStatement {
-					name: Strand::new(name),
-					kind,
-					..Default::default()
-				};
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::FieldType {
-						s.body = self.kind(c.a)?;
-					} else if kind == Cl::Check {
-						s.asserts.push(TypeAssert {
-							name: if c.b == NONE {
-								None
-							} else {
-								Some(self.name(c.b)?)
-							},
-							check: self.expr(c.a)?,
-						});
-					} else if kind == Cl::Default {
-						s.default = Some(self.expr(c.a)?);
-					} else if kind == Cl::SqlType {
-						s.sql_type = Some(self.postgres_type(c)?);
-					} else if kind == Cl::PermValue {
-						s.permissions = self.perm(c.a)?;
-					} else if kind == Cl::Comment {
-						s.comment = self.expr(c.a)?;
-					} else {
-						return Err(Reject::new("Unexpected clause on a type").at(c.start, c.end));
-					}
-				}
-				DefineStatement::Type(s)
+		}
+		Ok(DefineStatement::User(s))
+	}
+
+	/// `DEFINE PARAM`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_param(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let mut s = DefineParamStatement {
+			name: Ident::new(Strand::new(self.param_name(rec[define::NAME])?)),
+			kind,
+			value: Expr::Literal(Literal::None),
+			comment: Expr::Literal(Literal::None),
+			permissions: Permission::default(),
+		};
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::Value {
+				s.value = self.expr(c.a)?;
+			} else if kind == Cl::Comment {
+				s.comment = self.expr(c.a)?;
+			} else {
+				s.permissions = self.perm(c.a)?;
 			}
-			x if x == K::Sequence as u8 => {
-				let mut s = DefineSequenceStatement {
-					name: name()?,
-					kind,
-					batch: Expr::Literal(Literal::Integer(1000)),
-					start: Expr::Literal(Literal::Integer(0)),
-					timeout: Expr::Literal(Literal::None),
+		}
+		Ok(DefineStatement::Param(s))
+	}
+
+	/// `DEFINE TABLE`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_table(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let name = || self.expr(rec[define::NAME]);
+		let mut s = DefineTableStatement {
+			name: name()?,
+			permissions: Permissions {
+				select: Permission::None,
+				create: Permission::None,
+				update: Permission::None,
+				delete: Permission::None,
+			},
+			kind,
+			..Default::default()
+		};
+		let mut set_type = false;
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::Comment {
+				s.comment = self.expr(c.a)?;
+			} else if kind == Cl::Drop {
+				s.drop = true;
+			} else if kind == Cl::TypeNormal {
+				s.table_type = TableType::Normal;
+				set_type = true;
+			} else if kind == Cl::TypeAny {
+				s.table_type = TableType::Any;
+				set_type = true;
+			} else if kind == Cl::TypeRelation {
+				let r = self.rec(c.a, 3);
+				let names = |l: u32| -> R<Vec<TableName>> {
+					if l == NONE {
+						return Ok(Vec::new());
+					}
+					self.list(l).iter().map(|&t| self.name(t).map(table)).collect()
 				};
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::Batch {
-						s.batch = self.expr(c.a)?;
-					} else if kind == Cl::Start {
-						s.start = self.expr(c.a)?;
-					} else {
-						s.timeout = self.expr(c.a)?;
-					}
+				s.table_type = TableType::Relation(table_type::Relation {
+					from: names(r[0])?,
+					to: names(r[1])?,
+					enforced: r[2] & 1 != 0,
+					lightweight: r[2] & 2 != 0,
+				});
+				set_type = true;
+			} else if kind == Cl::Schemaless {
+				s.full = false;
+			} else if kind == Cl::Schemafull {
+				s.full = true;
+				if !set_type {
+					s.table_type = TableType::Normal;
 				}
-				DefineStatement::Sequence(s)
+			} else if kind == Cl::Permissions {
+				s.permissions = self.permissions(c)?;
+			} else if kind == Cl::Changefeed {
+				s.changefeed = Some(self.changefeed(c)?);
+			} else if kind == Cl::View {
+				s.view = Some(self.view(c.a)?);
+			} else if kind == Cl::GraphqlAlias {
+				s.graphql_alias = Some(self.string(c.a)?);
+			} else if kind == Cl::GraphqlDeprecated {
+				s.graphql_deprecated = Some(self.string(c.a)?);
+			} else if kind == Cl::InlineEdges {
+				s.inline_edges_cap = Some(self.uint(c.a)?);
+			} else {
+				s.inline_refs_cap = Some(self.uint(c.a)?);
 			}
-			_ => {
-				self.warn_deprecated_extension(n.b, n.start);
-				let exe = rec[define::X1];
-				// `X1` is a list index for a silo package, a node otherwise.
-				let executable = if rec[define::X2] != 1 {
-					if let Expr::Literal(Literal::File(f)) = self.expr(exe)? {
-						ModuleExecutable::Surrealism(SurrealismExecutable(f))
-					} else {
-						return Err(Reject::new("not a file"));
-					}
+		}
+		Ok(DefineStatement::Table(s))
+	}
+
+	/// `DEFINE API`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_api(&self, kind: DefineKind, rec: &[u32], clauses: Vec<&Node>) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let name = || self.expr(rec[define::NAME]);
+		let mut s = DefineApiStatement {
+			path: name()?,
+			kind,
+			actions: Vec::new(),
+			fallback: None,
+			config: ApiConfig {
+				middleware: Vec::new(),
+				permissions: Permission::Full,
+			},
+			security: ApiSecurity::default(),
+			comment: Expr::Literal(Literal::None),
+		};
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::Security {
+				s.security = if c.a == 1 {
+					ApiSecurity::Invoker
 				} else {
-					let l = self.list(exe);
-					ModuleExecutable::Silo(SiloExecutable {
-						organisation: self.name(l[0])?,
-						package: self.name(l[1])?,
-						major: self.uint(l[2])?,
-						minor: self.uint(l[3])?,
-						patch: self.uint(l[4])?,
-					})
+					ApiSecurity::Definer
 				};
-				let mut s = DefineModuleStatement {
-					kind,
-					// An unnamed silo definition, which only an import reads.
-					name: if rec[define::NAME] == NONE {
+			} else if kind == Cl::ApiAny {
+				s.config = self.api_config(c.a)?;
+				if c.b != NONE {
+					s.fallback = Some(self.expr(c.b)?);
+				}
+			} else if kind == Cl::ApiMethods {
+				let r = self.rec(c.a, 3);
+				let methods = self
+					.list(r[0])
+					.iter()
+					.map(|&m| match self.text(m).to_ascii_uppercase().as_str() {
+						"DELETE" => ApiMethod::Delete,
+						"GET" => ApiMethod::Get,
+						"PATCH" => ApiMethod::Patch,
+						"POST" => ApiMethod::Post,
+						"PUT" => ApiMethod::Put,
+						_ => ApiMethod::Trace,
+					})
+					.collect();
+				s.actions.push(ApiAction {
+					methods,
+					config: self.api_config(r[1])?,
+					action: self.expr(r[2])?,
+				});
+			} else {
+				s.comment = self.expr(c.a)?;
+			}
+		}
+		Ok(DefineStatement::Api(s))
+	}
+
+	/// `DEFINE EVENT`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_event(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let name = || self.expr(rec[define::NAME]);
+		let mut s = DefineEventStatement {
+			kind,
+			name: name()?,
+			target_table: self.expr(rec[define::ON])?,
+			when: Expr::Literal(Literal::Bool(true)),
+			then: Vec::new(),
+			comment: Expr::Literal(Literal::None),
+			event_kind: EventKind::Sync,
+		};
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::When {
+				s.when = self.expr(c.a)?;
+			} else if kind == Cl::Then {
+				s.then = self.exprs(c.a)?;
+			} else if kind == Cl::Comment {
+				s.comment = self.expr(c.a)?;
+			} else if kind == Cl::Async {
+				s.event_kind = EventKind::Async {
+					retry: EventKind::DEFAULT_RETRY,
+					max_depth: EventKind::DEFAULT_MAX_DEPTH,
+				};
+			} else if kind == Cl::Retry {
+				if let EventKind::Async {
+					retry,
+					..
+				} = &mut s.event_kind
+				{
+					*retry = self.uint(c.a)?;
+				} else {
+					return Err(after_async(c, "RETRY"));
+				}
+			} else if let EventKind::Async {
+				max_depth,
+				..
+			} = &mut s.event_kind
+			{
+				*max_depth = self.uint(c.a)?;
+			} else {
+				return Err(after_async(c, "MAXDEPTH"));
+			}
+		}
+		Ok(DefineStatement::Event(s))
+	}
+
+	/// `DEFINE FIELD`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_field(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let name = || self.expr(rec[define::NAME]);
+		let mut s = DefineFieldStatement {
+			name: name()?,
+			what: self.expr(rec[define::ON])?,
+			kind,
+			..Default::default()
+		};
+		// Only the field `id` may name the components of its tuple type.
+		let is_id = matches!(&s.name, Expr::Idiom(i) if i.is_id());
+		let mut materialize: Option<(Materialize, &Node)> = None;
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::FieldType {
+				let (k, names) = self.field_type(c.a, is_id)?;
+				if c.b == 1 {
+					if !kind_contains_object(&k) {
+						let (a, b) = self.last_tok(c.start, c.end);
+						return Err(Reject::new(
+							"FLEXIBLE can only be used with types containing object",
+						)
+						.at(a, b));
+					}
+					s.flexible = true;
+				}
+				// Each `TYPE` clause replaces the names along with the kind.
+				s.set_type(Some(k), names)
+					.map_err(|e| Reject::new(e.to_string()).at(c.start, c.end))?;
+			} else if kind == Cl::Readonly {
+				s.readonly = true;
+			} else if kind == Cl::Inline {
+				s.inline = true;
+			} else if kind == Cl::Value {
+				s.value = Some(self.expr(c.a)?);
+			} else if kind == Cl::Assert {
+				s.assert = Some(self.expr(c.a)?);
+			} else if kind == Cl::Default {
+				let e = self.expr(c.a)?;
+				s.default = if c.b == 1 {
+					DefineDefault::Always(e)
+				} else {
+					DefineDefault::Set(e)
+				};
+			} else if kind == Cl::Permissions {
+				s.permissions = self.permissions(c)?;
+			} else if kind == Cl::Comment {
+				s.comment = self.expr(c.a)?;
+			} else if kind == Cl::Reference {
+				s.reference = Some(Reference {
+					on_delete: match c.a {
+						0 => ReferenceDeleteStrategy::Reject,
+						1 => ReferenceDeleteStrategy::Cascade,
+						3 => ReferenceDeleteStrategy::Unset,
+						4 => ReferenceDeleteStrategy::Custom(self.expr(c.b)?),
+						_ => ReferenceDeleteStrategy::Ignore,
+					},
+					materialize: None,
+				});
+			} else if kind == Cl::Materialize {
+				if materialize.is_some() {
+					return Err(Reject::new("a field definition takes one MATERIALIZE clause")
+						.at(c.start, c.end));
+				}
+				materialize = Some((self.materialize(c)?, c));
+			} else if kind == Cl::Computed {
+				s.computed = Some(self.expr(c.a)?);
+			} else if kind == Cl::GraphqlAlias {
+				s.graphql_alias = Some(self.string(c.a)?);
+			} else if kind == Cl::Migrate {
+				if s.migrate.is_some() {
+					return Err(second_migrate(c, "a field definition takes one MIGRATE clause"));
+				}
+				s.migrate = Some(self.migrate(c)?);
+			} else if kind == Cl::SqlType {
+				s.sql_type = Some(self.sql_type(c)?);
+			} else {
+				s.graphql_deprecated = Some(self.string(c.a)?);
+			}
+		}
+		if let Some((m, c)) = materialize {
+			match s.reference.as_mut() {
+				Some(reference) => reference.materialize = Some(m),
+				None => {
+					return Err(
+						Reject::new("MATERIALIZE requires a REFERENCE clause").at(c.start, c.end)
+					);
+				}
+			}
+		}
+		Ok(DefineStatement::Field(Box::new(s)))
+	}
+
+	/// `DEFINE ANALYZER`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_analyzer(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let name = || self.expr(rec[define::NAME]);
+		let mut s = DefineAnalyzerStatement {
+			name: name()?,
+			kind,
+			..Default::default()
+		};
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::Filters {
+				s.filters = Some(self.filters(c)?);
+			} else if kind == Cl::Tokenizers {
+				s.tokenizers = Some(self.tokenizers(c));
+			} else if kind == Cl::Function {
+				s.function = Some(Strand::new(self.analyzer_function(c)?));
+			} else {
+				s.comment = self.expr(c.a)?;
+			}
+		}
+		Ok(DefineStatement::Analyzer(s))
+	}
+
+	/// `DEFINE CONFIG`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_config(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let inner = match rec[define::ON] {
+			0 => ConfigInner::Api(self.api_config(self.list(rec[define::CLAUSES])[0])?),
+			1 => ConfigInner::GraphQL(self.graphql(&clauses)?),
+			_ => {
+				let mut d = DefaultConfig::default();
+				for c in clauses {
+					let kind = cl(c);
+					if kind == Cl::DefaultNs {
+						d.namespace = self.expr(c.a)?;
+					} else {
+						d.database = self.expr(c.a)?;
+					}
+				}
+				ConfigInner::Default(d)
+			}
+		};
+		Ok(DefineStatement::Config(DefineConfigStatement {
+			inner,
+			kind,
+		}))
+	}
+
+	/// `DEFINE BUCKET`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_bucket(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let name = || self.expr(rec[define::NAME]);
+		let mut s = DefineBucketStatement {
+			name: name()?,
+			kind,
+			base: Self::bucket_base(rec[define::ON]),
+			..Default::default()
+		};
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::Backend {
+				s.backend = Some(self.expr(c.a)?);
+			} else if kind == Cl::PermValue {
+				s.permissions = self.perm(c.a)?;
+			} else if kind == Cl::Readonly {
+				s.readonly = true;
+			} else {
+				s.comment = self.expr(c.a)?;
+			}
+		}
+		Ok(DefineStatement::Bucket(s))
+	}
+
+	/// `DEFINE TYPE`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_type(
+		&self,
+		n: &Node,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let name = self.name(rec[define::NAME])?;
+		if surrealdb_parser_next::is_builtin_kind_name(&name) {
+			return Err(Reject::new(format!(
+				"The type name '{name}' is a built-in type and cannot be defined"
+			))
+			.at(n.start, n.end));
+		}
+		let mut s = DefineTypeStatement {
+			name: Strand::new(name),
+			kind,
+			..Default::default()
+		};
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::FieldType {
+				s.body = self.kind(c.a)?;
+			} else if kind == Cl::Check {
+				s.asserts.push(TypeAssert {
+					name: if c.b == NONE {
 						None
 					} else {
-						Some(self.name(rec[define::NAME])?)
+						Some(self.name(c.b)?)
 					},
-					executable,
-					digest: None,
-					signer: None,
-					unsigned: false,
-					capabilities: Some(Default::default()),
-					bindings: Default::default(),
-					comment: Expr::Literal(Literal::None),
-					permissions: Permission::default(),
-				};
-				for c in clauses {
-					let kind = cl(c);
-					if kind == Cl::Unsigned {
-						s.unsigned = true;
-					} else if kind == Cl::Signer {
-						s.signer = Some(self.signer(c.a)?);
-					} else if kind == Cl::Digest {
-						s.digest = Some(self.digest(c.a)?);
-					} else if kind == Cl::Capabilities {
-						s.capabilities = Some(self.capabilities(c.a)?);
-					} else if kind == Cl::Bindings {
-						s.bindings = self.bindings(c.a)?;
-					} else if kind == Cl::Comment {
-						s.comment = self.expr(c.a)?;
-					} else {
-						s.permissions = self.perm(c.a)?;
-					}
-				}
-				DefineStatement::Module(s)
+					check: self.expr(c.a)?,
+				});
+			} else if kind == Cl::Default {
+				s.default = Some(self.expr(c.a)?);
+			} else if kind == Cl::SqlType {
+				s.sql_type = Some(self.postgres_type(c)?);
+			} else if kind == Cl::PermValue {
+				s.permissions = self.perm(c.a)?;
+			} else if kind == Cl::Comment {
+				s.comment = self.expr(c.a)?;
+			} else {
+				return Err(Reject::new("Unexpected clause on a type").at(c.start, c.end));
 			}
-		})
+		}
+		Ok(DefineStatement::Type(s))
+	}
+
+	/// `DEFINE SEQUENCE`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_sequence(
+		&self,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		let name = || self.expr(rec[define::NAME]);
+		let mut s = DefineSequenceStatement {
+			name: name()?,
+			kind,
+			batch: Expr::Literal(Literal::Integer(1000)),
+			start: Expr::Literal(Literal::Integer(0)),
+			increment: Expr::Literal(Literal::Integer(1)),
+			timeout: Expr::Literal(Literal::None),
+		};
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::Batch {
+				s.batch = self.expr(c.a)?;
+			} else if kind == Cl::Start {
+				s.start = self.expr(c.a)?;
+			} else if kind == Cl::Increment {
+				s.increment = self.expr(c.a)?;
+			} else {
+				s.timeout = self.expr(c.a)?;
+			}
+		}
+		Ok(DefineStatement::Sequence(s))
+	}
+
+	/// `DEFINE MODULE`, from its record `rec` and its `clauses`.
+	#[inline(never)]
+	fn define_module(
+		&self,
+		n: &Node,
+		kind: DefineKind,
+		rec: &[u32],
+		clauses: Vec<&Node>,
+	) -> R<DefineStatement> {
+		let cl = |c: &Node| -> Cl { unsafe_cl(c.op) };
+		self.warn_deprecated_extension(n.b, n.start);
+		let exe = rec[define::X1];
+		// `X1` is a list index for a silo package, a node otherwise.
+		let executable = if rec[define::X2] != 1 {
+			if let Expr::Literal(Literal::File(f)) = self.expr(exe)? {
+				ModuleExecutable::Surrealism(SurrealismExecutable(f))
+			} else {
+				return Err(Reject::new("not a file"));
+			}
+		} else {
+			let l = self.list(exe);
+			ModuleExecutable::Silo(SiloExecutable {
+				organisation: self.name(l[0])?,
+				package: self.name(l[1])?,
+				major: self.uint(l[2])?,
+				minor: self.uint(l[3])?,
+				patch: self.uint(l[4])?,
+			})
+		};
+		let mut s = DefineModuleStatement {
+			kind,
+			// An unnamed silo definition, which only an import reads.
+			name: if rec[define::NAME] == NONE {
+				None
+			} else {
+				Some(self.name(rec[define::NAME])?)
+			},
+			executable,
+			digest: None,
+			signer: None,
+			unsigned: false,
+			capabilities: Some(Default::default()),
+			bindings: Default::default(),
+			comment: Expr::Literal(Literal::None),
+			permissions: Permission::default(),
+		};
+		for c in clauses {
+			let kind = cl(c);
+			if kind == Cl::Unsigned {
+				s.unsigned = true;
+			} else if kind == Cl::Signer {
+				s.signer = Some(self.signer(c.a)?);
+			} else if kind == Cl::Digest {
+				s.digest = Some(self.digest(c.a)?);
+			} else if kind == Cl::Capabilities {
+				s.capabilities = Some(self.capabilities(c.a)?);
+			} else if kind == Cl::Bindings {
+				s.bindings = self.bindings(c.a)?;
+			} else if kind == Cl::Comment {
+				s.comment = self.expr(c.a)?;
+			} else {
+				s.permissions = self.perm(c.a)?;
+			}
+		}
+		Ok(DefineStatement::Module(s))
 	}
 
 	fn view(&self, id: NodeId) -> R<View> {
@@ -895,7 +1054,6 @@ impl Lower<'_> {
 				cfg.permissions = self.perm(c.a)?;
 				continue;
 			}
-			let mut mw = Vec::new();
 			for &call in self.list(c.a) {
 				let call = self.n(call);
 				let name = self.path(call.a)?;
@@ -904,12 +1062,11 @@ impl Lower<'_> {
 				} else {
 					name
 				};
-				mw.push(Middleware {
+				cfg.middleware.push(Middleware {
 					name: Strand::new(name),
 					args: self.exprs(call.b)?,
 				});
 			}
-			cfg.middleware = mw;
 		}
 		Ok(cfg)
 	}
@@ -977,18 +1134,35 @@ impl Lower<'_> {
 			what: self.expr(rec[define::ON])?,
 			kind,
 			cols: Vec::new(),
+			key_exprs: Vec::new(),
 			index: Index::Idx,
+			where_cond: None,
 			comment: Expr::Literal(Literal::None),
 			concurrently: false,
 		};
 		// The last token of the column list, where a column count that does
 		// not fit the index is reported.
 		let mut fields = None;
+		let mut where_span = None;
+		let mut expr_span = None;
 		for c in clauses {
 			let kind = unsafe_cl(c.op);
 			if kind == Cl::Fields {
 				s.cols = self.exprs(c.a)?;
 				fields = Some(self.last_tok(c.start, c.end));
+			} else if kind == Cl::IndexExpr {
+				let idx = c.a as usize;
+				if s.key_exprs.len() < s.cols.len() {
+					s.key_exprs.resize(s.cols.len(), None);
+				}
+				if idx < s.key_exprs.len() {
+					s.key_exprs[idx] = Some(self.expr(c.b)?);
+					s.cols[idx] = Expr::Idiom(Idiom(vec![Part::Doc]));
+				}
+				expr_span = Some((c.start, c.end));
+			} else if kind == Cl::Where {
+				s.where_cond = Some(Cond(self.expr(c.a)?));
+				where_span = Some((c.start, c.end));
 			} else if kind == Cl::Unique {
 				s.index = Index::Uniq {
 					nulls_not_distinct: c.a == 1,
@@ -1045,6 +1219,22 @@ impl Lower<'_> {
 			}
 			_ => {}
 		}
+		if let Some((a, b)) = where_span
+			&& !matches!(s.index, Index::Idx | Index::Uniq { .. })
+		{
+			return Err(Reject::new(
+				"Partial index WHERE is only supported on standard and UNIQUE indexes",
+			)
+			.at(a, b));
+		}
+		if let Some((a, b)) = expr_span
+			&& !matches!(s.index, Index::Idx | Index::Uniq { .. })
+		{
+			return Err(Reject::new(
+				"Expression index keys are only supported on standard and UNIQUE indexes",
+			)
+			.at(a, b));
+		}
 		Ok(s)
 	}
 
@@ -1086,6 +1276,23 @@ impl Lower<'_> {
 		}
 	}
 
+	fn quantizer(&self, r: &[u32]) -> R<Quantizer> {
+		if r[vector::QUANTIZER] == NONE {
+			return Ok(Quantizer::None);
+		}
+		let oversample: u8 = if r[vector::OVERSAMPLE] == NONE {
+			DEFAULT_BINARY_OVERSAMPLE
+		} else {
+			self.uint(r[vector::OVERSAMPLE])?
+		};
+		if oversample == 0 {
+			return Err(Reject::new("OVERSAMPLE must be greater than 0"));
+		}
+		Ok(Quantizer::Binary {
+			oversample,
+		})
+	}
+
 	fn hnsw(&self, idx: u32) -> R<HnswParams> {
 		let r = self.rec(idx, vector::LEN);
 		let m: u8 = if r[vector::M] == NONE {
@@ -1095,6 +1302,10 @@ impl Lower<'_> {
 		};
 		if m > 127 {
 			return Err(Reject::new("`M` cannot be larger then 127"));
+		}
+		let quantizer = self.quantizer(r)?;
+		if quantizer != Quantizer::None && matches!(self.vector_type(r), VectorType::U8) {
+			return Err(Reject::new("QUANTIZER BINARY needs a signed TYPE"));
 		}
 		Ok(HnswParams {
 			dimension: self.uint(r[vector::DIMENSION])?,
@@ -1119,6 +1330,7 @@ impl Lower<'_> {
 			extend_candidates: r[vector::FLAGS] & 1 != 0,
 			keep_pruned_connections: r[vector::FLAGS] & 2 != 0,
 			use_hashed_vector: r[vector::FLAGS] & 4 != 0,
+			quantizer,
 		})
 	}
 
@@ -1146,6 +1358,10 @@ impl Lower<'_> {
 		{
 			return Err(Reject::new("invalid TYPE for DISKANN COSINE_NORMALIZED"));
 		}
+		let quantizer = self.quantizer(r)?;
+		if quantizer != Quantizer::None && matches!(vector_type, VectorType::U8) {
+			return Err(Reject::new("QUANTIZER BINARY needs a signed TYPE"));
+		}
 		let degree: u16 = if r[vector::M] == NONE {
 			64
 		} else {
@@ -1171,6 +1387,7 @@ impl Lower<'_> {
 				self.number(r[vector::LM])?
 			},
 			use_hashed_vector: r[vector::FLAGS] & 4 != 0,
+			quantizer,
 		})
 	}
 
@@ -1861,7 +2078,11 @@ impl Lower<'_> {
 					..Default::default()
 				};
 				for c in clauses {
-					s.timeout = Some(self.expr(c.a)?);
+					if unsafe_cl(c.op) == Cl::Increment {
+						s.increment = Some(self.expr(c.a)?);
+					} else {
+						s.timeout = Some(self.expr(c.a)?);
+					}
 				}
 				AlterStatement::Sequence(s)
 			}
@@ -1978,6 +2199,7 @@ impl Lower<'_> {
 							s.block = AlterKind::Set(*b);
 						}
 						(Cl::Comment, _) => s.comment = self.str_alter(c)?,
+						(Cl::Security, _) => s.security = Some(function_security(c.a)),
 						_ => s.permissions = Some(self.perm(c.a)?),
 					}
 				}
@@ -2121,7 +2343,7 @@ impl Lower<'_> {
 								},
 							});
 						}
-						(Cl::ApiSecurity, _) => {
+						(Cl::Security, _) => {
 							s.security = Some(if c.a == 1 {
 								ApiSecurity::Invoker
 							} else {

@@ -162,7 +162,9 @@ pub(crate) enum AggregateCombine {
 	/// `math::sum`, `math::mean`, `math::stddev`, `math::variance` and `vector::sum`:
 	/// decomposable, and a legal split. A float fold depends on how its terms are grouped, so the
 	/// low bits of a split run's answer are the serial fold's only where the terms are folded in
-	/// input order ([`Legality::ordered_fold`]).
+	/// input order ([`Legality::ordered_fold`]); elsewhere the merge regroups them. An integer
+	/// total is the same whatever the grouping: `math::sum` adds integers exactly, and
+	/// `vector::sum` wraps them in the merge as it does in a row.
 	InexactFloat,
 	/// The function has no combine over partial states.
 	NotDecomposable,
@@ -338,6 +340,46 @@ pub(crate) fn aggregate_combine(name: &str) -> AggregateCombine {
 		}
 		_ => AggregateCombine::NotDecomposable,
 	}
+}
+
+/// How the partial states of the aggregate call `name(args)` combine.
+///
+/// `math::mean` sums integer inputs into an exact total (widening past `i64` to a decimal) and
+/// divides once when the group is finalised, so when its argument is an integer-returning builtin
+/// call (`string::len`, `array::len`, …) or an integer literal, its partial states combine
+/// associatively to the serial run's state (`AggregateCombine::Exact`).
+pub(crate) fn aggregate_combine_of(
+	name: &str,
+	args: &[LogicalExpr],
+	registry: &FunctionRegistry,
+) -> AggregateCombine {
+	if name == "math::mean"
+		&& registry.is_builtin_aggregate(name)
+		&& let [arg] = args
+		&& is_exact_int_arg(arg, registry)
+	{
+		return AggregateCombine::Exact;
+	}
+	aggregate_combine(name)
+}
+
+/// Whether `expr` always evaluates to an integer (`Kind::Int`).
+pub(crate) fn is_exact_int_arg(expr: &LogicalExpr, registry: &FunctionRegistry) -> bool {
+	if matches!(expr, LogicalExpr::Literal(crate::expr::logical::LogicalLiteral::Integer(_))) {
+		return true;
+	}
+	if let LogicalExpr::Call(call) = expr
+		&& let Function::Normal(name) = &call.receiver
+		&& registry.is_builtin(name.as_str())
+		&& let Some(func) = registry.get(name.as_str())
+	{
+		let sig = func.signature();
+		return matches!(
+			(&sig.returns, sig.rule),
+			(crate::expr::Kind::Int, crate::exec::function::ReturnRule::Fixed)
+		);
+	}
+	false
 }
 
 /// Whether the aggregate function `name` folds one number at a time into a state that depends on
@@ -1155,22 +1197,29 @@ impl<'a> Walker<'_, 'a> {
 				Shape::default(),
 			);
 		};
-		let names: Vec<&str> = analysis
+		let calls: Vec<_> = analysis
 			.fields
 			.iter()
 			.filter_map(|field| field.info.as_ref())
 			.flat_map(|info| info.calls.iter())
-			.map(|call| call.id.name())
 			.collect();
-		let combines = names.iter().map(|name| aggregate_combine(name)).collect();
+		let combines: Vec<AggregateCombine> = calls
+			.iter()
+			.map(|call| {
+				if call.id.name() == "math::mean" && call.exact_int_arg {
+					AggregateCombine::Exact
+				} else {
+					aggregate_combine(call.id.name())
+				}
+			})
+			.collect();
 		let shape = Shape {
 			counts_only: aggregate.group.is_empty()
-				&& !names.is_empty()
-				&& names.iter().all(|name| matches!(*name, "count" | "count::present")),
+				&& !calls.is_empty()
+				&& calls.iter().all(|call| matches!(call.id.name(), "count" | "count::present")),
 			ordered_fold: aggregate.group.is_empty()
-				&& names.iter().all(|name| {
-					aggregate_combine(name) != AggregateCombine::InexactFloat
-						|| folds_in_order(name)
+				&& calls.iter().zip(&combines).all(|(call, combine)| {
+					*combine != AggregateCombine::InexactFloat || folds_in_order(call.id.name())
 				}),
 		};
 		(SinkCombine::Aggregate(combines), shape)

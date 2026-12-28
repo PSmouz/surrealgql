@@ -99,7 +99,9 @@ impl ScalarUnit {
 		if !self.predicate {
 			return Box::pin(value.invoke(ctx, Vec::new())).await;
 		}
-		predicate_outcome(Box::pin(value.evaluate_body(ctx, Vec::new())).await)
+		let ran = Box::pin(value.evaluate_body(ctx, Vec::new())).await;
+		ctx.exec_ctx.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+		predicate_outcome(ran)
 	}
 }
 

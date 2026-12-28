@@ -15,7 +15,7 @@ use surrealdb_types::Error as TypesError;
 use uuid::Uuid;
 
 use super::transaction::WithTransaction;
-use crate::conn::ctx_txn;
+use crate::conn::{Reply, ctx_txn};
 use crate::method::live::{Stream, spawn};
 use crate::method::{BoxFuture, OnceLockExt, Stats, WithStats};
 use crate::notification::Notification;
@@ -53,13 +53,21 @@ impl<T: SurrealValue> IntoVariables for T {
 		match value {
 			Value::Object(obj) => Ok(Variables::from(obj)),
 			Value::Array(arr) => {
+				if !arr.len().is_multiple_of(2) {
+					return Err(Error::validation(
+						"Variables array must have an even number of elements".to_string(),
+						None,
+					));
+				}
 				let mut vars = Variables::new();
-				for v in arr.chunks(2) {
-					let key = v[0].clone().into_string().map_err(|_| {
+				let mut iter = arr.into_iter();
+				while let Some(key) = iter.next() {
+					let key = key.into_string().map_err(|_| {
 						Error::validation("Variable key must be a string".to_string(), None)
 					})?;
-					let value = v[1].clone();
-					vars.insert(key, value);
+					if let Some(value) = iter.next() {
+						vars.insert(key, value);
+					}
 				}
 				Ok(vars)
 			}
@@ -427,9 +435,16 @@ where
 			let router = client.inner.router.extract()?;
 			let query = join_queries(&queries);
 
-			let results = router
-				.query_results(ctx_txn(client.session_id, txn), Cow::Owned(query), variables?)
+			let reply = router
+				.query_reply(ctx_txn(client.session_id, txn), Cow::Owned(query), variables?)
 				.await?;
+
+			// Every statement of a reply held as it arrived succeeded and is neither a `LIVE`
+			// nor a `KILL`: each result is kept as it is, to be read when it is taken.
+			let results = match reply.opened()? {
+				Reply::Raw(raw) => return Ok(IndexedResults::from_raw(raw)),
+				reply @ (Reply::Results(_) | Reply::Frame(_)) => reply.into_results()?,
+			};
 
 			let mut indexed_results = IndexedResults::new();
 
@@ -443,7 +458,9 @@ where
 					// error the server refused it with, which `check` and
 					// `take_errors` must be able to report.
 					QueryType::Other | QueryType::Kill => {
-						indexed_results.results.insert(index, (stats, result.result));
+						indexed_results
+							.results
+							.insert(index, (stats, result.result.map(Payload::from)));
 					}
 					QueryType::Live => {
 						let value = result.result?;
@@ -461,7 +478,7 @@ where
 						indexed_results.live_queries.insert(index, live_stream);
 						indexed_results
 							.results
-							.insert(index, (stats, Ok(Value::Uuid(live_query_id))));
+							.insert(index, (stats, Ok(Value::Uuid(live_query_id).into())));
 					}
 				}
 			}
@@ -557,8 +574,113 @@ where
 /// [`IndexedResults::take`](IndexedResults::take).
 #[derive(Debug)]
 pub struct IndexedResults {
-	pub(crate) results: IndexMap<usize, (DbResultStats, std::result::Result<Value, TypesError>)>,
+	pub(crate) results: IndexMap<usize, (DbResultStats, std::result::Result<Payload, TypesError>)>,
 	pub(crate) live_queries: IndexMap<usize, Result<Stream<Value>>>,
+}
+
+/// A statement's result as [`IndexedResults`] holds it: decoded, or as it arrived, to be read
+/// into the type it is taken as without being decoded first.
+pub(crate) enum Payload {
+	Value(Value),
+	Raw(surrealdb_rpc::RawStatement),
+}
+
+/// Formats as the result decoded: the value, or the error decoding it answers.
+impl std::fmt::Debug for Payload {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Payload::Value(value) => value.fmt(f),
+			Payload::Raw(raw) => match raw.value() {
+				Ok(value) => value.fmt(f),
+				Err(error) => write!(f, "{error:?}"),
+			},
+		}
+	}
+}
+
+impl Payload {
+	/// The result as a value: as decoding the whole response would have read it.
+	pub(crate) fn into_value(self) -> std::result::Result<Value, TypesError> {
+		match self {
+			Payload::Value(value) => Ok(value),
+			Payload::Raw(raw) => raw.value(),
+		}
+	}
+}
+
+/// How a result held as it arrived begins, for reading it into a type without decoding it.
+pub(crate) enum Lead {
+	/// An array of this many items, in definite-length form.
+	Array(u64),
+	/// An item that is neither an array nor `NONE`, `null` or `undefined`: what decoding it
+	/// reads, converted, is what reading it into the type answers.
+	Plain,
+	/// Anything else, which is decoded into a value and converted as a decoded result is.
+	Decode,
+}
+
+impl Lead {
+	pub(crate) fn of(raw: &surrealdb_rpc::RawStatement) -> Self {
+		use surrealdb_cbor::{ARRAY, SIMPLE, TAG};
+		match raw.reader().decoder().peek() {
+			Some(head) if head.major == ARRAY => Lead::Array(head.arg),
+			// `NONE` is tag 6, and `null` and `undefined` are the simple values 22 and 23.
+			Some(head) if head.major == TAG && head.arg == 6 => Lead::Decode,
+			Some(head)
+				if head.major == SIMPLE && head.info <= 24 && matches!(head.arg, 22 | 23) =>
+			{
+				Lead::Decode
+			}
+			Some(_) => Lead::Plain,
+			None => Lead::Decode,
+		}
+	}
+}
+
+/// Each item of the array that begins `raw`, read as a `T`, with `wrap` applied to an error.
+pub(crate) fn raw_items<T: SurrealValue>(
+	raw: &surrealdb_rpc::RawStatement,
+	wrap: impl Fn(TypesError) -> Error,
+) -> Result<Vec<T>> {
+	let mut reader = raw.reader();
+	let count = reader.array().ok_or_else(|| Error::internal("expected an array".to_owned()))?;
+	let mut items = Vec::with_capacity(count.min(4096) as usize);
+	for _ in 0..count {
+		items.push(T::from_cbor(&mut reader).map_err(&wrap)?);
+	}
+	Ok(items)
+}
+
+/// The item `raw` holds, read as a `T`.
+pub(crate) fn raw_item<T: SurrealValue>(
+	raw: &surrealdb_rpc::RawStatement,
+) -> std::result::Result<T, TypesError> {
+	T::from_cbor(&mut raw.reader())
+}
+
+/// The one item of the one-item array that begins `raw`, read as an `Option<T>` that is `None`
+/// where the item is `NONE`.
+pub(crate) fn raw_single<T: SurrealValue>(
+	raw: &surrealdb_rpc::RawStatement,
+) -> std::result::Result<Option<T>, TypesError> {
+	use surrealdb_cbor::TAG;
+	let mut reader = raw.reader();
+	reader.array().ok_or_else(|| TypesError::internal("expected an array".to_owned()))?;
+	if reader.decoder().peek().is_some_and(|head| head.major == TAG && head.arg == 6) {
+		let value = reader.value()?;
+		return if value.is_none() {
+			Ok(None)
+		} else {
+			T::from_value(value).map(Some)
+		};
+	}
+	T::from_cbor(&mut reader).map(Some)
+}
+
+impl From<Value> for Payload {
+	fn from(value: Value) -> Self {
+		Payload::Value(value)
+	}
 }
 
 /// A `LIVE SELECT` stream from the `query` method
@@ -597,6 +719,13 @@ impl IndexedResults {
 	/// If the result is an error, the entry is removed and the error is returned.
 	/// Returns `Ok(None)` if no entry exists at the index.
 	pub(crate) fn try_get_value_mut(&mut self, index: usize) -> Result<Option<&mut Value>> {
+		// A result held as it arrived is decoded in place; one that does not decode is an error.
+		if let Some((_, result @ Ok(Payload::Raw(_)))) = self.results.get_mut(&index) {
+			let Ok(payload) = std::mem::replace(result, Ok(Payload::Value(Value::None))) else {
+				unreachable!()
+			};
+			*result = payload.into_value().map(Payload::Value);
+		}
 		if matches!(self.results.get(&index), Some((_, Err(_)))) {
 			let Some((_, Err(err))) = self.results.swap_remove(&index) else {
 				unreachable!()
@@ -604,9 +733,51 @@ impl IndexedResults {
 			return Err(err);
 		}
 		match self.results.get_mut(&index) {
-			Some((_, Ok(val))) => Ok(Some(val)),
+			Some((_, Ok(Payload::Value(val)))) => Ok(Some(val)),
 			_ => Ok(None),
 		}
+	}
+
+	/// The results of a reply held as it arrived, each kept as it is.
+	pub(crate) fn from_raw(raw: surrealdb_rpc::RawQueryResults) -> Self {
+		let mut results = Self::new();
+		for (index, statement) in raw.into_statements().into_iter().enumerate() {
+			let stats = DbResultStats::default()
+				.with_execution_time(statement.time)
+				.with_query_type(QueryType::Other);
+			results.results.insert(index, (stats, Ok(Payload::Raw(statement))));
+		}
+		results
+	}
+
+	/// How the result at `index` begins, where it is held as it arrived.
+	pub(crate) fn raw_lead(&self, index: usize) -> Option<Lead> {
+		match self.results.get(&index) {
+			Some((_, Ok(Payload::Raw(raw)))) => Some(Lead::of(raw)),
+			_ => None,
+		}
+	}
+
+	/// The result at `index`, removed, where it is held as it arrived.
+	pub(crate) fn take_raw(&mut self, index: usize) -> Option<surrealdb_rpc::RawStatement> {
+		if !matches!(self.results.get(&index), Some((_, Ok(Payload::Raw(_))))) {
+			return None;
+		}
+		match self.results.swap_remove(&index) {
+			Some((_, Ok(Payload::Raw(raw)))) => Some(raw),
+			_ => None,
+		}
+	}
+
+	/// The result at `index`, removed, with its value decoded: as decoding the whole response
+	/// would have held it.
+	pub(crate) fn take_decoded(
+		&mut self,
+		index: usize,
+	) -> Option<(DbResultStats, std::result::Result<Value, TypesError>)> {
+		self.results
+			.swap_remove(&index)
+			.map(|(stats, result)| (stats, result.and_then(Payload::into_value)))
 	}
 
 	/// Takes and returns records returned from the database
@@ -976,12 +1147,12 @@ mod tests {
 
 	fn to_map(
 		vec: Vec<std::result::Result<Value, TypesError>>,
-	) -> IndexMap<usize, (DbResultStats, std::result::Result<Value, TypesError>)> {
+	) -> IndexMap<usize, (DbResultStats, std::result::Result<Payload, TypesError>)> {
 		vec.into_iter()
 			.map(|result| match result {
 				Ok(result) => {
 					let stats = DbResultStats::default();
-					(stats, Ok(result))
+					(stats, Ok(result.into()))
 				}
 				Err(error) => {
 					let stats = DbResultStats::default();
@@ -1335,5 +1506,89 @@ mod tests {
 		// After taking all three, takes return Value::None
 		let none: Value = response.take(0).unwrap();
 		assert_eq!(none, Value::None);
+	}
+
+	#[test]
+	fn into_variables_and_bind_reject_odd_length_arrays() {
+		use serde_json::json;
+
+		use crate::engine::any::Any;
+
+		let db = Surreal::<Any>::init();
+
+		let odd_inputs: Vec<Value> = vec![
+			json!(["only_key"]).into_value(),
+			vec!["only_key"].into_value(),
+			("only_key",).into_value(),
+			json!(["a", 1, "b"]).into_value(),
+			("a", 1_i64, "b").into_value(),
+			json!([123]).into_value(),
+			vec![123_i64].into_value(),
+		];
+
+		for input in odd_inputs {
+			let err = input.clone().into_variables().unwrap_err();
+			assert!(err.is_validation());
+			assert_eq!(err.message(), "Variables array must have an even number of elements");
+
+			let query = db.query("RETURN $a").bind(input);
+			let bind_err = query.variables.unwrap_err();
+			assert!(bind_err.is_validation());
+			assert_eq!(bind_err.message(), "Variables array must have an even number of elements");
+		}
+
+		// Direct typed inputs via Query::bind (without pre-converting to Value)
+		let err = db.query("RETURN $only_key").bind(json!(["only_key"])).variables.unwrap_err();
+		assert!(err.is_validation());
+		assert_eq!(err.message(), "Variables array must have an even number of elements");
+
+		let err = db.query("RETURN $only_key").bind(vec!["only_key"]).variables.unwrap_err();
+		assert!(err.is_validation());
+		assert_eq!(err.message(), "Variables array must have an even number of elements");
+
+		let err = db.query("RETURN $a").bind(json!(["a", 1, "b"])).variables.unwrap_err();
+		assert!(err.is_validation());
+		assert_eq!(err.message(), "Variables array must have an even number of elements");
+
+		let err = db.query("RETURN $a").bind(json!([123])).variables.unwrap_err();
+		assert!(err.is_validation());
+		assert_eq!(err.message(), "Variables array must have an even number of elements");
+
+		// Chaining valid and invalid binds propagates validation error
+		let err =
+			db.query("RETURN $a").bind(("a", 1_i64)).bind(json!(["b"])).variables.unwrap_err();
+		assert!(err.is_validation());
+		assert_eq!(err.message(), "Variables array must have an even number of elements");
+	}
+
+	#[test]
+	fn into_variables_and_bind_accept_empty_and_even_arrays() {
+		use serde_json::json;
+
+		use crate::engine::any::Any;
+
+		let db = Surreal::<Any>::init();
+
+		// Empty arrays
+		let empty_vars = json!([]).into_variables().unwrap();
+		assert!(empty_vars.is_empty());
+
+		let bound_empty = db.query("RETURN 1").bind(Vec::<String>::new()).variables.unwrap();
+		assert!(bound_empty.is_empty());
+
+		// Valid even-length array
+		let vars = json!(["a", 1, "b", 2]).into_variables().unwrap();
+		assert_eq!(vars.len(), 2);
+		assert_eq!(vars.get("a"), Some(&Value::from_int(1)));
+		assert_eq!(vars.get("b"), Some(&Value::from_int(2)));
+
+		let bound_vars =
+			db.query("RETURN $a + $b").bind(json!(["a", 1, "b", 2])).variables.unwrap();
+		assert_eq!(bound_vars, vars);
+
+		// Even-length array with non-string key still fails key validation
+		let err = json!([123, "value"]).into_variables().unwrap_err();
+		assert!(err.is_validation());
+		assert_eq!(err.message(), "Variable key must be a string");
 	}
 }

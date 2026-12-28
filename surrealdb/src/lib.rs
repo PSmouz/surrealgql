@@ -157,8 +157,11 @@ where
 			let endpoint = self.address?;
 			let endpoint_kind = EndpointKind::from(endpoint.url.scheme());
 			let client = Client::connect(endpoint, self.capacity, None).await?;
-			if endpoint_kind.is_remote() {
-				client.verify_server_version().await?;
+			if endpoint_kind.is_remote()
+				&& let Err(err) = client.verify_server_version().await
+			{
+				let _ = client.shutdown().await;
+				return Err(err);
 			}
 			// Both ends of the channel are still alive at this point
 			client.inner.waiter.0.send(Some(WaitFor::Connection)).ok();

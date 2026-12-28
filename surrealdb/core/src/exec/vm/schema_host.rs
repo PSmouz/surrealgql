@@ -585,11 +585,12 @@ pub(super) async fn refuse_redefining_table(
 	.await
 }
 
-/// Applies the edits of an `ALTER TYPE` to the labels of `definition`, in order.
+/// Applies the edits of an `ALTER TYPE` to the labels and `DEFAULT` of `definition`, in order.
 ///
 /// A type that is not a union of labels is refused. An edit that names a label the type does not
 /// hold, or adds one it does, is refused with the type named in the message; an `IF NOT EXISTS`
-/// add of a label the type holds is skipped.
+/// add of a label the type holds is skipped. A constant label in the type's own `DEFAULT` whose
+/// spelling the edits change is rewritten to its spelling after them.
 pub(super) fn edit_type(
 	definition: &mut crate::catalog::TypeDefinition,
 	edits: &[crate::exec::ir::iface::statements::EnumEdit],
@@ -647,6 +648,13 @@ pub(super) fn edit_type(
 				}
 			}
 		}
+	}
+	let renames = composed_renames(edits);
+	if !renames.is_empty()
+		&& let Some(default) = &mut definition.default
+	{
+		let kind = crate::expr::Kind::Named(name.to_string());
+		rewrite_default_expr(default, &kind, &name, &renames, &[], &[]);
 	}
 	Ok(())
 }
@@ -859,8 +867,589 @@ pub(crate) fn is_relabel(exec: &crate::exec::ExecutionContext) -> bool {
 	exec.ctx().value(RELABEL).is_some_and(|value| value == &*RELABEL_TOKEN)
 }
 
-/// Rewrites, for the renames `edits` make to the enum `name`, the stored values of every field of
-/// the database `ns`/`db` whose type names the enum.
+/// How a `Literal::Array` holds elements typed by a kind that names an enum.
+enum ArrayItemKinds<'a> {
+	Uniform(&'a crate::expr::Kind),
+	Tuple(&'a [crate::expr::Kind]),
+}
+
+/// Whether `kind` admits a scalar label of the enum `enum_name` directly or as a member of a union,
+/// so `string | status` admits the labels of `status` and a string literal there is relabelled.
+/// Aliases must already be expanded with [`through_types`].
+fn kind_admits_enum(kind: &crate::expr::Kind, enum_name: &str) -> bool {
+	use crate::expr::Kind;
+	if let Kind::Named(name) = kind {
+		name == enum_name
+	} else if let Kind::Either(kinds) = kind {
+		kinds.iter().any(|member| kind_admits_enum(member, enum_name))
+	} else {
+		false
+	}
+}
+
+/// Whether `kind` admits `NONE` when named types in `types` are resolved (`enum_name` is a union
+/// of string labels and never admits `NONE`).
+fn kind_admits_none_resolved(
+	kind: &crate::expr::Kind,
+	enum_name: &str,
+	types: &[crate::catalog::TypeDefinition],
+	depth: usize,
+) -> bool {
+	use crate::expr::Kind;
+	if let Kind::Named(name) = kind {
+		if name == enum_name {
+			return false;
+		}
+		if depth == 0 {
+			return true;
+		}
+		return type_named(types, name)
+			.is_none_or(|ty| kind_admits_none_resolved(&ty.kind(), enum_name, types, depth - 1));
+	}
+	if let Kind::Either(kinds) = kind {
+		return kinds
+			.iter()
+			.any(|member| kind_admits_none_resolved(member, enum_name, types, depth));
+	}
+	kind.can_be_none()
+}
+
+/// Whether a static `value` fits `kind` when named types in `types` are resolved (`enum_name`
+/// matches either its current labels in `types` or the pre-rename labels in `renames`).
+fn static_fits_kind(
+	value: &Value,
+	kind: &crate::expr::Kind,
+	enum_name: &str,
+	renames: &[(String, String)],
+	types: &[crate::catalog::TypeDefinition],
+	depth: usize,
+) -> bool {
+	use crate::expr::{Kind, KindLiteral};
+	if !value.can_coerce_to_kind(kind) {
+		return false;
+	}
+	if let Kind::Named(name) = kind {
+		if name == enum_name {
+			let Value::String(s) = value else {
+				return false;
+			};
+			return renames.iter().any(|(before, _)| before == s.as_str())
+				|| type_named(types, name)
+					.is_none_or(|ty| ty.union().is_none_or(|labels| labels.contains(s.as_str())));
+		}
+		if depth == 0 {
+			return true;
+		}
+		return type_named(types, name).is_none_or(|ty| {
+			static_fits_kind(value, &ty.kind(), enum_name, renames, types, depth - 1)
+		});
+	}
+	if let Kind::Either(kinds) = kind {
+		return kinds
+			.iter()
+			.any(|member| static_fits_kind(value, member, enum_name, renames, types, depth));
+	}
+	if let (Kind::Array(inner, size), Value::Array(arr)) = (kind, value) {
+		return size.is_none_or(|n| n as usize == arr.len())
+			&& arr.iter().all(|v| static_fits_kind(v, inner, enum_name, renames, types, depth));
+	}
+	if let (Kind::Set(inner, size), Value::Set(set)) = (kind, value) {
+		return size.is_none_or(|n| n as usize == set.len())
+			&& set.iter().all(|v| static_fits_kind(v, inner, enum_name, renames, types, depth));
+	}
+	if let (Kind::Set(inner, _), Value::Array(arr)) = (kind, value) {
+		return arr.iter().all(|v| static_fits_kind(v, inner, enum_name, renames, types, depth));
+	}
+	if let (Kind::Literal(KindLiteral::Object(fields)), Value::Object(obj)) = (kind, value) {
+		return obj.iter().all(|(k, v)| {
+			fields
+				.get(k.as_str())
+				.is_some_and(|fk| static_fits_kind(v, fk, enum_name, renames, types, depth))
+		}) && fields.iter().all(|(k, fk)| {
+			obj.get(k.as_str()).is_some() || kind_admits_none_resolved(fk, enum_name, types, depth)
+		});
+	}
+	if let (Kind::Literal(KindLiteral::Array(kinds)), Value::Array(arr)) = (kind, value) {
+		return arr.len() == kinds.len()
+			&& arr
+				.iter()
+				.zip(kinds.iter())
+				.all(|(v, k)| static_fits_kind(v, k, enum_name, renames, types, depth));
+	}
+	true
+}
+
+/// Whether a cast to `kind` can yield an object, array or set whose inner paths remain subject to
+/// child `DEFINE FIELD` declarations.
+fn cast_admits_container(
+	kind: &crate::expr::Kind,
+	types: &[crate::catalog::TypeDefinition],
+	depth: usize,
+) -> bool {
+	use crate::expr::{Kind, KindLiteral};
+	if matches!(
+		kind,
+		Kind::Any
+			| Kind::Object
+			| Kind::Array(..)
+			| Kind::Set(..)
+			| Kind::Literal(KindLiteral::Object(_) | KindLiteral::Array(_))
+	) {
+		return true;
+	}
+	if let Kind::Either(kinds) = kind {
+		return kinds.iter().any(|member| cast_admits_container(member, types, depth));
+	}
+	if let Kind::Named(name) = kind {
+		if depth == 0 {
+			return true;
+		}
+		return type_named(types, name)
+			.is_none_or(|ty| cast_admits_container(&ty.kind(), types, depth - 1));
+	}
+	false
+}
+
+/// Collects every array, set or tuple member of `kind` that references `enum_name` and matches
+/// `items`.
+fn collect_matching_array_kinds<'a>(
+	kind: &'a crate::expr::Kind,
+	items: &[crate::expr::Expr],
+	enum_name: &str,
+	renames: &[(String, String)],
+	types: &[crate::catalog::TypeDefinition],
+	out: &mut Vec<ArrayItemKinds<'a>>,
+) {
+	use crate::expr::{Kind, KindLiteral};
+	let len = items.len();
+	let depth = crate::catalog::UNION_ALIAS_DEPTH;
+	if let Kind::Array(inner, size) = kind {
+		if size.is_none_or(|n| n as usize == len)
+			&& inner.references_type(enum_name)
+			&& items.iter().all(|item| {
+				item.as_static_value().is_none_or(|val| {
+					static_fits_kind(&val, inner, enum_name, renames, types, depth)
+				})
+			}) {
+			out.push(ArrayItemKinds::Uniform(inner));
+		}
+	} else if let Kind::Set(inner, _) = kind {
+		if inner.references_type(enum_name)
+			&& items.iter().all(|item| {
+				item.as_static_value().is_none_or(|val| {
+					static_fits_kind(&val, inner, enum_name, renames, types, depth)
+				})
+			}) {
+			out.push(ArrayItemKinds::Uniform(inner));
+		}
+	} else if let Kind::Literal(KindLiteral::Array(kinds)) = kind {
+		if kinds.len() == len
+			&& kind.references_type(enum_name)
+			&& items.iter().zip(kinds.iter()).all(|(item, item_kind)| {
+				item.as_static_value().is_none_or(|val| {
+					static_fits_kind(&val, item_kind, enum_name, renames, types, depth)
+				})
+			}) {
+			out.push(ArrayItemKinds::Tuple(kinds));
+		}
+	} else if let Kind::Either(kinds) = kind {
+		for member in kinds {
+			collect_matching_array_kinds(member, items, enum_name, renames, types, out);
+		}
+	}
+}
+
+fn set_item_kind<'a>(
+	kind: &'a crate::expr::Kind,
+	enum_name: &str,
+) -> Option<&'a crate::expr::Kind> {
+	use crate::expr::Kind;
+	if let Kind::Set(inner, _) = kind {
+		inner.references_type(enum_name).then_some(inner.as_ref())
+	} else if let Kind::Either(kinds) = kind {
+		kinds.iter().find_map(|member| set_item_kind(member, enum_name))
+	} else {
+		None
+	}
+}
+
+/// Whether `entries` can satisfy the object shape `fields` (every present key is declared with a
+/// compatible static value, and every omitted key admits `NONE`).
+fn object_shape_matches(
+	fields: &std::collections::BTreeMap<surrealdb_strand::Strand, crate::expr::Kind>,
+	entries: &[crate::expr::ObjectEntry],
+	enum_name: &str,
+	renames: &[(String, String)],
+	types: &[crate::catalog::TypeDefinition],
+) -> bool {
+	let depth = crate::catalog::UNION_ALIAS_DEPTH;
+	entries.iter().all(|entry| {
+		let Some(field_kind) = fields.get(entry.key.as_str()) else {
+			return false;
+		};
+		entry
+			.value
+			.as_static_value()
+			.is_none_or(|val| static_fits_kind(&val, field_kind, enum_name, renames, types, depth))
+	}) && fields.iter().all(|(key, field_kind)| {
+		entries.iter().any(|entry| entry.key.as_str() == key.as_str())
+			|| kind_admits_none_resolved(field_kind, enum_name, types, depth)
+	})
+}
+
+/// Collects every `KindLiteral::Object` map in `kind` that references `enum_name` and matches
+/// `entries`.
+fn collect_matching_object_maps<'a>(
+	kind: &'a crate::expr::Kind,
+	entries: &[crate::expr::ObjectEntry],
+	enum_name: &str,
+	renames: &[(String, String)],
+	types: &[crate::catalog::TypeDefinition],
+	out: &mut Vec<&'a std::collections::BTreeMap<surrealdb_strand::Strand, crate::expr::Kind>>,
+) {
+	use crate::expr::{Kind, KindLiteral};
+	if let Kind::Literal(KindLiteral::Object(fields)) = kind {
+		if kind.references_type(enum_name)
+			&& object_shape_matches(fields, entries, enum_name, renames, types)
+		{
+			out.push(fields);
+		}
+	} else if let Kind::Either(kinds) = kind {
+		for member in kinds {
+			collect_matching_object_maps(member, entries, enum_name, renames, types, out);
+		}
+	}
+}
+
+/// Combines an optional kind derived from the enclosing type with any kinds declared directly at
+/// the same path by child `DEFINE FIELD` statements, avoiding allocation in the common single-kind
+/// case.
+fn combine_kinds<'a>(
+	primary: Option<std::borrow::Cow<'a, crate::expr::Kind>>,
+	direct_subfields: &[&'a crate::expr::Kind],
+) -> std::borrow::Cow<'a, crate::expr::Kind> {
+	use std::borrow::Cow;
+
+	use crate::expr::Kind;
+	let mut members: Vec<Kind> = Vec::new();
+	if let Some(primary) = primary {
+		if direct_subfields.is_empty() || direct_subfields.iter().all(|sf| *sf == primary.as_ref())
+		{
+			return primary;
+		}
+		members.push(primary.into_owned());
+	} else if let [first, rest @ ..] = direct_subfields
+		&& rest.iter().all(|sf| sf == first)
+	{
+		return Cow::Borrowed(first);
+	}
+	for sf in direct_subfields {
+		if !members.contains(sf) {
+			members.push((*sf).clone());
+		}
+	}
+	if members.len() > 1 {
+		Cow::Owned(Kind::Either(members))
+	} else if let Some(only) = members.pop() {
+		Cow::Owned(only)
+	} else {
+		Cow::Borrowed(&Kind::Any)
+	}
+}
+
+/// Rewrites non-trailing statements in a `Block`: `RETURN` branches carry the block's result kind
+/// and subfields, `LET` bindings carry their declared kind (or `Kind::Any`), and other statements
+/// rewrite only explicit casts.
+fn rewrite_block_non_trailing(
+	stmt: &mut crate::expr::Expr,
+	kind: &crate::expr::Kind,
+	enum_name: &str,
+	renames: &[(String, String)],
+	types: &[crate::catalog::TypeDefinition],
+	subfields: &[(&[crate::expr::Part], &crate::expr::Kind)],
+) -> bool {
+	use crate::expr::{Expr, Kind};
+	if let Expr::Return(out) = stmt {
+		if out.fetch.is_none() {
+			return rewrite_default_expr(&mut out.what, kind, enum_name, renames, types, subfields);
+		}
+		return false;
+	}
+	if let Expr::Let(set) = stmt {
+		let let_kind = set
+			.kind
+			.as_ref()
+			.map(|declared| through_types(declared, enum_name, types))
+			.unwrap_or(Kind::Any);
+		return rewrite_default_expr(&mut set.what, &let_kind, enum_name, renames, types, &[]);
+	}
+	if let Expr::IfElse(ifelse) = stmt {
+		let mut changed = false;
+		for (cond, body) in &mut ifelse.exprs {
+			changed |= rewrite_default_expr(cond, &Kind::Any, enum_name, renames, types, &[]);
+			changed |= rewrite_block_non_trailing(body, kind, enum_name, renames, types, subfields);
+		}
+		if let Some(close) = &mut ifelse.close {
+			changed |=
+				rewrite_block_non_trailing(close, kind, enum_name, renames, types, subfields);
+		}
+		return changed;
+	}
+	if let Expr::Block(inner) = stmt {
+		let mut changed = false;
+		for inner_stmt in &mut inner.0 {
+			changed |=
+				rewrite_block_non_trailing(inner_stmt, kind, enum_name, renames, types, subfields);
+		}
+		return changed;
+	}
+	rewrite_default_expr(stmt, &Kind::Any, enum_name, renames, types, &[])
+}
+
+/// Rewrites labels of `enum_name` in `expr` according to `renames`, returning whether any label
+/// changed.
+///
+/// `kind` is the expanded kind at `expr`, and `subfields` carries the non-empty relative paths and
+/// expanded kinds of child `DEFINE FIELD` declarations beneath `expr`. Value-producing branches of
+/// `IF ... ELSE` and `Block` expressions inherit `kind` and `subfields`; casts to container-capable
+/// kinds preserve `subfields` for descendant paths; and unions of object or tuple shapes resolve
+/// matching variants against `expr`. Each node of `expr` is visited at most once, so swaps in
+/// `renames` apply simultaneously without re-reading rewritten labels.
+fn rewrite_default_expr(
+	expr: &mut crate::expr::Expr,
+	kind: &crate::expr::Kind,
+	enum_name: &str,
+	renames: &[(String, String)],
+	types: &[crate::catalog::TypeDefinition],
+	subfields: &[(&[crate::expr::Part], &crate::expr::Kind)],
+) -> bool {
+	use std::borrow::Cow;
+
+	use crate::expr::{BinaryOperator, Expr, Kind, Literal, Part, PostfixOperator, PrefixOperator};
+	if let Expr::Prefix {
+		op: PrefixOperator::Cast(cast_kind),
+		expr: inner,
+	} = expr
+	{
+		let cast_expanded = through_types(cast_kind, enum_name, types);
+		if cast_expanded.references_type(enum_name) {
+			return rewrite_default_expr(
+				inner,
+				&cast_expanded,
+				enum_name,
+				renames,
+				types,
+				subfields,
+			);
+		}
+		if matches!(
+			&cast_expanded,
+			Kind::Set(elem, _) | Kind::Array(elem, _) if matches!(**elem, Kind::Any)
+		) {
+			return rewrite_default_expr(inner, kind, enum_name, renames, types, subfields);
+		}
+		let inner_subfields =
+			if cast_admits_container(&cast_expanded, types, crate::catalog::UNION_ALIAS_DEPTH) {
+				subfields
+			} else {
+				&[]
+			};
+		return rewrite_default_expr(inner, &Kind::Any, enum_name, renames, types, inner_subfields);
+	}
+	if let Expr::Prefix {
+		expr: inner,
+		..
+	} = expr
+	{
+		return rewrite_default_expr(inner, &Kind::Any, enum_name, renames, types, &[]);
+	}
+	if let Expr::IfElse(ifelse) = expr {
+		let mut changed = false;
+		for (cond, body) in &mut ifelse.exprs {
+			changed |= rewrite_default_expr(cond, &Kind::Any, enum_name, renames, types, &[]);
+			changed |= rewrite_default_expr(body, kind, enum_name, renames, types, subfields);
+		}
+		if let Some(close) = &mut ifelse.close {
+			changed |= rewrite_default_expr(close, kind, enum_name, renames, types, subfields);
+		}
+		return changed;
+	}
+	if let Expr::Block(block) = expr {
+		let Some((last, init)) = block.0.split_last_mut() else {
+			return false;
+		};
+		let mut changed = false;
+		for stmt in init {
+			changed |= rewrite_block_non_trailing(stmt, kind, enum_name, renames, types, subfields);
+		}
+		changed |= rewrite_default_expr(last, kind, enum_name, renames, types, subfields);
+		return changed;
+	}
+	if let Expr::Return(out) = expr {
+		if out.fetch.is_none() {
+			return rewrite_default_expr(&mut out.what, kind, enum_name, renames, types, subfields);
+		}
+		return false;
+	}
+	if let Expr::Binary {
+		left,
+		op,
+		right,
+	} = expr
+	{
+		if matches!(op, BinaryOperator::NullCoalescing) {
+			let mut changed =
+				rewrite_default_expr(left, kind, enum_name, renames, types, subfields);
+			changed |= rewrite_default_expr(right, kind, enum_name, renames, types, subfields);
+			return changed;
+		}
+		if matches!(op, BinaryOperator::TenaryCondition) {
+			let mut changed =
+				rewrite_default_expr(left, &Kind::Any, enum_name, renames, types, &[]);
+			changed |= rewrite_default_expr(right, kind, enum_name, renames, types, subfields);
+			return changed;
+		}
+		let mut changed = rewrite_default_expr(left, &Kind::Any, enum_name, renames, types, &[]);
+		changed |= rewrite_default_expr(right, &Kind::Any, enum_name, renames, types, &[]);
+		return changed;
+	}
+	if let Expr::Postfix {
+		expr: inner,
+		op,
+	} = expr
+	{
+		let mut changed = rewrite_default_expr(inner, &Kind::Any, enum_name, renames, types, &[]);
+		if let PostfixOperator::MethodCall(_, args) | PostfixOperator::Call(args) = op {
+			for arg in args {
+				changed |= rewrite_default_expr(arg, &Kind::Any, enum_name, renames, types, &[]);
+			}
+		}
+		return changed;
+	}
+	if let Expr::FunctionCall(call) = expr {
+		let mut changed = false;
+		for arg in &mut call.arguments {
+			changed |= rewrite_default_expr(arg, &Kind::Any, enum_name, renames, types, &[]);
+		}
+		return changed;
+	}
+	if let Expr::Literal(Literal::String(s)) = expr {
+		if kind_admits_enum(kind, enum_name)
+			&& let Some((_, after)) = renames.iter().find(|(before, _)| before == s.as_str())
+		{
+			*s = surrealdb_strand::Strand::from(after.as_str());
+			return true;
+		}
+		return false;
+	}
+	if let Expr::Literal(Literal::Array(items)) = expr {
+		let mut matched_arrays = Vec::new();
+		collect_matching_array_kinds(kind, items, enum_name, renames, types, &mut matched_arrays);
+		let mut changed = false;
+		for (idx, item) in items.iter_mut().enumerate() {
+			let arr_kinds: Vec<&Kind> = matched_arrays
+				.iter()
+				.filter_map(|ak| match ak {
+					ArrayItemKinds::Uniform(inner) => Some(*inner),
+					ArrayItemKinds::Tuple(kinds) => {
+						kinds.get(idx).filter(|k| k.references_type(enum_name))
+					}
+				})
+				.collect();
+			let parent_elem = combine_kinds(None, &arr_kinds);
+			let parent_elem = (!matches!(parent_elem.as_ref(), Kind::Any)).then_some(parent_elem);
+			let mut direct_sf = Vec::new();
+			let mut next_sf = Vec::new();
+			for (parts, sf_kind) in subfields {
+				let Some((first, rest)) = parts.split_first() else {
+					continue;
+				};
+				let matches_elem = matches!(first, Part::All)
+					|| matches!(
+						first,
+						Part::Value(Expr::Literal(Literal::Integer(i)))
+							if *i >= 0 && (*i as usize) == idx
+					);
+				if matches_elem {
+					if rest.is_empty() {
+						direct_sf.push(*sf_kind);
+					} else {
+						next_sf.push((rest, *sf_kind));
+					}
+				}
+			}
+			let item_kind = combine_kinds(parent_elem, &direct_sf);
+			changed |= rewrite_default_expr(item, &item_kind, enum_name, renames, types, &next_sf);
+		}
+		return changed;
+	}
+	if let Expr::Literal(Literal::Set(items)) = expr {
+		let parent_item = set_item_kind(kind, enum_name).map(Cow::Borrowed);
+		let mut direct_sf = Vec::new();
+		let mut next_sf = Vec::new();
+		for (parts, sf_kind) in subfields {
+			if let Some((Part::All, rest)) = parts.split_first() {
+				if rest.is_empty() {
+					direct_sf.push(*sf_kind);
+				} else {
+					next_sf.push((rest, *sf_kind));
+				}
+			}
+		}
+		let item_kind = combine_kinds(parent_item, &direct_sf);
+		let mut changed = false;
+		for item in items {
+			changed |= rewrite_default_expr(item, &item_kind, enum_name, renames, types, &next_sf);
+		}
+		return changed;
+	}
+	if let Expr::Literal(Literal::Object(entries)) = expr {
+		let mut matched_maps = Vec::new();
+		collect_matching_object_maps(kind, entries, enum_name, renames, types, &mut matched_maps);
+		let mut changed = false;
+		for entry in entries {
+			let map_kinds: Vec<&Kind> = matched_maps
+				.iter()
+				.filter_map(|map| map.get(entry.key.as_str()))
+				.filter(|fk| fk.references_type(enum_name))
+				.collect();
+			let parent_entry = combine_kinds(None, &map_kinds);
+			let parent_entry =
+				(!matches!(parent_entry.as_ref(), Kind::Any)).then_some(parent_entry);
+			let mut direct_sf = Vec::new();
+			let mut next_sf = Vec::new();
+			for (parts, sf_kind) in subfields {
+				let Some((first, rest)) = parts.split_first() else {
+					continue;
+				};
+				let matches_key = matches!(first, Part::All)
+					|| matches!(first, Part::Field(f) if f.as_str() == entry.key.as_str());
+				if matches_key {
+					if rest.is_empty() {
+						direct_sf.push(*sf_kind);
+					} else {
+						next_sf.push((rest, *sf_kind));
+					}
+				}
+			}
+			let entry_kind = combine_kinds(parent_entry, &direct_sf);
+			changed |= rewrite_default_expr(
+				&mut entry.value,
+				&entry_kind,
+				enum_name,
+				renames,
+				types,
+				&next_sf,
+			);
+		}
+		return changed;
+	}
+	false
+}
+
+/// Rewrites, for the renames `edits` make to the enum `name`, the `DEFAULT` expressions of other
+/// types and table fields in `ns`/`db` that hold constant labels of the enum, and the stored
+/// values of every field whose type names the enum.
 ///
 /// Each table with such a field is updated once, setting all of its fields together, because a
 /// write judges every field of the record against the stored definition and a record holding the
@@ -892,19 +1481,39 @@ pub(super) async fn rewrite_enum_labels(
 	let mut statements = Vec::new();
 	crate::exec::vm::descriptor::schema(async {
 		let types = types_by_name(&txn, ns, db).await?;
+		let mut updated_types: Vec<crate::catalog::TypeDefinition> = Vec::new();
+		for ty in types.iter() {
+			if ty.name.as_str() == name {
+				continue;
+			}
+			let Some(mut default) = ty.default.clone() else {
+				continue;
+			};
+			let kind = through_types(&ty.kind(), name, &types);
+			if rewrite_default_expr(&mut default, &kind, name, &renames, &types, &[]) {
+				updated_types.push(crate::catalog::TypeDefinition {
+					default: Some(default),
+					..ty.clone()
+				});
+			}
+		}
+		let mut updated_tables: Vec<(TableDefinition, Vec<crate::catalog::FieldDefinition>)> =
+			Vec::new();
 		for table in txn.all_tb(ns, db, None).await?.iter() {
 			// A view recomputes from its sources, which are rewritten themselves.
 			if table.view.is_some() {
 				continue;
 			}
+			let fields = txn.all_tb_fields(ns, db, &table.name, None).await?;
 			let mut assigned: Vec<(String, String)> = Vec::new();
 			let mut holders: Vec<String> = Vec::new();
-			for field in txn.all_tb_fields(ns, db, &table.name, None).await?.iter() {
+			let mut enum_fields: Vec<(&[crate::expr::Part], crate::expr::Kind)> = Vec::new();
+			for field in fields.iter() {
 				let Some(declared) = &field.field_kind else {
 					continue;
 				};
 				// A field typed through an alias or a domain of the enum holds its labels too.
-				let kind = &through_types(declared, name, &types);
+				let kind = through_types(declared, name, &types);
 				// The components of a record id are the `id` field's, judged with it.
 				if field.is_key_part() || !kind.references_type(name) {
 					continue;
@@ -931,12 +1540,12 @@ pub(super) async fn rewrite_enum_labels(
 					);
 				}
 				let value = if element {
-					let renamed = renamed_labels(kind, "$v", name, &renames)?;
+					let renamed = renamed_labels(&kind, "$v", name, &renames)?;
 					format!(
 						"IF type::is_array({target}) THEN array::map({target}, |$v| {renamed}) ELSE {target} END"
 					)
 				} else {
-					renamed_labels(kind, &target, name, &renames)?
+					renamed_labels(&kind, &target, name, &renames)?
 				};
 				if !assigned.iter().any(|(held, _)| *held == target) {
 					// An element field is tested as the list that holds the element.
@@ -952,6 +1561,50 @@ pub(super) async fn rewrite_enum_labels(
 					holders.push(holder);
 					assigned.push((target, value));
 				}
+				enum_fields.push((field.name.0.as_slice(), kind));
+			}
+			let mut table_updated_fields: Vec<crate::catalog::FieldDefinition> = Vec::new();
+			for field in fields.iter() {
+				if field.is_key_part() {
+					continue;
+				}
+				let (mut expr, always) = match &field.default {
+					crate::catalog::DefineDefault::None => continue,
+					crate::catalog::DefineDefault::Set(expr) => (expr.clone(), false),
+					crate::catalog::DefineDefault::Always(expr) => (expr.clone(), true),
+				};
+				let field_kind = field
+					.field_kind
+					.as_ref()
+					.map(|declared| through_types(declared, name, &types))
+					.unwrap_or(crate::expr::Kind::Any);
+				let subfields: Vec<(&[crate::expr::Part], &crate::expr::Kind)> = enum_fields
+					.iter()
+					.filter_map(|(path, sf_kind)| {
+						let rest = path.strip_prefix(field.name.0.as_slice())?;
+						(!rest.is_empty()).then_some((rest, sf_kind))
+					})
+					.collect();
+				if rewrite_default_expr(
+					&mut expr,
+					&field_kind,
+					name,
+					&renames,
+					&types,
+					&subfields,
+				) {
+					let mut updated = field.clone();
+					updated.default_body = Some(crate::catalog::LogicalBody::of(&expr));
+					updated.default = if always {
+						crate::catalog::DefineDefault::Always(expr)
+					} else {
+						crate::catalog::DefineDefault::Set(expr)
+					};
+					table_updated_fields.push(updated);
+				}
+			}
+			if !table_updated_fields.is_empty() {
+				updated_tables.push((table.clone(), table_updated_fields));
 			}
 			if !assigned.is_empty() {
 				let sets: Vec<String> =
@@ -964,6 +1617,28 @@ pub(super) async fn rewrite_enum_labels(
 					sets.join(", ")
 				));
 			}
+		}
+		let changed_catalog = !updated_types.is_empty() || !updated_tables.is_empty();
+		for ty in &updated_types {
+			let key = crate::key::schema::UserTypeKey {
+				ns,
+				db,
+				ty: std::borrow::Cow::Borrowed(ty.name.as_str()),
+			};
+			txn.set_key(&key, &ty.to_stored()).await?;
+		}
+		for (table, fields) in &updated_tables {
+			for field in fields {
+				txn.put_tb_field(ns, db, &table.name, field).await?;
+			}
+			txn.replace_tb_by_id(&TableDefinition {
+				cache_fields_ts: uuid::Uuid::now_v7(),
+				..table.clone()
+			})
+			.await?;
+		}
+		if changed_catalog {
+			txn.clear_cache();
 		}
 		Ok(())
 	})
@@ -1584,11 +2259,15 @@ pub(crate) fn table_named_types(definition: &crate::catalog::TableDefinition) ->
 	names.0
 }
 
-/// The names of the types an index definition names, each once: in its `COUNT WHERE` condition.
+/// The names of the types an index definition names, each once: in its `COUNT WHERE` / partial
+/// `WHERE` condition and any expression key clauses.
 pub(crate) fn index_named_types(definition: &crate::catalog::IndexDefinition) -> Vec<String> {
 	let mut names = NamedTypes::default();
-	if let Some(cond) = &definition.count_cond {
+	if let Some(cond) = definition.guard_cond() {
 		names.expr(&cond.0);
+	}
+	for expr in definition.key_exprs.iter().flatten().flatten() {
+		names.expr(expr);
 	}
 	names.0
 }
@@ -2125,7 +2804,7 @@ pub(crate) async fn cast_types_held(
 
 #[cfg(test)]
 mod tests {
-	use super::{block_names_type, composed_renames};
+	use super::{block_names_type, composed_renames, edit_type, rewrite_default_expr};
 	use crate::exec::ir::iface::statements::EnumEdit;
 
 	fn rename(from: &str, to: &str) -> EnumEdit {
@@ -2195,5 +2874,283 @@ mod tests {
 		assert!(names("{ RETURN |$v: foo| $v }"));
 		assert!(names("{ RETURN |$v| -> foo { $v } }"));
 		assert!(names("{ IF true { RETURN [1, <foo> $x] } }"));
+	}
+
+	#[test]
+	fn edit_type_rewrites_the_types_own_default() {
+		use surrealdb_types::ToSql;
+		let mut ty = crate::catalog::TypeDefinition {
+			id: crate::catalog::TypeId(1),
+			name: surrealdb_strand::Strand::from("priority"),
+			body: crate::catalog::TypeBody::declared(
+				crate::syn::kind("'low' | 'medium' | 'high'").unwrap(),
+			),
+			asserts: Vec::new(),
+			default: Some(crate::syn::expr("'medium'").unwrap()),
+			sql_type: None,
+			permissions: crate::catalog::Permission::Full,
+			comment: None,
+		};
+		edit_type(&mut ty, &[rename("medium", "normal")]).unwrap();
+		assert_eq!(ty.default.as_ref().map(ToSql::to_sql).as_deref(), Some("'normal'"));
+
+		edit_type(
+			&mut ty,
+			&[rename("low", "tmp"), rename("normal", "low"), rename("tmp", "normal")],
+		)
+		.unwrap();
+		assert_eq!(ty.default.as_ref().map(ToSql::to_sql).as_deref(), Some("'low'"));
+	}
+
+	#[test]
+	fn rewrite_default_expr_rewrites_scalar_collection_cast_and_subfield_defaults() {
+		use surrealdb_types::ToSql;
+		let alias = crate::catalog::TypeDefinition {
+			id: crate::catalog::TypeId(2),
+			name: surrealdb_strand::Strand::from("level"),
+			body: crate::catalog::TypeBody::Kind(crate::syn::kind("priority").unwrap()),
+			asserts: Vec::new(),
+			default: None,
+			sql_type: None,
+			permissions: crate::catalog::Permission::Full,
+			comment: None,
+		};
+		let types = [alias];
+		let swap = owned(&[("a", "b"), ("b", "a")]);
+		let apply = |expr_text: &str, kind_text: &str, renames: &[(String, String)]| {
+			let mut expr = crate::syn::expr(expr_text).unwrap();
+			let declared = crate::syn::kind(kind_text).unwrap();
+			let kind = super::through_types(&declared, "priority", &types);
+			let changed = rewrite_default_expr(&mut expr, &kind, "priority", renames, &types, &[]);
+			(changed, expr.to_sql())
+		};
+
+		let one = owned(&[("medium", "normal")]);
+		assert_eq!(apply("'medium'", "priority", &one), (true, "'normal'".to_owned()));
+		assert_eq!(apply("'low'", "priority", &one), (false, "'low'".to_owned()));
+		assert_eq!(apply("'medium'", "option<priority>", &one), (true, "'normal'".to_owned()));
+		assert_eq!(apply("NONE", "option<priority>", &one), (false, "NONE".to_owned()));
+		assert_eq!(
+			apply("['low', 'medium']", "array<priority>", &one),
+			(true, "['low', 'normal']".to_owned())
+		);
+		assert_eq!(
+			apply("{'low', 'medium'}", "set<priority>", &one),
+			(true, "{'low', 'normal'}".to_owned())
+		);
+		assert_eq!(
+			apply("<set> ['low', 'medium']", "set<priority>", &one),
+			(true, "<set> ['low', 'normal']".to_owned())
+		);
+		assert_eq!(apply("'medium'", "level", &one), (true, "'normal'".to_owned()));
+		assert_eq!(
+			apply("<level> 'medium'", "string", &one),
+			(true, "<level> 'normal'".to_owned())
+		);
+		assert_eq!(
+			apply("<other> 'medium'", "priority | other", &one),
+			(false, "<other> 'medium'".to_owned())
+		);
+		assert_eq!(apply("['a', 'b']", "array<priority>", &swap), (true, "['b', 'a']".to_owned()));
+
+		// Subfield path (`meta.p`) over an untyped `object` default, plus swap safety when both
+		// parent and child kinds name the enum.
+		let mut obj_expr = crate::syn::expr("{ p: 'a', untouched: 'a' }").unwrap();
+		let p_path = [crate::expr::Part::Field(surrealdb_strand::Strand::from("p"))];
+		let enum_kind = crate::syn::kind("priority").unwrap();
+		assert!(rewrite_default_expr(
+			&mut obj_expr,
+			&crate::expr::Kind::Object,
+			"priority",
+			&swap,
+			&types,
+			&[(&p_path, &enum_kind)],
+		));
+		assert_eq!(obj_expr.to_sql(), "{ p: 'b', untouched: 'a' }");
+
+		let mut arr_expr = crate::syn::expr("['a', 'b']").unwrap();
+		let all_path = [crate::expr::Part::All];
+		assert!(rewrite_default_expr(
+			&mut arr_expr,
+			&crate::syn::kind("array<priority>").unwrap(),
+			"priority",
+			&swap,
+			&types,
+			&[(&all_path, &enum_kind)],
+		));
+		assert_eq!(arr_expr.to_sql(), "['b', 'a']");
+	}
+
+	#[test]
+	fn rewrite_default_expr_traverses_conditionals_and_blocks() {
+		use surrealdb_types::ToSql;
+		let types: [crate::catalog::TypeDefinition; 0] = [];
+		let one = owned(&[("medium", "normal")]);
+		let swap = owned(&[("a", "b"), ("b", "a")]);
+		let apply = |expr_text: &str, kind_text: &str, renames: &[(String, String)]| {
+			let mut expr = crate::syn::expr(expr_text).unwrap();
+			let kind = crate::syn::kind(kind_text).unwrap();
+			let changed = rewrite_default_expr(&mut expr, &kind, "priority", renames, &types, &[]);
+			(changed, expr.to_sql())
+		};
+
+		assert_eq!(
+			apply(
+				"IF $urgent THEN 'medium' ELSE IF $low THEN 'low' ELSE 'medium' END",
+				"priority",
+				&one,
+			),
+			(true, "IF $urgent THEN 'normal' ELSE IF $low THEN 'low' ELSE 'normal' END".to_owned(),),
+		);
+		// Uncast condition literals stay untouched; explicit casts inside conditions rewrite.
+		assert_eq!(
+			apply("IF $tag = 'medium' THEN 'medium' ELSE 'low' END", "priority", &one),
+			(true, "IF $tag = 'medium' THEN 'normal' ELSE 'low' END".to_owned()),
+		);
+		assert_eq!(
+			apply("IF $p = <priority> 'medium' THEN 'low' ELSE 'high' END", "priority", &one),
+			(true, "IF $p = <priority> 'normal' THEN 'low' ELSE 'high' END".to_owned()),
+		);
+		assert_eq!(
+			apply("$override ?? 'medium'", "priority", &one),
+			(true, "$override ?? 'normal'".to_owned()),
+		);
+		// Block: untyped LET stays untouched, typed LET, early RETURN, and trailing value rewrite.
+		assert_eq!(
+			apply(
+				"{ LET $note = 'medium'; LET $typed: priority = 'medium'; IF $early { RETURN 'medium'; }; 'medium' }",
+				"priority",
+				&one,
+			),
+			(
+				true,
+				"{ LET $note = 'medium'; LET $typed: priority = 'normal'; IF $early { RETURN 'normal' }; 'normal'; }"
+					.to_owned(),
+			),
+		);
+
+		// Conditional branches inherit `subfields` and swap simultaneously.
+		let mut cond_obj =
+			crate::syn::expr("IF $flip THEN { p: 'a', note: 'a' } ELSE { p: 'b', note: 'b' } END")
+				.unwrap();
+		let p_path = [crate::expr::Part::Field(surrealdb_strand::Strand::from("p"))];
+		let enum_kind = crate::syn::kind("priority").unwrap();
+		assert!(rewrite_default_expr(
+			&mut cond_obj,
+			&crate::expr::Kind::Object,
+			"priority",
+			&swap,
+			&types,
+			&[(&p_path, &enum_kind)],
+		));
+		assert_eq!(
+			cond_obj.to_sql(),
+			"IF $flip THEN { p: 'b', note: 'a' } ELSE { p: 'a', note: 'b' } END",
+		);
+	}
+
+	#[test]
+	fn rewrite_default_expr_matches_union_object_and_tuple_shapes() {
+		use surrealdb_types::ToSql;
+		let priority_def = crate::catalog::TypeDefinition {
+			id: crate::catalog::TypeId(1),
+			name: surrealdb_strand::Strand::from("priority"),
+			body: crate::catalog::TypeBody::declared(
+				crate::syn::kind("'low' | 'normal' | 'high'").unwrap(),
+			),
+			asserts: Vec::new(),
+			default: None,
+			sql_type: None,
+			permissions: crate::catalog::Permission::Full,
+			comment: None,
+		};
+		let types = [priority_def];
+		let one = owned(&[("medium", "normal")]);
+		let swap = owned(&[("low", "high"), ("high", "low")]);
+		let apply = |expr_text: &str, kind_text: &str, renames: &[(String, String)]| {
+			let mut expr = crate::syn::expr(expr_text).unwrap();
+			let declared = crate::syn::kind(kind_text).unwrap();
+			let kind = super::through_types(&declared, "priority", &types);
+			let changed = rewrite_default_expr(&mut expr, &kind, "priority", renames, &types, &[]);
+			(changed, expr.to_sql())
+		};
+
+		// Non-initial union object member `{ b: priority }`.
+		assert_eq!(
+			apply("{ b: 'medium' }", "{ a: priority } | { b: priority }", &one),
+			(true, "{ b: 'normal' }".to_owned()),
+		);
+		assert_eq!(
+			apply("{ a: 'medium' }", "{ a: priority } | { b: priority }", &one),
+			(true, "{ a: 'normal' }".to_owned()),
+		);
+		// Overlapping union object shapes still apply a simultaneous swap only once.
+		assert_eq!(
+			apply(
+				"{ b: 'low' }",
+				"{ a: option<priority>, b: option<priority> } | { b: priority }",
+				&swap,
+			),
+			(true, "{ b: 'high' }".to_owned()),
+		);
+		// Discriminated union does not rewrite a string field of the non-enum arm.
+		assert_eq!(
+			apply(
+				"{ tag: 'raw', v: 'medium' }",
+				"{ tag: 'raw', v: string } | { tag: 'enum', v: priority }",
+				&one,
+			),
+			(false, "{ tag: 'raw', v: 'medium' }".to_owned()),
+		);
+		assert_eq!(
+			apply(
+				"{ tag: 'enum', v: 'medium' }",
+				"{ tag: 'raw', v: string } | { tag: 'enum', v: priority }",
+				&one,
+			),
+			(true, "{ tag: 'enum', v: 'normal' }".to_owned()),
+		);
+		// Tuple union selects the arm compatible with the literal's elements.
+		assert_eq!(
+			apply("['hello', 'medium']", "[priority, string] | [string, priority]", &one),
+			(true, "['hello', 'normal']".to_owned()),
+		);
+	}
+
+	#[test]
+	fn rewrite_default_expr_preserves_subfields_across_container_casts() {
+		use surrealdb_types::ToSql;
+		let types: [crate::catalog::TypeDefinition; 0] = [];
+		let swap = owned(&[("a", "b"), ("b", "a")]);
+		let p_path = [crate::expr::Part::Field(surrealdb_strand::Strand::from("p"))];
+		let enum_kind = crate::syn::kind("priority").unwrap();
+
+		for cast in ["<object>", "<any>", "<option<object>>"] {
+			let mut expr =
+				crate::syn::expr(&format!("{cast} {{ p: 'a', untouched: 'a' }}")).unwrap();
+			assert!(rewrite_default_expr(
+				&mut expr,
+				&crate::expr::Kind::Object,
+				"priority",
+				&swap,
+				&types,
+				&[(&p_path, &enum_kind)],
+			));
+			let expected =
+				crate::syn::expr(&format!("{cast} {{ p: 'b', untouched: 'a' }}")).unwrap().to_sql();
+			assert_eq!(expr.to_sql(), expected);
+		}
+
+		// A scalar cast at a subfield leaf to another type still suppresses rewriting.
+		let union_kind = crate::syn::kind("priority | other").unwrap();
+		let mut leaf_cast = crate::syn::expr("{ p: <other> 'a' }").unwrap();
+		assert!(!rewrite_default_expr(
+			&mut leaf_cast,
+			&crate::expr::Kind::Object,
+			"priority",
+			&swap,
+			&types,
+			&[(&p_path, &union_kind)],
+		));
 	}
 }

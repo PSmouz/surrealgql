@@ -14,7 +14,9 @@
 
 use common::{LeafError, internal_todo};
 use fst::Error as FstError;
-use surrealdb_types::{Error as TypesError, QueryError, ToSql, ValidationError};
+use surrealdb_types::{
+	AlreadyExistsError, Error as TypesError, QueryError, ToSql, ValidationError,
+};
 
 use crate::ft::MatchRef;
 use crate::val::RecordId;
@@ -184,16 +186,25 @@ impl LeafError for Error {
 				..
 			}
 			| Error::InvalidVectorValue(_)
-			| Error::IndexExists {
-				..
-			}
 			| Error::FileAccessDenied(_) => internal_todo(message),
+			Error::IndexExists {
+				record,
+				index,
+				value,
+			} => TypesError::already_exists(
+				message,
+				AlreadyExistsError::Index {
+					name: index,
+					value,
+					record: record.to_sql(),
+				},
+			),
 			// A UNIQUE-index conflict with the stored record and its indexed value
 			// redacted for a permission-checked caller. The write is refused by a
 			// uniqueness constraint the caller can resolve by choosing another
-			// value, so it is a validation fault rather than an engine one. The
-			// released sibling `IndexExists` stays untyped above: a shipped error
-			// keeps its public kind, so only this new variant is typed.
+			// value, so it is a validation fault rather than an engine one, and it
+			// withholds the stored record and value that `AlreadyExistsError::Index`
+			// names.
 			Error::IndexExistsHidden {
 				..
 			} => TypesError::validation(message, ValidationError::InvalidRequest),

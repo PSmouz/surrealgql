@@ -573,9 +573,7 @@ impl WriteGate {
 		form: plan::WriteForm,
 		exec: &ExecutionContext,
 	) -> Result<Self, ControlFlow> {
-		let db_ctx = exec.database().context("a write requires a database context")?;
-		let checked = crate::exec::permission::should_check_perms(db_ctx, crate::iam::Action::Edit)
-			.map_err(|err| ControlFlow::Err(anyhow::Error::new(err)))?;
+		let checked = ctx::require_authority_to_write(exec)?;
 		Ok(Self {
 			clause: form.permission_kind(),
 			checked,
@@ -871,6 +869,165 @@ mod tests {
 			gate.admits(Some(&TableName::from("denied")), &owner).await.expect("the gate answers"),
 			"an unchecked caller is gated by nothing"
 		);
+	}
+
+	/// System `VIEWER` users (`ROOT`, `NAMESPACE`, `DATABASE`) hold only
+	/// `Action::View` authority and must be refused every write statement on
+	/// existing tables (`PERMISSIONS NONE` or `PERMISSIONS FULL`, matching rows
+	/// or zero rows, top-level or nested) with the IAM error rather than
+	/// answering `OK []`, while still reading freely and leaving `Level::Record`
+	/// users governed by table `PERMISSIONS`.
+	#[tokio::test]
+	async fn viewer_at_any_system_level_is_refused_every_write_while_record_users_keep_table_permissions()
+	 {
+		use crate::iam::{Level, Role};
+
+		let db = TestDb::new_with_auth(
+			"
+			DEFINE TABLE person SCHEMALESS;
+			CREATE person:1 SET name = 'ann';
+			DEFINE TABLE open_item SCHEMALESS PERMISSIONS FULL;
+			CREATE open_item:1 SET name = 'first';
+			DEFINE TABLE knows TYPE RELATION IN person OUT person SCHEMALESS PERMISSIONS FULL;
+			RELATE person:1->knows->person:1;
+			",
+		)
+		.await;
+
+		let viewer_levels = [
+			("root", Level::Root),
+			("namespace", Level::Namespace("test".to_owned())),
+			("database", Level::Database("test".to_owned(), "test".to_owned())),
+		];
+
+		for (label, level) in viewer_levels {
+			let viewer = Session::for_level(level, Role::Viewer).with_ns("test").with_db("test");
+			let exec = db.exec_ctx_as(&viewer, TransactionType::Write).await;
+
+			for form in [
+				WriteForm::Create,
+				WriteForm::Delete,
+				WriteForm::Update,
+				WriteForm::Upsert,
+				WriteForm::Relate,
+				WriteForm::Insert,
+			] {
+				let Err(ControlFlow::Err(err)) = WriteGate::resolve(form, &exec) else {
+					panic!("{label} viewer gate for {form:?} must be refused");
+				};
+				assert_eq!(
+					err.to_string(),
+					"IAM error: Not enough permissions to perform this action",
+					"{label} viewer gate for {form:?}"
+				);
+			}
+
+			for sql in [
+				"CREATE person:2 SET name = 'bo'",
+				"UPSERT person:1 SET name = 'bo'",
+				"INSERT INTO person { id: 2, name: 'bo' }",
+				"UPDATE person:1 SET name = 'bo'",
+				"UPDATE person SET name = 'bo' WHERE false",
+				"DELETE person:1",
+				"DELETE person WHERE false",
+				"RELATE person:1->knows->person:1",
+				"INSERT RELATION INTO knows { id: 2, in: person:1, out: person:1 }",
+				"CREATE open_item:2 SET name = 'second'",
+				"UPSERT open_item:1 SET name = 'changed'",
+				"INSERT INTO open_item { id: 2, name: 'second' }",
+				"UPDATE open_item:1 SET name = 'changed'",
+				"DELETE open_item:1",
+				"SELECT * FROM (CREATE person:3)",
+				"{ UPDATE open_item:1 SET name = 'changed'; }",
+			] {
+				assert_eq!(
+					refuse(sql, &exec).await,
+					"IAM error: Not enough permissions to perform this action",
+					"{label} viewer running `{sql}`"
+				);
+			}
+
+			// Reads succeed for every VIEWER level, and storage is untouched.
+			let persons = run("SELECT * FROM person ORDER BY id", &exec).await;
+			assert_eq!(ids(&persons), ["person:1"], "{label} viewer reads person");
+			assert_eq!(field(&persons, "name"), ["'ann'"], "{label} viewer sees original person");
+			let open_items = run("SELECT * FROM open_item ORDER BY id", &exec).await;
+			assert_eq!(ids(&open_items), ["open_item:1"], "{label} viewer reads open_item");
+			assert_eq!(
+				field(&open_items, "name"),
+				["'first'"],
+				"{label} viewer sees original open_item"
+			);
+		}
+
+		// Out-of-tenant principals still receive tenant-confinement errors
+		// rather than generic IAM role errors, both at the runtime write gate
+		// and end-to-end when no row matches.
+		let foreign_db_viewer = Session::for_level(
+			Level::Database("test".to_owned(), "other".to_owned()),
+			Role::Viewer,
+		)
+		.with_ns("test")
+		.with_db("test");
+		let foreign_db_exec = db.exec_ctx_as(&foreign_db_viewer, TransactionType::Write).await;
+		let Err(ControlFlow::Err(gate_err)) =
+			WriteGate::resolve(WriteForm::Delete, &foreign_db_exec)
+		else {
+			panic!("foreign-db viewer gate must be refused");
+		};
+		assert!(
+			gate_err.to_string().contains("database") && gate_err.to_string().contains("test"),
+			"got: {gate_err}"
+		);
+		let mut resp = db
+			.datastore()
+			.execute("DELETE person WHERE false", &foreign_db_viewer, None)
+			.await
+			.expect("execute runs");
+		let err = resp.remove(0).result.expect_err("foreign-db viewer must fail").to_string();
+		assert!(err.contains("database") && err.contains("test"), "got: {err}");
+
+		let foreign_ns_viewer =
+			Session::for_level(Level::Namespace("other".to_owned()), Role::Viewer)
+				.with_ns("test")
+				.with_db("test");
+		let foreign_ns_exec = db.exec_ctx_as(&foreign_ns_viewer, TransactionType::Write).await;
+		let Err(ControlFlow::Err(gate_err)) =
+			WriteGate::resolve(WriteForm::Delete, &foreign_ns_exec)
+		else {
+			panic!("foreign-ns viewer gate must be refused");
+		};
+		assert!(
+			gate_err.to_string().contains("namespace") && gate_err.to_string().contains("test"),
+			"got: {gate_err}"
+		);
+		let mut resp = db
+			.datastore()
+			.execute("DELETE person WHERE false", &foreign_ns_viewer, None)
+			.await
+			.expect("execute runs");
+		let err = resp.remove(0).result.expect_err("foreign-ns viewer must fail").to_string();
+		assert!(err.contains("namespace") && err.contains("test"), "got: {err}");
+
+		// Record-access users remain governed by table `PERMISSIONS`: silently
+		// filtered (`[]`) on `PERMISSIONS NONE`, and permitted on `PERMISSIONS FULL`.
+		let record_user = Session::for_record(
+			"test",
+			"test",
+			"user",
+			crate::types::PublicValue::String("person:1".to_owned()),
+		);
+		let record_exec = db.exec_ctx_as(&record_user, TransactionType::Write).await;
+		assert!(run("CREATE person:2 SET name = 'bo'", &record_exec).await.is_empty());
+		assert!(run("UPDATE person:1 SET name = 'bo'", &record_exec).await.is_empty());
+		assert!(run("DELETE person:1", &record_exec).await.is_empty());
+
+		let created = run("CREATE open_item:2 SET name = 'second'", &record_exec).await;
+		assert_eq!(ids(&created), ["open_item:2"]);
+		let updated = run("UPDATE open_item:2 SET name = 'updated'", &record_exec).await;
+		assert_eq!(field(&updated, "name"), ["'updated'"]);
+		let deleted = run("DELETE open_item:2 RETURN BEFORE", &record_exec).await;
+		assert_eq!(ids(&deleted), ["open_item:2"]);
 	}
 
 	/// A `VALUES` tuple is one record. Each `(path, expression)` pair is set

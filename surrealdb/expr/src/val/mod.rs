@@ -1845,12 +1845,46 @@ enum DepthNode<'a> {
 /// and shallow enough that the recursion is safe on any thread stack.
 const SHALLOW_VALUE_DEPTH: usize = 32;
 
+/// Whether `value` is a variant that can carry nested values or sub-nodes.
+///
+/// Exhaustive with no wildcard arm so adding a [`Value`] variant forces a
+/// decision here as well as in the [`check_value_depth_from`] walk.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn nests(value: &Value) -> bool {
+	match value {
+		Value::Array(_)
+		| Value::Set(_)
+		| Value::Object(_)
+		| Value::Range(_)
+		| Value::RecordId(_)
+		| Value::Geometry(_)
+		| Value::Closure(_) => true,
+		Value::None
+		| Value::Null
+		| Value::Bool(_)
+		| Value::Number(_)
+		| Value::String(_)
+		| Value::Duration(_)
+		| Value::Datetime(_)
+		| Value::Date(_)
+		| Value::Time(_)
+		| Value::Timestamp(_)
+		| Value::Interval(_)
+		| Value::Uuid(_)
+		| Value::Bytes(_)
+		| Value::Table(_)
+		| Value::File(_)
+		| Value::Regex(_) => false,
+	}
+}
+
 /// Whether `value`, standing at `depth`, nests nothing deeper than
 /// [`SHALLOW_VALUE_DEPTH`], decided without allocating. The recursion stops
 /// at that depth, so it is stack-safe on any input. `true` proves the value
 /// within [`MAX_VALUE_DEPTH`]; `false` proves nothing, and leaves the value
 /// to the iterative walk, as does any range, geometry, closure, or record id
 /// with a compound key.
+#[deny(clippy::wildcard_enum_match_arm)]
 fn within_shallow_depth(value: &Value, depth: usize) -> bool {
 	use crate::val::RecordIdKey;
 	if depth > SHALLOW_VALUE_DEPTH {
@@ -1860,9 +1894,10 @@ fn within_shallow_depth(value: &Value, depth: usize) -> bool {
 		Value::Array(v) => v.0.iter().all(|v| within_shallow_depth(v, depth + 1)),
 		Value::Set(v) => v.0.iter().all(|v| within_shallow_depth(v, depth + 1)),
 		Value::Object(v) => v.0.values().all(|v| within_shallow_depth(v, depth + 1)),
-		Value::RecordId(v) => {
-			matches!(v.key, RecordIdKey::Number(_) | RecordIdKey::String(_) | RecordIdKey::Uuid(_))
-		}
+		Value::RecordId(v) => match &v.key {
+			RecordIdKey::Number(_) | RecordIdKey::String(_) | RecordIdKey::Uuid(_) => true,
+			RecordIdKey::Array(_) | RecordIdKey::Object(_) | RecordIdKey::Range(_) => false,
+		},
 		Value::Range(_) | Value::Geometry(_) | Value::Closure(_) => false,
 		Value::None
 		| Value::Null
@@ -1901,24 +1936,21 @@ pub fn check_value_depth(value: &Value) -> Result<()> {
 
 /// [`check_value_depth`] for a value that stands at `base` levels inside a
 /// larger one, so its own nesting counts on top of the levels around it.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub fn check_value_depth_from(value: &Value, base: usize) -> Result<()> {
 	use crate::val::RecordIdKey;
-	// Fast path: a value that nests nothing is depth 1 and cannot exceed the
-	// cap, so skip allocating the traversal stack. This keeps the check
-	// allocation-free for the common scalar case - e.g. a `fold` / `reduce`
-	// accumulator that reduces to a number, which is checked every iteration.
-	// `Geometry` (a `GeometryCollection` nests) and `Closure` (its captures hold
-	// values) are containers here.
-	if !matches!(
-		value,
-		Value::Array(_)
-			| Value::Set(_)
-			| Value::Object(_)
-			| Value::Range(_)
-			| Value::RecordId(_)
-			| Value::Geometry(_)
-			| Value::Closure(_)
-	) {
+	if base > MAX_VALUE_DEPTH {
+		bail!(Error::ValueTooDeep {
+			max: MAX_VALUE_DEPTH,
+		});
+	}
+	// Fast path: a value that nests nothing has no children below `base` and
+	// cannot exceed the cap, so skip allocating the traversal stack. This keeps
+	// the check allocation-free for the common scalar case - e.g. a `fold` /
+	// `reduce` accumulator that reduces to a number, which is checked every
+	// iteration. `Geometry` (a `GeometryCollection` nests) and `Closure` (its
+	// captures hold values) are containers here.
+	if !nests(value) {
 		return Ok(());
 	}
 	if within_shallow_depth(value, base) {
@@ -1995,13 +2027,19 @@ pub fn check_value_depth_from(value: &Value, base: usize) -> Result<()> {
 				}
 				RecordIdKey::Number(_) | RecordIdKey::String(_) | RecordIdKey::Uuid(_) => {}
 			},
-			DepthNode::Geo(geo) => {
+			DepthNode::Geo(geo) => match geo {
 				// Only a `GeometryCollection` nests further geometries; the
 				// point/line/polygon variants are bounded-depth primitives.
-				if let crate::val::Geometry::Collection(geoms) = geo {
+				crate::val::Geometry::Collection(geoms) => {
 					stack.extend(geoms.iter().map(|g| (DepthNode::Geo(g), depth + 1)));
 				}
-			}
+				crate::val::Geometry::Point(_)
+				| crate::val::Geometry::Line(_)
+				| crate::val::Geometry::Polygon(_)
+				| crate::val::Geometry::MultiPoint(_)
+				| crate::val::Geometry::MultiLine(_)
+				| crate::val::Geometry::MultiPolygon(_) => {}
+			},
 			DepthNode::Closure(closure) => {
 				// A closure captures the values it references, so a closure
 				// capturing a closure nests. The `body` / `args` are parse-bounded
@@ -2623,6 +2661,81 @@ mod tests {
 			.expect("a builtin closure whose capture sits at the cap must be accepted");
 		let err = check_value_depth(&builtin_capturing(MAX_VALUE_DEPTH))
 			.expect_err("a builtin closure whose capture nests past the cap must be rejected");
+		assert!(err.to_string().contains("nested too deeply"), "unexpected error: {err}");
+	}
+
+	/// `nests` drives the allocation-free fast path in `check_value_depth_from`
+	/// and must classify every container variant as `true` and every scalar leaf
+	/// variant as `false`.
+	#[test]
+	fn nests_agrees_with_container_and_leaf_variants() {
+		use std::ops::Bound;
+		use std::str::FromStr;
+
+		use super::{check_value_depth_from, nests};
+		use crate::expr::Expr;
+		use crate::expr::variables::Variables;
+		use crate::val::{
+			Bytes, Closure, Date, Datetime, Duration, File, Geometry, Interval, Range, RecordId,
+			RecordIdKey, Regex, Set, Time, Timestamp, Uuid,
+		};
+
+		let containers = [
+			Value::Array(Array::default()),
+			Value::Set(Set::default()),
+			Value::Object(Object::default()),
+			Value::Range(Box::new(Range {
+				start: Bound::Unbounded,
+				end: Bound::Unbounded,
+			})),
+			Value::RecordId(RecordId {
+				table: "t".into(),
+				key: RecordIdKey::Number(1),
+			}),
+			Value::Geometry(Geometry::Collection(vec![])),
+			Value::Closure(Box::new(Closure::Expr {
+				args: vec![],
+				returns: None,
+				body: Expr::Break,
+				captures: Variables::default(),
+			})),
+		];
+		for container in &containers {
+			assert!(
+				nests(container),
+				"expected container variant to report nests=true: {container:?}"
+			);
+		}
+
+		let leaves = [
+			Value::None,
+			Value::Null,
+			Value::Bool(false),
+			Value::from(1i64),
+			Value::from("leaf"),
+			Value::Duration(Duration::default()),
+			Value::Datetime(Datetime::MIN_UTC),
+			Value::Date(Date::from_days(0).expect("epoch date")),
+			Value::Time(Time::from_nanos(0).expect("midnight")),
+			Value::Timestamp(Timestamp::from_parts(0, 0).expect("epoch timestamp")),
+			Value::Interval(Interval::default()),
+			Value::Uuid(Uuid::default()),
+			Value::Bytes(Bytes::default()),
+			Value::Table("t".into()),
+			Value::File(File {
+				bucket: "b".to_owned(),
+				key: "/k".to_owned(),
+			}),
+			Value::Regex(Regex::from_str("a").expect("valid regex")),
+		];
+		for leaf in &leaves {
+			assert!(!nests(leaf), "expected leaf variant to report nests=false: {leaf:?}");
+		}
+
+		check_value_depth_from(&Value::from(1i64), MAX_VALUE_DEPTH)
+			.expect("a leaf standing at MAX_VALUE_DEPTH must be accepted");
+		let err = check_value_depth_from(&Value::from(1i64), MAX_VALUE_DEPTH + 1)
+			.expect_err("a leaf standing past MAX_VALUE_DEPTH must be rejected");
 		assert!(err.to_string().contains("nested too deeply"), "unexpected error: {err}");
 	}
 

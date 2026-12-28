@@ -3,6 +3,7 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 use crate::expr::{CoverStmts, Data, Expr, Literal, Output, RecordIdKeyLit, RecordIdLit};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RelateStatement {
 	pub only: bool,
 	/// When true, update an existing edge record with the same explicit id.

@@ -576,12 +576,23 @@ fn expr(e: &mut LogicalExpr, role: LookupTrace) {
 			if let Some(path) = &mut recurse.path {
 				expr(path.body_mut(), role);
 			}
-			if let Some(LogicalRecurseInstruction::Shortest {
-				expects,
-				..
-			}) = &mut recurse.instruction
-			{
-				expr(expects, LookupTrace::None);
+			match &mut recurse.instruction {
+				Some(LogicalRecurseInstruction::Shortest {
+					expects,
+					..
+				}) => expr(expects, LookupTrace::None),
+				Some(LogicalRecurseInstruction::Modified(modifiers)) => {
+					for e in modifiers.exprs_mut() {
+						expr(e, LookupTrace::None);
+					}
+				}
+				Some(LogicalRecurseInstruction::Path {
+					..
+				})
+				| Some(LogicalRecurseInstruction::Collect {
+					..
+				})
+				| None => {}
 			}
 		}
 		LogicalExpr::Array(items) | LogicalExpr::Set(items) => {

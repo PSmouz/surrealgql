@@ -30,7 +30,7 @@ use futures_util::{StreamExt, stream};
 use http::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use surrealdb_core::dbs::Session;
 use surrealdb_core::graphql::{Api, Operation, Part, exec};
-use surrealdb_observe::{Outcome, error_class};
+use surrealdb_observe::{NetworkBytesEventCtx, Outcome, error_class};
 use surrealdb_rpc::capabilities::RouteTarget;
 use tower_service::Service;
 use web_time::Instant;
@@ -120,15 +120,10 @@ where
 				// is what caps a hanging request.
 				timeout: datastore.query_timeout(),
 				observer: state.metrics_observer.clone(),
-				ns: session.ns.clone(),
-				db: session.db.clone(),
-				user: if session.au.is_anon() {
-					None
-				} else if session.au.is_record() {
-					Some("<record>".to_owned())
-				} else {
-					Some(session.au.id().to_owned())
-				},
+				// The shared `Session` projection: anonymous sessions drop
+				// `namespace`, `database` and `user`, and record principals
+				// collapse to `<record>`.
+				tenant: NetworkBytesEventCtx::from(session),
 			};
 			let accept = req.headers().get(ACCEPT).and_then(|value| value.to_str().ok());
 			let in_parts = accept.is_some_and(accepts_parts);
@@ -203,9 +198,7 @@ struct Guard {
 	started_at: Instant,
 	timeout: Option<Duration>,
 	observer: Option<Arc<MetricsObserver>>,
-	ns: Option<String>,
-	db: Option<String>,
-	user: Option<String>,
+	tenant: NetworkBytesEventCtx,
 }
 
 impl Guard {
@@ -235,9 +228,9 @@ impl Guard {
 			},
 			error_class,
 			self.started_at.elapsed(),
-			self.ns.as_deref(),
-			self.db.as_deref(),
-			self.user.as_deref(),
+			self.tenant.namespace.as_deref(),
+			self.tenant.database.as_deref(),
+			self.tenant.user.as_deref(),
 		);
 	}
 }

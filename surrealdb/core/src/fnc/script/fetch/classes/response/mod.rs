@@ -1,14 +1,13 @@
 //! Response class implementation
 
-use bytes::Bytes;
 use js::class::Trace;
 use js::prelude::Opt;
 use js::{ArrayBuffer, Class, Ctx, Exception, JsLifetime, Result, Value};
 use reqwest::Url;
 
 use super::{Blob, Headers};
-use crate::fnc::script::fetch::body::{Body, BodyKind};
-use crate::fnc::script::fetch::{RequestError, util};
+use crate::fnc::script::fetch::body::{Body, BodyKind, TrackedBytes};
+use crate::fnc::script::fetch::util;
 
 mod init;
 pub use init::ResponseInit;
@@ -141,11 +140,11 @@ impl<'js> Response<'js> {
 		String::from("[object Response]")
 	}
 
-	// Creates a copy of the request object
+	// Creates a copy of the response object
 	#[qjs(rename = "clone")]
-	pub fn clone_js(&self, ctx: Ctx<'js>) -> Self {
+	pub fn clone_js(&self) -> Self {
 		Response {
-			body: self.body.clone_js(ctx),
+			body: self.body.clone_js(),
 			init: self.init.clone(),
 			url: self.url.clone(),
 			r#type: self.r#type,
@@ -154,15 +153,11 @@ impl<'js> Response<'js> {
 	}
 
 	#[qjs(skip)]
-	async fn take_buffer(&self, ctx: &Ctx<'js>) -> Result<Bytes> {
+	async fn take_buffer(&self, ctx: &Ctx<'js>) -> Result<TrackedBytes> {
 		match self.body.to_buffer().await {
 			Ok(Some(x)) => Ok(x),
 			Ok(None) => Err(Exception::throw_type(ctx, "Body unusable")),
-			Err(e) => match e {
-				RequestError::Reqwest(e) => {
-					Err(Exception::throw_type(ctx, &format!("stream failed: {e}")))
-				}
-			},
+			Err(e) => Err(e.into_js_exception(ctx)),
 		}
 	}
 
@@ -171,10 +166,11 @@ impl<'js> Response<'js> {
 		let headers = self.init.headers.clone();
 		let mime = super::blob::content_type_from_headers(&headers.borrow().inner);
 
-		let data = self.take_buffer(&ctx).await?;
+		let tracked = self.take_buffer(&ctx).await?;
 		Ok(Blob {
 			mime,
-			data,
+			data: tracked.bytes,
+			reservation: tracked.reservation,
 		})
 	}
 
@@ -192,21 +188,25 @@ impl<'js> Response<'js> {
 
 	// Returns a promise with the response body as text
 	pub async fn text(&self, ctx: Ctx<'js>) -> Result<String> {
-		let data = self.take_buffer(&ctx).await?;
+		let tracked = self.take_buffer(&ctx).await?;
+		let data = &tracked.bytes;
 
 		// Skip UTF-BOM
 		if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
 			Ok(String::from_utf8_lossy(&data[3..]).into_owned())
 		} else {
-			Ok(String::from_utf8_lossy(&data).into_owned())
+			Ok(String::from_utf8_lossy(data).into_owned())
 		}
 	}
 
-	// Returns a promise with the response body as text
+	// Returns a promise with the response body as an ArrayBuffer
 	#[qjs(rename = "arrayBuffer")]
 	pub async fn array_buffer(&self, ctx: Ctx<'js>) -> Result<ArrayBuffer<'js>> {
-		let data = self.take_buffer(&ctx).await?;
-		ArrayBuffer::new(ctx, data)
+		let tracked = self.take_buffer(&ctx).await?;
+		let reservation = tracked.reservation;
+		let buf = ArrayBuffer::new(ctx, tracked.bytes);
+		drop(reservation);
+		buf
 	}
 
 	// ------------------------------
@@ -224,6 +224,7 @@ impl<'js> Response<'js> {
 			json.ok_or_else(|| Exception::throw_type(&ctx, "Value is not JSON serializable"))?;
 		let json = json.to_string()?;
 
+		let body = Body::buffer_in_ctx(&ctx, BodyKind::Buffer, json)?;
 		let init = if let Some(init) = init.into_inner() {
 			init
 		} else {
@@ -232,7 +233,7 @@ impl<'js> Response<'js> {
 
 		Ok(Response {
 			url: None,
-			body: Body::buffer(BodyKind::Buffer, json),
+			body,
 			init,
 			r#type: ResponseType::Default,
 			was_redirected: false,

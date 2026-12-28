@@ -72,7 +72,7 @@ pub fn parse_statement_with_settings(
 	}
 	let tokens = tokenize_with_settings(src, settings)
 		.map_err(|e| ParseError::new(Span::empty(0), ErrorKind::Lexer(e.to_string())))?;
-	let mut parser = Parser::with_settings(&tokens, settings);
+	let mut parser = Parser::with_settings(&tokens, settings).with_source(src);
 	let stmt = parser.parse_statement()?;
 	while parser.peek().kind == TokenKind::Semicolon {
 		parser.bump();
@@ -110,7 +110,7 @@ pub fn parse_statements_with_settings(
 	}
 	let tokens = tokenize_with_settings(src, settings)
 		.map_err(|e| ParseError::new(Span::empty(0), ErrorKind::Lexer(e.to_string())))?;
-	let mut parser = Parser::with_settings(&tokens, settings);
+	let mut parser = Parser::with_settings(&tokens, settings).with_source(src);
 	let mut stmts = Vec::new();
 
 	while parser.peek().kind != TokenKind::Eof {
@@ -157,7 +157,7 @@ pub fn parse_expr_with_settings(src: &str, settings: ParserSettings) -> ParseRes
 	}
 	let tokens = tokenize_with_settings(src, settings)
 		.map_err(|e| ParseError::new(Span::empty(0), ErrorKind::Lexer(e.to_string())))?;
-	let mut parser = Parser::with_settings(&tokens, settings);
+	let mut parser = Parser::with_settings(&tokens, settings).with_source(src);
 	let expr = parser.parse_expr()?;
 	if parser.peek().kind != TokenKind::Eof {
 		return Err(ParseError::new(
@@ -174,10 +174,15 @@ pub fn parse_expr_with_settings(src: &str, settings: ParserSettings) -> ParseRes
 /// Parser state maintaining token stream, cursor, and recursion depth.
 pub struct Parser<'a> {
 	tokens: &'a [Token],
+	/// The text the tokens were read from, which the text of a select item is cut from.
+	source: Option<&'a str>,
 	cursor: usize,
 	pub recursion_depth: usize,
 	pub work_count: usize,
 	pub settings: ParserSettings,
+	/// The last run of `(` scanned in a `FROM` clause, as the token positions it covers, and
+	/// whether it opens a subquery. Tokens never change, so the verdict stays valid.
+	paren_run: Option<(std::ops::Range<usize>, bool)>,
 }
 
 impl<'a> Parser<'a> {
@@ -190,11 +195,24 @@ impl<'a> Parser<'a> {
 	pub fn with_settings(tokens: &'a [Token], settings: ParserSettings) -> Self {
 		Self {
 			tokens,
+			source: None,
 			cursor: 0,
 			recursion_depth: 0,
 			work_count: 0,
 			settings,
+			paren_run: None,
 		}
+	}
+
+	/// This parser, reading `tokens` that came from `source`.
+	pub fn with_source(mut self, source: &'a str) -> Self {
+		self.source = Some(source);
+		self
+	}
+
+	/// The text of `span` in the source, when the parser has it.
+	pub(crate) fn source_text(&self, span: Span) -> Option<String> {
+		self.source.and_then(|source| source.get(span.start..span.end)).map(str::to_owned)
 	}
 
 	#[inline]
@@ -335,8 +353,10 @@ impl<'a> Parser<'a> {
 			let span = self.bump().span;
 			Ok((s, span))
 		} else if let TokenKind::Keyword(kw) = &tok.kind {
-			// MySQL allows many keywords as unquoted identifiers (e.g. status, value, etc.)
-			let s = kw.as_str().to_string();
+			// MySQL allows many keywords as unquoted identifiers (e.g. status, value, etc.), and
+			// the identifier keeps the spelling it was written with, as any other does.
+			let spelled = self.source_text(tok.span);
+			let s = spelled.unwrap_or_else(|| kw.as_str().to_string());
 			let span = self.bump().span;
 			Ok((s, span))
 		} else {
@@ -348,6 +368,18 @@ impl<'a> Parser<'a> {
 				},
 			))
 		}
+	}
+
+	/// Parse an identifier or string literal (used by MySQL `CHARACTER SET`, `CHARSET`, and
+	/// `COLLATE`, which accept both bare identifiers and quoted strings such as `COLLATE
+	/// "utf8mb4_general_ci"`).
+	pub fn parse_ident_or_string(&mut self) -> ParseResult<(String, Span)> {
+		if let TokenKind::StringLiteral(s) = &self.peek().kind {
+			let s = s.clone();
+			let span = self.bump().span;
+			return Ok((s, span));
+		}
+		self.parse_ident()
 	}
 
 	pub fn parse_qualified_name(&mut self) -> ParseResult<QualifiedName> {

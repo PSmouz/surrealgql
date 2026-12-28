@@ -562,9 +562,11 @@ impl PhysOp {
 						..
 					} => SmallVec::new(),
 				};
-				// A count under a conditional permission holds the statement's ordinary plan
-				// last, which runs when the caller's reads are judged.
-				if attrs.select == crate::exec::vm::payload::CountSelect::Conditional {
+				// A count under a conditional permission or a runtime query parameter holds the
+				// statement's ordinary plan last as its fallback.
+				if attrs.select == crate::exec::vm::payload::CountSelect::Conditional
+					|| attrs.shape.has_param()
+				{
 					kinds.push(RegionKind::Subquery);
 				}
 				kinds
@@ -590,6 +592,9 @@ impl PhysOp {
 				kinds
 			}
 			PhysOp::Layer(attrs) => {
+				if attrs.key_positions.is_some() {
+					return SmallVec::new();
+				}
 				let count = field_regions(&attrs.fields);
 				let mut kinds: RegionKinds =
 					std::iter::repeat_n(RegionKind::Clause(ClauseRole::Projection), count)
@@ -766,8 +771,12 @@ impl PhysOp {
 				if *first {
 					kinds.push(body);
 				}
-				if let Some(StepAttrs::Lookup(lookup)) = step.as_deref() {
-					lookup_clause_kinds(lookup, &mut kinds);
+				match step.as_deref() {
+					Some(StepAttrs::Lookup(lookup)) => lookup_clause_kinds(lookup, &mut kinds),
+					Some(StepAttrs::Recurse(recurse)) => {
+						kinds.extend(std::iter::repeat_n(RegionKind::Loop, recurse.hop_regions()));
+					}
+					_ => {}
 				}
 				kinds
 			}

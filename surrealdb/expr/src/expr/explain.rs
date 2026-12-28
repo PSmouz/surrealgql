@@ -1,6 +1,7 @@
 use surrealdb_types::{SqlFormat, ToSql};
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Explain(pub bool);
 
 impl ToSql for Explain {

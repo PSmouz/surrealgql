@@ -11,7 +11,8 @@
 //!   parameters are not bound), calls no user-defined, scripted, module, silo or model function,
 //!   and holds no closure, recursion, `THROW`, `BREAK`, `CONTINUE`, `MATCHES` or `KNN`;
 //! - the declared kind of each argument, which the call site is checked against, comes with the
-//!   definition.
+//!   definition;
+//! - the definition is `SECURITY INVOKER`, so the body runs in the caller's permission frame.
 //!
 //! What a call site must satisfy beyond that (argument purity and kinds, the caller's authority,
 //! the catalog the statement may meet) is decided by the binder's host and the inlining pass.
@@ -52,6 +53,11 @@ pub(crate) fn inlinable_body<'d>(
 		.chain(definition.returns.as_ref())
 		.any(Kind::has_named_type)
 	{
+		return None;
+	}
+	// SECURITY: a `SECURITY DEFINER` body runs with permissions suppressed, which a body standing
+	// in the caller's frame would not be.
+	if definition.security == crate::catalog::FunctionSecurity::Definer {
 		return None;
 	}
 	let expr = return_expr(definition.logical_body().ok()?)?;
@@ -224,6 +230,7 @@ mod tests {
 			auth_limit: crate::catalog::auth::AuthLimit::default(),
 			graphql_alias: None,
 			graphql_deprecated: None,
+			security: stmt.security.into(),
 		}
 	}
 
@@ -271,5 +278,15 @@ mod tests {
 		}
 		// The same body under a free argument name still stands in the caller.
 		assert!(inlinable("DEFINE FUNCTION fn::id($row: any) { RETURN $row }"));
+	}
+
+	#[test]
+	fn a_definer_body_may_not_stand_in_the_caller() {
+		assert!(!inlinable(
+			"DEFINE FUNCTION fn::double($x: int) { RETURN $x * 2 } SECURITY DEFINER"
+		));
+		assert!(inlinable(
+			"DEFINE FUNCTION fn::double($x: int) { RETURN $x * 2 } SECURITY INVOKER"
+		));
 	}
 }

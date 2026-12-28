@@ -46,10 +46,12 @@ impl Filter {
 				})
 			}
 			SqlFilter::EdgeNgram(min, max) => {
-				Filter::EdgeNgram((*min).max(1), (*max).min(MAX_NGRAM_SIZE))
+				Filter::EdgeNgram((*min).clamp(1, MAX_NGRAM_SIZE), (*max).clamp(1, MAX_NGRAM_SIZE))
 			}
 			SqlFilter::Lowercase => Filter::Lowercase,
-			SqlFilter::Ngram(min, max) => Filter::Ngram((*min).max(1), (*max).min(MAX_NGRAM_SIZE)),
+			SqlFilter::Ngram(min, max) => {
+				Filter::Ngram((*min).clamp(1, MAX_NGRAM_SIZE), (*max).clamp(1, MAX_NGRAM_SIZE))
+			}
 			#[cfg(feature = "fulltext")]
 			SqlFilter::Snowball(l) => {
 				let a = match l {
@@ -78,6 +80,39 @@ impl Filter {
 			SqlFilter::Mapper(path) => Filter::Mapper(ixs.mappers().get(path)?),
 		};
 		Ok(f)
+	}
+
+	pub(super) fn validate(fs: &Option<Vec<SqlFilter>>) -> Result<()> {
+		let Some(fs) = fs else {
+			return Ok(());
+		};
+		for f in fs {
+			let (name, min, max) = match f {
+				SqlFilter::EdgeNgram(min, max) => ("EDGENGRAM", *min, *max),
+				SqlFilter::Ngram(min, max) => ("NGRAM", *min, *max),
+				SqlFilter::Ascii
+				| SqlFilter::Lowercase
+				| SqlFilter::Snowball(_)
+				| SqlFilter::Uppercase
+				| SqlFilter::Mapper(_) => continue,
+			};
+			if min == 0 {
+				anyhow::bail!(crate::Error::AnalyzerError(format!(
+					"Invalid {name}({min},{max}) filter: minimum gram length must be at least 1"
+				)));
+			}
+			if min > max {
+				anyhow::bail!(crate::Error::AnalyzerError(format!(
+					"Invalid {name}({min},{max}) filter: minimum gram length ({min}) cannot exceed maximum gram length ({max})"
+				)));
+			}
+			if min > MAX_NGRAM_SIZE {
+				anyhow::bail!(crate::Error::AnalyzerError(format!(
+					"Invalid {name}({min},{max}) filter: minimum gram length ({min}) cannot exceed the maximum supported gram length ({MAX_NGRAM_SIZE})"
+				)));
+			}
+		}
+		Ok(())
 	}
 
 	pub(super) fn try_from(
@@ -921,6 +956,100 @@ mod tests {
 			&expected_refs,
 		)
 		.await;
+	}
+
+	#[tokio::test]
+	async fn test_legacy_stored_ngram_min_above_max_size_clamped() {
+		let max_gram = "a".repeat(super::MAX_NGRAM_SIZE as usize);
+		let input = "a".repeat(70);
+		// A pre-existing catalog definition with `min > MAX_NGRAM_SIZE` and
+		// `min <= max` clamps both bounds to `MAX_NGRAM_SIZE` rather than
+		// producing an inverted `(70, 64)` range that drops every token.
+		test_analyzer(
+			"ANALYZER test TOKENIZERS blank FILTERS edgengram(70, 100);",
+			&input,
+			&[max_gram.as_str()],
+		)
+		.await;
+		let expected_ngram = vec![max_gram.as_str(); 70 - super::MAX_NGRAM_SIZE as usize + 1];
+		test_analyzer(
+			"ANALYZER test TOKENIZERS blank FILTERS ngram(70, 100);",
+			&input,
+			&expected_ngram,
+		)
+		.await;
+		// Query-stage ngram with clamped `(64, 64)` must also emit 64-char windows rather than
+		// ignoring the query term.
+		let super::FilterResult::Terms(windows) = super::Filter::Ngram(
+			70_u16.clamp(1, super::MAX_NGRAM_SIZE),
+			100_u16.clamp(1, super::MAX_NGRAM_SIZE),
+		)
+		.apply_filter(&input, super::FilteringStage::Querying) else {
+			panic!("expected query_ngram windows");
+		};
+		assert_eq!(windows.len(), 70 - super::MAX_NGRAM_SIZE as usize + 1);
+	}
+
+	#[test]
+	fn test_ngram_filter_validation() {
+		use crate::ft::analyzer::Analyzer;
+		use crate::ft::analyzer::tests::analyzer_definition;
+
+		for valid in [
+			"ANALYZER test TOKENIZERS blank FILTERS ngram(1, 1);",
+			"ANALYZER test TOKENIZERS blank FILTERS ngram(64, 64);",
+			"ANALYZER test TOKENIZERS blank FILTERS ngram(1, 128);",
+			"ANALYZER test TOKENIZERS blank FILTERS ngram(64, 100);",
+			"ANALYZER test TOKENIZERS blank FILTERS edgengram(1, 1);",
+			"ANALYZER test TOKENIZERS blank FILTERS edgengram(64, 64);",
+			"ANALYZER test TOKENIZERS blank FILTERS edgengram(2, 100);",
+			"ANALYZER test TOKENIZERS blank FILTERS edgengram(64, 100);",
+		] {
+			Analyzer::validate_filters(&analyzer_definition(valid)).expect(valid);
+		}
+
+		for (invalid, expected_substr) in [
+			(
+				"ANALYZER test TOKENIZERS blank FILTERS ngram(0, 3);",
+				"Invalid NGRAM(0,3) filter: minimum gram length must be at least 1",
+			),
+			(
+				"ANALYZER test TOKENIZERS blank FILTERS edgengram(0, 0);",
+				"Invalid EDGENGRAM(0,0) filter: minimum gram length must be at least 1",
+			),
+			(
+				"ANALYZER test TOKENIZERS blank FILTERS ngram(5, 3);",
+				"Invalid NGRAM(5,3) filter: minimum gram length (5) cannot exceed maximum gram length (3)",
+			),
+			(
+				"ANALYZER test TOKENIZERS blank FILTERS edgengram(100, 70);",
+				"Invalid EDGENGRAM(100,70) filter: minimum gram length (100) cannot exceed maximum gram length (70)",
+			),
+			(
+				"ANALYZER test TOKENIZERS blank FILTERS ngram(65, 65);",
+				"Invalid NGRAM(65,65) filter: minimum gram length (65) cannot exceed the maximum supported gram length (64)",
+			),
+			(
+				"ANALYZER test TOKENIZERS blank FILTERS ngram(70, 100);",
+				"Invalid NGRAM(70,100) filter: minimum gram length (70) cannot exceed the maximum supported gram length (64)",
+			),
+			(
+				"ANALYZER test TOKENIZERS blank FILTERS edgengram(65, 65);",
+				"Invalid EDGENGRAM(65,65) filter: minimum gram length (65) cannot exceed the maximum supported gram length (64)",
+			),
+			(
+				"ANALYZER test TOKENIZERS blank FILTERS edgengram(70, 100);",
+				"Invalid EDGENGRAM(70,100) filter: minimum gram length (70) cannot exceed the maximum supported gram length (64)",
+			),
+		] {
+			let err = Analyzer::validate_filters(&analyzer_definition(invalid))
+				.expect_err(invalid)
+				.to_string();
+			assert!(
+				err.contains(expected_substr),
+				"{invalid}: `{err}` did not contain `{expected_substr}`"
+			);
+		}
 	}
 
 	#[tokio::test]

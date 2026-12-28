@@ -1,6 +1,5 @@
-//! MySQL query translation and execution helper.
+//! MySQL query inspection and system-variable helpers.
 
-use anyhow::{Result, bail};
 use surrealdb_mysql::ast::expr::Expr;
 use surrealdb_mysql::ast::literal::Literal;
 use surrealdb_mysql::ast::stmt::{LimitClause, SelectItem, SelectStmt, Statement, VariableTarget};
@@ -13,15 +12,8 @@ use surrealdb_types::{Number, Value};
 
 use crate::constants::{MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING};
 use crate::msg::{ColumnDefinition41, ErrPacket};
+use crate::sql_text::statement_head;
 use crate::typing::ResultShape;
-
-/// Translate a MySQL query string into SurrealQL.
-pub fn translate_query(sql: &str) -> Result<String> {
-	match surrealdb_mysql::translate_sql(sql) {
-		Ok(surql) => Ok(surql),
-		Err(e) => bail!("Failed to translate MySQL query: {e}"),
-	}
-}
 
 /// The error MySQL answers when `sql` names a system variable it refuses, or `None` when every
 /// variable the statement names is one MySQL accepts.
@@ -42,7 +34,7 @@ pub(crate) fn system_variable_refusal(sql: &str) -> Option<ErrPacket> {
 		return None;
 	}
 	let refusal = |error: SystemVariableError| {
-		ErrPacket::general(error.mysql_error_code(), b"HY000", error.to_string())
+		ErrPacket::general(error.mysql_error_code(), &error.sqlstate(), error.to_string())
 	};
 
 	let mut lexer = Lexer::new(sql);
@@ -78,9 +70,9 @@ pub(crate) fn system_variable_refusal(sql: &str) -> Option<ErrPacket> {
 	None
 }
 
-/// Whether the statement starts with the word `SET`.
+/// Whether the statement starts with the word `SET`, past the comments that precede it.
 fn starts_with_set(sql: &str) -> bool {
-	let bytes = sql.trim_start().as_bytes();
+	let bytes = statement_head(sql).as_bytes();
 	bytes.get(..3).is_some_and(|word| word.eq_ignore_ascii_case(b"set"))
 		&& bytes.get(3).is_none_or(|next| !(next.is_ascii_alphanumeric() || *next == b'_'))
 }
@@ -97,7 +89,9 @@ const MAX_COLUMNS: usize = 4096;
 /// the statement has no clause but a `LIMIT` of integer literals. `None` for any other statement,
 /// which the engine answers, and for one that names a variable MySQL does not have, which is
 /// refused before ([`system_variable_refusal`]). `schema` is the database the columns are
-/// reported under.
+/// reported under. `foreign_key_checks`, `sql_mode`, `autocommit` and `lock_wait_timeout` are the
+/// session's settings, which answer for the variables of those names unless they are read
+/// `GLOBAL`; a `lock_wait_timeout` of `None` is a session that has not set one.
 ///
 /// A driver reads the settings of its session with such a statement as soon as it connects: the
 /// `mysql` client sends `select @@version_comment limit 1` and Connector/J one `SELECT` of all
@@ -106,7 +100,14 @@ const MAX_COLUMNS: usize = 4096;
 /// selected: one column per variable, named by its alias or as written, typed and valued by the
 /// planner's table of system variables, and NULL for a variable MySQL has and the table does not
 /// model.
-pub(crate) fn system_variable_answer(sql: &str, schema: &str) -> Option<ResultShape> {
+pub(crate) fn system_variable_answer(
+	sql: &str,
+	schema: &str,
+	foreign_key_checks: bool,
+	sql_mode: &str,
+	autocommit: bool,
+	lock_wait_timeout: Option<i64>,
+) -> Option<ResultShape> {
 	let statements = surrealdb_mysql::parse_statements(sql).ok()?;
 	let [Statement::Select(select)] = statements.as_slice() else {
 		return None;
@@ -126,6 +127,7 @@ pub(crate) fn system_variable_answer(sql: &str, schema: &str) -> Option<ResultSh
 		limit,
 		lock: None,
 		set_op: None,
+		group: None,
 		span: _,
 	} = &**select
 	else {
@@ -150,8 +152,8 @@ pub(crate) fn system_variable_answer(sql: &str, schema: &str) -> Option<ResultSh
 		let SelectItem::Expr {
 			expr: Expr::SystemVar {
 				name,
+				is_global,
 				span,
-				..
 			},
 			alias,
 			..
@@ -165,21 +167,47 @@ pub(crate) fn system_variable_answer(sql: &str, schema: &str) -> Option<ResultSh
 		// `floor_char_boundary` is a character boundary at or below its argument, so the slice
 		// is a prefix of at most `MAX_COLUMN_NAME` bytes that splits no character.
 		let column_name = &column_name[..column_name.floor_char_boundary(MAX_COLUMN_NAME)];
-		let (column_type, text, value) = match mysql_system_variable(name) {
-			Some(SystemVariable::Int(value)) => {
-				(MYSQL_TYPE_LONGLONG, Some(value.to_string()), Value::Number(Number::Int(value)))
+		// Session-mutable variables reflect the connection's live setting when not qualified
+		// GLOBAL.
+		let (column_type, text, value) = if !is_global && name.eq_ignore_ascii_case("sql_mode") {
+			(MYSQL_TYPE_VAR_STRING, Some(sql_mode.to_owned()), Value::String(sql_mode.to_owned()))
+		} else {
+			let modelled = if !is_global && name.eq_ignore_ascii_case("foreign_key_checks") {
+				Some(SystemVariable::Flag(foreign_key_checks))
+			} else if !is_global && name.eq_ignore_ascii_case("autocommit") {
+				Some(SystemVariable::Flag(autocommit))
+			} else if !is_global
+				&& name.eq_ignore_ascii_case("innodb_lock_wait_timeout")
+				&& let Some(seconds) = lock_wait_timeout
+			{
+				Some(SystemVariable::Int(seconds))
+			} else {
+				mysql_system_variable(name)
+			};
+			match modelled {
+				Some(SystemVariable::Int(value)) => (
+					MYSQL_TYPE_LONGLONG,
+					Some(value.to_string()),
+					Value::Number(Number::Int(value)),
+				),
+				Some(SystemVariable::Flag(on)) => {
+					let value = i64::from(on);
+					(
+						MYSQL_TYPE_LONGLONG,
+						Some(value.to_string()),
+						Value::Number(Number::Int(value)),
+					)
+				}
+				Some(SystemVariable::Text(value)) => (
+					MYSQL_TYPE_VAR_STRING,
+					Some(value.to_string()),
+					Value::String(value.to_string()),
+				),
+				None if check_mysql_system_variable(name, false).is_ok() => {
+					(MYSQL_TYPE_VAR_STRING, None, Value::Null)
+				}
+				None => return None,
 			}
-			Some(SystemVariable::Flag(on)) => {
-				let value = i64::from(on);
-				(MYSQL_TYPE_LONGLONG, Some(value.to_string()), Value::Number(Number::Int(value)))
-			}
-			Some(SystemVariable::Text(value)) => {
-				(MYSQL_TYPE_VAR_STRING, Some(value.to_string()), Value::String(value.to_string()))
-			}
-			None if check_mysql_system_variable(name, false).is_ok() => {
-				(MYSQL_TYPE_VAR_STRING, None, Value::Null)
-			}
-			None => return None,
 		};
 		columns.push(ColumnDefinition41::new(schema, "", column_name, column_type));
 		row.push(text);
@@ -221,11 +249,7 @@ fn limit_keeps_the_row(limit: &LimitClause) -> Option<bool> {
 mod tests {
 	use super::*;
 
-	#[test]
-	fn test_translate_query() {
-		let res = translate_query("SELECT 1").unwrap();
-		assert_eq!(res, "RETURN [{ \"col_1\": 1 }];");
-	}
+	const DEFAULT_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
 
 	fn names(shape: &ResultShape) -> Vec<&str> {
 		shape.columns.iter().map(|column| column.name.as_str()).collect()
@@ -236,6 +260,10 @@ mod tests {
 		let shape = system_variable_answer(
 			"SELECT @@version, @@session.autocommit, @@GLOBAL.TIME_ZONE AS zone, @@`sql_mode`, @@max_connections",
 			"test",
+			true,
+			DEFAULT_SQL_MODE,
+			true,
+			None,
 		)
 		.expect("answered");
 		assert_eq!(
@@ -273,8 +301,8 @@ mod tests {
 			("SELECT @@version LIMIT 1 OFFSET 1", 0),
 			("SELECT @@version LIMIT 1, 1", 0),
 		] {
-			let shape =
-				system_variable_answer(sql, "test").unwrap_or_else(|| panic!("{sql} is answered"));
+			let shape = system_variable_answer(sql, "test", true, DEFAULT_SQL_MODE, true, None)
+				.unwrap_or_else(|| panic!("{sql} is answered"));
 			assert_eq!(shape.rows.len(), rows, "{sql}");
 			assert_eq!(shape.columns.len(), 1, "{sql}");
 		}
@@ -305,31 +333,83 @@ mod tests {
 			"SELECT @@",
 			"",
 		] {
-			assert!(system_variable_answer(sql, "test").is_none(), "{sql}");
+			assert!(
+				system_variable_answer(sql, "test", true, DEFAULT_SQL_MODE, true, None).is_none(),
+				"{sql}"
+			);
+		}
+	}
+
+	#[test]
+	fn foreign_key_checks_is_answered_from_the_session() {
+		let read = |sql: &str, on: bool| {
+			system_variable_answer(sql, "test", on, DEFAULT_SQL_MODE, true, None)
+				.unwrap_or_else(|| panic!("{sql} is answered"))
+				.rows
+				.remove(0)
+				.remove(0)
+		};
+		for (sql, on, answer) in [
+			("SELECT @@foreign_key_checks", true, "1"),
+			("SELECT @@foreign_key_checks", false, "0"),
+			("SELECT @@SESSION.Foreign_Key_Checks", false, "0"),
+			("SELECT @@local.foreign_key_checks", false, "0"),
+			("SELECT @@global.foreign_key_checks", false, "1"),
+		] {
+			assert_eq!(read(sql, on).as_deref(), Some(answer), "{sql} with the checks on = {on}");
 		}
 	}
 
 	#[test]
 	fn a_select_list_is_answered_up_to_a_bound() {
 		let list = |count: usize| vec!["@@version"; count].join(", ");
-		let shape = system_variable_answer(&format!("SELECT {};", list(MAX_COLUMNS)), "test")
-			.expect("answered");
+		let shape = system_variable_answer(
+			&format!("SELECT {};", list(MAX_COLUMNS)),
+			"test",
+			true,
+			DEFAULT_SQL_MODE,
+			true,
+			None,
+		)
+		.expect("answered");
 		assert_eq!(shape.columns.len(), MAX_COLUMNS);
 		assert_eq!(shape.rows[0].len(), MAX_COLUMNS);
 		assert!(
-			system_variable_answer(&format!("SELECT {}", list(MAX_COLUMNS + 1)), "test").is_none()
+			system_variable_answer(
+				&format!("SELECT {}", list(MAX_COLUMNS + 1)),
+				"test",
+				true,
+				DEFAULT_SQL_MODE,
+				true,
+				None,
+			)
+			.is_none()
 		);
 	}
 
 	#[test]
 	fn a_column_name_is_at_most_255_bytes() {
 		let name = "é".repeat(200);
-		let shape = system_variable_answer(&format!("SELECT @@version AS {name}"), "test")
-			.expect("answered");
+		let shape = system_variable_answer(
+			&format!("SELECT @@version AS {name}"),
+			"test",
+			true,
+			DEFAULT_SQL_MODE,
+			true,
+			None,
+		)
+		.expect("answered");
 		assert_eq!(shape.columns[0].name.len(), 254);
 		let name = "a".repeat(400);
-		let shape = system_variable_answer(&format!("SELECT @@version AS {name}"), "test")
-			.expect("answered");
+		let shape = system_variable_answer(
+			&format!("SELECT @@version AS {name}"),
+			"test",
+			true,
+			DEFAULT_SQL_MODE,
+			true,
+			None,
+		)
+		.expect("answered");
 		assert_eq!(shape.columns[0].name.len(), MAX_COLUMN_NAME);
 	}
 
@@ -341,9 +421,15 @@ mod tests {
 			for lead in 0..4 {
 				for count in 0..=(MAX_COLUMN_NAME + 8) / ch.len() + 1 {
 					let name = format!("{}{}", "a".repeat(lead), ch.repeat(count));
-					let shape =
-						system_variable_answer(&format!("SELECT @@version AS `{name}`"), "test")
-							.expect("answered");
+					let shape = system_variable_answer(
+						&format!("SELECT @@version AS `{name}`"),
+						"test",
+						true,
+						DEFAULT_SQL_MODE,
+						true,
+						None,
+					)
+					.expect("answered");
 					let cut = &shape.columns[0].name;
 					assert!(name.starts_with(cut.as_str()), "{name:?}");
 					assert!(cut.len() <= MAX_COLUMN_NAME, "{name:?}");
@@ -366,7 +452,10 @@ mod tests {
 			"SELECT @@tx_isolation",
 			"SELECT @@query_cache_size LIMIT 1",
 		] {
-			assert!(system_variable_answer(sql, "test").is_none(), "{sql}");
+			assert!(
+				system_variable_answer(sql, "test", true, DEFAULT_SQL_MODE, true, None).is_none(),
+				"{sql}"
+			);
 		}
 	}
 
@@ -486,6 +575,13 @@ mod tests {
 			"SET autocommit = @@nosuch",
 			"SET @a = @@nosuch",
 			"Set nosuch = 1;",
+			// A comment in front of the statement does not change what the statement is.
+			"/* c */ SET nosuch = 1",
+			"-- c\nSET nosuch = 1",
+			"# c\nSET nosuch = 1",
+			"/* x /*! y */ SET nosuch = 1",
+			"/*! SET nosuch = 1 */",
+			"/*!80000 SET nosuch = 1 */",
 		] {
 			assert_eq!(refused(sql), unknown("nosuch"), "{sql}");
 		}
@@ -509,6 +605,10 @@ mod tests {
 			"SET PASSWORD = 'x'",
 			// A word that starts with `set` is no SET statement.
 			"SETTINGS",
+			// What a comment holds is not the statement.
+			"/* SET nosuch = 1 */ SET autocommit = 1",
+			"-- SET nosuch = 1\nSET autocommit = 1",
+			"/*!99999 SET nosuch = 1 */ SET autocommit = 1",
 		] {
 			assert_eq!(refused(sql), None, "{sql}");
 		}

@@ -73,9 +73,13 @@ fn a_table_the_catalog_does_not_describe_is_written_as_listed() {
 }
 
 #[test]
-fn a_row_with_no_column_list_is_written_as_given() {
-	let lowered = pg("INSERT INTO t VALUES (1, 5)", &catalog());
-	assert!(!lowered.contains("NULL"), "the columns it leaves out are not known: {lowered}");
+fn a_row_with_no_column_list_is_written_to_the_columns_of_the_table() {
+	let lowered = pg(
+		"INSERT INTO t VALUES (1, 5)",
+		&catalog().with_positional_columns("t", &["id", "a", "b"]),
+	);
+	assert_eq!(lowered.matches("NULL").count(), 1, "b is left out: {lowered}");
+	assert!(lowered.contains("(id, a, b) VALUES (1, 5, NULL)"), "{lowered}");
 }
 
 #[test]
@@ -246,4 +250,29 @@ fn a_column_a_staged_statement_adds_to_an_existing_table_holds_null() {
 	stage(&mut staged, "ALTER TABLE t ADD COLUMN IF NOT EXISTS d TEXT");
 	stage(&mut staged, "ALTER TABLE t ADD COLUMN e INT DEFAULT 1");
 	assert_eq!(staged.null_columns(None, "t"), ["a", "b", "c"]);
+}
+
+#[test]
+fn a_select_that_reads_no_table_is_the_row_of_values_it_lists() {
+	let catalog = catalog();
+	for (select, values) in [
+		("INSERT INTO t (id, a) SELECT 1, 5", "INSERT INTO t (id, a) VALUES (1, 5)"),
+		("INSERT INTO t (id, a) SELECT 1 AS x, 'k' AS y", "INSERT INTO t (id, a) VALUES (1, 'k')"),
+		("REPLACE INTO t (id, a) SELECT 1, 5", "REPLACE INTO t (id, a) VALUES (1, 5)"),
+	] {
+		assert_eq!(my(select, &catalog), my(values, &catalog), "{select}");
+	}
+}
+
+#[test]
+fn a_select_that_folds_rows_is_not_the_row_of_values_it_lists() {
+	let stmts =
+		surrealdb_mysql::parse_statements("INSERT INTO t (id, a) SELECT 1, count(*)").unwrap();
+	let surrealdb_mysql::ast::stmt::Statement::Insert(insert) = &stmts[0] else {
+		panic!("expected an INSERT");
+	};
+	assert!(matches!(
+		lower_mysql_insert(insert, &catalog()),
+		Err(crate::error::PlanError::UnsupportedStatement(_))
+	));
 }

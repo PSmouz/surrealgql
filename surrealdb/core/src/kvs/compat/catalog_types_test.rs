@@ -223,7 +223,8 @@ use crate::val::{Datetime, TableName, Value};
 	auth_limit: AuthLimit::default(),
 	graphql_alias: None,
 	graphql_deprecated: None,
-}, 44)]
+	security: FunctionSecurity::Invoker,
+}, 46)]
 #[case::index(StoredIndexDefinition {
 	index_id: IndexId(123),
 	name: "test".into(),
@@ -234,7 +235,9 @@ use crate::val::{Datetime, TableName, Value};
 	prepare_remove: false,
 	format_version: 1,
 	nulls_not_distinct: false,
-}, 36)]
+	where_cond: None,
+	key_exprs: None,
+}, 38)]
 #[case::model(StoredMlModelDefinition {
 	name: "model".into(),
 	hash: "hash".into(),
@@ -252,8 +255,9 @@ use crate::val::{Datetime, TableName, Value};
 	name: "sequence".into(),
 	batch: 123,
 	start: 123,
+	increment: 1,
 	timeout: Some(Duration::from_secs(123).into()),
-}, 15)]
+}, 16)]
 #[case::version(MajorVersion::from(1), 2)]
 #[case::user(UserDefinition {
 	name: "tobie".into(),

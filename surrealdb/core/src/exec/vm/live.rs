@@ -250,10 +250,15 @@ pub(crate) async fn registered(
 			Ok(())
 		}
 		Err(refused) if refused.kind == NotCoveredKind::Internal => Err(internal(refused)),
-		Err(refused) => Err(anyhow::Error::new(crate::exec::Error::Thrown(format!(
-			"LIVE query cannot be served: its clauses do not compile: {}",
-			refused.reason
-		)))),
+		Err(refused) => {
+			if let Some(refusal) = refused.refusal {
+				return Err(anyhow::Error::new(refusal.error()));
+			}
+			Err(anyhow::Error::new(crate::exec::Error::Thrown(format!(
+				"LIVE query cannot be served: its clauses do not compile: {}",
+				refused.reason
+			))))
+		}
 	}
 }
 

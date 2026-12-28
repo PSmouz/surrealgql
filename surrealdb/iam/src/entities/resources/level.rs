@@ -30,7 +30,7 @@ impl Level {
 	/// For example Level::Namespace is a sublevel of Level::Root, and
 	/// Level::Database("foo", "bar") is a sublevel of Level::Namespace("foo").
 	/// Every level is also a sublevel of itself.
-	pub(crate) fn sublevel_of(&self, other: &Self) -> bool {
+	pub fn sublevel_of(&self, other: &Self) -> bool {
 		match self {
 			Level::No => true,
 			Level::Root => matches!(other, Level::Root),

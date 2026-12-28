@@ -8,6 +8,8 @@
 
 use std::cmp::Reverse;
 
+use smallvec::SmallVec;
+
 use super::facts::FactCache;
 use super::ir::{Ir, Walk, WalkOrder};
 use super::rewriter::Rewriter;
@@ -39,6 +41,8 @@ pub(crate) trait Pattern<D: Dialect>: Send + Sync {
 /// The patterns of one dialect, indexed by the tag they root at.
 pub(crate) struct PatternSet<D: Dialect> {
 	by_root: Vec<(D::Tag, Box<dyn Pattern<D>>)>,
+	/// Indices into `by_root`, highest benefit first and ties in the order they were added.
+	ordered: Vec<usize>,
 }
 
 impl<D: Dialect> PatternSet<D> {
@@ -46,25 +50,21 @@ impl<D: Dialect> PatternSet<D> {
 	pub(crate) fn new() -> Self {
 		Self {
 			by_root: Vec::new(),
+			ordered: Vec::new(),
 		}
 	}
 
 	/// Adds `pattern`, indexed by its root.
 	pub(crate) fn add(&mut self, pattern: Box<dyn Pattern<D>>) {
+		let index = self.by_root.len();
 		self.by_root.push((pattern.root(), pattern));
+		self.ordered.push(index);
+		self.ordered.sort_by_key(|&at| Reverse(self.by_root[at].1.benefit()));
 	}
 
 	/// The patterns rooted at `tag`, in the order they were added.
 	pub(crate) fn rooted_at(&self, tag: D::Tag) -> impl Iterator<Item = &dyn Pattern<D>> {
 		self.by_root.iter().filter(move |(root, _)| *root == tag).map(|(_, pattern)| &**pattern)
-	}
-
-	/// The patterns with their roots, highest benefit first and ties in the order they were added.
-	fn by_benefit(&self) -> Vec<(D::Tag, &dyn Pattern<D>)> {
-		let mut ordered: Vec<_> =
-			self.by_root.iter().map(|(root, pattern)| (*root, &**pattern)).collect();
-		ordered.sort_by_key(|(_, pattern)| Reverse(pattern.benefit()));
-		ordered
 	}
 
 	/// How many patterns the set holds.
@@ -159,7 +159,7 @@ pub(crate) async fn apply_greedy<D: Dialect>(
 			report.stopped_by = Some(Limit::Rewrites);
 			return Ok(report);
 		}
-		let pending: Vec<FoldRequest> = facts.pending_folds().collect();
+		let pending: SmallVec<[FoldRequest; 4]> = facts.pending_folds().collect();
 		if pass.rewrites == 0 && pending.is_empty() {
 			return Ok(report);
 		}
@@ -167,7 +167,7 @@ pub(crate) async fn apply_greedy<D: Dialect>(
 			report.stopped_by = Some(Limit::Passes);
 			return Ok(report);
 		}
-		await_folds(ir, facts, folder, &structural_cx(registry, ir), pending).await;
+		await_folds(ir, facts, folder, &structural_cx(registry, ir), &pending).await;
 	}
 }
 
@@ -190,12 +190,17 @@ fn run_pass<D: Dialect>(
 	registry: &FunctionRegistry,
 	budget: u32,
 ) -> Result<PassOutcome, IrError> {
+	if set.is_empty() {
+		return Ok(PassOutcome {
+			rewrites: 0,
+			limit_reached: false,
+		});
+	}
 	let mut ids = super::OpList::with_capacity(ir.ops.len());
 	ir.walk_outside_stored(ir.top(), WalkOrder::PreOrder, &mut |op| {
 		ids.push(op);
 		Walk::Continue
 	});
-	let ordered = set.by_benefit();
 	let mut rw = Rewriter::new(ir, facts).with_registry(registry);
 	let mut outcome = PassOutcome {
 		rewrites: 0,
@@ -205,7 +210,11 @@ fn run_pass<D: Dialect>(
 		let Some(tag) = rw.ir().op(id).and_then(|data| D::tag_of(&data.kind)) else {
 			continue;
 		};
-		for (_, pattern) in ordered.iter().filter(|(root, _)| *root == tag) {
+		for &at in &set.ordered {
+			let (root, ref pattern) = set.by_root[at];
+			if root != tag {
+				continue;
+			}
 			if outcome.rewrites >= budget {
 				outcome.limit_reached = true;
 				break 'ops;
@@ -267,12 +276,12 @@ pub(super) async fn await_folds(
 	facts: &mut FactCache,
 	folder: &dyn PlanTimeFolder,
 	cx: &EffectCx<'_>,
-	pending: Vec<FoldRequest>,
+	pending: &[FoldRequest],
 ) {
 	if pending.is_empty() {
 		return;
 	}
-	let outcomes = folder.fold_all(ir, cx, &pending).await;
+	let outcomes = folder.fold_all(ir, cx, pending).await;
 	for (req, outcome) in pending.iter().zip(outcomes) {
 		facts.store_fold(req.value, outcome);
 	}

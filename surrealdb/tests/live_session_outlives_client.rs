@@ -34,3 +34,28 @@ async fn typed_query_stream_outlives_its_response_and_client() {
 	let next = timeout(Duration::from_secs(5), live.next()).await.expect("a notification arrives");
 	assert!(next.is_some(), "the typed stream delivers the change");
 }
+
+#[tokio::test]
+async fn raw_kill_statement_ends_the_stream() {
+	use surrealdb::types::Value;
+	let db = Surreal::new::<Mem>(()).await.unwrap();
+	db.use_ns("main").use_db("main").await.unwrap();
+	db.query("DEFINE TABLE t;").await.unwrap();
+	let mut live = db.clone().select(Resource::from("t")).live().await.unwrap();
+
+	db.query("CREATE t:1").await.unwrap();
+	let first = timeout(Duration::from_secs(5), live.next()).await.unwrap().unwrap().unwrap();
+	let id = first.query_id;
+
+	let mut res = db.query("KILL $id").bind(("id", id)).await.unwrap();
+	assert!(res.take_errors().is_empty());
+	let lives: Value = db.query("INFO FOR TABLE t").await.unwrap().take("lives").unwrap();
+	assert_eq!(lives, Value::Object(Default::default()));
+
+	db.query("CREATE t:2").await.unwrap();
+	match timeout(Duration::from_secs(5), live.next()).await {
+		Ok(None) => {}
+		Ok(Some(n)) => panic!("delivered after KILL: {n:?}"),
+		Err(_) => panic!("stream still open 5 s after KILL"),
+	}
+}

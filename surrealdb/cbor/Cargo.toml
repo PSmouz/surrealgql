@@ -1,0 +1,20 @@
+[package]
+name = "surrealdb-cbor"
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish = true
+version.workspace = true
+description = "CBOR encoding and decoding primitives for SurrealDB's wire formats (internal API)."
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/surrealdb-cbor/"
+
+[dependencies]
+half.workspace = true
+
+[lints]
+workspace = true

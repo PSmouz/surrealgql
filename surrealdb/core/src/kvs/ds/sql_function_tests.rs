@@ -22,12 +22,6 @@ use crate::kvs::{Datastore, QueryRequest, QuerySource};
 /// case.
 const BROKEN: &[(Dialect, &str)] = &[
 	// pgsql
-	(Dialect::Pgsql, r#"SELECT generate_series(1, 10, 4) AS v"#),
-	(Dialect::Pgsql, r#"SELECT generate_series(3, 1, -1) AS v"#),
-	// The `LIKE` operator is not lowered in the values of a write.
-	(Dialect::Pgsql, r#"version() LIKE 'PostgreSQL%' (inserted)"#),
-	// mysql
-	(Dialect::Mysql, r#"version() LIKE '8.%' (inserted)"#),
 	(Dialect::Pgsql, r#"SELECT pg_try_advisory_lock(1) AS v"#),
 	(Dialect::Pgsql, r#"SELECT pg_advisory_lock(1) AS v"#),
 	(Dialect::Pgsql, r#"SELECT pg_advisory_unlock(1) AS v"#),
@@ -81,7 +75,9 @@ async fn datastore() -> Arc<Datastore> {
 		.await
 		.expect("the datastore opens");
 	let setup = "DEFINE NAMESPACE test; DEFINE DATABASE test;
-		DEFINE TABLE t SCHEMALESS; DEFINE TABLE fx SCHEMALESS; DEFINE TABLE wx SCHEMALESS;";
+		DEFINE TABLE t SCHEMALESS COMMENT 'the table t';
+		DEFINE TABLE fx SCHEMALESS; DEFINE TABLE wx SCHEMALESS;
+		DEFINE SEQUENCE nv_case BATCH 1 START 5;";
 	for result in ds.execute(setup, &session(), None).await.expect("the setup runs") {
 		result.result.expect("a setup statement");
 	}

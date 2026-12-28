@@ -132,7 +132,9 @@ pub(super) async fn call(
 	let running = exec
 		.entering_statement(ctx.value_in_scope(), true)
 		.with_params(args.into_iter().enumerate().map(|(at, v)| (arg_name(at), v)));
-	match crate::exec::trampoline::nest(super::host::gather_program(unit, running)).await {
+	let ran = crate::exec::trampoline::nest(super::host::gather_program(unit, running)).await;
+	exec.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+	match ran {
 		Ok(value) | Err(ControlFlow::Return(value)) => Ok(value),
 		Err(ControlFlow::Break | ControlFlow::Continue) => {
 			Err(ExecError::InvalidControlFlow.into())

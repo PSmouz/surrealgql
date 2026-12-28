@@ -313,6 +313,8 @@ impl BindingBackend for LogicalBackend {
 	}
 
 	async fn path_expand(&self, input: Node, spec: PathSpec) -> Result<Node, Planning> {
+		let cost = spec.cost.is_some();
+		let clauses = spec.cost.into_iter().map(|c| (ClauseRole::Projection, c)).collect();
 		step(
 			vec![input],
 			BindStepShape::Path(Box::new(BindPathShape {
@@ -327,9 +329,10 @@ impl BindingBackend for LogicalBackend {
 				path_binding: spec.path_binding,
 				mode: spec.mode,
 				selector: spec.selector,
+				cost,
 				reversed: spec.reversed,
 			})),
-			Vec::new(),
+			clauses,
 			Vec::new(),
 		)
 	}

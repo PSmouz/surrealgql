@@ -552,6 +552,7 @@ async fn a_statement_planned_alone_names_its_position() {
 		},
 		serves_late: false,
 		late_bound: false,
+		import: false,
 	};
 	match plan(SCHEMA, &input).await {
 		Err(IrError::Rejected(refusal)) => {
@@ -581,6 +582,7 @@ async fn a_guard_plans_as_a_value_over_its_row() {
 		unit: UnitKind::Guard,
 		serves_late: false,
 		late_bound: false,
+		import: false,
 	};
 	let planned = plan(SCHEMA, &input).await.expect("the guard plans");
 	assert_eq!(planned.ir.phase(), Phase::Physical);
@@ -2261,4 +2263,207 @@ async fn a_window_binds_over_a_sort_of_its_keys() {
 		Walk::Continue
 	});
 	assert_eq!(sorts, vec![None], "the limit above the window bounds no sort: {text}");
+}
+
+/// End-to-end planning and execution coverage for keyed-table queries across full point lookups
+/// (parameterised and literal, forward and reversed conjunct order, `id[i]` spelling, hits and
+/// misses), partial prefix scans, inclusive/exclusive range bounds (including sub-second datetimes
+/// relying on the residual `Filter`), derived component projections, whole-row/disjunction edge
+/// cases, and `EXPLAIN` surface-text preservation.
+#[tokio::test]
+async fn keyed_table_point_prefix_range_and_projection_queries() {
+	use chrono::{TimeZone, Utc};
+	use surrealdb_types::{Datetime, ToSql, Variables};
+
+	const SETUP: &str = "
+		DEFINE TABLE reading SCHEMAFULL;
+		DEFINE FIELD id ON reading TYPE [city: string, time: datetime];
+		DEFINE FIELD temp ON reading TYPE int;
+		DEFINE FIELD label ON reading TYPE string COMPUTED string::concat(city, '-', temp);
+
+		CREATE reading:['London', d'2024-01-01T00:00:00Z'] SET temp = 4 RETURN NONE;
+		CREATE reading:['London', d'2024-01-01T00:00:00.500Z'] SET temp = 45 RETURN NONE;
+		CREATE reading:['London', d'2024-01-02T00:00:00Z'] SET temp = 5 RETURN NONE;
+		CREATE reading:['Paris', d'2024-01-01T00:00:00Z'] SET temp = 6 RETURN NONE;
+		CREATE reading:['Paris', d'2024-01-02T00:00:00Z'] SET temp = 7 RETURN NONE;
+	";
+
+	let db = TestDb::new(SETUP).await;
+	let owner = TestDb::owner();
+	let exec_sql = |sql: &'static str, vars: Option<Variables>| {
+		let ds = Arc::clone(db.datastore());
+		let ses = owner.clone();
+		async move {
+			let mut res = ds.execute(sql, &ses, vars).await.expect("executes");
+			res.remove(0).result.expect("statement succeeds").to_sql()
+		}
+	};
+	let phys_sql = |sql: &'static str| {
+		let db_ref = &db;
+		async move {
+			let parsed = crate::syn::parse(sql).expect("parses").expressions;
+			let statements = RequestStatement::of(&parsed);
+			let planned = plan_on(db_ref, &RequestInput::request(&statements, request_scope()))
+				.await
+				.expect("plans");
+			print(&planned.ir, planned.ir.top(), PrintOpts::default())
+		}
+	};
+
+	let dt_jan1 = Datetime::from(Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap());
+	let dt_jan1_half =
+		Datetime::from(Utc.timestamp_millis_opt(1_704_067_200_500).single().unwrap());
+	let dt_jan2 = Datetime::from(Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).single().unwrap());
+	let dt_jan9 = Datetime::from(Utc.with_ymd_and_hms(2024, 1, 9, 0, 0, 0).single().unwrap());
+
+	// 1. Full point lookup (`SELECT *`, forward & reversed conjuncts, `id[i]`, sub-second hit,
+	//    miss).
+	for sql in [
+		"SELECT * FROM reading WHERE city = 'London' AND time = d'2024-01-02T00:00:00Z'",
+		"SELECT * FROM reading WHERE time = d'2024-01-02T00:00:00Z' AND city = 'London'",
+		"SELECT * FROM reading WHERE id[0] = 'London' AND id[1] = d'2024-01-02T00:00:00Z'",
+	] {
+		let phys = phys_sql(sql).await;
+		assert!(phys.contains("phys.key_range_scan"), "{sql}\n{phys}");
+	}
+
+	let mut vars = Variables::new();
+	vars.insert("c", "London");
+	vars.insert("t", surrealdb_types::Value::Datetime(dt_jan2));
+	let expected_jan2 = "[{ city: 'London', id: reading:['London', d'2024-01-02T00:00:00Z'], label: 'London-5', temp: 5, time: d'2024-01-02T00:00:00Z' }]";
+	assert_eq!(
+		exec_sql("SELECT * FROM reading WHERE city = $c AND time = $t", Some(vars.clone())).await,
+		expected_jan2
+	);
+	assert_eq!(
+		exec_sql("SELECT * FROM reading WHERE time = $t AND city = $c", Some(vars.clone())).await,
+		expected_jan2
+	);
+	assert_eq!(
+		exec_sql("SELECT * FROM reading WHERE id[0] = $c AND id[1] = $t", Some(vars.clone())).await,
+		expected_jan2
+	);
+
+	// Sub-second point lookup hit and miss.
+	let mut vars_half = Variables::new();
+	vars_half.insert("c", "London");
+	vars_half.insert("t", surrealdb_types::Value::Datetime(dt_jan1_half));
+	assert_eq!(
+		exec_sql("SELECT temp FROM reading WHERE city = $c AND time = $t", Some(vars_half)).await,
+		"[{ temp: 45 }]"
+	);
+	let mut vars_miss = Variables::new();
+	vars_miss.insert("c", "London");
+	vars_miss.insert("t", surrealdb_types::Value::Datetime(dt_jan9));
+	assert_eq!(
+		exec_sql("SELECT * FROM reading WHERE city = $c AND time = $t", Some(vars_miss)).await,
+		"[]"
+	);
+
+	// 2. Partial prefix lookup (`WHERE city = $c`).
+	let phys = phys_sql("SELECT time, temp FROM reading WHERE city = 'London' ORDER BY time").await;
+	assert!(phys.contains("phys.key_range_scan"), "{phys}");
+	let mut vars_prefix = Variables::new();
+	vars_prefix.insert("c", "Paris");
+	assert_eq!(
+		exec_sql("SELECT time, temp FROM reading WHERE city = $c ORDER BY time", Some(vars_prefix))
+			.await,
+		"[{ temp: 6, time: d'2024-01-01T00:00:00Z' }, { temp: 7, time: d'2024-01-02T00:00:00Z' }]"
+	);
+
+	// 3. Range bounds (including sub-second boundary precision via residual `Filter`).
+	let phys = phys_sql(
+		"SELECT temp FROM reading WHERE city = 'London' AND time > d'2024-01-01T00:00:00Z' AND time <= d'2024-01-02T00:00:00Z'",
+	)
+	.await;
+	assert!(phys.contains("phys.key_range_scan"), "{phys}");
+	assert!(
+		!phys.contains("phys.layer"),
+		"unprojected components must emit zero phys.layer:\n{phys}"
+	);
+
+	let mut vars_range = Variables::new();
+	vars_range.insert("c", "London");
+	vars_range.insert("t1", surrealdb_types::Value::Datetime(dt_jan1));
+	vars_range.insert("t2", surrealdb_types::Value::Datetime(dt_jan2));
+	assert_eq!(
+		exec_sql(
+			"SELECT temp FROM reading WHERE city = $c AND time > $t1 AND time <= $t2 ORDER BY time",
+			Some(vars_range.clone())
+		)
+		.await,
+		"[{ temp: 45 }, { temp: 5 }]"
+	);
+	assert_eq!(
+		exec_sql(
+			"SELECT temp FROM reading WHERE city = $c AND time >= $t1 AND time < $t2 ORDER BY time DESC LIMIT 1",
+			Some(vars_range)
+		)
+		.await,
+		"[{ temp: 45 }]"
+	);
+
+	// 4. Derived component projections, whole-row/disjunction edge cases, and `EXPLAIN`.
+	let phys_unprojected = phys_sql(
+		"SELECT temp FROM reading WHERE city = 'London' AND time = d'2024-01-02T00:00:00Z'",
+	)
+	.await;
+	assert!(phys_unprojected.contains("phys.key_range_scan"), "{phys_unprojected}");
+	assert!(!phys_unprojected.contains("phys.layer"), "{phys_unprojected}");
+
+	assert_eq!(
+		exec_sql("SELECT city, temp FROM reading WHERE city = $c AND time = $t", Some(vars)).await,
+		"[{ city: 'London', temp: 5 }]"
+	);
+	assert_eq!(
+		exec_sql("SELECT VALUE label FROM reading WHERE city = 'London' ORDER BY label", None)
+			.await,
+		"['London-4', 'London-45', 'London-5']"
+	);
+	assert_eq!(
+		exec_sql("SELECT city, count() AS n FROM reading GROUP BY city ORDER BY city", None).await,
+		"[{ city: 'London', n: 3 }, { city: 'Paris', n: 2 }]"
+	);
+	assert_eq!(
+		exec_sql("SELECT temp FROM reading WHERE $this.city = 'Paris' ORDER BY temp", None).await,
+		"[{ temp: 6 }, { temp: 7 }]"
+	);
+	assert_eq!(
+		exec_sql(
+			"SELECT temp FROM reading WHERE city = 'London' OR label = 'Paris-6' ORDER BY temp",
+			None
+		)
+		.await,
+		"[{ temp: 4 }, { temp: 5 }, { temp: 6 }, { temp: 45 }]"
+	);
+
+	let explain_elided =
+		exec_sql("EXPLAIN SELECT temp FROM reading WHERE city = 'London'", None).await;
+	assert!(!explain_elided.contains("ProjectLayer"), "{explain_elided}");
+	assert!(!explain_elided.contains("@key"), "{explain_elided}");
+	assert!(explain_elided.contains("city = 'London'"), "{explain_elided}");
+
+	let explain_star = exec_sql("EXPLAIN SELECT * FROM reading WHERE city = 'London'", None).await;
+	assert!(explain_star.contains("city = id[0] : string @key"), "{explain_star}");
+	assert!(explain_star.contains("time = id[1] : datetime @key"), "{explain_star}");
+	assert!(explain_star.contains("city = 'London'"), "{explain_star}");
+}
+
+/// A two-level flatten idiom (`a.*.b.*`) lowers its second `.*` as a `Broadcast` loop, which
+/// `pipeline::build` wraps in `phys.pipeline`. `recheck::run` must still read through that
+/// pipeline so the residual containment filter over `a.*.b.*` marks the index scan `rechecked`.
+#[tokio::test]
+async fn a_broadcast_pipeline_in_a_containment_filter_marks_its_index_scan_rechecked() {
+	const SCHEMA: &str = "
+		DEFINE TABLE sh_twolevel SCHEMALESS;
+		DEFINE INDEX idx ON sh_twolevel COLUMNS a.*.b.*;
+	";
+	for sql in [
+		"SELECT id FROM sh_twolevel WHERE a.*.b.* CONTAINS 'q'",
+		"SELECT count() FROM sh_twolevel WHERE a.*.b.* CONTAINS 'q' GROUP ALL",
+		"SELECT id FROM sh_twolevel WHERE a.*.b.* CONTAINS ['p', 'q']",
+	] {
+		let text = planned_text(SCHEMA, sql).await.expect("the statement plans");
+		assert!(text.contains("rechecked: true"), "{sql}\n{text}");
+	}
 }

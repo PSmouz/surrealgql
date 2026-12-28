@@ -1576,6 +1576,24 @@ impl<'p> RangeSet<'p> {
 			visited: progress.visited,
 			visited_bytes: progress.bytes,
 			passed: progress.passed,
+			reduced: !self.breakers.aggregates.is_empty() || !self.breakers.sorts.is_empty(),
+			groups: self
+				.breakers
+				.aggregates
+				.iter()
+				.map(|aggregate| {
+					let at = *aggregate as usize;
+					let open =
+						state.groups.get(at).and_then(Option::as_ref).map_or(0, |g| g.len() as u64);
+					let spilled = state
+						.group_runs
+						.get(at)
+						.and_then(Option::as_ref)
+						.map_or(0, |runs| runs.total_records());
+					open.saturating_add(spilled)
+				})
+				.max()
+				.unwrap_or(0),
 			places_held: self.places_held(),
 			since_cut: progress.since_cut,
 			cuts: progress.cuts,
@@ -1808,6 +1826,7 @@ impl<'p> RangeSet<'p> {
 		let pipeline = &program.pipelines[self.at];
 		let probe = self.probe.clone();
 		let layouts = self.layouts.clone();
+		let skipping = super::super::host::leading_skip(pipeline, state);
 		let backward = self.dir == Direction::Backward;
 		let txn = ctx.txn();
 		let reader: Arc<dyn super::super::read_ahead::Reader> = Arc::clone(&txn) as _;
@@ -1860,7 +1879,10 @@ impl<'p> RangeSet<'p> {
 		let outcome: FlowResult<bool> = async {
 			loop {
 				let signals = self.signals(&progress, *hint, state);
-				let most = match (first, *hint) {
+				let most = match (
+					first,
+					super::super::host::initial_scan_reads(&program, pipeline, *hint, state),
+				) {
 					(true, Some(reads)) => reads.clamp(1, self.policy.scan_chunk()),
 					_ => self.policy.scan_chunk(),
 				};
@@ -1897,6 +1919,17 @@ impl<'p> RangeSet<'p> {
 						last.extend_from_slice(key);
 						if progress.first.is_empty() {
 							progress.first.extend_from_slice(key);
+						}
+						if let Some(limit) = skipping
+							&& let Some(paging) = state.paging.get_mut(limit)
+							&& paging.skip > 0 && super::super::host::skips_admitted(
+							pipeline,
+							key,
+							value,
+							layouts.as_deref(),
+						) {
+							paging.skip -= 1;
+							return Ok(next);
 						}
 						let admitted = admit_row(
 							pipeline,

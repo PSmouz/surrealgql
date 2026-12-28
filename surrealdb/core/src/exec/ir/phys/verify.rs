@@ -316,6 +316,12 @@ fn check_join(ir: &Ir, op: OpId, data: &OpData, attrs: &JoinAttrs) -> Result<(),
 		.regions
 		.get(usize::from(pair) * 2 + 1)
 		.and_then(|region| build_key_field(ir, *region, &attrs.alias));
+	if lookup.index.is_none() && lookup.field.as_str() != "id" {
+		return fail(format!(
+			"a primary-key lookup of a phys.join must read `id`, not `{}`",
+			lookup.field
+		));
+	}
 	if field.as_ref() != Some(&lookup.field) {
 		return fail(format!(
 			"the index lookup of a phys.join reads `{}`, and the right key of pair {pair} reads \
@@ -653,9 +659,12 @@ impl AccessKey {
 			PhysOp::Bitmap(attrs) => {
 				Some(key(PhysTag::Bitmap, Some(&attrs.table), Vec::new(), None))
 			}
-			PhysOp::IndexLookup(attrs) => {
-				Some(key(PhysTag::IndexLookup, Some(&attrs.table), vec![attrs.index.clone()], None))
-			}
+			PhysOp::IndexLookup(attrs) => Some(key(
+				PhysTag::IndexLookup,
+				Some(&attrs.table),
+				attrs.index.iter().cloned().collect(),
+				None,
+			)),
 			PhysOp::FullTextScan(attrs) => Some(key(
 				PhysTag::FullTextScan,
 				Some(&attrs.table),

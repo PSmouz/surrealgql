@@ -26,6 +26,11 @@ impl Saving {
 		self.number(Number::Int(n))
 	}
 
+	pub(super) fn flag(mut self, flag: bool) -> Self {
+		self.0.push(Value::Bool(flag));
+		self
+	}
+
 	pub(super) fn option_number(mut self, n: Option<Number>) -> Self {
 		self.0.push(n.map(Value::Number).unwrap_or(Value::None));
 		self
@@ -104,6 +109,14 @@ impl Loading {
 
 	pub(super) fn int(&mut self) -> Result<i64> {
 		Ok(self.number()?.to_int())
+	}
+
+	pub(super) fn flag(&mut self) -> Result<bool> {
+		if let Value::Bool(flag) = self.next()? {
+			Ok(flag)
+		} else {
+			anyhow::bail!("A spilled aggregate state holds no flag where one was saved")
+		}
 	}
 
 	pub(super) fn option_number(&mut self) -> Result<Option<Number>> {

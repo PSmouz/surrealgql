@@ -1,8 +1,10 @@
 //! Lowering of the pattern of `LIKE` and `ILIKE` when it is known only at run time: a bound
 //! parameter, a column, or an expression over either.
 //!
-//! A pattern written as a literal is converted to a regular expression while the statement is
-//! lowered, by [`sql_like_to_regex`](crate::semantics::sql_like_to_regex). [`like_pattern_regex`]
+//! A case-sensitive pattern written as a literal that is text with `%` at one end or both is a
+//! substring test ([`LikeSubstring`]). Any other literal pattern is converted to a regular
+//! expression while the statement is lowered, by
+//! [`sql_like_to_regex`](crate::semantics::sql_like_to_regex). [`like_pattern_regex`]
 //! builds the same text for any other pattern from calls of `string::replace`, so that both forms
 //! of a pattern match alike. The pattern is never read as a regular expression itself: every
 //! character that means something to one is escaped, so a pattern can neither inject regular
@@ -143,6 +145,65 @@ fn call(name: &str, args: Vec<LogicalExpr>) -> LogicalExpr {
 		receiver: Function::Normal(name.to_string()),
 		args,
 	}))
+}
+
+/// A `LIKE` pattern that a substring test answers: literal text, with `%` before it, after it
+/// or on both sides, and no `_`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LikeSubstring {
+	/// `%text%`: the subject holds the text.
+	Contains(String),
+	/// `text%`: the subject begins with the text.
+	StartsWith(String),
+	/// `%text`: the subject ends with the text.
+	EndsWith(String),
+}
+
+impl LikeSubstring {
+	/// The shape of the literal pattern `pattern`, read as [`sql_like_to_regex`] reads it: a
+	/// backslash makes the character after it literal and a backslash that ends the pattern stands
+	/// for itself. `None` for a pattern with an `_`, a `%` between literal characters, or no `%`
+	/// at either end.
+	///
+	/// [`sql_like_to_regex`]: crate::semantics::sql_like_to_regex
+	pub(super) fn of(pattern: &str) -> Option<Self> {
+		// Each character of the pattern: `None` for a wildcard `%`, the literal character
+		// otherwise.
+		let mut parts = Vec::with_capacity(pattern.len());
+		let mut chars = pattern.chars();
+		while let Some(c) = chars.next() {
+			match c {
+				'\\' => parts.push(Some(chars.next().unwrap_or('\\'))),
+				'%' => parts.push(None),
+				'_' => return None,
+				other => parts.push(Some(other)),
+			}
+		}
+		let leading = parts.iter().take_while(|part| part.is_none()).count();
+		let trailing = parts[leading..].iter().rev().take_while(|part| part.is_none()).count();
+		let text: Option<String> = parts[leading..parts.len() - trailing].iter().copied().collect();
+		let text = text?;
+		match (leading > 0, trailing > 0) {
+			(true, true) => Some(Self::Contains(text)),
+			(false, true) => Some(Self::StartsWith(text)),
+			(true, false) => Some(Self::EndsWith(text)),
+			(false, false) => None,
+		}
+	}
+
+	/// The test of `subject` against this pattern: a call of `string::contains`,
+	/// `string::starts_with` or `string::ends_with`.
+	pub(super) fn test(self, subject: LogicalExpr) -> LogicalExpr {
+		let (function, text) = match self {
+			Self::Contains(text) => ("string::contains", text),
+			Self::StartsWith(text) => ("string::starts_with", text),
+			Self::EndsWith(text) => ("string::ends_with", text),
+		};
+		call(
+			function,
+			vec![subject, LogicalExpr::Literal(LogicalLiteral::String(Strand::from(text)))],
+		)
+	}
 }
 
 #[cfg(test)]

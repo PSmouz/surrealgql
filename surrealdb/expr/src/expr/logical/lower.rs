@@ -18,9 +18,10 @@ use surrealdb_types::ToSql;
 
 use super::expr::{
 	LogicalCall, LogicalClosure, LogicalDestructureField, LogicalExpr, LogicalField, LogicalFields,
-	LogicalIf, LogicalLiteral, LogicalLookup, LogicalLookupSubject, LogicalOrder, LogicalOrdering,
-	LogicalPostfixOperator, LogicalRecordIdKey, LogicalRecordIdKeyRange, LogicalRecordIdLit,
-	LogicalRecurse, LogicalRecurseInstruction, LogicalRecursePath, OutputPath, SourceRef,
+	LogicalIf, LogicalLiteral, LogicalLookup, LogicalLookupSubject, LogicalMark, LogicalOrder,
+	LogicalOrdering, LogicalPostfixOperator, LogicalRecordIdKey, LogicalRecordIdKeyRange,
+	LogicalRecordIdLit, LogicalRecurse, LogicalRecurseInstruction, LogicalRecursePath, OutputPath,
+	SourceRef,
 };
 use super::{
 	LogicalAggregate, LogicalAssignment, LogicalBreak, LogicalContinue, LogicalData, LogicalDdl,
@@ -208,7 +209,7 @@ pub fn lower(expr: impl Into<surface::Expr>) -> Lowered<LogicalOp> {
 					duplicate_update: stmt.update.clone().map(lower_data).transpose()?.flatten(),
 					cond: None,
 					statement: LogicalWriteStatement::Insert(stmt),
-					source: LogicalWriteSource::Inserts(inserts),
+					source: LogicalWriteSource::Inserts(Box::new(inserts)),
 					trace: crate::expr::logical::LookupTrace::None,
 				}),
 				timeout,
@@ -1117,18 +1118,47 @@ pub(crate) enum Step {
 	Method(Strand, Vec<LogicalExpr>),
 	Destructure(Vec<LogicalDestructureField>),
 	Optional,
-	Lookup(Box<LogicalLookup>),
-	/// The body is the written `(…)` path, when there is one.
-	Recurse(Recurse, Option<LogicalExpr>, Option<LogicalRecurseInstruction>),
+	/// A lookup, with the name its marker binds (`->($e = road)`) when it has one.
+	Lookup(Box<LogicalLookup>, Option<Strand>),
+	/// The body is the written `(…)` path, when there is one. It is folded with the step, once
+	/// the instruction says whether the body answers the elements its markers bind.
+	Recurse(Recurse, Option<Body>, Option<LogicalRecurseInstruction>),
 	RepeatRecurse,
 }
 
-impl Step {
-	/// Whether the step applies to each element of an array on its own:
-	/// a field read, `.*` or a destructure.
-	fn is_mapping(&self) -> bool {
-		matches!(self, Step::Access(_) | Step::Each | Step::Destructure(_))
+/// The root and steps of a recursion body written in parentheses, not yet folded.
+pub(crate) struct Body {
+	pub(crate) base: LogicalExpr,
+	pub(crate) steps: VecDeque<Step>,
+}
+
+/// Whether `step` followed by `rest` can nest without [`LogicalExpr::Broadcast`].
+///
+/// Field reads and destructures map recursively over collections of any depth,
+/// whereas a single [`Step::Each`] (`.*`) only visits top-level elements of the
+/// collection it receives. At most one `.*` in the remaining mapping suffix can
+/// therefore nest plainly; a second `.*` (or any non-mapping step) requires
+/// broadcasting so each `.*` descends one collection level.
+fn nests_plainly(step: &Step, rest: &VecDeque<Step>) -> bool {
+	let mut seen_each = matches!(step, Step::Each);
+	for next in rest {
+		match next {
+			Step::Access(_) | Step::Destructure(_) => {}
+			Step::Each if !seen_each => seen_each = true,
+			Step::Each
+			| Step::Index(_)
+			| Step::First
+			| Step::Last
+			| Step::Flatten
+			| Step::Filter(_)
+			| Step::Method(..)
+			| Step::Optional
+			| Step::Lookup(..)
+			| Step::Recurse(..)
+			| Step::RepeatRecurse => return false,
+		}
 	}
+	true
 }
 
 /// Whether the array-continuation rule applies while folding a sequence of
@@ -1188,6 +1218,12 @@ fn lower_idiom(idiom: surface::Idiom) -> Lowered<LogicalExpr> {
 /// step, a leading field included; a leading starting expression or `@`
 /// replaces `Current` as the base. Bodies fold in [`PathMode::Plain`].
 fn lower_body(idiom: surface::Idiom) -> Lowered<LogicalExpr> {
+	let body = body_steps(idiom)?;
+	Ok(fold_steps(body.base, body.steps, PathMode::Plain))
+}
+
+/// The root and steps of a body over [`LogicalExpr::Current`], as [`lower_body`] reads them.
+fn body_steps(idiom: surface::Idiom) -> Lowered<Body> {
 	let mut parts = restart_at_root(idiom.0).into_iter().peekable();
 	let base = match parts.peek() {
 		Some(surface::Part::Start(_)) => match parts.next() {
@@ -1200,8 +1236,10 @@ fn lower_body(idiom: surface::Idiom) -> Lowered<LogicalExpr> {
 		}
 		Some(_) | None => LogicalExpr::Current,
 	};
-	let steps = lower_steps(parts)?;
-	Ok(fold_steps(base, steps, PathMode::Plain))
+	Ok(Body {
+		base,
+		steps: lower_steps(parts)?,
+	})
 }
 
 /// The parts of a path from its last root on.
@@ -1231,14 +1269,17 @@ fn lower_steps(parts: impl Iterator<Item = surface::Part>) -> Lowered<VecDeque<S
 				surface::Part::First => Step::First,
 				surface::Part::Field(name) => Step::Access(name),
 				surface::Part::Where(expr) => Step::Filter(lower_expr(expr)?),
-				surface::Part::Lookup(lookup) => Step::Lookup(Box::new(lower_lookup(*lookup)?)),
+				surface::Part::Lookup(lookup) => {
+					let mark = lookup.mark.as_ref().map(|mark| Strand::new(mark.as_str()));
+					Step::Lookup(Box::new(lower_lookup(*lookup)?), mark)
+				}
 				surface::Part::Value(expr) => Step::Index(lower_expr(expr)?),
 				surface::Part::Method(name, args) => Step::Method(name, lower_exprs(args)?),
 				surface::Part::Destructure(parts) => Step::Destructure(lower_destructure(parts)?),
 				surface::Part::Optional => Step::Optional,
 				surface::Part::Recurse(recurse, nested, instruction) => Step::Recurse(
 					recurse,
-					nested.map(lower_body).transpose()?,
+					nested.map(body_steps).transpose()?,
 					instruction.map(lower_instruction).transpose()?,
 				),
 				surface::Part::RepeatRecurse => Step::RepeatRecurse,
@@ -1259,53 +1300,123 @@ fn lower_steps(parts: impl Iterator<Item = surface::Part>) -> Lowered<VecDeque<S
 /// a path's sequence semantics:
 ///
 /// - **Array continuation** ([`PathMode::Continuation`] only). A mapping step (a field read, `.*`,
-///   a destructure) followed by a step that is not a mapping step becomes `Broadcast { base, body
-///   }`, where `body` is the step applied to `Current` followed by the rest of the path, folded on.
-///   When every remaining step is a mapping step the steps nest plainly, since each maps over an
-///   array base on its own. A lookup, or a run of consecutive lookups, whose previous step is not a
-///   lookup or a flatten and which is followed by more steps or is a run of more than one hop
-///   becomes a `Broadcast` the same way; its per-element results are flattened when the base is a
-///   lookup or a flatten followed only by filters.
+///   a destructure) followed by a non-mapping step — or by a suffix that brings a second `.*` —
+///   becomes `Broadcast { base, body }`, where `body` is the step applied to `Current` followed by
+///   the rest of the path, folded on. When every remaining step is a mapping step and the suffix
+///   contains at most one `.*` in total, the steps nest plainly. A lookup, or a run of consecutive
+///   lookups, whose previous step is not a lookup or a flatten and which is followed by more steps
+///   or is a run of more than one hop becomes a `Broadcast` the same way; its per-element results
+///   are flattened when the base is a lookup or a flatten followed only by filters.
 /// - **Auto-flatten.** A lookup (or run of lookups) followed by a filter has an implicit `Flatten`
 ///   between them, in every mode.
 /// - **Optional.** `.?` takes the rest of the path as its body.
 /// - **Recursion.** `.{n}` with no `(…)` takes the rest of the path as its body, up to and
 ///   including a `.@` at the body's top level; the steps after `.@` apply to the recursion's
 ///   result.
+/// - **Markers.** A lookup that marks its elements (`->($e = road)`) takes the rest of the path as
+///   a body evaluated once per element ([`mark_lookups`]).
 ///
 /// Bodies fold in [`PathMode::Plain`], except a `Broadcast` body, which
 /// continues in the mode it was reached in: when the base is not an array,
 /// the rest of the path is evaluated as the path it is, continuation
 /// included.
 pub(crate) fn fold_steps(base: LogicalExpr, steps: VecDeque<Step>, mode: PathMode) -> LogicalExpr {
-	fold_from(base, steps, mode, Prev::Other, false)
+	fold_from(base, steps, mode, Prev::Other, false, &mut Marks::default())
+}
+
+/// The markers a fold stands within, and what the value it folds answers for them.
+#[derive(Default)]
+struct Marks {
+	/// The value answers each value it reaches as a pair `[value, marks]` ([`mark_pairs`]).
+	pairs: bool,
+	/// The names bound where the fold stands, outermost first.
+	open: Vec<Strand>,
+	/// Every name bound, in the order written.
+	all: Vec<Strand>,
+	/// The names whose fields the recursion's hop expressions read.
+	fields_read: Vec<Strand>,
+}
+
+/// Fold the body of a recursion with `instruction`: the body, and the names its markers bind
+/// where it answers them ([`LogicalRecurse::marks`]). A recursion that runs its modifiers
+/// answers them, for its hop expressions to read.
+fn fold_body(
+	base: LogicalExpr,
+	steps: VecDeque<Step>,
+	instruction: &Option<LogicalRecurseInstruction>,
+) -> (LogicalExpr, Vec<Strand>) {
+	let mut marks = Marks::default();
+	if let Some(LogicalRecurseInstruction::Modified(modifiers)) = instruction {
+		marks.pairs = true;
+		marks.fields_read = fields_read(modifiers.exprs());
+	}
+	let body = fold_from(base, steps, PathMode::Plain, Prev::Other, false, &mut marks);
+	let names = if marks.pairs {
+		marks.all
+	} else {
+		Vec::new()
+	};
+	(body, names)
+}
+
+/// The parameters `exprs` read a field of, by name (`$e.km`) or by a computed key
+/// (`$e[$field]`).
+fn fields_read<'e>(exprs: impl Iterator<Item = &'e LogicalExpr>) -> Vec<Strand> {
+	let mut names = Vec::new();
+	for expr in exprs {
+		expr.any(|e| {
+			if let LogicalExpr::Access {
+				base,
+				..
+			}
+			| LogicalExpr::Index {
+				base,
+				..
+			} = e && let LogicalExpr::Param(param) = &**base
+			{
+				names.push(Strand::new(param.as_str()));
+			}
+			false
+		});
+	}
+	names
 }
 
 /// [`fold_steps`] resumed after a step of kind `prev`, with
 /// `array_from_lookup` recording whether the value so far is the result of a
-/// lookup or a flatten narrowed only by filters.
+/// lookup or a flatten narrowed only by filters, within `marks`.
 fn fold_from(
 	mut base: LogicalExpr,
 	mut steps: VecDeque<Step>,
 	mode: PathMode,
 	mut prev: Prev,
 	mut array_from_lookup: bool,
+	marks: &mut Marks,
 ) -> LogicalExpr {
 	while let Some(step) = steps.pop_front() {
 		match step {
 			Step::Optional => {
-				let then = fold_steps(LogicalExpr::Current, steps, PathMode::Plain);
+				let then = fold_from(
+					LogicalExpr::Current,
+					steps,
+					PathMode::Plain,
+					Prev::Other,
+					false,
+					marks,
+				);
 				return LogicalExpr::Optional {
 					base: Box::new(base),
 					then: Box::new(then),
 				};
 			}
 			Step::Recurse(recurse, Some(nested), instruction) => {
+				let (body, names) = fold_body(nested.base, nested.steps, &instruction);
 				base = LogicalExpr::Recurse(Box::new(LogicalRecurse {
 					base,
 					recurse,
-					path: Some(LogicalRecursePath::Nested(nested)),
+					path: Some(LogicalRecursePath::Nested(body)),
 					instruction,
+					marks: names,
 				}));
 				prev = Prev::Other;
 				array_from_lookup = false;
@@ -1317,31 +1428,40 @@ fn fold_from(
 					Some(pos) => steps.split_off(pos + 1),
 					None => VecDeque::new(),
 				};
-				let path = if steps.is_empty() {
-					None
+				let (path, names) = if steps.is_empty() {
+					(None, Vec::new())
 				} else {
-					Some(LogicalRecursePath::Trailing(fold_steps(
-						LogicalExpr::Current,
-						steps,
-						PathMode::Plain,
-					)))
+					let (body, names) = fold_body(LogicalExpr::Current, steps, &instruction);
+					(Some(LogicalRecursePath::Trailing(body)), names)
 				};
 				base = LogicalExpr::Recurse(Box::new(LogicalRecurse {
 					base,
 					recurse,
 					path,
 					instruction,
+					marks: names,
 				}));
 				steps = suffix;
 				prev = Prev::Other;
 				array_from_lookup = false;
 			}
-			Step::Lookup(first) => {
+			Step::Lookup(first, mut mark) => {
 				let mut lookups = vec![*first];
-				while let Some(Step::Lookup(_)) = steps.front() {
-					if let Some(Step::Lookup(lookup)) = steps.pop_front() {
+				while mark.is_none()
+					&& let Some(Step::Lookup(..)) = steps.front()
+				{
+					if let Some(Step::Lookup(lookup, next_mark)) = steps.pop_front() {
 						lookups.push(*lookup);
+						mark = next_mark;
 					}
+				}
+				if let Some(name) = mark {
+					let run = Run {
+						mode,
+						prev,
+						array_from_lookup,
+					};
+					return mark_lookups(base, lookups, &name, steps, run, marks);
 				}
 				let fused = lookups.len() > 1;
 				let followed = !steps.is_empty();
@@ -1350,7 +1470,7 @@ fn fold_from(
 					&& (followed || fused);
 				if continues {
 					let inner = apply_lookups(LogicalExpr::Current, lookups, &steps);
-					let body = fold_from(inner, steps, mode, Prev::Lookup, true);
+					let body = fold_from(inner, steps, mode, Prev::Lookup, true, marks);
 					return LogicalExpr::Broadcast {
 						base: Box::new(base),
 						body: Box::new(body),
@@ -1364,10 +1484,10 @@ fn fold_from(
 			step @ (Step::Access(_) | Step::Each | Step::Destructure(_)) => {
 				let broadcast = mode == PathMode::Continuation
 					&& !steps.is_empty()
-					&& !steps.iter().all(Step::is_mapping);
+					&& !nests_plainly(&step, &steps);
 				if broadcast {
 					let inner = apply_step(LogicalExpr::Current, step);
-					let body = fold_from(inner, steps, mode, Prev::Other, false);
+					let body = fold_from(inner, steps, mode, Prev::Other, false, marks);
 					return LogicalExpr::Broadcast {
 						base: Box::new(base),
 						body: Box::new(body),
@@ -1431,6 +1551,182 @@ fn apply_lookups(
 	base
 }
 
+/// Where a fold stands when it meets a run of lookups.
+#[derive(Clone, Copy)]
+struct Run {
+	mode: PathMode,
+	prev: Prev,
+	array_from_lookup: bool,
+}
+
+/// The parameter a body answering its markers reads each value it reaches by. No query can
+/// write a parameter with this name.
+const MARKED: &str = "\u{0}marked";
+
+/// A run of `lookups` over `base` whose last lookup binds the marker `name`, followed by `steps`.
+///
+/// The filters written directly after the lookup narrow its elements. The rest of the path is
+/// then evaluated once per element, with `$name` bound to it, and what each element reaches is
+/// flattened one level into the value: `array::flatten(array::map(elements, |$name| rest))`. A
+/// path reads the same with a marker as without one, except where a step of the rest reads the
+/// value as a whole (`[0]`, `[$]`, a method), which sees what one element reaches. With no rest
+/// the value is the elements. Where the fold answers its markers and no marker follows in the
+/// rest, the rest is answered as pairs over the markers open ([`mark_pairs`]).
+fn mark_lookups(
+	base: LogicalExpr,
+	lookups: Vec<LogicalLookup>,
+	name: &Strand,
+	mut steps: VecDeque<Step>,
+	run: Run,
+	marks: &mut Marks,
+) -> LogicalExpr {
+	let continues =
+		run.mode == PathMode::Continuation && !matches!(run.prev, Prev::Lookup | Prev::Flatten);
+	let (outer, source) = if continues {
+		(Some(base), LogicalExpr::Current)
+	} else {
+		(None, base)
+	};
+	if marks.pairs
+		&& marks.open.is_empty()
+		&& run.mode == PathMode::Plain
+		&& let Some(native) = native_mark(source.clone(), &lookups, name, &steps, marks)
+	{
+		return native;
+	}
+	let mut elements = apply_lookups(source, lookups, &steps);
+	while let Some(Step::Filter(_)) = steps.front() {
+		if let Some(Step::Filter(predicate)) = steps.pop_front() {
+			elements = LogicalExpr::Filter {
+				base: Box::new(elements),
+				predicate: Box::new(predicate),
+			};
+		}
+	}
+	// A marker in the body of a recursion the rest holds is that recursion's own.
+	let deeper = steps
+		.iter()
+		.take_while(|step| !matches!(step, Step::Recurse(_, None, _)))
+		.any(|step| matches!(step, Step::Lookup(_, Some(_))));
+	let bound = steps.is_empty();
+	marks.open.push(name.clone());
+	marks.all.push(name.clone());
+	let element = LogicalExpr::Param(surface::Param::from(name.to_string()));
+	let mut rest = fold_from(element, steps, run.mode, Prev::Other, false, marks);
+	let answered = marks.pairs && !deeper;
+	if answered {
+		rest = mark_pairs(rest, &marks.open);
+	}
+	marks.open.pop();
+	let value = if bound && !answered {
+		elements
+	} else {
+		call("array::flatten", vec![call("array::map", vec![elements, closure(name, rest)])])
+	};
+	match outer {
+		Some(base) => LogicalExpr::Broadcast {
+			base: Box::new(base),
+			body: Box::new(value),
+			flatten: run.array_from_lookup,
+		},
+		None => value,
+	}
+}
+
+/// The run of `lookups` over `source`, whose last lookup binds the marker `name`, followed by
+/// `steps`, as a run that answers the marker itself ([`LogicalLookup::mark`]): where `steps` hold
+/// nothing, or one lookup and nothing after it, and every lookup of the run is a hop with no
+/// clause but a `WHERE`. `None` for any other run, which answers its marker as a body over each
+/// element.
+fn native_mark(
+	source: LogicalExpr,
+	lookups: &[LogicalLookup],
+	name: &Strand,
+	steps: &VecDeque<Step>,
+	marks: &mut Marks,
+) -> Option<LogicalExpr> {
+	let plain = |lookup: &LogicalLookup| {
+		lookup.expr.is_none()
+			&& !lookup.only
+			&& lookup.split.is_none()
+			&& lookup.group.is_none()
+			&& lookup.order.is_none()
+			&& lookup.limit.is_none()
+			&& lookup.start.is_none()
+			&& lookup.alias.is_none()
+	};
+	let after = match steps.len() {
+		0 => None,
+		1 => match steps.front() {
+			Some(Step::Lookup(lookup, None)) if plain(lookup) => Some((**lookup).clone()),
+			_ => return None,
+		},
+		_ => return None,
+	};
+	if !lookups.iter().all(plain) {
+		return None;
+	}
+	let mut run = lookups.to_vec();
+	if let Some(marked) = run.last_mut() {
+		marked.mark = Some(LogicalMark {
+			name: name.clone(),
+			reads_fields: marks.fields_read.contains(name),
+		});
+	}
+	run.extend(after);
+	marks.all.push(name.clone());
+	let mut value = source;
+	for lookup in run {
+		value = LogicalExpr::Lookup {
+			base: Box::new(value),
+			lookup: Box::new(lookup),
+		};
+	}
+	Some(value)
+}
+
+/// `value` answered as a body answers its markers: each value it reaches (its elements, or
+/// `value` itself when it is no array) as `[value, { name: $name, … }]` over the markers `open`.
+fn mark_pairs(value: LogicalExpr, open: &[Strand]) -> LogicalExpr {
+	let reached = Strand::new(MARKED);
+	let bound = LogicalExpr::Object(
+		open.iter()
+			.map(|name| {
+				(name.to_string(), LogicalExpr::Param(surface::Param::from(name.to_string())))
+			})
+			.collect(),
+	);
+	let pair = LogicalExpr::Array(vec![
+		LogicalExpr::Param(surface::Param::from(MARKED.to_string())),
+		bound,
+	]);
+	call(
+		"array::map",
+		vec![
+			call("array::flatten", vec![LogicalExpr::Array(vec![value])]),
+			closure(&reached, pair),
+		],
+	)
+}
+
+/// A call of the builtin `name`.
+fn call(name: &str, args: Vec<LogicalExpr>) -> LogicalExpr {
+	LogicalExpr::Call(Box::new(LogicalCall {
+		receiver: surface::Function::Normal(name.to_string()),
+		args,
+	}))
+}
+
+/// The closure literal `|$name| body`.
+fn closure(name: &Strand, body: LogicalExpr) -> LogicalExpr {
+	LogicalExpr::Closure(Box::new(LogicalClosure {
+		args: vec![(surface::Param::from(name.to_string()), surface::Kind::Any)],
+		returns: None,
+		body_sql: std::sync::Arc::from(body.to_sql()),
+		body,
+	}))
+}
+
 /// The form of one step applied to `base`. Steps with sequence semantics of
 /// their own — optional, recursion, lookup runs — are placed by
 /// [`fold_from`], never here.
@@ -1466,16 +1762,24 @@ fn apply_step(base: LogicalExpr, step: Step) -> LogicalExpr {
 			fields,
 		},
 		Step::RepeatRecurse => LogicalExpr::RepeatRecurse(base),
-		Step::Lookup(lookup) => LogicalExpr::Lookup {
+		Step::Lookup(lookup, _) => LogicalExpr::Lookup {
 			base,
 			lookup,
 		},
 		Step::Recurse(recurse, nested, instruction) => {
+			let (path, marks) = match nested {
+				Some(body) => {
+					let (body, marks) = fold_body(body.base, body.steps, &instruction);
+					(Some(LogicalRecursePath::Nested(body)), marks)
+				}
+				None => (None, Vec::new()),
+			};
 			LogicalExpr::Recurse(Box::new(LogicalRecurse {
 				base: *base,
 				recurse,
-				path: nested.map(LogicalRecursePath::Nested),
+				path,
 				instruction,
+				marks,
 			}))
 		}
 		Step::Optional => LogicalExpr::Optional {
@@ -1533,6 +1837,9 @@ pub(crate) fn lower_instruction(
 			expects: lower_expr(expects)?,
 			inclusive,
 		},
+		surface::part::RecurseInstruction::Modified(modifiers) => {
+			LogicalRecurseInstruction::Modified(Box::new(modifiers.try_map(lower_expr)?))
+		}
 	})
 }
 
@@ -1556,6 +1863,7 @@ pub(crate) fn lower_lookup(lookup: surface::lookup::Lookup) -> Lowered<LogicalLo
 		start: lookup.start.map(|s| lower_expr(s.0)).transpose()?,
 		alias: lookup.alias.map(lower_output_path).transpose()?,
 		trace: crate::expr::logical::LookupTrace::None,
+		mark: None,
 	})
 }
 
@@ -1701,6 +2009,24 @@ mod tests {
 
 	fn lower_sql(sql: &str) -> LogicalOp {
 		lower(parse(sql)).expect("statement should lower")
+	}
+
+	/// A hop expression reads a marker's fields whether it names the field or computes it.
+	#[test]
+	fn a_marker_read_by_a_computed_key_reads_its_fields() {
+		let param = |name: &str| LogicalExpr::Param(surface::Param::from(name.to_string()));
+		let named = LogicalExpr::Access {
+			base: Box::new(param("e")),
+			field: Strand::new("km"),
+		};
+		let computed = LogicalExpr::Index {
+			base: Box::new(param("d")),
+			index: Box::new(param("field")),
+		};
+		assert_eq!(
+			fields_read([&named, &computed, &param("bare")].into_iter()),
+			vec![Strand::new("e"), Strand::new("d")]
+		);
 	}
 
 	/// An `IF`, `THROW`, `BREAK` and `CONTINUE` in statement position are
@@ -2189,6 +2515,10 @@ mod tests {
 		"a.*.b",
 		"a.b.*",
 		"a.*.*",
+		"a.*.*.c",
+		"a.*.*.*",
+		"a.b.*.*",
+		"a.*.b.*",
 		"a.*[0]",
 		"a…",
 		"a...",
@@ -2337,6 +2667,12 @@ mod tests {
 		"(a.b)[WHERE c]",
 		"(a.b).len()",
 		"(a.b).*",
+		"(a.*).*",
+		"(a.*)[0]",
+		"(a.*).c[0]",
+		"(a.b).*.*",
+		"(a.b.*).*",
+		"(a.*.b).*",
 		"(a.b).?.c",
 		"(a.b).{ x }",
 		"(a.b)->likes->person",
@@ -2590,12 +2926,22 @@ mod tests {
 	#[test]
 	fn lowering_places_the_sequence_forms_by_the_continuation_rules() {
 		let cases = [
-			// Mapping steps followed only by mapping steps nest plainly.
+			// Mapping steps followed only by mapping steps with at most one `.*`
+			// nest plainly; a second `.*` broadcasts so each `.*` descends one
+			// collection level.
 			("a", "a"),
 			("a.b", "a.b"),
 			("a.b.c", "a.b.c"),
+			("a.b.*", "a.b.*"),
 			("a.*.b", "a.*.b"),
 			("a.{ b }.c", "a.{}.c"),
+			("a.*.*", "B(a; _.*.*)"),
+			("a.*.*.c", "B(a; _.*.*.c)"),
+			("a.*.*.*", "B(a; B(_.*; _.*.*))"),
+			("a.b.*.*", "B(a; B(_.b; _.*.*))"),
+			("a.*.b.*", "B(a; _.*.b.*)"),
+			("(a.*).*", "a.*.*"),
+			("(a.b).*.*", "B(a.b; _.*.*)"),
 			// A mapping step followed by a non-mapping step broadcasts, and
 			// the body continues the fold so a later mapping step broadcasts
 			// again for the case where the base is not an array.
@@ -3018,7 +3364,7 @@ mod tests {
 
 	fn inserts_of(sql: &str) -> LogicalInserts {
 		match write_of(sql).source {
-			LogicalWriteSource::Inserts(inserts) => inserts,
+			LogicalWriteSource::Inserts(inserts) => *inserts,
 			other @ (LogicalWriteSource::Targets(_) | LogicalWriteSource::Rows(_)) => {
 				panic!("`{sql}` writes rows of its own: {other:?}")
 			}

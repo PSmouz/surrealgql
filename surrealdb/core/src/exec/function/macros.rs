@@ -251,6 +251,34 @@ macro_rules! define_pure_function {
 		);
 	};
 
+	// Four required arguments
+	(
+		$struct_name:ident,
+		$func_name:literal,
+		effects: $effects:expr,
+		fallibility: $fallibility:expr,
+		$(rule: $rule:expr,)?
+		$(metered: $metered:path,)?
+		($arg1_name:ident : $arg1_type:ident, $arg2_name:ident : $arg2_type:ident, $arg3_name:ident : $arg3_type:ident, $arg4_name:ident : $arg4_type:ident) -> $ret:ident,
+		$impl_path:path
+	) => {
+		$crate::__define_pure_scalar!(
+			$struct_name,
+			$func_name,
+			effects: $effects,
+			fallibility: $fallibility,
+			sig: $crate::exec::function::Signature::new()
+				.arg(stringify!($arg1_name), $crate::expr::Kind::$arg1_type)
+				.arg(stringify!($arg2_name), $crate::expr::Kind::$arg2_type)
+				.arg(stringify!($arg3_name), $crate::expr::Kind::$arg3_type)
+				.arg(stringify!($arg4_name), $crate::expr::Kind::$arg4_type)
+				.returns($crate::expr::Kind::$ret),
+			$(rule: $rule,)?
+			metered: [$($metered)?],
+			$impl_path
+		);
+	};
+
 	// Variadic: (...name: Type) -> ReturnType
 	(
 		$struct_name:ident,

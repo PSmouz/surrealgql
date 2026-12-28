@@ -88,11 +88,11 @@ use crate::val::{Closure, RecordId, RecordIdKey, Value};
 
 /// The newest release any arm, field, [`builtin_paths::PATHS`] row or [`LATER_METHODS`] entry
 /// names.
-pub const LATEST_ARRIVAL: Release = Release::FIRST_STORED;
+pub const LATEST_ARRIVAL: Release = Release::new(4, 1);
 
 /// Methods that first shipped after [`Release::FIRST_STORED`], by lowercase name in ascending
 /// order.
-pub const LATER_METHODS: &[(&str, Release)] = &[];
+pub const LATER_METHODS: &[(&str, Release)] = &[("hull", Release::new(4, 1))];
 
 /// The release of everything that has been in SurrealQL since the first release with a stored form.
 const FIRST: Release = Release::FIRST_STORED;
@@ -923,7 +923,12 @@ impl Visitor for ArrivalVisitor {
 			prepare_remove: _,
 			comment: _,
 		} []
-		visit_alter_sequence(AlterSequenceStatement) { name: _, if_exists: _, timeout: _ } []
+		visit_alter_sequence(AlterSequenceStatement) {
+			name: _,
+			if_exists: _,
+			increment: _,
+			timeout: _,
+		} []
 		visit_alter_param(AlterParamStatement) {
 			name: _,
 			if_exists: _,
@@ -958,6 +963,7 @@ impl Visitor for ArrivalVisitor {
 			comment: _,
 			permissions: _,
 			returns: _,
+			security: _,
 		} []
 		visit_alter_field(AlterFieldStatement) {
 			name: _,
@@ -1083,6 +1089,7 @@ impl Visitor for ArrivalVisitor {
 			name: _,
 			batch: _,
 			start: _,
+			increment: _,
 			timeout: _,
 		} []
 		visit_define_bucket(DefineBucketStatement) {
@@ -1155,7 +1162,9 @@ impl Visitor for ArrivalVisitor {
 			name: _,
 			what: _,
 			cols: _,
+			key_exprs: _,
 			index: _,
+			where_cond: _,
 			comment: _,
 			concurrently: _,
 		} []
@@ -1233,6 +1242,7 @@ impl Visitor for ArrivalVisitor {
 			returns: _,
 			graphql_alias: _,
 			graphql_deprecated: _,
+			security: _,
 		} []
 		visit_define_database(DefineDatabaseStatement) {
 			kind: _,
@@ -1257,6 +1267,7 @@ impl Visitor for ArrivalVisitor {
 			limit,
 			start,
 			alias: _,
+			mark: _,
 		} [cond, split, group, limit, start]
 		visit_record_access(RecordAccess) { signup: _, signin: _, jwt: _, bearer: _ } []
 		visit_jwt_access(JwtAccess) { verify: _, issue: _, audience: _ } []

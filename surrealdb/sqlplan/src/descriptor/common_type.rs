@@ -151,7 +151,12 @@ mod tests {
 
 	#[test]
 	fn a_function_is_described_by_the_type_its_results_have() {
-		let infer = |name, args: &[SqlType]| FunctionRegistry::infer_return_type_any(name, args);
+		let infer = |name, args: &[SqlType]| {
+			FunctionRegistry::infer_return_type(name, SqlDialect::Postgres, args)
+		};
+		let infer_mysql = |name, args: &[SqlType]| {
+			FunctionRegistry::infer_return_type(name, SqlDialect::MySql, args)
+		};
 		assert_eq!(infer("floor", &[Float8]), Float8);
 		assert_eq!(infer("floor", &[Float4]), Float8);
 		assert_eq!(infer("floor", &[Int8]), Int8);
@@ -164,27 +169,29 @@ mod tests {
 		assert_eq!(infer("coalesce", &[Int8, Float8]), Float8);
 		assert_eq!(infer("coalesce", &[Float8, Int8, Numeric]), Float8);
 		assert_eq!(infer("coalesce", &[Float4, Int8]), Float4);
-		assert_eq!(infer("ifnull", &[Int8, Int8]), Int8);
-		assert_eq!(infer("ifnull", &[Text, Int8]), Unknown);
-		assert_eq!(infer("if", &[Bool, Int8, Float8]), Float8);
-		assert_eq!(infer("if", &[Int8, Text, Text]), Text);
+		assert_eq!(infer_mysql("ifnull", &[Int8, Int8]), Int8);
+		assert_eq!(infer_mysql("ifnull", &[Text, Int8]), Unknown);
+		assert_eq!(infer_mysql("if", &[Bool, Int8, Float8]), Float8);
+		assert_eq!(infer_mysql("if", &[Int8, Text, Text]), Text);
 		// The type of what the first argument is compared with does not matter for the result.
 		assert_eq!(infer("nullif", &[Text, Int8]), Text);
 	}
 
 	#[test]
 	fn a_null_literal_has_every_type() {
-		let infer = |name, args: &[Option<SqlType>]| {
-			FunctionRegistry::infer_return_type_of_arguments(name, args)
+		let infer = |dialect, name, args: &[Option<SqlType>]| {
+			FunctionRegistry::infer_return_type_of_arguments(name, dialect, args)
 		};
-		assert_eq!(infer("coalesce", &[None, Some(Float8)]), Float8);
-		assert_eq!(infer("coalesce", &[Some(Int8), None, Some(Float8)]), Float8);
-		assert_eq!(infer("coalesce", &[None, None]), Unknown);
-		assert_eq!(infer("if", &[Some(Bool), Some(Int8), None]), Int8);
-		assert_eq!(infer("if", &[None, Some(Int8), Some(Float8)]), Float8);
-		assert_eq!(infer("if", &[Some(Bool), None, None]), Unknown);
-		assert_eq!(infer("greatest", &[None, Some(Int8)]), Int8);
-		assert_eq!(infer("floor", &[None]), Unknown);
+		let pg = SqlDialect::Postgres;
+		let my = SqlDialect::MySql;
+		assert_eq!(infer(pg, "coalesce", &[None, Some(Float8)]), Float8);
+		assert_eq!(infer(pg, "coalesce", &[Some(Int8), None, Some(Float8)]), Float8);
+		assert_eq!(infer(pg, "coalesce", &[None, None]), Unknown);
+		assert_eq!(infer(my, "if", &[Some(Bool), Some(Int8), None]), Int8);
+		assert_eq!(infer(my, "if", &[None, Some(Int8), Some(Float8)]), Float8);
+		assert_eq!(infer(my, "if", &[Some(Bool), None, None]), Unknown);
+		assert_eq!(infer(pg, "greatest", &[None, Some(Int8)]), Int8);
+		assert_eq!(infer(pg, "floor", &[None]), Unknown);
 	}
 
 	fn described(dialect: SqlDialect, select: &str, catalog: &MemoryCatalog) -> Vec<SqlType> {
@@ -217,6 +224,14 @@ mod tests {
 
 	fn types(dialect: SqlDialect, select: &str) -> Vec<SqlType> {
 		described(dialect, select, &MemoryCatalog::new())
+	}
+
+	/// The type an integer constant has: `integer` in PostgreSQL, `BIGINT` in MySQL.
+	fn integer_constant(dialect: SqlDialect) -> SqlType {
+		match dialect {
+			SqlDialect::Postgres => Int4,
+			SqlDialect::MySql => Int8,
+		}
 	}
 
 	#[test]
@@ -287,14 +302,7 @@ mod tests {
 					dialect,
 					"SELECT CASE WHEN true THEN 1 ELSE 2.5 END, CASE WHEN true THEN 1 ELSE 2 END"
 				),
-				[
-					Numeric,
-					if dialect == SqlDialect::Postgres {
-						Int4
-					} else {
-						Int8
-					}
-				],
+				[Numeric, integer_constant(dialect)],
 				"{dialect:?}"
 			);
 			assert_eq!(
@@ -322,7 +330,7 @@ mod tests {
 					"SELECT CASE WHEN true THEN 1 ELSE NULL END, CASE WHEN true THEN NULL ELSE 1.5 END, \
 					 CASE WHEN true THEN NULL ELSE NULL END, coalesce(NULL, 2.5)"
 				),
-				[Int8, Numeric, Unknown, Numeric],
+				[integer_constant(dialect), Numeric, Unknown, Numeric],
 				"{dialect:?}"
 			);
 		}
@@ -341,7 +349,15 @@ mod tests {
 					"SELECT floor(1.5), ceil(1.5), floor(1), greatest(1, 2.5), least(2, 1.5), \
 					 coalesce(1, 2.5), greatest(1, 2)"
 				),
-				[Numeric, Numeric, Int8, Numeric, Numeric, Numeric, Int8],
+				[
+					Numeric,
+					Numeric,
+					integer_constant(dialect),
+					Numeric,
+					Numeric,
+					Numeric,
+					integer_constant(dialect)
+				],
 				"{dialect:?}"
 			);
 		}

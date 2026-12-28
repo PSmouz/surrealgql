@@ -55,6 +55,9 @@ pub fn fold_select(select: &mut BoundSelect, policy: &DialectPolicy) -> Result<(
 	if let Some(set_op) = &mut select.set_op {
 		fold_select(&mut set_op.right, policy)?;
 	}
+	if let Some(group) = &mut select.group {
+		fold_select(group, policy)?;
+	}
 
 	// 9. Fold CTE queries recursively if present
 	if let Some(with) = &mut select.with {
@@ -96,6 +99,10 @@ fn fold_table_source(
 		BoundTableSource::Subquery {
 			query,
 			..
+		}
+		| BoundTableSource::LateralQuery {
+			query,
+			..
 		} => fold_select(query, policy),
 		BoundTableSource::Lateral {
 			targets,
@@ -126,6 +133,19 @@ fn fold_table_source(
 	}
 }
 
+#[inline(never)]
+fn fold_collate(
+	inner: &BoundExpr,
+	collation: crate::collation::CollationId,
+	policy: &DialectPolicy,
+) -> Result<BoundExpr, PlanError> {
+	let folded_inner = fold_expr(inner, policy)?;
+	Ok(BoundExpr::Collate {
+		expr: Box::new(folded_inner),
+		collation,
+	})
+}
+
 /// Recursively fold and evaluate constant expressions in `BoundExpr`.
 pub fn fold_expr(expr: &BoundExpr, policy: &DialectPolicy) -> Result<BoundExpr, PlanError> {
 	match expr {
@@ -149,6 +169,11 @@ pub fn fold_expr(expr: &BoundExpr, policy: &DialectPolicy) -> Result<BoundExpr, 
 				field: field.clone(),
 			})
 		}
+
+		BoundExpr::Collate {
+			expr: inner,
+			collation,
+		} => fold_collate(inner, *collation, policy),
 
 		BoundExpr::Unary {
 			op,
@@ -353,7 +378,8 @@ pub fn fold_expr(expr: &BoundExpr, policy: &DialectPolicy) -> Result<BoundExpr, 
 				&& !target_type.starts_with("enum:")
 				&& !is_exact_numeric_cast(lit, target_type)
 				&& !(policy.dialect == SqlDialect::Postgres
-					&& crate::lower::family_cast::is_family_target(target_type))
+					&& (target_type.eq_ignore_ascii_case("bytea")
+						|| crate::lower::family_cast::is_family_target(target_type)))
 			{
 				let result = eval_cast(lit, target_type, policy)?;
 				Ok(BoundExpr::Literal(result))
@@ -733,6 +759,12 @@ fn eval_comparison(
 		| BoundBinaryOp::JsonPathExtract
 		| BoundBinaryOp::JsonPathExtractText
 		| BoundBinaryOp::JsonContains
+		| BoundBinaryOp::JsonKeyExists
+		| BoundBinaryOp::JsonAnyKeyExists
+		| BoundBinaryOp::JsonAllKeysExist
+		| BoundBinaryOp::ArrayContains
+		| BoundBinaryOp::ArrayContainedBy
+		| BoundBinaryOp::ArrayOverlaps
 		| BoundBinaryOp::VectorDistance(_) => unreachable!(),
 	};
 	Ok(BoundLiteral::Boolean(result))
@@ -911,6 +943,12 @@ fn unsigned_arithmetic(
 		| BoundBinaryOp::JsonPathExtract
 		| BoundBinaryOp::JsonPathExtractText
 		| BoundBinaryOp::JsonContains
+		| BoundBinaryOp::JsonKeyExists
+		| BoundBinaryOp::JsonAnyKeyExists
+		| BoundBinaryOp::JsonAllKeysExist
+		| BoundBinaryOp::ArrayContains
+		| BoundBinaryOp::ArrayContainedBy
+		| BoundBinaryOp::ArrayOverlaps
 		| BoundBinaryOp::VectorDistance(_) => return None,
 	};
 	Some(match u64::try_from(exact) {
@@ -1031,6 +1069,12 @@ fn eval_arithmetic(
 		| BoundBinaryOp::JsonPathExtract
 		| BoundBinaryOp::JsonPathExtractText
 		| BoundBinaryOp::JsonContains
+		| BoundBinaryOp::JsonKeyExists
+		| BoundBinaryOp::JsonAnyKeyExists
+		| BoundBinaryOp::JsonAllKeysExist
+		| BoundBinaryOp::ArrayContains
+		| BoundBinaryOp::ArrayContainedBy
+		| BoundBinaryOp::ArrayOverlaps
 		| BoundBinaryOp::VectorDistance(_) => {
 			Err(PlanError::unsupported(format!("Arithmetic operation {op:?}")))
 		}

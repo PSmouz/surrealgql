@@ -34,6 +34,14 @@ fn write(regs: &mut [Scalar<'_>], reg: u16, value: Value) {
 	regs[reg as usize] = Scalar::Value(Held::Owned(value));
 }
 
+fn write_shaped(regs: &mut [Scalar<'_>], reg: u16, value: Value, is_rows: bool) {
+	regs[reg as usize] = if is_rows {
+		Scalar::rows(value)
+	} else {
+		Scalar::Value(Held::Owned(value))
+	};
+}
+
 /// Take block instruction `instr`, answering the instruction the program
 /// jumps to, or `None` to continue with the next.
 pub(super) async fn step(
@@ -67,9 +75,11 @@ pub(super) async fn step(
 				.ok_or_else(|| ControlFlow::Err(anyhow!("a block statement with no program")))?;
 			let scalar = running.groups[*statement as usize].scalar;
 			state.hand_on = *collect == Collect::Let;
-			let (rows, ended) = super::host::run_group(&running, *statement, state, &frame).await;
-			match collected(rows, ended, scalar, *collect) {
-				Ok(value) => write(regs, *dst, value),
+			frame.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+			let (rows, ended, group_rows) =
+				super::host::run_group_shaped(&running, *statement, state, &frame).await;
+			match collected(rows, ended, scalar, group_rows, *collect, &frame) {
+				Ok((value, is_rows)) => write_shaped(regs, *dst, value, is_rows),
 				Err(ControlFlow::Break) if on_break.is_some() => {
 					return Ok(on_break.map(|at| at as usize));
 				}
@@ -103,9 +113,10 @@ pub(super) async fn step(
 				.and_then(|ops| ops.get(*served as usize))
 				.cloned()
 				.ok_or_else(held)?;
-			let (rows, ended, scalar) = super::serve::run_served(&frame, &op, spec).await;
-			match collected(rows, ended, scalar, *collect) {
-				Ok(value) => write(regs, *dst, value),
+			let (rows, ended, scalar, group_rows) =
+				super::serve::run_served(&frame, &op, spec).await;
+			match collected(rows, ended, scalar, group_rows, *collect, &frame) {
+				Ok((value, is_rows)) => write_shaped(regs, *dst, value, is_rows),
 				Err(ControlFlow::Break) if on_break.is_some() => {
 					return Ok(on_break.map(|at| at as usize));
 				}
@@ -141,7 +152,8 @@ pub(super) async fn step(
 				(rows.len() as u64, ended)
 			})
 			.await?;
-			write(regs, *dst, value_of(vec![rendered], true, *collect));
+			let (value, is_rows) = value_of(vec![rendered], true, false, *collect);
+			write_shaped(regs, *dst, value, is_rows);
 		}
 		// The host runs a nested statement over the row it is evaluated for.
 		BlockInstr::Nested {
@@ -164,8 +176,10 @@ pub(super) async fn step(
 			// with a binding stays shared; one borrowed from the row or the
 			// program is copied, since a slot outlives both.
 			let held = match std::mem::replace(&mut regs[*value as usize], Scalar::None) {
-				Scalar::Value(Held::Shared(shared)) => Held::Shared(shared),
-				Scalar::Value(Held::Owned(value)) => Held::Owned(value),
+				Scalar::Value(Held::Shared(shared) | Held::SharedRows(shared)) => {
+					Held::Shared(shared)
+				}
+				Scalar::Value(Held::Owned(value) | Held::OwnedRows(value)) => Held::Owned(value),
 				other @ (Scalar::None
 				| Scalar::Null
 				| Scalar::Bool(_)
@@ -254,7 +268,12 @@ pub(super) async fn step(
 		}
 		BlockInstr::Return {
 			value,
-		} => return Err(ControlFlow::Return(read(regs, *value))),
+		} => {
+			ctx.root()
+				.returned_rows
+				.store(regs[*value as usize].is_rows(), std::sync::atomic::Ordering::Relaxed);
+			return Err(ControlFlow::Return(read(regs, *value)));
+		}
 		BlockInstr::IterStart {
 			src,
 			slot,
@@ -363,17 +382,38 @@ pub(super) async fn step(
 			};
 			let sleep = async {
 				tokio::select! {
-					_ = common::time::sleep(duration.0) => {},
-					_ = frame.cancellation().cancelled() => {},
+					_ = common::time::sleep(duration.0) => Ok(()),
+					dur = frame.ctx().query_deadline_expired() => {
+						Err(ControlFlow::Err(anyhow::Error::new(
+							crate::err::EngineError::QueryTimedout(dur),
+						)))
+					}
+					_ = frame.cancellation().cancelled() => {
+						if let Some(reason) = frame.ctx().done(true).map_err(ControlFlow::Err)? {
+							return Err(ControlFlow::Err(anyhow::Error::new(match reason {
+								crate::ctx::reason::Reason::Timedout(d) => {
+									crate::err::EngineError::QueryTimedout(d.0)
+								}
+								crate::ctx::reason::Reason::Canceled => {
+									crate::err::EngineError::QueryCancelled
+								}
+							})));
+						}
+						Err(ControlFlow::Err(anyhow::Error::new(
+							crate::err::EngineError::QueryCancelled,
+						)))
+					}
 				}
 			};
-			// A sleep the context's deadline cuts short fails with the
-			// deadline's error, as the SLEEP operator's does.
-			match frame.ctx().timeout() {
+			// A sleep cut short by an explicit scoped context deadline (e.g.
+			// `api::timeout`) fails with `Elapsed` ("deadline has elapsed"), while
+			// `QUERY_TIMEOUT` (including changes from `ALTER SYSTEM QUERY_TIMEOUT`
+			// and `ALTER SYSTEM DROP QUERY_TIMEOUT`) fails with `QueryTimedout`.
+			match frame.ctx().own_timeout() {
 				Some(remaining) => common::time::timeout(remaining, sleep)
 					.await
-					.map_err(|elapsed| ControlFlow::Err(anyhow::Error::new(elapsed)))?,
-				None => sleep.await,
+					.map_err(|elapsed| ControlFlow::Err(anyhow::Error::new(elapsed)))??,
+				None => sleep.await?,
 			}
 		}
 	}
@@ -388,26 +428,51 @@ fn collected(
 	mut values: Vec<Value>,
 	ended: FlowResult<()>,
 	scalar: bool,
+	group_rows: bool,
 	collect: Collect,
-) -> FlowResult<Value> {
+	frame: &ExecutionContext,
+) -> FlowResult<(Value, bool)> {
 	match ended {
 		Ok(()) => {}
-		Err(ControlFlow::Return(value)) if collect == Collect::Return => values.push(value),
-		Err(ControlFlow::Return(value)) if collect == Collect::Let => return Ok(value),
+		Err(ControlFlow::Return(value)) if collect == Collect::Return => {
+			let returned_rows =
+				frame.root().returned_rows.swap(false, std::sync::atomic::Ordering::Relaxed);
+			if scalar {
+				return Ok((value, returned_rows));
+			}
+			values.push(value);
+			return Ok((Value::Array(crate::val::Array(values)), true));
+		}
+		Err(ControlFlow::Return(value)) if collect == Collect::Let => {
+			frame.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+			return Ok((value, false));
+		}
 		Err(signal) => return Err(signal),
 	}
-	Ok(value_of(values, scalar, collect))
+	Ok(value_of(values, scalar, group_rows, collect))
 }
 
-/// A statement's value from its rows, as `collect` says.
-fn value_of(mut values: Vec<Value>, scalar: bool, collect: Collect) -> Value {
+/// A statement's value from its rows, as `collect` says, and whether that
+/// value is an array-of-rows envelope.
+fn value_of(
+	mut values: Vec<Value>,
+	scalar: bool,
+	group_rows: bool,
+	collect: Collect,
+) -> (Value, bool) {
 	match collect {
-		Collect::Discard => Value::None,
-		Collect::Block if scalar => values.pop().unwrap_or(Value::None),
-		Collect::Let if scalar => values.into_iter().next().unwrap_or(Value::None),
-		Collect::Return if scalar && values.len() == 1 => values.pop().expect("one value"),
-		Collect::Return if scalar && values.is_empty() => Value::None,
-		Collect::Block | Collect::Return | Collect::Let => Value::Array(crate::val::Array(values)),
+		Collect::Discard => (Value::None, false),
+		Collect::Block if scalar => {
+			let is_rows = !values.is_empty() && group_rows;
+			(values.pop().unwrap_or(Value::None), is_rows)
+		}
+		Collect::Let if scalar => (values.into_iter().next().unwrap_or(Value::None), false),
+		Collect::Return if scalar && values.len() <= 1 => {
+			let is_rows = group_rows && !values.is_empty();
+			(values.pop().unwrap_or(Value::None), is_rows)
+		}
+		Collect::Block | Collect::Return => (Value::Array(crate::val::Array(values)), true),
+		Collect::Let => (Value::Array(crate::val::Array(values)), false),
 	}
 }
 
@@ -437,11 +502,17 @@ async fn resolve_names_unsealed(
 		Some(options) => {
 			(options.ns().ok().map(str::to_owned), options.db().ok().map(str::to_owned))
 		}
-		None => match frame.database() {
-			Ok(db) => (Some(db.ns_name().to_owned()), Some(db.db_name().to_owned())),
-			Err(_) => (None, None),
-		},
+		None => {
+			let (ns, db) = super::host::context_names(frame);
+			(ns.map(str::to_owned), db.map(str::to_owned))
+		}
 	};
+	if required >= ContextLevel::Namespace && ns.is_none() {
+		return Err(failed(ExecError::NsEmpty));
+	}
+	if required >= ContextLevel::Database && db.is_none() {
+		return Err(failed(ExecError::DbEmpty));
+	}
 	let ns_def = if required >= ContextLevel::Namespace {
 		let ns = ns.as_deref().ok_or_else(|| failed(ExecError::NsEmpty))?;
 		Some(txn.expect_ns_by_name(ns).await.map_err(failed)?)

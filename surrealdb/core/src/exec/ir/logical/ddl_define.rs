@@ -10,22 +10,26 @@ use surrealdb_strand::{Strand, TableName};
 
 use super::ddl::{
 	DdlForm, DdlOperand, DdlPlan, PlanError, Planned, Slots, alias_refusal, comment_text,
-	literal_value, protected_arg_refusal, stored_value, template, written_comment, written_text,
+	literal_value, protected_arg_refusal, protected_param_refusal, stored_value,
+	table_ddl_resource, template, written_comment, written_text,
 };
 use super::ops::{DefineAttrs, LogOp};
 use crate::exec::ir::iface::region_kind::StoredRole;
 use crate::exec::ir::iface::statements::{
 	AccessDurationShape, AccessSecrets, AccessTypeShape, BearerShape, ConfigShape, DdlChecks,
 	DefaultConfigShape, DefaultShape, DefineAccess, DefineApi, DefineField, DefineFunction,
-	DefineObject, DefineTable, DefineUser, IndexColumn, IndexSpec, JwtIssueShape, JwtShape,
-	JwtVerifyShape, OnDeleteShape, OperandSlot, Place, PlacePart, RecordAccessShape,
-	ReferenceShape, TemplateHole, UnaddressedPart, UserDurationShape, UserSecrets, ViewShape,
+	DefineObject, DefineTable, DefineUser, DefinitionTemplate, IndexColumn, IndexSpec,
+	JwtIssueShape, JwtShape, JwtVerifyShape, OnDeleteShape, OperandSlot, Place, PlacePart,
+	RecordAccessShape, ReferenceShape, TemplateHole, UnaddressedPart, UserDurationShape,
+	UserSecrets, ViewShape,
 };
 use crate::exec::vm::codec::Codec;
+use crate::exec::vm::payload::Refusal;
 use crate::expr::access_type::{AccessType, BearerAccess, JwtAccess, JwtAccessVerify};
 use crate::expr::index_kind::Index;
 use crate::expr::reference::ReferenceDeleteStrategy;
 use crate::expr::statements::DefineStatement;
+use crate::expr::statements::define::DefineKind;
 use crate::expr::statements::define::config::ConfigInner;
 use crate::expr::statements::define::field::DefineDefault;
 use crate::expr::{Base, Expr, Literal, Part, SelectStatement, View};
@@ -117,6 +121,7 @@ const SEQUENCE_HOLES: &[TemplateHole] = &[
 	TemplateHole::Name,
 	TemplateHole::Other("batch"),
 	TemplateHole::Other("start"),
+	TemplateHole::Other("increment"),
 	TemplateHole::Other("timeout"),
 ];
 
@@ -181,7 +186,22 @@ pub(crate) fn template_holes(form: DdlForm) -> Option<&'static [TemplateHole]> {
 	})
 }
 
+/// What a `DEFINE` form plans: its form, the action, resource and base it is checked under, its
+/// object, the template of the definition it stores, its `IF NOT EXISTS` / `OVERWRITE` mode, and
+/// the refusal its body raises while forming the definition.
+type Defined = (
+	DdlForm,
+	(Action, ResourceKind, Base),
+	DefineObject,
+	DefinitionTemplate,
+	DefineKind,
+	Option<Refusal>,
+);
+
 /// Plans a `DEFINE`. `checks` is what the statement checks against the catalog.
+///
+/// This is the dispatch: a form of more than a few operands is planned by a function of its own,
+/// so a statement compiles only the form it defines.
 pub(super) fn plan_define<'e>(
 	define: &'e DefineStatement,
 	checks: DdlChecks,
@@ -215,85 +235,8 @@ pub(super) fn plan_define<'e>(
 				None,
 			)
 		}
-		DefineStatement::Database(stmt) => {
-			let name = s.name(DdlOperand::Name, &stmt.name)?;
-			let comment = s.comment(&stmt.comment)?;
-			let definition = crate::catalog::DatabaseDefinition {
-				namespace_id: crate::catalog::NamespaceId(0),
-				database_id: crate::catalog::DatabaseId(stmt.id.unwrap_or(0)),
-				name: Strand::new(written_text(&stmt.name).unwrap_or_default()),
-				comment: comment_text(&stmt.comment),
-				changefeed: stmt.changefeed,
-				strict: stmt.strict,
-				compatibility: Default::default(),
-			};
-			(
-				DdlForm::DefineDatabase,
-				(EDIT, ResourceKind::Database, Base::Ns),
-				DefineObject::Database {
-					id: stmt.id,
-					name,
-					strict: stmt.strict,
-					changefeed: stmt.changefeed,
-					comment,
-					compatibility: stmt.compatibility,
-				},
-				template(
-					"DatabaseDefinition",
-					stored_value(codec, &definition, "DatabaseDefinition")?,
-					DATABASE_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
-		}
-		DefineStatement::Function(stmt) => {
-			let comment = s.comment(&stmt.comment)?;
-			let params = stmt.args.iter().map(|(name, _)| Strand::new(name)).collect();
-			let body = s.region(
-				crate::exec::ir::iface::region_kind::RegionKind::StoredClause(StoredRole::Body),
-				super::ddl::Body::Function {
-					block: Box::new(Expr::Block(Box::new(stmt.block.clone()))),
-					params,
-				},
-			)?;
-			let permissions = s.permission(&stmt.permissions)?;
-			let definition = crate::catalog::FunctionDefinition {
-				name: stmt.name.clone(),
-				args: stmt.args.clone(),
-				block: stmt.block.clone(),
-				body: crate::catalog::LogicalBlockBody::of(&stmt.block),
-				permissions: stmt.permissions.clone(),
-				permissions_body: crate::catalog::LogicalPermissionBody::of(&stmt.permissions),
-				returns: stmt.returns.clone(),
-				comment: comment_text(&stmt.comment),
-				auth_limit: crate::catalog::auth::AuthLimit::default(),
-				graphql_alias: stmt.graphql_alias.clone(),
-				graphql_deprecated: stmt.graphql_deprecated.clone(),
-			};
-			(
-				DdlForm::DefineFunction,
-				(EDIT, ResourceKind::Function, Base::Db),
-				DefineObject::Function(Box::new(DefineFunction {
-					name: stmt.name.clone(),
-					args: stmt.args.clone().into_boxed_slice(),
-					returns: stmt.returns.clone(),
-					graphql_alias: stmt.graphql_alias.clone(),
-					graphql_deprecated: stmt.graphql_deprecated.clone(),
-					comment,
-					body,
-					permissions,
-				})),
-				template(
-					"StoredFunctionDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredFunctionDefinition")?,
-					FUNCTION_HOLES,
-				),
-				stmt.kind.clone(),
-				protected_arg_refusal(&stmt.args)
-					.or_else(|| alias_refusal(&stmt.graphql_alias, "function")),
-			)
-		}
+		DefineStatement::Database(stmt) => plan_define_database(stmt, &mut s, codec)?,
+		DefineStatement::Function(stmt) => plan_define_function(stmt, &mut s, codec)?,
 		DefineStatement::Analyzer(stmt) => {
 			let comment = s.comment(&stmt.comment)?;
 			let name = s.name(DdlOperand::Name, &stmt.name)?;
@@ -349,630 +292,28 @@ pub(super) fn plan_define<'e>(
 					PARAM_HOLES,
 				),
 				stmt.kind.clone(),
-				None,
+				protected_param_refusal(&stmt.name),
 			)
 		}
-		DefineStatement::Table(stmt) => {
-			let name = s.name(DdlOperand::Name, &stmt.name)?;
-			let (view, view_definition) = match stmt
-				.view
-				.as_ref()
-				.map(|view| (view, crate::catalog::view::view_to_definition(view)))
-			{
-				Some((view, Ok(definition))) => {
-					let query = s.region(
-						crate::exec::ir::iface::region_kind::RegionKind::StoredClause(
-							StoredRole::View,
-						),
-						super::ddl::Body::Select(Box::new(view_select(view))),
-					)?;
-					let backfill = match backfill_select(&definition)? {
-						Some(select) => Some(s.region(
-							crate::exec::ir::iface::region_kind::RegionKind::Subquery,
-							super::ddl::Body::Select(Box::new(select)),
-						)?),
-						None => None,
-					};
-					let mut group_fields = Vec::new();
-					for expr in group_field_exprs(&definition)? {
-						group_fields.push(s.region(
-							crate::exec::ir::iface::region_kind::RegionKind::Clause(
-								crate::exec::ir::iface::region_kind::ClauseRole::Projection,
-							),
-							super::ddl::Body::Clause(std::borrow::Cow::Owned(expr)),
-						)?);
-					}
-					(
-						Some(ViewShape {
-							what: view.what.clone().into_boxed_slice(),
-							query,
-							backfill,
-							group_fields: group_fields.into_boxed_slice(),
-						}),
-						Some(definition),
-					)
-				}
-				// A view the catalog refuses holds no regions: the statement's checks carry its
-				// refusal (`DdlChecks::DefineTable::view_refusal`), and the definition is formed
-				// without it, as the catalog forms it.
-				Some((_, Err(_))) | None => (None, None),
-			};
-			let permissions = s.permissions(&stmt.permissions)?;
-			let comment = s.comment(&stmt.comment)?;
-			let tb = TableName::new(written_text(&stmt.name).unwrap_or_default());
-			let mut definition = table_template(stmt, tb, view_definition);
-			// The type as the clauses of a lightweight relation leave it.
-			if let DdlChecks::DefineTable {
-				table_type,
-				..
-			} = &checks
-			{
-				definition.table_type = table_type.clone();
-			}
-			(
-				DdlForm::DefineTable,
-				(EDIT, ResourceKind::Table, Base::Db),
-				DefineObject::Table(Box::new(DefineTable {
-					id: stmt.id,
-					name,
-					drop: stmt.drop,
-					full: stmt.full,
-					view,
-					permissions,
-					changefeed: stmt.changefeed,
-					comment,
-					table_type: stmt.table_type.clone(),
-					graphql_alias: stmt.graphql_alias.clone(),
-					graphql_deprecated: stmt.graphql_deprecated.clone(),
-					inline_edges_cap: stmt.inline_edges_cap,
-					inline_refs_cap: stmt.inline_refs_cap,
-				})),
-				template(
-					"StoredTableDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredTableDefinition")?,
-					TABLE_HOLES,
-				),
-				stmt.kind.clone(),
-				alias_refusal(&stmt.graphql_alias, "table"),
-			)
-		}
-		DefineStatement::Event(stmt) => {
-			let name = s.name(DdlOperand::Name, &stmt.name)?;
-			let target_table = s.name(DdlOperand::Table, &stmt.target_table)?;
-			let comment = s.comment(&stmt.comment)?;
-			let when = s.stored(StoredRole::When, &stmt.when)?;
-			let mut then = Vec::with_capacity(stmt.then.len());
-			for expr in &stmt.then {
-				then.push(s.stored(StoredRole::Then, expr)?);
-			}
-			let definition = crate::catalog::EventDefinition::new(
-				Strand::new(written_text(&stmt.name).unwrap_or_default()),
-				TableName::new(written_text(&stmt.target_table).unwrap_or_default()),
-				stmt.when.clone(),
-				stmt.then.clone(),
-				stmt.event_kind.clone().into(),
-				crate::catalog::auth::AuthLimit::default(),
-				comment_text(&stmt.comment),
-			);
-			(
-				DdlForm::DefineEvent,
-				(EDIT, ResourceKind::Event, Base::Db),
-				DefineObject::Event {
-					name,
-					target_table,
-					when,
-					then: then.into_boxed_slice(),
-					comment,
-					event_kind: stmt.event_kind.clone(),
-				},
-				template(
-					"StoredEventDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredEventDefinition")?,
-					EVENT_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
-		}
-		DefineStatement::Field(stmt) => {
-			let comment = s.comment(&stmt.comment)?;
-			let name = s.field_name(&stmt.name)?;
-			let what = s.name(DdlOperand::Table, &stmt.what)?;
-			let value = stmt.value.as_ref().map(|e| s.stored(StoredRole::Value, e)).transpose()?;
-			let assert =
-				stmt.assert.as_ref().map(|e| s.stored(StoredRole::Assert, e)).transpose()?;
-			let computed =
-				stmt.computed.as_ref().map(|e| s.stored(StoredRole::Computed, e)).transpose()?;
-			let default = match &stmt.default {
-				DefineDefault::None => DefaultShape::None,
-				DefineDefault::Always(expr) => {
-					DefaultShape::Always(s.stored(StoredRole::Default, expr)?)
-				}
-				DefineDefault::Set(expr) => DefaultShape::Set(s.stored(StoredRole::Default, expr)?),
-			};
-			let permissions = s.permissions(&stmt.permissions)?;
-			let reference = match &stmt.reference {
-				None => None,
-				Some(reference) => Some(ReferenceShape {
-					on_delete: match &reference.on_delete {
-						ReferenceDeleteStrategy::Reject => OnDeleteShape::Reject,
-						ReferenceDeleteStrategy::Ignore => OnDeleteShape::Ignore,
-						ReferenceDeleteStrategy::Cascade => OnDeleteShape::Cascade,
-						ReferenceDeleteStrategy::Unset => OnDeleteShape::Unset,
-						ReferenceDeleteStrategy::Custom(expr) => {
-							OnDeleteShape::Custom(s.stored(StoredRole::Then, expr)?)
-						}
-					},
-				}),
-			};
-			let definition = field_template(stmt, &comment_text(&stmt.comment));
-			(
-				DdlForm::DefineField,
-				(EDIT, ResourceKind::Field, Base::Db),
-				DefineObject::Field(Box::new(DefineField {
-					name,
-					what,
-					field_kind: stmt.field_kind.clone(),
-					flexible: stmt.flexible,
-					readonly: stmt.readonly,
-					inline: stmt.inline,
-					value,
-					assert,
-					computed,
-					default,
-					permissions,
-					comment,
-					reference,
-					graphql_alias: stmt.graphql_alias.clone(),
-					graphql_deprecated: stmt.graphql_deprecated.clone(),
-					migrate: stmt.migrate.clone().map(Box::new),
-					sql_type: stmt.sql_type.clone(),
-				})),
-				template(
-					"StoredFieldDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredFieldDefinition")?,
-					FIELD_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
-		}
-		DefineStatement::Index(stmt) => {
-			let name = s.name(DdlOperand::Name, &stmt.name)?;
-			let what = s.name(DdlOperand::Table, &stmt.what)?;
-			let mut columns = Vec::with_capacity(stmt.cols.len());
-			for column in &stmt.cols {
-				columns.push(index_column(&mut s, column)?);
-			}
-			let comment = s.comment(&stmt.comment)?;
-			let index = match &stmt.index {
-				Index::Idx => IndexSpec::Idx,
-				Index::Uniq {
-					..
-				} => IndexSpec::Uniq,
-				Index::Hnsw(params) => IndexSpec::Hnsw(params.clone()),
-				Index::FullText(params) => IndexSpec::FullText(params.clone()),
-				Index::Count(condition) => IndexSpec::Count(
-					condition
-						.as_ref()
-						.map(|cond| s.stored(StoredRole::When, &cond.0))
-						.transpose()?,
-				),
-				Index::DiskAnn(params) => IndexSpec::DiskAnn(params.clone()),
-				Index::Spatial => IndexSpec::Spatial,
-			};
-			let definition = crate::catalog::IndexDefinition {
-				index_id: crate::catalog::IndexId(0),
-				name: Strand::new(written_text(&stmt.name).unwrap_or_default()),
-				table_name: TableName::new(written_text(&stmt.what).unwrap_or_default()),
-				cols: written_index_columns(&stmt.cols).unwrap_or_default(),
-				index: stmt.index.clone().into(),
-				count_cond: if let Index::Count(Some(cond)) = &stmt.index {
-					Some(cond.clone())
-				} else {
-					None
-				},
-				comment: comment_text(&stmt.comment),
-				prepare_remove: false,
-				format_version: crate::catalog::INDEX_FORMAT_VERSION,
-				nulls_not_distinct: matches!(
-					stmt.index,
-					Index::Uniq {
-						nulls_not_distinct: true
-					}
-				),
-			};
-			(
-				DdlForm::DefineIndex,
-				(EDIT, ResourceKind::Index, Base::Db),
-				DefineObject::Index {
-					name,
-					name_text: surrealdb_types::ToSql::to_sql(&stmt.name).into_boxed_str(),
-					what,
-					columns: columns.into_boxed_slice(),
-					index,
-					comment,
-					concurrently: stmt.concurrently,
-				},
-				template(
-					"StoredIndexDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredIndexDefinition")?,
-					INDEX_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
-		}
-		DefineStatement::User(stmt) => {
-			let token = s.duration(DdlOperand::TokenDuration, &stmt.duration.token)?;
-			let session = s.duration(DdlOperand::SessionDuration, &stmt.duration.session)?;
-			let comment = s.comment(&stmt.comment)?;
-			let name = s.name(DdlOperand::Name, &stmt.name)?;
-			let password = s.password(&stmt.pending_password)?;
-			let definition = crate::catalog::UserDefinition {
-				name: Strand::new(written_text(&stmt.name).unwrap_or_default()),
-				// The derived credentials are holes filled from `UserSecrets` when the statement
-				// runs, so the encoded template, which the text form prints, holds none.
-				hash: String::new(),
-				code: String::new(),
-				roles: stmt.roles.clone(),
-				token_duration: cast_duration(&stmt.duration.token),
-				session_duration: cast_duration(&stmt.duration.session),
-				comment: comment_text(&stmt.comment),
-				base: stmt.base.into(),
-				scram: None,
-			};
-			(
-				DdlForm::DefineUser,
-				(EDIT, ResourceKind::Actor, stmt.base),
-				DefineObject::User(Box::new(DefineUser {
-					name,
-					base: stmt.base,
-					password,
-					secrets: UserSecrets {
-						hash: stmt.hash.clone(),
-						hash_is_set: stmt.hash_is_set,
-						code: stmt.code.clone(),
-						scram: stmt.scram.clone(),
-					},
-					roles: stmt.roles.clone().into_boxed_slice(),
-					duration: UserDurationShape {
-						token,
-						session,
-					},
-					comment,
-				})),
-				template(
-					"UserDefinition",
-					stored_value(codec, &definition, "UserDefinition")?,
-					USER_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
-		}
+		DefineStatement::Table(stmt) => plan_define_table(stmt, &mut s, codec, &checks)?,
+		DefineStatement::Event(stmt) => plan_define_event(stmt, &mut s, codec)?,
+		DefineStatement::Field(stmt) => plan_define_field(stmt, &mut s, codec)?,
+		DefineStatement::Index(stmt) => plan_define_index(stmt, &mut s, codec)?,
+		DefineStatement::User(stmt) => plan_define_user(stmt, &mut s, codec)?,
 		DefineStatement::Model(_) => {
 			return Err(PlanError::Unsupported(String::from(
 				"DEFINE MODEL: this build does not run SurrealML models",
 			)));
 		}
-		DefineStatement::Module(stmt) => {
-			let comment = s.comment(&stmt.comment)?;
-			let permissions = s.permission(&stmt.permissions)?;
-			let definition = crate::catalog::ModuleDefinition {
-				name: stmt.name.clone(),
-				executable: stmt.executable.clone().into(),
-				digest: stmt.digest.clone(),
-				signer: stmt.signer.clone(),
-				unsigned: stmt.unsigned,
-				capabilities: stmt.capabilities.clone(),
-				bindings: stmt.bindings.clone(),
-				// A hole the session's limit fills when the statement runs.
-				auth_limit: crate::catalog::auth::AuthLimit::default(),
-				comment: comment_text(&stmt.comment),
-				permissions: stmt.permissions.clone(),
-				permissions_body: crate::catalog::LogicalPermissionBody::of(&stmt.permissions),
-			};
-			(
-				DdlForm::DefineModule,
-				(EDIT, ResourceKind::Module, Base::Db),
-				DefineObject::Module {
-					name: stmt.name.clone(),
-					executable: stmt.executable.clone(),
-					unsigned: stmt.unsigned,
-					signed: stmt.signer.is_some(),
-					comment,
-					permissions,
-				},
-				template(
-					"StoredModuleDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredModuleDefinition")?,
-					MODULE_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
-		}
+		DefineStatement::Module(stmt) => plan_define_module(stmt, &mut s, codec)?,
 		DefineStatement::Access(stmt) => {
-			let grant = s.duration(DdlOperand::GrantDuration, &stmt.duration.grant)?;
-			let token = s.duration(DdlOperand::TokenDuration, &stmt.duration.token)?;
-			let session = s.duration(DdlOperand::SessionDuration, &stmt.duration.session)?;
-			let comment = s.comment(&stmt.comment)?;
-			let access_type = access_type_shape(&mut s, &stmt.access_type)?;
-			let name = s.name(DdlOperand::Name, &stmt.name)?;
-			let authenticate = stmt
-				.authenticate
-				.as_ref()
-				.map(|e| s.stored(StoredRole::Authenticate, e))
-				.transpose()?;
-			let context =
-				stmt.context.as_ref().map(|e| s.stored(StoredRole::Context, e)).transpose()?;
-			let (signup, signin) = match &stmt.access_type {
-				AccessType::Record(record) => (record.signup.as_ref(), record.signin.as_ref()),
-				AccessType::Jwt(_) | AccessType::Bearer(_) => (None, None),
-			};
-			let signup = signup.map(|e| s.stored(StoredRole::Signup, e)).transpose()?;
-			let signin = signin.map(|e| s.stored(StoredRole::Signin, e)).transpose()?;
-			let access_type = match access_type {
-				AccessTypeBuilt::Record {
-					jwt,
-					bearer,
-				} => AccessTypeShape::Record(Box::new(RecordAccessShape {
-					signup,
-					signin,
-					jwt,
-					bearer,
-				})),
-				AccessTypeBuilt::Jwt(jwt) => AccessTypeShape::Jwt(jwt),
-				AccessTypeBuilt::Bearer(bearer) => AccessTypeShape::Bearer(bearer),
-			};
-			planning_refusal = access_refusal(&access_definition(stmt, Credentials::Written), stmt);
-			let definition = access_definition(stmt, Credentials::Emptied);
-			(
-				DdlForm::DefineAccess,
-				(EDIT, ResourceKind::Actor, stmt.base),
-				DefineObject::Access(Box::new(DefineAccess {
-					name,
-					base: stmt.base,
-					access_type,
-					secrets: AccessSecrets {
-						written: s.take_credentials().into_boxed_slice(),
-					},
-					authenticate,
-					context,
-					duration: AccessDurationShape {
-						grant,
-						token,
-						session,
-					},
-					comment,
-				})),
-				template(
-					"StoredAccessDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredAccessDefinition")?,
-					ACCESS_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
+			plan_define_access(stmt, &mut s, codec, &mut planning_refusal)?
 		}
-		DefineStatement::Config(stmt) => {
-			let kind = stmt.inner.kind();
-			let base = crate::ddl::define::config::config_kind_base(&kind);
-			let shape = match &stmt.inner {
-				ConfigInner::GraphQL(config) => ConfigShape::GraphQL(config.clone()),
-				ConfigInner::Api(config) => ConfigShape::Api(s.api_config(config)?),
-				ConfigInner::Default(config) => ConfigShape::Default(DefaultConfigShape {
-					namespace: s.name(DdlOperand::ConfigNamespace, &config.namespace)?,
-					database: s.name(DdlOperand::ConfigDatabase, &config.database)?,
-				}),
-			};
-			let definition = match &stmt.inner {
-				ConfigInner::GraphQL(config) => {
-					crate::catalog::ConfigDefinition::GraphQL(config.clone())
-				}
-				ConfigInner::Api(config) => {
-					crate::catalog::ConfigDefinition::Api(catalog_api_config(config))
-				}
-				ConfigInner::Default(config) => {
-					crate::catalog::ConfigDefinition::Default(crate::catalog::DefaultConfig {
-						namespace: written_text(&config.namespace),
-						database: written_text(&config.database),
-					})
-				}
-			};
-			(
-				DdlForm::DefineConfig,
-				(EDIT, ResourceKind::Config(kind), base.into()),
-				DefineObject::Config(Box::new(shape)),
-				template(
-					"StoredConfigDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredConfigDefinition")?,
-					CONFIG_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
-		}
-		DefineStatement::Api(stmt) => {
-			let path = s.name(DdlOperand::Path, &stmt.path)?;
-			let config = s.api_config(&stmt.config)?;
-			let mut actions = Vec::with_capacity(stmt.actions.len());
-			for action in &stmt.actions {
-				let handler = s.stored(StoredRole::Action, &action.action)?;
-				let config = s.api_config(&action.config)?;
-				actions.push(crate::exec::ir::iface::statements::ApiActionShape {
-					methods: action.methods.clone().into_boxed_slice(),
-					action: handler,
-					config,
-				});
-			}
-			let comment = s.comment(&stmt.comment)?;
-			let fallback =
-				stmt.fallback.as_ref().map(|e| s.stored(StoredRole::Fallback, e)).transpose()?;
-			let path_text = written_text(&stmt.path).and_then(|text| text.parse().ok());
-			let definition = crate::catalog::ApiDefinition {
-				path: match path_text {
-					Some(path) => path,
-					None => "/".parse().map_err(|_| {
-						PlanError::Invariant("the root API path did not parse".into())
-					})?,
-				},
-				actions: stmt
-					.actions
-					.iter()
-					.map(|action| crate::catalog::ApiAction {
-						methods: action.methods.iter().map(|m| (*m).into()).collect(),
-						action: action.action.clone(),
-						config: catalog_api_config(&action.config),
-					})
-					.collect(),
-				fallback: stmt.fallback.clone(),
-				config: catalog_api_config(&stmt.config),
-				auth_limit: crate::catalog::auth::AuthLimit::default(),
-				security: stmt.security.into(),
-				comment: comment_text(&stmt.comment),
-			};
-			(
-				DdlForm::DefineApi,
-				(EDIT, ResourceKind::Api, Base::Db),
-				DefineObject::Api(Box::new(DefineApi {
-					path,
-					actions: actions.into_boxed_slice(),
-					fallback,
-					config,
-					comment,
-				})),
-				template(
-					"StoredApiDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredApiDefinition")?,
-					API_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
-		}
-		DefineStatement::Bucket(stmt) => {
-			let name = s.name(DdlOperand::Name, &stmt.name)?;
-			let backend = match &stmt.backend {
-				Some(expr) => Some(s.evaluated(DdlOperand::Backend, expr)?),
-				None => None,
-			};
-			let comment = s.comment(&stmt.comment)?;
-			let permissions = s.permission(&stmt.permissions)?;
-			let definition = crate::catalog::BucketDefinition {
-				id: None,
-				name: Strand::new(written_text(&stmt.name).unwrap_or_default()),
-				backend: match &stmt.backend {
-					Some(Expr::Literal(Literal::String(text))) => Some(text.clone()),
-					_ => None,
-				},
-				permissions: stmt.permissions.clone(),
-				readonly: stmt.readonly,
-				comment: comment_text(&stmt.comment),
-				presign_nonce: uuid::Uuid::nil(),
-			};
-			(
-				DdlForm::DefineBucket,
-				(EDIT, ResourceKind::Bucket, stmt.base),
-				DefineObject::Bucket {
-					name,
-					base: stmt.base,
-					backend,
-					permissions,
-					readonly: stmt.readonly,
-					comment,
-				},
-				template(
-					"StoredBucketDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredBucketDefinition")?,
-					BUCKET_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
-		}
-		DefineStatement::Type(stmt) => {
-			let comment = s.comment(&stmt.comment)?;
-			let permissions = s.permission(&stmt.permissions)?;
-			let body = crate::catalog::TypeBody::declared(stmt.body.clone());
-			let labels = match &body {
-				crate::catalog::TypeBody::Union(labels) => labels.labels.len(),
-				crate::catalog::TypeBody::Kind(_) => 0,
-			};
-			let definition = crate::catalog::TypeDefinition {
-				id: crate::catalog::TypeId(0),
-				name: stmt.name.clone(),
-				body,
-				asserts: stmt.asserts.clone(),
-				default: stmt.default.clone(),
-				sql_type: stmt.sql_type.clone(),
-				permissions: stmt.permissions.clone(),
-				comment: comment_text(&stmt.comment),
-			};
-			let refusal = (labels >= crate::catalog::ENUM_LABEL_IDENT_LIMIT as usize).then(|| {
-				crate::exec::vm::payload::Refusal::InvalidStatement {
-					message: format!(
-						"The type '{}' lists {labels} labels; a union holds at most {}",
-						stmt.name,
-						crate::catalog::ENUM_LABEL_IDENT_LIMIT - 1
-					),
-				}
-			});
-			(
-				DdlForm::DefineType,
-				(EDIT, ResourceKind::Parameter, Base::Db),
-				DefineObject::Type {
-					name: stmt.name.clone(),
-					comment,
-					permissions,
-				},
-				template(
-					"StoredTypeDefinition",
-					stored_value(codec, &definition.to_stored(), "StoredTypeDefinition")?,
-					TYPE_HOLES,
-				),
-				stmt.kind.clone(),
-				refusal,
-			)
-		}
-		DefineStatement::Sequence(stmt) => {
-			let name = s.name(DdlOperand::Name, &stmt.name)?;
-			let timeout = s.duration(DdlOperand::Timeout, &stmt.timeout)?;
-			let batch = s.evaluated(DdlOperand::Batch, &stmt.batch)?;
-			let start = s.evaluated(DdlOperand::Start, &stmt.start)?;
-			let definition = crate::catalog::SequenceDefinition {
-				name: Strand::new(written_text(&stmt.name).unwrap_or_default()),
-				batch: if let Expr::Literal(Literal::Integer(i)) = &stmt.batch {
-					u32::try_from(*i).unwrap_or(0)
-				} else {
-					0
-				},
-				start: if let Expr::Literal(Literal::Integer(i)) = &stmt.start {
-					*i
-				} else {
-					0
-				},
-				timeout: cast_duration(&stmt.timeout),
-			};
-			(
-				DdlForm::DefineSequence,
-				(EDIT, ResourceKind::Sequence, Base::Db),
-				DefineObject::Sequence {
-					name,
-					batch,
-					start,
-					timeout,
-				},
-				template(
-					"SequenceDefinition",
-					stored_value(codec, &definition, "SequenceDefinition")?,
-					SEQUENCE_HOLES,
-				),
-				stmt.kind.clone(),
-				None,
-			)
-		}
+		DefineStatement::Config(stmt) => plan_define_config(stmt, &mut s, codec)?,
+		DefineStatement::Api(stmt) => plan_define_api(stmt, &mut s, codec)?,
+		DefineStatement::Bucket(stmt) => plan_define_bucket(stmt, &mut s, codec)?,
+		DefineStatement::Type(stmt) => plan_define_type(stmt, &mut s, codec)?,
+		DefineStatement::Sequence(stmt) => plan_define_sequence(stmt, &mut s, codec)?,
 	};
 	let op = LogOp::Define(Box::new(DefineAttrs {
 		object,
@@ -984,6 +325,834 @@ pub(super) fn plan_define<'e>(
 	plan.refusal = refusal;
 	plan.planning_refusal = planning_refusal;
 	Ok(plan)
+}
+
+/// Plans `DEFINE DATABASE`.
+#[inline(never)]
+fn plan_define_database<'e>(
+	stmt: &'e crate::expr::statements::define::DefineDatabaseStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let name = s.name(DdlOperand::Name, &stmt.name)?;
+	let comment = s.comment(&stmt.comment)?;
+	let definition = crate::catalog::DatabaseDefinition {
+		namespace_id: crate::catalog::NamespaceId(0),
+		database_id: crate::catalog::DatabaseId(stmt.id.unwrap_or(0)),
+		name: Strand::new(written_text(&stmt.name).unwrap_or_default()),
+		comment: comment_text(&stmt.comment),
+		changefeed: stmt.changefeed,
+		strict: stmt.strict,
+		compatibility: Default::default(),
+	};
+	Ok((
+		DdlForm::DefineDatabase,
+		(EDIT, ResourceKind::Database, Base::Ns),
+		DefineObject::Database {
+			id: stmt.id,
+			name,
+			strict: stmt.strict,
+			changefeed: stmt.changefeed,
+			comment,
+			compatibility: stmt.compatibility,
+		},
+		template(
+			"DatabaseDefinition",
+			stored_value(codec, &definition, "DatabaseDefinition")?,
+			DATABASE_HOLES,
+		),
+		stmt.kind.clone(),
+		None,
+	))
+}
+
+/// Plans `DEFINE FUNCTION`.
+#[inline(never)]
+fn plan_define_function<'e>(
+	stmt: &'e crate::expr::statements::define::DefineFunctionStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let comment = s.comment(&stmt.comment)?;
+	let params = stmt.args.iter().map(|(name, _)| Strand::new(name)).collect();
+	let body = s.region(
+		crate::exec::ir::iface::region_kind::RegionKind::StoredClause(StoredRole::Body),
+		super::ddl::Body::Function {
+			block: Box::new(Expr::Block(Box::new(stmt.block.clone()))),
+			params,
+		},
+	)?;
+	let permissions = s.permission(&stmt.permissions)?;
+	let definition = crate::catalog::FunctionDefinition {
+		name: stmt.name.clone(),
+		args: stmt.args.clone(),
+		block: stmt.block.clone(),
+		body: crate::catalog::LogicalBlockBody::of(&stmt.block),
+		permissions: stmt.permissions.clone(),
+		permissions_body: crate::catalog::LogicalPermissionBody::of(&stmt.permissions),
+		returns: stmt.returns.clone(),
+		comment: comment_text(&stmt.comment),
+		auth_limit: crate::catalog::auth::AuthLimit::default(),
+		graphql_alias: stmt.graphql_alias.clone(),
+		graphql_deprecated: stmt.graphql_deprecated.clone(),
+		security: stmt.security.into(),
+	};
+	Ok((
+		DdlForm::DefineFunction,
+		(EDIT, ResourceKind::Function, Base::Db),
+		DefineObject::Function(Box::new(DefineFunction {
+			name: stmt.name.clone(),
+			args: stmt.args.clone().into_boxed_slice(),
+			returns: stmt.returns.clone(),
+			graphql_alias: stmt.graphql_alias.clone(),
+			graphql_deprecated: stmt.graphql_deprecated.clone(),
+			comment,
+			body,
+			permissions,
+		})),
+		template(
+			"StoredFunctionDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredFunctionDefinition")?,
+			FUNCTION_HOLES,
+		),
+		stmt.kind.clone(),
+		protected_arg_refusal(&stmt.args)
+			.or_else(|| alias_refusal(&stmt.graphql_alias, "function")),
+	))
+}
+
+/// Plans `DEFINE TABLE`.
+#[inline(never)]
+fn plan_define_table<'e>(
+	stmt: &'e crate::expr::statements::define::DefineTableStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+	checks: &DdlChecks,
+) -> Planned<Defined> {
+	let name = s.name(DdlOperand::Name, &stmt.name)?;
+	let (view, view_definition) =
+		match stmt.view.as_ref().map(|view| (view, crate::catalog::view::view_to_definition(view)))
+		{
+			Some((view, Ok(definition))) => {
+				let query = s.region(
+					crate::exec::ir::iface::region_kind::RegionKind::StoredClause(StoredRole::View),
+					super::ddl::Body::Select(Box::new(view_select(view))),
+				)?;
+				let backfill = match backfill_select(&definition)? {
+					Some(select) => Some(s.region(
+						crate::exec::ir::iface::region_kind::RegionKind::Subquery,
+						super::ddl::Body::Select(Box::new(select)),
+					)?),
+					None => None,
+				};
+				let mut group_fields = Vec::new();
+				for expr in group_field_exprs(&definition)? {
+					group_fields.push(s.region(
+						crate::exec::ir::iface::region_kind::RegionKind::Clause(
+							crate::exec::ir::iface::region_kind::ClauseRole::Projection,
+						),
+						super::ddl::Body::Clause(std::borrow::Cow::Owned(expr)),
+					)?);
+				}
+				(
+					Some(ViewShape {
+						what: view.what.clone().into_boxed_slice(),
+						query,
+						backfill,
+						group_fields: group_fields.into_boxed_slice(),
+					}),
+					Some(definition),
+				)
+			}
+			// A view the catalog refuses holds no regions: the statement's checks carry its
+			// refusal (`DdlChecks::DefineTable::view_refusal`), and the definition is formed
+			// without it, as the catalog forms it.
+			Some((_, Err(_))) | None => (None, None),
+		};
+	let permissions = s.permissions(&stmt.permissions)?;
+	let comment = s.comment(&stmt.comment)?;
+	let tb = TableName::new(written_text(&stmt.name).unwrap_or_default());
+	let mut definition = table_template(stmt, tb, view_definition);
+	// The type as the clauses of a lightweight relation leave it.
+	if let DdlChecks::DefineTable {
+		table_type,
+		..
+	} = checks
+	{
+		definition.table_type = table_type.clone();
+	}
+	Ok((
+		DdlForm::DefineTable,
+		(
+			EDIT,
+			table_ddl_resource(
+				&stmt.name,
+				ResourceKind::Table,
+				matches!(stmt.kind, DefineKind::IfNotExists),
+			),
+			Base::Db,
+		),
+		DefineObject::Table(Box::new(DefineTable {
+			id: stmt.id,
+			name,
+			drop: stmt.drop,
+			full: stmt.full,
+			view,
+			permissions,
+			changefeed: stmt.changefeed,
+			comment,
+			table_type: stmt.table_type.clone(),
+			graphql_alias: stmt.graphql_alias.clone(),
+			graphql_deprecated: stmt.graphql_deprecated.clone(),
+			inline_edges_cap: stmt.inline_edges_cap,
+			inline_refs_cap: stmt.inline_refs_cap,
+		})),
+		template(
+			"StoredTableDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredTableDefinition")?,
+			TABLE_HOLES,
+		),
+		stmt.kind.clone(),
+		alias_refusal(&stmt.graphql_alias, "table"),
+	))
+}
+
+/// Plans `DEFINE EVENT`.
+#[inline(never)]
+fn plan_define_event<'e>(
+	stmt: &'e crate::expr::statements::define::DefineEventStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let name = s.name(DdlOperand::Name, &stmt.name)?;
+	let target_table = s.name(DdlOperand::Table, &stmt.target_table)?;
+	let comment = s.comment(&stmt.comment)?;
+	let when = s.stored(StoredRole::When, &stmt.when)?;
+	let mut then = Vec::with_capacity(stmt.then.len());
+	for expr in &stmt.then {
+		then.push(s.stored(StoredRole::Then, expr)?);
+	}
+	let definition = crate::catalog::EventDefinition::new(
+		Strand::new(written_text(&stmt.name).unwrap_or_default()),
+		TableName::new(written_text(&stmt.target_table).unwrap_or_default()),
+		stmt.when.clone(),
+		stmt.then.clone(),
+		stmt.event_kind.clone().into(),
+		crate::catalog::auth::AuthLimit::default(),
+		comment_text(&stmt.comment),
+	);
+	Ok((
+		DdlForm::DefineEvent,
+		(EDIT, table_ddl_resource(&stmt.target_table, ResourceKind::Event, false), Base::Db),
+		DefineObject::Event {
+			name,
+			target_table,
+			when,
+			then: then.into_boxed_slice(),
+			comment,
+			event_kind: stmt.event_kind.clone(),
+		},
+		template(
+			"StoredEventDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredEventDefinition")?,
+			EVENT_HOLES,
+		),
+		stmt.kind.clone(),
+		None,
+	))
+}
+
+/// Plans `DEFINE FIELD`.
+#[inline(never)]
+fn plan_define_field<'e>(
+	stmt: &'e crate::expr::statements::define::DefineFieldStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let comment = s.comment(&stmt.comment)?;
+	let name = s.field_name(&stmt.name)?;
+	let what = s.name(DdlOperand::Table, &stmt.what)?;
+	let value = stmt.value.as_ref().map(|e| s.stored(StoredRole::Value, e)).transpose()?;
+	let assert = stmt.assert.as_ref().map(|e| s.stored(StoredRole::Assert, e)).transpose()?;
+	let computed = stmt.computed.as_ref().map(|e| s.stored(StoredRole::Computed, e)).transpose()?;
+	let default = match &stmt.default {
+		DefineDefault::None => DefaultShape::None,
+		DefineDefault::Always(expr) => DefaultShape::Always(s.stored(StoredRole::Default, expr)?),
+		DefineDefault::Set(expr) => DefaultShape::Set(s.stored(StoredRole::Default, expr)?),
+	};
+	let permissions = s.permissions(&stmt.permissions)?;
+	let reference = match &stmt.reference {
+		None => None,
+		Some(reference) => Some(ReferenceShape {
+			on_delete: match &reference.on_delete {
+				ReferenceDeleteStrategy::Reject => OnDeleteShape::Reject,
+				ReferenceDeleteStrategy::Ignore => OnDeleteShape::Ignore,
+				ReferenceDeleteStrategy::Cascade => OnDeleteShape::Cascade,
+				ReferenceDeleteStrategy::Unset => OnDeleteShape::Unset,
+				ReferenceDeleteStrategy::Custom(expr) => {
+					OnDeleteShape::Custom(s.stored(StoredRole::Then, expr)?)
+				}
+			},
+		}),
+	};
+	let definition = field_template(stmt, &comment_text(&stmt.comment));
+	Ok((
+		DdlForm::DefineField,
+		(
+			EDIT,
+			table_ddl_resource(
+				&stmt.what,
+				ResourceKind::Field,
+				matches!(stmt.kind, DefineKind::IfNotExists),
+			),
+			Base::Db,
+		),
+		DefineObject::Field(Box::new(DefineField {
+			name,
+			what,
+			field_kind: stmt.field_kind.clone(),
+			flexible: stmt.flexible,
+			readonly: stmt.readonly,
+			inline: stmt.inline,
+			value,
+			assert,
+			computed,
+			default,
+			permissions,
+			comment,
+			reference,
+			graphql_alias: stmt.graphql_alias.clone(),
+			graphql_deprecated: stmt.graphql_deprecated.clone(),
+			migrate: stmt.migrate.clone().map(Box::new),
+			sql_type: stmt.sql_type.clone(),
+		})),
+		template(
+			"StoredFieldDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredFieldDefinition")?,
+			FIELD_HOLES,
+		),
+		stmt.kind.clone(),
+		None,
+	))
+}
+
+/// Plans `DEFINE INDEX`.
+#[inline(never)]
+fn plan_define_index<'e>(
+	stmt: &'e crate::expr::statements::define::DefineIndexStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let name = s.name(DdlOperand::Name, &stmt.name)?;
+	let what = s.name(DdlOperand::Table, &stmt.what)?;
+	let mut columns = Vec::with_capacity(stmt.cols.len());
+	for (i, column) in stmt.cols.iter().enumerate() {
+		if let Some(expr) = stmt.key_exprs.get(i).and_then(Option::as_ref) {
+			columns.push(IndexColumn::Expression(s.stored(StoredRole::IndexColumn, expr)?));
+		} else {
+			columns.push(index_column(s, column)?);
+		}
+	}
+	let comment = s.comment(&stmt.comment)?;
+	let index = match &stmt.index {
+		Index::Idx => IndexSpec::Idx,
+		Index::Uniq {
+			..
+		} => IndexSpec::Uniq,
+		Index::Hnsw(params) => IndexSpec::Hnsw(params.clone()),
+		Index::FullText(params) => IndexSpec::FullText(params.clone()),
+		Index::Count(condition) => IndexSpec::Count(
+			condition.as_ref().map(|cond| s.stored(StoredRole::When, &cond.0)).transpose()?,
+		),
+		Index::DiskAnn(params) => IndexSpec::DiskAnn(params.clone()),
+		Index::Spatial => IndexSpec::Spatial,
+	};
+	// A partial index's predicate decides, once per write, whether a row is a member, and the
+	// planner reads the index wherever a query repeats the predicate. It is held to what an index
+	// key is: a predicate whose answer can change without a write of the row (a clock, a random
+	// value, the session, another record) would leave the index disagreeing with the table.
+	let where_cond_slot = stmt
+		.where_cond
+		.as_ref()
+		.map(|cond| s.stored(StoredRole::IndexColumn, &cond.0))
+		.transpose()?;
+	let key_exprs = if stmt.key_exprs.iter().any(Option::is_some) {
+		Some(stmt.key_exprs.clone())
+	} else {
+		None
+	};
+	let definition = crate::catalog::IndexDefinition {
+		index_id: crate::catalog::IndexId(0),
+		name: Strand::new(written_text(&stmt.name).unwrap_or_default()),
+		table_name: TableName::new(written_text(&stmt.what).unwrap_or_default()),
+		cols: written_index_columns(&stmt.cols, &stmt.key_exprs).unwrap_or_default(),
+		index: stmt.index.clone().into(),
+		count_cond: if let Index::Count(Some(cond)) = &stmt.index {
+			Some(cond.clone())
+		} else {
+			None
+		},
+		where_cond: stmt.where_cond.clone(),
+		key_exprs,
+		comment: comment_text(&stmt.comment),
+		prepare_remove: false,
+		format_version: crate::catalog::INDEX_FORMAT_VERSION,
+		nulls_not_distinct: matches!(
+			stmt.index,
+			Index::Uniq {
+				nulls_not_distinct: true
+			}
+		),
+	};
+	Ok((
+		DdlForm::DefineIndex,
+		(
+			EDIT,
+			table_ddl_resource(
+				&stmt.what,
+				ResourceKind::Index,
+				matches!(stmt.kind, DefineKind::IfNotExists),
+			),
+			Base::Db,
+		),
+		DefineObject::Index {
+			name,
+			name_text: surrealdb_types::ToSql::to_sql(&stmt.name).into_boxed_str(),
+			what,
+			columns: columns.into_boxed_slice(),
+			index,
+			where_cond: where_cond_slot,
+			comment,
+			concurrently: stmt.concurrently,
+		},
+		template(
+			"StoredIndexDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredIndexDefinition")?,
+			INDEX_HOLES,
+		),
+		stmt.kind.clone(),
+		None,
+	))
+}
+
+/// Plans `DEFINE USER`.
+#[inline(never)]
+fn plan_define_user<'e>(
+	stmt: &'e crate::expr::statements::define::DefineUserStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let token = s.duration(DdlOperand::TokenDuration, &stmt.duration.token)?;
+	let session = s.duration(DdlOperand::SessionDuration, &stmt.duration.session)?;
+	let comment = s.comment(&stmt.comment)?;
+	let name = s.name(DdlOperand::Name, &stmt.name)?;
+	let password = s.password(&stmt.pending_password)?;
+	let definition = crate::catalog::UserDefinition {
+		name: Strand::new(written_text(&stmt.name).unwrap_or_default()),
+		// The derived credentials are holes filled from `UserSecrets` when the statement
+		// runs, so the encoded template, which the text form prints, holds none.
+		hash: String::new(),
+		code: String::new(),
+		roles: stmt.roles.clone(),
+		token_duration: cast_duration(&stmt.duration.token),
+		session_duration: cast_duration(&stmt.duration.session),
+		comment: comment_text(&stmt.comment),
+		base: stmt.base.into(),
+		scram: None,
+	};
+	Ok((
+		DdlForm::DefineUser,
+		(EDIT, ResourceKind::Actor, stmt.base),
+		DefineObject::User(Box::new(DefineUser {
+			name,
+			base: stmt.base,
+			password,
+			secrets: UserSecrets {
+				hash: stmt.hash.clone(),
+				hash_is_set: stmt.hash_is_set,
+				code: stmt.code.clone(),
+				scram: stmt.scram.clone(),
+			},
+			roles: stmt.roles.clone().into_boxed_slice(),
+			duration: UserDurationShape {
+				token,
+				session,
+			},
+			comment,
+		})),
+		template("UserDefinition", stored_value(codec, &definition, "UserDefinition")?, USER_HOLES),
+		stmt.kind.clone(),
+		None,
+	))
+}
+
+/// Plans `DEFINE MODULE`.
+#[inline(never)]
+fn plan_define_module<'e>(
+	stmt: &'e crate::expr::statements::define::DefineModuleStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let comment = s.comment(&stmt.comment)?;
+	let permissions = s.permission(&stmt.permissions)?;
+	let definition = crate::catalog::ModuleDefinition {
+		name: stmt.name.clone(),
+		executable: stmt.executable.clone().into(),
+		digest: stmt.digest.clone(),
+		signer: stmt.signer.clone(),
+		unsigned: stmt.unsigned,
+		capabilities: stmt.capabilities.clone(),
+		bindings: stmt.bindings.clone(),
+		// A hole the session's limit fills when the statement runs.
+		auth_limit: crate::catalog::auth::AuthLimit::default(),
+		comment: comment_text(&stmt.comment),
+		permissions: stmt.permissions.clone(),
+		permissions_body: crate::catalog::LogicalPermissionBody::of(&stmt.permissions),
+	};
+	Ok((
+		DdlForm::DefineModule,
+		(EDIT, ResourceKind::Module, Base::Db),
+		DefineObject::Module {
+			name: stmt.name.clone(),
+			executable: stmt.executable.clone(),
+			unsigned: stmt.unsigned,
+			signed: stmt.signer.is_some(),
+			comment,
+			permissions,
+		},
+		template(
+			"StoredModuleDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredModuleDefinition")?,
+			MODULE_HOLES,
+		),
+		stmt.kind.clone(),
+		None,
+	))
+}
+
+/// Plans `DEFINE ACCESS`.
+#[inline(never)]
+fn plan_define_access<'e>(
+	stmt: &'e crate::expr::statements::define::DefineAccessStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+	planning_refusal: &mut Option<Refusal>,
+) -> Planned<Defined> {
+	let grant = s.duration(DdlOperand::GrantDuration, &stmt.duration.grant)?;
+	let token = s.duration(DdlOperand::TokenDuration, &stmt.duration.token)?;
+	let session = s.duration(DdlOperand::SessionDuration, &stmt.duration.session)?;
+	let comment = s.comment(&stmt.comment)?;
+	let access_type = access_type_shape(s, &stmt.access_type)?;
+	let name = s.name(DdlOperand::Name, &stmt.name)?;
+	let authenticate =
+		stmt.authenticate.as_ref().map(|e| s.stored(StoredRole::Authenticate, e)).transpose()?;
+	let context = stmt.context.as_ref().map(|e| s.stored(StoredRole::Context, e)).transpose()?;
+	let (signup, signin) = match &stmt.access_type {
+		AccessType::Record(record) => (record.signup.as_ref(), record.signin.as_ref()),
+		AccessType::Jwt(_) | AccessType::Bearer(_) => (None, None),
+	};
+	let signup = signup.map(|e| s.stored(StoredRole::Signup, e)).transpose()?;
+	let signin = signin.map(|e| s.stored(StoredRole::Signin, e)).transpose()?;
+	let access_type = match access_type {
+		AccessTypeBuilt::Record {
+			jwt,
+			bearer,
+		} => AccessTypeShape::Record(Box::new(RecordAccessShape {
+			signup,
+			signin,
+			jwt,
+			bearer,
+		})),
+		AccessTypeBuilt::Jwt(jwt) => AccessTypeShape::Jwt(jwt),
+		AccessTypeBuilt::Bearer(bearer) => AccessTypeShape::Bearer(bearer),
+	};
+	*planning_refusal = access_refusal(&access_definition(stmt, Credentials::Written), stmt);
+	let definition = access_definition(stmt, Credentials::Emptied);
+	Ok((
+		DdlForm::DefineAccess,
+		(EDIT, ResourceKind::Actor, stmt.base),
+		DefineObject::Access(Box::new(DefineAccess {
+			name,
+			base: stmt.base,
+			access_type,
+			secrets: AccessSecrets {
+				written: s.take_credentials().into_boxed_slice(),
+			},
+			authenticate,
+			context,
+			duration: AccessDurationShape {
+				grant,
+				token,
+				session,
+			},
+			comment,
+		})),
+		template(
+			"StoredAccessDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredAccessDefinition")?,
+			ACCESS_HOLES,
+		),
+		stmt.kind.clone(),
+		None,
+	))
+}
+
+/// Plans `DEFINE CONFIG`.
+#[inline(never)]
+fn plan_define_config<'e>(
+	stmt: &'e crate::expr::statements::define::DefineConfigStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let kind = stmt.inner.kind();
+	let base = crate::ddl::define::config::config_kind_base(&kind);
+	let shape = match &stmt.inner {
+		ConfigInner::GraphQL(config) => ConfigShape::GraphQL(config.clone()),
+		ConfigInner::Api(config) => ConfigShape::Api(s.api_config(config)?),
+		ConfigInner::Default(config) => ConfigShape::Default(DefaultConfigShape {
+			namespace: s.name(DdlOperand::ConfigNamespace, &config.namespace)?,
+			database: s.name(DdlOperand::ConfigDatabase, &config.database)?,
+		}),
+	};
+	let definition = match &stmt.inner {
+		ConfigInner::GraphQL(config) => crate::catalog::ConfigDefinition::GraphQL(config.clone()),
+		ConfigInner::Api(config) => {
+			crate::catalog::ConfigDefinition::Api(catalog_api_config(config))
+		}
+		ConfigInner::Default(config) => {
+			crate::catalog::ConfigDefinition::Default(crate::catalog::DefaultConfig {
+				namespace: written_text(&config.namespace),
+				database: written_text(&config.database),
+			})
+		}
+	};
+	Ok((
+		DdlForm::DefineConfig,
+		(EDIT, ResourceKind::Config(kind), base.into()),
+		DefineObject::Config(Box::new(shape)),
+		template(
+			"StoredConfigDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredConfigDefinition")?,
+			CONFIG_HOLES,
+		),
+		stmt.kind.clone(),
+		None,
+	))
+}
+
+/// Plans `DEFINE API`.
+#[inline(never)]
+fn plan_define_api<'e>(
+	stmt: &'e crate::expr::statements::define::DefineApiStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let path = s.name(DdlOperand::Path, &stmt.path)?;
+	let config = s.api_config(&stmt.config)?;
+	let mut actions = Vec::with_capacity(stmt.actions.len());
+	for action in &stmt.actions {
+		let handler = s.stored(StoredRole::Action, &action.action)?;
+		let config = s.api_config(&action.config)?;
+		actions.push(crate::exec::ir::iface::statements::ApiActionShape {
+			methods: action.methods.clone().into_boxed_slice(),
+			action: handler,
+			config,
+		});
+	}
+	let comment = s.comment(&stmt.comment)?;
+	let fallback = stmt.fallback.as_ref().map(|e| s.stored(StoredRole::Fallback, e)).transpose()?;
+	let path_text = written_text(&stmt.path).and_then(|text| text.parse().ok());
+	let definition = crate::catalog::ApiDefinition {
+		path: match path_text {
+			Some(path) => path,
+			None => "/"
+				.parse()
+				.map_err(|_| PlanError::Invariant("the root API path did not parse".into()))?,
+		},
+		actions: stmt
+			.actions
+			.iter()
+			.map(|action| crate::catalog::ApiAction {
+				methods: action.methods.iter().map(|m| (*m).into()).collect(),
+				action: action.action.clone(),
+				config: catalog_api_config(&action.config),
+			})
+			.collect(),
+		fallback: stmt.fallback.clone(),
+		config: catalog_api_config(&stmt.config),
+		auth_limit: crate::catalog::auth::AuthLimit::default(),
+		security: stmt.security.into(),
+		comment: comment_text(&stmt.comment),
+	};
+	Ok((
+		DdlForm::DefineApi,
+		(EDIT, ResourceKind::Api, Base::Db),
+		DefineObject::Api(Box::new(DefineApi {
+			path,
+			actions: actions.into_boxed_slice(),
+			fallback,
+			config,
+			comment,
+		})),
+		template(
+			"StoredApiDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredApiDefinition")?,
+			API_HOLES,
+		),
+		stmt.kind.clone(),
+		None,
+	))
+}
+
+/// Plans `DEFINE BUCKET`.
+#[inline(never)]
+fn plan_define_bucket<'e>(
+	stmt: &'e crate::expr::statements::define::DefineBucketStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let name = s.name(DdlOperand::Name, &stmt.name)?;
+	let backend = match &stmt.backend {
+		Some(expr) => Some(s.evaluated(DdlOperand::Backend, expr)?),
+		None => None,
+	};
+	let comment = s.comment(&stmt.comment)?;
+	let permissions = s.permission(&stmt.permissions)?;
+	let definition = crate::catalog::BucketDefinition {
+		id: None,
+		name: Strand::new(written_text(&stmt.name).unwrap_or_default()),
+		backend: match &stmt.backend {
+			Some(Expr::Literal(Literal::String(text))) => Some(text.clone()),
+			_ => None,
+		},
+		permissions: stmt.permissions.clone(),
+		readonly: stmt.readonly,
+		comment: comment_text(&stmt.comment),
+		presign_nonce: uuid::Uuid::nil(),
+	};
+	Ok((
+		DdlForm::DefineBucket,
+		(EDIT, ResourceKind::Bucket, stmt.base),
+		DefineObject::Bucket {
+			name,
+			base: stmt.base,
+			backend,
+			permissions,
+			readonly: stmt.readonly,
+			comment,
+		},
+		template(
+			"StoredBucketDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredBucketDefinition")?,
+			BUCKET_HOLES,
+		),
+		stmt.kind.clone(),
+		None,
+	))
+}
+
+/// Plans `DEFINE TYPE`.
+#[inline(never)]
+fn plan_define_type<'e>(
+	stmt: &'e crate::expr::statements::define::DefineTypeStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let comment = s.comment(&stmt.comment)?;
+	let permissions = s.permission(&stmt.permissions)?;
+	let body = crate::catalog::TypeBody::declared(stmt.body.clone());
+	let labels = match &body {
+		crate::catalog::TypeBody::Union(labels) => labels.labels.len(),
+		crate::catalog::TypeBody::Kind(_) => 0,
+	};
+	let definition = crate::catalog::TypeDefinition {
+		id: crate::catalog::TypeId(0),
+		name: stmt.name.clone(),
+		body,
+		asserts: stmt.asserts.clone(),
+		default: stmt.default.clone(),
+		sql_type: stmt.sql_type.clone(),
+		permissions: stmt.permissions.clone(),
+		comment: comment_text(&stmt.comment),
+	};
+	let refusal = (labels >= crate::catalog::ENUM_LABEL_IDENT_LIMIT as usize).then(|| {
+		crate::exec::vm::payload::Refusal::InvalidStatement {
+			message: format!(
+				"The type '{}' lists {labels} labels; a union holds at most {}",
+				stmt.name,
+				crate::catalog::ENUM_LABEL_IDENT_LIMIT - 1
+			),
+		}
+	});
+	Ok((
+		DdlForm::DefineType,
+		(EDIT, ResourceKind::Parameter, Base::Db),
+		DefineObject::Type {
+			name: stmt.name.clone(),
+			comment,
+			permissions,
+		},
+		template(
+			"StoredTypeDefinition",
+			stored_value(codec, &definition.to_stored(), "StoredTypeDefinition")?,
+			TYPE_HOLES,
+		),
+		stmt.kind.clone(),
+		refusal,
+	))
+}
+
+/// Plans `DEFINE SEQUENCE`.
+#[inline(never)]
+fn plan_define_sequence<'e>(
+	stmt: &'e crate::expr::statements::define::DefineSequenceStatement,
+	s: &mut Slots<'e>,
+	codec: &'static Codec,
+) -> Planned<Defined> {
+	let name = s.name(DdlOperand::Name, &stmt.name)?;
+	let timeout = s.duration(DdlOperand::Timeout, &stmt.timeout)?;
+	let batch = s.evaluated(DdlOperand::Batch, &stmt.batch)?;
+	let start = s.evaluated(DdlOperand::Start, &stmt.start)?;
+	let increment = s.evaluated(DdlOperand::Increment, &stmt.increment)?;
+	let definition = crate::catalog::SequenceDefinition {
+		name: Strand::new(written_text(&stmt.name).unwrap_or_default()),
+		batch: if let Expr::Literal(Literal::Integer(i)) = &stmt.batch {
+			u32::try_from(*i).unwrap_or(0)
+		} else {
+			0
+		},
+		start: if let Expr::Literal(Literal::Integer(i)) = &stmt.start {
+			*i
+		} else {
+			0
+		},
+		increment: if let Expr::Literal(Literal::Integer(i)) = &stmt.increment
+			&& *i >= 1
+		{
+			*i
+		} else {
+			crate::catalog::SequenceDefinition::default_increment()
+		},
+		timeout: cast_duration(&stmt.timeout),
+	};
+	Ok((
+		DdlForm::DefineSequence,
+		(EDIT, ResourceKind::Sequence, Base::Db),
+		DefineObject::Sequence {
+			name,
+			batch,
+			start,
+			increment,
+			timeout,
+		},
+		template(
+			"SequenceDefinition",
+			stored_value(codec, &definition, "SequenceDefinition")?,
+			SEQUENCE_HOLES,
+		),
+		stmt.kind.clone(),
+		None,
+	))
 }
 
 /// The definition `DEFINE TABLE` `stmt` forms for table `tb` with `view`, as the catalog stores
@@ -1156,10 +1325,18 @@ fn group_field_exprs(definition: &crate::catalog::ViewDefinition) -> Planned<Vec
 }
 
 /// The columns of an index as written, as the body reads them: a literal subscript stays, a
-/// string one names a field. `None` when one is not a plain path.
-fn written_index_columns(cols: &[Expr]) -> Option<Vec<crate::expr::Idiom>> {
+/// string one names a field, and an expression column uses its `@` placeholder. `None` when a
+/// non-expression column is not a plain path.
+fn written_index_columns(
+	cols: &[Expr],
+	key_exprs: &[Option<Expr>],
+) -> Option<Vec<crate::expr::Idiom>> {
 	cols.iter()
-		.map(|col| {
+		.enumerate()
+		.map(|(i, col)| {
+			if key_exprs.get(i).and_then(Option::as_ref).is_some() {
+				return Some(crate::catalog::IndexDefinition::expr_placeholder_idiom());
+			}
 			let Expr::Idiom(idiom) = col else {
 				return None;
 			};

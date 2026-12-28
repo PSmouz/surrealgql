@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fmt::{self, Debug};
 #[cfg(storage)]
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -24,6 +24,7 @@ use crate::config::RuntimeConfig;
 use crate::ctx::cancel::CancelHandle;
 #[cfg(test)]
 use crate::ctx::canceller::Canceller;
+use crate::ctx::query_deadline::QueryDeadline;
 use crate::ctx::reason::Reason;
 use crate::dbs::capabilities::Error as CapabilitiesError;
 #[cfg(feature = "surrealism")]
@@ -89,8 +90,13 @@ pub(crate) enum Binding<'a> {
 pub struct Context {
 	// An optional parent context.
 	parent: Option<FrozenContext>,
-	// An optional deadline.
+	// An optional scoped deadline (e.g. `api::timeout`).
 	deadline: Option<(Instant, Duration)>,
+	// Mutable request-scoped query-timeout deadline (`QUERY_TIMEOUT`), shared
+	// across all derived contexts of the request so `ALTER SYSTEM QUERY_TIMEOUT`
+	// and `ALTER SYSTEM DROP QUERY_TIMEOUT` take effect immediately for the rest
+	// of the request.
+	query_deadline: Option<Arc<QueryDeadline>>,
 	// An optional slow log configuration used by the executor to log statements
 	// that exceed a given duration threshold. This configuration is propagated
 	// from the datastore into the context for the lifetime of a request.
@@ -104,6 +110,10 @@ pub struct Context {
 	// cancel instead of running to completion. `None` for contexts without
 	// an external cancel source (embedded callers, internal use).
 	cancel_token: Option<tokio_util::sync::CancellationToken>,
+	// When `cancelled` was installed via [`Self::set_cancellation`], records
+	// whether the handle was tripped by a wall-clock query timeout (`Some(dur)`)
+	// rather than a client cancellation (`None`).
+	cancel_timeout: Option<Arc<OnceLock<Option<Duration>>>>,
 	// A collection of read only values stored in this context. Shared with the
 	// snapshots taken of it, and copied on the first write made while one is held.
 	values: Arc<HashMap<Strand, Arc<Value>>>,
@@ -154,6 +164,15 @@ pub struct Context {
 	// `*Ctx` half of every emitted [`crate::observe`] event without
 	// re-walking the session value tree on every emit.
 	tenant_identity: Option<Arc<crate::observe::TenantIdentity>>,
+	/// The `$session` value of the session attached to the query, with the
+	/// session information read from it ([`Self::attach_session`]).
+	session_info: Option<(Arc<Value>, Arc<crate::exec::context::SessionInfo>)>,
+	/// Connection-scoped sequence state (`currval` / `lastval`).
+	sequence_session: Option<crate::dbs::SequenceSession>,
+	/// Whether SQL foreign-key enforcement is active for the session (`false` under MySQL
+	/// `SET FOREIGN_KEY_CHECKS = 0`). Propagated across isolated assertion, event, and cascade
+	/// frames.
+	foreign_key_checks: bool,
 	/// The statement families the entry that started the query serves. Set on
 	/// the root context and copied by every derivation, so stored code run
 	/// under a descendant is lowered and run under the same surface.
@@ -197,6 +216,11 @@ pub struct Context {
 	/// Where the writes of the transaction the broker buffers for are noted,
 	/// installed and cleared with it ([`crate::dbs::live_recheck`]).
 	live_recheck: Option<Arc<crate::dbs::live_recheck::LiveRecheck>>,
+	/// The writer fence of the request running here, on a transaction its caller owns, which an
+	/// invocation of a closure whose body may write arms ([`crate::dbs::request_writer`]). Carried
+	/// to the contexts the request's statements derive, and to none that runs work of its own: a
+	/// background or concurrent context, which may outlive the request.
+	request_writer: Option<Arc<crate::dbs::request_writer::RequestWriter>>,
 	/// The host-provided `SHOW CHANGES` source, when the datastore has one.
 	changefeed_source: Option<Arc<dyn crate::lq::external::ChangeFeedSource>>,
 	/// How a running program gives up its thread once it has spent its
@@ -283,11 +307,174 @@ struct Shared {
 	dynamic_configuration: DynamicConfiguration,
 }
 
+/// What a datastore hands every root context it builds, gathered once so a
+/// request's context takes reference-count bumps instead of rebuilding it.
+///
+/// The handles that can be swapped at runtime (the capabilities, the HTTP
+/// client) are held as they were when this was built, so a holder checks that
+/// they are still the datastore's current ones before building from it.
+///
+/// A root context counts a reference to each handle it holds, as does every
+/// context derived from it, and drops them when the request ends. Those counts
+/// are held in [`Replica`]s rather than in one allocation per handle, so that
+/// threads running requests at once count on different cache lines: each
+/// thread builds its root contexts from the replica [`Self::replica`] assigns
+/// it. Every replica holds a copy of the same handles, whose state is shared.
+///
+/// The capabilities are not replicated: caches of parsed and compiled
+/// statements key on the identity of the capabilities they were built under,
+/// so every context must hold the one allocation the datastore holds.
+pub(crate) struct DatastoreHandles {
+	pub(crate) capabilities: Arc<Capabilities>,
+	#[cfg(feature = "http")]
+	pub(crate) http_client: Arc<HttpClient>,
+	pub(crate) compiled_units: Arc<crate::exec::vm::units::CompiledUnits>,
+	slow_log: Option<SlowLog>,
+	pub(crate) auth_enabled: bool,
+	replicas: Box<[Replica]>,
+}
+
+/// One copy of the handles a context counts references to; see
+/// [`DatastoreHandles`]. Each is an allocation of its own, holding a clone of
+/// the datastore's handle.
+struct Replica {
+	#[cfg(feature = "http")]
+	http_client: Arc<HttpClient>,
+	config: Arc<RuntimeConfig>,
+	shared: Arc<Shared>,
+}
+
+/// The most replicas a [`DatastoreHandles`] holds.
+const MAX_REPLICAS: usize = 256;
+
+impl DatastoreHandles {
+	#[expect(clippy::too_many_arguments)]
+	pub(crate) fn new(
+		node_id: Uuid,
+		auth_enabled: bool,
+		dynamic_configuration: DynamicConfiguration,
+		slow_log: Option<SlowLog>,
+		capabilities: &Arc<Capabilities>,
+		index_stores: IndexStores,
+		index_builder: IndexBuilder,
+		sequences: Sequences,
+		cache: Arc<DatastoreCache>,
+		#[cfg(feature = "http")] http_client: Arc<HttpClient>,
+		function_registry: Arc<FunctionRegistry>,
+		live_units: Arc<crate::exec::vm::live::LiveUnits>,
+		compiled_units: Arc<crate::exec::vm::units::CompiledUnits>,
+		#[cfg(storage)] temporary_directory: Option<Arc<PathBuf>>,
+		buckets: BucketsManager,
+		config: &RuntimeConfig,
+		#[cfg(feature = "surrealism")] surrealism_cache: Arc<SurrealismCache>,
+	) -> Self {
+		let shared = Shared {
+			index_stores,
+			cache: Some(cache),
+			index_builder: Some(Arc::new(index_builder)),
+			sequences: Some(Arc::new(sequences)),
+			buckets: Some(buckets),
+			#[cfg(feature = "surrealism")]
+			surrealism_cache: Some(surrealism_cache),
+			#[cfg(storage)]
+			temporary_directory,
+			#[cfg(feature = "surrealism")]
+			server_capabilities: Arc::clone(capabilities),
+			function_registry,
+			live_units: Some(live_units),
+			compiled_units: Some(Arc::clone(&compiled_units)),
+			node_id,
+			dynamic_configuration,
+		};
+		let count = std::thread::available_parallelism()
+			.map_or(1, std::num::NonZeroUsize::get)
+			.clamp(1, MAX_REPLICAS);
+		let replicas = (0..count)
+			.map(|_| Replica {
+				#[cfg(feature = "http")]
+				http_client: Arc::new(HttpClient::clone(&http_client)),
+				config: Arc::new(config.clone()),
+				shared: Arc::new(shared.clone()),
+			})
+			.collect();
+		Self {
+			capabilities: Arc::clone(capabilities),
+			#[cfg(feature = "http")]
+			http_client,
+			compiled_units,
+			slow_log,
+			auth_enabled,
+			replicas,
+		}
+	}
+
+	/// The replica the current thread builds its root contexts from: the same
+	/// one on every call from a thread, chosen by the thread's [`ThreadSlot`].
+	fn replica(&self) -> &Replica {
+		thread_local! {
+			static SLOT: ThreadSlot = ThreadSlot::take();
+		}
+		let slot = SLOT.try_with(|slot| slot.0).unwrap_or(0);
+		&self.replicas[slot % self.replicas.len()]
+	}
+}
+
+/// A number held by one live thread, which a thread takes on its first use and
+/// frees when it exits. A thread takes the lowest free number, so while no
+/// more threads are live at once than a [`DatastoreHandles`] has replicas, the
+/// live threads hold numbers below that count and are assigned distinct
+/// replicas, however many threads have exited before them.
+struct ThreadSlot(usize);
+
+/// The numbers [`ThreadSlot`]s have not taken.
+static FREE_SLOTS: std::sync::Mutex<SlotPool> = std::sync::Mutex::new(SlotPool::new());
+
+/// Numbers handed out lowest first: every number from `next` up, and those
+/// freed below it.
+struct SlotPool {
+	next: usize,
+	freed: std::collections::BTreeSet<usize>,
+}
+
+impl SlotPool {
+	const fn new() -> Self {
+		Self {
+			next: 0,
+			freed: std::collections::BTreeSet::new(),
+		}
+	}
+
+	/// Take the lowest number not held.
+	fn take(&mut self) -> usize {
+		self.freed.pop_first().unwrap_or_else(|| {
+			self.next += 1;
+			self.next - 1
+		})
+	}
+
+	/// Return a number taken from this pool.
+	fn free(&mut self, slot: usize) {
+		self.freed.insert(slot);
+	}
+}
+
+impl ThreadSlot {
+	fn take() -> Self {
+		Self(FREE_SLOTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
+	}
+}
+
+impl Drop for ThreadSlot {
+	fn drop(&mut self) {
+		FREE_SLOTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).free(self.0);
+	}
+}
+
 impl Debug for Context {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		f.debug_struct("Context")
 			.field("parent", &self.parent)
-			.field("deadline", &self.deadline)
+			.field("deadline", &self.effective_deadline())
 			.field("cancelled", &self.cancelled)
 			.field("values", &self.values)
 			.field("forbidden", &self.forbidden)
@@ -306,9 +493,11 @@ impl Context {
 			forbidden: Vec::new(),
 			parent: None,
 			deadline: None,
+			query_deadline: None,
 			slow_log: None,
 			cancelled: Arc::new(AtomicBool::new(false)),
 			cancel_token: None,
+			cancel_timeout: None,
 			capabilities: Arc::clone(&parent.capabilities),
 			transaction: None,
 			isolated: false,
@@ -329,10 +518,14 @@ impl Context {
 			vm_edge_cascade: parent.vm_edge_cascade.clone(),
 			vm_closures: parent.vm_closures.clone(),
 			tenant_identity: None,
+			session_info: None,
+			sequence_session: None,
+			foreign_key_checks: true,
 			auth_enabled: parent.auth_enabled,
 			live: parent.live,
 			broker: parent.broker.clone(),
 			live_recheck: parent.live_recheck.clone(),
+			request_writer: None,
 			changefeed_source: parent.changefeed_source.clone(),
 			scheduler: parent.scheduler.clone(),
 			morsel_places: parent.morsel_places.clone(),
@@ -393,9 +586,11 @@ impl Context {
 			values: Arc::default(),
 			forbidden: Vec::new(),
 			deadline: parent.deadline,
+			query_deadline: parent.query_deadline.as_ref().map(Arc::clone),
 			slow_log: parent.slow_log.clone(),
 			cancelled: Arc::new(AtomicBool::new(false)),
 			cancel_token: None,
+			cancel_timeout: None,
 			capabilities: cap,
 			transaction: parent.transaction.clone(),
 			isolated: false,
@@ -419,10 +614,14 @@ impl Context {
 			vm_edge_cascade: parent.vm_edge_cascade.clone(),
 			vm_closures: parent.vm_closures.clone(),
 			tenant_identity: parent.tenant_identity.clone(),
+			session_info: parent.session_info.clone(),
+			sequence_session: parent.sequence_session.clone(),
+			foreign_key_checks: parent.foreign_key_checks,
 			auth_enabled: parent.auth_enabled,
 			live: parent.live,
 			broker: parent.broker.clone(),
 			live_recheck: parent.live_recheck.clone(),
+			request_writer: parent.request_writer.clone(),
 			changefeed_source: parent.changefeed_source.clone(),
 			scheduler: parent.scheduler.clone(),
 			morsel_places: parent.morsel_places.clone(),
@@ -444,9 +643,11 @@ impl Context {
 			values: Arc::default(),
 			forbidden: Vec::new(),
 			deadline: parent.deadline,
+			query_deadline: parent.query_deadline.as_ref().map(Arc::clone),
 			slow_log: parent.slow_log.clone(),
 			cancelled: Arc::new(AtomicBool::new(false)),
 			cancel_token: None,
+			cancel_timeout: None,
 			capabilities: Arc::clone(&parent.capabilities),
 			transaction: parent.transaction.clone(),
 			isolated: true,
@@ -468,10 +669,14 @@ impl Context {
 			vm_edge_cascade: parent.vm_edge_cascade.clone(),
 			vm_closures: parent.vm_closures.clone(),
 			tenant_identity: parent.tenant_identity.clone(),
+			session_info: parent.session_info.clone(),
+			sequence_session: parent.sequence_session.clone(),
+			foreign_key_checks: parent.foreign_key_checks,
 			auth_enabled: parent.auth_enabled,
 			live: parent.live,
 			broker: parent.broker.clone(),
 			live_recheck: parent.live_recheck.clone(),
+			request_writer: parent.request_writer.clone(),
 			changefeed_source: parent.changefeed_source.clone(),
 			scheduler: parent.scheduler.clone(),
 			morsel_places: parent.morsel_places.clone(),
@@ -521,9 +726,11 @@ impl Context {
 			},
 			forbidden: from.collect_forbidden(),
 			deadline: from.deadline,
+			query_deadline: from.query_deadline.as_ref().map(Arc::clone),
 			slow_log: from.slow_log.clone(),
 			cancelled: Arc::clone(&from.cancelled),
 			cancel_token: from.cancel_token.clone(),
+			cancel_timeout: from.cancel_timeout.as_ref().map(Arc::clone),
 			capabilities: Arc::clone(&from.capabilities),
 			transaction: from.transaction.clone(),
 			isolated: false,
@@ -545,10 +752,14 @@ impl Context {
 			vm_edge_cascade: from.vm_edge_cascade.clone(),
 			vm_closures: from.vm_closures.clone(),
 			tenant_identity: from.tenant_identity.clone(),
+			session_info: from.session_info.clone(),
+			sequence_session: from.sequence_session.clone(),
+			foreign_key_checks: from.foreign_key_checks,
 			auth_enabled: from.auth_enabled,
 			live: from.live,
 			broker: from.broker.clone(),
 			live_recheck: from.live_recheck.clone(),
+			request_writer: from.request_writer.clone(),
 			changefeed_source: from.changefeed_source.clone(),
 			scheduler: from.scheduler.clone(),
 			morsel_places: from.morsel_places.clone(),
@@ -599,14 +810,20 @@ impl Context {
 	/// `live_recheck` is not carried either: it notes the writes of the
 	/// transaction `from` runs in, and holds what that transaction wrote until
 	/// it has committed, while this context runs transactions of its own.
+	///
+	/// `session_info` is not carried: it holds the request's `$session` value,
+	/// which this context, holding none of the request's values, has no use for,
+	/// and which would otherwise live as long as the context does.
 	pub(crate) fn new_concurrent(from: &FrozenContext) -> Self {
 		Self {
 			values: Arc::default(),
 			forbidden: Vec::new(),
 			deadline: None,
+			query_deadline: None,
 			slow_log: from.slow_log.clone(),
 			cancelled: Arc::new(AtomicBool::new(false)),
 			cancel_token: None,
+			cancel_timeout: None,
 			capabilities: Arc::clone(&from.capabilities),
 			transaction: None,
 			isolated: false,
@@ -628,10 +845,14 @@ impl Context {
 			vm_edge_cascade: from.vm_edge_cascade.clone(),
 			vm_closures: None,
 			tenant_identity: from.tenant_identity.clone(),
+			session_info: None,
+			sequence_session: None,
+			foreign_key_checks: true,
 			auth_enabled: from.auth_enabled,
 			live: from.live,
 			broker: from.broker.clone(),
 			live_recheck: None,
+			request_writer: None,
 			changefeed_source: from.changefeed_source.clone(),
 			scheduler: from.scheduler.clone(),
 			morsel_places: from.morsel_places.clone(),
@@ -648,40 +869,37 @@ impl Context {
 		}
 	}
 
-	/// Creates a new context from a configured datastore.
-	#[expect(clippy::too_many_arguments)]
-	pub(crate) fn from_ds(
-		node_id: Uuid,
-		auth_enabled: bool,
-		dynamic_configuration: DynamicConfiguration,
-		time_out: Option<Duration>,
-		slow_log: Option<SlowLog>,
-		capabilities: Arc<Capabilities>,
-		index_stores: IndexStores,
-		index_builder: IndexBuilder,
-		sequences: Sequences,
-		cache: Arc<DatastoreCache>,
-		#[cfg(feature = "http")] http_client: Arc<HttpClient>,
-		function_registry: Arc<FunctionRegistry>,
+	/// Creates a new root context from the datastore's [`DatastoreHandles`],
+	/// served under `surface`, which carries `time_out` as its query-timeout
+	/// deadline. When a transport wall-clock guard has installed a task-local
+	/// [`QueryDeadline`], this context shares that handle so `ALTER SYSTEM
+	/// QUERY_TIMEOUT` and `ALTER SYSTEM DROP QUERY_TIMEOUT` update both together.
+	pub(crate) fn from_handles(
+		handles: &DatastoreHandles,
 		surface: &'static Surface,
-		live_units: Arc<crate::exec::vm::live::LiveUnits>,
-		compiled_units: Arc<crate::exec::vm::units::CompiledUnits>,
-		#[cfg(storage)] temporary_directory: Option<Arc<PathBuf>>,
-		buckets: BucketsManager,
-		config: Arc<RuntimeConfig>,
-		#[cfg(feature = "surrealism")] surrealism_cache: Arc<SurrealismCache>,
+		time_out: Option<Duration>,
 	) -> Result<Context> {
-		#[cfg(feature = "surrealism")]
-		let server_capabilities = Arc::clone(&capabilities);
-		let mut ctx = Self {
+		let replica = handles.replica();
+		if let Some(timeout) = time_out
+			&& Instant::now().checked_add(timeout).is_none()
+		{
+			bail!(DatastoreError::InvalidTimeout(timeout.as_secs()));
+		}
+		let query_deadline = match QueryDeadline::current() {
+			Some(active) => active,
+			None => QueryDeadline::new(time_out)?,
+		};
+		Ok(Self {
 			values: Arc::default(),
 			forbidden: Vec::new(),
 			parent: None,
 			deadline: None,
-			slow_log,
+			query_deadline: Some(query_deadline),
+			slow_log: handles.slow_log.clone(),
 			cancelled: Arc::new(AtomicBool::new(false)),
 			cancel_token: None,
-			capabilities,
+			cancel_timeout: None,
+			capabilities: Arc::clone(&handles.capabilities),
 			transaction: None,
 			isolated: false,
 			#[cfg(feature = "surrealism")]
@@ -691,9 +909,9 @@ impl Context {
 			statement_clock: None,
 			request_params: None,
 			call_boundary: false,
-			config,
+			config: Arc::clone(&replica.config),
 			#[cfg(feature = "http")]
-			http_client,
+			http_client: Arc::clone(&replica.http_client),
 			surface,
 			vm_units: None,
 			vm_deref: None,
@@ -703,39 +921,22 @@ impl Context {
 			vm_edge_cascade: None,
 			vm_closures: None,
 			tenant_identity: None,
-			auth_enabled,
+			session_info: None,
+			sequence_session: None,
+			foreign_key_checks: true,
+			auth_enabled: handles.auth_enabled,
 			live: false,
 			broker: None,
 			live_recheck: None,
+			request_writer: None,
 			changefeed_source: None,
 			scheduler: None,
 			morsel_places: None,
 			event_queue_node: None,
 			memory: None,
 			index_places: Arc::new(std::sync::OnceLock::new()),
-			shared: Arc::new(Shared {
-				index_stores,
-				cache: Some(cache),
-				index_builder: Some(Arc::new(index_builder)),
-				sequences: Some(Arc::new(sequences)),
-				buckets: Some(buckets),
-				#[cfg(feature = "surrealism")]
-				surrealism_cache: Some(surrealism_cache),
-				#[cfg(storage)]
-				temporary_directory,
-				#[cfg(feature = "surrealism")]
-				server_capabilities,
-				function_registry,
-				live_units: Some(live_units),
-				compiled_units: Some(compiled_units),
-				node_id,
-				dynamic_configuration,
-			}),
-		};
-		if let Some(timeout) = time_out {
-			ctx.add_timeout(timeout)?;
-		}
-		Ok(ctx)
+			shared: Arc::clone(&replica.shared),
+		})
 	}
 
 	/// Create a context for tests only
@@ -746,9 +947,11 @@ impl Context {
 			forbidden: Vec::new(),
 			parent: None,
 			deadline: None,
+			query_deadline: Some(QueryDeadline::unarmed()),
 			slow_log: None,
 			cancelled: Arc::new(AtomicBool::new(false)),
 			cancel_token: None,
+			cancel_timeout: None,
 			capabilities: Arc::new(Capabilities::default()),
 			transaction: None,
 			isolated: false,
@@ -769,10 +972,14 @@ impl Context {
 			vm_edge_cascade: None,
 			vm_closures: None,
 			tenant_identity: None,
+			session_info: None,
+			sequence_session: None,
+			foreign_key_checks: true,
 			auth_enabled: true,
 			live: false,
 			broker: None,
 			live_recheck: None,
+			request_writer: None,
 			changefeed_source: None,
 			scheduler: None,
 			morsel_places: None,
@@ -974,6 +1181,20 @@ impl Context {
 		recheck: Option<Arc<crate::dbs::live_recheck::LiveRecheck>>,
 	) {
 		self.live_recheck = recheck;
+	}
+
+	/// The writer fence of the request running here, if it runs on a transaction its caller owns
+	/// ([`crate::dbs::request_writer`]).
+	pub(crate) fn request_writer(&self) -> Option<&Arc<crate::dbs::request_writer::RequestWriter>> {
+		self.request_writer.as_ref()
+	}
+
+	/// Installs the writer fence of the request running here, or clears it with `None`.
+	pub(crate) fn set_request_writer(
+		&mut self,
+		writer: Option<Arc<crate::dbs::request_writer::RequestWriter>>,
+	) {
+		self.request_writer = writer;
 	}
 
 	/// The host-provided `SHOW CHANGES` source, if one was installed.
@@ -1289,6 +1510,7 @@ impl Context {
 	pub(crate) fn set_cancellation(&mut self, handle: &CancelHandle) {
 		self.cancelled = handle.flag();
 		self.cancel_token = Some(handle.token());
+		self.cancel_timeout = Some(handle.timed_out_cell());
 	}
 
 	/// Awaitable cancellation token installed by [`Self::set_cancellation`].
@@ -1327,6 +1549,97 @@ impl Context {
 			}
 			None => Err(DatastoreError::InvalidTimeout(timeout.as_secs())),
 		}
+	}
+
+	/// Update the global query timeout in [`DynamicConfiguration`] and apply it
+	/// immediately to the running request's [`QueryDeadline`], if any.
+	pub(crate) fn set_query_timeout(
+		&self,
+		timeout: Option<Duration>,
+	) -> Result<(), DatastoreError> {
+		if let Some(duration) = timeout
+			&& Instant::now().checked_add(duration).is_none()
+		{
+			return Err(DatastoreError::InvalidTimeout(duration.as_secs()));
+		}
+		if let Some(qd) = &self.query_deadline {
+			qd.set(timeout)?;
+		}
+		self.shared.dynamic_configuration.set_query_timeout(timeout);
+		Ok(())
+	}
+
+	/// Explicit scoped deadline set directly on this context (excluding the
+	/// request-wide [`QueryDeadline`]).
+	#[inline]
+	pub(crate) fn own_deadline(&self) -> Option<(Instant, Duration)> {
+		self.deadline
+	}
+
+	/// Mutable request-scoped query-timeout deadline attached to this context,
+	/// if any.
+	#[inline]
+	pub(crate) fn query_deadline(&self) -> Option<&Arc<QueryDeadline>> {
+		self.query_deadline.as_ref()
+	}
+
+	/// Effective `(deadline_instant, configured_duration)` governing this
+	/// context: whichever of [`Self::deadline`] and [`Self::query_deadline`]
+	/// expires sooner.
+	#[inline]
+	fn effective_deadline(&self) -> Option<(Instant, Duration)> {
+		let qd = self.query_deadline.as_ref().and_then(|qd| qd.get());
+		match (self.deadline, qd) {
+			(Some((d1, t1)), Some((d2, t2))) => {
+				if d1 <= d2 {
+					Some((d1, t1))
+				} else {
+					Some((d2, t2))
+				}
+			}
+			(Some(d), None) | (None, Some(d)) => Some(d),
+			(None, None) => None,
+		}
+	}
+
+	/// Resolves with the configured query-timeout `Duration` once this
+	/// context's [`Self::query_deadline`] has elapsed, or parks forever when
+	/// unarmed or absent.
+	pub(crate) async fn query_deadline_expired(&self) -> Duration {
+		match &self.query_deadline {
+			Some(qd) => qd.expired().await,
+			None => std::future::pending().await,
+		}
+	}
+
+	/// Resolves with the configured timeout `Duration` once this context's
+	/// deadline (either [`Self::deadline`] or [`Self::query_deadline`]) has
+	/// elapsed, or parks forever when neither is armed.
+	pub(crate) async fn expired(&self) -> Duration {
+		let explicit = async {
+			match self.deadline {
+				Some((at, duration)) => {
+					let remaining = at.saturating_duration_since(Instant::now());
+					if !remaining.is_zero() {
+						common::time::sleep(remaining).await;
+					}
+					duration
+				}
+				None => std::future::pending().await,
+			}
+		};
+		tokio::select! {
+			d = explicit => d,
+			d = self.query_deadline_expired() => d,
+		}
+	}
+
+	/// Draw sequence values through `sequences` instead of the datastore's.
+	pub(crate) fn set_sequences(&mut self, sequences: Sequences) {
+		self.shared = Arc::new(Shared {
+			sequences: Some(Arc::new(sequences)),
+			..Shared::clone(&self.shared)
+		});
 	}
 
 	pub(crate) fn set_transaction(&mut self, txn: Arc<Transaction>) {
@@ -1377,13 +1690,20 @@ impl Context {
 	/// Get the timeout for this operation, if any. This is useful for
 	/// checking if a long job should be started or not.
 	pub(crate) fn timeout(&self) -> Option<Duration> {
+		self.effective_deadline().map(|(v, _)| v.saturating_duration_since(Instant::now()))
+	}
+
+	/// Remaining duration until this context's explicit scoped deadline
+	/// ([`Self::deadline`], e.g. `api::timeout`), excluding the request-wide
+	/// [`QueryDeadline`].
+	pub(crate) fn own_timeout(&self) -> Option<Duration> {
 		self.deadline.map(|(v, _)| v.saturating_duration_since(Instant::now()))
 	}
 
 	/// The timeout this context's deadline was set from, if it has one: what a
 	/// caller reports once [`Self::timeout`] has run out.
 	pub(crate) fn deadline_timeout(&self) -> Option<Duration> {
-		self.deadline.map(|(_, timeout)| timeout)
+		self.effective_deadline().map(|(_, timeout)| timeout)
 	}
 
 	/// Returns the slow log configuration, if any, attached to this context.
@@ -1448,6 +1768,11 @@ impl Context {
 	pub(crate) fn done(&self, deep_check: bool) -> Result<Option<Reason>> {
 		// Check cancellation FIRST (fast atomic operation)
 		if self.cancelled.load(Ordering::Relaxed) {
+			fence(Ordering::Acquire);
+			if let Some(Some(timeout)) = self.cancel_timeout.as_ref().and_then(|t| t.get().copied())
+			{
+				return Ok(Some(Reason::Timedout(timeout.into())));
+			}
 			return Ok(Some(Reason::Canceled));
 		}
 		if deep_check {
@@ -1461,7 +1786,7 @@ impl Context {
 				bail!(DatastoreError::QueryBeyondMemoryThreshold);
 			}
 			// The clock is read only by a context that holds a deadline.
-			if let Some((deadline, timeout)) = self.deadline
+			if let Some((deadline, timeout)) = self.effective_deadline()
 				&& deadline <= Instant::now()
 			{
 				return Ok(Some(Reason::Timedout(timeout.into())));
@@ -1471,6 +1796,25 @@ impl Context {
 			return ctx.done(deep_check);
 		}
 		Ok(None)
+	}
+
+	async fn check_done(&self, count: Option<usize>) -> Result<Option<Reason>> {
+		let deep_check = if let Some(count) = count {
+			// We yield every 32 iterations
+			if count % 32 == 0 {
+				yield_now!();
+			}
+			// Adaptive back-off strategy for deep checks based on iteration number:
+			// Check frequently early (powers of 2), then settle into every 64 iterations
+			match count {
+				1 | 2 | 4 | 8 | 16 | 32 => true,
+				_ => count % 64 == 0,
+			}
+		} else {
+			// No count provided - perform a deep check immediately (single operation context)
+			true
+		};
+		self.done(deep_check)
 	}
 
 	/// Check if there is some reason to stop processing the current query.
@@ -1491,22 +1835,17 @@ impl Context {
 	/// The adaptive checking strategy ("jitter-based back-off") minimizes overhead in hot loops
 	/// while maintaining reasonable responsiveness to cancellation and timeout events.
 	pub(crate) async fn is_done(&self, count: Option<usize>) -> Result<bool> {
-		let deep_check = if let Some(count) = count {
-			// We yield every 32 iterations
-			if count % 32 == 0 {
-				yield_now!();
-			}
-			// Adaptive back-off strategy for deep checks based on iteration number:
-			// Check frequently early (powers of 2), then settle into every 64 iterations
-			match count {
-				1 | 2 | 4 | 8 | 16 | 32 => true,
-				_ => count % 64 == 0,
-			}
-		} else {
-			// No count provided - perform a deep check immediately (single operation context)
-			true
-		};
-		Ok(self.done(deep_check)?.is_some())
+		Ok(self.check_done(count).await?.is_some())
+	}
+
+	/// Fail with [`EngineError::QueryTimedout`] or [`EngineError::QueryCancelled`]
+	/// when [`Self::is_done`] would stop processing the current query.
+	pub(crate) async fn expect_not_done(&self, count: Option<usize>) -> Result<()> {
+		match self.check_done(count).await? {
+			None => Ok(()),
+			Some(Reason::Timedout(d)) => bail!(EngineError::QueryTimedout(d.0)),
+			Some(Reason::Canceled) => bail!(EngineError::QueryCancelled),
+		}
 	}
 
 	/// Check if the context is not ok to continue, because it timed out.
@@ -1811,6 +2150,7 @@ impl Context {
 	pub(crate) fn cancellation(&self) -> crate::ctx::cancellation::Cancellation {
 		crate::ctx::cancellation::Cancellation::new(
 			self.deadline.map(|(deadline, _)| deadline),
+			self.query_deadline.as_ref().map(Arc::clone),
 			std::iter::successors(Some(self), |ctx| ctx.parent.as_ref().map(|c| c.as_ref()))
 				.map(|ctx| Arc::clone(&ctx.cancelled))
 				.collect(),
@@ -1821,11 +2161,19 @@ impl Context {
 	/// context, as request parameters ([`Self::attach_variables`]).
 	pub(crate) fn attach_session(&mut self, session: &Session) -> Result<(), Error> {
 		self.live = session.live();
-		let values = session.values();
+		let attached = session.attached();
+		let values = &attached.values;
 		// Room for the session's values and variables at once, rather than a
 		// table grown and rehashed as they are added one by one.
 		Arc::make_mut(&mut self.values).reserve(values.len() + session.variables.len());
-		self.add_values(values);
+		self.add_values(values.iter().map(|(name, value)| (*name, Arc::clone(value))));
+		self.session_info =
+			Some((Arc::clone(attached.session_value()), Arc::clone(&attached.info)));
+		self.sequence_session = Some(session.sequences.clone());
+		self.foreign_key_checks = !matches!(
+			session.variables.get("sql_foreign_key_checks"),
+			Some(surrealdb_types::Value::Bool(false))
+		);
 		// Propagate duration redaction flag from session.
 		if session.redact_volatile_explain_attrs {
 			self.redact_volatile_explain_attrs = true;
@@ -1839,9 +2187,31 @@ impl Context {
 		Ok(())
 	}
 
+	/// The session information read from `session`, where it is the `$session`
+	/// value of the session attached to the query; `None` for any other value.
+	pub(crate) fn session_info_of(
+		&self,
+		session: &Arc<Value>,
+	) -> Option<Arc<crate::exec::context::SessionInfo>> {
+		self.session_info
+			.as_ref()
+			.filter(|(value, _)| Arc::ptr_eq(value, session))
+			.map(|(_, info)| Arc::clone(info))
+	}
+
 	/// Pre-resolved tenant identity for the active session.
 	pub(crate) fn tenant_identity(&self) -> Option<&Arc<crate::observe::TenantIdentity>> {
 		self.tenant_identity.as_ref()
+	}
+
+	/// Connection-scoped sequence state backing SQL `currval()` / `lastval()`.
+	pub(crate) fn sequence_session(&self) -> Option<&crate::dbs::SequenceSession> {
+		self.sequence_session.as_ref()
+	}
+
+	/// Whether SQL foreign-key enforcement is active for the session.
+	pub(crate) fn foreign_key_checks(&self) -> bool {
+		self.foreign_key_checks
 	}
 
 	/// Attach variables to the context. They are the request's parameters: a
@@ -1926,6 +2296,11 @@ impl Context {
 	/// Get the capabilities for this context
 	pub(crate) fn get_capabilities(&self) -> Arc<Capabilities> {
 		Arc::clone(&self.capabilities)
+	}
+
+	/// The capabilities, borrowed.
+	pub(crate) fn capabilities(&self) -> &Arc<Capabilities> {
+		&self.capabilities
 	}
 
 	/// Whether EXPLAIN ANALYZE should redact elapsed durations.
@@ -2614,6 +2989,39 @@ mod tests {
 		);
 	}
 
+	#[tokio::test]
+	async fn test_cancel_handle_trip_timeout_reports_timed_out_across_snapshot() {
+		use crate::ctx::CancelHandle;
+
+		let timeout = Duration::from_secs(1);
+		let handle = CancelHandle::new();
+		let mut ctx = Context::new_test();
+		ctx.set_cancellation(&handle);
+		let root = ctx.freeze();
+		let snap = Context::snapshot(&root).freeze();
+
+		handle.trip_timeout(timeout);
+		// Subsequent plain `trip()` must not overwrite the recorded timeout reason.
+		handle.trip();
+
+		assert_eq!(
+			root.done(false).expect("shallow done succeeds"),
+			Some(Reason::Timedout(timeout.into()))
+		);
+		assert_eq!(
+			snap.done(false).expect("snapshot done succeeds"),
+			Some(Reason::Timedout(timeout.into()))
+		);
+
+		// Conversely, when `trip()` wins first, a later `trip_timeout` keeps `Canceled`.
+		let cancelled_first = CancelHandle::new();
+		let mut ctx2 = Context::new_test();
+		ctx2.set_cancellation(&cancelled_first);
+		cancelled_first.trip();
+		cancelled_first.trip_timeout(timeout);
+		assert_eq!(ctx2.done(false).expect("shallow done succeeds"), Some(Reason::Canceled));
+	}
+
 	/// Test documenting the expected behavior when memory threshold is exceeded.
 	///
 	/// Note: This test documents the expected behavior but cannot easily test actual
@@ -2747,6 +3155,45 @@ mod tests {
 	}
 	fn int(n: i64) -> std::sync::Arc<crate::val::Value> {
 		std::sync::Arc::new(crate::val::Value::from(n))
+	}
+
+	/// Requests of one session share its assembled values, which a request's own
+	/// bind parameters and `LET`s must never reach, and a change to the session
+	/// is read by the next request.
+	#[test]
+	fn requests_of_one_session_share_nothing_but_its_values() {
+		use crate::dbs::{Session, Variables};
+		use crate::val::Value;
+
+		let mut session = Session::owner().with_ns("a").with_db("b");
+		session.id = Some(uuid::Uuid::from_u128(0x5E55_1011));
+
+		let mut first = Context::new_test();
+		first.attach_session(&session).expect("the session attaches");
+		let mut vars = Variables::new();
+		vars.insert("bound", Value::from(1));
+		first.attach_variables(vars).expect("variables attach");
+		first.add_value("session", int(9));
+		first.add_value("auth", int(9));
+		assert!(first.value("bound").is_some());
+
+		let mut second = Context::new_test();
+		second.attach_session(&session).expect("the session attaches");
+		assert!(second.value("bound").is_none(), "a bind parameter does not outlive its request");
+		let read = |ctx: &Context, key: &str| ctx.value(key).cloned();
+		let auth = read(&second, "auth");
+		assert_ne!(auth, Some(Value::from(9)), "a request's own binding does not reach the next");
+		let ns = |ctx: &Context| match read(ctx, "session") {
+			Some(Value::Object(object)) => object.get("ns").cloned(),
+			other => panic!("`$session` is an object, not {other:?}"),
+		};
+		assert_eq!(ns(&second), Some(Value::from("a")));
+
+		session.ns = Some("changed".to_owned());
+		let mut third = Context::new_test();
+		third.attach_session(&session).expect("the session attaches");
+		assert_eq!(ns(&third), Some(Value::from("changed")));
+		assert_eq!(ns(&second), Some(Value::from("a")), "a request keeps what it started with");
 	}
 
 	/// A request with the bind parameter `$q = 1`, a caller's `LET $q = 5` and
@@ -3186,5 +3633,19 @@ mod tests {
 		assert!(!IndexEnv::places(&*lent).same(&places), "the lent ticket is the child's");
 		assert!(IndexEnv::places(&*ctx).same(&places), "the parent keeps its own");
 		assert!(IndexEnv::places(&*derived[0]).same(&places), "and so do its other children");
+	}
+
+	/// A freed slot is handed out again before any higher one, so threads that
+	/// replace exited ones take the numbers they left.
+	#[test]
+	fn a_slot_pool_hands_out_the_lowest_free_slot() {
+		let mut pool = super::SlotPool::new();
+		let taken: Vec<usize> = (0..4).map(|_| pool.take()).collect();
+		assert_eq!(taken, [0, 1, 2, 3]);
+		pool.free(2);
+		pool.free(0);
+		assert_eq!(pool.take(), 0);
+		assert_eq!(pool.take(), 2);
+		assert_eq!(pool.take(), 4);
 	}
 }

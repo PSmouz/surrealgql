@@ -4,6 +4,7 @@ use crate::expr::fetch::Fetchs;
 use crate::expr::{CoverStmts, Expr};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct OutputStatement {
 	pub what: Expr,
 	pub fetch: Option<Fetchs>,

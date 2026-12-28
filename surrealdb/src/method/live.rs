@@ -28,6 +28,7 @@ where
 	C: Connection,
 {
 	let Select {
+		txn,
 		client,
 		resource,
 		..
@@ -130,7 +131,7 @@ where
 
 		// Execute the LIVE SELECT query directly to get the UUID
 		let results = router
-			.query_results(ctx_txn(client.session_id, None), Cow::Owned(query), variables)
+			.query_results(ctx_txn(client.session_id, txn), Cow::Owned(query), variables)
 			.await?;
 
 		// Get the first result which should be the UUID

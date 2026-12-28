@@ -5,11 +5,13 @@ use super::AlterKind;
 use crate::expr::{CoverStmts, EventKind, Expr, Literal};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterEventStatement {
 	pub name: Expr,
 	pub what: Expr,
 	pub if_exists: bool,
 	pub when: AlterKind<Expr>,
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_alter_vec1))]
 	pub then: AlterKind<Vec<Expr>>,
 	pub comment: AlterKind<String>,
 	pub kind: AlterKind<EventKind>,

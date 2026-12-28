@@ -241,12 +241,10 @@ pub fn json_legacy_strand(input: &str, config: &ParserConfig) -> Result<PublicVa
 	trace!(target: TARGET, "Parsing inert JSON value, with legacy strings");
 
 	let settings = ParserSettings {
-		object_recursion_limit: config.max_object_parsing_depth as usize,
-		query_recursion_limit: config.max_query_parsing_depth as usize,
 		legacy_strands: true,
 		json_string_escapes: true,
 		import: false,
-		..Default::default()
+		..ParserSettings::from_config(config)
 	};
 
 	lift(surrealdb_expr::parser::json_with_settings(input, settings))

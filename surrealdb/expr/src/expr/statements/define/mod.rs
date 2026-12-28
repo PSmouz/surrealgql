@@ -31,7 +31,7 @@ pub use field::{
 	DefineDefault, DefineFieldStatement, MigrateClause, SqlType, SqlTypeDialect,
 	kind_contains_object,
 };
-pub use function::DefineFunctionStatement;
+pub use function::{DefineFunctionStatement, FunctionSecurity};
 pub use index::DefineIndexStatement;
 pub use model::DefineModelStatement;
 pub use module::DefineModuleStatement;
@@ -43,6 +43,7 @@ pub use type_definition::{DefineTypeStatement, TypeAssert, union_kind, union_lab
 pub use user::DefineUserStatement;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, PartialOrd, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum DefineKind {
 	#[default]
 	Default,
@@ -51,6 +52,7 @@ pub enum DefineKind {
 }
 
 #[derive(Debug, Eq, PartialEq, surrealdb_stored_derive::DynHash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum DefineStatement {
 	Namespace(DefineNamespaceStatement),
 	Database(DefineDatabaseStatement),
@@ -64,6 +66,8 @@ pub enum DefineStatement {
 	Field(Box<DefineFieldStatement>),
 	Index(DefineIndexStatement),
 	User(DefineUserStatement),
+	// The parser has no `DEFINE MODEL`.
+	#[cfg_attr(feature = "arbitrary", arbitrary(skip))]
 	Model(DefineModelStatement),
 	Access(DefineAccessStatement),
 	Config(DefineConfigStatement),

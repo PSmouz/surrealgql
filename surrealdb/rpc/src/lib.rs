@@ -23,6 +23,7 @@ pub mod framing;
 pub mod headers;
 pub mod method;
 pub mod query;
+pub mod raw;
 pub mod request;
 pub mod response;
 pub mod stream;
@@ -34,6 +35,7 @@ pub use encoded::{EncodedPayload, EncodedQueryResult, EncodedRows, RowDecoder, R
 pub use framing::{OutgoingFrame, QUERY_BATCH_RECORDS, StreamFrames};
 pub use method::Method;
 pub use query::{QueryResult, QueryResultBuilder, QueryType, Status};
+pub use raw::{RawQueryResults, RawStatement};
 pub use request::{Request, check_protected_param};
 pub use response::{DbResponse, DbResult, DbResultStats, db_response_from_bytes};
 pub use stream::{

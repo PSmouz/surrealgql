@@ -52,6 +52,7 @@ pub(super) fn tiny() -> surrealdb_cnf::ConfigMap {
 	surrealdb_cnf::ConfigMap::empty()
 		.with_key_value("morsel_split_rows", "1")
 		.with_key_value("morsel_split_pass_ppm", "1000000")
+		.with_key_value("morsel_split_rows_per_group", "0")
 		.with_key_value("morsel_needs_view", "false")
 		.with_key_value("morsel_target_bytes", "1")
 		.with_key_value("morsel_oltp_reserve", "0")
@@ -455,6 +456,7 @@ async fn same_answers_in(
 		runs: after.runs - before.runs,
 		partitioned: after.partitioned - before.partitioned,
 		partitions: after.partitions - before.partitions,
+		held_merges: after.held_merges - before.held_merges,
 		most_ends: after.most_ends,
 		refused: after.refused - before.refused,
 		states: after.states - before.states,
@@ -1369,19 +1371,23 @@ async fn a_clock_body_runs_as_morsels() {
 	assert!(!morsels(&plans_of("SELECT sequence::nextval('s') FROM t").await));
 }
 
-/// A sort key that calls a function, a computed grouping key and a grouping argument that calls one
-/// hold a region or a step of the host, so the body is not in the storage cursor and its morsels
-/// are batches of decoded rows; a sort and a grouping over fields read their key ranges.
+/// A sort key or a grouping key that calls a builtin the host calls holds a step of the host, so
+/// the body is not in the storage cursor and its morsels are batches of decoded rows; a sort and a
+/// grouping over fields, or over what the body computes itself, read their key ranges.
 #[tokio::test]
 async fn a_body_that_calls_a_function_plans_batches() {
 	let db = TestDb::new_with_config(&setup(), viewless()).await;
 	let ctx = db.exec_ctx().await;
 	for (sql, input) in [
 		("SELECT s, n FROM t ORDER BY s, n", MorselInput::Range),
-		("SELECT string::len(s) AS l, n FROM t ORDER BY l, n", MorselInput::Batches),
+		("SELECT string::len(s) AS l, n FROM t ORDER BY l, n", MorselInput::Range),
+		("SELECT string::concat(s) AS l, n FROM t ORDER BY l, n", MorselInput::Batches),
 		("SELECT s, count() AS c FROM t GROUP BY s", MorselInput::Range),
-		("SELECT n % 100 AS b, count() AS c FROM t GROUP BY b", MorselInput::Batches),
-		("SELECT math::abs(n % 100) AS b, count() AS c FROM t GROUP BY b", MorselInput::Batches),
+		("SELECT n % 100 AS b, count() AS c FROM t GROUP BY b", MorselInput::Range),
+		(
+			"SELECT string::concat(n % 100) AS b, count() AS c FROM t GROUP BY b",
+			MorselInput::Batches,
+		),
 	] {
 		let program = lowered(&ctx, sql).await;
 		let inputs: Vec<_> = program.pipelines.iter().filter_map(effective_input).collect();
@@ -1420,13 +1426,16 @@ async fn float_folds_plan_morsels_that_keep_their_terms() {
 	// next to one another.
 	let plans = plans_of("SELECT math::max(n) FROM t GROUP ALL").await;
 	assert_eq!(folds(&plans), [(false, MergeOrder::Adjacent)], "{plans:?}");
+	// A float fold that cannot be replayed in order splits too, and keeps no terms: its merge
+	// regroups them.
 	for sql in [
 		"SELECT vector::sum([f]) FROM t GROUP ALL",
 		"SELECT s, math::sum(f) FROM t GROUP BY s",
 		"SELECT n % 2 AS p, math::sum(f) AS s, math::median(f) AS m FROM t GROUP BY p",
 	] {
 		let plans = plans_of(sql).await;
-		assert!(plans.iter().all(|plan| *plan == Parallel::Serial), "`{sql}`: {plans:?}");
+		let kept: Vec<bool> = folds(&plans).into_iter().map(|(kept, _)| kept).collect();
+		assert_eq!(kept, [false], "`{sql}`: {plans:?}");
 	}
 }
 
@@ -1512,8 +1521,8 @@ const FLOAT_FOLDS: &[&str] = &[
 
 /// The same over bodies that call a function on their rows, which run over decoded rows.
 const FLOAT_FOLD_BATCHES: &[&str] = &[
-	"SELECT math::sum(f) AS s, math::mean(f) AS m, math::stddev(f) AS d, math::variance(f) AS v FROM t WHERE math::abs(n) >= 0 GROUP ALL",
-	"SELECT math::sum(x) AS s, math::mean(x) AS m, math::stddev(x) AS d, math::variance(x) AS v, count() AS c FROM t WHERE math::abs(n) >= 0 GROUP ALL",
+	"SELECT math::sum(f) AS s, math::mean(f) AS m, math::stddev(f) AS d, math::variance(f) AS v FROM t WHERE string::len(string::concat(n)) > 0 GROUP ALL",
+	"SELECT math::sum(x) AS s, math::mean(x) AS m, math::stddev(x) AS d, math::variance(x) AS v, count() AS c FROM t WHERE string::len(string::concat(n)) > 0 GROUP ALL",
 	"SELECT math::sum(math::abs(f)) AS s, math::sum(w) AS bad FROM t WHERE n > 2900 GROUP ALL",
 ];
 
@@ -2708,7 +2717,7 @@ async fn top_k_failures_are_the_serial_scans() {
 /// type, on a row a threshold rejects: `t:2200` holds the largest integer and a field that is no
 /// number.
 const TOP_K_THAT_RAISE: &[(&str, &str)] = &[
-	("SELECT n, k FROM t WHERE (big ?? 0) + 1 >= 0 ORDER BY k LIMIT 3", "cannot perform addition"),
+	("SELECT n, k FROM t WHERE (big ?? 0) + 1 >= 0 ORDER BY k LIMIT 3", "arithmetic overflow"),
 	("SELECT n, k FROM t WHERE v * 2 >= 0 ORDER BY k LIMIT 3", "cannot perform multiplication"),
 ];
 
@@ -2903,9 +2912,9 @@ const GROUP_PARTITIONS: &[&str] = &[
 
 /// The same shapes over bodies that call a function on their rows, which run over decoded rows.
 const GROUP_BATCHES: &[&str] = &[
-	"SELECT g, count() AS c, math::max(n) AS hi, array::group(n) AS ns FROM t WHERE math::abs(n) >= 0 GROUP BY g",
-	"SELECT h, count() AS c, math::max(n) AS hi, array::group(k) AS ks FROM t WHERE math::abs(n) >= 0 GROUP BY h",
-	"SELECT h, s, m, count() AS c FROM t WHERE math::abs(n) >= 0 GROUP BY h",
+	"SELECT g, count() AS c, math::max(n) AS hi, array::group(n) AS ns FROM t WHERE string::len(string::concat(n)) > 0 GROUP BY g",
+	"SELECT h, count() AS c, math::max(n) AS hi, array::group(k) AS ks FROM t WHERE string::len(string::concat(n)) > 0 GROUP BY h",
+	"SELECT h, s, m, count() AS c FROM t WHERE string::len(string::concat(n)) > 0 GROUP BY h",
 ];
 
 /// Settings under which morsels hold a few hundred entries, so that the groups of those that wait
@@ -2959,6 +2968,24 @@ async fn partitioned_groups_answer_in_group_key_order_over_batches() {
 	groups_merge_by_partitions(&serial, &wide, GROUP_BATCHES, false, true).await;
 }
 
+/// Later merges fold into the partitions an earlier merge held, and the held partitions, put back
+/// together at the finish, answer in group-key order what the serial fold answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_partitions_answer_in_group_key_order_over_batches() {
+	let _turn = TURNS.lock().await;
+	let serial = TestDb::new_with_config(&merge_setup(), whole()).await;
+	let wide = TestDb::new_with_config(&merge_setup(), few_hundred()).await;
+	plans_combine(&wide, GROUP_BATCHES, Combine::Aggregate).await;
+	let mut counts = Counts::default();
+	for _ in 0..5 {
+		counts = same_answers_in(&serial, &wide, GROUP_BATCHES, false).await;
+		if counts.held_merges > 0 {
+			break;
+		}
+	}
+	assert!(counts.held_merges > 0, "{counts:?}");
+}
+
 #[cfg(feature = "kv-surrealkv")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partitioned_groups_answer_in_group_key_order() {
@@ -2972,15 +2999,15 @@ async fn partitioned_groups_answer_in_group_key_order() {
 	groups_merge_by_partitions(&serial, &wide, GROUP_PARTITIONS, false, true).await;
 }
 
-/// A float fold depends on how its values are grouped, so a keyed aggregate of one folds serially.
+/// A keyed aggregate of a float fold splits, its merge regrouping the terms, as an exact one does.
 #[tokio::test]
-async fn float_group_by_stays_serial() {
+async fn float_group_by_splits() {
 	let db = TestDb::new_with_config(&merge_setup(), viewless()).await;
 	for sql in [
 		"SELECT g, math::sum(f) AS total FROM t GROUP BY g",
 		"SELECT g, count() AS c, math::mean(f) AS mean FROM t GROUP BY g",
 	] {
-		assert!(combines_of(&db, sql).await.is_empty(), "`{sql}` plans morsels");
+		assert_eq!(combines_of(&db, sql).await, [Combine::Aggregate], "`{sql}`");
 	}
 	let exact = combines_of(&db, "SELECT g, math::max(n) AS hi FROM t GROUP BY g").await;
 	assert_eq!(exact, [Combine::Aggregate]);
@@ -2993,8 +3020,8 @@ async fn spilled_partials_merge_by_key_over_batches() {
 	use crate::exec::memory::runs::BreakerKind;
 	use crate::exec::memory::{FairGovernor, MemTempStore};
 	let statements = [
-		"SELECT h, count() AS c, array::group(k) AS ks, math::max(n) AS hi FROM t WHERE math::abs(n) >= 0 GROUP BY h",
-		"SELECT h, s, m, count() AS c FROM t WHERE math::abs(n) >= 0 GROUP BY h",
+		"SELECT h, count() AS c, array::group(k) AS ks, math::max(n) AS hi FROM t WHERE string::len(string::concat(n)) > 0 GROUP BY h",
+		"SELECT h, s, m, count() AS c FROM t WHERE string::len(string::concat(n)) > 0 GROUP BY h",
 	];
 	let expected = answered_serially(&statements).await;
 	let store = std::sync::Arc::new(MemTempStore::new(1024, None));
@@ -3154,11 +3181,11 @@ async fn a_failing_batch_held_for_the_batches_before_it_fails_the_statement() {
 		&wide,
 		&[
 			(
-				"SELECT n, <int> s AS i FROM t WHERE math::abs(n) >= 0 ORDER BY n",
+				"SELECT n, <int> s AS i FROM t WHERE string::len(string::concat(n)) > 0 ORDER BY n",
 				MergeOrder::Positioned,
 			),
 			(
-				"SELECT count() AS c, array::group(<int> s) AS ns FROM t WHERE math::abs(n) >= 0 GROUP ALL",
+				"SELECT count() AS c, array::group(<int> s) AS ns FROM t WHERE string::len(string::concat(n)) > 0 GROUP ALL",
 				MergeOrder::Adjacent,
 			),
 		],
@@ -3579,7 +3606,7 @@ async fn only_the_unordered_output_of_a_statement_merges_as_morsels_finish() {
 	let free = [
 		"SELECT n FROM t",
 		"SELECT n, s FROM t WHERE n % 3 = 0",
-		"SELECT n FROM t WHERE math::abs(n) >= 0",
+		"SELECT n FROM t WHERE string::len(string::concat(n)) > 0",
 		"SELECT * FROM t:100..2900",
 		// The counts of one group add up in any order.
 		"SELECT count() AS c FROM t WHERE n % 3 = 0 GROUP ALL",
@@ -3644,7 +3671,7 @@ const REVERSED: [u64; 4] = [400, 300, 200, 100];
 const UNORDERED: &[&str] = &[
 	"SELECT n, s FROM t WHERE n % 3 = 0",
 	"SELECT * FROM t",
-	"SELECT n FROM t WHERE n > 100 AND math::abs(n) >= 0",
+	"SELECT n FROM t WHERE n > 100 AND string::len(string::concat(n)) > 0",
 ];
 
 /// Run each of `statements` over `serial` and `wide`, with the first morsels `wide`'s workers claim
@@ -3708,8 +3735,8 @@ async fn a_slow_batch_does_not_hold_back_the_batches_after_it() {
 	let serial = TestDb::new_with_config(&setup(), whole()).await;
 	let wide = TestDb::new_with_config(&setup(), tiny()).await;
 	let statements = [
-		"SELECT n FROM t WHERE math::abs(n) >= 0",
-		"SELECT n, s FROM t WHERE math::abs(n) % 3 = 0",
+		"SELECT n FROM t WHERE string::len(string::concat(n)) > 0",
+		"SELECT n, s FROM t WHERE n % 3 = 0 AND string::len(string::concat(n)) > 0",
 	];
 	for sql in statements {
 		assert_eq!(merges_of(&wide, sql).await, [MergeOrder::Free], "`{sql}`");
@@ -3765,7 +3792,7 @@ async fn the_rows_a_let_binds_keep_the_serial_order_whatever_order_morsels_finis
 	let statements = [
 		"LET $s = SELECT n, s FROM t WHERE n % 3 = 0; RETURN $s",
 		"LET $s = SELECT * FROM t; RETURN $s",
-		"LET $s = { SELECT n FROM t WHERE n > 100 AND math::abs(n) >= 0 }; RETURN $s",
+		"LET $s = { SELECT n FROM t WHERE n > 100 AND string::len(string::concat(n)) > 0 }; RETURN $s",
 		// A statement after one that changes the catalog is planned when it is reached, which is
 		// another path to a plan than the request's own.
 		"DEFINE TABLE u SCHEMALESS; LET $s = SELECT n FROM t WHERE n % 3 = 0; RETURN $s",
@@ -3777,15 +3804,16 @@ async fn the_rows_a_let_binds_keep_the_serial_order_whatever_order_morsels_finis
 	);
 }
 
-/// The same over batches the coordinator read.
+/// The same over batches the coordinator read: a clock call holds a step of the host, so the body
+/// is not in the storage cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_rows_a_let_binds_keep_the_serial_order_whatever_order_batches_finish_in() {
 	let _turn = TURNS.lock().await;
 	let serial = TestDb::new_with_config(&setup(), whole()).await;
 	let wide = TestDb::new_with_config(&setup(), tiny()).await;
 	let statements = [
-		"LET $s = SELECT n FROM t WHERE math::abs(n) >= 0; RETURN $s",
-		"LET $s = SELECT n, s FROM t WHERE math::abs(n) % 3 = 0; RETURN $s",
+		"LET $s = SELECT n FROM t WHERE string::len(string::concat(n)) > 0; RETURN $s",
+		"LET $s = SELECT n, s FROM t WHERE n % 3 = 0 AND string::len(string::concat(n)) > 0; RETURN $s",
 	];
 	assert!(
 		bound_rows_keep_the_order(&serial, &wide, &statements).await > 0,
@@ -3836,8 +3864,8 @@ async fn the_rows_an_evaluated_statement_answers_keep_the_serial_order_over_batc
 	let serial = evaluating("memory", whole()).await;
 	let wide = evaluating("memory", tiny()).await;
 	let statements = [
-		"RETURN eval::surql('SELECT n FROM t WHERE math::abs(n) >= 0')",
-		"RETURN eval::surql('SELECT n, s FROM t WHERE math::abs(n) % 3 = 0')",
+		"RETURN eval::surql('SELECT n FROM t WHERE string::len(string::concat(n)) > 0')",
+		"RETURN eval::surql('SELECT n, s FROM t WHERE n % 3 = 0 AND string::len(string::concat(n)) > 0')",
 	];
 	assert!(
 		bound_rows_keep_the_order(&serial, &wide, &statements).await > 0,
@@ -3887,7 +3915,7 @@ async fn counts_do_not_wait_for_a_slow_batch() {
 	let serial = TestDb::new_with_config(&setup(), whole()).await;
 	let wide = TestDb::new_with_config(&setup(), tiny()).await;
 	let statements = [
-		"SELECT count() AS c FROM t WHERE math::abs(n) % 3 = 0 GROUP ALL",
+		"SELECT count() AS c FROM t WHERE n % 3 = 0 AND string::len(string::concat(n)) > 0 GROUP ALL",
 		"SELECT count(n % 2 = 0) AS c, count() AS d FROM t WHERE math::abs(n) > 100 GROUP ALL",
 	];
 	for sql in statements {
@@ -4076,9 +4104,9 @@ async fn order_by_keeps_the_serial_order_over_batches_whatever_order_they_finish
 	let serial = TestDb::new_with_config(&merge_setup(), whole()).await;
 	let wide = TestDb::new_with_config(&merge_setup(), tiny()).await;
 	let statements = [
-		"SELECT n, k FROM t WHERE math::abs(n) >= 0 ORDER BY k",
-		"SELECT n, k FROM t WHERE math::abs(n) >= 0 ORDER BY k DESC, n",
-		"SELECT n, m FROM t WHERE math::abs(n) >= 0 ORDER BY m, k DESC",
+		"SELECT n, k FROM t WHERE string::len(string::concat(n)) > 0 ORDER BY k",
+		"SELECT n, k FROM t WHERE string::len(string::concat(n)) > 0 ORDER BY k DESC, n",
+		"SELECT n, m FROM t WHERE string::len(string::concat(n)) > 0 ORDER BY m, k DESC",
 	];
 	let (early, handed) = reversed_completions(&serial, &wide, &statements).await;
 	assert!(handed > 0, "no batch went to a worker");
@@ -4096,9 +4124,9 @@ const ORDER_SENSITIVE_GROUPS: &[&str] = &[
 
 /// The same over bodies that call a function on their rows, which run as batches.
 const ORDER_SENSITIVE_BATCHES: &[&str] = &[
-	"SELECT g, count() AS c, array::group(n) AS ns, array::join(s, ',') AS j, math::min(f) AS lo FROM t WHERE math::abs(n) >= 0 GROUP BY g",
-	"SELECT m, array::distinct(k) AS ks, s, math::max(n) AS hi FROM t WHERE math::abs(n) >= 0 GROUP BY m",
-	"SELECT array::join(s, '-') AS j, array::group(g) AS gs, count() AS c FROM t WHERE math::abs(n) >= 0 GROUP ALL",
+	"SELECT g, count() AS c, array::group(n) AS ns, array::join(s, ',') AS j, math::min(f) AS lo FROM t WHERE string::len(string::concat(n)) > 0 GROUP BY g",
+	"SELECT m, array::distinct(k) AS ks, s, math::max(n) AS hi FROM t WHERE string::len(string::concat(n)) > 0 GROUP BY m",
+	"SELECT array::join(s, '-') AS j, array::group(g) AS gs, count() AS c FROM t WHERE string::len(string::concat(n)) > 0 GROUP ALL",
 ];
 
 /// An aggregate folds its morsels in the order of the serial run, whatever order they finish in:
@@ -4177,7 +4205,7 @@ async fn a_free_merge_raises_one_of_the_failures_of_its_rows() {
 	let _turn = TURNS.lock().await;
 	let serial = TestDb::new_with_config(&failing_setup(), whole()).await;
 	let wide = TestDb::new_with_config(&failing_setup(), tiny()).await;
-	let sql = "SELECT <int> s AS i FROM t WHERE math::abs(n) >= 0";
+	let sql = "SELECT <int> s AS i FROM t WHERE string::len(string::concat(n)) > 0";
 	assert_eq!(merges_of(&wide, sql).await, [MergeOrder::Free]);
 	let (expected, _) = answer(&serial, sql).await;
 	assert!(expected.is_err(), "`{sql}` fails serially");

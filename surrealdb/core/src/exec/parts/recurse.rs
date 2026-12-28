@@ -2,10 +2,9 @@
 
 use crate::val::Value;
 
-/// Helper function to create a hash for value deduplication in graph traversal.
-///
-/// Optimized for the common case of RecordId values, which are the primary
-/// target for cycle detection in graph traversal.
+/// The identity a traversal keys a node on: its seen sets, its memo, its cuts and its
+/// discovered graph all treat two values with one hash as one node. An array or object is hashed
+/// over every element, so two values that differ anywhere are two nodes.
 pub(crate) fn value_hash(value: &Value) -> u64 {
 	use std::hash::{Hash, Hasher};
 	let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -40,20 +39,14 @@ pub(crate) fn value_hash(value: &Value) -> u64 {
 		Value::Array(arr) => {
 			7u8.hash(&mut hasher);
 			arr.len().hash(&mut hasher);
-			for (i, v) in arr.iter().enumerate() {
-				if i >= 8 {
-					break;
-				}
+			for v in arr.iter() {
 				value_hash(v).hash(&mut hasher);
 			}
 		}
 		Value::Object(obj) => {
 			8u8.hash(&mut hasher);
 			obj.len().hash(&mut hasher);
-			for (i, (k, v)) in obj.iter().enumerate() {
-				if i >= 8 {
-					break;
-				}
+			for (k, v) in obj.iter() {
 				k.hash(&mut hasher);
 				value_hash(v).hash(&mut hasher);
 			}
@@ -162,23 +155,21 @@ mod tests {
 	}
 
 	#[test]
-	fn value_hash_of_an_array_covers_its_length_and_only_the_first_eight_items() {
+	fn value_hash_of_an_array_covers_its_length_and_every_item() {
 		let short = arr(vec![Value::from(1), Value::from(2)]);
 		let longer = arr(vec![Value::from(1), Value::from(2), Value::from(3)]);
 		assert_ne!(value_hash(&short), value_hash(&longer), "length takes part in the hash");
 
-		// Element hashing stops after index 7. Two nine-element arrays that
-		// share their first eight elements collide, so a traversal that
-		// deduplicated on such values would treat them as the same node.
+		// Two nine-element arrays that differ only in the last element are two nodes.
 		let mut a: Vec<Value> = (0..9).map(Value::from).collect();
 		let mut b = a.clone();
 		a[8] = Value::from(100);
 		b[8] = Value::from(200);
-		assert_eq!(value_hash(&arr(a)), value_hash(&arr(b)));
+		assert_ne!(value_hash(&arr(a)), value_hash(&arr(b)));
 	}
 
 	#[test]
-	fn value_hash_of_an_object_covers_its_size_and_only_the_first_eight_entries() {
+	fn value_hash_of_an_object_covers_its_size_and_every_entry() {
 		let small = Value::Object(Object::from_iter([("a".to_string(), Value::from(1))]));
 		let bigger = Value::Object(Object::from_iter([
 			("a".to_string(), Value::from(1)),
@@ -186,15 +177,14 @@ mod tests {
 		]));
 		assert_ne!(value_hash(&small), value_hash(&bigger), "entry count takes part in the hash");
 
-		// Entries are visited in key order and hashing stops after the eighth,
-		// so two nine-entry objects differing only in the last key collide.
+		// Two nine-entry objects that differ only in the last entry are two nodes.
 		let entries = |last: Value| {
 			let mut e: Vec<(String, Value)> =
 				(0..8).map(|i| (format!("k{i}"), Value::from(i))).collect();
 			e.push(("k8".to_string(), last));
 			Value::Object(Object::from_iter(e))
 		};
-		assert_eq!(value_hash(&entries(Value::from(100))), value_hash(&entries(Value::from(200))));
+		assert_ne!(value_hash(&entries(Value::from(100))), value_hash(&entries(Value::from(200))));
 	}
 
 	// =========================================================================

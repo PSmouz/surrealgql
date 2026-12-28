@@ -15,12 +15,12 @@ use std::ops::Bound;
 
 use crate::dbs::capabilities::Capabilities;
 use crate::exec::function::FunctionRegistry;
-use crate::exec::index::access_path::{BoundOperand, ClockBound, ClockSign};
+use crate::exec::index::access_path::{BoundOperand, ClockBound, ClockSign, CollationKeyMode};
 use crate::expr::logical::{
 	LogicalExpr, LogicalLiteral, LogicalPostfixOperator, LogicalRecordIdKey,
 	LogicalRecordIdKeyRange, LogicalRecordIdLit, Schema,
 };
-use crate::expr::{BinaryOperator, Function, Kind, PrefixOperator};
+use crate::expr::{BinaryOperator, Function, Kind, Mock, PrefixOperator};
 use crate::val::{Number, Range, RecordId, RecordIdKey, RecordIdKeyRange, Value};
 
 /// Field names whose read is not inert on the rows a condition is evaluated
@@ -460,6 +460,311 @@ pub(crate) fn try_clock_bound(expr: &LogicalExpr) -> Option<ClockBound> {
 	})
 }
 
+/// Reserved runtime/row-frame parameter names that are never standalone query parameters.
+const NON_QUERY_PARAM_NAMES: &[&str] = &[
+	"this", "parent", "value", "before", "after", "input", "event", "auth", "session", "token",
+	"access", "scope",
+];
+
+fn is_query_param_name(name: &str) -> bool {
+	!name.starts_with("__operand") && !NON_QUERY_PARAM_NAMES.contains(&name)
+}
+
+/// Extract a parameter bound (bare `$p`, `<cast>$p`, `type::record('tbl', $p / <cast>$p)`, or
+/// SQL's null-guarded `IF` around one of those) from `expr`.
+pub(crate) fn try_param_bound(
+	expr: &LogicalExpr,
+) -> Option<crate::exec::index::access_path::ParamBound> {
+	use crate::exec::index::access_path::{ParamBound, ParamCast};
+	use crate::expr::logical::LogicalLiteral;
+	use crate::expr::{Function, PrefixOperator};
+
+	if let LogicalExpr::Param(param) = expr {
+		return is_query_param_name(param.as_str()).then(|| ParamBound {
+			name: param.as_str().into(),
+			cast: None,
+			untyped_only: false,
+			record_table: None,
+			collation: None,
+		});
+	}
+	if let LogicalExpr::Prefix {
+		op: PrefixOperator::Cast(kind),
+		expr: inner,
+	} = expr
+	{
+		let cast = ParamCast::of_kind(kind)?;
+		let LogicalExpr::Param(param) = inner.as_ref() else {
+			return None;
+		};
+		return is_query_param_name(param.as_str()).then(|| ParamBound {
+			name: param.as_str().into(),
+			cast: Some(cast),
+			untyped_only: false,
+			record_table: None,
+			collation: None,
+		});
+	}
+	if let LogicalExpr::Call(call) = expr
+		&& matches!(&call.receiver, Function::Normal(name) if name == "string::collation_key")
+	{
+		let [val_expr, LogicalExpr::Literal(LogicalLiteral::String(mode))] = call.args.as_slice()
+		else {
+			return None;
+		};
+		let mode = CollationKeyMode::parse(mode.as_str())?;
+		let mut inner = try_param_bound(val_expr)?;
+		if inner.collation.is_some() {
+			return None;
+		}
+		inner.collation = Some(mode);
+		return Some(inner);
+	}
+	if let LogicalExpr::Call(call) = expr
+		&& matches!(&call.receiver, Function::Normal(name) if name == "type::record")
+	{
+		let [table_expr, key_expr] = call.args.as_slice() else {
+			return None;
+		};
+		let table = if let LogicalExpr::Literal(LogicalLiteral::String(s)) = table_expr {
+			surrealdb_strand::TableName::from(s.as_str())
+		} else if let LogicalExpr::Table(t) = table_expr {
+			t.clone()
+		} else {
+			return None;
+		};
+		let mut inner = try_param_bound(key_expr)?;
+		if inner.record_table.is_some() {
+			return None;
+		}
+		inner.record_table = Some(table);
+		return Some(inner);
+	}
+	if let LogicalExpr::If(if_expr) = expr
+		&& if_expr.branches.len() == 1
+	{
+		let (cond, then_expr) = &if_expr.branches[0];
+		let else_expr = if_expr.otherwise.as_ref()?;
+		// SQL untyped-parameter coercion wrapper:
+		// `IF type::is_string($p) AND $sql_untyped_params THEN <cast> $p ELSE $p END`
+		if let Some(bound) = try_untyped_param_cast(cond, then_expr, else_expr) {
+			return Some(bound);
+		}
+		let (null_side_is_then, candidate) = if matches!(
+			then_expr,
+			LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None)
+		) {
+			(true, else_expr)
+		} else if matches!(
+			else_expr,
+			LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None)
+		) {
+			(false, then_expr)
+		} else {
+			return None;
+		};
+		let bound = try_param_bound(candidate)?;
+		if is_null_guard_on_param(cond, bound.name.as_str(), null_side_is_then) {
+			return Some(bound);
+		}
+		// SQL link-key guard wrapper:
+		// `IF <key> = '' OR !(type::is_int(<key>) OR ... OR type::is_record(<key>))
+		//  THEN NULL/NONE ELSE type::record('tbl', <key>) END`
+		if null_side_is_then
+			&& let LogicalExpr::Call(call) = candidate
+			&& matches!(&call.receiver, Function::Normal(name) if name == "type::record")
+			&& let [_, key_expr] = call.args.as_slice()
+			&& is_link_key_guard_on_expr(cond, key_expr)
+		{
+			return Some(bound);
+		}
+	}
+	None
+}
+
+/// Recognizes SQL's untyped-parameter cast wrapper:
+/// `IF type::is_string($p) AND $sql_untyped_params THEN <cast> $p ELSE $p END`.
+fn try_untyped_param_cast(
+	cond: &LogicalExpr,
+	then_expr: &LogicalExpr,
+	else_expr: &LogicalExpr,
+) -> Option<crate::exec::index::access_path::ParamBound> {
+	use crate::exec::index::access_path::{ParamBound, ParamCast};
+	use crate::expr::{BinaryOperator, Function, PrefixOperator};
+
+	let LogicalExpr::Param(else_param) = else_expr else {
+		return None;
+	};
+	if !is_query_param_name(else_param.as_str()) {
+		return None;
+	}
+	let LogicalExpr::Prefix {
+		op: PrefixOperator::Cast(kind),
+		expr: cast_inner,
+	} = then_expr
+	else {
+		return None;
+	};
+	let LogicalExpr::Param(then_param) = cast_inner.as_ref() else {
+		return None;
+	};
+	if then_param != else_param {
+		return None;
+	}
+	let cast = ParamCast::of_kind(kind)?;
+	let LogicalExpr::Binary {
+		left,
+		op: BinaryOperator::And,
+		right,
+	} = cond
+	else {
+		return None;
+	};
+	let is_string_check = |e: &LogicalExpr| {
+		matches!(
+			e,
+			LogicalExpr::Call(call)
+				if matches!(&call.receiver, Function::Normal(name) if name == "type::is_string")
+					&& matches!(call.args.as_slice(), [LogicalExpr::Param(p)] if p == else_param)
+		)
+	};
+	let is_untyped_flag =
+		|e: &LogicalExpr| matches!(e, LogicalExpr::Param(p) if p.as_str() == "sql_untyped_params");
+	((is_string_check(left) && is_untyped_flag(right))
+		|| (is_untyped_flag(left) && is_string_check(right)))
+	.then(|| ParamBound {
+		name: else_param.as_str().into(),
+		cast: Some(cast),
+		untyped_only: true,
+		record_table: None,
+		collation: None,
+	})
+}
+
+/// Recognizes SQL's record-link key validity guard:
+/// `<key> = '' OR !(type::is_int(<key>) OR ... OR type::is_record(<key>))`.
+fn is_link_key_guard_on_expr(cond: &LogicalExpr, key_expr: &LogicalExpr) -> bool {
+	use crate::expr::logical::LogicalLiteral;
+	use crate::expr::{BinaryOperator, Function, PrefixOperator};
+
+	fn is_empty_string_eq(expr: &LogicalExpr, key_expr: &LogicalExpr) -> bool {
+		let LogicalExpr::Binary {
+			left,
+			op: BinaryOperator::Equal | BinaryOperator::ExactEqual,
+			right,
+		} = expr
+		else {
+			return false;
+		};
+		let is_empty = |e: &LogicalExpr| matches!(e, LogicalExpr::Literal(LogicalLiteral::String(s)) if s.is_empty());
+		(left.as_ref() == key_expr && is_empty(right))
+			|| (right.as_ref() == key_expr && is_empty(left))
+	}
+
+	fn is_type_disjunction(expr: &LogicalExpr, key_expr: &LogicalExpr) -> bool {
+		if let LogicalExpr::Binary {
+			left,
+			op: BinaryOperator::Or,
+			right,
+		} = expr
+		{
+			return is_type_disjunction(left, key_expr) && is_type_disjunction(right, key_expr);
+		}
+		if let LogicalExpr::Call(call) = expr {
+			return matches!(
+				&call.receiver,
+				Function::Normal(name)
+					if matches!(
+						name.as_str(),
+						"type::is_int"
+							| "type::is_i32"
+							| "type::is_i16"
+							| "type::is_i8"
+							| "type::is_u32"
+							| "type::is_u16"
+							| "type::is_u8"
+							| "type::is_string"
+							| "type::is_uuid"
+							| "type::is_array"
+							| "type::is_object"
+							| "type::is_record"
+					)
+			) && matches!(call.args.as_slice(), [arg] if arg == key_expr);
+		}
+		false
+	}
+
+	let LogicalExpr::Binary {
+		left,
+		op: BinaryOperator::Or,
+		right,
+	} = cond
+	else {
+		return false;
+	};
+	let is_not_types = |e: &LogicalExpr| {
+		matches!(
+			e,
+			LogicalExpr::Prefix {
+				op: PrefixOperator::Not,
+				expr,
+			} if is_type_disjunction(expr, key_expr)
+		)
+	};
+	(is_empty_string_eq(left, key_expr) && is_not_types(right))
+		|| (is_empty_string_eq(right, key_expr) && is_not_types(left))
+}
+
+/// Whether `cond` is a pure null/none guard testing only `param_name` (such as `$p = NULL`,
+/// `$p = NONE`, `$p = NONE OR $p = NULL`, or `$p != NONE AND $p != NULL`).
+fn is_null_guard_on_param(cond: &LogicalExpr, param_name: &str, expect_eq: bool) -> bool {
+	use crate::expr::BinaryOperator;
+
+	if let LogicalExpr::Binary {
+		left,
+		op,
+		right,
+	} = cond
+	{
+		if matches!(op, BinaryOperator::Or) && expect_eq {
+			return is_null_guard_on_param(left, param_name, true)
+				&& is_null_guard_on_param(right, param_name, true);
+		}
+		if matches!(op, BinaryOperator::And) && !expect_eq {
+			return is_null_guard_on_param(left, param_name, false)
+				&& is_null_guard_on_param(right, param_name, false);
+		}
+		if matches!(op, BinaryOperator::Equal | BinaryOperator::ExactEqual) && expect_eq {
+			return matches_param_nullish(left, right, param_name);
+		}
+		if matches!(op, BinaryOperator::NotEqual) && !expect_eq {
+			return matches_param_nullish(left, right, param_name);
+		}
+		return false;
+	}
+	if let LogicalExpr::Call(call) = cond
+		&& expect_eq
+	{
+		return matches!(
+			&call.receiver,
+			crate::expr::Function::Normal(name) if name == "type::is_none" || name == "type::is_null"
+		) && matches!(
+			call.args.as_slice(),
+			[LogicalExpr::Param(p)] if p.as_str() == param_name
+		);
+	}
+	false
+}
+
+fn matches_param_nullish(left: &LogicalExpr, right: &LogicalExpr, param_name: &str) -> bool {
+	use crate::expr::logical::LogicalLiteral;
+	let is_p = |e: &LogicalExpr| matches!(e, LogicalExpr::Param(p) if p.as_str() == param_name);
+	let is_nullish = |e: &LogicalExpr| {
+		matches!(e, LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None))
+	};
+	(is_p(left) && is_nullish(right)) || (is_p(right) && is_nullish(left))
+}
+
 /// The bound operand `expr` denotes: its literal value, or where `clock` the
 /// statement clock it reads ([`try_clock_bound`]). The caller sets `clock` only
 /// where the caller of the statement may call `time::now()`, because a scan
@@ -470,6 +775,21 @@ pub(crate) fn try_bound_operand(expr: &LogicalExpr, clock: bool) -> Option<Bound
 	}
 	if clock {
 		return try_clock_bound(expr).map(BoundOperand::StatementClock);
+	}
+	None
+}
+
+/// Like [`try_bound_operand`], also recognizing runtime query parameters when `params` is true.
+pub(crate) fn try_bound_operand_with_params(
+	expr: &LogicalExpr,
+	clock: bool,
+	params: bool,
+) -> Option<BoundOperand> {
+	if let Some(operand) = try_bound_operand(expr, clock) {
+		return Some(operand);
+	}
+	if params {
+		return try_param_bound(expr).map(BoundOperand::Param);
 	}
 	None
 }
@@ -616,7 +936,8 @@ fn evaluation_is_inert(expr: &LogicalExpr, restricted_fields: Option<&Restricted
 		// A record id builds a value from its key; whether that dispatches
 		// depends on the key.
 		LogicalExpr::RecordId(rid) => record_id_key_is_inert(&rid.key, restricted_fields),
-		LogicalExpr::Table(_) | LogicalExpr::Constant(_) | LogicalExpr::Mock(_) => true,
+		LogicalExpr::Table(_) | LogicalExpr::Constant(_) => true,
+		LogicalExpr::Mock(mock) => matches!(mock, Mock::Range(..)),
 		// A parameter that reaches here is left unresolved on purpose: a closure,
 		// whose captures make substitution lossy, or a `DEFINE PARAM` whose
 		// permission clause runs on every read. Both dispatch on evaluation, so

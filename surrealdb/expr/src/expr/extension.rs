@@ -31,11 +31,15 @@ use crate::val::{Duration, Value};
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ManifestDigest {
 	/// A SHA-256 digest. Always 32 bytes: [`ManifestDigest::parse`] and
 	/// [`ManifestDigest::sha256`] are the only constructors that callers use.
 	#[stored(n = 1)]
-	Sha256(Vec<u8>),
+	Sha256(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_sha256))]
+		 Vec<u8>,
+	),
 }
 
 impl ManifestDigest {
@@ -77,6 +81,7 @@ impl ToSql for ManifestDigest {
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ExtensionSigner {
 	/// `{ sigstore: { … } }`.
 	#[stored(n = 1)]
@@ -84,7 +89,10 @@ pub enum ExtensionSigner {
 	/// `{ key: "<type> <base64 key> [comment]" }`: an SSH public key line, kept
 	/// as written. The key is the whole anchor, so there is no identity rule.
 	#[stored(n = 2)]
-	Key(String),
+	Key(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_ssh_key_line))]
+		 String,
+	),
 }
 
 /// A Sigstore anchor and identity rule.
@@ -94,34 +102,42 @@ pub enum ExtensionSigner {
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct SigstoreSigner {
 	/// The certificate authority (Fulcio) chain: root first, then any
 	/// intermediates. Never empty.
 	#[stored(n = 2)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_base64_list))]
 	pub ca: Vec<String>,
 	/// The transparency log's (Rekor's) public key, which signs the
 	/// checkpoints that prove a signature was logged.
 	#[stored(n = 4)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_base64))]
 	pub log: String,
 	/// The RFC 3161 timestamp authority chain that dates the signature: its
 	/// signing certificate and the certificates above it. Never empty: Rekor v2
 	/// records no time, so a trusted timestamp is the only trusted signing
 	/// time.
 	#[stored(n = 6)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_base64_list))]
 	pub tsa: Vec<String>,
 	/// The OIDC issuer the certificate must name.
 	#[stored(n = 8)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_non_empty))]
 	pub issuer: String,
 	/// The certificate's subject alternative name, such as a workflow URI.
 	#[stored(n = 10)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_non_empty))]
 	pub identity: String,
 	/// The source repository's numeric ID the certificate must carry (OID
 	/// 1.3.6.1.4.1.57264.1.15), which unlike its name cannot be reused.
 	#[stored(n = 12)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_numeric_id))]
 	pub repository_id: Option<String>,
 	/// The repository owner's numeric ID the certificate must carry (OID
 	/// 1.3.6.1.4.1.57264.1.17).
 	#[stored(n = 14)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_numeric_id))]
 	pub owner_id: Option<String>,
 }
 
@@ -200,6 +216,7 @@ impl InfoStructure for ExtensionSigner {
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum CapabilityTargets {
 	/// `false`, `[]` or absent: nothing.
 	#[default]
@@ -210,7 +227,10 @@ pub enum CapabilityTargets {
 	All,
 	/// `["…", …]`: these targets, as far as the server allows each of them.
 	#[stored(n = 3)]
-	Some(Vec<String>),
+	Some(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_targets))]
+		 Vec<String>,
+	),
 }
 
 impl CapabilityTargets {
@@ -249,6 +269,7 @@ impl InfoStructure for CapabilityTargets {
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ExtensionCapabilities {
 	/// Hosts and ports the extension may connect to.
 	#[stored(n = 2)]
@@ -269,9 +290,11 @@ pub struct ExtensionCapabilities {
 	/// Maximum linear memory per invocation, in bytes. `None` leaves the
 	/// server's ceiling.
 	#[stored(n = 12)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_memory))]
 	pub memory: Option<u64>,
 	/// Maximum duration of one invocation. `None` leaves the server's ceiling.
 	#[stored(n = 14)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_timeout))]
 	pub timeout: Option<Duration>,
 	/// `false` compiles the extension without timeout checks, so an invocation
 	/// can run forever.
@@ -423,10 +446,15 @@ pub fn check_ssh_key_line(line: &str) -> Result<(), &'static str> {
 /// names and their kinds; the definition must give every name whose kind is
 /// not `option<…>`, and no name the package does not declare.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
-pub struct ExtensionBindings(pub Vec<ExtensionBinding>);
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct ExtensionBindings(
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_bindings))]
+	pub Vec<ExtensionBinding>,
+);
 
 /// One entry of [`ExtensionBindings`].
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ExtensionBinding {
 	pub name: String,
 	pub value: crate::expr::Expr,

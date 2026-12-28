@@ -111,8 +111,9 @@ mod write_source;
 mod write_stmt;
 
 // The crate-visible entry points, re-exported for callers outside `ir_lower`.
-#[allow(unused_imports)]
-pub(crate) use control::{Slot, UseOperand, UseOperands, request_slots, request_steps};
+#[cfg(test)]
+pub(crate) use control::UseOperands;
+pub(crate) use control::{Slot, UseOperand, request_slots, request_steps};
 #[allow(unused_imports)]
 pub(crate) use dispatch::{Coverage, coverage_report};
 #[cfg(test)]
@@ -122,6 +123,8 @@ pub(crate) use explain_hook::{ExplainLowering, FULL_EXPLAIN_LOWERING};
 pub(crate) use expr::LowerLimits;
 #[allow(unused_imports)]
 pub(crate) use fold::{IrExprLowering, lower_expr_parts};
+#[allow(unused_imports)]
+pub(crate) use nested::call_limit;
 #[allow(unused_imports)]
 pub(crate) use place::{Lowered, Provenance};
 #[allow(unused_imports)]
@@ -133,9 +136,9 @@ pub(crate) use subscription::LoweredLive;
 pub(crate) use units::empty_lowered;
 #[allow(unused_imports)]
 pub(crate) use units::{
-	CascadeKind, ClosureTemplate, ContainerId, LowerCx, Mark, Needed, UnitRequest, lower_cascade,
-	lower_closure_body, lower_program, lower_request_statement, lower_serving, lower_subscription,
-	lower_unit, request_program,
+	CascadeKind, ClosureTemplate, ContainerId, LowerCx, Mark, Needed, UnitRequest, bundle_program,
+	empty_program, lower_cascade, lower_closure_body, lower_program, lower_request_statement,
+	lower_serving, lower_subscription, lower_unit, request_program,
 };
 #[allow(unused_imports)]
 pub(in crate::exec::vm) use write::{

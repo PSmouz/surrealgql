@@ -36,6 +36,7 @@ use crate::catalog::{EventDefinition, Record};
 use crate::doc::{Action, Error as DocError};
 use crate::exec::operators::write::ctx::WriteCtx;
 use crate::exec::operators::write::row::WriteRow;
+use crate::exec::operators::write::stages::lives::with_record_id;
 use crate::exec::{Error as ExecError, ExecutionContext};
 use crate::expr::{ChangeFeed, ControlFlow};
 use crate::key::schema::NodeEventQueueKey;
@@ -265,15 +266,17 @@ pub(crate) async fn record_change(row: &mut WriteRow, ctx: &WriteCtx) -> Result<
 	// The live-query capture is independent of the feed above and
 	// runs whether or not one is defined.
 	if captures_live_events(ctx) {
-		held(memory.as_ref(), &[&row.initial, &row.current], ctx).await?;
+		let initial = with_record_id(row.initial.clone(), id);
+		let current = with_record_id(row.current.clone(), id);
+		held(memory.as_ref(), &[&initial, &current], ctx).await?;
 		let captured = txn.timestamp().await.map_err(ControlFlow::Err)?.as_versionstamp();
 		txn.live_event_buffer_record_change(
 			ctx.db.namespace_id,
 			ctx.db.database_id,
 			&ctx.table.name,
 			id,
-			row.initial.clone(),
-			row.current.clone(),
+			initial,
+			current,
 			captured,
 		);
 	}

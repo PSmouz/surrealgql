@@ -22,7 +22,9 @@ use web_time::Instant;
 
 use super::builder::query_ended;
 use super::state::delete_durable_build_artifacts;
-use super::{AbortLocalBuild, BuildCompletion, BuildGeneration, IndexBuildPhase, IndexBuilder};
+use super::{
+	BuildCompletion, BuildGeneration, IndexBuildPhase, IndexBuilder, retire_index_locally,
+};
 use crate::catalog::providers::TableProvider;
 use crate::catalog::{DatabaseId, IndexDefinition, IndexId, NamespaceId, TableDefinition, TableId};
 use crate::ctx::FrozenContext;
@@ -491,7 +493,8 @@ pub(super) enum Undone {
 }
 
 /// What one attempt at a [`RemoveFailedDefinition`] staged in its transaction.
-enum Staged {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Staged {
 	/// The removal, which applies if the transaction commits.
 	Removal,
 	/// Nothing, because the attempt found the removal has nothing to do.
@@ -571,7 +574,11 @@ impl RemoveFailedDefinition {
 	}
 
 	/// Stage the removal in `txn`, unless there is nothing left for it to do.
-	async fn stage(&self, txn: &Transaction, generation: BuildGeneration) -> Result<Staged> {
+	pub(super) async fn stage(
+		&self,
+		txn: &Transaction,
+		generation: BuildGeneration,
+	) -> Result<Staged> {
 		let Some(ix) = txn.get_tb_index(self.ns, self.db, &self.tb, &self.name, None).await? else {
 			return Ok(Staged::Nothing(Undone::Gone));
 		};
@@ -646,19 +653,9 @@ async fn remove_index_definition(
 			.await?
 			.iter()
 			.any(|other| other.index_id != ix.index_id && other.uses_shared_doc_ids());
-	// The builder task is process memory, so it is aborted only once the
-	// removal commits.
-	ctx.get_index_stores().index_removed(ns, db, tb, ix).await?;
-	if let Some(index_builder) = ctx.get_index_builder() {
-		txn.on_commit(AbortLocalBuild::boxed(
-			index_builder.clone(),
-			ns,
-			db,
-			table_name.clone(),
-			ix.index_id,
-		))
-		.await;
-	}
+	// Both the builder task and the loaded index store are process memory, so
+	// they are retired only once the removal commits.
+	retire_index_locally(ctx, txn, None, (ns, db), tb.clone(), ix.clone()).await;
 	let ikb = IndexKeyBase::new(ns, db, table_name.clone(), ix.index_id);
 	delete_durable_build_artifacts(txn, &ikb, false).await?;
 	txn.del_tb_index_deferred(ns, db, table_name, &ix.name).await?;

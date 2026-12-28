@@ -322,7 +322,7 @@ pub(crate) async fn process_bounded(
 		return Ok(Pass::done(TaskLeaseState::NotLeased));
 	};
 	let _pass = router.pass.lock().await;
-	let txn = Arc::new(ds.transaction(Read).await?);
+	let txn = ds.transaction(Read).await?;
 	// The safe watermark now: what a lap begun by this pass delivers up to,
 	// and the clock every pass measures the retention window against.
 	let safe_vs = txn.safe_timestamp().await?.as_versionstamp();

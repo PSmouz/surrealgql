@@ -5,6 +5,7 @@ use super::AlterKind;
 use crate::expr::statements::define::config::ConfigInner;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterConfigStatement {
 	pub if_exists: bool,
 	pub inner: ConfigInner,

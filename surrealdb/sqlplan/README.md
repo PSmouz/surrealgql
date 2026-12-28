@@ -184,12 +184,22 @@ INSERT INTO emp (id, dept) VALUES (8, $1)
 ```
 
 A value that is not a literal, a parameter or a column is evaluated once, bound to `$_link` in a
-block. The item of an `INSERT ... SELECT` at a position is written to the column at that position:
-it keeps its alias, or is named by the column when it has none; with a wildcard in the projection no
-item is converted, and the other items are written by the names the projection gives them. A MySQL
+block. The item of a PostgreSQL `INSERT ... SELECT` at a position is written to the column at that
+position and is named by it, whatever the item is called; the item of a MySQL one keeps its alias,
+or is named by the column when it has none. With a wildcard in the projection no item is
+converted, and the other items are written by the names the projection gives them. A MySQL
 `UPDATE` over a join or a derived table has no single target table and converts nothing. In the
 `WHERE` clause of an `UPDATE` or a `DELETE`, a link column is compared as above. Assigning `id` in
 an `UPDATE`, and the `id` of an `INSERT`, are as they are for any table.
+
+A PostgreSQL `INSERT ... SELECT` whose query is more than a read of one table (it orders, limits,
+groups, joins, reads a derived table, combines queries, is `DISTINCT` or reads no table) lowers to a
+plan. The query is planned as any `SELECT` is, as a derived table whose columns are named by the
+columns the rows are written to, so that the names reach neither the clauses of the query nor the
+columns it reads. One `INSERT` then writes a row for each row the plan yields, in that order, with
+each value converted as a `VALUES` row converts it. The rows are all read before the first is
+written. A `*` in such a query is refused: the columns it stands for are not known where the rows
+are matched to the target.
 
 A write reads a link column of its target table as a `SELECT` does, bare or qualified by the name of
 its table (or by the alias of a MySQL `UPDATE`). It is the link as stored where it stands alone: an assigned value, an item of a
@@ -229,8 +239,9 @@ SQL client reads, writes and joins the column by the key of the row, as above. `
 is the `cascade` strategy, `SET NULL` is `unset`, and `NO ACTION`, `RESTRICT` and `SET DEFAULT`
 are `reject`. The catalog lists the column in `pg_constraint` as `<table>_<column>_fkey` and reports
 it with the SQL type of the key of the target table (the type of its `id`), which is `bigint` for
-an integer key. A foreign key over several columns, one to a column other than `id`, one on the `id`
-column and one over a column that is not an integer, text or uuid is refused (`0A000`).
+an integer key. A foreign key on the `id` column and one over a column that is not an integer, text
+or uuid is refused (`0A000`). A key over several columns or to a column other than `id` is not a
+link; see below.
 
 A `REFERENCE` does not check that a link names a row, so the field also carries an `ASSERT` that
 does: a write whose value names no row of the target fails as `insert or update on table "t"
@@ -251,6 +262,68 @@ migration that creates a table and alters it in one request converts the column 
 
 A nullable foreign key column accepts SQL NULL, stored as `NONE` as above; a `NOT NULL` one refuses
 it (`23502`).
+
+### Foreign keys over several columns or to another column
+
+A foreign key that is not a link keeps its columns as the plain values they are written with and is
+enforced by two table events, in both SQL dialects (`CREATE TABLE`, `ALTER TABLE ... ADD [CONSTRAINT
+name] FOREIGN KEY (a, b) REFERENCES t (x, y)`, and a column `REFERENCES t (col)`):
+
+- the event of the table that holds the key, named after the constraint, refuses a write that
+  gives the key columns values no row of the target has (`23503` in PostgreSQL, `1452` in MySQL).
+  A key with a NULL column is not checked (`MATCH SIMPLE`), and an update that leaves the key
+  columns as they were is not judged again;
+- the event of the target, named `fk_ref:<length of the table name>:<table>:<constraint>`, carries
+  out the actions when a referenced row is deleted or its key columns change: `CASCADE` deletes
+  the referencing rows or writes the new key to them, `SET NULL` sets the key columns to NONE, and
+  `NO ACTION` or `RESTRICT` refuse the write while a row refers to the old key (`23503` / `1451`).
+
+The row of the metadata table that describes the first event is the record of the key (name,
+columns, target, referenced columns, actions); the catalog reads the key back from it, so
+`pg_constraint`, `information_schema`
+(`key_column_usage`, `referential_constraints`, `table_constraints`) and `DROP CONSTRAINT` /
+`DROP FOREIGN KEY` see it as they see a link. Dropping the key removes both events; dropping the
+table that holds it removes the event on its target; the target of a key cannot be dropped while
+the key exists (`DROP TABLE ... CASCADE` drops the key in PostgreSQL).
+
+A key needs a unique key of its target over exactly the referenced columns (any order in
+PostgreSQL, the order of the key in MySQL), which is refused as `42830` / `6125` where there is none,
+and a referenced list as long as the key's (`1239` in MySQL). The lookups of the events are served by
+an index over the key's columns, which MySQL lists under the constraint's name and PostgreSQL does
+not list. Rows already in the table are checked before the key is defined, so a key over rows that
+break it fails as `23503` / `1452` and defines nothing.
+
+The columns and indexes a key relies on are kept: a column of the key, or one it refers to, whose
+type is changed to one the other side cannot be compared with is refused (`3780` / `42804`); a
+column a key refers to is not dropped (`1829` / `2BP01`); the unique key of the target, and in MySQL
+the index named after the key, are not dropped (`1553`, `2BP01` for `DROP CONSTRAINT`); the column
+a key holds is not dropped in MySQL (`1828`) and is dropped with the key in PostgreSQL.
+
+Not enforced as the references do: the events run after the write, so a violation rolls the whole
+statement back with a message the event wraps; `FOREIGN_KEY_CHECKS = 0` does not lift the check of
+a write; `TRUNCATE` of a referenced table is a delete of its rows, which the events judge row by
+row, instead of a refusal; a key over a column named `id`, `SET DEFAULT`, and `INITIALLY DEFERRED`
+keys are refused as unsupported; a key's columns must hold values of the same family (integer, number,
+text, uuid, bool, bytes, time), which is coarser than the width and signedness MySQL compares.
+
+The events judge each row as it is written, so a row of a multi-row `INSERT` that names a row
+written later by the same statement is refused where PostgreSQL accepts it; a chain of cascades
+deeper than about 15 levels fails with the engine's nesting error, not `3008`; a second unnamed key
+over the columns of an existing one is refused where PostgreSQL names it `<table>_<columns>_fkey1`;
+`MATCH FULL` and `NOT VALID` do not parse. `DEFERRABLE`, `NOT DEFERRABLE` and `INITIALLY IMMEDIATE` parse
+and change nothing, since the events check each write at once. The index over the key's columns cannot be
+defined in a transaction that has already narrowed a column of the table to a link (the engine
+builds an index from the rows as committed), so a key added after a link key of the same table in
+one transaction is refused with the engine's message, and added in a transaction of its own it
+works.
+
+A key over a column that is itself a record link (a column that also references the id of another
+table) is refused when the key is added, because the events compare the values clients write and
+not links. The other order is not guarded: narrowing a column that a key holds or refers to into a
+link afterwards is refused by the key's own events while rows exist (the narrowing rewrites them),
+and when no row exists the later writes of the key are refused. In MySQL the index made for a key
+stays after `DROP FOREIGN KEY`, and the engine refuses `DROP COLUMN` of a column it reads until the
+index is dropped, where MySQL narrows the index.
 
 ## Window functions
 
@@ -398,9 +471,23 @@ client-declared OID to address an integer key.
 
 This typing applies to SELECT comparisons and to INSERT VALUES with an explicit column list,
 UPDATE assignments, ON CONFLICT assignments and write predicates. Scalar target declarations
-constrain direct assignment parameters, including every VALUES row. INSERT SELECT and omitted
-INSERT column lists do not yet propagate target types. Derived-table output types, collection
+constrain direct assignment parameters, including every VALUES row. A parameter that is an item of
+the query of a PostgreSQL `INSERT ... SELECT` has the type of the column it is written to, and the
+others have the type the query gives them. Derived-table output types, collection
 element types and record-link key types also require additional metadata propagation.
+
+An `INSERT ... VALUES` that lists no columns gives the values of each row to the leading columns of
+the target table by position, and types its parameters as those columns, when the catalog gives the
+order the table declares its columns in (`BinderCatalog::positional_columns`). A row may have fewer
+values than the table has columns, which leaves the rest to their defaults or NULL, and may not have
+more (`INSERT has more expressions than target columns`). A stored table keeps no such order, so
+the datastore's catalog gives none and the statement is refused, when it is described and when it
+runs, with a message that names no column; only a table that a statement earlier in the same
+PostgreSQL request creates has one, recorded by the staged catalog from the order of its
+`CREATE TABLE` and moved by the `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` after it. The
+MySQL path has no staged catalog, so its `INSERT` and `REPLACE` of rows that list no columns are
+always refused. An `INSERT ... SELECT` that lists no columns is not given positions: its items
+keep the names the `SELECT` gives them.
 
 Explicit RETURNING lists are described before execution, in projection order, using declared
 scalar field types. This description is stable for an empty result and does not execute a write
@@ -408,9 +495,39 @@ when the client describes its statement or portal. Expression aliases are retain
 labels are rejected before execution because native objects cannot preserve differing values
 under the same key. Wildcards remain dynamic, with the existing prepared-statement JSON fallback.
 Writes without RETURNING emit only their command tag and affected-row count on both protocols.
-PostgreSQL write casts now convert their operands, preserving NULL. UPDATE FROM and DELETE USING
-are rejected until join-based write lowering is implemented; source tables must never become
-additional mutation targets.
+PostgreSQL write casts convert their operands, preserving NULL.
+
+`UPDATE ... FROM` and `DELETE ... USING` lower to a plan rather than to one statement. A `SELECT`
+over the target and the other relations, planned as any select is, chooses the rows: one for each
+combination that the `WHERE` admits, holding the key of the target row, the value of each `SET`
+expression and each column of another relation that a `RETURNING` item reads. The first row of each
+target record is kept, so a record that several combinations match is written once; records are
+told apart by the record the key names, so keys of different kinds that spell alike are different
+records. One `UPDATE` or `DELETE` of those records follows, each taking its values from the kept row
+that names it, and the records the write returned are the answer, so a record the session may not
+write is neither written nor counted. The other relations are therefore read as a join reads them
+and never written. The `SELECT` reads the target as the session may select it, as PostgreSQL does
+for a statement that reads a column of a table under a select policy; a bare `UPDATE` or `DELETE`
+of the same table, which reads nothing of the join, is governed by the update or delete permission
+alone.
+
+The `RETURNING` items are not evaluated by the `SELECT` that chooses the rows. The write returns the
+key of each record it wrote and the columns of the target that the items read (as the record is
+left, for an `UPDATE`: what the table stores once its field clauses and declared types have run; as
+it was, for a `DELETE`), and the items are planned as the items of a `SELECT` over the same
+relations and evaluated over those rows, each shaped as a row of the join: the target's columns are
+those the write returned and a column of another relation is that column of the kept row that names
+the record. An item is therefore evaluated exactly once for each record the write returned and for
+no other, so an item that fails for, or has an effect on, a record the session may not write is
+never evaluated for it, and a column of the target, bare or inside any expression the binder plans,
+reads the value the table stores. A `SET` expression is evaluated once, by the `SELECT`, for each
+combination it matches, so a volatile expression such as `random()` is stored as it is returned and
+is read back as stored by every item that reads the column; it is evaluated for the combinations of
+records the session may not write as well. `RETURNING *` is refused, because the columns it stands
+for are those of every relation of the join, and so is an item that holds a subquery, whose columns
+of the other relations the plan cannot see, and `DEFAULT` in the `SET` list, which the select that
+picks the rows cannot read as a value. A window function or an aggregate in an item is refused as
+PostgreSQL refuses it.
 
 ## Correlated subqueries
 

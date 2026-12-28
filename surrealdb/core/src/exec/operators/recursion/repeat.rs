@@ -76,7 +76,11 @@ use std::sync::Arc;
 use surrealdb_types::ToSql;
 
 use super::common::{self, RecursionBounds, eval_buffered_all, is_recursion_target};
+use super::hops::limit_exceeded;
 use crate::exec::eval_context::{EvalContext, RecursionCtx};
+use crate::exec::operators::traverse::{
+	Expander, Flow, Gather, Levels, Outcome, Policy, Sink, traverse,
+};
 use crate::exec::parts::recurse::value_hash;
 use crate::exec::parts::{clean_iteration, get_final, is_final};
 use crate::exec::{BoxFut, FlowResult};
@@ -240,67 +244,88 @@ pub(crate) async fn evaluate_recurse_iterative_with(
 	bounds: RecursionBounds,
 	path: &impl RepeatBody,
 ) -> FlowResult<Value> {
-	let min_depth = bounds.min;
-	let max_depth = bounds.cap();
 	// Early exit: if start is a dead end, return immediately.
 	if is_final(start) {
 		return Ok(get_final(start));
 	}
+	let mut expander = Discover {
+		path,
+		min_depth: bounds.min,
+	};
+	let policy = Discovered {
+		path,
+		bounds,
+		levels: Vec::new(),
+		seen_level: HashSet::new(),
+	};
+	let mut gather = Gather::default();
+	let outcome =
+		traverse::<_, Levels<_>>(start, &mut expander, policy, bounds.cap(), &mut gather).await?;
+	Ok(outcome.gathered(gather))
+}
 
-	// ── Phase 1: Forward BFS Discovery ──────────────────────────────
-	//
-	// Build `levels[d]` = values discovered at depth d.
-	//
-	// When a body operator is available, we execute it directly for each
-	// value -- this produces the target RecordIds without evaluating the
-	// full destructure path. This eliminates record fetches for non-
-	// recursive fields (e.g. `name` in `{ name, knows: ->knows->person.@ }`).
-	//
-	// When no body operator is available, we fall back to evaluating the
-	// full path with `@` in discovery mode: it writes its inputs to a
-	// shared sink instead of recursing.
-	//
-	// Values are deduplicated WITHIN each level (same value at same depth
-	// is redundant) but NOT across levels. The same value CAN appear at
-	// different depths -- this is required for DAGs where a node is
-	// reachable via multiple paths of different lengths.
-	let mut levels: Vec<Vec<Value>> = vec![vec![start.clone()]];
+/// ── Phase 1: Forward BFS Discovery ──────────────────────────────
+///
+/// The values each value of a level reaches.
+///
+/// When the body reads targets directly ([`RepeatBody::discovers`]), it runs for each value --
+/// this produces the target RecordIds without evaluating the full destructure path, which
+/// eliminates record fetches for non-recursive fields (e.g. `name` in
+/// `{ name, knows: ->knows->person.@ }`).
+///
+/// Otherwise the full path is evaluated with `@` in discovery mode: it writes its inputs to a
+/// sink of the value's own instead of recursing.
+struct Discover<'p, B: RepeatBody> {
+	path: &'p B,
+	min_depth: u32,
+}
 
-	for d in 0..(max_depth as usize) {
-		let current_level = &levels[d];
-		if current_level.is_empty() {
-			break;
-		}
+impl<'p, B: RepeatBody> Expander<Discovered<'p, B>> for Discover<'p, B> {
+	fn expand<'a>(
+		&'a mut self,
+		policy: &'a Discovered<'p, B>,
+		entries: Vec<&'a (u32, u32)>,
+		depth: u32,
+	) -> BoxFut<'a, FlowResult<Vec<Value>>> {
+		let path = self.path;
+		let min_depth = self.min_depth;
+		Box::pin(async move {
+			let nodes: Vec<&Value> = entries.into_iter().map(|e| policy.node(*e)).collect();
+			if path.discovers() {
+				// ── Fast path: the body reads each value's targets directly ──
+				let futs: Vec<_> = nodes
+					.into_iter()
+					.map(|val| {
+						if !is_final(val) && is_recursion_target(val) {
+							path.discover(val)
+						} else {
+							Box::pin(async { Ok(Vec::new()) }) as BoxFut<'_, _>
+						}
+					})
+					.collect();
+				let discovered = common::eval_buffered(futs).await?;
+				return Ok(discovered.into_iter().map(|v| Value::Array(v.into())).collect());
+			}
 
-		let raw_discovered: Vec<Value> = if path.discovers() {
-			// ── Fast path: the body reads each value's targets directly ──
-			let futs: Vec<_> = current_level
+			// ── Fallback: full-path evaluation with a discovery sink per value ──
+			let sinks: Vec<Arc<parking_lot::Mutex<Vec<Value>>>> =
+				nodes.iter().map(|_| Arc::new(parking_lot::Mutex::new(Vec::new()))).collect();
+			let futures: Vec<_> = nodes
 				.iter()
-				.filter(|val| !is_final(val) && is_recursion_target(val))
-				.map(|val| path.discover(val))
-				.collect();
-			let all_discovered = common::eval_buffered(futs).await?;
-			all_discovered.into_iter().flatten().collect()
-		} else {
-			// ── Fallback: full-path evaluation with discovery sink ──
-			// Create a shared sink for this depth's discoveries.
-			let sink: Arc<parking_lot::Mutex<Vec<Value>>> =
-				Arc::new(parking_lot::Mutex::new(Vec::new()));
-
-			// Build a RecursionCtx in discovery mode.
-			let discovery_ctx = RecursionCtx {
-				min_depth,
-				depth: d as u32,
-				discovery_sink: Some(Arc::clone(&sink)),
-				assembly_cache: None,
-			};
-
-			// Evaluate the path for each value at this depth.
-			// The `@` part will write discovered values to the shared sink.
-			let futures: Vec<_> = current_level
-				.iter()
-				.filter(|val| !is_final(val))
-				.map(|val| path.eval(val, discovery_ctx.clone()))
+				.zip(&sinks)
+				.map(|(val, sink)| {
+					if is_final(val) {
+						return Box::pin(async { Ok(Value::None) }) as BoxFut<'_, _>;
+					}
+					// The `@` part writes the values it is handed to the sink.
+					let discovery_ctx = RecursionCtx {
+						min_depth,
+						depth,
+						discovery_sink: Some(Arc::clone(sink)),
+						assembly_cache: None,
+					};
+					path.eval(val, discovery_ctx)
+				})
 				.collect();
 			let eval_results = eval_buffered_all(futures).await;
 
@@ -314,52 +339,115 @@ pub(crate) async fn evaluate_recurse_iterative_with(
 				}
 			}
 
-			// Extract discovered values from the sink.
-			// We use lock+take instead of Arc::try_unwrap because the cloned
-			// RecursionCtx instances may still hold Arc references to the sink.
-			std::mem::take(&mut *sink.lock())
-		};
+			// We take the contents instead of Arc::try_unwrap because the cloned
+			// RecursionCtx instances may still hold Arc references to a sink.
+			Ok(sinks
+				.into_iter()
+				.map(|sink| Value::Array(std::mem::take(&mut *sink.lock()).into()))
+				.collect())
+		})
+	}
+}
 
-		// Per-level deduplication.
-		let mut seen_level: HashSet<u64> = HashSet::new();
-		let mut next_level = Vec::new();
-		for v in raw_discovered {
-			let hash = value_hash(&v);
-			if seen_level.insert(hash) {
-				next_level.push(v);
+/// `levels[d]` = values discovered at depth d.
+///
+/// Values are deduplicated WITHIN each level (same value at same depth is redundant) but NOT
+/// across levels. The same value CAN appear at different depths -- this is required for DAGs
+/// where a node is reachable via multiple paths of different lengths. An entry is the
+/// `(depth, index)` of its value.
+struct Discovered<'p, B: RepeatBody> {
+	path: &'p B,
+	bounds: RecursionBounds,
+	levels: Vec<Vec<Value>>,
+	seen_level: HashSet<u64>,
+}
+
+impl<B: RepeatBody> Discovered<'_, B> {
+	fn node(&self, (depth, index): (u32, u32)) -> &Value {
+		&self.levels[depth as usize][index as usize]
+	}
+}
+
+impl<B: RepeatBody> Policy for Discovered<'_, B> {
+	type Entry = (u32, u32);
+	type Answer = Value;
+
+	fn roots<'a>(
+		&'a mut self,
+		start: &'a Value,
+		_: &'a mut dyn Sink,
+	) -> BoxFut<'a, FlowResult<Option<Vec<(u32, u32)>>>> {
+		self.levels.push(vec![start.clone()]);
+		Box::pin(async { Ok(Some(vec![(0, 0)])) })
+	}
+
+	fn begin_batch(&mut self, _: u32) {
+		self.seen_level.clear();
+	}
+
+	fn on_answer<'a>(
+		&'a mut self,
+		_: (u32, u32),
+		answer: Value,
+		depth: u32,
+		next: &'a mut Vec<(u32, u32)>,
+		_: &'a mut dyn Sink,
+	) -> impl std::future::Future<Output = FlowResult<Flow>> + Send + 'a {
+		if let Value::Array(discovered) = answer {
+			let d = depth as usize + 1;
+			for v in discovered.0 {
+				if self.seen_level.insert(value_hash(&v)) {
+					// A level is held once it has a value.
+					if self.levels.len() == d {
+						self.levels.push(Vec::new());
+					}
+					next.push((d as u32, self.levels[d].len() as u32));
+					self.levels[d].push(v);
+				}
 			}
 		}
-
-		if next_level.is_empty() {
-			break;
-		}
-		levels.push(next_level);
+		std::future::ready(Ok(Flow::Continue))
 	}
 
-	let num_levels = levels.len();
-
-	// Unbounded recursion with a non-empty level still discovered at the system
-	// limit (one level pushed per iteration): hard error (see
-	// `RecursionBounds`).
-	if bounds.errors_on_limit() && num_levels > max_depth as usize {
-		return Err(crate::exec::Error::IdiomRecursionLimitExceeded {
-			limit: bounds.system_limit,
-		}
-		.into());
+	fn finish<'a>(
+		self,
+		kept: Vec<((u32, u32), u32)>,
+		_: &'a mut dyn Sink,
+	) -> BoxFut<'a, FlowResult<Outcome>>
+	where
+		Self: 'a,
+	{
+		Box::pin(async move {
+			// Unbounded recursion with a non-empty level still discovered at the system
+			// limit: hard error (see `RecursionBounds`).
+			if self.bounds.errors_on_limit() && !kept.is_empty() {
+				return Err(limit_exceeded(self.bounds));
+			}
+			Ok(Outcome::Value(assemble(self.path, self.levels, self.bounds).await?))
+		})
 	}
+}
 
-	// ── Phase 2: Backward Assembly ──────────────────────────────────
-	//
-	// Start from the deepest level and work backward to depth 0.
-	// At each depth, evaluate the full path with `@` in assembly mode:
-	// it looks up the NEXT depth's pre-computed results from a cache.
-	//
-	// At levels >= max_depth, store raw values as base cases (matching
-	// the original recursive behavior where `depth >= max_depth` returns
-	// the value without evaluating the path).
+/// ── Phase 2: Backward Assembly ──────────────────────────────────
+///
+/// Start from the deepest level and work backward to depth 0.
+/// At each depth, evaluate the full path with `@` in assembly mode:
+/// it looks up the NEXT depth's pre-computed results from a cache.
+///
+/// At levels >= max_depth, store raw values as base cases (matching
+/// the original recursive behavior where `depth >= max_depth` returns
+/// the value without evaluating the path).
+async fn assemble(
+	path: &impl RepeatBody,
+	levels: Vec<Vec<Value>>,
+	bounds: RecursionBounds,
+) -> FlowResult<Value> {
+	let min_depth = bounds.min;
+	let max_depth = bounds.cap();
+	let start_hash = value_hash(&levels[0][0]);
 	let mut next_cache: HashMap<u64, Value> = HashMap::new();
 
-	for d in (0..num_levels).rev() {
+	for d in (0..levels.len()).rev() {
 		let mut current_cache: HashMap<u64, Value> = HashMap::new();
 
 		if d as u32 >= max_depth {
@@ -419,7 +507,6 @@ pub(crate) async fn evaluate_recurse_iterative_with(
 	}
 
 	// The depth-0 result for `start` is the final assembled tree.
-	let start_hash = value_hash(start);
 	Ok(next_cache.remove(&start_hash).unwrap_or(Value::None))
 }
 

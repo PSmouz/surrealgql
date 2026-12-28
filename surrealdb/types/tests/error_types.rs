@@ -809,6 +809,70 @@ fn test_error_snapshot_already_exists_record() {
 }
 
 #[test]
+fn test_error_snapshot_already_exists_index() {
+	// Wire format:
+	// {
+	//   "code": -32000,
+	//   "message": "Database index `ue` already contains 'a@x.com', with record `user:1`",
+	//   "kind": "AlreadyExists",
+	//   "details": {
+	//     "kind": "Index",
+	//     "details": { "name": "ue", "value": "'a@x.com'", "record": "user:1" }
+	//   }
+	// }
+	let err = Error::already_exists(
+		"Database index `ue` already contains 'a@x.com', with record `user:1`".to_string(),
+		AlreadyExistsError::Index {
+			name: "ue".into(),
+			value: "'a@x.com'".into(),
+			record: "user:1".into(),
+		},
+	);
+	let val = err.into_value();
+
+	let Value::Object(ref obj) = val else {
+		panic!("Expected object");
+	};
+	assert_eq!(obj.get("kind"), Some(&Value::String("AlreadyExists".into())));
+	let Some(Value::Object(details)) = obj.get("details") else {
+		panic!("Expected details");
+	};
+	assert_eq!(details.get("kind"), Some(&Value::String("Index".into())));
+	let Some(Value::Object(index_details)) = details.get("details") else {
+		panic!("Expected index details");
+	};
+	assert_eq!(index_details.get("name"), Some(&Value::String("ue".into())));
+	assert_eq!(index_details.get("value"), Some(&Value::String("'a@x.com'".into())));
+	assert_eq!(index_details.get("record"), Some(&Value::String("user:1".into())));
+
+	// Round-trip via Value, JSON, and FlatBuffers
+	let json = serde_json::to_value(val.clone().into_json_value()).unwrap();
+	assert_eq!(json["kind"], "AlreadyExists");
+	assert_eq!(json["details"]["kind"], "Index");
+	assert_eq!(json["details"]["details"]["name"], "ue");
+	assert_eq!(json["details"]["details"]["value"], "'a@x.com'");
+	assert_eq!(json["details"]["details"]["record"], "user:1");
+
+	let encoded = surrealdb_types::encode(&val).expect("flatbuffers encode should succeed");
+	let decoded: Value =
+		surrealdb_types::decode(&encoded).expect("flatbuffers decode should succeed");
+	let parsed = Error::from_value(decoded).unwrap();
+	assert!(parsed.is_already_exists());
+	assert_eq!(
+		parsed.message(),
+		"Database index `ue` already contains 'a@x.com', with record `user:1`"
+	);
+	assert_eq!(
+		parsed.already_exists_details(),
+		Some(&AlreadyExistsError::Index {
+			name: "ue".into(),
+			value: "'a@x.com'".into(),
+			record: "user:1".into(),
+		})
+	);
+}
+
+#[test]
 fn test_error_snapshot_not_allowed_method() {
 	// Wire format:
 	// {

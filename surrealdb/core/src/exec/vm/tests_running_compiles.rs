@@ -121,3 +121,50 @@ async fn a_generated_id_create_compiles_nothing_while_it_runs() {
 	}
 	assert_eq!(running_compiles(&db, &owner, &statements).await, 0, "a warm node");
 }
+
+#[tokio::test]
+async fn auth_limited_clauses_with_closures_compile_nothing_while_they_run() {
+	let db = TestDb::new_with_auth(
+		"
+		DEFINE ACCESS user ON DATABASE TYPE RECORD;
+		DEFINE TABLE user SCHEMALESS PERMISSIONS FULL;
+		CREATE user:alice;
+		DEFINE TABLE ev_log SCHEMALESS PERMISSIONS FULL;
+		",
+	)
+	.await;
+	let db_owner = crate::dbs::Session::for_level(
+		crate::iam::Level::Database("test".into(), "test".into()),
+		crate::iam::Role::Owner,
+	)
+	.with_ns("test")
+	.with_db("test");
+	let root = crate::dbs::Session::owner().with_ns("test").with_db("test");
+	let alice = record_user("user", "alice", "user");
+
+	let defs = "
+		DEFINE TABLE tagged SCHEMAFULL
+			PERMISSIONS FOR select, create, update
+				WHERE tags.all(|$t| $t != 'hidden') AND upper.all(|$u| $u != 'HIDDEN');
+		DEFINE FIELD tags ON tagged TYPE array<string>
+			DEFAULT ['seed'].map(|$t| $t)
+			VALUE $value.map(|$t| string::lowercase($t))
+			ASSERT $value.all(|$t| $t != '');
+		DEFINE FIELD upper ON tagged COMPUTED tags.map(|$t| string::uppercase($t));
+		DEFINE EVENT on_tagged ON tagged WHEN $event = 'CREATE' THEN (
+			CREATE ev_log CONTENT { seen: $after.tags.map(|$t| $t) }
+		);
+	";
+	for response in db.datastore().execute(defs, &db_owner, None).await.expect("defs") {
+		response.result.expect("def succeeds");
+	}
+
+	let statements =
+		["CREATE tagged SET tags = ['A', 'B']", "CREATE tagged", "SELECT tags, upper FROM tagged"];
+	for session in [&db_owner, &root, &alice] {
+		for sql in statements {
+			assert_eq!(running_compiles(&db, session, &[sql]).await, 0, "`{sql}` on a cold node");
+		}
+		assert_eq!(running_compiles(&db, session, &statements).await, 0, "a warm node");
+	}
+}

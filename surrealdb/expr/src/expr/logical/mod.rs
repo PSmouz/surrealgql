@@ -179,10 +179,10 @@ pub use self::effects::{
 pub use self::exits::Exits;
 pub use self::expr::{
 	LogicalCall, LogicalClosure, LogicalDestructureField, LogicalExpr, LogicalField, LogicalFields,
-	LogicalIf, LogicalLiteral, LogicalLookup, LogicalLookupSubject, LogicalOrder, LogicalOrdering,
-	LogicalPostfixOperator, LogicalRecordIdKey, LogicalRecordIdKeyRange, LogicalRecordIdLit,
-	LogicalRecurse, LogicalRecurseInstruction, LogicalRecursePath, OutputPath, OutputPathPart,
-	SourceRef,
+	LogicalIf, LogicalLiteral, LogicalLookup, LogicalLookupSubject, LogicalMark, LogicalOrder,
+	LogicalOrdering, LogicalPostfixOperator, LogicalRecordIdKey, LogicalRecordIdKeyRange,
+	LogicalRecordIdLit, LogicalRecurse, LogicalRecurseInstruction, LogicalRecursePath, OutputPath,
+	OutputPathPart, SourceRef,
 };
 pub use self::lower::{
 	NoLogicalForm, is_value_literal, lower, lower_expr, lower_fields, lower_select,
@@ -194,7 +194,8 @@ pub use self::request::{
 };
 pub use self::schema::{
 	ComputedBody, FieldPath, FieldSchema, FieldSegment, LogicalPermission, LogicalPermissionRef,
-	Openness, Schema, coercion_is_identity, kind_may_be_record,
+	Openness, Schema, coercion_is_identity, expr_may_be_object, kind_may_be_object,
+	kind_may_be_record,
 };
 pub use self::trace::LookupTrace;
 use crate::expr::match_plan::MatchPlan;
@@ -854,7 +855,7 @@ pub enum LogicalWriteSource {
 	Targets(Vec<LogicalExpr>),
 	/// `INSERT`'s rows, which name one record each. Nothing is read: a row is
 	/// the record to write, not a claim about one that exists.
-	Inserts(LogicalInserts),
+	Inserts(Box<LogicalInserts>),
 	/// Records read from an ordinary plan subtree, for a form whose subjects
 	/// already exist. This is what lowering a mutation buys: `UPDATE t WHERE …`
 	/// inherits index selection, filter pushdown and the projection-layer
@@ -4080,6 +4081,7 @@ mod tests {
 			patterns: vec![PatternPlan {
 				path_var: None,
 				search: None,
+				cost: None,
 				start: NodeStep {
 					binding: 0,
 					label: Some(TableName::from("t")),

@@ -25,6 +25,7 @@ pub enum Function {
 /// with and what its implicit field name starts with, so a projection keeps
 /// the key it was written to produce.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ExtPrefix {
 	/// `ext::`.
 	#[default]
@@ -88,6 +89,7 @@ impl Function {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct FunctionCall {
 	pub receiver: Function,
 	pub arguments: Vec<Expr>,

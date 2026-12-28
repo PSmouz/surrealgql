@@ -51,6 +51,7 @@ use std::convert::Infallible;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use smallvec::SmallVec;
 use surrealdb_strand::TableName;
 
 use super::effects::{SummaryOracle, plan_effects, scalar_effects};
@@ -61,6 +62,7 @@ use crate::catalog::{
 };
 use crate::exec::AccessMode;
 use crate::exec::function::FunctionRegistry;
+use crate::exec::ir::core::fxhash::FxHashMap;
 use crate::exec::planner::{PlanTimeVersion, Planner};
 use crate::expr::Function;
 use crate::expr::logical::{
@@ -131,10 +133,22 @@ impl Summary {
 pub(crate) struct CatalogSummaries {
 	/// Whether the set was read from the catalog.
 	built: bool,
-	functions: HashMap<String, Summary>,
-	computed: HashMap<(TableName, String), Summary>,
+	functions: FxHashMap<String, Summary>,
+	computed: FxHashMap<TableName, FxHashMap<String, Summary>>,
 	/// The union of the summaries of the fields of one name, whatever their table.
-	by_name: HashMap<String, Summary>,
+	by_name: FxHashMap<String, Summary>,
+}
+
+/// The most functions and tables a memoized [`CachedFunctionSummary`] names; a call graph
+/// reaching more is summarized each time, so an epoch cache entry stays small.
+const MAX_MEMOIZED_NODES: usize = 64;
+
+/// The summary of the call graph reached from one stored function, kept for the catalog epoch
+/// it was read under. It holds at most [`MAX_MEMOIZED_NODES`] functions and tables.
+struct CachedFunctionSummary {
+	functions: Vec<(String, Summary)>,
+	read_functions: Vec<String>,
+	read_tables: Vec<TableName>,
 }
 
 impl CatalogSummaries {
@@ -151,7 +165,7 @@ impl CatalogSummaries {
 
 	/// The summary of the `COMPUTED` field `field` of `table`, or `None` for one that is not.
 	pub(crate) fn computed_field(&self, table: &TableName, field: &str) -> Option<Summary> {
-		self.computed.get(&(table.clone(), field.to_owned())).copied()
+		self.computed.get(table).and_then(|fields| fields.get(field)).copied()
 	}
 
 	/// What reading a field named `name` runs: the union of the `COMPUTED` fields of that name of
@@ -177,10 +191,9 @@ impl CatalogSummaries {
 
 	/// What deriving every `COMPUTED` field of `table` runs.
 	pub(crate) fn computed_of_table(&self, table: &TableName) -> EffectSet {
-		self.computed
-			.iter()
-			.filter(|((of, _), _)| of == table)
-			.fold(EffectSet::PURE, |set, (_, summary)| set.union(summary.effects))
+		self.computed.get(table).map_or(EffectSet::PURE, |fields| {
+			fields.values().fold(EffectSet::PURE, |set, summary| set.union(summary.effects))
+		})
 	}
 
 	/// A set holding exactly `functions`, as a catalog read would state them.
@@ -205,36 +218,119 @@ impl CatalogSummaries {
 	/// definition read now may not be the one a later call reaches, every definition is
 	/// [`Summary::UNKNOWN`].
 	pub(crate) async fn of(planner: &Planner<'_>, op: &LogicalOp) -> Self {
-		let registry = planner.function_registry();
 		let computed = computed_fields(op);
 		let mut reach = Reach::of_op(op);
-		for body in computed.values() {
+		if computed.is_empty() && reach.calls.is_empty() {
+			return Self {
+				built: true,
+				..Self::default()
+			};
+		}
+		if reach.calls.is_empty()
+			&& !computed.iter().any(|(_, field, _)| *field == "id")
+			&& computed.iter().all(|(_, _, body)| is_id_component_expr(&body.expr))
+		{
+			let summary = if planner.txn().is_some()
+				&& planner.ns_db_ids().await.is_some()
+				&& !crate::exec::planner::fold::changes_the_catalog(op)
+			{
+				Summary::PURE
+			} else {
+				Summary::UNKNOWN
+			};
+			let mut summaries = Self {
+				built: true,
+				..Self::default()
+			};
+			for (table, field, _) in &computed {
+				summaries
+					.computed
+					.entry((*table).clone())
+					.or_default()
+					.insert((*field).to_owned(), summary);
+				let merged =
+					summaries.by_name.get(*field).map_or(summary, |held| held.union(summary));
+				summaries.by_name.insert((*field).to_owned(), merged);
+			}
+			return summaries;
+		}
+		for (_, _, body) in &computed {
 			reach.absorb(Reach::of_expr(&body.expr));
 		}
-		let roots = reach.calls.clone();
+		let roots = reach.calls;
+		if roots.is_empty() && computed.is_empty() {
+			return Self {
+				built: true,
+				..Self::default()
+			};
+		}
+		crate::exec::vm::out_of_line(|| Self::of_nonempty(planner, op, roots, computed)).await
+	}
+
+	async fn of_nonempty<'a>(
+		planner: &Planner<'_>,
+		op: &'a LogicalOp,
+		roots: BTreeSet<String>,
+		computed: SmallVec<[(&'a TableName, &'a str, &'a ComputedBody); 4]>,
+	) -> Self {
+		let registry = planner.function_registry();
 		// What the statement itself writes is no summary's: only what a function or a field it
 		// reaches writes is read.
 		let seed = Reach {
-			calls: reach.calls,
+			calls: roots.clone(),
 			..Reach::default()
 		};
 
 		let catalog = match (planner.txn(), planner.ns_db_ids().await, planner.plan_time_version) {
-			(Some(txn), Some((ns, db)), version)
+			(Some(txn), Some((ns, db)), PlanTimeVersion::At(stamp))
 				if !crate::exec::planner::fold::changes_the_catalog(op) =>
 			{
 				Some(Catalog {
 					txn: Arc::clone(txn),
 					ns,
 					db,
-					version: match version {
-						PlanTimeVersion::At(stamp) => Some(stamp),
-						PlanTimeVersion::Current => None,
-					},
+					version: Some(stamp),
 				})
 			}
-			_ => None,
+			(Some(txn), Some((ns, db)), PlanTimeVersion::Current)
+				if !crate::exec::planner::fold::changes_the_catalog(op) =>
+			{
+				Some(Catalog {
+					txn: Arc::clone(txn),
+					ns,
+					db,
+					version: None,
+				})
+			}
+			(None, _, _)
+			| (Some(_), None, _)
+			| (Some(_), Some(_), PlanTimeVersion::At(_) | PlanTimeVersion::Current) => None,
 		};
+
+		let memo_tag = (registry.id() << 2) | 0b10;
+		if computed.is_empty()
+			&& roots.len() == 1
+			&& let (Some(catalog), Some(root_name)) = (&catalog, roots.iter().next())
+			&& catalog.version.is_none()
+			&& let Some(cached) = catalog.txn.epoch_function_memo::<CachedFunctionSummary>(
+				catalog.ns, catalog.db, memo_tag, root_name,
+			) {
+			if let (Some(ns_str), Some(db_str)) = (planner.ns(), planner.db()) {
+				catalog.txn.record_database_read(ns_str, db_str);
+			}
+			for fn_name in &cached.read_functions {
+				catalog.txn.record_function_read(catalog.ns, catalog.db, fn_name);
+			}
+			for tb_name in &cached.read_tables {
+				catalog.txn.record_table_read(catalog.ns, catalog.db, tb_name);
+			}
+			return Self {
+				functions: cached.functions.iter().cloned().collect(),
+				computed: Default::default(),
+				by_name: Default::default(),
+				built: true,
+			};
+		}
 
 		let mut gather = Gather {
 			registry,
@@ -243,14 +339,16 @@ impl CatalogSummaries {
 			tables: HashMap::new(),
 			summaries: Self::default(),
 		};
-		if let Some(catalog) = &catalog {
+		if let Some(catalog) = &catalog
+			&& !seed.calls.is_empty()
+		{
 			gather.load(catalog, &seed).await;
 		}
 		let mut stack = Vec::new();
 		for name in &roots {
 			gather.function(name, &mut stack);
 		}
-		for (table, field) in computed.keys() {
+		for (table, field, _) in &computed {
 			gather.computed(table, field, &computed, &mut stack);
 		}
 		// What the resolver says of the call graph is a floor under the summary: a body it takes
@@ -262,12 +360,46 @@ impl CatalogSummaries {
 				*summary = summary.union(Summary::of(EffectSet::WRITES_DATA));
 			}
 		}
-		let mut summaries = gather.summaries;
-		for ((_, field), summary) in &summaries.computed {
-			let merged = summaries.by_name.get(field).map_or(*summary, |held| held.union(*summary));
-			summaries.by_name.insert(field.clone(), merged);
+		let Gather {
+			definitions,
+			mut summaries,
+			..
+		} = gather;
+		for fields in summaries.computed.values() {
+			for (field, summary) in fields {
+				let merged =
+					summaries.by_name.get(field).map_or(*summary, |held| held.union(*summary));
+				summaries.by_name.insert(field.clone(), merged);
+			}
 		}
 		summaries.built = true;
+
+		if computed.is_empty()
+			&& roots.len() == 1
+			&& definitions.len() <= MAX_MEMOIZED_NODES
+			&& summaries.functions.len() <= MAX_MEMOIZED_NODES
+			&& let (Some(catalog), Some(root_name)) = (&catalog, roots.iter().next())
+			&& catalog.version.is_none()
+		{
+			let mut read_functions = Vec::new();
+			let mut read_tables = Vec::new();
+			for node in definitions.keys() {
+				match node {
+					Node::Function(name) => read_functions.push(name.clone()),
+					Node::Table(table) => read_tables.push(table.clone()),
+					Node::Computed(..) => {}
+				}
+			}
+			let cached = Arc::new(CachedFunctionSummary {
+				functions: summaries.functions.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+				read_functions,
+				read_tables,
+			});
+			catalog
+				.txn
+				.keep_epoch_function_memo(catalog.ns, catalog.db, memo_tag, root_name, &cached);
+		}
+
 		summaries
 	}
 }
@@ -337,9 +469,29 @@ impl Triggers {
 	}
 }
 
+/// Whether `expr` is a direct component read off `id` (`id[i]` with a literal index or `id.part`).
+fn is_id_component_expr(expr: &LogicalExpr) -> bool {
+	if let LogicalExpr::Index {
+		base,
+		index,
+	} = expr
+	{
+		matches!(base.as_ref(), LogicalExpr::Field(name) if name.as_str() == "id")
+			&& matches!(index.as_ref(), LogicalExpr::Literal(_))
+	} else if let LogicalExpr::Access {
+		base,
+		..
+	} = expr
+	{
+		matches!(base.as_ref(), LogicalExpr::Field(name) if name.as_str() == "id")
+	} else {
+		false
+	}
+}
+
 /// The `COMPUTED` fields of the resolved table sources of `op`, by table and name.
-fn computed_fields(op: &LogicalOp) -> HashMap<(TableName, String), &ComputedBody> {
-	let mut out = HashMap::new();
+fn computed_fields(op: &LogicalOp) -> SmallVec<[(&TableName, &str, &ComputedBody); 4]> {
+	let mut out: SmallVec<[(&TableName, &str, &ComputedBody); 4]> = SmallVec::new();
 	let _: ControlFlow<()> = op.visit_ops_deep(&mut |node| {
 		if let LogicalOp::Source(LogicalSource {
 			source,
@@ -354,8 +506,10 @@ fn computed_fields(op: &LogicalOp) -> HashMap<(TableName, String), &ComputedBody
 			};
 			if let Some(table) = table {
 				for field in &schema.fields {
-					if let (Some(body), Some(name)) = (&field.computed, field.path.as_field()) {
-						out.entry((table.clone(), name.as_str().to_owned())).or_insert(body);
+					if let (Some(body), Some(name)) = (&field.computed, field.path.as_field())
+						&& !out.iter().any(|(t, f, _)| *t == table && *f == name.as_str())
+					{
+						out.push((table, name.as_str(), body));
 					}
 				}
 			}
@@ -555,7 +709,7 @@ impl Gather<'_> {
 		}
 		// A body with no logical form is read as the facts of its syntax say: what it calls,
 		// and the declarations of the builtins and methods it names.
-		let facts = definition.block.function_facts_with(Some(self.registry));
+		let facts = definition.function_facts_with(Some(self.registry));
 		if facts.opaque_effects || facts.unseen_closures || facts.direct_writes {
 			return Summary::UNKNOWN;
 		}
@@ -659,18 +813,19 @@ impl Gather<'_> {
 		&mut self,
 		table: &TableName,
 		field: &str,
-		fields: &HashMap<(TableName, String), &ComputedBody>,
+		fields: &[(&TableName, &str, &ComputedBody)],
 		stack: &mut Vec<Node>,
 	) -> Summary {
-		let key = (table.clone(), field.to_owned());
-		if let Some(summary) = self.summaries.computed.get(&key) {
+		if let Some(summary) = self.summaries.computed.get(table).and_then(|held| held.get(field)) {
 			return *summary;
 		}
-		let node = Node::Computed(key.0.clone(), key.1.clone());
+		let node = Node::Computed(table.clone(), field.to_owned());
 		if stack.contains(&node) {
 			return Summary::UNKNOWN;
 		}
-		let summary = match (self.read, fields.get(&key)) {
+		let held_body =
+			fields.iter().find_map(|(t, f, body)| (*t == table && *f == field).then_some(*body));
+		let summary = match (self.read, held_body) {
 			(true, Some(body)) => {
 				stack.push(node);
 				// A computed field derives the computed fields of its own table that it reads.
@@ -679,7 +834,7 @@ impl Gather<'_> {
 				let _: ControlFlow<()> = body.expr.visit_deep(&mut |inner| {
 					if let LogicalExpr::Field(name) = inner
 						&& name.as_str() != field
-						&& fields.contains_key(&(table.clone(), name.as_str().to_owned()))
+						&& fields.iter().any(|(t, f, _)| *t == table && *f == name.as_str())
 					{
 						reads.push(name.as_str().to_owned());
 					}
@@ -694,7 +849,7 @@ impl Gather<'_> {
 			}
 			(false, _) | (true, None) => Summary::UNKNOWN,
 		};
-		self.summaries.computed.insert(key, summary);
+		self.summaries.computed.entry(table.clone()).or_default().insert(field.to_owned(), summary);
 		summary
 	}
 }
@@ -708,13 +863,10 @@ async fn read_function(catalog: &Catalog, name: &str) -> (Definition, Reach) {
 	};
 	let reach = match definition.logical_body() {
 		Ok(body) => Reach::of_op(body),
-		Err(_) => {
-			let facts = definition.block.function_facts();
-			Reach {
-				calls: facts.calls,
-				..Reach::default()
-			}
-		}
+		Err(_) => Reach {
+			calls: definition.function_facts().calls.clone(),
+			..Reach::default()
+		},
 	};
 	(Definition::Function(definition), reach)
 }

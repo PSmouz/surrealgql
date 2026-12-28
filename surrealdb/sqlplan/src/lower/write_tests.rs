@@ -172,7 +172,7 @@ fn test_lower_pgsql_insert_values() {
 	assert_eq!(ins.into, Some(Expr::Table(surrealdb_strand::TableName::from("users"))));
 	assert!(!ins.ignore);
 	assert!(ins.update.is_none());
-	assert_eq!(output_sql(&ins.output), "RETURN *, record::id(id) AS id");
+	assert_eq!(output_sql(&ins.output), "RETURN VALUE 1");
 
 	let Data::ValuesExpression(rows) = &ins.data else {
 		panic!("Expected Data::ValuesExpression");
@@ -654,10 +654,7 @@ fn pgsql_a_deleted_row_is_read_from_before() {
 		"RETURN record::id($before.id) AS id, $before.name AS name"
 	);
 	let del = pg_delete("DELETE FROM users WHERE id = 2").unwrap();
-	assert_eq!(
-		output_sql(&del.output),
-		"RETURN VALUE object::extend($before, { id: record::id($before.id) })"
-	);
+	assert_eq!(output_sql(&del.output), "RETURN VALUE 1");
 	let del = pg_delete("DELETE FROM users WHERE id = 2 RETURNING *").unwrap();
 	assert_eq!(
 		output_sql(&del.output),
@@ -716,16 +713,13 @@ fn mysql_where_id_reads_the_record_by_its_id() {
 }
 
 #[test]
-fn mysql_echoes_a_written_row_with_the_key_and_a_deleted_row_from_before() {
+fn mysql_uses_minimal_write_outputs() {
 	let ins = my_insert("INSERT INTO users (id, name) VALUES (1, 'x')");
-	assert_eq!(output_sql(&ins.output), "RETURN *, record::id(id) AS id");
+	assert_eq!(output_sql(&ins.output), "RETURN record::id(id) AS id");
 	let upd = my_update("UPDATE users SET name = 'x' WHERE id = 1");
-	assert_eq!(output_sql(&upd.output), "RETURN *, record::id(id) AS id");
+	assert_eq!(output_sql(&upd.output), "RETURN VALUE 1");
 	let del = my_delete("DELETE FROM users WHERE id = 1");
-	assert_eq!(
-		output_sql(&del.output),
-		"RETURN VALUE object::extend($before, { id: record::id($before.id) })"
-	);
+	assert_eq!(output_sql(&del.output), "RETURN VALUE 1");
 }
 
 #[test]
@@ -939,7 +933,6 @@ fn pgsql_on_conflict_forms_without_a_lowering_are_unsupported() {
 	for sql in [
 		"INSERT INTO users (id) VALUES (1) ON CONFLICT (id) WHERE id > 0 DO NOTHING",
 		"INSERT INTO users (id) VALUES (1) ON CONFLICT (id) WHERE id > 0 DO UPDATE SET id = 2",
-		"INSERT INTO users (id) VALUES (1), (2) ON CONFLICT (id) DO UPDATE SET id = 2 WHERE id > 0",
 		"INSERT INTO users (id) SELECT id FROM t ON CONFLICT (id) DO UPDATE SET id = 2 WHERE id > 0",
 		"INSERT INTO users (id) VALUES (1) ON CONFLICT DO UPDATE SET id = 2 WHERE id > 0",
 		"INSERT INTO users (name) VALUES ('a') ON CONFLICT (id) DO UPDATE SET name = 'b' WHERE id > 0",
@@ -947,6 +940,12 @@ fn pgsql_on_conflict_forms_without_a_lowering_are_unsupported() {
 		let err = pg_insert_expr(sql).unwrap_err();
 		assert_eq!(err.pg_sqlstate(), "0A000", "{sql}: {err}");
 	}
+	assert!(
+		pg_insert_expr(
+			"INSERT INTO users (id) VALUES (1), (2) ON CONFLICT (id) DO UPDATE SET id = 2 WHERE id > 0"
+		)
+		.is_ok()
+	);
 }
 
 #[test]

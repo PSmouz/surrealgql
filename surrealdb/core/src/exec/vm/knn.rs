@@ -1,6 +1,7 @@
 //! The search of a KNN source: which records an ANN index lists as nearest to
 //! a vector once the table's permission and the statement's conditions narrow
-//! the candidates.
+//! the candidates. A KNN source over a `SPATIAL` index is the exact nearest
+//! search of `super::spatial_nearest`.
 //!
 //! A search gates each candidate on the table's permission and then on a
 //! condition, and may be restricted to a bitmap allow-list of the records
@@ -18,11 +19,12 @@
 //! the graph with the full condition judged on every candidate.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use roaring::RoaringTreemap;
 
-use super::batch::{BatchSizer, read_sized};
+use super::batch::RecordReader;
 use super::host::{out_of_line, run_cow_row, statement_state};
 use super::program::{KnnGate, Program};
 use super::services::{EngineServices, Services};
@@ -43,7 +45,6 @@ use crate::idx::trees::KnnCondFilter;
 use crate::idx::trees::gate::{
 	BoxGateFut, CachedTableSelect, CandidateCondition, CandidateFetchCounter,
 };
-use crate::kvs::CachePolicy;
 use crate::val::{Number, RecordId, TableName, Value};
 
 /// The most members of an allow-list the exact tier resolves and reads at a
@@ -65,6 +66,11 @@ pub(super) async fn search(
 	version: Option<u64>,
 	gate: Option<&KnnGate>,
 ) -> FlowResult<Vec<(RecordId, f64)>> {
+	// A `SPATIAL` index answers a nearest search exactly, judging each candidate in order of
+	// distance.
+	if matches!(index.definition().index, Index::Spatial) {
+		return super::spatial_nearest::search(program, ctx, index, vector, k, version, gate).await;
+	}
 	let services = EngineServices::new(ctx);
 	let Some(gate) = gate else {
 		return services.knn_candidates(table, index, vector, k, ef, version, None, None).await;
@@ -237,19 +243,31 @@ async fn exact(
 	}
 	let mut heap: KnnTopKHeap<RecordId> = KnnTopKHeap::new(k as usize);
 	let mut members = allow.iter();
-	let mut sizer = BatchSizer::new(ctx, EXACT_BATCH_SIZE);
+	// Stored bytes are read in chunks sized from the previous read's bytes and
+	// rows against `scan_batch_bytes` (starting from the probe length) without
+	// populating the transaction record cache, and decoded a byte budget at a
+	// time so wide embeddings never materialize an unbounded decoded batch.
+	let mut reader = RecordReader::stored(ctx, EXACT_BATCH_SIZE, None, None);
 	loop {
-		let chunk: Vec<u64> = members.by_ref().take(sizer.len()).collect();
-		if chunk.is_empty() {
-			break;
+		if reader.is_drained() {
+			let chunk: Vec<u64> = members.by_ref().take(reader.read_len()).collect();
+			if chunk.is_empty() {
+				break;
+			}
+			// A unit per member resolved, read and ranked.
+			super::fuel::tick(ctx, super::fuel::units(chunk.len())).await?;
+			let rids: Vec<RecordId> = services
+				.resolve_doc_ids(table, &chunk)
+				.await?
+				.into_iter()
+				.map(|(_, rid)| rid)
+				.collect();
+			if rids.is_empty() {
+				continue;
+			}
+			reader.push(rids);
 		}
-		// A unit per member resolved, read and ranked.
-		super::fuel::tick(ctx, super::fuel::units(chunk.len())).await?;
-		let rids = services.resolve_doc_ids(table, &chunk).await?;
-		// The fetch does not populate the transaction record cache: a cached
-		// record is shared, so each row read would be a deep copy of it rather
-		// than a move, while only the k winners are read again.
-		let rows = read_sized(ctx, &mut sizer, &rids, None, CachePolicy::ReadOnly).await?;
+		let rows = reader.next_rows(ctx).await?;
 		for row in rows {
 			// The record's vector is scored in place before the per-row
 			// condition is judged: once the heap holds `k` admitted records,
@@ -287,7 +305,7 @@ async fn exact(
 }
 
 /// Screen `candidates` — already scored from the index's stored vectors and
-/// ordered nearest-first — through `pipeline` in bounded record batches,
+/// ordered nearest-first — through `pipeline` in byte-sized record batches,
 /// stopping as soon as `k` candidates pass.
 async fn screen_scored_candidates(
 	program: &Program,
@@ -302,29 +320,33 @@ async fn screen_scored_candidates(
 	}
 	let mut winners = Vec::with_capacity(want.min(candidates.len()));
 	let mut iter = candidates.into_iter();
-	let mut sizer = BatchSizer::new(ctx, EXACT_BATCH_SIZE);
+	let mut reader = RecordReader::stored(ctx, EXACT_BATCH_SIZE, None, None);
+	let mut pending: VecDeque<(RecordId, f64)> = VecDeque::new();
 	let mut first_batch = true;
 	while winners.len() < want {
-		let needed = want - winners.len();
-		let limit = if first_batch {
-			first_batch = false;
-			sizer.len().min(needed.saturating_mul(2).max(8))
-		} else {
-			sizer.len()
-		};
-		let chunk: Vec<(RecordId, f64)> = iter.by_ref().take(limit).collect();
-		if chunk.is_empty() {
-			break;
+		if reader.is_drained() {
+			pending.clear();
+			let needed = want - winners.len();
+			let limit = if first_batch {
+				first_batch = false;
+				reader.read_len().min(needed.saturating_mul(2).max(8))
+			} else {
+				reader.read_len()
+			};
+			let chunk: Vec<(RecordId, f64)> = iter.by_ref().take(limit).collect();
+			if chunk.is_empty() {
+				break;
+			}
+			super::fuel::tick(ctx, super::fuel::units(chunk.len())).await?;
+			let rids: Vec<RecordId> = chunk.iter().map(|(rid, _)| rid.clone()).collect();
+			pending.extend(chunk);
+			reader.push(rids);
 		}
-		super::fuel::tick(ctx, super::fuel::units(chunk.len())).await?;
-		let rids: Vec<RecordId> = chunk.iter().map(|(rid, _)| rid.clone()).collect();
-		let rows = read_sized(ctx, &mut sizer, &rids, None, CachePolicy::ReadOnly).await?;
-		// `read_sized` yields records ordered by storage key (`RecordId`), whereas
-		// `chunk` is ordered nearest-first by distance. Re-index the fetched rows
-		// back into `chunk`'s nearest-first order before screening so that `admits`
-		// evaluation and early stopping at `want` winners strictly preserve distance
-		// rank regardless of `RecordId` order.
-		let mut ordered_rows: Vec<Option<Value>> = (0..chunk.len()).map(|_| None).collect();
+		// `RecordReader` yields existing records in the exact `chunk` order they
+		// were queued (nearest-first by distance), decoding at most one byte
+		// budget at a time so candidates past the `want`th passing neighbour stay
+		// undecoded when the loop stops early.
+		let rows = reader.next_rows(ctx).await?;
 		for row in rows {
 			let Value::Object(object) = &row else {
 				continue;
@@ -332,19 +354,18 @@ async fn screen_scored_candidates(
 			let Some(Value::RecordId(rid)) = object.get("id") else {
 				continue;
 			};
-			if let Some(slot) =
-				chunk.iter().zip(ordered_rows.iter_mut()).find_map(|((cand_rid, _), slot)| {
-					(slot.is_none() && cand_rid == rid).then_some(slot)
-				}) {
-				*slot = Some(row);
+			let mut matched = None;
+			while let Some((cand_rid, distance)) = pending.pop_front() {
+				if &cand_rid == rid {
+					matched = Some((cand_rid, distance));
+					break;
+				}
 			}
-		}
-		for ((rid, distance), row) in chunk.into_iter().zip(ordered_rows) {
-			let Some(row) = row else {
+			let Some((cand_rid, distance)) = matched else {
 				continue;
 			};
 			if admits(program, pipeline, ctx, &row).await.catch_return()?.is_truthy() {
-				winners.push((rid, distance));
+				winners.push((cand_rid, distance));
 				if winners.len() == want {
 					break;
 				}
@@ -530,7 +551,7 @@ impl CandidateCondition for Judge<'_> {
 
 /// Whether host pipeline `pipeline` of the program emits a row for `row`:
 /// `true` for a record that passes what it judges, as a boolean value.
-async fn admits(
+pub(super) async fn admits(
 	program: &Program,
 	pipeline: u16,
 	ctx: &ExecutionContext,
@@ -541,4 +562,266 @@ async fn admits(
 	let code = &program.host_code[pipeline as usize];
 	out_of_line(|| run_cow_row(program, code, Cow::Borrowed(row), &mut state, ctx)).await?;
 	Ok(Value::Bool(!state.output.is_empty()))
+}
+
+#[cfg(all(test, feature = "kv-mem"))]
+mod tests {
+	use surrealdb_cnf::ConfigMap;
+	use surrealdb_types::ToSql;
+
+	use super::EXACT_BATCH_SIZE;
+	use crate::exec::operators::scan::common::RECORD_PROBE_ROWS;
+	use crate::exec::operators::test_util::TestDb;
+	use crate::exec::vm::batch::{BATCHES, STORED_BATCHES};
+
+	/// Runs `sql` on `db` after clearing the thread-local batch recorders,
+	/// returning `(sql_result, stored_read_chunks, decoded_batches)`.
+	async fn run_measured(db: &TestDb, sql: &str) -> (String, Vec<usize>, Vec<usize>) {
+		STORED_BATCHES.with(|b| b.borrow_mut().clear());
+		BATCHES.with(|b| b.borrow_mut().clear());
+		let mut responses =
+			db.datastore().execute(sql, &TestDb::owner(), None).await.expect("query executes");
+		let answer = responses.pop().expect("one statement").result.expect("query succeeds");
+		let stored = STORED_BATCHES.with(|b| b.borrow().clone());
+		let decoded = BATCHES.with(|b| b.borrow().clone());
+		(answer.to_sql(), stored, decoded)
+	}
+
+	/// Stamps `ix_pt` on `pts` with `format_version` before documents are
+	/// written: version `2` keeps shared doc-IDs (`uses_shared_doc_ids`) while
+	/// predating `VECTOR_DOC_ELEMENTS_FORMAT_VERSION` (`3`), exercising the
+	/// exact tier's record-scoring fallback loop.
+	async fn stamp_vector_index(db: &TestDb, format_version: u16) {
+		use crate::catalog::providers::{DatabaseProvider, NamespaceProvider, TableProvider};
+		let tx = db
+			.datastore()
+			.transaction(crate::kvs::TransactionType::Write)
+			.await
+			.expect("write transaction");
+		let ns = tx.get_ns_by_name("test", None).await.expect("ns read").expect("test ns");
+		let db_def =
+			tx.get_db_by_name("test", "test", None).await.expect("db read").expect("test db");
+		let tb: crate::val::TableName = "pts".into();
+		let def = tx
+			.get_tb_index(ns.namespace_id, db_def.database_id, &tb, "ix_pt", None)
+			.await
+			.expect("index read")
+			.expect("ix_pt exists");
+		let mut stamped = (*def).clone();
+		stamped.format_version = format_version;
+		tx.put_tb_index(ns.namespace_id, db_def.database_id, &tb, &stamped)
+			.await
+			.expect("index stamp write");
+		tx.commit().await.expect("stamp commit");
+	}
+
+	/// Wide records (~100 KiB stored per row) under the 2 MiB default
+	/// `scan_batch_bytes` start at the 32-row probe, decode the probe itself in
+	/// sub-batches bounded by `scan_batch_bytes`, and shrink subsequent stored
+	/// reads with `next_batch_len` to stay within `scan_batch_bytes` while
+	/// preserving exact nearest-first ordering across chunks (both when
+	/// screening index-scored vectors and when scoring vectors from records).
+	#[tokio::test]
+	async fn exact_tier_wide_records_shrink_batches_within_budget() {
+		let schema = "
+			DEFINE FIELD category ON pts TYPE string;
+			DEFINE INDEX idx_category ON pts FIELDS category;
+			DEFINE INDEX ix_pt ON pts FIELDS point HNSW DIMENSION 4 DIST EUCLIDEAN;";
+		let populate = "
+			LET $pad = string::repeat('w', 102400);
+			FOR $i IN 0..80 {
+				CREATE type::record('pts', string::concat('k', <string>(1000 - $i))) CONTENT {
+					point: [<float>$i, 1f, 0f, 0f],
+					category: 'a',
+					admitted: $i % 3 = 0,
+					pad: $pad
+				};
+			};";
+
+		// 1. Modern HNSW index: exact tier scores from index vectors and screens the uncovered
+		//    `admitted = true` residual via `screen_scored_candidates`.
+		let db = TestDb::new_with_config(
+			&format!("{schema}{populate}"),
+			ConfigMap::empty().with_key_value("scan_batch_bytes", "2MiB"),
+		)
+		.await;
+		let exact_sql = "SELECT id, vector::distance::knn() AS d FROM pts
+			WHERE category = 'a' AND admitted = true AND point <|20, 40|> [0f, 1f, 0f, 0f]
+			ORDER BY d, id";
+		let brute_sql = "SELECT id, vector::distance::knn() AS d FROM pts
+			WHERE category = 'a' AND admitted = true AND point <|20, EUCLIDEAN|> [0f, 1f, 0f, 0f]
+			ORDER BY d, id";
+
+		let (screened, stored, decoded) = run_measured(&db, exact_sql).await;
+		let (brute, _, _) = run_measured(&db, brute_sql).await;
+		assert_eq!(screened, brute, "exact-tier screening must match brute-force KNN");
+		assert_eq!(
+			stored.first().copied(),
+			Some(RECORD_PROBE_ROWS),
+			"first chunk should start at the 32-row probe: {stored:?}"
+		);
+		assert!(
+			stored.len() >= 3 && stored[1..].iter().all(|&n| n > 0 && n <= 21),
+			"subsequent stored chunks must shrink to ~2MiB / 100KiB: {stored:?}"
+		);
+		assert!(
+			decoded.iter().all(|&n| n > 0 && n <= 21),
+			"every decoded sub-batch (including the 32-row probe) must stay within 2MiB: {decoded:?}"
+		);
+
+		// 2. Legacy-stamped HNSW index (`format_version = 2`): exact tier scores every allow-list
+		//    member from its fetched record in `exact()`.
+		let legacy_db = TestDb::new_with_config(
+			schema,
+			ConfigMap::empty().with_key_value("scan_batch_bytes", "2MiB"),
+		)
+		.await;
+		stamp_vector_index(&legacy_db, 2).await;
+		legacy_db.run(populate).await;
+
+		let (legacy_ans, legacy_stored, legacy_decoded) = run_measured(&legacy_db, exact_sql).await;
+		assert_eq!(legacy_ans, brute, "legacy exact-tier record scoring must match brute-force");
+		assert_eq!(legacy_stored.first().copied(), Some(RECORD_PROBE_ROWS));
+		assert!(
+			legacy_stored[1..].iter().all(|&n| n > 0 && n <= 21),
+			"legacy exact-tier stored chunks must shrink to fit 2MiB: {legacy_stored:?}"
+		);
+		assert!(
+			legacy_decoded.iter().all(|&n| n > 0 && n <= 21),
+			"legacy exact-tier decoded batches must stay within 2MiB: {legacy_decoded:?}"
+		);
+
+		// 3. A budget smaller than a single wide record (`64KiB` vs ~100KiB row) probes 1 row at a
+		//    time and still makes forward progress.
+		let tiny_db = TestDb::new_with_config(
+			&format!("{schema}{populate}"),
+			ConfigMap::empty().with_key_value("scan_batch_bytes", "64KiB"),
+		)
+		.await;
+		let (tiny_ans, tiny_stored, tiny_decoded) = run_measured(&tiny_db, exact_sql).await;
+		assert_eq!(tiny_ans, brute);
+		assert!(
+			tiny_stored.iter().all(|&n| n == 1),
+			"rows wider than scan_batch_bytes must fetch 1 row per batch: {tiny_stored:?}"
+		);
+		assert!(
+			tiny_decoded.iter().all(|&n| n == 1),
+			"rows wider than scan_batch_bytes must decode 1 row per batch: {tiny_decoded:?}"
+		);
+	}
+
+	/// Narrow records double from the 32-row probe (`32 -> 64 -> 128 -> 256 ->
+	/// 512 -> 1000`) up to `EXACT_BATCH_SIZE` (`1000`) across a 2,000-member
+	/// allow-list while preserving exact top-K ordering.
+	#[tokio::test]
+	async fn exact_tier_narrow_records_grow_batches_up_to_max_and_preserve_order() {
+		let schema = "
+			DEFINE FIELD category ON pts TYPE string;
+			DEFINE INDEX idx_category ON pts FIELDS category;
+			DEFINE INDEX ix_pt ON pts FIELDS point HNSW DIMENSION 4 DIST EUCLIDEAN;";
+		// 2,000 narrow rows (`<= KNN_PREFILTER_EXACT_THRESHOLD`). Only the
+		// farthest 5 rows (`$i >= 1995`) satisfy `admitted = true`, so
+		// `screen_scored_candidates` with `k = 20` walks all 2,000 candidates.
+		let populate = "
+			FOR $i IN 0..2000 {
+				CREATE type::record('pts', $i) CONTENT {
+					point: [<float>$i, 0f, 0f, 0f],
+					category: 'a',
+					admitted: $i >= 1995
+				};
+			};";
+
+		let db = TestDb::new_with_config(
+			&format!("{schema}{populate}"),
+			ConfigMap::empty().with_key_value("scan_batch_bytes", "2MiB"),
+		)
+		.await;
+		let exact_sql = "SELECT id, vector::distance::knn() AS d FROM pts
+			WHERE category = 'a' AND admitted = true AND point <|20, 40|> [0f, 0f, 0f, 0f]
+			ORDER BY d, id";
+		let brute_sql = "SELECT id, vector::distance::knn() AS d FROM pts
+			WHERE category = 'a' AND admitted = true AND point <|20, EUCLIDEAN|> [0f, 0f, 0f, 0f]
+			ORDER BY d, id";
+
+		let (screened, stored, _) = run_measured(&db, exact_sql).await;
+		let (brute, _, _) = run_measured(&db, brute_sql).await;
+		assert_eq!(screened, brute);
+		// Seven exact-tier screening chunks cover all 2,000 candidates
+		// (`32 + 64 + 128 + 256 + 512 + 1000 + 8 = 2000`), followed by
+		// `Source::Knn` fetching the 5 winning records (`$i >= 1995`).
+		assert_eq!(
+			stored,
+			vec![32, 64, 128, 256, 512, EXACT_BATCH_SIZE, 8, 5],
+			"narrow candidate batches must double from 32 and cap at EXACT_BATCH_SIZE: {stored:?}"
+		);
+
+		// Legacy-stamped HNSW (`format_version = 2`) over the same 2,000 narrow
+		// records also grows `32 -> 64 -> 128 -> 256 -> 512 -> 1000 -> 8`.
+		let legacy_db = TestDb::new_with_config(
+			schema,
+			ConfigMap::empty().with_key_value("scan_batch_bytes", "2MiB"),
+		)
+		.await;
+		stamp_vector_index(&legacy_db, 2).await;
+		legacy_db.run(populate).await;
+
+		let all_exact = "SELECT id, vector::distance::knn() AS d FROM pts
+			WHERE category = 'a' AND point <|15, 40|> [500.25f, 0f, 0f, 0f]
+			ORDER BY d, id";
+		let all_brute = "SELECT id, vector::distance::knn() AS d FROM pts
+			WHERE category = 'a' AND point <|15, EUCLIDEAN|> [500.25f, 0f, 0f, 0f]
+			ORDER BY d, id";
+		let (legacy_ans, legacy_stored, _) = run_measured(&legacy_db, all_exact).await;
+		let (brute_all, _, _) = run_measured(&legacy_db, all_brute).await;
+		assert_eq!(legacy_ans, brute_all);
+		assert_eq!(legacy_stored, vec![32, 64, 128, 256, 512, EXACT_BATCH_SIZE, 8, 15]);
+	}
+
+	/// When the exact tier scores purely from index vectors (`per_row` is
+	/// `None`) and the projection reads stored fields, `Source::Knn` materialises
+	/// the `k` winning records through `RecordReader::stored` in byte-bounded
+	/// batches.
+	#[tokio::test]
+	async fn knn_winner_materialisation_bounds_wide_record_batches() {
+		let setup = "
+			DEFINE FIELD category ON pts TYPE string;
+			DEFINE INDEX idx_category ON pts FIELDS category;
+			DEFINE INDEX ix_pt ON pts FIELDS point HNSW DIMENSION 4 DIST EUCLIDEAN;
+			LET $pad = string::repeat('p', 32768);
+			FOR $i IN 0..60 {
+				CREATE type::record('pts', $i) CONTENT {
+					point: [<float>$i, 0f, 0f, 0f],
+					category: 'a',
+					pad: $pad
+				};
+			};";
+		let db = TestDb::new_with_config(
+			setup,
+			ConfigMap::empty().with_key_value("scan_batch_bytes", "256KiB"),
+		)
+		.await;
+		let exact_sql = "SELECT id, string::len(pad) AS n, vector::distance::knn() AS d FROM pts
+			WHERE category = 'a' AND point <|40, 60|> [0f, 0f, 0f, 0f]
+			ORDER BY d, id";
+		let brute_sql = "SELECT id, string::len(pad) AS n, vector::distance::knn() AS d FROM pts
+			WHERE category = 'a' AND point <|40, EUCLIDEAN|> [0f, 0f, 0f, 0f]
+			ORDER BY d, id";
+
+		let (ans, stored, decoded) = run_measured(&db, exact_sql).await;
+		let (brute, _, _) = run_measured(&db, brute_sql).await;
+		assert_eq!(ans, brute);
+		assert_eq!(
+			stored.first().copied(),
+			Some(4),
+			"256KiB budget starts at probe_batch_len(256KiB, 1000) == 4: {stored:?}"
+		);
+		assert!(
+			stored.iter().all(|&n| n > 0 && n <= 8),
+			"stored winner chunks stay within 256KiB / ~32KiB: {stored:?}"
+		);
+		assert!(
+			decoded.iter().all(|&n| n > 0 && n <= 8),
+			"decoded winner batches stay within 256KiB: {decoded:?}"
+		);
+	}
 }

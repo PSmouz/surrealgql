@@ -20,7 +20,7 @@ pub(crate) enum TopLevelStatement {
 	/// A plan that arrived already lowered.
 	Plan(Box<LogicalOp>),
 	/// SurrealQL compiled directly from flat syntax, retaining observer metadata.
-	Surreal(Box<surrealdb_expr::parser::LogicalStatement>),
+	Surreal(std::sync::Arc<surrealdb_expr::parser::LogicalStatement>),
 }
 
 /// What the executor's drivers act on before a statement runs.

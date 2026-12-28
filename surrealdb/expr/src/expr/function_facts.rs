@@ -26,11 +26,13 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::expr::operator::PostfixOperator;
 use crate::expr::visit::{Visit as _, Visitor};
 use crate::expr::{Block, Expr, Function, Part};
+use crate::val::TableName;
 
 /// What one expression tree contributes to a mutability answer, before any
 /// callee bodies are consulted.
@@ -70,6 +72,59 @@ pub trait ClosurePositions {
 	/// The argument positions, the receiver not counted, at which a builtin
 	/// the method `name` resolves to runs the closure it is handed.
 	fn method(&self, name: &str) -> Vec<usize>;
+	/// The identity of the declarations these positions come from: two
+	/// sources with the same identity answer alike, so a scan's result kept
+	/// beyond a call is valid for the sources it names.
+	fn id(&self) -> u64;
+}
+
+/// Pre-scanned [`FunctionFacts`], referenced table names, and dynamic argument
+/// masks for a stored function [`Block`], allowing repeated planner, mutability,
+/// and summary queries to reuse a single AST walk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockFacts {
+	base: FunctionFacts,
+	tables: BTreeSet<TableName>,
+	dynamic_builtin_calls: Vec<(String, Vec<bool>)>,
+	dynamic_method_calls: Vec<(String, Vec<bool>)>,
+}
+
+impl BlockFacts {
+	/// Facts without closure-running position declarations (`closures: None`).
+	pub fn without_closures(&self) -> &FunctionFacts {
+		&self.base
+	}
+
+	/// Facts with `unseen_closures` evaluated against `closures` when given.
+	pub fn with_closures<'a>(
+		&'a self,
+		closures: Option<&dyn ClosurePositions>,
+	) -> Cow<'a, FunctionFacts> {
+		let Some(closures) = closures else {
+			return Cow::Borrowed(&self.base);
+		};
+		let unseen = self
+			.dynamic_builtin_calls
+			.iter()
+			.any(|(name, mask)| mask_has_unseen_closure(mask, closures.function(name)))
+			|| self
+				.dynamic_method_calls
+				.iter()
+				.any(|(name, mask)| mask_has_unseen_closure(mask, closures.method(name)));
+		if unseen == self.base.unseen_closures {
+			Cow::Borrowed(&self.base)
+		} else {
+			let mut facts = self.base.clone();
+			facts.unseen_closures = unseen;
+			Cow::Owned(facts)
+		}
+	}
+
+	/// Tables named directly in the block (`Expr::Table`, record-id literals,
+	/// and graph lookup subjects).
+	pub fn tables(&self) -> &BTreeSet<TableName> {
+		&self.tables
+	}
 }
 
 /// Whether an argument in one of `positions` is something other than a
@@ -81,6 +136,16 @@ fn unseen_closure(args: &[Expr], positions: Vec<usize>) -> bool {
 		.any(|arg| !matches!(arg, Expr::Closure(_) | Expr::Literal(_)))
 }
 
+fn dynamic_arg_mask(args: &[Expr]) -> Option<Vec<bool>> {
+	let mask: Vec<bool> =
+		args.iter().map(|arg| !matches!(arg, Expr::Closure(_) | Expr::Literal(_))).collect();
+	mask.iter().any(|&dynamic| dynamic).then_some(mask)
+}
+
+fn mask_has_unseen_closure(mask: &[bool], positions: Vec<usize>) -> bool {
+	positions.into_iter().filter_map(|at| mask.get(at)).any(|&dynamic| dynamic)
+}
+
 /// Collects [`FunctionFacts`] over a whole tree. Unlike the mutation scanner
 /// this never short-circuits: `calls` must be complete even when a write has
 /// already been found, because the caller builds a call graph from it.
@@ -89,6 +154,10 @@ struct FactsScanner<'a> {
 	/// With it, a builtin or method handed a closure that is not a literal of
 	/// the call is noted ([`FunctionFacts::unseen_closures`]).
 	closures: Option<&'a dyn ClosurePositions>,
+	record_block_extras: bool,
+	tables: BTreeSet<TableName>,
+	dynamic_builtin_calls: Vec<(String, Vec<bool>)>,
+	dynamic_method_calls: Vec<(String, Vec<bool>)>,
 }
 
 impl Visitor for FactsScanner<'_> {
@@ -140,16 +209,34 @@ impl Visitor for FactsScanner<'_> {
 				if self.closures.is_some_and(|c| unseen_closure(args, c.method(name))) {
 					self.facts.unseen_closures = true;
 				}
+				if self.record_block_extras
+					&& let Some(mask) = dynamic_arg_mask(args)
+				{
+					self.dynamic_method_calls.push((name.clone(), mask));
+				}
 				self.facts.methods.insert(name.clone());
 			}
 
 			// A builtin handed a closure it runs, other than a literal written
 			// in the call, runs a body this tree cannot see.
 			Expr::FunctionCall(call) => {
-				if let (Function::Normal(name), Some(closures)) = (&call.receiver, self.closures)
-					&& unseen_closure(&call.arguments, closures.function(name))
-				{
-					self.facts.unseen_closures = true;
+				if let Function::Normal(name) = &call.receiver {
+					if let Some(closures) = self.closures
+						&& unseen_closure(&call.arguments, closures.function(name))
+					{
+						self.facts.unseen_closures = true;
+					}
+					if self.record_block_extras
+						&& let Some(mask) = dynamic_arg_mask(&call.arguments)
+					{
+						self.dynamic_builtin_calls.push((name.clone(), mask));
+					}
+				}
+			}
+
+			Expr::Table(table) => {
+				if self.record_block_extras {
+					self.tables.insert(table.clone());
 				}
 			}
 
@@ -159,7 +246,6 @@ impl Visitor for FactsScanner<'_> {
 			Expr::Literal(_)
 			| Expr::Param(_)
 			| Expr::Idiom(_)
-			| Expr::Table(_)
 			| Expr::Mock(_)
 			| Expr::Block(_)
 			| Expr::Constant(_)
@@ -200,9 +286,39 @@ impl Visitor for FactsScanner<'_> {
 			if self.closures.is_some_and(|c| unseen_closure(args, c.method(name))) {
 				self.facts.unseen_closures = true;
 			}
+			if self.record_block_extras
+				&& let Some(mask) = dynamic_arg_mask(args)
+			{
+				self.dynamic_method_calls.push((name.as_str().to_owned(), mask));
+			}
 			self.facts.methods.insert(name.as_str().to_owned());
 		}
 		part.visit(self)
+	}
+
+	fn visit_record_id(&mut self, id: &crate::expr::RecordIdLit) -> Result<(), Self::Error> {
+		if self.record_block_extras {
+			self.tables.insert(id.table.clone());
+		}
+		id.visit(self)
+	}
+
+	fn visit_lookup_subject(
+		&mut self,
+		subject: &crate::expr::lookup::LookupSubject,
+	) -> Result<(), Self::Error> {
+		if self.record_block_extras {
+			let (crate::expr::lookup::LookupSubject::Table {
+				table,
+				..
+			}
+			| crate::expr::lookup::LookupSubject::Range {
+				table,
+				..
+			}) = subject;
+			self.tables.insert(table.clone());
+		}
+		subject.visit(self)
 	}
 
 	fn visit_function(&mut self, f: &Function) -> Result<(), Self::Error> {
@@ -246,6 +362,10 @@ impl Expr {
 		let mut scanner = FactsScanner {
 			facts: FunctionFacts::default(),
 			closures,
+			record_block_extras: false,
+			tables: BTreeSet::new(),
+			dynamic_builtin_calls: Vec::new(),
+			dynamic_method_calls: Vec::new(),
 		};
 		// Enter through the visitor method, not the default traversal, so the
 		// root node is classified too. Infallible: the scanner accumulates.
@@ -266,8 +386,32 @@ impl Block {
 		let mut scanner = FactsScanner {
 			facts: FunctionFacts::default(),
 			closures,
+			record_block_extras: false,
+			tables: BTreeSet::new(),
+			dynamic_builtin_calls: Vec::new(),
+			dynamic_method_calls: Vec::new(),
 		};
 		let Ok(()) = scanner.visit_block(self);
 		scanner.facts
+	}
+
+	/// Extract cached [`BlockFacts`] for a stored function body in a single
+	/// traversal.
+	pub fn block_facts(&self) -> BlockFacts {
+		let mut scanner = FactsScanner {
+			facts: FunctionFacts::default(),
+			closures: None,
+			record_block_extras: true,
+			tables: BTreeSet::new(),
+			dynamic_builtin_calls: Vec::new(),
+			dynamic_method_calls: Vec::new(),
+		};
+		let Ok(()) = scanner.visit_block(self);
+		BlockFacts {
+			base: scanner.facts,
+			tables: scanner.tables,
+			dynamic_builtin_calls: scanner.dynamic_builtin_calls,
+			dynamic_method_calls: scanner.dynamic_method_calls,
+		}
 	}
 }

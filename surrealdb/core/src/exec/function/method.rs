@@ -129,6 +129,19 @@ impl MethodDescriptor {
 			|| self.type_impls.iter().any(|(kind, _)| *kind == ValueKind::Object)
 	}
 
+	/// Whether any implementation of this method runs a closure passed at
+	/// 0-based method-argument position `slot` (receiver not counted), or
+	/// declares [`EffectSet::OPAQUE_BODY`](crate::expr::logical::EffectSet::OPAQUE_BODY).
+	pub fn runs_closure_arg(&self, slot: usize) -> bool {
+		let Some(arg_pos) = slot.checked_add(1) else {
+			return false;
+		};
+		self.type_impls.iter().map(|(_, function)| *function).chain(self.fallback).any(|function| {
+			function.effects().contains(crate::expr::logical::EffectSet::OPAQUE_BODY)
+				|| function.closure_args().contains(&arg_pos)
+		})
+	}
+
 	/// The kinds with a type-specific implementation, as a mask of
 	/// [`ValueKind::bit`]s.
 	pub fn kind_mask(&self) -> u16 {
@@ -680,6 +693,7 @@ pub fn build_method_registry(funcs: &FunctionRegistry) -> MethodRegistry {
 	m.register_typed("distance", ValueKind::Geometry, get(funcs, "geo::distance"));
 	m.register_typed("hash_decode", ValueKind::Geometry, get(funcs, "geo::hash::decode"));
 	m.register_typed("hash_encode", ValueKind::Geometry, get(funcs, "geo::hash::encode"));
+	m.register_typed("hull", ValueKind::Geometry, get(funcs, "geo::hull"));
 	m.register_typed("is_valid", ValueKind::Geometry, get(funcs, "geo::is_valid"));
 
 	// =====================================================================

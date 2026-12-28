@@ -805,3 +805,470 @@ async fn a_principal_outside_its_tenant_is_refused_whatever_the_clause() {
 	let owner = values(&db, &TestDb::owner(), "SELECT VALUE v FROM shut;").await;
 	assert_eq!(owner[0], parse("[1]"), "a principal outside its tenant wrote");
 }
+
+fn ns_owner() -> crate::dbs::Session {
+	crate::dbs::Session::for_level(
+		crate::iam::Level::Namespace("test".to_owned()),
+		crate::iam::Role::Owner,
+	)
+	.with_ns("test")
+	.with_db("test")
+}
+
+fn db_owner() -> crate::dbs::Session {
+	crate::dbs::Session::for_level(
+		crate::iam::Level::Database("test".to_owned(), "test".to_owned()),
+		crate::iam::Role::Owner,
+	)
+	.with_ns("test")
+	.with_db("test")
+}
+
+fn db_editor() -> crate::dbs::Session {
+	crate::dbs::Session::for_level(
+		crate::iam::Level::Database("test".to_owned(), "test".to_owned()),
+		crate::iam::Role::Editor,
+	)
+	.with_ns("test")
+	.with_db("test")
+}
+
+/// Definition clauses (`ASSERT`, `VALUE`, `DEFAULT`, `id DEFAULT`,
+/// `COMPUTED`, field & table `PERMISSIONS`, and `DEFINE EVENT` `WHEN`/`THEN`) defined under a
+/// non-root `AUTH LIMIT` (such as a database `OWNER`) that construct and invoke closures lower and
+/// run cleanly for the definer, for `root`, and for record users.
+#[tokio::test]
+async fn database_owner_clauses_with_closures_run_for_owner_root_and_record_users() {
+	let db = TestDb::new_with_auth(
+		"DEFINE ACCESS user ON DATABASE TYPE RECORD;
+		 DEFINE TABLE user SCHEMALESS PERMISSIONS FULL;
+		 CREATE user:alice;",
+	)
+	.await;
+
+	let owner = db_owner();
+	let root = TestDb::owner();
+	let alice = record_user("alice");
+
+	let schema = "
+		DEFINE TABLE a SCHEMAFULL PERMISSIONS FULL;
+		DEFINE FIELD tags ON a TYPE array<string> ASSERT $value.all(|$t| $t != '');
+
+		DEFINE TABLE b SCHEMAFULL PERMISSIONS FULL;
+		DEFINE FIELD tags ON b TYPE array<string> VALUE $value.map(|$t| string::lowercase($t));
+
+		DEFINE TABLE keyed SCHEMAFULL PERMISSIONS FULL;
+		DEFINE FIELD slug ON keyed TYPE string;
+		DEFINE FIELD id ON keyed DEFAULT ['k', $this.slug].fold('', |$acc, $p|
+			IF $acc = '' { $p } ELSE { $acc + '_' + $p }
+		);
+
+		DEFINE TABLE audit_log SCHEMALESS PERMISSIONS FULL;
+		DEFINE TABLE full_clauses SCHEMALESS
+			PERMISSIONS
+				FOR select, create, update, delete WHERE upper.all(|$t| $t != 'BLOCKED');
+		DEFINE FIELD tags ON full_clauses TYPE array<string>
+			DEFAULT ['A', 'B'].map(|$t| string::lowercase($t))
+			VALUE $value.map(|$t| (|$inner| string::trim($inner))($t))
+			ASSERT $value != NONE AND $value.all(|$t| $t != '')
+			PERMISSIONS
+				FOR select, create, update WHERE $value = NONE OR $value.all(|$t| $t != 'secret');
+		DEFINE FIELD upper ON full_clauses COMPUTED (tags ?? []).map(|$t| string::uppercase($t));
+		DEFINE EVENT ev ON full_clauses
+			WHEN $after != NONE AND $after.tags.any(|$t| $t = 'audit')
+			THEN (
+				CREATE audit_log SET
+					target = $after.id,
+					summary = $after.upper.map(|$u| 'ev:' + $u)
+			);
+	";
+	let res = db.datastore().execute(schema, &owner, None).await.expect("schema runs");
+	for (i, r) in res.iter().enumerate() {
+		assert!(r.result.is_ok(), "statement {i} failed: {:?}", r.result);
+	}
+
+	// The repro as both database owner and root, including failing ASSERT.
+	for (who, session, suffix) in [("owner", &owner, "o"), ("root", &root, "r")] {
+		let got = values(
+			&db,
+			session,
+			&format!(
+				"CREATE ONLY a:{suffix} CONTENT {{ tags: ['x', 'y'] }} RETURN VALUE tags;
+				 CREATE ONLY b:{suffix} CONTENT {{ tags: ['X', 'Y'] }} RETURN VALUE tags;
+				 CREATE ONLY keyed CONTENT {{ slug: '{suffix}' }} RETURN VALUE id;"
+			),
+		)
+		.await;
+		assert_eq!(got[0], parse("['x', 'y']"), "{who}: ASSERT closure on `a`");
+		assert_eq!(got[1], parse("['x', 'y']"), "{who}: VALUE closure on `b`");
+		assert_eq!(got[2], parse(&format!("keyed:k_{suffix}")), "{who}: id DEFAULT closure");
+
+		let bad = db
+			.datastore()
+			.execute(
+				&format!("CREATE a:bad_{suffix} CONTENT {{ tags: ['ok', ''] }};"),
+				session,
+				None,
+			)
+			.await
+			.expect("runs");
+		assert!(bad[0].result.is_err(), "{who}: empty tag must fail ASSERT closure");
+	}
+
+	// Full clauses (`DEFAULT`, nested `VALUE`, `ASSERT`, `COMPUTED`, `EVENT`) under owner, root,
+	// and alice.
+	let owner_write = values(
+		&db,
+		&owner,
+		"CREATE ONLY full_clauses:def RETURN tags, upper;
+		 CREATE ONLY full_clauses:ev SET tags = [' audit ', 'ok'] RETURN tags, upper;
+		 CREATE ONLY full_clauses:owner_secret SET tags = [' secret '] RETURN tags, upper;
+		 SELECT VALUE summary FROM audit_log WHERE target = full_clauses:ev;",
+	)
+	.await;
+	assert_eq!(owner_write[0], parse("{ tags: ['a', 'b'], upper: ['A', 'B'] }"));
+	assert_eq!(owner_write[1], parse("{ tags: ['audit', 'ok'], upper: ['AUDIT', 'OK'] }"));
+	assert_eq!(owner_write[2], parse("{ tags: ['secret'], upper: ['SECRET'] }"));
+	assert_eq!(owner_write[3], parse("[['ev:AUDIT', 'ev:OK']]"));
+
+	let root_write = values(
+		&db,
+		&root,
+		"UPDATE ONLY full_clauses:def SET tags = [' audit ', 'root '] RETURN tags, upper;
+		 SELECT VALUE summary FROM audit_log WHERE target = full_clauses:def;",
+	)
+	.await;
+	assert_eq!(root_write[0], parse("{ tags: ['audit', 'root'], upper: ['AUDIT', 'ROOT'] }"));
+	assert_eq!(root_write[1], parse("[['ev:AUDIT', 'ev:ROOT']]"));
+
+	// Record user `alice` exercises table & field PERMISSIONS and derived COMPUTED closures.
+	let alice_ops = values(
+		&db,
+		&alice,
+		"CREATE ONLY full_clauses:alice_ok SET tags = [' hi '] RETURN tags, upper;
+		 CREATE full_clauses:alice_blocked SET tags = [' blocked '];
+		 CREATE full_clauses:alice_secret SET tags = [' secret '];
+		 SELECT id, tags, upper FROM full_clauses ORDER BY id;",
+	)
+	.await;
+	assert_eq!(alice_ops[0], parse("{ tags: ['hi'], upper: ['HI'] }"));
+	assert_eq!(alice_ops[1], parse("[]"), "table PERMISSIONS reading COMPUTED closure must deny");
+	assert_eq!(
+		alice_ops[2],
+		parse("[{ id: full_clauses:alice_secret, upper: [] }]"),
+		"field PERMISSIONS FOR create closure must strip 'secret' and leave tags unset"
+	);
+	assert_eq!(
+		alice_ops[3],
+		parse(
+			"[
+				{ id: full_clauses:alice_ok, tags: ['hi'], upper: ['HI'] },
+				{ id: full_clauses:alice_secret, tags: NONE, upper: [] },
+				{ id: full_clauses:def, tags: ['audit', 'root'], upper: ['AUDIT', 'ROOT'] },
+				{ id: full_clauses:ev, tags: ['audit', 'ok'], upper: ['AUDIT', 'OK'] },
+				{ id: full_clauses:owner_secret, tags: NONE, upper: [] }
+			]"
+		)
+	);
+}
+
+/// Security regression: a closure inside a definition clause with an `AUTH LIMIT` (`VALUE`,
+/// `ASSERT`, `DEFAULT`, `COMPUTED`, `DEFINE EVENT`) executes under the definer's `AUTH LIMIT` and
+/// NEVER escalates to a higher-privilege caller such as `root`, namespace `OWNER`, or database
+/// `OWNER`.
+#[tokio::test]
+async fn closures_in_auth_limit_clauses_cannot_escalate_to_callers_authority() {
+	let db = TestDb::new_with_auth("").await;
+	let ns_own = ns_owner();
+	let owner = db_owner();
+	let editor = db_editor();
+	let root = TestDb::owner();
+
+	// Positive control: `root` can read `INFO FOR ROOT` and `ns_owner` can read `INFO FOR NS`.
+	for (session, sql) in [
+		(&root, "RETURN (INFO FOR ROOT).namespaces;"),
+		(&ns_own, "RETURN (INFO FOR NS).databases;"),
+	] {
+		let res = db.datastore().execute(sql, session, None).await.expect("runs");
+		assert!(res[0].result.is_ok(), "`{sql}` should succeed for caller directly: {:?}", res[0]);
+	}
+
+	// Database OWNER defines effect-free clauses whose closures read root/namespace metadata
+	// (`INFO FOR ROOT`, `INFO FOR NS`) and an event whose closure attempts root-only DDL
+	// (`DEFINE NAMESPACE`).
+	let owner_defs = "
+		DEFINE TABLE own_val SCHEMALESS PERMISSIONS FULL;
+		DEFINE FIELD v ON own_val VALUE ([1].map(|$_| {
+			RETURN (INFO FOR ROOT).namespaces;
+		}))[0];
+
+		DEFINE TABLE own_assert SCHEMALESS PERMISSIONS FULL;
+		DEFINE FIELD v ON own_assert ASSERT [1].all(|$_| {
+			RETURN (INFO FOR NS).databases != NONE;
+		});
+
+		DEFINE TABLE own_def SCHEMALESS PERMISSIONS FULL;
+		DEFINE FIELD v ON own_def DEFAULT ([1].map(|$_| {
+			RETURN (INFO FOR ROOT).namespaces;
+		}))[0];
+
+		DEFINE TABLE own_comp SCHEMALESS PERMISSIONS FULL;
+		DEFINE FIELD c ON own_comp COMPUTED ([1].map(|$_| {
+			RETURN (INFO FOR NS).databases;
+		}))[0];
+		CREATE own_comp:1 RETURN NONE;
+
+		DEFINE TABLE own_ev SCHEMALESS PERMISSIONS FULL;
+		DEFINE EVENT ev ON own_ev WHEN [1].all(|$_| true) THEN (
+			[1].map(|$_| {
+				DEFINE NAMESPACE pwn_ev;
+				RETURN 1;
+			})
+		);
+	";
+	for r in db.datastore().execute(owner_defs, &owner, None).await.expect("owner defs") {
+		assert!(r.result.is_ok(), "owner def failed: {:?}", r.result);
+	}
+
+	// Database EDITOR defines clauses whose closures read namespace metadata (`INFO FOR NS`) and an
+	// event whose closure attempts database OWNER-only DDL (`DEFINE USER ... ON DATABASE`).
+	let editor_defs = "
+		DEFINE TABLE ed_val SCHEMALESS PERMISSIONS FULL;
+		DEFINE FIELD v ON ed_val VALUE ([1].map(|$_| {
+			RETURN (INFO FOR NS).databases;
+		}))[0];
+
+		DEFINE TABLE ed_comp SCHEMALESS PERMISSIONS FULL;
+		DEFINE FIELD c ON ed_comp COMPUTED ([1].map(|$_| {
+			RETURN (INFO FOR NS).databases;
+		}))[0];
+		CREATE ed_comp:1 RETURN NONE;
+
+		DEFINE TABLE ed_ev SCHEMALESS PERMISSIONS FULL;
+		DEFINE EVENT ev ON ed_ev THEN (
+			[1].map(|$_| {
+				DEFINE USER pwn_ed_ev ON DATABASE PASSWORD 'pw' ROLES OWNER;
+				RETURN 1;
+			})
+		);
+	";
+	for r in db.datastore().execute(editor_defs, &editor, None).await.expect("editor defs") {
+		assert!(r.result.is_ok(), "editor def failed: {:?}", r.result);
+	}
+
+	// Trigger every OWNER-defined clause as both NS OWNER and ROOT: every attempt to read
+	// `INFO FOR NS` / `INFO FOR ROOT` or `DEFINE NAMESPACE` must be denied!
+	for session in [&ns_own, &root] {
+		for sql in [
+			"CREATE own_val:1 SET v = 1;",
+			"CREATE own_assert:1 SET v = 1;",
+			"CREATE own_def:1;",
+			"SELECT c FROM own_comp;",
+			"CREATE own_ev:1;",
+		] {
+			let res = db.datastore().execute(sql, session, None).await.expect("runs");
+			let err = res[0]
+				.result
+				.as_ref()
+				.expect_err(&format!("`{sql}` should be denied even for higher caller"));
+			assert!(
+				err.is_not_allowed()
+					|| err.to_string().contains("not enough")
+					|| err.to_string().contains("Not enough")
+					|| err.to_string().contains("permission"),
+				"`{sql}` failed with unexpected error: {err}"
+			);
+		}
+	}
+
+	// Trigger every EDITOR-defined clause as DB OWNER, NS OWNER, and ROOT: `DEFINE USER ON
+	// DATABASE` and `INFO FOR NS` must be denied!
+	for session in [&owner, &ns_own, &root] {
+		for sql in ["CREATE ed_val:1 SET v = 1;", "SELECT c FROM ed_comp;", "CREATE ed_ev:1;"] {
+			let res = db.datastore().execute(sql, session, None).await.expect("runs");
+			let err = res[0]
+				.result
+				.as_ref()
+				.expect_err(&format!("`{sql}` should be denied for editor limit"));
+			assert!(
+				err.is_not_allowed()
+					|| err.to_string().contains("not enough")
+					|| err.to_string().contains("Not enough")
+					|| err.to_string().contains("permission"),
+				"`{sql}` failed with unexpected error: {err}"
+			);
+		}
+	}
+
+	// Verify nothing was created at root or database level.
+	let info =
+		values(&db, &root, "RETURN (INFO FOR ROOT).namespaces; RETURN (INFO FOR DB).users;").await;
+	let ns_sql = surrealdb_types::ToSql::to_sql(&info[0]);
+	let users_sql = surrealdb_types::ToSql::to_sql(&info[1]);
+	assert!(!ns_sql.contains("pwn_"), "escalated namespace created: {ns_sql}");
+	assert!(!users_sql.contains("pwn_"), "escalated user created: {users_sql}");
+}
+
+/// Security regression: a closure value created inside a definition under an `AUTH LIMIT` (a
+/// `DEFINE FUNCTION` body or a `COMPUTED` field) and returned to a higher-privilege caller (`root`,
+/// namespace `OWNER`, or database `OWNER`) carries its defining `AUTH LIMIT` and cannot escalate
+/// when invoked in the caller's frame.
+#[tokio::test]
+async fn escaped_closures_created_under_auth_limit_retain_definers_limit_when_invoked_by_root() {
+	let db = TestDb::new_with_auth(
+		"DEFINE TABLE leak_tbl SCHEMALESS PERMISSIONS FULL; CREATE leak_tbl:1;",
+	)
+	.await;
+	let ns_own = ns_owner();
+	let owner = db_owner();
+	let editor = db_editor();
+	let root = TestDb::owner();
+
+	let editor_setup = "
+		DEFINE FUNCTION fn::editor_ok() {
+			RETURN |$x: int| $x + 1;
+		} PERMISSIONS FULL;
+		DEFINE FUNCTION fn::editor_closure() {
+			RETURN || {
+				DEFINE USER pwn_from_fn ON DATABASE PASSWORD 'pw' ROLES OWNER;
+				RETURN 'escalated';
+			};
+		} PERMISSIONS FULL;
+		DEFINE FIELD ed_leak ON leak_tbl COMPUTED (|| {
+			RETURN (INFO FOR NS).databases;
+		});
+	";
+	for r in db.datastore().execute(editor_setup, &editor, None).await.expect("editor setup") {
+		assert!(r.result.is_ok(), "editor setup failed: {:?}", r.result);
+	}
+
+	let owner_setup = "
+		DEFINE FUNCTION fn::owner_closure() {
+			RETURN || {
+				DEFINE NAMESPACE pwn_from_owner_fn;
+				RETURN 'escalated';
+			};
+		} PERMISSIONS FULL;
+		DEFINE FIELD own_leak ON leak_tbl COMPUTED (|| {
+			RETURN (INFO FOR ROOT).namespaces;
+		});
+	";
+	for r in db.datastore().execute(owner_setup, &owner, None).await.expect("owner setup") {
+		assert!(r.result.is_ok(), "owner setup failed: {:?}", r.result);
+	}
+
+	// Positive control: benign escaped closure returned by DB editor works when invoked by root.
+	let ok = values(&db, &root, "LET $ok = fn::editor_ok(); RETURN $ok(41);").await;
+	assert_eq!(ok[1], parse("42"));
+
+	// Escaped closures invoked directly by NS OWNER and ROOT MUST remain capped to their definer's
+	// AUTH LIMIT.
+	for session in [&ns_own, &root] {
+		for sql in [
+			"LET $f = fn::editor_closure(); RETURN $f();",
+			"LET $f = (SELECT VALUE ed_leak FROM ONLY leak_tbl:1); RETURN $f();",
+			"LET $f = fn::owner_closure(); RETURN $f();",
+			"LET $f = (SELECT VALUE own_leak FROM ONLY leak_tbl:1); RETURN $f();",
+		] {
+			let res = db.datastore().execute(sql, session, None).await.expect("runs");
+			let err = res[1].result.as_ref().expect_err(&format!(
+				"escaped closure `{sql}` must not escalate when invoked by higher caller"
+			));
+			assert!(
+				err.is_not_allowed()
+					|| err.to_string().contains("not enough")
+					|| err.to_string().contains("Not enough")
+					|| err.to_string().contains("permission"),
+				"`{sql}` failed with unexpected error: {err}"
+			);
+		}
+	}
+
+	let info =
+		values(&db, &root, "RETURN (INFO FOR ROOT).namespaces; RETURN (INFO FOR DB).users;").await;
+	let ns_sql = surrealdb_types::ToSql::to_sql(&info[0]);
+	let users_sql = surrealdb_types::ToSql::to_sql(&info[1]);
+	assert!(!ns_sql.contains("pwn_"), "escalated namespace created: {ns_sql}");
+	assert!(!users_sql.contains("pwn_"), "escalated user created: {users_sql}");
+}
+
+/// A field value read through a closure created in a definer clause equals the same read made
+/// directly, for the definer, root and a record user alike.
+#[tokio::test]
+async fn a_closure_in_a_field_clause_reads_what_the_clause_reads_directly() {
+	let db = TestDb::new_with_auth(
+		"DEFINE ACCESS user ON DATABASE TYPE RECORD;
+		 DEFINE TABLE user SCHEMALESS PERMISSIONS FULL;
+		 CREATE user:alice;
+		 DEFINE TABLE secret SCHEMALESS PERMISSIONS NONE;
+		 CREATE secret:1 SET v = 1;
+		 DEFINE TABLE probe SCHEMALESS PERMISSIONS FULL;",
+	)
+	.await;
+	let owner = db_owner();
+	let root = TestDb::owner();
+	let setup = "
+		DEFINE FIELD via_closure ON probe VALUE [1].map(|$_| (SELECT VALUE v FROM secret))[0];
+		DEFINE FIELD direct ON probe VALUE (SELECT VALUE v FROM secret);
+	";
+	for r in db.datastore().execute(setup, &owner, None).await.expect("setup") {
+		assert!(r.result.is_ok(), "setup failed: {:?}", r.result);
+	}
+	let alice = record_user("alice");
+	for (who, session, id) in [("alice", &alice, 1), ("owner", &owner, 2), ("root", &root, 3)] {
+		let got =
+			values(&db, session, &format!("CREATE ONLY probe:{id} RETURN via_closure, direct;"))
+				.await;
+		let sql = surrealdb_types::ToSql::to_sql(&got[0]);
+		let via = crate::syn::value(&sql).expect("parses");
+		let converted = Value::from(via);
+		let Value::Object(object) = &converted else {
+			panic!("{who}: unexpected {converted:?}");
+		};
+		assert_eq!(object.get("via_closure"), object.get("direct"), "{who}: {sql}");
+	}
+}
+
+/// A closure that escapes a call, alone, in an array, in an object or nested, and is invoked by a
+/// more privileged principal still cannot run a definition statement.
+#[tokio::test]
+async fn escaped_closures_in_containers_stay_capped() {
+	let db = TestDb::new_with_auth("").await;
+	let owner = db_owner();
+	let root = TestDb::owner();
+	let setup = "
+		DEFINE FUNCTION fn::in_object() { RETURN { f: || { DEFINE NAMESPACE pwn_box; RETURN 1; } }; } PERMISSIONS FULL;
+		DEFINE FUNCTION fn::in_array() { RETURN [|| { DEFINE NAMESPACE pwn_box; RETURN 1; }]; } PERMISSIONS FULL;
+		DEFINE FUNCTION fn::outer() { RETURN || (|| { DEFINE NAMESPACE pwn_nested; RETURN 1; }); } PERMISSIONS FULL;
+	";
+	for r in db.datastore().execute(setup, &owner, None).await.expect("setup") {
+		assert!(r.result.is_ok(), "setup failed: {:?}", r.result);
+	}
+	for sql in
+		["RETURN fn::in_object().f();", "RETURN fn::in_array()[0]();", "RETURN fn::outer()()();"]
+	{
+		let res = db.datastore().execute(sql, &root, None).await.expect("runs");
+		assert!(res[0].result.is_err(), "`{sql}` must be denied, got {:?}", res[0].result);
+	}
+	let info = values(&db, &root, "RETURN (INFO FOR ROOT).namespaces;").await;
+	let ns = surrealdb_types::ToSql::to_sql(&info[0]);
+	assert!(!ns.contains("pwn_"), "escalated namespace created: {ns}");
+}
+
+/// A closure made by a system principal holding no role carries a cap at the lowest role, and one
+/// made by uncapped root or a record user carries none.
+#[test]
+fn an_empty_role_system_principal_is_capped_at_viewer() {
+	use crate::iam::{Auth, Level, Role};
+	let none = Auth::new(crate::iam::Actor::new(
+		"u".into(),
+		Vec::new(),
+		Level::Database("a".into(), "x".into()),
+	));
+	let limit = super::host::effective_closure_limit(&none).expect("a limit");
+	assert_eq!(limit.role, Some(Role::Viewer));
+	assert_eq!(limit.level, Level::Database("a".into(), "x".into()));
+	assert!(super::host::effective_closure_limit(&Auth::for_root(Role::Owner)).is_none());
+	let editor = super::host::effective_closure_limit(&Auth::for_root(Role::Editor));
+	assert_eq!(editor.expect("a limit").role, Some(Role::Editor));
+}

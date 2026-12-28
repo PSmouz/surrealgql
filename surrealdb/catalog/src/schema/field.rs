@@ -689,6 +689,34 @@ impl FieldDefinition {
 		deps
 	}
 
+	/// Whether any value-producing clause of this field (`DEFAULT`, `VALUE`, or
+	/// `COMPUTED`) reads the record as a whole rather than only named fields —
+	/// for example `VALUE $this`, `DEFAULT object::keys($this)`, `$this.*`, or
+	/// `@`.
+	///
+	/// Callers ordering field production place such a field after sibling fields
+	/// whose clauses do not read the record as a whole, so that `$this` holds
+	/// the produced values of those siblings, while breaking ties between
+	/// several whole-record fields in definition order without forming a cycle.
+	pub fn production_reads_whole_row(&self) -> bool {
+		if self.value.as_ref().is_some_and(|expr| {
+			crate::expr::computed_deps::extract_computed_deps(expr).reads_whole_row
+		}) {
+			return true;
+		}
+		match &self.default {
+			DefineDefault::Set(expr) | DefineDefault::Always(expr) => {
+				if crate::expr::computed_deps::extract_computed_deps(expr).reads_whole_row {
+					return true;
+				}
+			}
+			DefineDefault::None => {}
+		}
+		self.computed.as_ref().is_some_and(|expr| {
+			crate::expr::computed_deps::extract_computed_deps(expr).reads_whole_row
+		})
+	}
+
 	/// Whether this field has a clause that produces a value per record, and so
 	/// can take part in a dependency cycle with another field.
 	/// See [`Self::production_dependencies`].

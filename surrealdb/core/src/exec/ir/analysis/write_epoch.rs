@@ -51,7 +51,7 @@ pub(crate) fn assign_with(
 /// the container's state, so it must be dropped before the container is rewritten.
 #[derive(Default)]
 pub(crate) struct StatementWrites {
-	by_statement: Vec<(RegionId, SmallVec<[IrResource; 2]>)>,
+	by_statement: Vec<(RegionId, SmallVec<[IrResource; 1]>)>,
 }
 
 /// [`assign_with`], reading the writes of the op's statement from `scratch` and adding them when
@@ -114,7 +114,7 @@ pub(crate) fn statement_writes(
 	facts: &mut FactCache,
 	cx: &EffectCx<'_>,
 	op: OpId,
-) -> SmallVec<[IrResource; 2]> {
+) -> SmallVec<[IrResource; 1]> {
 	writes_of_region(ir, facts, cx, enclosing_statement(ir, op))
 }
 
@@ -123,8 +123,8 @@ fn writes_of_region(
 	facts: &mut FactCache,
 	cx: &EffectCx<'_>,
 	region: RegionId,
-) -> SmallVec<[IrResource; 2]> {
-	let mut out: SmallVec<[IrResource; 2]> = SmallVec::new();
+) -> SmallVec<[IrResource; 1]> {
+	let mut out: SmallVec<[IrResource; 1]> = SmallVec::new();
 	for child in ops_in(ir, region) {
 		for write in effects::of_with(ir, facts, cx, child).footprint.writes {
 			if write == IrResource::Unknown {

@@ -113,7 +113,7 @@ observability = [
 # `array::sort_natural` are not affected.
 collate = ["surrealdb-expr/collate", "surrealdb-runtime/collate"]
 # Geometry operations: `geo::area`, `geo::bearing`, `geo::centroid`,
-# `geo::distance`, and `CONTAINS`, `INSIDE`, `INTERSECTS`, `OUTSIDE` and their
+# `geo::distance`, `geo::hull`, and `CONTAINS`, `INSIDE`, `INTERSECTS`, `OUTSIDE` and their
 # `ALL`/`ANY`/`NONE` forms where a geometry is tested against a geometry.
 # Without it geometry values still parse, encode and decode, `geo::hash::*`
 # and `geo::is_valid` still work, and the rest fail with an error naming this
@@ -239,7 +239,8 @@ js = { workspace = true, features = [
 ], optional = true }
 revision = { workspace = true }
 storekey.workspace = true
-surrealdb-types = { workspace = true, features = ["cbor"] }
+surrealdb-cbor.workspace = true
+surrealdb-types.workspace = true
 surrealdb-collections = { workspace = true, features = ["revision", "storekey"] }
 
 # Other crates
@@ -252,7 +253,6 @@ async-graphql = { workspace = true, default-features = false, features = [
 base64.workspace = true
 bytes.workspace = true
 chrono = { workspace = true, features = ["serde"] }
-ciborium.workspace = true
 dashmap.workspace = true
 egg = { workspace = true, optional = true }
 futures.workspace = true
@@ -356,6 +356,8 @@ mimalloc-sys = { workspace = true, optional = true }
 
 # DEVELOPMENT DEPENDENCIES
 [dev-dependencies]
+# Builds CBOR test inputs in forms the encoder does not write.
+ciborium.workspace = true
 regex.workspace = true
 surrealdb-datastore = { workspace = true, features = ["test-hooks"] }
 fst.workspace = true
@@ -437,4 +439,8 @@ harness = false
 
 [[bench]]
 name = "fan_out"
+harness = false
+
+[[bench]]
+name = "keyed_point_plan"
 harness = false

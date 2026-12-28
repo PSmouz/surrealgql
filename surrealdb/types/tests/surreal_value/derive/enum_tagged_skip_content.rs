@@ -1,4 +1,4 @@
-use surrealdb_types::{Number, SurrealValue, Value, array, object};
+use surrealdb_types::{Either2, Number, SurrealValue, Value, array, object};
 
 // -------------------------------------------------
 // Enum with tag + content + skip_content_if
@@ -470,4 +470,343 @@ fn test_override_conditionally_skipped_with_none() {
 	let obj = val.into_object().unwrap();
 	assert_eq!(obj.get("kind"), Some(&Value::String("ConditionallySkipped".into())));
 	assert!(!obj.contains_key("details"));
+}
+
+// -------------------------------------------------
+// Issue #2749: is_value / from_value parity and Either / untagged fallthrough
+// -------------------------------------------------
+
+#[derive(SurrealValue, Debug, PartialEq)]
+#[surreal(crate = "surrealdb_types")]
+#[surreal(tag = "kind", content = "details", skip_content)]
+enum TestEnumAlwaysSkipContent {
+	UnitA,
+	Named {
+		name: String,
+		count: i64,
+	},
+	Single(String),
+	Tuple(String, i64),
+}
+
+#[derive(SurrealValue, Debug, PartialEq)]
+#[surreal(crate = "surrealdb_types")]
+#[surreal(tag = "kind", content = "details")]
+enum TestPerVariantNamedSkip {
+	#[surreal(skip_content)]
+	Skipped {
+		name: String,
+		count: i64,
+	},
+	#[surreal(skip_content_if = "Value::is_empty")]
+	SkipIf {
+		name: String,
+		count: i64,
+	},
+	Required {
+		name: String,
+		count: i64,
+	},
+}
+
+#[derive(SurrealValue, Debug, PartialEq, Clone)]
+#[surreal(crate = "surrealdb_types")]
+struct FallbackWithRawDetails {
+	kind: String,
+	details: Value,
+}
+
+#[derive(SurrealValue, Debug, PartialEq)]
+#[surreal(crate = "surrealdb_types")]
+#[surreal(untagged)]
+enum UntaggedSkipIfOrFallback {
+	Typed(TestSkipContent),
+	Fallback(FallbackWithRawDetails),
+}
+
+#[derive(SurrealValue, Debug, PartialEq)]
+#[surreal(crate = "surrealdb_types")]
+#[surreal(untagged)]
+enum UntaggedAlwaysSkipOrFallback {
+	Typed(TestEnumAlwaysSkipContent),
+	Fallback(FallbackWithRawDetails),
+}
+
+#[derive(SurrealValue, Debug, PartialEq)]
+#[surreal(crate = "surrealdb_types")]
+#[surreal(untagged)]
+enum UntaggedVariantSkipOrFallback {
+	Typed(TestPerVariantNamedSkip),
+	Fallback(FallbackWithRawDetails),
+}
+
+fn non_object_content_values() -> Vec<Value> {
+	vec![
+		Value::String("not_an_object".into()),
+		Value::Number(Number::Int(42)),
+		Value::Array(array![Value::String("item".into())]),
+		Value::Bool(true),
+		Value::None,
+		Value::Null,
+	]
+}
+
+#[test]
+fn test_skip_content_if_named_is_value_rejects_non_object_content() {
+	for bad_details in non_object_content_values() {
+		let val = Value::Object(object! {
+			kind: "Named",
+			details: bad_details.clone(),
+		});
+		assert!(
+			!TestSkipContent::is_value(&val),
+			"is_value should be false for non-object details: {bad_details:?}"
+		);
+		assert!(
+			!val.is::<TestSkipContent>(),
+			"Value::is should be false for non-object details: {bad_details:?}"
+		);
+		assert!(
+			TestSkipContent::from_value(val).is_err(),
+			"from_value should error for non-object details: {bad_details:?}"
+		);
+	}
+}
+
+#[test]
+fn test_enum_always_skip_content_named_is_value_and_from_value_parity() {
+	// Absent content key -> accepted and defaulted
+	let absent = Value::Object(object! { kind: "Named" });
+	assert!(TestEnumAlwaysSkipContent::is_value(&absent));
+	assert_eq!(
+		TestEnumAlwaysSkipContent::from_value(absent).unwrap(),
+		TestEnumAlwaysSkipContent::Named {
+			name: String::new(),
+			count: 0,
+		}
+	);
+
+	// Valid object content -> accepted and decoded
+	let valid_obj = Value::Object(object! {
+		kind: "Named",
+		details: Value::Object(object! { name: "ok", count: 7i64 }),
+	});
+	assert!(TestEnumAlwaysSkipContent::is_value(&valid_obj));
+	assert_eq!(
+		TestEnumAlwaysSkipContent::from_value(valid_obj).unwrap(),
+		TestEnumAlwaysSkipContent::Named {
+			name: "ok".into(),
+			count: 7,
+		}
+	);
+
+	// Non-object content -> rejected by both is_value and from_value
+	for bad_details in non_object_content_values() {
+		let val = Value::Object(object! {
+			kind: "Named",
+			details: bad_details.clone(),
+		});
+		assert!(
+			!TestEnumAlwaysSkipContent::is_value(&val),
+			"is_value should be false for non-object details: {bad_details:?}"
+		);
+		assert!(
+			TestEnumAlwaysSkipContent::from_value(val).is_err(),
+			"from_value should error for non-object details: {bad_details:?}"
+		);
+	}
+}
+
+#[test]
+fn test_per_variant_named_skip_content_is_value_rejects_non_object_content() {
+	for variant_tag in ["Skipped", "SkipIf"] {
+		// Absent content key -> accepted
+		let absent = Value::Object(object! { kind: variant_tag });
+		assert!(
+			TestPerVariantNamedSkip::is_value(&absent),
+			"absent content should be accepted for {variant_tag}"
+		);
+		assert!(
+			TestPerVariantNamedSkip::from_value(absent).is_ok(),
+			"absent content should deserialize for {variant_tag}"
+		);
+
+		// Present non-object content -> rejected by both is_value and from_value
+		for bad_details in non_object_content_values() {
+			let val = Value::Object(object! {
+				kind: variant_tag,
+				details: bad_details.clone(),
+			});
+			assert!(
+				!TestPerVariantNamedSkip::is_value(&val),
+				"is_value should be false for {variant_tag} with details={bad_details:?}"
+			);
+			assert!(
+				TestPerVariantNamedSkip::from_value(val).is_err(),
+				"from_value should error for {variant_tag} with details={bad_details:?}"
+			);
+		}
+	}
+
+	// Non-skipped sibling variant rejects absent content too
+	let absent_required = Value::Object(object! { kind: "Required" });
+	assert!(!TestPerVariantNamedSkip::is_value(&absent_required));
+	assert!(TestPerVariantNamedSkip::from_value(absent_required).is_err());
+}
+
+#[test]
+fn test_all_variant_shapes_is_value_matches_from_value_across_content_kinds() {
+	let candidate_details = vec![
+		None,
+		Some(Value::None),
+		Some(Value::Null),
+		Some(Value::Bool(false)),
+		Some(Value::Number(Number::Int(9))),
+		Some(Value::String("str".into())),
+		Some(Value::Array(array![Value::String("s".into()), Value::Number(Number::Int(1))])),
+		Some(Value::Object(object! {})),
+		Some(Value::Object(object! { name: "n", count: 3i64 })),
+	];
+
+	for variant_tag in ["UnitA", "Named", "Single", "Tuple"] {
+		for details in &candidate_details {
+			let val = match details {
+				None => Value::Object(object! { kind: variant_tag }),
+				Some(d) => Value::Object(object! { kind: variant_tag, details: d.clone() }),
+			};
+			let is_ok = TestSkipContent::is_value(&val);
+			let from_ok = TestSkipContent::from_value(val).is_ok();
+			assert_eq!(
+				is_ok, from_ok,
+				"TestSkipContent::{variant_tag} mismatch between is_value ({is_ok}) and from_value.is_ok() ({from_ok}) for details={details:?}"
+			);
+		}
+	}
+
+	for details in &candidate_details {
+		let val = match details {
+			None => Value::Object(object! { kind: "WithInner" }),
+			Some(d) => Value::Object(object! { kind: "WithInner", details: d.clone() }),
+		};
+		let is_ok = TestSkipContentOption::is_value(&val);
+		let from_ok = TestSkipContentOption::from_value(val).is_ok();
+		assert_eq!(
+			is_ok, from_ok,
+			"TestSkipContentOption::WithInner mismatch between is_value ({is_ok}) and from_value.is_ok() ({from_ok}) for details={details:?}"
+		);
+	}
+}
+
+#[test]
+fn test_either2_falls_through_on_non_object_named_content() {
+	for bad_details in non_object_content_values() {
+		let expected_fallback = FallbackWithRawDetails {
+			kind: "Named".into(),
+			details: bad_details.clone(),
+		};
+
+		// 1. Enum-level skip_content_if
+		let val = Value::Object(object! {
+			kind: "Named",
+			details: bad_details.clone(),
+		});
+		let parsed = Either2::<TestSkipContent, FallbackWithRawDetails>::from_value(val).unwrap();
+		assert_eq!(parsed, Either2::B(expected_fallback.clone()));
+
+		// 2. Enum-level skip_content
+		let val = Value::Object(object! {
+			kind: "Named",
+			details: bad_details.clone(),
+		});
+		let parsed =
+			Either2::<TestEnumAlwaysSkipContent, FallbackWithRawDetails>::from_value(val).unwrap();
+		assert_eq!(parsed, Either2::B(expected_fallback));
+
+		// 3. Variant-level skip_content and skip_content_if
+		for variant_tag in ["Skipped", "SkipIf"] {
+			let val = Value::Object(object! {
+				kind: variant_tag,
+				details: bad_details.clone(),
+			});
+			let parsed =
+				Either2::<TestPerVariantNamedSkip, FallbackWithRawDetails>::from_value(val)
+					.unwrap();
+			assert_eq!(
+				parsed,
+				Either2::B(FallbackWithRawDetails {
+					kind: variant_tag.into(),
+					details: bad_details.clone(),
+				})
+			);
+		}
+	}
+
+	// Absent content still selects Either2::A
+	let absent = Value::Object(object! { kind: "Named" });
+	let parsed = Either2::<TestSkipContent, FallbackWithRawDetails>::from_value(absent).unwrap();
+	assert_eq!(
+		parsed,
+		Either2::A(TestSkipContent::Named {
+			name: String::new(),
+			count: 0,
+		})
+	);
+}
+
+#[test]
+fn test_untagged_wrapper_falls_through_on_non_object_named_content() {
+	for bad_details in non_object_content_values() {
+		let expected_fallback = FallbackWithRawDetails {
+			kind: "Named".into(),
+			details: bad_details.clone(),
+		};
+
+		// 1. Enum-level skip_content_if
+		let val = Value::Object(object! {
+			kind: "Named",
+			details: bad_details.clone(),
+		});
+		assert!(UntaggedSkipIfOrFallback::is_value(&val));
+		assert_eq!(
+			UntaggedSkipIfOrFallback::from_value(val).unwrap(),
+			UntaggedSkipIfOrFallback::Fallback(expected_fallback.clone())
+		);
+
+		// 2. Enum-level skip_content
+		let val = Value::Object(object! {
+			kind: "Named",
+			details: bad_details.clone(),
+		});
+		assert!(UntaggedAlwaysSkipOrFallback::is_value(&val));
+		assert_eq!(
+			UntaggedAlwaysSkipOrFallback::from_value(val).unwrap(),
+			UntaggedAlwaysSkipOrFallback::Fallback(expected_fallback)
+		);
+
+		// 3. Variant-level skip_content and skip_content_if
+		for variant_tag in ["Skipped", "SkipIf"] {
+			let val = Value::Object(object! {
+				kind: variant_tag,
+				details: bad_details.clone(),
+			});
+			assert!(UntaggedVariantSkipOrFallback::is_value(&val));
+			assert_eq!(
+				UntaggedVariantSkipOrFallback::from_value(val).unwrap(),
+				UntaggedVariantSkipOrFallback::Fallback(FallbackWithRawDetails {
+					kind: variant_tag.into(),
+					details: bad_details.clone(),
+				})
+			);
+		}
+	}
+
+	// Valid absent content still decodes into the first (Typed) variant
+	let absent = Value::Object(object! { kind: "Named" });
+	assert_eq!(
+		UntaggedSkipIfOrFallback::from_value(absent).unwrap(),
+		UntaggedSkipIfOrFallback::Typed(TestSkipContent::Named {
+			name: String::new(),
+			count: 0,
+		})
+	);
 }

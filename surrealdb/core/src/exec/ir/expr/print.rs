@@ -1174,6 +1174,7 @@ fn print_op(op: &ExprOp, out: &mut String) {
 			print_function(map.key("function"), &call.function);
 			print_int(map.key("row_names"), call.row_names);
 			print_option(map.key("callee"), call.callee.as_ref(), print_callee);
+			print_bool(map.key("argument_only"), call.argument_only);
 		}
 		ExprOp::ClosureCreate(attrs) => {
 			print_list(map.key("params"), &attrs.params, |out, (name, kind)| {
@@ -2309,10 +2310,12 @@ fn parse_op(tag: ExprTag, text: &str) -> Result<ExprOp, ParseError> {
 			let function = read_function(map.take("function")?)?;
 			let row_names = map.take("row_names")?.int()?;
 			let callee = map.take("callee")?.option(read_callee)?;
+			let argument_only = map.take("argument_only")?.boolean()?;
 			ExprOp::Call(Box::new(CallAttrs {
 				function,
 				row_names,
 				callee,
+				argument_only,
 			}))
 		}
 		ExprTag::ClosureCreate => {
@@ -2928,6 +2931,15 @@ mod tests {
 				function: Function::Custom("my::fn".to_owned()),
 				row_names: 2,
 				callee,
+				argument_only: false,
+			})));
+		}
+		for argument_only in [false, true] {
+			ops.push(ExprOp::Call(Box::new(CallAttrs {
+				function: Function::Custom("my::fn".to_owned()),
+				row_names: 0,
+				callee: None,
+				argument_only,
 			})));
 		}
 		ops.extend(constants().into_iter().map(|c| ExprOp::Constant {

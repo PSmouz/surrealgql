@@ -73,21 +73,78 @@ async fn settle(parts: &mut JoinSet<object_store::Result<()>>) {
 	parts.shutdown().await;
 }
 
-/// A multipart upload that releases its parts unless it is completed.
+/// The empty object a conditional multipart upload writes first to claim its
+/// key atomically with [`PutMode::Create`].
+///
+/// When the upload completes, the completion overwrites this placeholder and the
+/// reservation is disarmed. If the upload fails or is dropped before
+/// completing, the placeholder is removed so the key does not stay permanently
+/// occupied by a zero-byte stub — provided `head` confirms the object at `path`
+/// is still zero bytes with the same `e_tag` and `version`, so a concurrent
+/// overwrite that replaced it is left untouched (`object_store` exposes no
+/// conditional `delete`, so a narrow check-to-delete window remains if an
+/// overwrite lands between `head` and `delete`).
+struct Placeholder {
+	store: Arc<dyn OsStore>,
+	path: OsPath,
+	e_tag: Option<String>,
+	version: Option<String>,
+}
+
+impl Placeholder {
+	async fn remove(&self) {
+		let meta = match self.store.head(&self.path).await {
+			Ok(meta) => meta,
+			Err(e) if ObjectStoreAdapter::is_not_found(&e) => return,
+			// As in `MultipartGuard::release`, backend errors are not logged:
+			// `object_store` errors can carry a response body or URL echoing
+			// credentials.
+			Err(_) => {
+				warn!(
+					"Failed to inspect the placeholder of an unfinished conditional multipart upload"
+				);
+				return;
+			}
+		};
+		// A backend that returns no ETag or version from the reservation but
+		// reports one from `head` cannot be compared, so only the identifiers
+		// captured at reservation are enforced.
+		if meta.size != 0
+			|| (self.e_tag.is_some() && meta.e_tag != self.e_tag)
+			|| (self.version.is_some() && meta.version != self.version)
+		{
+			return;
+		}
+		match self.store.delete(&self.path).await {
+			Ok(()) => {}
+			Err(e) if ObjectStoreAdapter::is_not_found(&e) => {}
+			Err(_) => {
+				warn!(
+					"Failed to delete the placeholder of an unfinished conditional multipart upload"
+				);
+			}
+		}
+	}
+}
+
+/// A multipart upload that releases its parts (and any conditional key
+/// reservation) unless it is completed.
 ///
 /// Every backend bills the parts of an upload that is neither completed nor
 /// aborted until a lifecycle rule removes them, and dropping the upload does
 /// not release them. Owning it here means one place decides that, rather than
 /// each error path remembering to.
 ///
-/// The guard fills the parts from the body, and owns both the upload and the
-/// tasks that send the parts. However it ends -- a part that fails, a completion
-/// that fails, a stream that errors, or the future that owns the guard being
-/// dropped at any `await`, the ones in [`Self::finish`] and
-/// [`Self::wait_for_room`] included -- the upload is released the same way: the
-/// parts still in flight are stopped and awaited, and only then is the upload
-/// aborted, because a part still being sent when the abort is issued can land
-/// after it and be left behind.
+/// The guard fills the parts from the body, and owns the upload, any zero-byte
+/// [`Placeholder`] reserving the key for [`PutCondition::IfNotExists`], and the
+/// tasks that send the parts. However it ends -- a multipart initiation that
+/// fails after the placeholder is written, a part that fails, a completion that
+/// fails, a stream that errors, or the future that owns the guard being dropped
+/// at any `await`, the ones in [`Self::finish`] and [`Self::wait_for_room`]
+/// included -- the upload is released the same way: the parts still in flight
+/// are stopped and awaited, only then is the upload aborted (because a part
+/// still being sent when the abort is issued can land after it and be left
+/// behind), and finally any placeholder still holding the key is removed.
 ///
 /// [`Self::finish`], [`Self::wait_for_room`], [`Self::push`] and
 /// [`Self::push_stream`] release before they return an error. A drop cannot
@@ -98,6 +155,11 @@ struct MultipartGuard {
 	/// The upload, until it has been completed. It stays here while anything
 	/// awaits it, so a future dropped there still leaves it to `Drop`.
 	upload: Option<Box<dyn MultipartUpload>>,
+	/// The zero-byte reservation written for a conditional upload, until the
+	/// upload completes or the placeholder has been removed. Like `upload`, it
+	/// stays in `self` while its removal is awaited so a dropped `release`
+	/// leaves it to `Drop`.
+	placeholder: Option<Placeholder>,
 	/// The parts being sent.
 	parts: JoinSet<object_store::Result<()>>,
 	/// The part being filled.
@@ -107,9 +169,22 @@ struct MultipartGuard {
 }
 
 impl MultipartGuard {
+	#[cfg(test)]
 	fn new(upload: Box<dyn MultipartUpload>, part_size: usize) -> Self {
 		Self {
 			upload: Some(upload),
+			placeholder: None,
+			parts: JoinSet::new(),
+			pending: Vec::new(),
+			pending_len: 0,
+			part_size,
+		}
+	}
+
+	fn with_placeholder(part_size: usize, placeholder: Option<Placeholder>) -> Self {
+		Self {
+			upload: None,
+			placeholder,
 			parts: JoinSet::new(),
 			pending: Vec::new(),
 			pending_len: 0,
@@ -218,8 +293,10 @@ impl MultipartGuard {
 		};
 		match upload.complete().await {
 			Ok(done) => {
-				// Completed: nothing is left to release.
+				// Completed: the placeholder has been overwritten and nothing
+				// is left to release.
 				self.upload = None;
+				self.placeholder = None;
 				Ok(done)
 			}
 			Err(error) => {
@@ -230,9 +307,9 @@ impl MultipartGuard {
 	}
 
 	/// Lets the parts in flight settle, for at most [`PART_SETTLE`], then aborts
-	/// the upload. The upload stays in
-	/// `self` until the abort has been issued, so a future dropped here is
-	/// finished by `Drop`.
+	/// the upload and removes any conditional placeholder. Both stay in `self`
+	/// until their own step has settled, so a future dropped here is finished
+	/// by `Drop`.
 	async fn release(&mut self) {
 		settle(&mut self.parts).await;
 		// The abort's error is not logged: `object_store` errors can carry the
@@ -245,23 +322,34 @@ impl MultipartGuard {
 			);
 		}
 		self.upload = None;
+		if let Some(placeholder) = self.placeholder.as_ref() {
+			placeholder.remove().await;
+		}
+		self.placeholder = None;
 	}
 }
 
 impl Drop for MultipartGuard {
 	fn drop(&mut self) {
-		let Some(mut upload) = self.upload.take() else {
+		let upload = self.upload.take();
+		let placeholder = self.placeholder.take();
+		if upload.is_none() && placeholder.is_none() {
 			return;
-		};
+		}
 		let mut parts = std::mem::take(&mut self.parts);
 		if let Ok(handle) = tokio::runtime::Handle::try_current() {
 			handle.spawn(async move {
 				settle(&mut parts).await;
 				// As in `release`, the abort's error is not logged.
-				if upload.abort().await.is_err() {
+				if let Some(mut upload) = upload
+					&& upload.abort().await.is_err()
+				{
 					warn!(
 						"Failed to abort an interrupted multipart upload; its parts are left to the bucket's lifecycle rules"
 					);
+				}
+				if let Some(placeholder) = placeholder {
+					placeholder.remove().await;
 				}
 			});
 		}
@@ -347,11 +435,17 @@ fn query_value(url: &Url, key: &str) -> Option<String> {
 	url.query_pairs().find(|(k, _)| k == key).map(|(_, value)| value.into_owned())
 }
 
-/// Read a boolean query flag whose absence differs from an explicit off:
-/// `None` when the URL does not name it, `Some(true)` for no value, `=true` or
-/// `=1`, and `Some(false)` for any other value, `=false` and `=0` among them.
-fn query_flag_setting(url: &Url, key: &str) -> Option<bool> {
-	url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.is_empty() || v == "true" || v == "1")
+/// Read a boolean query flag. Present with no value (`?anonymous`), `=true` or
+/// `=1` count as true; anything else (including absence) counts as false.
+fn query_flag(url: &Url, key: &str) -> bool {
+	url.query_pairs().any(|(k, v)| k == key && (v.is_empty() || v == "true" || v == "1"))
+}
+
+/// Read a boolean query flag that may be named or not: `None` when the URL does
+/// not name it, `Some(true)` when any occurrence is empty, `true` or `1`, and
+/// `Some(false)` for any other value, such as `false` or `0`.
+fn query_flag_named(url: &Url, key: &str) -> Option<bool> {
+	url.query_pairs().any(|(k, _)| k == key).then(|| query_flag(url, key))
 }
 
 /// The text of URL userinfo as it was written before it was encoded: a `/` or
@@ -401,6 +495,7 @@ fn first_path_segment(url: &Url) -> Option<String> {
 /// - `s3://[access_key:secret_key@]hostname/bucket-name?region=<region>&prefix=<prefix>`
 /// - `s3:/bucket-name?region=<region>&prefix=<prefix>&access_key=<key>&secret_key=<secret>`
 /// - `s3+http://…` / `s3+https://…` to force the endpoint protocol
+/// - `s3:/bucket-name?anonymous` for unsigned requests to a public bucket
 ///
 /// A hostname (when present) is treated as a **custom endpoint** for an
 /// S3-compatible service, and path-style addressing is used. With no hostname
@@ -422,8 +517,7 @@ struct S3Params {
 	allow_http: bool,
 	/// Whether the scheme names the protocol: `s3+http` or `s3+https`.
 	names_protocol: bool,
-	/// Whether requests are sent unsigned, for a public bucket: `None` when the
-	/// URL does not say, which leaves it to the environment.
+	/// Whether requests are unsigned, when the URL names `anonymous`.
 	anonymous: Option<bool>,
 	prefix: Option<String>,
 }
@@ -453,12 +547,10 @@ impl S3Params {
 			));
 		}
 
-		// Credentials and unsigned requests contradict each other, and the
-		// builder would drop the credentials without a word, so both are refused.
-		let anonymous = query_flag_setting(url, "anonymous");
+		let anonymous = query_flag_named(url, "anonymous");
 		if anonymous == Some(true) && access_key.is_some() {
 			return Err(Error::InvalidBucketUrl(
-				"S3 URL cannot both give credentials and ask for anonymous access".to_string(),
+				"S3 URL must not give credentials and ask for anonymous access".to_string(),
 			));
 		}
 
@@ -507,29 +599,31 @@ impl S3Params {
 	/// credentials work when none are given in the URL.
 	///
 	/// When the URL gives an access key and a secret, they are the whole
-	/// credential, and when it asks for anonymous access no credential is used:
-	/// either way no credential setting is read from the environment (a key,
-	/// secret or session token, a web identity or container credential source),
-	/// nor whether to skip signing. A session token from the environment belongs
-	/// to other keys, an ambient half of a key pair would fail the build of an
-	/// anonymous client, and an ambient `AWS_SKIP_SIGNATURE` would send the URL's
-	/// credentials unused.
+	/// credential, and when it asks for anonymous access, requests are unsigned.
+	/// Either way no credential is read from the environment: not a static key,
+	/// secret or session token, not a web identity or container (ECS/EKS)
+	/// credential source, and not `AWS_SKIP_SIGNATURE`, which would send the
+	/// URL's requests unsigned. An ambient credential that is incomplete would
+	/// otherwise also stop an anonymous client from being built. A URL that
+	/// names `anonymous`, on or off, decides signing itself, so
+	/// `AWS_SKIP_SIGNATURE` is not read then either.
 	fn builder(&self, environment: impl IntoIterator<Item = (String, String)>) -> AmazonS3Builder {
 		let url_credentials = self.access_key.is_some() && self.secret_key.is_some();
-		let isolated = url_credentials || self.anonymous == Some(true);
+		let own_credential = url_credentials || self.anonymous == Some(true);
+		// The URL decides signing when it gives credentials or names `anonymous`
+		let own_signing = url_credentials || self.anonymous.is_some();
 		let is_credential = |config: &AmazonS3ConfigKey| {
 			matches!(
 				config,
 				AmazonS3ConfigKey::AccessKeyId
 					| AmazonS3ConfigKey::SecretAccessKey
 					| AmazonS3ConfigKey::Token
-					| AmazonS3ConfigKey::ContainerCredentialsRelativeUri
-					| AmazonS3ConfigKey::ContainerCredentialsFullUri
-					| AmazonS3ConfigKey::ContainerAuthorizationTokenFile
 					| AmazonS3ConfigKey::WebIdentityTokenFile
 					| AmazonS3ConfigKey::RoleArn
 					| AmazonS3ConfigKey::RoleSessionName
-					| AmazonS3ConfigKey::SkipSignature
+					| AmazonS3ConfigKey::ContainerCredentialsRelativeUri
+					| AmazonS3ConfigKey::ContainerCredentialsFullUri
+					| AmazonS3ConfigKey::ContainerAuthorizationTokenFile
 			)
 		};
 		let mut builder = AmazonS3Builder::new();
@@ -540,10 +634,10 @@ impl S3Params {
 			let Ok(config) = key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() else {
 				continue;
 			};
-			// A URL that names `anonymous` decides whether to sign, whichever way.
-			if (isolated && is_credential(&config))
-				|| (self.anonymous.is_some() && config == AmazonS3ConfigKey::SkipSignature)
-			{
+			if own_credential && is_credential(&config) {
+				continue;
+			}
+			if own_signing && config == AmazonS3ConfigKey::SkipSignature {
 				continue;
 			}
 			builder = builder.with_config(config, value);
@@ -589,6 +683,7 @@ struct GcsParams {
 	bucket: String,
 	service_account_path: Option<String>,
 	service_account_key: Option<String>,
+	/// Whether requests are unsigned, when the URL names `anonymous`.
 	anonymous: Option<bool>,
 	prefix: Option<String>,
 }
@@ -603,15 +698,12 @@ impl GcsParams {
 
 		let service_account_path = query_value(url, "service_account");
 		let service_account_key = query_value(url, "service_account_key");
-		let anonymous = query_flag_setting(url, "anonymous");
-		// Credentials and unsigned requests contradict each other, and the
-		// builder would drop the credentials without a word, so both are refused.
+		let anonymous = query_flag_named(url, "anonymous");
 		if anonymous == Some(true)
 			&& (service_account_path.is_some() || service_account_key.is_some())
 		{
 			return Err(Error::InvalidBucketUrl(
-				"GCS URL cannot both give a service account and ask for anonymous access"
-					.to_string(),
+				"GCS URL must not give credentials and ask for anonymous access".to_string(),
 			));
 		}
 		if service_account_path.is_some() && service_account_key.is_some() {
@@ -642,23 +734,26 @@ impl GcsParams {
 	/// service account path, then every `GOOGLE_*` setting.
 	///
 	/// When the URL names a service account, by path or by key, it is the whole
-	/// credential, and when it asks for anonymous access no credential is used:
-	/// either way no credential setting is read from the environment, nor
-	/// whether to skip signing. The builder refuses a path and a key together, so
-	/// an ambient one of the other form would stop the URL's from opening; an
-	/// ambient application credential or bearer token is not the URL's account;
-	/// an ambient credential that cannot be read would fail the build of an
-	/// anonymous client; and an ambient `GOOGLE_SKIP_SIGNATURE` would send the
-	/// URL's credentials unused. An anonymous client is given
-	/// [`ANONYMOUS_GCS_KEY`], so it reads no application default credentials
-	/// either.
+	/// credential, and when it asks for anonymous access, requests are unsigned.
+	/// Either way no credential is read from the environment, nor
+	/// `GOOGLE_SKIP_SIGNATURE`, which would send the URL's requests unsigned: the
+	/// builder refuses a path and a key together, so an ambient one of the other
+	/// form would stop the URL's from opening, an ambient application credential
+	/// or bearer token is not the URL's account, and an ambient credential that
+	/// cannot be read would stop an anonymous client from being built. A URL
+	/// that names `anonymous`, on or off, decides signing itself, so
+	/// `GOOGLE_SKIP_SIGNATURE` is not read then either. An anonymous client is
+	/// given [`ANONYMOUS_GCS_KEY`], so it reads no application default
+	/// credentials either.
 	fn builder(
 		&self,
 		environment: impl IntoIterator<Item = (String, String)>,
 	) -> GoogleCloudStorageBuilder {
 		let url_credentials =
 			self.service_account_path.is_some() || self.service_account_key.is_some();
-		let isolated = url_credentials || self.anonymous == Some(true);
+		let own_credential = url_credentials || self.anonymous == Some(true);
+		// The URL decides signing when it gives credentials or names `anonymous`
+		let own_signing = url_credentials || self.anonymous.is_some();
 		let is_credential = |config: &GoogleConfigKey| {
 			matches!(
 				config,
@@ -666,12 +761,11 @@ impl GcsParams {
 					| GoogleConfigKey::ServiceAccountKey
 					| GoogleConfigKey::ApplicationCredentials
 					| GoogleConfigKey::BearerToken
-					| GoogleConfigKey::SkipSignature
 			)
 		};
 		let environment: Vec<(String, String)> = environment.into_iter().collect();
 		let mut builder = GoogleCloudStorageBuilder::new();
-		if !isolated
+		if !own_credential
 			&& let Some((_, path)) = environment.iter().find(|(key, _)| key == "SERVICE_ACCOUNT")
 		{
 			builder = builder.with_service_account_path(path.as_str());
@@ -683,10 +777,10 @@ impl GcsParams {
 			let Ok(config) = key.to_ascii_lowercase().parse::<GoogleConfigKey>() else {
 				continue;
 			};
-			// A URL that names `anonymous` decides whether to sign, whichever way.
-			if (isolated && is_credential(&config))
-				|| (self.anonymous.is_some() && config == GoogleConfigKey::SkipSignature)
-			{
+			if own_credential && is_credential(&config) {
+				continue;
+			}
+			if own_signing && config == GoogleConfigKey::SkipSignature {
 				continue;
 			}
 			builder = builder.with_config(config, value);
@@ -735,6 +829,7 @@ struct AzureParams {
 	container: String,
 	access_key: Option<String>,
 	sas_token: Option<String>,
+	/// Whether requests are unsigned, when the URL names `anonymous`.
 	anonymous: Option<bool>,
 	/// Whether requests go to the Azurite emulator, when the URL names
 	/// `use_emulator`. `None` when it does not, which leaves it to the
@@ -759,12 +854,10 @@ impl AzureParams {
 
 		let access_key = query_value(url, "access_key");
 		let sas_token = query_value(url, "sas_token");
-		let anonymous = query_flag_setting(url, "anonymous");
-		// Credentials and unsigned requests contradict each other, and the
-		// builder would drop the credentials without a word, so both are refused.
+		let anonymous = query_flag_named(url, "anonymous");
 		if anonymous == Some(true) && (access_key.is_some() || sas_token.is_some()) {
 			return Err(Error::InvalidBucketUrl(
-				"Azure URL cannot both give credentials and ask for anonymous access".to_string(),
+				"Azure URL must not give credentials and ask for anonymous access".to_string(),
 			));
 		}
 
@@ -774,7 +867,7 @@ impl AzureParams {
 			access_key,
 			sas_token,
 			anonymous,
-			use_emulator: query_flag_setting(url, "use_emulator"),
+			use_emulator: query_flag_named(url, "use_emulator"),
 			prefix: query_value(url, "prefix"),
 		})
 	}
@@ -792,24 +885,29 @@ impl AzureParams {
 	/// `IDENTITY_ENDPOINT` as the managed identity endpoint.
 	///
 	/// When the URL gives an access key or a SAS token, it is the whole
-	/// credential; when it asks for anonymous access no credential is used; and
-	/// when it asks for the emulator, the emulator's well-known key is. In each
-	/// case no credential setting is read from the environment, nor whether to
-	/// skip signing. The builder prefers an ambient bearer token to
-	/// the URL's access key and an ambient access key to the URL's SAS token; an
-	/// ambient credential type, identity or token source would pick another
-	/// credential altogether; an ambient key that cannot be read would fail the
-	/// build of an anonymous client; and an ambient `AZURE_SKIP_SIGNATURE` would
-	/// send the URL's credentials unused. A URL that names `use_emulator`
-	/// decides whether the emulator is used, so the environment's
+	/// credential; when it asks for anonymous access, requests are unsigned; and
+	/// when it asks for the emulator, the emulator's well-known key is the
+	/// credential. In each case no credential is read from the environment, nor
+	/// `AZURE_SKIP_SIGNATURE`, which would send the URL's requests unsigned: the
+	/// builder prefers an ambient bearer token to the URL's access key and an
+	/// ambient access key to the URL's SAS token, an ambient credential type,
+	/// identity or token source would pick another credential altogether, and an
+	/// ambient credential that is invalid would stop an anonymous client from
+	/// being built. A URL that names `anonymous`, on or off, decides signing
+	/// itself, so `AZURE_SKIP_SIGNATURE` is not read then either, and one that
+	/// names `use_emulator` decides whether the emulator is used, so
 	/// `AZURE_STORAGE_USE_EMULATOR` is not read then.
 	fn builder(
 		&self,
 		environment: impl IntoIterator<Item = (String, String)>,
 	) -> MicrosoftAzureBuilder {
 		let url_credentials = self.access_key.is_some() || self.sas_token.is_some();
-		let isolated =
+		let own_credential =
 			url_credentials || self.anonymous == Some(true) || self.use_emulator == Some(true);
+		// The URL decides signing when it gives credentials, names `anonymous`, or
+		// asks for the emulator, whose well-known key signs every request
+		let own_signing =
+			url_credentials || self.anonymous.is_some() || self.use_emulator == Some(true);
 		let is_credential = |config: &AzureConfigKey| {
 			matches!(
 				config,
@@ -829,7 +927,6 @@ impl AzureParams {
 					| AzureConfigKey::FabricSessionToken
 					| AzureConfigKey::FabricClusterIdentifier
 					| AzureConfigKey::CredentialType
-					| AzureConfigKey::SkipSignature
 			)
 		};
 		let environment: Vec<(String, String)> = environment.into_iter().collect();
@@ -841,16 +938,18 @@ impl AzureParams {
 			let Ok(config) = key.to_ascii_lowercase().parse::<AzureConfigKey>() else {
 				continue;
 			};
-			// A URL that names `anonymous` decides whether to sign, whichever way.
-			if (isolated && is_credential(&config))
-				|| (self.anonymous.is_some() && config == AzureConfigKey::SkipSignature)
-				|| (self.use_emulator.is_some() && config == AzureConfigKey::UseEmulator)
-			{
+			if own_credential && is_credential(&config) {
+				continue;
+			}
+			if own_signing && config == AzureConfigKey::SkipSignature {
+				continue;
+			}
+			if self.use_emulator.is_some() && config == AzureConfigKey::UseEmulator {
 				continue;
 			}
 			builder = builder.with_config(config, value.as_str());
 		}
-		if !isolated
+		if !own_credential
 			&& let Some((_, endpoint)) =
 				environment.iter().find(|(key, _)| key == "IDENTITY_ENDPOINT")
 		{
@@ -1101,21 +1200,33 @@ impl ObjectStore for ObjectStoreAdapter {
 			// the key atomic, which is the part a racing upload could otherwise
 			// win; the window in which the key holds an empty object is the
 			// residue, and it closes when this upload completes or is aborted.
-			if condition == PutCondition::IfNotExists {
+			let placeholder = if condition == PutCondition::IfNotExists {
 				let opts = PutOptions {
 					mode: PutMode::Create,
 					..Default::default()
 				};
-				match self.inner.put_opts(&path, PutPayload::default(), opts).await {
-					Ok(_) => {}
+				let res = match self.inner.put_opts(&path, PutPayload::default(), opts).await {
+					Ok(res) => res,
 					Err(object_store::Error::AlreadyExists {
 						..
 					}) => return Err(PutError::AlreadyExists),
 					Err(e) => return Err(PutError::Failed(Self::err("put_streamed", &e))),
-				}
-			}
+				};
+				Some(Placeholder {
+					store: Arc::clone(&self.inner),
+					path: path.clone(),
+					e_tag: res.e_tag,
+					version: res.version,
+				})
+			} else {
+				None
+			};
 
-			let upload = self
+			// Arm the guard before initiating the multipart upload so that a
+			// failure or cancellation in `put_multipart_opts` still cleans up
+			// the placeholder reservation.
+			let mut guard = MultipartGuard::with_placeholder(PART_SIZE, placeholder);
+			let upload = match self
 				.inner
 				.put_multipart_opts(
 					&path,
@@ -1125,8 +1236,14 @@ impl ObjectStore for ObjectStoreAdapter {
 					},
 				)
 				.await
-				.map_err(|e| PutError::Failed(Self::err("put_streamed", &e)))?;
-			let mut guard = MultipartGuard::new(upload, PART_SIZE);
+			{
+				Ok(upload) => upload,
+				Err(e) => {
+					guard.release().await;
+					return Err(PutError::Failed(Self::err("put_streamed", &e)));
+				}
+			};
+			guard.upload = Some(upload);
 
 			for chunk in buffered {
 				guard
@@ -1580,165 +1697,195 @@ mod tests {
 		);
 	}
 
-	/// `?anonymous` on S3 sends requests unsigned, and the environment's
-	/// credentials are not read: an ambient half of a key pair, which would fail
-	/// the build, and an ambient session token or web identity are dropped.
+	/// `?anonymous` on S3 sends unsigned requests and reads no credential from
+	/// the environment, so half an ambient key pair, which the builder refuses,
+	/// does not stop the client from being built.
 	#[test]
-	fn s3_anonymous_signs_nothing_and_reads_no_ambient_credential() {
+	fn s3_anonymous_skips_signing_and_every_ambient_credential() {
 		let environment = fake_environment(&[
-			("AWS_ACCESS_KEY_ID", "AKIAHALFPAIR"),
+			("AWS_ACCESS_KEY_ID", "AKIAAMBIENT"),
 			("AWS_SESSION_TOKEN", "ambient-token"),
 			("AWS_WEB_IDENTITY_TOKEN_FILE", "/ambient/token"),
-			("AWS_ROLE_ARN", "arn:aws:iam::1:role/ambient"),
+			("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/ambient"),
+			("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://ambient-ecs"),
 			("AWS_ENDPOINT", "https://ambient.example"),
 		]);
-		for url in ["s3:/bucket?anonymous", "s3:/bucket?anonymous=true", "s3:/bucket?anonymous=1"] {
-			assert_eq!(s3(url).unwrap().anonymous, Some(true), "{url}");
-		}
-		assert_eq!(s3("s3:/bucket?anonymous=false").unwrap().anonymous, Some(false));
-		assert_eq!(s3("s3:/bucket").unwrap().anonymous, None);
-		let builder = s3("s3:/bucket?anonymous").unwrap().builder(environment);
+		let params = s3("s3:/bucket?anonymous").unwrap();
+		assert_eq!(params.anonymous, Some(true));
+		let builder = params.builder(environment);
 		let value = |key: AmazonS3ConfigKey| builder.get_config_value(&key);
 		assert_eq!(value(AmazonS3ConfigKey::SkipSignature).as_deref(), Some("true"));
 		for key in [
 			AmazonS3ConfigKey::AccessKeyId,
+			AmazonS3ConfigKey::SecretAccessKey,
 			AmazonS3ConfigKey::Token,
 			AmazonS3ConfigKey::WebIdentityTokenFile,
 			AmazonS3ConfigKey::RoleArn,
+			AmazonS3ConfigKey::ContainerCredentialsFullUri,
 		] {
-			assert_eq!(value(key), None, "{key:?}");
+			assert_eq!(value(key), None, "{key:?} was read from the environment");
 		}
 		assert_eq!(
 			value(AmazonS3ConfigKey::Endpoint).as_deref(),
 			Some("https://ambient.example"),
 			"the environment's other settings still apply"
 		);
-		assert!(builder.build().is_ok(), "an anonymous client must build");
+		builder.build().expect("an anonymous client builds whatever the ambient credentials");
+
+		let signed = s3("s3:/bucket?region=eu-west-1").unwrap();
+		assert_eq!(signed.anonymous, None);
 	}
 
-	/// Credentials and anonymous access in one URL contradict each other, on
-	/// every cloud scheme, and are refused rather than one silently dropped.
+	/// Credentials in the URL and `?anonymous` contradict each other, so the
+	/// URL is refused rather than one of them silently dropped.
 	#[test]
-	fn url_credentials_and_anonymous_access_are_refused_together() {
-		for url in [
-			"s3:/bucket?access_key=a&secret_key=b&anonymous",
-			"s3://key:secret@host/bucket?anonymous=true",
-		] {
-			assert!(matches!(s3(url), Err(Error::InvalidBucketUrl(_))), "{url}");
+	fn url_credentials_and_anonymous_together_are_refused() {
+		let refused = [
+			s3("s3:/bucket?access_key=foo&secret_key=bar&anonymous").map(|_| ()),
+			s3("s3://foo:bar@minio.local/bucket?anonymous=true").map(|_| ()),
+			gcs("gs://bucket?service_account=/sa.json&anonymous=true").map(|_| ()),
+			gcs("gs://bucket?service_account_key=key&anonymous").map(|_| ()),
+			azure("az://account/container?access_key=key&anonymous=true").map(|_| ()),
+			azure("az://account/container?sas_token=sv%3D2022&anonymous").map(|_| ()),
+		];
+		for result in refused {
+			let err = result.unwrap_err();
+			assert!(matches!(err, Error::InvalidBucketUrl(_)), "unexpected error: {err}");
 		}
-		for url in [
-			"gs://bucket?service_account=/sa.json&anonymous",
-			"gs://bucket?service_account_key=key&anonymous=1",
-		] {
-			assert!(matches!(gcs(url), Err(Error::InvalidBucketUrl(_))), "{url}");
-		}
-		for url in [
-			"az://account/container?access_key=key&anonymous",
-			"az://account/container?sas_token=sv%3D2022&anonymous=true",
-		] {
-			assert!(matches!(azure(url), Err(Error::InvalidBucketUrl(_))), "{url}");
-		}
-		assert!(s3("s3:/bucket?access_key=a&secret_key=b&anonymous=false").is_ok());
 	}
 
-	/// An ambient setting to skip signing would send the URL's credentials
-	/// unused, so it is not read when the URL gives credentials; without them it
-	/// applies.
+	/// An ambient `*_SKIP_SIGNATURE` would send unsigned the requests the URL's
+	/// credentials should sign, so it is not read when the URL gives them;
+	/// without URL credentials it applies as `from_env` reads it.
 	#[test]
-	fn an_ambient_skip_signature_is_not_read_with_url_credentials() {
-		let aws = fake_environment(&[("AWS_SKIP_SIGNATURE", "true")]);
-		let skip =
-			|builder: &AmazonS3Builder| builder.get_config_value(&AmazonS3ConfigKey::SkipSignature);
-		let explicit = s3("s3:/bucket?access_key=a&secret_key=b").unwrap().builder(aws.clone());
-		assert_eq!(skip(&explicit).as_deref(), Some("false"));
-		let ambient = s3("s3:/bucket").unwrap().builder(aws);
-		assert_eq!(skip(&ambient).as_deref(), Some("true"));
+	fn an_ambient_skip_signature_does_not_override_url_credentials() {
+		let s3_skip = |url: &str| {
+			s3(url)
+				.unwrap()
+				.builder(fake_environment(&[("AWS_SKIP_SIGNATURE", "true")]))
+				.get_config_value(&AmazonS3ConfigKey::SkipSignature)
+		};
+		assert_eq!(s3_skip("s3:/bucket?access_key=foo&secret_key=bar").as_deref(), Some("false"));
+		assert_eq!(s3_skip("s3:/bucket").as_deref(), Some("true"));
 
-		let google = fake_environment(&[("GOOGLE_SKIP_SIGNATURE", "true")]);
-		let explicit = gcs("gs://bucket?service_account_key=key").unwrap().builder(google.clone());
-		assert_eq!(
-			explicit.get_config_value(&GoogleConfigKey::SkipSignature).as_deref(),
-			Some("false")
-		);
-		let ambient = gcs("gs://bucket").unwrap().builder(google);
-		assert_eq!(
-			ambient.get_config_value(&GoogleConfigKey::SkipSignature).as_deref(),
-			Some("true")
-		);
+		let gcs_skip = |url: &str| {
+			gcs(url)
+				.unwrap()
+				.builder(fake_environment(&[("GOOGLE_SKIP_SIGNATURE", "true")]))
+				.get_config_value(&GoogleConfigKey::SkipSignature)
+		};
+		assert_eq!(gcs_skip("gs://bucket?service_account_key=key").as_deref(), Some("false"));
+		assert_eq!(gcs_skip("gs://bucket").as_deref(), Some("true"));
 
-		let azure_env = fake_environment(&[("AZURE_SKIP_SIGNATURE", "true")]);
-		let explicit =
-			azure("az://account/container?access_key=key").unwrap().builder(azure_env.clone());
-		assert_eq!(
-			explicit.get_config_value(&AzureConfigKey::SkipSignature).as_deref(),
-			Some("false")
-		);
-		let ambient = azure("az://account/container").unwrap().builder(azure_env);
-		assert_eq!(
-			ambient.get_config_value(&AzureConfigKey::SkipSignature).as_deref(),
-			Some("true")
-		);
+		let azure_skip = |url: &str| {
+			azure(url)
+				.unwrap()
+				.builder(fake_environment(&[("AZURE_SKIP_SIGNATURE", "true")]))
+				.get_config_value(&AzureConfigKey::SkipSignature)
+		};
+		assert_eq!(azure_skip("az://account/container?access_key=key").as_deref(), Some("false"));
+		assert_eq!(azure_skip("az://account/container").as_deref(), Some("true"));
 	}
 
-	/// A URL that names `anonymous` decides whether requests are signed, so an
-	/// explicit `false` or `0` turns an ambient setting to skip signing off, while
-	/// a URL that does not name it leaves the ambient setting to apply.
+	/// A URL that names `anonymous` decides signing: an explicit off is not
+	/// overridden by an ambient `*_SKIP_SIGNATURE`, and still reads the
+	/// environment's credentials. A URL that does not name it leaves the ambient
+	/// setting as `from_env` reads it.
 	#[test]
 	fn an_explicit_anonymous_off_overrides_an_ambient_skip_signature() {
-		let aws = fake_environment(&[("AWS_SKIP_SIGNATURE", "true")]);
-		let google = fake_environment(&[("GOOGLE_SKIP_SIGNATURE", "true")]);
-		let azure_env = fake_environment(&[("AZURE_SKIP_SIGNATURE", "true")]);
-		for (query, expected) in
-			[("?anonymous=false", "false"), ("?anonymous=0", "false"), ("", "true")]
-		{
-			let s3_builder = s3(&format!("s3:/bucket{query}")).unwrap().builder(aws.clone());
+		for (url, expected) in [
+			("s3:/bucket?anonymous=false", "false"),
+			("s3:/bucket?anonymous=0", "false"),
+			("s3:/bucket", "true"),
+		] {
+			let builder = s3(url).unwrap().builder(fake_environment(&[
+				("AWS_SKIP_SIGNATURE", "true"),
+				("AWS_ACCESS_KEY_ID", "AKIAAMBIENT"),
+			]));
+			let skip = builder.get_config_value(&AmazonS3ConfigKey::SkipSignature);
+			assert_eq!(skip.as_deref(), Some(expected), "{url}");
+			let key = builder.get_config_value(&AmazonS3ConfigKey::AccessKeyId);
 			assert_eq!(
-				s3_builder.get_config_value(&AmazonS3ConfigKey::SkipSignature).as_deref(),
-				Some(expected),
-				"s3 {query}"
-			);
-			let gcs_builder = gcs(&format!("gs://bucket{query}")).unwrap().builder(google.clone());
-			assert_eq!(
-				gcs_builder.get_config_value(&GoogleConfigKey::SkipSignature).as_deref(),
-				Some(expected),
-				"gcs {query}"
-			);
-			let azure_builder = azure(&format!("az://account/container{query}"))
-				.unwrap()
-				.builder(azure_env.clone());
-			assert_eq!(
-				azure_builder.get_config_value(&AzureConfigKey::SkipSignature).as_deref(),
-				Some(expected),
-				"azure {query}"
+				key.as_deref(),
+				Some("AKIAAMBIENT"),
+				"{url}: the ambient credential applies"
 			);
 		}
+		for (url, expected) in [
+			("gs://bucket?anonymous=false", "false"),
+			("gs://bucket?anonymous=0", "false"),
+			("gs://bucket", "true"),
+		] {
+			let builder = gcs(url).unwrap().builder(fake_environment(&[
+				("GOOGLE_SKIP_SIGNATURE", "true"),
+				("GOOGLE_BEARER_TOKEN", "ambient-token"),
+			]));
+			let skip = builder.get_config_value(&GoogleConfigKey::SkipSignature);
+			assert_eq!(skip.as_deref(), Some(expected), "{url}");
+			let token = builder.get_config_value(&GoogleConfigKey::BearerToken);
+			assert_eq!(
+				token.as_deref(),
+				Some("ambient-token"),
+				"{url}: the ambient credential applies"
+			);
+		}
+		for (url, expected) in [
+			("az://account/container?anonymous=false", "false"),
+			("az://account/container?anonymous=0", "false"),
+			("az://account/container", "true"),
+		] {
+			let builder = azure(url).unwrap().builder(fake_environment(&[
+				("AZURE_SKIP_SIGNATURE", "true"),
+				("AZURE_STORAGE_TOKEN", "ambient-token"),
+			]));
+			let skip = builder.get_config_value(&AzureConfigKey::SkipSignature);
+			assert_eq!(skip.as_deref(), Some(expected), "{url}");
+			let token = builder.get_config_value(&AzureConfigKey::Token);
+			assert_eq!(
+				token.as_deref(),
+				Some("ambient-token"),
+				"{url}: the ambient credential applies"
+			);
+		}
+		// An explicit off with URL credentials is not a contradiction
+		assert!(s3("s3:/bucket?access_key=foo&secret_key=bar&anonymous=false").is_ok());
+		assert!(gcs("gs://bucket?service_account_key=key&anonymous=0").is_ok());
+		assert!(azure("az://account/container?access_key=key&anonymous=false").is_ok());
 	}
 
-	/// Anonymous GCS and Azure clients read no ambient credential either, so an
-	/// ambient one that cannot be used does not stop them from being built.
+	/// `?anonymous` on GCS and Azure reads no credential from the environment,
+	/// so an ambient one the builder could not use does not reach it.
 	#[test]
-	fn anonymous_gcs_and_azure_read_no_ambient_credential() {
-		let google = fake_environment(&[
-			("GOOGLE_SERVICE_ACCOUNT", "/missing/sa.json"),
+	fn gcs_and_azure_anonymous_read_no_ambient_credential() {
+		let gcs_builder = gcs("gs://bucket?anonymous").unwrap().builder(fake_environment(&[
+			("SERVICE_ACCOUNT", "/missing/sa.json"),
+			("GOOGLE_SERVICE_ACCOUNT_KEY", "not json"),
 			("GOOGLE_BEARER_TOKEN", "ambient-token"),
-		]);
-		let builder = gcs("gs://bucket?anonymous").unwrap().builder(google);
-		assert_eq!(builder.get_config_value(&GoogleConfigKey::ServiceAccount), None);
-		assert_eq!(builder.get_config_value(&GoogleConfigKey::BearerToken), None);
+		]));
+		for key in [GoogleConfigKey::ServiceAccount, GoogleConfigKey::BearerToken] {
+			assert_eq!(gcs_builder.get_config_value(&key), None, "{key:?} was read");
+		}
+		// The key is the anonymous client's own, never the ambient one
 		assert_eq!(
-			builder.get_config_value(&GoogleConfigKey::SkipSignature).as_deref(),
+			gcs_builder.get_config_value(&GoogleConfigKey::ServiceAccountKey).as_deref(),
+			Some(ANONYMOUS_GCS_KEY)
+		);
+		assert_eq!(
+			gcs_builder.get_config_value(&GoogleConfigKey::SkipSignature).as_deref(),
 			Some("true")
 		);
 
-		let azure_env = fake_environment(&[
-			("AZURE_STORAGE_ACCOUNT_KEY", "not base64!"),
-			("AZURE_STORAGE_TOKEN", "ambient-token"),
-		]);
-		let builder = azure("az://account/container?anonymous").unwrap().builder(azure_env);
-		assert_eq!(builder.get_config_value(&AzureConfigKey::AccessKey), None);
-		assert_eq!(builder.get_config_value(&AzureConfigKey::Token), None);
+		let azure_builder =
+			azure("az://account/container?anonymous").unwrap().builder(fake_environment(&[
+				("AZURE_STORAGE_ACCOUNT_KEY", "not base64"),
+				("AZURE_STORAGE_TOKEN", "ambient-token"),
+				("IDENTITY_ENDPOINT", "http://ambient-msi"),
+			]));
+		for key in [AzureConfigKey::AccessKey, AzureConfigKey::Token, AzureConfigKey::MsiEndpoint] {
+			assert_eq!(azure_builder.get_config_value(&key), None, "{key:?} was read");
+		}
 		assert_eq!(
-			builder.get_config_value(&AzureConfigKey::SkipSignature).as_deref(),
+			azure_builder.get_config_value(&AzureConfigKey::SkipSignature).as_deref(),
 			Some("true")
 		);
 	}
@@ -1847,13 +1994,12 @@ mod tests {
 			builder.get_config_value(&AzureConfigKey::UseEmulator)
 		};
 		let ambient = || {
-			[
+			fake_environment(&[
 				("AZURE_STORAGE_USE_EMULATOR", "true"),
 				("AZURE_STORAGE_ACCOUNT_KEY", "not-a-key"),
 				("AZURE_STORAGE_TOKEN", "t"),
-			]
-			.map(|(key, value)| (key.to_owned(), value.to_owned()))
-			.to_vec()
+				("AZURE_SKIP_SIGNATURE", "true"),
+			])
 		};
 		let off = azure("az://account/container?use_emulator=false").unwrap().builder(ambient());
 		assert_eq!(use_emulator(&off).as_deref(), Some("false"));
@@ -1863,6 +2009,11 @@ mod tests {
 		assert_eq!(use_emulator(&on).as_deref(), Some("true"));
 		assert_eq!(on.get_config_value(&AzureConfigKey::AccessKey), None);
 		assert_eq!(on.get_config_value(&AzureConfigKey::Token), None);
+		assert_eq!(
+			on.get_config_value(&AzureConfigKey::SkipSignature).as_deref(),
+			Some("false"),
+			"an emulator client signs with the emulator's key"
+		);
 	}
 
 	#[test]
@@ -2374,5 +2525,519 @@ mod tests {
 	fn azure_missing_container_is_error() {
 		let err = azure("az://onlyaccount").unwrap_err();
 		assert!(matches!(err, Error::InvalidBucketUrl(_)), "unexpected error: {err}");
+	}
+
+	/// A multipart upload whose abort takes a while to be answered, and which
+	/// counts the aborts that have been.
+	#[derive(Debug)]
+	struct SlowAbort {
+		aborted: Arc<AtomicUsize>,
+	}
+
+	impl SlowAbort {
+		/// A guard over a fresh upload with parts of four bytes, and the count of
+		/// its answered aborts.
+		fn guard() -> (MultipartGuard, Arc<AtomicUsize>) {
+			let aborted = Arc::new(AtomicUsize::new(0));
+			let upload = Self {
+				aborted: Arc::clone(&aborted),
+			};
+			(MultipartGuard::new(Box::new(upload), 4), aborted)
+		}
+	}
+
+	impl MultipartUpload for SlowAbort {
+		fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+			Box::pin(async { Ok(()) })
+		}
+
+		fn complete<'life0, 'async_trait>(
+			&'life0 mut self,
+		) -> UploadFuture<'async_trait, object_store::PutResult>
+		where
+			'life0: 'async_trait,
+			Self: 'async_trait,
+		{
+			Box::pin(async {
+				Err(object_store::Error::Generic {
+					store: "test",
+					source: "a released upload is never completed".into(),
+				})
+			})
+		}
+
+		fn abort<'life0, 'async_trait>(&'life0 mut self) -> UploadFuture<'async_trait, ()>
+		where
+			'life0: 'async_trait,
+			Self: 'async_trait,
+		{
+			let aborted = Arc::clone(&self.aborted);
+			Box::pin(async move {
+				tokio::time::sleep(Duration::from_millis(200)).await;
+				aborted.fetch_add(1, Ordering::SeqCst);
+				Ok(())
+			})
+		}
+	}
+
+	/// A released upload has been aborted by the time the release returns, so a
+	/// caller that waits for an upload's error knows none of its parts is left.
+	#[tokio::test]
+	async fn a_released_upload_is_aborted_before_the_release_returns() {
+		let (mut guard, aborted) = SlowAbort::guard();
+		guard.push(Bytes::from_static(b"12345678")).await.unwrap();
+		guard.release().await;
+		assert_eq!(aborted.load(Ordering::SeqCst), 1, "the release returned before the abort");
+		drop(guard);
+		tokio::time::sleep(Duration::from_millis(300)).await;
+		assert_eq!(aborted.load(Ordering::SeqCst), 1, "a released upload was aborted again");
+	}
+
+	/// A release that is dropped while it waits for the abort leaves the upload to
+	/// the guard, which aborts it as it drops.
+	#[tokio::test]
+	async fn a_release_that_is_dropped_still_aborts_the_upload() {
+		let (mut guard, aborted) = SlowAbort::guard();
+		guard.push(Bytes::from_static(b"12345678")).await.unwrap();
+		assert!(
+			tokio::time::timeout(Duration::from_millis(20), guard.release()).await.is_err(),
+			"the abort was answered before it was expected to be"
+		);
+		assert_eq!(aborted.load(Ordering::SeqCst), 0);
+		drop(guard);
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		assert_eq!(aborted.load(Ordering::SeqCst), 1, "the dropped release lost the abort");
+	}
+
+	/// A conditional (`IfNotExists`) streamed upload that exceeds [`PART_SIZE`]
+	/// reserves the key with a 0-byte placeholder before opening the multipart
+	/// upload. If the body stream then errors, the placeholder must be removed
+	/// before `put_streamed` returns so no 0-byte object remains visible and
+	/// subsequent `IfNotExists` writes (including `put_bytes` with a content
+	/// type) store the real object instead of hitting `AlreadyExists`.
+	#[tokio::test]
+	async fn conditional_multipart_stream_error_removes_placeholder_and_allows_retry() {
+		let adapter = ObjectStoreAdapter {
+			inner: Arc::new(object_store::memory::InMemory::new()),
+		};
+
+		let key = ObjectKey::new("/large-aborted.bin");
+		let aborted: BoxStream<'static, Result<Bytes, String>> = stream::iter(vec![
+			Ok(Bytes::from(vec![b'a'; PART_SIZE])),
+			Ok(Bytes::from_static(b"tail")),
+			Err("stream broke".to_owned()),
+		])
+		.boxed();
+
+		let err = adapter
+			.put_streamed(&key, aborted, PutCondition::IfNotExists.into())
+			.await
+			.expect_err("errored stream must fail");
+		assert!(matches!(err, PutError::Failed(ref msg) if msg == "stream broke"), "{err:?}");
+		assert!(!adapter.exists(&key).await.unwrap(), "no 0-byte stub may remain");
+		assert!(adapter.head(&key).await.unwrap().is_none(), "head must report absent");
+		assert!(adapter.get(&key).await.unwrap().is_none(), "get must report absent");
+
+		let retry: BoxStream<'static, Result<Bytes, String>> =
+			stream::once(async { Ok(Bytes::from_static(b"full payload")) }).boxed();
+		let res = adapter
+			.put_streamed(&key, retry, PutCondition::IfNotExists.into())
+			.await
+			.expect("subsequent IfNotExists write must succeed");
+		assert_eq!(res.size, 12);
+		assert_eq!(adapter.get(&key).await.unwrap().as_deref(), Some(&b"full payload"[..]));
+
+		// Also verify `put_bytes` with `content_type` (used by
+		// `file::put_if_not_exists`), which treats `PutError::AlreadyExists` as
+		// `Ok(())` and would otherwise silently leave a 0-byte stub behind.
+		let typed_key = ObjectKey::new("/large-aborted-typed.txt");
+		let aborted_typed: BoxStream<'static, Result<Bytes, String>> = stream::iter(vec![
+			Ok(Bytes::from(vec![b'b'; PART_SIZE])),
+			Err("disconnected".to_owned()),
+		])
+		.boxed();
+		adapter
+			.put_streamed(&typed_key, aborted_typed, PutCondition::IfNotExists.into())
+			.await
+			.expect_err("errored stream must fail");
+		super::super::put_bytes(
+			&adapter,
+			&typed_key,
+			Bytes::from_static(b"typed retry"),
+			PutCondition::IfNotExists,
+			Some("text/plain".to_owned()),
+		)
+		.await
+		.expect("put_bytes retry must succeed");
+		assert_eq!(adapter.get(&typed_key).await.unwrap().as_deref(), Some(&b"typed retry"[..]));
+		assert_eq!(
+			adapter.head(&typed_key).await.unwrap().unwrap().content_type.as_deref(),
+			Some("text/plain")
+		);
+	}
+
+	/// Dropping an in-flight conditional multipart `put_streamed` future after
+	/// [`PART_SIZE`] has triggered the 0-byte placeholder and multipart upload
+	/// must abort the multipart upload AND delete the placeholder from `Drop`.
+	#[tokio::test]
+	async fn conditional_multipart_dropped_mid_upload_removes_placeholder() {
+		let inner = Arc::new(object_store::memory::InMemory::new());
+		let adapter = ObjectStoreAdapter {
+			inner: Arc::clone(&inner) as Arc<dyn OsStore>,
+		};
+		let key = ObjectKey::new("/dropped-mid-upload.bin");
+		let entered_multipart = Arc::new(tokio::sync::Notify::new());
+		let notify_stream = Arc::clone(&entered_multipart);
+
+		let body: BoxStream<'static, Result<Bytes, String>> =
+			stream::once(async { Ok(Bytes::from(vec![b'c'; PART_SIZE])) })
+				.chain(stream::once(async move {
+					notify_stream.notify_one();
+					std::future::pending::<Result<Bytes, String>>().await
+				}))
+				.boxed();
+
+		let mut put_fut = adapter.put_streamed(&key, body, PutCondition::IfNotExists.into());
+		tokio::select! {
+			res = &mut put_fut => panic!("stalled upload must not settle: {res:?}"),
+			_ = entered_multipart.notified() => {}
+		}
+
+		// While the upload is in flight, the 0-byte placeholder is present in
+		// the underlying store.
+		let placeholder_meta =
+			inner.head(&OsPath::from("dropped-mid-upload.bin")).await.expect("placeholder exists");
+		assert_eq!(placeholder_meta.size, 0);
+
+		drop(put_fut);
+
+		for _ in 0..100 {
+			if !adapter.exists(&key).await.unwrap() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		assert!(
+			!adapter.exists(&key).await.unwrap(),
+			"dropped conditional multipart upload must remove its 0-byte placeholder"
+		);
+		assert!(adapter.head(&key).await.unwrap().is_none());
+		assert!(adapter.get(&key).await.unwrap().is_none());
+
+		let retry: BoxStream<'static, Result<Bytes, String>> =
+			stream::once(async { Ok(Bytes::from_static(b"after-drop")) }).boxed();
+		adapter
+			.put_streamed(&key, retry, PutCondition::IfNotExists.into())
+			.await
+			.expect("subsequent IfNotExists write must succeed after drop cleanup");
+		assert_eq!(adapter.get(&key).await.unwrap().as_deref(), Some(&b"after-drop"[..]));
+	}
+
+	/// If a concurrent `Overwrite` write replaces the 0-byte placeholder while a
+	/// conditional multipart upload is in flight, aborting the multipart upload
+	/// must leave the concurrent overwrite untouched (both for non-empty and
+	/// 0-byte overwrites with a newer ETag).
+	#[tokio::test]
+	async fn conditional_multipart_abort_preserves_concurrent_overwrite() {
+		for (key_str, replacement) in [
+			("/race-nonempty.bin", Bytes::from_static(b"concurrent winner")),
+			("/race-empty.bin", Bytes::new()),
+		] {
+			let adapter = ObjectStoreAdapter {
+				inner: Arc::new(object_store::memory::InMemory::new()),
+			};
+			let key = ObjectKey::new(key_str);
+			let entered_multipart = Arc::new(tokio::sync::Notify::new());
+			let notify_stream = Arc::clone(&entered_multipart);
+			let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<Result<Bytes, String>>();
+
+			let body: BoxStream<'static, Result<Bytes, String>> =
+				stream::once(async { Ok(Bytes::from(vec![b'd'; PART_SIZE])) })
+					.chain(stream::once(async move {
+						notify_stream.notify_one();
+						abort_rx.await.unwrap_or_else(|_| Err("channel closed".to_owned()))
+					}))
+					.boxed();
+
+			let mut put_fut = adapter.put_streamed(&key, body, PutCondition::IfNotExists.into());
+			tokio::select! {
+				res = &mut put_fut => panic!("upload must wait for signal: {res:?}"),
+				_ = entered_multipart.notified() => {}
+			}
+
+			// Concurrent Overwrite replaces the placeholder at `key`.
+			adapter.put(&key, replacement.clone()).await.expect("concurrent overwrite succeeds");
+
+			// Now fail the in-flight conditional multipart stream.
+			abort_tx.send(Err("aborted".to_owned())).unwrap();
+			let err = put_fut.await.expect_err("aborted stream must fail");
+			assert!(matches!(err, PutError::Failed(ref msg) if msg == "aborted"), "{err:?}");
+
+			// The concurrent overwrite must still be intact.
+			assert_eq!(
+				adapter.get(&key).await.unwrap().as_deref(),
+				Some(replacement.as_ref()),
+				"cleanup for {key_str} must not delete a concurrent Overwrite object"
+			);
+		}
+	}
+
+	/// Wrapper around [`object_store::memory::InMemory`] that can inject errors
+	/// or stalls into `put_multipart_opts` or `MultipartUpload::complete`.
+	#[derive(Debug)]
+	struct InjectingStore {
+		inner: object_store::memory::InMemory,
+		fail_multipart_init: std::sync::atomic::AtomicBool,
+		stall_multipart_init: std::sync::atomic::AtomicBool,
+		multipart_init_entered: Arc<tokio::sync::Notify>,
+		fail_complete: std::sync::atomic::AtomicBool,
+		aborts: Arc<AtomicUsize>,
+	}
+
+	impl InjectingStore {
+		fn new() -> Self {
+			Self {
+				inner: object_store::memory::InMemory::new(),
+				fail_multipart_init: std::sync::atomic::AtomicBool::new(false),
+				stall_multipart_init: std::sync::atomic::AtomicBool::new(false),
+				multipart_init_entered: Arc::new(tokio::sync::Notify::new()),
+				fail_complete: std::sync::atomic::AtomicBool::new(false),
+				aborts: Arc::new(AtomicUsize::new(0)),
+			}
+		}
+	}
+
+	impl std::fmt::Display for InjectingStore {
+		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+			f.write_str("InjectingStore")
+		}
+	}
+
+	impl OsStore for InjectingStore {
+		fn put_opts<'life0, 'life1, 'async_trait>(
+			&'life0 self,
+			location: &'life1 OsPath,
+			payload: PutPayload,
+			opts: PutOptions,
+		) -> UploadFuture<'async_trait, object_store::PutResult>
+		where
+			'life0: 'async_trait,
+			'life1: 'async_trait,
+			Self: 'async_trait,
+		{
+			self.inner.put_opts(location, payload, opts)
+		}
+
+		fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+			&'life0 self,
+			location: &'life1 OsPath,
+			opts: PutMultipartOptions,
+		) -> UploadFuture<'async_trait, Box<dyn MultipartUpload>>
+		where
+			'life0: 'async_trait,
+			'life1: 'async_trait,
+			Self: 'async_trait,
+		{
+			if self.stall_multipart_init.load(Ordering::SeqCst) {
+				let notify = Arc::clone(&self.multipart_init_entered);
+				return Box::pin(async move {
+					notify.notify_one();
+					std::future::pending().await
+				});
+			}
+			if self.fail_multipart_init.load(Ordering::SeqCst) {
+				return Box::pin(async {
+					Err(object_store::Error::Generic {
+						store: "InjectingStore",
+						source: "put_multipart_opts failed".into(),
+					})
+				});
+			}
+			if self.fail_complete.load(Ordering::SeqCst) {
+				let (upload, _completes, aborts) = Failing::upload(false);
+				let shared_aborts = Arc::clone(&self.aborts);
+				return Box::pin(async move {
+					// Forward aborts from `Failing` into `InjectingStore::aborts`.
+					struct CountingAbort {
+						inner: Box<dyn MultipartUpload>,
+						inner_aborts: Arc<AtomicUsize>,
+						outer_aborts: Arc<AtomicUsize>,
+					}
+					impl std::fmt::Debug for CountingAbort {
+						fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+							f.write_str("CountingAbort")
+						}
+					}
+					impl MultipartUpload for CountingAbort {
+						fn put_part(&mut self, data: PutPayload) -> UploadPart {
+							self.inner.put_part(data)
+						}
+						fn complete<'a, 'b>(
+							&'a mut self,
+						) -> UploadFuture<'b, object_store::PutResult>
+						where
+							'a: 'b,
+							Self: 'b,
+						{
+							self.inner.complete()
+						}
+						fn abort<'a, 'b>(&'a mut self) -> UploadFuture<'b, ()>
+						where
+							'a: 'b,
+							Self: 'b,
+						{
+							let fut = self.inner.abort();
+							let inner_aborts = Arc::clone(&self.inner_aborts);
+							let outer_aborts = Arc::clone(&self.outer_aborts);
+							Box::pin(async move {
+								let res = fut.await;
+								if inner_aborts.load(Ordering::SeqCst) > 0 {
+									outer_aborts.fetch_add(1, Ordering::SeqCst);
+								}
+								res
+							})
+						}
+					}
+					Ok(Box::new(CountingAbort {
+						inner: upload,
+						inner_aborts: aborts,
+						outer_aborts: shared_aborts,
+					}) as Box<dyn MultipartUpload>)
+				});
+			}
+			self.inner.put_multipart_opts(location, opts)
+		}
+
+		fn get_opts<'life0, 'life1, 'async_trait>(
+			&'life0 self,
+			location: &'life1 OsPath,
+			options: GetOptions,
+		) -> UploadFuture<'async_trait, object_store::GetResult>
+		where
+			'life0: 'async_trait,
+			'life1: 'async_trait,
+			Self: 'async_trait,
+		{
+			self.inner.get_opts(location, options)
+		}
+
+		fn delete_stream(
+			&self,
+			locations: BoxStream<'static, object_store::Result<OsPath>>,
+		) -> BoxStream<'static, object_store::Result<OsPath>> {
+			self.inner.delete_stream(locations)
+		}
+
+		fn list(
+			&self,
+			prefix: Option<&OsPath>,
+		) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+			self.inner.list(prefix)
+		}
+
+		fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+			&'life0 self,
+			prefix: Option<&'life1 OsPath>,
+		) -> UploadFuture<'async_trait, object_store::ListResult>
+		where
+			'life0: 'async_trait,
+			'life1: 'async_trait,
+			Self: 'async_trait,
+		{
+			self.inner.list_with_delimiter(prefix)
+		}
+
+		fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+			&'life0 self,
+			from: &'life1 OsPath,
+			to: &'life2 OsPath,
+			options: object_store::CopyOptions,
+		) -> UploadFuture<'async_trait, ()>
+		where
+			'life0: 'async_trait,
+			'life1: 'async_trait,
+			'life2: 'async_trait,
+			Self: 'async_trait,
+		{
+			self.inner.copy_opts(from, to, options)
+		}
+	}
+
+	/// A failure or drop in `put_multipart_opts` (right after the 0-byte
+	/// placeholder `put_opts` succeeded), or a failure in `complete`, must still
+	/// remove the placeholder so the key is not left permanently claimed.
+	#[tokio::test]
+	async fn conditional_multipart_init_or_complete_failure_removes_placeholder() {
+		let store = Arc::new(InjectingStore::new());
+		let adapter = ObjectStoreAdapter {
+			inner: Arc::clone(&store) as Arc<dyn OsStore>,
+		};
+		let large_body = || -> BoxStream<'static, Result<Bytes, String>> {
+			stream::once(async { Ok(Bytes::from(vec![b'e'; PART_SIZE])) }).boxed()
+		};
+
+		// 1. `put_multipart_opts` returns an error right after the 0-byte placeholder `put_opts`
+		//    succeeded.
+		let init_err_key = ObjectKey::new("/init-failed.bin");
+		store.fail_multipart_init.store(true, Ordering::SeqCst);
+		let err = adapter
+			.put_streamed(&init_err_key, large_body(), PutCondition::IfNotExists.into())
+			.await
+			.expect_err("multipart init failure must fail put_streamed");
+		assert!(matches!(err, PutError::Failed(_)), "{err:?}");
+		assert!(
+			!adapter.exists(&init_err_key).await.unwrap(),
+			"placeholder must be cleaned up when put_multipart_opts fails"
+		);
+
+		store.fail_multipart_init.store(false, Ordering::SeqCst);
+		let retry: BoxStream<'static, Result<Bytes, String>> =
+			stream::once(async { Ok(Bytes::from_static(b"recovered-after-init-err")) }).boxed();
+		adapter
+			.put_streamed(&init_err_key, retry, PutCondition::IfNotExists.into())
+			.await
+			.expect("subsequent IfNotExists write must succeed");
+		assert_eq!(
+			adapter.get(&init_err_key).await.unwrap().as_deref(),
+			Some(&b"recovered-after-init-err"[..])
+		);
+
+		// 2. `put_multipart_opts` stalls and the `put_streamed` future is dropped before
+		//    `MultipartGuard` ever receives an `upload`.
+		let init_drop_key = ObjectKey::new("/init-dropped.bin");
+		store.stall_multipart_init.store(true, Ordering::SeqCst);
+		let mut init_fut =
+			adapter.put_streamed(&init_drop_key, large_body(), PutCondition::IfNotExists.into());
+		tokio::select! {
+			res = &mut init_fut => panic!("stalled init must not settle: {res:?}"),
+			_ = store.multipart_init_entered.notified() => {}
+		}
+		assert_eq!(store.inner.head(&OsPath::from("init-dropped.bin")).await.unwrap().size, 0);
+		drop(init_fut);
+		store.stall_multipart_init.store(false, Ordering::SeqCst);
+		for _ in 0..100 {
+			if !adapter.exists(&init_drop_key).await.unwrap() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		assert!(
+			!adapter.exists(&init_drop_key).await.unwrap(),
+			"placeholder must be cleaned up when dropped during put_multipart_opts"
+		);
+
+		// 3. `MultipartUpload::complete` fails after streaming parts.
+		let complete_err_key = ObjectKey::new("/complete-failed.bin");
+		store.fail_complete.store(true, Ordering::SeqCst);
+		let err = adapter
+			.put_streamed(&complete_err_key, large_body(), PutCondition::IfNotExists.into())
+			.await
+			.expect_err("complete failure must fail put_streamed");
+		assert!(matches!(err, PutError::Failed(_)), "{err:?}");
+		assert_eq!(store.aborts.load(Ordering::SeqCst), 1, "upload must be aborted");
+		assert!(
+			!adapter.exists(&complete_err_key).await.unwrap(),
+			"placeholder must be cleaned up when complete fails"
+		);
 	}
 }

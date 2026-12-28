@@ -99,10 +99,16 @@ pub(crate) fn check_column(type_name: &TypeName) -> Result<(), PlanError> {
 	}
 }
 
-/// Lower `CREATE EXTENSION`: the `vector` extension is built in, so naming it defines nothing, and
+/// The extensions whose objects the engine has built in, so that creating one defines nothing: the
+/// `vector` type and its operators, `uuid-ossp`'s `uuid_generate_v4()`, and `pgcrypto`'s
+/// `digest()`, `hmac()`, and `gen_random_bytes()`. Any other function of those extensions is not
+/// provided, so a call of one is refused as an undefined function.
+const BUILT_IN_EXTENSIONS: [&str; 3] = ["vector", "uuid-ossp", "pgcrypto"];
+
+/// Lower `CREATE EXTENSION`: a built-in extension ([`BUILT_IN_EXTENSIONS`]) defines nothing, and
 /// any other extension does not exist.
 pub(crate) fn lower_create_extension(stmt: &CreateExtensionStmt) -> Result<Vec<Expr>, PlanError> {
-	if !stmt.name.eq_ignore_ascii_case("vector") {
+	if !BUILT_IN_EXTENSIONS.iter().any(|name| stmt.name.eq_ignore_ascii_case(name)) {
 		return Err(PlanError::ExtensionNotAvailable(stmt.name.clone()));
 	}
 	Ok(Vec::new())
@@ -249,18 +255,72 @@ pub(crate) fn hnsw_index(
 		extend_candidates: false,
 		keep_pruned_connections: false,
 		use_hashed_vector: false,
+		quantizer: Default::default(),
 	}))
 }
 
-/// Refuse what only an `hnsw` index reads, on an index of another access method: an operator class
-/// or a storage parameter would otherwise be dropped without a word.
+/// Standard PostgreSQL storage parameters for B-tree / GIN / GiST / BRIN indexes that tune
+/// physical page packing without changing query semantics.
+fn is_standard_index_storage_param(name: &str) -> bool {
+	matches!(
+		name.to_ascii_lowercase().as_str(),
+		"fillfactor"
+			| "deduplicate_items"
+			| "buffering"
+			| "fastupdate"
+			| "gin_pending_list_limit"
+			| "autosummarize"
+			| "pages_per_range"
+	)
+}
+
+/// Standard PostgreSQL default B-tree/GIN operator classes whose ordering matches the column's
+/// native index order. Special/pattern/vector operator classes (`text_pattern_ops`,
+/// `vector_l2_ops`, etc.) are not in this list and remain refused on non-HNSW indexes.
+fn is_default_pg_opclass(opclass: &surrealdb_pgsql::ast::expr::QualifiedName) -> bool {
+	let Some(name) = opclass.parts.last() else {
+		return false;
+	};
+	matches!(
+		name.to_ascii_lowercase().as_str(),
+		"text_ops"
+			| "varchar_ops"
+			| "bpchar_ops"
+			| "char_ops"
+			| "name_ops"
+			| "int2_ops"
+			| "int4_ops"
+			| "int8_ops"
+			| "float4_ops"
+			| "float8_ops"
+			| "numeric_ops"
+			| "bool_ops"
+			| "date_ops"
+			| "time_ops"
+			| "timetz_ops"
+			| "timestamp_ops"
+			| "timestamptz_ops"
+			| "interval_ops"
+			| "uuid_ops"
+			| "bytea_ops"
+			| "oid_ops"
+			| "jsonb_ops"
+			| "array_ops"
+	)
+}
+
+/// Refuse what only an `hnsw` index reads, on an index of another access method: a non-default
+/// operator class or an HNSW-only / unknown storage parameter would otherwise be dropped without a
+/// word.
 pub(crate) fn refuse_vector_options(idx: &CreateIndexStmt) -> Result<(), PlanError> {
-	if idx.columns.iter().any(|column| column.opclass.is_some()) {
+	if idx.columns.iter().any(|column| {
+		column.opclass.as_ref().is_some_and(|opclass| !is_default_pg_opclass(opclass))
+	}) {
 		return Err(PlanError::UnsupportedStatement(
 			"an operator class on an index that is not an hnsw index".into(),
 		));
 	}
-	if !idx.options.is_empty() {
+	if idx.options.iter().any(|opt| !is_standard_index_storage_param(&opt.name)) {
 		return Err(PlanError::UnsupportedStatement(
 			"storage parameters on an index that is not an hnsw index".into(),
 		));

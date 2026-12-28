@@ -26,11 +26,13 @@
 
 pub use self::cancel::CancelHandle;
 pub use self::canceller::Canceller;
-pub(crate) use self::context::{Binding, IndexPlaces};
+pub(crate) use self::context::{Binding, DatastoreHandles, IndexPlaces};
 pub use self::context::{Context, FrozenContext};
+pub use self::query_deadline::{ExpireGuard, QueryDeadline};
 
 pub mod cancel;
 pub mod cancellation;
 pub mod canceller;
 pub mod context;
+pub mod query_deadline;
 pub mod reason;

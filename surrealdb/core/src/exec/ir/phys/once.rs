@@ -141,20 +141,22 @@ fn row_independent(
 	let Some(root) = def_op(ir, value) else {
 		return false;
 	};
-	let Some(tree) = tree_of(ir, root) else {
+	let Some(tree) = tree_of(ir, cx, root) else {
 		return false;
 	};
 	if tree.len() == 1 && written_literal(ir, root) {
 		return false;
 	}
-	let inside: FxHashSet<OpId> = tree.iter().copied().collect();
+	let inside_set: Option<FxHashSet<OpId>> =
+		(tree.len() > 16).then(|| tree.iter().copied().collect());
+	let is_inside = |op: OpId| match &inside_set {
+		Some(set) => set.contains(&op),
+		None => tree.contains(&op),
+	};
 	for op in &tree {
 		let Some(data) = ir.op(*op) else {
 			return false;
 		};
-		if !admitted_form(cx, &data.kind) || ir.knn_unanswered(*op) {
-			return false;
-		}
 		// Every value the op reads is computed by the tree or is a literal, or is a block argument
 		// of a region an op of the tree owns.
 		let reads_inside =
@@ -163,7 +165,7 @@ fn row_independent(
 					op,
 					..
 				}) => {
-					inside.contains(&op)
+					is_inside(op)
 						|| matches!(
 							ir.op(op).map(|held| &held.kind),
 							Some(OpKind::Expr(ExprOp::Literal(_)))
@@ -175,7 +177,7 @@ fn row_independent(
 				}) => ir
 					.block(block)
 					.and_then(|held| ir.parent_op(held.parent))
-					.is_some_and(|owner| inside.contains(&owner)),
+					.is_some_and(is_inside),
 				None => false,
 			});
 		if !reads_inside {
@@ -205,20 +207,35 @@ fn written_literal(ir: &Ir, op: OpId) -> bool {
 }
 
 /// The ops that compute the value `root` defines: `root`, the ops of its block that define its
-/// operands, transitively, and every op inside their regions. `None` past [`TREE_BUDGET`].
-fn tree_of(ir: &Ir, root: OpId) -> Option<Vec<OpId>> {
+/// operands, transitively, and every op inside their regions. `None` past [`TREE_BUDGET`] or when
+/// any op in the tree is not an [`admitted_form`] or is an unanswered KNN operator.
+fn tree_of(ir: &Ir, cx: &PhysCx<'_>, root: OpId) -> Option<SmallVec<[OpId; 16]>> {
 	let block = ir.op(root)?.parent;
-	let mut seen: FxHashSet<OpId> = FxHashSet::default();
-	let mut out = Vec::new();
-	let mut pending = vec![root];
+	let mut seen_set: Option<FxHashSet<OpId>> = None;
+	let mut out: SmallVec<[OpId; 16]> = SmallVec::new();
+	let mut pending: SmallVec<[OpId; 16]> = smallvec![root];
 	while let Some(op) = pending.pop() {
-		if !seen.insert(op) {
+		let fresh = match &mut seen_set {
+			Some(set) => set.insert(op),
+			None if out.contains(&op) => false,
+			None if out.len() < 16 => true,
+			None => {
+				let mut set: FxHashSet<OpId> = out.iter().copied().collect();
+				let inserted = set.insert(op);
+				seen_set = Some(set);
+				inserted
+			}
+		};
+		if !fresh {
 			continue;
 		}
 		if out.len() >= TREE_BUDGET {
 			return None;
 		}
 		let data = ir.op(op)?;
+		if !admitted_form(cx, &data.kind) || ir.knn_unanswered(op) {
+			return None;
+		}
 		out.push(op);
 		for operand in &data.operands {
 			if let Some(def) = def_op(ir, *operand)

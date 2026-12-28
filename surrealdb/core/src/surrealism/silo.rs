@@ -100,6 +100,7 @@ async fn fetch_package_capped(
 ) -> Result<Bytes> {
 	let mut response = client
 		.request(Method::GET, url.clone())
+		.with_context(|| format!("Failed to build request for silo module package from `{url}`"))?
 		.send()
 		.await
 		.with_context(|| format!("Failed to fetch silo module package from `{url}`"))?;

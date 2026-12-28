@@ -747,17 +747,24 @@ async fn an_api_security_mode_survives() -> Result<()> {
 	round_trip.assert_all().await
 }
 
-/// A database config survives the round trip, for both kinds the exporter emits.
+/// A database config survives the round trip, for both kinds the exporter emits,
+/// and `INFO FOR DB` renders every database config kind (`GRAPHQL`, `API`) as
+/// a complete `DEFINE CONFIG …` statement rather than a bare clause body, while
+/// `ALTER CONFIG DEFAULT` stays root-scoped.
 ///
-/// A config definition renders as its body alone — `GRAPHQL ...`, `API ...` —
-/// which is the form `INFO FOR DB` reports and is not a statement. The export
-/// carries the `DEFINE CONFIG` that recreates it instead. The blast radius is
-/// what makes this worth a fixture of its own: the config section precedes every
-/// table, and a body the parser rejects ends the whole stream, so a dump that
-/// loses its config head restores nothing at all rather than losing the config.
+/// The export carries `DEFINE CONFIG OVERWRITE …` for idempotent re-import
+/// without duplicating the `DEFINE CONFIG` prefix from `ConfigDefinition`'s
+/// `ToSql`. The blast radius is what makes this worth a fixture of its own: the
+/// config section precedes every table, and a body the parser rejects ends the
+/// whole stream, so a dump that mangles its config head restores nothing at all.
 #[tokio::test]
 async fn database_configs_survive() -> Result<()> {
-	for config in ["GRAPHQL TABLES AUTO FUNCTIONS AUTO", "API PERMISSIONS FULL"] {
+	for config in [
+		"GRAPHQL TABLES AUTO FUNCTIONS AUTO",
+		"API PERMISSIONS FULL",
+		"GRAPHQL TABLES EXCLUDE kept FUNCTIONS NONE",
+		"API MIDDLEWARE api::timeout(1s) PERMISSIONS FULL",
+	] {
 		let round_trip = RoundTrip::run(&format!(
 			"DEFINE TABLE kept SCHEMALESS;
 			 CREATE kept:1 SET a = 1;
@@ -767,16 +774,162 @@ async fn database_configs_survive() -> Result<()> {
 
 		assert!(
 			round_trip.export_a().contains(&format!("DEFINE CONFIG OVERWRITE {config};")),
-			"the config section does not emit a `DEFINE CONFIG` statement for `{config}`:\n{}",
+			"the config section does not emit `DEFINE CONFIG OVERWRITE {config};`:\n{}",
 			round_trip.export_a()
 		);
+		assert!(
+			!round_trip.export_a().contains("DEFINE CONFIG OVERWRITE DEFINE CONFIG"),
+			"the config section double-prefixed `DEFINE CONFIG`:\n{}",
+			round_trip.export_a()
+		);
+		assert_db_info_carries(&round_trip, &[&format!("DEFINE CONFIG {config}")]).await?;
 
 		// The table defined before the config has to arrive, which is what says the
 		// config line was executed rather than merely surviving the parser.
 		round_trip.assert_query_equal("SELECT VALUE id FROM kept").await?;
 		round_trip.assert_all().await?;
 	}
+
+	// Both database config kinds together in one dump, plus `ALTER CONFIG DEFAULT`
+	// which writes to root scope and must never leak into `(INFO FOR DB).configs`
+	// or database exports.
+	let round_trip = RoundTrip::run(
+		"DEFINE TABLE person SCHEMALESS;
+		 DEFINE TABLE audit_log SCHEMALESS;
+		 CREATE person:1 SET name = 'Ada';
+		 DEFINE CONFIG GRAPHQL TABLES EXCLUDE audit_log FUNCTIONS NONE;
+		 DEFINE CONFIG API MIDDLEWARE api::timeout(1s);
+		 ALTER CONFIG DEFAULT NAMESPACE my_ns DATABASE my_db;",
+	)
+	.await?;
+	assert!(
+		!round_trip.export_a().contains("DEFAULT"),
+		"database export leaked root-scoped `DEFAULT` config:\n{}",
+		round_trip.export_a()
+	);
+	assert_db_info_carries(
+		&round_trip,
+		&[
+			"DEFINE CONFIG GRAPHQL TABLES EXCLUDE audit_log FUNCTIONS NONE",
+			"DEFINE CONFIG API MIDDLEWARE api::timeout(1s) PERMISSIONS FULL",
+		],
+	)
+	.await?;
+	let source_root_defaults =
+		single(round_trip.source_query("RETURN (INFO FOR ROOT).defaults").await?, "root defaults")?;
+	assert_eq!(source_root_defaults.to_sql(), "{ database: 'my_db', namespace: 'my_ns' }");
+	let target_root_defaults = target_info(&round_trip, "RETURN (INFO FOR ROOT).defaults").await?;
+	assert_eq!(
+		target_root_defaults, "{  }",
+		"restoring a database dump must not overwrite the target instance's root defaults"
+	);
+	round_trip.assert_all().await?;
+
+	// Verify `(INFO FOR DB).configs` for GRAPHQL and API renders valid SurrealQL
+	// statements that parse and execute cleanly when replayed verbatim, and does
+	// not include root-scoped `Default`.
+	let source = RoundTrip::seeded(
+		"DEFINE TABLE audit_log SCHEMALESS;
+		 DEFINE CONFIG GRAPHQL TABLES EXCLUDE audit_log FUNCTIONS NONE;
+		 DEFINE CONFIG API MIDDLEWARE api::timeout(1s);
+		 ALTER CONFIG DEFAULT NAMESPACE my_ns DATABASE my_db;",
+	)
+	.await?;
+	let session = surrealdb_core::dbs::Session::owner().with_ns(super::NS).with_db(super::DB);
+	let configs_val =
+		super::single_value(&source, &session, "RETURN (INFO FOR DB).configs").await?;
+	let Value::Object(configs) = configs_val else {
+		bail!("expected `(INFO FOR DB).configs` to be an Object, got {configs_val:?}");
+	};
+	assert_eq!(
+		configs.get("GraphQL").and_then(|v| v.as_string()).map(String::as_str),
+		Some("DEFINE CONFIG GRAPHQL TABLES EXCLUDE audit_log FUNCTIONS NONE")
+	);
+	assert_eq!(
+		configs.get("API").and_then(|v| v.as_string()).map(String::as_str),
+		Some("DEFINE CONFIG API MIDDLEWARE api::timeout(1s) PERMISSIONS FULL")
+	);
+	assert_eq!(configs.get("Default"), None);
+
+	let replay_ds = super::fresh_datastore().await?;
+	replay_ds.execute("DEFINE TABLE audit_log SCHEMALESS;", &session, None).await?;
+	for (kind, stmt_val) in &configs {
+		let Some(stmt) = stmt_val.as_string() else {
+			bail!("expected string for config `{kind}`, got {stmt_val:?}");
+		};
+		let results = replay_ds.execute(stmt, &session, None).await?;
+		let errs = super::error_messages(&results);
+		assert!(
+			errs.is_empty(),
+			"replaying `(INFO FOR DB).configs.{kind}` (`{stmt}`) failed: {errs:?}"
+		);
+	}
+	let replayed_db_configs =
+		super::single_value(&replay_ds, &session, "RETURN (INFO FOR DB).configs").await?;
+	assert_eq!(
+		replayed_db_configs.to_sql(),
+		"{ API: 'DEFINE CONFIG API MIDDLEWARE api::timeout(1s) PERMISSIONS FULL', GraphQL: 'DEFINE CONFIG GRAPHQL TABLES EXCLUDE audit_log FUNCTIONS NONE' }"
+	);
+
 	Ok(())
+}
+
+/// Defense-in-depth: a legacy orphan `StoredConfigDefinition::Default`
+/// stored under `DbConfigPrefix` by an earlier release is filtered out of
+/// `all_db_configs`, `(INFO FOR DB).configs`, and database exports so restoring
+/// a database dump can never emit `DEFINE CONFIG OVERWRITE DEFAULT …` and
+/// clobber the target instance's global default config.
+#[tokio::test]
+async fn legacy_orphan_db_default_config_is_filtered_from_info_and_export() -> Result<()> {
+	use std::borrow::Cow;
+
+	use surrealdb_catalog::providers::DatabaseProvider;
+	use surrealdb_catalog::{DefaultConfig, StoredConfigDefinition};
+	use surrealdb_datastore::key::schema::DbConfigKey;
+	use surrealdb_kvs::TransactionType;
+
+	let source = RoundTrip::seeded(
+		"DEFINE TABLE person SCHEMALESS;
+		 CREATE person:1 SET name = 'Ada';",
+	)
+	.await?;
+	let txn = source.transaction(TransactionType::Write).await?;
+	let db = txn.expect_db_by_name(super::NS, super::DB).await?;
+	txn.set_key(
+		&DbConfigKey {
+			ns: db.namespace_id,
+			db: db.database_id,
+			ty: Cow::Borrowed("default"),
+		},
+		&StoredConfigDefinition::Default(DefaultConfig {
+			namespace: Some("hijacked_ns".to_owned()),
+			database: Some("hijacked_db".to_owned()),
+		}),
+	)
+	.await?;
+	assert!(
+		txn.all_db_configs(db.namespace_id, db.database_id, None).await?.is_empty(),
+		"`all_db_configs` must ignore legacy `Default` entries under `DbConfigPrefix`"
+	);
+	txn.commit().await?;
+
+	let session = surrealdb_core::dbs::Session::owner().with_ns(super::NS).with_db(super::DB);
+	let db_configs = super::single_value(&source, &session, "RETURN (INFO FOR DB).configs").await?;
+	assert_eq!(db_configs.to_sql(), "{  }");
+	let db_configs_struct =
+		super::single_value(&source, &session, "RETURN (INFO FOR DB STRUCTURE).configs").await?;
+	assert_eq!(db_configs_struct.to_sql(), "[]");
+
+	let (round_trip, results) = RoundTrip::replay_allowing_import_errors(source).await?;
+	assert!(super::error_messages(&results).is_empty());
+	assert!(
+		!round_trip.export_a().contains("DEFAULT") && !round_trip.export_a().contains("-- CONFIGS"),
+		"export must omit legacy orphan `Default` config and empty `CONFIGS` section:\n{}",
+		round_trip.export_a()
+	);
+	let target_root_defaults = target_info(&round_trip, "RETURN (INFO FOR ROOT).defaults").await?;
+	assert_eq!(target_root_defaults, "{  }");
+	round_trip.assert_all().await
 }
 
 /// A user's comment survives the round trip, and its contents stay inside the

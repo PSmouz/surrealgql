@@ -280,6 +280,7 @@ impl LogOp {
 				attrs.omit.hash(hasher);
 				attrs.computed.hash(hasher);
 				attrs.judged.hash(hasher);
+				attrs.key_positions.hash(hasher);
 			}
 			LogOp::Explain {
 				analyze,

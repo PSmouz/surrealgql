@@ -1,11 +1,11 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use surrealdb_types::{
-	Datetime, Number, Object, RecordId, RecordIdKey, SerdeWrapper, SurrealValue, Value,
+	Datetime, Number, Object, RecordId, RecordIdKey, SerdeWrapper, Set, SurrealValue, Value,
 };
 
 #[derive(Clone, Debug, SurrealValue, Serialize, Deserialize, PartialEq, Eq)]
@@ -604,4 +604,213 @@ fn fractional_decimals_deserialize_without_truncation() {
 		SerdeWrapper::from_value(precise_value)
 			.expect("a precise Decimal should deserialize as JSON");
 	assert_eq!(as_json, serde_json::json!("0.1234567890123456789012345678"));
+}
+
+#[test]
+fn value_set_deserializes_into_sequences_tuples_and_set() {
+	let string_set = Value::Set(Set::from(vec![
+		Value::String("beta".to_string()),
+		Value::String("alpha".to_string()),
+	]));
+	let parsed_btree =
+		BTreeSet::<String>::deserialize(string_set).expect("Value::Set -> BTreeSet<String>");
+	assert_eq!(parsed_btree, BTreeSet::from(["alpha".to_string(), "beta".to_string()]));
+
+	let int_set = Value::Set(Set::from(vec![
+		Value::Number(Number::Int(3)),
+		Value::Number(Number::Int(1)),
+		Value::Number(Number::Int(2)),
+	]));
+	let parsed_vec = Vec::<i64>::deserialize(int_set).expect("Value::Set -> Vec<i64>");
+	assert_eq!(parsed_vec, vec![1, 2, 3]);
+
+	let pair_set =
+		Value::Set(Set::from(vec![Value::Number(Number::Int(20)), Value::Number(Number::Int(10))]));
+	let parsed_tuple = <(i64, i64)>::deserialize(pair_set.clone()).expect("Value::Set -> tuple");
+	assert_eq!(parsed_tuple, (10, 20));
+
+	#[derive(Debug, Deserialize, PartialEq, Eq)]
+	struct PairTupleStruct(i64, i64);
+
+	let parsed_tuple_struct =
+		PairTupleStruct::deserialize(pair_set).expect("Value::Set -> tuple struct");
+	assert_eq!(parsed_tuple_struct, PairTupleStruct(10, 20));
+
+	// Trailing unconsumed elements in a set must report an invalid_length error.
+	let three_ints = Value::Set(Set::from(vec![
+		Value::Number(Number::Int(1)),
+		Value::Number(Number::Int(2)),
+		Value::Number(Number::Int(3)),
+	]));
+	assert!(<(i64, i64)>::deserialize(three_ints).is_err());
+
+	// `surrealdb_types::Set` derives `#[serde(transparent)]` over `BTreeSet<Value>`.
+	let empty_set = Set::deserialize(Value::Set(Set::new())).expect("empty Value::Set -> Set");
+	assert_eq!(empty_set, Set::new());
+
+	let mut string_val_obj = Object::new();
+	string_val_obj.insert("String", Value::String("hello".to_string()));
+	let encoded_value_set = Value::Set(Set::from(vec![
+		Value::String("None".to_string()),
+		Value::String("Null".to_string()),
+		Value::Object(string_val_obj),
+	]));
+	let decoded_set = Set::deserialize(encoded_value_set).expect("serde-encoded Value::Set -> Set");
+	assert_eq!(
+		decoded_set,
+		Set::from(vec![Value::None, Value::Null, Value::String("hello".to_string())])
+	);
+
+	// Non-sequence scalar targets still report `invalid type: set`.
+	let mismatch = String::deserialize(Value::Set(Set::new())).unwrap_err().to_string();
+	assert!(mismatch.contains("set"), "{mismatch}");
+}
+
+#[test]
+fn value_set_seq_access_reports_exact_size_hint() {
+	use std::fmt::{Formatter, Result as FmtResult};
+
+	use serde::Deserializer as _;
+	use serde::de::{SeqAccess, Visitor};
+
+	struct SizeHintCheckVisitor;
+
+	impl<'de> Visitor<'de> for SizeHintCheckVisitor {
+		type Value = Vec<Option<usize>>;
+
+		fn expecting(&self, f: &mut Formatter<'_>) -> FmtResult {
+			f.write_str("a sequence with exact size hints")
+		}
+
+		fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+		where
+			A: SeqAccess<'de>,
+		{
+			let mut hints = vec![seq.size_hint()];
+			while (seq.next_element::<i64>()?).is_some() {
+				hints.push(seq.size_hint());
+			}
+			Ok(hints)
+		}
+	}
+
+	let set_val =
+		Value::Set(Set::from(vec![Value::Number(Number::Int(1)), Value::Number(Number::Int(2))]));
+	let hints = set_val
+		.deserialize_seq(SizeHintCheckVisitor)
+		.expect("SeqAccess over Value::Set should succeed");
+	assert_eq!(hints, vec![Some(2), Some(1), Some(0)]);
+}
+
+#[test]
+fn value_set_deserializes_via_deserialize_any_struct_and_enum_tuple_variant() {
+	// `serde_json::Value` and untagged enums drive `deserialize_any`.
+	let nested_set = Value::Set(Set::from(vec![
+		Value::Set(Set::from(vec![Value::String("b".to_string()), Value::String("a".to_string())])),
+		Value::Set(Set::from(vec![Value::Number(Number::Int(1))])),
+	]));
+	let expected_json = nested_set.clone().into_json_value();
+	let via_serde =
+		serde_json::Value::deserialize(nested_set).expect("Value::Set -> serde_json::Value");
+	assert_eq!(via_serde, expected_json);
+
+	#[derive(Debug, Deserialize, PartialEq, Eq)]
+	#[serde(untagged)]
+	enum UntaggedInput {
+		Tags(BTreeSet<String>),
+		Named {
+			name: String,
+		},
+	}
+
+	let untagged = UntaggedInput::deserialize(Value::Set(Set::from(vec![
+		Value::String("rust".to_string()),
+		Value::String("surreal".to_string()),
+	])))
+	.expect("Value::Set -> untagged enum");
+	assert_eq!(
+		untagged,
+		UntaggedInput::Tags(BTreeSet::from(["rust".to_string(), "surreal".to_string()]))
+	);
+
+	// `deserialize_struct` accepts sequences just like `Value::Array`.
+	#[derive(Debug, Deserialize, PartialEq, Eq)]
+	struct Bounds {
+		low: i64,
+		high: i64,
+	}
+
+	let bounds_set =
+		Value::Set(Set::from(vec![Value::Number(Number::Int(100)), Value::Number(Number::Int(5))]));
+	let bounds = Bounds::deserialize(bounds_set).expect("Value::Set -> struct via sequence");
+	assert_eq!(
+		bounds,
+		Bounds {
+			low: 5,
+			high: 100,
+		}
+	);
+
+	// `VariantDeserializer::tuple_variant` accepts `Value::Set` (both non-empty and empty).
+	#[derive(Debug, Deserialize, PartialEq, Eq)]
+	enum TupleEnum {
+		Empty(),
+		Span(i64, i64),
+	}
+
+	let mut span_obj = Object::new();
+	span_obj.insert(
+		"Span",
+		Value::Set(Set::from(vec![Value::Number(Number::Int(9)), Value::Number(Number::Int(2))])),
+	);
+	let span = TupleEnum::deserialize(Value::Object(span_obj))
+		.expect("enum tuple_variant from Value::Set");
+	assert_eq!(span, TupleEnum::Span(2, 9));
+
+	let mut empty_obj = Object::new();
+	empty_obj.insert("Empty", Value::Set(Set::new()));
+	let empty = TupleEnum::deserialize(Value::Object(empty_obj))
+		.expect("empty enum tuple_variant from empty Value::Set");
+	assert_eq!(empty, TupleEnum::Empty());
+}
+
+#[test]
+fn value_set_deserializes_through_serde_wrapper_and_surreal_wrap() {
+	let tag_set = Value::Set(Set::from(vec![
+		Value::String("db".to_string()),
+		Value::String("graph".to_string()),
+	]));
+	let wrapped = SerdeWrapper::<BTreeSet<String>>::from_value(tag_set.clone())
+		.expect("SerdeWrapper<BTreeSet<String>> from Value::Set");
+	assert_eq!(wrapped.0, BTreeSet::from(["db".to_string(), "graph".to_string()]));
+
+	#[derive(Debug, SurrealValue, PartialEq, Eq)]
+	#[surreal(crate = "surrealdb_types")]
+	struct RecordWithWrappedSet {
+		#[surreal(wrap)]
+		tags: BTreeSet<String>,
+		#[surreal(wrap)]
+		scores: Vec<i64>,
+		#[surreal(wrap)]
+		raw: serde_json::Value,
+	}
+
+	let mut obj = Object::new();
+	obj.insert("tags", tag_set);
+	obj.insert(
+		"scores",
+		Value::Set(Set::from(vec![Value::Number(Number::Int(30)), Value::Number(Number::Int(10))])),
+	);
+	obj.insert("raw", Value::Set(Set::from(vec![Value::Bool(false), Value::Bool(true)])));
+
+	let record = RecordWithWrappedSet::from_value(Value::Object(obj))
+		.expect("#[derive(SurrealValue)] with #[surreal(wrap)] should read Value::Set");
+	assert_eq!(
+		record,
+		RecordWithWrappedSet {
+			tags: BTreeSet::from(["db".to_string(), "graph".to_string()]),
+			scores: vec![10, 30],
+			raw: serde_json::json!([false, true]),
+		}
+	);
 }

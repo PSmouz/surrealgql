@@ -68,19 +68,21 @@ use crate::exec::ir::core::op::OpData;
 use crate::exec::ir::core::rewriter::{InsertPoint, OpSpec, Rewriter};
 use crate::exec::ir::error::IrError;
 use crate::exec::ir::expr::ops::ExprOp;
-use crate::exec::ir::iface::catalog::{CatalogAnswer, PhysCx};
+use crate::exec::ir::iface::catalog::{CatalogAnswer, PhysCx, SourceKey};
 use crate::exec::ir::iface::choose::IndexRef;
 use crate::exec::ir::iface::ids::{BlockId, OpId, RegionId, ValueId};
 use crate::exec::ir::iface::region_kind::RegionKind;
 use crate::exec::ir::iface::types::TypeKnowledge;
 use crate::exec::ir::op_kind::OpKind;
 use crate::exec::vm::payload::{JoinBuild, JoinMatch};
+use crate::expr::logical::LogicalExpr;
 use crate::kvs::Direction;
 
-/// Where a join reads its right input through an index: what the edit installs.
+/// Where a join reads its right input through an index (or primary-key `id` lookup when `index`
+/// is `None`): what the edit installs.
 struct Site {
 	join: OpId,
-	/// The key pair the index serves.
+	/// The key pair the lookup serves.
 	pair: u16,
 	/// The right input of the join.
 	right: ValueId,
@@ -88,8 +90,9 @@ struct Site {
 	/// the ops of the join's block that stand for them.
 	scan: OpId,
 	chain: Vec<OpId>,
-	index: IndexRef,
-	/// The field the index covers: the field of the alias the pair's right key reads.
+	/// Secondary index to probe, or `None` for a direct primary-key (`id`) record fetch.
+	index: Option<IndexRef>,
+	/// The field the lookup covers: the field of the alias the pair's right key reads.
 	field: Strand,
 }
 
@@ -198,7 +201,11 @@ fn site_of(ir: &Ir, facts: &mut FactCache, cx: &PhysCx<'_>, join: OpId) -> Optio
 			continue;
 		};
 		let key_ty = yielded(ir, *probe_region).and_then(|value| ir.value(value)).map(|v| &v.ty);
-		let Some(index) = index_for(cx, &attributes.table, &field, key_ty) else {
+		let index = if field.as_str() == "id" && primary_key_lookup_allowed(cx, &attributes.table) {
+			None
+		} else if let Some(index) = index_for(cx, &attributes.table, &field, key_ty) {
+			Some(index)
+		} else {
 			continue;
 		};
 		return Some(Site {
@@ -212,6 +219,18 @@ fn site_of(ir: &Ir, facts: &mut FactCache, cx: &PhysCx<'_>, join: OpId) -> Optio
 		});
 	}
 	None
+}
+
+/// Whether `table` can serve a direct O(1) primary-key (`id`) record fetch for a join probe.
+fn primary_key_lookup_allowed(cx: &PhysCx<'_>, table: &TableName) -> bool {
+	let key: SourceKey = (table.clone(), None, ReadVersion::Current);
+	let CatalogAnswer::Found(answers) = cx.physical.table_answers(&key) else {
+		return false;
+	};
+	answers.defined
+		&& !answers.lightweight
+		&& answers.key.is_none()
+		&& !answers.restricted.prefixes().cond_touches(&LogicalExpr::Field(Strand::from("id")))
 }
 
 /// Whether every op in `chain` is repeatable and total, so evaluating the chain per lookup and

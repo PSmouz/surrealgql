@@ -11,6 +11,7 @@ use anyhow::Result;
 use surrealdb_datastore::index_shapes::{TableIndexShapes, ValueShape};
 
 use super::IndexCandidate;
+use super::analysis::IndexAnalyzer;
 use super::key_range::{DeliveredKeyOrder, KeyRangeAccess, plan_key_range};
 use crate::catalog::{
 	DefineDefault, FieldDefinition, Index, IndexDefinition, KeyStructure,
@@ -54,6 +55,11 @@ pub(crate) struct IndexRef {
 	/// id, whose entries order only by the whole second
 	/// ([`super::derived_columns`]); a column past the end is not.
 	coarse: ColumnFlags,
+	/// Per column, whether its declared kind admits only booleans and nullish
+	/// values (`bool`, `option<bool>`), so an equality on it partitions a
+	/// non-unique index into at most a handful of buckets; a column past the end
+	/// does not.
+	low_cardinality: ColumnFlags,
 	/// Whether the record ids that follow the columns in the entries of a
 	/// non-unique index order other than by value
 	/// ([`super::derived_columns::id_orders_coarsely`]).
@@ -68,6 +74,7 @@ impl IndexRef {
 			definition: Arc::new(indexes[idx].clone()),
 			scalar: ColumnFlags::default(),
 			coarse: ColumnFlags::default(),
+			low_cardinality: ColumnFlags::default(),
 			coarse_id: false,
 		}
 	}
@@ -86,6 +93,13 @@ impl IndexRef {
 		self
 	}
 
+	/// The same reference, knowing the columns `low_cardinality` marks as
+	/// declared boolean-only.
+	pub(crate) fn with_low_cardinality_columns(mut self, low_cardinality: ColumnFlags) -> Self {
+		self.low_cardinality = low_cardinality;
+		self
+	}
+
 	/// The same reference, knowing that the record ids its entries end with
 	/// order other than by value.
 	pub(crate) fn with_coarse_id(mut self) -> Self {
@@ -96,6 +110,12 @@ impl IndexRef {
 	/// Per column, whether it is known to hold no array; empty when no column is.
 	pub(crate) fn scalar_columns(&self) -> &[bool] {
 		&self.scalar
+	}
+
+	/// Whether column `col` is declared to hold only booleans and nullish
+	/// values (`bool`, `option<bool>`).
+	pub(crate) fn is_low_cardinality(&self, col: usize) -> bool {
+		self.low_cardinality.get(col).copied().unwrap_or(false)
 	}
 
 	/// Whether the entries that agree on every column list their records in
@@ -114,16 +134,16 @@ impl IndexRef {
 	}
 
 	/// Whether column `col` may hold an array, which the index writer stores
-	/// as one entry per element: a column spelled with no `*` or flatten that
-	/// is not known to hold no array.
+	/// as one entry per element: a column spelled with no `*` and no trailing
+	/// flatten that is not known to hold no array.
 	fn may_hold_array(&self, col: usize) -> bool {
 		self.definition.cols.get(col).is_some_and(|c| is_plain_column(c) && !self.is_scalar(col))
 	}
 
 	/// Whether column `col` of this index is known to hold every record under
 	/// exactly one entry, at the place the record's whole value there sorts: a
-	/// column spelled with no `*` or flatten that the index has recorded
-	/// storing no array in ([`with_array_columns_as_elements`]). The index
+	/// column spelled with no `*` and no trailing flatten that the index has
+	/// recorded storing no array in ([`with_array_columns_as_elements`]). The index
 	/// writer stores an array once per element, and an empty one under `NULL`,
 	/// so a column that may hold one lists a record under keys its own value
 	/// does not compare equal to.
@@ -235,10 +255,11 @@ pub enum AccessPath {
 	/// Chosen for an AND-composed WHERE clause with at least two index-backed
 	/// members (or one plus a subtractable `NOT`), or a top-level OR whose
 	/// every branch is bitmap-capable when every participating
-	/// index carries doc-IDs, no index covers the ORDER BY, and no
-	/// early-termination (LIMIT without ORDER BY) or VERSION constraints
-	/// apply. Lowered to the VM's bitmap scan, which evaluates the plan
-	/// as a [`BitmapPlan`]; the whole WHERE clause stays as the residual filter.
+	/// index carries doc-IDs, no index covers the ORDER BY, no unique
+	/// single-row lookup already answers a LIMIT-without-ORDER-BY query,
+	/// and no VERSION constraints apply. Lowered to the VM's bitmap scan,
+	/// which evaluates the plan as a [`BitmapPlan`]; the residual filter
+	/// keeps every conjunct not answered directly by the bitmap.
 	///
 	/// `fallback` carries the [`AccessPath::Union`] the OR fusion
 	/// replaced. An OR may not drop an overflowing branch (the residual
@@ -528,16 +549,21 @@ where
 	Some(first_filter.as_ref())
 }
 
-/// Returns whether an `IndexScan` over `access` can construct rows directly from the index's
-/// `RecordId`s without reading the record KVS (`id_only: yes` in `EXPLAIN`).
+/// Returns whether an `IndexScan` can construct rows directly from the index's `RecordId`s without
+/// reading the record KVS (`id_only: yes` in `EXPLAIN`).
+///
+/// The rows a pipeline reads nothing of but `id` (`decode`) are the entries' record ids, once
+/// each. Every conjunct the pipeline still judges reads a field of the row, so a scan whose access
+/// lists records its comparison rejects (a filter is kept for those) decodes that field and reads
+/// the record. An entry is removed in the transaction that removes its record, so an index lists no
+/// record that is gone, as a count of the index's entries relies on. An index entry carries no
+/// version stamp, so a read at a `VERSION` reads the record.
 pub(crate) fn index_scan_is_id_only(
 	repeats: bool,
-	access: &BTreeAccess,
 	versioned: bool,
 	decode: Option<&crate::exec::operators::scan::common::DecodeFields>,
 ) -> bool {
 	!repeats
-		&& access.point_filter().is_some()
 		&& !versioned
 		&& decode.is_some_and(crate::exec::operators::scan::common::DecodeFields::is_id_only)
 }
@@ -637,19 +663,322 @@ pub enum BitmapPlan {
 	},
 }
 
+impl BitmapPlan {
+	/// Whether the plan's non-droppable anchor is backed by posting bitmaps
+	/// that are already materialized in storage (full-text indexes), rather
+	/// than by draining B-tree or graph key ranges.
+	///
+	/// When true, the single-index or union fallback (`FullTextScan`) must
+	/// materialize the same posting bitmap(s) before emitting its first row,
+	/// so `LIMIT` without `ORDER BY` gains no index-level early termination by
+	/// abandoning bitmap fusion — while keeping fusion narrows the candidate
+	/// doc-IDs via budgeted sibling bitmaps before fetching records, and
+	/// record resolution still stops as soon as `LIMIT` is satisfied.
+	pub(crate) fn anchor_is_materialized(&self) -> bool {
+		match self {
+			Self::FullText {
+				..
+			} => true,
+			Self::BTree {
+				..
+			}
+			| Self::Graph {
+				..
+			} => false,
+			Self::And(children) => children.first().is_some_and(Self::anchor_is_materialized),
+			Self::Or(children) => {
+				!children.is_empty() && children.iter().all(Self::anchor_is_materialized)
+			}
+			Self::AndNot {
+				base,
+				..
+			} => base.anchor_is_materialized(),
+		}
+	}
+
+	/// Whether a paged (`LIMIT` without `ORDER BY`) bitmap scan may switch to
+	/// streaming a positive B-tree branch when every branch exceeds the paged
+	/// branch budget.
+	///
+	/// Sound iff no top-level `FullText` conjunct could have been stripped from
+	/// the residual `Filter` by `AnsweredByBitmap` and the positive base holds
+	/// at least one streamable B-tree leaf or B-tree-only `Or` union.
+	pub(crate) fn can_stream_on_paged_overflow(&self) -> bool {
+		match self {
+			Self::BTree {
+				..
+			} => true,
+			Self::FullText {
+				..
+			}
+			| Self::Graph {
+				..
+			} => false,
+			Self::Or(children) => {
+				!children.is_empty() && children.iter().all(|c| matches!(c, Self::BTree { .. }))
+			}
+			Self::And(children) => {
+				!children.is_empty()
+					&& !children.iter().any(|c| matches!(c, Self::FullText { .. }))
+					&& children.iter().any(|c| match c {
+						Self::BTree {
+							..
+						} => true,
+						Self::Or(or_children) => {
+							!or_children.is_empty()
+								&& or_children.iter().all(|b| matches!(b, Self::BTree { .. }))
+						}
+						Self::FullText {
+							..
+						}
+						| Self::Graph {
+							..
+						}
+						| Self::And(_)
+						| Self::AndNot {
+							..
+						} => false,
+					})
+			}
+			Self::AndNot {
+				base,
+				..
+			} => base.can_stream_on_paged_overflow(),
+		}
+	}
+}
+
 /// One bound, or one key component, of a b-tree access.
 ///
-/// A literal is the value the condition names. The statement clock is read
-/// when the scan opens, never when the statement is planned, so a plan holds
-/// no instant: `at > time::now() - 1d` stays an index range and a program
-/// that outlives its statement keeps reading the clock of the statement that
-/// runs it.
+/// A literal is the value the condition names. The statement clock and query
+/// parameters are read when the scan opens, never when the statement is
+/// planned, so a plan holds neither an instant nor a specific parameter value:
+/// `at > time::now() - 1d` and `website_id = $1 AND created_at >= $2` stay
+/// index scans and a cached program serves every execution.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundOperand {
 	/// The value the condition names.
 	Literal(Value),
 	/// The instant of the running top-level statement, moved by an offset.
 	StatementClock(ClockBound),
+	/// A query parameter resolved from the execution context when the scan opens.
+	Param(ParamBound),
+}
+
+/// Optional scalar coercion applied to a parameter bound before encoding an index key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamCast {
+	Uuid,
+	Datetime,
+	Int,
+	Float,
+	Decimal,
+	String,
+	Bool,
+}
+
+impl ParamCast {
+	/// Map a SurrealQL `Kind` to a supported `ParamCast`, if any.
+	pub(crate) fn of_kind(kind: &crate::expr::Kind) -> Option<Self> {
+		use crate::expr::Kind;
+		match kind {
+			Kind::Uuid => Some(Self::Uuid),
+			Kind::Datetime => Some(Self::Datetime),
+			Kind::Int | Kind::I8 | Kind::I16 | Kind::I32 => Some(Self::Int),
+			Kind::Float | Kind::F16 | Kind::F32 => Some(Self::Float),
+			Kind::Decimal | Kind::BigDecimal => Some(Self::Decimal),
+			Kind::String => Some(Self::String),
+			Kind::Bool => Some(Self::Bool),
+			Kind::Any
+			| Kind::None
+			| Kind::Null
+			| Kind::Bytes
+			| Kind::Duration
+			| Kind::Date
+			| Kind::Time
+			| Kind::Timestamp
+			| Kind::Interval
+			| Kind::Number
+			| Kind::U8
+			| Kind::U16
+			| Kind::U32
+			| Kind::U64
+			| Kind::Object
+			| Kind::Regex
+			| Kind::Table(_)
+			| Kind::Record(_)
+			| Kind::Geometry(_)
+			| Kind::Either(_)
+			| Kind::Set(..)
+			| Kind::Array(..)
+			| Kind::Function(..)
+			| Kind::Range
+			| Kind::Literal(_)
+			| Kind::File(_)
+			| Kind::Enum(_)
+			| Kind::Named(_) => None,
+		}
+	}
+
+	/// Canonical SurrealQL type keyword for printing and parsing IR text.
+	pub(crate) fn as_str(self) -> &'static str {
+		match self {
+			Self::Uuid => "uuid",
+			Self::Datetime => "datetime",
+			Self::Int => "int",
+			Self::Float => "float",
+			Self::Decimal => "decimal",
+			Self::String => "string",
+			Self::Bool => "bool",
+		}
+	}
+
+	/// Parse a canonical keyword produced by [`Self::as_str`].
+	pub(crate) fn parse(s: &str) -> Option<Self> {
+		match s {
+			"uuid" => Some(Self::Uuid),
+			"datetime" => Some(Self::Datetime),
+			"int" => Some(Self::Int),
+			"float" => Some(Self::Float),
+			"decimal" => Some(Self::Decimal),
+			"string" => Some(Self::String),
+			"bool" => Some(Self::Bool),
+			_ => None,
+		}
+	}
+
+	/// Apply the cast to `value`, returning `None` if `value` cannot be converted cleanly
+	/// (causing the scan to fall back to a table scan so exact runtime semantics apply).
+	pub(crate) fn apply(self, value: Value) -> Option<Value> {
+		match self {
+			Self::Uuid => {
+				if let Value::Uuid(u) = value {
+					Some(Value::Uuid(u))
+				} else if let Value::String(s) = value {
+					s.parse::<crate::val::Uuid>().ok().map(Value::Uuid)
+				} else {
+					None
+				}
+			}
+			Self::Datetime => {
+				if let Value::Datetime(d) = value {
+					Some(Value::Datetime(d))
+				} else if let Value::String(s) = value {
+					s.parse::<Datetime>().ok().map(Value::Datetime)
+				} else {
+					None
+				}
+			}
+			Self::Int => {
+				if let Value::Number(Number::Int(i)) = value {
+					Some(Value::Number(Number::Int(i)))
+				} else if let Value::String(s) = value {
+					s.parse::<i64>().ok().map(|i| Value::Number(Number::Int(i)))
+				} else {
+					None
+				}
+			}
+			Self::Float => {
+				if let Value::Number(Number::Float(f)) = value {
+					(!f.is_nan()).then_some(Value::Number(Number::Float(f)))
+				} else if let Value::Number(Number::Int(i)) = value {
+					Some(Value::Number(Number::Float(i as f64)))
+				} else if let Value::String(s) = value {
+					s.parse::<f64>()
+						.ok()
+						.filter(|f| !f.is_nan())
+						.map(|f| Value::Number(Number::Float(f)))
+				} else {
+					None
+				}
+			}
+			Self::Decimal => {
+				if let Value::Number(Number::Decimal(d)) = value {
+					Some(Value::Number(Number::Decimal(d)))
+				} else if let Value::Number(Number::Int(i)) = value {
+					Some(Value::Number(Number::Decimal(rust_decimal::Decimal::from(i))))
+				} else if let Value::String(s) = value {
+					s.parse::<rust_decimal::Decimal>()
+						.ok()
+						.map(|d| Value::Number(Number::Decimal(d)))
+				} else {
+					None
+				}
+			}
+			Self::String => {
+				if let Value::String(s) = value {
+					Some(Value::String(s))
+				} else {
+					None
+				}
+			}
+			Self::Bool => {
+				if let Value::Bool(b) = value {
+					Some(Value::Bool(b))
+				} else {
+					None
+				}
+			}
+		}
+	}
+}
+
+/// Collation sort-key mode applied to a bound parameter via `string::collation_key(val, mode)`.
+///
+/// Each `*Pad` variant is the PAD SPACE form of its base mode, which ignores trailing spaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CollationKeyMode {
+	Binary,
+	BinaryPad,
+	AiCi,
+	AiCiPad,
+	AsCi,
+	AsCiPad,
+	AsCs,
+	AsCsPad,
+}
+
+impl CollationKeyMode {
+	pub fn parse(mode: &str) -> Option<Self> {
+		match mode {
+			"binary" => Some(Self::Binary),
+			"binary_pad" => Some(Self::BinaryPad),
+			"ai_ci" => Some(Self::AiCi),
+			"ai_ci_pad" => Some(Self::AiCiPad),
+			"as_ci" => Some(Self::AsCi),
+			"as_ci_pad" => Some(Self::AsCiPad),
+			"as_cs" => Some(Self::AsCs),
+			"as_cs_pad" => Some(Self::AsCsPad),
+			_ => None,
+		}
+	}
+
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Binary => "binary",
+			Self::BinaryPad => "binary_pad",
+			Self::AiCi => "ai_ci",
+			Self::AiCiPad => "ai_ci_pad",
+			Self::AsCi => "as_ci",
+			Self::AsCiPad => "as_ci_pad",
+			Self::AsCs => "as_cs",
+			Self::AsCsPad => "as_cs_pad",
+		}
+	}
+}
+
+/// A query parameter used as a B-tree bound operand, optionally wrapped in a scalar cast and/or
+/// `type::record(table, ...)` constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamBound {
+	pub name: surrealdb_strand::Strand,
+	pub cast: Option<ParamCast>,
+	/// When true, `cast` is applied only when the runtime parameter is a string and
+	/// `$sql_untyped_params` is truthy (matching SQL's untyped-parameter coercion wrapper).
+	pub untyped_only: bool,
+	pub record_table: Option<surrealdb_strand::TableName>,
+	/// Optional collation sort-key mode applied via `string::collation_key(val, mode)`.
+	pub collation: Option<CollationKeyMode>,
 }
 
 /// The statement clock as a bound: the instant of the running statement, moved
@@ -674,21 +1003,23 @@ impl From<Value> for BoundOperand {
 }
 
 impl BoundOperand {
-	/// The literal value, `None` for the clock.
+	/// The literal value, `None` for the clock or a parameter.
 	pub(crate) fn as_literal(&self) -> Option<&Value> {
 		match self {
 			BoundOperand::Literal(value) => Some(value),
-			BoundOperand::StatementClock(_) => None,
+			BoundOperand::StatementClock(_) | BoundOperand::Param(_) => None,
 		}
 	}
 
 	/// Whether this operand can resolve to a value that `ix` exempts from
 	/// uniqueness ([`IndexDefinition::exempts_from_uniqueness`]). The statement
-	/// clock always resolves to a [`Datetime`], which is never exempt.
+	/// clock always resolves to a [`Datetime`], which is never exempt; a query
+	/// parameter may hold `NULL` or `NONE` at runtime and is treated as exempt.
 	pub(crate) fn is_exempt_from_uniqueness(&self, ix: &IndexDefinition) -> bool {
 		match self {
 			BoundOperand::Literal(value) => ix.exempts_from_uniqueness(value),
 			BoundOperand::StatementClock(_) => false,
+			BoundOperand::Param(_) => true,
 		}
 	}
 
@@ -697,14 +1028,36 @@ impl BoundOperand {
 		matches!(self, BoundOperand::StatementClock(_))
 	}
 
+	/// Whether this operand reads a runtime query parameter.
+	pub(crate) fn is_param(&self) -> bool {
+		matches!(self, BoundOperand::Param(_))
+	}
+
 	/// A value that sorts where this operand does, which is all a plan-time
 	/// check of a bound's place in the value order needs: the literal itself,
-	/// or any datetime for the clock, since every datetime sorts in the
-	/// datetime band whatever its instant.
+	/// any datetime for the clock, or a conservative witness for a parameter.
 	pub(crate) fn witness(&self) -> Cow<'_, Value> {
 		match self {
 			BoundOperand::Literal(value) => Cow::Borrowed(value),
 			BoundOperand::StatementClock(_) => Cow::Owned(Value::Datetime(Datetime::MIN_UTC)),
+			BoundOperand::Param(pb) => {
+				if pb.collation.is_some() {
+					return Cow::Owned(Value::String(String::new().into()));
+				}
+				match pb.cast {
+					Some(ParamCast::Datetime) | None => {
+						Cow::Owned(Value::Datetime(Datetime::MIN_UTC))
+					}
+					Some(ParamCast::Uuid) => Cow::Owned(Value::Uuid(crate::val::Uuid::default())),
+					Some(ParamCast::Int) => Cow::Owned(Value::Number(Number::Int(0))),
+					Some(ParamCast::Float) => Cow::Owned(Value::Number(Number::Float(0.0))),
+					Some(ParamCast::Decimal) => {
+						Cow::Owned(Value::Number(Number::Decimal(rust_decimal::Decimal::ZERO)))
+					}
+					Some(ParamCast::String) => Cow::Owned(Value::String(String::new().into())),
+					Some(ParamCast::Bool) => Cow::Owned(Value::Bool(false)),
+				}
+			}
 		}
 	}
 
@@ -724,11 +1077,110 @@ impl BoundOperand {
 					Some((ClockSign::Minus, by)) => now.try_sub(Value::Duration(*by)),
 				}
 			}
+			BoundOperand::Param(pb) => Err(anyhow::anyhow!(
+				"parameter index bound `${}` requires an execution context",
+				pb.name
+			)),
+		}
+	}
+
+	/// Resolve this operand for an index scan over `ix` using `clock` and `ctx`,
+	/// returning `Ok(None)` when a runtime parameter holds a value that cannot be
+	/// safely keyed by `ix` (signalling a fallback to a table scan).
+	pub(crate) fn resolve_for_scan(
+		&self,
+		ix: &IndexDefinition,
+		is_range: bool,
+		clock: &Datetime,
+		ctx: &crate::ctx::FrozenContext,
+	) -> Result<Option<Value>> {
+		match self {
+			BoundOperand::Literal(_) | BoundOperand::StatementClock(_) => {
+				self.resolve(clock).map(Some)
+			}
+			BoundOperand::Param(pb) => {
+				let raw = ctx.value(pb.name.as_str()).cloned().unwrap_or(Value::None);
+				if raw.is_nullish() {
+					// On a range bound or a unique index that omits NULL/NONE, fall back to a
+					// table scan so exact SQL/SurrealQL NULL semantics are preserved.
+					if is_range
+						|| pb.cast.is_some()
+						|| pb.record_table.is_some()
+						|| pb.collation.is_some()
+					{
+						return Ok(None);
+					}
+					if ix.exempts_from_uniqueness(&raw) {
+						return Ok(None);
+					}
+					return Ok(Some(raw));
+				}
+				let mut val = match pb.cast {
+					Some(cast)
+						if !pb.untyped_only
+							|| (matches!(raw, Value::String(_))
+								&& ctx
+									.value("sql_untyped_params")
+									.is_some_and(Value::is_truthy)) =>
+					{
+						match cast.apply(raw) {
+							Some(converted) => converted,
+							None => return Ok(None),
+						}
+					}
+					Some(_) | None => raw,
+				};
+				if let Some(mode) = pb.collation {
+					val = match crate::fnc::string::collation_key((val, mode.as_str().to_owned())) {
+						Ok(key) => key,
+						Err(_) => return Ok(None),
+					};
+				}
+				if let Some(table) = &pb.record_table {
+					val = if let Value::RecordId(rid) = val {
+						if rid.table == *table {
+							Value::RecordId(rid)
+						} else {
+							return Ok(None);
+						}
+					} else {
+						let key = if let Value::Number(Number::Int(i)) = val {
+							crate::val::RecordIdKey::Number(i)
+						} else if let Value::Number(Number::I32(i)) = val {
+							crate::val::RecordIdKey::Number(i64::from(i))
+						} else if let Value::Number(Number::I16(i)) = val {
+							crate::val::RecordIdKey::Number(i64::from(i))
+						} else if let Value::Number(Number::I8(i)) = val {
+							crate::val::RecordIdKey::Number(i64::from(i))
+						} else if let Value::Number(Number::U32(i)) = val {
+							crate::val::RecordIdKey::Number(i64::from(i))
+						} else if let Value::Number(Number::U16(i)) = val {
+							crate::val::RecordIdKey::Number(i64::from(i))
+						} else if let Value::Number(Number::U8(i)) = val {
+							crate::val::RecordIdKey::Number(i64::from(i))
+						} else if let Value::String(s) = val {
+							if s.is_empty() {
+								return Ok(None);
+							}
+							crate::val::RecordIdKey::String(s)
+						} else if let Value::Uuid(u) = val {
+							crate::val::RecordIdKey::Uuid(u)
+						} else {
+							return Ok(None);
+						};
+						Value::RecordId(crate::val::RecordId::new(table.clone(), key))
+					};
+				}
+				if !param_value_is_keyable(&val, ix) {
+					return Ok(None);
+				}
+				Ok(Some(val))
+			}
 		}
 	}
 
 	/// How EXPLAIN renders the operand: a literal as its value, the clock as
-	/// the call that reads it.
+	/// the call that reads it, or a parameter as its variable spelling.
 	pub(crate) fn describe(&self) -> String {
 		use surrealdb_types::ToSql;
 		match self {
@@ -745,8 +1197,55 @@ impl BoundOperand {
 				};
 				format!("time::now() {sign} {by}")
 			}
+			BoundOperand::Param(pb) => {
+				let inner = match (pb.cast, pb.untyped_only) {
+					(Some(cast), true) => format!("<?{}>${}", cast.as_str(), pb.name),
+					(Some(cast), false) => format!("<{}>${}", cast.as_str(), pb.name),
+					(None, _) => format!("${}", pb.name),
+				};
+				let base = match &pb.record_table {
+					Some(table) => format!("type::record('{}', {inner})", table.as_str()),
+					None => inner,
+				};
+				match pb.collation {
+					Some(mode) => format!("string::collation_key({base}, '{}')", mode.as_str()),
+					None => base,
+				}
+			}
 		}
 	}
+}
+
+/// Whether `val`, resolved from a runtime parameter, is encoded by B-tree index `ix` under the
+/// exact value order that comparison expects.
+fn param_value_is_keyable(val: &Value, ix: &IndexDefinition) -> bool {
+	if ix.exempts_from_uniqueness(val) {
+		return false;
+	}
+	let normalised = spells_normalised_decimal_keys(ix.format_version);
+	matches!(
+		val,
+		Value::None
+			| Value::Null
+			| Value::Bool(_)
+			| Value::String(_)
+			| Value::Duration(_)
+			| Value::Datetime(_)
+			| Value::Date(_)
+			| Value::Time(_)
+			| Value::Timestamp(_)
+			| Value::Interval(_)
+			| Value::Uuid(_)
+	) || matches!(val, Value::Number(n) if number_keyed_as_compared(n, normalised))
+		|| matches!(
+			val,
+			Value::RecordId(rid) if matches!(
+				rid.key,
+				crate::val::RecordIdKey::Number(_)
+					| crate::val::RecordIdKey::String(_)
+					| crate::val::RecordIdKey::Uuid(_)
+			)
+		)
 }
 
 /// The bounds of a b-tree range scan, each a [`BoundOperand`].
@@ -829,13 +1328,37 @@ impl OperandRange {
 		if let (Some(a), Some(b)) = (self.as_literal(), other.as_literal()) {
 			return Some(a.intersect(b).into());
 		}
-		let side = |a: &Bound<BoundOperand>, b: &Bound<BoundOperand>| match (a, b) {
-			(Bound::Unbounded, other) | (other, Bound::Unbounded) => Some(other.clone()),
-			_ => None,
+		let is_excl_none = |b: &Bound<BoundOperand>| {
+			matches!(b, Bound::Excluded(BoundOperand::Literal(Value::None)))
+		};
+		let start = match (&self.start, &other.start) {
+			(Bound::Unbounded, b) | (b, Bound::Unbounded) => b.clone(),
+			// `NONE` is the absolute minimum key in SurrealDB; any non-`NONE` lower bound (a
+			// literal other than `NONE`, the statement clock, or a runtime parameter which falls
+			// back if nullish) is strictly tighter than `> NONE`.
+			(a, b) if is_excl_none(a) => {
+				if matches!(b, Bound::Included(BoundOperand::Literal(Value::None))) {
+					a.clone()
+				} else {
+					b.clone()
+				}
+			}
+			(a, b) if is_excl_none(b) => {
+				if matches!(a, Bound::Included(BoundOperand::Literal(Value::None))) {
+					b.clone()
+				} else {
+					a.clone()
+				}
+			}
+			_ => return None,
+		};
+		let end = match (&self.end, &other.end) {
+			(Bound::Unbounded, b) | (b, Bound::Unbounded) => b.clone(),
+			_ => return None,
 		};
 		Some(OperandRange {
-			start: side(&self.start, &other.start)?,
-			end: side(&self.end, &other.end)?,
+			start,
+			end,
 			point_filter: None,
 		})
 	}
@@ -922,8 +1445,66 @@ pub enum BTreeAccess {
 pub(crate) fn prefixes_are_disjoint(a: &[BoundOperand], b: &[BoundOperand]) -> bool {
 	a.iter().zip(b).any(|(x, y)| match (x.as_literal(), y.as_literal()) {
 		(Some(x), Some(y)) => x != y,
-		_ => false,
+		(None, _) | (_, None) => false,
 	})
+}
+
+/// Whether every pair of prefixes in `prefixes` satisfies [`prefixes_are_disjoint`].
+///
+/// Uses an `O(N)` hash-set fast path when all prefixes have equal non-zero width
+/// and hold hash-consistent literals ([`Value::hash_agrees_with_eq`]), so large
+/// `IN` expansions (up to [`super::analysis::IndexAnalyzer::MAX_HINTED_IN_EXPANSION_SIZE`])
+/// avoid quadratic pairwise checks.
+pub(crate) fn all_prefixes_disjoint(prefixes: &[&[BoundOperand]]) -> bool {
+	let Some(first) = prefixes.first() else {
+		return true;
+	};
+	if prefixes.len() < 2 {
+		return true;
+	}
+	let width = first.len();
+	if width == 1
+		&& prefixes.iter().all(|p| {
+			p.len() == 1
+				&& matches!(
+					p.first().and_then(BoundOperand::as_literal),
+					Some(v) if v.hash_agrees_with_eq()
+				)
+		}) {
+		let mut seen: std::collections::HashSet<&Value> =
+			std::collections::HashSet::with_capacity(prefixes.len());
+		for p in prefixes {
+			let Some(v) = p.first().and_then(BoundOperand::as_literal) else {
+				return false;
+			};
+			if !seen.insert(v) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if width > 1
+		&& prefixes.iter().all(|p| {
+			p.len() == width
+				&& p.iter().all(|op| matches!(op.as_literal(), Some(v) if v.hash_agrees_with_eq()))
+		}) {
+		let mut seen: std::collections::HashSet<Vec<&Value>> =
+			std::collections::HashSet::with_capacity(prefixes.len());
+		for p in prefixes {
+			let Some(tuple) = p.iter().map(BoundOperand::as_literal).collect::<Option<Vec<_>>>()
+			else {
+				return false;
+			};
+			if !seen.insert(tuple) {
+				return false;
+			}
+		}
+		return true;
+	}
+	prefixes
+		.iter()
+		.enumerate()
+		.all(|(at, a)| prefixes[at + 1..].iter().all(|b| prefixes_are_disjoint(a, b)))
 }
 
 /// A b-tree access with every operand resolved to a value: what the key
@@ -939,7 +1520,158 @@ pub(crate) enum KeyAccess {
 	},
 }
 
+/// Result of resolving a [`BTreeAccess`] for a runtime scan.
+pub(crate) enum ScanResolution {
+	/// Concrete B-tree key access ready for [`IndexKeyspace`].
+	Access(Box<KeyAccess>),
+	/// Provably empty key range at runtime (for example an inverted `lo > up` parameter range).
+	Empty,
+	/// A runtime parameter held a value that cannot be safely keyed by the index; fall back to
+	/// scanning the table and letting the residual filter decide.
+	FallbackToTableScan,
+	/// Access shape is not a B-tree scan (`FullText` / `Knn`).
+	NonBTree,
+}
+
 impl BTreeAccess {
+	/// Whether any operand in this access reads a runtime query parameter.
+	pub(crate) fn has_param(&self) -> bool {
+		match self {
+			BTreeAccess::Equality(op) => op.is_param(),
+			BTreeAccess::Range {
+				range,
+			} => range.operands().any(BoundOperand::is_param),
+			BTreeAccess::Compound {
+				prefix,
+				range,
+				upper,
+			} => {
+				prefix.iter().any(BoundOperand::is_param)
+					|| range.as_ref().is_some_and(|(_, op)| op.is_param())
+					|| upper.as_ref().is_some_and(|(_, op)| op.is_param())
+			}
+			BTreeAccess::FullText {
+				..
+			}
+			| BTreeAccess::Knn {
+				..
+			} => false,
+		}
+	}
+
+	/// Resolve this access for a B-tree scan over `ix` using `clock` and `ctx`, handling runtime
+	/// parameter bounds with empty-range detection and safe table-scan fallback.
+	pub(crate) fn resolve_safe_for_scan(
+		&self,
+		ix: &IndexDefinition,
+		clock: Option<&Datetime>,
+		ctx: &crate::ctx::FrozenContext,
+	) -> Result<ScanResolution> {
+		if !self.has_param() {
+			return Ok(match self.resolve(clock)? {
+				Some(access) => ScanResolution::Access(Box::new(access)),
+				None => ScanResolution::NonBTree,
+			});
+		}
+		let now;
+		let clock = match clock {
+			Some(clock) => clock,
+			None => {
+				now = Datetime::now();
+				&now
+			}
+		};
+		match self {
+			BTreeAccess::Equality(operand) => {
+				match operand.resolve_for_scan(ix, false, clock, ctx)? {
+					Some(val) => Ok(ScanResolution::Access(Box::new(KeyAccess::Equality(val)))),
+					None => Ok(ScanResolution::FallbackToTableScan),
+				}
+			}
+			BTreeAccess::Range {
+				range,
+			} => {
+				let start = match &range.start {
+					Bound::Included(op) => match op.resolve_for_scan(ix, true, clock, ctx)? {
+						Some(v) => Bound::Included(v),
+						None => return Ok(ScanResolution::FallbackToTableScan),
+					},
+					Bound::Excluded(op) => match op.resolve_for_scan(ix, true, clock, ctx)? {
+						Some(v) => Bound::Excluded(v),
+						None => return Ok(ScanResolution::FallbackToTableScan),
+					},
+					Bound::Unbounded => Bound::Unbounded,
+				};
+				let end = match &range.end {
+					Bound::Included(op) => match op.resolve_for_scan(ix, true, clock, ctx)? {
+						Some(v) => Bound::Included(v),
+						None => return Ok(ScanResolution::FallbackToTableScan),
+					},
+					Bound::Excluded(op) => match op.resolve_for_scan(ix, true, clock, ctx)? {
+						Some(v) => Bound::Excluded(v),
+						None => return Ok(ScanResolution::FallbackToTableScan),
+					},
+					Bound::Unbounded => Bound::Unbounded,
+				};
+				let resolved = Range {
+					start,
+					end,
+				};
+				if resolved.is_empty() {
+					return Ok(ScanResolution::Empty);
+				}
+				Ok(ScanResolution::Access(Box::new(KeyAccess::Range(resolved))))
+			}
+			BTreeAccess::Compound {
+				prefix,
+				range,
+				upper,
+			} => {
+				let mut resolved_prefix = Vec::with_capacity(prefix.len());
+				for operand in prefix {
+					match operand.resolve_for_scan(ix, false, clock, ctx)? {
+						Some(v) => resolved_prefix.push(v),
+						None => return Ok(ScanResolution::FallbackToTableScan),
+					}
+				}
+				let resolved_range = match range {
+					Some((op, operand)) => match operand.resolve_for_scan(ix, true, clock, ctx)? {
+						Some(v) => Some((op.clone(), v)),
+						None => return Ok(ScanResolution::FallbackToTableScan),
+					},
+					None => None,
+				};
+				let resolved_upper = match upper {
+					Some((op, operand)) => match operand.resolve_for_scan(ix, true, clock, ctx)? {
+						Some(v) => Some((op.clone(), v)),
+						None => return Ok(ScanResolution::FallbackToTableScan),
+					},
+					None => None,
+				};
+				if let (Some((lo_op, lo)), Some((up_op, up))) = (&resolved_range, &resolved_upper) {
+					let non_empty = lo < up
+						|| (lo == up
+							&& matches!(lo_op, BinaryOperator::MoreThanEqual)
+							&& matches!(up_op, BinaryOperator::LessThanEqual));
+					if !non_empty {
+						return Ok(ScanResolution::Empty);
+					}
+				}
+				Ok(ScanResolution::Access(Box::new(KeyAccess::Compound {
+					prefix: resolved_prefix,
+					range: resolved_range,
+					upper: resolved_upper,
+				})))
+			}
+			BTreeAccess::FullText {
+				..
+			}
+			| BTreeAccess::Knn {
+				..
+			} => Ok(ScanResolution::NonBTree),
+		}
+	}
+
 	/// An equality on the literal `value`.
 	pub(crate) fn literal_equality(value: Value) -> Self {
 		BTreeAccess::Equality(BoundOperand::Literal(value))
@@ -1139,11 +1871,11 @@ pub(crate) fn access_fans_out(cols: &[Idiom], access: &BTreeAccess) -> bool {
 /// several entries, and so must list each record once.
 ///
 /// Beyond what [`access_fans_out`] states for a column spelled with `*`, a
-/// column the access leaves unpinned that may hold an array — no `*` or
-/// flatten in its spelling, and not known to hold one entry per record
-/// ([`IndexRef::one_entry_per_record`]) — stores a record holding an array
-/// once per element. A column known to hold one entry per record needs no
-/// dedupe.
+/// column the access leaves unpinned that may hold an array — no `*` and no
+/// trailing flatten in its spelling, and not known to hold one entry per
+/// record ([`IndexRef::one_entry_per_record`]) — stores a record holding an
+/// array once per element. A column known to hold one entry per record needs
+/// no dedupe.
 pub(crate) fn access_repeats_records(index: &IndexRef, access: &BTreeAccess) -> bool {
 	if matches!(index.definition().index, Index::Spatial) {
 		if access.point_filter().is_some() {
@@ -1284,8 +2016,18 @@ pub(crate) fn access_misses_arrays(index: &IndexRef, access: &BTreeAccess) -> bo
 /// access reads keys that miss records its comparison accepts, or lists
 /// records it rejects, and the comparison has to judge each one.
 pub(crate) fn range_matches_comparison(index: &IndexDefinition, access: &BTreeAccess) -> bool {
+	!access.has_param() && range_matches_comparison_with_params(index, access)
+}
+
+/// Like [`range_matches_comparison`], permitting runtime query parameters whose keyability is
+/// verified when the scan opens (`resolve_safe_for_scan`).
+pub(crate) fn range_matches_comparison_with_params(
+	index: &IndexDefinition,
+	access: &BTreeAccess,
+) -> bool {
 	let normalised = spells_normalised_decimal_keys(index.format_version);
-	// A bound that reads the clock is a datetime, which is no number.
+	// A bound that reads the clock is a datetime, which is no number; a runtime parameter is
+	// checked by `resolve_safe_for_scan` when the scan opens.
 	let inexact = |v: &BoundOperand| matches!(v.as_literal(), Some(Value::Number(n)) if !number_keyed_as_compared(n, normalised));
 	match access {
 		BTreeAccess::Equality(v) => !inexact(v),
@@ -1408,14 +2150,14 @@ fn range_reaches_arrays(start: Bound<&Value>, end: Bound<&Value>) -> bool {
 ///
 /// A column that flattens a value declared a set (`tags.*` over `TYPE
 /// set<string>`, or `meta.tags.*` where `meta` is `TYPE { tags: set<string>
-/// }`) is not one a containment leaf may seek either, and is reported in
-/// [`ElementColumns::sets`]. The writer stores a set whole under such a column,
-/// one entry per record keyed by the entire set, so an element seek meets no
-/// key. The column, and the index, still serve every other access: a compound
-/// index's columns before it keep answering their own predicates. Only the
-/// declared kind identifies the set, so one stored in a field declared `any`,
-/// not declared at all, or redeclared as another kind after it was written is
-/// not detected.
+/// }`), or an element column in which a tracked index has recorded storing a
+/// value whole ([`ValueShape::Whole`]: a set, an object, a record link's
+/// fetched object, or a scalar reached past `*` such as `a.*.b` over `{ b: 'x'
+/// }`), is not one a containment leaf may seek either, and is reported in
+/// [`ElementColumns::sets`]. The writer stores such a value whole under the
+/// column, one entry per record keyed by the entire value, so an element seek
+/// meets no key. The column, and the index, still serve every other access: a
+/// compound index's columns before it keep answering their own predicates.
 ///
 /// The rewrite is for planning only. Scans encode their keys from the index id
 /// and the query's values; the column idioms reach execution only as the
@@ -1427,8 +2169,7 @@ pub(crate) fn with_array_columns_as_elements(
 	shapes: &TableIndexShapes,
 ) -> ElementColumns {
 	let as_elements = |col: &Idiom| -> bool {
-		!col.0.iter().any(|p| matches!(p, Part::All | Part::Flatten))
-			&& declared_kind(&col.0, fields).is_some_and(kind_holds_only_arrays)
+		is_plain_column(col) && declared_kind(&col.0, fields).is_some_and(kind_holds_only_arrays)
 	};
 	// Built only once a column changes, so an unchanged list is neither
 	// cloned nor reallocated. The definitions and their rewritten-column flags
@@ -1488,23 +2229,41 @@ pub(crate) fn with_array_columns_as_elements(
 		})
 		.collect();
 	let scalar = scalar.iter().any(|flags| flags.contains(&true)).then(|| scalar.into());
+	let withholds_containment = |stored: Option<
+		&surrealdb_datastore::index_shapes::IndexShapes,
+	>,
+	                             col_idx: usize,
+	                             col: &Idiom|
+	 -> bool {
+		flattens_a_set(col, fields)
+			|| (col.0.iter().any(|p| matches!(p, Part::All))
+				&& stored.is_some_and(|s| s.is_tracked() && s.may_hold(col_idx, ValueShape::Whole)))
+	};
 	let sets: Vec<ColumnFlags> = indexes
 		.iter()
-		.map(|ix| match ix.index {
-			Index::Idx | Index::Uniq => {
-				ix.cols.iter().map(|col| flattens_a_set(col, fields)).collect()
+		.map(|ix| {
+			let stored = shapes.of(ix.index_id).map(Arc::as_ref);
+			match ix.index {
+				Index::Idx | Index::Uniq => ix
+					.cols
+					.iter()
+					.enumerate()
+					.map(|(col_idx, col)| withholds_containment(stored, col_idx, col))
+					.collect(),
+				Index::Spatial if ix.cols.len() > 1 => ix
+					.cols
+					.iter()
+					.enumerate()
+					.map(|(col_idx, col)| {
+						col_idx + 1 < ix.cols.len() && withholds_containment(stored, col_idx, col)
+					})
+					.collect(),
+				Index::Hnsw(_)
+				| Index::FullText(_)
+				| Index::Count(_)
+				| Index::DiskAnn(_)
+				| Index::Spatial => Box::default(),
 			}
-			Index::Spatial if ix.cols.len() > 1 => ix
-				.cols
-				.iter()
-				.enumerate()
-				.map(|(col_idx, col)| col_idx + 1 < ix.cols.len() && flattens_a_set(col, fields))
-				.collect(),
-			Index::Hnsw(_)
-			| Index::FullText(_)
-			| Index::Count(_)
-			| Index::DiskAnn(_)
-			| Index::Spatial => Box::default(),
 		})
 		.collect();
 	let sets = sets.iter().any(|flags| flags.contains(&true)).then(|| sets.into());
@@ -1581,6 +2340,23 @@ pub(crate) fn with_array_columns_as_elements(
 		.iter()
 		.any(|flags| flags.contains(&true))
 		.then(|| elements_or_nullish.into());
+	let low_cardinality: Vec<ColumnFlags> = indexes
+		.iter()
+		.map(|ix| {
+			if !matches!(ix.index, Index::Idx | Index::Uniq) {
+				return Box::default();
+			}
+			ix.cols
+				.iter()
+				.map(|col| {
+					is_plain_column(col)
+						&& declared_kind(&col.0, fields).is_some_and(kind_holds_only_bools)
+				})
+				.collect()
+		})
+		.collect();
+	let low_cardinality =
+		low_cardinality.iter().any(|flags| flags.contains(&true)).then(|| low_cardinality.into());
 	match changed {
 		Some((defs, masks)) => ElementColumns {
 			indexes: defs.into(),
@@ -1591,6 +2367,7 @@ pub(crate) fn with_array_columns_as_elements(
 			non_geometry_spatial,
 			complete_vector,
 			elements_or_nullish,
+			low_cardinality,
 		},
 		None => ElementColumns {
 			scalar,
@@ -1599,15 +2376,18 @@ pub(crate) fn with_array_columns_as_elements(
 			non_geometry_spatial,
 			complete_vector,
 			elements_or_nullish,
+			low_cardinality,
 			..ElementColumns::unchanged(indexes)
 		},
 	}
 }
 
-/// Whether `col` is spelled with no `*` or flatten: the writer lists an
-/// array value in it once per element, and stores any other value whole.
-fn is_plain_column(col: &Idiom) -> bool {
-	!col.0.iter().any(|p| matches!(p, Part::All | Part::Flatten))
+/// Whether `col` is spelled with no `*` and does not end in a flatten: the
+/// writer lists an array value in it once per element, and stores any other
+/// value whole.
+pub(crate) fn is_plain_column(col: &Idiom) -> bool {
+	!col.0.iter().any(|p| matches!(p, Part::All | Part::Doc))
+		&& !matches!(col.0.last(), Some(&Part::Flatten))
 }
 
 /// Whether `col` takes every element of a path of plain fields (`tags.*`,
@@ -1909,7 +2689,10 @@ fn nullish_containment(
 			..
 		} if detect_order_for_composite_union(order, paths).is_some()
 	);
-	(delivers_order || (order.is_none() && !has_limit)).then_some(path)
+	(matches!(analyzer.with_hints, Some(With::Index(_)))
+		|| delivers_order
+		|| (order.is_none() && !has_limit))
+		.then_some(path)
 }
 
 /// One index's per-column flags: whether each column was rewritten.
@@ -1928,8 +2711,9 @@ pub(crate) struct ElementColumns {
 	/// `None` when none is, or when the shapes were not read.
 	pub(crate) scalar: Option<Arc<[ColumnFlags]>>,
 	/// Per index, in order, whether each column flattens a value declared a
-	/// set; a column past the end of its index's flags does not. `None` when
-	/// none does, or when the fields were not read.
+	/// set, or is an element column in which a tracked index has recorded
+	/// storing a value whole; a column past the end of its index's flags does
+	/// not. `None` when none does.
 	pub(crate) sets: Option<Arc<[ColumnFlags]>>,
 	/// Per index, in order, whether a `SPATIAL` index column is known from
 	/// recorded [`super::super::datastore::index_shapes::TableIndexShapes`] to
@@ -1962,6 +2746,10 @@ pub(crate) struct ElementColumns {
 	/// column past the end of its index's flags is not. `None` when none is,
 	/// or when the shapes were not read.
 	pub(crate) elements_or_nullish: Option<Arc<[ColumnFlags]>>,
+	/// Per index, in order, whether each plain column's declared kind admits
+	/// only booleans and nullish values (`bool`, `option<bool>`). `None` when
+	/// none does, or when the fields were not read.
+	pub(crate) low_cardinality: Option<Arc<[ColumnFlags]>>,
 }
 
 impl ElementColumns {
@@ -1976,6 +2764,7 @@ impl ElementColumns {
 			non_geometry_spatial: None,
 			complete_vector: None,
 			elements_or_nullish: None,
+			low_cardinality: None,
 		}
 	}
 
@@ -2062,6 +2851,10 @@ impl ElementColumns {
 			Some(flags) => analyzer.with_elements_or_nullish(Arc::clone(flags)),
 			None => analyzer,
 		};
+		let analyzer = match &self.low_cardinality {
+			Some(flags) => analyzer.with_low_cardinality_columns(Arc::clone(flags)),
+			None => analyzer,
+		};
 		match (&self.rewritten, &self.sets) {
 			(Some(rewritten), Some(sets)) => {
 				let either = |a: &ColumnFlags, b: &ColumnFlags| -> ColumnFlags {
@@ -2084,18 +2877,19 @@ impl ElementColumns {
 }
 
 /// Whether [`with_array_columns_as_elements`] could change, withhold or learn
-/// anything of a column of `indexes`: some b-tree index has a column holding no
-/// flatten, which may be rewritten, or one holding `*`, which may flatten a set,
-/// or some vector index may be known to hold every record
-/// ([`ElementColumns::complete_vector`]). Callers skip reading the field list
+/// anything of a column of `indexes`: some b-tree index has a column with no
+/// trailing flatten, which may be rewritten or tracked as scalar, or one
+/// holding `*`, which may flatten a set, or some spatial or vector index has
+/// tracked shapes to read ([`ElementColumns::point_only_spatial`],
+/// [`ElementColumns::complete_vector`]). Callers skip reading the field list
 /// and the shapes when it could not.
 pub(crate) fn may_have_array_columns(indexes: &[IndexDefinition]) -> bool {
 	indexes.iter().any(|ix| match ix.index {
-		Index::Idx | Index::Uniq | Index::Spatial => ix.cols.iter().any(|c| {
+		Index::Idx | Index::Uniq => ix.cols.iter().any(|c| {
 			c.0.iter().any(|p| matches!(p, Part::All))
-				|| !c.0.iter().any(|p| matches!(p, Part::Flatten))
+				|| !matches!(c.0.last(), Some(&Part::Flatten))
 		}),
-		Index::Hnsw(_) | Index::DiskAnn(_) => true,
+		Index::Spatial | Index::Hnsw(_) | Index::DiskAnn(_) => true,
 		Index::FullText(_) | Index::Count(_) => false,
 	})
 }
@@ -2628,6 +3422,26 @@ fn kind_holds_only_arrays(kind: &Kind) -> bool {
 	arrays(kind) == Some(true)
 }
 
+/// Whether every value of `kind` is a `Value::Bool`, `NONE` or `NULL`, and
+/// some value is a boolean. Unions and boolean literals are read through at
+/// any depth.
+fn kind_holds_only_bools(kind: &Kind) -> bool {
+	/// `None` when some value of `kind` is neither a boolean, `NONE` nor
+	/// `NULL`; otherwise whether some value is a boolean.
+	fn bools(kind: &Kind) -> Option<bool> {
+		if matches!(kind, Kind::Bool | Kind::Literal(KindLiteral::Bool(_))) {
+			Some(true)
+		} else if matches!(kind, Kind::None | Kind::Null) {
+			Some(false)
+		} else if let Kind::Either(kinds) = kind {
+			kinds.iter().try_fold(false, |seen, k| Some(bools(k)? || seen))
+		} else {
+			None
+		}
+	}
+	bools(kind) == Some(true)
+}
+
 /// The order a b-tree scan over `access` yields its rows in, stated as the
 /// sort properties an ORDER BY is matched against.
 ///
@@ -2902,6 +3716,9 @@ pub(crate) struct AccessInputs<'a> {
 	/// The query vectors of the `KNN` operators whose right operand is a parameter holding an
 	/// array of numbers, read only when an approximate index survives the narrowing.
 	pub(crate) knn_vectors: &'a super::analysis::KnnQueryVectors,
+	/// The points the parameters of a `geo::distance` sort key hold, read only when a `SPATIAL`
+	/// index survives the narrowing.
+	pub(crate) geo_centers: &'a super::analysis::GeoDistanceCenters,
 	/// Whether the caller may call `time::now()`, so a comparison against it is an index bound.
 	pub(crate) allows_clock: bool,
 	/// Whether the read observes a `VERSION`: the statement names one, or an enclosing statement
@@ -2912,6 +3729,9 @@ pub(crate) struct AccessInputs<'a> {
 	pub(crate) permissioned: bool,
 	/// The literal count `k` of a `LIMIT k` without `START`, when the statement states one.
 	pub(crate) limit: Option<u32>,
+	/// Whether a sort beneath the `LIMIT` orders by keys the offered ordering does not state, so
+	/// that the `LIMIT` ends no read early.
+	pub(crate) unstated_sort: bool,
 }
 
 /// The indexes a read may be served from: `indexes` with, for a versioned read, only the
@@ -3048,6 +3868,8 @@ pub(crate) fn decide_access(
 		.with_key(key.clone())
 		.with_clock(inputs.allows_clock)
 		.with_knn_query_vectors(inputs.knn_vectors)
+		.with_geo_centers(inputs.geo_centers)
+		.with_permissioned(inputs.permissioned)
 		.with_limit(inputs.limit);
 	let candidates = analyzer.analyze(analysis_cond, order);
 
@@ -3081,14 +3903,20 @@ pub(crate) fn decide_access(
 	// driving from one index and filtering the rest per row. Chosen conservatively — the streaming
 	// plans keep every case where they have a structural advantage:
 	// - an index covers ORDER BY → keep sort elimination / sorted-merge early termination;
-	// - LIMIT without ORDER BY → any streaming plan terminates early, a bitmap plan materializes
-	//   every branch first;
+	// - LIMIT without ORDER BY when a unique index already pins at most one row → keep the
+	//   single-key IndexScan instead of probing sibling bitmaps (otherwise keep fusion: plan-time
+	//   has no cardinality statistics across non-unique branches, so `BitmapPlan::And` probes
+	//   branches progressively smallest-first and falls back to streaming the smallest-estimated
+	//   B-tree branch if every branch exceeds the paged budget);
 	// - VERSION queries → doc-ID mappings are not time-travel-aware.
 	let order_covered = candidates.iter().any(|c| c.covers_order);
+	let unique_single_row = has_limit
+		&& order.is_none()
+		&& candidates.iter().any(IndexAnalyzer::candidate_returns_at_most_one_row);
 	if with.is_none()
 		&& !inputs.reads_versioned
 		&& !order_covered
-		&& (order.is_some() || !has_limit)
+		&& !unique_single_row
 		&& let Some(cond) = analysis_cond
 		&& matches!(
 			cond,
@@ -3115,11 +3943,18 @@ pub(crate) fn decide_access(
 	// scan's sorted-merge and sort-elimination plans, and ORDER BY id keeps the union's
 	// merge-by-id. An ordering nothing covers installs a blocking Sort above either plan, so
 	// fusion is allowed there even under LIMIT.
+	//
+	// Beneath a sort the offer does not state, a LIMIT ends no read early either: such a sort
+	// reads every row first. The streaming union is kept there unless a member of the fused union
+	// is an intersection, which reads fewer records than any one branch of the streaming union.
+	let unstated_sort_limit = order.is_none() && has_limit && inputs.unstated_sort;
 	if with.is_none()
 		&& !inputs.reads_versioned
 		&& ((order.is_none() && !has_limit)
+			|| unstated_sort_limit
 			|| (order.is_some() && !order_covered && !order_is_scan_compatible(order)))
 		&& let Some((root, fallback)) = analyzer.try_bitmap_union_fusion(analysis_cond, direction)
+		&& (!unstated_sort_limit || unites_an_intersection(&root))
 	{
 		// `order_covered` only sees whole-condition candidates, which for an OR root never include
 		// the branches' index accesses — so it misses the union's composite k-way merge: when every
@@ -3134,10 +3969,13 @@ pub(crate) fn decide_access(
 			} if detect_order_for_composite_union(order, paths).is_some()
 		);
 		if !union_covers_order {
+			// A union of posting bitmaps never overflows a budget, so it has no use for the
+			// streaming fallback; none is attached, and every row it lists is one of its own.
+			let fallback = (!reads_postings_alone(&root)).then(|| Box::new(fallback));
 			return Ok(Some((
 				AccessPath::BitmapFusion {
 					root,
-					fallback: Some(Box::new(fallback)),
+					fallback,
 				},
 				direction,
 			)));
@@ -3177,9 +4015,10 @@ pub(crate) fn decide_access(
 		return Ok(Some((AccessPath::TableScan, direction)));
 	}
 
-	// If a `WITH INDEX` hint names a `SPATIAL` index before any matched candidate in
-	// `candidates` (and no KNN operator requires driving from its ANN scan), honor the
-	// spatial index hint if `try_spatial_expansion` can satisfy a WHERE conjunct on it.
+	// If a `WITH INDEX` hint names an index earlier in the hint list than any
+	// single-index candidate in `candidates` (and no KNN operator requires driving
+	// from its ANN scan), check whether one of those earlier-hinted indexes can
+	// satisfy a WHERE conjunct via union / IN / containment / spatial expansion.
 	if let Some(With::Index(names)) = with
 		&& !candidates.iter().any(|c| matches!(c.access, BTreeAccess::Knn { .. }))
 	{
@@ -3188,21 +4027,37 @@ pub(crate) fn decide_access(
 			.filter_map(|c| names.iter().position(|n| n.as_str() == c.index_ref.name.as_str()))
 			.min()
 			.unwrap_or(usize::MAX);
-		let best_spatial_hint_pos = analyzer
-			.indexes
-			.iter()
-			.filter(|ix| {
-				!ix.prepare_remove
-					&& matches!(ix.index, Index::Spatial)
-					&& crate::catalog::uses_current_spatial_covering(ix.format_version)
-			})
-			.filter_map(|ix| names.iter().position(|n| n.as_str() == ix.name.as_str()))
-			.min()
-			.unwrap_or(usize::MAX);
-		if best_spatial_hint_pos < best_candidate_hint_pos
-			&& let Some(spatial_path) = analyzer.try_spatial_expansion(analysis_cond, direction)
-		{
-			return Ok(Some((spatial_path, direction)));
+		let prefix_len = best_candidate_hint_pos.min(names.len());
+		if prefix_len > 0 {
+			let earlier_with = With::Index(names[..prefix_len].to_vec());
+			let earlier_analyzer = columns
+				.analyzer(Some(&earlier_with), registry)
+				.with_key(key.clone())
+				.with_clock(inputs.allows_clock)
+				.with_knn_query_vectors(inputs.knn_vectors)
+				.with_limit(inputs.limit);
+			if let Some((path, _)) =
+				earlier_analyzer.try_and_nested_or_union(analysis_cond, direction)
+			{
+				return Ok(Some((path, direction)));
+			}
+			if let Some(path) = earlier_analyzer.try_in_expansion(analysis_cond, direction) {
+				return Ok(Some((path, direction)));
+			}
+			if let Some(path) = earlier_analyzer.try_containment_expansion(analysis_cond, direction)
+			{
+				return Ok(Some((path, direction)));
+			}
+			if let Some(path) =
+				nullish_containment(&earlier_analyzer, analysis_cond, order, has_limit, direction)
+			{
+				return Ok(Some((path, direction)));
+			}
+			if let Some(spatial_path) =
+				earlier_analyzer.try_spatial_expansion(analysis_cond, direction)
+			{
+				return Ok(Some((spatial_path, direction)));
+			}
 		}
 	}
 
@@ -3238,10 +4093,14 @@ pub(crate) fn decide_access(
 	// an allow-list bitmap before the ANN search, instead of fetching every visited candidate's
 	// record. Gated on no WITH NOINDEX (explicit WITH INDEX hints restrict which secondary indexes
 	// may contribute to the allow-list) and no VERSION (doc-ID mappings are not time-travel-aware).
+	// A nearest search of a `SPATIAL` index judges every candidate it meets in order of distance,
+	// and keeps no doc-ID an allow-list could name.
 	if let AccessPath::KnnSearch {
+		index_ref,
 		prefilter,
 		..
 	} = &mut path
+		&& !matches!(index_ref.definition().index, Index::Spatial)
 		&& !matches!(with, Some(With::NoIndex))
 		&& !inputs.reads_versioned
 		&& *surrealdb_cnf::KNN_PREFILTER_ENABLED
@@ -3351,6 +4210,412 @@ fn conjuncts(expr: &LogicalExpr) -> Vec<&LogicalExpr> {
 	out
 }
 
+/// Whether the fused union `root` holds an intersection among its members.
+fn unites_an_intersection(root: &BitmapPlan) -> bool {
+	match root {
+		BitmapPlan::Or(children) => children
+			.iter()
+			.any(|child| matches!(child, BitmapPlan::And(_)) || unites_an_intersection(child)),
+		BitmapPlan::BTree {
+			..
+		}
+		| BitmapPlan::FullText {
+			..
+		}
+		| BitmapPlan::Graph {
+			..
+		}
+		| BitmapPlan::And(_)
+		| BitmapPlan::AndNot {
+			..
+		} => false,
+	}
+}
+
+/// Whether every leaf of the fused plan `root` is a full-text match, a posting bitmap the index
+/// materializes whole, joined by unions and intersections alone.
+fn reads_postings_alone(root: &BitmapPlan) -> bool {
+	match root {
+		BitmapPlan::FullText {
+			..
+		} => true,
+		BitmapPlan::And(children) | BitmapPlan::Or(children) => {
+			children.iter().all(reads_postings_alone)
+		}
+		BitmapPlan::BTree {
+			..
+		}
+		| BitmapPlan::Graph {
+			..
+		}
+		| BitmapPlan::AndNot {
+			..
+		} => false,
+	}
+}
+
+#[cfg(test)]
+mod bitmap_anchor_tests {
+	use std::str::FromStr;
+
+	use super::{BTreeAccess, BitmapPlan, IndexRef, MatchesOperator};
+	use crate::catalog::{
+		FullTextParams, INDEX_FORMAT_VERSION, Index, IndexDefinition, IndexId, Scoring,
+	};
+	use crate::expr::{Dir, Idiom};
+	use crate::val::{RecordId, RecordIdKey, Value};
+
+	fn defs() -> [IndexDefinition; 2] {
+		[
+			IndexDefinition {
+				index_id: IndexId(1),
+				name: "ix_ft".into(),
+				table_name: "t".into(),
+				cols: vec![Idiom::from_str("content").expect("valid idiom")],
+				index: Index::FullText(FullTextParams {
+					analyzer: "simple".into(),
+					highlight: false,
+					scoring: Scoring::Bm {
+						k1: 1.2,
+						b: 0.75,
+					},
+				}),
+				count_cond: None,
+				comment: None,
+				prepare_remove: false,
+				format_version: INDEX_FORMAT_VERSION,
+				nulls_not_distinct: false,
+				key_exprs: None,
+				where_cond: None,
+			},
+			IndexDefinition {
+				index_id: IndexId(2),
+				name: "ix_bt".into(),
+				table_name: "t".into(),
+				cols: vec![Idiom::from_str("tag").expect("valid idiom")],
+				index: Index::Idx,
+				count_cond: None,
+				comment: None,
+				prepare_remove: false,
+				format_version: INDEX_FORMAT_VERSION,
+				nulls_not_distinct: false,
+				key_exprs: None,
+				where_cond: None,
+			},
+		]
+	}
+
+	#[test]
+	fn anchor_is_materialized_tracks_fulltext_anchored_plans() {
+		let defs = defs();
+		let ft = BitmapPlan::FullText {
+			index_ref: IndexRef::new(&defs, 0),
+			query: "term".into(),
+			operator: MatchesOperator {
+				rf: Some(1),
+				operator: crate::expr::operator::BooleanOperator::And,
+			},
+		};
+		let bt = BitmapPlan::BTree {
+			index_ref: IndexRef::new(&defs, 1),
+			access: BTreeAccess::literal_equality(Value::from("x")),
+		};
+		let graph = BitmapPlan::Graph {
+			source: RecordId::new("u".into(), RecordIdKey::Number(1)),
+			direction: Dir::Out,
+			edge_tables: vec!["likes".into()],
+		};
+
+		assert!(ft.anchor_is_materialized());
+		assert!(!bt.anchor_is_materialized());
+		assert!(!graph.anchor_is_materialized());
+
+		assert!(!BitmapPlan::And(Vec::new()).anchor_is_materialized());
+		assert!(BitmapPlan::And(vec![ft.clone(), bt.clone()]).anchor_is_materialized());
+		assert!(!BitmapPlan::And(vec![bt.clone(), ft.clone()]).anchor_is_materialized());
+
+		assert!(!BitmapPlan::Or(Vec::new()).anchor_is_materialized());
+		assert!(BitmapPlan::Or(vec![ft.clone(), ft.clone()]).anchor_is_materialized());
+		assert!(!BitmapPlan::Or(vec![ft.clone(), bt.clone()]).anchor_is_materialized());
+
+		assert!(
+			BitmapPlan::AndNot {
+				base: Box::new(ft.clone()),
+				subtract: Box::new(bt.clone()),
+			}
+			.anchor_is_materialized()
+		);
+		assert!(
+			!BitmapPlan::AndNot {
+				base: Box::new(bt.clone()),
+				subtract: Box::new(ft.clone()),
+			}
+			.anchor_is_materialized()
+		);
+
+		assert!(bt.can_stream_on_paged_overflow());
+		assert!(!ft.can_stream_on_paged_overflow());
+		assert!(!graph.can_stream_on_paged_overflow());
+		assert!(!BitmapPlan::Or(Vec::new()).can_stream_on_paged_overflow());
+		assert!(BitmapPlan::Or(vec![bt.clone(), bt.clone()]).can_stream_on_paged_overflow());
+		assert!(!BitmapPlan::Or(vec![ft.clone(), bt.clone()]).can_stream_on_paged_overflow());
+		assert!(!BitmapPlan::And(Vec::new()).can_stream_on_paged_overflow());
+		assert!(BitmapPlan::And(vec![bt.clone(), bt.clone()]).can_stream_on_paged_overflow());
+		assert!(BitmapPlan::And(vec![bt.clone(), graph]).can_stream_on_paged_overflow());
+		assert!(
+			BitmapPlan::And(vec![bt.clone(), BitmapPlan::Or(vec![ft.clone(), ft.clone()]),])
+				.can_stream_on_paged_overflow()
+		);
+		// A direct FullText child of `And` may have been stripped by `AnsweredByBitmap`,
+		// so paged overflow cannot drop the bitmap and stream a sibling B-tree branch.
+		assert!(!BitmapPlan::And(vec![ft.clone(), bt.clone()]).can_stream_on_paged_overflow());
+		assert!(!BitmapPlan::And(vec![bt.clone(), ft.clone()]).can_stream_on_paged_overflow());
+		assert!(
+			BitmapPlan::AndNot {
+				base: Box::new(BitmapPlan::And(vec![bt.clone(), bt])),
+				subtract: Box::new(ft),
+			}
+			.can_stream_on_paged_overflow()
+		);
+	}
+
+	#[test]
+	fn decide_access_preserves_bitmap_fusion_under_limit_without_order_by() {
+		use std::sync::Arc;
+
+		use surrealdb_datastore::index_shapes::{IndexShapes, ValueShape};
+
+		use super::{
+			AccessInputs, AccessPath, TableIndexShapes, decide_access,
+			with_array_columns_as_elements,
+		};
+		use crate::exec::function::FunctionRegistry;
+		use crate::exec::index::analysis::KnnQueryVectors;
+		use crate::exec::planner::RestrictedPrefixes;
+		use crate::expr::logical::{
+			LogicalExpr, LogicalFilter, LogicalOp, LogicalOrdering, LogicalSort, LogicalSource,
+			lower,
+		};
+		use crate::expr::with::With;
+
+		let make_ix = |id: u32, name: &str, cols: &[&str], kind: Index| IndexDefinition {
+			index_id: IndexId(id),
+			name: name.into(),
+			table_name: "t".into(),
+			cols: cols.iter().map(|c| Idiom::from_str(c).expect("valid idiom")).collect(),
+			index: kind,
+			count_cond: None,
+			comment: None,
+			prepare_remove: false,
+			format_version: INDEX_FORMAT_VERSION,
+			nulls_not_distinct: false,
+			key_exprs: None,
+			where_cond: None,
+		};
+		let make_ft = |id: u32, name: &str, col: &str| {
+			make_ix(
+				id,
+				name,
+				&[col],
+				Index::FullText(FullTextParams {
+					analyzer: "simple".into(),
+					highlight: false,
+					scoring: Scoring::Bm {
+						k1: 1.2,
+						b: 0.75,
+					},
+				}),
+			)
+		};
+
+		let indexes: Arc<[IndexDefinition]> = Arc::from([
+			make_ft(1, "ix_title_ft", "title"),
+			make_ft(2, "ix_body_ft", "body"),
+			make_ix(3, "ix_read", &["read.*"], Index::Idx),
+			make_ix(4, "v_current", &["is_current"], Index::Idx),
+			make_ix(5, "v_segtype", &["segment_type"], Index::Idx),
+			make_ix(6, "v_tier", &["tier"], Index::Idx),
+			make_ix(7, "ix_slug_uniq", &["slug"], Index::Uniq),
+		]);
+		let shapes = TableIndexShapes::new([
+			(
+				IndexId(3),
+				Arc::new(IndexShapes::new(true, vec![ValueShape::Array.bit()], Vec::new())),
+			),
+			(
+				IndexId(4),
+				Arc::new(IndexShapes::new(true, vec![ValueShape::Whole.bit()], Vec::new())),
+			),
+			(
+				IndexId(5),
+				Arc::new(IndexShapes::new(true, vec![ValueShape::Whole.bit()], Vec::new())),
+			),
+			(
+				IndexId(6),
+				Arc::new(IndexShapes::new(true, vec![ValueShape::Whole.bit()], Vec::new())),
+			),
+		]);
+		let columns = Some(with_array_columns_as_elements(Arc::clone(&indexes), &[], &shapes));
+		let restricted = RestrictedPrefixes::None;
+		let knn_vectors = KnnQueryVectors::default();
+		let registry = FunctionRegistry::with_builtins();
+
+		let parse_parts =
+			|snippet: &str| -> (Option<LogicalExpr>, Option<LogicalOrdering>, Option<With>) {
+				let src = format!("SELECT * FROM t {snippet}");
+				let mut exprs = crate::syn::parse(&src).expect("parse").expressions;
+				let surrealdb_expr::parser::TopLevelExpr::Expr(
+					select @ crate::expr::Expr::Select(_),
+				) = exprs.remove(0)
+				else {
+					panic!("expected SELECT");
+				};
+				let plan = lower(select).expect("SELECT lowers");
+				let (mut cond, mut order, mut with) = (None, None, None);
+				let mut stack = vec![&plan];
+				while let Some(op) = stack.pop() {
+					if let LogicalOp::Filter(LogicalFilter {
+						predicate,
+						..
+					}) = op
+					{
+						cond = Some(predicate.clone());
+					} else if let LogicalOp::Sort(LogicalSort {
+						ordering,
+						..
+					}) = op
+					{
+						order = Some(ordering.clone());
+					} else if let LogicalOp::Source(LogicalSource {
+						with: hint,
+						..
+					}) = op
+					{
+						with = hint.clone();
+					}
+					stack.extend(op.children());
+				}
+				(cond, order, with)
+			};
+
+		let geo_centers = crate::exec::index::analysis::GeoDistanceCenters::default();
+		let decide_limited = |snippet: &str| -> AccessPath {
+			let (cond, order, with) = parse_parts(snippet);
+			let inputs = AccessInputs {
+				indexes: Arc::clone(&indexes),
+				restricted: &restricted,
+				key: None,
+				columns: columns.clone(),
+				knn_vectors: &knn_vectors,
+				geo_centers: &geo_centers,
+				allows_clock: true,
+				reads_versioned: false,
+				permissioned: false,
+				limit: Some(50),
+				unstated_sort: false,
+			};
+			decide_access(&inputs, cond.as_ref(), order.as_ref(), with.as_ref(), true, &registry)
+				.expect("decide_access succeeds")
+				.expect("plan-time access chosen")
+				.0
+		};
+
+		// Multiple non-unique B-tree equalities / IN clauses under
+		// `LIMIT` without `ORDER BY` select `BitmapFusion` regardless of conjunct/catalog order,
+		// rather than picking the first catalog index (`v_current`).
+		for snippet in [
+			"WHERE is_current = true AND segment_type = 'text' AND tier = 'shelf'",
+			"WHERE tier = 'shelf' AND segment_type = 'text' AND is_current = true",
+			"WHERE is_current = true AND segment_type = 'text' AND tier IN ['shelf']",
+			"WHERE is_current = true AND segment_type = 'text' AND tier IN ['shelf', 'rare']",
+		] {
+			let path = decide_limited(snippet);
+			let AccessPath::BitmapFusion {
+				root: BitmapPlan::And(children),
+				fallback: None,
+			} = path
+			else {
+				panic!("expected anchored BitmapFusion::And for {snippet}, got {path:?}");
+			};
+			assert_eq!(children.len(), 3, "{snippet}: {children:?}");
+		}
+
+		// B-tree equality + negated exact B-tree equality under LIMIT without ORDER BY ->
+		// BitmapFusion(AndNot).
+		let path = decide_limited("WHERE tier = 'shelf' AND !(is_current = false)");
+		assert!(
+			matches!(
+				path,
+				AccessPath::BitmapFusion {
+					root: BitmapPlan::AndNot { .. },
+					fallback: None,
+				}
+			),
+			"got {path:?}"
+		);
+
+		// Full-text + CONTAINSANY / scalar B-tree / nested full-text OR under LIMIT
+		// without ORDER BY -> BitmapFusion anchored by FullText.
+		for snippet in [
+			"WHERE title @1@ 'hello' AND read CONTAINSANY [['g1'], ['g2']]",
+			"WHERE read CONTAINSANY [['g1'], ['g2']] AND title @1@ 'hello'",
+			"WHERE title @1@ 'hello' AND read.* CONTAINSANY [['g1'], ['g2']]",
+			"WHERE title @1@ 'hello' AND is_current = true",
+			"WHERE is_current = true AND title @1@ 'hello'",
+			"WHERE (title @1@ 'hello' OR body @2@ 'hello') AND read CONTAINSANY [['g1'], ['g2']]",
+			"WHERE read CONTAINSANY [['g1'], ['g2']] AND (title @1@ 'hello' OR body @2@ 'hello')",
+		] {
+			let path = decide_limited(snippet);
+			let AccessPath::BitmapFusion {
+				root,
+				fallback: None,
+			} = path
+			else {
+				panic!("expected anchored BitmapFusion for {snippet}, got {path:?}");
+			};
+			assert!(root.anchor_is_materialized(), "{snippet}: {root:?}");
+		}
+
+		// Unique equality (<= 1 row) alongside other indexed predicates under LIMIT without
+		// ORDER BY keeps the single-key unique BTreeScan instead of probing sibling bitmaps.
+		for snippet in [
+			"WHERE slug = 'doc-1' AND is_current = true AND tier = 'shelf'",
+			"WHERE is_current = true AND slug = 'doc-1'",
+			"WHERE slug = 'doc-1' AND title @1@ 'hello'",
+		] {
+			let path = decide_limited(snippet);
+			let AccessPath::BTreeScan {
+				index_ref,
+				..
+			} = path
+			else {
+				panic!("expected unique BTreeScan for {snippet}, got {path:?}");
+			};
+			assert_eq!(index_ref.name.as_str(), "ix_slug_uniq", "{snippet}");
+		}
+
+		// Index-covered ORDER BY + LIMIT keeps streaming BTreeScan (sort elimination + early
+		// termination).
+		let ordered = decide_limited("WHERE is_current = true AND tier = 'shelf' ORDER BY tier");
+		assert!(matches!(ordered, AccessPath::BTreeScan { .. }), "got {ordered:?}");
+
+		// WITH INDEX hint keeps single BTreeScan.
+		let hinted = decide_limited("WITH INDEX v_tier WHERE is_current = true AND tier = 'shelf'");
+		let AccessPath::BTreeScan {
+			index_ref,
+			..
+		} = hinted
+		else {
+			panic!("expected hinted BTreeScan, got {hinted:?}");
+		};
+		assert_eq!(index_ref.name.as_str(), "v_tier");
+
+		// Top-level OR with LIMIT without ORDER BY keeps streaming UnionIndexScan.
+		let union_limited = decide_limited("WHERE tier = 'shelf' OR segment_type = 'text'");
+		assert!(matches!(union_limited, AccessPath::Union { .. }), "got {union_limited:?}");
+	}
+}
+
 #[cfg(test)]
 mod range_comparison_tests {
 	use std::ops::Bound;
@@ -3383,6 +4648,8 @@ mod range_comparison_tests {
 			prepare_remove: false,
 			format_version,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -3486,6 +4753,8 @@ mod range_comparison_tests {
 			prepare_remove: false,
 			nulls_not_distinct: false,
 			format_version: INDEX_FORMAT_VERSION,
+			where_cond: None,
+			key_exprs: None,
 		};
 		let indexes: Arc<[IndexDefinition]> = Arc::from([spatial_ix]);
 		let fields_point = vec![
@@ -3579,6 +4848,8 @@ mod range_comparison_tests {
 			prepare_remove: false,
 			nulls_not_distinct: false,
 			format_version: INDEX_FORMAT_VERSION,
+			where_cond: None,
+			key_exprs: None,
 		};
 		let shapes = |tracked: bool, col0: u8| {
 			TableIndexShapes::new([(
@@ -3608,5 +4879,350 @@ mod range_comparison_tests {
 			assert!(!super::takes_each_of_fields(&idiom), "{col}");
 		}
 		assert!(super::takes_each_of_fields(&Idiom::from_str("tags[*]").expect("valid idiom")));
+	}
+
+	#[test]
+	fn decide_access_honors_with_index_on_large_in_and_multi_hint_order() {
+		use std::sync::Arc;
+
+		use super::{
+			AccessInputs, AccessPath, RestrictedPrefixes, TableIndexShapes, decide_access,
+			with_array_columns_as_elements,
+		};
+		use crate::exec::function::FunctionRegistry;
+		use crate::exec::index::analysis::KnnQueryVectors;
+		use crate::expr::logical::{LogicalFilter, LogicalOp, LogicalSource, lower};
+
+		let parse_parts = |snippet: &str| {
+			let src = format!("SELECT * FROM c {snippet}");
+			let mut exprs = crate::syn::parse(&src).expect("parse").expressions;
+			let first = exprs.remove(0);
+			let surrealdb_expr::parser::TopLevelExpr::Expr(select @ crate::expr::Expr::Select(_)) =
+				first
+			else {
+				panic!("expected SELECT");
+			};
+			let plan = lower(select).expect("lower");
+			let (mut cond, mut with) = (None, None);
+			let mut stack = vec![&plan];
+			while let Some(op) = stack.pop() {
+				if let LogicalOp::Filter(LogicalFilter {
+					predicate,
+					..
+				}) = op
+				{
+					cond = Some(predicate.clone());
+				} else if let LogicalOp::Source(LogicalSource {
+					with: hint,
+					..
+				}) = op
+				{
+					with = hint.clone();
+				}
+				stack.extend(op.children());
+			}
+			(cond, with)
+		};
+
+		let make_ix = |id: u32, name: &str, col: &str| IndexDefinition {
+			index_id: IndexId(id),
+			name: name.into(),
+			table_name: "c".into(),
+			cols: vec![Idiom::from_str(col).expect("valid idiom")],
+			index: Index::Idx,
+			count_cond: None,
+			comment: None,
+			prepare_remove: false,
+			nulls_not_distinct: false,
+			format_version: INDEX_FORMAT_VERSION,
+			where_cond: None,
+			key_exprs: None,
+		};
+
+		let indexes: Arc<[IndexDefinition]> =
+			Arc::from([make_ix(1, "c_ev", "ev"), make_ix(2, "c_current", "is_current")]);
+		let columns =
+			with_array_columns_as_elements(Arc::clone(&indexes), &[], &TableIndexShapes::default());
+		let restricted = RestrictedPrefixes::None;
+		let knn_vectors = KnnQueryVectors::default();
+		let geo_centers = crate::exec::index::analysis::GeoDistanceCenters::default();
+		let registry = FunctionRegistry::with_builtins();
+		let inputs = AccessInputs {
+			indexes,
+			restricted: &restricted,
+			key: None,
+			columns: Some(columns),
+			knn_vectors: &knn_vectors,
+			geo_centers: &geo_centers,
+			allows_clock: true,
+			reads_versioned: false,
+			permissioned: false,
+			limit: None,
+			unstated_sort: false,
+		};
+
+		let list_300 = (1..=300).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+
+		// 1. `WITH INDEX c_ev` with 300 elements (above the 256 unhinted cap) must still drive from
+		//    `c_ev` as a Union of 300 equality scans rather than TableScan.
+		let (cond, with) =
+			parse_parts(&format!("WITH INDEX c_ev WHERE ev IN [{list_300}] AND is_current = true"));
+		let (path, _) =
+			decide_access(&inputs, cond.as_ref(), None, with.as_ref(), false, &registry)
+				.expect("decide_access")
+				.expect("plan-time decision");
+		let AccessPath::Union {
+			paths,
+			dedupe: false,
+		} = path
+		else {
+			panic!("expected Union on c_ev, got {path:?}");
+		};
+		assert_eq!(paths.len(), 300);
+
+		// 2. `WITH INDEX c_ev, c_current` must prioritize `c_ev` (position 0) over `c_current`
+		//    (position 1), whereas `WITH INDEX c_current, c_ev` drives from `c_current`.
+		let (cond_a, with_a) = parse_parts(&format!(
+			"WITH INDEX c_ev, c_current WHERE ev IN [{list_300}] AND is_current = true"
+		));
+		let (path_a, _) =
+			decide_access(&inputs, cond_a.as_ref(), None, with_a.as_ref(), false, &registry)
+				.expect("decide_access")
+				.expect("plan-time decision");
+		assert!(
+			matches!(path_a, AccessPath::Union { ref paths, .. } if paths.len() == 300),
+			"expected 300-branch Union on c_ev when hinted first, got {path_a:?}"
+		);
+
+		let (cond_b, with_b) = parse_parts(&format!(
+			"WITH INDEX c_current, c_ev WHERE ev IN [{list_300}] AND is_current = true"
+		));
+		let (path_b, _) =
+			decide_access(&inputs, cond_b.as_ref(), None, with_b.as_ref(), false, &registry)
+				.expect("decide_access")
+				.expect("plan-time decision");
+		assert!(
+			matches!(path_b, AccessPath::BTreeScan { ref index_ref, .. } if index_ref.name.as_str() == "c_current"),
+			"expected BTreeScan on c_current when hinted first, got {path_b:?}"
+		);
+	}
+
+	#[test]
+	fn non_trailing_flatten_tracks_arrays_and_untyped_whole_array_equality_declines_index() {
+		use std::sync::Arc;
+
+		use surrealdb_datastore::index_shapes::IndexShapes;
+
+		use super::{
+			BTreeAccess, FunctionRegistry, IndexRef, TableIndexShapes, ValueShape,
+			access_misses_arrays, access_repeats_records, is_plain_column, may_have_array_columns,
+			with_array_columns_as_elements,
+		};
+		use crate::expr::logical::lower_expr;
+		use crate::kvs::Direction;
+
+		for col in ["read", "meta.read", "items….tags"] {
+			let idiom = Idiom::from_str(col).expect("valid idiom");
+			assert!(is_plain_column(&idiom), "{col}");
+		}
+		for col in ["tags.*", "items.*.tags", "tags…", "items.*…"] {
+			let idiom = Idiom::from_str(col).expect("valid idiom");
+			assert!(!is_plain_column(&idiom), "{col}");
+		}
+
+		let make_ix = |id: u32, name: &str, cols: &[&str]| IndexDefinition {
+			index_id: IndexId(id),
+			name: name.into(),
+			table_name: "t".into(),
+			cols: cols.iter().map(|c| Idiom::from_str(c).expect("valid idiom")).collect(),
+			index: Index::Idx,
+			count_cond: None,
+			comment: None,
+			prepare_remove: false,
+			nulls_not_distinct: false,
+			format_version: INDEX_FORMAT_VERSION,
+			where_cond: None,
+			key_exprs: None,
+		};
+
+		let ntf_ix = make_ix(1, "idx_ntf", &["items….tags"]);
+		let ntf_comp_ix = make_ix(2, "idx_ntf_grp", &["grp", "items….tags"]);
+		let tf_ix = make_ix(3, "idx_tf", &["tags…"]);
+		assert!(may_have_array_columns(std::slice::from_ref(&ntf_ix)));
+		assert!(!may_have_array_columns(std::slice::from_ref(&tf_ix)));
+
+		let shapes = TableIndexShapes::new([
+			(
+				IndexId(1),
+				Arc::new(IndexShapes::new(true, vec![ValueShape::Array.bit()], Vec::new())),
+			),
+			(
+				IndexId(2),
+				Arc::new(IndexShapes::new(
+					true,
+					vec![ValueShape::Whole.bit(), ValueShape::Array.bit()],
+					Vec::new(),
+				)),
+			),
+			(
+				IndexId(3),
+				Arc::new(IndexShapes::new(true, vec![ValueShape::Whole.bit()], Vec::new())),
+			),
+		]);
+		let elem =
+			with_array_columns_as_elements(Arc::from([ntf_ix, ntf_comp_ix, tf_ix]), &[], &shapes);
+		let ref_at = |idx: usize| {
+			let r = IndexRef::new(&elem.indexes, idx);
+			match elem.scalar.as_ref().and_then(|s| s.get(idx)) {
+				Some(flags) => r.with_scalar_columns(flags.clone()),
+				None => r,
+			}
+		};
+		let ntf_ref = ref_at(0);
+		let ntf_comp_ref = ref_at(1);
+		let tf_ref = ref_at(2);
+
+		let above_z = BTreeAccess::literal_range(Range {
+			start: Bound::Excluded(Value::from("z")),
+			end: Bound::Unbounded,
+		});
+		assert!(access_misses_arrays(&ntf_ref, &above_z));
+		assert!(!access_misses_arrays(&tf_ref, &above_z));
+
+		let grp_prefix = BTreeAccess::literal_compound(vec![Value::from("g")], None);
+		assert!(access_repeats_records(&ntf_comp_ref, &grp_prefix));
+		assert!(
+			!access_repeats_records(&tf_ref, &BTreeAccess::literal_equality(Value::from("s")),)
+		);
+
+		let parse_expr = |sql: &str| {
+			let ast = crate::syn::parse(&format!("RETURN {sql}")).expect("valid expression");
+			let surrealdb_expr::parser::TopLevelExpr::Expr(crate::expr::Expr::Return(out)) =
+				ast.expressions.into_iter().next().expect("one statement")
+			else {
+				panic!("expected RETURN");
+			};
+			lower_expr(out.what).expect("lowered expression")
+		};
+
+		let untyped_elem = with_array_columns_as_elements(
+			Arc::from([
+				make_ix(10, "n_read", &["read"]),
+				make_ix(11, "n_grp_read", &["grp", "read"]),
+			]),
+			&[],
+			&TableIndexShapes::default(),
+		);
+		let registry = FunctionRegistry::new();
+		let untyped_analyzer = untyped_elem.analyzer(None, &registry);
+		for whole_array_pred in [
+			"read = []",
+			"read = ['a', 'b']",
+			"read == []",
+			"read IN [[]]",
+			"read IN ['a', ['a', 'b']]",
+			"read > 'z'",
+			"read >= []",
+		] {
+			let cond = parse_expr(whole_array_pred);
+			assert!(untyped_analyzer.analyze(Some(&cond), None).is_empty(), "{whole_array_pred}");
+			assert!(
+				untyped_analyzer.try_in_expansion(Some(&cond), Direction::Forward).is_none(),
+				"{whole_array_pred}"
+			);
+		}
+
+		// Scalar equality on the same untyped index remains eligible, and a compound
+		// query `grp = 'g' AND read = ['a', 'b']` pins `grp` without pinning `read` to an array.
+		let scalar_eq = parse_expr("read = 'a'");
+		let scalar_cands = untyped_analyzer.analyze(Some(&scalar_eq), None);
+		assert_eq!(scalar_cands.len(), 1);
+		assert_eq!(scalar_cands[0].access, BTreeAccess::literal_equality(Value::from("a")));
+
+		let comp_whole_arr = parse_expr("grp = 'g' AND read = ['a', 'b']");
+		let comp_cands = untyped_analyzer.analyze(Some(&comp_whole_arr), None);
+		assert_eq!(comp_cands.len(), 1);
+		assert_eq!(
+			comp_cands[0].access,
+			BTreeAccess::literal_compound(vec![Value::from("g")], None)
+		);
+	}
+
+	#[test]
+	fn an_element_column_storing_a_value_whole_withholds_containment_despite_declared_array_kind() {
+		use std::sync::Arc;
+
+		use surrealdb_datastore::index_shapes::IndexShapes;
+
+		use super::{TableIndexShapes, ValueShape, with_array_columns_as_elements};
+		use crate::expr::Kind;
+
+		let ix = |cols: &[&str], index: Index| IndexDefinition {
+			index_id: IndexId(1),
+			name: "ix".into(),
+			table_name: "t".into(),
+			cols: cols.iter().map(|c| Idiom::from_str(c).expect("valid idiom")).collect(),
+			index,
+			count_cond: None,
+			comment: None,
+			prepare_remove: false,
+			nulls_not_distinct: false,
+			format_version: INDEX_FORMAT_VERSION,
+			where_cond: None,
+			key_exprs: None,
+		};
+		let shapes = |tracked: bool, bits: Vec<u8>| {
+			TableIndexShapes::new([(IndexId(1), Arc::new(IndexShapes::new(tracked, bits, vec![])))])
+		};
+		let array_field = crate::catalog::FieldDefinition {
+			name: Idiom::from_str("acl").expect("valid idiom"),
+			field_kind: Some(Kind::Array(Box::new(Kind::String), None)),
+			..Default::default()
+		};
+		let whole = ValueShape::Whole.bit();
+		let arrays = ValueShape::Array.bit();
+
+		// Tracked element column storing a whole value (e.g. a set, object, fetched link,
+		// or scalar under `a.*.b`) is withheld even when `acl` is declared `array<string>`
+		// or schemaless.
+		for fields in [&[][..], std::slice::from_ref(&array_field)] {
+			let elem = with_array_columns_as_elements(
+				Arc::from([ix(&["acl.*", "created_at"], Index::Idx)]),
+				fields,
+				&shapes(true, vec![arrays | whole, whole]),
+			);
+			assert_eq!(
+				elem.sets.as_ref().map(|s| s[0].to_vec()),
+				Some(vec![true, false]),
+				"fields len = {}",
+				fields.len()
+			);
+		}
+		// Nested element column (`a.*.b`) storing a whole value (`a = { b: 'alphabet' }`)
+		// and spatial prefix element column (`acl.*` before geometry column) are withheld too.
+		let nested = with_array_columns_as_elements(
+			Arc::from([ix(&["a.*.b"], Index::Idx)]),
+			&[],
+			&shapes(true, vec![whole]),
+		);
+		assert_eq!(nested.sets.as_ref().map(|s| s[0].to_vec()), Some(vec![true]));
+		let spatial = with_array_columns_as_elements(
+			Arc::from([ix(&["acl.*", "pt"], Index::Spatial)]),
+			std::slice::from_ref(&array_field),
+			&shapes(true, vec![whole, whole]),
+		);
+		assert_eq!(spatial.sets.as_ref().map(|s| s[0].to_vec()), Some(vec![true, false]));
+
+		// Array-only tracked index, untracked legacy index, or unread shapes: not withheld.
+		for s in
+			[shapes(true, vec![arrays]), shapes(false, vec![whole]), TableIndexShapes::default()]
+		{
+			let elem = with_array_columns_as_elements(
+				Arc::from([ix(&["acl.*"], Index::Idx)]),
+				std::slice::from_ref(&array_field),
+				&s,
+			);
+			assert!(elem.sets.is_none());
+		}
 	}
 }

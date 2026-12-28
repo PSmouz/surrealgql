@@ -145,7 +145,7 @@ async fn request(
 
 		let cli = ctx.http_client();
 		// Start a new HTTP request using the shared client
-		let mut req = cli.request(method, url);
+		let mut req = cli.request(method, url)?;
 		// Add specified header values
 		for (k, v) in opts.iter() {
 			req = req.header(k.as_str(), v.to_raw_string());

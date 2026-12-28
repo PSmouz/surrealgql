@@ -42,6 +42,7 @@ pub(crate) mod footprint;
 mod manifest;
 pub(crate) mod serve;
 pub(crate) use dispatch::Deref;
+pub(crate) use fulltext::DocIdHints;
 pub(crate) use leaf::Class as LeafClass;
 pub(crate) use morsel::MorselMetrics;
 #[cfg(test)]
@@ -61,7 +62,11 @@ mod function;
 mod graph;
 mod groups;
 mod host;
-pub(crate) use host::{out_of_line, out_of_line_boxed};
+#[cfg(test)]
+pub(crate) use host::{POINT_READS, note_cursor_chunk};
+pub(crate) use host::{in_place_rejects, out_of_line, out_of_line_boxed};
+#[cfg(test)]
+pub(crate) use write::CASCADE_UNITS_RUN;
 mod info;
 mod inline;
 mod interp;
@@ -105,6 +110,9 @@ mod tests_epoch_catalog;
 mod tests_frontier;
 #[cfg(test)]
 #[cfg(feature = "kv-mem")]
+mod tests_function_epoch_cache;
+#[cfg(test)]
+#[cfg(feature = "kv-mem")]
 mod tests_id_list;
 #[cfg(test)]
 #[cfg(feature = "kv-mem")]
@@ -133,6 +141,12 @@ mod tests_request_wakes;
 #[cfg(test)]
 #[cfg(feature = "kv-mem")]
 mod tests_running_compiles;
+#[cfg(test)]
+#[cfg(feature = "kv-mem")]
+mod tests_settle;
+#[cfg(test)]
+#[cfg(feature = "kv-mem")]
+mod tests_split_expansion;
 #[cfg(test)]
 #[cfg(feature = "kv-mem")]
 mod tests_stack;
@@ -177,8 +191,10 @@ mod scalar;
 pub(crate) mod schema_host;
 mod services;
 mod sort;
+mod spatial_nearest;
 pub(crate) mod speculate;
 mod spill;
+pub(in crate::exec) use self::spill::write_run;
 pub(crate) mod store;
 #[cfg(test)]
 #[cfg(feature = "kv-mem")]
@@ -186,6 +202,8 @@ mod tests_enforced;
 #[cfg(test)]
 #[cfg(feature = "kv-mem")]
 mod tests_expression_ranges;
+#[cfg(all(test, feature = "kv-mem"))]
+mod tests_index_id_only;
 #[cfg(all(test, feature = "kv-mem"))]
 mod tests_index_in_place;
 #[cfg(test)]
@@ -417,6 +435,12 @@ impl RequestBuilder {
 		})
 	}
 
+	/// Whether no statement was compiled into the request, so that no entry of it reads the
+	/// request's program.
+	pub(crate) fn is_empty(&self) -> bool {
+		self.statements.is_empty()
+	}
+
 	/// The program of the request: `steps`, and the statements compiled into
 	/// it, each with the units it holds.
 	pub(crate) fn finish(
@@ -496,7 +520,7 @@ pub(crate) async fn plan_front_end(
 	planner: &Planner<'_>,
 	op: LogicalOp,
 ) -> Result<Arc<dyn ExecOperator>, crate::err::Error> {
-	plan_statement(planner, &op).await.map_err(declined)
+	plan_checked(planner, &op, None).await
 }
 
 /// How a statement the VM does not run is handled.

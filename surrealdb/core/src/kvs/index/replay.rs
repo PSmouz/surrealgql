@@ -45,7 +45,7 @@ use crate::val::{RecordId, RecordIdKey, RecordIdentity, Value};
 /// reads it there. A stored value may carry none, or another, so when `needed`
 /// the image is `data` with `id` set to `rid`, the key the record is stored
 /// under. Otherwise, and for data that is no object, it is `data` as it is.
-pub(super) fn entry_image<'a>(data: &'a Value, rid: &RecordId, needed: bool) -> Cow<'a, Value> {
+pub(crate) fn entry_image<'a>(data: &'a Value, rid: &RecordId, needed: bool) -> Cow<'a, Value> {
 	let Value::Object(object) = data else {
 		return Cow::Borrowed(data);
 	};
@@ -133,8 +133,6 @@ impl Building {
 				return Ok(());
 			}
 			self.is_beyond_threshold(None)?;
-			// Check the index still exists and has not been marked for removal
-			self.check_prepare_remove(last_prepare_remove_check).await?;
 			#[cfg(test)]
 			if until == ReplayUntil::CaughtUp {
 				catch_up_hook::before_read(self.ctx.node_id()).await;
@@ -142,6 +140,9 @@ impl Building {
 
 			let (keys, durable_keys) = {
 				let tx = self.new_read_tx().await?;
+				// Check the index still exists and has not been marked for removal, in the
+				// transaction that reads the queues.
+				catch!(tx, self.check_prepare_remove_with_tx(last_prepare_remove_check, &tx).await);
 				let keys = catch!(tx, tx.keys(rng.clone(), INDEXING_BATCH_SIZE, 0, None).await);
 				let durable_keys = if let Some(durable_rng) = &durable_rng {
 					catch!(tx, tx.keys(durable_rng.clone(), INDEXING_BATCH_SIZE, 0, None).await)
@@ -338,9 +339,9 @@ impl Building {
 				return Ok(());
 			}
 			self.stop_for_statement()?;
-			self.check_prepare_remove(last_prepare_remove_check).await?;
 			let keys = {
 				let tx = self.new_read_tx().await?;
+				catch!(tx, self.check_prepare_remove_with_tx(last_prepare_remove_check, &tx).await);
 				let keys = catch!(tx, tx.keys(rng.clone(), INDEXING_BATCH_SIZE, 0, None).await);
 				tx.cancel().await?;
 				keys
@@ -688,6 +689,14 @@ impl Building {
 				};
 				let (opt_values, count_cond_match, queued) = if let Some(a) = existing {
 					(a.old_values, baselined_match(a.count_cond_match), true)
+				} else if self.ix.is_partial() {
+					let image = entry_image(&val.data, &rid, entry.reads_record_id());
+					if !entry.guard_matches(&image, &exec).await?.unwrap_or(true) {
+						count += 1;
+						continue;
+					}
+					let opt_values = entry.values(&image, &exec).await?;
+					(opt_values, None, false)
 				} else {
 					// Otherwise, proceed with normal indexing.
 					let image = entry_image(&val.data, &rid, entry.reads_record_id());
@@ -958,7 +967,8 @@ impl Building {
 	/// so neither is bounded by how much one transaction may write or delete — a
 	/// build can hold a marker for every record written while it scans. Runs at
 	/// the top of every initial scan, before any reader of the markers, renewing
-	/// the build lease on every page so a long rebuild keeps ownership.
+	/// the build lease on every page that writes so a long rebuild keeps
+	/// ownership; a page with nothing to write ends its step.
 	pub(super) async fn rebuild_primary_appendings(&self) -> Result<()> {
 		let generation = self.build_generation.load(Ordering::Acquire);
 		if generation == 0 {
@@ -990,6 +1000,15 @@ impl Building {
 				.next
 				.and(batch.result.last())
 				.map(|last| rng.resume_after(last, Direction::Forward));
+			// A page with no marker has nothing to delete, and its transaction nothing to commit.
+			if batch.result.is_empty() {
+				// Nothing of it needs to commit: the lease renewal it staged is
+				// renewed by the build's next write, so a cancel that fails loses
+				// nothing.
+				let _ = tx.cancel().await;
+				next = after;
+				continue;
+			}
 			for key in &batch.result {
 				catch!(tx, tx.del(Key::from(key.as_slice())).await);
 			}
@@ -1031,6 +1050,16 @@ impl Building {
 				(Some(_), Some((k, _))) => Some(rng.resume_after(k, Direction::Forward)),
 				_ => None,
 			};
+			// A page with no queued mutation has no marker to write, and its transaction nothing
+			// to commit.
+			if batch.result.is_empty() {
+				// Nothing of it needs to commit: the lease renewal it staged is
+				// renewed by the build's next write, so a cancel that fails loses
+				// nothing.
+				let _ = tx.cancel().await;
+				next = after;
+				continue;
+			}
 			// One marker per record on this page, from its earliest mutation here.
 			let mut seen = HashSet::new();
 			let mut firsts = Vec::new();

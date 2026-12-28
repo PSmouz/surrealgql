@@ -49,7 +49,7 @@ fn flat_requests_preserve_statement_metadata() {
 		let ExecutionStatement::Logical(statement) = parsed else {
 			panic!("engine statement must compile directly");
 		};
-		let direct = TopLevelStatement::Surreal(statement);
+		let direct = TopLevelStatement::Surreal(std::sync::Arc::from(statement));
 		let native =
 			TopLevelStatement::Ast(crate::syn::parse(source).unwrap().expressions.remove(0));
 		assert_eq!(direct.statement_type(), kind);

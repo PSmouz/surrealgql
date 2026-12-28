@@ -25,16 +25,17 @@
 //! Ops outside every statement are left alone.
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use smallvec::SmallVec;
+
 use super::driver::{LoCx, LoPass, PassConfig, PassReport, PassRun};
 use crate::exec::ir::analysis::effects;
 use crate::exec::ir::analysis::identity::key_with;
 use crate::exec::ir::core::facts::FactCache;
-use crate::exec::ir::core::fxhash::FxHashMap;
 use crate::exec::ir::core::ir::{Ir, Walk, WalkOrder};
 use crate::exec::ir::core::rewriter::Rewriter;
 use crate::exec::ir::core::value::ValueDef;
 use crate::exec::ir::core::value_table::ValueTable;
-use crate::exec::ir::core::walk::{ancestors, enclosing_statement};
+use crate::exec::ir::core::walk::{ancestors, ops_in};
 use crate::exec::ir::error::IrError;
 use crate::exec::ir::expr::ops::{ExprOp, ExprTag};
 use crate::exec::ir::iface::bounds::{KEYED_LITERAL_MAX_BYTES, value_exceeds};
@@ -88,20 +89,6 @@ pub(super) enum Scope {
 	Logical,
 	/// The expression ops that stand inside a region of a physical op.
 	Physical,
-}
-
-/// Whether a region of a physical op holds `op`, at any depth.
-pub(super) fn in_physical_region(ir: &Ir, op: OpId) -> bool {
-	ancestors(ir, op).any(|(_, owner)| {
-		owner.and_then(|held| ir.op(held)).is_some_and(|data| matches!(data.kind, OpKind::Phys(_)))
-	})
-}
-
-/// Whether `op` stands in a stored clause, whose code is bound and analysed but never rewritten.
-pub(super) fn in_stored_clause(ir: &Ir, op: OpId) -> bool {
-	ancestors(ir, op).any(|(region, _)| {
-		ir.region(region).is_some_and(|held| matches!(held.kind, RegionKind::StoredClause(_)))
-	})
 }
 
 /// Whether `kind` is a literal over [`KEYED_LITERAL_MAX_BYTES`]. Building its key encodes the
@@ -177,16 +164,19 @@ struct Guards {
 	session: bool,
 }
 
-/// Whether two of `ops` that have the shape of a candidate ([`is_candidate`]: an expression op of
-/// a mergeable tag with one result and no region, and not an unkeyed literal) share their tag,
-/// operands, frame and snapshot, which every pair of equal keys ([`key_with`]) does.
-fn has_shape_twins(ir: &Ir, ops: &[OpId]) -> bool {
+/// The isolated scopes within `ops` where two ops that have the shape of a candidate
+/// ([`is_candidate`]: an expression op of a mergeable tag with one result and no region, and not an
+/// unkeyed literal) share their tag, operands, frame, snapshot and identity-bearing attributes,
+/// which every first merged pair does. Because dominance never crosses a region that is isolated
+/// from above ([`Ir::dominates`]), two ops in distinct isolated scopes can neither dominate one
+/// another nor merge transitively through operand rewrites.
+fn twin_scopes(ir: &Ir, ops: &[(OpId, RegionId)]) -> SmallVec<[RegionId; 4]> {
 	use std::hash::{Hash, Hasher};
 	if ops.len() < 2 {
-		return false;
+		return SmallVec::new();
 	}
-	let shaped = |op: &OpId| {
-		let data = ir.op(*op)?;
+	let shaped = |op: OpId| {
+		let data = ir.op(op)?;
 		let OpKind::Expr(kind) = &data.kind else {
 			return None;
 		};
@@ -194,40 +184,74 @@ fn has_shape_twins(ir: &Ir, ops: &[OpId]) -> bool {
 			&& data.regions.is_empty()
 			&& mergeable(kind.tag())
 			&& !is_unkeyed_literal(&data.kind))
-		.then_some(data)
+		.then_some((data, kind))
 	};
-	let mut hashed: Vec<(u64, OpId)> = ops
+	let mut hashed: SmallVec<[(u64, RegionId, OpId); 32]> = ops
 		.iter()
-		.filter_map(|op| {
-			let data = shaped(op)?;
+		.filter_map(|(op, iso)| {
+			let (data, kind) = shaped(*op)?;
 			let mut hasher = std::collections::hash_map::DefaultHasher::new();
-			data.kind.tag().hash(&mut hasher);
+			iso.hash(&mut hasher);
+			kind.tag().hash(&mut hasher);
 			data.operands.hash(&mut hasher);
 			data.frame.hash(&mut hasher);
 			data.snapshot.hash(&mut hasher);
-			Some((hasher.finish(), *op))
+			if let ExprOp::Field {
+				name,
+			} = kind
+			{
+				name.as_str().hash(&mut hasher);
+			} else if let ExprOp::Access {
+				field,
+			} = kind
+			{
+				field.as_str().hash(&mut hasher);
+			} else if let ExprOp::Literal(value) = kind {
+				if let crate::val::Value::Number(crate::val::Number::Int(n)) = value.as_ref() {
+					1u8.hash(&mut hasher);
+					n.hash(&mut hasher);
+				} else if let crate::val::Value::String(s) = value.as_ref() {
+					2u8.hash(&mut hasher);
+					s.as_str().hash(&mut hasher);
+				} else if let crate::val::Value::Bool(b) = value.as_ref() {
+					3u8.hash(&mut hasher);
+					b.hash(&mut hasher);
+				} else if let crate::val::Value::Datetime(dt) = value.as_ref() {
+					4u8.hash(&mut hasher);
+					dt.0.timestamp().hash(&mut hasher);
+				}
+			}
+			Some((hasher.finish(), *iso, *op))
 		})
 		.collect();
 	if hashed.len() < 2 {
-		return false;
+		return SmallVec::new();
 	}
-	hashed.sort_unstable_by_key(|(hash, _)| *hash);
-	let same = |a: OpId, b: OpId| match (ir.op(a), ir.op(b)) {
-		(Some(a), Some(b)) => {
-			a.kind.tag() == b.kind.tag()
-				&& a.operands == b.operands
-				&& a.frame == b.frame
-				&& a.snapshot == b.snapshot
-		}
-		_ => false,
+	hashed.sort_unstable_by_key(|(hash, _, _)| *hash);
+	let same = |a: OpId, b: OpId| {
+		let (Some(a), Some(b)) = (ir.op(a), ir.op(b)) else {
+			return false;
+		};
+		a.kind.tag() == b.kind.tag()
+			&& a.operands == b.operands
+			&& a.frame == b.frame
+			&& a.snapshot == b.snapshot
+			&& a.kind.attrs_eq(&b.kind)
 	};
-	hashed.chunk_by(|a, b| a.0 == b.0).any(|run| {
-		run.len() >= 2
-			&& run
-				.iter()
-				.enumerate()
-				.any(|(at, (_, a))| run[at + 1..].iter().any(|(_, b)| same(*a, *b)))
-	})
+	let mut scopes: SmallVec<[RegionId; 4]> = SmallVec::new();
+	for run in hashed.chunk_by(|a, b| a.0 == b.0) {
+		if run.len() < 2 {
+			continue;
+		}
+		for (at, (_, a_iso, a_op)) in run.iter().enumerate() {
+			if !scopes.contains(a_iso)
+				&& run[at + 1..].iter().any(|(_, b_iso, b_op)| a_iso == b_iso && same(*a_op, *b_op))
+			{
+				scopes.push(*a_iso);
+			}
+		}
+	}
+	scopes
 }
 
 /// What the statement `statement` holds: its own transitive effects, the local effects of every op
@@ -260,14 +284,17 @@ fn guards_of(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, statement: OpId)
 	}
 }
 
-/// Whether `op` may be merged into an earlier op of its key.
+/// Whether `op` may be merged into an earlier op of its key. `op` was already filtered to
+/// outside stored clauses (and inside physical regions for [`Scope::Physical`]) by
+/// [`by_statement`].
 fn is_candidate(
 	ir: &Ir,
 	facts: &mut FactCache,
 	cx: &EffectCx<'_>,
+	statement: OpId,
 	op: OpId,
-	scope: Scope,
-	guards: Guards,
+	closure_free: bool,
+	guards: &mut Option<Guards>,
 ) -> bool {
 	let Some(data) = ir.op(op) else {
 		return false;
@@ -279,37 +306,89 @@ fn is_candidate(
 		|| !data.regions.is_empty()
 		|| !mergeable(kind.tag())
 		|| is_unkeyed_literal(&data.kind)
-		|| in_stored_clause(ir, op)
 	{
 		return false;
 	}
-	if scope == Scope::Physical && !in_physical_region(ir, op) {
-		return false;
-	}
-	let answer = effects::summary_with(ir, facts, cx, op);
+	let answer = if closure_free {
+		effects::summary_closure_free(ir, facts, cx, op)
+	} else {
+		effects::summary_with(ir, facts, cx, op)
+	};
 	if !READS.contains(answer.set) {
 		return false;
 	}
-	let barred_catalog = guards.catalog && answer.set.contains(EffectSet::READS_CATALOG);
-	let barred_session = guards.session && answer.set.intersects(EffectSet::READS_SESSION);
-	!(barred_catalog || barred_session)
+	if answer.set.intersects(EffectSet::READS_CATALOG.union(EffectSet::READS_SESSION)) {
+		let g = *guards.get_or_insert_with(|| guards_of(ir, facts, cx, statement));
+		let barred_catalog = g.catalog && answer.set.contains(EffectSet::READS_CATALOG);
+		let barred_session = g.session && answer.set.intersects(EffectSet::READS_SESSION);
+		if barred_catalog || barred_session {
+			return false;
+		}
+	}
+	true
 }
 
-/// The ops of `ir` in program order, grouped by the statement that encloses them, the groups in
-/// the order their first op is met. An op outside every statement is not listed.
-fn by_statement(ir: &Ir) -> Vec<(OpId, Vec<OpId>)> {
-	let mut groups: Vec<(OpId, Vec<OpId>)> = Vec::new();
-	let mut index: FxHashMap<OpId, usize> = FxHashMap::default();
-	ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
-		if let Some(statement) = enclosing_statement(ir, op) {
-			let at = *index.entry(statement).or_insert_with(|| {
-				groups.push((statement, Vec::new()));
-				groups.len() - 1
-			});
-			groups[at].1.push(op);
+type StatementOps = SmallVec<[(OpId, SmallVec<[(OpId, RegionId); 32]>); 2]>;
+
+/// The expression ops of `ir` in program order outside stored clauses (and inside physical regions
+/// when `scope == Scope::Physical`), each paired with its innermost isolated-from-above region,
+/// grouped by the statement that encloses them, the groups in the order their first op is met. An
+/// op outside every statement is not listed.
+fn by_statement(ir: &Ir, scope: Scope) -> StatementOps {
+	use crate::exec::ir::iface::region_kind::RegionProperties;
+
+	#[allow(clippy::too_many_arguments)]
+	fn collect_region(
+		ir: &Ir,
+		region: RegionId,
+		owner: Option<OpId>,
+		mut stmt: Option<OpId>,
+		iso: RegionId,
+		in_phys: bool,
+		scope: Scope,
+		groups: &mut StatementOps,
+	) {
+		let Some(held) = ir.region(region) else {
+			return;
+		};
+		if matches!(held.kind, RegionKind::StoredClause(_)) {
+			return;
 		}
-		Walk::Continue
-	});
+		if matches!(held.kind, RegionKind::Statement(_)) && owner.is_some() {
+			stmt = owner;
+		}
+		let iso = if held.kind.isolated_from_above() {
+			region
+		} else {
+			iso
+		};
+		for op in ops_in(ir, region) {
+			let Some(data) = ir.op(op) else {
+				continue;
+			};
+			if let Some(statement) = stmt
+				&& (scope == Scope::Logical || in_phys)
+				&& matches!(data.kind, OpKind::Expr(_))
+			{
+				let at = match groups.iter().position(|(held_stmt, _)| *held_stmt == statement) {
+					Some(at) => at,
+					None => {
+						groups.push((statement, SmallVec::new()));
+						groups.len() - 1
+					}
+				};
+				groups[at].1.push((op, iso));
+			}
+			let child_in_phys = in_phys || matches!(data.kind, OpKind::Phys(_));
+			for child in &data.regions {
+				collect_region(ir, *child, Some(op), stmt, iso, child_in_phys, scope, groups);
+			}
+		}
+	}
+
+	let mut groups = SmallVec::new();
+	let top = ir.top();
+	collect_region(ir, top, None, None, top, false, scope, &mut groups);
 	groups
 }
 
@@ -339,7 +418,10 @@ fn same_error_scope(ir: &Ir, op_scope: Option<Option<OpId>>, earlier: ValueId) -
 			op,
 			..
 		}) => op,
-		_ => return true,
+		Some(ValueDef::BlockArg {
+			..
+		})
+		| None => return true,
 	};
 	let definer_scope = ir.op(definer).map(|data| ir.error_scope_owner(data.parent));
 	matches!((op_scope, definer_scope), (Some(own), Some(other)) if own == other)
@@ -357,25 +439,30 @@ pub(super) fn merge_equal_values(
 	cx: &EffectCx<'_>,
 	scope: Scope,
 ) -> Result<u32, IrError> {
+	let closure_free = effects::closure_free(ir);
 	let mut merged = 0;
-	for (statement, ops) in by_statement(ir) {
-		// Two ops merge only under equal keys, and a key names the op's tag, operands, frame and
-		// snapshot: a statement where no two ops that could be candidates share all four has
-		// nothing to merge.
-		if !has_shape_twins(ir, &ops) {
+	for (statement, ops) in by_statement(ir, scope) {
+		// Two ops merge only under equal keys within the same isolated scope, and a key names the
+		// op's tag, operands, frame and snapshot: an isolated scope where no two ops that could be
+		// candidates share all four and equal attributes has nothing to merge.
+		let scopes = twin_scopes(ir, &ops);
+		if scopes.is_empty() {
 			continue;
 		}
-		let guards = guards_of(ir, facts, cx, statement);
+		let mut guards: Option<Guards> = None;
 		let mut table = ValueTable::new();
 		table.enter_statement(Some(statement));
-		for op in ops {
-			if !is_candidate(ir, facts, cx, op, scope, guards) {
+		for (op, iso) in ops {
+			if !scopes.contains(&iso) {
+				continue;
+			}
+			if !is_candidate(ir, facts, cx, statement, op, closure_free, &mut guards) {
 				continue;
 			}
 			let Some(result) = ir.op(op).and_then(|data| data.results.first().copied()) else {
 				continue;
 			};
-			let mut chain: Vec<RegionId> = ancestors(ir, op)
+			let mut chain: SmallVec<[RegionId; 8]> = ancestors(ir, op)
 				.take_while(|(_, owner)| *owner != Some(statement))
 				.map(|(region, _)| region)
 				.collect();

@@ -39,6 +39,19 @@ pub enum DatastoreError {
 	#[error("The transaction was not completed because it exceeded the timeout: {0}")]
 	TransactionTimedout(Duration),
 
+	/// A `NOWAIT` row lock request conflicted with another transaction's lock.
+	#[error("could not obtain lock on row in relation")]
+	LockNotAvailable,
+
+	/// A blocking row lock request exceeded the active lock timeout (`lock_timeout` /
+	/// `innodb_lock_wait_timeout`).
+	#[error("canceling statement due to lock timeout")]
+	LockWaitTimeout,
+
+	/// Acquiring a pessimistic row lock would create a cycle in the wait-for graph.
+	#[error("deadlock detected")]
+	DeadlockDetected,
+
 	/// A blocking index build outlasted the time its statement had left to
 	/// wait for it.
 	///
@@ -103,6 +116,14 @@ pub enum DatastoreError {
 	QueryNotExecuted {
 		message: String,
 	},
+
+	/// A transaction's COMMIT arrived while a statement that may write was still running in it,
+	/// from another request on the same client-owned transaction. The commit persisted nothing,
+	/// and the transaction is cancelled once the last such statement has ended.
+	#[error(
+		"The transaction cannot commit while a statement that may write is still running on it, so it was cancelled"
+	)]
+	CommitWithStatementRunning,
 
 	/// A value could not be allocated from a sequence, because a
 	/// `DEFINE`/`REMOVE SEQUENCE` kept landing while it was being allocated.
@@ -397,12 +418,18 @@ impl LeafError for DatastoreError {
 			DatastoreError::QueryNotExecuted {
 				message,
 			} => TypesError::query(message, QueryError::NotExecuted),
+			DatastoreError::CommitWithStatementRunning => {
+				TypesError::query(message, QueryError::NotExecuted)
+			}
 			// Retryable, and for the same reason a write conflict is: another
 			// statement changed what this one was operating on.
 			DatastoreError::SequenceReset => {
 				TypesError::query(message, QueryError::TransactionConflict)
 			}
 			DatastoreError::SequenceExhausted => TypesError::query(message, None),
+			DatastoreError::LockNotAvailable
+			| DatastoreError::LockWaitTimeout
+			| DatastoreError::DeadlockDetected => TypesError::query(message, None),
 			DatastoreError::CorruptedIndex(_)
 			| DatastoreError::IndexAlreadyBuilding {
 				..

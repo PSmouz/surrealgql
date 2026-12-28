@@ -26,14 +26,13 @@
 
 use std::sync::Arc;
 
-use surrealdb_strand::Strand;
 use surrealdb_types::{SqlFormat, ToSql};
 
 use super::helpers::validate_return;
 use crate::ctx::Context;
 use crate::dbs::Variables;
 use crate::exec::vm::ClosureDigest;
-use crate::exec::vm::closure::Invoked;
+use crate::exec::vm::closure::{Bound, Invoked};
 use crate::exec::{Error as ExecError, EvalContext, ExecutionContext};
 use crate::expr::logical::LogicalClosure;
 use crate::expr::{ControlFlow, Error as ExprError, FlowResult, Kind, Param};
@@ -113,6 +112,11 @@ pub struct CompiledClosure {
 	/// Whether the body reads the row of the frame that invokes it, which its
 	/// unit is then lowered to take.
 	reads_row: bool,
+	/// The `AUTH LIMIT` capping the principal the body runs as, where the
+	/// closure was made in a frame whose principal is capped below uncapped
+	/// root: an invocation narrows its caller by this limit, so a closure made
+	/// in a capped frame never runs above that cap when a wider caller invokes it.
+	auth_limit: Option<surrealdb_iam::AuthLimit>,
 	/// Set where a parameter its body reads was bound, where the closure was
 	/// made, to a KNN query vector's row being scanned
 	/// ([`Binding::Forbidden`](crate::ctx::Binding::Forbidden)): that binding
@@ -121,6 +125,12 @@ pub struct CompiledClosure {
 	/// invocation raises. Making the closure, and passing it along, reads
 	/// nothing.
 	forbidden: Option<Arc<crate::exec::context::ForbiddenRow>>,
+	/// Whether the body may write ([`LogicalExpr::read_only`] of it does not hold). An invocation
+	/// of such a body arms the writer fence of the request it runs in
+	/// ([`crate::dbs::request_writer::RequestWriter::arm_late`]) before the body runs.
+	///
+	/// [`LogicalExpr::read_only`]: crate::expr::logical::LogicalExpr::read_only
+	writes: bool,
 }
 
 impl std::fmt::Debug for CompiledClosure {
@@ -153,13 +163,15 @@ impl BuiltinClosureObj for CompiledClosure {
 	/// This is what makes two `Closure::Expr` values equal. Any other builtin
 	/// closure is a different closure.
 	/// Equal closures behave alike when invoked: the same source over the same
-	/// captures, and both or neither carrying a refusal of a KNN query vector's
-	/// row being scanned, which `captures` cannot hold.
+	/// captures under the same `AUTH LIMIT`, and both or neither carrying a
+	/// refusal of a KNN query vector's row being scanned, which `captures`
+	/// cannot hold.
 	fn dyn_eq(&self, other: &dyn BuiltinClosureObj) -> bool {
 		match other.as_any().downcast_ref::<CompiledClosure>() {
 			Some(other) => {
 				self.sql == other.sql
 					&& self.captures == other.captures
+					&& self.auth_limit == other.auth_limit
 					&& self.forbidden.is_some() == other.forbidden.is_some()
 			}
 			None => false,
@@ -190,7 +202,9 @@ impl CompiledClosure {
 			digest,
 			dives: true,
 			reads_row: false,
+			auth_limit: None,
 			forbidden: None,
+			writes: !closure.body.read_only(),
 		}
 	}
 
@@ -232,6 +246,22 @@ impl CompiledClosure {
 		self
 	}
 
+	/// This value, its every invocation capped to `auth_limit`.
+	pub(crate) fn limiting_auth(mut self, auth_limit: surrealdb_iam::AuthLimit) -> Self {
+		self.auth_limit = Some(auth_limit);
+		self
+	}
+
+	/// The `AUTH LIMIT` capping every invocation of this value, if any.
+	pub(crate) fn auth_limit(&self) -> Option<&surrealdb_iam::AuthLimit> {
+		self.auth_limit.as_ref()
+	}
+
+	/// Whether the body may write.
+	pub(crate) fn writes(&self) -> bool {
+		self.writes
+	}
+
 	/// Whether an invocation spends a unit of the computation-depth budget.
 	pub(crate) fn dives(&self) -> bool {
 		self.dives
@@ -255,6 +285,7 @@ impl CompiledClosure {
 		});
 		let digest = ClosureDigest::of(&logical);
 		let reads_row = crate::exec::ir::build::logical::closure_reads_row(&logical);
+		let writes = !logical.body.read_only();
 		Ok(Self {
 			args: logical.args.clone(),
 			returns: logical.returns.clone(),
@@ -264,7 +295,9 @@ impl CompiledClosure {
 			digest,
 			dives: true,
 			reads_row,
+			auth_limit: None,
 			forbidden: None,
+			writes,
 		})
 	}
 
@@ -278,15 +311,45 @@ impl CompiledClosure {
 		self.digest
 	}
 
+	/// Whether any declared parameter kind holds a named type that must be
+	/// checked against the catalog.
+	fn has_named_arg_types(&self) -> bool {
+		self.args.iter().any(|(_, kind)| kind.has_named_type())
+	}
+
+	/// Whether the declared return kind holds a named type that must be
+	/// checked against the catalog.
+	fn has_named_return_type(&self) -> bool {
+		self.returns.as_ref().is_some_and(Kind::has_named_type)
+	}
+
+	/// Whether any declared parameter kind or the return kind holds a named
+	/// type that must be checked against the catalog.
+	fn has_named_arg_or_return_types(&self) -> bool {
+		self.has_named_arg_types() || self.has_named_return_type()
+	}
+
+	/// Bind `args` to the declared parameters synchronously when no parameter
+	/// kind holds a named type.
+	fn bind_args_sync(&self, args: Vec<Value>) -> anyhow::Result<Bound> {
+		if self.args.iter().all(|(_, kind)| matches!(kind, Kind::Any))
+			&& args.len() >= self.args.len()
+		{
+			let mut args = args;
+			args.truncate(self.args.len());
+			return Ok(args);
+		}
+		bind_closure_args(&self.args, args)
+	}
+
 	/// Bind `args` to the declared parameters, coercing each to its kind and judging it against
 	/// the named types the kind holds where `ctx` reaches the catalog. A parameter the
 	/// invocation leaves out is judged as NONE, so it may be left out only where its kind, with
 	/// the named types it holds, admits NONE.
-	async fn bind_args(
-		&self,
-		ctx: &EvalContext<'_>,
-		args: Vec<Value>,
-	) -> anyhow::Result<Vec<(Strand, Value)>> {
+	async fn bind_args(&self, ctx: &EvalContext<'_>, args: Vec<Value>) -> anyhow::Result<Bound> {
+		if !self.has_named_arg_types() {
+			return self.bind_args_sync(args);
+		}
 		let values = bind_closure_args(&self.args, args)?;
 		let refused = |param: &Param, e| ExprError::InvalidFunctionArguments {
 			name: "ANONYMOUS".to_string(),
@@ -301,7 +364,7 @@ impl CompiledClosure {
 			let value = crate::exec::vm::schema_host::check_types_held(ctx.exec_ctx, kind, value)
 				.await
 				.map_err(|e| refused(param, e))?;
-			bound.push((param.clone().into_strand(), value));
+			bound.push(value);
 		}
 		for (param, kind) in declared {
 			crate::exec::vm::schema_host::check_types_held(ctx.exec_ctx, kind, Value::None)
@@ -346,7 +409,20 @@ impl CompiledClosure {
 		ctx: &EvalContext<'_>,
 		args: Vec<Value>,
 	) -> FlowResult<Value> {
-		let bound = self.bind_args(ctx, args).await?;
+		let bound = if self.has_named_arg_types() {
+			self.bind_args(ctx, args).await?
+		} else {
+			let bound = self.bind_args_sync(args)?;
+			match crate::exec::vm::closure::try_invoke_frameless_sync(self, ctx, bound) {
+				Ok(ran) => return ran,
+				Err(bound) => bound,
+			}
+		};
+		self.evaluate_bound(ctx, bound).await
+	}
+
+	/// [`Self::evaluate_body`] once `bound` has been coerced and checked.
+	async fn evaluate_bound(&self, ctx: &EvalContext<'_>, bound: Bound) -> FlowResult<Value> {
 		match crate::exec::vm::closure::run_unit(self, ctx, bound).await {
 			Invoked::Ran(ran) => ran,
 			// The unit the instruction handing the value over linked stopped
@@ -359,15 +435,22 @@ impl CompiledClosure {
 		}
 	}
 
+	/// Finish an invocation asynchronously once `bound` has been bound and the
+	/// synchronous fast path handed it back.
+	async fn finish_async_bound(
+		&self,
+		ctx: &EvalContext<'_>,
+		bound: Bound,
+	) -> anyhow::Result<Value> {
+		let evaluated = self.evaluate_bound(ctx, bound).await;
+		self.returned(ctx, evaluated).await.map_err(map_control_flow)
+	}
+
 	/// The body's value for an invocation from `ctx` whose linked unit no
 	/// longer stands: it links the unit again and runs what it linked.
 	/// The caller boxes this future, which keeps the native stack small when
 	/// a body nests invocations up to the depth budget.
-	async fn relinked(
-		&self,
-		ctx: &EvalContext<'_>,
-		bound: Vec<(Strand, Value)>,
-	) -> FlowResult<Value> {
+	async fn relinked(&self, ctx: &EvalContext<'_>, bound: Bound) -> FlowResult<Value> {
 		crate::exec::vm::closure::link(self, ctx).await?;
 		match crate::exec::vm::closure::run_unit(self, ctx, bound).await {
 			Invoked::Ran(ran) => ran,
@@ -391,9 +474,25 @@ impl CompiledClosure {
 		args: Vec<Value>,
 		relinked: bool,
 	) -> Option<FlowResult<Value>> {
-		let bound = match self.bind_args(ctx, args).await {
-			Ok(bound) => bound,
-			Err(e) => return Some(Err(e.into())),
+		let bound = if self.has_named_arg_types() {
+			match self.bind_args(ctx, args).await {
+				Ok(bound) => bound,
+				Err(e) => return Some(Err(e.into())),
+			}
+		} else {
+			let bound = match self.bind_args_sync(args) {
+				Ok(bound) => bound,
+				Err(e) => return Some(Err(e.into())),
+			};
+			match crate::exec::vm::closure::try_invoke_frameless_sync(self, ctx, bound) {
+				Ok(evaluated) => {
+					if !self.has_named_return_type() {
+						return Some(self.returned_sync(ctx, evaluated));
+					}
+					return Some(self.returned(ctx, evaluated).await);
+				}
+				Err(bound) => bound,
+			}
 		};
 		let evaluated = match crate::exec::vm::closure::run_unit(self, ctx, bound).await {
 			Invoked::Ran(ran) => ran,
@@ -401,6 +500,25 @@ impl CompiledClosure {
 			Invoked::Unlinked(_) => return None,
 		};
 		Some(self.returned(ctx, evaluated).await)
+	}
+
+	/// Validate and coerce `evaluated` against the declared return kind when
+	/// it holds no named types.
+	fn returned_sync(
+		&self,
+		ctx: &EvalContext<'_>,
+		evaluated: FlowResult<Value>,
+	) -> FlowResult<Value> {
+		ctx.exec_ctx.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+		let result = match evaluated {
+			Ok(v) => v,
+			Err(ControlFlow::Return(v)) => v,
+			Err(ControlFlow::Break) | Err(ControlFlow::Continue) => {
+				return Err(ExecError::InvalidControlFlow.into());
+			}
+			Err(e) => return Err(e),
+		};
+		Ok(validate_return("ANONYMOUS", self.returns.as_ref(), result)?)
 	}
 
 	/// The value of an invocation whose body evaluated to `evaluated`: a
@@ -412,17 +530,8 @@ impl CompiledClosure {
 		ctx: &EvalContext<'_>,
 		evaluated: FlowResult<Value>,
 	) -> FlowResult<Value> {
-		let result = match evaluated {
-			Ok(v) => v,
-			Err(ControlFlow::Return(v)) => v,
-			Err(ControlFlow::Break) | Err(ControlFlow::Continue) => {
-				return Err(ExecError::InvalidControlFlow.into());
-			}
-			Err(e) => return Err(e),
-		};
-
-		let value = validate_return("ANONYMOUS", self.returns.as_ref(), result)?;
-		let Some(kind) = self.returns.as_ref() else {
+		let value = self.returned_sync(ctx, evaluated)?;
+		let Some(kind) = self.returns.as_ref().filter(|kind| kind.has_named_type()) else {
 			return Ok(value);
 		};
 		crate::exec::vm::schema_host::check_types_held(ctx.exec_ctx, kind, value).await.map_err(
@@ -446,14 +555,14 @@ impl CompiledClosure {
 	pub(crate) fn frame(
 		&self,
 		ctx: &EvalContext<'_>,
-		bound: Vec<(Strand, Value)>,
+		bound: Bound,
 		units: Option<Arc<crate::exec::vm::closure::ClosureUnits>>,
 	) -> FlowResult<ExecutionContext> {
 		let mut isolated = Context::new_isolated(ctx.exec_ctx.ctx());
 		isolated.inherit_request_params(ctx.exec_ctx.ctx());
 		isolated.attach_captures(self.captures.clone())?;
-		for (name, value) in bound {
-			isolated.add_value(name, Arc::new(value));
+		for ((param, _), value) in self.args.iter().zip(bound) {
+			isolated.add_value(param.clone().into_strand(), Arc::new(value));
 		}
 		if let Some(units) = units {
 			isolated.set_vm_closures(units);
@@ -464,6 +573,12 @@ impl CompiledClosure {
 			ctx.exec_ctx.clone()
 		};
 		let frame = frame.with_new_ctx(isolated.freeze());
+		let frame = match &self.auth_limit {
+			Some(limit) if frame.root().auth.is_narrowed_by(limit) => {
+				frame.with_limited_auth(limit)
+			}
+			Some(_) | None => frame,
+		};
 		let frame = match &ctx.computing_record {
 			Some(record) => frame.with_computing_record(Some(Arc::clone(record))),
 			None => frame,
@@ -487,34 +602,71 @@ impl CompiledClosure {
 // StreamingClosureEvaluator - the value layer's seam, for streaming callers
 // =============================================================================
 
+/// Map a [`ControlFlow`] escaping a closure invocation into an error for
+/// [`ClosureEvaluator`].
+fn map_control_flow(ctrl: ControlFlow) -> anyhow::Error {
+	match ctrl {
+		ControlFlow::Err(e) => e,
+		other @ (ControlFlow::Break | ControlFlow::Continue | ControlFlow::Return(_)) => {
+			anyhow::Error::new(crate::err::EngineError::Internal(format!(
+				"unexpected control flow from a closure body: {other}"
+			)))
+		}
+	}
+}
+
 /// The engine's [`ClosureEvaluator`]: invokes a closure with the
 /// evaluation context of the expression that holds it, so a closure-taking
 /// builtin (`array::map`, `value::chain`, …) run by the engine
 /// evaluates a compiled body without leaving the engine.
 pub(crate) struct StreamingClosureEvaluator<'a> {
 	ctx: &'a EvalContext<'a>,
+	cache: std::sync::OnceLock<crate::exec::vm::closure::CachedSyncUnit>,
 }
 
 impl<'a> StreamingClosureEvaluator<'a> {
 	pub(crate) fn new(ctx: &'a EvalContext<'a>) -> Self {
 		Self {
 			ctx,
+			cache: std::sync::OnceLock::new(),
 		}
 	}
 }
 
 impl ClosureEvaluator for StreamingClosureEvaluator<'_> {
 	fn invoke<'a>(&'a self, closure: &'a Closure, args: Vec<Value>) -> BoxInvokeFut<'a> {
-		Box::pin(async move {
-			super::helpers::invoke_closure(closure, args, self.ctx).await.map_err(|ctrl| match ctrl
+		if let Closure::Builtin(obj) = closure
+			&& let Some(compiled) = obj.as_any().downcast_ref::<CompiledClosure>()
+			&& !compiled.has_named_arg_or_return_types()
+		{
+			let bound = match compiled.bind_args_sync(args) {
+				Ok(bound) => bound,
+				Err(e) => return Box::pin(std::future::ready(Err(e))),
+			};
+			if let Some(resolved) =
+				crate::exec::vm::closure::resolve_sync_unit(compiled, self.ctx, &self.cache)
 			{
-				ControlFlow::Err(e) => e,
-				other @ (ControlFlow::Break | ControlFlow::Continue | ControlFlow::Return(_)) => {
-					anyhow::Error::new(crate::err::EngineError::Internal(format!(
-						"unexpected control flow from a closure body: {other}"
-					)))
+				let unit = match resolved {
+					Ok(unit) => unit,
+					Err(ctrl) => return Box::pin(std::future::ready(Err(map_control_flow(ctrl)))),
+				};
+				match crate::exec::vm::closure::try_run_frameless_sync(
+					unit, compiled, self.ctx, bound,
+				) {
+					Ok(evaluated) => {
+						let mapped =
+							compiled.returned_sync(self.ctx, evaluated).map_err(map_control_flow);
+						return Box::pin(std::future::ready(mapped));
+					}
+					Err(bound) => {
+						return Box::pin(compiled.finish_async_bound(self.ctx, bound));
+					}
 				}
-			})
+			}
+			return Box::pin(compiled.finish_async_bound(self.ctx, bound));
+		}
+		Box::pin(async move {
+			super::helpers::invoke_closure(closure, args, self.ctx).await.map_err(map_control_flow)
 		})
 	}
 }

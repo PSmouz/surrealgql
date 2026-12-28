@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::str::FromStr;
@@ -17,6 +18,7 @@ use surrealdb_types::{
 
 use super::error::PgError;
 use super::families::{self, Family};
+use super::time_zone::{Zone, ZoneOffset};
 use super::typing::{PgType, base_type, rectangular_dims};
 
 // Postgres type OIDs recognised when decoding Bind parameters.
@@ -185,12 +187,218 @@ fn wall_micros_since_pg_epoch(value: &Value) -> Option<Result<i64, PgError>> {
 	)
 }
 
-/// Encode one cell into the Postgres text format for its column type.
+/// Output format for PostgreSQL `bytea` text encoding (`SET bytea_output = 'hex' | 'escape'`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ByteaOutput {
+	#[default]
+	Hex,
+	Escape,
+}
+
+/// Output display style of PostgreSQL's `DateStyle` GUC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum DateStyleFormat {
+	#[default]
+	Iso,
+	Postgres,
+	Sql,
+	German,
+}
+
+/// Field-order component of PostgreSQL's `DateStyle` GUC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum DateStyleOrder {
+	#[default]
+	Mdy,
+	Dmy,
+	Ymd,
+}
+
+/// Combined PostgreSQL `DateStyle` setting (`"<Format>, <Order>"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct DateStyle {
+	pub format: DateStyleFormat,
+	pub order: DateStyleOrder,
+}
+
+impl DateStyle {
+	/// Parse a `SET DateStyle` value relative to `current` (since PostgreSQL allows changing only
+	/// the style or only the order). Returns `None` on invalid or conflicting tokens.
+	pub(crate) fn parse(raw: &str, current: Self) -> Option<Self> {
+		let mut format: Option<DateStyleFormat> = None;
+		let mut order: Option<DateStyleOrder> = None;
+		let mut saw_any = false;
+		for part in raw.split(',') {
+			let token = part.trim();
+			if token.is_empty() {
+				continue;
+			}
+			saw_any = true;
+			match token.to_ascii_lowercase().as_str() {
+				"default" => {
+					if format.is_some() || order.is_some() {
+						return None;
+					}
+					format = Some(DateStyleFormat::Iso);
+					order = Some(DateStyleOrder::Mdy);
+				}
+				"iso" => {
+					if format.replace(DateStyleFormat::Iso).is_some() {
+						return None;
+					}
+				}
+				"postgres" => {
+					if format.replace(DateStyleFormat::Postgres).is_some() {
+						return None;
+					}
+				}
+				"sql" => {
+					if format.replace(DateStyleFormat::Sql).is_some() {
+						return None;
+					}
+				}
+				"german" => {
+					if format.replace(DateStyleFormat::German).is_some() {
+						return None;
+					}
+				}
+				"mdy" | "us" | "noneuro" | "noneuropean" => {
+					if order.replace(DateStyleOrder::Mdy).is_some() {
+						return None;
+					}
+				}
+				"dmy" | "euro" | "european" => {
+					if order.replace(DateStyleOrder::Dmy).is_some() {
+						return None;
+					}
+				}
+				"ymd" => {
+					if order.replace(DateStyleOrder::Ymd).is_some() {
+						return None;
+					}
+				}
+				_ => return None,
+			}
+		}
+		if !saw_any {
+			return None;
+		}
+		let resolved_format = format.unwrap_or(current.format);
+		let resolved_order = match (order, format) {
+			(Some(o), _) => o,
+			(None, Some(DateStyleFormat::German)) => DateStyleOrder::Dmy,
+			(None, _) => current.order,
+		};
+		Some(Self {
+			format: resolved_format,
+			order: resolved_order,
+		})
+	}
+
+	/// Canonical PostgreSQL display form (e.g. `"ISO, MDY"`).
+	pub(crate) fn canonical(self) -> String {
+		let fmt = match self.format {
+			DateStyleFormat::Iso => "ISO",
+			DateStyleFormat::Postgres => "Postgres",
+			DateStyleFormat::Sql => "SQL",
+			DateStyleFormat::German => "German",
+		};
+		let ord = match self.order {
+			DateStyleOrder::Mdy => "MDY",
+			DateStyleOrder::Dmy => "DMY",
+			DateStyleOrder::Ymd => "YMD",
+		};
+		format!("{fmt}, {ord}")
+	}
+}
+
+/// Output display style for PostgreSQL `interval` values (`SET IntervalStyle = ...`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum IntervalStyle {
+	#[default]
+	Postgres,
+	PostgresVerbose,
+	SqlStandard,
+	Iso8601,
+}
+
+impl IntervalStyle {
+	pub(crate) fn parse(raw: &str) -> Option<Self> {
+		match raw.trim().to_ascii_lowercase().as_str() {
+			"postgres" => Some(Self::Postgres),
+			"postgres_verbose" => Some(Self::PostgresVerbose),
+			"sql_standard" => Some(Self::SqlStandard),
+			"iso_8601" => Some(Self::Iso8601),
+			_ => None,
+		}
+	}
+
+	pub(crate) fn as_str(self) -> &'static str {
+		match self {
+			Self::Postgres => "postgres",
+			Self::PostgresVerbose => "postgres_verbose",
+			Self::SqlStandard => "sql_standard",
+			Self::Iso8601 => "iso_8601",
+		}
+	}
+}
+
+/// Session-scoped formatting options applied when encoding PostgreSQL text-format result cells.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextFormatOptions {
+	pub zone: Zone,
+	pub bytea_output: ByteaOutput,
+	pub date_style: DateStyle,
+	pub interval_style: IntervalStyle,
+	pub extra_float_digits: i32,
+}
+
+impl Default for TextFormatOptions {
+	fn default() -> Self {
+		Self {
+			zone: Zone::UTC,
+			bytea_output: ByteaOutput::Hex,
+			date_style: DateStyle::default(),
+			interval_style: IntervalStyle::default(),
+			extra_float_digits: 1,
+		}
+	}
+}
+
+/// [`encode_text_in`] for a session whose time zone is UTC.
+#[cfg(test)]
+pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError> {
+	encode_text_in(value, ty, Zone::UTC)
+}
+
+/// Encode one cell into the Postgres text format for its column type using default formatting
+/// options in `zone`.
+pub(super) fn encode_text_in(value: Value, ty: &PgType, zone: Zone) -> Result<Vec<u8>, PgError> {
+	encode_text_with(
+		value,
+		ty,
+		TextFormatOptions {
+			zone,
+			..TextFormatOptions::default()
+		},
+	)
+}
+
+/// Encode one cell into the Postgres text format for its column type honouring session formatting
+/// options (`TimeZone`, `bytea_output`).
 ///
 /// Column types are inferred from the values themselves (see
 /// [`super::typing::shape_result`]), so a mismatch here is an internal
 /// invariant failure, not a user error.
-pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError> {
+///
+/// A `timestamptz`, at any depth of an array, record or range, is written as the wall-clock time
+/// of the session `zone` followed by the offset in force in it at that instant.
+pub(super) fn encode_text_with(
+	value: Value,
+	ty: &PgType,
+	opts: TextFormatOptions,
+) -> Result<Vec<u8>, PgError> {
+	let zone = opts.zone;
 	if let Some(positive) = infinite_sign(&value)
 		&& matches!(ty, PgType::Date | PgType::Timestamp | PgType::Timestamptz)
 	{
@@ -275,9 +483,9 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 		PgType::Float4 => {
 			if let Value::Number(ref n) = value {
 				if let Number::F32(f) = *n {
-					Ok(float32_text(f))
+					Ok(float32_text_with(f, opts.extra_float_digits))
 				} else if let Some(f) = n.to_f64() {
-					Ok(float_text(f))
+					Ok(float_text_with(f, opts.extra_float_digits))
 				} else {
 					Err(mismatch(&value, ty))
 				}
@@ -295,7 +503,7 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 			if let Value::Number(ref n) = value
 				&& let Some(f) = n.to_f64()
 			{
-				Ok(float_text(f))
+				Ok(float_text_with(f, opts.extra_float_digits))
 			} else if let Value::String(ref s) = value
 				&& s.parse::<f64>().is_ok()
 			{
@@ -324,10 +532,13 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 		}
 		PgType::Char => {
 			if let Value::String(s) = value {
-				let first = s.chars().next().unwrap_or('\0');
-				Ok(first.to_string().into_bytes())
+				match s.chars().next() {
+					Some('\0') | None => Ok(Vec::new()),
+					Some(first) => Ok(first.to_string().into_bytes()),
+				}
 			} else if let Value::Number(ref n) = value {
 				match n.wide() {
+					Wide::Int(0) => Ok(Vec::new()),
 					Wide::Int(i) => Ok(vec![i as u8]),
 					Wide::Float(_) | Wide::Decimal(_) | Wide::BigDecimal(_) => {
 						Err(mismatch(&value, ty))
@@ -338,7 +549,7 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 			}
 		}
 		PgType::Name | PgType::Text | PgType::Bpchar | PgType::Varchar | PgType::Enum(_) => {
-			text_form(value, ty)
+			text_form(value, ty, zone)
 		}
 		PgType::Inet
 		| PgType::Cidr
@@ -380,7 +591,7 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 		| PgType::Tstzmultirange
 		| PgType::Datemultirange
 		| PgType::Int8multirange => match Family::of(ty) {
-			Some(family) => families::encode_text(&family, value, ty),
+			Some(family) => families::encode_text(&family, value, ty, zone),
 			None => Err(mismatch(&value, ty)),
 		},
 		PgType::Xml
@@ -389,17 +600,17 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 		| PgType::Jsonpath
 		| PgType::Tid
 		| PgType::PgSnapshot
-		| PgType::TxidSnapshot => text_form(value, ty),
+		| PgType::TxidSnapshot => text_form(value, ty, zone),
 		PgType::Date => {
 			if let Value::Datetime(dt) = value {
-				Ok(date_text(dt.into_inner().date_naive()))
+				Ok(date_text_styled(dt.into_inner().date_naive(), opts.date_style))
 			} else if let Value::Date(d) = value {
-				Ok(date_text(d.into_inner()))
+				Ok(date_text_styled(d.into_inner(), opts.date_style))
 			} else if let Value::Timestamp(t) = value {
-				Ok(date_text(t.into_inner().date()))
+				Ok(date_text_styled(t.into_inner().date(), opts.date_style))
 			} else if let Value::String(s) = value {
 				if let Some(nd) = parse_date(&s) {
-					Ok(date_text(nd))
+					Ok(date_text_styled(nd, opts.date_style))
 				} else {
 					Ok(s.into_bytes())
 				}
@@ -441,11 +652,11 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 		}
 		PgType::Timestamp => {
 			if let Value::Datetime(dt) = value {
-				Ok(timestamp_text(dt.into_inner()))
+				Ok(timestamp_text_styled(dt.into_inner(), opts.date_style))
 			} else if let Value::Timestamp(t) = value {
-				Ok(timestamp_text(t.into_inner().and_utc()))
+				Ok(timestamp_text_styled(t.into_inner().and_utc(), opts.date_style))
 			} else if let Value::Date(d) = value {
-				Ok(timestamp_text(midnight_utc(d.into_inner())))
+				Ok(timestamp_text_styled(midnight_utc(d.into_inner()), opts.date_style))
 			} else if let Value::String(s) = value {
 				Ok(s.into_bytes())
 			} else {
@@ -454,11 +665,16 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 		}
 		PgType::Timestamptz => {
 			if let Value::Datetime(dt) = value {
-				Ok(timestamptz_text(dt.into_inner()))
+				timestamptz_text_styled(dt.into_inner(), zone, opts.date_style)
 			} else if let Value::Timestamp(t) = value {
-				Ok(timestamptz_text(t.into_inner().and_utc()))
+				// A zone-less time in a `timestamptz` column is a time of the session zone.
+				zoneless_text_styled(t.into_inner(), zone, opts.date_style)
 			} else if let Value::Date(d) = value {
-				Ok(timestamptz_text(midnight_utc(d.into_inner())))
+				zoneless_text_styled(
+					d.into_inner().and_time(chrono::NaiveTime::MIN),
+					zone,
+					opts.date_style,
+				)
 			} else if let Value::String(s) = value {
 				Ok(s.into_bytes())
 			} else {
@@ -467,11 +683,11 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 		}
 		PgType::Interval => {
 			if let Value::Duration(d) = value {
-				Ok(interval_text(d.into_inner()))
+				Ok(duration_styled_text(d.into_inner(), opts.interval_style))
 			} else if let Value::Interval(i) = value {
-				Ok(interval_postgres_text(i.months(), i.days(), i.micros()))
+				Ok(interval_styled_text(i.months(), i.days(), i.micros(), opts.interval_style))
 			} else if let Value::Time(t) = value {
-				Ok(interval_postgres_text(0, 0, (t.nanos() / 1_000) as i64))
+				Ok(interval_styled_text(0, 0, (t.nanos() / 1_000) as i64, opts.interval_style))
 			} else {
 				Err(mismatch(&value, ty))
 			}
@@ -487,7 +703,12 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 		}
 		PgType::Bytea => {
 			if let Value::Bytes(b) = value {
-				Ok(bytea_hex(&b.into_inner()).into_bytes())
+				let bytes = b.into_inner();
+				let rendered = match opts.bytea_output {
+					ByteaOutput::Hex => bytea_hex(&bytes),
+					ByteaOutput::Escape => bytea_escape(&bytes),
+				};
+				Ok(rendered.into_bytes())
 			} else {
 				Err(mismatch(&value, ty))
 			}
@@ -503,14 +724,14 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 			..
 		} => {
 			if let Value::Object(obj) = value {
-				composite_text(&obj, fields)
+				composite_text(&obj, fields, zone)
 			} else {
 				Err(mismatch(&value, ty))
 			}
 		}
 		PgType::Record => {
 			if let Value::Object(obj) = value {
-				record_text(&obj)
+				record_text(&obj, zone)
 			} else {
 				Err(mismatch(&value, ty))
 			}
@@ -518,7 +739,7 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 		PgType::Array(elem_ty) => {
 			if let Value::Array(arr) = value {
 				check_rectangular(arr.as_slice(), elem_ty)?;
-				array_text(arr.as_slice(), elem_ty)
+				array_text(arr.as_slice(), elem_ty, zone)
 			} else if let Value::String(s) = value {
 				Ok(s.into_bytes())
 			} else {
@@ -533,9 +754,9 @@ pub(super) fn encode_text(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError>
 /// ([`base_type`]), so a column inferred from its rows and a column declared
 /// as text show one value in one form. A string is its own text, and a record
 /// id, range, regex, file or table is its SurrealQL source; every other kind
-/// is encoded by [`encode_text`] for its own type. None of those types is a
+/// is encoded by [`encode_text_in`] for its own type. None of those types is a
 /// text type, so that call cannot come back to this function.
-fn text_form(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError> {
+fn text_form(value: Value, ty: &PgType, zone: Zone) -> Result<Vec<u8>, PgError> {
 	match value {
 		Value::String(s) => Ok(s.into_bytes()),
 		v @ (Value::RecordId(_)
@@ -559,7 +780,7 @@ fn text_form(value: Value, ty: &PgType) -> Result<Vec<u8>, PgError> {
 		| Value::Array(_)
 		| Value::Object(_)
 		| Value::Set(_)) => match base_type(&v) {
-			Some(own) => encode_text(v, &own),
+			Some(own) => encode_text_in(v, &own, zone),
 			None => Err(mismatch(&v, ty)),
 		},
 	}
@@ -571,6 +792,22 @@ fn bytea_hex(bytes: &[u8]) -> String {
 	out.push_str("\\x");
 	for byte in bytes {
 		write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+	}
+	out
+}
+
+/// The `bytea` escape text form: printable ASCII passes through (with `\` doubled as `\\`) and
+/// every other byte is formatted as a three-digit octal escape (`\NNN`).
+fn bytea_escape(bytes: &[u8]) -> String {
+	let mut out = String::with_capacity(bytes.len());
+	for &byte in bytes {
+		if byte == b'\\' {
+			out.push_str("\\\\");
+		} else if (0x20..=0x7e).contains(&byte) {
+			out.push(byte as char);
+		} else {
+			write!(out, "\\{byte:03o}").expect("writing to a String cannot fail");
+		}
 	}
 	out
 }
@@ -592,7 +829,7 @@ fn narrow<T: TryFrom<i64>>(value: i64, ty: &PgType) -> Result<T, PgError> {
 	})
 }
 
-fn date_text(nd: chrono::NaiveDate) -> Vec<u8> {
+fn date_text_styled(nd: chrono::NaiveDate, style: DateStyle) -> Vec<u8> {
 	use chrono::Datelike;
 	let year = nd.year();
 	let (display_year, era) = if year <= 0 {
@@ -600,7 +837,21 @@ fn date_text(nd: chrono::NaiveDate) -> Vec<u8> {
 	} else {
 		(year, "")
 	};
-	format!("{:04}-{:02}-{:02}{era}", display_year, nd.month(), nd.day()).into_bytes()
+	let (m, d) = (nd.month(), nd.day());
+	match style.format {
+		DateStyleFormat::Iso => format!("{display_year:04}-{m:02}-{d:02}{era}").into_bytes(),
+		DateStyleFormat::Sql => match style.order {
+			DateStyleOrder::Mdy => format!("{m:02}/{d:02}/{display_year:04}{era}").into_bytes(),
+			DateStyleOrder::Dmy => format!("{d:02}/{m:02}/{display_year:04}{era}").into_bytes(),
+			DateStyleOrder::Ymd => format!("{display_year:04}/{m:02}/{d:02}{era}").into_bytes(),
+		},
+		DateStyleFormat::Postgres => match style.order {
+			DateStyleOrder::Mdy => format!("{m:02}-{d:02}-{display_year:04}{era}").into_bytes(),
+			DateStyleOrder::Dmy => format!("{d:02}-{m:02}-{display_year:04}{era}").into_bytes(),
+			DateStyleOrder::Ymd => format!("{display_year:04}-{m:02}-{d:02}{era}").into_bytes(),
+		},
+		DateStyleFormat::German => format!("{d:02}.{m:02}.{display_year:04}{era}").into_bytes(),
+	}
 }
 
 fn time_text(nt: chrono::NaiveTime) -> Vec<u8> {
@@ -618,51 +869,142 @@ fn timetz_text(dt: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
 	out
 }
 
-/// Render a UTC datetime in the Postgres `timestamp` output style, e.g.
-/// `2024-01-15 12:34:56.123456`; see [`datetime_text`].
-fn timestamp_text(dt: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
-	datetime_text(dt, false)
+/// Render a UTC datetime in the session `DateStyle` for `timestamp`.
+fn timestamp_text_styled(dt: chrono::DateTime<chrono::Utc>, style: DateStyle) -> Vec<u8> {
+	wall_text_styled(dt.naive_utc(), None, style)
 }
 
-/// Render a UTC datetime in the Postgres `timestamptz` output style, e.g.
-/// `2024-01-15 12:34:56.123456+00`; see [`datetime_text`].
-fn timestamptz_text(dt: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
-	datetime_text(dt, true)
+/// Render an instant in the session `DateStyle` for `timestamptz`.
+fn timestamptz_text_styled(
+	dt: chrono::DateTime<chrono::Utc>,
+	zone: Zone,
+	style: DateStyle,
+) -> Result<Vec<u8>, PgError> {
+	let (local, offset) = zone
+		.local_of(dt.naive_utc())
+		.ok_or_else(|| PgError::new("22008", "timestamp out of range"))?;
+	Ok(wall_text_styled(local, Some(offset), style))
 }
 
-/// The fields of a UTC datetime in the Postgres output style, followed by the
-/// `+00` zone when `zone` is set. Nanoseconds truncate to microsecond
-/// precision (Postgres timestamps carry microseconds), and trailing fractional
-/// zeros are trimmed: the fractional part is dropped entirely when zero,
-/// matching Postgres. Postgres never prints a sign on the year: a proleptic
-/// year <= 0 is rendered as `NNNN ... BC` (astronomical year 0 is 1 BC), with
-/// the era tag appended after the zone. chrono's `%Y` would instead emit a
-/// negative or under-padded year, which no Postgres client expects.
-fn datetime_text(dt: chrono::DateTime<chrono::Utc>, zone: bool) -> Vec<u8> {
+#[cfg(test)]
+fn timestamptz_text(dt: chrono::DateTime<chrono::Utc>, zone: Zone) -> Result<Vec<u8>, PgError> {
+	timestamptz_text_styled(dt, zone, DateStyle::default())
+}
+
+/// Render the clocks `local` of the session `zone` in the session `DateStyle` for `timestamptz`.
+fn zoneless_text_styled(
+	local: chrono::NaiveDateTime,
+	zone: Zone,
+	style: DateStyle,
+) -> Result<Vec<u8>, PgError> {
+	let utc = zone.utc_of(local).ok_or_else(|| PgError::new("22008", "timestamp out of range"))?;
+	timestamptz_text_styled(utc.and_utc(), zone, style)
+}
+
+/// The fields of a wall-clock time in the chosen PostgreSQL `DateStyle`, followed by the offset of
+/// `zone` when present.
+fn wall_text_styled(
+	local: chrono::NaiveDateTime,
+	zone: Option<ZoneOffset>,
+	style: DateStyle,
+) -> Vec<u8> {
 	use chrono::{Datelike, Timelike};
-	let year = dt.year();
+	const DOW: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+	const MON: [&str; 12] =
+		["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+	let year = local.year();
 	let (display_year, era) = if year <= 0 {
 		(1 - year, " BC")
 	} else {
 		(year, "")
 	};
-	let mut out = Vec::with_capacity(32);
-	write!(
-		out,
-		"{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-		display_year,
-		dt.month(),
-		dt.day(),
-		dt.hour(),
-		dt.minute(),
-		dt.second()
-	)
-	.expect("writing to a Vec cannot fail");
-	push_fraction(&mut out, dt.timestamp_subsec_micros());
-	if zone {
-		out.extend_from_slice(b"+00");
+	let mut out = Vec::with_capacity(40);
+	match style.format {
+		DateStyleFormat::Iso => {
+			write!(
+				out,
+				"{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+				display_year,
+				local.month(),
+				local.day(),
+				local.hour(),
+				local.minute(),
+				local.second()
+			)
+			.expect("writing to a Vec cannot fail");
+			push_fraction(&mut out, local.nanosecond() / 1_000);
+			if let Some(zone) = zone {
+				zone.write_suffix(&mut out);
+			}
+			out.extend_from_slice(era.as_bytes());
+		}
+		DateStyleFormat::Sql => {
+			let (m, d) = (local.month(), local.day());
+			match style.order {
+				DateStyleOrder::Mdy => write!(out, "{m:02}/{d:02}/{display_year:04}"),
+				DateStyleOrder::Dmy => write!(out, "{d:02}/{m:02}/{display_year:04}"),
+				DateStyleOrder::Ymd => write!(out, "{display_year:04}/{m:02}/{d:02}"),
+			}
+			.expect("writing to a Vec cannot fail");
+			write!(out, " {:02}:{:02}:{:02}", local.hour(), local.minute(), local.second())
+				.expect("writing to a Vec cannot fail");
+			push_fraction(&mut out, local.nanosecond() / 1_000);
+			if let Some(zone) = zone {
+				out.push(b' ');
+				zone.write_suffix(&mut out);
+			}
+			out.extend_from_slice(era.as_bytes());
+		}
+		DateStyleFormat::German => {
+			write!(
+				out,
+				"{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
+				local.day(),
+				local.month(),
+				display_year,
+				local.hour(),
+				local.minute(),
+				local.second()
+			)
+			.expect("writing to a Vec cannot fail");
+			push_fraction(&mut out, local.nanosecond() / 1_000);
+			if let Some(zone) = zone {
+				out.push(b' ');
+				zone.write_suffix(&mut out);
+			}
+			out.extend_from_slice(era.as_bytes());
+		}
+		DateStyleFormat::Postgres => {
+			let dow = DOW[local.weekday().num_days_from_monday() as usize];
+			let mon = MON[(local.month() - 1) as usize];
+			match style.order {
+				DateStyleOrder::Dmy => write!(
+					out,
+					"{dow} {:02} {mon} {:02}:{:02}:{:02}",
+					local.day(),
+					local.hour(),
+					local.minute(),
+					local.second()
+				),
+				DateStyleOrder::Mdy | DateStyleOrder::Ymd => write!(
+					out,
+					"{dow} {mon} {:02} {:02}:{:02}:{:02}",
+					local.day(),
+					local.hour(),
+					local.minute(),
+					local.second()
+				),
+			}
+			.expect("writing to a Vec cannot fail");
+			push_fraction(&mut out, local.nanosecond() / 1_000);
+			write!(out, " {display_year:04}").expect("writing to a Vec cannot fail");
+			if let Some(zone) = zone {
+				out.push(b' ');
+				zone.write_suffix(&mut out);
+			}
+			out.extend_from_slice(era.as_bytes());
+		}
 	}
-	out.extend_from_slice(era.as_bytes());
 	out
 }
 
@@ -686,6 +1028,194 @@ fn time_nanos_text(nanos: u64) -> Vec<u8> {
 	write!(out, "{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 		.expect("writing to a Vec cannot fail");
 	push_fraction(&mut out, (micros % 1_000_000) as u32);
+	out
+}
+
+fn interval_styled_text(months: i32, days: i32, micros: i64, style: IntervalStyle) -> Vec<u8> {
+	match style {
+		IntervalStyle::Postgres => interval_postgres_text(months, days, micros),
+		IntervalStyle::PostgresVerbose => interval_postgres_verbose_text(months, days, micros),
+		IntervalStyle::SqlStandard => interval_sql_standard_text(months, days, micros),
+		IntervalStyle::Iso8601 => interval_iso_8601_text(months, days, micros),
+	}
+}
+
+fn duration_styled_text(d: std::time::Duration, style: IntervalStyle) -> Vec<u8> {
+	if style == IntervalStyle::Postgres {
+		return interval_text(d);
+	}
+	let secs = d.as_secs();
+	let days = (secs / 86_400).min(i32::MAX as u64) as i32;
+	let rem_secs = secs % 86_400;
+	let micros = (rem_secs as i64) * 1_000_000 + i64::from(d.subsec_micros());
+	interval_styled_text(0, days, micros, style)
+}
+
+fn interval_postgres_verbose_text(months: i32, days: i32, micros: i64) -> Vec<u8> {
+	if months == 0 && days == 0 && micros == 0 {
+		return b"@ 0".to_vec();
+	}
+	let all_neg = months <= 0 && days <= 0 && micros <= 0;
+	let (m, d, us) = if all_neg {
+		(-i64::from(months), -i64::from(days), micros.unsigned_abs() as i128)
+	} else {
+		(i64::from(months), i64::from(days), i128::from(micros))
+	};
+	let years = m / 12;
+	let mons = m % 12;
+	let neg_time = us < 0;
+	let abs_us = us.unsigned_abs();
+	let total_secs = abs_us / 1_000_000;
+	let frac_us = (abs_us % 1_000_000) as u32;
+	let hours = (total_secs / 3600) as i128
+		* if neg_time {
+			-1
+		} else {
+			1
+		};
+	let mins = ((total_secs % 3600) / 60) as i128
+		* if neg_time {
+			-1
+		} else {
+			1
+		};
+	let secs = (total_secs % 60) as i128
+		* if neg_time {
+			-1
+		} else {
+			1
+		};
+
+	let mut out = b"@".to_vec();
+	for (val, unit) in [
+		(i128::from(years), "year"),
+		(i128::from(mons), "mon"),
+		(i128::from(d), "day"),
+		(hours, "hour"),
+		(mins, "min"),
+	] {
+		if val == 0 {
+			continue;
+		}
+		let plural = if val.abs() == 1 {
+			""
+		} else {
+			"s"
+		};
+		write!(out, " {val} {unit}{plural}").expect("writing to a Vec cannot fail");
+	}
+	if secs != 0 || frac_us != 0 {
+		out.push(b' ');
+		if neg_time && secs == 0 {
+			out.push(b'-');
+		}
+		write!(out, "{secs}").expect("writing to a Vec cannot fail");
+		push_fraction(&mut out, frac_us);
+		let plural = if secs.abs() == 1 && frac_us == 0 {
+			""
+		} else {
+			"s"
+		};
+		write!(out, " sec{plural}").expect("writing to a Vec cannot fail");
+	}
+	if all_neg {
+		out.extend_from_slice(b" ago");
+	}
+	out
+}
+
+fn interval_sql_standard_text(months: i32, days: i32, micros: i64) -> Vec<u8> {
+	if months == 0 && days == 0 && micros == 0 {
+		return b"0".to_vec();
+	}
+	let has_ym = months != 0;
+	let has_d = days != 0;
+	let has_t = micros != 0;
+	let mixed_sign =
+		(months < 0 || days < 0 || micros < 0) && (months > 0 || days > 0 || micros > 0);
+	let mut out = Vec::with_capacity(48);
+	if has_ym {
+		let y = months.unsigned_abs() / 12;
+		let m = months.unsigned_abs() % 12;
+		if months < 0 {
+			out.push(b'-');
+		} else if mixed_sign {
+			out.push(b'+');
+		}
+		write!(out, "{y}-{m}").expect("writing to a Vec cannot fail");
+	}
+	if has_d {
+		if !out.is_empty() {
+			out.push(b' ');
+		}
+		if days < 0 {
+			write!(out, "{days}").expect("writing to a Vec cannot fail");
+		} else if mixed_sign {
+			write!(out, "+{days}").expect("writing to a Vec cannot fail");
+		} else {
+			write!(out, "{days}").expect("writing to a Vec cannot fail");
+		}
+	}
+	if has_t {
+		if !out.is_empty() {
+			out.push(b' ');
+		}
+		if micros < 0 {
+			out.push(b'-');
+		} else if mixed_sign {
+			out.push(b'+');
+		}
+		let abs = micros.unsigned_abs();
+		let secs = abs / 1_000_000;
+		write!(out, "{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+			.expect("writing to a Vec cannot fail");
+		push_fraction(&mut out, (abs % 1_000_000) as u32);
+	}
+	out
+}
+
+fn interval_iso_8601_text(months: i32, days: i32, micros: i64) -> Vec<u8> {
+	if months == 0 && days == 0 && micros == 0 {
+		return b"PT0S".to_vec();
+	}
+	let years = months / 12;
+	let mons = months % 12;
+	let mut out = Vec::with_capacity(48);
+	out.push(b'P');
+	if years != 0 {
+		write!(out, "{years}Y").expect("writing to a Vec cannot fail");
+	}
+	if mons != 0 {
+		write!(out, "{mons}M").expect("writing to a Vec cannot fail");
+	}
+	if days != 0 {
+		write!(out, "{days}D").expect("writing to a Vec cannot fail");
+	}
+	if micros != 0 {
+		out.push(b'T');
+		let sign = if micros < 0 {
+			"-"
+		} else {
+			""
+		};
+		let abs = micros.unsigned_abs();
+		let total_secs = abs / 1_000_000;
+		let frac = (abs % 1_000_000) as u32;
+		let h = total_secs / 3600;
+		let m = (total_secs % 3600) / 60;
+		let s = total_secs % 60;
+		if h != 0 {
+			write!(out, "{sign}{h}H").expect("writing to a Vec cannot fail");
+		}
+		if m != 0 {
+			write!(out, "{sign}{m}M").expect("writing to a Vec cannot fail");
+		}
+		if s != 0 || frac != 0 {
+			write!(out, "{sign}{s}").expect("writing to a Vec cannot fail");
+			push_fraction(&mut out, frac);
+			out.push(b'S');
+		}
+	}
 	out
 }
 
@@ -781,12 +1311,83 @@ fn float32_display(f: f32) -> String {
 	}
 }
 
-fn float_text(f: f64) -> Vec<u8> {
-	float_display(f).into_bytes()
+fn float_text_with(f: f64, extra_float_digits: i32) -> Vec<u8> {
+	if extra_float_digits > 0 || !f.is_finite() {
+		float_display(f).into_bytes()
+	} else {
+		let sigfigs = (15 + extra_float_digits).max(1) as usize;
+		format_float_sigfigs(f, sigfigs).into_bytes()
+	}
 }
 
-fn float32_text(f: f32) -> Vec<u8> {
-	float32_display(f).into_bytes()
+fn float32_text_with(f: f32, extra_float_digits: i32) -> Vec<u8> {
+	if extra_float_digits > 0 || !f.is_finite() {
+		float32_display(f).into_bytes()
+	} else {
+		let sigfigs = (6 + extra_float_digits).max(1) as usize;
+		format_float_sigfigs(f64::from(f), sigfigs).into_bytes()
+	}
+}
+
+/// Format a finite floating-point number with at most `sigfigs` significant digits, matching
+/// PostgreSQL's `%.*g` rendering when `extra_float_digits <= 0`.
+fn format_float_sigfigs(f: f64, sigfigs: usize) -> String {
+	if f == 0.0 {
+		return if f.is_sign_negative() {
+			"-0".to_string()
+		} else {
+			"0".to_string()
+		};
+	}
+	let neg = f.is_sign_negative();
+	let abs = f.abs();
+	let prec = sigfigs.saturating_sub(1);
+	let sci = format!("{abs:.prec$e}");
+	let (mantissa, exp_str) = sci.split_once('e').expect("scientific format contains e");
+	let exp: i32 = exp_str.parse().expect("valid exponent");
+	let digits_full: String = mantissa.chars().filter(|&c| c != '.').collect();
+	let trimmed = digits_full.trim_end_matches('0');
+	let digits = if trimmed.is_empty() {
+		"0"
+	} else {
+		trimmed
+	};
+
+	let mut out = String::new();
+	if neg {
+		out.push('-');
+	}
+	if exp < -4 || exp >= sigfigs as i32 {
+		out.push_str(&digits[..1]);
+		if digits.len() > 1 {
+			out.push('.');
+			out.push_str(&digits[1..]);
+		}
+		if exp < 0 {
+			write!(out, "e-{:02}", exp.unsigned_abs()).expect("writing to String");
+		} else {
+			write!(out, "e+{exp:02}").expect("writing to String");
+		}
+	} else if exp < 0 {
+		out.push_str("0.");
+		for _ in 0..((-exp - 1) as usize) {
+			out.push('0');
+		}
+		out.push_str(digits);
+	} else {
+		let int_digits = (exp as usize) + 1;
+		if int_digits >= digits.len() {
+			out.push_str(digits);
+			for _ in 0..(int_digits - digits.len()) {
+				out.push('0');
+			}
+		} else {
+			out.push_str(&digits[..int_digits]);
+			out.push('.');
+			out.push_str(&digits[int_digits..]);
+		}
+	}
+	out
 }
 
 /// Render a float for a `numeric` column. A `numeric` holds `NaN`, `Infinity` and `-Infinity`,
@@ -828,17 +1429,32 @@ fn interval_text(d: std::time::Duration) -> Vec<u8> {
 
 fn parse_date(text: &str) -> Option<chrono::NaiveDate> {
 	let (body, bc) = strip_era(text);
-	let nd = chrono::NaiveDate::parse_from_str(body.trim(), "%Y-%m-%d").ok()?;
+	let body = body.trim();
 	if bc {
-		use chrono::Datelike;
-		nd.with_year(1 - nd.year())
+		chrono::NaiveDate::parse_from_str(&proleptic_year(body)?, "%Y-%m-%d").ok()
 	} else {
-		Some(nd)
+		chrono::NaiveDate::parse_from_str(body, "%Y-%m-%d").ok()
 	}
 }
 
+/// `text` without the date a time text may begin with, as PostgreSQL's input functions for `time`
+/// and `timetz` read a timestamp separated by a space: the date is read and left out. The date
+/// written with a `T` is not a time text, and a text of a date alone is not one either.
+fn without_leading_date(text: &str) -> &str {
+	match text.split_once(' ') {
+		Some((date, time)) if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok() => {
+			time.trim_start()
+		}
+		_ => text,
+	}
+}
+
+/// The time of day of a `time` text, whose zone is left out: an offset, or the designator `Z`.
 fn parse_time(text: &str) -> Option<chrono::NaiveTime> {
 	let mut clean = text.trim();
+	if let Some(utc) = clean.strip_suffix(['Z', 'z']) {
+		clean = utc;
+	}
 	if let Some(pos) = clean.rfind(['+', '-']).filter(|&p| p > 0) {
 		clean = &clean[..pos];
 	}
@@ -891,7 +1507,7 @@ fn parse_zone_offset(text: &str) -> Option<i32> {
 }
 
 fn parse_timetz(text: &str) -> Option<(chrono::NaiveTime, i32)> {
-	let clean = text.trim();
+	let clean = without_leading_date(text.trim());
 	let (time_part, offset_secs) = if let Some(pos) = clean.rfind(['+', '-']).filter(|&p| p > 0) {
 		let (tp, op) = clean.split_at(pos);
 		let sign = if op.starts_with('-') {
@@ -909,7 +1525,7 @@ fn parse_timetz(text: &str) -> Option<(chrono::NaiveTime, i32)> {
 
 /// A `time` text as nanoseconds since midnight, `24:00:00` included in any of its spellings.
 fn parse_time_nanos(text: &str) -> Option<u64> {
-	let clean = text.trim();
+	let clean = without_leading_date(text.trim());
 	if is_end_of_day(clean) {
 		return Some(86_400_000_000_000);
 	}
@@ -949,9 +1565,21 @@ fn time_value(nanos: u64) -> Option<Value> {
 
 /// A `timestamp` text, whose zone designator, if any, is ignored as PostgreSQL ignores it.
 fn parse_timestamp_text(text: &str) -> Option<Value> {
+	parse_naive_timestamp(text).map(|naive| Value::Timestamp(naive.into()))
+}
+
+/// The wall-clock date and time a `timestamp` text spells, in the forms of `parse_datetime` and
+/// `YYYY-MM-DD[ hh:mm[:ss[.f]]]` with the zone, if any, dropped as PostgreSQL drops it.
+fn parse_naive_timestamp(text: &str) -> Option<chrono::NaiveDateTime> {
 	let (body, bc) = strip_era(text);
-	let normalised = body.trim().replacen(' ', "T", 1);
-	let naive = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d"]
+	let body = body.trim();
+	let body = if bc {
+		Cow::Owned(proleptic_year(body)?)
+	} else {
+		Cow::Borrowed(body)
+	};
+	let normalised = body.replacen(' ', "T", 1);
+	["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d"]
 		.iter()
 		.find_map(|fmt| chrono::NaiveDateTime::parse_from_str(&normalised, fmt).ok())
 		.or_else(|| {
@@ -964,14 +1592,7 @@ fn parse_timestamp_text(text: &str) -> Option<Value> {
 				chrono::DateTime::parse_from_str(&normalised, fmt).ok().map(|dt| dt.naive_local())
 			})
 		})
-		.or_else(|| normalised.parse::<Datetime>().ok().map(|dt| dt.into_inner().naive_utc()))?;
-	let naive = if bc {
-		use chrono::Datelike;
-		naive.with_year(1 - naive.year())?
-	} else {
-		naive
-	};
-	Some(Value::Timestamp(naive.into()))
+		.or_else(|| normalised.parse::<Datetime>().ok().map(|dt| dt.into_inner().naive_utc()))
 }
 
 /// Refuse an array of arrays whose sub-arrays do not share one shape: PostgreSQL has no
@@ -1011,7 +1632,7 @@ fn collect_leaves<'a>(arr: &'a [Value], depth: usize, out: &mut Vec<&'a Value>) 
 	}
 }
 
-fn array_text(arr: &[Value], elem_ty: &PgType) -> Result<Vec<u8>, PgError> {
+fn array_text(arr: &[Value], elem_ty: &PgType, zone: Zone) -> Result<Vec<u8>, PgError> {
 	let mut out = Vec::new();
 	out.push(b'{');
 	for (i, elem) in arr.iter().enumerate() {
@@ -1023,11 +1644,11 @@ fn array_text(arr: &[Value], elem_ty: &PgType) -> Result<Vec<u8>, PgError> {
 			let Value::Array(sub) = elem else {
 				return Err(mismatch(elem, elem_ty));
 			};
-			out.extend(array_text(sub.as_slice(), inner)?);
+			out.extend(array_text(sub.as_slice(), inner, zone)?);
 		} else if elem.is_nullish() {
 			out.extend_from_slice(b"NULL");
 		} else {
-			let text = encode_text(elem.clone(), elem_ty)?;
+			let text = encode_text_in(elem.clone(), elem_ty, zone)?;
 			let s = std::str::from_utf8(&text)
 				.map_err(|_| PgError::internal("invalid utf8 in array element"))?;
 			let needs_quotes = s.is_empty()
@@ -1102,7 +1723,7 @@ fn array_binary(arr: &[Value], elem_ty: &PgType) -> Result<Vec<u8>, PgError> {
 	Ok(out)
 }
 
-fn record_text(obj: &surrealdb_types::Object) -> Result<Vec<u8>, PgError> {
+fn record_text(obj: &surrealdb_types::Object, zone: Zone) -> Result<Vec<u8>, PgError> {
 	let mut out = Vec::new();
 	out.push(b'(');
 	for (i, (_k, v)) in obj.iter().enumerate() {
@@ -1110,7 +1731,7 @@ fn record_text(obj: &surrealdb_types::Object) -> Result<Vec<u8>, PgError> {
 			out.push(b',');
 		}
 		if !v.is_nullish() {
-			let text = encode_text(v.clone(), &PgType::Text)?;
+			let text = encode_text_in(v.clone(), &PgType::Text, zone)?;
 			push_record_field(&mut out, &text)?;
 		}
 	}
@@ -1146,6 +1767,7 @@ fn push_record_field(out: &mut Vec<u8>, text: &[u8]) -> Result<(), PgError> {
 fn composite_text(
 	obj: &surrealdb_types::Object,
 	fields: &[(String, PgType)],
+	zone: Zone,
 ) -> Result<Vec<u8>, PgError> {
 	let mut out = vec![b'('];
 	for (i, (name, ty)) in fields.iter().enumerate() {
@@ -1154,7 +1776,7 @@ fn composite_text(
 		}
 		let value = obj.get(name.as_str()).cloned().unwrap_or(Value::Null);
 		if !value.is_nullish() {
-			let text = encode_text(value, ty)?;
+			let text = encode_text_in(value, ty, zone)?;
 			push_record_field(&mut out, &text)?;
 		}
 	}
@@ -1334,7 +1956,8 @@ pub(super) fn encode_binary(value: Value, ty: &PgType) -> Result<Vec<u8>, PgErro
 			}
 		}
 		PgType::Name | PgType::Text | PgType::Bpchar | PgType::Varchar | PgType::Enum(_) => {
-			text_form(value, ty)
+			// A time held by a text cell is written in UTC; the binary encoders take no zone.
+			text_form(value, ty, Zone::UTC)
 		}
 		PgType::Date => {
 			if let Value::Date(d) = value {
@@ -1728,19 +2351,23 @@ fn encode_numeric_binary(s: &str) -> Vec<u8> {
 /// A decoded temporal parameter, declared as `declared`, as the value of the temporal type
 /// `target` it is compared with or stored into, so it matches the values of a column of that
 /// type. A `date` becomes the midnight of its day and a `timestamp` and a `timestamptz` convert
-/// as PostgreSQL converts them with a UTC session zone. Any other value or pair of types is
-/// returned as it is, and a conversion down to a `date` is never made, since it would drop the
-/// time of day a comparison uses.
-pub(super) fn coerce_temporal_param(value: Value, declared: i32, target: i32) -> Value {
+/// as PostgreSQL converts them in the session `zone`: the clocks of a `timestamp` are the clocks of
+/// the zone. Any other value or pair of types is returned as it is, and a conversion down to a
+/// `date` is never made, since it would drop the time of day a comparison uses.
+pub(super) fn coerce_temporal_param(value: Value, declared: i32, target: i32, zone: Zone) -> Value {
 	let temporal = |oid: i32| matches!(oid, OID_DATE | OID_TIMESTAMP | OID_TIMESTAMPTZ);
 	if declared == target || !temporal(declared) || !temporal(target) {
 		return value;
 	}
 	let midnight = |date: Date| date.into_inner().and_time(chrono::NaiveTime::MIN);
+	// The instant at which the clocks of the session zone show `clocks`; a time that no zone
+	// shift can represent is read as UTC.
+	let instant_at = |clocks: chrono::NaiveDateTime| {
+		local_datetime(clocks, zone)
+			.unwrap_or_else(|| Value::Datetime(Datetime::from(clocks.and_utc())))
+	};
 	match (value, target) {
-		(Value::Timestamp(t), OID_TIMESTAMPTZ) => {
-			Value::Datetime(Datetime::from(t.into_inner().and_utc()))
-		}
+		(Value::Timestamp(t), OID_TIMESTAMPTZ) => instant_at(t.into_inner()),
 		(Value::Date(d), OID_TIMESTAMP) if d.is_infinite() => {
 			Value::Timestamp(if d == Date::infinity() {
 				Timestamp::infinity()
@@ -1756,9 +2383,11 @@ pub(super) fn coerce_temporal_param(value: Value, declared: i32, target: i32) ->
 			})
 		}
 		(Value::Date(d), OID_TIMESTAMP) => Value::Timestamp(Timestamp::from(midnight(d))),
-		(Value::Date(d), OID_TIMESTAMPTZ) => Value::Datetime(Datetime::from(midnight(d).and_utc())),
+		(Value::Date(d), OID_TIMESTAMPTZ) => instant_at(midnight(d)),
 		(Value::Datetime(dt), OID_TIMESTAMP) => {
-			Value::Timestamp(Timestamp::from(dt.into_inner().naive_utc()))
+			let utc = dt.into_inner().naive_utc();
+			let clocks = zone.local_of(utc).map_or(utc, |(clocks, _)| clocks);
+			Value::Timestamp(Timestamp::from(clocks))
 		}
 		(other, _) => other,
 	}
@@ -1769,7 +2398,14 @@ pub(super) fn coerce_temporal_param(value: Value, declared: i32, target: i32) ->
 ///
 /// An unspecified or unrecognised type is taken as text and returned as a
 /// [`Value::String`]; SurrealQL can cast it in-query (e.g. `<int> $1`).
-pub(super) fn decode_param(bytes: Option<&[u8]>, oid: i32, format: i16) -> Result<Value, PgError> {
+///
+/// The text of a `timestamptz` that carries no offset is a time of the session `zone`.
+pub(super) fn decode_param_in(
+	bytes: Option<&[u8]>,
+	oid: i32,
+	format: i16,
+	zone: Zone,
+) -> Result<Value, PgError> {
 	let Some(bytes) = bytes else {
 		return Ok(Value::Null);
 	};
@@ -1778,17 +2414,40 @@ pub(super) fn decode_param(bytes: Option<&[u8]>, oid: i32, format: i16) -> Resul
 	} else {
 		let text = std::str::from_utf8(bytes)
 			.map_err(|_| PgError::protocol("parameter is not valid UTF-8"))?;
-		decode_text(text, oid)
+		decode_text_in(text, oid, zone)
 	}
+}
+
+/// [`decode_param_in`] for a session whose time zone is UTC.
+#[cfg(test)]
+pub(super) fn decode_param(bytes: Option<&[u8]>, oid: i32, format: i16) -> Result<Value, PgError> {
+	decode_param_in(bytes, oid, format, Zone::UTC)
 }
 
 fn param_err(oid: i32, detail: impl std::fmt::Display) -> PgError {
 	PgError::invalid_text(format!("invalid parameter for type oid {oid}: {detail}"))
 }
 
+/// The value of a `real` text, as PostgreSQL's `float4in` reads it: the nearest 32-bit float,
+/// widened, so that it equals the value a `real` column holds and the one a binary `real`
+/// parameter carries. The infinities and NaN are read by name; a finite text outside the range
+/// of a 32-bit float (it overflows, or it is not zero and rounds to zero) is out of range.
+fn parse_float4(text: &str) -> Result<f64, String> {
+	let narrow = f32::from_str(text).map_err(|e| e.to_string())?;
+	let out_of_range = || format!("\"{text}\" is out of range for type real");
+	let mantissa = text.split(['e', 'E']).next().unwrap_or(text);
+	if narrow.is_infinite() && text.bytes().any(|b| b.is_ascii_digit()) {
+		return Err(out_of_range());
+	}
+	if narrow == 0.0 && mantissa.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+		return Err(out_of_range());
+	}
+	Ok(f64::from(narrow))
+}
+
 /// Convert a `serde_json` value into a SurrealDB [`Value`]. Used to bind
 /// `json`/`jsonb` parameters, whose text/binary payloads are JSON.
-fn json_to_value(json: serde_json::Value) -> Value {
+pub(crate) fn json_to_value(json: serde_json::Value) -> Value {
 	match json {
 		serde_json::Value::Null => Value::Null,
 		serde_json::Value::Bool(b) => Value::Bool(b),
@@ -1814,13 +2473,20 @@ fn json_to_value(json: serde_json::Value) -> Value {
 	}
 }
 
-/// The value a text parameter of type `oid` reads as.
+/// [`decode_text_in`] for a session whose time zone is UTC.
+#[cfg(test)]
 pub(super) fn decode_text(text: &str, oid: i32) -> Result<Value, PgError> {
+	decode_text_in(text, oid, Zone::UTC)
+}
+
+/// The value a text parameter of type `oid` reads as. A `timestamptz`, at any depth of an array or
+/// range, that the text gives no offset is a time of the session `zone`.
+pub(super) fn decode_text_in(text: &str, oid: i32, zone: Zone) -> Result<Value, PgError> {
 	if let Some(elem_oid) = is_array_oid(oid) {
-		return decode_array_text(text, elem_oid);
+		return decode_array_text(text, elem_oid, zone);
 	}
 	if let Some((family, ty)) = family_of_oid(oid) {
-		return families::decode_text(&family, text, &ty);
+		return families::decode_text(&family, text, &ty, zone);
 	}
 	match oid {
 		OID_BOOL => match text {
@@ -1835,7 +2501,10 @@ pub(super) fn decode_text(text: &str, oid: i32) -> Result<Value, PgError> {
 			.map(|u| Value::Number(Number::Int(i64::from(u))))
 			.or_else(|_| i64::from_str(text).map(|i| Value::Number(Number::Int(i))))
 			.or_else(|_| Ok(Value::String(text.to_string()))),
-		OID_FLOAT4 | OID_FLOAT8 => f64::from_str(text)
+		OID_FLOAT4 => parse_float4(text)
+			.map(|f| Value::Number(Number::Float(f)))
+			.map_err(|e| param_err(oid, e)),
+		OID_FLOAT8 => f64::from_str(text)
 			.map(|f| Value::Number(Number::Float(f)))
 			.map_err(|e| param_err(oid, e)),
 		OID_NUMERIC => {
@@ -1867,7 +2536,9 @@ pub(super) fn decode_text(text: &str, oid: i32) -> Result<Value, PgError> {
 				} else {
 					text
 				};
-				match parse_date(text) {
+				// PostgreSQL reads the date of a text that also spells a time of day and a zone,
+				// and drops both: the day is the one written, not the one in UTC.
+				match parse_date(text).or_else(|| parse_naive_timestamp(text).map(|dt| dt.date())) {
 					Some(nd) => Ok(Value::Date(nd.into())),
 					None => Err(param_err(oid, "not a date")),
 				}
@@ -1908,7 +2579,7 @@ pub(super) fn decode_text(text: &str, oid: i32) -> Result<Value, PgError> {
 				} else {
 					text
 				};
-				parse_datetime(text).ok_or_else(|| param_err(oid, "not a timestamp"))
+				parse_datetime(text, zone).ok_or_else(|| param_err(oid, "not a timestamp"))
 			}
 		},
 		OID_INTERVAL => surrealdb_types::Interval::from_str(text)
@@ -2281,23 +2952,40 @@ fn binary_time(micros: i64, oid: i32) -> Result<Value, PgError> {
 		.ok_or_else(|| param_err(oid, "time out of range"))
 }
 
-fn parse_datetime(text: &str) -> Option<Value> {
-	// A Postgres BC timestamp ends with a ` BC` era tag and shows a positive
-	// proleptic year (astronomical year = 1 - displayed year, so year 0 is 1 BC);
-	// strip and remember it, parse the remainder, then convert the year back —
-	// this keeps `timestamptz_text` output round-trippable. An ` AD` tag (which
-	// Postgres omits by default) is tolerated too.
+/// The instant a `timestamptz` text spells. A text with no offset is a time of the session `zone`.
+fn parse_datetime(text: &str, zone: Zone) -> Option<Value> {
+	// A Postgres BC timestamp ends with a ` BC` era tag and shows a positive year counted back from
+	// 1 BC. The text is read with the proleptic year `1 - year` in its place, so the clocks it
+	// spells are the clocks of the calendar before an offset or the session zone moves them, as
+	// PostgreSQL reads them: the move can carry the instant into another year, or from BC to AD.
+	// This keeps `timestamptz_text` output round-trippable. An ` AD` tag (which Postgres omits by
+	// default) is tolerated too.
 	let (body, bc) = strip_era(text);
-	let value = parse_datetime_body(body)?;
-	if !bc {
-		return Some(value);
+	if bc {
+		parse_datetime_body(&proleptic_year(body)?, zone)
+	} else {
+		parse_datetime_body(body, zone)
 	}
-	let Value::Datetime(dt) = value else {
+}
+
+/// `text`, a date or timestamp of the era BC without its era tag, with the year it shows replaced
+/// by the proleptic year chrono reads, `1 - year`: 1 BC is year 0 and 2 BC is year -1, so 29
+/// February falls in the years that PostgreSQL calls 1 BC, 5 BC, 9 BC and so on. There is no year
+/// 0 BC, so a text of that year, and a text that does not begin with a year, give `None`.
+fn proleptic_year(text: &str) -> Option<String> {
+	let (year, rest) = text.split_once('-')?;
+	if !year.bytes().all(|b| b.is_ascii_digit()) {
 		return None;
+	}
+	let proleptic = 1 - year.parse::<i64>().ok().filter(|year| *year >= 1)?;
+	// Chrono reads a year of up to four digits as written and a longer or a negative one only with
+	// its sign, which `{:05}` keeps.
+	let year = if proleptic == 0 {
+		"0000".to_owned()
+	} else {
+		format!("{proleptic:05}")
 	};
-	use chrono::Datelike;
-	let inner = dt.into_inner();
-	inner.with_year(1 - inner.year()).and_then(utc_datetime)
+	Some(format!("{year}-{rest}"))
 }
 
 /// Split a trailing ` BC`/` AD` era tag off a Postgres timestamp text, returning
@@ -2311,7 +2999,7 @@ fn strip_era(text: &str) -> (&str, bool) {
 	(text, false)
 }
 
-fn parse_datetime_body(text: &str) -> Option<Value> {
+fn parse_datetime_body(text: &str, zone: Zone) -> Option<Value> {
 	// RFC 3339 with an explicit offset: `2024-01-15T12:34:56Z`, `...+00:00`.
 	if let Ok(dt) = text.parse::<Datetime>() {
 		return Some(Value::Datetime(dt));
@@ -2329,11 +3017,11 @@ fn parse_datetime_body(text: &str) -> Option<Value> {
 			return utc_datetime(dt.with_timezone(&chrono::Utc));
 		}
 	}
-	// `timestamp` (without time zone) carries no offset at all; assume UTC, as
-	// Postgres does when such a value is handed to a `timestamptz` context.
+	// A time with no offset is a time of the session zone, as Postgres reads a `timestamp` that is
+	// handed to a `timestamptz` context.
 	for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"] {
 		if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&normalised, fmt) {
-			return utc_datetime(naive.and_utc());
+			return local_datetime(naive, zone);
 		}
 	}
 	None
@@ -2343,6 +3031,12 @@ fn parse_datetime_body(text: &str) -> Option<Value> {
 /// falls outside the representable range.
 fn utc_datetime(dt: chrono::DateTime<chrono::Utc>) -> Option<Value> {
 	Datetime::from_timestamp(dt.timestamp(), dt.timestamp_subsec_nanos()).map(Value::Datetime)
+}
+
+/// The instant at which the clocks of `zone` show `local`, as a [`Value::Datetime`], or `None` if
+/// it falls outside the representable range.
+fn local_datetime(local: chrono::NaiveDateTime, zone: Zone) -> Option<Value> {
+	utc_datetime(zone.utc_of(local)?.and_utc())
 }
 
 fn datetime_from_unix_micros(unix_micros: i64) -> Option<Value> {
@@ -2413,19 +3107,23 @@ fn family_of_oid(oid: i32) -> Option<(Family, PgType)> {
 	Family::of(&ty).map(|family| (family, ty))
 }
 
-fn decode_array_text(text: &str, elem_oid: i32) -> Result<Value, PgError> {
+fn decode_array_text(text: &str, elem_oid: i32, zone: Zone) -> Result<Value, PgError> {
 	let items = parse_array_literal(text)
 		.ok_or_else(|| PgError::invalid_text(format!("malformed array literal: \"{text}\"")))?;
-	decode_array_elements(items, elem_oid)
+	decode_array_elements(items, elem_oid, zone)
 }
 
-fn decode_array_elements(items: Vec<ArrayElement>, elem_oid: i32) -> Result<Value, PgError> {
+fn decode_array_elements(
+	items: Vec<ArrayElement>,
+	elem_oid: i32,
+	zone: Zone,
+) -> Result<Value, PgError> {
 	let values = items
 		.into_iter()
 		.map(|item| match item {
 			ArrayElement::Null => Ok(Value::Null),
-			ArrayElement::Text(text) => decode_text(&text, elem_oid),
-			ArrayElement::Array(items) => decode_array_elements(items, elem_oid),
+			ArrayElement::Text(text) => decode_text_in(&text, elem_oid, zone),
+			ArrayElement::Array(items) => decode_array_elements(items, elem_oid, zone),
 		})
 		.collect::<Result<Vec<_>, _>>()?;
 	Ok(Value::Array(values.into()))
@@ -3093,6 +3791,76 @@ mod tests {
 		assert_eq!(decode_param(None, OID_INT8, 0).unwrap(), Value::Null);
 	}
 
+	/// The `date` a text parameter of type `date` is.
+	fn day(text: &str) -> Result<Value, PgError> {
+		decode_param(Some(text.as_bytes()), OID_DATE, 0)
+	}
+
+	fn date_value(year: i32, month: u32, day: u32) -> Value {
+		Value::Date(chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap().into())
+	}
+
+	#[test]
+	fn a_date_parameter_takes_the_day_written_in_a_text_with_a_time_and_a_zone() {
+		for text in [
+			"2025-03-12",
+			"2025-03-12T01:32:41.623Z",
+			"2025-03-12 01:32:41",
+			"2025-03-12 01:32",
+			"2025-03-12T01:32:41.123456",
+			// The zone is dropped, not applied: the day is not the one in UTC.
+			"2025-03-12 23:59:59-08",
+			"2025-03-12 23:59:59+14",
+			"2025-03-12T23:59:59.999999+05:30",
+			"2025-03-12 00:00:00+0530",
+		] {
+			assert_eq!(day(text).unwrap(), date_value(2025, 3, 12), "{text}");
+		}
+		assert_eq!(day("2025-03-12T01:32:41.623Z BC").unwrap(), date_value(-2024, 3, 12));
+	}
+
+	/// A BC `date` or `timestamp` is read in the proleptic year `1 - year`, whose 0 is 1 BC, so its
+	/// 29 February is the one of the leap years PostgreSQL 17 reads: 1 BC and 5 BC are leap years,
+	/// 4 BC is not, and there is no year 0 BC. An offset in a `timestamp` text is dropped.
+	#[test]
+	fn a_bc_date_and_timestamp_text_is_read_in_the_proleptic_year() {
+		for (text, expected) in [
+			("0001-02-29 BC", date_value(0, 2, 29)),
+			("0005-02-29 BC", date_value(-4, 2, 29)),
+			("0045-03-15 BC", date_value(-44, 3, 15)),
+			("0001-01-01 BC", date_value(0, 1, 1)),
+			("0002-12-31 BC", date_value(-1, 12, 31)),
+		] {
+			assert_eq!(day(text).unwrap(), expected, "{text}");
+		}
+		let clocks = |year, month, day, hour| {
+			chrono::NaiveDate::from_ymd_opt(year, month, day)
+				.and_then(|date| date.and_hms_opt(hour, 0, 0))
+		};
+		for (text, expected) in [
+			("0001-02-29 12:00:00 BC", clocks(0, 2, 29, 12)),
+			("0005-02-29 12:00:00 BC", clocks(-4, 2, 29, 12)),
+			("0045-03-15 12:00:00 BC", clocks(-44, 3, 15, 12)),
+			("0001-01-01 00:00:00+05 BC", clocks(0, 1, 1, 0)),
+			("0001-01-01 BC", clocks(0, 1, 1, 0)),
+		] {
+			assert_eq!(parse_naive_timestamp(text), expected, "{text}");
+		}
+		for text in ["0004-02-29 BC", "0000-01-01 BC", "x-01-01 BC"] {
+			assert!(day(text).is_err(), "{text}");
+			assert_eq!(parse_naive_timestamp(text), None, "{text}");
+		}
+	}
+
+	#[test]
+	fn a_date_parameter_that_is_no_date_is_refused() {
+		for text in
+			["2025-03-12T", "2025-03-12 01", "2025-03-12 01:32:41 junk", "2025-03-12 25:00:00", "x"]
+		{
+			assert!(day(text).is_err(), "{text}");
+		}
+	}
+
 	#[test]
 	fn decode_binary_params_roundtrip() {
 		let raw = 12345i64.to_be_bytes();
@@ -3166,26 +3934,300 @@ mod tests {
 	#[test]
 	fn temporal_params_take_the_type_they_are_compared_with() {
 		let ts = Value::Timestamp("2024-01-15T12:34:56".parse().unwrap());
-		let tz = coerce_temporal_param(ts.clone(), OID_TIMESTAMP, OID_TIMESTAMPTZ);
+		let utc = Zone::UTC;
+		let tz = coerce_temporal_param(ts.clone(), OID_TIMESTAMP, OID_TIMESTAMPTZ, utc);
 		assert_eq!(tz, Value::Datetime("2024-01-15T12:34:56Z".parse().unwrap()));
-		assert_eq!(coerce_temporal_param(tz, OID_TIMESTAMPTZ, OID_TIMESTAMP), ts);
+		assert_eq!(coerce_temporal_param(tz, OID_TIMESTAMPTZ, OID_TIMESTAMP, utc), ts);
 		let date = Value::Date(Date::from(chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap()));
 		assert_eq!(
-			coerce_temporal_param(date.clone(), OID_DATE, OID_TIMESTAMP),
+			coerce_temporal_param(date.clone(), OID_DATE, OID_TIMESTAMP, utc),
 			Value::Timestamp("2024-01-15T00:00:00".parse().unwrap())
 		);
 		assert_eq!(
-			coerce_temporal_param(date.clone(), OID_DATE, OID_TIMESTAMPTZ),
+			coerce_temporal_param(date.clone(), OID_DATE, OID_TIMESTAMPTZ, utc),
 			Value::Datetime("2024-01-15T00:00:00Z".parse().unwrap())
 		);
 		assert_eq!(
-			coerce_temporal_param(Value::Date(Date::infinity()), OID_DATE, OID_TIMESTAMPTZ),
+			coerce_temporal_param(Value::Date(Date::infinity()), OID_DATE, OID_TIMESTAMPTZ, utc),
 			Value::Datetime(Datetime::MAX_UTC)
 		);
 		// No conversion down to a date, and none for a type that is not temporal.
-		assert_eq!(coerce_temporal_param(ts.clone(), OID_TIMESTAMP, OID_DATE), ts);
-		assert_eq!(coerce_temporal_param(date.clone(), OID_DATE, OID_DATE), date);
-		assert_eq!(coerce_temporal_param(int(1), OID_INT8, OID_TIMESTAMP), int(1));
+		assert_eq!(coerce_temporal_param(ts.clone(), OID_TIMESTAMP, OID_DATE, utc), ts);
+		assert_eq!(coerce_temporal_param(date.clone(), OID_DATE, OID_DATE, utc), date);
+		assert_eq!(coerce_temporal_param(int(1), OID_INT8, OID_TIMESTAMP, utc), int(1));
+	}
+
+	/// The zone of a session that has run `SET TIME ZONE` with `setting`: a number of hours or the
+	/// name of a zone.
+	fn zone(setting: &str) -> Zone {
+		crate::time_zone::zone_of(&crate::time_zone::canonical(setting).unwrap()).unwrap()
+	}
+
+	#[test]
+	fn temporal_params_are_converted_in_the_session_zone() {
+		let hst = zone("-10");
+		let ts = Value::Timestamp("2024-01-15T12:34:56".parse().unwrap());
+		// The clocks of a `timestamp` are the clocks of the session zone: ten hours behind UTC.
+		let tz = coerce_temporal_param(ts.clone(), OID_TIMESTAMP, OID_TIMESTAMPTZ, hst);
+		assert_eq!(tz, Value::Datetime("2024-01-15T22:34:56Z".parse().unwrap()));
+		assert_eq!(coerce_temporal_param(tz, OID_TIMESTAMPTZ, OID_TIMESTAMP, hst), ts);
+		let date = Value::Date(Date::from(chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap()));
+		assert_eq!(
+			coerce_temporal_param(date.clone(), OID_DATE, OID_TIMESTAMPTZ, hst),
+			Value::Datetime("2024-01-15T10:00:00Z".parse().unwrap())
+		);
+		// The date and the infinite values do not depend on the zone.
+		assert_eq!(
+			coerce_temporal_param(date, OID_DATE, OID_TIMESTAMP, hst),
+			Value::Timestamp("2024-01-15T00:00:00".parse().unwrap())
+		);
+		assert_eq!(
+			coerce_temporal_param(Value::Date(Date::infinity()), OID_DATE, OID_TIMESTAMPTZ, hst),
+			Value::Datetime(Datetime::MAX_UTC)
+		);
+	}
+
+	#[test]
+	fn the_text_of_a_timestamptz_without_an_offset_is_a_time_of_the_session_zone() {
+		let at = |text: &str, zone: Zone| decode_text_in(text, OID_TIMESTAMPTZ, zone).unwrap();
+		let instant = |text: &str| Value::Datetime(text.parse().unwrap());
+		for (text, hours, expected) in [
+			("2022-01-01 00:00:00", "-10", "2022-01-01T10:00:00Z"),
+			("2022-01-01T00:00:00.5", "-10", "2022-01-01T10:00:00.5Z"),
+			("2022-01-01 00:00:00", "+5.5", "2021-12-31T18:30:00Z"),
+			("2022-01-01 00:00:00", "0", "2022-01-01T00:00:00Z"),
+			// An offset in the text is the offset, whatever the session zone is.
+			("2022-01-01 00:00:00-02", "-10", "2022-01-01T02:00:00Z"),
+			("2022-01-01 00:00:00.123456-1000", "+5.5", "2022-01-01T10:00:00.123456Z"),
+			("2022-01-01T00:00:00Z", "-10", "2022-01-01T00:00:00Z"),
+		] {
+			assert_eq!(at(text, zone(hours)), instant(expected), "{text} in {hours}");
+		}
+		let array = decode_text_in(
+			r#"{"2022-01-01 00:00:00","2022-01-01 00:00:00+00"}"#,
+			OID_ARRAY_TIMESTAMPTZ,
+			zone("-10"),
+		)
+		.unwrap();
+		assert_eq!(
+			array,
+			Value::Array(
+				vec![instant("2022-01-01T10:00:00Z"), instant("2022-01-01T00:00:00Z")].into()
+			)
+		);
+	}
+
+	#[test]
+	fn a_timestamptz_is_written_in_the_session_zone() {
+		let at = |secs: i64, micros: u32| {
+			Value::Datetime(Datetime::from_timestamp(secs, micros * 1_000).unwrap())
+		};
+		let text = |value: Value, ty: &PgType, hours: &str| {
+			String::from_utf8(encode_text_in(value, ty, zone(hours)).unwrap()).unwrap()
+		};
+		// 2022-01-01 10:00:00.123456 UTC.
+		let instant = at(1_641_031_200, 123_456);
+		for (hours, expected) in [
+			("0", "2022-01-01 10:00:00.123456+00"),
+			("-10", "2022-01-01 00:00:00.123456-10"),
+			("+5.5", "2022-01-01 15:30:00.123456+05:30"),
+			("5.0083333333", "2022-01-01 15:00:29.123456+05:00:29"),
+			("-15", "2021-12-31 19:00:00.123456-15"),
+			("14", "2022-01-02 00:00:00.123456+14"),
+		] {
+			assert_eq!(text(instant.clone(), &PgType::Timestamptz, hours), expected, "{hours}");
+		}
+		// A `timestamp` is the clocks of its own and does not move.
+		assert_eq!(text(instant.clone(), &PgType::Timestamp, "-10"), "2022-01-01 10:00:00.123456");
+		// Arrays and records write each time in the session zone.
+		let array = Value::Array(vec![instant.clone(), instant.clone()].into());
+		assert_eq!(
+			text(array, &PgType::Array(Box::new(PgType::Timestamptz)), "-10"),
+			r#"{"2022-01-01 00:00:00.123456-10","2022-01-01 00:00:00.123456-10"}"#
+		);
+		let mut record = surrealdb_types::Object::new();
+		record.insert("t".to_string(), instant);
+		assert_eq!(
+			text(Value::Object(record), &PgType::Record, "-10"),
+			r#"("2022-01-01 00:00:00.123456-10")"#
+		);
+		// Infinity is the same in every zone.
+		assert_eq!(
+			text(Value::Datetime(Datetime::MAX_UTC), &PgType::Timestamptz, "-10"),
+			"infinity"
+		);
+		// The year and the era follow the wall-clock time of the zone: the first instant of 1 BC in
+		// UTC is in 2 BC in the zone ten hours behind.
+		let first_instant_of_1_bc = at(-62_167_219_200, 0);
+		assert_eq!(
+			text(first_instant_of_1_bc, &PgType::Timestamptz, "-10"),
+			"0002-12-31 14:00:00-10 BC"
+		);
+	}
+
+	/// The text PostgreSQL 17 gives a `timestamptz` in a named session zone: the offset is the one
+	/// in force at the instant, so it changes with daylight saving time and with history.
+	#[test]
+	fn a_timestamptz_is_written_in_a_named_zone_with_the_offset_in_force() {
+		let text = |value: Value, ty: &PgType, setting: &str| {
+			String::from_utf8(encode_text_in(value, ty, zone(setting)).unwrap()).unwrap()
+		};
+		let instant = |utc: &str| Value::Datetime(utc.parse().unwrap());
+		for (setting, utc, expected) in [
+			("Asia/Tokyo", "2024-03-10T12:00:00Z", "2024-03-10 21:00:00+09"),
+			("asia/tokyo", "2024-03-10T12:00:00.5Z", "2024-03-10 21:00:00.5+09"),
+			("America/New_York", "2024-03-10T06:59:59Z", "2024-03-10 01:59:59-05"),
+			("America/New_York", "2024-03-10T07:00:00Z", "2024-03-10 03:00:00-04"),
+			("America/New_York", "2024-11-03T05:59:59Z", "2024-11-03 01:59:59-04"),
+			("America/New_York", "2024-11-03T06:00:00Z", "2024-11-03 01:00:00-05"),
+			("America/New_York", "9999-07-01T12:00:00Z", "9999-07-01 08:00:00-04"),
+			("America/New_York", "1850-01-01T00:00:00Z", "1849-12-31 19:03:58-04:56:02"),
+			("America/New_York", "0001-01-01T00:00:00Z", "0001-12-31 19:03:58-04:56:02 BC"),
+			("Asia/Kolkata", "2024-06-01T00:00:00Z", "2024-06-01 05:30:00+05:30"),
+			("Asia/Kolkata", "1850-01-01T00:00:00Z", "1850-01-01 05:53:28+05:53:28"),
+			("Europe/Brussels", "1937-07-01T00:00:00Z", "1937-07-01 01:00:00+01"),
+			("Europe/Brussels", "1880-01-01T00:00:00Z", "1880-01-01 00:17:30+00:17:30"),
+			("Australia/Lord_Howe", "2024-06-01T00:00:00Z", "2024-06-01 10:30:00+10:30"),
+			("Etc/GMT+5", "2024-06-01T00:00:00Z", "2024-05-31 19:00:00-05"),
+		] {
+			assert_eq!(
+				text(instant(utc), &PgType::Timestamptz, setting),
+				expected,
+				"{utc} in {setting}"
+			);
+		}
+		// Arrays and records write each time with the offset in force at it.
+		let before = instant("2024-03-10T06:59:59Z");
+		let after = instant("2024-03-10T07:00:00Z");
+		let array = Value::Array(vec![before.clone(), after.clone()].into());
+		assert_eq!(
+			text(array, &PgType::Array(Box::new(PgType::Timestamptz)), "America/New_York"),
+			r#"{"2024-03-10 01:59:59-05","2024-03-10 03:00:00-04"}"#
+		);
+		let mut record = surrealdb_types::Object::new();
+		record.insert("t".to_string(), after);
+		assert_eq!(
+			text(Value::Object(record), &PgType::Record, "America/New_York"),
+			r#"("2024-03-10 03:00:00-04")"#
+		);
+		// A `timestamp` does not move, and infinity is the same in every zone.
+		assert_eq!(text(before, &PgType::Timestamp, "America/New_York"), "2024-03-10 06:59:59");
+		assert_eq!(
+			text(Value::Datetime(Datetime::MIN_UTC), &PgType::Timestamptz, "America/New_York"),
+			"-infinity"
+		);
+	}
+
+	/// A zone-less time that a `timestamptz` column holds is the instant its clocks show in the
+	/// session zone: a time the clocks skip is the instant after the change, and a time they show
+	/// twice is the later one.
+	#[test]
+	fn a_zone_less_time_in_a_timestamptz_column_is_an_instant_of_the_named_zone() {
+		let text = |value: Value, setting: &str| {
+			String::from_utf8(encode_text_in(value, &PgType::Timestamptz, zone(setting)).unwrap())
+				.unwrap()
+		};
+		let clocks = |text: &str| Value::Timestamp(text.parse().unwrap());
+		for (setting, local, expected) in [
+			("America/New_York", "2024-03-10T01:59:59", "2024-03-10 01:59:59-05"),
+			("America/New_York", "2024-03-10T02:30:00", "2024-03-10 03:30:00-04"),
+			("America/New_York", "2024-11-03T01:30:00", "2024-11-03 01:30:00-05"),
+			("America/New_York", "2024-11-03T00:59:59", "2024-11-03 00:59:59-04"),
+			("Asia/Tokyo", "2024-06-01T12:00:00", "2024-06-01 12:00:00+09"),
+			("<-10>+10", "2024-06-01T12:00:00", "2024-06-01 12:00:00-10"),
+		] {
+			assert_eq!(text(clocks(local), setting), expected, "{local} in {setting}");
+		}
+		let date = Value::Date(Date::from(chrono::NaiveDate::from_ymd_opt(2024, 3, 10).unwrap()));
+		assert_eq!(text(date, "America/New_York"), "2024-03-10 00:00:00-05");
+	}
+
+	/// What PostgreSQL 17 reads a `timestamptz` text as in a named session zone.
+	#[test]
+	fn the_text_of_a_timestamptz_without_an_offset_is_read_in_a_named_zone() {
+		let at = |text: &str, setting: &str| {
+			decode_text_in(text, OID_TIMESTAMPTZ, zone(setting)).unwrap()
+		};
+		let instant = |text: &str| Value::Datetime(text.parse().unwrap());
+		for (text, setting, expected) in [
+			("2024-06-01 12:00:00", "Asia/Tokyo", "2024-06-01T03:00:00Z"),
+			("2024-06-01T12:00:00", "America/New_York", "2024-06-01T16:00:00Z"),
+			("2024-01-01 12:00:00", "America/New_York", "2024-01-01T17:00:00Z"),
+			// The clocks skip 02:00 to 02:59:59 and show 01:00 to 01:59:59 twice.
+			("2024-03-10 02:30:00", "America/New_York", "2024-03-10T07:30:00Z"),
+			("2024-11-03 01:30:00", "America/New_York", "2024-11-03T06:30:00Z"),
+			("2024-11-03 01:30:00.25", "America/New_York", "2024-11-03T06:30:00.25Z"),
+			("1850-01-01 00:00:00", "Asia/Kolkata", "1849-12-31T18:06:32Z"),
+			// An offset or `Z` in the text is the offset, whatever the session zone is.
+			("2024-06-01 12:00:00+09", "America/New_York", "2024-06-01T03:00:00Z"),
+			("2024-06-01T12:00:00.123456+09:00", "America/New_York", "2024-06-01T03:00:00.123456Z"),
+			("2024-06-01T12:00:00Z", "America/New_York", "2024-06-01T12:00:00Z"),
+		] {
+			assert_eq!(at(text, setting), instant(expected), "{text} in {setting}");
+		}
+		let array = decode_text_in(
+			r#"{"2024-03-10 02:30:00","2024-03-10 02:30:00+00"}"#,
+			OID_ARRAY_TIMESTAMPTZ,
+			zone("America/New_York"),
+		)
+		.unwrap();
+		assert_eq!(
+			array,
+			Value::Array(
+				vec![instant("2024-03-10T07:30:00Z"), instant("2024-03-10T02:30:00Z")].into()
+			)
+		);
+	}
+
+	#[test]
+	fn temporal_params_are_converted_in_a_named_zone() {
+		let new_york = zone("America/New_York");
+		let timestamp = |text: &str| Value::Timestamp(text.parse().unwrap());
+		let instant = |text: &str| Value::Datetime(text.parse().unwrap());
+		// The clocks of a `timestamp` are the clocks of the zone, whichever side of a change.
+		for (clocks, utc) in [
+			("2024-01-15T12:34:56", "2024-01-15T17:34:56Z"),
+			("2024-07-15T12:34:56", "2024-07-15T16:34:56Z"),
+			("2024-03-10T02:30:00", "2024-03-10T07:30:00Z"),
+			("2024-11-03T01:30:00", "2024-11-03T06:30:00Z"),
+		] {
+			assert_eq!(
+				coerce_temporal_param(timestamp(clocks), OID_TIMESTAMP, OID_TIMESTAMPTZ, new_york),
+				instant(utc),
+				"{clocks}"
+			);
+		}
+		assert_eq!(
+			coerce_temporal_param(
+				instant("2024-07-15T16:34:56Z"),
+				OID_TIMESTAMPTZ,
+				OID_TIMESTAMP,
+				new_york
+			),
+			timestamp("2024-07-15T12:34:56")
+		);
+		assert_eq!(
+			coerce_temporal_param(
+				instant("2024-01-15T17:34:56Z"),
+				OID_TIMESTAMPTZ,
+				OID_TIMESTAMP,
+				new_york
+			),
+			timestamp("2024-01-15T12:34:56")
+		);
+		let date = Value::Date(Date::from(chrono::NaiveDate::from_ymd_opt(2024, 7, 15).unwrap()));
+		assert_eq!(
+			coerce_temporal_param(date, OID_DATE, OID_TIMESTAMPTZ, new_york),
+			instant("2024-07-15T04:00:00Z")
+		);
+	}
+
+	#[test]
+	fn a_wall_clock_time_outside_the_supported_years_is_refused() {
+		let near = chrono::DateTime::<chrono::Utc>::MAX_UTC;
+		let error = timestamptz_text(near, zone("14")).unwrap_err();
+		assert_eq!(error.code, "22008");
+		assert!(timestamptz_text(near, Zone::UTC).is_ok());
 	}
 
 	#[test]
@@ -3319,12 +4361,13 @@ mod tests {
 		use chrono::TimeZone;
 		// Astronomical year 0 is 1 BC; -44 is 45 BC.
 		let y0 = chrono::Utc.with_ymd_and_hms(0, 1, 1, 0, 0, 0).unwrap();
-		assert_eq!(String::from_utf8(timestamptz_text(y0)).unwrap(), "0001-01-01 00:00:00+00 BC");
+		let text = |dt| String::from_utf8(timestamptz_text(dt, Zone::UTC).unwrap()).unwrap();
+		assert_eq!(text(y0), "0001-01-01 00:00:00+00 BC");
 		let ym44 = chrono::Utc.with_ymd_and_hms(-44, 3, 15, 0, 0, 0).unwrap();
-		assert_eq!(String::from_utf8(timestamptz_text(ym44)).unwrap(), "0045-03-15 00:00:00+00 BC");
+		assert_eq!(text(ym44), "0045-03-15 00:00:00+00 BC");
 		// A normal AD year is unaffected.
 		let ad = chrono::Utc.with_ymd_and_hms(2024, 1, 15, 12, 34, 56).unwrap();
-		assert_eq!(String::from_utf8(timestamptz_text(ad)).unwrap(), "2024-01-15 12:34:56+00");
+		assert_eq!(text(ad), "2024-01-15 12:34:56+00");
 	}
 
 	#[test]
@@ -3333,13 +4376,62 @@ mod tests {
 		// A BC value the server renders must parse back to the same instant when
 		// returned as a text parameter (the ` BC` era tag is accepted on decode).
 		let dt = chrono::Utc.with_ymd_and_hms(-44, 3, 15, 0, 0, 0).unwrap();
-		let text = String::from_utf8(timestamptz_text(dt)).unwrap();
+		let render = |dt| String::from_utf8(timestamptz_text(dt, Zone::UTC).unwrap()).unwrap();
+		let text = render(dt);
 		assert_eq!(text, "0045-03-15 00:00:00+00 BC");
-		assert_eq!(parse_datetime(&text), utc_datetime(dt));
+		assert_eq!(parse_datetime(&text, Zone::UTC), utc_datetime(dt));
 		// Year 0 (== 1 BC) round-trips too.
 		let y0 = chrono::Utc.with_ymd_and_hms(0, 1, 1, 0, 0, 0).unwrap();
-		let y0_text = String::from_utf8(timestamptz_text(y0)).unwrap();
-		assert_eq!(parse_datetime(&y0_text), utc_datetime(y0));
+		let y0_text = render(y0);
+		assert_eq!(parse_datetime(&y0_text, Zone::UTC), utc_datetime(y0));
+	}
+
+	/// A BC `timestamptz` text spells the clocks of its offset, or of the session zone when it has
+	/// none, in a year counted back from 1 BC. The instant is found from those clocks, so a move to
+	/// the next year, or from BC to AD, follows the calendar. The instants are the ones PostgreSQL
+	/// 17 gives (`... AT TIME ZONE 'UTC'`); `year` is the proleptic year, whose 0 is 1 BC.
+	#[test]
+	fn a_bc_timestamptz_text_is_read_from_the_clocks_it_spells() {
+		use chrono::TimeZone;
+		let utc = |year, month, day, hour, minute, second| {
+			utc_datetime(
+				chrono::Utc.with_ymd_and_hms(year, month, day, hour, minute, second).unwrap(),
+			)
+		};
+		for (setting, text, expected) in [
+			// Two hours ahead of UTC: the clocks of 1 BC begin in 2 BC in UTC.
+			("2", "0001-01-01 01:00:00 BC", utc(-1, 12, 31, 23, 0, 0)),
+			("2", "0002-01-01 00:30:00 BC", utc(-2, 12, 31, 22, 30, 0)),
+			("2", "0001-12-31 23:59:59 BC", utc(0, 12, 31, 21, 59, 59)),
+			("2", "0045-03-15 12:00:00 BC", utc(-44, 3, 15, 10, 0, 0)),
+			// Ten hours behind: the last day of 1 BC ends in AD 1 in UTC.
+			("-10", "0001-12-31 23:59:59 BC", utc(1, 1, 1, 9, 59, 59)),
+			("-10", "0001-01-01 01:00:00 BC", utc(0, 1, 1, 11, 0, 0)),
+			// An offset in the text is the offset, whatever the session zone is.
+			("UTC", "0001-01-01 01:00:00+02 BC", utc(-1, 12, 31, 23, 0, 0)),
+			("UTC", "0001-12-31 23:00:00-02 BC", utc(1, 1, 1, 1, 0, 0)),
+			("-10", "0001-01-01 01:00:00+02 BC", utc(-1, 12, 31, 23, 0, 0)),
+			("UTC", "0001-01-01 00:00:00-02 BC", utc(0, 1, 1, 2, 0, 0)),
+			("UTC", "2025-03-12T01:32:41Z BC", utc(-2024, 3, 12, 1, 32, 41)),
+			// Named zones keep the offset of the history of the zone: Paris and New York read the
+			// clocks of 1 BC by their local mean time.
+			("Europe/Paris", "0001-01-01 01:00:00 BC", utc(0, 1, 1, 0, 50, 39)),
+			("Europe/Paris", "0001-12-31 23:59:59 BC", utc(0, 12, 31, 23, 50, 38)),
+			("America/New_York", "0001-12-31 23:59:59 BC", utc(1, 1, 1, 4, 56, 1)),
+			("America/New_York", "0001-01-01 01:00:00 BC", utc(0, 1, 1, 5, 56, 2)),
+			// Years that are not BC move across the era the other way.
+			("2", "0001-01-01 00:00:00", utc(0, 12, 31, 22, 0, 0)),
+			("UTC", "0001-01-01 00:00:00", utc(1, 1, 1, 0, 0, 0)),
+			// 29 February follows the proleptic year: 1 BC and 5 BC are leap years, 4 BC is not.
+			("UTC", "0001-02-29 12:00:00 BC", utc(0, 2, 29, 12, 0, 0)),
+			("2", "0005-02-29 12:00:00 BC", utc(-4, 2, 29, 10, 0, 0)),
+		] {
+			assert_eq!(parse_datetime(text, zone(setting)), expected, "{text} in {setting}");
+		}
+		// There is no year 0 in the calendar PostgreSQL shows, and 4 BC has no 29 February.
+		for text in ["0004-02-29 12:00:00 BC", "0000-01-01 00:00:00 BC", "x-01-01 00:00:00 BC"] {
+			assert_eq!(parse_datetime(text, Zone::UTC), None, "{text}");
+		}
 	}
 
 	#[test]
@@ -3395,6 +4487,38 @@ mod tests {
 		assert_eq!(bin_bytes, 12.5f32.to_be_bytes());
 		assert_eq!(decode_param(Some(b"12.5"), OID_FLOAT4, 0).unwrap(), val);
 		assert_eq!(decode_param(Some(&bin_bytes), OID_FLOAT4, 1).unwrap(), val);
+	}
+
+	#[test]
+	fn a_real_text_is_the_nearest_32_bit_float() {
+		let real = |text: &str| decode_param(Some(text.as_bytes()), OID_FLOAT4, 0);
+		let widened = |f: f32| Value::Number(Number::Float(f64::from(f)));
+		assert_eq!(real("1.1").unwrap(), widened(1.1));
+		assert_eq!(real("-2.5").unwrap(), widened(-2.5));
+		assert_eq!(real("16777217").unwrap(), widened(16_777_216.0));
+		assert_eq!(real("3.4028235e38").unwrap(), widened(f32::MAX));
+		assert_eq!(real("1e-40").unwrap(), widened(1e-40));
+		assert_eq!(real("0").unwrap(), widened(0.0));
+		assert_eq!(real("0e1").unwrap(), widened(0.0));
+		assert_eq!(real("0.000").unwrap(), widened(0.0));
+		assert_eq!(real("Infinity").unwrap(), widened(f32::INFINITY));
+		assert_eq!(real("-inf").unwrap(), widened(f32::NEG_INFINITY));
+		assert!(matches!(real("NaN").unwrap(), Value::Number(Number::Float(f)) if f.is_nan()));
+		// A finite text that a 32-bit float cannot hold is out of range, as it is in PostgreSQL.
+		for bad in ["1e39", "-1e39", "1e-50", "1e999", "1.5x", ""] {
+			assert!(real(bad).is_err(), "{bad}");
+		}
+		// A `double precision` text keeps its 64 bits.
+		assert_eq!(
+			decode_param(Some(b"1.1"), OID_FLOAT8, 0).unwrap(),
+			Value::Number(Number::Float(1.1))
+		);
+		// Each element of an array of reals is read the same way.
+		assert_eq!(
+			decode_param(Some(b"{1.1,2.2}"), OID_ARRAY_FLOAT4, 0).unwrap(),
+			Value::Array(vec![widened(1.1), widened(2.2)].into())
+		);
+		assert!(decode_param(Some(b"{1e39}"), OID_ARRAY_FLOAT4, 0).is_err());
 	}
 
 	fn rows(rows: Vec<Vec<Value>>) -> Value {
@@ -3997,5 +5121,26 @@ mod tests {
 		);
 		assert_eq!(decoded("-3 days", OID_INTERVAL), interval(0, -3, 0));
 		assert!(decode_param(Some(b"not an interval"), OID_INTERVAL, 0).is_err());
+	}
+
+	#[test]
+	fn a_time_text_may_be_the_timestamp_it_reads_the_time_of_day_of() {
+		let decoded = |text: &str, oid: i32| decode_param(Some(text.as_bytes()), oid, 0);
+		// `time` reads the time of day of a timestamp whose date is separated by a space, and the
+		// designator `Z`.
+		for text in [
+			"1970-01-01 12:34:56.789",
+			"1970-01-01 12:34:56.789+00:00",
+			"1970-01-01 12:34:56.789Z",
+			"12:34:56.789Z",
+			"12:34:56.789-05:30",
+		] {
+			assert_eq!(decoded(text, OID_TIME).unwrap(), time_of("12:34:56.789"), "{text}");
+		}
+		for bad in ["1970-01-01T12:34:56Z", "2020-01-01", "1970-01-01 garbage"] {
+			assert!(decoded(bad, OID_TIME).is_err(), "{bad}");
+		}
+		// `timetz` applies the offset it is given, and reads the same timestamps.
+		assert_eq!(decoded("1970-01-01 12:34:56+02", OID_TIMETZ).unwrap(), time_of("10:34:56"));
 	}
 }

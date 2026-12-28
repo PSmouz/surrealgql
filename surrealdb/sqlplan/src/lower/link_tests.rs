@@ -50,40 +50,44 @@ pub(super) fn my_select_in(sql: &str, catalog: &dyn BinderCatalog) -> LogicalOp 
 
 /// The predicate of the first `Filter` of the pipeline.
 pub(super) fn predicate(op: &LogicalOp) -> String {
+	find_predicate(op).unwrap_or_else(|| panic!("no filter under {op:?}"))
+}
+
+fn find_predicate(op: &LogicalOp) -> Option<String> {
 	match op {
-		LogicalOp::Filter(filter) => filter.predicate.to_string(),
-		LogicalOp::Project(p) => predicate(&p.input),
-		LogicalOp::Sort(s) => predicate(&s.input),
-		LogicalOp::Limit(l) => predicate(&l.input),
-		LogicalOp::Aggregate(a) => predicate(&a.input),
-		other @ LogicalOp::Source(_)
-		| other @ LogicalOp::Values(_)
-		| other @ LogicalOp::Match(_)
-		| other @ LogicalOp::Subquery(_)
-		| other @ LogicalOp::Write(_)
-		| other @ LogicalOp::Ddl(_)
-		| other @ LogicalOp::UnionAll(_)
-		| other @ LogicalOp::Join(_)
-		| other @ LogicalOp::PermissionFilter(_)
-		| other @ LogicalOp::Split(_)
-		| other @ LogicalOp::Distinct(_)
-		| other @ LogicalOp::Fetch(_)
-		| other @ LogicalOp::Timeout(_)
-		| other @ LogicalOp::VersionScope(_)
-		| other @ LogicalOp::Only(_)
-		| other @ LogicalOp::Explain(_)
-		| other @ LogicalOp::Eval(_)
-		| other @ LogicalOp::Sequence(_)
-		| other @ LogicalOp::Let(_)
-		| other @ LogicalOp::Return(_)
-		| other @ LogicalOp::Foreach(_)
-		| other @ LogicalOp::If(_)
-		| other @ LogicalOp::Throw(_)
-		| other @ LogicalOp::Break(_)
-		| other @ LogicalOp::Continue(_)
-		| other @ LogicalOp::Info(_)
-		| other @ LogicalOp::Sleep(_)
-		| other @ LogicalOp::Window(_) => panic!("no filter under {other:?}"),
+		LogicalOp::Filter(filter) => Some(filter.predicate.to_string()),
+		LogicalOp::Project(p) => find_predicate(&p.input),
+		LogicalOp::Sort(s) => find_predicate(&s.input),
+		LogicalOp::Limit(l) => find_predicate(&l.input),
+		LogicalOp::Aggregate(a) => find_predicate(&a.input),
+		LogicalOp::Join(j) => find_predicate(j.left()).or_else(|| find_predicate(j.right())),
+		LogicalOp::Source(_)
+		| LogicalOp::Values(_)
+		| LogicalOp::Match(_)
+		| LogicalOp::Subquery(_)
+		| LogicalOp::Write(_)
+		| LogicalOp::Ddl(_)
+		| LogicalOp::UnionAll(_)
+		| LogicalOp::PermissionFilter(_)
+		| LogicalOp::Split(_)
+		| LogicalOp::Distinct(_)
+		| LogicalOp::Fetch(_)
+		| LogicalOp::Timeout(_)
+		| LogicalOp::VersionScope(_)
+		| LogicalOp::Only(_)
+		| LogicalOp::Explain(_)
+		| LogicalOp::Eval(_)
+		| LogicalOp::Sequence(_)
+		| LogicalOp::Let(_)
+		| LogicalOp::Return(_)
+		| LogicalOp::Foreach(_)
+		| LogicalOp::If(_)
+		| LogicalOp::Throw(_)
+		| LogicalOp::Break(_)
+		| LogicalOp::Continue(_)
+		| LogicalOp::Info(_)
+		| LogicalOp::Sleep(_)
+		| LogicalOp::Window(_) => None,
 	}
 }
 
@@ -261,10 +265,7 @@ fn a_link_in_one_literal_is_an_equality_only_as_a_top_level_conjunct() {
 #[test]
 fn a_link_not_equal_keeps_the_null_handling_and_compares_with_the_record() {
 	let op = pg_select("SELECT name FROM emp WHERE dept <> 1");
-	assert_eq!(
-		predicate(&op),
-		"IF dept = NULL OR dept = NONE OR (dept:1) = NULL OR (dept:1) = NONE THEN NULL ELSE dept != (dept:1) END"
-	);
+	assert_eq!(predicate(&op), "dept != NULL AND dept != NONE AND dept != (dept:1)");
 }
 
 #[test]
@@ -275,8 +276,7 @@ fn a_comparison_that_is_no_top_level_conjunct_keeps_the_null_handling() {
 	assert!(!negated.contains("type::record"), "{negated}");
 
 	let either = predicate(&pg_select("SELECT name FROM emp WHERE dept = 1 OR dept = 2"));
-	assert!(either.contains("dept = (dept:1)") && either.contains("dept = (dept:2)"), "{either}");
-	assert!(either.starts_with("IF "), "{either}");
+	assert_eq!(either, "dept = (dept:1) OR dept = (dept:2)");
 
 	let op = pg_select("SELECT dept = 1 AS m FROM emp");
 	assert_eq!(
@@ -316,15 +316,14 @@ fn distinctness_and_null_safe_equality_compare_with_the_record() {
 
 #[test]
 fn a_literal_that_is_no_key_is_compared_as_it_is() {
-	for (sql, tail) in [
-		("dept = 1.5", "ELSE dept = 1.5dec END"),
-		("dept = ''", "ELSE dept = '' END"),
-		("dept = NULL", "ELSE dept = NULL END"),
+	for (sql, expected) in [
+		("dept = 1.5", "dept = 1.5dec"),
+		("dept = ''", "dept = ''"),
+		("dept = NULL", "NULL != NULL AND NULL != NONE AND dept = NULL"),
 	] {
 		let op = pg_select(&format!("SELECT name FROM emp WHERE {sql}"));
 		let predicate = predicate(&op);
-		assert!(predicate.starts_with("IF dept = NULL OR dept = NONE OR "), "{sql}: {predicate}");
-		assert!(predicate.ends_with(tail), "{sql}: {predicate}");
+		assert_eq!(predicate, expected, "{sql}");
 		assert!(!predicate.contains("type::record") && !predicate.contains("dept:"), "{predicate}");
 	}
 }
@@ -340,50 +339,60 @@ fn a_link_is_read_as_it_is_stored() {
 #[test]
 fn a_column_that_is_no_link_is_unchanged() {
 	let op = pg_select("SELECT name FROM emp WHERE age = 1");
-	assert_eq!(
-		predicate(&op),
-		"IF age = NULL OR age = NONE OR 1 = NULL OR 1 = NONE THEN NULL ELSE age = 1 END"
-	);
+	assert_eq!(predicate(&op), "age = 1");
 	let op = pg_select("SELECT name FROM emp WHERE name IN ('a', 'b')");
-	assert_eq!(
-		predicate(&op),
-		"[name, ['a', 'b']].?(IF [1] = [] THEN false ELSE IF [0] = NULL OR [0] = NONE THEN NULL ELSE IF [0] INSIDE [1] THEN true ELSE IF NULL INSIDE [1] OR NONE INSIDE [1] THEN NULL ELSE false END)"
-	);
+	assert_eq!(predicate(&op), "name INSIDE ['a', 'b']");
 }
 
 #[test]
 fn a_column_of_a_table_the_catalog_does_not_describe_is_unchanged() {
 	let op = pg_select("SELECT name FROM visitor WHERE dept = 1");
-	assert_eq!(
-		predicate(&op),
-		"IF dept = NULL OR dept = NONE OR 1 = NULL OR 1 = NONE THEN NULL ELSE dept = 1 END"
-	);
+	assert_eq!(predicate(&op), "dept = 1");
 	let op = crate::bind_and_lower_pgsql(
 		match &surrealdb_pgsql::parse_statements("SELECT name FROM emp WHERE dept = 1")
 			.expect("parse")[0]
 		{
 			surrealdb_pgsql::ast::stmt::Statement::Select(select) => select,
 			surrealdb_pgsql::ast::stmt::Statement::Copy(_)
+			| surrealdb_pgsql::ast::stmt::Statement::Unsupported(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Insert(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Update(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Delete(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Truncate(_)
 			| surrealdb_pgsql::ast::stmt::Statement::CreateTable(_)
+			| surrealdb_pgsql::ast::stmt::Statement::CreateTableAs(_)
 			| surrealdb_pgsql::ast::stmt::Statement::CreateIndex(_)
 			| surrealdb_pgsql::ast::stmt::Statement::CreateView(_)
+			| surrealdb_pgsql::ast::stmt::Statement::RefreshMaterializedView(_)
 			| surrealdb_pgsql::ast::stmt::Statement::AlterTable(_)
 			| surrealdb_pgsql::ast::stmt::Statement::CreateSchema(_)
+			| surrealdb_pgsql::ast::stmt::Statement::CreateDatabase(_)
+			| surrealdb_pgsql::ast::stmt::Statement::DropDatabase(_)
 			| surrealdb_pgsql::ast::stmt::Statement::CreateExtension(_)
 			| surrealdb_pgsql::ast::stmt::Statement::CreateType(_)
 			| surrealdb_pgsql::ast::stmt::Statement::AlterType(_)
 			| surrealdb_pgsql::ast::stmt::Statement::CreateDomain(_)
+			| surrealdb_pgsql::ast::stmt::Statement::CreateSequence(_)
+			| surrealdb_pgsql::ast::stmt::Statement::AlterSequence(_)
 			| surrealdb_pgsql::ast::stmt::Statement::AlterDomain(_)
 			| surrealdb_pgsql::ast::stmt::Statement::CreateCompositeType(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Drop(_)
+			| surrealdb_pgsql::ast::stmt::Statement::CommentOn(_)
+			| surrealdb_pgsql::ast::stmt::Statement::Grant(_)
+			| surrealdb_pgsql::ast::stmt::Statement::Revoke(_)
+			| surrealdb_pgsql::ast::stmt::Statement::CreatePolicy(_)
+			| surrealdb_pgsql::ast::stmt::Statement::AlterPolicy(_)
+			| surrealdb_pgsql::ast::stmt::Statement::DropPolicy(_)
+			| surrealdb_pgsql::ast::stmt::Statement::CreateRole(_)
+			| surrealdb_pgsql::ast::stmt::Statement::AlterRole(_)
+			| surrealdb_pgsql::ast::stmt::Statement::DropRole(_)
+			| surrealdb_pgsql::ast::stmt::Statement::Do(_)
+			| surrealdb_pgsql::ast::stmt::Statement::AlterIndex(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Transaction(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Set(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Show(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Reset(_)
+			| surrealdb_pgsql::ast::stmt::Statement::Discard(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Explain(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Prepare(_)
 			| surrealdb_pgsql::ast::stmt::Statement::Execute(_)
@@ -482,9 +491,14 @@ fn a_link_compared_in_the_where_clause_of_a_join_is_compared_with_the_record() {
 	let op = pg_select("SELECT e.name FROM emp e JOIN dept d ON d.id = e.dept WHERE e.dept = 3");
 	assert_eq!(predicate(&op), "dept = (dept:3)");
 	let op = pg_select("SELECT e.name FROM dept d JOIN emp e ON d.id = e.dept WHERE e.dept = 3");
-	let predicate = predicate(&op);
-	assert!(predicate.starts_with("IF "), "the link of a joined table keeps its null handling");
-	assert!(predicate.contains("_join0.dept = (dept:3)"), "{predicate}");
+	assert_eq!(predicate(&op), "id = (dept:3)");
+	let LogicalOp::Project(proj) = &op else {
+		panic!("expected Project");
+	};
+	let LogicalOp::Join(join) = proj.input.as_ref() else {
+		panic!("expected Join");
+	};
+	assert_eq!(predicate(join.right()), "dept = (dept:3)");
 }
 
 #[test]
@@ -536,8 +550,7 @@ fn a_link_in_a_list_with_a_subquery_is_compared_by_its_key() {
 #[test]
 fn a_group_key_that_is_a_link_is_compared_with_the_record_in_having() {
 	let op = pg_select("SELECT dept, count(*) FROM emp GROUP BY dept HAVING dept = 1");
-	let predicate = predicate(&op);
-	assert!(predicate.ends_with("ELSE dept = (dept:1) END"), "{predicate}");
+	assert_eq!(predicate(&op), "dept = (dept:1)");
 }
 
 #[test]
@@ -735,8 +748,12 @@ fn a_reference_that_differs_from_the_declared_name_in_case_reads_the_declared_li
 		"SELECT name FROM Emp e WHERE E.DEPT = 1",
 	] {
 		assert_eq!(predicate(&pg_select(sql)), expected, "{sql}");
+	}
+	// MySQL folds the case of column names and aliases but not of table names.
+	for sql in ["SELECT name FROM emp WHERE Dept = 1", "SELECT name FROM emp e WHERE E.DEPT = 1"] {
 		assert_eq!(predicate(&my_select(sql)), expected, "{sql}");
 	}
+	assert_ne!(predicate(&my_select("SELECT name FROM EMP WHERE dept = 1")), expected);
 }
 
 #[test]
@@ -747,7 +764,11 @@ fn the_name_the_catalog_is_asked_about_is_the_name_the_column_is_read_by() {
 	assert_eq!(predicate(&op), "dept = (dept:1)");
 
 	let recorder = RecordingCatalog::new(catalog());
-	let op = my_select_in("SELECT name FROM EMP WHERE Dept = 1", &recorder);
+	let op = my_select_in("SELECT name FROM emp WHERE Dept = 1", &recorder);
 	assert_eq!(recorder.links_asked(), asked(&[("emp", "name"), ("emp", "dept")]));
 	assert_eq!(predicate(&op), "dept = (dept:1)");
+
+	let recorder = RecordingCatalog::new(catalog());
+	my_select_in("SELECT name FROM EMP WHERE Dept = 1", &recorder);
+	assert_eq!(recorder.links_asked(), asked(&[("EMP", "name"), ("EMP", "dept")]));
 }

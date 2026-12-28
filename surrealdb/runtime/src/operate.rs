@@ -28,11 +28,16 @@ pub fn mul(a: Value, b: Value) -> Result<Value> {
 }
 
 pub fn div(a: Value, b: Value) -> Result<Value> {
-	// An interval's division by zero is an error, not `NaN`.
-	if let Value::Interval(_) = a {
-		return a.try_div(b);
+	// Numeric division by zero returns `NaN` when `try_div` does not produce an
+	// IEEE float result; every other division error (type mismatch, duration or
+	// interval validation, arithmetic/integer overflow) propagates.
+	let numeric_zero_divisor =
+		matches!((&a, &b), (Value::Number(_), Value::Number(d)) if d.is_zero());
+	match a.try_div(b) {
+		Ok(v) => Ok(v),
+		Err(_) if numeric_zero_divisor => Ok(f64::NAN.into()),
+		Err(e) => Err(e),
 	}
-	Ok(a.try_div(b).unwrap_or(f64::NAN.into()))
 }
 
 pub fn rem(a: Value, b: Value) -> Result<Value> {
@@ -208,5 +213,91 @@ mod tests {
 		let res = div(one, two);
 		let out = res.unwrap();
 		assert_eq!(out, Value::from(1.25_f64));
+	}
+
+	#[test]
+	fn div_numeric_zero_returns_nan_or_ieee_infinity() {
+		use rust_decimal::Decimal;
+		use surrealdb_expr::val::Number;
+		use surrealdb_types::BigDecimal;
+
+		assert!(
+			matches!(div(Value::from(7), Value::from(0)).unwrap(), Value::Number(Number::Float(f)) if f.is_nan())
+		);
+		assert!(
+			matches!(div(Value::from(0), Value::from(0)).unwrap(), Value::Number(Number::Float(f)) if f.is_nan())
+		);
+		assert!(matches!(
+			div(Value::Number(Number::U8(1)), Value::Number(Number::U8(0))).unwrap(),
+			Value::Number(Number::Float(f)) if f.is_nan()
+		));
+		assert!(matches!(
+			div(Value::Number(Number::Decimal(Decimal::ONE)), Value::Number(Number::Decimal(Decimal::ZERO))).unwrap(),
+			Value::Number(Number::Float(f)) if f.is_nan()
+		));
+		assert!(matches!(
+			div(
+				Value::Number(Number::BigDecimal(Box::new(BigDecimal::from(1i64)))),
+				Value::Number(Number::BigDecimal(Box::new(BigDecimal::from(0i64)))),
+			)
+			.unwrap(),
+			Value::Number(Number::Float(f)) if f.is_nan()
+		));
+		assert_eq!(
+			div(Value::from(1.0_f64), Value::from(0.0_f64)).unwrap(),
+			Value::from(f64::INFINITY)
+		);
+		assert_eq!(
+			div(Value::Number(Number::F32(1.0)), Value::Number(Number::F32(0.0))).unwrap(),
+			Value::Number(Number::F32(f32::INFINITY))
+		);
+	}
+
+	#[test]
+	fn div_propagates_type_duration_and_overflow_errors() {
+		use std::time::Duration as StdDuration;
+
+		use rust_decimal::Decimal;
+		use surrealdb_expr::expr::Error;
+		use surrealdb_expr::val::{Duration, Interval, Number};
+		use surrealdb_types::BigDecimal;
+
+		// Type mismatches
+		assert!(
+			div(Value::from(1), Value::from("text")).unwrap_err().downcast_ref::<Error>().is_some()
+		);
+		assert!(div(Value::None, Value::from(1)).unwrap_err().downcast_ref::<Error>().is_some());
+		assert!(
+			div(Value::from(1), Value::Interval(Interval::new(0, 1, 0)))
+				.unwrap_err()
+				.downcast_ref::<Error>()
+				.is_some()
+		);
+
+		// Duration validation and overflow
+		let five_secs = Value::Duration(Duration(StdDuration::from_secs(5)));
+		assert!(div(five_secs.clone(), Value::from(0)).is_err());
+		assert!(div(five_secs.clone(), Value::from(-1)).is_err());
+		assert!(
+			div(five_secs, Value::Number(Number::BigDecimal(Box::new(BigDecimal::from(1i64)))))
+				.is_err()
+		);
+
+		let max_dur = Value::Duration(Duration(StdDuration::MAX));
+		let tiny_dec: Decimal = "0.0000000000000000000000000001".parse().unwrap();
+		let overflow_err = div(max_dur, Value::Number(Number::Decimal(tiny_dec))).unwrap_err();
+		assert!(matches!(overflow_err.downcast_ref::<Error>(), Some(Error::ArithmeticOverflow(_))));
+
+		// Integer MIN / -1 overflow
+		let int_overflow = div(Value::from(i64::MIN), Value::from(-1)).unwrap_err();
+		assert!(matches!(int_overflow.downcast_ref::<Error>(), Some(Error::TryDiv(_, _))));
+
+		// Decimal overflow
+		let dec_overflow = div(
+			Value::Number(Number::Decimal(Decimal::MAX)),
+			Value::Number(Number::Decimal("0.1".parse().unwrap())),
+		)
+		.unwrap_err();
+		assert!(matches!(dec_overflow.downcast_ref::<Error>(), Some(Error::TryDiv(_, _))));
 	}
 }

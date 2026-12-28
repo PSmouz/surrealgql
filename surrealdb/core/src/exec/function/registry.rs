@@ -28,6 +28,11 @@ pub struct FunctionRegistry {
 	registered: HashSet<&'static str>,
 	/// Aggregate functions (e.g., count, math::sum, math::mean)
 	aggregates: HashMap<&'static str, Arc<dyn AggregateFunction>>,
+	/// Whether the builtin aggregates are loaded: an aggregate registered after that replaces the
+	/// builtin of its name.
+	aggregates_loaded: bool,
+	/// The aggregate names registered after the builtins were loaded.
+	custom_aggregates: HashSet<&'static str>,
 	/// Projection functions (e.g., type::field, type::fields)
 	projections: HashMap<&'static str, Arc<dyn ProjectionFunction>>,
 	/// Index functions (e.g., search::highlight, search::score, search::offsets)
@@ -51,6 +56,8 @@ impl FunctionRegistry {
 			functions: HashMap::new(),
 			registered: HashSet::new(),
 			aggregates: HashMap::new(),
+			aggregates_loaded: false,
+			custom_aggregates: HashSet::new(),
 			projections: HashMap::new(),
 			index_functions: HashMap::new(),
 			methods: MethodRegistry::default(),
@@ -148,7 +155,17 @@ impl FunctionRegistry {
 	pub fn register_aggregate(&mut self, func: impl AggregateFunction + 'static) {
 		let name = func.name();
 		self.aggregates.insert(name, Arc::new(func));
+		if self.aggregates_loaded {
+			self.custom_aggregates.insert(name);
+		}
 		self.id = fresh_id();
+	}
+
+	/// Whether `name` resolves to the builtin aggregate of that name, which code that answers a
+	/// builtin aggregate without calling it may stand in for: `false` where
+	/// [`Self::register_aggregate`] has replaced it.
+	pub(crate) fn is_builtin_aggregate(&self, name: &str) -> bool {
+		self.aggregates.contains_key(name) && !self.custom_aggregates.contains(name)
 	}
 
 	/// Look up an aggregate function by name.
@@ -336,6 +353,7 @@ impl FunctionRegistry {
 	pub fn with_builtins() -> Self {
 		let mut registry = Self::new();
 		builtin::register_all(&mut registry);
+		registry.aggregates_loaded = true;
 		// Build method registry from the registered scalar functions
 		registry.methods = method::build_method_registry(&registry);
 		registry.id = fresh_id();
@@ -347,6 +365,7 @@ impl FunctionRegistry {
 	pub(crate) fn with_aggregates() -> Self {
 		let mut registry = Self::new();
 		builtin::aggregates::register(&mut registry);
+		registry.aggregates_loaded = true;
 		registry
 	}
 
@@ -355,6 +374,7 @@ impl FunctionRegistry {
 	pub fn with_edge_builtins() -> Self {
 		let mut registry = Self::new();
 		builtin::register_edge(&mut registry);
+		registry.aggregates_loaded = true;
 		registry.methods = method::build_method_registry(&registry);
 		registry.id = fresh_id();
 		registry
@@ -370,6 +390,10 @@ impl crate::expr::function_facts::ClosurePositions for FunctionRegistry {
 
 	fn method(&self, name: &str) -> Vec<usize> {
 		self.method_closure_positions(name)
+	}
+
+	fn id(&self) -> u64 {
+		self.id
 	}
 }
 
@@ -668,6 +692,7 @@ pub(crate) const FALLIBILITY: &[(FnKind, &str, Fallibility)] = &[
 	(FnKind::Scalar, "geo::distance", Fallibility::VALUE),
 	(FnKind::Scalar, "geo::hash::decode", Fallibility::INFALLIBLE),
 	(FnKind::Scalar, "geo::hash::encode", Fallibility::VALUE),
+	(FnKind::Scalar, "geo::hull", Fallibility::VALUE),
 	(FnKind::Scalar, "geo::is_valid", Fallibility::VALUE),
 	(
 		FnKind::Scalar,
@@ -806,7 +831,12 @@ pub(crate) const FALLIBILITY: &[(FnKind, &str, Fallibility)] = &[
 	),
 	(FnKind::Scalar, "search::linear", Fallibility::VALUE),
 	(FnKind::Scalar, "search::rrf", Fallibility::VALUE),
+	(FnKind::Scalar, "sequence::advance_at_least", Fallibility::DATA),
+	(FnKind::Scalar, "sequence::currval", Fallibility::CONTEXT.union(Fallibility::DATA)),
+	(FnKind::Scalar, "sequence::last_sequence", Fallibility::CONTEXT.union(Fallibility::DATA)),
+	(FnKind::Scalar, "sequence::lastval", Fallibility::CONTEXT.union(Fallibility::DATA)),
 	(FnKind::Scalar, "sequence::nextval", Fallibility::DATA),
+	(FnKind::Scalar, "sequence::setval", Fallibility::DATA),
 	(FnKind::Scalar, "session::ac", Fallibility::INFALLIBLE),
 	(FnKind::Scalar, "session::db", Fallibility::INFALLIBLE),
 	(FnKind::Scalar, "session::id", Fallibility::INFALLIBLE),
@@ -844,15 +874,51 @@ pub(crate) const FALLIBILITY: &[(FnKind, &str, Fallibility)] = &[
 		"sleep",
 		Fallibility::VALUE.union(Fallibility::CONTEXT).union(Fallibility::DATA),
 	),
+	(FnKind::Scalar, "sql::at_time_zone", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::check_fk_delete", Fallibility::DATA),
+	(FnKind::Scalar, "sql::check_fk_ref", Fallibility::DATA),
+	(FnKind::Scalar, "sql::check_fk_tuple", Fallibility::DATA),
+	(FnKind::Scalar, "sql::check_fk_tuple_delete", Fallibility::DATA),
 	(FnKind::Scalar, "sql::fit", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::foreign_key_checks", Fallibility::INFALLIBLE),
+	(FnKind::Scalar, "sql::generate_series", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::json_array_elements", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::json_each_values", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::json_object_keys", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::jsonb_contains", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::jsonb_has_all_keys", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::jsonb_has_any_key", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::jsonb_has_key", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::jsonb_set", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::mysql_bin_to_uuid", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::mysql_hex", Fallibility::VALUE),
+	(
+		FnKind::Scalar,
+		"sql::mysql_sleep",
+		Fallibility::VALUE.union(Fallibility::CONTEXT).union(Fallibility::DATA),
+	),
+	(FnKind::Scalar, "sql::mysql_unhex", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::mysql_uuid_to_bin", Fallibility::VALUE),
 	(FnKind::Scalar, "sql::network_key", Fallibility::VALUE),
 	(FnKind::Scalar, "sql::network_text", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::pg_decode", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::pg_digest", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::pg_encode", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::pg_gen_random_bytes", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::pg_hmac", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::pg_timezone", Fallibility::VALUE),
 	(FnKind::Scalar, "sql::range_contains", Fallibility::VALUE),
 	(FnKind::Scalar, "sql::range_lower", Fallibility::VALUE),
 	(FnKind::Scalar, "sql::range_overlaps", Fallibility::VALUE),
 	(FnKind::Scalar, "sql::range_upper", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::regexp_replace", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::st_astext", Fallibility::VALUE),
+	(FnKind::Scalar, "sql::st_geomfromtext", Fallibility::VALUE),
 	(FnKind::Scalar, "sql::text", Fallibility::VALUE),
 	(FnKind::Scalar, "string::capitalize", Fallibility::INFALLIBLE),
+	(FnKind::Scalar, "string::collation_key", Fallibility::VALUE),
+	(FnKind::Scalar, "string::collation_max", Fallibility::VALUE),
+	(FnKind::Scalar, "string::collation_min", Fallibility::VALUE),
 	(FnKind::Scalar, "string::concat", Fallibility::VALUE),
 	(FnKind::Scalar, "string::contains", Fallibility::INFALLIBLE),
 	(FnKind::Scalar, "string::distance::damerau_levenshtein", Fallibility::VALUE),
@@ -1112,6 +1178,15 @@ mod tests {
 	}
 
 	#[test]
+	fn a_registered_aggregate_replaces_the_builtin_of_its_name() {
+		let mut registry = FunctionRegistry::with_builtins();
+		assert!(registry.is_builtin_aggregate("count"));
+		registry.register_aggregate(builtin::aggregates::Count);
+		assert!(!registry.is_builtin_aggregate("count"));
+		assert!(registry.is_builtin_aggregate("math::mean"));
+	}
+
+	#[test]
 	fn a_registry_changed_by_a_registration_is_another_registry() {
 		let mut registry = FunctionRegistry::with_builtins();
 		let other = FunctionRegistry::with_builtins();
@@ -1160,6 +1235,16 @@ mod tests {
 
 		// Should have the expected number of aggregate functions
 		assert!(registry.aggregate_len() >= 10);
+	}
+
+	#[test]
+	fn test_aggregate_names_match_catalog() {
+		let registry = FunctionRegistry::with_builtins();
+		let mut registered: Vec<&str> = registry.aggregate_functions().map(|f| f.name()).collect();
+		registered.sort_unstable();
+		let mut catalog: Vec<&str> = crate::catalog::aggregation::BUILTIN_AGGREGATE_NAMES.to_vec();
+		catalog.sort_unstable();
+		assert_eq!(registered, catalog);
 	}
 
 	#[test]
@@ -1260,8 +1345,15 @@ mod tests {
 		"rand::uuid",
 		"rand::uuid::v4",
 		"rand::uuid::v7",
+		"sequence::advance_at_least",
+		"sequence::currval",
+		"sequence::last_sequence",
+		"sequence::lastval",
 		"sequence::nextval",
+		"sequence::setval",
 		"sleep",
+		"sql::mysql_sleep",
+		"sql::pg_gen_random_bytes",
 		"time::day",
 		"time::hour",
 		"time::is_leap_year",
@@ -1366,7 +1458,9 @@ mod tests {
 		let registry = FunctionRegistry::with_builtins();
 
 		let expected = [
+			"sequence::advance_at_least",
 			"sequence::nextval",
+			"sequence::setval",
 			"http::put",
 			"http::post",
 			"http::patch",
@@ -1474,7 +1568,12 @@ mod tests {
 		("record::is_edge", E::READS_DATA),
 		("schema::table::exists", E::READS_CATALOG),
 		("search::analyze", E::READS_CATALOG),
+		("sequence::advance_at_least", E::ADVANCES_STATE),
+		("sequence::currval", E::READS_EXTERNAL),
+		("sequence::last_sequence", E::READS_EXTERNAL),
+		("sequence::lastval", E::READS_EXTERNAL),
 		("sequence::nextval", E::ADVANCES_STATE),
+		("sequence::setval", E::ADVANCES_STATE),
 		("session::ac", E::READS_PRINCIPAL),
 		("session::db", E::READS_SESSION_DB),
 		("session::id", E::READS_PRINCIPAL),
@@ -1484,6 +1583,13 @@ mod tests {
 		("session::rd", E::READS_PRINCIPAL),
 		("session::token", E::READS_PRINCIPAL),
 		("sleep", E::BLOCKING),
+		("sql::check_fk_delete", E::READS_DATA),
+		("sql::check_fk_ref", E::READS_DATA),
+		("sql::check_fk_tuple", E::READS_DATA),
+		("sql::check_fk_tuple_delete", E::READS_DATA),
+		("sql::foreign_key_checks", E::READS_PRINCIPAL),
+		("sql::mysql_sleep", E::BLOCKING),
+		("sql::pg_gen_random_bytes", E::ENTROPY),
 		("time::day", E::CLOCK),
 		("time::hour", E::CLOCK),
 		("time::is_leap_year", E::CLOCK),

@@ -357,10 +357,8 @@ pub(crate) enum SinkKind {
 	Window,
 }
 
-/// Physical facts about one pipeline, derived from the placed physical plan ([`PhysicalPlan`]) and
-/// never from emitted code.
-///
-/// [`PhysicalPlan`]: crate::exec::vm::payload::PhysicalPlan
+/// Physical facts about one pipeline, derived from the placed physical container and never from
+/// emitted code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PhysicalFacts {
 	/// The access path the pipeline reads.
@@ -418,6 +416,11 @@ pub(crate) struct Signals {
 	pub(crate) visited_bytes: u64,
 	/// The entries of `visited` the pipeline's filters passed.
 	pub(crate) passed: u64,
+	/// Whether the pipeline's rows end in an aggregate or a sort, which the statement folds before
+	/// any row leaves it.
+	pub(crate) reduced: bool,
+	/// The most groups one of the pipeline's aggregates holds.
+	pub(crate) groups: u64,
 	/// Whether the transaction gives workers no read view, so that no worker can read a morsel.
 	pub(crate) no_view: bool,
 	/// What is left of the range being run, when the coordinator has measured it from the
@@ -480,6 +483,9 @@ pub(crate) struct Policy {
 	needs_view: bool,
 	/// The most rows in a million of a range its filters may pass for the range to be cut.
 	split_pass_ppm: u32,
+	/// The fewest rows passed for every group an aggregate holds for a range whose rows end in it
+	/// to be cut; `0` cuts whatever the groups.
+	rows_per_group: u64,
 	/// The morsels a host's places run at once for the scan this policy serves; `0` where the
 	/// scan's morsels run only on the node.
 	host_width: usize,
@@ -499,6 +505,7 @@ impl Policy {
 			explain_analyze: config.morsel_explain_analyze,
 			needs_view: config.morsel_needs_view,
 			split_pass_ppm: config.morsel_split_pass_ppm,
+			rows_per_group: config.morsel_split_rows_per_group,
 			host_width: 0,
 		}
 	}
@@ -548,12 +555,6 @@ impl Policy {
 		}
 		if !sink_combines(legality) {
 			return Err("the sink does not combine");
-		}
-		// The answer of a split run must equal the serial fold bit for bit, and a float fold's
-		// low bits depend on how its terms are grouped: a split run folds them only where the
-		// morsels keep the terms for the merge to fold in the order of the serial run.
-		if facts.sink == SinkKind::Aggregate && folds_floats(legality) && !legality.ordered_fold {
-			return Err("a float fold depends on how its terms are grouped");
 		}
 		if facts.binds_row {
 			return Err("a binding step replaces the row");
@@ -842,14 +843,20 @@ impl Policy {
 	/// than that, and the transaction gives workers a read view where the policy needs one.
 	/// [`Self::split`] answers the cut, from what [`Signals::remaining_estimate`] says is left.
 	///
-	/// The rows the filters passed (`signals.passed`) must also be a share of those entries no
-	/// larger than the policy's pass threshold: a scan most of whose rows pass is bound by reading
-	/// them, which morsels do not speed up, so it stays whole. A pipeline with no filter passes
-	/// every row.
+	/// A pipeline whose rows reach the statement's output must also pass a share of those entries
+	/// (`signals.passed`) no larger than the policy's pass threshold: a scan most of whose rows
+	/// pass is bound by handing them on, which morsels do not speed up, so it stays whole. A
+	/// pipeline with no filter passes every row. A pipeline whose rows end in an aggregate or a
+	/// sort (`signals.reduced`) is bound by the work it does on them instead, and is also cut
+	/// whatever share passes, while its aggregates hold no more than one group for every
+	/// [`ExecConfig::morsel_split_rows_per_group`] rows passed: each morsel holds its own groups
+	/// and the merge folds them, so a scan that groups few rows together is cut only when its
+	/// filter passes a share within the threshold.
 	pub(crate) fn may_split(self, signals: &Signals) -> bool {
-		signals.visited >= self.split_rows as u64
-			&& self.selective(signals.passed, signals.visited)
-			&& self.may_split_unread(signals)
+		let worth = self.selective(signals.passed, signals.visited)
+			|| (signals.reduced
+				&& signals.groups.saturating_mul(self.rows_per_group) <= signals.passed);
+		signals.visited >= self.split_rows as u64 && worth && self.may_split_unread(signals)
 	}
 
 	/// Whether `passed` of `of` rows is a share no larger than the pass threshold.
@@ -1210,10 +1217,11 @@ fn loop_refusal_reason(refusal: LoopRefusal) -> &'static str {
 
 /// Whether the sink of `legality` combines the partial results of morsels: not a sink that holds
 /// state a part cannot own, and not an aggregate with a function that has no combine over partial
-/// states. A float fold's partial states combine, and [`Policy::judge`] declines the split because
-/// the answer must equal the serial fold bit for bit, unless the morsels keep the terms for the
-/// merge to fold in the order of the serial run ([`Legality::ordered_fold`]). An ordered apply
-/// combines, by applying the parts' effects in iteration order.
+/// states. A float fold's partial states combine: where the morsels keep the terms for the merge
+/// to fold in the order of the serial run ([`Legality::ordered_fold`]) the answer is the serial
+/// fold's bit for bit, and otherwise the merge regroups the float terms, so the low bits of the
+/// answer depend on where the scan was cut. An integer total is exact whatever the grouping. An
+/// ordered apply combines, by applying the parts' effects in iteration order.
 fn sink_combines(legality: &Legality) -> bool {
 	match &legality.sink {
 		SinkCombine::NotSplittable => false,
@@ -1231,15 +1239,6 @@ fn sink_combines(legality: &Legality) -> bool {
 		| SinkCombine::Distinct
 		| SinkCombine::OrderedApply => true,
 	}
-}
-
-/// Whether the sink of `legality` folds a float: an aggregate with a function whose partial
-/// states combine to a value that depends on how the terms were grouped.
-fn folds_floats(legality: &Legality) -> bool {
-	matches!(
-		&legality.sink,
-		SinkCombine::Aggregate(combines) if combines.contains(&AggregateCombine::InexactFloat)
-	)
 }
 
 /// The node's cores, as [`std::thread::available_parallelism`] answers once for the process: 1
@@ -1295,10 +1294,9 @@ mod tests {
 		(legality, facts)
 	}
 
-	/// A fold of floats depends on how its terms are grouped, so the policy declines it whatever
-	/// the logical plan states of it, while an aggregate whose states combine exactly splits.
+	/// An aggregate splits whether its states combine exactly or regroup float terms.
 	#[test]
-	fn a_float_fold_is_declined() {
+	fn a_float_fold_splits() {
 		let statement = StatementLegality {
 			refusal: None,
 		};
@@ -1317,10 +1315,13 @@ mod tests {
 		] {
 			let (legality, facts) = aggregate(combines);
 			assert!(legality.may_split());
-			assert_eq!(
+			assert!(matches!(
 				Policy::judge(&legality, statement, &facts),
-				Err("a float fold depends on how its terms are grouped")
-			);
+				Ok(Decision::Morsels {
+					combine: Combine::Aggregate,
+					..
+				})
+			));
 		}
 	}
 
@@ -1422,6 +1423,31 @@ mod tests {
 			..ExecConfig::default()
 		});
 		assert!(any.may_split(&read(1_000)), "a threshold of a million cuts whatever passes");
+		let reduced = |passed: u64, groups: u64| Signals {
+			reduced: true,
+			groups,
+			..read(passed)
+		};
+		let policy = Policy::from_config(&ExecConfig {
+			morsel_needs_view: false,
+			morsel_split_rows_per_group: 16,
+			..ExecConfig::default()
+		});
+		assert!(policy.may_split(&reduced(1_000, 1)), "an aggregate cuts whatever passes");
+		assert!(policy.may_split(&reduced(1_000, 0)), "a sort cuts whatever passes");
+		let most = 1_000 / 16;
+		assert!(policy.may_split(&reduced(1_000, most)), "the group bound itself cuts");
+		assert!(!policy.may_split(&reduced(1_000, most + 1)), "too few rows to a group");
+		assert!(!policy.may_split(&reduced(1_000, 1_000)), "a group to every row");
+		assert!(policy.may_split(&reduced(10, 10)), "a selective filter cuts whatever the groups");
+		let ungrouped = Policy::from_config(&ExecConfig {
+			morsel_needs_view: false,
+			..ExecConfig::default()
+		});
+		assert!(
+			ungrouped.may_split(&reduced(1_000, 1_000)),
+			"by default a range is cut whatever the groups"
+		);
 	}
 
 	/// As a scan opens, a range the storage measures as many morsels' worth is cut before an entry

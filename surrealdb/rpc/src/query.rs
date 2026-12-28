@@ -315,7 +315,9 @@ impl<'de> Deserialize<'de> for QueryResult {
 
 #[cfg(test)]
 mod tests {
-	use surrealdb_types::{AuthError, NotAllowedError, NotFoundError, ValidationError};
+	use surrealdb_types::{
+		AlreadyExistsError, AuthError, NotAllowedError, NotFoundError, ValidationError,
+	};
 
 	use super::*;
 
@@ -389,6 +391,48 @@ mod tests {
 			err.not_found_details(),
 			Some(NotFoundError::Table { name }) if name == "users"
 		));
+	}
+
+	#[test]
+	fn query_result_error_round_trip_already_exists_index_value_and_cbor() {
+		let message = "Database index `ue` already contains 'a@x.com', with record `user:1`";
+		let err = TypesError::already_exists(
+			message.to_string(),
+			AlreadyExistsError::Index {
+				name: "ue".to_string(),
+				value: "'a@x.com'".to_string(),
+				record: "user:1".to_string(),
+			},
+		);
+		let qr = error_query_result(err);
+		let val = qr.into_value();
+
+		// Check JSON query-result wire shape
+		let json = val.clone().into_json_value();
+		assert_eq!(json["status"], "ERR");
+		assert_eq!(json["kind"], "AlreadyExists");
+		assert_eq!(json["result"], message);
+		assert_eq!(json["details"]["kind"], "Index");
+		assert_eq!(json["details"]["details"]["name"], "ue");
+		assert_eq!(json["details"]["details"]["value"], "'a@x.com'");
+		assert_eq!(json["details"]["details"]["record"], "user:1");
+
+		// Round-trip through CBOR
+		let cbor_bytes = surrealdb_types::cbor::encode(val).expect("CBOR encode should succeed");
+		let cbor_val = surrealdb_types::cbor::decode(&cbor_bytes, 64, None)
+			.expect("CBOR decode should succeed");
+		let parsed = QueryResult::from_value(cbor_val).expect("CBOR QueryResult round-trip");
+		let err = parsed.result.expect_err("expected error QueryResult");
+		assert!(err.is_already_exists());
+		assert_eq!(err.message(), message);
+		assert_eq!(
+			err.already_exists_details(),
+			Some(&AlreadyExistsError::Index {
+				name: "ue".to_string(),
+				value: "'a@x.com'".to_string(),
+				record: "user:1".to_string(),
+			})
+		);
 	}
 
 	#[test]

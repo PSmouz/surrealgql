@@ -54,22 +54,21 @@
 //! is never found before `max_depth`, we return `None` (or an array of remaining paths for
 //! compatibility).
 
-use std::collections::VecDeque;
+use std::collections::HashSet;
 
-use surrealdb_types::ToSql;
-
-use super::common::{DepthBody, RecursionBounds, eval_buffered, is_recursion_target};
+use super::common::{DepthBody, RecursionBounds};
+use super::hops::{BodyExpander, Collector, Hop, HopPolicy, Visited, limit_exceeded};
 use crate::exec::FlowResult;
-use crate::exec::parts::is_final;
+use crate::exec::operators::traverse::arena::{PathArena, PathRef};
+use crate::exec::operators::traverse::{Gather, Levels, traverse};
 use crate::exec::parts::recurse::value_hash;
 use crate::val::Value;
 
 /// Shortest path recursion: find the shortest path to a target node using BFS.
 ///
-/// Returns the first (shortest) path found to the target, or None if the
-/// target is not reachable within max_depth.
-///
-/// Fully iterative -- level-based BFS loop.
+/// Returns the first (shortest) path found to the target. When the target is
+/// not reached within max_depth, returns the paths still being extended, or
+/// None if there are none.
 pub(crate) async fn evaluate_recurse_shortest_with(
 	start: &Value,
 	target: &Value,
@@ -77,111 +76,86 @@ pub(crate) async fn evaluate_recurse_shortest_with(
 	bounds: RecursionBounds,
 	inclusive: bool,
 ) -> FlowResult<Value> {
-	let min_depth = bounds.min;
-	let max_depth = bounds.cap();
-	let mut seen = std::collections::HashSet::new();
-
-	let initial_path = if inclusive {
-		vec![start.clone()]
-	} else {
-		vec![]
+	let policy = HopPolicy {
+		collector: Shortest {
+			target: target.clone(),
+			bounds,
+			inclusive,
+			arena: PathArena::default(),
+		},
+		// A node is expanded from once: the first time BFS reaches it is along a shortest path.
+		admit: Visited(HashSet::from([value_hash(start)])),
 	};
-	let mut queue: VecDeque<(Value, Vec<Value>)> = VecDeque::new();
-	queue.push_back((start.clone(), initial_path));
-	seen.insert(value_hash(start));
+	let mut gather = Gather::default();
+	let outcome =
+		traverse::<_, Levels<_>>(start, &mut BodyExpander(body), policy, bounds.cap(), &mut gather)
+			.await?;
+	Ok(outcome.gathered(gather))
+}
 
-	let mut depth = 0u32;
+struct Shortest {
+	target: Value,
+	bounds: RecursionBounds,
+	inclusive: bool,
+	arena: PathArena,
+}
 
-	while depth < max_depth && !queue.is_empty() {
-		// Drain this depth level from the queue into a vec.
-		let level: Vec<(Value, Vec<Value>)> = queue.drain(..).collect();
+impl Collector for Shortest {
+	type Entry = PathRef;
 
-		// Phase 1: Evaluate all level values concurrently (bounded).
-		// Uses `buffered` (ordered) so results align with `level` for zip.
-		let futures: Vec<_> = level.iter().map(|(current, _)| body.eval(current)).collect();
-		let eval_results = eval_buffered(futures).await?;
-
-		// Phase 2: Process results sequentially (target check, dedup, enqueue).
-		for ((_, current_path), result) in level.into_iter().zip(eval_results) {
-			// Destructure directly into the inner Vec.
-			let values = match result {
-				Value::Array(arr) => arr.0,
-				Value::None | Value::Null => continue,
-				other @ (Value::Bool(_)
-				| Value::Number(_)
-				| Value::String(_)
-				| Value::Duration(_)
-				| Value::Datetime(_)
-				| Value::Date(_)
-				| Value::Time(_)
-				| Value::Timestamp(_)
-				| Value::Interval(_)
-				| Value::Uuid(_)
-				| Value::Set(_)
-				| Value::Object(_)
-				| Value::Geometry(_)
-				| Value::Bytes(_)
-				| Value::Table(_)
-				| Value::RecordId(_)
-				| Value::File(_)
-				| Value::Regex(_)
-				| Value::Range(_)
-				| Value::Closure(_)) => vec![other],
-			};
-
-			for v in values {
-				// Dead ends (None, Null, empty arrays) silently terminate this branch.
-				if is_final(&v) {
-					continue;
-				}
-
-				// Non-RecordId values during recursion are an error --
-				// recursion is intended purely for record graph traversal.
-				if !is_recursion_target(&v) {
-					return Err(crate::exec::Error::InvalidRecursionTarget {
-						value: v.to_sql(),
-					}
-					.into());
-				}
-
-				// Check if we found the target (only if min_depth reached)
-				if depth + 1 >= min_depth && &v == target {
-					let mut final_path = current_path;
-					final_path.push(v);
-					return Ok(Value::Array(final_path.into()));
-				}
-
-				let hash = value_hash(&v);
-				if seen.insert(hash) {
-					let mut new_path = current_path.clone();
-					new_path.push(v.clone());
-					queue.push_back((v, new_path));
-				}
-			}
-		}
-
-		depth += 1;
+	fn roots(&mut self, start: &Value, _: &mut Vec<Value>) -> Vec<PathRef> {
+		vec![self.arena.root(start.clone())]
 	}
 
-	// Unbounded recursion truncated at the system limit with the queue still
-	// non-empty: hard error (see `RecursionBounds`).
-	if bounds.errors_on_limit() && !queue.is_empty() {
-		return Err(crate::exec::Error::IdiomRecursionLimitExceeded {
-			limit: bounds.system_limit,
-		}
-		.into());
+	fn node<'a>(&'a self, entry: &'a PathRef) -> &'a Value {
+		self.arena.node(*entry)
 	}
 
-	// Target not found within max_depth.
-	let remaining_paths: Vec<Value> = queue
-		.into_iter()
-		.filter(|(_, p)| !p.is_empty())
-		.map(|(_, p)| Value::Array(p.into()))
-		.collect();
+	fn path(&self, entry: &PathRef) -> Option<PathRef> {
+		Some(*entry)
+	}
 
-	if remaining_paths.is_empty() {
-		Ok(Value::None)
-	} else {
-		Ok(Value::Array(remaining_paths.into()))
+	fn arena(&self) -> &PathArena {
+		&self.arena
+	}
+
+	fn on_hop(
+		&mut self,
+		entry: &PathRef,
+		hop: &Hop,
+		depth: u32,
+		_: &mut Vec<Value>,
+	) -> Option<Value> {
+		// The target counts only once the minimum depth is reached.
+		if depth >= self.bounds.min && hop.value == self.target {
+			let mut path = self.arena.materialise(*entry, self.inclusive);
+			path.push(hop.value.clone());
+			return Some(Value::Array(path.into()));
+		}
+		None
+	}
+
+	fn extend(&mut self, entry: &PathRef, hop: Hop) -> PathRef {
+		self.arena.extend(*entry, hop.value)
+	}
+
+	fn finish(self, kept: Vec<(PathRef, u32)>, _: &mut Vec<Value>) -> FlowResult<Option<Value>> {
+		// Unbounded recursion truncated at the system limit with the queue still
+		// non-empty: hard error (see `RecursionBounds`).
+		if self.bounds.errors_on_limit() && !kept.is_empty() {
+			return Err(limit_exceeded(self.bounds));
+		}
+		// Target not found within max_depth.
+		let remaining_paths: Vec<Value> = kept
+			.into_iter()
+			.map(|(p, _)| self.arena.materialise(p, self.inclusive))
+			.filter(|p| !p.is_empty())
+			.map(|p| Value::Array(p.into()))
+			.collect();
+		if remaining_paths.is_empty() {
+			Ok(Some(Value::None))
+		} else {
+			Ok(Some(Value::Array(remaining_paths.into())))
+		}
 	}
 }

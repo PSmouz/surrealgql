@@ -52,18 +52,22 @@ pub(super) fn lower(
 	}
 }
 
-/// `octet_length(s)` and, scaled by `bits_per_byte`, `bit_length(s)`: the bytes of the text.
+/// `octet_length(s)` and, scaled by `bits_per_byte`, `bit_length(s)`: the bytes of text or `bytea`.
 fn byte_length(
 	bits_per_byte: i64,
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
 ) -> Result<LogicalExpr, PlanError> {
-	let values = lower_args(args, policy)?
-		.into_iter()
-		.map(|value| as_text(policy.dialect, value))
-		.collect::<Result<Vec<_>, _>>()?;
+	let values = lower_args(args, policy)?;
+	let dialect = policy.dialect;
+	let fallback_text = |raw: LogicalExpr| {
+		call("type::bytes", vec![as_text(dialect, raw).unwrap_or_else(|_| text(""))])
+	};
 	Ok(strict(values, |v| {
-		let bytes = call("bytes::len", vec![call("type::bytes", vec![v[0].clone()])]);
+		let raw = v[0].clone();
+		let as_bytes =
+			when(call("type::is_bytes", vec![raw.clone()]), raw.clone(), fallback_text(raw));
+		let bytes = call("bytes::len", vec![as_bytes]);
 		if bits_per_byte == 1 {
 			bytes
 		} else {
@@ -88,19 +92,17 @@ fn lower_starts_with(args: &[BoundExpr], policy: &DialectPolicy) -> Result<Logic
 	}))
 }
 
-/// `regexp_replace(s, pattern, replacement, flags)` with the `g` flag, which replaces every match
-/// by the replacement text. Without `g` PostgreSQL replaces the first match only, and a
-/// replacement may refer to the groups of the match (`\1`); the engine's regular-expression
-/// replacement does neither, so those forms are refused rather than answered differently.
+/// `regexp_replace(s, pattern, replacement [, flags])`: replaces the first match (or every match
+/// when `flags` contains `g`), expanding PostgreSQL `\1`..`\9`, `\&`, and `\\` replacement
+/// escapes via `sql::regexp_replace`.
 fn lower_regexp_replace(
 	args: &[BoundExpr],
 	policy: &DialectPolicy,
 ) -> Result<LogicalExpr, PlanError> {
 	let unsupported =
 		|what: &str| PlanError::UnsupportedExpression(format!("regexp_replace {what}"));
-	let (Some(pattern), Some(replacement)) = (string_literal(&args[1]), string_literal(&args[2]))
-	else {
-		return Err(unsupported("with a pattern or replacement that is not a text literal"));
+	let Some(pattern) = string_literal(&args[1]) else {
+		return Err(unsupported("with a pattern that is not a text literal"));
 	};
 	let flags = match args.get(3) {
 		None => "",
@@ -108,22 +110,16 @@ fn lower_regexp_replace(
 			string_literal(flags).ok_or_else(|| unsupported("with non-literal flags"))?
 		}
 	};
-	if !flags.contains('g') {
-		return Err(unsupported("without the g flag, which replaces the first match only"));
-	}
-	if replacement.contains('\\') {
-		return Err(unsupported(
-			"with a backslash in the replacement, which escapes or refers to a group",
-		));
-	}
 	// PostgreSQL's `.` matches a newline unless the `n` flag asks for newline-sensitive matching,
 	// which also makes `^` and `$` match at lines.
+	let mut global = false;
 	let mut options = String::from("s");
 	for flag in flags.chars() {
 		match flag {
-			'g' => {}
+			'g' => global = true,
 			'i' => options.push('i'),
 			'x' => options.push('x'),
+			'c' => options.retain(|c| c != 'i'),
 			'n' | 'm' => {
 				options.retain(|c| c != 's');
 				options.push('m');
@@ -133,8 +129,17 @@ fn lower_regexp_replace(
 	}
 	let pattern = regex(&format!("(?{options}){pattern}"))?;
 	let subject = as_text(policy.dialect, lower_bound_expr(&args[0], policy)?)?;
-	Ok(strict(vec![subject], |v| {
-		call("string::replace", vec![v[0].clone(), pattern, text(replacement)])
+	let replacement = as_text(policy.dialect, lower_bound_expr(&args[2], policy)?)?;
+	Ok(strict(vec![subject, replacement], |v| {
+		call(
+			"sql::regexp_replace",
+			vec![
+				v[0].clone(),
+				pattern,
+				v[1].clone(),
+				LogicalExpr::Literal(LogicalLiteral::Bool(global)),
+			],
+		)
 	}))
 }
 

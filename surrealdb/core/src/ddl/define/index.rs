@@ -25,6 +25,9 @@ pub(crate) async fn define_index_check_column(
 	index: &str,
 	idiom: &Idiom,
 ) -> Result<()> {
+	if idiom.0.as_slice() == [Part::Doc] {
+		return Ok(());
+	}
 	match key_component_column(txn, ns, db, table, idiom).await? {
 		Some(ComponentColumn::Whole) => return Ok(()),
 		Some(ComponentColumn::Beneath(component)) => {

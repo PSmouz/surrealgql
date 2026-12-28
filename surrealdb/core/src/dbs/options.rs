@@ -2,6 +2,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use surrealdb_datastore::row_locks::RowLockSpec;
 use tracing::warn;
 
 use crate::err::Error;
@@ -66,6 +67,18 @@ pub struct Options {
 	/// user-defined function whose text writes, and what either reaches
 	/// ([`crate::exec::vm::depth`]).
 	pub(crate) per_expression_depth: bool,
+	/// Whether autocommit write transactions opened by the executor accept
+	/// conditional after-commit index builds (enabled for SQL dialect requests
+	/// whose multi-statement DDL blocks may write/migrate rows and then build
+	/// indexes in one atomic block).
+	pub(crate) defer_sql_index_builds: bool,
+	/// Whether the statements run were lowered by a SQL front end (a PostgreSQL or MySQL dialect
+	/// request). Such a request may write the SQL metadata table for its own DDL, which the front
+	/// end gates itself; any other request by a principal below owner may not write it.
+	pub(crate) sql_request: bool,
+	/// Active SQL pessimistic row-locking policy (`FOR UPDATE`, `FOR SHARE`, `NOWAIT`,
+	/// `SKIP LOCKED`, `OF tables`, and lock wait timeout).
+	pub(crate) row_lock: Option<Arc<RowLockSpec>>,
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +241,9 @@ impl Options {
 			for_update: false,
 			async_event_depth: None,
 			per_expression_depth: false,
+			defer_sql_index_builds: false,
+			sql_request: false,
+			row_lock: None,
 		}
 	}
 

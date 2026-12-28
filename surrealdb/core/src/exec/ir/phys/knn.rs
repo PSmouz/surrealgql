@@ -55,6 +55,7 @@ use surrealdb_types::ToSql;
 
 use super::access_expr::{Reconstructed, conjunct_values, predicate_of_region};
 use super::access_regions::{cone_is_expr, conjunct_region, defined_in, rowless_value_copy};
+use super::count::in_stored_clause;
 use super::ops::{KnnTargetShape, KnnTopKAttrs, PhysOp};
 use crate::exec::function::FunctionRegistry;
 use crate::exec::ir::analysis::effects;
@@ -479,7 +480,42 @@ pub(super) fn placement_refusal(
 			predicates.push((region, predicate, reconstructed.operands));
 		}
 	}
-	for (region, predicate, operands) in &predicates {
+	predicates_placement_refusal(ir, cx, &predicates)
+}
+
+/// [`placement_refusal`] over the `WHERE` clauses (`Clause(WriteCond)`) of the write loop whose
+/// rows the source `source` reads: a `<|k|>` operator, a `KNN` operator under an `OR`, a `NOT` or
+/// a call, or a known query vector that is not a rankable `array<number>` refuses the write before
+/// any row is read, whether or not an index search would answer.
+pub(super) fn write_placement_refusal(
+	ir: &Ir,
+	cx: &PhysCx<'_>,
+	source: OpId,
+) -> Result<Option<Refusal>, IrError> {
+	let registry = cx.effects.registry;
+	let mut predicates = Vec::new();
+	for region in write_where_regions(ir, source) {
+		let mut reconstructed = Reconstructed::default();
+		if !predicate_of_region(ir, region, &mut reconstructed)? {
+			continue;
+		}
+		if let Some(mut predicate) = reconstructed.condition() {
+			if has_knn_operator(&predicate) {
+				resolve_knn_field_operands(&mut predicate, registry);
+			}
+			predicates.push((region, predicate, reconstructed.operands));
+		}
+	}
+	predicates_placement_refusal(ir, cx, &predicates)
+}
+
+fn predicates_placement_refusal(
+	ir: &Ir,
+	cx: &PhysCx<'_>,
+	predicates: &[(RegionId, LogicalExpr, Vec<ValueId>)],
+) -> Result<Option<Refusal>, IrError> {
+	let registry = cx.effects.registry;
+	for (region, predicate, operands) in predicates {
 		for vector in knn_query_vectors(predicate) {
 			let known = match classify_knn_vector(&vector, registry) {
 				KnnVectorClass::Vector(KnnQueryVector::Literal(known)) => known,
@@ -503,7 +539,7 @@ pub(super) fn placement_refusal(
 			}
 		}
 	}
-	for (_, predicate, _) in &predicates {
+	for (_, predicate, _) in predicates {
 		if !has_knn_operator(predicate) {
 			continue;
 		}
@@ -740,54 +776,78 @@ pub(super) fn ranks(
 	}))
 }
 
-/// Moves the query vector of each `KNN` operator of a select loop's filter stages that the plan
-/// does not know ([`known_to_the_plan`]) to stand before the loop's input, where every source the
-/// loop reads shares it: a copy of the cone of the operator's right operand, which reads the
-/// row being scanned as `$this` ([`rowless_value_copy`]), that the operator then reads. A search
-/// takes the copy as its query vector, which it evaluates once, with the row being scanned
-/// forbidden to it, as it does any vector known only when the statement runs. Runs on the bound
-/// container, before its conversion.
+/// Moves the query vector of each `KNN` operator of a select loop's filter stages, or of a write
+/// loop's `WHERE` over table sources, that the plan does not know ([`known_to_the_plan`]) to stand
+/// before the loop's input, where every source the loop reads shares it: a copy of the cone of the
+/// operator's right operand, which reads the row being scanned as `$this` ([`rowless_value_copy`]),
+/// that the operator then reads. A search takes the copy as its query vector, which it evaluates
+/// once, with the row being scanned forbidden to it, as it does any vector known only when the
+/// statement runs. A loop in a stored-clause region is left as it is: stored code is bound, never
+/// rewritten. Runs on the bound container, before its conversion.
 pub(crate) fn hoist_vectors(ir: &mut Ir, facts: &mut FactCache) -> Result<(), IrError> {
 	let mut loops = SmallVec::<[OpId; 4]>::new();
+	let mut writes = SmallVec::<[OpId; 2]>::new();
 	ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
-		if ir.op(op).is_some_and(|data| is_select_loop(&data.kind)) {
-			loops.push(op);
+		if let Some(data) = ir.op(op) {
+			if in_stored_clause(ir, op) {
+				return Walk::Continue;
+			}
+			if is_select_loop(&data.kind) {
+				loops.push(op);
+			} else if matches!(
+				data.kind,
+				OpKind::Logical(LogOp::Loop {
+					kind: LoopKind::Write,
+					..
+				})
+			) && write_reads_table(ir, op)
+			{
+				writes.push(op);
+			}
 		}
 		Walk::Continue
 	});
-	let mut hoisted = Vec::new();
+	let mut clauses: Vec<(OpId, RegionId)> = Vec::new();
 	for looped in loops {
 		for op in stages_of_loop(ir, looped).ops {
-			let Some(Stage::Filter(region)) = stage_of(ir, op) else {
-				continue;
-			};
-			let Some((leaves, _)) = conjunct_values(ir, region) else {
-				continue;
-			};
-			for leaf in leaves {
-				let Some(knn) = defining_op(ir, leaf) else {
-					continue;
-				};
-				let Some(data) = ir.op(knn) else {
-					continue;
-				};
-				let (
-					OpKind::Expr(ExprOp::Binary {
-						op: BinaryOperator::NearestNeighbor(nn),
-					}),
-					[_, right],
-				) = (&data.kind, data.operands.as_slice())
-				else {
-					continue;
-				};
-				if matches!(**nn, NearestNeighbor::KTree(..))
-					|| !defined_in(ir, region, *right)
-					|| (cone_is_expr(ir, region, *right) && known_to_the_plan(ir, *right))
-				{
-					continue;
-				}
-				hoisted.push((looped, region, knn, *right));
+			if let Some(Stage::Filter(region)) = stage_of(ir, op) {
+				clauses.push((looped, region));
 			}
+		}
+	}
+	for write in writes {
+		for region in write_cond_regions(ir, write) {
+			clauses.push((write, region));
+		}
+	}
+	let mut hoisted = Vec::new();
+	for (looped, region) in clauses {
+		let Some((leaves, _)) = conjunct_values(ir, region) else {
+			continue;
+		};
+		for leaf in leaves {
+			let Some(knn) = defining_op(ir, leaf) else {
+				continue;
+			};
+			let Some(data) = ir.op(knn) else {
+				continue;
+			};
+			let (
+				OpKind::Expr(ExprOp::Binary {
+					op: BinaryOperator::NearestNeighbor(nn),
+				}),
+				[_, right],
+			) = (&data.kind, data.operands.as_slice())
+			else {
+				continue;
+			};
+			if matches!(**nn, NearestNeighbor::KTree(..))
+				|| !defined_in(ir, region, *right)
+				|| (cone_is_expr(ir, region, *right) && known_to_the_plan(ir, *right))
+			{
+				continue;
+			}
+			hoisted.push((looped, region, knn, *right));
 		}
 	}
 	let mut rw = Rewriter::new(ir, facts);
@@ -795,10 +855,63 @@ pub(crate) fn hoist_vectors(ir: &mut Ir, facts: &mut FactCache) -> Result<(), Ir
 		let at = first_input_op(rw.ir(), looped);
 		rw.derived(&[knn], |rw| -> Result<(), IrError> {
 			let copied = rowless_value_copy(rw, region, right, at)?;
-			rw.set_operand(knn, 1, copied)
+			rw.set_operand(knn, 1, copied)?;
+			erase_dead_operands(rw, &[right], Some(region))
 		})?;
 	}
 	Ok(())
+}
+
+/// Whether the write loop `write` reads rows of at least one table source, through unions.
+fn write_reads_table(ir: &Ir, write: OpId) -> bool {
+	let mut pending: Vec<ValueId> =
+		ir.op(write).and_then(|data| data.operands.first().copied()).into_iter().collect();
+	while let Some(rows) = pending.pop() {
+		let Some(ValueDef::OpResult {
+			op,
+			..
+		}) = ir.value(rows).map(|held| held.def)
+		else {
+			continue;
+		};
+		let Some(data) = ir.op(op) else {
+			continue;
+		};
+		match &data.kind {
+			OpKind::Logical(LogOp::UnionAll) => pending.extend(data.operands.iter().copied()),
+			OpKind::Logical(LogOp::Source(attrs))
+				if matches!(
+					attrs.source_ref,
+					crate::exec::ir::logical::ops::SourceRefShape::Table(_)
+				) =>
+			{
+				return true;
+			}
+			OpKind::Expr(_) | OpKind::Logical(_) | OpKind::Phys(_) => {}
+		}
+	}
+	false
+}
+
+/// The `Clause(WriteCond)` regions held by the stages of the write loop `write`.
+fn write_cond_regions(ir: &Ir, write: OpId) -> Vec<RegionId> {
+	let Some(body) = ir.op(write).and_then(|data| data.regions.first().copied()) else {
+		return Vec::new();
+	};
+	let mut regions = Vec::new();
+	for stage in ops_in(ir, body) {
+		let Some(data) = ir.op(stage) else {
+			continue;
+		};
+		for region in &data.regions {
+			if ir.region(*region).map(|held| held.kind)
+				== Some(RegionKind::Clause(ClauseRole::WriteCond))
+			{
+				regions.push(*region);
+			}
+		}
+	}
+	regions
 }
 
 /// The first op, in the order of the block `looped` stands in, among `looped` and the ops of that
@@ -854,7 +967,17 @@ fn known_to_the_plan(ir: &Ir, value: ValueId) -> bool {
 fn attach_scan_vectors(ir: &mut Ir, facts: &mut FactCache) -> Result<(), IrError> {
 	let mut pending = Vec::new();
 	ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
-		if ir.op(op).is_some_and(|data| is_select_loop(&data.kind)) {
+		let is_loop = ir.op(op).is_some_and(|data| {
+			is_select_loop(&data.kind)
+				|| (matches!(
+					data.kind,
+					OpKind::Phys(PhysOp::Loop {
+						kind: LoopKind::Write,
+						..
+					})
+				) && !in_stored_clause(ir, op))
+		});
+		if is_loop {
 			let scans = pending_scans(ir, op);
 			if !scans.is_empty() {
 				pending.push((op, scans));
@@ -864,8 +987,24 @@ fn attach_scan_vectors(ir: &mut Ir, facts: &mut FactCache) -> Result<(), IrError
 	});
 	let mut rw = Rewriter::new(ir, facts);
 	for (looped, scans) in pending {
-		let stages = stages_of_loop(rw.ir(), looped);
-		let Some((region, value)) = run_time_vector(rw.ir(), &stages) else {
+		let is_write = rw.ir().op(looped).is_some_and(|data| {
+			matches!(
+				data.kind,
+				OpKind::Phys(PhysOp::Loop {
+					kind: LoopKind::Write,
+					..
+				})
+			)
+		});
+		let found = if is_write {
+			write_cond_regions(rw.ir(), looped)
+				.into_iter()
+				.find_map(|region| first_knn_vector_in(rw.ir(), region))
+		} else {
+			let stages = stages_of_loop(rw.ir(), looped);
+			run_time_vector(rw.ir(), &stages)
+		};
+		let Some((region, value)) = found else {
 			return Err(IrError::NotYet {
 				what: "knn::attach_scan_vectors: a KNN scan whose run-time vector no stage holds",
 			});
@@ -994,10 +1133,11 @@ pub(crate) fn run(ir: &mut Ir, facts: &mut FactCache, cx: &PhysCx<'_>) -> Result
 				}
 				None => None,
 			};
-			let kept = strip(rw, &stages)?;
+			let (kept, dropped) = strip(rw, &stages)?;
 			if let Some((ranked, (vector, deferred))) = ranked {
 				rank(rw, looped, &kept, &ranked, vector, deferred)?;
 			}
+			erase_dead_expr_cones(rw, &dropped)?;
 			answer_selection(rw, looped)
 		})?;
 	}
@@ -1061,27 +1201,24 @@ pub(crate) fn run(ir: &mut Ir, facts: &mut FactCache, cx: &PhysCx<'_>) -> Result
 	Ok(())
 }
 
-/// The refusal of a write whose rows the source `source` reads, when the write's condition holds a
-/// `KNN` operator. A write's operator is answered only by an index search over its subjects, so a
-/// write no index search reads is refused rather than judging each row against no search.
-///
-/// The rows reach the write through unions and enforcement, as [`stages_over`] follows them.
-pub(super) fn write_refusal(ir: &Ir, source: OpId) -> Result<Option<Refusal>, IrError> {
+/// The `Clause(WriteCond)` regions of `CheckWhereCondition` stages of the write loop whose rows
+/// the source `source` reads, following unions and enforcement as [`stages_over`] does.
+fn write_where_regions(ir: &Ir, source: OpId) -> Vec<RegionId> {
 	let Some(mut rows) = ir.op(source).and_then(|data| data.results.first().copied()) else {
-		return Ok(None);
+		return Vec::new();
 	};
 	let write = loop {
 		let [only] = ir.uses(rows) else {
-			return Ok(None);
+			return Vec::new();
 		};
 		let Some(user) = ir.op(only.user) else {
-			return Ok(None);
+			return Vec::new();
 		};
 		match &user.kind {
 			OpKind::Logical(LogOp::UnionAll) | OpKind::Phys(PhysOp::Union) => {
 				rows = match user.results.first() {
 					Some(next) => *next,
-					None => return Ok(None),
+					None => return Vec::new(),
 				};
 			}
 			OpKind::Phys(PhysOp::Enforced {
@@ -1089,20 +1226,20 @@ pub(super) fn write_refusal(ir: &Ir, source: OpId) -> Result<Option<Refusal>, Ir
 			}) if only.operand == 0 => {
 				rows = match user.results.first() {
 					Some(next) => *next,
-					None => return Ok(None),
+					None => return Vec::new(),
 				};
 			}
 			OpKind::Logical(LogOp::Loop {
 				kind: LoopKind::Write,
 				..
 			}) if only.operand == 0 => break only.user,
-			OpKind::Expr(_) | OpKind::Logical(_) | OpKind::Phys(_) => return Ok(None),
+			OpKind::Expr(_) | OpKind::Logical(_) | OpKind::Phys(_) => return Vec::new(),
 		}
 	};
 	let Some(body) = ir.op(write).and_then(|data| data.regions.first().copied()) else {
-		return Ok(None);
+		return Vec::new();
 	};
-	let mut held = Vec::new();
+	let mut regions = Vec::new();
 	for op in ops_in(ir, body) {
 		let Some(data) = ir.op(op) else {
 			continue;
@@ -1121,9 +1258,22 @@ pub(super) fn write_refusal(ir: &Ir, source: OpId) -> Result<Option<Refusal>, Ir
 				.region(*region)
 				.is_some_and(|found| found.kind == RegionKind::Clause(ClauseRole::WriteCond))
 			{
-				collect_operators(ir, *region, &mut held);
+				regions.push(*region);
 			}
 		}
+	}
+	regions
+}
+
+/// The refusal of a write whose rows the source `source` reads, when the write's condition holds a
+/// `KNN` operator. A write's operator is answered only by an index search over its subjects, so a
+/// write no index search reads is refused rather than judging each row against no search.
+///
+/// The rows reach the write through unions and enforcement, as [`stages_over`] follows them.
+pub(super) fn write_refusal(ir: &Ir, source: OpId) -> Result<Option<Refusal>, IrError> {
+	let mut held = Vec::new();
+	for region in write_where_regions(ir, source) {
+		collect_operators(ir, region, &mut held);
 	}
 	Ok((!held.is_empty()).then(|| Refusal::Query {
 		message: WRITE_KNN_NEEDS_INDEX.to_owned(),
@@ -1565,9 +1715,15 @@ fn defining_op(ir: &Ir, value: ValueId) -> Option<OpId> {
 
 /// Drops every conjunct of every filter stage that is a handled `KNN` operator: a filter left
 /// with no conjunct is replaced by its input, and one left with some by a filter of those.
-/// Answers each stage op as it stands afterwards, `None` for a filter removed.
-fn strip(rw: &mut Rewriter<'_>, stages: &Stages) -> Result<Vec<Option<OpId>>, IrError> {
+/// Answers each stage op as it stands afterwards (`None` for a filter removed) and the operands of
+/// the stripped `KNN` operators so dead expression cones can be retired once ranking has attached
+/// its deferred vector.
+fn strip(
+	rw: &mut Rewriter<'_>,
+	stages: &Stages,
+) -> Result<(Vec<Option<OpId>>, Vec<ValueId>), IrError> {
 	let mut kept = Vec::with_capacity(stages.ops.len());
+	let mut dropped = Vec::new();
 	for op in &stages.ops {
 		let Some(Stage::Filter(region)) = stage_of(rw.ir(), *op) else {
 			kept.push(Some(*op));
@@ -1587,6 +1743,7 @@ fn strip(rw: &mut Rewriter<'_>, stages: &Stages) -> Result<Vec<Option<OpId>>, Ir
 		let (operands, frame, snapshot, loc) =
 			(held.operands.clone(), held.frame, held.snapshot, held.loc.clone());
 		let rows = *operands.first().ok_or(IrError::Stale("filter input"))?;
+		dropped.extend(knn_operands_in(rw.ir(), region));
 		if keep.is_empty() {
 			rw.replace_op(*op, &[rows])?;
 			kept.push(None);
@@ -1608,7 +1765,7 @@ fn strip(rw: &mut Rewriter<'_>, stages: &Stages) -> Result<Vec<Option<OpId>>, Ir
 		rw.replace_op(*op, &[produced])?;
 		kept.push(Some(narrowed));
 	}
-	Ok(kept)
+	Ok((kept, dropped))
 }
 
 /// The first result of `op`.
@@ -1869,9 +2026,49 @@ fn answer(rw: &mut Rewriter<'_>, op: OpId, answered: bool) -> Result<OpId, IrErr
 	)?;
 	let answered = result(rw.ir(), literal)?;
 	rw.replace_op(op, &[answered])?;
-	let mut pending: Vec<ValueId> = data.operands.to_vec();
+	erase_dead_expr_cones(rw, &data.operands)?;
+	Ok(literal)
+}
+
+/// The operands of the handled `KNN` operators in `region`, excluding statements in value
+/// position.
+pub(super) fn knn_operands_in(ir: &Ir, region: RegionId) -> Vec<ValueId> {
+	let mut operators = Vec::new();
+	collect_operators(ir, region, &mut operators);
+	let mut operands = Vec::new();
+	for op in operators {
+		if let Some(data) = ir.op(op) {
+			operands.extend(data.operands.iter().copied());
+		}
+	}
+	operands
+}
+
+/// Erases dead `OpKind::Expr` cones rooted at `seeds` after a `KNN` operator is dropped or
+/// answered.
+pub(super) fn erase_dead_expr_cones(
+	rw: &mut Rewriter<'_>,
+	seeds: &[ValueId],
+) -> Result<(), IrError> {
+	erase_dead_operands(rw, seeds, None)
+}
+
+/// Erases dead operand cones rooted at `seeds`. When `within` is `Some(region)`, erases any dead
+/// op defined inside `region` (whose copy now stands before the loop); when `within` is `None`,
+/// erases only dead `OpKind::Expr` ops.
+fn erase_dead_operands(
+	rw: &mut Rewriter<'_>,
+	seeds: &[ValueId],
+	within: Option<RegionId>,
+) -> Result<(), IrError> {
+	let mut pending: Vec<ValueId> = seeds.to_vec();
 	while let Some(value) = pending.pop() {
 		if !rw.ir().uses(value).is_empty() {
+			continue;
+		}
+		if let Some(region) = within
+			&& !defined_in(rw.ir(), region, value)
+		{
 			continue;
 		}
 		let Some(producer) = defining_op(rw.ir(), value) else {
@@ -1880,22 +2077,31 @@ fn answer(rw: &mut Rewriter<'_>, op: OpId, answered: bool) -> Result<OpId, IrErr
 		let Some(held) = rw.ir().op(producer) else {
 			continue;
 		};
-		let dead = matches!(held.kind, OpKind::Expr(_))
-			&& held.results.iter().all(|result| rw.ir().uses(*result).is_empty());
+		let erasable_kind = within.is_some() || matches!(held.kind, OpKind::Expr(_));
+		let dead =
+			erasable_kind && held.results.iter().all(|result| rw.ir().uses(*result).is_empty());
 		if !dead {
 			continue;
 		}
-		let operands = held.operands.to_vec();
+		let mut operands = held.operands.to_vec();
+		for nested in held.regions.clone() {
+			rw.ir().walk(nested, WalkOrder::PreOrder, &mut |inner| {
+				if let Some(data) = rw.ir().op(inner) {
+					operands.extend(data.operands.iter().copied());
+				}
+				Walk::Continue
+			});
+		}
 		rw.erase(producer, EliminationReason::DeadPure)?;
 		pending.extend(operands);
 	}
-	Ok(literal)
+	Ok(())
 }
 
-/// The query vector `value`, which the `Clause(Where)` region `region` computes, as the statement
-/// wrote it: the text the binder recorded on the op that computes it, or the name a read of it
-/// names, else the vector the region's predicate rebuilds as. It is the text a refusal of the
-/// vector's value names.
+/// The query vector `value`, which the `Clause(Where)` or `Clause(WriteCond)` region `region`
+/// computes, as the statement wrote it: the text the binder recorded on the op that computes it, or
+/// the name a read of it names, else the vector the region's predicate rebuilds as. It is the text
+/// a refusal of the vector's value names.
 pub(super) fn vector_text(ir: &Ir, region: RegionId, value: ValueId) -> Result<String, IrError> {
 	let held = ir.value(value).ok_or(IrError::Stale("value"))?;
 	if let ValueDef::OpResult {
@@ -1919,15 +2125,75 @@ pub(super) fn vector_text(ir: &Ir, region: RegionId, value: ValueId) -> Result<S
 		return Ok(written(ir, &predicate.operands, &vector));
 	}
 	if defined_in(ir, region, value)
-		|| ir
-			.region(region)
-			.is_some_and(|r| matches!(r.kind, RegionKind::Clause(ClauseRole::OrderKey)))
-	{
+		|| ir.region(region).is_some_and(|r| {
+			matches!(
+				r.kind,
+				RegionKind::Clause(
+					ClauseRole::Where | ClauseRole::WriteCond | ClauseRole::OrderKey
+				)
+			)
+		}) {
 		return Ok(String::new());
 	}
 	Err(IrError::Invariant {
 		what: "knn::vector_text: a KNN query vector with no text",
 	})
+}
+
+/// The region of the first non-permission filter of `offer` holding a `KNN` operator, with its
+/// right operand.
+pub(super) fn offer_run_time_vector(
+	ir: &Ir,
+	offer: &super::offer::Offer,
+) -> Option<(RegionId, ValueId)> {
+	for part in &offer.filters {
+		if part.permission {
+			continue;
+		}
+		if let Some(found) = first_knn_vector_in(ir, part.region) {
+			return Some(found);
+		}
+	}
+	None
+}
+
+/// The region `region` and the right operand of its first `KNN` operator, preferring top-level
+/// conjuncts and never entering subqueries.
+fn first_knn_vector_in(ir: &Ir, region: RegionId) -> Option<(RegionId, ValueId)> {
+	if let Some((leaves, _)) = conjunct_values(ir, region) {
+		for leaf in leaves {
+			if let Some(knn) = defining_op(ir, leaf)
+				&& let Some(data) = ir.op(knn)
+				&& let OpKind::Expr(ExprOp::Binary {
+					op: BinaryOperator::NearestNeighbor(_),
+				}) = &data.kind
+				&& let Some(right) = data.operands.get(1)
+			{
+				return Some((region, *right));
+			}
+		}
+	}
+	let mut found = None;
+	ir.walk(region, WalkOrder::PreOrder, &mut |inner| {
+		if let Some(data) = ir.op(inner) {
+			if matches!(
+				data.kind,
+				OpKind::Expr(ExprOp::Subquery(..)) | OpKind::Phys(PhysOp::Pipeline(..))
+			) {
+				return Walk::SkipRegions;
+			}
+			if let OpKind::Expr(ExprOp::Binary {
+				op: BinaryOperator::NearestNeighbor(_),
+			}) = &data.kind
+				&& let Some(right) = data.operands.get(1)
+			{
+				found = Some((region, *right));
+				return Walk::Stop;
+			}
+		}
+		Walk::Continue
+	});
+	found
 }
 
 /// The region of the filter stage of `stages` holding the first `KNN` operator, with its right
@@ -1940,29 +2206,17 @@ pub(super) fn run_time_vector(ir: &Ir, stages: &Stages) -> Option<(RegionId, Val
 		let Some(Stage::Filter(region)) = stage_of(ir, *op) else {
 			continue;
 		};
-		let mut found = None;
-		ir.walk(region, WalkOrder::PreOrder, &mut |inner| {
-			if let Some(data) = ir.op(inner)
-				&& let OpKind::Expr(ExprOp::Binary {
-					op: BinaryOperator::NearestNeighbor(_),
-				}) = &data.kind
-				&& let Some(right) = data.operands.get(1)
-			{
-				found = Some((region, *right));
-				return Walk::Stop;
-			}
-			Walk::Continue
-		});
-		if found.is_some() {
-			return found;
+		if let Some(found) = first_knn_vector_in(ir, region) {
+			return Some(found);
 		}
 	}
 	sort_key_vector(ir, stages)
 }
 
 /// The query vector of an `ORDER BY vector::distance::<metric>(field, vector)` key over the rows
-/// of `stages`, with the region of the sort key: the first of the call's two leading operands that
-/// reads no row. `None` when no sort over the rows measures a distance.
+/// of `stages`, or the centre of an `ORDER BY geo::distance(field, center)` key, with the region of
+/// the sort key: the first of the call's two leading operands that reads no row. `None` when no
+/// sort over the rows measures a distance.
 fn sort_key_vector(ir: &Ir, stages: &Stages) -> Option<(RegionId, ValueId)> {
 	if let Some(rows) = ir.op(stages.looped).and_then(|d| d.results.first().copied())
 		&& let [only] = ir.uses(rows)
@@ -1977,6 +2231,7 @@ fn sort_key_vector(ir: &Ir, stages: &Stages) -> Option<(RegionId, ValueId)> {
 				&& matches!(
 					&attrs.function,
 					crate::expr::Function::Normal(name) if name.starts_with("vector::distance::")
+						|| name.eq_ignore_ascii_case("geo::distance")
 				) && let Some(&vec_val) = data
 				.operands
 				.iter()
@@ -1997,14 +2252,15 @@ fn sort_key_vector(ir: &Ir, stages: &Stages) -> Option<(RegionId, ValueId)> {
 /// not shown stable.
 const STABLE_VECTOR_OPS: usize = 1024;
 
-/// Whether the query vector of an `ORDER BY vector::distance::<metric>(...)` key over the rows of
-/// `stages` ([`sort_key_vector`]) answers one value however often it is evaluated. A `KNN` scan
-/// answering that order evaluates the vector once, before the scan, where the sort evaluates it
-/// per row, so only a vector whose cone draws no entropy and has no effect a second evaluation
-/// would repeat may move to the scan. A vector that may raise still moves: its cone reads no
-/// row, so it raises for every row the sort would measure, and the scan differs only in raising
-/// where no row reaches the sort, as a `KNN` operator's vector or a `LIMIT` evaluated before its
-/// scan does. `true` when no sort over the rows measures a distance.
+/// Whether the query vector of an `ORDER BY vector::distance::<metric>(...)` key, or the centre of
+/// an `ORDER BY geo::distance(...)` key, over the rows of `stages` ([`sort_key_vector`]) answers
+/// one value however often it is evaluated. A `KNN` scan answering that order evaluates the vector
+/// once, before the scan, where the sort evaluates it per row, so only a vector whose cone draws no
+/// entropy and has no effect a second evaluation would repeat may move to the scan. A vector that
+/// may raise still moves: its cone reads no row, so it raises for every row the sort would measure,
+/// and the scan differs only in raising where no row reaches the sort, as a `KNN` operator's vector
+/// or a `LIMIT` evaluated before its scan does. `true` when no sort over the rows measures a
+/// distance.
 pub(super) fn sort_vector_is_stable(ir: &Ir, cx: &EffectCx<'_>, stages: &Stages) -> bool {
 	let Some((_, vector)) = sort_key_vector(ir, stages) else {
 		return true;

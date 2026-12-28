@@ -1,3 +1,4 @@
+mod crate_path_hygiene;
 mod enum_crate_path_hygiene;
 mod enum_mixed_with_value;
 mod enum_tagged_skip_content;
@@ -7,6 +8,7 @@ mod enum_tagged_variant;
 mod enum_unit_value;
 mod enum_untagged;
 mod rename;
+mod struct_fields;
 mod struct_flatten;
 mod wrap;
 
@@ -252,6 +254,7 @@ fn test_simple_single_field_tuple_struct() {
 	assert!(value.is::<StringWrapperTuple>());
 	assert!(!StringWrapperTuple::is_value(&Value::None));
 	assert!(!StringWrapperTuple::is_value(&Value::Array(Array::new())));
+	assert!(StringWrapperTuple::from_value(Value::Array(Array::new())).is_err());
 }
 
 ////////////////////////////////////////////////////
@@ -287,6 +290,9 @@ fn test_simple_multi_field_struct() {
 	assert!(value.is::<Point>());
 	assert!(!Point::is_value(&Value::None));
 	assert!(!Point::is_value(&Value::Array(Array::new())));
+	assert!(!Point::is_value(&Value::Array(Array::from(vec![Value::Number(1.into())]))));
+	assert!(Point::from_value(Value::Array(Array::new())).is_err());
+	assert!(Point::from_value(Value::Array(Array::from(vec![Value::Number(1.into())]))).is_err());
 }
 
 ////////////////////////////////////////////////////
@@ -467,6 +473,7 @@ struct StructWithFieldDefaults {
 fn test_per_field_default_missing_optional_fields() {
 	// Only message present: code and optional get their defaults
 	let value = Value::Object(object! { message: "Something went wrong".to_string() });
+	assert!(StructWithFieldDefaults::is_value(&value));
 	let parsed = StructWithFieldDefaults::from_value(value).unwrap();
 	assert_eq!(parsed.code, -32000, "code should use default_code_for_test()");
 	assert_eq!(parsed.optional, None, "optional should use Default::default()");

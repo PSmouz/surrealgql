@@ -43,17 +43,24 @@ use {
 extern crate tracing;
 
 mod advisory;
+mod backend_ctl;
 pub mod codec;
 pub mod conn;
 mod copy;
+mod cursor;
 pub mod encode;
 pub mod error;
+mod explain;
 mod families;
 pub(crate) mod guc;
 mod maintenance;
 pub mod msg;
+mod notify;
 pub mod sasl;
+mod set_config;
 mod sqlprepare;
+mod statements;
+mod time_zone;
 pub mod tls;
 pub mod typing;
 mod vector;
@@ -61,10 +68,24 @@ mod vector;
 pub const LOG: &str = "surrealdb::pg";
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Maps a connection's (backend pid, secret key) to its cancellation handle so
-/// a Postgres CancelRequest on a side connection can interrupt the in-flight
-/// query. Shared across all connections of one listener.
-pub(crate) type CancelRegistry = DashMap<(i32, i32), CancelHandle>;
+/// Live control state for one connected PostgreSQL backend, indexed by backend `pid`.
+pub(crate) struct BackendEntry {
+	/// Secret key sent in `BackendKeyData`, required to authorize wire `CancelRequest` packets.
+	pub(crate) secret: i32,
+	/// Single-shot handle for interrupting the currently executing query on this backend.
+	pub(crate) cancel: CancelHandle,
+	/// Token cancelled by `pg_terminate_backend(pid)` to terminate the session cleanly (`57P01`).
+	pub(crate) terminate: CancellationToken,
+	/// The identity the backend authenticated as, set once startup completes. Its level is the
+	/// root, namespace or database the backend belongs to, which decides who may signal it
+	/// (see [`backend_ctl::may_signal`]); `None` until then, when only a root owner may.
+	pub(crate) auth: std::sync::Mutex<Option<Arc<surrealdb_iam::Auth>>>,
+}
+
+/// Maps a connection's backend `pid` to its cancellation/termination handles so
+/// wire `CancelRequest`, `pg_cancel_backend(pid)`, and `pg_terminate_backend(pid)`
+/// can control live sessions. Shared across all connections of one listener.
+pub(crate) type BackendRegistry = DashMap<i32, BackendEntry>;
 
 /// Monotonic per-process source of backend "process ids". The secret key is
 /// drawn from OS entropy (not the seedable `rnd` module) so CancelRequests
@@ -174,12 +195,24 @@ pub enum Start {
 	Secured,
 }
 
-/// State shared by every connection served in one process: the cancellation registry and the
-/// advisory locks.
+/// State shared by every connection served in one process: the cancellation registry, advisory
+/// locks, and `LISTEN`/`NOTIFY` broker.
 #[derive(Default)]
 pub struct Shared {
-	registry: Arc<CancelRegistry>,
+	registry: Arc<BackendRegistry>,
 	advisory_locks: Arc<advisory::AdvisoryLocks>,
+	notify_broker: Arc<notify::NotifyBroker>,
+}
+
+impl Shared {
+	/// Build shared state whose advisory locks coordinate cluster-wide via `ds`.
+	pub fn with_datastore(ds: Arc<Datastore>, shutdown: CancellationToken) -> Self {
+		Self {
+			registry: Arc::new(DashMap::new()),
+			advisory_locks: advisory::AdvisoryLocks::with_datastore(ds, shutdown),
+			notify_broker: Arc::new(notify::NotifyBroker::default()),
+		}
+	}
 }
 
 /// What `serve` needs beyond the stream and the datastore.
@@ -219,9 +252,11 @@ pub async fn serve<S: Io>(stream: S, ds: Arc<Datastore>, options: ServeOptions) 
 		None,
 		Arc::clone(&options.shared.registry),
 		Arc::clone(&options.shared.advisory_locks),
+		Arc::clone(&options.shared.notify_broker),
 		pid,
 		secret,
 		options.tls,
+		None,
 		options.start,
 		options.authenticator,
 		match options.dialect {
@@ -275,12 +310,16 @@ pub async fn start(
 	crt: Option<PathBuf>,
 	key: Option<PathBuf>,
 ) -> Result<SocketAddr> {
-	let acceptor = match (crt, key) {
+	let (acceptor, channel_binding) = match (crt, key) {
 		(Some(crt), Some(key)) => {
+			let cb = std::fs::read_to_string(&crt)
+				.ok()
+				.and_then(|pem| sasl::tls_server_end_point_from_pem(&pem))
+				.map(Arc::<[u8]>::from);
 			let config = RustlsConfig::from_pem_file(&crt, &key)
 				.await
 				.with_context(|| "Failed to load the postgres TLS certificate and key")?;
-			Some(Arc::new(postgres_tls_acceptor(&config)))
+			(Some(Arc::new(postgres_tls_acceptor(&config))), cb)
 		}
 		_ => {
 			warn!(
@@ -288,7 +327,7 @@ pub async fn start(
 				"The postgres wire protocol is serving plaintext connections; \
 				 configure --web-crt/--web-key to enable TLS"
 			);
-			None
+			(None, None)
 		}
 	};
 	let listener = TcpListener::bind(addr)
@@ -296,7 +335,7 @@ pub async fn start(
 		.with_context(|| format!("Failed to bind the postgres listener on {addr}"))?;
 	let bound_addr = listener.local_addr()?;
 	info!(target: LOG, "Started postgres wire protocol server on {bound_addr}");
-	tokio::spawn(accept_loop(listener, ds, ready, shutdown, acceptor));
+	tokio::spawn(accept_loop(listener, ds, ready, shutdown, acceptor, channel_binding));
 	Ok(bound_addr)
 }
 
@@ -307,10 +346,12 @@ async fn accept_loop(
 	ready: Arc<AtomicBool>,
 	shutdown: CancellationToken,
 	acceptor: Option<Arc<TlsAcceptor>>,
+	channel_binding: Option<Arc<[u8]>>,
 ) {
 	let limiter = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-	let registry: Arc<CancelRegistry> = Arc::new(DashMap::new());
-	let advisory_locks = Arc::new(advisory::AdvisoryLocks::default());
+	let registry: Arc<BackendRegistry> = Arc::new(DashMap::new());
+	let advisory_locks = advisory::AdvisoryLocks::with_datastore(Arc::clone(&ds), shutdown.clone());
+	let notify_broker = Arc::new(notify::NotifyBroker::default());
 	loop {
 		tokio::select! {
 			biased;
@@ -338,9 +379,11 @@ async fn accept_loop(
 						Some(permit),
 						Arc::clone(&registry),
 						Arc::clone(&advisory_locks),
+						Arc::clone(&notify_broker),
 						pid,
 						secret,
 						acceptor.clone(),
+						channel_binding.clone(),
 						Start::Negotiate,
 						None,
 						Dialect::PgSql,

@@ -130,14 +130,14 @@ fn event_clauses(
 	}
 	let mut clauses = Vec::with_capacity(attrs.events.len());
 	for (shape, definition) in attrs.events.iter().zip(definitions.iter()) {
-		let when = clause(lowerer, regions, shape.when, &definition.when)?;
+		let when = clause(lowerer, regions, &definition.when)?;
 		let mut then = Vec::with_capacity(shape.then.len());
 		let mut then_depths = Vec::with_capacity(shape.then.len());
 		if shape.then.len() > definition.then.len() {
 			return Err(IrError::Stale("ir_lower::events: the THEN clauses of an event"));
 		}
 		for (stated, source) in shape.then.iter().zip(&definition.then) {
-			then.push(clause(lowerer, regions, *stated, source)?);
+			then.push(clause(lowerer, regions, source)?);
 			then_depths.push(depth(*stated));
 		}
 		// Every region is lowered above, so that a clause the lowering refuses refuses the unit
@@ -173,12 +173,11 @@ fn depth(clause: EventClause) -> ClauseDepth {
 }
 
 /// The index among the program's host pipelines of the pipeline of the next clause region, which
-/// `stated` describes and which is lowered from `source`: the calls the clause makes spend what
+/// is lowered from `source`: the calls the clause makes spend what
 /// `source` spends on the way to them ([`crate::exec::vm::depth`]).
 fn clause(
 	lowerer: &mut Lowerer<'_>,
 	regions: &mut impl Iterator<Item = RegionId>,
-	stated: EventClause,
 	source: &crate::expr::Expr,
 ) -> Result<u16, IrError> {
 	let region = regions.next().ok_or(IrError::Invariant {
@@ -186,7 +185,7 @@ fn clause(
 	})?;
 	let sites = Arc::new(crate::exec::vm::depth::ExprDepth::of_expr(source));
 	let outer = lowerer.resite(Some(sites));
-	let pipeline = host(lowerer, |lowerer| clause_pipeline(lowerer, region, stated));
+	let pipeline = host(lowerer, |lowerer| clause_pipeline(lowerer, region));
 	lowerer.resite(outer);
 	lowerer.em.host_code(pipeline?)
 }
@@ -207,17 +206,11 @@ fn host(
 /// The pipeline over the image an event is about that emits the value of the clause region
 /// `region`, in the privileged frame the event's clauses run in.
 ///
-/// A statement or a call of a function the clause holds under an `AUTH LIMIT` is a unit planned
-/// for the principal the limit narrows the caller to; a closure it makes there is refused with
-/// [`IrError::NotYet`] ([`super::stage::refuse_narrowed`]).
-fn clause_pipeline(
-	lowerer: &mut Lowerer<'_>,
-	region: RegionId,
-	stated: EventClause,
-) -> Result<Pipeline, IrError> {
+/// A statement, a call of a function or the body of a closure the clause holds under an `AUTH
+/// LIMIT` is a unit planned for the principal the limit narrows the caller to.
+fn clause_pipeline(lowerer: &mut Lowerer<'_>, region: RegionId) -> Result<Pipeline, IrError> {
 	let ir = lowerer.ir;
 	let container = region_frame(ir, region)?;
-	super::stage::refuse_narrowed(ir, region, stated.caller_bound)?;
 	bind_images(lowerer, region)?;
 	lowerer.in_host_frame(container, |lowerer| {
 		let value = lowerer.region_value(region)?;
@@ -430,30 +423,6 @@ mod tests {
 		assert_eq!(lowered.program.host_code.len(), live.program.host_code.len());
 	}
 
-	/// A clause the lowering refuses refuses the unit whether or not its event is dormant. The
-	/// refusal is driven with a region built directly, since no SurrealQL clause reaches the
-	/// lowering's own refusal without first meeting the error of an earlier stage.
-	#[test]
-	fn a_dormant_event_still_refuses_what_its_regions_refuse() {
-		let definitions =
-			|| vec![sync("one", "true", &[]), sync("two", "false", &["(SELECT * FROM audit)"])];
-		let limit = || Some(surrealdb_iam::AuthLimit::new(surrealdb_iam::Level::Root, None));
-		// The `THEN` of the second event is the third region, and it makes a closure.
-		let closing = |b: &mut Builder, args: &[ValueId], at: usize| match at {
-			2 => b.closure(),
-			_ => truth(b, args, at),
-		};
-		for dormant in [false, true] {
-			let b = container_with(
-				definitions(),
-				|attrs| attrs.events[1].dormant = dormant,
-				limit(),
-				closing,
-			);
-			assert!(matches!(lower(&b), Err(IrError::NotYet { .. })), "dormant: {dormant}");
-		}
-	}
-
 	/// What a clause spends of the computation-depth budget is what its shape states, and the run
 	/// charges exactly that.
 	#[test]
@@ -503,11 +472,10 @@ mod tests {
 	}
 
 	/// A clause that holds a statement or a call of a function under an `AUTH LIMIT` lowers: each
-	/// is a unit planned for the principal the limit narrows the caller to. A clause that makes a
-	/// closure there is refused, since no unit of that principal is requested for its body. The
-	/// same clauses with no limit lower.
+	/// is a unit planned for the principal the limit narrows the caller to, and so is the body of a
+	/// closure a clause makes. The same clauses with no limit lower.
 	#[test]
-	fn a_clause_that_makes_a_closure_under_an_auth_limit_is_refused() {
+	fn a_clause_that_makes_a_closure_under_an_auth_limit_lowers() {
 		let definitions = || vec![sync("one", "true", &["(SELECT * FROM audit)"])];
 		let limit = || Some(surrealdb_iam::AuthLimit::new(surrealdb_iam::Level::Root, None));
 		let closing = |b: &mut Builder, args: &[ValueId], at: usize| match at {
@@ -517,7 +485,7 @@ mod tests {
 		let limited = container_with(definitions(), |_| {}, limit(), truth);
 		assert!(lower(&limited).is_ok());
 		let limited = container_with(definitions(), |_| {}, limit(), closing);
-		assert!(matches!(lower(&limited), Err(IrError::NotYet { .. })));
+		assert!(lower(&limited).is_ok());
 		assert!(lower(&container(definitions(), truth)).is_ok());
 	}
 

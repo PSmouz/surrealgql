@@ -42,9 +42,9 @@ use smallvec::SmallVec;
 use super::effects;
 use super::multiplicity::is_loop_body;
 use crate::exec::ir::core::facts::FactCache;
-use crate::exec::ir::core::fxhash::FxHashMap;
 use crate::exec::ir::core::ir::Ir;
 use crate::exec::ir::core::rewriter::Rewriter;
+use crate::exec::ir::core::side_map::SideMap;
 use crate::exec::ir::core::walk::ops_in;
 use crate::exec::ir::error::IrError;
 use crate::exec::ir::iface::catalog::EffectCx;
@@ -58,12 +58,21 @@ use crate::exec::ir::logical::seam::invariant;
 /// memo is used.
 #[derive(Default)]
 pub(crate) struct Uses {
-	memo: FxHashMap<OpId, TokenUse>,
+	memo: SideMap<OpId, TokenUse>,
+	closure_free: bool,
 }
 
 impl Uses {
+	#[allow(dead_code)]
 	pub(crate) fn new() -> Self {
 		Self::default()
+	}
+
+	pub(crate) fn for_ir(ir: &Ir) -> Self {
+		Self {
+			memo: SideMap::with_capacity(ir.op_capacity()),
+			closure_free: effects::closure_free(ir),
+		}
 	}
 
 	/// The classes `op` takes and produces: [`token_use`] of its transitive effects, joined with
@@ -79,7 +88,7 @@ impl Uses {
 		cx: &EffectCx<'_>,
 		op: OpId,
 	) -> TokenUse {
-		if let Some(known) = self.memo.get(&op) {
+		if let Some(known) = self.memo.get(op) {
 			return *known;
 		}
 		let Some(data) = ir.op(op) else {
@@ -88,7 +97,11 @@ impl Uses {
 				produces: TokenSet::ALL,
 			};
 		};
-		let answer = effects::summary_with(ir, facts, cx, op);
+		let answer = if self.closure_free {
+			effects::summary_closure_free(ir, facts, cx, op)
+		} else {
+			effects::summary_with(ir, facts, cx, op)
+		};
 		let mut used = token_use(answer.set, answer.determinism);
 		for region in data.regions.iter().copied() {
 			let Some(info) = ir.region(region) else {
@@ -96,7 +109,7 @@ impl Uses {
 			};
 			if !effects::runs(&data.kind, info.kind) {
 				continue;
-			}
+			};
 			used = used.union(self.of_region(ir, facts, cx, region));
 		}
 		self.memo.insert(op, used);
@@ -185,7 +198,7 @@ fn collect_roots(ir: &Ir, region: RegionId, out: &mut Roots) {
 /// The container must hold no token: a container that does is [`rethread`]n.
 pub(crate) fn thread(ir: &mut Ir, facts: &mut FactCache, cx: &EffectCx<'_>) -> Result<(), IrError> {
 	let mut threader = Threader {
-		uses: Uses::new(),
+		uses: Uses::for_ir(ir),
 		cx,
 	};
 	for root in roots(ir) {
@@ -221,21 +234,21 @@ pub(crate) struct Marks {
 	owners: Option<SmallVec<[(OpId, u32); 4]>>,
 }
 
-/// Records the generation of the op that owns each statement of `ir`.
+/// Records the token-threading generation of the op that owns each statement of `ir`.
 pub(crate) fn mark(ir: &Ir) -> Marks {
 	let owners = roots(ir)
 		.into_iter()
-		.map(|root| ir.parent_op(root).map(|owner| (owner, ir.generation(owner))))
+		.map(|root| ir.parent_op(root).map(|owner| (owner, ir.token_generation(owner))))
 		.collect::<Option<SmallVec<_>>>();
 	Marks {
 		owners,
 	}
 }
 
-/// Derives the threading again for the statements a pass changed since `marks` was taken: those
-/// whose owner is new or whose generation moved, a rewrite beneath a statement moving the
-/// generation of its owner. The tokens of a statement are derived from that statement alone, so
-/// the others stay as they are. A container that is a unit of its own is threaded again whole.
+/// Derives the threading again for the statements whose token threading a pass may have changed
+/// since `marks` was taken: those whose owner is new or whose token generation moved. The tokens
+/// of a statement are derived from that statement alone, so the others stay as they are. A
+/// container that is a unit of its own is threaded again whole.
 pub(crate) fn rethread_changed(
 	ir: &mut Ir,
 	facts: &mut FactCache,
@@ -245,13 +258,13 @@ pub(crate) fn rethread_changed(
 	let Some(before) = &marks.owners else {
 		return rethread(ir, facts, cx);
 	};
-	let mut changed = Vec::new();
+	let mut changed: SmallVec<[OpId; 4]> = SmallVec::new();
 	for root in roots(ir) {
 		let Some(owner) = ir.parent_op(root) else {
 			return rethread(ir, facts, cx);
 		};
 		let known = before.iter().find(|(held, _)| *held == owner);
-		if known.is_none_or(|(_, generation)| *generation != ir.generation(owner))
+		if known.is_none_or(|(_, generation)| *generation != ir.token_generation(owner))
 			&& !changed.contains(&owner)
 		{
 			changed.push(owner);
@@ -280,7 +293,7 @@ pub(crate) fn rethread_statement(
 	let regions: SmallVec<[RegionId; 2]> =
 		ir.op(stmt).map(|data| data.regions.iter().copied().collect()).unwrap_or_default();
 	let mut threader = Threader {
-		uses: Uses::new(),
+		uses: Uses::for_ir(ir),
 		cx,
 	};
 	for region in regions {
@@ -325,7 +338,7 @@ impl Threader<'_, '_> {
 		region: RegionId,
 		current: &mut Current,
 	) -> Result<(), IrError> {
-		let ops: Vec<OpId> = ops_in(ir, region).collect();
+		let ops: SmallVec<[OpId; 32]> = ops_in(ir, region).collect();
 		for op in ops {
 			self.op(ir, facts, op, current)?;
 		}
@@ -452,7 +465,7 @@ pub(crate) fn disagreement(
 	facts: &mut FactCache,
 	cx: &EffectCx<'_>,
 ) -> Option<(Option<OpId>, String)> {
-	let mut uses = Uses::new();
+	let mut uses = Uses::for_ir(ir);
 	for root in roots(ir) {
 		let block = ir.region(root)?.blocks.first().copied()?;
 		let all = listed(TokenSet::ALL);

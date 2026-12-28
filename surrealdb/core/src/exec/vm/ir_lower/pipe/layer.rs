@@ -63,7 +63,7 @@ use crate::exec::vm::ir_lower::expr::{Lowerer, Needs, defining_region, ends_cont
 use crate::exec::vm::ir_lower::stage::{Derive, derive_fields};
 use crate::exec::vm::ir_lower::units::LowerCx;
 use crate::exec::vm::program::{
-	FrameMode, Instr, Operand, PermissionSpec, Pipeline, ROW, Reg, Source,
+	FrameMode, Instr, NavOp, Operand, PermissionSpec, Pipeline, ROW, Reg, Source,
 };
 use crate::exec::vm::write::KeyPart;
 use crate::expr::Kind;
@@ -112,8 +112,32 @@ impl Body<'_, '_, '_> {
 		fields: &FieldsShape,
 		declared: &[Strand],
 		judged: Option<&ComputedReadsShape>,
+		key_positions: Option<&[u32]>,
 	) -> Result<(), IrError> {
 		self.require_row("a layer over a projection")?;
+		if let Some(positions) = key_positions {
+			let FieldsShape::Select(list) = fields else {
+				return Err(invariant("a layer of a value selection"));
+			};
+			let mut columns = Vec::with_capacity(positions.len());
+			for field in list.iter() {
+				if let FieldShape::Single {
+					alias,
+					kind,
+				} = field
+				{
+					let name =
+						alias.as_ref().and_then(|path| path.as_field()).ok_or_else(|| {
+							invariant("a key-part layer column lands under one field")
+						})?;
+					columns.push((Strand::new(name), kind.as_ref()));
+				}
+			}
+			if columns.len() != positions.len() {
+				return Err(invariant("a key-part layer without a position for each column"));
+			}
+			return self.land_pure_key_parts(&columns, positions, declared);
+		}
 		let (columns, derivations) = judged_regions(regions, judged)?;
 		let (stored, computed) = self.split_columns(columns, fields, declared)?;
 		self.land_columns(&stored, &computed, declared, &derivations)
@@ -178,6 +202,15 @@ impl Body<'_, '_, '_> {
 		declared: &[Strand],
 		judged: &[JudgedField<'_>],
 	) -> Result<(), IrError> {
+		if stored.is_empty()
+			&& judged.is_empty()
+			&& !computed.is_empty()
+			&& let Some(positions) = pure_key_part_positions(self.ir, computed)
+		{
+			let columns: Vec<(Strand, Option<&Kind>)> =
+				computed.iter().map(|column| (column.name.clone(), column.kind.as_ref())).collect();
+			return self.land_pure_key_parts(&columns, &positions, declared);
+		}
 		let judged = self.judged_record(judged, declared)?;
 		let sets = self.em.reg()?;
 		self.em.emit(Instr::NewObject {
@@ -223,6 +256,87 @@ impl Body<'_, '_, '_> {
 			for column in computed {
 				self.layer_column(column, true, &targets)?;
 			}
+		}
+		self.em.emit(Instr::LandRow {
+			sets,
+			cuts,
+		});
+		self.schema = None;
+		Ok(())
+	}
+
+	/// Fast path for a layer whose columns are all unguarded record-id component derivations
+	/// (`id[position]` in the key-part frame): emits the index instructions directly without
+	/// constructing a per-column [`Lowerer`] or emitting dead `RemoveField` cuts.
+	fn land_pure_key_parts(
+		&mut self,
+		computed: &[(Strand, Option<&Kind>)],
+		positions: &[u32],
+		declared: &[Strand],
+	) -> Result<(), IrError> {
+		let sets = self.em.reg()?;
+		self.em.emit(Instr::NewObject {
+			dst: sets,
+		});
+		let cuts = self.em.reg()?;
+		self.em.emit(Instr::NewObject {
+			dst: cuts,
+		});
+		let mut names = Vec::with_capacity(computed.len() + declared.len());
+		names.extend(computed.iter().map(|(name, _)| name.clone()));
+		names.extend(declared.iter().cloned());
+		let names = self.em.computed_names(names)?;
+		let id = self.em.field("id")?;
+		self.em.emit(Instr::BeginComputing {
+			id,
+			doc: None,
+			names,
+		});
+		let frame = self.em.permission_frame(PermissionSpec {
+			mode: FrameMode::Computed,
+			auth: None,
+			column: true,
+		})?;
+		let id_src = if self.objects {
+			Operand::Field(id)
+		} else {
+			let row_reg = self.em.reg()?;
+			self.em.emit(Instr::LoadRow {
+				dst: row_reg,
+			});
+			let id_reg = self.em.reg()?;
+			self.em.emit(Instr::Access {
+				src: Operand::Reg(row_reg),
+				field: id,
+				dst: id_reg,
+				frame: Some(frame),
+			});
+			Operand::Reg(id_reg)
+		};
+		for ((name, kind), &pos) in computed.iter().zip(positions) {
+			let index = Operand::Const(self.em.constant(Value::from(i64::from(pos)))?);
+			let value = self.em.reg()?;
+			self.em.emit(Instr::Nav {
+				op: NavOp::Index,
+				src: id_src,
+				index: Some(index),
+				dst: value,
+			});
+			if let Some(kind) = kind {
+				let field = self.em.field(name.as_str())?;
+				let kind = self.em.kind((*kind).clone())?;
+				self.em.emit(Instr::CoerceField {
+					reg: value,
+					kind,
+					field,
+				});
+			}
+			let path = self.em.path(FieldPath::field(name.as_str()))?;
+			self.em.emit(Instr::SetField {
+				object: sets,
+				path,
+				value: Operand::Reg(value),
+			});
 		}
 		self.em.emit(Instr::LandRow {
 			sets,
@@ -593,6 +707,56 @@ pub(in crate::exec::vm::ir_lower) fn lower_stored_guards(
 	Ok((guards > 0).then_some((pipeline, needs)))
 }
 
+/// The component positions of `columns` when every column is an unguarded `id[position]` read in
+/// the key-part frame; `None` if any column has another shape.
+fn pure_key_part_positions(ir: &Ir, columns: &[Column]) -> Option<Vec<u32>> {
+	let mut positions = Vec::with_capacity(columns.len());
+	for column in columns {
+		if column.mode != EvalMode::Computed || column.auth.is_some() {
+			return None;
+		}
+		let held = ir.frame(column.container)?;
+		if !held.eval.key_part || held.eval.mode != EvalMode::Computed {
+			return None;
+		}
+		let [block_id] = ir.region(column.region)?.blocks.as_slice() else {
+			return None;
+		};
+		if ir.block(*block_id)?.ops.len() > 4 {
+			return None;
+		}
+		let row = row_arg(ir, column.region)?;
+		let index_op = producer_op(ir, yielded_value(ir, column.region).ok()?).ok()?;
+		let (OpKind::Expr(ExprOp::Index), [base, index]) =
+			(&index_op.kind, index_op.operands.as_slice())
+		else {
+			return None;
+		};
+		let base_op = producer_op(ir, *base).ok()?;
+		let (
+			OpKind::Expr(ExprOp::Field {
+				name: id,
+			}),
+			[arg],
+		) = (&base_op.kind, base_op.operands.as_slice())
+		else {
+			return None;
+		};
+		if id.as_str() != "id" || *arg != row {
+			return None;
+		}
+		let pos_op = producer_op(ir, *index).ok()?;
+		let OpKind::Expr(ExprOp::Literal(value)) = &pos_op.kind else {
+			return None;
+		};
+		let Value::Number(crate::val::Number::Int(position)) = **value else {
+			return None;
+		};
+		positions.push(u32::try_from(position).ok()?);
+	}
+	Some(positions)
+}
+
 /// The named components of the record id that field view `layers` derives from the regions `held`,
 /// when it is one layer of `*` and columns each of which is a component's derivation and nothing
 /// else: `id[i]` for a literal position `i`, in the key-part frame, with no guard. `None` for any
@@ -717,7 +881,7 @@ fn lower_layer_stack(
 		if stored_only {
 			guards += body.stored_guards(regions, &layer.fields, &layer.computed, judged)?;
 		} else {
-			body.layer(regions, &layer.fields, &layer.computed, judged)?;
+			body.layer(regions, &layer.fields, &layer.computed, judged, None)?;
 		}
 	}
 	body.em.emit(Instr::Emit {
@@ -985,6 +1149,7 @@ mod tests {
 						names: Vec::new(),
 						computed: computed.iter().map(|name| Strand::from(*name)).collect(),
 						judged: None,
+						key_positions: None,
 					})),
 					rows,
 					&[],
@@ -1240,6 +1405,7 @@ mod tests {
 					names: Vec::new(),
 					computed: Vec::new(),
 					judged: Some(judged),
+					key_positions: None,
 				})),
 				rows,
 				&[],

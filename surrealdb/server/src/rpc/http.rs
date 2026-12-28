@@ -1,12 +1,15 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use surrealdb_core::dbs::{Session, StoredRpcSession};
+use surrealdb_core::dbs::{
+	CatalogUserCheck, Session, StoredRpcSession, clear_session_auth, method_allows_expired_session,
+	method_skips_catalog_reverify, reconciled_session_exp, reverify_catalog_user,
+};
 use surrealdb_core::kvs::Datastore;
 use surrealdb_core::rpc::{RpcProtocol, query_timeout_error, types_error_from_anyhow};
 use surrealdb_iam::{Auth, Level};
 use surrealdb_rpc::error::{
-	method_not_allowed, method_not_found, session_exists, session_not_found,
+	method_not_allowed, method_not_found, session_exists, session_expired, session_not_found,
 };
 use surrealdb_rpc::{DbResult, Method};
 use surrealdb_types::{Array, Error as TypesError, HashMap, Value};
@@ -250,7 +253,7 @@ impl Http {
 		if method == Method::Attach {
 			return self.execute_private(request, txn, Some(id), method, params).await;
 		}
-		let Some((session, stored)) =
+		let Some((mut session, stored)) =
 			self.kvs.load_rpc_session(id).await.map_err(types_error_from_anyhow)?
 		else {
 			return Err(session_not_found(id));
@@ -259,16 +262,65 @@ impl Http {
 			return Err(session_not_found(id));
 		}
 		let before = session.clone();
+		if !session.au.is_anon() && !request.au.is_anon() {
+			propagate_transport_auth(&mut session, &request);
+		}
+		if !session.au.is_anon()
+			&& session.ac.is_none()
+			&& session.tk.is_some()
+			&& !method_skips_catalog_reverify(method)
+		{
+			match reverify_catalog_user(
+				&self.kvs,
+				&session.au,
+				session.ac.as_deref(),
+				session.tk.as_ref(),
+			)
+			.await?
+			{
+				CatalogUserCheck::NotCatalogUser => {}
+				CatalogUserCheck::Active(fresh_au) => {
+					if *session.au != fresh_au {
+						session.au = Arc::new(fresh_au);
+					}
+				}
+				CatalogUserCheck::Removed => {
+					if !method_allows_expired_session(method) {
+						self.clear_revoked_session(id, &stored, &before).await?;
+						return Err(TypesError::not_allowed(
+							"There was a problem with authentication".to_owned(),
+							surrealdb_types::NotAllowedError::Auth(
+								surrealdb_types::AuthError::InvalidAuth,
+							),
+						));
+					}
+					if method == Method::Revoke {
+						self.clear_revoked_session(id, &stored, &before).await?;
+						session = before.clone();
+					} else {
+						clear_session_auth(&mut session);
+					}
+				}
+			}
+		}
+		if !method_allows_expired_session(method) && session.expired() {
+			return Err(session_expired());
+		}
 		let rid = Uuid::new_v4();
 		let private = self.register_private_session(rid, session);
 		let start = Instant::now();
-		let result = match RpcProtocol::dispatch(self, txn, rid, Some(id), method, params).await {
-			Ok(result) => self
-				.settle(id, &request.au, stored, before, method, &private, start)
-				.await
-				.map(|()| result),
-			Err(err) => Err(err),
-		};
+		let query_deadline =
+			surrealdb_core::ctx::QueryDeadline::from_optional_timeout(self.kvs.query_timeout());
+		let result = surrealdb_core::ctx::QueryDeadline::scope(query_deadline, async {
+			match RpcProtocol::dispatch(self, txn, rid, Some(id), method, params).await {
+				Ok(result) => self
+					.settle(id, &request.au, stored, before, method, &private, start)
+					.await
+					.map(|()| result),
+				Err(err) => Err(err),
+			}
+		})
+		.await;
 		// Recorded once the response is settled, so a request whose changes
 		// could not be stored is observed as the failure the client receives.
 		RpcProtocol::record_completion(self, rid, method, start, &result).await;
@@ -339,14 +391,21 @@ impl Http {
 				"The request-private copy of session {id} was removed while the request ran"
 			)));
 		};
-		let budget = self
-			.kvs
-			.query_timeout()
-			.filter(|_| {
-				!method.is_transaction_control()
-					&& !matches!(method, Method::Signup | Method::Signin | Method::Refresh)
-			})
-			.map(|timeout| (timeout, timeout.saturating_sub(start.elapsed())));
+		let bounded = !method.is_transaction_control()
+			&& !matches!(method, Method::Signup | Method::Signin | Method::Refresh);
+		let budget = if bounded {
+			match surrealdb_core::ctx::QueryDeadline::current() {
+				Some(qd) => qd.get().map(|(at, timeout)| {
+					(timeout, at.saturating_duration_since(web_time::Instant::now()))
+				}),
+				None => self
+					.kvs
+					.query_timeout()
+					.map(|timeout| (timeout, timeout.saturating_sub(start.elapsed()))),
+			}
+		} else {
+			None
+		};
 		if after == before {
 			let slide = self.refresh(id, stored);
 			match budget {
@@ -391,6 +450,9 @@ impl Http {
 		method: Method,
 		params: Array,
 	) -> Result<DbResult, TypesError> {
+		if !method_allows_expired_session(method) && session.expired() {
+			return Err(session_expired());
+		}
 		let rid = Uuid::new_v4();
 		let _private = self.register_private_session(rid, session);
 		RpcProtocol::execute(self, txn, rid, client_session, method, params).await
@@ -485,6 +547,53 @@ impl Http {
 		Err(NotStored::Failed(TypesError::internal(format!(
 			"Session {id} was changed concurrently too often for this request's changes to be stored"
 		))))
+	}
+
+	/// Conditionally clears authentication on durable session `id` when
+	/// [`reverify_catalog_user`] reports [`CatalogUserCheck::Removed`], without
+	/// overwriting a concurrent re-authentication that installed fresh
+	/// credentials (`(au, ac, tk)` differing from `expected`).
+	async fn clear_revoked_session(
+		&self,
+		id: Uuid,
+		initial_stored: &StoredRpcSession,
+		expected: &Session,
+	) -> Result<(), TypesError> {
+		let mut cleared = expected.clone();
+		clear_session_auth(&mut cleared);
+		let _turn = self.session_write_lock(id).lock().await;
+		let mut owned_stored: Option<StoredRpcSession> = None;
+		for _ in 0..SESSION_WRITE_ATTEMPTS {
+			let stored_ref = owned_stored.as_ref().unwrap_or(initial_stored);
+			let written = self
+				.kvs
+				.replace_rpc_session(id, stored_ref, &cleared, self.session_lifetime())
+				.await
+				.map_err(types_error_from_anyhow)?;
+			if written.is_some() {
+				return Ok(());
+			}
+			let holder = self.attach_slot_holder(id);
+			let Some((current, current_stored)) =
+				self.kvs.load_rpc_session(id).await.map_err(types_error_from_anyhow)?
+			else {
+				self.release_attach_slot(id, holder);
+				return Ok(());
+			};
+			if current.au.is_anon()
+				|| current.au != expected.au
+				|| current.ac != expected.ac
+				|| current.tk != expected.tk
+			{
+				return Ok(());
+			}
+			cleared = current;
+			clear_session_auth(&mut cleared);
+			owned_stored = Some(current_stored);
+		}
+		Err(TypesError::internal(format!(
+			"Session {id} was changed concurrently too often to clear revoked authentication"
+		)))
 	}
 
 	/// Slide attached session `id`'s expiry after a request that left the
@@ -676,6 +785,36 @@ fn caller_may_use_session(session_au: &Auth, caller_au: &Auth) -> bool {
 	}
 }
 
+/// Propagates the authentication state verified on `caller` (`au`, `ac`, `tk`,
+/// `rd`, `data`, `exp`) onto `target`, keeping role revocations, rotated token
+/// claims, recomputed `CONTEXT` payloads, and session expirations current.
+fn propagate_transport_auth(target: &mut Session, caller: &Session) {
+	let next_exp = reconciled_session_exp(
+		target.tk.as_ref(),
+		target.ac.as_deref(),
+		target.exp,
+		caller.tk.as_ref(),
+		caller.ac.as_deref(),
+		caller.exp,
+	);
+	if *target.au != *caller.au {
+		target.au = Arc::clone(&caller.au);
+	}
+	if target.ac != caller.ac {
+		target.ac.clone_from(&caller.ac);
+	}
+	if target.tk != caller.tk {
+		target.tk.clone_from(&caller.tk);
+	}
+	if target.rd != caller.rd {
+		target.rd.clone_from(&caller.rd);
+	}
+	if target.data != caller.data {
+		target.data.clone_from(&caller.data);
+	}
+	target.exp = next_exp;
+}
+
 /// Whether sessions `a` and `b` act as the same identity: the same actor id
 /// and level.
 ///
@@ -711,6 +850,8 @@ fn renews_authentication(before: &Session, after: &Session) -> bool {
 		db,
 		variables,
 		redact_volatile_explain_attrs,
+		sequences: _,
+		temp_tables: _,
 	} = after;
 	after != before
 		&& same_identity(before, after)
@@ -766,6 +907,8 @@ fn merge_session_changes(before: &Session, ours: Session, theirs: Session) -> Se
 		exp,
 		variables,
 		redact_volatile_explain_attrs,
+		sequences,
+		temp_tables,
 	} = ours;
 	let Session {
 		au: their_au,
@@ -782,6 +925,8 @@ fn merge_session_changes(before: &Session, ours: Session, theirs: Session) -> Se
 		exp: their_exp,
 		variables: their_variables,
 		redact_volatile_explain_attrs: their_redact_volatile_explain_attrs,
+		sequences: _,
+		temp_tables: _,
 	} = theirs;
 	let auth_changed = au != before.au
 		|| ac != before.ac
@@ -847,6 +992,8 @@ fn merge_session_changes(before: &Session, ours: Session, theirs: Session) -> Se
 		} else {
 			their_redact_volatile_explain_attrs
 		},
+		sequences,
+		temp_tables,
 	}
 }
 
@@ -1902,5 +2049,274 @@ mod tests {
 			merged.variables,
 			variables(&[("kept", "0"), ("ours_new", "1"), ("theirs_new", "2")])
 		);
+	}
+
+	#[tokio::test]
+	async fn alter_system_query_timeout_updates_running_rpc_request_and_settle_budget() {
+		let ds = mem_ds().await;
+		let sid = Uuid::new_v4();
+		store_owner_session(&ds, sid).await;
+		let rpc = http(&ds);
+
+		// 1. Arming `QUERY_TIMEOUT` mid-query aborts subsequent statements in the
+		// same RPC `query` call and returns structured per-statement results.
+		let res =
+			owner_call(&rpc, sid, Method::Query, &["ALTER SYSTEM QUERY_TIMEOUT 20ms; SLEEP 5s;"])
+				.await
+				.expect("RPC query returns per-statement results");
+		let DbResult::Query(results) = res else {
+			panic!("expected DbResult::Query, got {res:?}");
+		};
+		assert_eq!(results.len(), 2);
+		assert_eq!(results[0].result, Ok(Value::None));
+		assert_eq!(
+			results[1].result.as_ref().expect_err("SLEEP must time out").to_string(),
+			"The query was not executed because it exceeded the timeout: 20ms"
+		);
+
+		// 2. Starting an attached RPC `query` under that 20ms timeout with a
+		// low-TTL session and running `ALTER SYSTEM DROP QUERY_TIMEOUT; SLEEP 100ms;`
+		// clears both the dispatch guard and `settle`'s TTL-slide budget so the
+		// session's expiry is refreshed past a full TTL.
+		let mut low_ttl = Session::owner().with_ns("app").with_db("app");
+		low_ttl.id = Some(sid);
+		ds.persist_rpc_session(sid, &low_ttl, TTL / 2).await.expect("persist succeeds");
+		let floor = now_ms() + TTL.as_millis() as u64;
+		let res = owner_call(
+			&rpc,
+			sid,
+			Method::Query,
+			&["ALTER SYSTEM DROP QUERY_TIMEOUT; SLEEP 100ms; RETURN 'yes';"],
+		)
+		.await
+		.expect("dropping QUERY_TIMEOUT in-request must clear dispatch and settle deadlines");
+		let DbResult::Query(results) = res else {
+			panic!("expected DbResult::Query, got {res:?}");
+		};
+		assert_eq!(results.len(), 3);
+		assert_eq!(results[2].result, Ok(Value::String("yes".to_owned())));
+		let (_, refreshed) = stored(&ds, sid).await.expect("session remains stored");
+		assert!(refreshed.expires_at() > floor, "{} <= {floor}", refreshed.expires_at());
+	}
+
+	#[tokio::test]
+	async fn durable_session_propagates_updated_roles_context_token_and_enforces_expiry() {
+		let ds = Arc::new(
+			Arc::try_unwrap(mem_ds().await).ok().expect("unique datastore").with_auth_enabled(true),
+		);
+		let rpc = http(&ds);
+		owner_call(&rpc, Uuid::new_v4(), Method::Attach, &[]).await.unwrap();
+		rpc.handle(
+			Session::owner().with_ns("app").with_db("app"),
+			None,
+			None,
+			Method::Query,
+			params(&["DEFINE NAMESPACE app; DEFINE DATABASE app; \
+				 DEFINE USER alice ON DATABASE PASSWORD 'pw' ROLES VIEWER; \
+				 DEFINE TABLE doc SCHEMAFULL PERMISSIONS FOR select WHERE org IN $session.data; \
+				 DEFINE FIELD org ON doc TYPE string; \
+				 CREATE doc:acme SET org = 'acme'; \
+				 CREATE doc:globex SET org = 'globex';"]),
+		)
+		.await
+		.unwrap();
+
+		// 1. Role downgrade on transport credentials (`Owner -> Viewer`) immediately restricts
+		// execution and persists the downgraded `Auth` onto the stored session.
+		let sid = Uuid::new_v4();
+		let mut initial_owner = Session {
+			au: Arc::new(Auth::new(Actor::new(
+				"alice".to_owned(),
+				vec![Role::Owner],
+				Level::Database("app".to_owned(), "app".to_owned()),
+			))),
+			ns: Some("app".to_owned()),
+			db: Some("app".to_owned()),
+			id: Some(sid),
+			..Session::default()
+		};
+		ds.persist_rpc_session(sid, &initial_owner, TTL + TTL / 2).await.unwrap();
+
+		let downgraded_viewer = Session {
+			au: Arc::new(Auth::new(Actor::new(
+				"alice".to_owned(),
+				vec![Role::Viewer],
+				Level::Database("app".to_owned(), "app".to_owned()),
+			))),
+			..Session::default()
+		};
+		let res = rpc
+			.handle(
+				downgraded_viewer.clone(),
+				None,
+				Some(sid),
+				Method::Query,
+				params(&["DEFINE USER intruder ON DATABASE PASSWORD 'pw' ROLES OWNER;"]),
+			)
+			.await
+			.expect("query returns per-statement result");
+		let DbResult::Query(results) = res else {
+			panic!("expected query results, got {res:?}");
+		};
+		assert!(
+			results[0].result.is_err(),
+			"downgraded viewer must not run Owner-only DEFINE USER: {results:?}"
+		);
+		let (persisted, _) = stored(&ds, sid).await.expect("session stored");
+		assert_eq!(
+			persisted.au.actor().roles(),
+			&[Role::Viewer],
+			"settle must persist downgraded roles onto stored session"
+		);
+
+		// 2. Narrowed `CONTEXT` (`SessionData`) and rotated `$token` / `exp` propagate immediately.
+		let record_sid = Uuid::new_v4();
+		let record_session = |orgs: &[&str], jti: &str, exp: i64| Session {
+			au: Arc::new(Auth::for_record("user:alice".to_owned(), "app", "app", "acc")),
+			ac: Some("acc".to_owned()),
+			tk: Some(Value::String(jti.to_owned())),
+			rd: Some(Value::RecordId(surrealdb_types::RecordId::new("user", "alice"))),
+			data: Some(surrealdb_core::dbs::SessionData::new(Value::Array(Array::from(
+				orgs.iter().map(|o| Value::String((*o).to_owned())).collect::<Vec<_>>(),
+			)))),
+			exp: Some(exp),
+			ns: Some("app".to_owned()),
+			db: Some("app".to_owned()),
+			id: Some(record_sid),
+			..Session::default()
+		};
+		let future_exp = 4_102_444_800_i64;
+		ds.persist_rpc_session(
+			record_sid,
+			&record_session(&["acme", "globex"], "jti-1", future_exp),
+			TTL + TTL / 2,
+		)
+		.await
+		.unwrap();
+
+		let narrowed_req = record_session(&["acme"], "jti-2", future_exp + 60);
+		let res = rpc
+			.handle(
+				narrowed_req,
+				None,
+				Some(record_sid),
+				Method::Query,
+				params(&["SELECT VALUE org FROM doc ORDER BY org; RETURN $token;"]),
+			)
+			.await
+			.unwrap();
+		let DbResult::Query(results) = res else {
+			panic!("expected query results");
+		};
+		assert_eq!(
+			results[0].result,
+			Ok(Value::Array(Array::from(vec![Value::String("acme".to_owned())]))),
+			"narrowed CONTEXT must hide revoked `globex` rows immediately"
+		);
+		assert_eq!(results[1].result, Ok(Value::String("jti-2".to_owned())));
+		let (persisted_rec, _) = stored(&ds, record_sid).await.expect("record session stored");
+		assert_eq!(persisted_rec.tk, Some(Value::String("jti-2".to_owned())));
+		assert_eq!(persisted_rec.exp, Some(future_exp + 60));
+
+		// Re-presenting the same token (`jti-2`) with a later wall-clock `exp` must NOT slide
+		// `persisted_rec.exp` forward.
+		let sliding_req = record_session(&["acme"], "jti-2", future_exp + 999);
+		rpc.handle(sliding_req, None, Some(record_sid), Method::Query, params(&["RETURN 1;"]))
+			.await
+			.unwrap();
+		let (persisted_after_same, _) = stored(&ds, record_sid).await.expect("record session");
+		assert_eq!(persisted_after_same.exp, Some(future_exp + 60));
+
+		// 3. Expired `session.exp` rejects non-auth methods (`Set`, `Use`, `Query`), while `Cancel`
+		//    and `Detach` are permitted; `REMOVE USER` invalidates the durable session and allows
+		//    `Detach` to delete it cleanly.
+		initial_owner.exp = Some(1);
+		ds.persist_rpc_session(sid, &initial_owner, TTL + TTL / 2).await.unwrap();
+		let mut expired_caller = initial_owner.clone();
+		expired_caller.id = None;
+		let err = rpc
+			.handle(expired_caller.clone(), None, Some(sid), Method::Set, params(&["k", "v"]))
+			.await
+			.expect_err("expired session must reject Set");
+		assert_eq!(err.to_string(), session_expired().to_string());
+		rpc.handle(expired_caller.clone(), None, Some(sid), Method::Detach, Array::new())
+			.await
+			.expect("expired session must still allow Detach");
+		assert!(stored(&ds, sid).await.is_none());
+
+		let revoked_sid = Uuid::new_v4();
+		let mut active_alice = initial_owner.clone();
+		active_alice.id = Some(revoked_sid);
+		active_alice.tk = Some(Value::String("user-jwt-claims".to_owned()));
+		active_alice.exp = Some(future_exp);
+		ds.persist_rpc_session(revoked_sid, &active_alice, TTL + TTL / 2).await.unwrap();
+		rpc.handle(
+			Session::owner().with_ns("app").with_db("app"),
+			None,
+			None,
+			Method::Query,
+			params(&["REMOVE USER alice ON DATABASE;"]),
+		)
+		.await
+		.unwrap();
+		let mut alice_caller = active_alice.clone();
+		alice_caller.id = None;
+		let removed_err = rpc
+			.handle(
+				alice_caller.clone(),
+				None,
+				Some(revoked_sid),
+				Method::Query,
+				params(&["RETURN 1;"]),
+			)
+			.await
+			.expect_err("removed catalog user must be rejected");
+		assert!(removed_err.is_not_allowed(), "expected NotAllowed, got {removed_err:?}");
+		let (cleared_session, _) = stored(&ds, revoked_sid).await.expect("cleared session stored");
+		assert!(cleared_session.au.is_anon(), "removed user's durable session must clear auth");
+		rpc.handle(Session::default(), None, Some(revoked_sid), Method::Detach, Array::new())
+			.await
+			.expect("Detach on cleared session must delete it");
+		assert!(stored(&ds, revoked_sid).await.is_none());
+
+		// 4. A racing `Removed` write (`clear_revoked_session`) must NOT clobber a concurrent
+		//    re-authentication that replaced `(au, ac, tk)` while `reverify_catalog_user` was in
+		//    flight, yet still clears auth when a concurrent write only changed non-auth fields.
+		let race_sid = Uuid::new_v4();
+		let mut stale_alice = initial_owner.clone();
+		stale_alice.id = Some(race_sid);
+		stale_alice.tk = Some(Value::String("old-user-jwt".to_owned()));
+		stale_alice.exp = Some(future_exp);
+		ds.persist_rpc_session(race_sid, &stale_alice, TTL + TTL / 2).await.unwrap();
+		let (before_race, stale_stored) = stored(&ds, race_sid).await.expect("stored race session");
+
+		// Concurrent non-auth update (`ns`/`db` change) under the same revoked token:
+		// `clear_revoked_session` clears auth while preserving the updated namespace/database.
+		let mut moved_ns = before_race.clone();
+		moved_ns.ns = Some("other_ns".to_owned());
+		ds.replace_rpc_session(race_sid, &stale_stored, &moved_ns, TTL + TTL / 2)
+			.await
+			.unwrap()
+			.expect("concurrent ns change");
+		rpc.clear_revoked_session(race_sid, &stale_stored, &before_race).await.unwrap();
+		let (cleared_moved, _) = stored(&ds, race_sid).await.expect("cleared moved session");
+		assert!(cleared_moved.au.is_anon());
+		assert_eq!(cleared_moved.ns.as_deref(), Some("other_ns"));
+
+		// Concurrent re-authentication with a fresh token: `clear_revoked_session` leaves the
+		// fresh authentication intact.
+		ds.persist_rpc_session(race_sid, &stale_alice, TTL + TTL / 2).await.unwrap();
+		let (before_reauth, pre_reauth_stored) =
+			stored(&ds, race_sid).await.expect("stored before reauth");
+		let mut reauthed_alice = before_reauth.clone();
+		reauthed_alice.tk = Some(Value::String("fresh-reauth-jwt".to_owned()));
+		ds.replace_rpc_session(race_sid, &pre_reauth_stored, &reauthed_alice, TTL + TTL / 2)
+			.await
+			.unwrap()
+			.expect("concurrent reauth write");
+		rpc.clear_revoked_session(race_sid, &pre_reauth_stored, &before_reauth).await.unwrap();
+		let (after_race, _) = stored(&ds, race_sid).await.expect("reauthed session preserved");
+		assert!(!after_race.au.is_anon(), "concurrent re-auth must not be cleared");
+		assert_eq!(after_race.tk, Some(Value::String("fresh-reauth-jwt".to_owned())));
 	}
 }

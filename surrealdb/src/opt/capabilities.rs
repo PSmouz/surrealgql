@@ -4,8 +4,9 @@ use std::collections::HashSet;
 use std::mem;
 
 use surrealdb_rpc::capabilities::{
-	Capabilities as CoreCapabilities, ExperimentalTarget, FuncTarget, McpToolTarget,
-	ParseFuncTargetError, ParseMcpToolTargetError, ParseNetTargetError, Targets,
+	ArbitraryQueryTarget as CoreArbitraryQueryTarget, Capabilities as CoreCapabilities,
+	ExperimentalTarget, FuncTarget, McpToolTarget, ParseFuncTargetError, ParseMcpToolTargetError,
+	ParseNetTargetError, Targets,
 };
 
 /// The retired planner-strategy setting.
@@ -41,6 +42,30 @@ impl From<&ExperimentalFeature> for ExperimentalTarget {
 		match feature {
 			ExperimentalFeature::Surrealism => ExperimentalTarget::Surrealism,
 			ExperimentalFeature::KvExport => ExperimentalTarget::KvExport,
+		}
+	}
+}
+
+/// Subject classes that can be allowed or denied execution of arbitrary queries
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[non_exhaustive]
+pub enum ArbitraryQueryTarget {
+	/// Unauthenticated (`guest`) users.
+	Guest,
+	/// Record-access (`record`) users.
+	Record,
+	/// System (`root`, `namespace`, or `database`) users.
+	System,
+}
+
+/// Not public API
+#[doc(hidden)]
+impl From<&ArbitraryQueryTarget> for CoreArbitraryQueryTarget {
+	fn from(target: &ArbitraryQueryTarget) -> Self {
+		match target {
+			ArbitraryQueryTarget::Guest => CoreArbitraryQueryTarget::Guest,
+			ArbitraryQueryTarget::Record => CoreArbitraryQueryTarget::Record,
+			ArbitraryQueryTarget::System => CoreArbitraryQueryTarget::System,
 		}
 	}
 }
@@ -166,13 +191,20 @@ impl Capabilities {
 	}
 
 	/// Create a builder with all capabilities disabled.
+	///
+	/// Arbitrary query execution remains allowed for all subject classes so
+	/// callers using `Capabilities::none()` to disable scripting, guest access,
+	/// functions, and network access can still execute queries unless arbitrary
+	/// query targets are explicitly restricted.
 	pub fn none() -> Self {
 		Capabilities {
 			cap: CoreCapabilities::none()
 				.with_functions(Targets::None)
 				.without_functions(Targets::None)
 				.with_network_targets(Targets::None)
-				.without_network_targets(Targets::None),
+				.without_network_targets(Targets::None)
+				.with_arbitrary_query(Targets::All)
+				.without_arbitrary_query(Targets::None),
 		}
 	}
 
@@ -754,6 +786,169 @@ impl Capabilities {
 		self.deny_no_experimental_features();
 		self
 	}
+
+	/// Set the allow list to allow arbitrary queries for all subject classes
+	pub fn allow_all_arbitrary_query_targets(&mut self) -> &mut Self {
+		*self.cap.allowed_arbitrary_query_mut() = Targets::All;
+		self
+	}
+
+	/// Set the allow list to allow arbitrary queries for all subject classes
+	pub fn with_all_arbitrary_query_targets_allowed(mut self) -> Self {
+		self.allow_all_arbitrary_query_targets();
+		self
+	}
+
+	/// Add a list of subject classes to the arbitrary-query allow list
+	///
+	/// Adding targets to the allow list overwrites previously set allow-all or
+	/// allow-none filters.
+	pub fn allow_arbitrary_query_targets(&mut self, targets: &[ArbitraryQueryTarget]) -> &mut Self {
+		let targets = targets.iter().map(CoreArbitraryQueryTarget::from);
+		match self.cap.allowed_arbitrary_query_mut() {
+			Targets::None | Targets::All => {
+				let mut set = HashSet::new();
+				set.extend(targets);
+				*self.cap.allowed_arbitrary_query_mut() = Targets::Some(set);
+			}
+			Targets::Some(set) => {
+				set.extend(targets);
+			}
+		}
+		self
+	}
+
+	/// Add a list of subject classes to the arbitrary-query allow list
+	///
+	/// Adding targets to the allow list overwrites previously set allow-all or
+	/// allow-none filters.
+	pub fn with_arbitrary_query_targets_allowed(
+		mut self,
+		targets: &[ArbitraryQueryTarget],
+	) -> Self {
+		self.allow_arbitrary_query_targets(targets);
+		self
+	}
+
+	/// Add a subject class to the arbitrary-query allow list
+	///
+	/// Adding a target to the allow list overwrites previously set allow-all or
+	/// allow-none filters.
+	pub fn allow_arbitrary_query_target(&mut self, target: ArbitraryQueryTarget) -> &mut Self {
+		let target = CoreArbitraryQueryTarget::from(&target);
+		match self.cap.allowed_arbitrary_query_mut() {
+			Targets::None | Targets::All => {
+				let mut set = HashSet::new();
+				set.insert(target);
+				*self.cap.allowed_arbitrary_query_mut() = Targets::Some(set);
+			}
+			Targets::Some(set) => {
+				set.insert(target);
+			}
+		}
+		self
+	}
+
+	/// Add a subject class to the arbitrary-query allow list
+	///
+	/// Adding a target to the allow list overwrites previously set allow-all or
+	/// allow-none filters.
+	pub fn with_arbitrary_query_target_allowed(mut self, target: ArbitraryQueryTarget) -> Self {
+		self.allow_arbitrary_query_target(target);
+		self
+	}
+
+	/// Set the allow list to allow arbitrary queries for no subject classes
+	pub fn allow_no_arbitrary_query_targets(&mut self) -> &mut Self {
+		*self.cap.allowed_arbitrary_query_mut() = Targets::None;
+		self
+	}
+
+	/// Set the allow list to allow arbitrary queries for no subject classes
+	pub fn with_no_arbitrary_query_targets_allowed(mut self) -> Self {
+		self.allow_no_arbitrary_query_targets();
+		self
+	}
+
+	/// Set the deny list to deny arbitrary queries for all subject classes
+	pub fn deny_all_arbitrary_query_targets(&mut self) -> &mut Self {
+		*self.cap.denied_arbitrary_query_mut() = Targets::All;
+		self
+	}
+
+	/// Set the deny list to deny arbitrary queries for all subject classes
+	pub fn with_all_arbitrary_query_targets_denied(mut self) -> Self {
+		self.deny_all_arbitrary_query_targets();
+		self
+	}
+
+	/// Add a list of subject classes to the arbitrary-query deny list
+	///
+	/// Adding targets to the deny list overwrites previously set deny-all or
+	/// deny-none filters.
+	pub fn deny_arbitrary_query_targets(&mut self, targets: &[ArbitraryQueryTarget]) -> &mut Self {
+		let targets = targets.iter().map(CoreArbitraryQueryTarget::from);
+		match self.cap.denied_arbitrary_query_mut() {
+			Targets::None | Targets::All => {
+				let mut set = HashSet::new();
+				set.extend(targets);
+				*self.cap.denied_arbitrary_query_mut() = Targets::Some(set);
+			}
+			Targets::Some(set) => {
+				set.extend(targets);
+			}
+		}
+		self
+	}
+
+	/// Add a list of subject classes to the arbitrary-query deny list
+	///
+	/// Adding targets to the deny list overwrites previously set deny-all or
+	/// deny-none filters.
+	pub fn with_arbitrary_query_targets_denied(mut self, targets: &[ArbitraryQueryTarget]) -> Self {
+		self.deny_arbitrary_query_targets(targets);
+		self
+	}
+
+	/// Add a subject class to the arbitrary-query deny list
+	///
+	/// Adding a target to the deny list overwrites previously set deny-all or
+	/// deny-none filters.
+	pub fn deny_arbitrary_query_target(&mut self, target: ArbitraryQueryTarget) -> &mut Self {
+		let target = CoreArbitraryQueryTarget::from(&target);
+		match self.cap.denied_arbitrary_query_mut() {
+			Targets::None | Targets::All => {
+				let mut set = HashSet::new();
+				set.insert(target);
+				*self.cap.denied_arbitrary_query_mut() = Targets::Some(set);
+			}
+			Targets::Some(set) => {
+				set.insert(target);
+			}
+		}
+		self
+	}
+
+	/// Add a subject class to the arbitrary-query deny list
+	///
+	/// Adding a target to the deny list overwrites previously set deny-all or
+	/// deny-none filters.
+	pub fn with_arbitrary_query_target_denied(mut self, target: ArbitraryQueryTarget) -> Self {
+		self.deny_arbitrary_query_target(target);
+		self
+	}
+
+	/// Set the deny list to deny arbitrary queries for no subject classes
+	pub fn deny_no_arbitrary_query_targets(&mut self) -> &mut Self {
+		*self.cap.denied_arbitrary_query_mut() = Targets::None;
+		self
+	}
+
+	/// Set the deny list to deny arbitrary queries for no subject classes
+	pub fn with_no_arbitrary_query_targets_denied(mut self) -> Self {
+		self.deny_no_arbitrary_query_targets();
+		self
+	}
 }
 
 /// Not public API
@@ -789,6 +984,11 @@ mod tests {
 		core.allows_mcp_tool(&McpToolTarget(tool.to_string()))
 	}
 
+	fn allows_query(cap: &Capabilities, target: &CoreArbitraryQueryTarget) -> bool {
+		let core: CoreCapabilities = cap.clone().into();
+		core.allows_query(target)
+	}
+
 	#[test]
 	fn mcp_tools_allowed_by_default() {
 		let cap = Capabilities::default();
@@ -821,5 +1021,56 @@ mod tests {
 	fn unknown_mcp_tool_is_rejected() {
 		assert!(Capabilities::default().with_mcp_tool_denied("not_a_tool").is_err());
 		assert!(Capabilities::default().with_mcp_tool_allowed("not_a_tool").is_err());
+	}
+
+	#[test]
+	fn arbitrary_queries_stay_allowed_under_default_all_and_none() {
+		for cap in [Capabilities::default(), Capabilities::all(), Capabilities::none()] {
+			assert!(allows_query(&cap, &CoreArbitraryQueryTarget::Guest));
+			assert!(allows_query(&cap, &CoreArbitraryQueryTarget::Record));
+			assert!(allows_query(&cap, &CoreArbitraryQueryTarget::System));
+		}
+	}
+
+	#[test]
+	fn arbitrary_query_allow_and_deny_builders_filter_subject_classes() {
+		let cap =
+			Capabilities::default().with_arbitrary_query_target_denied(ArbitraryQueryTarget::Guest);
+		assert!(!allows_query(&cap, &CoreArbitraryQueryTarget::Guest));
+		assert!(allows_query(&cap, &CoreArbitraryQueryTarget::Record));
+		assert!(allows_query(&cap, &CoreArbitraryQueryTarget::System));
+
+		let cap =
+			Capabilities::none().with_arbitrary_query_target_allowed(ArbitraryQueryTarget::System);
+		assert!(!allows_query(&cap, &CoreArbitraryQueryTarget::Guest));
+		assert!(!allows_query(&cap, &CoreArbitraryQueryTarget::Record));
+		assert!(allows_query(&cap, &CoreArbitraryQueryTarget::System));
+
+		let cap = Capabilities::default()
+			.with_arbitrary_query_targets_allowed(&[
+				ArbitraryQueryTarget::Guest,
+				ArbitraryQueryTarget::Record,
+			])
+			.with_arbitrary_query_targets_denied(&[ArbitraryQueryTarget::Record]);
+		assert!(allows_query(&cap, &CoreArbitraryQueryTarget::Guest));
+		assert!(!allows_query(&cap, &CoreArbitraryQueryTarget::Record));
+		assert!(!allows_query(&cap, &CoreArbitraryQueryTarget::System));
+
+		let none_allowed = Capabilities::default().with_no_arbitrary_query_targets_allowed();
+		assert!(!allows_query(&none_allowed, &CoreArbitraryQueryTarget::Guest));
+		assert!(!allows_query(&none_allowed, &CoreArbitraryQueryTarget::Record));
+		assert!(!allows_query(&none_allowed, &CoreArbitraryQueryTarget::System));
+
+		let all_denied = Capabilities::default().with_all_arbitrary_query_targets_denied();
+		assert!(!allows_query(&all_denied, &CoreArbitraryQueryTarget::Guest));
+		assert!(!allows_query(&all_denied, &CoreArbitraryQueryTarget::Record));
+		assert!(!allows_query(&all_denied, &CoreArbitraryQueryTarget::System));
+
+		let reopened = all_denied
+			.with_all_arbitrary_query_targets_allowed()
+			.with_no_arbitrary_query_targets_denied();
+		assert!(allows_query(&reopened, &CoreArbitraryQueryTarget::Guest));
+		assert!(allows_query(&reopened, &CoreArbitraryQueryTarget::Record));
+		assert!(allows_query(&reopened, &CoreArbitraryQueryTarget::System));
 	}
 }

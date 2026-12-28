@@ -9,7 +9,7 @@ use surrealdb_parser_next::ast::{Binary, InfoTarget, NONE, NodeId, Prefix, Tag, 
 use surrealdb_strand::Strand;
 
 use super::{Lower, R, Reject, binary};
-use crate::expr::logical::lower::{PathMode, Step, fold_steps};
+use crate::expr::logical::lower::{Body, PathMode, Step, fold_steps};
 use crate::expr::logical::{
 	LogicalBreak, LogicalCall, LogicalContinue, LogicalEval, LogicalExplain, LogicalExpr,
 	LogicalForeach, LogicalIf, LogicalIfOp, LogicalInfo, LogicalLet, LogicalOp,
@@ -369,6 +369,7 @@ impl Lower<'_> {
 				Some(self.logical_expr(rec[s::FETCH], stored)?.output_path())
 			},
 			trace: crate::expr::logical::LookupTrace::None,
+			mark: None,
 		})
 	}
 
@@ -430,13 +431,14 @@ impl Lower<'_> {
 			} else if part.tag == Tag::PartMethod {
 				Step::Method(Strand::new(self.name(part.a)?), self.logical_exprs(part.b, stored)?)
 			} else if part.tag == Tag::PartGraph {
-				Step::Lookup(Box::new(self.logical_lookup(id, stored)?))
+				Step::Lookup(Box::new(self.logical_lookup(id, stored)?), self.logical_mark(id)?)
 			} else if part.tag == Tag::PartDestructure {
 				Step::Destructure(self.logical_destructure(id, stored)?)
 			} else if part.tag == Tag::PartRepeat {
 				Step::RepeatRecurse
 			} else if part.tag == Tag::PartRecurse {
-				let r = &self.ast.extra[part.a as usize..part.a as usize + 7];
+				let mut r = [0u32; 17];
+				r.copy_from_slice(&self.ast.extra[part.a as usize..part.a as usize + 17]);
 				let num = |id: u32| -> R<Option<u32>> {
 					if id == NONE {
 						return Ok(None);
@@ -453,23 +455,36 @@ impl Lower<'_> {
 					crate::expr::part::Recurse::Range(num(r[1])?, num(r[2])?)
 				};
 				let inclusive = r[5] == 1;
-				let instruction = match r[3] {
-					0 => None,
-					1 => Some(crate::expr::logical::LogicalRecurseInstruction::Path {
-						inclusive,
-					}),
-					2 => Some(crate::expr::logical::LogicalRecurseInstruction::Collect {
-						inclusive,
-					}),
-					_ => Some(crate::expr::logical::LogicalRecurseInstruction::Shortest {
-						expects: self.logical_expr(r[4], stored)?,
-						inclusive,
-					}),
+				let instruction = if r[16] == 1 {
+					let mut vals: [Option<crate::expr::logical::LogicalExpr>; 17] =
+						Default::default();
+					for i in [4, 8, 9, 10, 11, 13, 14, 15] {
+						if r[i] != NONE {
+							vals[i] = Some(self.logical_expr(r[i], stored)?);
+						}
+					}
+					Some(crate::expr::logical::LogicalRecurseInstruction::Modified(Box::new(
+						super::recurse_modifiers(&r, vals),
+					)))
+				} else {
+					match r[3] {
+						0 => None,
+						1 => Some(crate::expr::logical::LogicalRecurseInstruction::Path {
+							inclusive,
+						}),
+						2 => Some(crate::expr::logical::LogicalRecurseInstruction::Collect {
+							inclusive,
+						}),
+						_ => Some(crate::expr::logical::LogicalRecurseInstruction::Shortest {
+							expects: self.logical_expr(r[4], stored)?,
+							inclusive,
+						}),
+					}
 				};
 				let body = if r[6] == NONE {
 					None
 				} else {
-					Some(self.logical_body(r[6], stored)?)
+					Some(self.logical_body_steps(r[6], stored)?)
 				};
 				Step::Recurse(recurse, body, instruction)
 			} else {
@@ -481,12 +496,31 @@ impl Lower<'_> {
 	}
 
 	fn logical_body(&self, id: NodeId, stored: bool) -> R<LogicalExpr> {
+		let body = self.logical_body_steps(id, stored)?;
+		Ok(fold_steps(body.base, body.steps, PathMode::Plain))
+	}
+
+	/// The root and steps of a body over [`LogicalExpr::Current`], before they are folded.
+	fn logical_body_steps(&self, id: NodeId, stored: bool) -> R<Body> {
 		let (mut base, mut steps) = self.logical_path(id, stored)?;
 		if let LogicalExpr::Field(name) = base {
 			steps.push_front(Step::Access(name));
 			base = LogicalExpr::Current;
 		}
-		Ok(fold_steps(base, steps, PathMode::Plain))
+		Ok(Body {
+			base,
+			steps,
+		})
+	}
+
+	/// The name a lookup's marker binds (`($e = edge)`), when it has one.
+	fn logical_mark(&self, id: NodeId) -> R<Option<Strand>> {
+		let n = self.n(id);
+		let mark = self.ast.extra[n.a as usize + super::ast::lookup::MARK];
+		if mark == NONE {
+			return Ok(None);
+		}
+		Ok(Some(Strand::new(self.param_name(mark)?)))
 	}
 
 	fn logical_fields(

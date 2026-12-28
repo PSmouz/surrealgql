@@ -584,6 +584,15 @@ impl DiskAnnBuildFrame {
 		ids.iter().map(|id| overlay.elements.get(id).cloned()).collect()
 	}
 
+	/// Every adjacency list the frame wrote, with the latest list of each node, in element order.
+	pub(crate) fn nodes_to_flush(&self) -> Vec<(ElementId, Arc<DiskAnnNode>)> {
+		let overlay = read(&self.overlay);
+		let mut nodes: Vec<_> =
+			overlay.nodes.iter().map(|(id, node)| (*id, Arc::clone(node))).collect();
+		nodes.sort_unstable_by_key(|(id, _)| *id);
+		nodes
+	}
+
 	/// The frame's own adjacency list of each of `ids`, in input order: `None` for one it has not
 	/// written.
 	pub(crate) fn written_nodes_of(&self, ids: &[ElementId]) -> Vec<Option<Arc<DiskAnnNode>>> {

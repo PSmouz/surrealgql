@@ -131,6 +131,40 @@ async fn every_session_that_is_served_is_told_the_types_of_the_columns_it_reads(
 	}
 }
 
+/// A statement is lowered knowing which columns hold arrays and of what, as it is knowing which
+/// hold dates and times: `||` joins the arrays of such a column, where over a column that is not
+/// known to hold one it joins text. Like the type of any column the statement names, it is told to
+/// every session that is served.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[tokio::test]
+async fn the_lowering_is_told_which_columns_hold_arrays() {
+	use super::sql_links::Purpose;
+	let ds = datastore().await;
+	let setup = "DEFINE TABLE lists SCHEMAFULL;
+		DEFINE FIELD name ON lists TYPE string;
+		DEFINE FIELD tags ON lists TYPE option<array<string>>;
+		DEFINE FIELD nums ON lists TYPE array<int>;
+		DEFINE FIELD any_list ON lists TYPE array<any>;";
+	for result in ds.execute(setup, &session(), None).await.expect("the setup runs") {
+		result.result.expect("a setup statement");
+	}
+	let tables = ["lists".to_owned()];
+	for session in [session(), record_session()] {
+		let described = ds
+			.read_tables(&session, None, None, &tables, Purpose::Lowering, true)
+			.await
+			.expect("the tables are read")
+			.expect("the session is served");
+		let ty = |column| described.catalog.column_type(None, "lists", column);
+		assert_eq!(ty("tags"), SqlType::Array(&SqlType::Text));
+		assert_eq!(ty("nums"), SqlType::Array(&SqlType::Int8));
+		// Only what the declared type says: a list of anything, and a scalar of no date or time
+		// type, are not typed.
+		assert_eq!(ty("any_list"), SqlType::Unknown);
+		assert_eq!(ty("name"), SqlType::Unknown);
+	}
+}
+
 /// A table that is not `SCHEMAFULL`, or is a view, does not declare all its columns.
 #[cfg(feature = "postgres")]
 #[tokio::test]
@@ -182,22 +216,26 @@ async fn the_catalog_of_a_request_names_the_database_it_was_read_from() {
 #[tokio::test]
 async fn a_table_of_another_database_is_refused() {
 	let ds = datastore().await;
-	for (dialect, other, own) in [
+	// PostgreSQL has no database to run in but the connection's; MySQL runs the statement in the
+	// database it names, which is not there.
+	for (dialect, other, own, refusal_text) in [
 		#[cfg(feature = "postgres")]
 		(
 			"pgsql",
 			QuerySource::pgsql("SELECT name FROM otherdb.public.emp"),
 			QuerySource::pgsql("SELECT name FROM test.public.emp"),
+			"cross-database queries not supported",
 		),
 		#[cfg(feature = "mysql")]
 		(
 			"mysql",
 			QuerySource::mysql("SELECT name FROM otherdb.emp"),
 			QuerySource::mysql("SELECT name FROM test.emp"),
+			"Unknown database 'otherdb'",
 		),
 	] {
 		let refused = refusal(&ds, &session(), other).await;
-		assert!(refused.contains("cross-database queries not supported"), "{dialect}: {refused}");
+		assert!(refused.contains(refusal_text), "{dialect}: {refused}");
 		let results = ds
 			.run(QueryRequest::new(own, &session()))
 			.await
@@ -232,7 +270,7 @@ async fn a_session_outside_its_scope_is_refused_rather_than_told_a_column() {
 async fn a_column_the_callers_transaction_defines_is_seen() {
 	let ds = datastore().await;
 	let session = session();
-	let txn = Arc::new(ds.transaction(Write).await.expect("a write transaction"));
+	let txn = ds.transaction(Write).await.expect("a write transaction");
 	let define = QueryRequest::new(
 		QuerySource::text("DEFINE FIELD extra ON emp TYPE option<int>"),
 		&session,

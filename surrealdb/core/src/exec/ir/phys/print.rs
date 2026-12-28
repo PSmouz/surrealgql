@@ -103,12 +103,13 @@ use crate::exec::ir::logical::ops::{
 	FieldGate, FieldShape, FieldStep, FieldsShape, GateClause, ImageLayers, ImageView, IndexDefs,
 	LetAttrs, LetBinding, LinkedStages, LiveAttrs, LookupAttrs, LookupSubjectShape, LoopKind,
 	MatchInsertAttrs, MatchUpdateAttrs, RebuildAttrs, RecurseAttrs, RecurseInstructionShape,
-	RecursePathForm, RemoveAttrs, RepairField, RepairKind, RepairTable, ShowAttrs, SortKeyShape,
-	SortShape, SourceRefShape, StepAttrs, Stored, SubscriberAdmission, SubscriberAttrs,
-	SubscriberLayer, SubscriberProjection, TableDefs, TxnControl, TxnRegionEnd, TxnRegionMode,
-	TxnStart, UseTarget, WindowCallShape, WindowShape, WriteAttrs, WriteBody, WriteBranching,
-	WriteDerived, WriteGates, WriteImage, WriteIndexes, WriteMark, WriteMaterialized, WriteRepairs,
-	WriteRetry, WriteSchema, WriteStageKind, WriteStored, WriteViews,
+	RecurseModeShape, RecurseModifiersShape, RecurseOutputShape, RecursePathForm, RemoveAttrs,
+	RepairField, RepairKind, RepairTable, ShowAttrs, SortKeyShape, SortShape, SourceRefShape,
+	StepAttrs, Stored, SubscriberAdmission, SubscriberAttrs, SubscriberLayer, SubscriberProjection,
+	TableDefs, TxnControl, TxnRegionEnd, TxnRegionMode, TxnStart, UseTarget, WindowCallShape,
+	WindowShape, WriteAttrs, WriteBody, WriteBranching, WriteDerived, WriteGates, WriteImage,
+	WriteIndexes, WriteMark, WriteMaterialized, WriteRepairs, WriteRetry, WriteSchema,
+	WriteStageKind, WriteStored, WriteViews,
 };
 use crate::exec::ir::op_kind::{OpKind, OpTag};
 use crate::exec::object_extract::PathSegment;
@@ -1689,12 +1690,14 @@ text_enum!(With {
 });
 
 text_enum!(PathSearch {
-	unit [All, AllShortest, AnyShortest]
+	unit [All, AllShortest, AnyShortest, AllCheapest, AnyCheapest]
 	tuple []
 	named [
 		Any { count: u32 },
 		ShortestCounted { count: u32 },
-		ShortestGroups { count: u32 }
+		ShortestGroups { count: u32 },
+		CheapestCounted { count: u32 },
+		CheapestGroups { count: u32 }
 	]
 });
 
@@ -1904,6 +1907,7 @@ text_struct!(BindPathShape {
 	path_binding: Option<String>,
 	mode: OperatorPathMode,
 	selector: Option<ShortestSelector>,
+	cost: bool,
 	reversed: bool
 });
 text_struct!(BindJoinShape {
@@ -2343,7 +2347,9 @@ text_struct!(LookupAttrs {
 	group: Option<u16>,
 	limit: Option<u16>,
 	start: Option<u16>,
-	trace: LookupTrace
+	trace: LookupTrace,
+	mark: Option<Strand>,
+	mark_reads: bool
 });
 
 text_unit_enum!(LookupTrace {
@@ -2371,8 +2377,43 @@ text_enum!(RecurseInstructionShape {
 	named [
 		Path { inclusive: bool },
 		Collect { inclusive: bool },
-		Shortest { inclusive: bool }
+		Shortest { inclusive: bool },
+		Modified { modifiers: RecurseModifiersShape }
 	]
+});
+
+text_struct!(RecurseModifiersShape {
+	output: RecurseOutputShape,
+	mode: Option<RecurseModeShape>,
+	inclusive: bool,
+	each: bool,
+	target: bool,
+	limit: bool,
+	ranks: bool,
+	budget: bool,
+	until: bool,
+	prune: bool,
+	weight: bool,
+	heuristic: bool,
+	body_reads_path: bool,
+	hops_read_path: bool,
+	memo: bool,
+	hops_pure: bool,
+	marks: bool
+});
+
+text_unit_enum!(RecurseOutputShape {
+	Last,
+	Path,
+	Collect,
+	Levels,
+	Shortest
+});
+
+text_unit_enum!(RecurseModeShape {
+	Walk,
+	Acyclic,
+	Simple
 });
 
 text_enum!(LookupKind {
@@ -2560,7 +2601,7 @@ text_enum!(BitmapShape {
 	tuple [And(items: Vec<BitmapShape>), Or(items: Vec<BitmapShape>)]
 	named [
 		BTree { index: IndexRef, access: BTreeAccess },
-		FullText { index: IndexRef, query: String, operator: MatchesOperator },
+		FullText { index: IndexRef, query: String, operator: MatchesOperator, column: Option<Idiom> },
 		Graph { source: RecordId, direction: Dir, edge_tables: Vec<TableName> },
 		AndNot { base: Box<BitmapShape>, subtract: Box<BitmapShape> }
 	]
@@ -2762,7 +2803,8 @@ text_struct!(IndexScanAttrs {
 	pinned: Option<Vec<FieldPath>>,
 	stated: Option<Vec<Idiom>>,
 	rechecked: bool,
-	decode: Option<DecodeFields>
+	decode: Option<DecodeFields>,
+	prefilter: Option<PreDecodeShape>
 });
 text_struct!(IndexBranchShape {
 	index: IndexRef,
@@ -2788,12 +2830,13 @@ text_struct!(BitmapAttrs {
 	read: ReadClauses,
 	root: BitmapShape,
 	decode: Option<DecodeFields>,
-	fallback: bool
+	fallback: bool,
+	topk: Option<(TopKKey, ScoreSum)>
 });
 text_struct!(IndexLookupAttrs {
 	table: TableName,
 	read: ReadClauses,
-	index: IndexRef,
+	index: Option<IndexRef>,
 	field: Strand,
 	key: LookupKeyShape
 });
@@ -2805,9 +2848,14 @@ text_struct!(FullTextScanAttrs {
 	operator: MatchesOperator,
 	column: Option<Idiom>,
 	decode: Option<DecodeFields>,
-	topk: Option<TopKKey>
+	topk: Option<TopKKey>,
+	ids_only: bool,
+	reaches_sort: bool,
+	order_index: Option<IndexRef>,
+	order_backward: bool,
+	order_key: Option<TopKKey>
 });
-text_struct!(ReadClauses { schema: Option<Arc<Schema>>, with: Option<With> });
+text_struct!(ReadClauses { schema: Option<Arc<Schema>>, with: Option<With>, for_update: bool });
 text_struct!(ComputedReadsShape {
 	table: TableName,
 	fields: Option<Vec<String>>,
@@ -2893,7 +2941,8 @@ text_struct!(LayerAttrs {
 	fields: FieldsShape,
 	names: Vec<OutputPath>,
 	computed: Vec<Strand>,
-	judged: Option<ComputedReadsShape>
+	judged: Option<ComputedReadsShape>,
+	key_positions: Option<Box<[u32]>>
 });
 text_struct!(AggregateAttrs {
 	groups: u16,
@@ -3308,16 +3357,91 @@ impl Text for BoundOperand {
 		match self {
 			BoundOperand::Literal(value) => value.put(out),
 			clock @ BoundOperand::StatementClock(_) => out.push_str(&clock.describe()),
+			param @ BoundOperand::Param(_) => out.push_str(&param.describe()),
 		}
 	}
 
 	fn get(c: &mut Cursor<'_>) -> Result<Self, ParseError> {
+		use crate::exec::index::access_path::{ParamBound, ParamCast};
 		if c.peek() == Some('"') {
 			return Ok(BoundOperand::Literal(<Value as Text>::get(c)?));
 		}
+		if c.text[c.at..].starts_with("string::collation_key(") {
+			c.at += "string::collation_key(".len();
+			let inner = Self::get(c)?;
+			if !c.text[c.at..].starts_with(", '") {
+				return c.fail("expected `, '<mode>'` in string::collation_key");
+			}
+			c.at += ", '".len();
+			let Some(end_mode) = c.text[c.at..].find("')") else {
+				return c.fail("unterminated mode in string::collation_key");
+			};
+			use crate::exec::index::access_path::CollationKeyMode;
+			let Some(mode) = CollationKeyMode::parse(&c.text[c.at..c.at + end_mode]) else {
+				return c.fail("unknown mode in string::collation_key");
+			};
+			c.at += end_mode + "')".len();
+			let BoundOperand::Param(mut pb) = inner else {
+				return c.fail("expected parameter inside string::collation_key");
+			};
+			pb.collation = Some(mode);
+			return Ok(BoundOperand::Param(pb));
+		}
+		if c.text[c.at..].starts_with("type::record('") {
+			c.at += "type::record('".len();
+			let Some(end_tbl) = c.text[c.at..].find("', ") else {
+				return c.fail("unterminated type::record table");
+			};
+			let table = surrealdb_strand::TableName::from(&c.text[c.at..c.at + end_tbl]);
+			c.at += end_tbl + "', ".len();
+			let inner = Self::get(c)?;
+			if !c.text[c.at..].starts_with(')') {
+				return c.fail("expected ')' closing type::record");
+			}
+			c.at += 1;
+			let BoundOperand::Param(mut pb) = inner else {
+				return c.fail("expected parameter inside type::record");
+			};
+			pb.record_table = Some(table);
+			return Ok(BoundOperand::Param(pb));
+		}
+		if c.peek() == Some('<') {
+			c.at += 1;
+			let Some(end_cast) = c.text[c.at..].find(">$") else {
+				return c.fail("expected cast parameter `<type>$name`");
+			};
+			let raw_cast = &c.text[c.at..c.at + end_cast];
+			let (untyped_only, cast_str) = match raw_cast.strip_prefix('?') {
+				Some(stripped) => (true, stripped),
+				None => (false, raw_cast),
+			};
+			let Some(cast) = ParamCast::parse(cast_str) else {
+				return c.fail("unknown param cast");
+			};
+			c.at += end_cast + 2;
+			let name = c.token()?;
+			return Ok(BoundOperand::Param(ParamBound {
+				name: name.into(),
+				cast: Some(cast),
+				untyped_only,
+				record_table: None,
+				collation: None,
+			}));
+		}
+		if c.peek() == Some('$') {
+			c.at += 1;
+			let name = c.token()?;
+			return Ok(BoundOperand::Param(ParamBound {
+				name: name.into(),
+				cast: None,
+				untyped_only: false,
+				record_table: None,
+				collation: None,
+			}));
+		}
 		const CALL: &str = "time::now()";
 		if !c.text[c.at..].starts_with(CALL) {
-			return c.fail("expected a quoted value or `time::now()`");
+			return c.fail("expected a quoted value, parameter, or `time::now()`");
 		}
 		c.at += CALL.len();
 		let sign = match c.peek() {
@@ -3668,6 +3792,7 @@ mod tests {
 				stated: None,
 				rechecked: false,
 				decode: None,
+				prefilter: None,
 				read: ReadClauses::default(),
 			})),
 			PhysTag::IndexUnion => PhysOp::IndexUnion(Box::new(IndexUnionAttrs {
@@ -3716,17 +3841,19 @@ mod tests {
 							index: index_ref(),
 							query: "q".to_owned(),
 							operator: matches_operator(),
+							column: None,
 						},
 					])),
 					subtract: Box::new(BitmapShape::And(Vec::new())),
 				},
 				decode: None,
 				fallback: true,
+				topk: None,
 				read: ReadClauses::default(),
 			})),
 			PhysTag::IndexLookup => PhysOp::IndexLookup(Box::new(IndexLookupAttrs {
 				table: table("t"),
-				index: index_ref(),
+				index: Some(index_ref()),
 				field: strand("a"),
 				key: LookupKeyShape::Probe,
 				read: ReadClauses::default(),
@@ -3748,6 +3875,11 @@ mod tests {
 					coarse_cutoff: None,
 					rejects_entries: true,
 				}),
+				ids_only: false,
+				reaches_sort: false,
+				order_index: None,
+				order_backward: false,
+				order_key: None,
 			})),
 			PhysTag::KeyRangeScan => PhysOp::KeyRangeScan(Box::new(KeyRangeScanAttrs {
 				table: table("t"),
@@ -3838,6 +3970,7 @@ mod tests {
 				read: ReadClauses {
 					schema: None,
 					with: Some(With::Index(vec!["ix".to_owned()])),
+					for_update: false,
 				},
 			})),
 			PhysTag::Vacant => PhysOp::Vacant {
@@ -3896,6 +4029,7 @@ mod tests {
 				}],
 				computed: Vec::new(),
 				judged: None,
+				key_positions: None,
 			})),
 			PhysTag::Filter => PhysOp::Filter,
 			PhysTag::Fetch => PhysOp::Fetch,
@@ -4592,6 +4726,8 @@ mod tests {
 			format_version: 3,
 			comment: Some("a `quoted` \"comment\"".to_owned()),
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		};
 		let set = WriteIndexes {
 			defs: IndexDefs::new(std::sync::Arc::from(vec![
@@ -4765,19 +4901,19 @@ mod tests {
 		assert!(
 			read(
 				"{ table: \"t\", for_update: true, lightweight: false, read: { schema: none, with: \
-				 none } }"
+				 none, for_update: false } }"
 			)
 			.is_ok()
 		);
 		// A reordered, missing, extra, repeated or unknown attribute, and trailing text.
 		for text in [
-			"{ for_update: true, table: \"t\", lightweight: false, read: { schema: none, with: none } }",
+			"{ for_update: true, table: \"t\", lightweight: false, read: { schema: none, with: none, for_update: false } }",
 			"{ table: \"t\", for_update: true, lightweight: false }",
-			"{ for_update: true, lightweight: false, read: { schema: none, with: none } }",
-			"{ table: \"t\", for_update: true, lightweight: false, read: { schema: none, with: none }, extra: 1 }",
-			"{ table: \"t\", for_update: true, for_update: true, read: { schema: none, with: none } }",
-			"{ table: \"t\", for_update: true, lightweight: maybe, read: { schema: none, with: none } }",
-			"{ table: \"t\", for_update: true, lightweight: false, read: { schema: none, with: none } } trailing",
+			"{ for_update: true, lightweight: false, read: { schema: none, with: none, for_update: false } }",
+			"{ table: \"t\", for_update: true, lightweight: false, read: { schema: none, with: none, for_update: false }, extra: 1 }",
+			"{ table: \"t\", for_update: true, for_update: true, read: { schema: none, with: none, for_update: false } }",
+			"{ table: \"t\", for_update: true, lightweight: maybe, read: { schema: none, with: none, for_update: false } }",
+			"{ table: \"t\", for_update: true, lightweight: false, read: { schema: none, with: none, for_update: false } } trailing",
 			"",
 		] {
 			assert!(read(text).is_err(), "{text:?} reads");
@@ -4928,6 +5064,11 @@ mod tests {
 			decode: None,
 			read: ReadClauses::default(),
 			topk: None,
+			ids_only: false,
+			reaches_sort: false,
+			order_index: None,
+			order_backward: false,
+			order_key: None,
 		}));
 		let text = print_op(&op);
 		assert!(!text.contains('\n'), "{text}");
@@ -4998,6 +5139,8 @@ mod tests {
 			limit: Some(3),
 			start: None,
 			trace: crate::expr::logical::LookupTrace::None,
+			mark: None,
+			mark_reads: false,
 		};
 		let steps = [
 			StepAttrs::Flatten,

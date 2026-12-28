@@ -30,6 +30,14 @@ pub mod error;
 
 pub use error::Error;
 
+/// The most bytes [`KVKey::encode_key`]'s buffer keeps between keys.
+const ENCODE_SCRATCH_MAX: usize = 4096;
+
+thread_local! {
+	/// The buffer [`KVKey::encode_key`] encodes a key into before copying it out.
+	static ENCODE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// KVKey is a trait that defines a key for the key-value store.
 pub trait KVKey: Debug + Sized {
 	/// The associated value type for this key.
@@ -39,10 +47,31 @@ pub trait KVKey: Debug + Sized {
 	fn encode_buffer(&self, buffer: &mut Vec<u8>) -> Result<()>;
 
 	/// Encodes the key into a byte vector.
+	///
+	/// The key is encoded into a buffer the thread keeps, grown to the longest
+	/// key the thread has encoded, and handed on as one allocation of exactly
+	/// its length, rather than in a vector grown from empty a few bytes at a
+	/// time. An encoding that encodes another key meanwhile encodes it into a
+	/// vector of its own.
 	fn encode_key(&self) -> Result<Key<'static>> {
-		let mut res = Vec::new();
-		self.encode_buffer(&mut res)?;
-		Ok(Key::from(res))
+		ENCODE_SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
+			Ok(mut scratch) => {
+				scratch.clear();
+				let encoded = self.encode_buffer(&mut scratch);
+				let key = encoded.map(|()| Key::from(scratch.as_slice().to_vec()));
+				// A key far longer than the keys encoded around it does not pin
+				// its allocation to the thread.
+				if scratch.capacity() > ENCODE_SCRATCH_MAX {
+					*scratch = Vec::new();
+				}
+				key
+			}
+			Err(_) => {
+				let mut res = Vec::new();
+				self.encode_buffer(&mut res)?;
+				Ok(Key::from(res))
+			}
+		})
 	}
 
 	/// Returns the context the value decoder needs to reconstruct fields
@@ -369,5 +398,59 @@ pub trait KVRange: KVSubspace {
 	/// everything beneath them, or a slice of them selected by field value.
 	fn typed(&self, range: KeyRange<'static>) -> TypedRange<Self::Value> {
 		TypedRange::new(range)
+	}
+}
+
+#[cfg(test)]
+mod encode_key_tests {
+	use super::*;
+
+	/// A key that writes `len` copies of `byte`, and, when `nested` is set,
+	/// encodes another key while it writes its own.
+	#[derive(Debug)]
+	struct Bytes {
+		byte: u8,
+		len: usize,
+		nested: Option<Box<Bytes>>,
+	}
+
+	impl KVKey for Bytes {
+		type Value = ();
+
+		fn encode_buffer(&self, buffer: &mut Vec<u8>) -> Result<()> {
+			if let Some(nested) = &self.nested {
+				let inner = nested.encode_key()?;
+				buffer.extend_from_slice(inner.as_slice());
+			}
+			buffer.extend(std::iter::repeat_n(self.byte, self.len));
+			Ok(())
+		}
+
+		fn value_context(&self) {}
+	}
+
+	fn bytes(byte: u8, len: usize) -> Bytes {
+		Bytes {
+			byte,
+			len,
+			nested: None,
+		}
+	}
+
+	/// Each key encodes to exactly its own bytes, whatever the keys encoded
+	/// before it on the thread, the longest included, and a key that encodes
+	/// another while it encodes encodes both.
+	#[test]
+	fn a_key_encodes_to_its_own_bytes() {
+		for key in [bytes(1, 40), bytes(2, 3), bytes(3, ENCODE_SCRATCH_MAX + 10), bytes(4, 0)] {
+			let encoded = key.encode_key().unwrap();
+			assert_eq!(encoded.as_slice(), vec![key.byte; key.len].as_slice());
+		}
+		let outer = Bytes {
+			byte: 9,
+			len: 2,
+			nested: Some(Box::new(bytes(8, 5))),
+		};
+		assert_eq!(outer.encode_key().unwrap().as_slice(), &[8, 8, 8, 8, 8, 9, 9]);
 	}
 }

@@ -155,7 +155,7 @@ async fn table_names(ds: &Datastore, ses: &Session) -> Vec<String> {
 /// `source`: the definition alone, with no rows recomputed and no registration
 /// written, as a catalog an earlier release wrote can hold it.
 async fn store_view(ds: &Datastore, table: &str, like: &str, source: &str) {
-	let txn = Arc::new(ds.transaction(Write).await.unwrap());
+	let txn = ds.transaction(Write).await.unwrap();
 	let db = txn.get_db_by_name("test", "test", None).await.unwrap().unwrap();
 	let (ns, db) = (db.namespace_id, db.database_id);
 	let get =
@@ -216,7 +216,7 @@ async fn datastore_with_an_inert_view() -> (Arc<Datastore>, Session) {
 		result.result.unwrap();
 	}
 
-	let txn = Arc::new(ds.transaction(Write).await.unwrap());
+	let txn = ds.transaction(Write).await.unwrap();
 	let db = txn.get_db_by_name("test", "test", None).await.unwrap().unwrap();
 	let before = txn
 		.get_tb(db.namespace_id, db.database_id, &TableName::from("v"), None)

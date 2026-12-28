@@ -10,7 +10,7 @@ use surrealdb_strand::Strand;
 
 use super::ddl::{
 	DdlForm, DdlOperand, DdlPlan, PlanError, Planned, Slots, alter_template, canonical_field_name,
-	protected_arg_refusal, stored_value, written_text,
+	protected_arg_refusal, stored_value, table_ddl_resource, written_text,
 };
 use super::ddl_define::catalog_api_config;
 use super::ops::{AlterAttrs, LogOp};
@@ -425,7 +425,7 @@ pub(super) fn plan_alter<'e>(
 			));
 			(
 				DdlForm::AlterTable,
-				(EDIT, ResourceKind::Table, Base::Db),
+				(EDIT, table_ddl_resource(&stmt.name, ResourceKind::Table, false), Base::Db),
 				AlterObject::Table(Box::new(AlterTable {
 					name,
 					schemafull: stmt.schemafull.clone(),
@@ -552,7 +552,7 @@ pub(super) fn plan_alter<'e>(
 			));
 			(
 				DdlForm::AlterEvent,
-				(EDIT, ResourceKind::Event, Base::Db),
+				(EDIT, table_ddl_resource(&stmt.what, ResourceKind::Event, false), Base::Db),
 				AlterObject::Event(Box::new(AlterEvent {
 					name,
 					what,
@@ -569,7 +569,7 @@ pub(super) fn plan_alter<'e>(
 			let table = s.name(DdlOperand::Table, &stmt.table)?;
 			(
 				DdlForm::AlterIndex,
-				(EDIT, ResourceKind::Index, Base::Db),
+				(EDIT, table_ddl_resource(&stmt.table, ResourceKind::Index, false), Base::Db),
 				AlterObject::Index {
 					name,
 					table,
@@ -585,11 +585,16 @@ pub(super) fn plan_alter<'e>(
 				Some(expr) => Some(s.duration(DdlOperand::Timeout, expr)?),
 				None => None,
 			};
+			let increment = match &stmt.increment {
+				Some(expr) => Some(s.evaluated(DdlOperand::Increment, expr)?),
+				None => None,
+			};
 			(
 				DdlForm::AlterSequence,
 				(EDIT, ResourceKind::Sequence, Base::Db),
 				AlterObject::Sequence {
 					name,
+					increment,
 					timeout,
 				},
 				stmt.if_exists,
@@ -716,7 +721,7 @@ pub(super) fn plan_alter<'e>(
 			));
 			(
 				DdlForm::AlterField,
-				(EDIT, ResourceKind::Field, Base::Db),
+				(EDIT, table_ddl_resource(&stmt.what, ResourceKind::Field, false), Base::Db),
 				AlterObject::Field(Box::new(AlterField {
 					name,
 					what,
@@ -866,6 +871,7 @@ pub(super) fn plan_alter<'e>(
 		}
 		AlterStatement::Config(stmt) => {
 			let kind = stmt.inner.kind();
+			let base = crate::ddl::define::config::config_kind_base(&kind);
 			let shape = match &stmt.inner {
 				ConfigInner::GraphQL(config) => ConfigShape::GraphQL(config.clone()),
 				ConfigInner::Api(config) => ConfigShape::Api(s.api_config(config)?),
@@ -895,7 +901,7 @@ pub(super) fn plan_alter<'e>(
 			));
 			(
 				DdlForm::AlterConfig,
-				(EDIT, ResourceKind::Config(kind), Base::Db),
+				(EDIT, ResourceKind::Config(kind), base.into()),
 				AlterObject::Config {
 					inner: Box::new(shape),
 					comment: stmt.comment.clone(),
@@ -993,6 +999,7 @@ pub(super) fn plan_alter<'e>(
 				auth_limit: crate::catalog::auth::AuthLimit::default(),
 				graphql_alias: None,
 				graphql_deprecated: None,
+				security: stmt.security.map(Into::into).unwrap_or_default(),
 			};
 			let mut fields = Vec::new();
 			match &stmt.args {
@@ -1019,6 +1026,9 @@ pub(super) fn plan_alter<'e>(
 			set_comment(&stmt.comment, &mut altered.comment, &mut fields);
 			if stmt.permissions.is_some() {
 				fields.push("permissions");
+			}
+			if stmt.security.is_some() {
+				fields.push("security");
 			}
 			match &stmt.returns {
 				AlterKind::Set(kind) => {

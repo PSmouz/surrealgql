@@ -1360,7 +1360,35 @@ mod tests {
 	#[case::record_id(Value::RecordId(RecordId::new("test", "key")), "test:key")]
 	#[case::record_id(Value::RecordId(RecordId::new("user", 123)), "user:123")]
 	#[case::record_id(Value::RecordId(RecordId::new("table", "complex_id")), "table:complex_id")]
+	// Sets
+	#[case::set_empty(Value::Set(Set::new()), "{,}")]
+	#[case::set_single_int(Value::Set(Set::from(vec![Value::Number(Number::Int(1))])), "{1,}")]
+	#[case::set_single_record_id(
+		Value::Set(Set::from(vec![Value::RecordId(RecordId::new("user", "yard_lead"))])),
+		"{(user:yard_lead),}"
+	)]
+	#[case::set_multi_record_id(
+		Value::Set(Set::from(vec![
+			Value::RecordId(RecordId::new("user", "7abc")),
+			Value::RecordId(RecordId::new("user", "yard_lead")),
+		])),
+		"{(user:7abc), user:yard_lead}"
+	)]
+	#[case::set_objects(
+		Value::Set(Set::from(vec![
+			Value::Object(object! { "a": 1 }),
+			Value::Object(object! { "a": 2 }),
+		])),
+		"{{ a: 1 }, { a: 2 }}"
+	)]
 	// Ranges
+	#[case::range_record_ids(
+		Value::Range(Box::new(Range::new(
+			std::ops::Bound::Included(Value::RecordId(RecordId::new("kinds", 1))),
+			std::ops::Bound::Excluded(Value::RecordId(RecordId::new("kinds", 5)))
+		))),
+		"(kinds:1)..(kinds:5)"
+	)]
 	#[case::range(Value::Range(Box::new(Range::unbounded())), "..")]
 	#[case::range(
 		Value::Range(Box::new(Range::new(

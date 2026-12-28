@@ -21,9 +21,7 @@ use smallvec::{SmallVec, smallvec};
 use super::dce::layer_column_names;
 use super::driver::{LoCx, LoPass, PassConfig, PassReport, PassRun};
 use super::rehome::{and_chain, rebuild_and_chain};
-use crate::exec::ir::analysis::cx::structural_cx;
 use crate::exec::ir::analysis::{effects, fallibility, types};
-use crate::exec::ir::core::facts::FactCache;
 use crate::exec::ir::core::fxhash::FxHashSet;
 use crate::exec::ir::core::ir::{Ir, Walk, WalkOrder};
 use crate::exec::ir::core::location::{LocOrigin, Location};
@@ -35,7 +33,6 @@ use crate::exec::ir::egraph::guards;
 use crate::exec::ir::error::IrError;
 use crate::exec::ir::expr::ops::{ExprOp, ExprTag, KeyShape, RecordIdAttrs, ShortCircuitOp};
 use crate::exec::ir::expr::types::result_type;
-use crate::exec::ir::iface::catalog::EffectCx;
 use crate::exec::ir::iface::conversion::{EliminationReason, ExprDialect};
 use crate::exec::ir::iface::fold::{FoldConsumer, FoldOutcome, FoldRequest};
 use crate::exec::ir::iface::ids::{BlockId, OpId, RegionId, ValueId};
@@ -81,24 +78,24 @@ impl LoPass for FoldPass {
 #[derive(Default)]
 struct Sites {
 	/// `logical.if` and `expr.if` ops.
-	ifs: Vec<OpId>,
+	ifs: SmallVec<[OpId; 4]>,
 	/// A filter or permission op with the region that holds its predicate.
-	clauses: Vec<(OpId, RegionId)>,
+	clauses: SmallVec<[(OpId, RegionId); 4]>,
 	/// The iterable of each loop an unroll may consume.
-	iterables: Vec<ValueId>,
+	iterables: SmallVec<[ValueId; 4]>,
 	/// Each unlocked source whose operand is a call, which names a table when the call folds to
 	/// one.
-	sources: Vec<OpId>,
+	sources: SmallVec<[OpId; 2]>,
 	/// Each source read from an expression whose value is a record id literal, which reads that
 	/// record.
-	record_sources: Vec<OpId>,
+	record_sources: SmallVec<[OpId; 2]>,
 	/// Each broadcast loop.
-	broadcasts: Vec<OpId>,
+	broadcasts: SmallVec<[OpId; 2]>,
 	/// The `WHERE` of each write, whose comparisons an access path serves the scan from.
-	write_conditions: Vec<RegionId>,
+	write_conditions: SmallVec<[RegionId; 2]>,
 	/// The operands of the comparisons of those predicates, which an access path reads as
 	/// literals when they fold to one.
-	operands: Vec<ValueId>,
+	operands: SmallVec<[ValueId; 8]>,
 }
 
 async fn run_fold(cx: &mut LoCx<'_>) -> Result<PassReport, IrError> {
@@ -116,7 +113,7 @@ async fn run_fold(cx: &mut LoCx<'_>) -> Result<PassReport, IrError> {
 		applied += apply_record_sources(cx, &sites.record_sources)?;
 		applied += apply_broadcasts(cx, &sites.broadcasts)?;
 		let greedy =
-			apply_greedy(cx.ir, cx.facts, &rules, cx.folder, cx.effects.registry, GREEDY_DEFAULT)
+			apply_greedy(cx.ir, cx.facts, rules, cx.folder, cx.effects.registry, GREEDY_DEFAULT)
 				.await?;
 		applied += greedy.rewrites;
 		report.rewrites = report.rewrites.saturating_add(applied);
@@ -134,19 +131,11 @@ async fn run_fold(cx: &mut LoCx<'_>) -> Result<PassReport, IrError> {
 	Ok(report)
 }
 
-/// Whether `op` stands inside a stored clause, whose code is bound and analysed but never
-/// rewritten.
-fn in_stored_clause(ir: &Ir, op: OpId) -> bool {
-	ancestors(ir, op).any(|(region, _)| {
-		ir.region(region).is_some_and(|held| matches!(held.kind, RegionKind::StoredClause(_)))
-	})
-}
-
 /// Collects the decision sites outside stored clauses. `unroll` adds the iterables of loops an
 /// unroll consumes.
 fn sweep(ir: &Ir, unroll: bool) -> Sites {
 	let mut sites = Sites::default();
-	ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+	ir.walk_outside_stored(ir.top(), WalkOrder::PreOrder, &mut |op| {
 		let Some(data) = ir.op(op) else {
 			return Walk::Continue;
 		};
@@ -154,42 +143,34 @@ fn sweep(ir: &Ir, unroll: bool) -> Sites {
 			if ir
 				.region(*region)
 				.is_some_and(|held| matches!(held.kind, RegionKind::Clause(ClauseRole::WriteCond)))
-				&& !in_stored_clause(ir, op)
 			{
 				sites.write_conditions.push(*region);
 			}
 		}
 		if matches!(data.kind, OpKind::Logical(LogOp::If) | OpKind::Expr(ExprOp::If)) {
-			if !in_stored_clause(ir, op) {
-				sites.ifs.push(op);
-			}
+			sites.ifs.push(op);
 		} else if matches!(data.kind, OpKind::Logical(LogOp::Filter)) {
-			if !in_stored_clause(ir, op) {
-				for region in &data.regions {
-					let is_where = ir.region(*region).is_some_and(|held| {
-						matches!(held.kind, RegionKind::Clause(ClauseRole::Where))
-					});
-					if is_where {
-						sites.clauses.push((op, *region));
-					}
+			for region in &data.regions {
+				let is_where = ir
+					.region(*region)
+					.is_some_and(|held| matches!(held.kind, RegionKind::Clause(ClauseRole::Where)));
+				if is_where {
+					sites.clauses.push((op, *region));
 				}
 			}
 		} else if matches!(data.kind, OpKind::Logical(LogOp::PermissionFilter { .. })) {
-			if !in_stored_clause(ir, op) {
-				for region in &data.regions {
-					let is_predicate = ir
-						.region(*region)
-						.is_some_and(|held| matches!(held.kind, RegionKind::PermissionFrame));
-					if is_predicate {
-						sites.clauses.push((op, *region));
-					}
+			for region in &data.regions {
+				let is_predicate = ir
+					.region(*region)
+					.is_some_and(|held| matches!(held.kind, RegionKind::PermissionFrame));
+				if is_predicate {
+					sites.clauses.push((op, *region));
 				}
 			}
 		} else if let OpKind::Logical(LogOp::Source(attrs)) = &data.kind
 			&& matches!(attrs.source_ref, SourceRefShape::Dynamic)
 			&& !attrs.for_update
 			&& data.operands.first().is_some_and(|operand| call_of(ir, *operand))
-			&& !in_stored_clause(ir, op)
 		{
 			sites.sources.push(op);
 		} else if let OpKind::Logical(LogOp::Source(attrs)) = &data.kind
@@ -198,8 +179,7 @@ fn sweep(ir: &Ir, unroll: bool) -> Sites {
 				single_result_def(ir, *operand)
 					.and_then(|def| ir.op(def))
 					.is_some_and(|def| matches!(def.kind, OpKind::Expr(ExprOp::RecordId(_))))
-			}) && !in_stored_clause(ir, op)
-		{
+			}) {
 			sites.record_sources.push(op);
 		} else if matches!(
 			data.kind,
@@ -207,8 +187,7 @@ fn sweep(ir: &Ir, unroll: bool) -> Sites {
 				kind: LoopKind::Broadcast,
 				..
 			})
-		) && !in_stored_clause(ir, op)
-		{
+		) {
 			sites.broadcasts.push(op);
 		} else if let OpKind::Logical(LogOp::Loop {
 			kind,
@@ -217,14 +196,13 @@ fn sweep(ir: &Ir, unroll: bool) -> Sites {
 			&& unroll && matches!(
 			kind,
 			LoopKind::For | LoopKind::Closure | LoopKind::ElementFilter
-		) && !in_stored_clause(ir, op)
-			&& let Some(source) = data.operands.first()
+		) && let Some(source) = data.operands.first()
 		{
 			sites.iterables.push(*source);
 		}
 		Walk::Continue
 	});
-	let regions: Vec<RegionId> = sites
+	let regions: SmallVec<[RegionId; 4]> = sites
 		.clauses
 		.iter()
 		.map(|(_, region)| *region)
@@ -281,7 +259,7 @@ fn is_range_constructor(ir: &Ir, value: ValueId) -> bool {
 
 /// Push `operand` into `operands` if it is a non-literal single-result value that an access path
 /// may read as a literal.
-fn push_comparison_operand(ir: &Ir, operand: ValueId, operands: &mut Vec<ValueId>) {
+fn push_comparison_operand(ir: &Ir, operand: ValueId, operands: &mut SmallVec<[ValueId; 8]>) {
 	if literal_of(ir, operand).is_none()
 		&& single_result_def(ir, operand).is_some()
 		&& !is_range_constructor(ir, operand)
@@ -292,8 +270,8 @@ fn push_comparison_operand(ir: &Ir, operand: ValueId, operands: &mut Vec<ValueId
 }
 
 /// The operands, not written as literals, of the comparisons in the predicates of `regions`.
-fn comparison_operands(ir: &Ir, regions: &[RegionId]) -> Vec<ValueId> {
-	let mut operands: Vec<ValueId> = Vec::new();
+fn comparison_operands(ir: &Ir, regions: &[RegionId]) -> SmallVec<[ValueId; 8]> {
+	let mut operands: SmallVec<[ValueId; 8]> = SmallVec::new();
 	for region in regions {
 		ir.walk(*region, WalkOrder::PreOrder, &mut |op| {
 			if let Some(data) = ir.op(op)
@@ -328,8 +306,8 @@ fn comparison_operands(ir: &Ir, regions: &[RegionId]) -> Vec<ValueId> {
 ///
 /// A conjunct that something other than its chain reads is not asked about: replacing it would
 /// change what that reader sees.
-fn requests(ir: &Ir, sites: &Sites) -> Vec<(ValueId, FoldConsumer)> {
-	let mut out = Vec::new();
+fn requests(ir: &Ir, sites: &Sites) -> SmallVec<[(ValueId, FoldConsumer); 8]> {
+	let mut out = SmallVec::new();
 	for op in &sites.ifs {
 		if let Some(cond) = ir.op(*op).and_then(|data| data.operands.first()) {
 			out.push((*cond, FoldConsumer::BranchChoice));
@@ -397,6 +375,7 @@ fn apply_sources(cx: &mut LoCx<'_>, sources: &[OpId]) -> Result<u32, IrError> {
 			with: attrs.with.clone(),
 			for_update: false,
 			may_be_defined: attrs.may_be_defined,
+			catalog_may_change: attrs.catalog_may_change,
 			may_meet_change: attrs.may_meet_change,
 			resolved: false,
 		})));
@@ -480,9 +459,7 @@ fn resolve_broadcast(cx: &mut LoCx<'_>, op: OpId) -> Result<u32, IrError> {
 		return Ok(0);
 	};
 	let (base, body, result) = (*base, *body, *result);
-	if !is_no_collection(cx.ir, cx.facts, cx.effects, base)
-		|| !collapsible(cx.ir, body, BROADCAST_BODY_ARGS, 1)
-	{
+	if !is_no_collection(cx.ir, base) || !collapsible(cx.ir, body, BROADCAST_BODY_ARGS, 1) {
 		return Ok(0);
 	}
 	// The body's second argument is the element's position, which only a body that numbers its
@@ -527,16 +504,11 @@ fn resolve_broadcast(cx: &mut LoCx<'_>, op: OpId) -> Result<u32, IrError> {
 /// Whether `value` is known not to be a collection: its type fact is a kind no collection has, or
 /// it is a record id or a compound literal that is no array or set, whose kind the type analysis
 /// does not state.
-fn is_no_collection(
-	ir: &Ir,
-	facts: &mut FactCache,
-	effects: &EffectCx<'_>,
-	value: ValueId,
-) -> bool {
+fn is_no_collection(ir: &Ir, value: ValueId) -> bool {
 	if let TypeKnowledge::Fact {
 		kind,
 		..
-	} = types::classify_with(ir, facts, effects, value)
+	} = types::classify_value(ir, value)
 	{
 		return is_scalar_kind(&kind);
 	}
@@ -606,14 +578,13 @@ fn is_scalar_kind(kind: &Kind) -> bool {
 /// Asks the folder for the values of `wanted` in one batch and stores each answer. A literal
 /// needs no fold, a value that already holds an outcome is not asked again, and a value requested
 /// twice is asked once, for the consumer that requested it first.
-async fn fold_requests(cx: &mut LoCx<'_>, wanted: Vec<(ValueId, FoldConsumer)>) {
-	let mut batch: Vec<FoldRequest> = Vec::new();
-	let mut held: FxHashSet<ValueId> = FxHashSet::default();
+async fn fold_requests(cx: &mut LoCx<'_>, wanted: SmallVec<[(ValueId, FoldConsumer); 8]>) {
+	let mut batch: SmallVec<[FoldRequest; 8]> = SmallVec::new();
 	for (value, consumer) in wanted {
 		if cx.ir.value(value).is_none()
 			|| literal_of(cx.ir, value).is_some()
 			|| cx.facts.fold_outcome(value).is_some()
-			|| !held.insert(value)
+			|| batch.iter().any(|held| held.value == value)
 		{
 			continue;
 		}
@@ -683,7 +654,8 @@ fn apply_ifs(cx: &mut LoCx<'_>, ifs: &[OpId]) -> Result<u32, IrError> {
 ///
 /// A literal condition decides without a fold and without telling the observer. A folded constant
 /// decides by its truthiness and is reported to the observer once the arm is inlined and before
-/// the `IF` and the untaken arm are erased.
+/// the `IF` and the untaken arm are erased; the condition is then retired by
+/// [`retire_decided_condition`].
 fn collapse_if(cx: &mut LoCx<'_>, op: OpId) -> Result<u32, IrError> {
 	let Some(data) = cx.ir.op(op) else {
 		return Ok(0);
@@ -694,14 +666,15 @@ fn collapse_if(cx: &mut LoCx<'_>, op: OpId) -> Result<u32, IrError> {
 	let (then, otherwise) = (*then, *otherwise);
 	let results = data.results.clone();
 	let (frame, snapshot, loc) = (data.frame, data.snapshot, data.loc.clone());
-	let (truth, folded) = if let Some(literal) = literal_of(cx.ir, cond) {
-		(literal.is_truthy(), false)
+	let (truth, folded, decided) = if let Some(literal) = literal_of(cx.ir, cond) {
+		(literal.is_truthy(), false, None)
 	} else if let Some(FoldOutcome::Constant {
 		value,
 		..
 	}) = cx.facts.fold_outcome(cond)
 	{
-		(value.is_truthy(), true)
+		let decided = single_result_def(cx.ir, cond).map(|def| (def, value.clone()));
+		(value.is_truthy(), true, decided)
 	} else {
 		return Ok(0);
 	};
@@ -762,6 +735,7 @@ fn collapse_if(cx: &mut LoCx<'_>, op: OpId) -> Result<u32, IrError> {
 			rw.replace_all_uses(*result, *value)?;
 		}
 		rw.erase(op, EliminationReason::FoldedConstant)?;
+		retire_decided_condition(&mut rw, decided)?;
 		return Ok(1);
 	};
 	if folded {
@@ -771,7 +745,59 @@ fn collapse_if(cx: &mut LoCx<'_>, op: OpId) -> Result<u32, IrError> {
 		rw.replace_all_uses(*result, replacement)?;
 	}
 	rw.erase(op, EliminationReason::FoldedConstant)?;
+	retire_decided_condition(&mut rw, decided)?;
 	Ok(1)
+}
+
+/// Replaces `def`, the single-result op that defines a condition a fold decided, by a literal of
+/// the constant `value` it folded to, and erases each op of its operand cone left unread: an
+/// expression op of `def`'s block whose results no op reads. Nothing is done when `decided` is
+/// `None` or `def` is gone. The fold evaluated the whole cone without failure, so no erased op had
+/// an outcome the statement still observes.
+fn retire_decided_condition(
+	rw: &mut Rewriter<'_>,
+	decided: Option<(OpId, Value)>,
+) -> Result<(), IrError> {
+	let Some((def, value)) = decided else {
+		return Ok(());
+	};
+	let Some(data) = rw.ir().op(def) else {
+		return Ok(());
+	};
+	let block = data.parent;
+	let mut pending = operand_defs(rw.ir(), def);
+	replace_with_literal(rw, def, value)?;
+	while let Some(op) = pending.pop() {
+		let Some(data) = rw.ir().op(op) else {
+			continue;
+		};
+		let unread = data.results.iter().all(|result| rw.ir().uses(*result).is_empty());
+		let expression = matches!(&data.kind, OpKind::Expr(kind)
+			if !matches!(kind, ExprOp::DepthCharge { .. }));
+		if data.parent != block || !unread || !expression {
+			continue;
+		}
+		pending.extend(operand_defs(rw.ir(), op));
+		rw.erase(op, EliminationReason::FoldedConstant)?;
+	}
+	Ok(())
+}
+
+/// The ops that define the operands of `op`.
+fn operand_defs(ir: &Ir, op: OpId) -> Vec<OpId> {
+	let Some(data) = ir.op(op) else {
+		return Vec::new();
+	};
+	data.operands
+		.iter()
+		.filter_map(|operand| match ir.value(*operand)?.def {
+			ValueDef::OpResult {
+				op,
+				..
+			} => Some(op),
+			_ => None,
+		})
+		.collect()
 }
 
 /// The only result of `op`.
@@ -1261,12 +1287,15 @@ fn and_gate_of(ir: &Ir, value: ValueId) -> Option<OpId> {
 }
 
 /// The rewrite rules of the pass: [`AlgebraicRules`] and [`FactRules`].
-fn rule_set() -> PatternSet<ExprDialect> {
-	let mut set = PatternSet::new();
-	for pattern in AlgebraicRules::patterns().into_iter().chain(FactRules::patterns()) {
-		set.add(pattern);
-	}
-	set
+fn rule_set() -> &'static PatternSet<ExprDialect> {
+	static RULES: std::sync::OnceLock<PatternSet<ExprDialect>> = std::sync::OnceLock::new();
+	RULES.get_or_init(|| {
+		let mut set = PatternSet::new();
+		for pattern in AlgebraicRules::patterns().into_iter().chain(FactRules::patterns()) {
+			set.add(pattern);
+		}
+		set
+	})
 }
 
 /// Whether dropping `value`, or leaving it unevaluated, is unobservable: no op that computes it can
@@ -1331,12 +1360,7 @@ fn unobservable(rw: &mut Rewriter<'_>, value: ValueId, plain_reads: bool) -> boo
 /// registry knows nothing.
 fn classify(rw: &Rewriter<'_>, value: ValueId) -> TypeKnowledge {
 	match rw.registry() {
-		Some(registry) => types::classify_with(
-			rw.ir(),
-			&mut FactCache::new(),
-			&structural_cx(registry, rw.ir()),
-			value,
-		),
+		Some(_) => types::classify_value(rw.ir(), value),
 		None => TypeKnowledge::Unknown,
 	}
 }

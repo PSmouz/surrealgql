@@ -108,6 +108,12 @@ pub struct ParserSettings {
 	/// Whether the text is an import. See [`Limits::import`]: the definition
 	/// forms an export or a 3.x dump writes parse only under it.
 	pub import: bool,
+	/// Whether the builtin paths only the SQL front ends emit
+	/// ([`crate::expr::builtin_paths::is_internal`]) parse. They are off for
+	/// query text a client writes, and on for text this engine rendered from a
+	/// definition that holds them: stored catalog text and an import of an
+	/// export.
+	pub internal_paths: bool,
 }
 
 impl Default for ParserSettings {
@@ -121,6 +127,7 @@ impl Default for ParserSettings {
 			surrealism_enabled: false,
 			json_string_escapes: false,
 			import: false,
+			internal_paths: false,
 		}
 	}
 }
@@ -157,6 +164,9 @@ impl ParserSettings {
 	///   to compile, which every stored-text consumer already handles: a permission fails closed,
 	///   a view degrades, a subscription goes inert. All of those are recoverable; a stack
 	///   overflow is not.
+	/// - The internal builtin paths parse (`internal_paths`), because a definition the SQL front
+	///   ends lowered (a foreign key's `ASSERT` or event, a view over `generate_series`) stores
+	///   calls of them. Only stored text and an import read them back; no query text names them.
 	pub const STORED_TEXT: ParserSettings = ParserSettings {
 		legacy_strands: false,
 		flexible_record_id: true,
@@ -166,6 +176,7 @@ impl ParserSettings {
 		surrealism_enabled: true,
 		json_string_escapes: false,
 		import: false,
+		internal_paths: true,
 	};
 
 	/// Settings for reading back a value this engine stored, in the SurrealQL
@@ -220,6 +231,7 @@ impl ParserSettings {
 			surrealism_enabled: false,
 			json_string_escapes: false,
 			import: false,
+			internal_paths: false,
 		}
 	}
 
@@ -264,7 +276,11 @@ impl ParserSettings {
 				query_depth: c(s.query_recursion_limit),
 				object_depth: c(s.object_recursion_limit),
 				strict_record_ids: !s.flexible_record_id,
-				builtin: Some(super::is_builtin),
+				builtin: Some(if s.internal_paths {
+					super::is_builtin
+				} else {
+					super::is_surface_builtin
+				}),
 				regex: Some(super::is_regex),
 				no_surrealism: !s.surrealism_enabled,
 				import: s.import,

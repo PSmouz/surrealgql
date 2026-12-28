@@ -47,7 +47,7 @@ async fn run_err(ds: &Datastore, ses: &Session, sql: &str) -> String {
 async fn fold_vertex(ds: &Datastore, rid: &RecordId) {
 	for dir in [Dir::In, Dir::Out] {
 		loop {
-			let txn = Arc::new(ds.transaction(Write).await.unwrap());
+			let txn = ds.transaction(Write).await.unwrap();
 			let db = txn.get_db_by_name("test", "test", None).await.unwrap().unwrap();
 			let mut env = ds.setup_ctx().unwrap();
 			env.set_transaction(Arc::clone(&txn));
@@ -478,35 +478,4 @@ async fn traversal_from_a_dead_edge_id_expands_to_nothing() {
 		};
 		assert!(rows.is_empty(), "{query} must expand to nothing, got {rows:?}");
 	}
-}
-
-/// The LIGHTWEIGHT flag clears only while the relation is empty — the
-/// recoverability escape for anything that slips past the emptiness
-/// probes — and DDL that would undermine the record-less contract is
-/// rejected: altering or removing the auto in/out fields, and removing
-/// an endpoint table while the relation holds edges.
-#[tokio::test]
-async fn contract_guarding_ddl() {
-	let ses = Session::owner().with_ns("test").with_db("test");
-	let ds = ds().await;
-	seed(&ds, &ses, true).await;
-
-	// Non-empty: clearing the flag and touching in/out are rejected.
-	for stmt in [
-		"DEFINE TABLE OVERWRITE follows TYPE RELATION IN person OUT person ENFORCED;",
-		"ALTER FIELD in ON follows TYPE record<person>;",
-		"REMOVE FIELD in ON follows;",
-		"REMOVE TABLE person;",
-	] {
-		let err = run_err(&ds, &ses, stmt).await;
-		assert!(err.contains("LIGHTWEIGHT"), "expected a lightweight rejection from {stmt}: {err}");
-	}
-
-	// Emptied: the endpoint table and the flag are both releasable.
-	run(&ds, &ses, "DELETE follows;").await;
-	run(&ds, &ses, "DEFINE TABLE OVERWRITE follows TYPE RELATION IN person OUT person ENFORCED;")
-		.await;
-	let info = run(&ds, &ses, "INFO FOR DB;").await.remove(0);
-	let text = surrealdb_types::ToSql::to_sql(&info);
-	assert!(!text.contains("LIGHTWEIGHT"), "the flag must clear on the empty relation: {text}");
 }

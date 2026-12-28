@@ -6,6 +6,7 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 /// field, a function signature or another type names it, and, when `object` is set, when the type
 /// is not that kind of SQL object.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RemoveTypeStatement {
 	pub name: Strand,
 	pub if_exists: bool,
@@ -19,6 +20,7 @@ pub struct RemoveTypeStatement {
 /// string labels is an enum and an object literal kind is a composite type; any other type is a
 /// domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum SqlTypeObject {
 	/// An enum or a composite type: anything but a domain.
 	Type,

@@ -19,7 +19,7 @@ batches in place
 ### SELECT * FROM person WHERE age > 18 OR age < 5
 batches in place
 ### SELECT * FROM person WHERE NOT (age > 18 AND city = 'SF')
-batches
+range in place
 ### SELECT * FROM person WHERE age > 1 + 2
 batches in place
 ### SELECT * FROM person WHERE city = NONE
@@ -79,7 +79,7 @@ serial, serial
   refused: the statement runs a body the plan cannot see
   refused: two iterations may write one key
 ### UPDATE person SET city = (SELECT VALUE rand::uuid() FROM company)
-serial, serial
+serial, serial in place
   refused: the statement draws entropy
 ### CREATE |person:3|
 serial
@@ -98,7 +98,7 @@ serial
 ### RETURN IF $c THEN 1 ELSE IF true THEN 2 ELSE 3 END
 serial
 ### SELECT * FROM person WHERE age > rand::int(1, 10)
-serial
+serial in place
   refused: the statement draws entropy
 ### SELECT * FROM person WHERE age > time::now()
 batches in place
@@ -132,7 +132,7 @@ serial
 ### SELECT time::now() FROM person
 batches
 ### SELECT rand() FROM person
-serial
+serial in place
   refused: the statement draws entropy
 ### SELECT * FROM (SELECT * FROM person LIMIT 50) LIMIT 5
 batches, serial
@@ -140,8 +140,7 @@ batches, serial
 ### SELECT city, math::max(twice) AS top FROM person GROUP BY city
 batches, serial
 ### SELECT city, math::sum(twice) AS total FROM person GROUP BY city
-serial, serial
-  refused: a float fold depends on how its terms are grouped
+batches, serial
 ### SELECT twice FROM person WHERE twice > 10 LIMIT 7
 batches
   refused: the logical plan does not allow the pipeline to split

@@ -310,8 +310,9 @@ pub(super) enum Region {
 
 /// What a nested statement run once keeps across its evaluations.
 pub(super) enum Kept {
-	/// The value the statement took.
-	Value(Value),
+	/// The value the statement took, and whether it is an array-of-rows
+	/// envelope.
+	Value(Value, bool),
 	/// The rows the statement took, held for membership tests.
 	Members(Box<super::membership::Members>),
 }
@@ -357,6 +358,23 @@ pub(crate) struct State {
 	/// measure the site is ([`Instr::Measure`]) as it started; `None` for every
 	/// other site, and for a measure the run has not settled.
 	pub(super) measures: Vec<Option<std::sync::Arc<super::measure::MeasureSettled>>>,
+	/// For each call site of the program, the builtin the run settled to call in the body
+	/// ([`CallSpec::inline`](super::program::CallSpec)) as it started, the session having been
+	/// checked to allow it; `None` for every other site, and for a call the host makes.
+	pub(super) builtins: Vec<Option<&'static dyn crate::exec::function::ScalarFunction>>,
+	/// For each parameter of the program ([`Program::params`]), the value a read of it in the
+	/// statement's frame answered, kept while that frame's context is [`Self::param_scope`]: a
+	/// parameter of the context's chain, which no row rebinds. `None` for a parameter read per
+	/// row.
+	pub(super) settled_params: Vec<Option<std::sync::Arc<Value>>>,
+	/// The context of the statement's frame [`Self::settled_params`] were read in. The host
+	/// forgets them whenever the frame a row enters the body in holds another
+	/// ([`crate::exec::ExecutionContext::root`]'s context), so a binding made since is read.
+	pub(super) param_scope: Option<crate::ctx::FrozenContext>,
+	/// Whether the body running was entered by a host that checked [`Self::param_scope`] against
+	/// the frame it runs in, so [`Self::settled_params`] may answer its reads. A body entered
+	/// without that check reads every parameter through the host.
+	pub(super) params_scoped: bool,
 	/// For each sort that may spill, the rows it holds before it writes them
 	/// out as a run whatever its query's memory (a sort under `TEMPFILES`),
 	/// and its order.
@@ -410,6 +428,12 @@ pub(crate) struct State {
 	/// a host step, so it is the count the region opened at.
 	pub(super) nested_mark: u64,
 	pub(super) output: Vec<Value>,
+	/// Whether the last value pushed to [`Self::output`] by an emit instruction
+	/// was an array-of-rows envelope ([`Scalar::is_rows`]).
+	pub(super) output_is_rows: bool,
+	/// Whether the current row in a `FOR UPDATE` scan pipeline survived filters and reached a
+	/// sink (`Emit`, `BuildObjectEmit`, `SortPush`, `SplitPush`, `JoinProbe`, `JoinPair`).
+	pub(super) row_survived: bool,
 	pub(super) pending: Option<Pending>,
 	/// The records a body run in the storage cursor left pending and the run decoded whole, since
 	/// the state was started.
@@ -602,6 +626,11 @@ pub(crate) struct State {
 	/// full-text contexts read of it while it runs
 	/// ([`crate::exec::function::MatchContext::of_path`]).
 	pub(super) read_only: bool,
+	/// Whether any call of the program scores a full-text clause
+	/// (`search::score`), so the run's full-text contexts read each term's
+	/// postings rather than its documents alone
+	/// ([`crate::exec::function::MatchContext::scoring`]).
+	pub(super) scores: bool,
 	/// The distances each statement's `KNN` scan has published, by
 	/// [`Source::Knn::slot`](super::program::Source::Knn).
 	pub(super) knn_contexts: Vec<Option<std::sync::Arc<crate::exec::function::KnnContext>>>,
@@ -609,6 +638,12 @@ pub(crate) struct State {
 	/// [`Program::matches`](super::program::Program::matches) index, with the
 	/// index resolutions it has cached.
 	pub(super) matches_evals: Vec<Option<std::sync::Arc<crate::exec::vm::matches::MatchesEval>>>,
+	/// The doc ids of the hits the run's full-text scan resolved to records
+	/// most recently, so a `MATCHES` judging a row the scan produced finds its
+	/// document without reading the record's id mapping. Set only in a
+	/// read-only run, over an index on the table's shared doc-id mapping, and
+	/// shared with the run's morsels ([`super::fulltext::DocIdHints`]).
+	pub(super) doc_id_hint: Option<std::sync::Arc<super::fulltext::DocIdHints>>,
 	/// The scope a schema statement's backfill of a view maintains the view
 	/// table's rows through, opened by the backfill's first row so that the
 	/// view table's write context is resolved once for the run.
@@ -660,6 +695,10 @@ pub(crate) struct State {
 	/// the state: a body's `WHERE` and those of the nested queries it runs. A morsel coordinator
 	/// reads its change over a chunk to measure what share of the entries it read passed.
 	pub(super) rejected: u64,
+	/// Whether this state was set up for a leaf unit run in place
+	/// ([`Self::new_leaf`]) and has not been handed to the host, so giving it
+	/// back clears only the fields an in-place leaf run touches.
+	pub(super) inline_leaf: bool,
 }
 
 /// The query vector of a brute-force KNN sort, or of a KNN search, that is
@@ -738,9 +777,11 @@ pub(super) struct RunShare {
 	knn_contexts: Vec<Option<std::sync::Arc<crate::exec::function::KnnContext>>>,
 	knn_queries: Vec<KnnQueryCell>,
 	measures: Vec<Option<std::sync::Arc<super::measure::MeasureSettled>>>,
+	builtins: Vec<Option<&'static dyn crate::exec::function::ScalarFunction>>,
 	index_runs: Vec<Option<IndexRun>>,
 	match_contexts: Vec<std::sync::Arc<crate::exec::function::MatchContext>>,
 	matches_evals: Vec<Option<std::sync::Arc<crate::exec::vm::matches::MatchesEval>>>,
+	doc_id_hint: Option<std::sync::Arc<super::fulltext::DocIdHints>>,
 	/// The threshold cell of each sort the run's scan pushes a top-k down for: the sorts of the
 	/// morsels publish into the statement's cell, so that every morsel's scan rejects by the
 	/// tightest threshold any of them holds.
@@ -845,7 +886,11 @@ impl Spare for State {
 	}
 
 	fn give(mut this: Box<Self>) {
-		this.clear();
+		if this.inline_leaf {
+			this.clear_inline_leaf();
+		} else {
+			this.clear();
+		}
 		// A thread being torn down keeps nothing.
 		let _ = SPARE.try_with(|spare| {
 			let mut spare = spare.borrow_mut();
@@ -1027,6 +1072,18 @@ impl State {
 		Ok(state)
 	}
 
+	/// A state for an in-place run of `program`, a small leaf
+	/// ([`Program::small_leaf`]) holding no verdicts or reservations, taken
+	/// from the thread's spare states without resizing the tables a leaf run
+	/// leaves empty.
+	pub(super) fn new_leaf(program: &Program, registry: &FunctionRegistry) -> PooledState {
+		let mut state = PooledState::take();
+		state.inline_leaf = true;
+		state.resolving_from(registry.id());
+		state.read_only = program.access_mode.is_read_only();
+		state
+	}
+
 	/// A state for a batch of a run of `program` with `paging`, holding what
 	/// the run shares with its batches ([`Self::shared`]): it resolves
 	/// nothing against the registry.
@@ -1037,9 +1094,11 @@ impl State {
 		state.knn_contexts = shared.knn_contexts;
 		state.knn_queries = shared.knn_queries;
 		state.measures = shared.measures;
+		state.builtins = shared.builtins;
 		state.index_runs = shared.index_runs;
 		state.match_contexts = shared.match_contexts;
 		state.matches_evals = shared.matches_evals;
+		state.doc_id_hint = shared.doc_id_hint;
 		state.topk_cells = shared.topk_cells;
 		state.start(program, paging);
 		state
@@ -1096,7 +1155,9 @@ impl State {
 		self.verdicts.resize(program.verdicts.len(), None);
 		self.seen.resize_with(program.distincts.len(), crate::exec::operators::SeenSet::new);
 		self.reserved_taken.resize(program.reservations.len(), false);
+		self.settled_params.resize(program.params.len(), None);
 		self.read_only = program.access_mode.is_read_only();
+		self.scores = program.calls.iter().any(|call| call.name == SCORE_FUNCTION);
 	}
 
 	/// Let go of everything a run left in this state, keeping the room its
@@ -1120,6 +1181,10 @@ impl State {
 			knn_searches,
 			knn_vector,
 			measures,
+			builtins,
+			settled_params,
+			param_scope,
+			params_scoped,
 			sort_spill,
 			sort_runs,
 			sort_accounts,
@@ -1137,6 +1202,8 @@ impl State {
 			tries,
 			nested_mark,
 			output,
+			output_is_rows,
+			row_survived,
 			pending,
 			decoded,
 			permissions_bypassed,
@@ -1190,8 +1257,10 @@ impl State {
 			index_runs,
 			match_contexts,
 			read_only,
+			scores,
 			knn_contexts,
 			matches_evals,
+			doc_id_hint,
 			backfill,
 			backfill_order,
 			backfill_format,
@@ -1204,7 +1273,9 @@ impl State {
 			row_frame,
 			places,
 			rejected,
+			inline_leaf,
 		} = self;
+		*inline_leaf = false;
 		*rejected = 0;
 		emptied(paging);
 		emptied(sorts);
@@ -1219,6 +1290,10 @@ impl State {
 		emptied(knn_searches);
 		emptied(knn_vector);
 		emptied(measures);
+		emptied(builtins);
+		emptied(settled_params);
+		*param_scope = None;
+		*params_scoped = false;
 		emptied(sort_spill);
 		emptied(sort_runs);
 		emptied(sort_accounts);
@@ -1234,6 +1309,8 @@ impl State {
 		emptied(tries);
 		*nested_mark = 0;
 		emptied(output);
+		*output_is_rows = false;
+		*row_survived = false;
 		*pending = None;
 		*decoded = 0;
 		*permissions_bypassed = false;
@@ -1288,8 +1365,10 @@ impl State {
 		emptied(index_runs);
 		emptied(match_contexts);
 		*read_only = false;
+		*scores = true;
 		emptied(knn_contexts);
 		emptied(matches_evals);
+		*doc_id_hint = None;
 		*backfill = None;
 		*backfill_order = None;
 		*backfill_format = None;
@@ -1301,6 +1380,45 @@ impl State {
 		emptied(linked);
 		*row_frame = None;
 		*places = None;
+	}
+
+	/// [`Self::clear`] for a state started by [`Self::new_leaf`] that ran in
+	/// place without being handed to the host.
+	fn clear_inline_leaf(&mut self) {
+		self.inline_leaf = false;
+		self.rejected = 0;
+		self.bulk = None;
+		emptied(&mut self.knn_vector);
+		self.values = None;
+		self.handed = None;
+		self.memory = None;
+		self.spill_due = false;
+		emptied(&mut self.tries);
+		self.nested_mark = 0;
+		emptied(&mut self.output);
+		self.pending = None;
+		self.permissions_bypassed = false;
+		self.read_in_place_permission_errors = false;
+		self.computing = None;
+		self.landing = None;
+		self.rowless = false;
+		self.undocumented = false;
+		self.root = None;
+		emptied(&mut self.slots);
+		self.build_budget = usize::MAX;
+		self.units = None;
+		self.read_only = false;
+		emptied(&mut self.knn_contexts);
+		emptied(&mut self.linked);
+		debug_assert!(
+			self.paging.is_empty()
+				&& self.sorts.is_empty()
+				&& self.frames.is_empty()
+				&& self.calls.is_empty()
+				&& self.program.is_none()
+				&& self.write.is_none()
+				&& self.frame.is_none()
+		);
 	}
 
 	/// The descriptor of method `index`, `spec`'s, resolved from `registry` the
@@ -1347,9 +1465,11 @@ impl State {
 			knn_contexts: self.knn_contexts.clone(),
 			knn_queries: self.knn_queries.clone(),
 			measures: self.measures.clone(),
+			builtins: self.builtins.clone(),
 			index_runs: self.index_runs.clone(),
 			match_contexts: self.match_contexts.clone(),
 			matches_evals: self.matches_evals.clone(),
+			doc_id_hint: self.doc_id_hint.clone(),
 			topk_cells: self.topk_cells.clone(),
 		})
 	}
@@ -1372,6 +1492,7 @@ impl State {
 				spec.probe.clone(),
 				spec.registered,
 				spec.executor_tables.clone(),
+				spec.subscriber_table.clone(),
 				spec.sql.clone(),
 			))
 		}))
@@ -1536,13 +1657,16 @@ impl State {
 		}) {
 			return std::sync::Arc::clone(shared);
 		}
-		let ctx = std::sync::Arc::new(crate::exec::function::MatchContext::of_path(
-			path.cloned(),
-			query.to_owned(),
-			extra.to_vec(),
-			table.clone(),
-			self.read_only,
-		));
+		let ctx = std::sync::Arc::new(
+			crate::exec::function::MatchContext::of_path(
+				path.cloned(),
+				query.to_owned(),
+				extra.to_vec(),
+				table.clone(),
+				self.read_only,
+			)
+			.scoring(self.scores),
+		);
 		self.match_contexts.push(std::sync::Arc::clone(&ctx));
 		ctx
 	}
@@ -1636,6 +1760,10 @@ impl State {
 			knn_searches: Vec::new(),
 			knn_vector: Vec::new(),
 			measures: Vec::new(),
+			builtins: Vec::new(),
+			settled_params: Vec::new(),
+			param_scope: None,
+			params_scoped: false,
 			sort_spill: Vec::new(),
 			sort_runs: Vec::new(),
 			sort_accounts: Vec::new(),
@@ -1653,6 +1781,8 @@ impl State {
 			tries: Vec::new(),
 			nested_mark: 0,
 			output: Vec::new(),
+			output_is_rows: false,
+			row_survived: false,
 			pending: None,
 			decoded: 0,
 			permissions_bypassed: false,
@@ -1706,8 +1836,10 @@ impl State {
 			index_runs: Vec::new(),
 			match_contexts: Vec::new(),
 			read_only: false,
+			scores: true,
 			knn_contexts: Vec::new(),
 			matches_evals: Vec::new(),
+			doc_id_hint: None,
 			backfill: None,
 			backfill_order: None,
 			backfill_format: None,
@@ -1720,6 +1852,7 @@ impl State {
 			row_frame: None,
 			places: None,
 			rejected: 0,
+			inline_leaf: false,
 		}
 	}
 
@@ -2147,6 +2280,7 @@ impl State {
 		program: &Program,
 		key: &[u8],
 		value: &[u8],
+		layouts: Option<&crate::catalog::TableLayouts>,
 	) -> anyhow::Result<()> {
 		match self.pending.take() {
 			// A sort that keeps every row appends its records to its slab.
@@ -2195,12 +2329,13 @@ impl State {
 			Some(Pending::Emit) if self.row_frame.is_some() => {
 				self.drain_output_into_frame()?;
 				if let Some(frame) = &mut self.row_frame {
-					frame.push_stored(key, value, None)?;
+					frame.push_stored(key, value, layouts)?;
 				}
 			}
 			pending => {
 				self.pending = pending;
-				let row = super::row::StoredRow::new(key, value).record()?;
+				let row =
+					crate::exec::operators::scan::pipeline::decode_record_value(key, value, None)?;
 				self.settle(program, row);
 			}
 		}
@@ -2441,6 +2576,41 @@ fn measure_row(
 	Ok(Some(Scalar::Value(Held::Owned(value))))
 }
 
+/// The builtin the run settled to call at call site `call` in the body ([`State::builtins`]), the
+/// session allowed to call it.
+#[inline]
+fn settled_call(
+	state: &State,
+	call: u32,
+) -> Option<&'static dyn crate::exec::function::ScalarFunction> {
+	state.builtins.get(call as usize).copied().flatten()
+}
+
+/// Builtin `function`, settled for the run ([`State::builtins`]), applied to `args` read against
+/// `row`: charged as the host charges a call of it, the weights of its arguments and of its
+/// result, and raising its own error. Kept out of [`run_row`], whose frame every row's body runs
+/// in.
+#[inline(never)]
+fn call_row(
+	function: &'static dyn crate::exec::function::ScalarFunction,
+	program: &Program,
+	row: &dyn RowReader,
+	regs: &[Scalar<'_>],
+	args: &[Operand],
+) -> anyhow::Result<Scalar<'static>> {
+	let args = args
+		.iter()
+		.map(|arg| read_operand(regs, row, program, *arg))
+		.collect::<anyhow::Result<Vec<_>>>()?;
+	let weighed = args.iter().map(super::fuel::weight).fold(0, u32::saturating_add);
+	if weighed > 0 {
+		super::fuel::charge(weighed);
+	}
+	let value = function.invoke(args)?;
+	super::fuel::charge(super::fuel::weight(&value));
+	Ok(Scalar::Value(Held::Owned(value)))
+}
+
 /// Charge the two vectors of `a` and `b` numbers a measure or a ranking computed in the body
 /// over, as a walk over their bytes is charged ([`surrealdb_runtime::fuel::byte_units`]), a
 /// number the eight bytes of a float: the measure reads them where they lie, in one pass, with no
@@ -2554,6 +2724,16 @@ pub(super) fn run_row<'r>(
 			pc = target;
 		}};
 	}
+	// The instruction served by a function of its own moves the row on as it answers.
+	macro_rules! flow {
+		($flow:expr) => {
+			match $flow? {
+				Flow::Next => pc += 1,
+				Flow::Goto(target) => jump!(target),
+				Flow::Step(step) => return Ok(step),
+			}
+		};
+	}
 	// The value `operand` names, borrowed where it is held whole — an array,
 	// a set, an object and so on — with `field` holding a field's scalar;
 	// `None` for a scalar held unboxed.
@@ -2587,20 +2767,6 @@ pub(super) fn run_row<'r>(
 			}
 		};
 	}
-	// The scalar `operand` names, read in place as `scalar_at!` reads it,
-	// with `temp` holding a constant's or a field's scalar, so that
-	// [`held_base`] can then hand the base on without copying it.
-	macro_rules! base_at {
-		($operand:expr, $temp:ident) => {
-			match $operand {
-				Operand::Reg(reg) => &regs[reg as usize],
-				Operand::Const(index) => {
-					&*$temp.insert(Scalar::of(&program.consts[index as usize]))
-				}
-				Operand::Field(name) => &*$temp.insert(row.field(&program.fields[name as usize])?),
-			}
-		};
-	}
 	loop {
 		// A body that reaches past its last instruction, on entry, on resume after a
 		// host step, or after a jump, means the program was lowered wrong. It raises an error.
@@ -2631,38 +2797,9 @@ pub(super) fn run_row<'r>(
 				pc += 1;
 			}
 			Instr::BeginComputing {
-				id,
-				doc,
-				names,
+				..
 			} => {
-				let names = &program.computed_names[*names as usize];
-				state.computing =
-					if let Scalar::Value(id) = row.field(&program.fields[*id as usize])? {
-						if let Value::RecordId(rid) = id.as_ref() {
-							let stored = match doc {
-								Some(ROW) => Some(row.record()?),
-								Some(doc) => Some(regs[*doc as usize].to_value()),
-								None if row.has_any_field(names)? => Some(row.record()?),
-								None => None,
-							};
-							let stored = stored.map(|mut view| {
-								if let Value::Object(obj) = &mut view {
-									for name in names {
-										obj.remove(name.as_str());
-									}
-								}
-								view
-							});
-							Some(std::sync::Arc::new(crate::exec::eval_context::ComputingRecord {
-								rid: rid.clone(),
-								stored,
-							}))
-						} else {
-							None
-						}
-					} else {
-						None
-					};
+				begin_computing(program, row, regs, state, instr)?;
 				pc += 1;
 			}
 			Instr::LandRow {
@@ -2846,8 +2983,19 @@ pub(super) fn run_row<'r>(
 				right,
 				dst,
 			} => {
-				let answer = op.apply(read_value(regs, *left)?, read_value(regs, *right)?)?;
-				super::fuel::charge(super::fuel::weight(&answer));
+				let (left_temp, right_temp);
+				let l = scalar_at!(*left, left_temp);
+				let r = scalar_at!(*right, right_temp);
+				if let Some(answer) = op.apply_scalar(l, r) {
+					regs[*dst as usize] = answer?;
+					pc += 1;
+					continue;
+				}
+				let answer = op.apply(l.to_value(), r.to_value())?;
+				let weight = super::fuel::weight(&answer);
+				if weight > 0 {
+					super::fuel::charge(weight);
+				}
 				regs[*dst as usize] = Scalar::Value(Held::Owned(answer));
 				pc += 1;
 			}
@@ -2896,6 +3044,15 @@ pub(super) fn run_row<'r>(
 				dst,
 				frame,
 			} => {
+				if state.params_scoped
+					&& frame.is_none()
+					&& state.parent.is_none()
+					&& let Some(Some(value)) = state.settled_params.get(*param as usize)
+				{
+					regs[*dst as usize] = Scalar::Value(Held::Shared(std::sync::Arc::clone(value)));
+					pc += 1;
+					continue;
+				}
 				return Ok(Step::Param {
 					param: *param,
 					dst: *dst,
@@ -3020,174 +3177,19 @@ pub(super) fn run_row<'r>(
 				}
 			}
 			Instr::Each {
-				src,
-				dst,
 				..
 			} => {
-				// `.*` answers an object unchanged, and an array or a set
-				// unchanged once a walk finds no record id in it, taken a
-				// stretch at a time, a unit an element, yielding mid-walk once
-				// the fuel is spent. The answer is the base as the base is
-				// held, never a copy: a register's own collection is moved into
-				// a shared allocation it keeps holding, so the register still
-				// reads the same value and the answer shares it. A collection
-				// holding a record id is read element by element, by the host.
-				let mut temp = None;
-				let base = base_at!(*src, temp);
-				let walked = match base {
-					Scalar::Value(held) => match &**held {
-						Value::Object(_) => Some(Scan::Clear),
-						Value::Array(array) => {
-							Some(scanned(state, pipeline, pc, &array.0, |item| {
-								matches!(item, Value::RecordId(_))
-							}))
-						}
-						Value::Set(set) => {
-							Some(scanned(state, pipeline, pc, set.0.iter().as_slice(), |item| {
-								matches!(item, Value::RecordId(_))
-							}))
-						}
-						Value::RecordId(_) => Some(Scan::Refused),
-						Value::None
-						| Value::Null
-						| Value::Bool(_)
-						| Value::Number(_)
-						| Value::String(_)
-						| Value::Duration(_)
-						| Value::Datetime(_)
-						| Value::Date(_)
-						| Value::Time(_)
-						| Value::Timestamp(_)
-						| Value::Interval(_)
-						| Value::Uuid(_)
-						| Value::Geometry(_)
-						| Value::Bytes(_)
-						| Value::Table(_)
-						| Value::File(_)
-						| Value::Regex(_)
-						| Value::Range(_)
-						| Value::Closure(_) => None,
-					},
-					Scalar::None
-					| Scalar::Null
-					| Scalar::Bool(_)
-					| Scalar::Number(_)
-					| Scalar::Str(_)
-					| Scalar::Duration(_)
-					| Scalar::Datetime(_)
-					| Scalar::Uuid(_)
-					| Scalar::Bytes(_) => None,
-				};
-				match walked {
-					Some(Scan::Clear) => {
-						regs[*dst as usize] = held_base(regs, temp, *src);
-						pc += 1;
-					}
-					Some(Scan::Spent) => {
-						return Ok(Step::Yield {
-							resume: pc,
-						});
-					}
-					Some(Scan::Refused) => {
-						return Ok(Step::Each {
-							at: pc,
-						});
-					}
-					None => {
-						regs[*dst as usize] = Scalar::None;
-						pc += 1;
-					}
-				}
+				flow!(each(program, pipeline, row, regs, state, pc, instr));
 			}
 			Instr::FilterBegin {
-				src,
-				items,
-				dst,
-				none,
+				..
 			} => {
-				// An array's elements are walked in place a stretch at a time,
-				// a unit an element, yielding mid-walk once the fuel is spent,
-				// and the loop takes the array as `src` holds it
-				// ([`held_base`]); a set's elements are copied the same way
-				// into the array the loop reads. The loop spends a unit an
-				// element again.
-				let mut temp = None;
-				let begun = match base_at!(*src, temp).as_whole() {
-					Some(Value::Array(array)) => {
-						Begun::Array(walked(state, pipeline, pc, &array.0))
-					}
-					Some(Value::Set(set)) => {
-						Begun::Set(copied(state, pipeline, pc, set.0.iter().as_slice()))
-					}
-					_ => Begun::Other,
-				};
-				match begun {
-					Begun::Array(true) => {
-						let held = held_base(regs, temp, *src);
-						regs[*dst as usize] =
-							Scalar::Value(Held::Owned(Value::Array(crate::val::Array::new())));
-						regs[*items as usize] = held;
-						pc += 1;
-					}
-					Begun::Set(Copied::Done(elements)) => {
-						regs[*dst as usize] =
-							Scalar::Value(Held::Owned(Value::Set(crate::val::Set::new())));
-						regs[*items as usize] =
-							Scalar::Value(Held::Owned(Value::Array(elements.into())));
-						pc += 1;
-					}
-					Begun::Array(false) | Begun::Set(Copied::Spent) => {
-						return Ok(Step::Yield {
-							resume: pc,
-						});
-					}
-					Begun::Other => {
-						regs[*dst as usize] = Scalar::None;
-						jump!(*none as usize);
-					}
-				}
+				flow!(filter_begin(program, pipeline, row, regs, state, pc, instr));
 			}
 			Instr::MapBegin {
-				src,
-				items,
-				dst,
-				other,
-				sets,
+				..
 			} => {
-				// As `FilterBegin`: an array is walked in place and held as
-				// `src` holds it, and a set's elements are copied.
-				let mut temp = None;
-				let begun = match base_at!(*src, temp).as_whole() {
-					Some(Value::Array(array)) => {
-						Begun::Array(walked(state, pipeline, pc, &array.0))
-					}
-					Some(Value::Set(set)) if *sets => {
-						Begun::Set(copied(state, pipeline, pc, set.0.iter().as_slice()))
-					}
-					_ => Begun::Other,
-				};
-				match begun {
-					Begun::Array(true) => {
-						let held = held_base(regs, temp, *src);
-						regs[*dst as usize] =
-							Scalar::Value(Held::Owned(Value::Array(crate::val::Array::new())));
-						regs[*items as usize] = held;
-						pc += 1;
-					}
-					Begun::Set(Copied::Done(elements)) => {
-						regs[*dst as usize] =
-							Scalar::Value(Held::Owned(Value::Set(crate::val::Set::new())));
-						regs[*items as usize] =
-							Scalar::Value(Held::Owned(Value::Array(elements.into())));
-						pc += 1;
-					}
-					Begun::Array(false) | Begun::Set(Copied::Spent) => {
-						return Ok(Step::Yield {
-							resume: pc,
-						});
-					}
-					Begun::Other => jump!(*other as usize),
-				}
+				flow!(map_begin(program, pipeline, row, regs, state, pc, instr));
 			}
 			Instr::CollectPush {
 				collection,
@@ -3234,6 +3236,10 @@ pub(super) fn run_row<'r>(
 				call,
 				frame,
 			} => {
+				if frame.is_none() && settled_call(state, *call).is_some() {
+					pc += 1;
+					continue;
+				}
 				return Ok(Step::CallAllowed {
 					call: *call,
 					frame: *frame,
@@ -3243,9 +3249,18 @@ pub(super) fn run_row<'r>(
 			Instr::Call {
 				call,
 				args,
+				dst,
 				frame,
-				..
+				elem,
 			} => {
+				if frame.is_none()
+					&& elem.is_none()
+					&& let Some(function) = settled_call(state, *call)
+				{
+					regs[*dst as usize] = call_row(function, program, row, regs, args)?;
+					pc += 1;
+					continue;
+				}
 				for &at in &program.calls[*call as usize].closure_args {
 					if let Some(&arg) = args.get(at as usize)
 						&& unlinked(program, row, regs, state, *frame, arg)?
@@ -3368,67 +3383,9 @@ pub(super) fn run_row<'r>(
 				});
 			}
 			Instr::KnnRank {
-				src,
-				path,
-				root,
-				rank,
-				dst,
-				none,
+				..
 			} => {
-				let query: &[crate::val::Number] = match &rank.vector {
-					super::program::KnnVector::Literal(vector) => vector,
-					super::program::KnnVector::Query(sort) => {
-						match state
-							.knn_queries
-							.get(*sort as usize)
-							.and_then(|cell| cell.get())
-							.and_then(KnnQueryOutcome::vector)
-						{
-							Some(query) => query.as_ref(),
-							None => {
-								return Ok(Step::KnnQuery {
-									at: pc,
-								});
-							}
-						}
-					}
-				};
-				// A row ranks only with a vector of the query's dimension: the
-				// read refuses a longer one, and a shorter one is refused here,
-				// before a distance could only fail on it. The row's vector is
-				// read through its reader from the field the path starts at,
-				// so a stored record is read where it lies.
-				let temp;
-				let record = &mut state.knn_vector;
-				let read = match (src, root) {
-					(Operand::Reg(ROW), Some((field, rest))) => row.knn_vector(
-						&program.paths[*path as usize],
-						&program.fields[*field as usize],
-						&program.paths[*rest as usize],
-						record,
-						query.len(),
-					)?,
-					_ => crate::exec::operators::extract_vector(
-						&scalar_at!(*src, temp).as_value(),
-						&program.paths[*path as usize],
-						record,
-						query.len(),
-					),
-				};
-				let ranked = (read && record.len() == query.len())
-					.then(|| {
-						charge_vectors(record.len(), query.len());
-						crate::idx::kernels::vector::distance_compute(&rank.distance, record, query)
-							.ok()
-					})
-					.flatten();
-				match ranked {
-					Some(distance) => {
-						regs[*dst as usize] = Scalar::Value(Held::Owned(Value::Number(distance)));
-						pc += 1;
-					}
-					None => jump!(*none as usize),
-				}
+				flow!(knn_rank(program, row, regs, state, pc, instr));
 			}
 			Instr::Measure {
 				measure,
@@ -3457,20 +3414,9 @@ pub(super) fn run_row<'r>(
 				pc += 1;
 			}
 			Instr::Mock {
-				mock,
-				limit,
-				dst,
+				..
 			} => {
-				let ids = mock.as_ref().clone().into_iter();
-				if ids
-					.size_hint()
-					.1
-					.is_none_or(|count| count.saturating_mul(std::mem::size_of::<Value>()) > *limit)
-				{
-					anyhow::bail!("Mock range exceeds allocation limit");
-				}
-				let ids: Vec<Value> = ids.map(Value::RecordId).collect();
-				regs[*dst as usize] = Scalar::Value(Held::Owned(Value::Array(ids.into())));
+				mock(regs, instr)?;
 				pc += 1;
 			}
 			Instr::MakeClosure {
@@ -3495,139 +3441,37 @@ pub(super) fn run_row<'r>(
 				});
 			}
 			Instr::ClosureField {
-				name,
-				recv,
-				dst,
+				..
 			} => {
-				// The receiver is read in place; only the closure is copied.
-				let temp;
-				let recv = scalar_at!(*recv, temp).as_value();
-				let closure = if let Value::Object(obj) = &*recv {
-					if let Some(closure @ Value::Closure(_)) = obj.get(name.as_str()) {
-						Some(closure.clone())
-					} else {
-						None
-					}
-				} else {
-					None
-				};
-				let Some(closure) = closure else {
-					return Err(crate::exec::Error::InvalidFunction {
-						name: name.to_string(),
-						message: format!("no such method found for the {} type", recv.kind_of()),
-					}
-					.into());
-				};
-				regs[*dst as usize] = Scalar::Value(Held::Owned(closure));
+				closure_field(program, row, regs, instr)?;
 				pc += 1;
 			}
 			Instr::RequireClosure {
-				src,
+				..
 			} => {
-				let temp;
-				let target = scalar_at!(*src, temp);
-				if !matches!(target, Scalar::Value(v) if matches!(v.as_ref(), Value::Closure(_))) {
-					return Err(crate::exec::Error::InvalidFunction {
-						name: "ANONYMOUS".to_string(),
-						message: format!("'{}' is not a function", target.as_value().kind_of()),
-					}
-					.into());
-				}
+				require_closure(program, row, regs, instr)?;
 				pc += 1;
 			}
 			Instr::ArrayArg {
-				src,
-				dst,
-				call,
-				position,
+				..
 			} => {
-				// An array is walked in place and held as `src` holds it, as
-				// `FilterBegin` holds one; anything else is converted whole.
-				let mut temp = None;
-				if let Some(Value::Array(array)) = base_at!(*src, temp).as_whole() {
-					if !walked(state, pipeline, pc, &array.0) {
-						return Ok(Step::Yield {
-							resume: pc,
-						});
-					}
-					regs[*dst as usize] = held_base(regs, temp, *src);
-					pc += 1;
-					continue;
-				}
-				let value = read_value(regs, *src)?;
-				let array = value.coerce_to::<crate::val::Array>().map_err(|e| {
-					crate::expr::Error::InvalidFunctionArguments {
-						name: program.calls[*call as usize].name.clone(),
-						message: format!("Argument {position} was the wrong type. {e}"),
-					}
-				})?;
-				regs[*dst as usize] = Scalar::Value(Held::Owned(Value::Array(array)));
-				pc += 1;
+				flow!(array_arg(program, pipeline, row, regs, state, pc, instr));
 			}
 			Instr::ElemNext {
-				array,
-				pos,
-				elem,
-				index,
-				done,
+				..
 			} => {
-				let at = if let Scalar::Number(crate::val::Number::Int(at)) = &regs[*pos as usize] {
-					*at as usize
-				} else {
-					0
-				};
-				// An element of an array the row or the program owns is
-				// borrowed; one of an array the loop owns or shares is copied.
-				let next = if let Scalar::Value(Held::Borrowed(Value::Array(items))) =
-					&regs[*array as usize]
-				{
-					let items: &'r crate::val::Array = items;
-					items.get(at).map(Held::Borrowed)
-				} else if let Some(Value::Array(items)) = regs[*array as usize].as_whole() {
-					items.get(at).cloned().map(Held::Owned)
-				} else {
-					None
-				};
-				match next {
-					Some(item) => {
-						regs[*elem as usize] = Scalar::Value(item);
-						regs[*index as usize] = Scalar::Number(crate::val::Number::Int(at as i64));
-						regs[*pos as usize] =
-							Scalar::Number(crate::val::Number::Int(at as i64 + 1));
-						pc += 1;
-					}
-					None => jump!(*done as usize),
-				}
+				flow!(elem_next(regs, instr));
 			}
 			Instr::ClosureBind {
-				closure,
-				args,
-				params,
+				..
 			} => {
-				let spec = &program.closures[*closure as usize];
-				let args = args
-					.iter()
-					.map(|arg| read_value(regs, *arg))
-					.collect::<anyhow::Result<Vec<_>>>()?;
-				let bound = crate::exec::vm::calls::bind_closure_args(&spec.args, args)?;
-				for (i, value) in bound.into_iter().enumerate() {
-					regs[*params as usize + i] = Scalar::Value(Held::Owned(value));
-				}
+				closure_bind(program, row, regs, instr)?;
 				pc += 1;
 			}
 			Instr::ClosureReturn {
-				closure,
-				src,
-				dst,
+				..
 			} => {
-				let spec = &program.closures[*closure as usize];
-				let value = read_value(regs, *src)?;
-				let value = crate::exec::vm::calls::helpers::validate_return(
-					"ANONYMOUS",
-					spec.returns.as_ref(),
-					value,
-				)?;
-				regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+				closure_return(program, row, regs, instr)?;
 				pc += 1;
 			}
 			Instr::Dive {
@@ -3663,30 +3507,9 @@ pub(super) fn run_row<'r>(
 				pc += 1;
 			}
 			Instr::MethodResolve {
-				method,
-				recv,
-				closure,
+				..
 			} => {
-				let spec = &program.methods[*method as usize];
-				// The receiver is read in place: a held value is borrowed, and
-				// any other scalar is cheap to make a value of.
-				let temp;
-				let scalar = scalar_at!(*recv, temp);
-				let value = scalar.as_value();
-				let value = value.as_ref();
-				if spec.resolves(value) {
-					pc += 1;
-				} else if let Some(closure) = closure
-					&& let Value::Object(object) = value
-					&& let Some(Value::Closure(_)) = object.get(spec.name.as_str())
-				{
-					jump!(*closure as usize);
-				} else {
-					return Err(anyhow::Error::new(crate::exec::Error::InvalidFunction {
-						name: spec.name.clone(),
-						message: format!("no such method found for the {} type", value.kind_of()),
-					}));
-				}
+				flow!(method_resolve(program, row, regs, instr));
 			}
 			Instr::Method {
 				method,
@@ -3708,27 +3531,9 @@ pub(super) fn run_row<'r>(
 				});
 			}
 			Instr::MethodClosure {
-				method,
-				recv,
-				frame,
 				..
 			} => {
-				let name = program.methods[*method as usize].name.as_str();
-				let digest = closure_digest(program, row, regs, *recv, |value| {
-					if let Value::Object(object) = value {
-						object.get(name).and_then(super::closure::digest_of)
-					} else {
-						None
-					}
-				})?;
-				if digest.is_some_and(|digest| !state.has_linked(*frame, digest)) {
-					return Ok(Step::NeedUnit {
-						at: pc,
-					});
-				}
-				return Ok(Step::Method {
-					at: pc,
-				});
+				return method_closure(program, row, regs, state, pc, instr);
 			}
 			Instr::JumpIfNullish {
 				cond,
@@ -4015,6 +3820,7 @@ pub(super) fn run_row<'r>(
 			Instr::BuildObjectEmit {
 				fields,
 			} => {
+				state.row_survived = true;
 				// A statement whose rows leave encoded writes an object of
 				// top-level fields straight into its frame, from the values
 				// where they lie.
@@ -4062,16 +3868,19 @@ pub(super) fn run_row<'r>(
 			Instr::EmitEnd {
 				src,
 			} => {
+				state.row_survived = true;
 				match src {
 					Operand::Reg(ROW) => {
+						state.output_is_rows = false;
 						state.pending = Some(Pending::Emit);
 					}
 					Operand::Reg(reg) => {
-						let value =
-							std::mem::replace(&mut regs[*reg as usize], Scalar::None).into_value();
-						state.output.push(value);
+						let taken = std::mem::replace(&mut regs[*reg as usize], Scalar::None);
+						state.output_is_rows = taken.is_rows();
+						state.output.push(taken.into_value());
 					}
 					Operand::Const(_) | Operand::Field(_) => {
+						state.output_is_rows = false;
 						let value = read_value(regs, *src)?;
 						state.output.push(value);
 					}
@@ -4081,12 +3890,14 @@ pub(super) fn run_row<'r>(
 			Instr::Emit {
 				src,
 			} => {
+				state.row_survived = true;
 				if *src == ROW {
+					state.output_is_rows = false;
 					state.pending = Some(Pending::Emit);
 				} else {
-					let value =
-						std::mem::replace(&mut regs[*src as usize], Scalar::None).into_value();
-					state.output.push(value);
+					let taken = std::mem::replace(&mut regs[*src as usize], Scalar::None);
+					state.output_is_rows = taken.is_rows();
+					state.output.push(taken.into_value());
 				}
 				pc += 1;
 			}
@@ -4094,6 +3905,7 @@ pub(super) fn run_row<'r>(
 				split,
 				src,
 			} => {
+				state.row_survived = true;
 				let value = (*src != ROW).then(|| {
 					std::mem::replace(&mut regs[*src as usize], Scalar::None).into_value()
 				});
@@ -4133,6 +3945,7 @@ pub(super) fn run_row<'r>(
 				keys,
 				count,
 			} => {
+				state.row_survived = true;
 				let keys = (*keys..*keys + *count)
 					.map(|r| std::mem::replace(&mut regs[r as usize], Scalar::None).into_value())
 					.collect();
@@ -4165,6 +3978,7 @@ pub(super) fn run_row<'r>(
 			Instr::JoinPair {
 				join,
 			} => {
+				state.row_survived = true;
 				state.pending = Some(Pending::JoinPair {
 					join: *join,
 				});
@@ -4202,6 +4016,7 @@ pub(super) fn run_row<'r>(
 				let reaches = reaches
 					&& (!shares || state.under_shared_floor(program, *sort, &regs[*keys as usize]));
 				if reaches {
+					state.row_survived = true;
 					// A key vector a bounded sort pruned, with room for the arrival
 					// a merging sort stamps after the keys.
 					let mut gathered = state.spare_sort_keys.pop().unwrap_or_default();
@@ -4308,7 +4123,17 @@ pub(super) fn run_row<'r>(
 				agg,
 				value,
 			} => {
-				let value = read_value(regs, *value)?;
+				let temp;
+				let scalar = scalar_at!(*value, temp);
+				if let Some(number) = scalar.as_number() {
+					let number = number.clone();
+					if let Some(groups) = state.groups[*aggregate as usize].as_mut() {
+						groups.update_number(*field as usize, *agg as usize, number)?;
+					}
+					pc += 1;
+					continue;
+				}
+				let value = scalar.to_value();
 				if let Some(groups) = state.groups[*aggregate as usize].as_mut() {
 					// A morsel that leaves the fold of this accumulator to the merge keeps the
 					// value.
@@ -4338,71 +4163,9 @@ pub(super) fn run_row<'r>(
 				jump!(*target as usize);
 			}
 			Instr::Next {
-				list,
-				at,
-				dst,
-				done,
+				..
 			} => {
-				let index = match &regs[*at as usize] {
-					Scalar::Number(crate::val::Number::Int(i)) => *i as usize,
-					other @ (Scalar::None
-					| Scalar::Null
-					| Scalar::Bool(_)
-					| Scalar::Number(_)
-					| Scalar::Str(_)
-					| Scalar::Duration(_)
-					| Scalar::Datetime(_)
-					| Scalar::Uuid(_)
-					| Scalar::Bytes(_)
-					| Scalar::Value(_)) => bail!("a list position that is not an integer: {other:?}"),
-				};
-				let element = match &regs[*list as usize] {
-					Scalar::Value(value) => match value.as_ref() {
-						Value::Array(array) => array.get(index).cloned(),
-						other @ (Value::None
-						| Value::Null
-						| Value::Bool(_)
-						| Value::Number(_)
-						| Value::String(_)
-						| Value::Duration(_)
-						| Value::Datetime(_)
-						| Value::Date(_)
-						| Value::Time(_)
-						| Value::Timestamp(_)
-						| Value::Interval(_)
-						| Value::Uuid(_)
-						| Value::Set(_)
-						| Value::Object(_)
-						| Value::Geometry(_)
-						| Value::Bytes(_)
-						| Value::Table(_)
-						| Value::RecordId(_)
-						| Value::File(_)
-						| Value::Regex(_)
-						| Value::Range(_)
-						| Value::Closure(_)) => {
-							bail!("stepping through {other:?}, which is not an array")
-						}
-					},
-					other @ (Scalar::None
-					| Scalar::Null
-					| Scalar::Bool(_)
-					| Scalar::Number(_)
-					| Scalar::Str(_)
-					| Scalar::Duration(_)
-					| Scalar::Datetime(_)
-					| Scalar::Uuid(_)
-					| Scalar::Bytes(_)) => bail!("stepping through {other:?}, which is not an array"),
-				};
-				match element {
-					Some(element) => {
-						regs[*dst as usize] = Scalar::Value(Held::Owned(element));
-						regs[*at as usize] =
-							Scalar::Number(crate::val::Number::Int(index as i64 + 1));
-						pc += 1;
-					}
-					None => jump!(*done as usize),
-				}
+				flow!(list_next(regs, instr));
 			}
 			Instr::Store(_) => {
 				return Ok(Step::Store {
@@ -4436,6 +4199,731 @@ pub(super) fn run_row<'r>(
 			Instr::StopPipeline => return Ok(Step::Stop),
 		}
 	}
+}
+
+/// How an instruction served by a function of its own left the row: the interpreter falls
+/// through, jumps, or hands the host a step.
+enum Flow {
+	/// Continue at the next instruction.
+	Next,
+	/// Jump to the instruction, spending a unit of fuel when the jump goes back.
+	Goto(usize),
+	/// Hand the host the step.
+	Step(Step),
+}
+
+/// The scalar `operand` names, read in place: a register is borrowed rather than cloned, and
+/// a constant's or a field's scalar is held in `temp`.
+fn base_in<'a, 'r>(
+	regs: &'a [Scalar<'r>],
+	row: &'r dyn RowReader,
+	program: &'r Program,
+	operand: Operand,
+	temp: &'a mut Option<Scalar<'r>>,
+) -> anyhow::Result<&'a Scalar<'r>> {
+	Ok(match operand {
+		Operand::Reg(reg) => &regs[reg as usize],
+		Operand::Const(index) => &*temp.insert(Scalar::of(&program.consts[index as usize])),
+		Operand::Field(name) => &*temp.insert(row.field(&program.fields[name as usize])?),
+	})
+}
+
+/// Serves [`Instr::BeginComputing`]: records the row's identity and the stored document that
+/// the computed fields of the row evaluate against.
+#[inline(never)]
+fn begin_computing<'r>(
+	program: &'r Program,
+	row: &'r dyn RowReader,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	instr: &'r Instr,
+) -> anyhow::Result<()> {
+	let Instr::BeginComputing {
+		id,
+		doc,
+		names,
+	} = instr
+	else {
+		unreachable!("`begin_computing` serves an `Instr::BeginComputing`")
+	};
+	let names = &program.computed_names[*names as usize];
+	state.computing = if let Scalar::Value(id) = row.field(&program.fields[*id as usize])? {
+		if let Value::RecordId(rid) = id.as_ref() {
+			let stored = match doc {
+				Some(ROW) => Some(row.record()?),
+				Some(doc) => Some(regs[*doc as usize].to_value()),
+				None if row.has_any_field(names)? => Some(row.record()?),
+				None => None,
+			};
+			let stored = stored.map(|mut view| {
+				if let Value::Object(obj) = &mut view {
+					for name in names {
+						obj.remove(name.as_str());
+					}
+				}
+				view
+			});
+			Some(std::sync::Arc::new(crate::exec::eval_context::ComputingRecord {
+				rid: rid.clone(),
+				stored,
+			}))
+		} else {
+			None
+		}
+	} else {
+		None
+	};
+	Ok(())
+}
+
+/// Serves [`Instr::KnnRank`]: the distance of the row's vector from the query's, or a jump
+/// where the row ranks nowhere; hands the host the step that evaluates a query vector the
+/// run has not yet.
+#[inline(never)]
+fn knn_rank<'r>(
+	program: &'r Program,
+	row: &'r dyn RowReader,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	pc: usize,
+	instr: &'r Instr,
+) -> anyhow::Result<Flow> {
+	let Instr::KnnRank {
+		src,
+		path,
+		root,
+		rank,
+		dst,
+		none,
+	} = instr
+	else {
+		unreachable!("`knn_rank` serves an `Instr::KnnRank`")
+	};
+	let query: &[crate::val::Number] = match &rank.vector {
+		super::program::KnnVector::Literal(vector) => vector,
+		super::program::KnnVector::Query(sort) => {
+			match state
+				.knn_queries
+				.get(*sort as usize)
+				.and_then(|cell| cell.get())
+				.and_then(KnnQueryOutcome::vector)
+			{
+				Some(query) => query.as_ref(),
+				None => {
+					return Ok(Flow::Step(Step::KnnQuery {
+						at: pc,
+					}));
+				}
+			}
+		}
+	};
+	// A row ranks only with a vector of the query's dimension: the
+	// read refuses a longer one, and a shorter one is refused here,
+	// before a distance could only fail on it. The row's vector is
+	// read through its reader from the field the path starts at,
+	// so a stored record is read where it lies.
+	let mut temp = None;
+	let record = &mut state.knn_vector;
+	let read = match (src, root) {
+		(Operand::Reg(ROW), Some((field, rest))) => row.knn_vector(
+			&program.paths[*path as usize],
+			&program.fields[*field as usize],
+			&program.paths[*rest as usize],
+			record,
+			query.len(),
+		)?,
+		_ => crate::exec::operators::extract_vector(
+			&base_in(regs, row, program, *src, &mut temp)?.as_value(),
+			&program.paths[*path as usize],
+			record,
+			query.len(),
+		),
+	};
+	let ranked = (read && record.len() == query.len())
+		.then(|| {
+			charge_vectors(record.len(), query.len());
+			crate::idx::kernels::vector::distance_compute(&rank.distance, record, query).ok()
+		})
+		.flatten();
+	Ok(match ranked {
+		Some(distance) => {
+			regs[*dst as usize] = Scalar::Value(Held::Owned(Value::Number(distance)));
+			Flow::Next
+		}
+		None => Flow::Goto(*none as usize),
+	})
+}
+
+/// Serves [`Instr::Each`]: `.*` of the base, which answers an object unchanged, and an array
+/// or a set unchanged once a walk finds no record id in it, taken a stretch at a time, a unit
+/// an element, yielding mid-walk once the fuel is spent. The answer is the base as the base
+/// is held, never a copy: a register's own collection is moved into a shared allocation it
+/// keeps holding, so the register still reads the same value and the answer shares it. A
+/// collection holding a record id is read element by element, by the host.
+#[inline(never)]
+fn each<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	row: &'r dyn RowReader,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	pc: usize,
+	instr: &'r Instr,
+) -> anyhow::Result<Flow> {
+	let Instr::Each {
+		src,
+		dst,
+		..
+	} = instr
+	else {
+		unreachable!("`each` serves an `Instr::Each`")
+	};
+	let mut temp = None;
+	let base = base_in(regs, row, program, *src, &mut temp)?;
+	let walked = match base {
+		Scalar::Value(held) => match &**held {
+			Value::Object(_) => Some(Scan::Clear),
+			Value::Array(array) => Some(scanned(state, pipeline, pc, &array.0, |item| {
+				matches!(item, Value::RecordId(_))
+			})),
+			Value::Set(set) => {
+				Some(scanned(state, pipeline, pc, set.0.iter().as_slice(), |item| {
+					matches!(item, Value::RecordId(_))
+				}))
+			}
+			Value::RecordId(_) => Some(Scan::Refused),
+			Value::None
+			| Value::Null
+			| Value::Bool(_)
+			| Value::Number(_)
+			| Value::String(_)
+			| Value::Duration(_)
+			| Value::Datetime(_)
+			| Value::Date(_)
+			| Value::Time(_)
+			| Value::Timestamp(_)
+			| Value::Interval(_)
+			| Value::Uuid(_)
+			| Value::Geometry(_)
+			| Value::Bytes(_)
+			| Value::Table(_)
+			| Value::File(_)
+			| Value::Regex(_)
+			| Value::Range(_)
+			| Value::Closure(_) => None,
+		},
+		Scalar::None
+		| Scalar::Null
+		| Scalar::Bool(_)
+		| Scalar::Number(_)
+		| Scalar::Str(_)
+		| Scalar::Duration(_)
+		| Scalar::Datetime(_)
+		| Scalar::Uuid(_)
+		| Scalar::Bytes(_) => None,
+	};
+	Ok(match walked {
+		Some(Scan::Clear) => {
+			regs[*dst as usize] = held_base(regs, temp, *src);
+			Flow::Next
+		}
+		Some(Scan::Spent) => Flow::Step(Step::Yield {
+			resume: pc,
+		}),
+		Some(Scan::Refused) => Flow::Step(Step::Each {
+			at: pc,
+		}),
+		None => {
+			regs[*dst as usize] = Scalar::None;
+			Flow::Next
+		}
+	})
+}
+
+/// Serves [`Instr::FilterBegin`]: begins an array filter over the base. An array's elements
+/// are walked in place a stretch at a time, a unit an element, yielding mid-walk once the
+/// fuel is spent, and the loop takes the array as `src` holds it ([`held_base`]); a set's
+/// elements are copied the same way into the array the loop reads. The loop spends a unit an
+/// element again.
+#[inline(never)]
+fn filter_begin<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	row: &'r dyn RowReader,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	pc: usize,
+	instr: &'r Instr,
+) -> anyhow::Result<Flow> {
+	let Instr::FilterBegin {
+		src,
+		items,
+		dst,
+		none,
+	} = instr
+	else {
+		unreachable!("`filter_begin` serves an `Instr::FilterBegin`")
+	};
+	let mut temp = None;
+	let begun = match base_in(regs, row, program, *src, &mut temp)?.as_whole() {
+		Some(Value::Array(array)) => Begun::Array(walked(state, pipeline, pc, &array.0)),
+		Some(Value::Set(set)) => Begun::Set(copied(state, pipeline, pc, set.0.iter().as_slice())),
+		_ => Begun::Other,
+	};
+	Ok(match begun {
+		Begun::Array(true) => {
+			let held = held_base(regs, temp, *src);
+			regs[*dst as usize] =
+				Scalar::Value(Held::Owned(Value::Array(crate::val::Array::new())));
+			regs[*items as usize] = held;
+			Flow::Next
+		}
+		Begun::Set(Copied::Done(elements)) => {
+			regs[*dst as usize] = Scalar::Value(Held::Owned(Value::Set(crate::val::Set::new())));
+			regs[*items as usize] = Scalar::Value(Held::Owned(Value::Array(elements.into())));
+			Flow::Next
+		}
+		Begun::Array(false) | Begun::Set(Copied::Spent) => Flow::Step(Step::Yield {
+			resume: pc,
+		}),
+		Begun::Other => {
+			regs[*dst as usize] = Scalar::None;
+			Flow::Goto(*none as usize)
+		}
+	})
+}
+
+/// Serves [`Instr::MapBegin`]: begins an array map over the base, as [`filter_begin`] begins a
+/// filter: an array is walked in place and held as `src` holds it, and a set's elements are
+/// copied.
+#[inline(never)]
+fn map_begin<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	row: &'r dyn RowReader,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	pc: usize,
+	instr: &'r Instr,
+) -> anyhow::Result<Flow> {
+	let Instr::MapBegin {
+		src,
+		items,
+		dst,
+		other,
+		sets,
+	} = instr
+	else {
+		unreachable!("`map_begin` serves an `Instr::MapBegin`")
+	};
+	let mut temp = None;
+	let begun = match base_in(regs, row, program, *src, &mut temp)?.as_whole() {
+		Some(Value::Array(array)) => Begun::Array(walked(state, pipeline, pc, &array.0)),
+		Some(Value::Set(set)) if *sets => {
+			Begun::Set(copied(state, pipeline, pc, set.0.iter().as_slice()))
+		}
+		_ => Begun::Other,
+	};
+	Ok(match begun {
+		Begun::Array(true) => {
+			let held = held_base(regs, temp, *src);
+			regs[*dst as usize] =
+				Scalar::Value(Held::Owned(Value::Array(crate::val::Array::new())));
+			regs[*items as usize] = held;
+			Flow::Next
+		}
+		Begun::Set(Copied::Done(elements)) => {
+			regs[*dst as usize] = Scalar::Value(Held::Owned(Value::Set(crate::val::Set::new())));
+			regs[*items as usize] = Scalar::Value(Held::Owned(Value::Array(elements.into())));
+			Flow::Next
+		}
+		Begun::Array(false) | Begun::Set(Copied::Spent) => Flow::Step(Step::Yield {
+			resume: pc,
+		}),
+		Begun::Other => Flow::Goto(*other as usize),
+	})
+}
+
+/// Serves [`Instr::ClosureField`]: the closure the receiver's field of that name holds, or the
+/// refusal of a receiver that holds none.
+#[inline(never)]
+fn closure_field<'r>(
+	program: &'r Program,
+	row: &'r dyn RowReader,
+	regs: &mut [Scalar<'r>],
+	instr: &'r Instr,
+) -> anyhow::Result<()> {
+	let Instr::ClosureField {
+		name,
+		recv,
+		dst,
+	} = instr
+	else {
+		unreachable!("`closure_field` serves an `Instr::ClosureField`")
+	};
+	// The receiver is read in place; only the closure is copied.
+	let mut temp = None;
+	let recv = base_in(regs, row, program, *recv, &mut temp)?.as_value();
+	let closure = if let Value::Object(obj) = &*recv {
+		if let Some(closure @ Value::Closure(_)) = obj.get(name.as_str()) {
+			Some(closure.clone())
+		} else {
+			None
+		}
+	} else {
+		None
+	};
+	let Some(closure) = closure else {
+		return Err(crate::exec::Error::InvalidFunction {
+			name: name.to_string(),
+			message: format!("no such method found for the {} type", recv.kind_of()),
+		}
+		.into());
+	};
+	regs[*dst as usize] = Scalar::Value(Held::Owned(closure));
+	Ok(())
+}
+
+/// Serves [`Instr::RequireClosure`]: the refusal of a target that is not a closure.
+#[inline(never)]
+fn require_closure<'r>(
+	program: &'r Program,
+	row: &'r dyn RowReader,
+	regs: &[Scalar<'r>],
+	instr: &'r Instr,
+) -> anyhow::Result<()> {
+	let Instr::RequireClosure {
+		src,
+	} = instr
+	else {
+		unreachable!("`require_closure` serves an `Instr::RequireClosure`")
+	};
+	let mut temp = None;
+	let target = base_in(regs, row, program, *src, &mut temp)?;
+	if !matches!(target, Scalar::Value(v) if matches!(v.as_ref(), Value::Closure(_))) {
+		return Err(crate::exec::Error::InvalidFunction {
+			name: "ANONYMOUS".to_string(),
+			message: format!("'{}' is not a function", target.as_value().kind_of()),
+		}
+		.into());
+	}
+	Ok(())
+}
+
+/// Serves [`Instr::ArrayArg`]: an array argument of a call. An array is walked in place and
+/// held as `src` holds it, as [`filter_begin`] holds one; anything else is converted whole.
+#[inline(never)]
+fn array_arg<'r>(
+	program: &'r Program,
+	pipeline: &'r Pipeline,
+	row: &'r dyn RowReader,
+	regs: &mut [Scalar<'r>],
+	state: &mut State,
+	pc: usize,
+	instr: &'r Instr,
+) -> anyhow::Result<Flow> {
+	let Instr::ArrayArg {
+		src,
+		dst,
+		call,
+		position,
+	} = instr
+	else {
+		unreachable!("`array_arg` serves an `Instr::ArrayArg`")
+	};
+	let mut temp = None;
+	if let Some(Value::Array(array)) = base_in(regs, row, program, *src, &mut temp)?.as_whole() {
+		if !walked(state, pipeline, pc, &array.0) {
+			return Ok(Flow::Step(Step::Yield {
+				resume: pc,
+			}));
+		}
+		regs[*dst as usize] = held_base(regs, temp, *src);
+		return Ok(Flow::Next);
+	}
+	let value = read_operand(regs, row, program, *src)?;
+	let array = value.coerce_to::<crate::val::Array>().map_err(|e| {
+		crate::expr::Error::InvalidFunctionArguments {
+			name: program.calls[*call as usize].name.clone(),
+			message: format!("Argument {position} was the wrong type. {e}"),
+		}
+	})?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(Value::Array(array)));
+	Ok(Flow::Next)
+}
+
+/// Serves [`Instr::ElemNext`]: the next element of the array a loop walks, with its index, or
+/// a jump to the loop's end. An element of an array the row or the program owns is borrowed;
+/// one of an array the loop owns or shares is copied.
+#[inline(never)]
+fn elem_next<'r>(regs: &mut [Scalar<'r>], instr: &'r Instr) -> anyhow::Result<Flow> {
+	let Instr::ElemNext {
+		array,
+		pos,
+		elem,
+		index,
+		done,
+	} = instr
+	else {
+		unreachable!("`elem_next` serves an `Instr::ElemNext`")
+	};
+	let at = if let Scalar::Number(crate::val::Number::Int(at)) = &regs[*pos as usize] {
+		*at as usize
+	} else {
+		0
+	};
+	let next = if let Scalar::Value(Held::Borrowed(Value::Array(items))) = &regs[*array as usize] {
+		let items: &'r crate::val::Array = items;
+		items.get(at).map(Held::Borrowed)
+	} else if let Some(Value::Array(items)) = regs[*array as usize].as_whole() {
+		items.get(at).cloned().map(Held::Owned)
+	} else {
+		None
+	};
+	Ok(match next {
+		Some(item) => {
+			regs[*elem as usize] = Scalar::Value(item);
+			regs[*index as usize] = Scalar::Number(crate::val::Number::Int(at as i64));
+			regs[*pos as usize] = Scalar::Number(crate::val::Number::Int(at as i64 + 1));
+			Flow::Next
+		}
+		None => Flow::Goto(*done as usize),
+	})
+}
+
+/// Serves [`Instr::ClosureBind`]: binds the call's arguments to the closure's parameters in the
+/// registers from `params`.
+#[inline(never)]
+fn closure_bind<'r>(
+	program: &'r Program,
+	row: &'r dyn RowReader,
+	regs: &mut [Scalar<'r>],
+	instr: &'r Instr,
+) -> anyhow::Result<()> {
+	let Instr::ClosureBind {
+		closure,
+		args,
+		params,
+	} = instr
+	else {
+		unreachable!("`closure_bind` serves an `Instr::ClosureBind`")
+	};
+	let spec = &program.closures[*closure as usize];
+	let args = args
+		.iter()
+		.map(|arg| read_operand(regs, row, program, *arg))
+		.collect::<anyhow::Result<Vec<_>>>()?;
+	let bound = crate::exec::vm::calls::bind_closure_args(&spec.args, args)?;
+	for (i, value) in bound.into_iter().enumerate() {
+		regs[*params as usize + i] = Scalar::Value(Held::Owned(value));
+	}
+	Ok(())
+}
+
+/// Serves [`Instr::ClosureReturn`]: the closure's returned value, judged against its declared
+/// return type.
+#[inline(never)]
+fn closure_return<'r>(
+	program: &'r Program,
+	row: &'r dyn RowReader,
+	regs: &mut [Scalar<'r>],
+	instr: &'r Instr,
+) -> anyhow::Result<()> {
+	let Instr::ClosureReturn {
+		closure,
+		src,
+		dst,
+	} = instr
+	else {
+		unreachable!("`closure_return` serves an `Instr::ClosureReturn`")
+	};
+	let spec = &program.closures[*closure as usize];
+	let value = read_operand(regs, row, program, *src)?;
+	let value = crate::exec::vm::calls::helpers::validate_return(
+		"ANONYMOUS",
+		spec.returns.as_ref(),
+		value,
+	)?;
+	regs[*dst as usize] = Scalar::Value(Held::Owned(value));
+	Ok(())
+}
+
+/// Serves [`Instr::MethodResolve`]: continues where the receiver's type has the method, jumps
+/// to the call of a closure the receiver holds under the method's name, and refuses a
+/// receiver that has neither.
+#[inline(never)]
+fn method_resolve<'r>(
+	program: &'r Program,
+	row: &'r dyn RowReader,
+	regs: &[Scalar<'r>],
+	instr: &'r Instr,
+) -> anyhow::Result<Flow> {
+	let Instr::MethodResolve {
+		method,
+		recv,
+		closure,
+	} = instr
+	else {
+		unreachable!("`method_resolve` serves an `Instr::MethodResolve`")
+	};
+	let spec = &program.methods[*method as usize];
+	// The receiver is read in place: a held value is borrowed, and
+	// any other scalar is cheap to make a value of.
+	let mut temp = None;
+	let scalar = base_in(regs, row, program, *recv, &mut temp)?;
+	let value = scalar.as_value();
+	let value = value.as_ref();
+	if spec.resolves(value) {
+		Ok(Flow::Next)
+	} else if let Some(closure) = closure
+		&& let Value::Object(object) = value
+		&& let Some(Value::Closure(_)) = object.get(spec.name.as_str())
+	{
+		Ok(Flow::Goto(*closure as usize))
+	} else {
+		Err(anyhow::Error::new(crate::exec::Error::InvalidFunction {
+			name: spec.name.clone(),
+			message: format!("no such method found for the {} type", value.kind_of()),
+		}))
+	}
+}
+
+/// Serves [`Instr::MethodClosure`]: hands the host the step that links the closure the receiver
+/// holds under the method's name, where the frame has no unit for it yet, and otherwise the
+/// method's call.
+#[inline(never)]
+fn method_closure<'r>(
+	program: &'r Program,
+	row: &'r dyn RowReader,
+	regs: &[Scalar<'r>],
+	state: &State,
+	pc: usize,
+	instr: &'r Instr,
+) -> anyhow::Result<Step> {
+	let Instr::MethodClosure {
+		method,
+		recv,
+		frame,
+		..
+	} = instr
+	else {
+		unreachable!("`method_closure` serves an `Instr::MethodClosure`")
+	};
+	let name = program.methods[*method as usize].name.as_str();
+	let digest = closure_digest(program, row, regs, *recv, |value| {
+		if let Value::Object(object) = value {
+			object.get(name).and_then(super::closure::digest_of)
+		} else {
+			None
+		}
+	})?;
+	if digest.is_some_and(|digest| !state.has_linked(*frame, digest)) {
+		return Ok(Step::NeedUnit {
+			at: pc,
+		});
+	}
+	Ok(Step::Method {
+		at: pc,
+	})
+}
+
+/// Serves [`Instr::Mock`]: the array of record ids the mock range lists, refused where it
+/// lists more than the allocation limit holds.
+#[inline(never)]
+fn mock(regs: &mut [Scalar<'_>], instr: &Instr) -> anyhow::Result<()> {
+	let Instr::Mock {
+		mock,
+		limit,
+		dst,
+	} = instr
+	else {
+		unreachable!("`mock` serves an `Instr::Mock`")
+	};
+	let ids = mock.as_ref().clone().into_iter();
+	if ids
+		.size_hint()
+		.1
+		.is_none_or(|count| count.saturating_mul(std::mem::size_of::<Value>()) > *limit)
+	{
+		anyhow::bail!("Mock range exceeds allocation limit");
+	}
+	let ids: Vec<Value> = ids.map(Value::RecordId).collect();
+	regs[*dst as usize] = Scalar::Value(Held::Owned(Value::Array(ids.into())));
+	Ok(())
+}
+
+/// Serves [`Instr::Next`]: the next element of the list a loop steps through, with the
+/// position that follows it, or a jump to the loop's end.
+#[inline(never)]
+fn list_next(regs: &mut [Scalar<'_>], instr: &Instr) -> anyhow::Result<Flow> {
+	let Instr::Next {
+		list,
+		at,
+		dst,
+		done,
+	} = instr
+	else {
+		unreachable!("`list_next` serves an `Instr::Next`")
+	};
+	let index = match &regs[*at as usize] {
+		Scalar::Number(crate::val::Number::Int(i)) => *i as usize,
+		other @ (Scalar::None
+		| Scalar::Null
+		| Scalar::Bool(_)
+		| Scalar::Number(_)
+		| Scalar::Str(_)
+		| Scalar::Duration(_)
+		| Scalar::Datetime(_)
+		| Scalar::Uuid(_)
+		| Scalar::Bytes(_)
+		| Scalar::Value(_)) => bail!("a list position that is not an integer: {other:?}"),
+	};
+	let element = match &regs[*list as usize] {
+		Scalar::Value(value) => match value.as_ref() {
+			Value::Array(array) => array.get(index).cloned(),
+			other @ (Value::None
+			| Value::Null
+			| Value::Bool(_)
+			| Value::Number(_)
+			| Value::String(_)
+			| Value::Duration(_)
+			| Value::Datetime(_)
+			| Value::Date(_)
+			| Value::Time(_)
+			| Value::Timestamp(_)
+			| Value::Interval(_)
+			| Value::Uuid(_)
+			| Value::Set(_)
+			| Value::Object(_)
+			| Value::Geometry(_)
+			| Value::Bytes(_)
+			| Value::Table(_)
+			| Value::RecordId(_)
+			| Value::File(_)
+			| Value::Regex(_)
+			| Value::Range(_)
+			| Value::Closure(_)) => {
+				bail!("stepping through {other:?}, which is not an array")
+			}
+		},
+		other @ (Scalar::None
+		| Scalar::Null
+		| Scalar::Bool(_)
+		| Scalar::Number(_)
+		| Scalar::Str(_)
+		| Scalar::Duration(_)
+		| Scalar::Datetime(_)
+		| Scalar::Uuid(_)
+		| Scalar::Bytes(_)) => bail!("stepping through {other:?}, which is not an array"),
+	};
+	Ok(match element {
+		Some(element) => {
+			regs[*dst as usize] = Scalar::Value(Held::Owned(element));
+			regs[*at as usize] = Scalar::Number(crate::val::Number::Int(index as i64 + 1));
+			Flow::Next
+		}
+		None => Flow::Goto(*done as usize),
+	})
 }
 
 /// Removes the location `path` names from `value`, as `Value::cut` does: a field leaves its object,
@@ -4594,7 +5082,7 @@ impl SortRow {
 				split,
 			} => {
 				let (key, value) = bytes.split_at(split);
-				super::row::StoredRow::new(key, value).record()
+				crate::exec::operators::scan::pipeline::decode_record_value(key, value, None)
 			}
 			SortRow::Slab {
 				start,
@@ -4605,7 +5093,7 @@ impl SortRow {
 				else {
 					anyhow::bail!("a sorted row outside its sort's slab");
 				};
-				super::row::StoredRow::new(key, value).record()
+				crate::exec::operators::scan::pipeline::decode_record_value(key, value, None)
 			}
 		}
 	}
@@ -5259,6 +5747,90 @@ mod tests {
 			let mut removed = value(src);
 			remove_path(&mut removed, &path);
 			assert_eq!(removed, value(src), "{path:?}");
+		}
+	}
+
+	/// `Instr::Mock` rejects any mock range whose exact element count exceeds
+	/// `generation_allocation_limit / size_of::<Value>()` (including `limit / size_of::<Value>() +
+	/// 1` and `2^64`-element ranges whose `size_hint().1` is `None`), while allowing ranges up to
+	/// `limit / size_of::<Value>()` elements.
+	#[cfg(feature = "kv-mem")]
+	#[tokio::test]
+	async fn mock_range_enforces_exact_generation_allocation_limit() {
+		use surrealdb_cnf::ConfigMap;
+
+		use crate::exec::config::ExecConfig;
+		use crate::exec::operators::test_util::TestDb;
+
+		let cfg_map = ConfigMap::empty().with_key_value("generation_allocation_limit", "7");
+		let cfg: ExecConfig = cfg_map.clone().load();
+		let max_elems = cfg.generation_allocation_limit / std::mem::size_of::<Value>();
+		assert!(max_elems >= 1);
+
+		let db = TestDb::new_with_config("", cfg_map).await;
+		let session = TestDb::owner();
+
+		// Exactly `max_elems` elements succeeds (both bounded and unbounded-end).
+		for sql in [
+			format!("RETURN |t:0..{max_elems}|"),
+			format!("RETURN |t:{}..|", i64::MAX - (max_elems as i64 - 1)),
+		] {
+			let mut responses = db.datastore().execute(&sql, &session, None).await.expect("runs");
+			let got = convert_public_value_to_internal(
+				responses.pop().expect("one response").result.expect("within allocation limit"),
+			);
+			let Value::Array(arr) = got else {
+				panic!("expected array for `{sql}`, got {got:?}");
+			};
+			assert_eq!(arr.len(), max_elems, "{sql}");
+		}
+
+		// `max_elems + 1` elements and `2^64`-element ranges (`upper == None`) are rejected.
+		for sql in [
+			format!("RETURN |t:0..={max_elems}|"),
+			format!("RETURN |t:1..={}|", max_elems + 1),
+			format!("RETURN |t:{}..|", i64::MAX - max_elems as i64),
+			String::from("RETURN |t:-9223372036854775808..=9223372036854775807|"),
+			String::from("RETURN |t:-9223372036854775808..|"),
+		] {
+			let mut responses = db.datastore().execute(&sql, &session, None).await.expect("runs");
+			let err = responses
+				.pop()
+				.expect("one response")
+				.result
+				.expect_err("mock range should exceed allocation limit");
+			assert!(
+				err.to_string().contains("Mock range exceeds allocation limit"),
+				"unexpected error for `{sql}`: {err}"
+			);
+		}
+
+		// At the minimum config (`2 << 0 = 2` bytes < `size_of::<Value>()`), 0 elements passes
+		// and 1 element (`1..2` and `i64::MAX..`) is rejected.
+		let tiny_db = TestDb::new_with_config(
+			"",
+			ConfigMap::empty().with_key_value("generation_allocation_limit", "0"),
+		)
+		.await;
+		let mut ok_resp =
+			tiny_db.datastore().execute("RETURN |t:1..1|", &session, None).await.expect("runs");
+		let got = convert_public_value_to_internal(
+			ok_resp.pop().expect("one response").result.expect("empty range fits"),
+		);
+		assert_eq!(got, Value::Array(Vec::<Value>::new().into()));
+
+		for sql in ["RETURN |t:1..2|", "RETURN |t:9223372036854775807..|"] {
+			let mut responses =
+				tiny_db.datastore().execute(sql, &session, None).await.expect("runs");
+			let err = responses
+				.pop()
+				.expect("one response")
+				.result
+				.expect_err("1-element mock range should exceed 2-byte limit");
+			assert!(
+				err.to_string().contains("Mock range exceeds allocation limit"),
+				"unexpected error for `{sql}`: {err}"
+			);
 		}
 	}
 }

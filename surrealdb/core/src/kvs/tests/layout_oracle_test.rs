@@ -698,7 +698,7 @@ async fn client_answers(
 	sql: &str,
 ) -> Vec<Result<PublicValue, String>> {
 	let txn = match ds.transaction(Write).await {
-		Ok(txn) => Arc::new(txn),
+		Ok(txn) => txn,
 		Err(e) => return vec![Err(e.to_string())],
 	};
 	let session = place.session();
@@ -919,7 +919,7 @@ async fn stored_in(
 	at: &str,
 	findings: &mut Findings,
 ) -> Vec<TableState> {
-	let txn = Arc::new(ds.transaction(Read).await.unwrap());
+	let txn = ds.transaction(Read).await.unwrap();
 	let Some(db) = txn.get_db_by_name(&place.ns, &place.db, None).await.unwrap() else {
 		txn.cancel().await.unwrap();
 		return Vec::new();

@@ -25,10 +25,13 @@ use crate::val::{
 /// A literal is equal to an other literal if it is the exact same byte
 /// representation, so normal float rules regarding equality do not apply, i.e.
 /// if `a != b` then `Literal::Float(a)` could still be equal
-/// to `Literal::Float(b)` in the case of `NaN` floats for example. Also
+/// to `Literal::Float(b)` in the case of `NaN` floats for example. A
+/// geometry compares its coordinates the same way
+/// ([`Geometry::written_alike`](crate::val::Geometry::written_alike)). Also
 /// surrealql rules regarding number equality are not observed, 1f != 1dec.
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Literal {
 	None,
 	Null,
@@ -37,7 +40,10 @@ pub enum Literal {
 	Bool(bool),
 	Float(f64),
 	Integer(i64),
-	Decimal(Decimal),
+	Decimal(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_decimal))]
+		Decimal,
+	),
 	/// An arbitrary-precision decimal number
 	BigDecimal(Box<BigDecimal>),
 	String(Strand),
@@ -59,7 +65,10 @@ pub enum Literal {
 	I32(i32),
 	U32(u32),
 	U64(u64),
-	F16(half::f16),
+	F16(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_f16))]
+		half::f16,
+	),
 	F32(f32),
 	Date(Date),
 	Time(Time),
@@ -272,7 +281,7 @@ impl PartialEq for Literal {
 			(Literal::Timestamp(a), Literal::Timestamp(b)) => a == b,
 			(Literal::Interval(a), Literal::Interval(b)) => a.identical(b),
 			(Literal::Uuid(a), Literal::Uuid(b)) => a == b,
-			(Literal::Geometry(a), Literal::Geometry(b)) => a == b,
+			(Literal::Geometry(a), Literal::Geometry(b)) => a.written_alike(b),
 			(Literal::File(a), Literal::File(b)) => a == b,
 			(Literal::I8(a), Literal::I8(b)) => a == b,
 			(Literal::U8(a), Literal::U8(b)) => a == b,
@@ -386,10 +395,7 @@ impl ToSql for Literal {
 			}
 			Literal::String(strand) => write_sql!(f, fmt, "{}", QuoteStr(strand)),
 			Literal::Bytes(bytes) => write_sql!(f, fmt, "b\"{}\"", hex::encode_upper(&bytes.0)),
-			Literal::Regex(regex) => {
-				let pattern = regex.to_string().replace('/', "\\/");
-				write_sql!(f, fmt, "/{}/", &pattern);
-			}
+			Literal::Regex(regex) => regex.fmt_sql(f, fmt),
 			Literal::RecordId(record_id_lit) => record_id_lit.fmt_sql(f, fmt),
 			Literal::Array(exprs) => {
 				f.push('[');
@@ -515,6 +521,7 @@ impl ToSql for Literal {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ObjectEntry {
 	pub key: Strand,
 	pub value: Expr,
@@ -605,6 +612,7 @@ mod equality_tests {
 			Literal::Datetime(crate::val::Datetime::MIN_UTC),
 			Literal::Uuid(crate::val::Uuid::nil()),
 			Literal::Geometry(crate::val::Geometry::Point(geo_types::Point::new(1.0, 2.0))),
+			Literal::Geometry(crate::val::Geometry::Point(geo_types::Point::new(f64::NAN, 1.0))),
 			Literal::File(crate::val::File::new("b".to_owned(), "p".to_owned())),
 			Literal::I8(1),
 			Literal::U8(1),
@@ -631,6 +639,9 @@ mod equality_tests {
 		assert_ne!(Literal::Float(-0.0), Literal::Float(0.0));
 		assert_ne!(Literal::F16(half::f16::from_f32(-0.0)), Literal::F16(half::f16::from_f32(0.0)));
 		assert_ne!(Literal::F32(-0.0), Literal::F32(0.0));
+		let point =
+			|x: f64| Literal::Geometry(crate::val::Geometry::Point(geo_types::Point::new(x, 1.0)));
+		assert_ne!(point(-0.0), point(0.0));
 	}
 }
 

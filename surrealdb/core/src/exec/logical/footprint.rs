@@ -25,8 +25,8 @@ use surrealdb_strand::TableName;
 
 use crate::exec::function::FunctionRegistry;
 use crate::expr::logical::{
-	EffectSet, LogicalDdlStatement, LogicalExpr, LogicalIfOp, LogicalOp, LogicalWrite,
-	LogicalWriteSource, LogicalWriteStatement, SourceRef,
+	EffectSet, LogicalDdlStatement, LogicalExpr, LogicalIfOp, LogicalLiteral, LogicalOp,
+	LogicalWrite, LogicalWriteSource, LogicalWriteStatement, SourceRef,
 };
 use crate::expr::statements::{AlterStatement, DefineStatement, RemoveStatement};
 use crate::expr::{Expr, Function};
@@ -341,6 +341,8 @@ pub(crate) fn write_targets(source: &LogicalWriteSource) -> Option<Vec<TableName
 					out.push(table.clone());
 				} else if let LogicalExpr::RecordId(rid) = target {
 					out.push(rid.table.clone());
+				} else if let Some(table) = record_call_table(target) {
+					out.push(table);
 				} else {
 					return None;
 				}
@@ -363,6 +365,10 @@ pub(crate) fn write_targets(source: &LogicalWriteSource) -> Option<Vec<TableName
 						tables.push(table.clone());
 					} else if let SourceRef::RecordId(rid) = &source.source {
 						tables.push(rid.table.clone());
+					} else if let SourceRef::Dynamic(expr) = &source.source
+						&& let Some(table) = record_call_table(expr)
+					{
+						tables.push(table);
 					} else {
 						named = false;
 					}
@@ -376,6 +382,27 @@ pub(crate) fn write_targets(source: &LogicalWriteSource) -> Option<Vec<TableName
 			});
 			named.then_some(tables)
 		}
+	}
+}
+
+/// The table of the record a `type::record('table', key)` call over a string literal table names.
+/// The table is fixed by the first argument whatever the key is, so the write writes that table
+/// and no other. Any other call, or a table given by a value, names none.
+fn record_call_table(expr: &LogicalExpr) -> Option<TableName> {
+	let LogicalExpr::Call(call) = expr else {
+		return None;
+	};
+	let Function::Normal(name) = &call.receiver else {
+		return None;
+	};
+	if name != "type::record" {
+		return None;
+	}
+	match call.args.as_slice() {
+		[LogicalExpr::Literal(LogicalLiteral::String(table)), _key] => {
+			Some(TableName::from(table.as_str()))
+		}
+		_ => None,
 	}
 }
 
@@ -859,6 +886,34 @@ mod tests {
 		let whole = of(&LogicalOp::If(ifs), &registry);
 		assert!(whole.writes_over(&data("a")));
 		assert!(whole.reads.iter().any(|r| r.overlaps(&data("b"))));
+	}
+
+	/// The record a `type::record('table', key)` target or source names is of that table whatever
+	/// the key holds, for the rows an `UPDATE` or `DELETE` reads as for the targets of a `CREATE`.
+	#[test]
+	fn a_record_call_names_the_table_a_write_writes() {
+		let table = |sql: &str| {
+			let LogicalOp::Write(write) = super::super::lower_test(sql) else {
+				panic!("a write: {sql}");
+			};
+			write_targets(&write.source)
+		};
+		let token = Some(vec![TableName::new("token")]);
+		for sql in [
+			"CREATE type::record('token', $key) SET used = false",
+			"UPSERT type::record('token', $key) SET used = false",
+			"UPDATE type::record('token', $key) SET used = true WHERE used = false",
+			"DELETE type::record('token', $key)",
+		] {
+			assert_eq!(table(sql), token, "`{sql}`");
+		}
+		for sql in [
+			"CREATE type::record($table, $key)",
+			"UPDATE type::record($table, $key) SET used = true",
+			"DELETE type::record($table, $key)",
+		] {
+			assert_eq!(table(sql), None, "`{sql}`");
+		}
 	}
 
 	#[test]

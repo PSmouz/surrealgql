@@ -31,13 +31,30 @@ pub(crate) fn lower_scalar_call(
 	name: &str,
 	args: &[Expr],
 ) -> Result<Expr, PlanError> {
+	lower_scalar_call_with(dialect, name, args, Vec::new())
+}
+
+/// [`lower_scalar_call`] with `trailing` appended to the arguments as they are: the arguments a
+/// binder adds to a call for its lowering, such as the bounds of the sequences that `nextval`
+/// reads ([`crate::catalog::SEQUENCE_BOUNDS_FN`]). `trailing` holds no parameter.
+pub(crate) fn lower_scalar_call_with(
+	dialect: SqlDialect,
+	name: &str,
+	args: &[Expr],
+	trailing: Vec<BoundExpr>,
+) -> Result<Expr, PlanError> {
 	let policy = match dialect {
 		SqlDialect::Postgres => DialectPolicy::postgres(),
 		SqlDialect::MySql => DialectPolicy::mysql(),
 	};
 	let call = BoundExpr::FunctionCall {
 		name: name.to_owned(),
-		args: args.iter().enumerate().map(|(index, arg)| bound_argument(index, arg)).collect(),
+		args: args
+			.iter()
+			.enumerate()
+			.map(|(index, arg)| bound_argument(index, arg))
+			.chain(trailing)
+			.collect(),
 		distinct: false,
 	};
 	let logical = lower_bound_expr(&call, &policy)?;
@@ -46,6 +63,16 @@ pub(crate) fn lower_scalar_call(
 		bindings: 0,
 	};
 	conversion.convert(&logical, None)
+}
+
+/// Convert a lowered [`LogicalExpr`] (with no placeholder arguments) into a runtime [`Expr`]
+/// suitable for storage in DDL definitions such as expression indexes and partial index predicates.
+pub(crate) fn logical_to_expr(logical: &LogicalExpr) -> Result<Expr, PlanError> {
+	let mut conversion = Conversion {
+		args: &[],
+		bindings: 0,
+	};
+	conversion.convert(logical, None)
 }
 
 /// A literal argument as the literal, so that a lowering that reads its argument at plan time

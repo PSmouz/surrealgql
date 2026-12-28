@@ -11,20 +11,24 @@
 //! A container that is not in the physical phase is left as it is.
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use super::cse::{READS, Scope, in_physical_region, in_stored_clause, merge_equal_values};
+use smallvec::SmallVec;
+
+use super::cse::{READS, Scope, merge_equal_values};
 use super::driver::PassReport;
 use crate::exec::ir::analysis::{effects, fallibility};
 use crate::exec::ir::core::facts::FactCache;
 use crate::exec::ir::core::fxhash::FxHashSet;
-use crate::exec::ir::core::ir::{Ir, Walk, WalkOrder};
+use crate::exec::ir::core::ir::Ir;
 use crate::exec::ir::core::pattern::{GREEDY_DEFAULT, Limit};
 use crate::exec::ir::core::rewriter::Rewriter;
+use crate::exec::ir::core::walk::ops_in;
 use crate::exec::ir::egraph::guards;
 use crate::exec::ir::error::IrError;
 use crate::exec::ir::expr::ops::ExprOp;
 use crate::exec::ir::iface::catalog::EffectCx;
 use crate::exec::ir::iface::conversion::{EliminationReason, Phase};
-use crate::exec::ir::iface::ids::OpId;
+use crate::exec::ir::iface::ids::{OpId, RegionId};
+use crate::exec::ir::iface::region_kind::RegionKind;
 use crate::exec::ir::op_kind::OpKind;
 
 /// How many times the dead-code sweep is repeated while it keeps erasing.
@@ -58,25 +62,58 @@ pub(crate) fn run(
 	Ok(report)
 }
 
-/// The expression ops inside physical regions, in program order.
-fn physical_expressions(ir: &Ir) -> Vec<OpId> {
-	let mut ops = Vec::new();
-	ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
-		let is_expression = ir.op(op).is_some_and(|data| matches!(data.kind, OpKind::Expr(_)));
-		if is_expression && in_physical_region(ir, op) && !in_stored_clause(ir, op) {
-			ops.push(op);
+/// The expression ops inside physical regions outside stored clauses, in program order, paired
+/// with whether any of them currently has unread results.
+fn physical_expressions(ir: &Ir) -> (SmallVec<[OpId; 32]>, bool) {
+	fn collect(
+		ir: &Ir,
+		region: RegionId,
+		in_phys: bool,
+		ops: &mut SmallVec<[OpId; 32]>,
+		any_unused: &mut bool,
+	) {
+		let Some(held) = ir.region(region) else {
+			return;
+		};
+		if matches!(held.kind, RegionKind::StoredClause(_)) {
+			return;
 		}
-		Walk::Continue
-	});
-	ops
+		for op in ops_in(ir, region) {
+			let Some(data) = ir.op(op) else {
+				continue;
+			};
+			if in_phys && matches!(data.kind, OpKind::Expr(_)) {
+				ops.push(op);
+				if !*any_unused
+					&& !data.results.is_empty()
+					&& data.results.iter().all(|result| ir.uses(*result).is_empty())
+				{
+					*any_unused = true;
+				}
+			}
+			let child_in_phys = in_phys || matches!(data.kind, OpKind::Phys(_));
+			for child in &data.regions {
+				collect(ir, *child, child_in_phys, ops, any_unused);
+			}
+		}
+	}
+
+	let mut ops = SmallVec::new();
+	let mut any_unused = false;
+	collect(ir, ir.top(), false, &mut ops, &mut any_unused);
+	(ops, any_unused)
 }
 
 /// Erases the dead pure expression ops, in reverse program order so that an op's readers go before
 /// it is judged, and answers how many went.
 fn erase_dead_pure(ir: &mut Ir, facts: &mut FactCache, cx: &EffectCx<'_>) -> Result<u32, IrError> {
+	let (ops, any_unused) = physical_expressions(ir);
+	if !any_unused {
+		return Ok(0);
+	}
 	let mut erased = 0;
 	let mut gone: FxHashSet<OpId> = FxHashSet::default();
-	for op in physical_expressions(ir).into_iter().rev() {
+	for op in ops.into_iter().rev() {
 		if gone.contains(&op) || !is_dead_pure(ir, facts, cx, op) {
 			continue;
 		}

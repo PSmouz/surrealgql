@@ -9,14 +9,28 @@
 //! (the public object is ordered by key), so the bytes are identical to
 //! `encode(response.into_value())`.
 
+use std::future::{Future, poll_fn};
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
+
+use async_channel::bounded;
+use futures::join;
 use surrealdb_rpc::{
-	DbResponse, DbResult, EncodedPayload, EncodedQueryResult, EncodedRows, QueryResult,
-	QueryStreamItem, RowFormat,
+	Collected, DbResponse, DbResult, EncodedPayload, EncodedQueryResult, EncodedRows,
+	QUERY_STREAM_BUFFER, QueryResult, QueryStreamItem, RowFormat, Trace,
 };
 use surrealdb_types::shaped::ShapeScope;
 #[cfg(feature = "shaped")]
 use surrealdb_types::shaped::{PublicShaped, ShapedError, ValueShaper};
-use surrealdb_types::{Error as TypesError, SurrealValue, Value};
+use surrealdb_types::{Error as TypesError, SurrealValue, Value, Variables};
+
+use crate::ctx::CancelHandle;
+use crate::dbs::{QueryStreamJob, Session};
+use crate::kvs::{Datastore, QueryRequest, ReadOnlyOptions};
+use crate::rpc::protocol::{TimeoutChain, current_call_timeout, settle_detached_live_queries};
 
 /// Why shaped rows are refused by a build without shaped frames, which never offers them.
 #[cfg(not(feature = "shaped"))]
@@ -57,11 +71,9 @@ pub fn decode_rows(rows: &EncodedRows) -> Result<Vec<Value>, TypesError> {
 			let mut reader = bytes;
 			let mut values = Vec::with_capacity(count);
 			for _ in 0..count {
-				let item: ciborium::Value = ciborium::de::from_reader_with_recursion_limit(
-					&mut reader,
-					DECODE_RECURSION_LIMIT,
-				)
-				.map_err(|e| fail(e.to_string()))?;
+				let (item, read) = surrealdb_cbor::parse(reader, DECODE_RECURSION_LIMIT)
+					.map_err(|e| fail(e.to_string()))?;
+				reader = &reader[read..];
 				values.push(super::cbor::to_value(item).map_err(|e| fail(e.to_string()))?);
 			}
 			Ok(values)
@@ -70,11 +82,9 @@ pub fn decode_rows(rows: &EncodedRows) -> Result<Vec<Value>, TypesError> {
 			let mut reader = bytes;
 			let mut values = Vec::with_capacity(count);
 			for _ in 0..count {
-				let item: ciborium::Value = ciborium::de::from_reader_with_recursion_limit(
-					&mut reader,
-					DECODE_RECURSION_LIMIT,
-				)
-				.map_err(|e| fail(e.to_string()))?;
+				let (item, read) = surrealdb_cbor::parse(reader, DECODE_RECURSION_LIMIT)
+					.map_err(|e| fail(e.to_string()))?;
+				reader = &reader[read..];
 				values.push(super::cbor::to_value_v2(item).map_err(|e| fail(e.to_string()))?);
 			}
 			Ok(values)
@@ -106,8 +116,7 @@ pub fn decode_dynamic(bytes: &[u8]) -> Result<Value, String> {
 /// Write `value` as a dynamic slice of a shaped row: one CBOR item, as the
 /// CBOR format encodes it.
 pub fn encode_dynamic(value: &Value, out: &mut Vec<u8>) -> Result<(), ShapedError> {
-	let bytes = super::cbor::encode_v2(value.clone()).map_err(|e| ShapedError(e.to_string()))?;
-	out.extend_from_slice(&bytes);
+	surrealdb_types::cbor::write_cbor_v2(value, out);
 	Ok(())
 }
 
@@ -121,21 +130,19 @@ pub fn decode_shaped(
 	bytes: &[u8],
 	reader: &mut surrealdb_types::shaped::BlockReader,
 ) -> anyhow::Result<Value> {
-	let item: ciborium::Value =
-		ciborium::de::from_reader_with_recursion_limit(bytes, DECODE_RECURSION_LIMIT)
-			.map_err(|e| anyhow::anyhow!(e.to_string()))?;
+	let (item, _) = surrealdb_cbor::parse(bytes, DECODE_RECURSION_LIMIT)?;
 	shaped_item(item, reader)
 }
 
 #[cfg(feature = "shaped")]
 fn shaped_item(
-	item: ciborium::Value,
+	item: surrealdb_cbor::Item,
 	reader: &mut surrealdb_types::shaped::BlockReader,
 ) -> anyhow::Result<Value> {
 	match item {
-		ciborium::Value::Tag(tag, inner) => {
+		surrealdb_cbor::Item::Tag(tag, inner) => {
 			if tag == surrealdb_types::shaped::CBOR_TAG {
-				let ciborium::Value::Bytes(contents) = *inner else {
+				let surrealdb_cbor::Item::Bytes(contents) = *inner else {
 					anyhow::bail!("a shaped block that is not a byte string");
 				};
 				let rows = reader
@@ -143,33 +150,32 @@ fn shaped_item(
 					.map_err(|e| anyhow::anyhow!(e))?;
 				Ok(Value::Array(rows.into()))
 			} else {
-				super::cbor::to_value_v2(ciborium::Value::Tag(tag, inner))
+				super::cbor::to_value_v2(surrealdb_cbor::Item::Tag(tag, inner))
 			}
 		}
-		ciborium::Value::Map(entries) => {
+		surrealdb_cbor::Item::Map(entries) => {
 			let mut object = std::collections::BTreeMap::new();
 			for (key, value) in entries {
-				let ciborium::Value::Text(key) = key else {
+				let surrealdb_cbor::Item::Text(key) = key else {
 					anyhow::bail!("a map key that is not text");
 				};
 				object.insert(key, shaped_item(value, reader)?);
 			}
 			Ok(Value::Object(object.into()))
 		}
-		ciborium::Value::Array(items) => Ok(Value::Array(
+		surrealdb_cbor::Item::Array(items) => Ok(Value::Array(
 			items
 				.into_iter()
 				.map(|i| shaped_item(i, reader))
 				.collect::<anyhow::Result<Vec<_>>>()?
 				.into(),
 		)),
-		ciborium::Value::Integer(v) => super::cbor::to_value_v2(ciborium::Value::Integer(v)),
-		ciborium::Value::Bytes(v) => super::cbor::to_value_v2(ciborium::Value::Bytes(v)),
-		ciborium::Value::Float(v) => super::cbor::to_value_v2(ciborium::Value::Float(v)),
-		ciborium::Value::Text(v) => super::cbor::to_value_v2(ciborium::Value::Text(v)),
-		ciborium::Value::Bool(v) => super::cbor::to_value_v2(ciborium::Value::Bool(v)),
-		ciborium::Value::Null => super::cbor::to_value_v2(ciborium::Value::Null),
-		_ => anyhow::bail!("Encountered an unknown CBOR data type"),
+		item @ (surrealdb_cbor::Item::Integer(_)
+		| surrealdb_cbor::Item::Bytes(_)
+		| surrealdb_cbor::Item::Float(_)
+		| surrealdb_cbor::Item::Text(_)
+		| surrealdb_cbor::Item::Bool(_)
+		| surrealdb_cbor::Item::Null) => super::cbor::to_value_v2(item),
 	}
 }
 
@@ -177,8 +183,20 @@ fn shaped_item(
 fn encode_public(format: RowFormat, value: Value, out: &mut Vec<u8>) -> anyhow::Result<()> {
 	match format.envelope() {
 		RowFormat::Json => out.extend_from_slice(super::json::encode_str(value)?.as_bytes()),
-		RowFormat::Cbor => out.extend_from_slice(&super::cbor::encode(value)?),
-		RowFormat::Cbor2 => out.extend_from_slice(&super::cbor::encode_v2(value)?),
+		RowFormat::Cbor | RowFormat::Cbor2 | RowFormat::Shaped => {
+			encode_public_ref(format, &value, out)?
+		}
+	}
+	Ok(())
+}
+
+/// Encode a borrowed public value in `format`, as [`encode_public`] encodes it; CBOR is written
+/// straight into `out`, while JSON encodes a copy.
+fn encode_public_ref(format: RowFormat, value: &Value, out: &mut Vec<u8>) -> anyhow::Result<()> {
+	match format.envelope() {
+		RowFormat::Json => encode_public(format, value.clone(), out)?,
+		RowFormat::Cbor => surrealdb_types::cbor::write_cbor(value, out)?,
+		RowFormat::Cbor2 => surrealdb_types::cbor::write_cbor_v2(value, out),
 		RowFormat::Shaped => unreachable!("envelope is never shaped"),
 	}
 	Ok(())
@@ -488,6 +506,26 @@ impl<'o> ObjectWriter<'o> {
 		encode_public(self.format, value, self.out)
 	}
 
+	/// Write `text` as a string value, as [`Self::value`] writes `Value::String(text)`, without
+	/// building the value.
+	fn text(&mut self, text: &str) -> anyhow::Result<()> {
+		if self.format == RowFormat::Json {
+			serde_json::to_writer(&mut *self.out, text)?;
+		} else {
+			cbor_head(self.out, 3, text.len() as u64);
+			self.out.extend_from_slice(text.as_bytes());
+		}
+		Ok(())
+	}
+
+	/// Write `value`, a string as [`Self::text`] writes it.
+	fn text_or_value(&mut self, value: Value) -> anyhow::Result<()> {
+		if let Value::String(text) = &value {
+			return self.text(text);
+		}
+		self.value(value)
+	}
+
 	fn close(self) {
 		if self.format == RowFormat::Json {
 			self.out.push(b'}');
@@ -517,14 +555,23 @@ fn write_result(
 		EncodedPayload::Rows(rows) => {
 			write_rows(format, rows, &mut ShapeScope::new(), object.out, hole)?
 		}
-		EncodedPayload::Value(value) => object.value(value.clone())?,
+		EncodedPayload::Value(value) => encode_public_ref(format, value, object.out)?,
 	}
 	object.key("status")?;
-	object.value(surrealdb_rpc::Status::Ok.into_value())?;
+	// `Status::Ok`, as its value encodes.
+	object.text("OK")?;
 	object.key("time")?;
-	object.value(Value::String(format!("{:?}", result.time)))?;
+	{
+		// A duration's debug form is short ASCII: written on the stack, with no allocation.
+		use std::io::Write;
+		let mut buf = [0u8; 64];
+		let mut rest = &mut buf[..];
+		write!(rest, "{:?}", result.time)?;
+		let len = 64 - rest.len();
+		object.text(std::str::from_utf8(&buf[..len])?)?;
+	}
 	object.key("type")?;
-	object.value(result.query_type.into_value())?;
+	object.text_or_value(result.query_type.into_value())?;
 	object.close();
 	Ok(())
 }
@@ -777,58 +824,120 @@ pub fn encode_stream_rows(
 	})
 }
 
-/// Trips a query's own cancel handle when the future collecting its results
-/// is dropped before the execution finished.
+/// What a query's execution answers: its results, or `None` when it finished
+/// after the future collecting them was dropped.
+type Ran = Option<Result<Vec<QueryResult>, TypesError>>;
+
+/// A query's execution, polled in place by the future collecting its results.
+#[cfg(not(target_family = "wasm"))]
+type Execution = Pin<Box<dyn Future<Output = Ran> + Send>>;
+#[cfg(target_family = "wasm")]
+type Execution = Pin<Box<dyn Future<Output = Ran>>>;
+
+/// Holds a query's execution while the future collecting its results polls
+/// it, and stops it when that future is dropped before the execution
+/// finished.
+///
+/// On a drop, the query's own cancel handle is tripped and the execution is
+/// handed to a task of its own, which polls it until it stops and finalises
+/// its transaction: an open transaction is never dropped mid-flight. A task
+/// polls its future before anything else of it runs, so every waker the
+/// execution registers from then on is its task's; a waker it registered
+/// while polled in place wakes a task that no longer holds it, which is
+/// harmless. With no runtime left to spawn onto, the execution is dropped. On
+/// wasm, which has no task to hand it to, it is dropped as well.
+///
+/// When the drop was caused by an enclosing wall-clock query timeout
+/// ([`crate::rpc::with_wall_clock_timeout`]) or a timeout-tripped `outer`
+/// handle, [`CancelHandle::trip_timeout`] is used so the detached executor
+/// records a timeout in the slow log and metrics rather than a client
+/// cancellation.
 struct StopOnDrop {
-	cancel: crate::ctx::CancelHandle,
-	detached: std::sync::Arc<std::sync::atomic::AtomicBool>,
-	armed: bool,
+	cancel: CancelHandle,
+	outer: Option<CancelHandle>,
+	call_timeout: Option<TimeoutChain>,
+	detached: Arc<AtomicBool>,
+	/// The execution until it has answered or panicked.
+	execution: Option<Execution>,
 }
 
-impl Drop for StopOnDrop {
-	fn drop(&mut self) {
-		if self.armed {
-			self.detached.store(true, std::sync::atomic::Ordering::SeqCst);
-			self.cancel.trip();
+impl StopOnDrop {
+	/// Poll the execution in place. A panic in it is answered as a failed
+	/// query rather than unwinding through the caller, and the execution is
+	/// not polled again.
+	fn poll_execution(&mut self, cx: &mut Context<'_>) -> Poll<Result<Ran, TypesError>> {
+		let Some(execution) = self.execution.as_mut() else {
+			return Poll::Ready(Err(TypesError::internal(
+				"The query was polled after it finished".to_owned(),
+			)));
+		};
+		let polled = std::panic::catch_unwind(AssertUnwindSafe(|| execution.as_mut().poll(cx)));
+		match polled {
+			Ok(Poll::Pending) => Poll::Pending,
+			Ok(Poll::Ready(ran)) => {
+				self.execution = None;
+				Poll::Ready(Ok(ran))
+			}
+			Err(panic) => {
+				self.execution = None;
+				let message = panic
+					.downcast_ref::<&str>()
+					.map(|m| (*m).to_owned())
+					.or_else(|| panic.downcast_ref::<String>().cloned())
+					.unwrap_or_else(|| "a panic".to_owned());
+				Poll::Ready(Err(TypesError::internal(format!("The query task failed: {message}"))))
+			}
 		}
 	}
 }
 
-/// Run `request` on the streaming executor with rows encoded in `format`,
-/// collecting its items: the results [`Datastore::run`](crate::kvs::Datastore::run)
-/// answers, with no public value built for any row, alongside the executor's
-/// own results (whose row values are empty).
-///
-/// The execution owns an open transaction, so it is never dropped
-/// mid-flight. It runs as its own task under a cancel handle of its own,
-/// tripped when `outer` (a connection's handle) is. If this future is dropped
-/// first — a caller's wall-clock guard, a client gone — the handle is tripped
-/// and the item channel closed, and the task polls the execution until it
-/// stops and finalises its transaction; any `LIVE SELECT` it committed is
-/// then deleted, since nobody is left to register it.
-pub(crate) async fn collect_encoded(
-	kvs: &std::sync::Arc<crate::kvs::Datastore>,
-	request: crate::kvs::QueryRequest<'_>,
-	outer: Option<crate::ctx::CancelHandle>,
-	format: RowFormat,
-) -> Result<(Vec<QueryResult>, Vec<EncodedQueryResult>), TypesError> {
-	let cancel = crate::ctx::CancelHandle::new();
-	let (items, received) = async_channel::bounded(surrealdb_rpc::QUERY_STREAM_BUFFER);
-	let job = kvs.run_streaming(
-		request.with_optional_cancel(Some(cancel.clone())).with_row_format(Some(format)),
-		items,
-	)?;
-	let detached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let mut guard = StopOnDrop {
-		cancel: cancel.clone(),
-		detached: std::sync::Arc::clone(&detached),
-		armed: true,
-	};
+impl Drop for StopOnDrop {
+	fn drop(&mut self) {
+		let Some(execution) = self.execution.take() else {
+			return;
+		};
+		self.detached.store(true, Ordering::SeqCst);
+		if let Some(duration) = self
+			.call_timeout
+			.as_ref()
+			.and_then(TimeoutChain::timeout)
+			.or_else(|| self.outer.as_ref().and_then(CancelHandle::timeout))
+		{
+			self.cancel.trip_timeout(duration);
+		} else {
+			self.cancel.trip();
+		}
+		#[cfg(not(target_family = "wasm"))]
+		if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+			runtime.spawn(execution);
+		}
+		#[cfg(target_family = "wasm")]
+		drop(execution);
+	}
+}
+
+/// Drive `job` and `drain` together until both end, the execution polled in
+/// place by this future. See [`StopOnDrop`] for what happens to it if this
+/// future is dropped first.
+async fn drive_stream_job<D, E>(
+	kvs: &Arc<Datastore>,
+	job: QueryStreamJob,
+	cancel: CancelHandle,
+	outer: Option<CancelHandle>,
+	drain: D,
+) -> Result<(Vec<QueryResult>, Option<E>), TypesError>
+where
+	D: Future<Output = Option<E>>,
+{
+	let detached = Arc::new(AtomicBool::new(false));
 	let execution = {
-		let kvs = std::sync::Arc::clone(kvs);
+		let kvs = Arc::clone(kvs);
 		let mut run = job.run;
+		let cancel = cancel.clone();
+		let outer = outer.clone();
+		let detached = Arc::clone(&detached);
 		async move {
-			let result = match outer {
+			let result = match &outer {
 				Some(outer) => {
 					let token = outer.token();
 					tokio::select! {
@@ -844,27 +953,61 @@ pub(crate) async fn collect_encoded(
 			let result = match result {
 				Some(result) => result,
 				None => {
-					cancel.trip();
+					cancel.trip_from(outer.as_ref());
 					run.await
 				}
 			};
-			if detached.load(std::sync::atomic::Ordering::SeqCst) {
-				crate::rpc::protocol::settle_detached_live_queries(&kvs, result).await;
+			if detached.load(Ordering::SeqCst) {
+				// Boxed so this rare arm's state is not part of every
+				// request's execution.
+				Box::pin(settle_detached_live_queries(&kvs, result)).await;
 				return None;
 			}
 			Some(result)
 		}
 	};
-	#[cfg(not(target_family = "wasm"))]
-	let execution = {
-		let task = tokio::spawn(execution);
-		async move {
-			task.await.map_err(|e| TypesError::internal(format!("The query task failed: {e}")))
-		}
+	let mut guard = StopOnDrop {
+		cancel,
+		outer,
+		call_timeout: current_call_timeout(),
+		detached,
+		execution: Some(Box::pin(execution)),
 	};
-	#[cfg(target_family = "wasm")]
-	let execution = async move { Ok::<_, TypesError>(execution.await) };
 	// The execution and the drain run together: the channel is bounded.
+	let (ran, failed) = join!(poll_fn(|cx| guard.poll_execution(cx)), drain);
+	let results = match ran? {
+		Some(results) => results?,
+		None => return Err(TypesError::internal("The query was detached".to_owned())),
+	};
+	Ok((results, failed))
+}
+
+/// Run `request` on the streaming executor with rows encoded in `format`,
+/// collecting its items: the results [`Datastore::run`](crate::kvs::Datastore::run)
+/// answers, with no public value built for any row, alongside the executor's
+/// own results (whose row values are empty).
+///
+/// The execution owns an open transaction, so it is never dropped
+/// mid-flight. This future polls it in place under a cancel handle of its
+/// own, tripped when `outer` (a connection's handle) is. If this future is
+/// dropped first — a caller's wall-clock guard, a client gone — the handle is
+/// tripped, the item channel closed, and the execution handed to a task of
+/// its own that polls it until it stops and finalises its transaction; any
+/// `LIVE SELECT` it committed is then deleted, since nobody is left to
+/// register it. A panic in the execution fails the query.
+pub(crate) async fn collect_encoded(
+	kvs: &Arc<Datastore>,
+	mut request: QueryRequest<'_>,
+	outer: Option<CancelHandle>,
+	format: RowFormat,
+) -> Result<(Vec<QueryResult>, Vec<EncodedQueryResult>), TypesError> {
+	let outer = outer.or_else(|| request.cancel.take());
+	let cancel = CancelHandle::new();
+	let (items, received) = bounded(QUERY_STREAM_BUFFER);
+	let job = kvs.run_streaming(
+		request.with_optional_cancel(Some(cancel.clone())).with_row_format(Some(format)),
+		items,
+	)?;
 	let mut collector = QueryCollector::new(format);
 	let drain = async {
 		let mut failed = None;
@@ -877,16 +1020,36 @@ pub(crate) async fn collect_encoded(
 		}
 		failed
 	};
-	let (ran, failed) = futures::join!(execution, drain);
-	guard.armed = false;
-	let results = match ran? {
-		Some(results) => results?,
-		None => return Err(TypesError::internal("The query was detached".to_owned())),
-	};
+	let (results, failed) = drive_stream_job(kvs, job, cancel, outer, drain).await?;
 	if let Some(e) = failed {
 		return Err(TypesError::internal(e.to_string()));
 	}
 	Ok((results, collector.finish()))
+}
+
+/// Run `request` as [`Datastore::run_collected`] does, with the same
+/// execution in place and [`StopOnDrop`] cancellation / timeout propagation as
+/// [`collect_encoded`].
+pub(crate) async fn collect_results(
+	kvs: &Arc<Datastore>,
+	mut request: QueryRequest<'_>,
+) -> Result<Vec<(QueryResult, Option<Trace>)>, TypesError> {
+	let outer = request.cancel.take();
+	let cancel = CancelHandle::new();
+	let (items, received) = bounded(QUERY_STREAM_BUFFER);
+	let job = kvs.run_streaming(
+		request.with_optional_cancel(Some(cancel.clone())).with_collected_answer(),
+		items,
+	)?;
+	let mut collected = Collected::default();
+	let drain = async {
+		while let Ok(item) = received.recv().await {
+			collected.absorb(item);
+		}
+		None::<std::convert::Infallible>
+	};
+	let (_results, _failed) = drive_stream_job(kvs, job, cancel, outer, drain).await?;
+	Ok(collected.finish())
 }
 
 /// Run `sql` on the streaming executor with rows encoded in `format`: the
@@ -894,15 +1057,14 @@ pub(crate) async fn collect_encoded(
 /// with no public value built for any row. See [`collect_encoded`] for how
 /// the execution is stopped if this future is dropped.
 pub async fn execute_encoded(
-	ds: &std::sync::Arc<crate::kvs::Datastore>,
+	ds: &Arc<Datastore>,
 	sql: &str,
-	session: &crate::dbs::Session,
-	vars: Option<surrealdb_types::Variables>,
+	session: &Session,
+	vars: Option<Variables>,
 	format: RowFormat,
-	read_only: Option<crate::kvs::ReadOnlyOptions>,
+	read_only: Option<ReadOnlyOptions>,
 ) -> Result<Vec<EncodedQueryResult>, TypesError> {
-	let request =
-		crate::kvs::QueryRequest::new(sql, session).with_variables(vars).with_read_only(read_only);
+	let request = QueryRequest::new(sql, session).with_variables(vars).with_read_only(read_only);
 	Ok(collect_encoded(ds, request, None, format).await?.1)
 }
 
@@ -914,6 +1076,7 @@ pub fn into_query_results(results: Vec<EncodedQueryResult>) -> Vec<QueryResult> 
 #[cfg(test)]
 pub(crate) mod tests {
 	use std::sync::Arc;
+	use std::task::Poll;
 	use std::time::Duration;
 
 	use surrealdb_rpc::{DbResponse, DbResult, QUERY_STREAM_BUFFER, RowFormat};
@@ -1375,6 +1538,82 @@ pub(crate) mod tests {
 			.result
 			.expect("the count succeeds");
 		assert_eq!(committed, Value::Array(Vec::<Value>::new().into()), "nothing was committed");
+	}
+
+	/// A guard over `execution`, as [`super::drive_stream_job`] builds one.
+	fn guard(execution: super::Execution) -> (super::StopOnDrop, crate::ctx::CancelHandle) {
+		let cancel = crate::ctx::CancelHandle::new();
+		let guard = super::StopOnDrop {
+			cancel: cancel.clone(),
+			outer: None,
+			call_timeout: None,
+			detached: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			execution: Some(execution),
+		};
+		(guard, cancel)
+	}
+
+	/// An execution that ends while it is polled in place runs on no task of
+	/// its own and is not cancelled.
+	#[tokio::test]
+	async fn a_finished_execution_runs_in_place() {
+		let alive = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+		let before = alive();
+		let (mut guard, cancel) = guard(Box::pin(async move {
+			tokio::task::yield_now().await;
+			assert_eq!(
+				tokio::runtime::Handle::current().metrics().num_alive_tasks(),
+				before,
+				"the execution is polled by the test's own task"
+			);
+			Some(Ok(Vec::new()))
+		}));
+		let ran = std::future::poll_fn(|cx| guard.poll_execution(cx)).await;
+		assert!(matches!(ran, Ok(Some(Ok(ref results))) if results.is_empty()), "{ran:?}");
+		assert!(guard.execution.is_none(), "the finished execution is released");
+		drop(guard);
+		assert!(!cancel.is_cancelled(), "a finished execution is not cancelled");
+		assert_eq!(alive(), before, "no task was spawned");
+	}
+
+	/// An execution whose collecting future is dropped first is cancelled
+	/// and finishes on a task of its own.
+	#[tokio::test]
+	async fn a_dropped_execution_finishes_on_a_task_of_its_own() {
+		let (finished, done) = tokio::sync::oneshot::channel();
+		let (release, released) = tokio::sync::oneshot::channel::<()>();
+		let (mut guard, cancel) = guard(Box::pin(async move {
+			released.await.ok();
+			finished.send(()).ok();
+			None
+		}));
+		let detached = Arc::clone(&guard.detached);
+		let polled = std::future::poll_fn(|cx| Poll::Ready(guard.poll_execution(cx).is_pending()));
+		assert!(polled.await, "the execution waits to be released");
+		drop(guard);
+		assert!(cancel.is_cancelled(), "dropping the collector cancels the execution");
+		assert!(detached.load(std::sync::atomic::Ordering::SeqCst), "the execution is detached");
+		release.send(()).expect("the execution is still held");
+		tokio::time::timeout(Duration::from_secs(10), done)
+			.await
+			.expect("the execution finishes on its task")
+			.expect("the execution ran to its end");
+	}
+
+	/// A panic in an execution polled in place fails the query instead of
+	/// unwinding through its caller.
+	#[tokio::test]
+	async fn a_panicking_execution_fails_its_query() {
+		let (mut guard, _cancel) = guard(Box::pin(async {
+			if true {
+				panic!("an execution that panics");
+			}
+			None
+		}));
+		let ran = std::future::poll_fn(|cx| guard.poll_execution(cx)).await;
+		let error = ran.expect_err("a panic fails the query");
+		assert!(error.to_string().contains("an execution that panics"), "{error}");
+		assert!(guard.execution.is_none(), "a panicked execution is not polled again");
 	}
 
 	/// A tripped connection handle stops a query collected under it.

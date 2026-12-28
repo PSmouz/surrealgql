@@ -1,7 +1,7 @@
 //! Expression parser for MySQL SQL syntax using Pratt parsing.
 
 use crate::ast::expr::{
-	ColumnRef, Expr, Quantifier, TruthValue, WhenClause, WindowFrame, WindowFrameBound,
+	ColumnRef, Expr, Quantifier, SearchMode, TruthValue, WhenClause, WindowFrame, WindowFrameBound,
 	WindowFrameExclusion, WindowFrameUnits, WindowSpec,
 };
 use crate::ast::literal::Literal;
@@ -526,6 +526,11 @@ impl<'a> Parser<'a> {
 				fields: vec!["DEFAULT".to_string()],
 				span: tok.span,
 			}))
+		} else if matches!(&tok.kind, TokenKind::Ident(word) if word.eq_ignore_ascii_case("match"))
+			&& tok.span.end - tok.span.start == "match".len()
+			&& self.peek_nth(1).kind == TokenKind::LParen
+		{
+			self.parse_match_against()
 		} else if matches!(
 			tok.kind,
 			TokenKind::Ident(_)
@@ -535,8 +540,9 @@ impl<'a> Parser<'a> {
 						| Keyword::Coalesce
 						| Keyword::Values
 				)
-		) || (matches!(tok.kind, TokenKind::Keyword(_))
-			&& self.peek_nth(1).kind == TokenKind::LParen)
+		) || matches!(tok.kind, TokenKind::Keyword(keyword) if keyword.names_a_column())
+			|| (matches!(tok.kind, TokenKind::Keyword(_))
+				&& self.peek_nth(1).kind == TokenKind::LParen)
 		{
 			let (name, name_span) = self.parse_ident()?;
 
@@ -606,7 +612,13 @@ impl<'a> Parser<'a> {
 				});
 			}
 
-			// Otherwise, it's a column reference `name` or `name.field...`
+			// Otherwise, it's a column reference `name` or `name.field...`. A keyword used as a
+			// column name keeps the spelling it was written with, as any other name does.
+			let name = if matches!(tok.kind, TokenKind::Keyword(_)) {
+				self.source_text(name_span).unwrap_or(name)
+			} else {
+				name
+			};
 			let mut fields = vec![name];
 			let mut span = name_span;
 			while self.peek().kind == TokenKind::Dot {
@@ -641,6 +653,106 @@ impl<'a> Parser<'a> {
 				},
 			))
 		}
+	}
+
+	/// Whether the next token is the word `word`, whether the lexer makes it a keyword or a name.
+	fn peek_word(&self, word: &str) -> bool {
+		let kind = &self.peek().kind;
+		if let TokenKind::Ident(text) = kind {
+			text.eq_ignore_ascii_case(word)
+		} else if let TokenKind::Keyword(keyword) = kind {
+			keyword.as_str().eq_ignore_ascii_case(word)
+		} else {
+			false
+		}
+	}
+
+	/// Consume the word `word` when it is next.
+	fn eat_word(&mut self, word: &str) -> bool {
+		let found = self.peek_word(word);
+		if found {
+			self.bump();
+		}
+		found
+	}
+
+	/// Consume the word `word`, which must be next.
+	fn expect_word(&mut self, word: &'static str) -> ParseResult<()> {
+		if self.eat_word(word) {
+			Ok(())
+		} else {
+			let tok = self.peek();
+			Err(ParseError::new(
+				tok.span,
+				ErrorKind::UnexpectedToken {
+					expected: word,
+					found: tok.kind.to_string(),
+				},
+			))
+		}
+	}
+
+	/// `MATCH (column, ...) AGAINST (expr [IN NATURAL LANGUAGE MODE | IN NATURAL LANGUAGE MODE WITH
+	/// QUERY EXPANSION | IN BOOLEAN MODE | WITH QUERY EXPANSION])`, the `MATCH` word next. The
+	/// search string is an expression that binds tighter than a comparison, so that the `IN` of the
+	/// mode is not read as an operator of it.
+	fn parse_match_against(&mut self) -> ParseResult<Expr> {
+		let start = self.bump().span; // MATCH
+		self.expect(&TokenKind::LParen, "'(' after MATCH")?;
+		let mut columns = Vec::new();
+		loop {
+			let (name, name_span) = self.parse_ident()?;
+			let mut fields = vec![name];
+			let mut span = name_span;
+			while self.peek().kind == TokenKind::Dot {
+				self.bump(); // '.'
+				let (field, field_span) = self.parse_ident()?;
+				fields.push(field);
+				span = span.merge(field_span);
+			}
+			columns.push(ColumnRef {
+				fields,
+				span,
+			});
+			if self.peek().kind == TokenKind::Comma {
+				self.bump();
+			} else {
+				break;
+			}
+		}
+		self.expect(&TokenKind::RParen, "')' closing the columns of MATCH")?;
+		self.expect_word("AGAINST")?;
+		self.expect(&TokenKind::LParen, "'(' after AGAINST")?;
+		let query = self.parse_expr_bp(PREC_BIT_OR)?;
+		let mut mode = SearchMode::NaturalLanguage;
+		let mut query_expansion = false;
+		if self.eat_keyword(Keyword::In) {
+			if self.eat_word("natural") {
+				self.expect_word("language")?;
+				self.expect_word("mode")?;
+				if self.eat_word("with") {
+					self.expect_word("query")?;
+					self.expect_word("expansion")?;
+					query_expansion = true;
+				}
+			} else {
+				self.expect_word("boolean")?;
+				self.expect_word("mode")?;
+				mode = SearchMode::Boolean;
+			}
+		} else if self.eat_word("with") {
+			self.expect_word("query")?;
+			self.expect_word("expansion")?;
+			query_expansion = true;
+		}
+		let end = self.expect(&TokenKind::RParen, "')' closing AGAINST")?.span;
+		Ok(Expr::MatchAgainst {
+			columns,
+			query: Box::new(query),
+			mode,
+			query_expansion,
+			span: start.merge(end),
+		})
 	}
 
 	/// The arguments of the functions whose calls have their own keywords: `EXTRACT(unit FROM

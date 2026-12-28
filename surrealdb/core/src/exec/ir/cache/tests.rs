@@ -963,7 +963,7 @@ mod datastore {
 	}
 
 	async fn open(db: &TestDb, mode: TransactionType) -> Arc<Transaction> {
-		Arc::new(db.datastore().transaction(mode).await.expect("a transaction opens"))
+		db.datastore().transaction(mode).await.expect("a transaction opens")
 	}
 
 	/// The ids of the `test` namespace and database.

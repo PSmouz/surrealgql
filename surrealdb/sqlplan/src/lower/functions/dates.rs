@@ -21,7 +21,7 @@ pub(super) fn handles(name: &str, dialect: SqlDialect, arguments: usize) -> bool
 		| "makedate" | "time_format" | "timestampadd" | "adddate" | "subdate" => {
 			dialect == SqlDialect::MySql
 		}
-		"now" => arguments == 1,
+		"now" | "current_timestamp" => arguments == 1,
 		"to_char" | "make_date" | "make_time" | "make_timestamp" | "make_interval" | "age"
 		| "to_date" => dialect == SqlDialect::Postgres,
 		_ => false,
@@ -65,7 +65,7 @@ pub(super) fn lower(
 		"time_format" => lower_time_format(args, policy),
 		"timestampadd" => lower_timestampadd(args, policy),
 		"adddate" | "subdate" => lower_adddate(name, args, policy),
-		"now" if policy.dialect == SqlDialect::MySql => lower_now(args),
+		"now" | "current_timestamp" if policy.dialect == SqlDialect::MySql => lower_now(args),
 		"to_char" => lower_to_char(args, policy),
 		"make_date" => lower_make_date(args, policy),
 		"make_time" => lower_strict_call("time::make_time", args, policy),
@@ -198,7 +198,8 @@ fn lower_adddate(
 	lower_date_add(direction, &reordered, policy)
 }
 
-/// MySQL `now(fsp)`: the current time truncated to `fsp` fractional digits.
+/// MySQL `now(fsp)` and `current_timestamp(fsp)`: the current time truncated to `fsp` fractional
+/// digits.
 fn lower_now(args: &[BoundExpr]) -> Result<LogicalExpr, PlanError> {
 	let digits = super::integer_literal(&args[0])
 		.filter(|digits| (0..=6).contains(digits))
@@ -239,7 +240,13 @@ fn lower_make_interval(
 fn lower_age(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
 	let mut values = lower_args(args, policy)?;
 	if values.len() == 1 {
-		let today = call("type::date", vec![call("time::now", Vec::new())]);
+		let today = call(
+			"type::date",
+			vec![call(
+				"sql::at_time_zone",
+				vec![call("time::now", Vec::new()), super::super::expr::pg_session_timezone()],
+			)],
+		);
 		values.insert(0, today);
 	}
 	Ok(strict(values, |v| call("time::age", v.to_vec())))

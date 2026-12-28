@@ -122,6 +122,15 @@ fn test_enum_tagged_variant_qux() {
 	// is_value
 	assert!(EnumTaggedVariant::is_value(&value));
 	assert!(value.is::<EnumTaggedVariant>());
+
+	// Short arrays should fail conversion instead of panicking
+	let empty_arr = Value::Object(object! { Qux: Value::Array(array![]) });
+	let short_arr =
+		Value::Object(object! { Qux: Value::Array(array![Value::String("qux".to_string())]) });
+	assert!(!EnumTaggedVariant::is_value(&empty_arr));
+	assert!(!EnumTaggedVariant::is_value(&short_arr));
+	assert!(EnumTaggedVariant::from_value(empty_arr).is_err());
+	assert!(EnumTaggedVariant::from_value(short_arr).is_err());
 }
 
 ////////////////////////////////////////////////////

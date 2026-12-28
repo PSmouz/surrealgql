@@ -593,7 +593,7 @@ impl TestIndexStore {
 
 	/// Opens a bare transaction, for the assertions that read keys directly
 	/// rather than driving an engine.
-	pub(crate) async fn transaction(&self, tt: TransactionType) -> Result<Transaction> {
+	pub(crate) async fn transaction(&self, tt: TransactionType) -> Result<Arc<Transaction>> {
 		self.tf.transaction(tt, self.sequences.clone()).await
 	}
 
@@ -601,7 +601,7 @@ impl TestIndexStore {
 	pub(crate) async fn env(&self, tt: TransactionType) -> TestIndexEnv {
 		TestIndexEnv {
 			store: self.clone(),
-			tx: Arc::new(self.transaction(tt).await.unwrap()),
+			tx: self.transaction(tt).await.unwrap(),
 		}
 	}
 }

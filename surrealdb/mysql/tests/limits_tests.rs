@@ -168,12 +168,12 @@ fn test_number_validation_rejected() {
 
 #[test]
 fn test_unsupported_column_attributes_are_refused() {
-	for attribute in
-		["CHARACTER SET utf8mb4", "CHARSET utf8mb4", "COLLATE utf8mb4_bin", "SRID 4326"]
+	let err = parse_statement("CREATE TABLE t (c VARCHAR(10) SRID 4326)")
+		.expect_err("the attribute must be refused");
+	assert!(matches!(err.kind, ErrorKind::Custom(_)), "SRID 4326: {err:?}");
+	for attribute in ["NOT NULL", "CHARACTER SET utf8mb4", "CHARSET utf8mb4", "COLLATE utf8mb4_bin"]
 	{
 		let sql = format!("CREATE TABLE t (c VARCHAR(10) {attribute})");
-		let err = parse_statement(&sql).expect_err("the attribute must be refused");
-		assert!(matches!(err.kind, ErrorKind::Custom(_)), "{attribute}: {err:?}");
+		assert!(parse_statement(&sql).is_ok(), "{attribute}");
 	}
-	assert!(parse_statement("CREATE TABLE t (c VARCHAR(10) NOT NULL)").is_ok());
 }

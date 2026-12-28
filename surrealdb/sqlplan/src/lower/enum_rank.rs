@@ -54,6 +54,70 @@ pub(crate) fn scalar_enum(expr: &BoundExpr) -> Option<&EnumRef> {
 		| BoundExpr::Cast {
 			..
 		}
+		| BoundExpr::Collate {
+			..
+		}
+		| BoundExpr::ScalarSubquery(_)
+		| BoundExpr::Exists(_)
+		| BoundExpr::InSubquery {
+			..
+		}
+		| BoundExpr::ArraySubquery(_)
+		| BoundExpr::WindowFunction {
+			..
+		}
+		| BoundExpr::UserVar(_)
+		| BoundExpr::SystemVar {
+			..
+		} => None,
+	}
+}
+
+/// The enum a list-of-labels column read by `expr` holds, where `expr` is a plain column
+/// reference to a column of an array of one enum (`mood[]`).
+pub(crate) fn array_enum(expr: &BoundExpr) -> Option<&EnumRef> {
+	match expr {
+		BoundExpr::Column(col) => match col.enum_column.as_deref() {
+			Some(EnumColumn {
+				reference,
+				shape: EnumShape::Array,
+			}) if col.id_table.is_none() => Some(reference),
+			Some(_) | None => None,
+		},
+		BoundExpr::Literal(_)
+		| BoundExpr::Access {
+			..
+		}
+		| BoundExpr::Param {
+			..
+		}
+		| BoundExpr::Binary {
+			..
+		}
+		| BoundExpr::Unary {
+			..
+		}
+		| BoundExpr::FunctionCall {
+			..
+		}
+		| BoundExpr::Case {
+			..
+		}
+		| BoundExpr::Between {
+			..
+		}
+		| BoundExpr::InList {
+			..
+		}
+		| BoundExpr::IsNull {
+			..
+		}
+		| BoundExpr::Cast {
+			..
+		}
+		| BoundExpr::Collate {
+			..
+		}
 		| BoundExpr::ScalarSubquery(_)
 		| BoundExpr::Exists(_)
 		| BoundExpr::InSubquery {

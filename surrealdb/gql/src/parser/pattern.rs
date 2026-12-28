@@ -8,8 +8,8 @@
 use parse_common::error::bail;
 
 use crate::gql::ast::{
-	EdgeDirection, EdgePattern, ElementPredicate, Ident, LabelExpr, NodePattern, PathMode,
-	PathPattern, PathPatternPrefix, PathSearchKind, PathStep, Quantifier, QuantifierKind,
+	EdgeDirection, EdgePattern, ElementPredicate, Ident, LabelExpr, NodePattern, PathCost,
+	PathMode, PathPattern, PathPatternPrefix, PathSearchKind, PathStep, Quantifier, QuantifierKind,
 };
 use crate::gql::parser::mac::{enter_object_recursion, expected, unexpected};
 use crate::gql::parser::{ParseResult, Parser};
@@ -19,7 +19,8 @@ impl Parser<'_> {
 	/// Parse a single path pattern: `pathVariableDeclaration?
 	/// pathPatternPrefix? pathPatternExpression` (GQL.g4:834), where the
 	/// expression must be a node pattern followed by zero or more edge-node
-	/// steps.
+	/// steps, then the optional `COST <expr>` of a weighted path search (a vendor
+	/// extension).
 	pub(super) fn parse_path_pattern(&mut self) -> ParseResult<PathPattern> {
 		// A path variable declaration is an identifier directly followed by
 		// `=`; an identifier in pattern position can be nothing else.
@@ -85,21 +86,36 @@ impl Parser<'_> {
 			});
 		}
 
+		// `COST <expr>` (a vendor extension): the hop cost of a weighted path
+		// search. Whether the pattern may carry one is the lowering's decision.
+		let cost = if self.peek_kind() == t!("COST") {
+			let keyword = self.pop_peek().span;
+			let expr = self.parse_expr()?;
+			Some(PathCost {
+				expr,
+				span: keyword.covers(self.last_span()),
+			})
+		} else {
+			None
+		};
+
 		Ok(PathPattern {
 			path_var,
 			prefix,
 			start,
 			steps,
+			cost,
 		})
 	}
 
 	/// Parse an optional `pathPatternPrefix` (GQL.g4:896-962): a path-search
-	/// selector (`ALL`/`ANY`/`SHORTEST` forms) and/or a path mode
-	/// (`WALK`/`TRAIL`/`SIMPLE`/`ACYCLIC`). Returns `None` when the next token
-	/// does not begin a prefix. The full ISO surface is accepted here; the
-	/// lowering rejects the combinations it does not yet execute, so syntax
-	/// errors stay limited to genuinely malformed prefixes (a bare `SHORTEST`
-	/// with neither a count nor `GROUP`, or a zero count).
+	/// selector (`ALL`/`ANY`/`SHORTEST` forms, and the vendor `CHEAPEST` forms
+	/// that mirror `SHORTEST`) and/or a path mode (`WALK`/`TRAIL`/`SIMPLE`/
+	/// `ACYCLIC`). Returns `None` when the next token does not begin a prefix.
+	/// The full ISO surface is accepted here; the lowering rejects the
+	/// combinations it does not yet execute, so syntax errors stay limited to
+	/// genuinely malformed prefixes (a bare `SHORTEST` or `CHEAPEST` with neither
+	/// a count nor `GROUP`, or a zero count).
 	fn parse_path_pattern_prefix(&mut self) -> ParseResult<Option<PathPatternPrefix>> {
 		let first = self.peek();
 		let start = first.span;
@@ -116,6 +132,8 @@ impl Parser<'_> {
 			self.pop_peek();
 			if self.eat(t!("SHORTEST")) {
 				PathSearchKind::AllShortest
+			} else if self.eat(t!("CHEAPEST")) {
+				PathSearchKind::AllCheapest
 			} else {
 				PathSearchKind::All
 			}
@@ -123,30 +141,43 @@ impl Parser<'_> {
 			self.pop_peek();
 			if self.eat(t!("SHORTEST")) {
 				PathSearchKind::AnyShortest
+			} else if self.eat(t!("CHEAPEST")) {
+				PathSearchKind::AnyCheapest
 			} else {
 				PathSearchKind::Any {
 					count: self.parse_optional_path_count()?,
 				}
 			}
-		} else if first.kind == t!("SHORTEST") {
+		} else if first.kind == t!("SHORTEST") || first.kind == t!("CHEAPEST") {
+			// `SHORTEST` and the weighted `CHEAPEST` share one grammar:
+			// `[k] [mode] [PATH|PATHS] [GROUP|GROUPS]`.
+			let weighted = first.kind == t!("CHEAPEST");
 			self.pop_peek();
 			let count = self.parse_optional_path_count()?;
 			let mode = self.parse_optional_path_mode()?;
 			self.eat_path_or_paths();
-			let kind = if self.eat(t!("GROUP")) || self.eat(t!("GROUPS")) {
-				PathSearchKind::ShortestGroups {
+			let grouped = self.eat(t!("GROUP")) || self.eat(t!("GROUPS"));
+			let kind = match (grouped, count, weighted) {
+				(true, count, false) => PathSearchKind::ShortestGroups {
 					count,
-				}
-			} else {
-				match count {
-					Some(count) => PathSearchKind::ShortestCounted {
-						count,
-					},
-					None => bail!(
-						"`SHORTEST` requires a path count (`SHORTEST k`) or `GROUP`",
-						@start.covers(self.last_span())
-					),
-				}
+				},
+				(true, count, true) => PathSearchKind::CheapestGroups {
+					count,
+				},
+				(false, Some(count), false) => PathSearchKind::ShortestCounted {
+					count,
+				},
+				(false, Some(count), true) => PathSearchKind::CheapestCounted {
+					count,
+				},
+				(false, None, false) => bail!(
+					"`SHORTEST` requires a path count (`SHORTEST k`) or `GROUP`",
+					@start.covers(self.last_span())
+				),
+				(false, None, true) => bail!(
+					"`CHEAPEST` requires a path count (`CHEAPEST k`) or `GROUP`",
+					@start.covers(self.last_span())
+				),
 			};
 			return Ok(Some(PathPatternPrefix {
 				kind,
@@ -157,8 +188,9 @@ impl Parser<'_> {
 			return Ok(None);
 		};
 
-		// Shared tail for `ALL` / `ANY` / `ALL SHORTEST` / `ANY SHORTEST`: an
-		// optional path mode then the optional `PATH`/`PATHS` noise word.
+		// Shared tail for `ALL` / `ANY` / `ALL SHORTEST` / `ANY SHORTEST` /
+		// `ALL CHEAPEST` / `ANY CHEAPEST`: an optional path mode then the
+		// optional `PATH`/`PATHS` noise word.
 		let mode = self.parse_optional_path_mode()?;
 		self.eat_path_or_paths();
 		Ok(Some(PathPatternPrefix {

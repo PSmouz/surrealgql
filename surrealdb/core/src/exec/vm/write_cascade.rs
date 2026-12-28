@@ -27,23 +27,33 @@
 // Instructions the IR lowering emits.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use surrealdb_types::ToSql;
 
-use super::{PooledState, State, internal, run_image};
+use super::{
+	DataInstr, FieldPermission, GateInstr, IndexPlan, ObserveInstr, PooledState, SchemaInstr,
+	State, StorageInstr, internal, run_image,
+};
 use crate::catalog::{Error as CatalogError, Permission};
 use crate::doc::Error as DocError;
 use crate::err::EngineError;
+use crate::exec::function::FunctionRegistry;
+use crate::exec::operators::write::place::PlaceStep;
 use crate::exec::operators::write::scope::KeptContexts;
 use crate::exec::operators::write::stages::purge;
 use crate::exec::permission::action_is_checked;
-use crate::exec::vm::program::{Label, Program, UnitId};
+use crate::exec::vm::ir_instr::IrForm;
+use crate::exec::vm::leaf::{Class, Seam};
+use crate::exec::vm::program::{
+	BlockInstr, DataShape, HostScalar, Instr, Label, LookupKey, Operand, Pipeline, Program, ROW,
+	Reg, Source, StoreInstr, UnitId, WriteInstr, WriteOutput, WriteSpec,
+};
 use crate::exec::{Error as ExecError, ExecutionContext, FlowResult};
 use crate::expr::{ControlFlow, Idiom};
 use crate::iam::Action;
-use crate::key::schema::ReferenceKey;
-use crate::val::{RecordId, TableName, Value};
+use crate::val::{Array, RecordId, TableName, Value};
 
 /// An instruction of a delete's cascades.
 #[derive(Debug, Clone, PartialEq)]
@@ -150,7 +160,7 @@ assert_plain!(RepairStrategy);
 thread_local! {
 	/// Number of cascade statements this thread has run as units. Tests
 	/// read it to confirm that a cascade ran as bytecode.
-	pub(in crate::exec::vm) static CASCADE_UNITS_RUN: std::cell::Cell<usize> =
+	pub(crate) static CASCADE_UNITS_RUN: std::cell::Cell<usize> =
 		const { std::cell::Cell::new(0) };
 }
 
@@ -181,9 +191,8 @@ impl ReferenceInstr {
 /// The reference keys of the record in flight's delete, drained, and the one
 /// being repaired.
 pub(super) struct References {
-	range: surrealdb_kvs::key::TypedRange<()>,
-	keys: std::vec::IntoIter<ReferenceKey<'static>>,
-	current: Option<ReferenceKey<'static>>,
+	drained: purge::DrainedReferences,
+	current: Option<purge::IncomingReference>,
 }
 
 /// Take `instr` for the record in flight, and answer the instruction the body
@@ -230,12 +239,11 @@ pub(super) async fn step(
 		ReferenceInstr::Drain {
 			target,
 		} => {
-			let Some((range, keys)) = purge::referencing_keys(&ctx, &rid).await? else {
+			let Some(drained) = purge::referencing_keys(&ctx, &rid).await? else {
 				return Ok(*target as usize);
 			};
 			write.references = Some(Box::new(References {
-				range,
-				keys: keys.into_iter(),
+				drained,
 				current: None,
 			}));
 		}
@@ -244,7 +252,7 @@ pub(super) async fn step(
 		} => {
 			crate::exec::vm::fuel::tick(ctx.exec(), 1).await?;
 			let references = references(write)?;
-			references.current = references.keys.next();
+			references.current = references.drained.next(ctx.exec()).await?;
 			if references.current.is_none() {
 				return Ok(*target as usize);
 			}
@@ -252,7 +260,7 @@ pub(super) async fn step(
 		ReferenceInstr::Release => {
 			let references =
 				write.references.take().ok_or_else(|| internal("references released twice"))?;
-			ctx.txn().delr(references.range).await.map_err(ControlFlow::Err)?;
+			ctx.txn().delr(references.drained.range).await.map_err(ControlFlow::Err)?;
 		}
 		ReferenceInstr::PurgeEdges {
 			..
@@ -280,29 +288,35 @@ fn references(write: &mut super::WriteState) -> FlowResult<&mut References> {
 	write.references.as_deref_mut().ok_or_else(|| internal("a reference taken before a drain"))
 }
 
-/// The referencing record in flight.
-fn referencing(write: &mut super::WriteState) -> FlowResult<RecordId> {
-	let key = references(write)?
+/// The referencing record and field in flight.
+fn current_reference(write: &mut super::WriteState) -> FlowResult<(RecordId, String)> {
+	let entry = references(write)?
 		.current
 		.as_ref()
 		.ok_or_else(|| internal("a repair with no referencing record"))?;
-	Ok(RecordId {
-		table: key.foreign_table.clone().into_owned(),
-		key: key.foreign_key.clone().into_owned(),
-	})
+	Ok((entry.record.clone(), entry.field.clone()))
 }
 
 /// Delete the records joined to the record in flight by an edge, when it has
 /// any: statement `unit` over the record as the vertex, in the frame that
 /// restores the actor's own permissions.
 async fn purge_edges(program: &Program, unit: Option<UnitId>, state: &mut State) -> FlowResult<()> {
+	let rid = {
+		let write = state
+			.write
+			.as_deref_mut()
+			.ok_or_else(|| internal("a write body with no write state"))?;
+		let (row, ctx) = write.in_flight()?;
+		let rid = deleted(row)?;
+		if !purge::has_edges(&ctx, &rid).await? {
+			return Ok(());
+		}
+		rid
+	};
+	flush_materialized(state).await?;
 	let write =
 		state.write.as_deref_mut().ok_or_else(|| internal("a write body with no write state"))?;
-	let (row, ctx) = write.in_flight()?;
-	let rid = deleted(row)?;
-	if !purge::has_edges(&ctx, &rid).await? {
-		return Ok(());
-	}
+	let (_, ctx) = write.in_flight()?;
 	let caller = ctx.exec().with_caller_perms();
 	let vertex = Value::from(rid);
 	let Some(unit) = unit else {
@@ -341,12 +355,7 @@ async fn repair(program: &Program, tables: &[TableRepairs], state: &mut State) -
 		state.write.as_deref_mut().ok_or_else(|| internal("a write body with no write state"))?;
 	let (row, ctx) = write.in_flight()?;
 	let rid = deleted(row)?;
-	let referencing = referencing(write)?;
-	let field = references(write)?
-		.current
-		.as_ref()
-		.map(|key| key.foreign_field.clone().into_owned())
-		.ok_or_else(|| internal("a repair with no referencing record"))?;
+	let (referencing, field) = current_reference(write)?;
 	let repairs =
 		tables.iter().find(|repairs| repairs.table == referencing.table).ok_or_else(|| {
 			internal(&format!("a referencing table outside the repairs: {}", referencing.table))
@@ -383,6 +392,9 @@ async fn repair(program: &Program, tables: &[TableRepairs], state: &mut State) -
 	// cascade frame, which holds whether the caller's reads are checked however
 	// deep the repair runs beneath events or other cascades.
 	let hide = ctx.exec().caller_view_checked();
+	if !ctx.exec().ctx().foreign_key_checks() {
+		return Ok(());
+	}
 	match strategy {
 		RepairStrategy::Ignore => Ok(()),
 		RepairStrategy::Reject => {
@@ -404,6 +416,7 @@ async fn repair(program: &Program, tables: &[TableRepairs], state: &mut State) -
 				(purge::PURGE_REFERENCING, Value::from(referencing)),
 				(purge::PURGE_DELETED, Value::from(rid.clone())),
 			]);
+			flush_materialized(state).await?;
 			run_statement(program, *unit, frame, state)
 				.await
 				.map(|_| ())
@@ -414,12 +427,18 @@ async fn repair(program: &Program, tables: &[TableRepairs], state: &mut State) -
 			read,
 			unset,
 			subtract,
-		} => unset_link(program, [*read, *unset, *subtract], field, &rid, &referencing, state)
-			.await
-			.map_err(|err| purge::wrap(shown, super::hide_conflict_record(err, hide))),
+		} => {
+			flush_materialized(state).await?;
+			unset_link(program, [*read, *unset, *subtract], field, &rid, &referencing, state)
+				.await
+				.map_err(|err| purge::wrap(shown, super::hide_conflict_record(err, hide)))
+		}
 		RepairStrategy::Custom {
 			clause,
-		} => custom(program, *clause, &rid, referencing, shown, state).await,
+		} => {
+			flush_materialized(state).await?;
+			custom(program, *clause, &rid, referencing, shown, state).await
+		}
 	}
 }
 
@@ -705,6 +724,1639 @@ async fn custom(
 	}
 }
 
+/// Statement-level coalescing scope for `MATERIALIZE INTO` list updates.
+#[derive(Default)]
+enum CoalesceScope {
+	/// Coalescing disabled for this run.
+	#[default]
+	Disabled,
+	/// Single-table inline write whose first record pins the table name.
+	AnySingleTable,
+	/// Single-table write restricted to `Table`.
+	Table(TableName),
+}
+
+/// Buffered per-parent `(remove, add)` deltas for one `MATERIALIZE INTO` write unit.
+struct MaterializeBatch {
+	key: (usize, UnitId),
+	units: super::super::UnitTable,
+	unit: UnitId,
+	base_exec: ExecutionContext,
+	parents: BTreeMap<RecordId, BTreeMap<RecordId, bool>>,
+}
+
+/// One delta recorded inside an open per-record savepoint, merged into `batches` only when the
+/// outermost savepoint releases.
+struct StagedDelta {
+	key: (usize, UnitId),
+	units: super::super::UnitTable,
+	unit: UnitId,
+	base_exec: ExecutionContext,
+	parent: RecordId,
+	child: RecordId,
+	adding: bool,
+}
+
+/// Statement-scoped coalescer for `MATERIALIZE INTO` list updates.
+///
+/// Enabled only inside [`super::run_write`] when the outer write targets a single table and no
+/// per-record expression in the statement can observe another table's stored records between rows.
+#[derive(Default)]
+pub(super) struct CoalescedMaterialize {
+	scope: CoalesceScope,
+	outer_program_ptr: usize,
+	batches: Vec<MaterializeBatch>,
+	staged: Vec<Vec<StagedDelta>>,
+	checked_stages: Vec<(usize, bool)>,
+	checked_filters: Vec<((usize, UnitId), bool)>,
+}
+
+impl CoalescedMaterialize {
+	/// Configure statement-level coalescing at the start of [`super::run_write`].
+	pub(super) fn begin_statement(
+		&mut self,
+		program: &Program,
+		group: Option<u16>,
+		spec: &WriteSpec,
+		registry: &FunctionRegistry,
+	) {
+		self.reset();
+		self.outer_program_ptr = std::ptr::from_ref(program) as usize;
+		self.scope = statement_coalesce_scope(program, group, spec, registry);
+	}
+
+	/// Clear all state after a statement finishes or resets.
+	pub(super) fn reset(&mut self) {
+		self.scope = CoalesceScope::Disabled;
+		self.outer_program_ptr = 0;
+		self.batches.clear();
+		self.staged.clear();
+		self.checked_stages.clear();
+		self.checked_filters.clear();
+	}
+
+	/// Discard any uncommitted deltas held for open savepoints.
+	pub(super) fn discard_staged(&mut self) {
+		self.staged.clear();
+	}
+
+	/// Open a new savepoint frame mirroring [`super::OpenSavepoints::push`].
+	pub(super) fn push_savepoint(&mut self) {
+		self.staged.push(Vec::new());
+	}
+
+	/// Close the innermost savepoint frame mirroring [`super::OpenSavepoints::close`].
+	pub(super) fn close_savepoint(&mut self, rollback: bool) {
+		let Some(top) = self.staged.pop() else {
+			return;
+		};
+		if rollback {
+			return;
+		}
+		if let Some(parent_frame) = self.staged.last_mut() {
+			parent_frame.extend(top);
+		} else {
+			for delta in top {
+				self.apply_delta(delta);
+			}
+		}
+	}
+
+	fn admits_table(&mut self, table: &TableName) -> bool {
+		match &self.scope {
+			CoalesceScope::Disabled => false,
+			CoalesceScope::Table(expected) => {
+				if expected == table {
+					true
+				} else {
+					self.scope = CoalesceScope::Disabled;
+					false
+				}
+			}
+			CoalesceScope::AnySingleTable => {
+				self.scope = CoalesceScope::Table(table.clone());
+				true
+			}
+		}
+	}
+
+	fn stage_is_row_local(&mut self, program: &Program, registry: &FunctionRegistry) -> bool {
+		let ptr = std::ptr::from_ref(program) as usize;
+		if ptr == self.outer_program_ptr {
+			return true;
+		}
+		if let Some((_, ok)) = self.checked_stages.iter().find(|(seen, _)| *seen == ptr) {
+			return *ok;
+		}
+		let ok = stage_bundle_is_row_local(program, registry);
+		self.checked_stages.push((ptr, ok));
+		ok
+	}
+
+	fn filter_is_row_local(
+		&mut self,
+		units: &super::super::UnitTable,
+		unit: UnitId,
+		registry: &FunctionRegistry,
+	) -> bool {
+		let key = (super::arena_of(units), unit);
+		if let Some((_, ok)) = self.checked_filters.iter().find(|(seen, _)| *seen == key) {
+			return *ok;
+		}
+		let ok = units
+			.get(unit.0 as usize)
+			.is_some_and(|filter| filter_program_is_row_local(filter, registry));
+		self.checked_filters.push((key, ok));
+		ok
+	}
+
+	fn record(&mut self, delta: StagedDelta) {
+		if let Some(frame) = self.staged.last_mut() {
+			frame.push(delta);
+		} else {
+			self.apply_delta(delta);
+		}
+	}
+
+	/// Record that the statement is about to read or load a subject in `table`.
+	/// Returns `true` if earlier subjects buffered `MATERIALIZE INTO` deltas for a different
+	/// table and they must be flushed before `table` is read from storage.
+	pub(super) fn note_subject_table(&mut self, table: &TableName) -> bool {
+		match &self.scope {
+			CoalesceScope::Disabled => false,
+			CoalesceScope::AnySingleTable => {
+				self.scope = CoalesceScope::Table(table.clone());
+				false
+			}
+			CoalesceScope::Table(expected) => {
+				if expected == table {
+					false
+				} else {
+					self.scope = CoalesceScope::Disabled;
+					self.staged.is_empty() && !self.batches.is_empty()
+				}
+			}
+		}
+	}
+
+	fn apply_delta(&mut self, delta: StagedDelta) {
+		let StagedDelta {
+			key,
+			units,
+			unit,
+			base_exec,
+			parent,
+			child,
+			adding,
+		} = delta;
+		let batch = match self.batches.iter_mut().find(|batch| batch.key == key) {
+			Some(batch) => batch,
+			None => {
+				self.batches.push(MaterializeBatch {
+					key,
+					units,
+					unit,
+					base_exec,
+					parents: BTreeMap::new(),
+				});
+				match self.batches.last_mut() {
+					Some(batch) => batch,
+					None => return,
+				}
+			}
+		};
+		batch.parents.entry(parent).or_default().insert(child, adding);
+	}
+}
+
+/// Flush all buffered `MATERIALIZE INTO` updates accumulated so far in the statement, running at
+/// most one `UPDATE` per `(destination_field, parent_record)`.
+pub(super) async fn flush_materialized(state: &mut State) -> FlowResult<()> {
+	let batches = {
+		let Some(write) = state.write.as_deref_mut() else {
+			return Ok(());
+		};
+		if write.materialize.batches.is_empty() {
+			return Ok(());
+		}
+		std::mem::take(&mut write.materialize.batches)
+	};
+	for batch in batches {
+		if batch.parents.is_empty() {
+			continue;
+		}
+		let probe_exec = batch
+			.base_exec
+			.with_params([crate::exec::materialize::mark()])
+			.dive()
+			.map_err(ControlFlow::Err)?;
+		let admitted =
+			state.write.as_deref().is_some_and(|write| write.admitted.contains(&batch.key));
+		let statement = if admitted {
+			let held = batch.units.get(batch.unit.0 as usize);
+			Arc::clone(held.ok_or_else(|| internal("a cascade statement the table does not hold"))?)
+		} else {
+			let statement = Arc::clone(super::super::host::admitted_unit(
+				&batch.units,
+				batch.unit,
+				&probe_exec,
+			)?);
+			if let Some(write) = state.write.as_deref_mut() {
+				write.admitted.push(batch.key);
+			}
+			statement
+		};
+		for (parent, children) in batch.parents {
+			let mut remove = Vec::new();
+			let mut add = Vec::new();
+			for (child, adding) in children {
+				if adding {
+					add.push(Value::from(child));
+				} else {
+					remove.push(Value::from(child));
+				}
+			}
+			if remove.is_empty() && add.is_empty() {
+				continue;
+			}
+			let exec = batch
+				.base_exec
+				.with_params([
+					(crate::exec::materialize::PARENT, Value::from(parent)),
+					(crate::exec::materialize::REMOVE, Value::Array(Array(remove))),
+					(crate::exec::materialize::ADD, Value::Array(Array(add))),
+					crate::exec::materialize::mark(),
+				])
+				.dive()
+				.map_err(ControlFlow::Err)?;
+			run_found(Arc::clone(&statement), Arc::clone(&batch.units), batch.key, exec, state)
+				.await?;
+		}
+	}
+	Ok(())
+}
+
+/// Called before loading or scanning subjects of `table`. If earlier subjects in the same
+/// statement buffered `MATERIALIZE INTO` deltas for a different table, disables coalescing for
+/// the rest of the statement and flushes those deltas before `table` is read from storage.
+pub(super) async fn before_subject_table(state: &mut State, table: &TableName) -> FlowResult<()> {
+	let should_flush =
+		state.write.as_deref_mut().is_some_and(|write| write.materialize.note_subject_table(table));
+	if should_flush {
+		flush_materialized(state).await?;
+	}
+	Ok(())
+}
+
+/// Determine whether `group` of `program` is a single-table write whose per-record pipelines and
+/// clauses cannot read another table's stored records between rows.
+fn statement_coalesce_scope(
+	program: &Program,
+	group: Option<u16>,
+	spec: &WriteSpec,
+	registry: &FunctionRegistry,
+) -> CoalesceScope {
+	let mut known_table: Option<TableName> = match &spec.tables {
+		Some(tables) => {
+			if let Some(linked) = &tables.linked {
+				Some(linked.table.clone())
+			} else if tables.by_name.is_some()
+				|| tables.default.is_some()
+				|| tables.tables.is_empty()
+			{
+				None
+			} else if let [(table, _)] = tables.tables.as_slice() {
+				Some(table.clone())
+			} else {
+				return CoalesceScope::Disabled;
+			}
+		}
+		None => None,
+	};
+	if let Some(data) = &spec.shape.data
+		&& !data_shape_is_row_local(program, data, registry)
+	{
+		return CoalesceScope::Disabled;
+	}
+	if let Some(dup) = &spec.shape.duplicate_update
+		&& !data_shape_is_row_local(program, dup, registry)
+	{
+		return CoalesceScope::Disabled;
+	}
+	for pipeline in program.pipelines.iter().filter(|pipeline| pipeline.group == group) {
+		if pipeline.enforce.is_some() {
+			return CoalesceScope::Disabled;
+		}
+		if !write_pipeline_source_is_row_local(
+			program,
+			&pipeline.source,
+			&mut known_table,
+			registry,
+		) {
+			return CoalesceScope::Disabled;
+		}
+		if !code_is_row_local(program, &pipeline.code, registry, true, &[], 0) {
+			return CoalesceScope::Disabled;
+		}
+	}
+	match known_table {
+		Some(table) => CoalesceScope::Table(table),
+		None => CoalesceScope::AnySingleTable,
+	}
+}
+
+fn same_or_set_table(known: &mut Option<TableName>, table: &TableName) -> bool {
+	match known {
+		Some(existing) => existing == table,
+		None => {
+			*known = Some(table.clone());
+			true
+		}
+	}
+}
+
+fn write_pipeline_source_is_row_local(
+	program: &Program,
+	source: &Source,
+	known_table: &mut Option<TableName>,
+	registry: &FunctionRegistry,
+) -> bool {
+	match source {
+		Source::WriteTargets {
+			..
+		}
+		| Source::WriteInserts {
+			..
+		}
+		| Source::Once
+		| Source::Vacant {
+			..
+		} => true,
+		Source::WriteEdges {
+			through,
+			..
+		} => host_scalar_is_row_local(program, through, registry),
+		Source::Scan {
+			table,
+			..
+		}
+		| Source::Bitmap {
+			table,
+			..
+		}
+		| Source::FullText {
+			table,
+			..
+		}
+		| Source::Knn {
+			table,
+			..
+		} => same_or_set_table(known_table, table),
+		Source::Record {
+			table,
+			record,
+			..
+		} => {
+			same_or_set_table(known_table, table)
+				&& host_scalar_is_row_local(program, record, registry)
+		}
+		Source::Lookup {
+			table,
+			key,
+			..
+		} => {
+			same_or_set_table(known_table, table)
+				&& match key {
+					LookupKey::Scalar(scalar) => {
+						host_scalar_is_row_local(program, scalar, registry)
+					}
+					LookupKey::Parent(_) | LookupKey::Join => false,
+				}
+		}
+		Source::Index {
+			index,
+			..
+		} => same_or_set_table(known_table, &index.definition().table_name),
+		Source::IndexUnion {
+			branches,
+			..
+		} => branches
+			.iter()
+			.all(|branch| same_or_set_table(known_table, &branch.index.definition().table_name)),
+		Source::Count {
+			..
+		}
+		| Source::Union(_)
+		| Source::Values {
+			..
+		}
+		| Source::Nested {
+			..
+		}
+		| Source::Probe {
+			..
+		}
+		| Source::Sorted {
+			..
+		}
+		| Source::Groups {
+			..
+		}
+		| Source::Split {
+			..
+		}
+		| Source::Join {
+			..
+		}
+		| Source::Changes {
+			..
+		}
+		| Source::LightweightEdges {
+			..
+		} => false,
+	}
+}
+
+fn stage_bundle_is_row_local(program: &Program, registry: &FunctionRegistry) -> bool {
+	if let Some(spec) = &program.write {
+		if let Some(data) = &spec.shape.data
+			&& !data_shape_is_row_local(program, data, registry)
+		{
+			return false;
+		}
+		if let Some(dup) = &spec.shape.duplicate_update
+			&& !data_shape_is_row_local(program, dup, registry)
+		{
+			return false;
+		}
+	}
+	program.pipelines.iter().all(|pipeline| {
+		pipeline.enforce.is_none()
+			&& matches!(pipeline.source, Source::Once)
+			&& code_is_row_local(program, &pipeline.code, registry, true, &[], 0)
+	})
+}
+
+fn filter_program_is_row_local(program: &Program, registry: &FunctionRegistry) -> bool {
+	if !program.groups.is_empty() || program.write.is_some() || program.pipelines.len() != 1 {
+		return false;
+	}
+	let pipeline: &Pipeline = &program.pipelines[0];
+	if pipeline.enforce.is_some() {
+		return false;
+	}
+	let source_ok = match &pipeline.source {
+		Source::Once => true,
+		Source::Values {
+			value,
+			..
+		} => host_scalar_is_row_local(program, value, registry),
+		Source::Scan {
+			..
+		}
+		| Source::Record {
+			..
+		}
+		| Source::Index {
+			..
+		}
+		| Source::Lookup {
+			..
+		}
+		| Source::IndexUnion {
+			..
+		}
+		| Source::Bitmap {
+			..
+		}
+		| Source::FullText {
+			..
+		}
+		| Source::Knn {
+			..
+		}
+		| Source::Count {
+			..
+		}
+		| Source::Union(_)
+		| Source::Nested {
+			..
+		}
+		| Source::Probe {
+			..
+		}
+		| Source::Sorted {
+			..
+		}
+		| Source::Groups {
+			..
+		}
+		| Source::Split {
+			..
+		}
+		| Source::Join {
+			..
+		}
+		| Source::Changes {
+			..
+		}
+		| Source::WriteTargets {
+			..
+		}
+		| Source::WriteInserts {
+			..
+		}
+		| Source::WriteEdges {
+			..
+		}
+		| Source::LightweightEdges {
+			..
+		}
+		| Source::Vacant {
+			..
+		} => false,
+	};
+	source_ok
+		&& code_is_row_local(program, &pipeline.code, registry, true, &[], 0)
+		&& program.host_code.iter().all(|hp| {
+			hp.enforce.is_none()
+				&& matches!(hp.source, Source::Once)
+				&& code_is_row_local(program, &hp.code, registry, false, &[], 0)
+		})
+}
+
+fn host_scalar_is_row_local(
+	program: &Program,
+	scalar: &HostScalar,
+	registry: &FunctionRegistry,
+) -> bool {
+	match scalar {
+		HostScalar::Const(_) => true,
+		HostScalar::Code(idx) => host_pipeline_is_row_local(program, *idx, registry, false, &[], 0),
+	}
+}
+
+fn host_pipeline_is_row_local(
+	program: &Program,
+	idx: u16,
+	registry: &FunctionRegistry,
+	row_never_record_id: bool,
+	object_params: &[&str],
+	depth: u8,
+) -> bool {
+	if depth > 4 {
+		return false;
+	}
+	let Some(hp) = program.host_code.get(idx as usize) else {
+		return false;
+	};
+	hp.enforce.is_none()
+		&& matches!(hp.source, Source::Once)
+		&& code_is_row_local(
+			program,
+			&hp.code,
+			registry,
+			row_never_record_id,
+			object_params,
+			depth + 1,
+		)
+}
+
+fn data_shape_is_row_local(
+	program: &Program,
+	shape: &DataShape,
+	registry: &FunctionRegistry,
+) -> bool {
+	match shape {
+		DataShape::Set(assigns) => assigns.iter().all(|assign| {
+			assign.steps.iter().all(|step| match step {
+				PlaceStep::Field(_)
+				| PlaceStep::Lookup(_)
+				| PlaceStep::First
+				| PlaceStep::Last
+				| PlaceStep::All
+				| PlaceStep::Unaddressed => true,
+				PlaceStep::Subscript {
+					expr,
+					..
+				} => host_pipeline_is_row_local(program, *expr, registry, true, &[], 0),
+				PlaceStep::Where(expr) => {
+					host_pipeline_is_row_local(program, *expr, registry, false, &[], 0)
+				}
+			})
+		}),
+		DataShape::Unset(_)
+		| DataShape::Content
+		| DataShape::Replace
+		| DataShape::Merge
+		| DataShape::Patch => true,
+	}
+}
+
+fn field_permission_is_row_local(
+	program: &Program,
+	perm: FieldPermission,
+	registry: &FunctionRegistry,
+	depth: u8,
+) -> bool {
+	match perm {
+		FieldPermission::Allow | FieldPermission::Deny => true,
+		FieldPermission::Predicate(p) => {
+			host_pipeline_is_row_local(program, p, registry, true, &[], depth)
+		}
+	}
+}
+
+fn write_instr_is_row_local(
+	program: &Program,
+	instr: &WriteInstr,
+	registry: &FunctionRegistry,
+	depth: u8,
+) -> bool {
+	match instr {
+		WriteInstr::ShowImage {
+			view,
+			..
+		} => view.is_none_or(|v| host_pipeline_is_row_local(program, v, registry, true, &[], depth)),
+		WriteInstr::SetOutput {
+			output,
+		} => match output {
+			WriteOutput::None | WriteOutput::Null | WriteOutput::Shown(_) | WriteOutput::Diff => {
+				true
+			}
+			WriteOutput::Projection(p) => {
+				host_pipeline_is_row_local(program, *p, registry, true, &["before"], depth)
+			}
+		},
+		WriteInstr::Data(di) => match di {
+			DataInstr::Snapshot {
+				view,
+				bare,
+				..
+			}
+			| DataInstr::ApplyPatch {
+				view,
+				bare,
+				..
+			} => {
+				view.is_none_or(|v| {
+					host_pipeline_is_row_local(program, v, registry, true, &[], depth)
+				}) && bare.is_none_or(|b| {
+					host_pipeline_is_row_local(program, b, registry, true, &[], depth)
+				})
+			}
+			DataInstr::SnapshotKeyParts {
+				view,
+				..
+			} => view
+				.is_none_or(|v| host_pipeline_is_row_local(program, v, registry, true, &[], depth)),
+			DataInstr::Where {
+				pipeline: p,
+				..
+			} => host_pipeline_is_row_local(program, *p, registry, true, &[], depth),
+			DataInstr::ComputeInput {
+				pipeline: p,
+				binds_input,
+			} => {
+				let object_params: &[&str] = if *binds_input {
+					&["input"]
+				} else {
+					&[]
+				};
+				p.is_none_or(|idx| {
+					host_pipeline_is_row_local(program, idx, registry, true, object_params, depth)
+				})
+			}
+			DataInstr::GenerateId {
+				default: p,
+			} => p.is_none_or(|idx| {
+				host_pipeline_is_row_local(program, idx, registry, true, &[], depth)
+			}),
+			DataInstr::Matched
+			| DataInstr::JumpIfInput {
+				..
+			}
+			| DataInstr::ApplyInput
+			| DataInstr::CheckDataFields
+			| DataInstr::StampRecordFields
+			| DataInstr::SettleKeyFields
+			| DataInstr::MergeSupplied => true,
+		},
+		WriteInstr::Schema(si) => match si {
+			SchemaInstr::Field {
+				write,
+				..
+			} => {
+				field_permission_is_row_local(program, write.create, registry, depth)
+					&& field_permission_is_row_local(program, write.update, registry, depth)
+			}
+			SchemaInstr::Default {
+				pipeline: p,
+			}
+			| SchemaInstr::Value {
+				pipeline: p,
+			}
+			| SchemaInstr::Derive {
+				pipeline: p,
+				..
+			} => host_pipeline_is_row_local(program, *p, registry, true, &[], depth),
+			SchemaInstr::Asserts {
+				pipelines,
+			} => pipelines
+				.iter()
+				.flatten()
+				.all(|p| host_pipeline_is_row_local(program, *p, registry, true, &[], depth)),
+			SchemaInstr::Observe {
+				pipelines,
+			} => pipelines
+				.iter()
+				.all(|p| host_pipeline_is_row_local(program, *p, registry, true, &[], depth)),
+			SchemaInstr::Begin {
+				..
+			}
+			| SchemaInstr::NextPlace {
+				..
+			}
+			| SchemaInstr::JumpIfPlaceNone {
+				..
+			}
+			| SchemaInstr::Coerce {
+				..
+			}
+			| SchemaInstr::DeferAssert
+			| SchemaInstr::Permit
+			| SchemaInstr::Land
+			| SchemaInstr::EndField
+			| SchemaInstr::Finish {
+				..
+			}
+			| SchemaInstr::Cleanup {
+				..
+			}
+			| SchemaInstr::Cycle {
+				..
+			} => true,
+		},
+		WriteInstr::Permissions(gi) => match gi {
+			GateInstr::Judge {
+				plain,
+				derived,
+				..
+			} => {
+				host_pipeline_is_row_local(program, *plain, registry, true, &[], depth)
+					&& derived.is_none_or(|d| {
+						host_pipeline_is_row_local(program, d, registry, true, &[], depth)
+					})
+			}
+			GateInstr::Tenant
+			| GateInstr::JumpIfNoId {
+				..
+			}
+			| GateInstr::JumpIfUnchecked {
+				..
+			} => true,
+		},
+		WriteInstr::Observe(oi) => match oi {
+			ObserveInstr::Events {
+				..
+			}
+			| ObserveInstr::RecordChange
+			| ObserveInstr::Views {
+				..
+			}
+			| ObserveInstr::Lives(_) => true,
+		},
+		WriteInstr::Storage(sti) => match sti {
+			StorageInstr::CheckIndexes {
+				lowered,
+			}
+			| StorageInstr::IndexEntries {
+				lowered,
+				..
+			}
+			| StorageInstr::IndexNative {
+				lowered,
+				..
+			} => lowered.per_index.iter().all(|plan| match plan {
+				IndexPlan::Removed => true,
+				IndexPlan::Entries {
+					columns,
+					guard,
+					..
+				} => {
+					host_pipeline_is_row_local(program, *columns, registry, true, &[], depth)
+						&& guard.is_none_or(|g| {
+							host_pipeline_is_row_local(program, g, registry, true, &[], depth)
+						})
+				}
+				IndexPlan::Native {
+					columns,
+					guard,
+					..
+				} => {
+					host_pipeline_is_row_local(program, *columns, registry, true, &[], depth)
+						&& guard.is_none_or(|g| {
+							host_pipeline_is_row_local(program, g, registry, true, &[], depth)
+						})
+				}
+			}),
+			StorageInstr::JumpIf {
+				..
+			}
+			| StorageInstr::RefuseView
+			| StorageInstr::RefuseLightweight {
+				..
+			}
+			| StorageInstr::RefuseTableType {
+				..
+			}
+			| StorageInstr::Clear
+			| StorageInstr::Store {
+				..
+			}
+			| StorageInstr::RequireEndpoints
+			| StorageInstr::RefuseLightweightEndpoints
+			| StorageInstr::DeleteLegacyPointers
+			| StorageInstr::WriteEdgeKeys {
+				..
+			}
+			| StorageInstr::CacheEdge
+			| StorageInstr::PinEndpoints
+			| StorageInstr::RequireUnmovedEndpoints
+			| StorageInstr::RewriteInlinePointers
+			| StorageInstr::DeleteRecord
+			| StorageInstr::PurgePointers
+			| StorageInstr::References(_)
+			| StorageInstr::SyncReferences {
+				..
+			}
+			| StorageInstr::MarkDocIdPending
+			| StorageInstr::ReleaseDocId => true,
+		},
+		WriteInstr::Record
+		| WriteInstr::Gate {
+			..
+		}
+		| WriteInstr::Begin
+		| WriteInstr::LoadNamedSubject
+		| WriteInstr::JumpIfNew {
+			..
+		}
+		| WriteInstr::JumpIfNotIterationInitial {
+			..
+		}
+		| WriteInstr::SavepointPush
+		| WriteInstr::SavepointRelease
+		| WriteInstr::SavepointRollback
+		| WriteInstr::SavepointEndSkipped
+		| WriteInstr::ReachedStore
+		| WriteInstr::TryBegin {
+			..
+		}
+		| WriteInstr::TryEnd
+		| WriteInstr::ClearMutated
+		| WriteInstr::RethrowSignal
+		| WriteInstr::Rethrow
+		| WriteInstr::ClassifyCreateFailure {
+			..
+		}
+		| WriteInstr::JumpIfDone {
+			..
+		}
+		| WriteInstr::ReloadForUpdate
+		| WriteInstr::CarryBegin
+		| WriteInstr::CarryEnd
+		| WriteInstr::RaiseCarried
+		| WriteInstr::End {
+			..
+		}
+		| WriteInstr::JumpIfImport {
+			..
+		}
+		| WriteInstr::JumpIfNoPostImage {
+			..
+		}
+		| WriteInstr::ClearCurrentReduced
+		| WriteInstr::DispatchTable {
+			..
+		} => true,
+	}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegSafety {
+	Unwritten,
+	RowOrObject,
+	Unsafe,
+}
+
+/// Flow- and loop-insensitive classification of registers in `code` that can only ever hold a
+/// non-`RecordId`, non-`Array`, non-`Set` value (a row/snapshot object, `NONE`, or a freshly built
+/// object), so an [`Instr::Access`] reading a top-level field from them cannot dereference storage.
+fn compute_safe_object_regs(
+	program: &Program,
+	code: &[Instr],
+	row_never_record_id: bool,
+	object_params: &[&str],
+) -> Vec<RegSafety> {
+	let mut states = Vec::new();
+	let mut copies: Vec<(Reg, Reg)> = Vec::new();
+	let mark_safe = |states: &mut Vec<RegSafety>, reg: Reg| {
+		let idx = reg as usize;
+		if states.len() <= idx {
+			states.resize(idx + 1, RegSafety::Unwritten);
+		}
+		if states[idx] == RegSafety::Unwritten {
+			states[idx] = RegSafety::RowOrObject;
+		}
+	};
+	let mark_unsafe = |states: &mut Vec<RegSafety>, reg: Reg| {
+		let idx = reg as usize;
+		if states.len() <= idx {
+			states.resize(idx + 1, RegSafety::Unwritten);
+		}
+		states[idx] = RegSafety::Unsafe;
+	};
+	let const_is_object_or_none = |c: u32| -> bool {
+		program
+			.consts
+			.get(c as usize)
+			.is_some_and(|v| matches!(v, Value::Object(_) | Value::None | Value::Null))
+	};
+	if row_never_record_id {
+		mark_safe(&mut states, ROW);
+	} else {
+		mark_unsafe(&mut states, ROW);
+	}
+	for instr in code {
+		match instr {
+			Instr::LoadRow {
+				dst,
+			}
+			| Instr::FetchRow {
+				dst,
+				..
+			} => {
+				if row_never_record_id {
+					mark_safe(&mut states, *dst);
+				} else {
+					mark_unsafe(&mut states, *dst);
+				}
+			}
+			Instr::NewObject {
+				dst,
+			}
+			| Instr::SeedObject {
+				dst,
+			}
+			| Instr::BuildObject {
+				dst,
+				..
+			} => mark_safe(&mut states, *dst),
+			Instr::LoadParam {
+				param,
+				dst,
+				frame,
+			} => {
+				let safe = frame.is_none()
+					&& program.params.get(*param as usize).is_some_and(|spec| {
+						spec.guard.is_none() && object_params.contains(&spec.name.as_str())
+					});
+				if safe {
+					mark_safe(&mut states, *dst);
+				} else {
+					mark_unsafe(&mut states, *dst);
+				}
+			}
+			Instr::Load {
+				dst,
+				src,
+			} => match src {
+				Operand::Reg(src_reg) => {
+					mark_safe(&mut states, *dst);
+					copies.push((*dst, *src_reg));
+				}
+				Operand::Const(c) if const_is_object_or_none(*c) => mark_safe(&mut states, *dst),
+				Operand::Const(_) | Operand::Field(_) => mark_unsafe(&mut states, *dst),
+			},
+			Instr::DocumentRoot {
+				or,
+				dst,
+			} => {
+				if row_never_record_id {
+					match or {
+						Operand::Reg(src_reg) => {
+							mark_safe(&mut states, *dst);
+							copies.push((*dst, *src_reg));
+						}
+						Operand::Const(c) if const_is_object_or_none(*c) => {
+							mark_safe(&mut states, *dst);
+						}
+						Operand::Const(_) | Operand::Field(_) => mark_unsafe(&mut states, *dst),
+					}
+				} else {
+					mark_unsafe(&mut states, *dst);
+				}
+			}
+			Instr::TryNone {
+				dst,
+				..
+			} => {
+				if let Some(dst) = dst {
+					mark_safe(&mut states, *dst);
+				}
+			}
+			Instr::CoerceField {
+				reg: dst,
+				..
+			}
+			| Instr::CompareFieldInt {
+				dst,
+				..
+			}
+			| Instr::Compare {
+				dst,
+				..
+			}
+			| Instr::Arith {
+				dst,
+				..
+			}
+			| Instr::Unary {
+				dst,
+				..
+			}
+			| Instr::NewArray {
+				dst,
+			}
+			| Instr::ArrayPush {
+				array: dst,
+				..
+			}
+			| Instr::LoadSlot {
+				dst,
+				..
+			}
+			| Instr::SortKey {
+				dst,
+				..
+			}
+			| Instr::Fetch {
+				dst,
+				..
+			}
+			| Instr::Access {
+				dst,
+				..
+			}
+			| Instr::Each {
+				dst,
+				..
+			}
+			| Instr::CollectPush {
+				collection: dst,
+				..
+			}
+			| Instr::Nav {
+				dst,
+				..
+			}
+			| Instr::Call {
+				dst,
+				..
+			}
+			| Instr::FunctionReturn {
+				dst,
+				..
+			}
+			| Instr::FunctionCall {
+				dst,
+				..
+			}
+			| Instr::ArrayArg {
+				dst,
+				..
+			}
+			| Instr::ClosureReturn {
+				dst,
+				..
+			}
+			| Instr::MakeClosure {
+				dst,
+				..
+			}
+			| Instr::ClosureField {
+				dst,
+				..
+			}
+			| Instr::Invoke {
+				dst,
+				..
+			}
+			| Instr::Lookup {
+				dst,
+				..
+			}
+			| Instr::Extract {
+				dst,
+				..
+			}
+			| Instr::KnnRank {
+				dst,
+				..
+			}
+			| Instr::Measure {
+				dst,
+				..
+			}
+			| Instr::Mock {
+				dst,
+				..
+			}
+			| Instr::Recurse {
+				dst,
+				..
+			}
+			| Instr::Destructure {
+				dst,
+				..
+			}
+			| Instr::RecordId {
+				dst,
+				..
+			}
+			| Instr::Method {
+				dst,
+				..
+			}
+			| Instr::MethodClosure {
+				dst,
+				..
+			}
+			| Instr::LoadPath {
+				dst,
+				..
+			}
+			| Instr::Omit {
+				object: dst,
+				..
+			}
+			| Instr::WriteProjection {
+				object: dst,
+				..
+			}
+			| Instr::CallIndexFn {
+				dst,
+				..
+			}
+			| Instr::Matches {
+				dst,
+				..
+			}
+			| Instr::ExternalCall {
+				dst,
+				..
+			}
+			| Instr::NewSet {
+				dst,
+			}
+			| Instr::Degree {
+				dst,
+				..
+			}
+			| Instr::RepeatRecurse {
+				dst,
+				..
+			}
+			| Instr::JudgeCopy {
+				dst,
+				..
+			} => mark_unsafe(&mut states, *dst),
+			Instr::FilterBegin {
+				items,
+				dst,
+				..
+			}
+			| Instr::MapBegin {
+				items,
+				dst,
+				..
+			} => {
+				mark_unsafe(&mut states, *items);
+				mark_unsafe(&mut states, *dst);
+			}
+			Instr::ElemNext {
+				pos,
+				elem,
+				index,
+				..
+			} => {
+				mark_unsafe(&mut states, *pos);
+				mark_unsafe(&mut states, *elem);
+				mark_unsafe(&mut states, *index);
+			}
+			Instr::Next {
+				at,
+				dst,
+				..
+			} => {
+				mark_unsafe(&mut states, *at);
+				mark_unsafe(&mut states, *dst);
+			}
+			Instr::FunctionBind {
+				args,
+				params,
+				..
+			}
+			| Instr::ClosureBind {
+				args,
+				params,
+				..
+			} => {
+				for offset in 0..args.len() {
+					if let Ok(offset) = Reg::try_from(offset)
+						&& let Some(reg) = params.checked_add(offset)
+					{
+						mark_unsafe(&mut states, reg);
+					}
+				}
+			}
+			Instr::Subquery {
+				dst,
+				caught,
+				..
+			} => {
+				mark_unsafe(&mut states, *dst);
+				if let Some(catch) = caught
+					&& let Some(ret) = catch.on_return
+				{
+					mark_unsafe(&mut states, ret.value);
+				}
+			}
+			Instr::Store(si) => {
+				if let StoreInstr::NextId {
+					dst,
+					..
+				}
+				| StoreInstr::NewUuid {
+					dst,
+					..
+				} = si
+				{
+					mark_unsafe(&mut states, *dst);
+				}
+			}
+			Instr::Block(bi) => match bi {
+				BlockInstr::RunEmbedded {
+					dst,
+					..
+				}
+				| BlockInstr::RunServed {
+					dst,
+					..
+				}
+				| BlockInstr::IterNext {
+					dst,
+					..
+				}
+				| BlockInstr::RunAnalyzed {
+					dst,
+					..
+				} => mark_unsafe(&mut states, *dst),
+				BlockInstr::Bind {
+					value,
+					..
+				}
+				| BlockInstr::CoerceKind {
+					value,
+					..
+				} => mark_unsafe(&mut states, *value),
+				BlockInstr::Nested {
+					dst,
+					caught,
+					..
+				}
+				| BlockInstr::Member {
+					dst,
+					caught,
+					..
+				} => {
+					mark_unsafe(&mut states, *dst);
+					if let Some(catch) = caught
+						&& let Some(ret) = catch.on_return
+					{
+						mark_unsafe(&mut states, ret.value);
+					}
+				}
+				BlockInstr::CheckDepth {
+					..
+				}
+				| BlockInstr::Save
+				| BlockInstr::Restore
+				| BlockInstr::Resolve
+				| BlockInstr::Clock
+				| BlockInstr::Enter
+				| BlockInstr::Return {
+					..
+				}
+				| BlockInstr::IterStart {
+					..
+				}
+				| BlockInstr::Sleep {
+					..
+				} => {}
+			},
+			Instr::Ir(ir) => match ir.form() {
+				IrForm::Kernel(spec) => mark_unsafe(&mut states, spec.dst),
+				IrForm::MemoGet(spec) => mark_unsafe(&mut states, spec.dst),
+				IrForm::WriteResume(spec) => {
+					for reg in &spec.live {
+						mark_unsafe(&mut states, *reg);
+					}
+				}
+				IrForm::BatchRead(_)
+				| IrForm::BatchReset {
+					..
+				}
+				| IrForm::SkipRow
+				| IrForm::MemoPut(_)
+				| IrForm::MemoReset(_)
+				| IrForm::MemoTruthy(_)
+				| IrForm::WriteCut(_)
+				| IrForm::WriteSkip
+				| IrForm::WriteOffPath => {}
+			},
+			Instr::BeginComputing {
+				..
+			}
+			| Instr::LandRow {
+				..
+			}
+			| Instr::BindRow {
+				..
+			}
+			| Instr::JumpIfPermissionsBypassed {
+				..
+			}
+			| Instr::JumpIfFieldInt {
+				..
+			}
+			| Instr::JumpIfCompare {
+				..
+			}
+			| Instr::Throw {
+				..
+			}
+			| Instr::CallAllowed {
+				..
+			}
+			| Instr::FunctionEnter {
+				..
+			}
+			| Instr::Dive {
+				..
+			}
+			| Instr::RequireClosure {
+				..
+			}
+			| Instr::Signal {
+				..
+			}
+			| Instr::MethodResolve {
+				..
+			}
+			| Instr::JumpIfNullish {
+				..
+			}
+			| Instr::JumpIfNone {
+				..
+			}
+			| Instr::JumpIf {
+				..
+			}
+			| Instr::Skip {
+				..
+			}
+			| Instr::Take {
+				..
+			}
+			| Instr::JumpIfLimitReached {
+				..
+			}
+			| Instr::RemoveField {
+				..
+			}
+			| Instr::RemovePath {
+				..
+			}
+			| Instr::SetField {
+				..
+			}
+			| Instr::Emit {
+				..
+			}
+			| Instr::EmitEnd {
+				..
+			}
+			| Instr::BuildObjectEmit {
+				..
+			}
+			| Instr::FilterFieldInt {
+				..
+			}
+			| Instr::FilterCompare {
+				..
+			}
+			| Instr::Filter {
+				..
+			}
+			| Instr::SplitPush {
+				..
+			}
+			| Instr::SortPush {
+				..
+			}
+			| Instr::Distinct {
+				..
+			}
+			| Instr::JoinProbe {
+				..
+			}
+			| Instr::VerdictJump {
+				..
+			}
+			| Instr::VerdictSet {
+				..
+			}
+			| Instr::JoinPair {
+				..
+			}
+			| Instr::GroupKey {
+				..
+			}
+			| Instr::GroupSelect {
+				..
+			}
+			| Instr::AccUpdate {
+				..
+			}
+			| Instr::Jump {
+				..
+			}
+			| Instr::Write(_)
+			| Instr::EndRow
+			| Instr::StopPipeline
+			| Instr::TryEnd
+			| Instr::MethodRegion {
+				..
+			}
+			| Instr::PermissionRegion {
+				..
+			}
+			| Instr::GroupFirstNeeded {
+				..
+			}
+			| Instr::GroupFirstSet {
+				..
+			}
+			| Instr::ExternalEnter {
+				..
+			}
+			| Instr::JumpIfNotObject {
+				..
+			}
+			| Instr::JumpIfOpaque {
+				..
+			}
+			| Instr::InvalidControlFlow
+			| Instr::JumpIfNotRecordId {
+				..
+			} => {}
+		}
+	}
+	loop {
+		let mut changed = false;
+		for &(dst, src) in &copies {
+			let src_safe = states.get(src as usize) == Some(&RegSafety::RowOrObject);
+			if !src_safe && states.get(dst as usize) == Some(&RegSafety::RowOrObject) {
+				states[dst as usize] = RegSafety::Unsafe;
+				changed = true;
+			}
+		}
+		if !changed {
+			break;
+		}
+	}
+	states
+}
+
+fn code_is_row_local(
+	program: &Program,
+	code: &[Instr],
+	registry: &FunctionRegistry,
+	row_never_record_id: bool,
+	object_params: &[&str],
+	depth: u8,
+) -> bool {
+	let safe_regs = compute_safe_object_regs(program, code, row_never_record_id, object_params);
+	code.iter().all(|instr| {
+		instr_is_row_local(program, instr, registry, row_never_record_id, &safe_regs, depth)
+	})
+}
+
+fn instr_is_row_local(
+	program: &Program,
+	instr: &Instr,
+	registry: &FunctionRegistry,
+	row_never_record_id: bool,
+	safe_regs: &[RegSafety],
+	depth: u8,
+) -> bool {
+	if let Instr::Write(wi) = instr {
+		return write_instr_is_row_local(program, wi, registry, depth);
+	}
+	if let Instr::Ir(ir) = instr {
+		return match ir.form() {
+			IrForm::Kernel(_)
+			| IrForm::BatchReset {
+				..
+			}
+			| IrForm::SkipRow
+			| IrForm::MemoGet(_)
+			| IrForm::MemoPut(_)
+			| IrForm::MemoReset(_)
+			| IrForm::MemoTruthy(_)
+			| IrForm::WriteResume(_)
+			| IrForm::WriteCut(_)
+			| IrForm::WriteSkip
+			| IrForm::WriteOffPath => true,
+			IrForm::BatchRead(_) => false,
+		};
+	}
+	if matches!(instr, Instr::Store(StoreInstr::NextId { .. } | StoreInstr::NewUuid { .. })) {
+		return true;
+	}
+	if let Instr::FetchRow {
+		..
+	} = instr
+	{
+		return row_never_record_id;
+	}
+	if let Instr::JudgeCopy {
+		pipeline,
+		..
+	} = instr
+	{
+		return host_pipeline_is_row_local(program, *pipeline, registry, true, &[], depth);
+	}
+	if let Instr::Access {
+		src,
+		..
+	} = instr
+	{
+		return match src {
+			Operand::Reg(reg) => safe_regs.get(*reg as usize) == Some(&RegSafety::RowOrObject),
+			Operand::Const(c) => program
+				.consts
+				.get(*c as usize)
+				.is_some_and(|v| matches!(v, Value::Object(_) | Value::None | Value::Null)),
+			Operand::Field(_) => false,
+		};
+	}
+	if let Instr::LoadParam {
+		param,
+		..
+	} = instr
+	{
+		return program.params.get(*param as usize).is_none_or(|spec| {
+			spec.guard.is_none_or(|(_, idx, _)| {
+				host_pipeline_is_row_local(program, idx, registry, false, &[], depth)
+			})
+		});
+	}
+	if matches!(
+		instr,
+		Instr::Subquery { .. }
+			| Instr::Omit { .. }
+			| Instr::FunctionEnter { .. }
+			| Instr::FunctionBind { .. }
+			| Instr::FunctionReturn { .. }
+			| Instr::FunctionCall { .. }
+			| Instr::Block(
+				BlockInstr::RunEmbedded { .. }
+					| BlockInstr::Nested { .. }
+					| BlockInstr::Member { .. }
+			)
+	) {
+		return false;
+	}
+	match super::super::leaf::instr(instr, program, registry).0 {
+		Class::Leaf => true,
+		Class::Kernel(seams) => !seams.contains(&Seam::Storage) && !seams.contains(&Seam::Link),
+		Class::NonLeaf(_) | Class::ByOperand => false,
+	}
+}
+
 /// What one `MATERIALIZE INTO` field of the record in flight needs done, read off the record before
 /// the statements that do it run.
 struct Pending {
@@ -732,55 +2384,99 @@ async fn materialize(
 	release: bool,
 	state: &mut State,
 ) -> FlowResult<()> {
-	let write =
-		state.write.as_deref_mut().ok_or_else(|| internal("a write body with no write state"))?;
-	let (row, ctx) = write.in_flight()?;
-	let exec = ctx.exec().clone();
-	if exec.options().is_some_and(|options| options.import) {
-		return Ok(());
-	}
-	let child = deleted(row)?;
-	let creating = row.initial.is_none();
-	if !release && row.initial == row.current {
-		return Ok(());
-	}
-	let mut pending = Vec::new();
-	for (at, step) in steps.iter().enumerate() {
-		let (previous, current) = if release {
-			(row.current.pick(&step.field), Value::None)
-		} else {
-			(row.initial.pick(&step.field), row.current.pick(&step.field))
-		};
-		if step.filter.is_none() && previous == current {
-			continue;
+	let units = {
+		let write = state
+			.write
+			.as_deref_mut()
+			.ok_or_else(|| internal("a write body with no write state"))?;
+		let (_, ctx) = write.in_flight()?;
+		if ctx.exec().options().is_some_and(|options| options.import) {
+			return Ok(());
 		}
-		let (before, after) = match (step.filter, release) {
-			(None, _) => (None, None),
-			(Some(_), true) => (Some(row.current.clone()), None),
-			(Some(_), false) => {
-				((!creating).then(|| row.initial.clone()), Some(row.current.clone()))
+		super::super::host::unit_table(program, state, ctx.exec())?
+	};
+	let (exec, child, pending, coalesce) = {
+		let write = state
+			.write
+			.as_deref_mut()
+			.ok_or_else(|| internal("a write body with no write state"))?;
+		let (row, ctx) = write.in_flight()?;
+		let exec = ctx.exec().clone();
+		let child = deleted(row)?;
+		let creating = row.initial.is_none();
+		if !release && row.initial == row.current {
+			return Ok(());
+		}
+		let mut pending = Vec::new();
+		for (at, step) in steps.iter().enumerate() {
+			let (previous, current) = if release {
+				(row.current.pick(&step.field), Value::None)
+			} else {
+				(row.initial.pick(&step.field), row.current.pick(&step.field))
+			};
+			if step.filter.is_none() && previous == current {
+				continue;
 			}
-		};
-		pending.push(Pending {
-			step: at,
-			previous,
-			current,
-			before,
-			after,
+			let (before, after) = match (step.filter, release) {
+				(None, _) => (None, None),
+				(Some(_), true) => (Some(row.current.clone()), None),
+				(Some(_), false) => {
+					((!creating).then(|| row.initial.clone()), Some(row.current.clone()))
+				}
+			};
+			pending.push(Pending {
+				step: at,
+				previous,
+				current,
+				before,
+				after,
+			});
+		}
+		if pending.is_empty() {
+			return Ok(());
+		}
+		let registry = exec.function_registry();
+		let coalesce = ctx.events.is_empty()
+			&& ctx.views.is_empty()
+			&& ctx.lives.is_empty()
+			&& ctx.materialized.is_empty()
+			&& steps.iter().all(|step| step.table != ctx.table.name)
+			&& write.materialize.admits_table(&ctx.table.name)
+			&& write.materialize.stage_is_row_local(program, registry)
+			&& steps.iter().all(|step| {
+				step.filter.is_none_or(|unit| {
+					write.materialize.filter_is_row_local(&units, unit, registry)
+				})
+			});
+		(exec, child, pending, coalesce)
+	};
+	if !coalesce {
+		let can_flush = state.write.as_deref().is_some_and(|write| {
+			write.materialize.staged.is_empty() && !write.materialize.batches.is_empty()
 		});
+		if can_flush {
+			flush_materialized(state).await?;
+		}
 	}
 	let deleting = exec.ctx().value(purge::PURGE_DELETED).cloned();
+	let base_exec = exec.with_perms_suppressed(true);
+	let arena = super::arena_of(&units);
 	for work in pending {
 		let step = &steps[work.step];
 		let listed = |value: &Value| -> Vec<RecordId> {
-			let mut ids: Vec<&RecordId> = if let Value::RecordId(id) = value {
-				vec![id]
-			} else if let Value::Array(items) = value {
+			if let Value::RecordId(id) = value {
+				return if id.table == step.table {
+					vec![id.clone()]
+				} else {
+					Vec::new()
+				};
+			}
+			let mut ids: Vec<&RecordId> = if let Value::Array(items) = value {
 				items.iter().filter_map(|v| v.as_record()).collect()
 			} else if let Value::Set(items) = value {
 				items.iter().filter_map(|v| v.as_record()).collect()
 			} else {
-				Vec::new()
+				return Vec::new();
 			};
 			ids.retain(|id| id.table == step.table);
 			ids.sort();
@@ -809,21 +2505,59 @@ async fn materialize(
 			(Some(_), None) => Vec::new(),
 			(None, _) => listed(&work.current),
 		};
-		let left: Vec<&RecordId> = was.iter().filter(|id| !now.contains(id)).collect();
-		let joined: Vec<&RecordId> = now.iter().filter(|id| !was.contains(id)).collect();
-		for (adding, ids) in [(false, left), (true, joined)] {
-			for parent in ids {
-				if deleting.as_ref().is_some_and(|deleted| deleted == &Value::from(parent.clone()))
-				{
-					continue;
+		let left: Vec<&RecordId> = was.iter().filter(|id| now.binary_search(id).is_err()).collect();
+		let joined: Vec<&RecordId> =
+			now.iter().filter(|id| was.binary_search(id).is_err()).collect();
+		if left.is_empty() && joined.is_empty() {
+			continue;
+		}
+		if coalesce {
+			let write = state
+				.write
+				.as_deref_mut()
+				.ok_or_else(|| internal("a write body with no write state"))?;
+			let key = (arena, step.write);
+			for (adding, ids) in [(false, left), (true, joined)] {
+				for parent in ids {
+					if deleting
+						.as_ref()
+						.is_some_and(|deleted| deleted == &Value::from(parent.clone()))
+					{
+						continue;
+					}
+					write.materialize.record(StagedDelta {
+						key,
+						units: Arc::clone(&units),
+						unit: step.write,
+						base_exec: base_exec.clone(),
+						parent: parent.clone(),
+						child: child.clone(),
+						adding,
+					});
 				}
-				let frame = exec.with_perms_suppressed(true).with_params([
-					(crate::exec::materialize::PARENT, Value::from(parent.clone())),
-					(crate::exec::materialize::CHILD, Value::from(child.clone())),
-					(crate::exec::materialize::ADD, Value::Bool(adding)),
-					crate::exec::materialize::mark(),
-				]);
-				run_statement(program, step.write, frame, state).await?;
+			}
+		} else {
+			for (adding, ids) in [(false, left), (true, joined)] {
+				for parent in ids {
+					if deleting
+						.as_ref()
+						.is_some_and(|deleted| deleted == &Value::from(parent.clone()))
+					{
+						continue;
+					}
+					let (remove, add) = if adding {
+						(Vec::new(), vec![Value::from(child.clone())])
+					} else {
+						(vec![Value::from(child.clone())], Vec::new())
+					};
+					let frame = base_exec.with_params([
+						(crate::exec::materialize::PARENT, Value::from(parent.clone())),
+						(crate::exec::materialize::REMOVE, Value::Array(Array(remove))),
+						(crate::exec::materialize::ADD, Value::Array(Array(add))),
+						crate::exec::materialize::mark(),
+					]);
+					run_statement(program, step.write, frame, state).await?;
+				}
 			}
 		}
 	}

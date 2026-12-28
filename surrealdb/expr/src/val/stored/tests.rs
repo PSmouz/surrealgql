@@ -2232,3 +2232,165 @@ fn validate_agrees_with_decode() {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// `utf8` and `is_ascii_fast`
+
+/// Every length around the width classes of `is_ascii_fast`, with a high byte at every position:
+/// the check must agree with `str::from_utf8` and never accept non-ASCII bytes.
+#[test]
+fn utf8_agrees_with_std_at_every_width_boundary() {
+	for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33] {
+		let ascii = vec![b'a'; n];
+		assert!(is_ascii_fast(&ascii), "ascii of length {n}");
+		assert_eq!(utf8(&ascii).unwrap(), std::str::from_utf8(&ascii).unwrap());
+		for at in 0..n {
+			for high in [0x80u8, 0xC3, 0xFF] {
+				let mut b = ascii.clone();
+				b[at] = high;
+				assert!(!is_ascii_fast(&b), "length {n}, byte {high:#x} at {at}");
+				assert_eq!(
+					utf8(&b).is_ok(),
+					std::str::from_utf8(&b).is_ok(),
+					"length {n}, byte {high:#x} at {at}"
+				);
+			}
+		}
+	}
+	// A multi-byte character in the middle of otherwise ASCII text.
+	for n in [3usize, 4, 8, 9, 16, 17] {
+		let mut b = vec![b'a'; n];
+		let mid = n / 2 - 1;
+		b[mid..mid + 2].copy_from_slice("é".as_bytes());
+		assert_eq!(utf8(&b).unwrap(), std::str::from_utf8(&b).unwrap());
+	}
+}
+
+// ---------------------------------------------------------------------------
+// `decode_root_with_id`
+
+fn keys_of(v: &Value) -> Vec<String> {
+	let Value::Object(o) = v else {
+		panic!("not an object: {v:?}")
+	};
+	o.keys().map(|k| k.to_string()).collect()
+}
+
+fn record_id() -> RecordId {
+	RecordId {
+		table: TableName::new("t"),
+		key: RecordIdKey::Number(7),
+	}
+}
+
+#[test]
+fn root_id_keyed_merges_the_id_in_key_order() {
+	for (stored, want) in [
+		(vec![], vec!["id"]),
+		(vec![("a", int(1))], vec!["a", "id"]),
+		(vec![("z", int(1))], vec!["id", "z"]),
+		(vec![("a", int(1)), ("z", int(2))], vec!["a", "id", "z"]),
+		(vec![("a", int(1)), ("ia", int(2)), ("ie", int(3))], vec!["a", "ia", "id", "ie"]),
+	] {
+		let bytes = encode(&object(stored)).unwrap();
+		let got = decode_root_with_id(&bytes, RootId::Keyed(Some(record_id()))).unwrap();
+		assert_eq!(keys_of(&got), want);
+		let Value::Object(o) = &got else {
+			unreachable!()
+		};
+		assert_eq!(o.get("id"), Some(&Value::RecordId(record_id())));
+	}
+}
+
+#[test]
+fn root_id_keyed_refuses_a_stored_id() {
+	let bytes = encode(&object(vec![("a", int(1)), ("id", int(5))])).unwrap();
+	assert!(decode_root_with_id(&bytes, RootId::Keyed(Some(record_id()))).is_err());
+	assert!(decode_root_with_id(&bytes, RootId::Keyed(None)).is_err());
+}
+
+#[test]
+fn root_id_keyed_without_an_id_adds_none() {
+	let bytes = encode(&object(vec![("a", int(1))])).unwrap();
+	let got = decode_root_with_id(&bytes, RootId::Keyed(None)).unwrap();
+	assert_eq!(keys_of(&got), vec!["a"]);
+}
+
+#[test]
+fn root_id_set_replaces_or_inserts() {
+	let with = encode(&object(vec![("a", int(1)), ("id", int(5)), ("z", int(2))])).unwrap();
+	let got = decode_root_with_id(&with, RootId::Set(record_id())).unwrap();
+	assert_eq!(keys_of(&got), vec!["a", "id", "z"]);
+	let Value::Object(o) = &got else {
+		unreachable!()
+	};
+	assert_eq!(o.get("id"), Some(&Value::RecordId(record_id())));
+
+	let without = encode(&object(vec![("a", int(1)), ("z", int(2))])).unwrap();
+	let got = decode_root_with_id(&without, RootId::Set(record_id())).unwrap();
+	assert_eq!(keys_of(&got), vec!["a", "id", "z"]);
+}
+
+#[test]
+fn root_id_as_stored_matches_decode_and_non_objects_pass_through() {
+	for v in [object(vec![("a", int(1)), ("id", int(5))]), int(3), array(vec![int(1)])] {
+		let bytes = encode(&v).unwrap();
+		let got = decode_root_with_id(&bytes, RootId::AsStored).unwrap();
+		assert!(identical(&got, &decode(&bytes).unwrap()));
+	}
+}
+
+#[test]
+fn root_id_refuses_unsorted_or_duplicate_keys() {
+	let sorted = encode(&object(vec![("a", int(1)), ("b", int(2))])).unwrap();
+	// Swap the two single-byte keys' bytes to make the stored order descending.
+	let pos_a = sorted.iter().rposition(|&b| b == b'a').unwrap();
+	let pos_b = sorted.iter().rposition(|&b| b == b'b').unwrap();
+	let mut swapped = sorted.clone();
+	swapped[pos_a] = b'b';
+	swapped[pos_b] = b'a';
+	assert!(decode_root_with_id(&swapped, RootId::AsStored).is_err());
+	let mut dup = sorted;
+	dup[pos_b] = b'a';
+	assert!(decode_root_with_id(&dup, RootId::AsStored).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// `Container::for_each_entry`
+
+#[test]
+fn for_each_entry_visits_every_entry_and_matches_decode() {
+	let obj = object(vec![("a", int(1)), ("b", string("x")), ("c", array(vec![int(1), int(2)]))]);
+	let bytes = encode(&obj).unwrap();
+	let got = decode_root_with_id(&bytes, RootId::AsStored).unwrap();
+	assert!(identical(&got, &obj));
+	let empty = encode(&object(vec![])).unwrap();
+	assert!(decode_root_with_id(&empty, RootId::AsStored).is_ok());
+}
+
+/// Corrupting or cutting a container's offset table or data never panics, and a cut decodes
+/// exactly as `decode` does.
+#[test]
+fn for_each_entry_refuses_malformed_offsets() {
+	let obj = object(vec![("a", int(1)), ("b", string("xyz")), ("c", int(300))]);
+	let bytes = encode(&obj).unwrap();
+	for n in 0..bytes.len() {
+		let cut = &bytes[..n];
+		assert_eq!(
+			decode_root_with_id(cut, RootId::AsStored).is_ok(),
+			decode(cut).is_ok(),
+			"cut at {n}"
+		);
+	}
+	for n in 0..bytes.len().min(8) {
+		assert!(decode_root_with_id(&bytes[..n], RootId::AsStored).is_err(), "cut at {n}");
+	}
+	for i in 0..bytes.len() {
+		for xor in [0x01u8, 0x7F, 0xFF] {
+			let mut b = bytes.clone();
+			b[i] ^= xor;
+			let _ = decode_root_with_id(&b, RootId::AsStored);
+			let _ = decode_root_with_id(&b, RootId::Keyed(Some(record_id())));
+		}
+	}
+}

@@ -58,6 +58,9 @@ pub(super) fn session_of(planner: &Planner<'_>) -> PlanSession {
 		Some(speculating) => (*speculating.options).clone(),
 		None => Options::new(&planner.frozen().config.exec),
 	};
+	if planner.importing() {
+		opt.set_import(true);
+	}
 	opt.set_ns(planner.ns().map(Arc::from));
 	opt.set_db(planner.db().map(Arc::from));
 	if let Some(auth) = &planner.auth {
@@ -103,6 +106,7 @@ async fn plan_serving(
 		unit,
 		serves_late,
 		late_bound: planner.is_late_bound(),
+		import: session.opt.import,
 	};
 	let planning = PlanningInput {
 		planner,
@@ -327,6 +331,7 @@ pub(super) async fn rejection(
 		},
 		serves_late: false,
 		late_bound: planner.is_late_bound(),
+		import: session.opt.import,
 	};
 	let planning = PlanningInput {
 		planner,
@@ -656,6 +661,9 @@ struct StatementPlanner<'a> {
 	served: Vec<Arc<LogicalOp>>,
 	/// The time spent planning units, for the stretch that lowers them.
 	nested: NestedPlanning,
+	/// Whether top-level function body requests consult and populate
+	/// [`CompiledUnits::function_bodies`].
+	allow_cached_bodies: bool,
 }
 
 impl<'a> StatementPlanner<'a> {
@@ -666,7 +674,14 @@ impl<'a> StatementPlanner<'a> {
 			indexes,
 			served: Vec::new(),
 			nested: NestedPlanning::default(),
+			allow_cached_bodies: true,
 		}
+	}
+
+	/// This planner compiling function bodies inline rather than through the persistent unit cache.
+	fn without_cached_bodies(mut self) -> Self {
+		self.allow_cached_bodies = false;
+		self
 	}
 
 	/// This planner adding the time it spends planning each unit to `nested`.
@@ -700,7 +715,7 @@ impl<'a> StatementPlanner<'a> {
 					limit,
 				} => {
 					let calling = limited_by(&planner, limit.as_ref());
-					planner = Self::prepared_body(&calling, name, *unchecked).await?.1.planner;
+					planner = Self::caller_body(&calling, name, *unchecked).await?;
 				}
 				UnitRequest::Subquery {
 					..
@@ -782,6 +797,43 @@ impl<'a> StatementPlanner<'a> {
 		}
 	}
 
+	/// Derives the body-scoped [`Planner`] of `fn::name` along a call path without re-binding its
+	/// body on every nested hop.
+	async fn caller_body(
+		caller: &Planner<'a>,
+		name: &str,
+		unchecked: bool,
+	) -> Lowered<Planner<'a>> {
+		let root = caller.unit_root();
+		let root = match unchecked {
+			true => root.waiving_permissions(),
+			false => root,
+		};
+		let snapshot = match root.function_snapshot(name).await {
+			FunctionLookup::Found(snapshot) => snapshot,
+			FunctionLookup::Absent => {
+				return Err(NotCovered::internal(format!(
+					"a body asked for fn::{name}, which the call cannot enter"
+				)));
+			}
+			FunctionLookup::Unavailable => {
+				return Err(NotCovered::unsupported(format!("fn::{name} could not be read")));
+			}
+		};
+		match root.prepare_caller(&snapshot).await {
+			Ok(planner) => Ok(planner),
+			Err(PrepareError::Bind(e)) => {
+				Err(NotCovered::unsupported(format!("the body of fn::{name} did not bind: {e:#}")))
+			}
+			Err(PrepareError::NoDatabase) => {
+				Err(NotCovered::not_yet("the body of a function planned with no database"))
+			}
+			Err(PrepareError::AuthLimit) => {
+				Err(NotCovered::not_yet("the body of a function whose AUTH LIMIT does not parse"))
+			}
+		}
+	}
+
 	/// The body unit of `fn::name` for a call from the code a request at `path` stands in
 	/// ([`Self::caller`]): bound by [`Self::prepared_body`], then planned as a
 	/// [`UnitKind::FunctionBody`] container under the guard of `held`. The unit takes the
@@ -796,8 +848,31 @@ impl<'a> StatementPlanner<'a> {
 		limit: Option<&crate::iam::AuthLimit>,
 		path: &[UnitRequest],
 		held: &[TableName],
+		planned_over_overlay: bool,
 	) -> Lowered<Resolved> {
 		let caller = limited_by(&self.caller(path).await?, limit);
+		let top_body = path.iter().all(|req| !matches!(req, UnitRequest::FunctionBody { .. }));
+		let root = match unchecked {
+			true => caller.unit_root().waiving_permissions(),
+			false => caller.unit_root(),
+		};
+		let cacheable = self.allow_cached_bodies
+			&& top_body
+			&& held.is_empty()
+			&& !planned_over_overlay
+			&& !self.session.has_lets()
+			&& !self.planner.frozen().redact_volatile_explain_attrs()
+			&& root.keeps_catalog_units();
+		if cacheable
+			&& let Some(cached) =
+				super::out_of_line(|| self.cached_function_body(&caller, &root, name, unchecked))
+					.await?
+		{
+			return Ok(Resolved::CachedUnit(cached));
+		}
+		if self.allow_cached_bodies && top_body {
+			note_body(true);
+		}
 		let (snapshot, prepared) = Self::prepared_body(&caller, name, unchecked).await?;
 		let body = &prepared.planner;
 		let planned =
@@ -830,6 +905,86 @@ impl<'a> StatementPlanner<'a> {
 				))),
 			}),
 		})
+	}
+
+	async fn cached_function_body(
+		&self,
+		caller: &Planner<'a>,
+		root: &Planner<'a>,
+		name: &str,
+		unchecked: bool,
+	) -> Lowered<Option<Arc<Program>>> {
+		let Some((units, txn)) = root.unit_cache() else {
+			return Ok(None);
+		};
+		let Some(key) = root.function_unit_key(name).await else {
+			return Ok(None);
+		};
+		let FunctionLookup::Found(snapshot) = root.function_snapshot(name).await else {
+			return Ok(None);
+		};
+		if snapshot.body().is_err() {
+			return Ok(None);
+		}
+		let Some(principal) = root.function_principal(snapshot.definition()) else {
+			return Ok(None);
+		};
+		let perms_suppressed = root.perms_suppressed
+			|| snapshot.definition().security == crate::catalog::FunctionSecurity::Definer;
+		let reads_checked = !perms_suppressed && root.body_is_checked(principal.as_ref());
+		let frame = UnitFrame {
+			class_digest: root.class_digest(principal.as_deref()),
+			ns: root.ns().map(str::to_owned),
+			db: root.db().map(str::to_owned),
+			perms_suppressed,
+			checked: !unchecked,
+		};
+		let compiled = std::sync::atomic::AtomicBool::new(false);
+		let bundle = units
+			.function_bodies()
+			.get_or_compile(&key, &frame, &txn, root.frozen(), || {
+				compiled.store(true, std::sync::atomic::Ordering::Relaxed);
+				async {
+					let bundler = Planner::with_txn(
+						caller.frozen(),
+						caller.function_registry(),
+						Arc::clone(&txn),
+						caller.ns().map(str::to_owned),
+						caller.db().map(str::to_owned),
+					);
+					let bundler = match &caller.auth {
+						Some(auth) => bundler.with_auth(Arc::clone(auth)),
+						None => bundler,
+					}
+					.with_perms_suppressed(caller.perms_suppressed)
+					.reading_session_values();
+					let recording = txn.record_catalog_reads();
+					let program = super::out_of_line(|| {
+						compile_function_bundle(&bundler, name, unchecked, &frame, reads_checked)
+					})
+					.await;
+					let reads = recording.finish();
+					let program = program?;
+					let deps =
+						match crate::exec::catalog_deps::CatalogDeps::resolve(&txn, &reads).await {
+							Some(deps) => super::units::ContextDeps::resolve(
+								&txn,
+								&reads,
+								root.frozen(),
+								Default::default(),
+							)
+							.await
+							.map(|context| {
+								(deps, context.without(crate::exec::planner::UNIT_RUNTIME_PARAMS))
+							}),
+							None => None,
+						};
+					Ok::<_, NotCovered>((Arc::new(program), deps))
+				}
+			})
+			.await?;
+		note_body(compiled.load(std::sync::atomic::Ordering::Relaxed));
+		Ok(Some(bundle))
 	}
 
 	/// The reach of the read unit of `table`, which the compile cache holds, for a caller
@@ -903,6 +1058,7 @@ impl StatementPlanner<'_> {
 			unit: UnitKind::Guard,
 			serves_late: false,
 			late_bound: false,
+			import: false,
 		};
 		let planning = PlanningInput {
 			planner: &planner,
@@ -961,6 +1117,7 @@ impl StatementPlanner<'_> {
 			},
 			serves_late: false,
 			late_bound: false,
+			import: false,
 		};
 		let planning = PlanningInput {
 			planner: self.planner,
@@ -1262,7 +1419,7 @@ impl StatementPlanner<'_> {
 				crate::exec::materialize::write_statement(dest),
 				vec![
 					crate::exec::materialize::PARENT,
-					crate::exec::materialize::CHILD,
+					crate::exec::materialize::REMOVE,
 					crate::exec::materialize::ADD,
 				],
 			),
@@ -1435,6 +1592,59 @@ impl StatementPlanner<'_> {
 	}
 }
 
+/// Compiles `fn::name` and all units reachable from its body into a standalone cached bundle
+/// (`UnitHead::entry = Some(UnitId(0))`).
+async fn compile_function_bundle(
+	caller: &Planner<'_>,
+	name: &str,
+	unchecked: bool,
+	frame: &UnitFrame,
+	reads_checked: bool,
+) -> Lowered<Program> {
+	let session = session_of(caller);
+	let indexes = SharedIndexes::new();
+	let frozen = caller.frozen();
+	let env = CompileEnv {
+		registry: caller.function_registry(),
+		capabilities: frozen.get_capabilities(),
+		frame: frame.clone(),
+		reads_checked,
+		depth: 1,
+		config: &frozen.config.exec,
+		indexes: &indexes,
+		compiled: None,
+		session: session.clone(),
+		redact_volatile: frozen.redact_volatile_explain_attrs(),
+		surface: frozen.surface(),
+	};
+	let compiler = Compiler::over(
+		&env,
+		StatementPlanner::new(caller, &session, &indexes).without_cached_bodies(),
+	);
+	let request = UnitRequest::FunctionBody {
+		name: name.to_owned(),
+		unchecked,
+		limit: None,
+	};
+	crate::kvs::catalog_reads::sealed(false, compiler.function_bundle(request)).await
+}
+
+/// Count one function body bundle this thread compiled, or took from the compile cache, for tests
+/// that count them ([`super::units::BODIES`]).
+fn note_body(compiled: bool) {
+	#[cfg(test)]
+	super::units::BODIES.with(|units| {
+		let (c, l) = units.get();
+		units.set(if compiled {
+			(c + 1, l)
+		} else {
+			(c, l + 1)
+		});
+	});
+	#[cfg(not(test))]
+	let _ = compiled;
+}
+
 /// Count one bundle of linked stages this thread compiled, or took from the compile cache, for
 /// tests that count them ([`super::units::LINKED`]).
 fn note_linked(compiled: bool) {
@@ -1451,60 +1661,72 @@ fn note_linked(compiled: bool) {
 	let _ = compiled;
 }
 
+impl StatementPlanner<'_> {
+	/// The frame and depth a unit copied out of a clause that runs under `limit` is lowered for:
+	/// the requester's, with the principal that limit caps.
+	///
+	/// The statement's planner is the requester's where every request on the path planned its
+	/// container with that planner: a region or closure copied out of its requester, or the events
+	/// of a write. Otherwise the requester is the body of the innermost function the path enters
+	/// ([`Self::caller`]).
+	async fn limited_scope(
+		&mut self,
+		ask: &Ask<'_>,
+		limit: &crate::iam::AuthLimit,
+	) -> Result<UnitScope, NotCovered> {
+		let inherits = ask.path.iter().all(|request| {
+			matches!(
+				request,
+				UnitRequest::Subquery { .. }
+					| UnitRequest::LoopBody { .. }
+					| UnitRequest::ClosureBody { .. }
+					| UnitRequest::Events { .. }
+			)
+		});
+		// The frame of the requester, from the events of a write where the path holds them, with
+		// the principal capped by the limit.
+		let (planner, mut frame) = match inherits {
+			true => {
+				let mut frame = super::statement_frame(self.planner);
+				for request in ask.path {
+					if let UnitRequest::Events {
+						frame: events,
+						..
+					} = request
+					{
+						frame = events.clone();
+					}
+				}
+				(self.planner.limited(limit), frame)
+			}
+			false => {
+				let caller = super::out_of_line(|| self.caller(ask.path)).await?;
+				let frame = requester_frame(&caller, ask.path);
+				(caller.limited(limit), frame)
+			}
+		};
+		frame.class_digest = planner.class_digest(planner.auth.as_deref());
+		Ok(UnitScope {
+			frame,
+			reads_checked: planner.reads_are_checked(),
+			depth: planner.current_depth(),
+			actor_suppressed: None,
+			depth_sites: None,
+		})
+	}
+}
+
 impl UnitPlanner for StatementPlanner<'_> {
 	fn plan<'a>(&'a mut self, ask: Ask<'a>) -> BoxFut<'a, Result<Resolved, NotCovered>> {
-		Box::pin(async move {
+		super::out_of_line_boxed(|| async move {
 			if let Some(mut unit) = region_unit(&ask)? {
-				if let Some(limit) = region_limit(&ask)? {
-					// The statement's planner is the requester's where every request on the path
-					// planned its container with that planner: a region or closure copied out of
-					// its requester, or the events of a write. Otherwise the requester is the body
-					// of the innermost function the path enters ([`Self::caller`]).
-					let inherits = ask.path.iter().all(|request| {
-						matches!(
-							request,
-							UnitRequest::Subquery { .. }
-								| UnitRequest::LoopBody { .. }
-								| UnitRequest::ClosureBody { .. }
-								| UnitRequest::Events { .. }
-						)
-					});
-					// The frame of the requester, from the events of a write where the path holds
-					// them, with the principal capped by the limit.
-					let (planner, mut frame) = match inherits {
-						true => {
-							let mut frame = super::statement_frame(self.planner);
-							for request in ask.path {
-								if let UnitRequest::Events {
-									frame: events,
-									..
-								} = request
-								{
-									frame = events.clone();
-								}
-							}
-							(self.planner.limited(&limit), frame)
-						}
-						false => {
-							let caller = self.caller(ask.path).await?;
-							let frame = requester_frame(&caller, ask.path);
-							(caller.limited(&limit), frame)
-						}
-					};
-					frame.class_digest = planner.class_digest(planner.auth.as_deref());
-					if let Resolved::Unit {
+				if let Some(limit) = region_limit(&ask)?
+					&& let Resolved::Unit {
 						scope,
 						..
 					} = &mut unit
-					{
-						*scope = Some(UnitScope {
-							frame,
-							reads_checked: planner.reads_are_checked(),
-							depth: planner.current_depth(),
-							actor_suppressed: None,
-							depth_sites: None,
-						});
-					}
+				{
+					*scope = Some(self.limited_scope(&ask, &limit).await?);
 				}
 				return Ok(unit);
 			}
@@ -1515,7 +1737,17 @@ impl UnitPlanner for StatementPlanner<'_> {
 				PlanTimeVersion::At(stamp) => Some(stamp),
 				PlanTimeVersion::Current => None,
 			};
-			if let Some(unit) = closure_unit(&ask, stamps, version)? {
+			if let Some(mut unit) = closure_unit(&ask, stamps, version)? {
+				if let UnitRequest::ClosureBody {
+					limit: Some(limit),
+					..
+				} = ask.request && let Resolved::Closure {
+					scope,
+					..
+				} = &mut unit
+				{
+					*scope = Some(self.limited_scope(&ask, limit).await?);
+				}
 				return Ok(unit);
 			}
 			// A unit is planned while its planning is not open on the planner's cycle guard. One
@@ -1531,26 +1763,46 @@ impl UnitPlanner for StatementPlanner<'_> {
 				return Err(NotCovered::refused(super::payload::Refusal::ComputationDepthExceeded));
 			};
 			let _planning = self.nested.timing();
+			// Each unit kind's planner is awaited through `out_of_line`, so this future holds a box
+			// for the one kind the request asks for, and the others' code is compiled only when
+			// they are reached.
 			match ask.request {
 				UnitRequest::FunctionBody {
 					name,
 					unchecked,
 					limit,
-				} => self.function_body(name, *unchecked, limit.as_ref(), ask.path, ask.held).await,
+				} => {
+					super::out_of_line(|| {
+						self.function_body(
+							name,
+							*unchecked,
+							limit.as_ref(),
+							ask.path,
+							ask.held,
+							ask.over.is_some(),
+						)
+					})
+					.await
+				}
 				UnitRequest::TableUnit {
 					table,
 					unchecked,
-				} => self.table_unit(table, *unchecked).await,
+				} => super::out_of_line(|| self.table_unit(table, *unchecked)).await,
 				UnitRequest::FunctionGuard {
 					name,
 					limit,
-				} => self.function_guard(name, limit.as_ref(), ask.path, ask.held).await,
+				} => {
+					super::out_of_line(|| {
+						self.function_guard(name, limit.as_ref(), ask.path, ask.held)
+					})
+					.await
+				}
 				UnitRequest::ViewRecalc {
 					view,
-				} => self.view_recalc(view, ask.held).await,
+				} => super::out_of_line(|| self.view_recalc(view, ask.held)).await,
 				UnitRequest::ViewRows {
 					table,
-				} => self.view_rows(table, ask.held).await,
+				} => super::out_of_line(|| self.view_rows(table, ask.held)).await,
 				UnitRequest::StageBundle {
 					..
 				} => Err(NotCovered::not_yet("the stage bundle of a write")),
@@ -1558,17 +1810,20 @@ impl UnitPlanner for StatementPlanner<'_> {
 					table,
 					set,
 					actor,
-				} => self.linked_stages(table, set, *actor).await,
+				} => super::out_of_line(|| self.linked_stages(table, set, *actor)).await,
 				UnitRequest::Events {
 					table,
 					action,
 					frame,
-				} => self.events_unit(table, *action, frame, ask.held).await,
+				} => super::out_of_line(|| self.events_unit(table, *action, frame, ask.held)).await,
 				UnitRequest::Cascade {
 					kind,
 					suppressed,
 					caller,
-				} => self.cascade_unit(kind, *suppressed, *caller, ask.held).await,
+				} => {
+					super::out_of_line(|| self.cascade_unit(kind, *suppressed, *caller, ask.held))
+						.await
+				}
 				// A subscription's unit is compiled for its subscriber and held by the node
 				// ([`compile_subscription`]); no program holds one in its unit table.
 				UnitRequest::Subscription {

@@ -3,8 +3,8 @@
 //! gram.y: VariableSetStmt, VariableShowStmt, VariableResetStmt, ExplainStmt
 
 use crate::ast::stmt::{
-	DeallocateStmt, ExecuteStmt, ExplainStmt, PrepareStmt, ResetStmt, SetStmt, ShowStmt,
-	TruncateStmt,
+	DeallocateStmt, DiscardStmt, DiscardTarget, ExecuteStmt, ExplainOption, ExplainStmt,
+	PrepareStmt, ResetStmt, SetStmt, ShowStmt, TruncateStmt,
 };
 use crate::error::ParseResult;
 use crate::lexer::keyword::Keyword;
@@ -149,18 +149,48 @@ impl<'a> Parser<'a> {
 		})
 	}
 
+	/// Parse a PostgreSQL `DISCARD` statement.
+	///
+	/// gram.y: DiscardStmt
+	pub fn parse_discard_stmt(&mut self) -> ParseResult<DiscardStmt> {
+		let discard_tok = self.expect(&TokenKind::Keyword(Keyword::Discard), "'DISCARD'")?;
+		let tok = self.bump()?;
+		let target = if tok.kind == TokenKind::Keyword(Keyword::All) {
+			DiscardTarget::All
+		} else if tok.kind == TokenKind::Keyword(Keyword::Plans) {
+			DiscardTarget::Plans
+		} else if tok.kind == TokenKind::Keyword(Keyword::Sequences) {
+			DiscardTarget::Sequences
+		} else if matches!(tok.kind, TokenKind::Keyword(Keyword::Temp | Keyword::Temporary)) {
+			DiscardTarget::Temp
+		} else {
+			return Err(crate::error::ParseError::new(
+				tok.span,
+				crate::error::ErrorKind::UnexpectedToken {
+					expected: "ALL, PLANS, SEQUENCES, TEMP, or TEMPORARY",
+					found: tok.kind.to_string(),
+				},
+			));
+		};
+		let span = discard_tok.span.merge(tok.span);
+		Ok(DiscardStmt {
+			target,
+			span,
+		})
+	}
+
 	/// Parse a PostgreSQL `EXPLAIN` statement.
 	///
 	/// gram.y: ExplainStmt
 	pub fn parse_explain_stmt(&mut self) -> ParseResult<ExplainStmt> {
 		let explain_tok = self.expect(&TokenKind::Keyword(Keyword::Explain), "'EXPLAIN'")?;
 
-		// Optional options in parentheses e.g. `(ANALYZE, VERBOSE, BUFFERS)`
+		// Optional options in parentheses e.g. `(ANALYZE, VERBOSE, FORMAT JSON, BUFFERS false)`
 		let mut options = Vec::new();
 		if self.eat(&TokenKind::LParen)? {
 			while self.peek().kind != TokenKind::RParen {
 				let tok = self.bump()?;
-				let opt = if let TokenKind::Ident(s) = tok.kind {
+				let name = if let TokenKind::Ident(s) = tok.kind {
 					s.to_string()
 				} else if let TokenKind::QuotedIdent(s) = tok.kind {
 					s
@@ -175,7 +205,11 @@ impl<'a> Parser<'a> {
 						},
 					));
 				};
-				options.push(opt);
+				let arg = self.parse_explain_option_arg()?;
+				options.push(ExplainOption {
+					name,
+					arg,
+				});
 				if !self.eat(&TokenKind::Comma)? {
 					break;
 				}
@@ -192,6 +226,52 @@ impl<'a> Parser<'a> {
 			statement,
 			span,
 		})
+	}
+
+	/// The argument of an `EXPLAIN` option, or `None` where the option has none.
+	///
+	/// gram.y: utility_option_arg (opt_boolean_or_string, NumericOnly, empty)
+	fn parse_explain_option_arg(&mut self) -> ParseResult<Option<String>> {
+		let arg = match &self.peek().kind {
+			TokenKind::Comma | TokenKind::RParen => return Ok(None),
+			TokenKind::Ident(s) => s.to_string(),
+			TokenKind::QuotedIdent(s) => s.clone(),
+			TokenKind::Keyword(kw) => kw.as_str().to_lowercase(),
+			TokenKind::StringConstant(s) => s.clone(),
+			TokenKind::Integer(n) => n.to_string(),
+			TokenKind::IntegerRaw(s) | TokenKind::FloatRaw(s) => (*s).to_string(),
+			TokenKind::Float(n) => n.to_string(),
+			TokenKind::DollarQuotedString {
+				..
+			}
+			| TokenKind::BitString {
+				..
+			}
+			| TokenKind::Param(_)
+			| TokenKind::Operator(_)
+			| TokenKind::Semi
+			| TokenKind::Dot
+			| TokenKind::DotDot
+			| TokenKind::Colon
+			| TokenKind::DoubleColon
+			| TokenKind::LParen
+			| TokenKind::LBracket
+			| TokenKind::RBracket
+			| TokenKind::LBrace
+			| TokenKind::RBrace
+			| TokenKind::Eof => {
+				let tok = self.peek();
+				return Err(crate::error::ParseError::new(
+					tok.span,
+					crate::error::ErrorKind::UnexpectedToken {
+						expected: "explain option value, ',' or ')'",
+						found: tok.kind.to_string(),
+					},
+				));
+			}
+		};
+		self.bump()?;
+		Ok(Some(arg))
 	}
 
 	/// Parse a PostgreSQL `PREPARE` statement.
@@ -292,12 +372,13 @@ impl<'a> Parser<'a> {
 		} else if self.eat(&TokenKind::Keyword(Keyword::Continue))? {
 			self.eat(&TokenKind::Keyword(Keyword::Identity))?;
 		}
-		let _ = self.eat(&TokenKind::Keyword(Keyword::Cascade))?;
+		let cascade = self.eat(&TokenKind::Keyword(Keyword::Cascade))?;
 		let _ = self.eat(&TokenKind::Keyword(Keyword::Restrict))?;
 		let span = tables.iter().fold(start, |span, table| span.merge(table.span));
 		Ok(TruncateStmt {
 			tables,
 			restart_identity,
+			cascade,
 			span,
 		})
 	}

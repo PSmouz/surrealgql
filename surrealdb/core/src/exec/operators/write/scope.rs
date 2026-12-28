@@ -162,6 +162,9 @@ impl WriteScope {
 		if let Some(resolved) = self.cached_ctx(table, purpose) {
 			return Ok(resolved);
 		}
+		if purpose == WritePurpose::Statement {
+			super::ctx::require_authority_to_write_sql_metadata(&self.exec, table)?;
+		}
 		let (exec, existence) = match purpose {
 			WritePurpose::Statement => (self.exec.clone(), self.existence),
 			WritePurpose::ViewMaintenance => (

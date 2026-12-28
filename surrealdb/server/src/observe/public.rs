@@ -97,6 +97,7 @@ mod tests {
 			"surrealdb_transaction_",
 			"surrealdb_http_",
 			"surrealdb_ws_",
+			"surrealdb_websocket_",
 			"surrealdb_network_",
 			"surrealdb_live_query_",
 			"surrealdb_audit_",

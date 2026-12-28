@@ -89,8 +89,10 @@ async fn multiwriter_same_keys_conflict(b: &TestBackend) {
 	tx3.set("test".as_bytes().into(), "other text 3".as_bytes().to_vec()).await.unwrap();
 	// Cancel both writeable transactions
 	tx1.commit().await.unwrap();
-	tx2.commit().await.unwrap_err();
-	tx3.commit().await.unwrap_err();
+	let err = tx2.commit().await.unwrap_err();
+	assert!(err.is_retryable(), "expected retryable conflict, got: {err:?}");
+	let err = tx3.commit().await.unwrap_err();
+	assert!(err.is_retryable(), "expected retryable conflict, got: {err:?}");
 	// Check that the key was updated ok
 	let tx = ds.transaction(Read).await.unwrap();
 	let val = tx.get("test".as_bytes().into(), None).await.unwrap().unwrap();
@@ -373,7 +375,8 @@ async fn getu_write_conflict(b: &TestBackend) {
 	tx2.commit().await.unwrap();
 	// The first transaction writes a different key, but its commit must fail
 	tx1.set("other".as_bytes().into(), "value".as_bytes().to_vec()).await.unwrap();
-	tx1.commit().await.unwrap_err();
+	let err = tx1.commit().await.unwrap_err();
+	assert!(err.is_retryable(), "expected retryable conflict, got: {err:?}");
 	// Check that only the second transaction's write persisted
 	let tx = ds.transaction(Read).await.unwrap();
 	let val = tx.get("test".as_bytes().into(), None).await.unwrap().unwrap();
@@ -436,7 +439,8 @@ async fn getu_read_only_conflict(b: &TestBackend) {
 	tx2.set("test".as_bytes().into(), "other text".as_bytes().to_vec()).await.unwrap();
 	tx2.commit().await.unwrap();
 	// The first transaction wrote nothing, but its commit must still fail
-	tx1.commit().await.unwrap_err();
+	let err = tx1.commit().await.unwrap_err();
+	assert!(err.is_retryable(), "expected retryable conflict, got: {err:?}");
 }
 
 kvs_test!(getu_read_only_conflict, except = [surrealds]);
@@ -458,7 +462,8 @@ async fn getu_absent_key_conflict(b: &TestBackend) {
 	tx2.commit().await.unwrap();
 	// The first transaction writes a different key, but its commit must fail
 	tx1.set("other".as_bytes().into(), "value".as_bytes().to_vec()).await.unwrap();
-	tx1.commit().await.unwrap_err();
+	let err = tx1.commit().await.unwrap_err();
+	assert!(err.is_retryable(), "expected retryable conflict, got: {err:?}");
 	// Check that only the creating transaction's write persisted
 	let tx = ds.transaction(Read).await.unwrap();
 	let val = tx.get("test".as_bytes().into(), None).await.unwrap().unwrap();
@@ -537,7 +542,8 @@ async fn getu_exclusive_read_conflicts(b: &TestBackend) {
 	tx1.set("one".as_bytes().into(), "1".as_bytes().to_vec()).await.unwrap();
 	tx2.set("two".as_bytes().into(), "2".as_bytes().to_vec()).await.unwrap();
 	tx1.commit().await.unwrap();
-	tx2.commit().await.unwrap_err();
+	let err = tx2.commit().await.unwrap_err();
+	assert!(err.is_retryable(), "expected retryable conflict, got: {err:?}");
 	// Check that only the first transaction's write persisted
 	let tx = ds.transaction(Read).await.unwrap();
 	let val = tx.get("one".as_bytes().into(), None).await.unwrap().unwrap();

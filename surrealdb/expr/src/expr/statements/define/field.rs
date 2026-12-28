@@ -66,6 +66,7 @@ pub fn kind_contains_object(kind: &Kind) -> bool {
 
 /// The SQL dialect a `SQL TYPE` clause names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum SqlTypeDialect {
 	PostgreSql,
 	MySql,
@@ -87,8 +88,10 @@ impl SqlTypeDialect {
 /// such as `numeric(10,2)` for PostgreSQL. The text is stored as written; the
 /// declaration does not change the field's kind or what a write accepts.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct SqlType {
 	pub dialect: SqlTypeDialect,
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_ident))]
 	pub text: String,
 }
 
@@ -105,6 +108,7 @@ impl ToSql for SqlType {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum DefineDefault {
 	#[default]
 	None,
@@ -115,6 +119,7 @@ pub enum DefineDefault {
 /// `MIGRATE EXISTING ROWS AS <name> USING <expr> [FALLBACK <expr>]`: what a
 /// field definition does to the rows stored before it.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct MigrateClause {
 	/// The migration's name, unique per table.
 	pub name: String,

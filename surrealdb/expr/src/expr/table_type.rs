@@ -17,6 +17,7 @@ use crate::val::{TableName, Value};
 #[revisioned(revision = 1)]
 #[derive(Debug, Default, Hash, Clone, Eq, PartialEq, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum TableType {
 	#[default]
 	#[stored(n = 1)]
@@ -88,6 +89,7 @@ impl InfoStructure for TableType {
 #[revisioned(revision = 3)]
 #[derive(Debug, Hash, Clone, Eq, PartialEq, Stored)]
 #[stored(since = "4.0")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Relation {
 	#[revision(end = 2, convert_fn = "rev_convert_from")]
 	pub old_from: Option<Kind>,
@@ -95,6 +97,7 @@ pub struct Relation {
 	/// if empty then there was no `IN` clause
 	#[revision(start = 2)]
 	#[stored(n = 2)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
 	pub from: Vec<TableName>,
 	#[revision(end = 2, convert_fn = "rev_convert_to")]
 	pub old_to: Option<Kind>,
@@ -102,6 +105,7 @@ pub struct Relation {
 	/// if empty then there was no `OUT` clause
 	#[revision(start = 2)]
 	#[stored(n = 4)]
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
 	pub to: Vec<TableName>,
 	#[stored(n = 6)]
 	pub enforced: bool,

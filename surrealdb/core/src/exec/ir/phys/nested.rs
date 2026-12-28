@@ -1139,9 +1139,11 @@ pub(super) fn index_for(
 		right: Box::new(LogicalExpr::Literal(literal)),
 	};
 	let no_vectors = crate::exec::index::analysis::KnnQueryVectors::new();
+	let no_centers = crate::exec::index::analysis::GeoDistanceCenters::new();
 	let decision_cx = DecisionCx {
 		registry: cx.effects.registry,
 		knn_vectors: &no_vectors,
+		geo_centers: &no_centers,
 		// The lookup reads its key's rows for a statement that writes none of them.
 		id_bounds: true,
 	};
@@ -1155,10 +1157,17 @@ pub(super) fn index_for(
 	else {
 		return None;
 	};
-	let [column] = chosen.cols.as_slice() else {
+	let first_col = chosen.cols.first()?;
+	if chosen.is_partial() || chosen.has_key_exprs() {
 		return None;
-	};
-	matches!(column.0.as_slice(), [Part::Field(name)] if name == field).then(|| index_ref(&chosen))
+	}
+	// Single-column indexes (unique or non-unique) and non-unique compound indexes whose leading
+	// column is `field` can serve equality join lookups via prefix scans.
+	if chosen.cols.len() > 1 && chosen.is_unique() {
+		return None;
+	}
+	matches!(first_col.0.as_slice(), [Part::Field(name)] if name == field)
+		.then(|| index_ref(&chosen))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1339,7 +1348,7 @@ fn install_lookup(
 				kind: OpKind::Phys(PhysOp::IndexLookup(Box::new(IndexLookupAttrs {
 					table: attrs.table.clone(),
 					read: attrs.read.clone(),
-					index,
+					index: Some(index),
 					field,
 					key: LookupKeyShape::Parent,
 				}))),

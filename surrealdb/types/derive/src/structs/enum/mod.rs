@@ -12,10 +12,10 @@ pub struct Enum {
 }
 
 impl Enum {
-	pub fn parse(data: &syn::DataEnum, attrs: &[Attribute]) -> Self {
+	pub fn parse(data: &syn::DataEnum, attrs: &[Attribute], crate_path: &CratePath) -> Self {
 		Enum {
 			attrs: EnumAttributes::parse(attrs),
-			variants: data.variants.iter().map(EnumVariant::parse).collect(),
+			variants: data.variants.iter().map(|v| EnumVariant::parse(v, crate_path)).collect(),
 		}
 	}
 

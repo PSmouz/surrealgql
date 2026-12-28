@@ -161,10 +161,19 @@ async fn test_a_command_answers_with_its_command_tag_alone() {
 		("CREATE TABLE IF NOT EXISTS tag_t (k int)", "CREATE TABLE"),
 		("CREATE INDEX tag_t_name ON tag_t (name)", "CREATE INDEX"),
 		("ALTER TABLE tag_t ADD COLUMN a int, ADD COLUMN b int", "ALTER TABLE"),
-		// An action the engine has no statement for still answers.
-		("ALTER TABLE tag_t RENAME COLUMN a TO c", "ALTER TABLE"),
+		// An action that lowers to no engine statement still answers.
+		("ALTER TABLE tag_t DROP CONSTRAINT IF EXISTS tag_t_missing", "ALTER TABLE"),
 		("CREATE TABLE tag_base (k int)", "CREATE TABLE"),
 		("CREATE VIEW tag_v AS SELECT k FROM tag_base", "CREATE VIEW"),
+		("CREATE MATERIALIZED VIEW tag_mv AS SELECT k FROM tag_base", "CREATE MATERIALIZED VIEW"),
+		(
+			"CREATE MATERIALIZED VIEW IF NOT EXISTS tag_mv AS SELECT k FROM tag_base",
+			"CREATE MATERIALIZED VIEW",
+		),
+		("REFRESH MATERIALIZED VIEW tag_mv", "REFRESH MATERIALIZED VIEW"),
+		("REFRESH MATERIALIZED VIEW CONCURRENTLY tag_mv", "REFRESH MATERIALIZED VIEW"),
+		("DROP MATERIALIZED VIEW tag_mv", "DROP MATERIALIZED VIEW"),
+		("DROP MATERIALIZED VIEW IF EXISTS tag_mv", "DROP MATERIALIZED VIEW"),
 		("CREATE SCHEMA tag_schema", "CREATE SCHEMA"),
 		("INSERT INTO tag_t (k, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')", "INSERT 0 3"),
 		("UPDATE tag_t SET name = 'z' WHERE k < 3", "UPDATE 2"),
@@ -354,11 +363,10 @@ async fn test_a_string_with_no_statement_answers_as_an_empty_query() {
 	shutdown.cancel();
 }
 
-/// The splitter that cuts a simple query into statements reads a backslash as an escape inside a
-/// quoted string; the parser does not. A string it cannot cut stays one piece holding several
-/// statements, which cannot be matched to the results one by one: their rows must still arrive.
+/// A backslash does not escape a quote in a plain string, so `'a\'` is a whole string and the `;`
+/// after it ends the statement: the rows of the first statement arrive and the second runs.
 #[tokio::test]
-async fn test_a_piece_of_several_statements_does_not_lose_the_rows_of_a_query() {
+async fn test_a_backslash_does_not_escape_a_quote_in_a_plain_string() {
 	let (addr, shutdown) = start_test_pg_server().await;
 	let mut stream = connect(addr).await;
 
@@ -366,8 +374,11 @@ async fn test_a_piece_of_several_statements_does_not_lose_the_rows_of_a_query() 
 	let answer =
 		simple_query(&mut stream, r"SELECT 'a\'; INSERT INTO piece_t (k) VALUES (1)").await;
 	assert_eq!(answer.first_cells().first().map(String::as_str), Some(r"a\"));
+	assert_eq!(answer.tags(), vec!["SELECT 1", "INSERT 0 1"]);
 	assert_eq!(answer.kinds().last(), Some(&b'C'));
 	assert_eq!(answer.status, b'I');
+	let answer = simple_query(&mut stream, "SELECT count(*) FROM piece_t").await;
+	assert_eq!(answer.first_cells(), vec!["1"]);
 
 	shutdown.cancel();
 }

@@ -423,7 +423,7 @@ fn key_resource(resource: &IrResource, keys: &Keys) -> IrResource {
 
 /// Adds `resource` to `list`: a list holding `IrResource::Unknown` is that resource alone, and a
 /// resource already held is not repeated.
-fn push_resource(list: &mut SmallVec<[IrResource; 2]>, resource: IrResource) {
+fn push_resource(list: &mut SmallVec<[IrResource; 1]>, resource: IrResource) {
 	if list.contains(&IrResource::Unknown) {
 		return;
 	}
@@ -693,9 +693,9 @@ pub(crate) fn written_fields(
 		key: KeyOf::Any,
 	};
 	if !writes.iter().any(|write| overlaps(write, &target)) {
-		return FieldSet::Some(SmallVec::new());
+		return FieldSet::none();
 	}
-	FieldSet::Some(names)
+	FieldSet::of(&names)
 }
 
 /// The field a place begins at, or `None` when it begins anywhere else.
@@ -708,8 +708,8 @@ fn first_field(place: &Place) -> Option<&Strand> {
 }
 
 /// `list` with every element key widened to `KeyOf::Any`, without repeats.
-fn widen(list: &[IrResource]) -> SmallVec<[IrResource; 2]> {
-	let mut out: SmallVec<[IrResource; 2]> = SmallVec::new();
+fn widen(list: &[IrResource]) -> SmallVec<[IrResource; 1]> {
+	let mut out: SmallVec<[IrResource; 1]> = SmallVec::new();
 	for resource in list {
 		let widened = widen_one(resource);
 		if !out.contains(&widened) {
@@ -748,8 +748,8 @@ impl From<&Footprint> for IrFootprint {
 	}
 }
 
-fn convert(list: &[Resource]) -> SmallVec<[IrResource; 2]> {
-	let mut out: SmallVec<[IrResource; 2]> = SmallVec::new();
+fn convert(list: &[Resource]) -> SmallVec<[IrResource; 1]> {
+	let mut out: SmallVec<[IrResource; 1]> = SmallVec::new();
 	for resource in list {
 		let converted = match resource {
 			Resource::Data {
@@ -795,7 +795,7 @@ mod tests {
 	}
 
 	fn fields(names: &[&str]) -> FieldSet {
-		FieldSet::Some(names.iter().map(|name| Strand::from(*name)).collect())
+		FieldSet::of(&names.iter().map(|name| Strand::from(*name)).collect::<Vec<_>>())
 	}
 
 	fn catalog(kind: CatalogKind, name: Option<&str>, on: Option<&str>) -> IrResource {

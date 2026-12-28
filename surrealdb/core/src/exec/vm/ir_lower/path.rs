@@ -28,7 +28,7 @@ use std::sync::Arc;
 use surrealdb_strand::Strand;
 
 use super::super::program::{
-	DestructureStep, Instr, NavOp, Operand, RecurseCollect, RecurseSpec, StoreInstr,
+	DestructureStep, HopUnit, Instr, NavOp, Operand, RecurseCollect, RecurseSpec, StoreInstr,
 };
 use super::expr::{Lowerer, exactly, region_at};
 use super::units::UnitRequest;
@@ -191,7 +191,18 @@ impl Lowerer<'_> {
 		data: &OpData,
 		attrs: &RecurseAttrs,
 	) -> Result<Operand, IrError> {
-		let body = region_at(data, 0, 1)?;
+		let hop_regions = match &attrs.instruction {
+			Some(RecurseInstructionShape::Modified {
+				modifiers,
+			}) => {
+				usize::from(modifiers.until)
+					+ usize::from(modifiers.prune)
+					+ usize::from(modifiers.weight)
+					+ usize::from(modifiers.heuristic)
+			}
+			_ => 0,
+		};
+		let body = region_at(data, 0, 1 + hop_regions)?;
 		let (min, max) = match attrs.depth {
 			Recurse::Fixed(depth) => (depth, Some(depth)),
 			Recurse::Range(min, max) => (min.unwrap_or(1), max),
@@ -236,12 +247,45 @@ impl Lowerer<'_> {
 				},
 				true,
 			),
+			Some(RecurseInstructionShape::Modified {
+				modifiers,
+			}) => (
+				RecurseCollect::Modified {
+					shape: *modifiers,
+				},
+				false,
+			),
 		};
-		let (source, target) = match (data.operands.as_slice(), shortest) {
-			([source], false) => (*source, None),
-			([source, target], true) => (*source, Some(*target)),
+		let modifier_values = match &attrs.instruction {
+			Some(RecurseInstructionShape::Modified {
+				modifiers,
+			}) => {
+				usize::from(modifiers.target)
+					+ usize::from(modifiers.limit)
+					+ usize::from(modifiers.ranks)
+					+ usize::from(modifiers.budget)
+			}
+			_ => 0,
+		};
+		let (source, target, values) = match (data.operands.as_slice(), shortest) {
+			([source, values @ ..], false) if values.len() == modifier_values => {
+				(*source, None, values.to_vec())
+			}
+			([source, target], true) => (*source, Some(*target), Vec::new()),
 			_ => return Err(IrError::Stale("ir_lower::path: recursion operand arity")),
 		};
+		let mut hops = Vec::with_capacity(hop_regions);
+		for at in 1..=hop_regions {
+			let region = region_at(data, at, 1 + hop_regions)?;
+			let inputs = self.unit_inputs(region)?;
+			let unit = self.unit_for(UnitRequest::LoopBody {
+				region,
+			})?;
+			hops.push(HopUnit {
+				unit,
+				inputs,
+			});
+		}
 		let (unit, inputs) = match attrs.form {
 			RecursePathForm::Absent => (None, Vec::new()),
 			RecursePathForm::Nested | RecursePathForm::Trailing => {
@@ -254,6 +298,8 @@ impl Lowerer<'_> {
 		};
 		let src = self.value(source)?;
 		let target = target.map(|target| self.value(target)).transpose()?;
+		let values =
+			values.into_iter().map(|value| self.value(value)).collect::<Result<Box<[_]>, _>>()?;
 		let dst = self.em.reg()?;
 		self.emit(Instr::Recurse {
 			src,
@@ -264,8 +310,10 @@ impl Lowerer<'_> {
 				collect,
 				repeat,
 				inputs,
+				hops,
 			}),
 			target,
+			values,
 			dst,
 		});
 		// What the body unit does to the transaction is written into the program by the compile

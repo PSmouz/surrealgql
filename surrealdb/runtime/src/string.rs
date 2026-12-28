@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use common::range::TypedRange;
 use surrealdb_cnf::{GENERATION_ALLOCATION_LIMIT, STRING_SIMILARITY_LIMIT};
 use surrealdb_expr::expr::Error;
-use surrealdb_expr::val::{Regex, Value};
+use surrealdb_expr::val::{Array, Regex, Value};
 use surrealdb_types::ToSql;
 
 use super::args::{Any, Cast, Optional};
@@ -331,6 +331,210 @@ pub fn trim((string,): (String,)) -> Result<Value> {
 
 pub fn uppercase((string,): (String,)) -> Result<Value> {
 	Ok(string.to_uppercase().into())
+}
+
+/// Append `s` into `out` escaping `\x00..=\x02` so `\x01` is reserved strictly as a level
+/// separator that sorts before every escaped character.
+fn append_collation_level(out: &mut String, s: &str) {
+	for ch in s.chars() {
+		if ch <= '\x02' {
+			out.push('\x02');
+			out.push(char::from((ch as u8) + 0x20));
+		} else {
+			out.push(ch);
+		}
+	}
+}
+
+/// Primary (accent- and case-insensitive) key component using Unicode NFD decomposition,
+/// stripping nonspacing combining marks, folding `ß` to `ss`, and lowercasing.
+fn primary_ai_ci(s: &str) -> String {
+	if s.is_ascii() {
+		return s.to_ascii_lowercase();
+	}
+	let nfd = icu_normalizer::DecomposingNormalizer::new_nfd();
+	let gc = icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new();
+	let mut out = String::with_capacity(s.len());
+	for ch in nfd.normalize_iter(s.chars()) {
+		if gc.get(ch) == icu_properties::props::GeneralCategory::NonspacingMark {
+			continue;
+		}
+		if ch == 'ß' || ch == 'ẞ' {
+			out.push_str("ss");
+		} else {
+			for lc in ch.to_lowercase() {
+				out.push(lc);
+			}
+		}
+	}
+	out
+}
+
+/// Canonical NFC-normalized form of `s` (fast path for ASCII).
+fn canonical_nfc(s: &str) -> String {
+	if s.is_ascii() {
+		return s.to_owned();
+	}
+	let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
+	nfc.normalize(s).into_owned()
+}
+
+/// Compute a deterministic, UTF-8-lexicographical sort key for `s` under collation `mode`.
+///
+/// Supported modes:
+/// - `"binary"`: exact codepoint order.
+/// - `"ai_ci"`: accent-insensitive, case-insensitive (MySQL `utf8mb4_0900_ai_ci`, PG
+///   `und-u-ks-level1`).
+/// - `"as_ci"`: accent-sensitive, case-insensitive (MySQL `utf8mb4_0900_as_ci`, PG `citext` /
+///   `und-u-ks-level2`).
+/// - `"as_cs"`: accent-sensitive, case-sensitive UCA root order (`a < A < á < Á < b`, MySQL
+///   `utf8mb4_0900_as_cs`, PG `und-x-icu` / `en-US-x-icu`).
+///
+/// Each mode also has a PAD SPACE form, named with a `_pad` suffix (`"binary_pad"`,
+/// `"ai_ci_pad"`, `"as_ci_pad"`, `"as_cs_pad"`), for MySQL's pre-UCA-9.0.0 collations such as
+/// `utf8mb4_bin`, `utf8mb4_unicode_ci`, and `latin1_general_cs`. It keys `s` with its trailing
+/// U+0020 spaces removed, so strings that differ only in trailing spaces share one key. Other
+/// trailing whitespace (tab, newline, U+00A0) stays significant. Ordering treats the end of the
+/// string as lower than every character, so a string followed by a character below U+0020 sorts
+/// after it rather than before as MySQL's space padding would.
+pub fn compute_collation_key(s: &str, mode: &str) -> Result<String> {
+	let (s, base) = match mode.strip_suffix("_pad") {
+		Some(base) => (s.trim_end_matches(' '), base),
+		None => (s, mode),
+	};
+	match base {
+		"binary" => Ok(s.to_owned()),
+		"ai_ci" => Ok(primary_ai_ci(s)),
+		"as_ci" => {
+			let l1 = primary_ai_ci(s);
+			let l2 = if s.is_ascii() {
+				l1.clone()
+			} else {
+				let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
+				let lowered = nfc.normalize(s).to_lowercase();
+				nfc.normalize(&lowered).into_owned()
+			};
+			let mut out = String::with_capacity(l1.len() + l2.len() + 1);
+			append_collation_level(&mut out, &l1);
+			out.push('\x01');
+			append_collation_level(&mut out, &l2);
+			Ok(out)
+		}
+		"as_cs" => {
+			let l1 = primary_ai_ci(s);
+			let nfc_str = canonical_nfc(s);
+			let l2 = if s.is_ascii() {
+				l1.clone()
+			} else {
+				let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
+				let lowered = nfc_str.to_lowercase();
+				nfc.normalize(&lowered).into_owned()
+			};
+			let mut out = String::with_capacity(l1.len() + l2.len() + nfc_str.len() * 2 + 3);
+			append_collation_level(&mut out, &l1);
+			out.push('\x01');
+			append_collation_level(&mut out, &l2);
+			out.push('\x01');
+			for ch in nfc_str.chars() {
+				out.push(if ch.is_uppercase() {
+					'1'
+				} else {
+					'0'
+				});
+			}
+			out.push('\x01');
+			append_collation_level(&mut out, &nfc_str);
+			Ok(out)
+		}
+		_ => Err(anyhow::Error::new(Error::InvalidFunctionArguments {
+			name: "string::collation_key".to_owned(),
+			message: format!(
+				"unknown collation mode '{mode}'; expected 'binary', 'ai_ci', 'as_ci', or 'as_cs', \
+				 optionally suffixed with '_pad'"
+			),
+		})),
+	}
+}
+
+/// Return the sort key of `value` under collation `mode`, preserving `NONE` and `NULL`.
+///
+/// A `RecordId` with a string key (such as a collated `VARCHAR` primary key or foreign-key link)
+/// computes the collation key of its underlying string key.
+pub fn collation_key((value, mode): (Value, String)) -> Result<Value> {
+	if value.is_none() || value.is_null() {
+		return Ok(value);
+	}
+	if let Value::String(s) = &value {
+		Ok(compute_collation_key(s.as_str(), mode.as_str())?.into())
+	} else if let Value::RecordId(rid) = &value
+		&& let surrealdb_expr::val::RecordIdKey::String(s) = &rid.key
+	{
+		Ok(compute_collation_key(s.as_str(), mode.as_str())?.into())
+	} else {
+		Err(anyhow::Error::new(Error::InvalidFunctionArguments {
+			name: "string::collation_key".to_owned(),
+			message: format!(
+				"Expected string, NULL, or NONE for argument 1, found {}",
+				value.kind_of()
+			),
+		}))
+	}
+}
+
+/// Return the original string from `values` with the minimum collation key under `mode`, or `NULL`
+/// when no non-null strings are present.
+pub fn collation_min((values, mode): (Array, String)) -> Result<Value> {
+	collation_extreme(values.0, &mode, false)
+}
+
+/// Return the original string from `values` with the maximum collation key under `mode`, or `NULL`
+/// when no non-null strings are present.
+pub fn collation_max((values, mode): (Array, String)) -> Result<Value> {
+	collation_extreme(values.0, &mode, true)
+}
+
+fn collation_extreme(values: Vec<Value>, mode: &str, max: bool) -> Result<Value> {
+	let mut best: Option<(String, String)> = None;
+	for val in values {
+		if val.is_none() || val.is_null() {
+			continue;
+		}
+		let raw = if let Value::String(s) = val {
+			s.into_string()
+		} else if let Value::RecordId(rid) = &val
+			&& let surrealdb_expr::val::RecordIdKey::String(s) = &rid.key
+		{
+			s.as_str().to_owned()
+		} else {
+			return Err(anyhow::Error::new(Error::InvalidFunctionArguments {
+				name: if max {
+					"string::collation_max"
+				} else {
+					"string::collation_min"
+				}
+				.to_owned(),
+				message: format!("Expected string elements, found {}", val.kind_of()),
+			}));
+		};
+		let key = compute_collation_key(&raw, mode)?;
+		let replace = match &best {
+			None => true,
+			Some((best_key, _)) => {
+				if max {
+					key > *best_key
+				} else {
+					key < *best_key
+				}
+			}
+		};
+		if replace {
+			best = Some((key, raw));
+		}
+	}
+	Ok(match best {
+		Some((_, raw)) => raw.into(),
+		None => Value::Null,
+	})
 }
 
 pub fn words((string,): (String,)) -> Result<Value> {
@@ -1043,5 +1247,111 @@ mod tests {
 		let at_limit_b = "b".repeat(limit);
 		assert!(super::distance::levenshtein((at_limit_a.clone(), at_limit_b.clone())).is_ok());
 		assert!(super::similarity::jaro((at_limit_a, at_limit_b)).is_ok());
+	}
+
+	#[test]
+	fn collation_key_modes_and_ordering() {
+		let k = |s: &str, m: &str| super::compute_collation_key(s, m).unwrap();
+
+		// ai_ci: case-insensitive and accent-insensitive
+		assert_eq!(k("Alice", "ai_ci"), k("alice", "ai_ci"));
+		assert_eq!(k("café", "ai_ci"), k("CAFE", "ai_ci"));
+		assert_eq!(k("e\u{0301}", "ai_ci"), k("é", "ai_ci"));
+		assert_eq!(k("Straße", "ai_ci"), k("strasse", "ai_ci"));
+		assert!(k("apple", "ai_ci") < k("Banana", "ai_ci"));
+
+		// as_ci: case-insensitive, accent-sensitive, accents sort between base letters
+		assert_eq!(k("Alice", "as_ci"), k("alice", "as_ci"));
+		assert_eq!(k("café", "as_ci"), k("CAFÉ", "as_ci"));
+		assert_eq!(k("e\u{0301}", "as_ci"), k("é", "as_ci"));
+		assert_ne!(k("cafe", "as_ci"), k("café", "as_ci"));
+		assert!(k("cafe", "as_ci") < k("café", "as_ci"));
+		assert!(k("café", "as_ci") < k("caff", "as_ci"));
+
+		// as_cs: UCA root ordering a < A < á < Á < ab < b < B
+		let ordered = ["a", "A", "á", "Á", "ab", "b", "B"];
+		for pair in ordered.windows(2) {
+			assert!(
+				k(pair[0], "as_cs") < k(pair[1], "as_cs"),
+				"expected {:?} < {:?} under as_cs",
+				pair[0],
+				pair[1]
+			);
+		}
+		assert_eq!(k("e\u{0301}", "as_cs"), k("é", "as_cs"));
+
+		// binary: exact codepoint order
+		assert_ne!(k("A", "binary"), k("a", "binary"));
+		assert!(k("A", "binary") < k("a", "binary"));
+
+		// Null and None preservation
+		assert_eq!(super::collation_key((Value::Null, "ai_ci".into())).unwrap(), Value::Null);
+		assert_eq!(super::collation_key((Value::None, "ai_ci".into())).unwrap(), Value::None);
+		assert!(super::collation_key((Value::from("x"), "bogus".into())).is_err());
+
+		// collation_min / collation_max preserve original spelling
+		let vals = surrealdb_expr::val::Array::from(vec![
+			Value::Null,
+			Value::from("banana"),
+			Value::from("Apple"),
+			Value::from("cherry"),
+		]);
+		assert_eq!(
+			super::collation_min((vals.clone(), "ai_ci".into())).unwrap(),
+			Value::from("Apple")
+		);
+		assert_eq!(super::collation_max((vals, "ai_ci".into())).unwrap(), Value::from("cherry"));
+	}
+
+	#[test]
+	fn collation_key_pad_space_modes() {
+		let k = |s: &str, m: &str| super::compute_collation_key(s, m).unwrap();
+
+		// PAD SPACE modes ignore trailing U+0020 spaces.
+		for mode in ["binary_pad", "ai_ci_pad", "as_ci_pad", "as_cs_pad"] {
+			assert_eq!(k("a", mode), k("a ", mode), "{mode}");
+			assert_eq!(k("a", mode), k("a   ", mode), "{mode}");
+			assert_eq!(k("", mode), k("  ", mode), "{mode}");
+			// Leading and inner spaces stay significant.
+			assert_ne!(k("a", mode), k(" a", mode), "{mode}");
+			assert_ne!(k("a b", mode), k("ab", mode), "{mode}");
+			// Only U+0020 pads: tab, newline and no-break space stay significant.
+			assert_ne!(k("a", mode), k("a\t", mode), "{mode}");
+			assert_ne!(k("a", mode), k("a\n", mode), "{mode}");
+			assert_ne!(k("a", mode), k("a\u{00A0}", mode), "{mode}");
+		}
+
+		// NO PAD modes keep trailing spaces significant.
+		for mode in ["binary", "ai_ci", "as_ci", "as_cs"] {
+			assert_ne!(k("a", mode), k("a ", mode), "{mode}");
+		}
+
+		// A PAD SPACE mode otherwise keys as its base mode.
+		assert_eq!(k("Café ", "ai_ci_pad"), k("cafe", "ai_ci"));
+		assert_eq!(k("Café  ", "as_cs_pad"), k("Café", "as_cs"));
+		assert_eq!(k("Ab ", "binary_pad"), k("Ab", "binary"));
+		assert_ne!(k("A ", "binary_pad"), k("a", "binary_pad"));
+		assert!(k("apple ", "ai_ci_pad") < k("Banana", "ai_ci_pad"));
+
+		// The suffix applies once, to a known base mode.
+		assert!(super::compute_collation_key("a", "_pad").is_err());
+		assert!(super::compute_collation_key("a", "ai_ci_pad_pad").is_err());
+		assert!(super::compute_collation_key("a", "bogus_pad").is_err());
+
+		// collation_min / collation_max return the original spelling, trailing spaces included.
+		assert_eq!(
+			super::collation_key((Value::from("x  "), "binary_pad".into())).unwrap(),
+			Value::from("x")
+		);
+		let vals = surrealdb_expr::val::Array::from(vec![
+			Value::from("b "),
+			Value::from("a  "),
+			Value::from("c"),
+		]);
+		assert_eq!(
+			super::collation_min((vals.clone(), "ai_ci_pad".into())).unwrap(),
+			Value::from("a  ")
+		);
+		assert_eq!(super::collation_max((vals, "binary_pad".into())).unwrap(), Value::from("c"));
 	}
 }

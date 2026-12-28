@@ -21,9 +21,10 @@ use surrealdb_engine_api::{
 	EngineContext, EngineFuture, IsolationLevel, OpenedTransaction, ReadOnlyBegin, SurrealEngine,
 	single_result,
 };
+use surrealdb_rpc::error::{method_not_allowed, session_expired};
 #[cfg(not(target_family = "wasm"))]
 use surrealdb_rpc::export::Config as DbExportConfig;
-use surrealdb_rpc::{QueryResult, QueryResultBuilder, QueryStreamItem, QueryType, Token};
+use surrealdb_rpc::{Method, QueryResult, QueryResultBuilder, QueryStreamItem, QueryType, Token};
 use surrealdb_types::{Array, Error, Notification, Object, ToSql, Value, Variables};
 #[cfg(not(target_family = "wasm"))]
 use tokio::{
@@ -60,6 +61,16 @@ impl LocalEngine {
 	/// The state the request's session owns, once that session is registered.
 	async fn state(&self, ctx: EngineContext) -> Result<Arc<SessionState>, Error> {
 		session::resolve(&self.sessions, ctx.session).await
+	}
+
+	/// Rejects an operation when the datastore's arbitrary-query capabilities
+	/// deny the session's subject class (`guest`, `record`, or `system`),
+	/// matching the `RpcProtocol` gate in `surrealdb_core::rpc::RpcProtocol`.
+	fn ensure_query_allowed(&self, session: &Session, method: Method) -> Result<(), Error> {
+		if !self.kvs.allows_query_by_subject(session.au.as_ref()) {
+			return Err(method_not_allowed(method.to_string()));
+		}
+		Ok(())
 	}
 }
 
@@ -159,9 +170,9 @@ async fn cleanup_lqs_on_principal_change(
 /// `Datastore::execute` refuses an expired session itself, so the query path is
 /// covered wherever it is reached from. This is for the operations that change
 /// session state without going through it.
-async fn ensure_session_active(state: &SessionState) -> Result<(), Error> {
-	if state.session.read().await.expired() {
-		return Err(surrealdb_rpc::error::session_expired());
+fn ensure_session_active(session: &Session) -> Result<(), Error> {
+	if session.expired() {
+		return Err(session_expired());
 	}
 	Ok(())
 }
@@ -355,11 +366,13 @@ impl SurrealEngine for LocalEngine {
 	) -> EngineFuture<'_, Vec<QueryResult>> {
 		Box::pin(async move {
 			let state = self.state(ctx).await?;
+			let session = state.session.read().await.clone();
+			self.ensure_query_allowed(&session, Method::Query)?;
+
 			// Merge session vars with query vars
 			let mut vars = state.vars.read().await.clone();
 			vars.extend(variables);
 
-			let session = state.session.read().await;
 			let results = match ctx.transaction {
 				Some(txn) => match state.transactions.get(&txn) {
 					Some(tx) => {
@@ -401,15 +414,17 @@ impl SurrealEngine for LocalEngine {
 	) -> EngineFuture<'_, ()> {
 		Box::pin(async move {
 			let state = self.state(ctx).await?;
-			// Merge session vars with query vars
-			let mut vars = state.vars.read().await.clone();
-			vars.extend(variables);
 
 			// Preparing the job is what can fail synchronously -- a parse error,
-			// an expired session -- so it happens while the session guard is
-			// held. The job itself owns everything it needs from here.
+			// an expired session -- and both session locks are released as soon
+			// as their snapshots are cloned. The job itself owns everything it
+			// needs from here.
 			let job = {
-				let session = state.session.read().await;
+				let session = state.session.read().await.clone();
+				self.ensure_query_allowed(&session, Method::Query)?;
+				// Merge session vars with query vars
+				let mut vars = state.vars.read().await.clone();
+				vars.extend(variables);
 				let transaction = match ctx.transaction {
 					// The statement never runs, so there is no statement
 					// result to report this on; it belongs to the call.
@@ -444,6 +459,9 @@ impl SurrealEngine for LocalEngine {
 	) -> EngineFuture<'_, Value> {
 		Box::pin(async move {
 			let state = self.state(ctx).await?;
+			let session = state.session.read().await.clone();
+			self.ensure_query_allowed(&session, Method::Run)?;
+			let vars = state.vars.read().await.clone();
 			// Format arguments as comma-separated SQL values
 			let formatted_args = args.iter().map(|v| v.to_sql()).collect::<Vec<_>>().join(", ");
 
@@ -453,10 +471,7 @@ impl SurrealEngine for LocalEngine {
 				None => format!("{name}({formatted_args})"),
 			};
 
-			let results = self
-				.kvs
-				.execute(&sql, &*state.session.read().await, Some(state.vars.read().await.clone()))
-				.await?;
+			let results = self.kvs.execute(&sql, &session, Some(vars)).await?;
 			single_result(results)
 		})
 	}
@@ -470,6 +485,7 @@ impl SurrealEngine for LocalEngine {
 		Box::pin(async move {
 			let state = self.state(ctx).await?;
 			let mut session = state.session.write().await;
+			self.ensure_query_allowed(&session, Method::Use)?;
 			self.kvs.process_use(None, &mut session, namespace, database).await?;
 			Ok((session.ns.clone(), session.db.clone()))
 		})
@@ -483,7 +499,11 @@ impl SurrealEngine for LocalEngine {
 			// section 3 requires expiry to be checked before any statement or
 			// method is processed; `Datastore::execute` covers the query path,
 			// so without this the session methods are the way past it.
-			ensure_session_active(&state).await?;
+			{
+				let session = state.session.read().await;
+				self.ensure_query_allowed(&session, Method::Set)?;
+				ensure_session_active(&session)?;
+			}
 			surrealdb_rpc::check_protected_param(&key)
 				.map_err(|e| Error::internal(e.to_string()))?;
 			// Need to compute because certain keys might not be allowed to be set and those
@@ -500,7 +520,11 @@ impl SurrealEngine for LocalEngine {
 	fn unset(&self, ctx: EngineContext, key: String) -> EngineFuture<'_, ()> {
 		Box::pin(async move {
 			let state = self.state(ctx).await?;
-			ensure_session_active(&state).await?;
+			{
+				let session = state.session.read().await;
+				self.ensure_query_allowed(&session, Method::Unset)?;
+				ensure_session_active(&session)?;
+			}
 			surrealdb_rpc::check_protected_param(&key)
 				.map_err(|e| Error::internal(e.to_string()))?;
 			state.vars.write().await.remove(&key);
@@ -636,7 +660,7 @@ impl SurrealEngine for LocalEngine {
 				.await
 				.map_err(std_error_to_types_error)?;
 			let id = Uuid::now_v7();
-			state.transactions.insert(id, Arc::new(txn));
+			state.transactions.insert(id, txn);
 			Ok(OpenedTransaction {
 				id,
 				snapshot: info.map(|info| snapshot_description(&info)),
@@ -724,14 +748,11 @@ impl SurrealEngine for LocalEngine {
 	fn kill(&self, ctx: EngineContext, uuid: Uuid) -> EngineFuture<'_, ()> {
 		Box::pin(async move {
 			let state = self.state(ctx).await?;
+			let session = state.session.read().await.clone();
+			self.ensure_query_allowed(&session, Method::Kill)?;
+			let vars = state.vars.read().await.clone();
 			state.live_queries.remove(&uuid);
-			let results = kill_live_query(
-				&self.kvs,
-				uuid,
-				&*state.session.read().await,
-				state.vars.read().await.clone(),
-			)
-			.await?;
+			let results = kill_live_query(&self.kvs, uuid, &session, vars).await?;
 			single_result(results)?;
 			Ok(())
 		})
@@ -805,13 +826,11 @@ impl SurrealEngine for LocalEngine {
 				}
 			});
 
+			let session = state.session.read().await.clone();
+			let vars = state.vars.read().await.clone();
 			let responses = self
 				.kvs
-				.execute_import(
-					&*state.session.read().await,
-					Some(state.vars.read().await.clone()),
-					stream,
-				)
+				.execute_import(&session, Some(vars), stream)
 				.await
 				.map_err(std_error_to_types_error)?;
 
@@ -1000,10 +1019,8 @@ mod live_query_tests {
 		let killed = harness.notification("the killed notification").await;
 		assert_eq!(killed.id.into_inner(), live, "the kill names this subscription");
 		assert_eq!(killed.action, Action::Killed);
-		// Where this notification stops. The engine's pump routes by session,
-		// and `KILL` queues its notification without one, so this is as far as
-		// the end of a subscription travels: a subscriber is told by the end of
-		// its stream, never by a notification.
+		// `KILL` queues its notification without a session; the engine's pump
+		// matches it to the session that registered the live query id.
 		assert!(killed.session.is_none(), "the kill notification carries no session");
 
 		// THE POINT: a later change must no longer be captured for it.
@@ -1081,5 +1098,548 @@ mod export_tests {
 			"the export refusal must reach the SDK as not-allowed, got {}",
 			err.kind_str(),
 		);
+	}
+}
+
+/// Subject-level `allow_arbitrary_query` / `deny_arbitrary_query` enforcement
+/// across `LocalEngine`'s query and session-mutating methods.
+#[cfg(all(test, feature = "kv-mem"))]
+mod arbitrary_query_tests {
+	use std::time::Duration;
+
+	use async_channel::{Receiver, Sender};
+	use surrealdb_engine_api::SessionId;
+	use surrealdb_iam::{Level, Role};
+	use surrealdb_rpc::capabilities::{ArbitraryQueryTarget, Capabilities, Targets};
+	use surrealdb_types::{Action, NotAllowedError};
+	use tokio::time::timeout;
+
+	use super::*;
+
+	struct Harness {
+		engine: Arc<LocalEngine>,
+		notifications: Receiver<Notification>,
+		sessions_tx: Sender<SessionId>,
+	}
+
+	impl Harness {
+		async fn new(capabilities: Capabilities) -> Self {
+			let (notify_tx, notifications) = async_channel::bounded(100);
+			let kvs = Datastore::builder()
+				.with_auth(false)
+				.with_capabilities(capabilities)
+				.with_notify(notify_tx)
+				.build_with_path("memory")
+				.await
+				.expect("an in-memory datastore should open");
+
+			// Seed a permissive table directly so guest, record, and system
+			// sessions only differ at the engine's arbitrary-query gate.
+			let owner = Session::owner().with_ns("test").with_db("test");
+			kvs.execute(
+				"DEFINE NAMESPACE test; DEFINE DATABASE test; \
+				 DEFINE TABLE person SCHEMALESS PERMISSIONS FULL; \
+				 CREATE person:one SET name = 'Ada';",
+				&owner,
+				None,
+			)
+			.await
+			.expect("seeding test data should succeed");
+
+			let (sessions_tx, sessions_rx) = async_channel::unbounded();
+			let engine = crate::from_datastore(kvs, None, sessions_rx);
+
+			Self {
+				engine,
+				notifications,
+				sessions_tx,
+			}
+		}
+
+		async fn session_with(&self, mut session: Session) -> EngineContext {
+			let id = Uuid::now_v7();
+			self.sessions_tx.send(SessionId::Initial(id)).await.expect("the engine is running");
+			let ctx = EngineContext::new(id);
+			let state = self.engine.state(ctx).await.expect("session should resolve");
+			session.id = Some(id);
+			session.rt = true;
+			*state.session.write().await = session;
+			ctx
+		}
+
+		async fn guest(&self) -> EngineContext {
+			self.session_with(Session::default().with_ns("test").with_db("test")).await
+		}
+
+		async fn record(&self) -> EngineContext {
+			self.session_with(Session::for_record(
+				"test",
+				"test",
+				"account",
+				Value::String("ada".to_string()),
+			))
+			.await
+		}
+
+		async fn system(&self) -> EngineContext {
+			self.session_with(
+				Session::for_level(Level::Root, Role::Owner).with_ns("test").with_db("test"),
+			)
+			.await
+		}
+	}
+
+	fn assert_method_not_allowed(err: &Error, expected_method: &str) {
+		assert!(err.is_not_allowed(), "expected NotAllowed error, got {err:?}");
+		assert_eq!(
+			err.not_allowed_details(),
+			Some(&NotAllowedError::Method {
+				name: expected_method.to_string(),
+			}),
+			"expected NotAllowedError::Method({expected_method}), got {:?}",
+			err.details(),
+		);
+	}
+
+	async fn exercise_gated_methods(harness: &Harness, ctx: EngineContext, allowed: bool) {
+		// 1. use_ns_db
+		let use_res =
+			harness.engine.use_ns_db(ctx, Some("test".to_string()), Some("test".to_string())).await;
+		if allowed {
+			let (ns, db) = use_res.expect("allowed subject should use_ns_db");
+			assert_eq!(ns.as_deref(), Some("test"));
+			assert_eq!(db.as_deref(), Some("test"));
+		} else {
+			assert_method_not_allowed(
+				&use_res.expect_err("denied subject must fail use_ns_db"),
+				"use",
+			);
+		}
+
+		// 2. set & unset
+		let set_res =
+			harness.engine.set(ctx, "greeting".to_string(), Value::String("hi".to_string())).await;
+		if allowed {
+			set_res.expect("allowed subject should set variable");
+			harness.engine.unset(ctx, "greeting".to_string()).await.expect("allowed unset");
+		} else {
+			assert_method_not_allowed(&set_res.expect_err("denied subject must fail set"), "set");
+			let unset_res = harness.engine.unset(ctx, "greeting".to_string()).await;
+			assert_method_not_allowed(
+				&unset_res.expect_err("denied subject must fail unset"),
+				"unset",
+			);
+		}
+
+		// 3. query
+		let query_res = harness
+			.engine
+			.query(ctx, Cow::Borrowed("SELECT VALUE name FROM person"), Variables::new())
+			.await;
+		if allowed {
+			let mut results = query_res.expect("allowed subject should query");
+			let val = results.remove(0).result.expect("statement should succeed");
+			assert_eq!(val, Value::Array(vec![Value::String("Ada".to_string())].into()));
+		} else {
+			assert_method_not_allowed(
+				&query_res.expect_err("denied subject must fail query"),
+				"query",
+			);
+		}
+
+		// 4. query_stream
+		let (items_tx, items_rx) = async_channel::bounded(16);
+		let stream_res = harness
+			.engine
+			.query_stream(
+				ctx,
+				Cow::Borrowed("SELECT VALUE name FROM person"),
+				Variables::new(),
+				items_tx,
+			)
+			.await;
+		if allowed {
+			stream_res.expect("allowed subject should stream query");
+			assert!(items_rx.try_recv().is_ok(), "stream should emit items");
+		} else {
+			assert_method_not_allowed(
+				&stream_res.expect_err("denied subject must fail query_stream"),
+				"query",
+			);
+			assert!(items_rx.try_recv().is_err(), "denied stream must emit no items");
+		}
+
+		// 5. run
+		let run_res = harness
+			.engine
+			.run(
+				ctx,
+				"string::uppercase".to_string(),
+				None,
+				vec![Value::String("ada".to_string())].into(),
+			)
+			.await;
+		if allowed {
+			assert_eq!(
+				run_res.expect("allowed subject should run function"),
+				Value::String("ADA".to_string())
+			);
+		} else {
+			assert_method_not_allowed(&run_res.expect_err("denied subject must fail run"), "run");
+		}
+
+		// 6. kill
+		if allowed {
+			let mut live_res = harness
+				.engine
+				.query(ctx, Cow::Borrowed("LIVE SELECT * FROM person"), Variables::new())
+				.await
+				.expect("allowed subject should register live query");
+			let Value::Uuid(live_id) = live_res.remove(0).result.expect("live select result")
+			else {
+				panic!("expected live query uuid");
+			};
+			harness
+				.engine
+				.kill(ctx, live_id.into_inner())
+				.await
+				.expect("allowed subject should kill live query");
+			while harness.notifications.try_recv().is_ok() {}
+		} else {
+			let kill_res = harness.engine.kill(ctx, Uuid::now_v7()).await;
+			assert_method_not_allowed(
+				&kill_res.expect_err("denied subject must fail kill"),
+				"kill",
+			);
+		}
+	}
+
+	#[test_log::test(tokio::test)]
+	async fn arbitrary_query_allow_and_deny_lists_gate_guest_record_and_system_sessions() {
+		// Case 1: Only `system` allowed; `guest` and `record` denied.
+		let harness = Harness::new(
+			Capabilities::all()
+				.with_arbitrary_query(Targets::Some([ArbitraryQueryTarget::System].into())),
+		)
+		.await;
+		exercise_gated_methods(&harness, harness.guest().await, false).await;
+		exercise_gated_methods(&harness, harness.record().await, false).await;
+		exercise_gated_methods(&harness, harness.system().await, true).await;
+
+		// Case 2: All allowed except `record` denied.
+		let harness = Harness::new(
+			Capabilities::all()
+				.without_arbitrary_query(Targets::Some([ArbitraryQueryTarget::Record].into())),
+		)
+		.await;
+		exercise_gated_methods(&harness, harness.guest().await, true).await;
+		exercise_gated_methods(&harness, harness.record().await, false).await;
+		exercise_gated_methods(&harness, harness.system().await, true).await;
+
+		// Case 3: `guest` and `record` allowed, `system` denied by omission, `guest` overridden by
+		// deny.
+		let harness = Harness::new(
+			Capabilities::all()
+				.with_arbitrary_query(Targets::Some(
+					[ArbitraryQueryTarget::Guest, ArbitraryQueryTarget::Record].into(),
+				))
+				.without_arbitrary_query(Targets::Some([ArbitraryQueryTarget::Guest].into())),
+		)
+		.await;
+		exercise_gated_methods(&harness, harness.guest().await, false).await;
+		exercise_gated_methods(&harness, harness.record().await, true).await;
+		exercise_gated_methods(&harness, harness.system().await, false).await;
+	}
+
+	#[test_log::test(tokio::test)]
+	async fn denied_kill_leaves_session_and_datastore_live_subscription_intact() {
+		let harness = Harness::new(Capabilities::all()).await;
+		let ctx = harness.record().await;
+
+		let mut results = harness
+			.engine
+			.query(ctx, Cow::Borrowed("LIVE SELECT * FROM person"), Variables::new())
+			.await
+			.expect("live query registration should succeed while allowed");
+		let Value::Uuid(live_id) = results.remove(0).result.expect("live select result") else {
+			panic!("expected live query uuid");
+		};
+		let live_id = live_id.into_inner();
+
+		// Tighten capabilities on the live datastore to deny `record` subjects.
+		harness
+			.engine
+			.kvs
+			.set_capabilities(
+				Capabilities::all()
+					.without_arbitrary_query(Targets::Some([ArbitraryQueryTarget::Record].into())),
+			)
+			.expect("capabilities should update");
+
+		let err = harness
+			.engine
+			.kill(ctx, live_id)
+			.await
+			.expect_err("denied record session must not kill live query");
+		assert_method_not_allowed(&err, "kill");
+
+		let state = harness.engine.state(ctx).await.expect("session exists");
+		assert!(
+			state.live_queries.get(&live_id).is_some(),
+			"denied kill must not drop the session's live query registration"
+		);
+
+		// A write by an allowed system session still produces a notification for the surviving
+		// subscription.
+		let sys = harness.system().await;
+		harness
+			.engine
+			.query(sys, Cow::Borrowed("CREATE person:two SET name = 'Grace'"), Variables::new())
+			.await
+			.expect("system session write should succeed")
+			.remove(0)
+			.result
+			.expect("create should succeed");
+
+		let note = timeout(Duration::from_secs(5), harness.notifications.recv())
+			.await
+			.expect("notification should arrive")
+			.expect("channel open");
+		assert_eq!(note.id.into_inner(), live_id);
+		assert_eq!(note.action, Action::Create);
+	}
+}
+
+/// Session lock contract: in-flight `query`, `query_stream`, and `run` calls
+/// release the `state.session` and `state.vars` read guards before awaiting
+/// datastore execution, so concurrent `use_ns_db`, auth updates, and
+/// `set`/`unset` never stall behind long-running operations.
+#[cfg(all(test, feature = "kv-mem"))]
+mod session_lock_tests {
+	use std::time::Duration;
+
+	use async_channel::{Receiver, Sender};
+	use surrealdb_engine_api::SessionId;
+	use tokio::time::timeout;
+
+	use super::*;
+
+	struct LockHarness {
+		engine: Arc<LocalEngine>,
+		ctx: EngineContext,
+		notifications: Receiver<Notification>,
+		_sessions_tx: Sender<SessionId>,
+	}
+
+	impl LockHarness {
+		async fn new() -> Self {
+			let (notify_tx, notifications) = async_channel::bounded(100);
+			let kvs = Datastore::builder()
+				.with_auth(true)
+				.with_notify(notify_tx)
+				.build_with_path("memory")
+				.await
+				.expect("in-memory datastore should open");
+			kvs.initialise_credentials("root", "root")
+				.await
+				.expect("root credentials should initialise");
+
+			let (sessions_tx, sessions_rx) = async_channel::unbounded();
+			let engine = crate::from_datastore(kvs, None, sessions_rx);
+
+			let session = Uuid::now_v7();
+			sessions_tx.send(SessionId::Initial(session)).await.expect("engine is running");
+			let ctx = EngineContext::new(session);
+
+			let mut creds = Object::new();
+			creds.insert("user".to_string(), Value::String("root".to_string()));
+			creds.insert("pass".to_string(), Value::String("root".to_string()));
+			engine.signin(ctx, creds).await.expect("initial root signin should succeed");
+			engine
+				.use_ns_db(ctx, Some("test".to_string()), Some("test".to_string()))
+				.await
+				.expect("selecting initial ns/db should succeed");
+			engine
+				.query(
+					ctx,
+					Cow::Borrowed(
+						"DEFINE TABLE marker SCHEMALESS; \
+						 DEFINE FUNCTION fn::slow_work() { sleep(400ms); RETURN $x; }; \
+						 LIVE SELECT * FROM marker;",
+					),
+					Variables::new(),
+				)
+				.await
+				.expect("setup query should succeed");
+
+			Self {
+				engine,
+				ctx,
+				notifications,
+				_sessions_tx: sessions_tx,
+			}
+		}
+
+		fn root_credentials() -> Object {
+			let mut creds = Object::new();
+			creds.insert("user".to_string(), Value::String("root".to_string()));
+			creds.insert("pass".to_string(), Value::String("root".to_string()));
+			creds
+		}
+	}
+
+	#[test_log::test(tokio::test)]
+	async fn in_flight_query_and_stream_do_not_block_session_or_vars_writers() {
+		let harness = LockHarness::new().await;
+
+		let query_engine = Arc::clone(&harness.engine);
+		let ctx = harness.ctx;
+		let query_task = tokio::spawn(async move {
+			query_engine
+				.query(
+					ctx,
+					Cow::Borrowed(
+						"CREATE marker:query; LET $_ = sleep(400ms); RETURN session::ns();",
+					),
+					Variables::new(),
+				)
+				.await
+		});
+
+		// Deterministic entry barrier: `CREATE marker:query` commits inside
+		// `kvs.execute` before `sleep(400ms)` suspends.
+		timeout(Duration::from_secs(5), harness.notifications.recv())
+			.await
+			.expect("query should enter kvs.execute and emit live notification")
+			.expect("notification channel open");
+
+		timeout(Duration::from_millis(250), async {
+			let (ns, db) = harness
+				.engine
+				.use_ns_db(ctx, Some("other_ns".to_string()), Some("other_db".to_string()))
+				.await
+				.expect("use_ns_db must not wait on in-flight query");
+			assert_eq!(ns.as_deref(), Some("other_ns"));
+			assert_eq!(db.as_deref(), Some("other_db"));
+
+			harness
+				.engine
+				.set(ctx, "k".to_string(), Value::from_t(1_i64))
+				.await
+				.expect("set must not wait on in-flight query");
+			harness.engine.unset(ctx, "k".to_string()).await.expect("unset should succeed");
+
+			harness.engine.invalidate(ctx).await.expect("invalidate must not wait on query");
+			harness
+				.engine
+				.signin(ctx, LockHarness::root_credentials())
+				.await
+				.expect("signin must not wait on query");
+			harness
+				.engine
+				.use_ns_db(ctx, Some("test".to_string()), Some("test".to_string()))
+				.await
+				.expect("restoring ns/db should succeed");
+		})
+		.await
+		.expect("session/vars writers timed out while query was in flight");
+
+		assert!(!query_task.is_finished(), "mutations must finish before the 400ms query finishes");
+		let mut query_results =
+			query_task.await.unwrap().expect("in-flight query should finish cleanly");
+		assert_eq!(query_results.remove(2).result.unwrap(), Value::from_t("test"));
+
+		// Verify `query_stream` also releases both locks before streaming.
+		let (items_tx, items_rx) = async_channel::bounded(16);
+		let stream_engine = Arc::clone(&harness.engine);
+		let stream_task = tokio::spawn(async move {
+			stream_engine
+				.query_stream(
+					ctx,
+					Cow::Borrowed("RETURN 1; RETURN sleep(400ms);"),
+					Variables::new(),
+					items_tx,
+				)
+				.await
+		});
+
+		timeout(Duration::from_secs(5), items_rx.recv())
+			.await
+			.expect("stream should emit first item before sleeping")
+			.expect("items channel open");
+
+		timeout(Duration::from_millis(250), async {
+			harness
+				.engine
+				.use_ns_db(ctx, Some("stream_ns".to_string()), Some("test".to_string()))
+				.await
+				.expect("use_ns_db must not wait on in-flight query_stream");
+			harness
+				.engine
+				.set(ctx, "k".to_string(), Value::from_t(2_i64))
+				.await
+				.expect("set must not wait on in-flight query_stream");
+		})
+		.await
+		.expect("writers timed out while query_stream was in flight");
+
+		assert!(
+			!stream_task.is_finished(),
+			"mutations must finish before the 400ms streamed query completes"
+		);
+		// Drain remaining items so `stream_task` completes cleanly.
+		let drain = tokio::spawn(async move { while items_rx.recv().await.is_ok() {} });
+		stream_task.await.unwrap().expect("streamed query should finish cleanly");
+		drain.await.unwrap();
+	}
+
+	#[test_log::test(tokio::test)]
+	async fn in_flight_run_does_not_block_vars_or_session_writers() {
+		let harness = LockHarness::new().await;
+		let ctx = harness.ctx;
+
+		harness
+			.engine
+			.set(ctx, "x".to_string(), Value::from_t(10_i64))
+			.await
+			.expect("initial set should succeed");
+
+		let run_engine = Arc::clone(&harness.engine);
+		let run_task = tokio::spawn(async move {
+			run_engine.run(ctx, "fn::slow_work".to_string(), None, Array::new()).await
+		});
+
+		// Let `run_task` snapshot `session` + `vars` (`$x = 10`) and park on `sleep(400ms)`.
+		tokio::time::sleep(Duration::from_millis(30)).await;
+
+		timeout(Duration::from_millis(250), async {
+			harness
+				.engine
+				.set(ctx, "x".to_string(), Value::from_t(20_i64))
+				.await
+				.expect("set must not wait on in-flight run");
+			harness
+				.engine
+				.unset(ctx, "x".to_string())
+				.await
+				.expect("unset must not wait on in-flight run");
+			harness
+				.engine
+				.set(ctx, "x".to_string(), Value::from_t(30_i64))
+				.await
+				.expect("second set must not wait on in-flight run");
+			harness
+				.engine
+				.use_ns_db(ctx, Some("run_ns".to_string()), Some("test".to_string()))
+				.await
+				.expect("use_ns_db must not wait on in-flight run");
+		})
+		.await
+		.expect("set/unset/use_ns_db timed out while run was in flight");
+
+		assert!(!run_task.is_finished(), "mutations must finish before the 400ms run completes");
+		// Returning `10` proves `run_task` captured `state.vars` before `set("x", 20)` ran.
+		let run_result = run_task.await.unwrap().expect("in-flight run should finish cleanly");
+		assert_eq!(run_result, Value::from_t(10_i64));
 	}
 }

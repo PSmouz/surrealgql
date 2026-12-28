@@ -185,3 +185,41 @@ impl AfterCommitWaits {
 		Arc::downgrade(&self.0)
 	}
 }
+
+/// A buffer kept outside the datastore whose entries describe writes of the
+/// transaction it is attached to, and must open, fold and unwind save point
+/// frames in step with it.
+///
+/// The transaction holds each registered buffer weakly (see
+/// [`crate::tx::Transaction::track_save_point_buffer`]), because a buffer may
+/// hold contexts that reach the transaction itself; the owner that flushes the
+/// buffer once the transaction commits keeps it alive.
+///
+/// Every method is synchronous and called outside the transaction's own locks,
+/// in the same non-yielding step as the storage save point's transition.
+pub trait SavePointBuffer: Send + Sync + 'static {
+	fn push_save_point(&self);
+	fn release_save_point(&self);
+	fn rollback_save_point(&self);
+	fn clear(&self);
+}
+
+/// Fallible validation queued inside a transaction to run immediately before
+/// storage commit (or earlier when `SET CONSTRAINTS ... IMMEDIATE` evaluates
+/// matching constraints).
+///
+/// Scoped to save points: rolling back a save point drops every check queued
+/// since that save point opened. If a check returns `Err` during commit, the
+/// transaction is cancelled and that error is returned to the caller.
+pub trait PreCommitCheck: Send + Sync + 'static {
+	/// Optional SQL constraint name used to match `SET CONSTRAINTS <name> IMMEDIATE`.
+	fn constraint_name(&self) -> Option<&str> {
+		None
+	}
+
+	/// Validate this check against the open transaction's current view.
+	fn check<'a>(
+		&'a self,
+		tx: &'a Arc<crate::Transaction>,
+	) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+}

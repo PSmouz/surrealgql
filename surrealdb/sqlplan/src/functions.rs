@@ -19,6 +19,7 @@
 
 use crate::descriptor::SqlType;
 use crate::dialect::SqlDialect;
+use crate::error::PlanError;
 
 /// Classification of an SQL function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,6 +38,12 @@ pub enum SqlFunctionKind {
 pub enum ReturnTypeStrategy {
 	/// Static known SQL return type.
 	Fixed(SqlType),
+	/// A static return type that differs between the dialects: PostgreSQL types the length of a
+	/// string as `integer` where MySQL types it as `BIGINT`.
+	PerDialect {
+		pgsql: SqlType,
+		mysql: SqlType,
+	},
 	/// Inherits type from the first argument.
 	FirstArg,
 	/// The type every argument after the first has (e.g. IF(cond, a, b)): the type they share,
@@ -50,9 +57,19 @@ pub enum ReturnTypeStrategy {
 	/// The element type of the range the first argument is (e.g. `lower(int4range)` is `int4`),
 	/// and unknown for an argument that is not a range.
 	RangeElementOfFirstArg,
+	/// `AVG` return type: `Numeric` for exact integer and numeric arguments, `Float8` otherwise.
+	NumericAvg,
 	/// Numeric mathematical return type: Float8 if a float is involved, else the type of the first
 	/// argument, or Int8 when there is none.
 	NumericMath,
+	/// PostgreSQL `AT TIME ZONE`: flips `timestamptz` to `timestamp`, and `timestamp`/`date` to
+	/// `timestamptz`.
+	AtTimeZone,
+	/// PostgreSQL `timezone(zone, ts)`: same return-type flip as [`Self::AtTimeZone`] on argument
+	/// 2.
+	TimezoneFn,
+	/// One-dimensional array of the common type of all arguments (`ARRAY[...]`).
+	ArrayOfAll,
 }
 
 /// Metadata and specification for a registered SQL function.
@@ -103,6 +120,28 @@ impl SqlFunctionDef {
 /// `all` is `true` for `ALL` and `false` for `ANY`/`SOME`.
 pub const QUANTIFIED_ARRAY: &str = "__quantified_array";
 
+/// The internal function that finds the table an expression names: `(table, name, oid, ...)`.
+///
+/// `table` is the caller's expression, read once. Every other argument is a literal: each `name`,
+/// a text or an integer, stands for the table of the `oid` after it, and the first pair that holds
+/// the value of `table` answers for it. The call is that oid, and `NULL` for any other value.
+pub const CATALOG_OID: &str = "__sql_catalog_oid";
+
+/// The internal function that reads a text the catalog holds for an object: `(oid, selector, oid,
+/// selector, text, ...)`.
+///
+/// `oid` and `selector` are expressions, each read once; every other argument is a literal. Each
+/// triple after them is the `text` the catalog holds for the object of that oid and the selector,
+/// such as the position of a column or its name, and the first that holds both values answers.
+/// The call is that text, and `NULL` for any other pair.
+pub const CATALOG_TEXT: &str = "__sql_catalog_text";
+
+/// Whether `name` is [`CATALOG_OID`] or [`CATALOG_TEXT`], the internal calls that stand for a
+/// catalog function the select wrote.
+pub fn is_catalog_lookup(name: &str) -> bool {
+	matches!(name, CATALOG_OID | CATALOG_TEXT)
+}
+
 /// The internal function the `&` operator binds to.
 pub const BIT_AND: &str = "__sql_bitand";
 
@@ -120,6 +159,15 @@ pub const RANGE_LOWER: &str = "__sql_range_lower";
 
 /// The internal function `upper()` of a range binds to.
 pub const RANGE_UPPER: &str = "__sql_range_upper";
+
+/// The internal function PostgreSQL `expr AT TIME ZONE zone` binds to.
+pub const AT_TIME_ZONE: &str = "__sql_at_time_zone";
+
+/// The internal function PostgreSQL `ARRAY[e1, e2, ...]` binds to.
+pub const ARRAY_CONSTRUCTOR: &str = "__sql_array";
+
+/// Internal marker for the `WITH ORDINALITY` column of a set-returning function in `FROM`.
+pub const ORDINALITY: &str = "__sql_ordinality";
 
 /// Global registry of dialect-scoped SQL functions.
 pub struct FunctionRegistry;
@@ -151,7 +199,7 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Aggregate,
 		min_args: 1,
 		max_args: Some(1),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Float8),
+		return_type: ReturnTypeStrategy::NumericAvg,
 		internal_name: Some("math::mean"),
 		pgsql: true,
 		mysql: true,
@@ -272,7 +320,10 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Scalar,
 		min_args: 1,
 		max_args: Some(1),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		return_type: ReturnTypeStrategy::PerDialect {
+			pgsql: SqlType::Int4,
+			mysql: SqlType::Int8,
+		},
 		internal_name: Some("string::len"),
 		pgsql: true,
 		mysql: true,
@@ -282,7 +333,10 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Scalar,
 		min_args: 1,
 		max_args: Some(1),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		return_type: ReturnTypeStrategy::PerDialect {
+			pgsql: SqlType::Int4,
+			mysql: SqlType::Int8,
+		},
 		internal_name: Some("string::len"),
 		pgsql: true,
 		mysql: true,
@@ -292,7 +346,10 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Scalar,
 		min_args: 1,
 		max_args: Some(1),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		return_type: ReturnTypeStrategy::PerDialect {
+			pgsql: SqlType::Int4,
+			mysql: SqlType::Int8,
+		},
 		internal_name: Some("string::len"),
 		pgsql: true,
 		mysql: true,
@@ -402,7 +459,10 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Scalar,
 		min_args: 2,
 		max_args: Some(2),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		return_type: ReturnTypeStrategy::PerDialect {
+			pgsql: SqlType::Int4,
+			mysql: SqlType::Int8,
+		},
 		internal_name: None,
 		pgsql: true,
 		mysql: true,
@@ -502,7 +562,10 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Scalar,
 		min_args: 1,
 		max_args: Some(1),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		return_type: ReturnTypeStrategy::PerDialect {
+			pgsql: SqlType::Int4,
+			mysql: SqlType::Int8,
+		},
 		internal_name: None,
 		pgsql: true,
 		mysql: true,
@@ -784,7 +847,7 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		name: "current_timestamp",
 		kind: SqlFunctionKind::Scalar,
 		min_args: 0,
-		max_args: Some(0),
+		max_args: Some(1),
 		return_type: ReturnTypeStrategy::Fixed(SqlType::TimestampTz),
 		internal_name: Some("time::now"),
 		pgsql: true,
@@ -804,8 +867,28 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		name: "current_time",
 		kind: SqlFunctionKind::Scalar,
 		min_args: 0,
-		max_args: Some(0),
+		max_args: Some(1),
 		return_type: ReturnTypeStrategy::Fixed(SqlType::Time),
+		internal_name: None,
+		pgsql: true,
+		mysql: true,
+	},
+	SqlFunctionDef {
+		name: "localtime",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 0,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Time),
+		internal_name: None,
+		pgsql: true,
+		mysql: true,
+	},
+	SqlFunctionDef {
+		name: "localtimestamp",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 0,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Timestamp),
 		internal_name: None,
 		pgsql: true,
 		mysql: true,
@@ -1103,6 +1186,126 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		mysql: false,
 	},
 	SqlFunctionDef {
+		name: AT_TIME_ZONE,
+		kind: SqlFunctionKind::Scalar,
+		min_args: 2,
+		max_args: Some(2),
+		return_type: ReturnTypeStrategy::AtTimeZone,
+		internal_name: Some("sql::at_time_zone"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "timezone",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 2,
+		max_args: Some(2),
+		return_type: ReturnTypeStrategy::TimezoneFn,
+		internal_name: Some("sql::pg_timezone"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "hex",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: Some("sql::mysql_hex"),
+		pgsql: false,
+		mysql: true,
+	},
+	SqlFunctionDef {
+		name: "sleep",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		internal_name: Some("sql::mysql_sleep"),
+		pgsql: false,
+		mysql: true,
+	},
+	SqlFunctionDef {
+		name: "unhex",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Bytea),
+		internal_name: Some("sql::mysql_unhex"),
+		pgsql: false,
+		mysql: true,
+	},
+	SqlFunctionDef {
+		name: "uuid_to_bin",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(2),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Bytea),
+		internal_name: None,
+		pgsql: false,
+		mysql: true,
+	},
+	SqlFunctionDef {
+		name: "bin_to_uuid",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(2),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: false,
+		mysql: true,
+	},
+	SqlFunctionDef {
+		name: "st_geomfromtext",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(2),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Unknown),
+		internal_name: None,
+		pgsql: false,
+		mysql: true,
+	},
+	SqlFunctionDef {
+		name: "st_astext",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: Some("sql::st_astext"),
+		pgsql: false,
+		mysql: true,
+	},
+	SqlFunctionDef {
+		name: ARRAY_CONSTRUCTOR,
+		kind: SqlFunctionKind::Scalar,
+		min_args: 0,
+		max_args: None,
+		return_type: ReturnTypeStrategy::ArrayOfAll,
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: CATALOG_OID,
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: None,
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Oid),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: CATALOG_TEXT,
+		kind: SqlFunctionKind::Scalar,
+		min_args: 2,
+		max_args: None,
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
 		name: SUBSCRIPT,
 		kind: SqlFunctionKind::Scalar,
 		min_args: 2,
@@ -1136,7 +1339,7 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		name: "generate_series",
 		kind: SqlFunctionKind::Scalar,
 		min_args: 2,
-		max_args: Some(2),
+		max_args: Some(3),
 		return_type: ReturnTypeStrategy::CommonOfAll,
 		internal_name: None,
 		pgsql: true,
@@ -1193,6 +1396,106 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		mysql: false,
 	},
 	SqlFunctionDef {
+		name: "uuid_generate_v4",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 0,
+		max_args: Some(0),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Uuid),
+		internal_name: Some("rand::uuid::v4"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "digest",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 2,
+		max_args: Some(2),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Bytea),
+		internal_name: Some("sql::pg_digest"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "hmac",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 3,
+		max_args: Some(3),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Bytea),
+		internal_name: Some("sql::pg_hmac"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "gen_random_bytes",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Bytea),
+		internal_name: Some("sql::pg_gen_random_bytes"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "encode",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 2,
+		max_args: Some(2),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: Some("sql::pg_encode"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "decode",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 2,
+		max_args: Some(2),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Bytea),
+		internal_name: Some("sql::pg_decode"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "nextval",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		internal_name: Some("sequence::nextval"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "currval",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		internal_name: Some("sequence::currval"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "lastval",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 0,
+		max_args: Some(0),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		internal_name: Some("sequence::lastval"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "setval",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 2,
+		max_args: Some(3),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		internal_name: Some("sequence::setval"),
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
 		name: "uuid",
 		kind: SqlFunctionKind::Scalar,
 		min_args: 0,
@@ -1227,7 +1530,7 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Scalar,
 		min_args: 2,
 		max_args: Some(2),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Int4),
 		internal_name: None,
 		pgsql: true,
 		mysql: false,
@@ -1678,7 +1981,7 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Scalar,
 		min_args: 0,
 		max_args: Some(0),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Int4),
 		internal_name: None,
 		pgsql: true,
 		mysql: false,
@@ -1709,6 +2012,76 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		min_args: 1,
 		max_args: Some(1),
 		return_type: ReturnTypeStrategy::Fixed(SqlType::Oid),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "to_regclass",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Oid),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "pg_size_pretty",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "pg_get_viewdef",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(2),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "pg_get_function_arguments",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "pg_get_function_result",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "pg_cancel_backend",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Bool),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "pg_terminate_backend",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Bool),
 		internal_name: None,
 		pgsql: true,
 		mysql: false,
@@ -1934,6 +2307,16 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		mysql: false,
 	},
 	SqlFunctionDef {
+		name: "pg_tablespace_location",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
 		name: "pg_relation_size",
 		kind: SqlFunctionKind::Scalar,
 		min_args: 1,
@@ -2089,7 +2472,10 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Window,
 		min_args: 1,
 		max_args: Some(1),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		return_type: ReturnTypeStrategy::PerDialect {
+			pgsql: SqlType::Int4,
+			mysql: SqlType::Int8,
+		},
 		internal_name: None,
 		pgsql: true,
 		mysql: true,
@@ -2509,7 +2895,10 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Scalar,
 		min_args: 1,
 		max_args: Some(1),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		return_type: ReturnTypeStrategy::PerDialect {
+			pgsql: SqlType::Int4,
+			mysql: SqlType::Int8,
+		},
 		internal_name: None,
 		pgsql: true,
 		mysql: true,
@@ -2519,7 +2908,10 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		kind: SqlFunctionKind::Scalar,
 		min_args: 1,
 		max_args: Some(1),
-		return_type: ReturnTypeStrategy::Fixed(SqlType::Int8),
+		return_type: ReturnTypeStrategy::PerDialect {
+			pgsql: SqlType::Int4,
+			mysql: SqlType::Int8,
+		},
 		internal_name: None,
 		pgsql: true,
 		mysql: true,
@@ -2705,6 +3097,116 @@ static FUNCTION_DEFS: &[SqlFunctionDef] = &[
 		mysql: false,
 	},
 	SqlFunctionDef {
+		name: "jsonb_set",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 3,
+		max_args: Some(4),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Json),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "jsonb_array_elements",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Json),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "json_array_elements",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Json),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "jsonb_array_elements_text",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "json_array_elements_text",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "jsonb_object_keys",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "json_object_keys",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "jsonb_each",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Json),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "json_each",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Json),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "jsonb_each_text",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
+		name: "json_each_text",
+		kind: SqlFunctionKind::Scalar,
+		min_args: 1,
+		max_args: Some(1),
+		return_type: ReturnTypeStrategy::Fixed(SqlType::Text),
+		internal_name: None,
+		pgsql: true,
+		mysql: false,
+	},
+	SqlFunctionDef {
 		name: "array_append",
 		kind: SqlFunctionKind::Scalar,
 		min_args: 2,
@@ -2823,6 +3325,38 @@ impl FunctionRegistry {
 		})
 	}
 
+	/// The refusal of a call of `name`, a function `dialect` does not register: an undefined
+	/// function, except for the functions that act on the connection, which are refused as
+	/// unsupported: MySQL's named-lock functions and PostgreSQL's `pg_notify`. The dialect has
+	/// them, but a named lock or a notification belongs to a connection, and taking a lock may
+	/// wait for another connection, which an expression the engine evaluates cannot do. The wire
+	/// front ends answer a call of one only as a statement of its own (`SELECT GET_LOCK('name',
+	/// 10)`, `SELECT pg_notify('channel', 'payload')`), so a call that reaches the planner is in a
+	/// context it cannot run in.
+	pub fn unregistered(name: &str, dialect: SqlDialect) -> PlanError {
+		if dialect == SqlDialect::Postgres && name.eq_ignore_ascii_case("pg_notify") {
+			return PlanError::UnsupportedExpression(
+				"pg_notify() in this statement: it runs only as a statement of its own over the \
+				 PostgreSQL protocol, such as SELECT pg_notify('channel', 'payload'), with literal, \
+				 NULL or $n arguments"
+					.to_owned(),
+			);
+		}
+		const NAMED_LOCK_FUNCTIONS: [&str; 5] =
+			["get_lock", "release_lock", "is_free_lock", "is_used_lock", "release_all_locks"];
+		if dialect == SqlDialect::MySql
+			&& NAMED_LOCK_FUNCTIONS.iter().any(|lock| name.eq_ignore_ascii_case(lock))
+		{
+			return PlanError::UnsupportedExpression(format!(
+				"{}() in this statement: a named-lock function runs only as a statement of its own \
+				 over the MySQL protocol, such as SELECT GET_LOCK('name', 10), with literal or ? \
+				 arguments",
+				name.to_ascii_uppercase()
+			));
+		}
+		PlanError::UndefinedFunction(name.to_owned())
+	}
+
 	/// Check whether a function is registered as an aggregate for the dialect.
 	pub fn is_aggregate(name: &str, dialect: SqlDialect) -> bool {
 		Self::lookup(name, dialect).map(|d| d.is_aggregate()).unwrap_or(false)
@@ -2849,38 +3383,13 @@ impl FunctionRegistry {
 	/// Infer the return type for a function call.
 	pub fn infer_return_type(name: &str, dialect: SqlDialect, arg_types: &[SqlType]) -> SqlType {
 		let arg_types: Vec<Option<SqlType>> = arg_types.iter().copied().map(Some).collect();
-		Self::infer_return_type_of_call(name, dialect, &arg_types)
+		Self::infer_return_type_of_arguments(name, dialect, &arg_types)
 	}
 
-	/// Infer return type across dialects.
-	pub fn infer_return_type_any(name: &str, arg_types: &[SqlType]) -> SqlType {
-		let arg_types: Vec<Option<SqlType>> = arg_types.iter().copied().map(Some).collect();
-		Self::infer_return_type_of_arguments(name, &arg_types)
-	}
-
-	/// Infer return type across dialects for a call whose argument is the literal `NULL` where
-	/// `arg_types` holds `None`. A `NULL` argument has no value of its own, so it takes no part in
-	/// the type its alternatives share.
-	pub fn infer_return_type_of_arguments(name: &str, arg_types: &[Option<SqlType>]) -> SqlType {
-		let ty = Self::infer_return_type_of_call(name, SqlDialect::Postgres, arg_types);
-		if ty != SqlType::Unknown {
-			ty
-		} else {
-			Self::infer_return_type_of_call(name, SqlDialect::MySql, arg_types)
-		}
-	}
-
-	/// The return type of a call under `dialect`, where an argument of the literal `NULL` is
-	/// `None`.
-	pub(crate) fn infer_return_type_of_call_in(
-		name: &str,
-		dialect: SqlDialect,
-		arg_types: &[Option<SqlType>],
-	) -> SqlType {
-		Self::infer_return_type_of_call(name, dialect, arg_types)
-	}
-
-	fn infer_return_type_of_call(
+	/// Infer the return type of a call of `name` under `dialect` whose argument is the literal
+	/// `NULL` where `arg_types` holds `None`. A `NULL` argument has no value of its own, so it
+	/// takes no part in the type its alternatives share.
+	pub fn infer_return_type_of_arguments(
 		name: &str,
 		dialect: SqlDialect,
 		arg_types: &[Option<SqlType>],
@@ -2891,6 +3400,13 @@ impl FunctionRegistry {
 
 		match def.return_type {
 			ReturnTypeStrategy::Fixed(t) => t,
+			ReturnTypeStrategy::PerDialect {
+				pgsql,
+				mysql,
+			} => match dialect {
+				SqlDialect::Postgres => pgsql,
+				SqlDialect::MySql => mysql,
+			},
 			// A sum of `smallint` and `integer` values is a `bigint`, which holds a sum the
 			// narrower type cannot: PostgreSQL adds them as `bigint`, and MySQL sums integers
 			// wider than any column holds them.
@@ -2925,6 +3441,12 @@ impl FunctionRegistry {
 				SqlType::common(arg_types.iter().skip(1).flatten().copied())
 			}
 			ReturnTypeStrategy::CommonOfAll => SqlType::common(arg_types.iter().flatten().copied()),
+			ReturnTypeStrategy::NumericAvg => match arg_types.first().copied().flatten() {
+				Some(SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Numeric) => {
+					SqlType::Numeric
+				}
+				_ => SqlType::Float8,
+			},
 			ReturnTypeStrategy::NumericMath => {
 				if arg_types
 					.iter()
@@ -2936,6 +3458,30 @@ impl FunctionRegistry {
 					first.unwrap_or(SqlType::Unknown)
 				} else {
 					SqlType::Int8
+				}
+			}
+			ReturnTypeStrategy::AtTimeZone => match arg_types.first().copied().flatten() {
+				Some(SqlType::TimestampTz) => SqlType::Timestamp,
+				Some(SqlType::Timestamp | SqlType::Date) => SqlType::TimestampTz,
+				Some(SqlType::Timetz) => SqlType::Timetz,
+				_ => SqlType::Unknown,
+			},
+			ReturnTypeStrategy::TimezoneFn => match arg_types.get(1).copied().flatten() {
+				Some(SqlType::TimestampTz) => SqlType::Timestamp,
+				Some(SqlType::Timestamp | SqlType::Date) => SqlType::TimestampTz,
+				Some(SqlType::Timetz) => SqlType::Timetz,
+				_ => SqlType::Unknown,
+			},
+			ReturnTypeStrategy::ArrayOfAll => {
+				let elem = SqlType::common(arg_types.iter().flatten().copied());
+				if elem == SqlType::Unknown {
+					if arg_types.iter().all(Option::is_none) {
+						SqlType::Array(&SqlType::Text)
+					} else {
+						SqlType::Unknown
+					}
+				} else {
+					SqlType::array_of(elem).unwrap_or(SqlType::Unknown)
 				}
 			}
 		}

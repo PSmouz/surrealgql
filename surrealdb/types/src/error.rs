@@ -968,6 +968,15 @@ pub enum AlreadyExistsError {
 		/// ID of the record.
 		id: String,
 	},
+	/// Unique index entry already exists.
+	Index {
+		/// Name of the index.
+		name: String,
+		/// Conflicting indexed value formatted as SurrealQL.
+		value: String,
+		/// ID of the existing record holding the value.
+		record: String,
+	},
 	/// Namespace already exists.
 	Namespace {
 		/// Name of the namespace.

@@ -266,6 +266,7 @@ mod tests {
 			client_ip: ClientIp::None,
 			datastore: Datastore::new("memory").await.unwrap(),
 			metrics_observer: None,
+			websocket_limiter: Arc::new(crate::rpc::WebsocketLimiter::from_env(None)),
 			// Started: only the heartbeat is left to decide readiness.
 			readiness: Readiness {
 				ready: Arc::new(AtomicBool::new(true)),

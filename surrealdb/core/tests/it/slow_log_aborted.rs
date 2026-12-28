@@ -11,6 +11,9 @@ use anyhow::Result;
 use surrealdb_core::ctx::CancelHandle;
 use surrealdb_core::dbs::Session;
 use surrealdb_core::kvs::{Datastore, QueryRequest};
+use surrealdb_core::rpc::format::encoded::execute_encoded;
+use surrealdb_core::rpc::with_wall_clock_timeout;
+use surrealdb_rpc::RowFormat;
 
 const SLOW: Duration = Duration::from_millis(300);
 
@@ -203,5 +206,60 @@ async fn a_slow_logged_statement_cut_short_is_not_logged_again_for_its_batch() -
 	let entries = entries(&log);
 	assert_eq!(entries.len(), 1, "{log}");
 	assert!(entries[0].contains("query: SLEEP 5s"), "{log}");
+	Ok(())
+}
+
+/// Wait until a slow-log batch entry appears on a detached query task.
+async fn wait_for_batch_entry(log: &CapturedLog) -> String {
+	tokio::time::timeout(Duration::from_secs(10), async {
+		loop {
+			let contents = log.contents();
+			if !batch_entries(&contents).is_empty() {
+				return contents;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("the detached query task emits its slow-log batch entry")
+}
+
+#[tokio::test]
+async fn an_encoded_batch_cut_short_by_a_wall_clock_timeout_is_slow_logged_as_timed_out()
+-> Result<()> {
+	let (log, _default) = capture();
+	let timeout = Duration::from_secs(1);
+	let ds = datastore(Some(timeout)).await?;
+	let ses = Session::owner().with_ns("test").with_db("test");
+	let sql = sleeps(100);
+	let run = execute_encoded(&ds, &sql, &ses, None, RowFormat::Json, None);
+	let res = with_wall_clock_timeout(timeout, run).await;
+	assert!(res.is_err(), "the wall-clock guard ends the batch");
+	let log = wait_for_batch_entry(&log).await;
+	let entries = batch_entries(&log);
+	assert_eq!(entries.len(), 1, "{log}");
+	assert!(entries[0].contains("batch did not complete (timed out after 1s)"), "{log}");
+	Ok(())
+}
+
+#[tokio::test]
+async fn an_encoded_batch_dropped_before_the_query_timeout_is_slow_logged_as_cancelled()
+-> Result<()> {
+	let (log, _default) = capture();
+	let ds = datastore(Some(Duration::from_secs(5))).await?;
+	let ses = Session::owner().with_ns("test").with_db("test");
+	let sql = sleeps(200);
+	let run = execute_encoded(&ds, &sql, &ses, None, RowFormat::Json, None);
+	let res = with_wall_clock_timeout(
+		Duration::from_secs(5),
+		tokio::time::timeout(Duration::from_secs(1), run),
+	)
+	.await
+	.expect("outer wall-clock query timeout did not fire");
+	assert!(res.is_err(), "the caller dropped the batch before the query timeout");
+	let log = wait_for_batch_entry(&log).await;
+	let entries = batch_entries(&log);
+	assert_eq!(entries.len(), 1, "{log}");
+	assert!(entries[0].contains("batch did not complete (cancelled)"), "{log}");
 	Ok(())
 }

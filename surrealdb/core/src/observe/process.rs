@@ -42,27 +42,62 @@ pub struct ProcessSnapshot {
 	pub cpu_percent: f32,
 }
 
+/// Atomic backing store for the synchronous [`ProcessSnapshot`] cache.
+///
+/// Extracted into a value type (mirroring [`RefreshClaim::on`]) so the
+/// process-wide [`SYNC_SNAPSHOT`] has zero allocation or locking overhead in
+/// production while unit tests can exercise cold-start and async refresh
+/// publication against an isolated cache free of contention from datastores
+/// running elsewhere in the test binary.
+struct SyncSnapshotCache {
+	memory_bytes: AtomicU64,
+	memory_allocated_bytes: AtomicU64,
+	memory_requested_bytes: AtomicU64,
+	memory_reserved_bytes: AtomicU64,
+	cpu_percent_bits: AtomicU32,
+}
+
+impl SyncSnapshotCache {
+	const fn new() -> Self {
+		Self {
+			memory_bytes: AtomicU64::new(0),
+			memory_allocated_bytes: AtomicU64::new(0),
+			memory_requested_bytes: AtomicU64::new(0),
+			memory_reserved_bytes: AtomicU64::new(0),
+			cpu_percent_bits: AtomicU32::new(0),
+		}
+	}
+
+	fn load(&self) -> ProcessSnapshot {
+		ProcessSnapshot {
+			memory_bytes: self.memory_bytes.load(Ordering::Relaxed),
+			memory_allocated_bytes: self.memory_allocated_bytes.load(Ordering::Relaxed),
+			memory_requested_bytes: self.memory_requested_bytes.load(Ordering::Relaxed),
+			memory_reserved_bytes: self.memory_reserved_bytes.load(Ordering::Relaxed),
+			cpu_percent: f32::from_bits(self.cpu_percent_bits.load(Ordering::Relaxed)),
+		}
+	}
+
+	fn store(&self, snapshot: ProcessSnapshot) {
+		self.memory_bytes.store(snapshot.memory_bytes, Ordering::Relaxed);
+		self.memory_allocated_bytes.store(snapshot.memory_allocated_bytes, Ordering::Relaxed);
+		self.memory_requested_bytes.store(snapshot.memory_requested_bytes, Ordering::Relaxed);
+		self.memory_reserved_bytes.store(snapshot.memory_reserved_bytes, Ordering::Relaxed);
+		self.cpu_percent_bits.store(snapshot.cpu_percent.to_bits(), Ordering::Relaxed);
+	}
+}
+
 /// Process-wide cached snapshot updated by [`refresh_process_snapshot`].
 /// Read synchronously by [`process_snapshot`] from any context (including
 /// OpenTelemetry observable-gauge callbacks, which are not async).
-static SYNC_MEMORY_BYTES: AtomicU64 = AtomicU64::new(0);
-static SYNC_MEMORY_ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
-static SYNC_MEMORY_REQUESTED_BYTES: AtomicU64 = AtomicU64::new(0);
-static SYNC_MEMORY_RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
-static SYNC_CPU_PERCENT_BITS: AtomicU32 = AtomicU32::new(0);
+static SYNC_SNAPSHOT: SyncSnapshotCache = SyncSnapshotCache::new();
 
 /// Read the cached process snapshot without awaiting a refresh.
 ///
 /// Returns the values most recently observed by [`refresh_process_snapshot`],
-/// or `(0, 0.0)` before the first refresh has completed.
+/// or the all-zero default before the first refresh has completed.
 pub fn process_snapshot() -> ProcessSnapshot {
-	ProcessSnapshot {
-		memory_bytes: SYNC_MEMORY_BYTES.load(Ordering::Relaxed),
-		memory_allocated_bytes: SYNC_MEMORY_ALLOCATED_BYTES.load(Ordering::Relaxed),
-		memory_requested_bytes: SYNC_MEMORY_REQUESTED_BYTES.load(Ordering::Relaxed),
-		memory_reserved_bytes: SYNC_MEMORY_RESERVED_BYTES.load(Ordering::Relaxed),
-		cpu_percent: f32::from_bits(SYNC_CPU_PERCENT_BITS.load(Ordering::Relaxed)),
-	}
+	SYNC_SNAPSHOT.load()
 }
 
 /// Refresh the cached system information, update the synchronous cache, and
@@ -73,6 +108,10 @@ pub fn process_snapshot() -> ProcessSnapshot {
 /// process-wide synchronous cache so [`process_snapshot`] returns the same
 /// values without needing an async context.
 pub async fn refresh_process_snapshot() -> ProcessSnapshot {
+	refresh_process_snapshot_into(&SYNC_SNAPSHOT).await
+}
+
+async fn refresh_process_snapshot_into(cache: &SyncSnapshotCache) -> ProcessSnapshot {
 	crate::sys::refresh().await;
 	let info = crate::sys::INFORMATION.lock().await;
 	let snapshot = ProcessSnapshot {
@@ -82,11 +121,7 @@ pub async fn refresh_process_snapshot() -> ProcessSnapshot {
 		memory_reserved_bytes: info.memory_reserved as u64,
 		cpu_percent: info.cpu_usage,
 	};
-	SYNC_MEMORY_BYTES.store(snapshot.memory_bytes, Ordering::Relaxed);
-	SYNC_MEMORY_ALLOCATED_BYTES.store(snapshot.memory_allocated_bytes, Ordering::Relaxed);
-	SYNC_MEMORY_REQUESTED_BYTES.store(snapshot.memory_requested_bytes, Ordering::Relaxed);
-	SYNC_MEMORY_RESERVED_BYTES.store(snapshot.memory_reserved_bytes, Ordering::Relaxed);
-	SYNC_CPU_PERCENT_BITS.store(snapshot.cpu_percent.to_bits(), Ordering::Relaxed);
+	cache.store(snapshot);
 	snapshot
 }
 
@@ -192,28 +227,41 @@ mod tests {
 
 	#[tokio::test]
 	async fn refresh_populates_sync_snapshot_cache() {
-		// One refresh cycle must publish into the sync atomics: after the await
-		// the synchronous getter has to observe the same memory value the async
-		// refresh just returned. This is what the OTel observable-gauge
-		// callbacks read on the OTLP push path, and they have no async context
-		// of their own — if the hand-off regresses they report nothing.
-		//
-		// The two samples are compared for equality rather than for growth. The
-		// cache is process-wide, so a reading taken before the refresh is not
-		// guaranteed to be the zeroed default — anything else in this binary
-		// that built a datastore has already populated it — and two real RSS
-		// samples are not ordered.
-		let refreshed = refresh_process_snapshot().await;
+		// Exercise an isolated cache rather than the process-wide `SYNC_SNAPSHOT`,
+		// which concurrent datastores and `SystemMetricsRefresh` schedulers in the
+		// test binary (some running on 5–10 ms intervals) overwrite continuously.
+		// A dedicated cache lets us deterministically verify both the cold
+		// all-zero default and exact field-for-field publication across an async
+		// refresh with zero sensitivity to concurrent heap churn or refreshes.
+		let cache = SyncSnapshotCache::new();
+		let cold = cache.load();
+		assert_eq!(cold.memory_bytes, 0, "cold cache must report zero RSS");
+		assert_eq!(cold.memory_allocated_bytes, 0, "cold cache must report zero tracked bytes");
+		assert_eq!(cold.memory_requested_bytes, 0, "cold cache must report zero requested bytes");
+		assert_eq!(cold.memory_reserved_bytes, 0, "cold cache must report zero reserved bytes");
+		assert_eq!(
+			cold.cpu_percent.to_bits(),
+			0.0_f32.to_bits(),
+			"cold cache must report zero CPU percentage",
+		);
+
+		// One refresh cycle must populate the cache from cold and publish the
+		// exact snapshot returned by the async refresh. This is what the OTel
+		// observable-gauge callbacks read on the OTLP push path without an async
+		// context of their own.
+		let refreshed = refresh_process_snapshot_into(&cache).await;
+		#[cfg(not(target_family = "wasm"))]
 		assert!(refreshed.memory_bytes > 0, "sysinfo failed to read RSS");
-		let after = process_snapshot();
+		assert!(
+			refreshed.cpu_percent.is_finite() && refreshed.cpu_percent >= 0.0,
+			"cpu_percent must be finite and non-negative, got {}",
+			refreshed.cpu_percent,
+		);
+		let after = cache.load();
 		assert_eq!(
 			after.memory_bytes, refreshed.memory_bytes,
-			"sync cache did not pick up the async refresh result",
+			"sync cache did not pick up the async refresh RSS figure",
 		);
-		// Every published figure needs its own assertion: a store dropped for
-		// one of them leaves that gauge reading a constant zero while the rest
-		// keep working. Equality rather than growth, because all three are
-		// legitimately zero in a build without allocation tracking.
 		assert_eq!(
 			after.memory_allocated_bytes, refreshed.memory_allocated_bytes,
 			"sync cache did not pick up the tracked-memory figure",
@@ -225,6 +273,58 @@ mod tests {
 		assert_eq!(
 			after.memory_reserved_bytes, refreshed.memory_reserved_bytes,
 			"sync cache did not pick up the reserved-memory figure",
+		);
+		assert_eq!(
+			after.cpu_percent.to_bits(),
+			refreshed.cpu_percent.to_bits(),
+			"sync cache did not pick up the CPU percentage figure",
+		);
+
+		// Seed every slot with a distinct non-zero sentinel before refreshing
+		// again. In builds without `allocation-tracking` the three tracked-memory
+		// figures are legitimately zero (and `cpu_percent` can be `0.0` on an idle
+		// host), so comparing against a zero-initialised cache alone would miss a
+		// dropped store or cross-wired atomic for any of those fields.
+		let seeded = ProcessSnapshot {
+			memory_bytes: u64::MAX - 1,
+			memory_allocated_bytes: u64::MAX - 2,
+			memory_requested_bytes: u64::MAX - 3,
+			memory_reserved_bytes: u64::MAX - 4,
+			cpu_percent: f32::MAX,
+		};
+		cache.store(seeded);
+		let loaded_seed = cache.load();
+		assert_eq!(loaded_seed.memory_bytes, seeded.memory_bytes);
+		assert_eq!(loaded_seed.memory_allocated_bytes, seeded.memory_allocated_bytes);
+		assert_eq!(loaded_seed.memory_requested_bytes, seeded.memory_requested_bytes);
+		assert_eq!(loaded_seed.memory_reserved_bytes, seeded.memory_reserved_bytes);
+		assert_eq!(loaded_seed.cpu_percent.to_bits(), seeded.cpu_percent.to_bits());
+
+		let overwritten = refresh_process_snapshot_into(&cache).await;
+		let after_overwrite = cache.load();
+		assert_eq!(after_overwrite.memory_bytes, overwritten.memory_bytes);
+		assert_eq!(after_overwrite.memory_allocated_bytes, overwritten.memory_allocated_bytes);
+		assert_eq!(after_overwrite.memory_requested_bytes, overwritten.memory_requested_bytes);
+		assert_eq!(after_overwrite.memory_reserved_bytes, overwritten.memory_reserved_bytes);
+		assert_eq!(after_overwrite.cpu_percent.to_bits(), overwritten.cpu_percent.to_bits());
+
+		// Also verify the public entry points wire to `SYNC_SNAPSHOT`, asserting
+		// only invariants that hold even if another test thread refreshes
+		// `SYNC_SNAPSHOT` between the two calls.
+		let public_refreshed = refresh_process_snapshot().await;
+		let public_cached = process_snapshot();
+		#[cfg(not(target_family = "wasm"))]
+		{
+			assert!(public_refreshed.memory_bytes > 0, "sysinfo failed to read RSS");
+			assert!(
+				public_cached.memory_bytes > 0,
+				"process_snapshot() must observe a populated global cache after refresh",
+			);
+		}
+		assert!(
+			public_cached.cpu_percent.is_finite() && public_cached.cpu_percent >= 0.0,
+			"process_snapshot() returned invalid cpu_percent: {}",
+			public_cached.cpu_percent,
 		);
 	}
 }

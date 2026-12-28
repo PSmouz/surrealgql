@@ -33,14 +33,14 @@ fn a_replace_resets_the_columns_it_leaves_out_when_it_hits_an_existing_row() {
 	assert_eq!(
 		lowered,
 		"INSERT INTO t (id, a, b) VALUES (1, 5, NULL) ON DUPLICATE KEY UPDATE id = $input.id, \
-		 a = $input.a, b = NULL, c = 5 RETURN *, record::id(id) AS id"
+		 a = $input.a, b = NULL, c = 5 RETURN record::id(id) AS id"
 	);
 }
 
 #[test]
 fn a_replace_that_lists_a_column_keeps_the_value_it_gives() {
 	let lowered = my("REPLACE INTO t (id, a, b, c) VALUES (1, 5, 6, 7)", &replace_catalog());
-	assert!(lowered.ends_with("c = $input.c RETURN *, record::id(id) AS id"), "{lowered}");
+	assert!(lowered.ends_with("c = $input.c RETURN record::id(id) AS id"), "{lowered}");
 	assert!(!lowered.contains("NULL") && !lowered.contains("c = 5"), "{lowered}");
 }
 
@@ -59,9 +59,7 @@ fn a_replace_resets_columns_by_the_names_mysql_compares() {
 #[test]
 fn a_replace_of_a_table_the_catalog_does_not_describe_assigns_only_what_it_lists() {
 	let lowered = my("REPLACE INTO other (id, a) VALUES (1, 5)", &replace_catalog());
-	assert!(
-		lowered.ends_with("UPDATE id = $input.id, a = $input.a RETURN *, record::id(id) AS id")
-	);
+	assert!(lowered.ends_with("UPDATE id = $input.id, a = $input.a RETURN record::id(id) AS id"));
 }
 
 #[test]

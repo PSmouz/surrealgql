@@ -16,15 +16,22 @@
 //!    key routes to ([`Groups::split`]).
 //! 3. Each partition folds the shares of the morsels in the order of the morsels, on a worker or on
 //!    the statement's task.
-//! 4. The partitions' groups follow one another in key order, so they fold into the statement's
-//!    groups in partition order, which is the key order the serial fold answers.
+//! 4. The partitions' groups follow one another in key order, and are held divided: the splitters
+//!    drawn at the first merge divide every later one, and each later merge folds a partition's
+//!    shares into the groups that partition holds. The statement's own groups, which follow the
+//!    groups held, are divided as the first share of the next merge.
+//! 5. The held partitions are put back into the statement's groups, ahead of what those hold, by a
+//!    concatenation in partition order, which is the key order the serial fold answers: before the
+//!    statement runs rows itself, absorbs a result that does not wait, or finishes
+//!    ([`Pending::flush`]), and as soon as the lease no longer covers what they hold, so the
+//!    statement's groups spill as they would have.
 //!
-//! The width of the merge is the statement's own task and the places it can take at that moment
-//! ([`Policy::partitions`]); with no place free, or too few groups to repay a division
-//! ([`Policy::worth_partitioning`]), the groups are folded in order on the task, as a merge of one
-//! partition does. A morsel whose groups spilled ([`MorselResult::spilled`]) is merged
-//! at once, after the groups that wait: its runs and the statement's merge by key
-//! ([`super::super::host`]'s spilled groups).
+//! The width of the merge is the statement's own task and the places it can take at that moment;
+//! the partitions are as many as the statement's cap on places allows ([`Policy::partitions`]).
+//! With too few groups to repay a division ([`Policy::worth_partitioning`]) and nothing held, the
+//! groups are folded in order into the statement's, as a merge of one partition does. A morsel
+//! whose groups spilled ([`MorselResult::spilled`]) is merged at once, after the groups that wait:
+//! its runs and the statement's merge by key ([`super::super::host`]'s spilled groups).
 
 use std::sync::Arc;
 
@@ -35,6 +42,7 @@ use super::super::program::Program;
 use super::merge::{BodyBreakers, absorb, merge_groups};
 use super::places::{Asking, Place};
 use super::run::MorselResult;
+use crate::exec::memory::Reservation;
 use crate::exec::planner::placement::Policy;
 use crate::exec::{ExecutionContext, FlowResult};
 use crate::expr::ControlFlow;
@@ -51,6 +59,36 @@ pub(super) struct Pending {
 	groups: usize,
 	/// The run's registration, once a merge of these results has asked it for places.
 	asking: Asking,
+	/// By aggregate, the groups merged so far divided into partitions, which the merges of later
+	/// results fold into partition by partition. They hold the groups of every result merged
+	/// before what the statement's own groups hold; see [`Pending::flush`].
+	held: Vec<Option<Held>>,
+}
+
+/// An aggregate's groups held divided into partitions by the one set of splitters every merge of
+/// the run divides by, in partition order, which is key order.
+struct Held {
+	splitters: Arc<Splitters>,
+	parts: Vec<Groups>,
+	/// What the partitions hold, charged to the query's lease. Handed to the statement's account
+	/// when the partitions are put back into its groups.
+	account: Reservation,
+}
+
+impl Held {
+	/// Put these partitions back into aggregate `at`'s groups, ahead of what those hold, and hand
+	/// their charge to the aggregate's account.
+	fn restore(mut self, at: usize, state: &mut State) -> FlowResult<()> {
+		let later = state.groups[at].take();
+		let mut whole = Groups::concat(self.parts).map_err(ControlFlow::Err)?;
+		if let Some(later) = later.filter(|later| !later.is_empty()) {
+			merge_groups(&mut whole, Some(later))?;
+		}
+		state.groups[at] = whole;
+		state.group_accounts[at].adopt(&mut self.account)?;
+		self.account.clear();
+		Ok(())
+	}
 }
 
 impl Pending {
@@ -93,7 +131,7 @@ impl Pending {
 				.sum::<usize>();
 			self.results.push(result);
 			if policy.partials_ready(self.results.len(), self.groups) {
-				self.flush(program, breakers, policy, state, ctx).await?;
+				self.merge(program, breakers, policy, state, ctx).await?;
 			}
 			return Ok(());
 		}
@@ -101,10 +139,31 @@ impl Pending {
 		absorb(program, breakers, result, state, ctx).await
 	}
 
-	/// Merge the groups that wait into the statement's, then take the rest of each result as the
-	/// merge of one morsel does. A statement that runs rows itself calls this first, so what it
-	/// folds follows the groups of the morsels before it.
+	/// Merge the groups that wait, then put every aggregate's groups back into the statement's,
+	/// the held partitions before what the statement's own groups hold. A statement that runs
+	/// rows itself, absorbs a result or finishes calls this first, so what it folds follows the
+	/// groups of the morsels before it and it meets every group in its own.
 	pub(super) async fn flush(
+		&mut self,
+		program: &Arc<Program>,
+		breakers: &BodyBreakers,
+		policy: Policy,
+		state: &mut State,
+		ctx: &ExecutionContext,
+	) -> FlowResult<()> {
+		self.merge(program, breakers, policy, state, ctx).await?;
+		for (at, held) in self.held.iter_mut().enumerate() {
+			if let Some(held) = held.take() {
+				held.restore(at, state)?;
+			}
+		}
+		Ok(())
+	}
+
+	/// Merge the groups that wait: into the partitions held, once the groups are many enough to
+	/// be divided, and into the statement's otherwise. Then take the rest of each result as the
+	/// merge of one morsel does.
+	async fn merge(
 		&mut self,
 		program: &Arc<Program>,
 		breakers: &BodyBreakers,
@@ -117,21 +176,37 @@ impl Pending {
 		}
 		let mut results = std::mem::take(&mut self.results);
 		self.groups = 0;
+		if self.held.len() < state.groups.len() {
+			self.held.resize_with(state.groups.len(), || None);
+		}
 		for &aggregate in &breakers.aggregates {
 			let at = aggregate as usize;
 			let parts: Vec<Groups> =
 				results.iter_mut().filter_map(|result| result.groups[at].take()).collect();
-			let folded = merged(parts, policy, state, ctx).await;
+			let held = self.held[at].take();
+			let merged = merged(held, at, parts, policy, state, ctx).await;
 			self.asking.note(state);
-			let folded = folded?;
+			let mut merged = merged?;
 			for result in &mut results {
 				if let Some(account) = result.group_accounts.get_mut(at) {
-					state.group_accounts[at].adopt(account)?;
+					match &mut merged {
+						Some(held) => held.account.adopt(account)?,
+						None => state.group_accounts[at].adopt(account)?,
+					}
 					account.clear();
 				}
 			}
-			for part in folded {
-				merge_groups(&mut state.groups[at], Some(part))?;
+			if let Some(mut held) = merged {
+				// The reservations adopted from the results cover their groups before the merge;
+				// what the merge folded together is given back.
+				held.account.settle(held.parts.iter().map(Groups::bytes).sum());
+				// Partitions the lease no longer covers go back to the statement, whose groups
+				// spill.
+				if held.account.wants_spill() {
+					held.restore(at, state)?;
+				} else {
+					self.held[at] = Some(held);
+				}
 			}
 		}
 		for result in results {
@@ -141,46 +216,93 @@ impl Pending {
 	}
 }
 
-/// `parts`, the groups of morsels in the order of the morsels, merged: the groups of every
-/// partition in turn, in key order, each partition's folded from the morsels' shares.
+/// `parts`, the groups of morsels in the order of the morsels, merged after the groups of
+/// aggregate `at` merged before them: `held`, then what the statement's own groups hold. Where
+/// nothing is held and the groups are too few to repay a division, `parts` are folded into the
+/// statement's groups and nothing is held. Otherwise every one of them is divided by the held
+/// splitters, or by splitters drawn from their keys when nothing is held, and each partition
+/// folds its shares in that order, on a worker or on the statement's task; the partitions are
+/// held, and the statement's groups left empty.
 async fn merged(
+	held: Option<Held>,
+	at: usize,
 	parts: Vec<Groups>,
 	policy: Policy,
 	state: &mut State,
 	ctx: &ExecutionContext,
-) -> FlowResult<Vec<Groups>> {
-	let total: usize = parts.iter().map(Groups::len).sum();
-	if parts.len() < 2 || !policy.worth_partitioning(total) {
-		return fold(parts).map(|folded| folded.into_iter().collect()).map_err(ControlFlow::Err);
+) -> FlowResult<Option<Held>> {
+	let statement = state.groups[at].as_ref().map_or(0, Groups::len);
+	let total: usize = parts.iter().map(Groups::len).sum::<usize>() + statement;
+	if held.is_none() && (parts.len() < 2 || !policy.worth_partitioning(total)) {
+		let folded = fold(parts).map_err(ControlFlow::Err)?;
+		merge_groups(&mut state.groups[at], folded)?;
+		return Ok(None);
 	}
+	let width = policy.partitions(policy.place_cap().saturating_add(1));
 	let mut places = Vec::new();
 	#[cfg(not(target_family = "wasm"))]
 	if policy.may_use_workers() {
-		let statement = super::places::of(state);
-		while places.len() + 1 < policy.partitions(parts.len()) {
-			let Some(place) = statement.acquire(policy) else {
+		let registration = super::places::of(state);
+		while places.len() + 1 < width {
+			let Some(place) = registration.acquire(policy) else {
 				break;
 			};
 			places.push(place);
 		}
 	}
-	#[cfg(target_family = "wasm")]
-	let _ = state;
-	let width = policy.partitions(1 + places.len());
-	let splitters = (width > 1).then(|| {
-		let stride = (total / (SAMPLE_PER_PARTITION * width)).max(1);
-		Splitters::from_samples(parts.iter().map(|part| part.sample(stride)).collect(), width)
-	});
-	let Some(splitters) = splitters.filter(|splitters| splitters.partitions() > 1) else {
-		return fold(parts).map(|folded| folded.into_iter().collect()).map_err(ControlFlow::Err);
+	// What the statement's groups hold follows the held groups and precedes the morsels'.
+	let mut later: Vec<Groups> = Vec::with_capacity(parts.len() + 1);
+	if let Some(own) = state.groups[at].as_mut().filter(|own| !own.is_empty()) {
+		let empty = own.empty_like();
+		later.push(std::mem::replace(own, empty));
+	}
+	later.extend(parts.into_iter().filter(|part| !part.is_empty()));
+	let empty = state.groups[at]
+		.as_ref()
+		.map(Groups::empty_like)
+		.or_else(|| later.first().map(Groups::empty_like))
+		.ok_or_else(|| {
+			ControlFlow::Err(anyhow::anyhow!("a morsel merged groups of another kind"))
+		})?;
+	#[cfg(test)]
+	if held.is_some() {
+		super::test_hooks::note_held_merge(ctx);
+	}
+	let (splitters, mut partitions, account) = match held {
+		Some(held) => (
+			held.splitters,
+			held.parts.into_iter().map(|part| vec![part]).collect::<Vec<_>>(),
+			held.account,
+		),
+		None => {
+			let stride = (total / (SAMPLE_PER_PARTITION * width)).max(1);
+			let splitters = Splitters::from_samples(
+				later.iter().map(|part| part.sample(stride)).collect(),
+				width,
+			);
+			if splitters.partitions() < 2 || later.iter().any(|part| !part.spillable()) {
+				let folded = fold(later).map_err(ControlFlow::Err)?;
+				merge_groups(&mut state.groups[at], folded)?;
+				return Ok(None);
+			}
+			let partitions = (0..splitters.partitions()).map(|_| Vec::new()).collect();
+			let account = state.group_accounts[at]
+				.memory()
+				.map_or_else(Reservation::unbounded, |memory| memory.reservation());
+			(Arc::new(splitters), partitions, account)
+		}
 	};
+	// The groups the statement held are now held by the partitions, so their reservation
+	// moves with them.
+	let mut account = account;
+	account.adopt(&mut state.group_accounts[at])?;
+	state.group_accounts[at].clear();
 	#[cfg(test)]
 	super::test_hooks::note_partitioned(ctx, splitters.partitions());
 	#[cfg(not(test))]
 	let _ = ctx;
-	let splitters = Arc::new(splitters);
-	// Each morsel's groups, divided by the splitters.
-	let jobs: Vec<Job<Vec<Groups>>> = parts
+	// Each later set of groups, divided by the splitters.
+	let jobs: Vec<Job<Vec<Groups>>> = later
 		.into_iter()
 		.map(|part| {
 			let splitters = Arc::clone(&splitters);
@@ -188,10 +310,13 @@ async fn merged(
 		})
 		.collect();
 	let shares = run(&mut places, jobs).await?;
-	// Each partition's shares, in the order of the morsels.
-	let mut partitions: Vec<Vec<Groups>> =
-		(0..splitters.partitions()).map(|_| Vec::with_capacity(shares.len())).collect();
+	// Each partition's held groups, then its shares in order.
 	for share in shares {
+		if share.len() != partitions.len() {
+			return Err(ControlFlow::Err(anyhow::anyhow!(
+				"groups were divided into another number of partitions"
+			)));
+		}
 		for (partition, part) in partitions.iter_mut().zip(share) {
 			partition.push(part);
 		}
@@ -200,11 +325,15 @@ async fn merged(
 		.into_iter()
 		.map(|shares| Box::new(move || fold(shares)) as Job<anyhow::Result<Option<Groups>>>)
 		.collect();
-	let mut folded = Vec::new();
-	for partition in run(&mut places, jobs).await? {
-		folded.extend(partition.map_err(ControlFlow::Err)?);
+	let mut parts = Vec::with_capacity(splitters.partitions());
+	for folded in run(&mut places, jobs).await? {
+		parts.push(folded.map_err(ControlFlow::Err)?.unwrap_or_else(|| empty.empty_like()));
 	}
-	Ok(folded)
+	Ok(Some(Held {
+		splitters,
+		parts,
+		account,
+	}))
 }
 
 /// `parts` folded one into the one before it, in order; `None` of none.

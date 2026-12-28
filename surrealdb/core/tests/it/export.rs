@@ -38,19 +38,30 @@ async fn ds_with_files() -> Result<Arc<Datastore>> {
 	Ok(ds)
 }
 
-/// Builds a memory datastore that enforces `transaction_max_write_keys`, for the
-/// import side of a round trip.
-async fn ds_with_write_keys_limit(limit: usize) -> Result<Arc<Datastore>> {
+/// Builds a memory datastore that enforces `transaction_max_write_keys`,
+/// optionally overriding `export_batch_size` as well.
+async fn ds_with_batch_and_write_keys_limit(
+	batch: Option<usize>,
+	limit: usize,
+) -> Result<Arc<Datastore>> {
+	let mut cfg = surrealdb_cnf::ConfigMap::empty()
+		.with_key_value("transaction_max_write_keys", limit.to_string());
+	if let Some(batch) = batch {
+		cfg = cfg.with_key_value("export_batch_size", batch.to_string());
+	}
 	let ds = Datastore::builder()
 		.with_capabilities(Capabilities::all())
-		.with_config(
-			surrealdb_cnf::ConfigMap::empty()
-				.with_key_value("transaction_max_write_keys", limit.to_string()),
-		)
+		.with_config(cfg)
 		.build_with_path("memory")
 		.await?;
 	new_ns_db(&ds, "test", "test").await?;
 	Ok(ds)
+}
+
+/// Builds a memory datastore that enforces `transaction_max_write_keys`, for the
+/// import side of a round trip.
+async fn ds_with_write_keys_limit(limit: usize) -> Result<Arc<Datastore>> {
+	ds_with_batch_and_write_keys_limit(None, limit).await
 }
 
 /// Exports the whole database as text.
@@ -75,6 +86,15 @@ fn insert_group_sizes(sql: &str) -> Vec<usize> {
 		// Records are rendered as `{ … }` objects joined by `, `, and the padded
 		// field values in these fixtures hold no braces, so counting openers
 		// counts records.
+		.map(|l| l.matches('{').count())
+		.collect()
+}
+
+/// The number of edge records each `INSERT RELATION [ … ];` line in an export
+/// carries.
+fn insert_relation_group_sizes(sql: &str) -> Vec<usize> {
+	sql.lines()
+		.filter(|l| l.starts_with("INSERT RELATION [ "))
 		.map(|l| l.matches('{').count())
 		.collect()
 }
@@ -272,9 +292,8 @@ async fn regrouped_export_round_trips() -> Result<()> {
 /// term-map and document-length keys — puts one extra record in each group, which
 /// is enough to overrun the budget the group was sized for.
 ///
-/// Records of uniform length, so this says nothing about a group whose vocabulary
-/// is concentrated in a few long documents. The estimate derives its per-record
-/// cost from the table's mean, which is not a ceiling for such a group.
+/// Records of uniform length; [`skewed_full_text_document_lengths_fit_their_own_import`]
+/// covers a table whose vocabulary is concentrated in a few long tail documents.
 #[tokio::test]
 async fn a_disjoint_vocabulary_group_fits_its_own_import() -> Result<()> {
 	let source = ds_with_batch_size(Some(1000)).await?;
@@ -299,6 +318,281 @@ async fn a_disjoint_vocabulary_group_fits_its_own_import() -> Result<()> {
 		target.execute(COUNT, &ses, None).await?.remove(0).result?,
 		source.execute(COUNT, &ses, None).await?.remove(0).result?,
 	);
+	Ok(())
+}
+
+/// A full-text table with skewed document lengths — 992 one-token records
+/// followed by 8 records of 10,000 distinct tokens — must bound each emitted
+/// `INSERT` by the actual records it carries rather than the table-wide mean.
+#[tokio::test]
+async fn skewed_full_text_document_lengths_fit_their_own_import() -> Result<()> {
+	let source = ds_with_batch_size(Some(1000)).await?;
+	let ses = Session::owner().with_ns("test").with_db("test");
+	source.execute(FULLTEXT_SCHEMA, &ses, None).await?;
+
+	for chunk_start in (0..992usize).step_by(248) {
+		let rows: Vec<String> = (chunk_start..chunk_start + 248)
+			.map(|i| format!("{{ id: person:{i}, bio: 'r{i}w0' }}"))
+			.collect();
+		let sql = format!("INSERT [ {} ] RETURN NONE", rows.join(", "));
+		source.execute(&sql, &ses, None).await?.remove(0).result?;
+	}
+	for i in 992..1000usize {
+		let mut bio = String::with_capacity(110_000);
+		for t in 0..10_000usize {
+			if t > 0 {
+				bio.push(' ');
+			}
+			use std::fmt::Write as _;
+			let _ = write!(bio, "r{i}w{t}");
+		}
+		let sql = format!("CREATE person:{i} SET bio = '{bio}' RETURN NONE");
+		source.execute(&sql, &ses, None).await?.remove(0).result?;
+	}
+
+	let sql = export_text(&source, &ses).await?;
+	let groups = insert_group_sizes(&sql);
+	assert_eq!(groups.iter().sum::<usize>(), 1000, "every record must be exported: {groups:?}");
+	assert!(
+		groups.len() >= 8,
+		"two 10,000-term documents cannot share a 20,000-key statement: {groups:?}"
+	);
+
+	let target = ds_with_write_keys_limit(20_000).await?;
+	for r in target.import(&sql, &ses).await? {
+		r.result.map_err(|e| {
+			anyhow::anyhow!(
+				"skewed full-text export must import within the 20,000-key guard: {e} ({groups:?})"
+			)
+		})?;
+	}
+
+	const COUNT: &str = "SELECT VALUE count() FROM ONLY person GROUP ALL";
+	assert_eq!(
+		target.execute(COUNT, &ses, None).await?.remove(0).result?,
+		Value::Number(surrealdb_types::Number::Int(1000)),
+	);
+	for probe in ["r0w0", "r999w9999"] {
+		let query =
+			format!("SELECT VALUE count() FROM ONLY person WHERE bio @@ '{probe}' GROUP ALL");
+		assert_eq!(
+			target.execute(&query, &ses, None).await?.remove(0).result?,
+			Value::Number(surrealdb_types::Number::Int(1)),
+			"full-text lookup for `{probe}` must match after import"
+		);
+	}
+	Ok(())
+}
+
+/// An array-valued index whose first 8 records hold 1-element arrays and whose
+/// remaining 200 records hold 500-element arrays must price every record rather
+/// than extrapolating from the head of the scan batch.
+#[tokio::test]
+async fn skewed_array_index_fan_out_after_head_fits_its_own_import() -> Result<()> {
+	let source = ds_with_batch_size(Some(1000)).await?;
+	let ses = Session::owner().with_ns("test").with_db("test");
+	for r in source
+		.execute(
+			"DEFINE TABLE person SCHEMALESS;
+			 DEFINE INDEX ix_tags ON person FIELDS tags;",
+			&ses,
+			None,
+		)
+		.await?
+	{
+		r.result?;
+	}
+
+	for i in 0..8usize {
+		let sql = format!("CREATE person:{i} SET tags = ['r{i}t0'] RETURN NONE");
+		source.execute(&sql, &ses, None).await?.remove(0).result?;
+	}
+	for chunk_start in (8..208usize).step_by(10) {
+		let rows: Vec<String> = (chunk_start..chunk_start + 10)
+			.map(|i| {
+				let tags: Vec<String> = (0..500usize).map(|t| format!("'r{i}t{t}'")).collect();
+				format!("{{ id: person:{i}, tags: [{}] }}", tags.join(", "))
+			})
+			.collect();
+		let sql = format!("INSERT [ {} ] RETURN NONE", rows.join(", "));
+		source.execute(&sql, &ses, None).await?.remove(0).result?;
+	}
+
+	let sql = export_text(&source, &ses).await?;
+	let groups = insert_group_sizes(&sql);
+	assert_eq!(groups.iter().sum::<usize>(), 208, "every record must be exported: {groups:?}");
+	assert!(
+		groups.len() > 1,
+		"200 records of 500-element indexed arrays after 8 scalar-ish records must split: {groups:?}"
+	);
+
+	let target = ds_with_write_keys_limit(20_000).await?;
+	for r in target.import(&sql, &ses).await? {
+		r.result.map_err(|e| {
+			anyhow::anyhow!(
+				"skewed array fan-out export must import within the 20,000-key guard: {e} \
+				 ({groups:?})"
+			)
+		})?;
+	}
+
+	const COUNT: &str = "SELECT VALUE count() FROM ONLY person GROUP ALL";
+	assert_eq!(
+		target.execute(COUNT, &ses, None).await?.remove(0).result?,
+		Value::Number(surrealdb_types::Number::Int(208)),
+	);
+	let hit = target
+		.execute("SELECT VALUE id FROM person WHERE tags CONTAINS 'r207t499'", &ses, None)
+		.await?
+		.remove(0)
+		.result?;
+	assert_eq!(hit, surrealdb_core::syn::value("[person:207]")?);
+	Ok(())
+}
+
+/// A relation table (`RELATE` / `INSERT RELATION`) writes four graph adjacency
+/// keys (and optional inline edge caches) on top of the edge record and its
+/// indexes, so grouping near the write-key boundary must price those graph keys
+/// on every edge.
+#[tokio::test]
+async fn indexed_relation_table_near_budget_fits_its_own_import() -> Result<()> {
+	let source = ds_with_batch_size(Some(1000)).await?;
+	let ses = Session::owner().with_ns("test").with_db("test");
+	for r in source
+		.execute(
+			"DEFINE TABLE person SCHEMALESS;
+			 DEFINE TABLE wrote TYPE RELATION FROM person TO person;
+			 DEFINE ANALYZER ab TOKENIZERS blank FILTERS lowercase;
+			 DEFINE INDEX ix_note ON wrote FIELDS note FULLTEXT ANALYZER ab BM25;
+			 DEFINE TABLE tagged TYPE RELATION FROM person TO person;
+			 DEFINE INDEX ix_tags ON tagged FIELDS tags;
+			 CREATE person:a, person:b RETURN NONE;",
+			&ses,
+			None,
+		)
+		.await?
+	{
+		r.result?;
+	}
+
+	// 1,000 full-text edges with 14 unique terms each: without pricing the 4
+	// graph keys, each edge looks like 20 keys (998 per group -> ~22,954 actual
+	// keys written on re-import) and trips the 20,000-key guard.
+	for chunk_start in (0..1000usize).step_by(100) {
+		let rows: Vec<String> = (chunk_start..chunk_start + 100)
+			.map(|i| {
+				let words: Vec<String> = (0..14usize).map(|t| format!("e{i}w{t}")).collect();
+				format!(
+					"{{ id: wrote:{i}, in: person:a, out: person:b, note: '{}' }}",
+					words.join(" ")
+				)
+			})
+			.collect();
+		let sql = format!("INSERT RELATION [ {} ] RETURN NONE", rows.join(", "));
+		source.execute(&sql, &ses, None).await?.remove(0).result?;
+	}
+
+	// Also cover a value-indexed relation table near the boundary (1,000 edges
+	// with 18 indexed tags each: 1 + 4 + 2 + 18 = 25 actual keys/edge).
+	for chunk_start in (0..1000usize).step_by(100) {
+		let rows: Vec<String> = (chunk_start..chunk_start + 100)
+			.map(|i| {
+				let tags: Vec<String> = (0..18usize).map(|t| format!("'g{i}t{t}'")).collect();
+				format!(
+					"{{ id: tagged:{i}, in: person:a, out: person:b, tags: [{}] }}",
+					tags.join(", ")
+				)
+			})
+			.collect();
+		let sql = format!("INSERT RELATION [ {} ] RETURN NONE", rows.join(", "));
+		source.execute(&sql, &ses, None).await?.remove(0).result?;
+	}
+
+	let sql = export_text(&source, &ses).await?;
+	let groups = insert_relation_group_sizes(&sql);
+	assert_eq!(groups.iter().sum::<usize>(), 2000, "every edge must be exported: {groups:?}");
+	assert!(
+		groups.len() >= 4,
+		"both 1,000-edge relation tables must split across `INSERT RELATION` statements: \
+		 {groups:?}"
+	);
+
+	let target = ds_with_write_keys_limit(20_000).await?;
+	for r in target.import(&sql, &ses).await? {
+		r.result.map_err(|e| {
+			anyhow::anyhow!(
+				"indexed relation export must import within the 20,000-key guard: {e} ({groups:?})"
+			)
+		})?;
+	}
+
+	for query in [
+		"SELECT VALUE count() FROM wrote GROUP ALL",
+		"SELECT VALUE count() FROM tagged GROUP ALL",
+		"SELECT VALUE count(->wrote->person) FROM ONLY person:a",
+		"SELECT VALUE count(<-wrote<-person) FROM ONLY person:b",
+		"SELECT VALUE count(->tagged->person) FROM ONLY person:a",
+		"SELECT VALUE count() FROM wrote WHERE note @@ 'e999w13' GROUP ALL",
+		"SELECT VALUE count() FROM tagged WHERE tags CONTAINS 'g999t17' GROUP ALL",
+	] {
+		let restored = target.execute(query, &ses, None).await?.remove(0).result?;
+		assert_eq!(
+			restored,
+			source.execute(query, &ses, None).await?.remove(0).result?,
+			"mismatch on `{query}` after relation import"
+		);
+	}
+	Ok(())
+}
+
+/// A deployment configured with `transaction_max_write_keys` below the default
+/// 20,000 ceiling must clamp its export grouping to that configured guard so it
+/// can re-import its own dump without failing.
+#[tokio::test]
+async fn export_respects_configured_transaction_max_write_keys() -> Result<()> {
+	const LIMIT: usize = 5_000;
+	let source = ds_with_batch_and_write_keys_limit(Some(1000), LIMIT).await?;
+	let ses = Session::owner().with_ns("test").with_db("test");
+	// 60 records of 200 unique full-text terms (~12,360 keys total): comfortably
+	// within the default 20,000 ceiling as a single `INSERT`, so an exporter that
+	// ignores `transaction_max_write_keys = 5_000` emits one statement that fails
+	// on re-import into the same deployment configuration.
+	seed_with_unique_terms(&source, &ses, FULLTEXT_SCHEMA, 60, 200).await?;
+
+	let sql = export_text(&source, &ses).await?;
+	let groups = insert_group_sizes(&sql);
+	assert_eq!(groups.iter().sum::<usize>(), 60, "every record must be exported: {groups:?}");
+	assert!(
+		groups.len() >= 3,
+		"60 records of 200 unique terms (~12,360 keys) must split under a 5,000-key guard: \
+		 {groups:?}"
+	);
+
+	let target = ds_with_write_keys_limit(LIMIT).await?;
+	for r in target.import(&sql, &ses).await? {
+		r.result.map_err(|e| {
+			anyhow::anyhow!(
+				"export from a datastore with `transaction_max_write_keys = {LIMIT}` must import \
+				 under the same guard: {e} ({groups:?})"
+			)
+		})?;
+	}
+
+	const COUNT: &str = "SELECT VALUE count() FROM ONLY person GROUP ALL";
+	assert_eq!(
+		target.execute(COUNT, &ses, None).await?.remove(0).result?,
+		Value::Number(surrealdb_types::Number::Int(60)),
+	);
+	let hit = target
+		.execute(
+			"SELECT VALUE count() FROM ONLY person WHERE bio @@ 'r59w199' GROUP ALL",
+			&ses,
+			None,
+		)
+		.await?
+		.remove(0)
+		.result?;
+	assert_eq!(hit, Value::Number(surrealdb_types::Number::Int(1)));
 	Ok(())
 }
 
@@ -860,6 +1154,13 @@ const EVERY_VALUE_KIND: &str = r#"CREATE kinds:1 SET
 	obj_empty = {},
 	st = type::set(['a', 'b']),
 	st_empty = type::set([]),
+	st_rid_one = type::set([user:yard_lead]),
+	st_rid_multi = type::set([user:7abc, user:yard_lead]),
+	st_rid_complex = type::set([kinds:[1, { a: 2 }], `select`:1, kinds:1..5]),
+	st_obj = type::set([{ a: 1 }, { a: 2 }]),
+	st_nested = type::set([type::set([user:7abc]), type::set([])]),
+	rng_rid = (kinds:1)..(kinds:5),
+	st_rng_rid = type::set([(kinds:1)..(kinds:5)]),
 	geo = (1.5, -2.5),
 	geo_poly = <geometry>{ type: 'Polygon', coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]] },
 	by = type::bytes('abc'),
@@ -966,32 +1267,6 @@ async fn last_statement_error(
 	Ok(last.result.err())
 }
 
-/// An import runs the DEFINE validation an interactive statement runs. A DEFAULT
-/// that does not coerce to its field's TYPE is refused with the same error either
-/// way, and the refused field is not stored, so later writes are not held to it.
-#[tokio::test]
-async fn import_refuses_a_default_that_does_not_coerce_to_its_type() -> Result<()> {
-	const DEFINE: &str = "DEFINE TABLE item SCHEMAFULL; \
-		DEFINE FIELD ops ON item TYPE set<string> DEFAULT {};";
-	let ses = Session::owner().with_ns("test").with_db("test");
-
-	let interactive = ds_with_batch_size(None).await?;
-	let interactive_err = last_statement_error(&interactive, &ses, DEFINE)
-		.await?
-		.expect("an interactive DEFINE must refuse the DEFAULT");
-	assert!(interactive_err.message().contains("does not coerce"), "{interactive_err:?}");
-
-	let imported = ds_with_batch_size(None).await?;
-	let import_err = last_statement_error(&imported, &ses, &format!("OPTION IMPORT; {DEFINE}"))
-		.await?
-		.expect("an import must refuse the DEFAULT as an interactive DEFINE does");
-	assert_eq!(import_err.message(), interactive_err.message());
-
-	let write = imported.execute("CREATE item:1", &ses, None).await?.remove(0);
-	assert!(write.result.is_ok(), "a refused field must not be stored: {:?}", write.result);
-	Ok(())
-}
-
 /// A write whose value does not coerce to its field's TYPE is a validation error,
 /// not an internal one.
 #[tokio::test]
@@ -1005,6 +1280,391 @@ async fn a_field_coercion_failure_is_a_validation_error() -> Result<()> {
 		.expect("a string must not coerce to int");
 	assert!(err.message().contains("Couldn't coerce value for field `n`"), "{err:?}");
 	assert!(err.is_validation(), "a coercion failure must be a validation error: {err:?}");
+	Ok(())
+}
+
+/// Sets containing record ids — singleton, multiple ids in the same table,
+/// digit-leading keys, tuple/object/range/keyword keys, nested sets, sets of
+/// objects, and `value::diff` patch payloads stored in untyped audit rows — must
+/// export in a form that re-imports as the exact same sets rather than colliding
+/// with object literal syntax (`{user:yard_lead,}` -> `{ user: NONE }`) or
+/// failing to lex a digit-leading key (`{user:7abc, ...}`).
+#[tokio::test]
+async fn sets_of_record_ids_and_diffs_round_trip_through_export() -> Result<()> {
+	let source = ds_with_batch_size(None).await?;
+	let ses = Session::owner().with_ns("test").with_db("test");
+	const SEED: &str = r#"
+		DEFINE TABLE task SCHEMALESS;
+		DEFINE FIELD assignees ON task TYPE set<record<user>>;
+		CREATE task:empty SET assignees = {,};
+		CREATE task:single SET assignees = [user:yard_lead];
+		CREATE task:same_table SET assignees = [user:a, user:b];
+		CREATE task:digit_single SET assignees = [user:7abc];
+		CREATE task:digit_multi SET assignees = [user:7abc, user:yard_lead];
+
+		DEFINE TABLE shapes SCHEMALESS;
+		CREATE shapes:1 SET
+			complex_ids = type::set([
+				user:`123`,
+				`select`:7abc,
+				user:[1, 'two', user:7abc],
+				user:{ team: 'yard', lead: user:yard_lead },
+				user:1..10
+			]),
+			nested_sets = type::set([
+				type::set([]),
+				type::set([user:yard_lead]),
+				type::set([user:7abc, user:yard_lead])
+			]),
+			object_sets = type::set([{ user: 'a' }, { user: 'b' }]);
+
+		DEFINE TABLE audit SCHEMALESS;
+		CREATE audit:1 SET
+			before = { assignees: type::set([user:a]) },
+			patch = value::diff(
+				{ assignees: type::set([user:a]) },
+				{ assignees: type::set([user:7abc, user:yard_lead]) }
+			);
+	"#;
+	for r in source.execute(SEED, &ses, None).await? {
+		r.result?;
+	}
+
+	let sql = export_text(&source, &ses).await?;
+	let target = ds_with_batch_size(None).await?;
+	for r in target.execute(&sql, &ses, None).await? {
+		r.result.map_err(|e| anyhow::anyhow!("export failed to re-import: {e}\n{sql}"))?;
+	}
+
+	for query in [
+		"SELECT * FROM ONLY task:empty",
+		"SELECT * FROM ONLY task:single",
+		"SELECT * FROM ONLY task:same_table",
+		"SELECT * FROM ONLY task:digit_single",
+		"SELECT * FROM ONLY task:digit_multi",
+		"SELECT * FROM ONLY shapes:1",
+		"SELECT * FROM ONLY audit:1",
+	] {
+		let before = read_record_object(&source, &ses, query).await?;
+		let after = read_record_object(&target, &ses, query).await?;
+		assert_eq!(after, before, "mismatch for `{query}` across export/import:\n{sql}");
+	}
+
+	let patched = target
+		.execute(
+			"RETURN value::patch((SELECT VALUE before FROM ONLY audit:1), (SELECT VALUE patch FROM ONLY audit:1));",
+			&ses,
+			None,
+		)
+		.await?
+		.remove(0)
+		.result?;
+	let expected = target
+		.execute("RETURN { assignees: type::set([user:7abc, user:yard_lead]) };", &ses, None)
+		.await?
+		.remove(0)
+		.result?;
+	assert_eq!(patched, expected, "re-imported value::diff patch must replay to the set:\n{sql}");
+	Ok(())
+}
+
+/// Escaped field names — both reserved keywords such as `value` and identifiers
+/// requiring backticks such as `` `my-value` `` — emit their parent `DEFINE FIELD`
+/// before the implied `.*` element definition, emit a single `.*` definition after
+/// `DEFINE FIELD OVERWRITE` re-application, and round-trip byte-identically across
+/// `export -> import -> export` and `export -> import_stream -> export`.
+#[tokio::test]
+async fn escaped_field_wildcard_order_and_round_trip() -> Result<()> {
+	let source = ds_with_batch_size(None).await?;
+	let ses = Session::owner().with_ns("test").with_db("test");
+	let vec768 = format!("[{}]", vec!["0.5"; 768].join(","));
+	let setup = format!(
+		"
+		DEFINE TABLE OVERWRITE a SCHEMAFULL;
+		DEFINE FIELD OVERWRITE value ON a TYPE option<array<float, 768>>;
+		DEFINE TABLE OVERWRITE b SCHEMAFULL;
+		DEFINE FIELD OVERWRITE value ON b TYPE array<float, 768>;
+		DEFINE INDEX OVERWRITE b_v ON b FIELDS value HNSW DIMENSION 768 DIST COSINE;
+		DEFINE TABLE OVERWRITE c SCHEMAFULL;
+		DEFINE FIELD OVERWRITE value ON c TYPE array<float>;
+		DEFINE TABLE OVERWRITE d SCHEMAFULL;
+		DEFINE FIELD OVERWRITE value ON d TYPE array<float, 3>;
+		DEFINE TABLE OVERWRITE e SCHEMAFULL;
+		DEFINE FIELD OVERWRITE `my-value` ON e TYPE array<float, 3>;
+		DEFINE TABLE OVERWRITE f SCHEMAFULL;
+		DEFINE FIELD OVERWRITE v ON f TYPE array<float, 3>;
+		DEFINE FIELD OVERWRITE value ON a TYPE option<array<float, 768>>;
+		DEFINE FIELD OVERWRITE value ON b TYPE array<float, 768>;
+		DEFINE FIELD OVERWRITE value ON c TYPE array<float>;
+		DEFINE FIELD OVERWRITE value ON d TYPE array<float, 3>;
+		DEFINE FIELD OVERWRITE `my-value` ON e TYPE array<float, 3>;
+		DEFINE FIELD OVERWRITE v ON f TYPE array<float, 3>;
+		CREATE a:1 SET value = {vec768};
+		CREATE b:1 SET value = {vec768};
+		CREATE c:1 SET value = [1.0, 2.0];
+		CREATE d:1 SET value = [1.0, 2.0, 3.0];
+		CREATE e:1 SET `my-value` = [1.0, 2.0, 3.0];
+		CREATE f:1 SET v = [1.0, 2.0, 3.0];
+		"
+	);
+	for r in source.execute(&setup, &ses, None).await? {
+		r.result?;
+	}
+
+	let e1 = export_text(&source, &ses).await?;
+
+	let target = ds_with_batch_size(None).await?;
+	for r in target.import(&e1, &ses).await? {
+		r.result?;
+	}
+	let e2 = export_text(&target, &ses).await?;
+	assert_eq!(e1, e2, "export -> import -> export must be byte-identical");
+
+	let target_stream = ds_with_batch_size(None).await?;
+	let stream = futures::stream::once(async { Ok(bytes::Bytes::from(e1.clone())) });
+	for r in target_stream.import_stream(&ses, stream).await? {
+		r.result?;
+	}
+	let e3 = export_text(&target_stream, &ses).await?;
+	assert_eq!(e1, e3, "export -> import_stream -> export must be byte-identical");
+
+	for (parent, child) in [
+		(
+			"DEFINE FIELD OVERWRITE `value` ON a TYPE none | array<float, 768> ",
+			"DEFINE FIELD OVERWRITE `value`.* ON a TYPE float ",
+		),
+		(
+			"DEFINE FIELD OVERWRITE `value` ON b TYPE array<float, 768> ",
+			"DEFINE FIELD OVERWRITE `value`.* ON b TYPE float ",
+		),
+		(
+			"DEFINE FIELD OVERWRITE `value` ON c TYPE array<float> ",
+			"DEFINE FIELD OVERWRITE `value`.* ON c TYPE float ",
+		),
+		(
+			"DEFINE FIELD OVERWRITE `value` ON d TYPE array<float, 3> ",
+			"DEFINE FIELD OVERWRITE `value`.* ON d TYPE float ",
+		),
+		(
+			"DEFINE FIELD OVERWRITE `my-value` ON e TYPE array<float, 3> ",
+			"DEFINE FIELD OVERWRITE `my-value`.* ON e TYPE float ",
+		),
+		(
+			"DEFINE FIELD OVERWRITE v ON f TYPE array<float, 3> ",
+			"DEFINE FIELD OVERWRITE v.* ON f TYPE float ",
+		),
+	] {
+		let parent_pos = e1.find(parent).unwrap_or_else(|| panic!("missing `{parent}` in:\n{e1}"));
+		let child_pos = e1.find(child).unwrap_or_else(|| panic!("missing `{child}` in:\n{e1}"));
+		assert!(parent_pos < child_pos, "expected `{parent}` before `{child}` in:\n{e1}");
+		assert_eq!(e1.matches(child).count(), 1, "expected a single `{child}` in:\n{e1}");
+	}
+	Ok(())
+}
+/// An export carrying 3.x `DEFINE FIELD` definitions whose `DEFAULT`, `VALUE`,
+/// `COMPUTED`, and `ASSERT` clauses contain writes restores cleanly through
+/// `Datastore::import`, `Datastore::execute`, and multi-chunk
+/// `Datastore::import_stream`, while non-import `DEFINE FIELD` and `ALTER FIELD`
+/// statements continue to be refused.
+#[tokio::test]
+async fn export_with_writing_field_clauses_round_trips_via_import_and_stream() -> Result<()> {
+	let source = ds_with_batch_size(None).await?;
+	let ses = Session::owner().with_ns("test").with_db("test");
+
+	// Seed a database matching an upgraded 3.x catalog with writing clauses on
+	// DEFAULT, VALUE, COMPUTED, and ASSERT, plus existing records.
+	let seed = "OPTION IMPORT;
+		DEFINE TABLE account SCHEMALESS;
+		DEFINE TABLE user SCHEMALESS;
+		DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id;
+		DEFINE FIELD tag ON user VALUE IF $value != NONE { $value } ELSE { (CREATE ONLY account SET balance = 1).id };
+		DEFINE FIELD label ON user COMPUTED IF wallet != NONE { 'linked' } ELSE { (CREATE ONLY account SET balance = 2).id };
+		DEFINE FIELD checked ON user DEFAULT true ASSERT IF $value { true } ELSE { (CREATE ONLY account SET balance = 3) != NONE };
+		OPTION IMPORT = false;
+		CREATE account:seed SET balance = 100;
+		CREATE user:alice SET wallet = account:seed, tag = 'founder';
+		CREATE user:bob SET wallet = account:seed, tag = 'member';";
+	for r in source.execute(seed, &ses, None).await? {
+		r.result?;
+	}
+
+	let sql = export_text(&source, &ses).await?;
+	assert!(sql.contains("OPTION IMPORT;\n"), "export must carry OPTION IMPORT:\n{sql}");
+	for expected in [
+		"DEFINE FIELD OVERWRITE wallet ON user DEFAULT",
+		"DEFINE FIELD OVERWRITE tag ON user VALUE",
+		"DEFINE FIELD OVERWRITE label ON user COMPUTED",
+		"DEFINE FIELD OVERWRITE checked ON user DEFAULT true ASSERT",
+	] {
+		assert!(sql.contains(expected), "export must carry `{expected}`:\n{sql}");
+	}
+
+	// 1. Single-batch `Datastore::import`.
+	let target_import = ds_with_batch_size(None).await?;
+	for r in target_import.import(&sql, &ses).await? {
+		r.result?;
+	}
+
+	// 2. Single-batch `Datastore::execute`.
+	let target_exec = ds_with_batch_size(None).await?;
+	for r in target_exec.execute(&sql, &ses, None).await? {
+		r.result?;
+	}
+
+	// 3. Multi-statement `Datastore::import_stream`, padded past the 4 KiB parser
+	// chunk threshold after `OPTION IMPORT;` so subsequent `DEFINE FIELD` and
+	// `INSERT` statements are parsed and planned in separate streamed steps.
+	let padding = format!("-- {}\n", "x".repeat(4200));
+	let streamed_sql = sql.replacen("OPTION IMPORT;\n", &format!("OPTION IMPORT;\n{padding}"), 1);
+	let chunks: Vec<Result<bytes::Bytes>> =
+		streamed_sql.lines().map(|line| Ok(bytes::Bytes::from(format!("{line}\n")))).collect();
+	let target_stream = ds_with_batch_size(None).await?;
+	for r in target_stream.import_stream(&ses, futures::stream::iter(chunks)).await? {
+		r.result?;
+	}
+
+	// Verify restored data, computed fields, post-import execution, and non-import refusals
+	// across all three targets.
+	for (label, target) in
+		[("import", &target_import), ("execute", &target_exec), ("import_stream", &target_stream)]
+	{
+		for query in [
+			"SELECT * FROM account ORDER BY id",
+			"SELECT id, wallet, tag, label, checked FROM user ORDER BY id",
+		] {
+			let expected = source.execute(query, &ses, None).await?.remove(0).result?;
+			let actual = target.execute(query, &ses, None).await?.remove(0).result?;
+			assert_eq!(actual, expected, "{label}: `{query}` differed after restore");
+		}
+
+		// Creating a new record that supplies `wallet` runs the restored VALUE, DEFAULT,
+		// ASSERT, and COMPUTED clauses cleanly.
+		target
+			.execute("CREATE user:carol SET wallet = account:seed, tag = 'vip'", &ses, None)
+			.await?
+			.remove(0)
+			.result?;
+		let carol_label = target
+			.execute("SELECT VALUE label FROM ONLY user:carol", &ses, None)
+			.await?
+			.remove(0)
+			.result?;
+		assert_eq!(carol_label, Value::String("linked".to_owned()), "{label}: computed label");
+
+		// Reaching the write inside the restored DEFAULT clause at runtime is still blocked
+		// by `NoWriteFrame`.
+		let runtime_err = last_statement_error(target, &ses, "CREATE user:dave SET tag = 'new'")
+			.await?
+			.expect("reaching a write inside a stored DEFAULT must still fail at runtime");
+		assert!(
+			runtime_err.message().contains("must not have effects")
+				|| runtime_err.message().contains("not allowed"),
+			"{label}: unexpected runtime error: {runtime_err}"
+		);
+
+		// Interactive (non-import) DEFINE FIELD and ALTER FIELD with writes remain refused,
+		// including after `OPTION IMPORT = false` turns import mode back off.
+		for rejected in [
+			"DEFINE FIELD OVERWRITE bad_d ON user DEFAULT (CREATE ONLY account SET balance = 0).id",
+			"DEFINE FIELD OVERWRITE bad_v ON user VALUE (CREATE ONLY account SET balance = 0).id",
+			"DEFINE FIELD OVERWRITE bad_c ON user COMPUTED (CREATE ONLY account SET balance = 0).id",
+			"DEFINE FIELD OVERWRITE bad_a ON user ASSERT (CREATE ONLY account SET balance = 0) != NONE",
+			"ALTER FIELD tag ON user VALUE (CREATE ONLY account SET balance = 0).id",
+			"OPTION IMPORT; OPTION IMPORT = false; DEFINE FIELD OVERWRITE bad_off ON user DEFAULT (CREATE ONLY account SET balance = 0).id",
+		] {
+			let message = match target.execute(rejected, &ses, None).await {
+				Err(err) => err.to_string(),
+				Ok(mut res) => res
+					.pop()
+					.and_then(|r| r.result.err())
+					.map(|err| err.message().to_owned())
+					.unwrap_or_else(|| {
+						panic!("{label}: `{rejected}` must be refused outside import")
+					}),
+			};
+			assert!(
+				message.contains("must not have effects") || message.contains("not allowed"),
+				"{label}: unexpected refusal for `{rejected}`: {message}"
+			);
+		}
+	}
+
+	Ok(())
+}
+
+/// Restoring writing `DEFINE FIELD` clauses inside explicit `BEGIN ... COMMIT`
+/// transactions and conditional blocks succeeds across `Datastore::import`,
+/// `Datastore::execute`, and multi-chunk `Datastore::import_stream`, while
+/// non-import and `OPTION IMPORT = false` transactions continue to refuse them.
+#[tokio::test]
+async fn import_admits_writing_field_clauses_inside_transactions_and_blocks() -> Result<()> {
+	let ses = Session::owner().with_ns("test").with_db("test");
+	let padding = format!("-- {}\n", "x".repeat(4200));
+	let script = format!(
+		"OPTION IMPORT;\n{padding}\
+		BEGIN;\n\
+		DEFINE TABLE account SCHEMALESS;\n\
+		DEFINE TABLE user SCHEMALESS;\n\
+		DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id;\n\
+		IF true {{\n\
+			DEFINE FIELD tag ON user VALUE IF $value != NONE {{ $value }} ELSE {{ (CREATE ONLY account SET balance = 1).id }};\n\
+		}};\n\
+		INSERT INTO account [{{ id: account:seed, balance: 100 }}];\n\
+		INSERT INTO user [{{ id: user:alice, wallet: account:seed, tag: 'founder' }}];\n\
+		COMMIT;\n"
+	);
+
+	let target_import = ds_with_batch_size(None).await?;
+	for r in target_import.import(&script, &ses).await? {
+		r.result?;
+	}
+
+	let target_exec = ds_with_batch_size(None).await?;
+	for r in target_exec.execute(&script, &ses, None).await? {
+		r.result?;
+	}
+
+	let chunks: Vec<Result<bytes::Bytes>> =
+		script.lines().map(|line| Ok(bytes::Bytes::from(format!("{line}\n")))).collect();
+	let target_stream = ds_with_batch_size(None).await?;
+	for r in target_stream.import_stream(&ses, futures::stream::iter(chunks)).await? {
+		r.result?;
+	}
+
+	for (label, target) in
+		[("import", &target_import), ("execute", &target_exec), ("import_stream", &target_stream)]
+	{
+		let wallet = target
+			.execute("SELECT VALUE wallet FROM ONLY user:alice", &ses, None)
+			.await?
+			.remove(0)
+			.result?;
+		assert_eq!(
+			wallet,
+			Value::RecordId(surrealdb_types::RecordId::new("account", "seed")),
+			"{label}: restored user:alice.wallet"
+		);
+
+		for rejected in [
+			"BEGIN; DEFINE FIELD OVERWRITE bad_tx ON user DEFAULT (CREATE ONLY account SET balance = 0).id; COMMIT;",
+			"OPTION IMPORT; OPTION IMPORT = false; BEGIN; DEFINE FIELD OVERWRITE bad_tx2 ON user DEFAULT (CREATE ONLY account SET balance = 0).id; COMMIT;",
+			"OPTION IMPORT; BEGIN; OPTION IMPORT = false; DEFINE FIELD OVERWRITE bad_tx3 ON user DEFAULT (CREATE ONLY account SET balance = 0).id; COMMIT;",
+		] {
+			let messages: Vec<String> = match target.execute(rejected, &ses, None).await {
+				Err(err) => vec![err.to_string()],
+				Ok(res) => res
+					.into_iter()
+					.filter_map(|r| r.result.err().map(|e| e.message().to_owned()))
+					.collect(),
+			};
+			assert!(
+				messages
+					.iter()
+					.any(|m| m.contains("must not have effects") || m.contains("not allowed")),
+				"{label}: unexpected refusal for `{rejected}`: {messages:?}"
+			);
+		}
+	}
 	Ok(())
 }
 

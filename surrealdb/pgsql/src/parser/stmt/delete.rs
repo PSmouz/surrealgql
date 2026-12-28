@@ -25,6 +25,7 @@ impl<'a> Parser<'a> {
 
 		// Target table name
 		let relation = self.parse_qualified_name()?;
+		let alias = self.parse_write_alias()?;
 
 		// Optional USING clause
 		let using = if self.eat(&TokenKind::Keyword(Keyword::Using))? {
@@ -53,6 +54,7 @@ impl<'a> Parser<'a> {
 		Ok(DeleteStmt {
 			with,
 			relation,
+			alias,
 			using,
 			where_clause,
 			returning,

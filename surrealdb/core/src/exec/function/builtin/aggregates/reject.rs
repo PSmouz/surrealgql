@@ -32,6 +32,12 @@ pub(super) struct Rejected {
 }
 
 impl Rejected {
+	/// Note that a numeric input was folded without going through a [`Value`].
+	#[inline]
+	pub(super) fn note_folded(&mut self) {
+		self.folded = true;
+	}
+
 	/// Take a numeric input. Returns the number for a number and `None` for any
 	/// other value, which is skipped without being recorded.
 	pub(super) fn number(&mut self, _func: &str, value: &Value) -> Option<Number> {

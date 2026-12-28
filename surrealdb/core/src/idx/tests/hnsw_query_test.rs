@@ -98,7 +98,7 @@ async fn test_hnsw_filtered_knn_batches_record_fetches() -> Result<()> {
 		session: &Session,
 		query: &str,
 	) -> Result<(usize, crate::observe::TransactionMetricsSnapshot)> {
-		let tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+		let tx = ds.transaction(TransactionType::Read).await?;
 		let mut response =
 			ds.run(QueryRequest::new(query, session).with_transaction(Arc::clone(&tx))).await?;
 		let len = match response.remove(0).result? {
@@ -389,7 +389,7 @@ async fn hnsw_versioned_filtered_knn_reads_each_candidate_once() -> Result<()> {
 	};
 
 	async fn run(ds: &Arc<Datastore>, session: &Session, query: &str) -> Result<(usize, u64)> {
-		let tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+		let tx = ds.transaction(TransactionType::Read).await?;
 		let mut response =
 			ds.run(QueryRequest::new(query, session).with_transaction(Arc::clone(&tx))).await?;
 		let len = match response.remove(0).result? {
@@ -589,7 +589,7 @@ async fn hnsw_filtered_knn_keeps_what_bare_knn_returns_through_churn() -> Result
 	let mut probed = 0usize;
 	for round in 0..10u32 {
 		// A snapshot from before this round's churn and compaction.
-		let old = Arc::new(ds.transaction(TransactionType::Read).await?);
+		let old = ds.transaction(TransactionType::Read).await?;
 		let before = live.clone();
 		let mut touched = std::collections::BTreeSet::new();
 		let mut churn = String::new();

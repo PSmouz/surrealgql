@@ -6,8 +6,7 @@ use common::projection::ToPgQueryJson;
 use surrealdb_pgsql::ast::expr::Expr;
 use surrealdb_pgsql::ast::stmt::{ResTarget, SelectStmt, Statement};
 use surrealdb_pgsql::{
-	ErrorKind, ParserSettings, ToPgSql, TranslationError, parse_statement,
-	parse_statement_with_settings, translate_sql,
+	ErrorKind, ParserSettings, ToPgSql, parse_statement, parse_statement_with_settings,
 };
 
 fn select(sql: &str) -> SelectStmt {
@@ -143,17 +142,6 @@ fn a_relation_star_prints_as_written() {
 		first.normalize_spans();
 		second.normalize_spans();
 		assert_eq!(first, second, "{sql}");
-	}
-}
-
-#[test]
-fn a_relation_star_has_no_translation_to_surrealql() {
-	assert!(translate_sql("SELECT * FROM t").is_ok());
-	for sql in
-		["SELECT t.* FROM t", "SELECT a, public.t.* FROM public.t", "EXPLAIN SELECT t.* FROM t"]
-	{
-		let err = translate_sql(sql).expect_err(sql);
-		assert!(matches!(err, TranslationError::Unsupported(_)), "{sql}: {err:?}");
 	}
 }
 
