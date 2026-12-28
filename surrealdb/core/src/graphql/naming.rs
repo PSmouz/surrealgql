@@ -141,14 +141,19 @@ fn to_screaming_snake_case(name: &str) -> String {
 ///
 /// `f` and `fe` do not become `ves` by a rule: `chief`, `roof`, `belief` and `staff` all take a
 /// plain `s`. The words ending in `us` and `is` are here because the plural of `menu` and `ski`
-/// end that way as well.
+/// end that way as well. The words ending in `o` are the few that take `es`; `photo`, `logo` and
+/// `memo` do not.
 const IRREGULAR_PLURALS: &[(&str, &str)] = &[
 	("analysis", "analyses"),
+	("embargo", "embargoes"),
+	("torpedo", "torpedoes"),
 	("person", "people"),
 	("status", "statuses"),
 	("campus", "campuses"),
 	("census", "censuses"),
 	("crisis", "crises"),
+	("potato", "potatoes"),
+	("tomato", "tomatoes"),
 	("child", "children"),
 	("bonus", "bonuses"),
 	("virus", "viruses"),
@@ -167,6 +172,9 @@ const IRREGULAR_PLURALS: &[(&str, &str)] = &[
 	("loaf", "loaves"),
 	("wolf", "wolves"),
 	("half", "halves"),
+	("hero", "heroes"),
+	("echo", "echoes"),
+	("veto", "vetoes"),
 	("calf", "calves"),
 	("self", "selves"),
 	("man", "men"),
@@ -210,7 +218,6 @@ fn swap_last_word<'a>(
 /// - ends in `s` → unchanged
 /// - consonant and `y` → `ies`, but `day` → `days`, and `occupiedBy` → `occupiedBys`, whose `y`
 ///   ends a particle and no noun
-/// - consonant and `o` → append `es`
 /// - otherwise → append `s`
 pub(crate) fn pluralize(s: &str) -> String {
 	if s.is_empty() {
@@ -235,9 +242,6 @@ pub(crate) fn pluralize(s: &str) -> String {
 	{
 		return format!("{}ies", &s[..s.len() - 1]);
 	}
-	if lower.ends_with('o') && after_consonant {
-		return format!("{s}es");
-	}
 	format!("{s}s")
 }
 
@@ -253,7 +257,7 @@ fn singularize(s: &str) -> String {
 	if lower.len() > 3 && lower.ends_with("ies") {
 		return format!("{}y", &s[..s.len() - 3]);
 	}
-	for suffix in ["sses", "ches", "shes", "xes", "zes", "oes"] {
+	for suffix in ["sses", "ches", "shes", "xes", "zes"] {
 		if lower.len() > suffix.len() && lower.ends_with(suffix) {
 			return s[..s.len() - 2].to_string();
 		}
@@ -694,6 +698,10 @@ mod tests {
 			("shelf", "shelves"),
 			("chief", "chiefs"),
 			("hero", "heroes"),
+			("superHero", "superHeroes"),
+			("photo", "photos"),
+			("homePhoto", "homePhotos"),
+			("logo", "logos"),
 			("studio", "studios"),
 			("child", "children"),
 			("", ""),
@@ -714,6 +722,8 @@ mod tests {
 			"storageUnits",
 			"shelves",
 			"heroes",
+			"photos",
+			"shoes",
 			"people",
 			"children",
 			"occupiedBys",
