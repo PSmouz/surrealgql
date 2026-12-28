@@ -6,7 +6,7 @@ reason = "Test DEFINE CONFIG GRAPHQL with INTROSPECTION setting"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS AUTO INTROSPECTION NONE' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO INTROSPECTION NONE' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: 'AUTO', introspection: NONE, tables: 'AUTO' } }]"
@@ -15,7 +15,7 @@ value = "[{ graphql: { functions: 'AUTO', introspection: NONE, tables: 'AUTO' } 
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS AUTO' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: 'AUTO', tables: 'AUTO' } }]"
@@ -24,13 +24,13 @@ value = "[{ graphql: { functions: 'AUTO', tables: 'AUTO' } }]"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS AUTO DEPTH 10 INTROSPECTION NONE' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO DEPTH 10 INTROSPECTION NONE' }"
 
 [[test.results]]
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS AUTO' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO' }"
 
 [env]
 namespace = true

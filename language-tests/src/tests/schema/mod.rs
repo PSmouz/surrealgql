@@ -351,6 +351,7 @@ impl<'de> Deserialize<'de> for TestDuration {
 					surrealism_enabled: true,
 					json_string_escapes: false,
 					import: false,
+					internal_paths: false,
 				};
 
 				let v = surrealdb_core::syn::runtime::value_with_settings(&x, settings)
@@ -839,6 +840,7 @@ impl<'de> Deserialize<'de> for SurrealConfigValue {
 			surrealism_enabled: true,
 			json_string_escapes: false,
 			import: false,
+			internal_paths: false,
 		};
 
 		let v = surrealdb_core::syn::runtime::value_with_settings(&source, settings)
@@ -901,6 +903,7 @@ impl<'de> Deserialize<'de> for SurrealRecordId {
 			surrealism_enabled: true,
 			json_string_escapes: false,
 			import: false,
+			internal_paths: false,
 		};
 
 		let v = surrealdb_core::syn::runtime::value_with_settings(&source, settings)
@@ -943,6 +946,7 @@ impl<'de> Deserialize<'de> for SurrealObject {
 			surrealism_enabled: true,
 			json_string_escapes: false,
 			import: false,
+			internal_paths: false,
 		};
 
 		let v = surrealdb_core::syn::runtime::value_with_settings(&source, settings)

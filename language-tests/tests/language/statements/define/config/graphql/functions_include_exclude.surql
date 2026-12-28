@@ -15,7 +15,7 @@ value = "NONE"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES NONE FUNCTIONS INCLUDE fn::greet, fn::math::add' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES NONE FUNCTIONS INCLUDE fn::greet, fn::math::add' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: { include: ['greet', 'math::add'] }, tables: NONE } }]"
@@ -24,7 +24,7 @@ value = "[{ graphql: { functions: { include: ['greet', 'math::add'] }, tables: N
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES NONE FUNCTIONS EXCLUDE fn::greet' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES NONE FUNCTIONS EXCLUDE fn::greet' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: { exclude: ['greet'] }, tables: NONE } }]"

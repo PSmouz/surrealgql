@@ -6,7 +6,7 @@ reason = "Test DEFINE CONFIG GRAPHQL AUTO sets both tables and functions to AUTO
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS AUTO' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: 'AUTO', tables: 'AUTO' } }]"

@@ -6,7 +6,7 @@ reason = "Test DEFINE CONFIG GRAPHQL FUNCTIONS AUTO and FUNCTIONS NONE"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES NONE FUNCTIONS AUTO' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES NONE FUNCTIONS AUTO' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: 'AUTO', tables: NONE } }]"
@@ -15,7 +15,7 @@ value = "[{ graphql: { functions: 'AUTO', tables: NONE } }]"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES NONE FUNCTIONS NONE' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES NONE FUNCTIONS NONE' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: NONE, tables: NONE } }]"

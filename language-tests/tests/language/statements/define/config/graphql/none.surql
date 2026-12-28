@@ -6,7 +6,7 @@ reason = "Test DEFINE CONFIG GRAPHQL NONE and the bare form (no keywords) both d
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES NONE FUNCTIONS NONE' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES NONE FUNCTIONS NONE' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: NONE, tables: NONE } }]"
@@ -15,7 +15,7 @@ value = "[{ graphql: { functions: NONE, tables: NONE } }]"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES NONE FUNCTIONS NONE' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES NONE FUNCTIONS NONE' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: NONE, tables: NONE } }]"

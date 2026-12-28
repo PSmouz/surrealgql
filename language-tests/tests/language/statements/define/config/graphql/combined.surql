@@ -12,13 +12,13 @@ value = "NONE"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES INCLUDE users, posts FUNCTIONS AUTO' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES INCLUDE users, posts FUNCTIONS AUTO' }"
 
 [[test.results]]
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS NONE' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS NONE' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: NONE, tables: 'AUTO' } }]"
@@ -27,7 +27,7 @@ value = "[{ graphql: { functions: NONE, tables: 'AUTO' } }]"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES EXCLUDE users FUNCTIONS AUTO' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES EXCLUDE users FUNCTIONS AUTO' }"
 
 [env]
 namespace = true

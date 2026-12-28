@@ -6,7 +6,7 @@ reason = "Test DEFINE CONFIG GRAPHQL with DEPTH and COMPLEXITY limits"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS AUTO DEPTH 20 COMPLEXITY 1000' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO DEPTH 20 COMPLEXITY 1000' }"
 
 [[test.results]]
 value = "[{ graphql: { complexity_limit: 1000, depth_limit: 20, functions: 'AUTO', tables: 'AUTO' } }]"
@@ -15,19 +15,19 @@ value = "[{ graphql: { complexity_limit: 1000, depth_limit: 20, functions: 'AUTO
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS AUTO DEPTH 5' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO DEPTH 5' }"
 
 [[test.results]]
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS AUTO COMPLEXITY 500' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO COMPLEXITY 500' }"
 
 [[test.results]]
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS AUTO' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO' }"
 
 [env]
 namespace = true

@@ -15,19 +15,19 @@ value = "NONE"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES INCLUDE foo, bar FUNCTIONS NONE' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES INCLUDE foo, bar FUNCTIONS NONE' }"
 
 [[test.results]]
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES EXCLUDE internal FUNCTIONS NONE' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES EXCLUDE internal FUNCTIONS NONE' }"
 
 [[test.results]]
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES AUTO FUNCTIONS NONE' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS NONE' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: NONE, tables: 'AUTO' } }]"
@@ -36,7 +36,7 @@ value = "[{ graphql: { functions: NONE, tables: 'AUTO' } }]"
 value = "NONE"
 
 [[test.results]]
-value = "{ GraphQL: 'GRAPHQL TABLES NONE FUNCTIONS NONE' }"
+value = "{ GraphQL: 'DEFINE CONFIG GRAPHQL TABLES NONE FUNCTIONS NONE' }"
 
 [[test.results]]
 value = "[{ graphql: { functions: NONE, tables: NONE } }]"
