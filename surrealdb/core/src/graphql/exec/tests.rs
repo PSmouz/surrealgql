@@ -20,6 +20,7 @@ use crate::iam::{Level, Role};
 use crate::kvs::{Builder, Datastore};
 use crate::types::{PublicNotification, PublicRecordId, PublicValue};
 
+mod closed;
 mod paging;
 mod permissions;
 mod writes;

@@ -101,6 +101,10 @@ enough. The id of another table is an error there.
   when the id is taken.
 - `update` changes what it is given, and `null` takes a value away. `upsert` replaces the record, except in
   columns the caller cannot change. `create` on an id that exists fails.
+- An object or a list that an upsert leaves out stays as the record has it, all of it, when something in it is not
+  the caller's to change: when a column in it has `FOR update NONE` or a condition, or is `READONLY` and has a value.
+  The same holds for an object that an item of a list leaves out, in an update too. Where there is only a condition,
+  `null` takes the object away if the condition allows it.
 - `createHomes` writes all of its records or none. Its list leaves out those the caller may not see.
 - A table with `DROP` keeps no record. If its `create` permission is a condition, a create is an error unless a view
   or an event writes something. The API cannot know then whether the table took the record.
@@ -110,10 +114,14 @@ enough. The id of another table is an error there.
   record has in a `UNIQUE` index: the `UPSERT` of SurrealQL would change that record instead.
 - A relation is created with its two ends. They cannot be changed afterwards.
 - A value for a column with `FOR create NONE` or `FOR update NONE` is an error that names the column, unless an
-  owner or editor sends it. In an update `null` counts as a value, also for an object such a column is in. Where
-  the permission is a condition, only the database knows whether it holds. If not, it leaves the value out and says
-  nothing, but the answer shows what the record has. When a list of objects changes, the values in it that the
-  caller may not change stay at their place.
+  owner or editor sends it. For a record that is there, `null` is such a value too, also for an object or a list the
+  column is in, and so is a list with fewer items than the caller sees, or an object in the place of a list. When a
+  list of objects changes, what the caller may not change in it stays at its place.
+- Where the permission of a column is a condition, only the database knows whether it holds. If not, it leaves the
+  value out and says nothing, but the answer shows what the record has.
+- No mutation leaves a record that breaks the types of its table: it is an error, and nothing is written. So a column
+  that must have a value and gets it from a `DEFAULT` needs more than `FOR create NONE`, which keeps the default out
+  as well. `FOR create WHERE $value = 'guest'` lets the default in, and nothing else.
 - The same mutation in two fragments of a document runs twice.
 
 **Somebody who may create a booking but not read it** gets `null` for a booking that was written. A page that needs
@@ -267,7 +275,7 @@ about a request as a whole. Over a WebSocket it is about each statement, and an 
 - `Node`, typed nested objects and inputs, connections with `order`, `last`, `before` and the columns of the
   relation, `…Changed` subscriptions, `@defer` and persisted queries are new.
 - Ids work in both directions. A write that did nothing is an error, and so is a value for a column only owners and
-  editors may write. A delete returns ids.
+  editors may write. No write leaves a record that breaks the types of its table. A delete returns ids.
 - A definition GraphQL cannot express costs only itself, not the API.
 - Field errors have a path, and variables work wherever a literal does.
 - `--deny-arbitrary-query` does not refuse persisted queries. What `FUNCTIONS` says in the config also holds for `call`

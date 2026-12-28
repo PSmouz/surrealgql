@@ -575,8 +575,8 @@ async fn an_upsert_with_a_value_that_is_taken_is_refused() {
 
 /// Flats with columns that only an owner or editor may write.
 ///
-/// `nights` and `price.per_night` are fixed once they are there, and so are the tags. Nobody sees
-/// the `code` they give.
+/// `nights` and `price.per_night` are fixed once they are there, and so are the tags and the grid.
+/// Nobody sees the `code` they give.
 const FLATS: &str = r#"
 	DEFINE TABLE flat SCHEMAFULL PERMISSIONS FULL;
 	DEFINE FIELD name ON flat TYPE string;
@@ -592,6 +592,8 @@ const FLATS: &str = r#"
 	DEFINE FIELD rooms.*.checked ON flat TYPE option<bool> PERMISSIONS FOR create, update NONE;
 	DEFINE FIELD tags ON flat TYPE option<array<string>>;
 	DEFINE FIELD OVERWRITE tags.* ON flat TYPE string PERMISSIONS FOR update NONE;
+	DEFINE FIELD grid ON flat TYPE option<array<array<int>>>;
+	DEFINE FIELD OVERWRITE grid.*.* ON flat TYPE int PERMISSIONS FOR update NONE;
 	DEFINE FIELD more ON flat TYPE option<object> FLEXIBLE;
 	DEFINE FIELD more.secret ON flat PERMISSIONS FOR create, update NONE;
 	DEFINE FIELD floors ON flat TYPE option<set<int>>;
@@ -608,7 +610,8 @@ const FLATS: &str = r#"
 
 	CREATE flat:1 SET name = 'One', rating = 5, nights = 2, code = 'x',
 		price = { per_night: 80, currency: 'EUR' }, rooms = [{ beds: 1, checked: true }],
-		tags = ['old'], more = { secret: 1 }, floors = {1,}, scores = { a: 1 }, hint = 'left';
+		tags = ['old'], grid = [[1, 2], [3]], more = { secret: 1 }, floors = {1,},
+		scores = { a: 1 }, hint = 'left';
 	CREATE flat:2 SET name = 'Two', rating = 4, nights = 3;
 	RELATE flat:1->path:1->flat:2 SET steps = 10, level = 1, made = 2020;
 "#;
@@ -653,7 +656,8 @@ async fn a_value_the_caller_may_not_write_is_an_error() {
 	let new = [create, creates, upsert_new, upsert_many_new];
 	let changed = [update, update_missing, updates, upsert, upserts];
 	let all: Vec<_> = new.into_iter().chain(changed).collect();
-	let cases: [(&[&str], &str, &str); 13] = [
+	let of_one = [update, updates, upsert, upserts];
+	let cases: [(&[&str], &str, &str); 22] = [
 		(&all, "rating: 1", "`rating`"),
 		(&all, "rating: 1, tags: null", "`rating`"),
 		(&all, "rooms: [{ beds: 2 }, { checked: true }]", "`rooms.checked`"),
@@ -665,9 +669,19 @@ async fn a_value_the_caller_may_not_write_is_an_error() {
 		(&changed, "tags: [\"new\"]", "`tags`"),
 		(&changed, "tags: []", "`tags`"),
 		(&changed, "floors: [2]", "`floors`"),
-		// Taking it away is a change as well.
-		(&[update, updates], "rating: null", "`rating`"),
-		(&[update, updates], "price: null", "`price.perNight`"),
+		(&changed, "grid: [[1, 2], [3]]", "`grid`"),
+		(&changed, "grid: [[]]", "`grid`"),
+		(&changed, "grid: []", "`grid`"),
+		// Taking it away is a change as well, however it is said.
+		(&changed, "rating: null", "`rating`"),
+		(&changed, "price: null", "`price.perNight`"),
+		(&changed, "more: null", "`more`"),
+		(&changed, "scores: null", "`scores`"),
+		(&changed, "rooms: null", "`rooms.checked`"),
+		(&changed, "rooms: [{ beds: 2, checked: null }]", "`rooms.checked`"),
+		(&of_one, "rooms: []", "`rooms.checked`"),
+		// It replaces the scores with none.
+		(&[upsert, upserts], "scores: {}", "`scores`"),
 	];
 	for (writes, data, column) in cases {
 		let before = flats.everything().await;

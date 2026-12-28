@@ -11,7 +11,8 @@
 //!
 //! The statements therefore run in a transaction of the API ([`in_transaction`]), which has to do
 //! what the database does for a statement on its own: keep to the timeouts, and start over when
-//! another writer was faster.
+//! another writer was faster. Before it is over, the records in it have to be whole
+//! ([`Closed::check_records`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,14 +23,17 @@ use rand::Rng;
 use surrealdb_expr::parser::TopLevelExpr;
 use surrealdb_types::{AlreadyExistsError, Error as TypesError, QueryError, ToSql};
 
+use super::closed::Closed;
 use super::error::{GraphqlError, resolver_error};
-use super::tables::caller;
+use super::tables::{caller, read_only, select_all};
 use super::utils::{run_statement, statement_error};
+use crate::catalog::providers::{DatabaseProvider, TableProvider};
+use crate::catalog::{DatabaseId, NamespaceId};
 use crate::dbs::Session;
 use crate::expr::Expr;
 use crate::kvs::{Datastore, DatastoreError, Transaction, TransactionType};
 use crate::rpc::{query_timeout_error, types_error_from_anyhow};
-use crate::val::{RecordId, Value};
+use crate::val::{RecordId, TableName, Value};
 
 /// How many times the steps of a transaction run when others keep changing what they read, and how
 /// long they wait before the second time and at most. These are the numbers of the database for a
@@ -39,6 +43,7 @@ const FIRST_WAIT: Duration = Duration::from_millis(1);
 const LONGEST_WAIT: Duration = Duration::from_millis(32);
 
 /// Runs statements as the caller of a request, all in one transaction.
+#[derive(Clone)]
 pub(crate) struct Writer<'a> {
 	datastore: &'a Datastore,
 	session: &'a Session,
@@ -46,8 +51,8 @@ pub(crate) struct Writer<'a> {
 }
 
 impl Writer<'_> {
-	/// The value of an expression that only reads.
-	pub(crate) async fn read(&self, expr: Expr) -> Result<Value, Failure> {
+	/// The value of an expression.
+	pub(crate) async fn run(&self, expr: Expr) -> Result<Value, Failure> {
 		let transaction = Some(Arc::clone(&self.transaction));
 		let stmt = TopLevelExpr::Expr(expr);
 		run_statement(self.datastore, self.session, stmt, transaction)
@@ -55,16 +60,16 @@ impl Writer<'_> {
 			.map_err(Failure::Statement)
 	}
 
-	/// The answer to a statement that has to write something. It holds nothing when the caller may
-	/// not see what was written. When nothing was written, that is an error which says `denied`,
-	/// unless the statement cannot be denied.
+	/// The answer of `steps` that have to write something. It holds nothing when the caller may not
+	/// see what was written. When nothing was written, that is an error which says `denied`, unless
+	/// the steps cannot be denied.
 	pub(crate) async fn write(
 		&self,
-		statement: Expr,
+		steps: impl Future<Output = Result<Value, Failure>>,
 		denied: Option<&str>,
 	) -> Result<Value, Failure> {
 		let written = self.transaction.bytes_written();
-		let answer = self.read(statement).await?;
+		let answer = steps.await?;
 		// A write that changes nothing leaves nothing either, but it answers with the record.
 		if let Some(denied) = denied
 			&& is_empty(&answer)
@@ -73,6 +78,66 @@ impl Writer<'_> {
 			return Err(resolver_error(denied).into());
 		}
 		Ok(answer)
+	}
+
+	/// What the caller sees in the columns `keys` of the record `rid`.
+	pub(crate) async fn seen(&self, rid: &RecordId, keys: Vec<&str>) -> Result<Value, Failure> {
+		if keys.is_empty() {
+			return Ok(Value::None);
+		}
+		let mut stmt = select_all(vec![Value::RecordId(rid.clone()).into_literal()], None);
+		read_only(&mut stmt, keys);
+		let rows = self.run(Expr::Select(Box::new(stmt))).await?;
+		Ok(if let Value::Array(rows) = rows {
+			rows.0.into_iter().next().unwrap_or_default()
+		} else {
+			rows
+		})
+	}
+
+	/// What there is of the record `rid`, whoever may see that. It is for what the caller cannot
+	/// change, and not for the caller.
+	pub(crate) async fn stored(&self, rid: &RecordId) -> Result<Value, Failure> {
+		self.stored_in(&self.transaction, rid).await
+	}
+
+	/// What there was of the record `rid` before the transaction, as [`Writer::stored`] gives it.
+	pub(crate) async fn committed(&self, rid: &RecordId) -> Result<Value, Failure> {
+		let before = self.datastore.transaction(TransactionType::Read).await?;
+		self.stored_in(&before, rid).await
+	}
+
+	async fn stored_in(&self, transaction: &Transaction, rid: &RecordId) -> Result<Value, Failure> {
+		let (ns, db) = self.database(transaction).await?;
+		let record = transaction.get_record(ns, db, &rid.table, &rid.key, None).await?;
+		Ok(record.data.clone())
+	}
+
+	/// The records of `table` that the transaction has written, as they are now. One that is gone
+	/// has no value.
+	pub(crate) async fn written(
+		&self,
+		table: &TableName,
+	) -> Result<Vec<(RecordId, Value)>, Failure> {
+		let (ns, db) = self.database(&self.transaction).await?;
+		let mut written = Vec::new();
+		for key in self.transaction.written_record_ids(ns, db, table)? {
+			let rid = RecordId::new(table.clone(), key);
+			let record = self.stored(&rid).await?;
+			written.push((rid, record));
+		}
+		Ok(written)
+	}
+
+	async fn database(
+		&self,
+		transaction: &Transaction,
+	) -> Result<(NamespaceId, DatabaseId), Failure> {
+		let ns = self.session.ns.as_ref().ok_or(GraphqlError::UnspecifiedNamespace)?;
+		let db = self.session.db.as_ref().ok_or(GraphqlError::UnspecifiedDatabase)?;
+		let db = transaction.get_db_by_name(ns, db, None).await?;
+		let db = db.ok_or(GraphqlError::NotConfigured)?;
+		Ok((db.namespace_id, db.database_id))
 	}
 }
 
@@ -111,6 +176,20 @@ impl Failure {
 			Failure::Api(_) => None,
 		}
 	}
+
+	/// What the client gets to read, when the caller may not see and write everything.
+	fn tell(self, closed: &Closed<'_>) -> GraphqlError {
+		match self {
+			Failure::Statement(error) => {
+				let error = match closed.conceal(error.message()) {
+					Some(message) if !error.is_thrown() => TypesError::internal(message),
+					_ => error,
+				};
+				statement_error(&error)
+			}
+			Failure::Api(error) => error,
+		}
+	}
 }
 
 impl From<GraphqlError> for Failure {
@@ -119,23 +198,22 @@ impl From<GraphqlError> for Failure {
 	}
 }
 
-impl From<Failure> for GraphqlError {
-	fn from(failure: Failure) -> Self {
-		match failure {
-			Failure::Statement(error) => statement_error(&error),
-			Failure::Api(error) => error,
-		}
+impl From<anyhow::Error> for Failure {
+	fn from(error: anyhow::Error) -> Self {
+		Failure::Statement(types_error_from_anyhow(error))
 	}
 }
 
-/// Run `steps` in one transaction, as the caller of the request. Everything they write is there
-/// afterwards when they succeed, and nothing of it otherwise.
+/// Run `steps` in one transaction, as the caller of the request, who may not write to what is
+/// `closed`. Everything they write is there afterwards when they succeed, and nothing of it
+/// otherwise.
 ///
 /// `steps` run again from the start when they lose to another writer. The timeouts of the server
 /// are about all of it together, except that nothing cuts a commit short: nobody would know then
 /// whether it happened.
 pub(crate) async fn in_transaction<'a, T, F>(
 	ctx: &ResolverContext<'a>,
+	closed: &Closed<'_>,
 	steps: impl Fn(Writer<'a>) -> F,
 ) -> Result<T, GraphqlError>
 where
@@ -146,11 +224,16 @@ where
 	let mut attempt = 1;
 	loop {
 		let transaction = datastore.transaction(TransactionType::Write).await?.enclose();
-		let steps = steps(Writer {
+		let writer = Writer {
 			datastore,
 			session,
 			transaction: Arc::clone(&transaction),
-		});
+		};
+		let steps = async {
+			let done = steps(writer.clone()).await?;
+			closed.check_records(&writer).await?;
+			Ok(done)
+		};
 		let result = match &limit {
 			Some(limit) => limit.hold(steps).await,
 			None => steps.await,
@@ -158,7 +241,7 @@ where
 		let failure = match result {
 			Ok(done) => match transaction.commit().await {
 				Ok(()) => return Ok(done),
-				Err(error) => Failure::Statement(types_error_from_anyhow(error)),
+				Err(error) => error.into(),
 			},
 			Err(failure) => {
 				// Without a commit nothing stays, whatever becomes of this.
@@ -169,7 +252,7 @@ where
 		// What reached somebody outside must not reach them twice.
 		let may_run_again = failure.is_conflict() && !transaction.performed_external_effect();
 		if !may_run_again || attempt == ATTEMPTS {
-			return Err(failure.into());
+			return Err(failure.tell(closed));
 		}
 		sleep(wait_after(attempt)).await;
 		attempt += 1;

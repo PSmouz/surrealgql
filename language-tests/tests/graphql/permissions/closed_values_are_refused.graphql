@@ -1,0 +1,23 @@
+/**
+[env]
+imports = ["./_checks.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:ann" }
+
+[test]
+reason = "To change or take away what the caller may not change is an error that names the column, wherever it is"
+
+[[test.results]]
+value = "{ data: { emptyPlan: NULL, emptyRow: NULL, item: NULL, noScores: NULL, object: NULL, shorter: NULL, value: NULL }, errors: [{ message: 'Error resolving request: You may not change `plan`', path: ['emptyPlan'] }, { message: 'Error resolving request: You may not change `plan`', path: ['emptyRow'] }, { message: 'Error resolving request: You may not change `rooms.checked`', path: ['item'] }, { message: 'Error resolving request: You may not change `scores`', path: ['noScores'] }, { message: 'Error resolving request: You may not change `heating.checked`', path: ['object'] }, { message: 'Error resolving request: You may not change `rooms.checked`', path: ['shorter'] }, { message: 'Error resolving request: You may not change `heating.checked`', path: ['value'] }] }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	value: updateFlat(id: "flat:1", data: { heating: { checked: false } }) { name }
+	object: upsertFlat(id: "flat:1", data: { name: "New", heating: null }) { name }
+	item: updateFlat(id: "flat:1", data: { rooms: [{ beds: 5, checked: null }, { beds: 6 }] }) { name }
+	shorter: updateFlat(id: "flat:1", data: { rooms: [{ beds: 5 }] }) { name }
+	emptyPlan: updateFlat(id: "flat:1", data: { plan: [] }) { name }
+	emptyRow: updateFlat(id: "flat:1", data: { plan: [[]] }) { name }
+	noScores: upsertFlat(id: "flat:1", data: { name: "New", scores: {} }) { name }
+}

@@ -50,7 +50,6 @@ use futures::FutureExt;
 use surrealdb_expr::parser::TopLevelExpr;
 
 use super::answers::{self, Answer, Found, expect_parent, known_field};
-use super::closed::closed_columns;
 use super::columns::{self, Column, ObjectShape, Owner, table_label};
 use super::defer::Asked;
 use super::error::{GraphqlError, resolver_error};
@@ -62,7 +61,7 @@ use super::schema::{
 	NODE_INTERFACE, SchemaContext, TypeScope, filter_type_name, graphql_to_sql_kind, kind_to_type,
 	sql_value_to_graphql_value, unwrap_type,
 };
-use super::{connections, ids, naming};
+use super::{closed, connections, ids, naming};
 use crate::catalog::{FieldDefinition, TableDefinition, TableType};
 use crate::dbs::Session;
 use crate::expr::field::{Field as SelectField, Selector};
@@ -868,7 +867,7 @@ fn build_table_type(
 		name: tb.name.clone(),
 		type_name: type_name.to_owned(),
 		columns,
-		closed: closed_columns(fds, matches!(tb.table_type, TableType::Relation(_))),
+		rules: closed::rules(fds, matches!(tb.table_type, TableType::Relation(_))),
 		key_kind: fds.iter().find(|fd| fd.name.is_id()).and_then(|fd| fd.field_kind.clone()),
 		relations: rel_filters,
 	};

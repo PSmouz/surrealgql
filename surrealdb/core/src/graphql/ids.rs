@@ -195,7 +195,7 @@ mod tests {
 					name: name.into(),
 					type_name: String::new(),
 					columns: Vec::new(),
-					closed: Vec::new(),
+					rules: Vec::new(),
 					key_kind,
 					relations: Vec::new(),
 				})

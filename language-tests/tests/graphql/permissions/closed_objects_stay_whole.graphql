@@ -1,0 +1,27 @@
+/**
+[env]
+imports = ["./_checks.surql"]
+auth = { namespace = "test", database = "test", access = "user", rid = "user:ann" }
+
+[test]
+reason = "What an upsert or a list leaves out stays whole when there is something in it that the caller may not change"
+
+[[test.results]]
+value = "{ data: { rooms: { rooms: [{ beds: 5, checked: true }, { beds: 6, checked: NULL }, { beds: 7, checked: NULL }] }, upsertFlat: { heating: { checked: true, kind: 'gas' }, name: 'New', note: NULL, plan: [[1, 2], [3]], rooms: [{ beds: 1, checked: true }, { beds: 2, checked: NULL }], scores: { light: 5 } } } }"
+
+[graphql]
+grade = "response"
+*/
+mutation {
+	upsertFlat(id: "flat:1", data: { name: "New" }) {
+		name
+		note { text }
+		heating { kind checked }
+		rooms { beds checked }
+		plan
+		scores
+	}
+	rooms: updateFlat(id: "flat:1", data: { rooms: [{ beds: 5 }, { beds: 6 }, { beds: 7 }] }) {
+		rooms { beds checked }
+	}
+}

@@ -20,9 +20,8 @@
 //!   that the record was written, and is not the caller's to see.
 //!
 //! The database answers a write it denies with nothing, and it does the same for a write whose
-//! record the caller may not see. An update or a delete is about a record the caller saw before:
-//! when it is still there for the caller, it was not changed. For a new record there is nothing to
-//! compare with, so [`writes`](super::writes) asks the transaction whether something was written.
+//! record the caller may not see. So [`writes`](super::writes) asks the transaction whether
+//! something was written.
 
 use std::sync::Arc;
 
@@ -42,7 +41,7 @@ use super::tables::{
 	parse_filter_arg, select_all,
 };
 use super::utils::GraphqlValueUtils;
-use super::writes::in_transaction;
+use super::writes::{Failure, Writer, in_transaction};
 use super::{ids, naming};
 use crate::catalog::{Permission, TableDefinition, TableType};
 use crate::expr::statements::{
@@ -61,10 +60,10 @@ const NOT_KEPT: &str =
 /// see it, so the text is the same for all that can be in the way.
 const NOT_UPSERTED: &str = "The record was not created or changed: you may not do that, or there \
                             is one with this id that you may not see";
-/// Why an upsert has changed none of the records it is about. The caller sees them.
-const NONE_UPSERTED: &str = "No record was changed: you may not change those that match `where`";
 /// Why a record was not changed.
 const NOT_CHANGED: &str = "There is no such record, or you may not change it";
+/// Why none of the records that match was changed. The caller sees them.
+const NONE_CHANGED: &str = "No record was changed: you may not change those that match";
 /// Why a record was not deleted. The caller sees it, so this gives nothing away.
 const NOT_DELETED: &str = "You may not delete this record";
 
@@ -212,16 +211,14 @@ fn create_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 	answers::field(name, TypeRef::named(&target.table.type_name), move |ctx| {
 		let target = Arc::clone(&target);
 		async move {
-			let closed = Closed::to_caller(&ctx, &target.table)?;
+			let closed = &Closed::to_caller(&ctx, &target.table)?;
 			let args = answers::arguments(&ctx);
 			let data = data_object(argument(&args, "data")?)?;
-			let create = &target.create_from(data, Tables::of(&ctx)?, &closed)?;
+			let create = &target.create_from(data, Tables::of(&ctx)?, closed)?;
 			let denied = target.denial(NOT_CREATED);
-			let created =
-				in_transaction(
-					&ctx,
-					|writer| async move { writer.write(create.clone(), denied).await },
-				);
+			let created = in_transaction(&ctx, closed, |writer| async move {
+				writer.write(writer.run(create.clone()), denied).await
+			});
 			record(created.await?)
 		}
 		.boxed()
@@ -237,12 +234,19 @@ fn update_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 		async move {
 			let tables = Tables::of(&ctx)?;
 			let args = answers::arguments(&ctx);
-			let rid = target.record_id(argument(&args, "id")?, tables)?;
-			let changes = target.content(argument(&args, "data")?, Form::Update, tables)?;
-			Closed::to_caller(&ctx, &target.table)?.check(&changes, Write::Update)?;
-			let update = update(literal(rid.clone()), true, merge(changes));
-			let expr = if_else(exists(&rid), change(update, &rid), throw(NOT_CHANGED));
-			record(execute_as_caller(&ctx, expr).await?)
+			let rid = &target.record_id(argument(&args, "id")?, tables)?;
+			let changes = &target.content(argument(&args, "data")?, Form::Update, tables)?;
+			let closed = &Closed::to_caller(&ctx, &target.table)?;
+			closed.check(changes, Write::Change)?;
+			let updated = in_transaction(&ctx, closed, |writer| async move {
+				if !writer.run(exists(rid)).await?.is_truthy() {
+					return Err(resolver_error(NOT_CHANGED).into());
+				}
+				let changes = closed.complete(&writer, rid, changes, Write::Change).await?;
+				let update = update(literal(rid.clone()), true, merge(changes));
+				writer.write(writer.run(update), Some(NOT_CHANGED)).await
+			});
+			record(updated.await?)
 		}
 		.boxed()
 	})
@@ -265,24 +269,24 @@ fn upsert_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, input: &
 		async move {
 			let tables = Tables::of(&ctx)?;
 			let args = answers::arguments(&ctx);
-			let rid = target.record_id(argument(&args, "id")?, tables)?;
+			let target = &target;
+			let rid = &target.record_id(argument(&args, "id")?, tables)?;
 			let data = argument(&args, "data")?;
-			if target.named_in(data_object(data)?, tables)?.is_some_and(|other| other != rid) {
+			if target.named_in(data_object(data)?, tables)?.is_some_and(|other| other != *rid) {
 				return Err(resolver_error("`id` and `data.id` name different records"));
 			}
 			let whole = &target.content(data, Form::Upsert, tables)?;
 			let closed = &Closed::to_caller(&ctx, &target.table)?;
-			let replace = &target.replace(&rid, whole.clone(), closed)?;
-			let create = &target.create(Some(rid.clone()), whole.clone());
-			let denied = target.denial(NOT_UPSERTED);
-			let rid = &rid;
-			let upserted = in_transaction(&ctx, |writer| async move {
-				if writer.read(exists(rid)).await?.is_truthy() {
-					closed.check(whole, Write::Update)?;
-					return writer.write(replace.clone(), Some(NOT_UPSERTED)).await;
+			let upserted = in_transaction(&ctx, closed, |writer| async move {
+				if writer.run(exists(rid)).await?.is_truthy() {
+					closed.check(whole, Write::Replace)?;
+					let whole = closed.complete(&writer, rid, whole, Write::Replace).await?;
+					let replace = writer.run(target.replace(rid, whole)?);
+					return writer.write(replace, Some(NOT_UPSERTED)).await;
 				}
 				closed.check(whole, Write::Create)?;
-				let created = writer.write(create.clone(), denied).await;
+				let create = writer.run(target.create(Some(rid.clone()), whole.clone()));
+				let created = writer.write(create, target.denial(NOT_UPSERTED)).await;
 				// There is one after all, and the caller may not see it.
 				created.map_err(|failure| {
 					if failure.already_exists(rid) {
@@ -343,17 +347,17 @@ fn create_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 		let target = Arc::clone(&target);
 		async move {
 			let tables = Tables::of(&ctx)?;
-			let closed = Closed::to_caller(&ctx, &target.table)?;
+			let closed = &Closed::to_caller(&ctx, &target.table)?;
 			let args = answers::arguments(&ctx);
 			let creates = &list_items(argument(&args, "data")?)
 				.iter()
-				.map(|data| target.create_from(data_object(data)?, tables, &closed))
+				.map(|data| target.create_from(data_object(data)?, tables, closed))
 				.collect::<Result<Vec<_>, _>>()?;
 			let denied = target.denial(NOT_CREATED);
-			let created = in_transaction(&ctx, |writer| async move {
+			let created = in_transaction(&ctx, closed, |writer| async move {
 				let mut created = Vec::with_capacity(creates.len());
 				for create in creates {
-					created.push(writer.write(create.clone(), denied).await?);
+					created.push(writer.write(writer.run(create.clone()), denied).await?);
 				}
 				Ok(created)
 			});
@@ -376,11 +380,14 @@ fn update_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 		async move {
 			let tables = Tables::of(&ctx)?;
 			let args = answers::arguments(&ctx);
-			let changes = target.content(argument(&args, "data")?, Form::Update, tables)?;
-			Closed::to_caller(&ctx, &target.table)?.check(&changes, Write::Update)?;
-			let matching = target.matching(target.condition(&args, tables)?);
-			let update = update(select(matching), false, merge(changes));
-			records(execute_as_caller(&ctx, update).await?)
+			let changes = &target.content(argument(&args, "data")?, Form::Update, tables)?;
+			let closed = &Closed::to_caller(&ctx, &target.table)?;
+			closed.check(changes, Write::Change)?;
+			let matching = &target.matching(target.condition(&args, tables)?);
+			let updated = in_transaction(&ctx, closed, |writer| async move {
+				write_all(&writer, closed, matching, changes, Write::Change).await
+			});
+			records(updated.await?)
 		}
 		.boxed()
 	})
@@ -414,22 +421,20 @@ fn upsert_many_field(name: &str, target: &Arc<Target>, tb: &TableDefinition, inp
 			let closed = &Closed::to_caller(&ctx, &target.table)?;
 			// The `UPSERT` of the database would also take a record the caller does not see: one
 			// that matches, or one that has the same value in a `UNIQUE` index.
-			let replace = &target.condition(&args, tables)?.map(|cond| {
-				let matching = target.matching(Some(cond));
-				let data = closed.keep(whole.clone());
-				(is_any(matching.clone()), update(select(matching), false, Some(data)))
-			});
+			let matching = &target.condition(&args, tables)?.map(|it| target.matching(Some(it)));
 			let create = &target.create(None, whole.clone());
 			let denied = target.denial(NOT_CREATED);
-			let upserted = in_transaction(&ctx, |writer| async move {
-				if let Some((is_there, replace)) = replace
-					&& writer.read(is_there.clone()).await?.is_truthy()
+			let upserted = in_transaction(&ctx, closed, |writer| async move {
+				if let Some(matching) = matching
+					&& writer.run(is_any(matching.clone())).await?.is_truthy()
 				{
-					closed.check(whole, Write::Update)?;
-					return writer.write(replace.clone(), Some(NONE_UPSERTED)).await;
+					closed.check(whole, Write::Replace)?;
+					let replace = write_all(&writer, closed, matching, whole, Write::Replace);
+					return writer.write(replace, Some(NONE_CHANGED)).await;
 				}
 				closed.check(whole, Write::Create)?;
-				Ok(vec![writer.write(create.clone(), denied).await?].into())
+				let created = writer.write(writer.run(create.clone()), denied).await?;
+				Ok(vec![created].into())
 			});
 			records(upserted.await?)
 		}
@@ -560,16 +565,10 @@ impl Target {
 		Expr::Idiom(crate::expr::Idiom(vec![Part::Start(insert), first]))
 	}
 
-	/// The statement after which the record `rid`, which is there, holds `object` and nothing else,
-	/// except what is `closed` to the caller.
-	fn replace(
-		&self,
-		rid: &RecordId,
-		mut object: SurObject,
-		closed: &Closed<'_>,
-	) -> Result<Expr, GraphqlError> {
+	/// The statement after which the record `rid`, which is there, holds `object` and nothing else.
+	fn replace(&self, rid: &RecordId, mut object: SurObject) -> Result<Expr, GraphqlError> {
 		if !self.relation {
-			return Ok(update(literal(rid.clone()), true, Some(closed.keep(object))));
+			return Ok(update(literal(rid.clone()), true, Some(content(object))));
 		}
 		// An update would leave the ends as they are and not say so. This says so.
 		let mut end = |key: &str| {
@@ -584,7 +583,7 @@ impl Target {
 			from: end("in")?,
 			to: end("out")?,
 			through: literal(rid.clone()),
-			data: Some(closed.keep(object)),
+			data: Some(content(object)),
 			output: None,
 			timeout: none(),
 		})))
@@ -629,6 +628,40 @@ impl Target {
 	}
 }
 
+/// Write what a client has `said` to all records that are `matching`, and answer with them. They
+/// are written one by one where what they hold afterwards depends on what they hold now.
+async fn write_all(
+	writer: &Writer<'_>,
+	closed: &Closed<'_>,
+	matching: &SelectStatement,
+	said: &SurObject,
+	write: Write,
+) -> Result<Value, Failure> {
+	let data = |said: SurObject| {
+		if write == Write::Change {
+			merge(said)
+		} else {
+			Some(content(said))
+		}
+	};
+	let matching = select(matching.clone());
+	if !closed.depends_on_record(said, write) {
+		return writer.run(update(matching, false, data(said.clone()))).await;
+	}
+	let Value::Array(ids) = writer.run(matching).await? else {
+		return Err(internal_error("a query returned no list of ids").into());
+	};
+	let mut written = Vec::with_capacity(ids.len());
+	for id in ids.0 {
+		let Value::RecordId(rid) = id else {
+			return Err(internal_error("the id of a record is none").into());
+		};
+		let said = closed.complete(writer, &rid, said, write).await?;
+		written.push(writer.run(update(literal(rid), true, data(said))).await?);
+	}
+	Ok(written.into())
+}
+
 fn select(stmt: SelectStatement) -> Expr {
 	Expr::Select(Box::new(stmt))
 }
@@ -669,12 +702,6 @@ fn delete(what: Expr, only: bool) -> Expr {
 		with: None,
 		explain: None,
 	}))
-}
-
-/// `write`, which changes the record `rid` the caller sees. When no record comes of it and the
-/// caller still sees `rid`, it was denied.
-fn change(write: Expr, rid: &RecordId) -> Expr {
-	binary(write, BinaryOperator::NullCoalescing, if_else(exists(rid), throw(NOT_CHANGED), none()))
 }
 
 /// Whether there is a record `rid` for the caller.

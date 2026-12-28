@@ -172,8 +172,8 @@ pub(crate) fn input_type(
 /// The object the client means with `input`, whose fields are `columns`.
 ///
 /// The keys are those of the database, whatever the columns are called in the API. In an
-/// [update](Form::Update) `null` takes a value away. Anywhere else it is the same as not giving
-/// one, unless the column holds a `null` of its own.
+/// [update](Form::Update) and an [upsert](Form::Upsert) `null` takes a value away. Anywhere else it
+/// is the same as not giving one, unless the column holds a `null` of its own.
 pub(crate) fn object_value(
 	input: &IndexMap<Name, GraphqlValue>,
 	columns: &[Arc<Column>],
@@ -212,14 +212,13 @@ pub(crate) fn column_value(
 	tables: &Tables,
 ) -> Result<Option<Value>, GraphqlError> {
 	if matches!(val, GraphqlValue::Null) {
-		if form == Form::Update {
-			return input_value(val, &column.kind, tables).map(Some);
-		}
-		if form.may_omit(column) {
-			return Ok(None);
-		}
-		let value = input_value(val, &column.kind, tables)?;
-		return Ok((!matches!(value, Value::None)).then_some(value));
+		let value = if form != Form::Update && form.may_omit(column) {
+			Value::None
+		} else {
+			input_value(val, &column.kind, tables)?
+		};
+		let takes_away = matches!(form, Form::Update | Form::Upsert);
+		return Ok((takes_away || !matches!(value, Value::None)).then_some(value));
 	}
 	let Some(object) = &column.object else {
 		return input_value(val, &column.kind, tables).map(Some);
