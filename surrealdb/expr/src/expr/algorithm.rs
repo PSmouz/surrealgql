@@ -6,6 +6,7 @@ use crate::expr::Value;
 use crate::expr::statements::info::InfoStructure;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Algorithm {
 	EdDSA,
 	Es256,

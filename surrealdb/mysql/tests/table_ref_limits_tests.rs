@@ -96,6 +96,21 @@ fn parenthesised_subqueries_in_from() {
 }
 
 #[test]
+fn parenthesised_table_references() {
+	deepest_accepted(|n| format!("SELECT * FROM {}t{}", "(".repeat(n), ")".repeat(n)));
+	deepest_accepted(|n| {
+		format!("SELECT * FROM {}a JOIN b ON a.id = b.id{}", "(".repeat(n), ")".repeat(n))
+	});
+}
+
+#[test]
+fn parenthesised_table_references_inside_a_subquery() {
+	deepest_accepted(|n| {
+		format!("SELECT * FROM (SELECT * FROM {}t{}) AS s", "(".repeat(n), ")".repeat(n))
+	});
+}
+
+#[test]
 fn subqueries_in_joins() {
 	deepest_accepted(|n| {
 		let mut from = String::from("t");
@@ -143,6 +158,15 @@ fn the_default_limit_bounds_every_nesting() {
 		assert!(parse_statement(&commas(100)).is_ok());
 		let err = parse_statement(&commas(200)).expect_err("200 listed tables must hit the limit");
 		assert_eq!(err.kind, ErrorKind::RecursionLimitExceeded);
+
+		let tables = |n: usize| format!("SELECT * FROM {}t{}", "(".repeat(n), ")".repeat(n));
+		assert!(parse_statement(&tables(10)).is_ok());
+		assert!(parse_statement(&tables(100)).is_ok());
+		for n in [200, 500, 50_000] {
+			let err = parse_statement(&tables(n))
+				.expect_err("parenthesised table references must hit the limit");
+			assert_eq!(err.kind, ErrorKind::RecursionLimitExceeded, "{n} parentheses");
+		}
 
 		let parens =
 			|n: usize| format!("SELECT * FROM {}SELECT 1{} AS s", "(".repeat(n), ")".repeat(n));

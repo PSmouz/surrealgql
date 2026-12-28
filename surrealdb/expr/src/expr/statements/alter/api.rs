@@ -8,6 +8,7 @@ use crate::expr::{ApiMethod, ApiSecurity, CoverStmts, Expr, Literal};
 
 /// A single `FOR` clause within an `ALTER API` statement.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum AlterApiClause {
 	/// `FOR any [config] [THEN expr | DROP THEN]`
 	ForAny {
@@ -18,11 +19,13 @@ pub enum AlterApiClause {
 	SetAction(ApiAction),
 	/// `FOR method1, method2 DROP THEN`
 	DropAction {
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
 		methods: Vec<ApiMethod>,
 	},
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterApiStatement {
 	pub path: Expr,
 	pub if_exists: bool,
@@ -51,6 +54,12 @@ impl ToSql for AlterApiStatement {
 		}
 		write_sql!(f, fmt, " {}", CoverStmts(&self.path));
 
+		// `DROP` after a `FOR` clause reads as that clause's `DROP THEN`, so a dropped
+		// comment is written before the clauses.
+		if let AlterKind::Drop = self.comment {
+			f.push_str(" DROP COMMENT");
+		}
+
 		for clause in &self.clauses {
 			clause.fmt_sql(f, fmt);
 		}
@@ -61,8 +70,7 @@ impl ToSql for AlterApiStatement {
 
 		match self.comment {
 			AlterKind::Set(ref v) => write_sql!(f, fmt, " COMMENT {}", QuoteStr(v)),
-			AlterKind::Drop => f.push_str(" DROP COMMENT"),
-			AlterKind::None => {}
+			AlterKind::Drop | AlterKind::None => {}
 		}
 	}
 }
@@ -94,6 +102,33 @@ impl ToSql for AlterApiClause {
 				f.push_str(&Fmt::comma_separated(methods.iter()).to_sql());
 				f.push_str(" DROP THEN");
 			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use surrealdb_types::ToSql;
+
+	use crate::parser::{ParserConfig, ParserSettings, query_with_settings};
+
+	/// A dropped comment reads back as the statement's own clause, also when the
+	/// statement alters a method.
+	#[test]
+	fn drop_comment_with_method_clauses_round_trips() {
+		let settings = || ParserSettings::all_features(&ParserConfig::default());
+		for src in [
+			"ALTER API '/a' DROP COMMENT",
+			"ALTER API '/a' DROP COMMENT FOR any PERMISSIONS NONE",
+			"ALTER API '/a' DROP COMMENT FOR get THEN {} FOR post DROP THEN",
+			"ALTER API '/a' FOR any PERMISSIONS NONE COMMENT 'x'",
+		] {
+			let parsed = query_with_settings(src, settings())
+				.unwrap_or_else(|e| panic!("failed to parse `{src}`: {e}"));
+			let sql = parsed.to_sql();
+			let reparsed = query_with_settings(&sql, settings())
+				.unwrap_or_else(|e| panic!("failed to re-parse `{sql}`: {e}"));
+			assert_eq!(reparsed, parsed, "AST mismatch after round-trip of `{src}`");
 		}
 	}
 }

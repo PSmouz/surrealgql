@@ -303,6 +303,7 @@ fn guarded_layer(ir: &mut Ir, facts: &mut FactCache, verdict: bool) -> (OpId, Op
 		computed: Vec::new(),
 		sort_keys: Vec::new(),
 		judged: None,
+		key_positions: None,
 	};
 	let (layer, delivered) =
 		create(&mut rw, at, OpKind::Logical(LogOp::Project(Box::new(attrs))), &[row[0]], 1);
@@ -394,6 +395,7 @@ async fn specialise_guards_matches_nothing_without_guards() {
 		computed: Vec::new(),
 		sort_keys: Vec::new(),
 		judged: None,
+		key_positions: None,
 	};
 	create(&mut rw, at, OpKind::Logical(LogOp::Project(Box::new(attrs))), &[row[0]], 1);
 	let before = SmallVec::<[usize; 4]>::from_slice(&[

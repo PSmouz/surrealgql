@@ -46,15 +46,22 @@ impl StoredConfigDefinition {
 			}
 		}
 	}
-}
 
-impl ToSql for StoredConfigDefinition {
-	fn fmt_sql(&self, f: &mut String, fmt: SqlFormat) {
-		match &self {
+	/// Format the clause body (`DEFAULT ...`, `GRAPHQL ...`, `API ...`) without
+	/// the leading `DEFINE CONFIG` header.
+	pub fn fmt_clause_sql(&self, f: &mut String, fmt: SqlFormat) {
+		match self {
 			StoredConfigDefinition::Default(v) => v.fmt_sql(f, fmt),
 			StoredConfigDefinition::GraphQL(v) => v.fmt_sql(f, fmt),
 			StoredConfigDefinition::Api(v) => v.fmt_sql(f, fmt),
 		}
+	}
+}
+
+impl ToSql for StoredConfigDefinition {
+	fn fmt_sql(&self, f: &mut String, fmt: SqlFormat) {
+		f.push_str("DEFINE CONFIG ");
+		self.fmt_clause_sql(f, fmt);
 	}
 }
 
@@ -68,15 +75,23 @@ impl ConfigDefinition {
 			ConfigDefinition::Api(_) => ConfigKind::Api.to_string(),
 		}
 	}
-}
 
-impl ToSql for ConfigDefinition {
-	fn fmt_sql(&self, f: &mut String, fmt: SqlFormat) {
-		match &self {
+	/// Format the clause body (`DEFAULT ...`, `GRAPHQL ...`, `API ...`) without
+	/// the leading `DEFINE CONFIG` header, so callers such as export can supply
+	/// their own header (e.g. `DEFINE CONFIG OVERWRITE `).
+	pub fn fmt_clause_sql(&self, f: &mut String, fmt: SqlFormat) {
+		match self {
 			ConfigDefinition::Default(v) => v.fmt_sql(f, fmt),
 			ConfigDefinition::GraphQL(v) => v.fmt_sql(f, fmt),
 			ConfigDefinition::Api(v) => v.fmt_sql(f, fmt),
 		}
+	}
+}
+
+impl ToSql for ConfigDefinition {
+	fn fmt_sql(&self, f: &mut String, fmt: SqlFormat) {
+		f.push_str("DEFINE CONFIG ");
+		self.fmt_clause_sql(f, fmt);
 	}
 }
 
@@ -192,6 +207,71 @@ impl ConfigDefinition {
 			ConfigDefinition::Default(c) => StoredConfigDefinition::Default(c.clone()),
 			ConfigDefinition::GraphQL(c) => StoredConfigDefinition::GraphQL(c.clone()),
 			ConfigDefinition::Api(c) => StoredConfigDefinition::Api(c.to_stored()),
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use surrealdb_types::{SqlFormat, ToSql};
+
+	use super::{
+		ApiConfig, ConfigDefinition, DefaultConfig, FromStored, GraphQLConfig,
+		GraphQLFunctionsConfig, GraphQLIntrospectionConfig, GraphQLTablesConfig,
+		StoredConfigDefinition,
+	};
+	use crate::catalog::{MiddlewareDefinition, Permission};
+	use crate::val::{Duration, TableName, Value};
+
+	#[test]
+	fn to_sql_includes_define_config_prefix_and_clause_sql_omits_it() {
+		let cases = [
+			(
+				ConfigDefinition::Default(DefaultConfig {
+					namespace: Some("my_ns".to_owned()),
+					database: Some("my_db".to_owned()),
+				}),
+				"DEFAULT NAMESPACE my_ns DATABASE my_db",
+			),
+			(
+				ConfigDefinition::GraphQL(GraphQLConfig {
+					tables: GraphQLTablesConfig::Exclude(vec![TableName::from("audit_log")]),
+					functions: GraphQLFunctionsConfig::None,
+					depth_limit: None,
+					complexity_limit: None,
+					introspection: GraphQLIntrospectionConfig::Auto,
+				}),
+				"GRAPHQL TABLES EXCLUDE audit_log FUNCTIONS NONE",
+			),
+			(
+				ConfigDefinition::Api(ApiConfig {
+					middleware: vec![MiddlewareDefinition {
+						name: "api::timeout".into(),
+						args: vec![Value::Duration(Duration::from_secs(1))],
+					}],
+					permissions: Permission::Full,
+				}),
+				"API MIDDLEWARE api::timeout(1s) PERMISSIONS FULL",
+			),
+		];
+
+		for (cfg, expected_clause) in cases {
+			let expected_stmt = format!("DEFINE CONFIG {expected_clause}");
+			assert_eq!(cfg.to_sql(), expected_stmt);
+
+			let mut clause = String::new();
+			cfg.fmt_clause_sql(&mut clause, SqlFormat::SingleLine);
+			assert_eq!(clause, expected_clause);
+
+			let stored: StoredConfigDefinition = cfg.to_stored();
+			assert_eq!(stored.to_sql(), expected_stmt);
+
+			let mut stored_clause = String::new();
+			stored.fmt_clause_sql(&mut stored_clause, SqlFormat::SingleLine);
+			assert_eq!(stored_clause, expected_clause);
+
+			let round_tripped = ConfigDefinition::from_stored(&stored).unwrap();
+			assert_eq!(round_tripped.to_sql(), expected_stmt);
 		}
 	}
 }

@@ -8,8 +8,7 @@ use js::{Class, Ctx, Exception, FromJs, JsLifetime, Object, Result, Value};
 use reqwest::{Method, Url};
 
 use super::{Blob, Headers};
-use crate::fnc::script::fetch::RequestError;
-use crate::fnc::script::fetch::body::Body;
+use crate::fnc::script::fetch::body::{Body, TrackedBytes};
 
 #[derive(Clone, Copy, Eq, PartialEq, JsLifetime)]
 pub enum RequestMode {
@@ -251,9 +250,9 @@ impl<'js> RequestInit<'js> {
 
 	pub fn clone_js(&self, ctx: Ctx<'js>) -> Result<Self> {
 		let headers = self.headers.clone();
-		let headers = Class::instance(ctx.clone(), headers.borrow().clone())?;
+		let headers = Class::instance(ctx, headers.borrow().clone())?;
 
-		let body = self.body.as_ref().map(|x| x.clone_js(ctx));
+		let body = self.body.as_ref().map(Body::clone_js);
 
 		Ok(RequestInit {
 			method: self.method.clone(),
@@ -400,7 +399,7 @@ impl<'js> Request<'js> {
 			}
 			let init = init.into_inner().map_or_else(|| RequestInit::default(ctx.clone()), Ok)?;
 			// HEAD and GET methods can't have a body
-			if init.body.is_some() && init.method == Method::GET || init.method == Method::HEAD {
+			if init.body.is_some() && (init.method == Method::GET || init.method == Method::HEAD) {
 				return Err(Exception::throw_type(
 					&ctx,
 					&format!("Request with method `{}` cannot have a body", init.method),
@@ -472,18 +471,17 @@ impl<'js> Request<'js> {
 
 	/// Takes the buffer from the body leaving it used.
 	#[qjs(skip)]
-	async fn take_buffer(&self, ctx: &Ctx<'js>) -> Result<Bytes> {
+	async fn take_buffer(&self, ctx: &Ctx<'js>) -> Result<TrackedBytes> {
 		let Some(body) = self.init.body.as_ref() else {
-			return Ok(Bytes::new());
+			return Ok(TrackedBytes {
+				bytes: Bytes::new(),
+				reservation: None,
+			});
 		};
 		match body.to_buffer().await {
 			Ok(Some(x)) => Ok(x),
 			Ok(None) => Err(Exception::throw_type(ctx, "Body unusable")),
-			Err(e) => match e {
-				RequestError::Reqwest(e) => {
-					Err(Exception::throw_type(ctx, &format!("stream failed: {e}")))
-				}
-			},
+			Err(e) => Err(e.into_js_exception(ctx)),
 		}
 	}
 
@@ -492,10 +490,11 @@ impl<'js> Request<'js> {
 		let headers = self.init.headers.clone();
 		let mime = super::blob::content_type_from_headers(&headers.borrow().inner);
 
-		let data = self.take_buffer(&ctx).await?;
+		let tracked = self.take_buffer(&ctx).await?;
 		Ok(Blob {
 			mime,
-			data,
+			data: tracked.bytes,
+			reservation: tracked.reservation,
 		})
 	}
 
@@ -513,13 +512,14 @@ impl<'js> Request<'js> {
 
 	// Returns a promise with the request body as text
 	pub async fn text(&self, ctx: Ctx<'js>) -> Result<String> {
-		let data = self.take_buffer(&ctx).await?;
+		let tracked = self.take_buffer(&ctx).await?;
+		let data = &tracked.bytes;
 
 		// Skip UTF-BOM
 		if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
 			Ok(String::from_utf8_lossy(&data[3..]).into_owned())
 		} else {
-			Ok(String::from_utf8_lossy(&data).into_owned())
+			Ok(String::from_utf8_lossy(data).into_owned())
 		}
 	}
 }
@@ -580,15 +580,37 @@ mod test {
 					// some methods must be uppercased.
 					req = new Request("http://a",{ method: "gEt" });
 					assert.seq(req.method,"GET");
+					req = new Request("http://a",{ method: "hEaD" });
+					assert.seq(req.method,"HEAD");
+
+					// bodyless HEAD requests succeed and normalize method case.
+					req = new Request("http://a",{ method: "HEAD" });
+					assert.seq(req.method,"HEAD");
+					assert.seq(await req.text(),"");
+
+					req = new Request("http://a",{ method: "head" });
+					assert.seq(req.method,"HEAD");
+
+					req = new Request(new Request("http://a",{ method: "HEAD" }));
+					assert.seq(req.method,"HEAD");
 
 					// get requests can't have a body.
-					assert.mustThrow(() => {
+					assert(assert.mustThrow(() => {
 						new Request("http://a",{ body: "a"})
-					})
+					}) instanceof TypeError);
+					assert(assert.mustThrow(() => {
+						new Request("http://a",{ method: "GET", body: "a"})
+					}) instanceof TypeError);
+					assert(assert.mustThrow(() => {
+						new Request("http://a",{ method: "get", body: "a"})
+					}) instanceof TypeError);
 					// head requests can't have a body.
-					assert.mustThrow(() => {
+					assert(assert.mustThrow(() => {
 						new Request("http://a",{ method: "HEAD", body: "a"})
-					})
+					}) instanceof TypeError);
+					assert(assert.mustThrow(() => {
+						new Request("http://a",{ method: "head", body: "a"})
+					}) instanceof TypeError);
 
 					// use body twice
 					await assert.mustThrowAsync(async () => {

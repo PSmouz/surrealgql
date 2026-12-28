@@ -17,7 +17,53 @@ use crate::stored::Stored;
 use crate::val::Value;
 use crate::{expr as runtime, impl_kv_value_catalog};
 
-#[revisioned(revision = 4)]
+/// Whose permissions the body of a function runs with.
+///
+/// The stored twin of [`runtime::statements::define::FunctionSecurity`]: this
+/// form is persisted inside function definitions, so it owns the revision
+/// encoding and must not change shape or variant order without a revision bump.
+#[revisioned(revision = 1)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Stored)]
+#[stored(since = "4.1")]
+pub enum FunctionSecurity {
+	/// The body runs with table and field permissions lifted, bounded by the
+	/// function's `AUTH LIMIT`.
+	#[stored(n = 1)]
+	Definer,
+	/// The body runs under the permissions of the caller, bounded by the
+	/// function's `AUTH LIMIT`.
+	#[default]
+	#[stored(n = 2)]
+	Invoker,
+}
+
+impl From<runtime::statements::define::FunctionSecurity> for FunctionSecurity {
+	fn from(v: runtime::statements::define::FunctionSecurity) -> Self {
+		match v {
+			runtime::statements::define::FunctionSecurity::Definer => Self::Definer,
+			runtime::statements::define::FunctionSecurity::Invoker => Self::Invoker,
+		}
+	}
+}
+
+impl From<FunctionSecurity> for runtime::statements::define::FunctionSecurity {
+	fn from(v: FunctionSecurity) -> Self {
+		match v {
+			FunctionSecurity::Definer => Self::Definer,
+			FunctionSecurity::Invoker => Self::Invoker,
+		}
+	}
+}
+
+impl InfoStructure for FunctionSecurity {
+	fn structure(self) -> Value {
+		Value::from(
+			runtime::statements::define::FunctionSecurity::from(self).to_string().to_lowercase(),
+		)
+	}
+}
+
+#[revisioned(revision = 5)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
 pub struct StoredFunctionDefinition {
@@ -61,6 +107,10 @@ pub struct StoredFunctionDefinition {
 	#[revision(start = 3)]
 	#[stored(n = 16)]
 	pub graphql_deprecated: Option<String>,
+	/// Whose permissions the body runs with.
+	#[revision(start = 5, default_fn = "default_security")]
+	#[stored(n = 18, since = "4.1", default = "FunctionSecurity::default")]
+	pub security: FunctionSecurity,
 }
 
 // This was pushed in after the first beta, so we need to add auth_limit to structs in a
@@ -68,6 +118,10 @@ pub struct StoredFunctionDefinition {
 impl StoredFunctionDefinition {
 	fn default_auth_limit(_revision: u16) -> Result<AuthLimit, revision::Error> {
 		Ok(AuthLimit::new_no_limit())
+	}
+
+	fn default_security(_revision: u16) -> Result<FunctionSecurity, revision::Error> {
+		Ok(FunctionSecurity::Invoker)
 	}
 
 	/// Renders each argument's old structured `Kind` to canonical SurrealQL
@@ -107,6 +161,7 @@ impl FunctionDefinition {
 				.unwrap_or(runtime::Expr::Literal(runtime::Literal::None)),
 			graphql_alias: self.graphql_alias.clone(),
 			graphql_deprecated: self.graphql_deprecated.clone(),
+			security: self.security.into(),
 		}
 	}
 }
@@ -126,6 +181,7 @@ impl InfoStructure for FunctionDefinition {
 			"returns", if let Some(v) = self.returns => Value::from(v.to_sql()),
 			"graphql_alias", if let Some(v) = self.graphql_alias => v.into(),
 			"graphql_deprecated", if let Some(v) = self.graphql_deprecated => v.into(),
+			"security", if self.security != FunctionSecurity::Invoker => self.security.structure(),
 		})
 	}
 }
@@ -159,6 +215,7 @@ pub struct FunctionDefinition {
 	pub comment: Option<String>,
 	pub graphql_alias: Option<String>,
 	pub graphql_deprecated: Option<String>,
+	pub security: FunctionSecurity,
 }
 
 impl FunctionDefinition {
@@ -173,6 +230,27 @@ impl FunctionDefinition {
 	/// stored [`Self::block`] on the legacy engine.
 	pub fn logical_body(&self) -> anyhow::Result<&LogicalOp> {
 		self.body.logical()
+	}
+
+	/// Cached [`FunctionFacts`](crate::expr::function_facts::FunctionFacts) for
+	/// [`Self::block`], scanned once for the life of this definition.
+	pub fn function_facts(&self) -> &crate::expr::function_facts::FunctionFacts {
+		self.body.block_facts(&self.block).without_closures()
+	}
+
+	/// Cached [`FunctionFacts`](crate::expr::function_facts::FunctionFacts) for
+	/// [`Self::block`], with dynamic closure positions evaluated against
+	/// `closures`.
+	pub fn function_facts_with(
+		&self,
+		closures: Option<&dyn crate::expr::function_facts::ClosurePositions>,
+	) -> std::borrow::Cow<'_, crate::expr::function_facts::FunctionFacts> {
+		self.body.block_facts(&self.block).with_closures(closures)
+	}
+
+	/// Cached set of tables directly referenced inside [`Self::block`].
+	pub fn referenced_tables(&self) -> &std::collections::BTreeSet<crate::val::TableName> {
+		self.body.block_facts(&self.block).tables()
 	}
 }
 
@@ -197,6 +275,7 @@ impl FromStored for FunctionDefinition {
 				comment: stored.comment.clone(),
 				graphql_alias: stored.graphql_alias.clone(),
 				graphql_deprecated: stored.graphql_deprecated.clone(),
+				security: stored.security,
 			})
 		}
 		build(stored).with_context(|| {
@@ -217,6 +296,7 @@ impl FunctionDefinition {
 			auth_limit: self.auth_limit.clone(),
 			graphql_alias: self.graphql_alias.clone(),
 			graphql_deprecated: self.graphql_deprecated.clone(),
+			security: self.security,
 		}
 	}
 }

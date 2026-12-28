@@ -45,6 +45,10 @@ impl EffectOracle for Oracle<'_> {
 		self.registry.get_method(name).is_some_and(|d| d.dispatches_for_an_object())
 	}
 
+	fn method_runs_closure_arg(&self, name: &str, slot: usize) -> bool {
+		self.registry.get_method(name).is_none_or(|d| d.runs_closure_arg(slot))
+	}
+
 	fn evaluates_against_row(&self, name: &str) -> bool {
 		self.registry.is_projection(name)
 	}
@@ -107,6 +111,10 @@ impl EffectOracle for SummaryOracle<'_> {
 
 	fn method_always_dispatches(&self, name: &str) -> bool {
 		self.inner.method_always_dispatches(name)
+	}
+
+	fn method_runs_closure_arg(&self, name: &str, slot: usize) -> bool {
+		self.inner.method_runs_closure_arg(name, slot)
 	}
 
 	fn evaluates_against_row(&self, name: &str) -> bool {
@@ -296,16 +304,33 @@ pub(crate) fn plan_effects_beneath_write(op: &LogicalOp, oracle: &SummaryOracle<
 	set
 }
 
+/// Visits `op` and every plan nested inside its scalars, closure bodies included.
+fn visit_all_ops(op: &LogicalOp, f: &mut impl FnMut(&LogicalOp)) {
+	fn walk_scalar(expr: &LogicalExpr, f: &mut impl FnMut(&LogicalOp)) {
+		if let LogicalExpr::Subquery(plan) = expr {
+			visit_all_ops(plan, f);
+		}
+		expr.for_each_child(&mut |child| walk_scalar(child, f));
+	}
+	f(op);
+	let walked: Result<(), std::convert::Infallible> = op.visit_scalars(&mut |scalar| {
+		walk_scalar(scalar, f);
+		Ok(())
+	});
+	let Ok(()) = walked;
+	for child in op.children() {
+		visit_all_ops(child, f);
+	}
+}
+
 /// `BLOCKING` where the statement `op`, or a statement nested in it, is a `SLEEP`: the statement
 /// blocks as the builtin of that name does, and no scalar says so.
 fn blocking_effects(op: &LogicalOp) -> EffectSet {
-	use std::ops::ControlFlow;
 	let mut set = EffectSet::PURE;
-	let _: ControlFlow<()> = op.visit_ops_deep(&mut |node| {
+	visit_all_ops(op, &mut |node| {
 		if matches!(node, LogicalOp::Sleep(_)) {
 			set = set.union(EffectSet::BLOCKING);
 		}
-		ControlFlow::Continue(())
 	});
 	set
 }
@@ -329,12 +354,10 @@ fn reached_effects(expr: &LogicalExpr, oracle: &SummaryOracle<'_>) -> EffectSet 
 /// The effects of the `COMPUTED` fields every table permission of the statement `op` derives for
 /// itself.
 fn permission_effects(op: &LogicalOp, oracle: &SummaryOracle<'_>) -> EffectSet {
-	use std::ops::ControlFlow;
 	let mut set = EffectSet::PURE;
-	let _: ControlFlow<()> = op.visit_ops_deep(&mut |node| {
+	visit_all_ops(op, &mut |node| {
 		let derived = permission_computed(node, oracle.registry(), oracle.summaries());
 		set = set.union(derived.unwrap_or(EffectSet::PURE));
-		ControlFlow::Continue(())
 	});
 	set
 }

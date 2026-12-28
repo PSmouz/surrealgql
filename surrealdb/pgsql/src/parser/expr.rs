@@ -234,6 +234,21 @@ impl<'a> Parser<'a> {
 			return Ok(left);
 		}
 
+		// 3b. AT TIME ZONE <zone>
+		if op_tok.kind == TokenKind::Keyword(Keyword::At) {
+			self.bump()?; // consume 'AT'
+			self.expect(&TokenKind::Keyword(Keyword::Time), "'TIME'")?;
+			self.expect(&TokenKind::Keyword(Keyword::Zone), "'ZONE'")?;
+			let zone = self.parse_expr_bp(r_bp)?;
+			let span = left.span().merge(zone.span());
+			left = Expr::AtTimeZone {
+				expr: Box::new(left),
+				zone: Box::new(zone),
+				span,
+			};
+			return Ok(left);
+		}
+
 		// 4. IS [NOT] NULL / TRUE / FALSE / UNKNOWN / DISTINCT FROM
 		if op_tok.kind == TokenKind::Keyword(Keyword::Is) {
 			self.bump()?; // consume 'IS'
@@ -573,6 +588,12 @@ impl<'a> Parser<'a> {
 			self.parse_ident_or_func(name)
 		} else if tok.kind == TokenKind::Keyword(Keyword::Case) {
 			self.parse_case_expr()
+		} else if tok.kind == TokenKind::Keyword(Keyword::Interval)
+			&& let Some(interval_lit) = self.try_parse_interval_literal()?
+		{
+			Ok(interval_lit)
+		} else if let Some(typed_lit) = self.try_parse_typed_literal()? {
+			Ok(typed_lit)
 		} else if matches!(tok.kind, TokenKind::Ident(_) | TokenKind::QuotedIdent(_)) {
 			let qname = self.parse_qualified_name()?;
 			self.parse_ident_or_func(qname)
@@ -788,80 +809,247 @@ impl<'a> Parser<'a> {
 	fn parse_sql_value_function(&mut self, kw: Keyword) -> ParseResult<Expr> {
 		let kw_tok = self.bump()?;
 		let mut span = kw_tok.span;
+		let mut args = Vec::new();
 		if self.peek().kind == TokenKind::LParen {
 			self.bump()?;
+			if matches!(
+				kw,
+				Keyword::CurrentTime
+					| Keyword::CurrentTimestamp
+					| Keyword::Localtime
+					| Keyword::Localtimestamp
+			) && self.peek().kind != TokenKind::RParen
+			{
+				args.push(self.parse_expr()?);
+			}
 			let r_paren = self.expect(&TokenKind::RParen, "')'")?;
 			span = span.merge(r_paren.span);
 		}
 		Ok(Expr::FunctionCall {
 			name: QualifiedName::single(kw.as_str().to_ascii_lowercase(), kw_tok.span),
-			args: Vec::new(),
+			args,
 			distinct: false,
+			order_by: Vec::new(),
 			filter: None,
 			over: None,
 			span,
 		})
 	}
 
+	/// gram.y: AexprConst (`ConstInterval Sconst opt_interval`, `ConstInterval '(' Iconst ')'
+	/// Sconst`).
+	#[inline(never)]
+	fn try_parse_interval_literal(&mut self) -> ParseResult<Option<Expr>> {
+		let next = self.peek2()?.kind.clone();
+		if matches!(next, TokenKind::StringConstant(_) | TokenKind::DollarQuotedString { .. }) {
+			let kw_tok = self.bump()?;
+			let (text, str_span) = self.parse_string_constant()?;
+			let mut type_name = QualifiedName::single("interval".to_owned(), kw_tok.span);
+			let mut modifiers = Vec::new();
+			let mut end_span = str_span;
+			if let Some((fields, precision, fields_span)) = self.parse_opt_interval()? {
+				end_span = end_span.merge(fields_span);
+				if let Some(last) = type_name.parts.last_mut() {
+					last.push(' ');
+					last.push_str(fields);
+				}
+				modifiers.extend(precision);
+			}
+			let span = kw_tok.span.merge(end_span);
+			return Ok(Some(Expr::TypeCast {
+				expr: Box::new(Expr::Literal {
+					lit: Literal::String(text),
+					span: str_span,
+				}),
+				data_type: TypeName {
+					name: type_name,
+					modifiers,
+					array_bounds: Vec::new(),
+					span: kw_tok.span,
+				},
+				span,
+			}));
+		}
+		if next == TokenKind::LParen {
+			let mut spec = self.clone();
+			let kw_tok = spec.bump()?;
+			spec.bump()?; // '('
+			if let TokenKind::Integer(p) = spec.peek().kind {
+				spec.bump()?;
+				if spec.eat(&TokenKind::RParen)?
+					&& matches!(
+						spec.peek().kind,
+						TokenKind::StringConstant(_) | TokenKind::DollarQuotedString { .. }
+					) {
+					let (text, str_span) = spec.parse_string_constant()?;
+					let span = kw_tok.span.merge(str_span);
+					*self = spec;
+					return Ok(Some(Expr::TypeCast {
+						expr: Box::new(Expr::Literal {
+							lit: Literal::String(text),
+							span: str_span,
+						}),
+						data_type: TypeName {
+							name: QualifiedName::single("interval".to_owned(), kw_tok.span),
+							modifiers: vec![p.to_string()],
+							array_bounds: Vec::new(),
+							span: kw_tok.span,
+						},
+						span,
+					}));
+				}
+			}
+		}
+		Ok(None)
+	}
+
+	/// gram.y: AexprConst (`ConstTypename Sconst`, `GenericType Sconst`), e.g. `DATE '2024-01-01'`,
+	/// `TIMESTAMP WITH TIME ZONE '...'`, `NUMERIC(10, 2) '1.23'`, `UUID '...'`, `JSONB '...'`.
+	#[inline(never)]
+	fn try_parse_typed_literal(&mut self) -> ParseResult<Option<Expr>> {
+		let first_word: Option<String> = if let TokenKind::Ident(s) = &self.peek().kind {
+			Some(s.as_ref().to_owned())
+		} else if let TokenKind::Keyword(kw) = &self.peek().kind
+			&& kw.category() != crate::lexer::keyword::KeywordCategory::Reserved
+		{
+			Some(kw.as_str().to_owned())
+		} else {
+			None
+		};
+		let Some(word) = first_word.as_deref() else {
+			return Ok(None);
+		};
+		let next = self.peek2()?.kind.clone();
+		let is_string =
+			matches!(next, TokenKind::StringConstant(_) | TokenKind::DollarQuotedString { .. });
+		let may_have_suffix = if matches!(next, TokenKind::LParen | TokenKind::Dot) {
+			is_known_typed_literal_prefix(word)
+		} else if matches!(next, TokenKind::Keyword(Keyword::With | Keyword::Without)) {
+			word.eq_ignore_ascii_case("timestamp") || word.eq_ignore_ascii_case("time")
+		} else if let TokenKind::Ident(s) = &next {
+			(word.eq_ignore_ascii_case("double") && s.eq_ignore_ascii_case("precision"))
+				|| ((word.eq_ignore_ascii_case("character")
+					|| word.eq_ignore_ascii_case("char")
+					|| word.eq_ignore_ascii_case("bit"))
+					&& s.eq_ignore_ascii_case("varying"))
+		} else if let TokenKind::Keyword(kw) = &next {
+			let s = kw.as_str();
+			(word.eq_ignore_ascii_case("double") && s.eq_ignore_ascii_case("precision"))
+				|| ((word.eq_ignore_ascii_case("character")
+					|| word.eq_ignore_ascii_case("char")
+					|| word.eq_ignore_ascii_case("bit"))
+					&& s.eq_ignore_ascii_case("varying"))
+		} else {
+			false
+		};
+		if !may_have_suffix && (!is_string || !is_known_typed_literal_type(word)) {
+			return Ok(None);
+		}
+		let mut spec = self.clone();
+		let Ok(data_type) = spec.parse_type_name() else {
+			return Ok(None);
+		};
+		if !matches!(
+			spec.peek().kind,
+			TokenKind::StringConstant(_) | TokenKind::DollarQuotedString { .. }
+		) {
+			return Ok(None);
+		}
+		let (text, str_span) = spec.parse_string_constant()?;
+		let span = data_type.span.merge(str_span);
+		*self = spec;
+		Ok(Some(Expr::TypeCast {
+			expr: Box::new(Expr::Literal {
+				lit: Literal::String(text),
+				span: str_span,
+			}),
+			data_type,
+			span,
+		}))
+	}
+
 	/// gram.y: columnref, func_application.
 	pub(crate) fn parse_ident_or_func(&mut self, qname: QualifiedName) -> ParseResult<Expr> {
 		// Check if followed by `(` -> Function Call
 		if self.peek().kind == TokenKind::LParen {
-			self.bump()?; // consume '('
-			let distinct = self.eat(&TokenKind::Keyword(Keyword::Distinct))?;
-			let mut args = Vec::new();
-
-			if let Some(special) = self.parse_special_arguments(&qname)? {
-				args = special;
-			} else if self.peek().kind == TokenKind::Operator("*") {
-				// `*` in COUNT(*)
-				let star_tok = self.bump()?;
-				args.push(Expr::ColumnRef(ColumnRef {
-					fields: vec!["*".to_string()],
-					span: star_tok.span,
-				}));
-			} else {
-				while self.peek().kind != TokenKind::RParen {
-					args.push(self.parse_expr()?);
-					if !self.eat(&TokenKind::Comma)? {
-						break;
-					}
-				}
-			}
-
-			let r_paren = self.expect(&TokenKind::RParen, "')'")?;
-			let mut span = qname.span.merge(r_paren.span);
-			let filter = if self.eat(&TokenKind::Keyword(Keyword::Filter))? {
-				self.expect(&TokenKind::LParen, "'('")?;
-				self.expect(&TokenKind::Keyword(Keyword::Where), "'WHERE'")?;
-				let cond = self.parse_expr()?;
-				let r_filter = self.expect(&TokenKind::RParen, "')'")?;
-				span = span.merge(r_filter.span);
-				Some(Box::new(cond))
-			} else {
-				None
-			};
-			let over = if self.eat(&TokenKind::Keyword(Keyword::Over))? {
-				let spec = self.parse_window_spec()?;
-				span = span.merge(spec.span);
-				Some(spec)
-			} else {
-				None
-			};
-			Ok(Expr::FunctionCall {
-				name: qname,
-				args,
-				distinct,
-				filter,
-				over,
-				span,
-			})
+			self.parse_function_call(qname)
 		} else {
 			Ok(Expr::ColumnRef(ColumnRef {
 				fields: qname.parts,
 				span: qname.span,
 			}))
 		}
+	}
+
+	/// The call of the function `qname`, from its `(`. Kept apart from
+	/// [`Self::parse_ident_or_func`] so that the frame of every nested expression, which that
+	/// function is part of, stays small.
+	#[inline(never)]
+	fn parse_function_call(&mut self, qname: QualifiedName) -> ParseResult<Expr> {
+		self.bump()?; // consume '('
+		let distinct = self.eat(&TokenKind::Keyword(Keyword::Distinct))?;
+		let mut args = Vec::new();
+		// Only a list of arguments takes an `ORDER BY`: the grammar closes the call right after a
+		// `*` or after the arguments of a special form such as `extract`.
+		let mut sortable = false;
+
+		if let Some(special) = self.parse_special_arguments(&qname)? {
+			args = special;
+		} else if self.peek().kind == TokenKind::Operator("*") {
+			// `*` in COUNT(*)
+			let star_tok = self.bump()?;
+			args.push(Expr::ColumnRef(ColumnRef {
+				fields: vec!["*".to_string()],
+				span: star_tok.span,
+			}));
+		} else {
+			sortable = true;
+			while self.peek().kind != TokenKind::RParen
+				&& self.peek().kind != TokenKind::Keyword(Keyword::Order)
+			{
+				args.push(self.parse_expr()?);
+				if !self.eat(&TokenKind::Comma)? {
+					break;
+				}
+			}
+		}
+
+		// gram.y: func_application's `opt_sort_clause`, which follows the arguments.
+		let order_by = if sortable && self.eat(&TokenKind::Keyword(Keyword::Order))? {
+			self.expect(&TokenKind::Keyword(Keyword::By), "'BY'")?;
+			self.parse_order_by_clause()?
+		} else {
+			Vec::new()
+		};
+
+		let r_paren = self.expect(&TokenKind::RParen, "')'")?;
+		let mut span = qname.span.merge(r_paren.span);
+		let filter = if self.eat(&TokenKind::Keyword(Keyword::Filter))? {
+			self.expect(&TokenKind::LParen, "'('")?;
+			self.expect(&TokenKind::Keyword(Keyword::Where), "'WHERE'")?;
+			let cond = self.parse_expr()?;
+			let r_filter = self.expect(&TokenKind::RParen, "')'")?;
+			span = span.merge(r_filter.span);
+			Some(Box::new(cond))
+		} else {
+			None
+		};
+		let over = if self.eat(&TokenKind::Keyword(Keyword::Over))? {
+			let spec = self.parse_window_spec()?;
+			span = span.merge(spec.span);
+			Some(Box::new(spec))
+		} else {
+			None
+		};
+		Ok(Expr::FunctionCall {
+			name: qname,
+			args,
+			distinct,
+			order_by,
+			filter,
+			over,
+			span,
+		})
 	}
 
 	/// gram.y: func_expr_common_subexpr (`extract_list`, `position_list`, `substr_list`,
@@ -1131,7 +1319,7 @@ impl<'a> Parser<'a> {
 	///
 	/// gram.y: any_name: ColId attrs; attrs: '.' attr_name; attr_name: ColLabel. A collation is
 	/// named so (`pg_catalog.default`).
-	fn parse_qualified_name_with_labels(&mut self) -> ParseResult<QualifiedName> {
+	pub(super) fn parse_qualified_name_with_labels(&mut self) -> ParseResult<QualifiedName> {
 		let (first, start_span) = self.parse_ident()?;
 		let mut parts = vec![first];
 		let mut end_span = start_span;
@@ -1710,6 +1898,12 @@ fn token_to_binary_op(tok: &TokenKind<'_>) -> ParseResult<BinaryOperator> {
 		Ok(BinaryOperator::Contains)
 	} else if tok == &TokenKind::Operator("<@") {
 		Ok(BinaryOperator::ContainedBy)
+	} else if tok == &TokenKind::Operator("?") {
+		Ok(BinaryOperator::JsonKeyExists)
+	} else if tok == &TokenKind::Operator("?|") {
+		Ok(BinaryOperator::JsonAnyKeyExists)
+	} else if tok == &TokenKind::Operator("?&") {
+		Ok(BinaryOperator::JsonAllKeysExist)
 	} else if tok == &TokenKind::Operator("~") {
 		Ok(BinaryOperator::RegexMatch)
 	} else if tok == &TokenKind::Operator("~*") {
@@ -1813,4 +2007,66 @@ fn interval_field(kind: &TokenKind<'_>) -> Option<&'static str> {
 	]
 	.into_iter()
 	.find_map(|(field, words)| (field == *keyword).then_some(words))
+}
+
+fn is_known_typed_literal_prefix(word: &str) -> bool {
+	matches!(
+		word.to_ascii_lowercase().as_str(),
+		"pg_catalog"
+			| "timestamp"
+			| "time" | "timestamptz"
+			| "timetz"
+			| "numeric"
+			| "decimal"
+			| "varchar"
+			| "char" | "character"
+			| "bpchar"
+			| "bit" | "varbit"
+			| "float" | "vector"
+	)
+}
+
+fn is_known_typed_literal_type(word: &str) -> bool {
+	matches!(
+		word.to_ascii_lowercase().as_str(),
+		"date"
+			| "time" | "timetz"
+			| "timestamp"
+			| "timestamptz"
+			| "interval"
+			| "uuid" | "json"
+			| "jsonb" | "bool"
+			| "boolean"
+			| "int" | "int2"
+			| "int4" | "int8"
+			| "integer"
+			| "smallint"
+			| "bigint"
+			| "float" | "float4"
+			| "float8"
+			| "real" | "numeric"
+			| "decimal"
+			| "text" | "varchar"
+			| "char" | "character"
+			| "bpchar"
+			| "bytea" | "inet"
+			| "cidr" | "macaddr"
+			| "macaddr8"
+			| "bit" | "varbit"
+			| "money" | "point"
+			| "line" | "lseg"
+			| "box" | "path"
+			| "polygon"
+			| "circle"
+			| "int4range"
+			| "int8range"
+			| "numrange"
+			| "tsrange"
+			| "tstzrange"
+			| "daterange"
+			| "regclass"
+			| "regtype"
+			| "oid" | "name"
+			| "vector"
+	)
 }

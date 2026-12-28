@@ -759,13 +759,14 @@ async fn test_mywire_honest_session_fail_closed() {
 	};
 	assert_eq!(code, 1235);
 
-	let res = query_mysql(&mut stream, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;").await;
+	let res =
+		query_mysql(&mut stream, "SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE;").await;
 	let QueryResult::Error {
 		code,
 		..
 	} = res
 	else {
-		panic!("Expected Error 1235 for SET TRANSACTION, got {res:?}");
+		panic!("Expected Error 1235 for SET GLOBAL TRANSACTION, got {res:?}");
 	};
 	assert_eq!(code, 1235);
 
@@ -961,13 +962,67 @@ async fn test_mywire_database_namespaces_decision_d4() {
 	let cols0 = decode_mysql_text_row(&rows[0]);
 	assert_eq!(cols0[1].as_deref(), Some("click"));
 
-	// 8. Cross-database reference rejection: while connected to "analytics",
-	// referencing "test.accounts" must be strictly rejected
-	let res = query_mysql(&mut stream, "SELECT * FROM test.accounts;").await;
-	assert!(matches!(res, QueryResult::Error { .. }), "Cross-database query should be rejected");
+	// 8. A table of another database of the namespace is read and written where it is, by a
+	// statement that names every table with its database.
+	let res =
+		query_mysql(&mut stream, "SELECT user_id, name FROM test.accounts ORDER BY user_id;").await;
+	let QueryResult::ResultSet {
+		rows,
+		..
+	} = res
+	else {
+		panic!("Expected ResultSet, got {res:?}");
+	};
+	assert_eq!(rows.len(), 2);
+	assert_eq!(decode_mysql_text_row(&rows[1])[1].as_deref(), Some("Bob"));
 
-	let res = query_mysql(&mut stream, "INSERT INTO test.accounts VALUES (3, 'Charlie');").await;
-	assert!(matches!(res, QueryResult::Error { .. }), "Cross-database write should be rejected");
+	let res = query_mysql(
+		&mut stream,
+		"INSERT INTO test.accounts (user_id, name) VALUES (3, 'Charlie');",
+	)
+	.await;
+	assert!(matches!(res, QueryResult::Ok | QueryResult::ResultSet { .. }), "{res:?}");
+	let res = query_mysql(&mut stream, "SELECT name FROM test.accounts WHERE user_id = 3;").await;
+	let QueryResult::ResultSet {
+		rows,
+		..
+	} = res
+	else {
+		panic!("Expected ResultSet, got {res:?}");
+	};
+	assert_eq!(rows.len(), 1);
+	assert_eq!(decode_mysql_text_row(&rows[0])[0].as_deref(), Some("Charlie"));
+	// The database of the connection is the one the connection selected.
+	let res = query_mysql(&mut stream, "SELECT DATABASE();").await;
+	let QueryResult::ResultSet {
+		rows,
+		..
+	} = res
+	else {
+		panic!("Expected ResultSet for SELECT DATABASE(), got {res:?}");
+	};
+	assert_eq!(decode_mysql_text_row(&rows[0])[0].as_deref(), Some("analytics"));
+
+	// Cross-database joins resolve each table in its respective database.
+	let res = query_mysql(&mut stream, "SELECT * FROM test.accounts JOIN events ON 1 = 1;").await;
+	let QueryResult::ResultSet {
+		rows,
+		..
+	} = res
+	else {
+		panic!("Expected ResultSet for cross-db join, got {res:?}");
+	};
+	assert_eq!(rows.len(), 3);
+
+	// A database or table that does not exist is refused.
+	for refused in [
+		"SELECT * FROM nodb.accounts;",
+		"SELECT * FROM test.nosuchtable;",
+		"INSERT INTO nodb.accounts (user_id, name) VALUES (4, 'Dana');",
+	] {
+		let res = query_mysql(&mut stream, refused).await;
+		assert!(matches!(res, QueryResult::Error { .. }), "{refused} should be rejected: {res:?}");
+	}
 
 	shutdown.cancel();
 }
@@ -1641,18 +1696,18 @@ async fn test_mywire_composites_are_json_columns_holding_json() {
 	for column in ["tags", "scores", "profile", "friends", "objs", "joined", "grid"] {
 		assert_eq!(res.type_of(column), MYSQL_TYPE_JSON, "{column} is a JSON column");
 	}
-	assert_eq!(res.cell(0, "tags"), Some("[\"rust\",\"db\"]"));
-	assert_eq!(res.cell(0, "scores"), Some("[1,2,3]"));
+	assert_eq!(res.cell(0, "tags"), Some("[\"rust\", \"db\"]"));
+	assert_eq!(res.cell(0, "scores"), Some("[1, 2, 3]"));
 	assert_eq!(
 		res.cell(0, "profile"),
 		Some(
-			"{\"city\":\"London\",\"geo\":{\"lat\":51.5,\"lon\":-0.12},\"langs\":[\"en\",\"fr\"]}"
+			"{\"geo\": {\"lat\": 51.5, \"lon\": -0.12}, \"city\": \"London\", \"langs\": [\"en\", \"fr\"]}"
 		)
 	);
-	assert_eq!(res.cell(0, "friends"), Some("[\"jaime\",\"silvana\"]"));
-	assert_eq!(res.cell(0, "objs"), Some("[{\"a\":1},{\"b\":2}]"));
-	assert_eq!(res.cell(0, "joined"), Some("[1,null,3]"));
-	assert_eq!(res.cell(0, "grid"), Some("[[1,2],[3,4]]"));
+	assert_eq!(res.cell(0, "friends"), Some("[\"jaime\", \"silvana\"]"));
+	assert_eq!(res.cell(0, "objs"), Some("[{\"a\": 1}, {\"b\": 2}]"));
+	assert_eq!(res.cell(0, "joined"), Some("[1, null, 3]"));
+	assert_eq!(res.cell(0, "grid"), Some("[[1, 2], [3, 4]]"));
 	assert_eq!(res.cell(0, "nothing"), None);
 	shutdown.cancel();
 }
@@ -1686,7 +1741,7 @@ async fn test_mywire_mysql_dialect_select_star_over_a_schemaless_table_returns_i
 		assert!(names.contains(&expected), "missing column {expected} in {names:?}");
 	}
 	assert_eq!(res.cell(0, "name"), Some("Tobie"));
-	assert_eq!(res.cell(0, "tags"), Some("[\"rust\",\"db\"]"));
+	assert_eq!(res.cell(0, "tags"), Some("[\"rust\", \"db\"]"));
 	assert_eq!(res.cell(0, "born"), Some("1980-01-01 00:00:00"));
 	assert_eq!(res.cell(0, "nothing"), None);
 	shutdown.cancel();
@@ -1700,9 +1755,9 @@ async fn test_mywire_mysql_dialect_reads_arrays_objects_and_datetimes() {
 	let res = query_mysql(&mut stream, "SET dialect = 'mysql'").await;
 	assert!(matches!(res, QueryResult::Ok));
 	for (column, text) in [
-		("tags", "[\"rust\",\"db\"]"),
-		("grid", "[[1,2],[3,4]]"),
-		("friends", "[\"jaime\",\"silvana\"]"),
+		("tags", "[\"rust\", \"db\"]"),
+		("grid", "[[1, 2], [3, 4]]"),
+		("friends", "[\"jaime\", \"silvana\"]"),
 		("born", "1980-01-01 00:00:00"),
 		("took", "26:00:00"),
 	] {
@@ -1737,8 +1792,8 @@ async fn test_mywire_sql_dialects_show_every_record_id_as_its_key() {
 		assert_eq!(res.rows.len(), 1, "{dialect}");
 		assert_eq!(res.cell(0, "id"), Some("7"), "{dialect}");
 		assert_eq!(res.cell(0, "dept"), Some("1"), "{dialect}");
-		assert_eq!(res.cell(0, "friends"), Some("[8,9]"), "{dialect}");
-		assert_eq!(res.cell(0, "meta"), Some("{\"boss\":8}"), "{dialect}");
+		assert_eq!(res.cell(0, "friends"), Some("[8, 9]"), "{dialect}");
+		assert_eq!(res.cell(0, "meta"), Some("{\"boss\": 8}"), "{dialect}");
 		assert_eq!(res.cell(0, "handle"), Some("tobie"), "{dialect}");
 	}
 	shutdown.cancel();
@@ -1844,6 +1899,58 @@ async fn test_mywire_a_named_column_and_select_star_show_one_text_for_a_value() 
 	assert_eq!(named.cell(0, "flag"), Some("1"));
 	assert_eq!(named.cell(0, "price"), Some("1.25"));
 	assert_eq!(named.cell(0, "u"), Some("018f6b2e-4c3d-7a11-9a52-0123456789ab"));
-	assert_eq!(named.cell(0, "tags"), Some("[\"rust\",\"db\"]"));
+	assert_eq!(named.cell(0, "tags"), Some("[\"rust\", \"db\"]"));
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_mywire_identifier_injection_never_executes_surrealql() {
+	let (addr, shutdown) = start_test_mysql_server().await;
+	let mut stream = connect_and_handshake(addr).await;
+
+	seed_surrealql(
+		addr,
+		"DEFINE TABLE t SCHEMALESS; DEFINE TABLE pwned SCHEMALESS; CREATE t:1 SET x = 1 RETURN NONE;",
+	)
+	.await;
+
+	// EXPLAIN with malicious backticked projection alias must not execute injected SurrealQL
+	let explain_res =
+		query_mysql(&mut stream, "EXPLAIN SELECT 1 AS `a FROM t; CREATE pwned:1; --`;").await;
+	assert!(
+		matches!(explain_res, QueryResult::ResultSet { .. }),
+		"EXPLAIN SELECT should return a plan result set, got {explain_res:?}"
+	);
+
+	// SAVEPOINT / RELEASE SAVEPOINT with embedded newline & semicolon must stay in savepoint
+	// handling
+	assert!(matches!(query_mysql(&mut stream, "BEGIN;").await, QueryResult::Ok));
+	assert!(matches!(
+		query_mysql(&mut stream, "SAVEPOINT `sp\nCREATE pwned:2;`;").await,
+		QueryResult::Ok
+	));
+	assert!(matches!(
+		query_mysql(&mut stream, "RELEASE SAVEPOINT `sp\nCREATE pwned:2;`;").await,
+		QueryResult::Ok
+	));
+	assert!(matches!(query_mysql(&mut stream, "COMMIT;").await, QueryResult::Ok));
+
+	// SET with malicious user/system variable names or mixed-case keyword must not execute
+	// SurrealQL
+	let _ = query_mysql(&mut stream, "SET @`v = 1; CREATE pwned:3; --` = 1;").await;
+	let _ = query_mysql(&mut stream, "sEt @@`sys\nCREATE pwned:4; --` = 1;").await;
+
+	// Verify no `pwned` record was created
+	let check = query_mysql(&mut stream, "SELECT * FROM pwned;").await;
+	let QueryResult::ResultSet {
+		rows,
+		..
+	} = check
+	else {
+		panic!("expected empty ResultSet from pwned, got {check:?}");
+	};
+	assert!(rows.is_empty(), "expected no rows in pwned, got {rows:?}");
+
+	write_packet(&mut stream, 0, &[COM_QUIT]).await;
 	shutdown.cancel();
 }

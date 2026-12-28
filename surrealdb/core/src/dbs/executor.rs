@@ -24,8 +24,7 @@ use crate::ctx::reason::Reason;
 use crate::ctx::{Context, FrozenContext};
 use crate::dbs::{
 	DefaultBroker, Dispatch, Force, MessageBroker, Options, OrderedBroker, QueryResult,
-	QueryStreamItem, QueryType, RoutedNotification, StatementCounters, TopLevelStatement,
-	items_for_result,
+	QueryStreamItem, QueryType, StatementCounters, TopLevelStatement, items_for_result,
 };
 use crate::err;
 use crate::err::{EngineError, Error};
@@ -94,6 +93,34 @@ const DOC_IDS_RECLAIM_STEP_KEYS: u64 = crate::kvs::RECLAIM_BATCH_SIZE as u64 * 1
 /// that another node's reaper is running.
 const DOC_IDS_RECLAIM_POLL: Duration = Duration::from_millis(100);
 
+tokio::task_local! {
+	static IN_LIVE_KILL_GATE: ();
+}
+
+/// The per-datastore contention gate (`Datastore::live_kill_gate`) for bare `LIVE` and `KILL`
+/// statements.
+///
+/// First attempts take a shared read guard so uncontended registrations and
+/// commits on disjoint tables run concurrently and group their WAL syncs. On
+/// SurrealKV a durable commit validates its write set immediately on entering
+/// the commit pipeline, whereas its writes become visible to new snapshots only
+/// once the grouped fsync finishes, so contenders that retry in lockstep burn
+/// attempts against an in-flight winner and against each other. Re-runs
+/// (`attempt > 1`) take an exclusive write guard instead: Tokio's
+/// write-preferring `RwLock` waits for every in-flight first attempt (and its
+/// fsync) to settle, queues newly arriving first attempts behind pending
+/// re-runs, and lets each re-run commit against the preceding winner's
+/// published snapshot.
+enum LiveKillGateGuard {
+	None,
+	FirstAttempt {
+		_guard: tokio::sync::OwnedRwLockReadGuard<()>,
+	},
+	Retry {
+		_guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+	},
+}
+
 /// What a statement that lost a conflict runs again from
 /// (`Executor::execute_rerunning_on_conflict`).
 enum Rerun {
@@ -101,6 +128,8 @@ enum Rerun {
 	Compile(surrealdb_expr::parser::StatementSource),
 	/// A copy of a dedicated statement, taken before its run.
 	Copy(TopLevelExpr),
+	/// A copy of a plan, taken before its run.
+	CopyPlan(Box<LogicalOp>),
 }
 
 impl Rerun {
@@ -108,47 +137,38 @@ impl Rerun {
 	fn statement(self) -> Option<TopLevelStatement> {
 		match self {
 			Self::Compile(source) => {
-				source.compile().map(|stmt| TopLevelStatement::Surreal(Box::new(stmt)))
+				source.compile().map(|stmt| TopLevelStatement::Surreal(Arc::new(stmt)))
 			}
 			Self::Copy(expr) => Some(TopLevelStatement::Ast(expr)),
+			Self::CopyPlan(plan) => Some(TopLevelStatement::Plan(plan)),
 		}
 	}
 }
 
 /// Classify an [`anyhow::Error`] into one of the bounded `error_class`
-/// constants by downcasting to the well-known concrete error types
-/// produced by the executor / kvs layers.
+/// constants by downcasting to the concrete engine and layer error types
+/// registered in [`crate::err`].
 ///
 /// Mapping rules (first match wins):
 ///
-/// - Downcasts to [`crate::kvs::Error`]: retryable variants →
+/// - [`crate::kvs::Error`] (bare or wrapped in [`crate::err::Error::Kvs`]): retryable variants →
 ///   [`crate::observe::error_class::TXN_CONFLICT`]; everything else from the kvs layer →
 ///   [`crate::observe::error_class::STORAGE`].
-/// - Downcasts to [`surrealdb_types::Error`]: delegates to
+/// - [`surrealdb_types::Error`]: delegates to
 ///   [`crate::observe::error_class::classify_types_error`].
+/// - Registered core / layer error types ([`DatastoreError`], [`EngineError`],
+///   [`crate::syn::ParseError`], [`ExecError`], etc.): classified without consuming the error,
+///   preserving [`crate::observe::error_class::TXN_TIMEOUT`] on
+///   [`DatastoreError::TransactionTimedout`].
 /// - Anything else: [`crate::observe::error_class::INTERNAL`].
 ///
 /// Lives in `dbs` rather than the observe crate because it downcasts to
-/// [`crate::kvs::Error`], a core-only type the leaf crate cannot depend on.
-/// It stays `pub` and is re-exported as `crate::observe::classify_anyhow_error`,
-/// so an out-of-tree observer that fills the `error_class` attribute works from
-/// an `anyhow::Error` alone. The kvs-is-retryable rule lives in this one function.
+/// core-only error types the leaf crate cannot depend on. It stays `pub` and is
+/// re-exported as `crate::observe::classify_anyhow_error`, so an out-of-tree
+/// observer that fills the `error_class` attribute works from an
+/// `anyhow::Error` alone.
 pub fn classify_anyhow_error(err: &anyhow::Error) -> &'static str {
-	use crate::observe::error_class::{INTERNAL, STORAGE, TXN_CONFLICT, classify_types_error};
-	// Both shapes reach here. A bare `kvs::Error` comes straight from the
-	// store; the `err::Error::Kvs`-wrapped one comes from every `Transaction`
-	// write, which goes through `map_err(Error::from)`. Both are matched, so a
-	// write conflict is classified the same whichever shape arrives.
-	if let Some(kvs_err) = crate::kvs::storage_error(err) {
-		if kvs_err.is_retryable() {
-			return TXN_CONFLICT;
-		}
-		return STORAGE;
-	}
-	if let Some(types_err) = err.downcast_ref::<surrealdb_types::Error>() {
-		return classify_types_error(types_err);
-	}
-	INTERNAL
+	err::classify_registered_anyhow_error(err)
 }
 
 /// A batch of rows encoded in `format`.
@@ -641,10 +661,10 @@ impl StreamSink {
 	/// already reached the consumer, in which case it must not run again.
 	fn discard_staged(&mut self, index: usize) -> bool {
 		// What the attempt's reads recorded goes with its rows.
-		if let Some((at, reads)) = &self.reads
-			&& *at == index
+		if self.reads.as_ref().is_some_and(|(at, _)| *at == index)
+			&& let Some((_, reads)) = self.reads.take()
 		{
-			let _ = reads.take();
+			reads.reset();
 		}
 		let released = self.stage == Stage::Released;
 		self.stage = Stage::Off;
@@ -711,19 +731,26 @@ impl StreamSink {
 }
 
 pub(crate) struct PreparedBroker {
-	receiver: async_channel::Receiver<RoutedNotification>,
+	broker: Arc<DefaultBroker>,
 	delivery: Arc<OrderedBroker>,
 	/// What the transaction wrote, for the subscriptions its snapshot did not
 	/// hold, and where to read them once it commits.
 	recheck: Option<crate::dbs::live_recheck::RecheckHandle>,
 }
 
-/// Flush a batch's buffered live-query notifications once the caller-owned
-/// transaction that produced them commits.
+impl Drop for PreparedBroker {
+	fn drop(&mut self) {
+		self.broker.close();
+	}
+}
+
+/// Flush buffered live-query notifications once the transaction that produced
+/// them commits.
 ///
-/// Only the owner commits such a transaction, so the executor has no commit of
-/// its own to flush after. Queued on the transaction, the notifications go out
-/// with the commit and are dropped with a cancel or a failed commit.
+/// Queued on the transaction, the notifications go out with the commit, whoever
+/// awaits it, and are dropped with a cancel or a failed commit: a caller-owned
+/// transaction is committed by its owner, and a statement's or block's own
+/// commit runs to its end even when the executor stops awaiting it.
 pub(crate) struct FlushOnCommit(PreparedBroker);
 
 impl FlushOnCommit {
@@ -888,7 +915,7 @@ pub(crate) struct Carried {
 /// Iterative, so a deeply nested value cannot overflow the stack. The
 /// estimate is a measure for the bound, not an allocator's account.
 fn estimate_bytes(value: &Value) -> usize {
-	use crate::val::RecordIdKey;
+	use crate::val::{Number, RecordIdKey};
 
 	let node = std::mem::size_of::<Value>();
 	let mut total = 0;
@@ -933,10 +960,26 @@ fn estimate_bytes(value: &Value) -> usize {
 			Value::Regex(regex) => total += regex.0.as_str().len(),
 			// What a closure captured is held with it.
 			Value::Closure(_) => total += crate::exec::memory::size::value_bytes(value),
+			Value::Number(Number::BigDecimal(b)) => {
+				total += std::mem::size_of_val(b.as_ref()) + b.heap_bytes();
+			}
 			Value::None
 			| Value::Null
 			| Value::Bool(_)
-			| Value::Number(_)
+			| Value::Number(
+				Number::Int(_)
+				| Number::Float(_)
+				| Number::Decimal(_)
+				| Number::I8(_)
+				| Number::U8(_)
+				| Number::I16(_)
+				| Number::U16(_)
+				| Number::I32(_)
+				| Number::U32(_)
+				| Number::U64(_)
+				| Number::F16(_)
+				| Number::F32(_),
+			)
 			| Value::Duration(_)
 			| Value::Datetime(_)
 			| Value::Date(_)
@@ -1038,6 +1081,10 @@ pub struct Executor {
 	/// it ran. It refuses the request as a whole: no statement runs, and the
 	/// driver answers the request with it.
 	request_rejection: Option<crate::exec::vm::payload::Refusal>,
+	/// The context the statement about to run was compiled in, where it runs in it
+	/// ([`PlannedStatement::context`]): set with the statement's compiled form, taken when it
+	/// runs.
+	compiled_context: Option<crate::exec::ExecutionContext>,
 	/// The bindings the open explicit block has written, for the undo its end
 	/// may owe them.
 	let_undo: LetUndo,
@@ -1057,6 +1104,16 @@ pub struct Executor {
 	/// read them in the order they were bound, so the plan runs them in the order of the serial
 	/// run.
 	binds_rows: bool,
+	/// What the rows the running statement gathers for a `LET` hold against the request's memory,
+	/// until its binding takes the account over ([`Executor::let_accounts`]).
+	binding_account: Option<crate::exec::memory::Reservation>,
+	/// What each top-level `LET` binding holds against the request's memory, by name. A bound
+	/// value cannot be spilled, so it counts toward the query's ceiling while the name is bound to
+	/// it: binding the name again replaces its account, and the accounts are released when the
+	/// executor is dropped. A block that does not commit puts the earlier value back but leaves
+	/// the account of the value it bound, which is the larger charge whenever that value was
+	/// gathered.
+	let_accounts: HashMap<String, crate::exec::memory::Reservation>,
 	/// When the batch this executor drives began, which the slow-log entry for
 	/// a batch its timeout or cancellation cuts short measures from (see
 	/// [`Executor::slow_log_interrupted`]). `None` outside a batch.
@@ -1066,6 +1123,10 @@ pub struct Executor {
 	/// cut short. Every statement after an interruption observes it, and this
 	/// keeps the batch to one entry.
 	interruption_slow_logged: bool,
+	/// Marks this executor active on the request's [`crate::ctx::QueryDeadline`]
+	/// so outer transport wall-clock backstops let cooperative rollback and
+	/// per-statement timeout results finish cleanly before dropping the call.
+	_executor_guard: Option<crate::ctx::query_deadline::ExecutorGuard>,
 }
 
 /// A statement of an explicit block that queued work for after the block's
@@ -1109,10 +1170,12 @@ enum RequestEntry {
 		value: Option<Result<LogicalOp, Error>>,
 		read_only: bool,
 	},
-	/// A statement an engine runs, lowered.
+	/// A statement an engine runs, lowered, with the parsed statement it was lowered from, whose
+	/// memo requests that run the same statement share.
 	Run {
-		op: Option<Result<LogicalOp, Error>>,
+		op: Option<Result<RunOp, Error>>,
 		read_only: bool,
+		memo: Option<Arc<surrealdb_expr::parser::LogicalStatement>>,
 	},
 	/// A plan a front end emitted.
 	Plan {
@@ -1123,6 +1186,24 @@ enum RequestEntry {
 	Stores,
 	/// `KILL` or `SHOW`: nothing a later statement is compiled against.
 	Inert,
+}
+
+/// The plan of a [`RequestEntry::Run`]: lowered for the request, or the plan of the parsed
+/// statement, shared with every request that runs it rather than copied.
+enum RunOp {
+	Lowered(Box<LogicalOp>),
+	Parsed(Arc<surrealdb_expr::parser::LogicalStatement>),
+}
+
+impl std::ops::Deref for RunOp {
+	type Target = LogicalOp;
+
+	fn deref(&self) -> &LogicalOp {
+		match self {
+			Self::Lowered(op) => op.as_ref(),
+			Self::Parsed(stmt) => &stmt.plan,
+		}
+	}
 }
 
 /// How a statement of the request was planned when the request arrived.
@@ -1149,6 +1230,10 @@ struct PlannedStatement {
 	entry: Planned,
 	/// The plan's logical form, kept for the slow log when one is configured.
 	logged: Option<LogicalOp>,
+	/// The context the statement was compiled in, where it can also run in it: a kept operator
+	/// compiled for the only statement of its request, in the transaction it runs in. The run
+	/// gives it its own cancellation and admissions.
+	context: Option<crate::exec::ExecutionContext>,
 }
 
 impl PlannedStatement {
@@ -1216,6 +1301,10 @@ struct RequestPlan {
 	program: Option<crate::exec::vm::request::CompiledRequest>,
 	/// How many statements the driver has taken from the request.
 	taken: Arc<std::sync::atomic::AtomicUsize>,
+	/// Each statement's [`TopLevelStatement::read_only`], by position, as
+	/// classified when the request was recorded. Kept apart from `entries`,
+	/// which compiling the request takes.
+	read_only: Vec<bool>,
 }
 
 /// The result of a statement once the creates it held are checked ([`Transaction::put_held`]):
@@ -1251,6 +1340,10 @@ thread_local! {
 	/// A future a test runs between a bare `LIVE` statement's arrival and the
 	/// opening of its write transaction, taken by the next arrival.
 	pub(crate) static AFTER_LIVE_ARRIVAL: std::cell::RefCell<Option<Pin<Box<dyn Future<Output = ()> + Send>>>> =
+		const { std::cell::RefCell::new(None) };
+	/// A commit action a test queues on the next transaction a statement or a block commits for
+	/// itself, ahead of its notification flush, taken by that commit.
+	pub(crate) static BEFORE_COMMIT_FLUSH: std::cell::RefCell<Option<Box<dyn CommitAction>>> =
 		const { std::cell::RefCell::new(None) };
 }
 
@@ -1290,6 +1383,7 @@ pub(crate) fn context_mut(ctx: &mut Arc<Context>) -> Result<&mut Context, anyhow
 /// once it commits, read through `source` ([`crate::dbs::live_recheck`]).
 pub(crate) fn install_broker(
 	ctx: &mut FrozenContext,
+	txn: &Transaction,
 	delivery: Arc<OrderedBroker>,
 	source: crate::dbs::live_recheck::RecheckSource,
 ) -> Option<PreparedBroker> {
@@ -1297,7 +1391,6 @@ pub(crate) fn install_broker(
 	if ctx.broker().is_some() {
 		return None;
 	}
-	let (send, recv) = async_channel::unbounded();
 	let Some(ctx) = Arc::get_mut(ctx) else {
 		debug_assert!(false, "prepare_broker: ctx Arc was contended at statement boundary");
 		static WARNED: AtomicBool = AtomicBool::new(false);
@@ -1311,15 +1404,71 @@ pub(crate) fn install_broker(
 		}
 		return None;
 	};
+	let broker = DefaultBroker::new(Arc::clone(&delivery));
+	txn.track_save_point_buffer(&broker);
 	let recheck = (ctx.config.datastore.live_query_engine == crate::kvs::LiveQueryEngine::Inline)
-		.then(|| Arc::new(crate::dbs::live_recheck::LiveRecheck::default()));
-	ctx.set_broker(Some(DefaultBroker::new(send, Arc::clone(&delivery) as Arc<dyn MessageBroker>)));
+		.then(|| {
+			let recheck = Arc::new(crate::dbs::live_recheck::LiveRecheck::default());
+			txn.track_save_point_buffer(&recheck);
+			recheck
+		});
+	ctx.set_broker(Some(Arc::clone(&broker) as Arc<dyn MessageBroker>));
 	ctx.set_live_recheck(recheck.clone());
 	Some(PreparedBroker {
-		receiver: recv,
+		broker,
 		delivery,
 		recheck: recheck
 			.map(|recheck| crate::dbs::live_recheck::RecheckHandle::new(recheck, source)),
+	})
+}
+
+/// The session information `session_value`, a `$session` object, holds.
+pub(crate) fn session_info_of(session_value: &Value) -> Arc<crate::exec::context::SessionInfo> {
+	use crate::exec::context::SessionInfo;
+	use crate::expr::paths::{AC, DB, ID, IP, NS, OR, RD, TK};
+
+	// Extract fields from the session Value. `Value::String` holds a `Strand`, so it is
+	// moved into `SessionInfo` as it is, with no `Strand -> String -> Strand` round-trip.
+	let ns = session_value.pick(NS.as_ref()).into_strand();
+
+	let db = session_value.pick(DB.as_ref()).into_strand();
+
+	let id = if let Value::Uuid(u) = session_value.pick(ID.as_ref()) {
+		Some(*u.as_ref())
+	} else {
+		None
+	};
+
+	let ip = session_value.pick(IP.as_ref()).into_strand();
+
+	let origin = session_value.pick(OR.as_ref()).into_strand();
+
+	let ac = session_value.pick(AC.as_ref()).into_strand();
+
+	let rd = {
+		let v = session_value.pick(RD.as_ref());
+		v.is_some().then_some(v)
+	};
+
+	let token = {
+		let v = session_value.pick(TK.as_ref());
+		v.is_some().then_some(v)
+	};
+
+	// Note: exp is not in the session object; it lives in the Session struct.
+	// It is left as None here.
+	let exp = None;
+
+	Arc::new(SessionInfo {
+		ns,
+		db,
+		id,
+		ip,
+		origin,
+		ac,
+		rd,
+		token,
+		exp,
 	})
 }
 
@@ -1328,32 +1477,18 @@ pub(crate) fn install_broker(
 /// answers.
 ///
 /// What the transaction buffered is queued before this returns, so the notifications of commits a
-/// client makes one after another are delivered in the order of those commits. A context that
-/// outlives the commit may still hold a sender — a `KILL` queues its notification for after the
-/// commit — and what it sends later is queued as it arrives, behind everything queued here.
-pub(crate) fn flush_live_query_notifications(prepared: PreparedBroker) {
-	let PreparedBroker {
-		receiver,
-		delivery,
-		recheck,
-	} = prepared;
-	if let Some(recheck) = recheck {
-		crate::dbs::live_recheck::spawn(recheck, Arc::clone(&delivery) as Arc<dyn MessageBroker>);
+/// client makes one after another are delivered in the order of those commits. A close-time action
+/// queued behind [`FlushOnCommit`] — such as a `KILL`'s [`crate::dbs::SendKill`] — still holds a
+/// handle to the broker, and what it sends afterwards is forwarded directly behind everything
+/// flushed here.
+pub(crate) fn flush_live_query_notifications(mut prepared: PreparedBroker) {
+	if let Some(recheck) = prepared.recheck.take() {
+		crate::dbs::live_recheck::spawn(
+			recheck,
+			Arc::clone(&prepared.delivery) as Arc<dyn MessageBroker>,
+		);
 	}
-	// Read before draining: once every sender is gone nothing more can arrive,
-	// so the drain below takes everything there will ever be.
-	let closed = receiver.is_closed();
-	while let Ok(item) = receiver.try_recv() {
-		delivery.enqueue(item);
-	}
-	if closed {
-		return;
-	}
-	common::rt::spawn_detached(async move {
-		while let Ok(item) = receiver.recv().await {
-			delivery.enqueue(item);
-		}
-	});
+	prepared.broker.flush();
 }
 
 /// Install a fresh [`StatementCounters`] and the statement clock on `ctx` for the next top-level
@@ -1457,6 +1592,31 @@ pub(crate) fn spawn_timeout(
 	}
 }
 
+/// Guard holding both an optional explicit scoped deadline timer and an
+/// optional mutable [`crate::ctx::QueryDeadline`] watcher for a running
+/// statement.
+pub(crate) struct ContextTimeoutGuard {
+	_explicit: Option<TimeoutGuard>,
+	_query: Option<crate::ctx::ExpireGuard>,
+}
+
+/// Registers `token` to be cancelled if either `ctx`'s explicit scoped deadline
+/// or its mutable [`crate::ctx::QueryDeadline`] expires before the returned
+/// guard drops.
+pub(crate) fn spawn_context_timeout(
+	ctx: &Context,
+	token: tokio_util::sync::CancellationToken,
+) -> ContextTimeoutGuard {
+	let explicit = ctx
+		.own_deadline()
+		.map(|(at, _)| spawn_timeout(at.saturating_duration_since(Instant::now()), token.clone()));
+	let query = ctx.query_deadline().map(|qd| qd.watch_token(token));
+	ContextTimeoutGuard {
+		_explicit: explicit,
+		_query: query,
+	}
+}
+
 /// Commit the transaction of a statement that ran in a transaction of its own.
 ///
 /// A transaction conflict propagates unwrapped so its structured kind (`TransactionConflict`, wire
@@ -1465,7 +1625,7 @@ pub(crate) fn spawn_timeout(
 /// whose outcome is unknown propagates unwrapped for the same reason: `QueryNotExecuted` asserts
 /// the work did not happen, and here it may have. Callers that read that as "safe to replay" would
 /// double-apply a non-idempotent statement.
-pub(crate) async fn commit_statement(txn: &Transaction) -> Result<()> {
+pub(crate) async fn commit_statement(txn: &Arc<Transaction>) -> Result<()> {
 	if let Err(e) = txn.commit().await {
 		if crate::kvs::is_retryable_transaction_conflict(&e) {
 			return Err(e);
@@ -1578,6 +1738,7 @@ impl Executor {
 	fn prepare_broker(
 		&mut self,
 		kvs: &Datastore,
+		txn: &Transaction,
 		writable: bool,
 		delivery: Option<Arc<OrderedBroker>>,
 	) -> Option<PreparedBroker> {
@@ -1589,20 +1750,55 @@ impl Executor {
 			tf: kvs.transaction_factory().clone(),
 			sequences: kvs.sequences().clone(),
 		};
-		let prepared = install_broker(&mut self.ctx, delivery, source)?;
+		let prepared = install_broker(&mut self.ctx, txn, delivery, source)?;
 		self.broker_owned_by_executor = true;
 		Some(prepared)
 	}
 
-	/// Commit a statement's own transaction ([`commit_statement`]), then flush the
-	/// live-query notifications it buffered. Notifications go out only once the
-	/// write is durable; a failed commit drops them undelivered.
-	async fn commit_and_flush(txn: &Transaction, receiver: Option<PreparedBroker>) -> Result<()> {
+	/// Commit a statement's own transaction ([`commit_statement`]), flushing the
+	/// live-query notifications it buffered once the commit lands
+	/// ([`Self::flush_with_commit`]). A failed commit drops them undelivered.
+	async fn commit_and_flush(
+		txn: &Arc<Transaction>,
+		receiver: Option<PreparedBroker>,
+	) -> Result<()> {
+		let receiver = Self::flush_with_commit(txn, receiver).await;
 		commit_statement(txn).await?;
 		if let Some(prepared) = receiver {
 			flush_live_query_notifications(prepared);
 		}
 		Ok(())
+	}
+
+	/// Queues the flush of `receiver`'s notifications on `txn`, to run as part of
+	/// its commit ([`FlushOnCommit`]), and returns `None`.
+	///
+	/// A commit runs to its end even when the future awaiting it is dropped
+	/// ([`Transaction::commit`]), so a flush awaited after the commit would be
+	/// skipped for a commit that lands; queued on the transaction, it runs with
+	/// the commit that makes the writes durable, and is discarded with a cancel or
+	/// a failed commit. The write contexts the broker already holds reach the
+	/// transaction, which holds them in turn until its close runs or discards the
+	/// action, so it is queued only on a transaction its caller is about to close.
+	///
+	/// A transaction that cannot write closes without running commit actions, and
+	/// buffers no notification: its receiver is returned for the caller to flush
+	/// once the close succeeds.
+	async fn flush_with_commit(
+		txn: &Transaction,
+		receiver: Option<PreparedBroker>,
+	) -> Option<PreparedBroker> {
+		#[cfg(test)]
+		if let Some(action) = BEFORE_COMMIT_FLUSH.with(|hook| hook.borrow_mut().take()) {
+			txn.on_commit(action).await;
+		}
+		match receiver {
+			Some(prepared) if txn.writeable() => {
+				txn.on_commit(Box::new(FlushOnCommit::new(prepared))).await;
+				None
+			}
+			receiver => receiver,
+		}
 	}
 
 	#[inline]
@@ -1628,6 +1824,7 @@ impl Executor {
 
 impl Executor {
 	pub fn new(kvs: &Datastore, ctx: FrozenContext, opt: Options) -> Self {
+		let executor_guard = ctx.query_deadline().map(crate::ctx::QueryDeadline::enter_executor);
 		Executor {
 			results: Vec::new(),
 			opt,
@@ -1651,13 +1848,17 @@ impl Executor {
 			carried: Carried::default(),
 			carry_crossed: false,
 			request_rejection: None,
+			compiled_context: None,
 			let_undo: LetUndo::default(),
 			session_sink: Arc::default(),
 			slow_log_after_commit: None,
 			block_waits: Vec::new(),
 			binds_rows: false,
+			binding_account: None,
+			let_accounts: HashMap::new(),
 			batch_start: None,
 			interruption_slow_logged: false,
+			_executor_guard: executor_guard,
 		}
 	}
 
@@ -1707,6 +1908,31 @@ impl Executor {
 	/// boundary, beside the executor's other stop conditions.
 	fn consumer_gone(&self) -> bool {
 		self.stream.as_ref().is_some_and(StreamSink::is_closed)
+	}
+
+	/// Whether the request was stopped from outside before it could be answered whole: its
+	/// consumer went away, or its cancel handle was tripped (a cancelled stream, a closed
+	/// connection, a query timeout). A cancel tripped while its consumer still reads is one: the
+	/// caller is answered with an error for the whole request, so it cannot tell which of its
+	/// statements ran.
+	fn request_stopped(&self) -> bool {
+		self.consumer_gone()
+			|| matches!(self.ctx.done(false), Ok(Some(Reason::Canceled)))
+			|| self.ctx.cancel_token().is_some_and(|token| token.is_cancelled())
+	}
+
+	/// Why the request's own context says to stop: its cancel handle was tripped, the flag or the
+	/// token, or the query timeout passed. A statement's own `TIMEOUT` runs in a context of its
+	/// own and does not show here. Fails where the context refuses to go on for another reason,
+	/// such as the memory threshold.
+	fn request_interrupted(&self) -> Result<Option<Reason>> {
+		if let Some(reason) = self.ctx.done(true)? {
+			return Ok(Some(reason));
+		}
+		if self.ctx.cancel_token().is_some_and(|token| token.is_cancelled()) {
+			return Ok(Some(Reason::Canceled));
+		}
+		Ok(None)
 	}
 
 	/// The region context `place` is compiled in: how the statement commits,
@@ -1959,6 +2185,20 @@ impl Executor {
 	#[inline]
 	fn install_statement_state(&mut self) -> Arc<StatementCounters> {
 		install_statement_state(&mut self.ctx)
+	}
+
+	/// Installs the writer fence of the request this executor runs on a transaction its caller
+	/// owns, or clears it with `None` ([`crate::dbs::request_writer`]). Installed while no
+	/// statement holds the context, as the statement state is.
+	fn set_request_writer(
+		&mut self,
+		writer: Option<Arc<crate::dbs::request_writer::RequestWriter>>,
+	) {
+		if let Some(ctx) = Arc::get_mut(&mut self.ctx) {
+			ctx.set_request_writer(writer);
+		} else {
+			debug_assert!(false, "set_request_writer: ctx Arc was contended at a request boundary");
+		}
 	}
 
 	fn execute_option_statement(&mut self, stmt: &OptionStatement) -> Result<()> {
@@ -2247,54 +2487,14 @@ impl Executor {
 	/// The session is stored as a Value object in the context with keys like
 	/// "ns", "db", "id", "ip", "or", "ac", "rd", "tk".
 	fn extract_session_info(&self) -> Option<std::sync::Arc<crate::exec::context::SessionInfo>> {
-		use crate::exec::context::SessionInfo;
-		use crate::expr::paths::{AC, DB, ID, IP, NS, OR, RD, TK};
-
-		let session_value = self.ctx.value("session")?;
-
-		// Extract fields from the session Value. `Value::String` holds a `Strand`, so it is
-		// moved into `SessionInfo` as it is, with no `Strand -> String -> Strand` round-trip.
-		let ns = session_value.pick(NS.as_ref()).into_strand();
-
-		let db = session_value.pick(DB.as_ref()).into_strand();
-
-		let id = if let Value::Uuid(u) = session_value.pick(ID.as_ref()) {
-			Some(*u.as_ref())
-		} else {
-			None
-		};
-
-		let ip = session_value.pick(IP.as_ref()).into_strand();
-
-		let origin = session_value.pick(OR.as_ref()).into_strand();
-
-		let ac = session_value.pick(AC.as_ref()).into_strand();
-
-		let rd = {
-			let v = session_value.pick(RD.as_ref());
-			v.is_some().then_some(v)
-		};
-
-		let token = {
-			let v = session_value.pick(TK.as_ref());
-			v.is_some().then_some(v)
-		};
-
-		// Note: exp is not in the session object; it lives in the Session struct.
-		// It is left as None here.
-		let exp = None;
-
-		Some(std::sync::Arc::new(SessionInfo {
-			ns,
-			db,
-			id,
-			ip,
-			origin,
-			ac,
-			rd,
-			token,
-			exp,
-		}))
+		let session_value = self.ctx.shared_value("session")?;
+		// The session attached to the query has its information read once with its values
+		// (`Session::attached`), and a request that holds that same value is answered with it.
+		Some(
+			self.ctx
+				.session_info_of(session_value)
+				.unwrap_or_else(|| session_info_of(session_value)),
+		)
 	}
 
 	/// Execute an OperatorPlan and collect results into a Value.
@@ -2359,38 +2559,17 @@ impl Executor {
 		Ok(())
 	}
 
-	async fn execute_planned(
+	/// The operator of a statement planned when it runs: one served for the catalog its
+	/// transaction reads, or one reached from a front end or an expression.
+	async fn plan_when_run(
 		&mut self,
 		plan: StatementPlan,
-		txn: Arc<Transaction>,
-		stream_rows: bool,
-	) -> FlowResult<Value> {
-		use tokio_util::sync::CancellationToken;
-
+		txn: &Arc<Transaction>,
+		cancellation: &tokio_util::sync::CancellationToken,
+	) -> FlowResult<Arc<dyn crate::exec::ExecOperator>> {
 		use crate::exec::context::ContextLevel;
 
-		// Derive the engine cancellation token from the
-		// context's awaitable cancel handle when one is installed (the WS
-		// RPC layer installs it; embedded callers do not). `child_token()`
-		// gives parent-cancels-child semantics, so the same connection
-		// disconnect that trips the `Context::done`
-		// flag also fires the engine operators' `select!` against
-		// their token (e.g. a `SLEEP`, long-running scans) — without
-		// linking the two we would silently lose WS cancellation on the
-		// engine path.
-		let cancellation = match self.ctx.cancel_token() {
-			Some(parent) => parent.child_token(),
-			None => CancellationToken::new(),
-		};
-
-		// If a query timeout is configured, cancel the token when it expires.
-		// This lets operators that check the cancellation token (e.g.
-		// a `SLEEP`, long-running scans) stop promptly instead of running to
-		// completion. The guard stops the task when execution finishes.
-		let _timeout_guard =
-			self.ctx.timeout().map(|timeout| spawn_timeout(timeout, cancellation.clone()));
-
-		let plan = match plan {
+		Ok(match plan {
 			StatementPlan::Ready(plan) => plan,
 			// A statement served for the catalog it meets is planned here, in a
 			// context of the session's namespace and database as far as they
@@ -2400,7 +2579,7 @@ impl Executor {
 				front_end,
 			} => {
 				let probe =
-					self.statement_context(&txn, &cancellation, true, ContextLevel::Root).await?;
+					self.statement_context(txn, cancellation, true, ContextLevel::Root).await?;
 				let principal = Some(Arc::clone(&self.opt.auth));
 				let served = match front_end {
 					true => {
@@ -2423,7 +2602,7 @@ impl Executor {
 					Ok(plan) => plan,
 					Err(e) => {
 						let e = match e.downcast::<Error>() {
-							Ok(error) => self.planning_failed(&txn, error).await,
+							Ok(error) => self.planning_failed(txn, error).await,
 							Err(e) => e,
 						};
 						return Err(ControlFlow::Err(e));
@@ -2441,34 +2620,83 @@ impl Executor {
 								op,
 								&self.ctx,
 								&self.function_registry,
-								Arc::clone(&txn),
+								Arc::clone(txn),
 								Some(Arc::clone(&self.opt.auth)),
 								0,
 							)
 							.await
 						}
 						false if self.binds_rows => {
-							self.plan_binding_expression(op, Arc::clone(&txn)).await
+							self.plan_binding_expression(op, Arc::clone(txn)).await
 						}
-						false => self.plan_bare_expression(op, Arc::clone(&txn)).await,
+						false => self.plan_bare_expression(op, Arc::clone(txn)).await,
 					}
 				}
 				.await;
 				match planned {
 					Ok(plan) => plan,
-					Err(e) => return Err(ControlFlow::Err(self.planning_failed(&txn, e).await)),
+					Err(e) => return Err(ControlFlow::Err(self.planning_failed(txn, e).await)),
 				}
 			}
+		})
+	}
+
+	async fn execute_planned(
+		&mut self,
+		plan: StatementPlan,
+		txn: Arc<Transaction>,
+		stream_rows: bool,
+	) -> FlowResult<Value> {
+		use tokio_util::sync::CancellationToken;
+
+		// Derive the engine cancellation token from the
+		// context's awaitable cancel handle when one is installed (the WS
+		// RPC layer installs it; embedded callers do not). `child_token()`
+		// gives parent-cancels-child semantics, so the same connection
+		// disconnect that trips the `Context::done`
+		// flag also fires the engine operators' `select!` against
+		// their token (e.g. a `SLEEP`, long-running scans) — without
+		// linking the two we would silently lose WS cancellation on the
+		// engine path.
+		let cancellation = match self.ctx.cancel_token() {
+			Some(parent) => parent.child_token(),
+			None => CancellationToken::new(),
 		};
-		let exec_ctx = self
-			.statement_context(
-				&txn,
-				&cancellation,
-				plan.access_mode() != crate::exec::AccessMode::ReadOnly,
-				plan.required_context(),
-			)
-			.await?
-			.with_session_sink(Arc::clone(&self.session_sink));
+
+		// If a query timeout is configured (or set dynamically during execution via
+		// `ALTER SYSTEM QUERY_TIMEOUT`), cancel the token when it expires.
+		// This lets operators that check the cancellation token (e.g.
+		// a `SLEEP`, long-running scans) stop promptly instead of running to
+		// completion. The guard stops the task when execution finishes.
+		let _timeout_guard = spawn_context_timeout(&self.ctx, cancellation.clone());
+
+		let plan = match plan {
+			StatementPlan::Ready(plan) => plan,
+			// Planning here is the path of a statement not planned ahead: its future is held
+			// apart, so that a statement planned ahead does not carry its size.
+			plan @ (StatementPlan::Served {
+				..
+			}
+			| StatementPlan::Reached {
+				..
+			}) => Box::pin(self.plan_when_run(plan, &txn, &cancellation)).await?,
+		};
+		let writes = plan.access_mode() != crate::exec::AccessMode::ReadOnly;
+		// The context the statement was compiled in serves its run where it holds the level the
+		// plan requires; a plan that requires more raises what building one for it raises.
+		let exec_ctx = match self
+			.compiled_context
+			.take()
+			.filter(|compiled| compiled.level() >= plan.required_context())
+		{
+			Some(compiled) => {
+				compiled.with_cancellation(cancellation.clone()).with_statement_admissions(writes)
+			}
+			None => {
+				self.statement_context(&txn, &cancellation, writes, plan.required_context()).await?
+			}
+		}
+		.with_session_sink(Arc::clone(&self.session_sink));
 		let index = self.current_index();
 		let exec_ctx = match self.stream.as_mut().and_then(|sink| sink.reads_for(index)) {
 			Some(reads) => exec_ctx.with_query_trace(reads),
@@ -2478,7 +2706,8 @@ impl Executor {
 		// A statement whose rows stream to a consumer that takes them encoded
 		// is run to hand them on encoded, which its operators may do without
 		// building a value for a row.
-		let encoded_format = (stream_rows && matches!(plan.output_shape(), OutputShape::Rows))
+		let plan_shape = plan.output_shape();
+		let encoded_format = (stream_rows && matches!(plan_shape, OutputShape::Rows))
 			.then(|| self.stream.as_ref().and_then(|sink| sink.row_format))
 			.flatten();
 
@@ -2491,6 +2720,12 @@ impl Executor {
 		let mut stream = match executed {
 			Ok(s) => s,
 			Err(crate::expr::ControlFlow::Return(v)) => {
+				self.result_shape =
+					if exec_ctx.root().returned_rows.load(std::sync::atomic::Ordering::Relaxed) {
+						OutputShape::Rows
+					} else {
+						OutputShape::Scalar
+					};
 				// RETURN - propagate as control flow signal
 				return Err(ControlFlow::Return(v));
 			}
@@ -2508,13 +2743,13 @@ impl Executor {
 		// Record the shape so the collected result is converted to public with
 		// the same per-row anchor the streaming branch below uses, rather than
 		// charging the result-array envelope a nesting level.
-		self.result_shape = plan.output_shape();
+		self.result_shape = plan_shape;
 
 		// A row-shaped statement whose rows nothing is waiting to collect can
 		// send each batch onward as it arrives, rather than building the whole
 		// array first. A scalar one cannot: its value IS the single row, so
 		// there is nothing to stream and one item carries it.
-		let streaming = stream_rows && matches!(plan.output_shape(), OutputShape::Rows);
+		let streaming = stream_rows && matches!(plan_shape, OutputShape::Rows);
 
 		// Collect all results
 		let mut results = Vec::new();
@@ -2600,13 +2835,36 @@ impl Executor {
 							return Err(ControlFlow::Err(EngineError::QueryCancelled.into()));
 						}
 					} else {
-						results.extend(batch.into_values());
+						let values = batch.into_values();
+						// A `LET`'s rows become one value bound for the rest of the request,
+						// which cannot be spilled: they are charged to the request's memory as
+						// they are gathered, so the statement fails with the memory threshold
+						// error once they would pass the query's ceiling.
+						if self.binds_rows
+							&& let Some(memory) = exec_ctx.ctx().memory()
+						{
+							let account = self
+								.binding_account
+								.get_or_insert_with(|| memory.pinned_reservation());
+							let bytes = crate::exec::memory::size::values_bytes(&values);
+							if account.charge(bytes) == crate::exec::memory::Verdict::Spill {
+								account.insist(&exec_ctx).await?;
+							}
+						}
+						results.extend(values);
 					}
 				}
 				Err(crate::expr::ControlFlow::Err(e)) => {
 					return Err(ControlFlow::Err(e));
 				}
 				Err(crate::expr::ControlFlow::Return(v)) => {
+					self.result_shape =
+						if exec_ctx.root().returned_rows.load(std::sync::atomic::Ordering::Relaxed)
+						{
+							OutputShape::Rows
+						} else {
+							OutputShape::Scalar
+						};
 					// RETURN - propagate as control flow signal
 					return Err(ControlFlow::Return(v));
 				}
@@ -2630,7 +2888,12 @@ impl Executor {
 			return Ok(Value::None);
 		}
 
-		shape_statement_value(plan.output_shape(), results).map_err(ControlFlow::Err)
+		if matches!(plan_shape, OutputShape::Scalar)
+			&& exec_ctx.root().returned_rows.load(std::sync::atomic::Ordering::Relaxed)
+		{
+			self.result_shape = OutputShape::Rows;
+		}
+		shape_statement_value(plan_shape, results).map_err(ControlFlow::Err)
 	}
 
 	/// The context a statement runs in; see [`crate::exec::context::statement_context`]. The
@@ -2766,6 +3029,10 @@ impl Executor {
 			match statement {
 				TopLevelStatement::Plan(op) => crate::expr::logical::trace::mark(op),
 				TopLevelStatement::Surreal(stmt) => {
+					// A marked plan is this request's own: what other requests derived from the
+					// shared plan does not hold for it.
+					let stmt = Arc::make_mut(stmt);
+					stmt.memo = Default::default();
 					crate::expr::logical::trace::mark(&mut stmt.plan)
 				}
 				TopLevelStatement::Ast(_) => {}
@@ -2828,6 +3095,18 @@ impl Executor {
 		start: &Instant,
 		stmt: TopLevelStatement,
 	) -> FlowResult<Value> {
+		// Boxed here, beneath the span, so the run is moved into place once: the
+		// span's future holds the box, and a caller holds this future inline.
+		Box::pin(self.run_in_transaction(txn, start, stmt)).await
+	}
+
+	/// The body of [`Self::execute_plan_in_transaction`].
+	async fn run_in_transaction(
+		&mut self,
+		txn: Arc<Transaction>,
+		start: &Instant,
+		stmt: TopLevelStatement,
+	) -> FlowResult<Value> {
 		// A statement's result shape defaults to scalar; a statement that reaches
 		// a plan (`execute_operator_plan`) overrides it. The shape selects how the
 		// result is converted to a public value, so it is reset for each statement
@@ -2837,9 +3116,11 @@ impl Executor {
 			TopLevelStatement::Ast(stmt) => {
 				self.run_surface_statement(stmt, Arc::clone(&txn), start).await
 			}
-			TopLevelStatement::Plan(op) => self.run_logical_plan(op, Arc::clone(&txn), start).await,
+			TopLevelStatement::Plan(op) => {
+				Box::pin(self.run_logical_plan(op, Arc::clone(&txn), start)).await
+			}
 			TopLevelStatement::Surreal(stmt) => {
-				self.run_flat_statement(*stmt, Arc::clone(&txn), start).await
+				self.run_flat_statement(stmt, Arc::clone(&txn), start).await
 			}
 		};
 		// Every create the statement held is checked before its result stands.
@@ -2861,10 +3142,12 @@ impl Executor {
 		if !matches!(stmt, TopLevelExpr::Expr(_)) {
 			stmt.prepare_credentials();
 		}
+		// Every statement but a bare expression runs in a future held apart, so that this one
+		// is the size of the run of an expression.
 		match stmt {
-			TopLevelExpr::Use(stmt) => self.run_use(stmt, txn).await,
+			TopLevelExpr::Use(stmt) => Box::pin(self.run_use(stmt, txn)).await,
 			TopLevelExpr::Option(_) => Self::option_reached_an_engine(),
-			TopLevelExpr::Expr(Expr::Let(stmt)) => self.run_let(*stmt, txn, start).await,
+			TopLevelExpr::Expr(Expr::Let(stmt)) => Box::pin(self.run_let(*stmt, txn, start)).await,
 			TopLevelExpr::Begin(_) | TopLevelExpr::Commit | TopLevelExpr::Cancel => {
 				match self.misplaced_control.take() {
 					Some(misplaced) => Self::transaction_control_error(misplaced.message()),
@@ -2874,10 +3157,10 @@ impl Executor {
 					)))),
 				}
 			}
-			TopLevelExpr::Kill(stmt) => self.run_kill(stmt, txn).await,
-			TopLevelExpr::Live(stmt) => self.run_live(*stmt, txn).await,
-			TopLevelExpr::Show(stmt) => self.run_show(stmt, txn).await,
-			TopLevelExpr::Access(stmt) => self.run_access(*stmt, txn).await,
+			TopLevelExpr::Kill(stmt) => Box::pin(self.run_kill(stmt, txn)).await,
+			TopLevelExpr::Live(stmt) => Box::pin(self.run_live(*stmt, txn)).await,
+			TopLevelExpr::Show(stmt) => Box::pin(self.run_show(stmt, txn)).await,
+			TopLevelExpr::Access(stmt) => Box::pin(self.run_access(*stmt, txn)).await,
 			TopLevelExpr::Expr(expr) => self.run_bare_expression(expr, txn, start).await,
 		}
 	}
@@ -2973,17 +3256,17 @@ impl Executor {
 	/// observer identity. A top-level binding lives in the request context.
 	async fn run_flat_statement(
 		&mut self,
-		stmt: surrealdb_expr::parser::LogicalStatement,
+		stmt: Arc<surrealdb_expr::parser::LogicalStatement>,
 		txn: Arc<Transaction>,
 		start: &Instant,
 	) -> FlowResult<Value> {
-		if let LogicalOp::Let(binding) = stmt.plan {
+		if let LogicalOp::Let(binding) = &stmt.plan {
 			// Boxed, as every statement's run is: the binding's run is a large future.
 			return Box::pin(self.run_binding(
-				binding.name,
-				binding.kind,
+				binding.name.clone(),
+				binding.kind.clone(),
 				&stmt.text,
-				|| Ok(*binding.value),
+				|| Ok(crate::exec::logical::binding_value((*binding.value).clone())),
 				txn,
 				start,
 			))
@@ -2993,7 +3276,9 @@ impl Executor {
 			Some(compiled) => (compiled.plan, compiled.logged),
 			None => {
 				let logged = self.ctx.slow_log().is_some().then(|| stmt.plan.clone());
-				let planned = self.plan_bare_expression(stmt.plan, Arc::clone(&txn)).await;
+				// Planned here, the statement takes a plan of its own: the parsed statement's is
+				// shared with every request that runs it.
+				let planned = self.plan_bare_expression(stmt.plan.clone(), Arc::clone(&txn)).await;
 				(planned.map(StatementPlan::Ready), logged)
 			}
 		};
@@ -3126,7 +3411,8 @@ impl Executor {
 					unreachable!("binding statement carries LET syntax");
 				};
 				lower(stm.what.clone())
-					.map(|mut op| {
+					.map(|op| {
+						let mut op = crate::exec::logical::binding_value(op);
 						if marks {
 							crate::expr::logical::trace::mark(&mut op);
 						}
@@ -3187,9 +3473,12 @@ impl Executor {
 		};
 		// The RHS binds to a param rather than being returned, so its
 		// values are not the statement's rows and must not stream.
+		let outer_binds_rows = self.binds_rows;
+		let outer_account = self.binding_account.take();
 		self.binds_rows = true;
 		let res = self.execute_operator_plan(plan, Arc::clone(&txn), false).await;
-		self.binds_rows = false;
+		self.binds_rows = outer_binds_rows;
+		let account = std::mem::replace(&mut self.binding_account, outer_account);
 
 		let res = res?;
 		let result = match &kind {
@@ -3238,6 +3527,14 @@ impl Executor {
 		let result = Arc::new(result);
 		self.trace_variable(&name, &result);
 		self.bind_session_let(&name, result)?;
+		match account {
+			Some(account) => {
+				self.let_accounts.insert(name, account);
+			}
+			None => {
+				self.let_accounts.remove(&name);
+			}
+		}
 
 		// The runtime formatter redacts credentials, including nested user
 		// definitions. The plan names every parameter the statement references.
@@ -3245,6 +3542,7 @@ impl Executor {
 			self.check_slow_log(start, statement, &PlanParams(&op));
 		}
 		// Finalise transaction, returning nothing unless it couldn't commit
+		self.result_shape = OutputShape::Scalar;
 		Ok(Value::None)
 	}
 
@@ -3350,6 +3648,7 @@ impl Executor {
 		s: crate::expr::statements::ShowStatement,
 		txn: Arc<Transaction>,
 	) -> FlowResult<Value> {
+		self.result_shape = OutputShape::Rows;
 		context_mut(&mut self.ctx)?.set_transaction(txn);
 		crate::cf::reader::show_changes(&s, &self.ctx, &self.opt).await.map_err(ControlFlow::Err)
 	}
@@ -3367,15 +3666,16 @@ impl Executor {
 	}
 
 	/// Convert a bare `LIVE` statement as it arrives and compile its unit in a
-	/// read transaction of its own, before the write transaction that
-	/// registers it opens. The read transaction is cancelled before this
-	/// returns, so nothing of it is held while the registration runs.
+	/// child context holding a read transaction of its own, before the write
+	/// transaction that registers it opens. The child context is dropped and
+	/// the read transaction is cancelled before this returns, leaving
+	/// `self.ctx` untouched and nothing of the read transaction held while the
+	/// registration runs.
 	///
 	/// Arrival is best effort and never fails the statement: where the node
-	/// holds no unit cache, realtime is off, no read transaction opens or the
-	/// context cannot hold one, the statement arrives without a unit and
-	/// registration compiles nothing. A node without a unit cache opens no
-	/// transaction here.
+	/// holds no unit cache, realtime is off, or no read transaction opens, the
+	/// statement arrives without a unit and registration compiles nothing. A
+	/// node without a unit cache opens no transaction here.
 	async fn arrive_live(
 		&mut self,
 		kvs: &Datastore,
@@ -3393,23 +3693,25 @@ impl Executor {
 		self.arrived_live = Some((converted, arrived));
 	}
 
-	/// Compile `converted`'s unit in a read transaction of its own. `None`
-	/// where no read transaction opens or the context cannot hold it, and
-	/// wherever [`crate::exec::live::live_statement_arrive`] yields none.
+	/// Compile `converted`'s unit in a child of `self.ctx` holding a read
+	/// transaction of its own, leaving `self.ctx` untouched. `None` where no
+	/// read transaction opens, and wherever
+	/// [`crate::exec::live::live_statement_arrive`] yields none.
 	async fn compile_arrived_live(
-		&mut self,
+		&self,
 		kvs: &Datastore,
 		converted: &crate::expr::statements::LiveStatement,
 	) -> Option<crate::exec::vm::live::Arrived> {
 		let txn = kvs.transaction(TransactionType::Read).await.ok()?;
-		let txn = Arc::new(txn.with_tenant_identity(self.ctx.tenant_identity().cloned()));
-		let Ok(ctx) = context_mut(&mut self.ctx) else {
-			let _ = txn.cancel().await;
-			return None;
-		};
-		ctx.set_transaction(Arc::clone(&txn));
+		let txn = txn.with_tenant_identity(self.ctx.tenant_identity().cloned());
+		let mut child = Context::new_child(&self.ctx);
+		child.set_transaction(Arc::clone(&txn));
+		let child_ctx = child.freeze();
 		let arrived =
-			crate::exec::live::live_statement_arrive(converted, &self.ctx, &self.opt).await;
+			crate::exec::live::live_statement_arrive(converted, &child_ctx, &self.opt).await;
+		drop(child_ctx);
+		// The read transaction holds no writes, so a failed cancel leaves nothing to
+		// roll back and the arrival result stands regardless.
 		let _ = txn.cancel().await;
 		arrived
 	}
@@ -3507,8 +3809,6 @@ impl Executor {
 	/// - committed and then left work to await (a blocking index build): the conflict is that
 	///   work's, and the commit stands;
 	/// - is a read: it has no commit to lose;
-	/// - was supplied as a plan rather than as SurrealQL text, which keeps no source to run again
-	///   from;
 	/// - streamed rows past the staging bound (`stream_stage_bytes`): they have reached the
 	///   consumer, which a second attempt's rows would be sent to as well.
 	///
@@ -3529,12 +3829,13 @@ impl Executor {
 		loop {
 			// What a further attempt runs from, taken before this one consumes the
 			// statement: the source text of a compiled statement, which is
-			// shared and cheap to keep, or a copy of a dedicated one.
+			// shared and cheap to keep, or a copy of a dedicated statement or
+			// of a plan.
 			let source = match (&stmt, transaction_type) {
 				(_, TransactionType::Read) => None,
 				(TopLevelStatement::Surreal(stmt), _) => Some(Rerun::Compile(stmt.source())),
 				(TopLevelStatement::Ast(expr), _) => Some(Rerun::Copy(expr.clone())),
-				(TopLevelStatement::Plan(_), _) => None,
+				(TopLevelStatement::Plan(plan), _) => Some(Rerun::CopyPlan(plan.clone())),
 			};
 			let staging = source.is_some();
 			if staging && let Some(sink) = self.stream.as_mut() {
@@ -3571,8 +3872,9 @@ impl Executor {
 			// A statement refused because its table's shared doc-ID space is
 			// part-way through a reclaim finishes the reclaim first, so the run
 			// below, or a client's retry where there is none, can claim the space.
+			// Boxed: held inline, this rare wait would set the size of every attempt.
 			if let Some(pending) = DocIdsReclaimPending::of(&e).cloned()
-				&& !self.finish_doc_ids_reclaim(kvs, &pending, &mut budget).await?
+				&& !Box::pin(self.finish_doc_ids_reclaim(kvs, &pending, &mut budget)).await?
 			{
 				return Err(e);
 			}
@@ -3607,7 +3909,12 @@ impl Executor {
 	/// spent it. As for every statement, the timeout bounds execution only:
 	/// opening a transaction, compiling a `LIVE` arrival and the commit spend
 	/// none of it, and the commit must not, since a commit abandoned part-way
-	/// has an unknown outcome. A re-run `LIVE` registers
+	/// has an unknown outcome. First attempts share a read guard on the
+	/// datastore's contention gate so uncontended statements and statements on
+	/// disjoint tables run concurrently; re-runs take an exclusive write guard
+	/// so they wait for in-flight commits (and their fsyncs) to publish before
+	/// opening a fresh snapshot and take turns without starving behind newly
+	/// arriving statements. A re-run `LIVE` registers
 	/// under the subscription id of its first attempt. When the attempts or the
 	/// timeout run out, the last conflict is returned unchanged. Inside a
 	/// transaction block or a caller-owned transaction a statement never reaches
@@ -3631,6 +3938,7 @@ impl Executor {
 			} else {
 				None
 			};
+		let gate = &kvs.live_kill_gate;
 		let mut budget = kvs.transaction_timeout();
 		let mut attempt = 1;
 		loop {
@@ -3641,19 +3949,24 @@ impl Executor {
 				self.arrive_live(kvs, live.clone()).await;
 			}
 			let stmt = TopLevelStatement::Ast(expr.clone());
+			let guard = self.acquire_live_kill_gate(gate, attempt > 1).await?;
 			// A `LIVE` or `KILL` reaches nothing outside its transaction, so
 			// every attempt that loses a conflict may be followed by another.
-			let e = match self
-				.execute_in_own_transaction(
-					kvs,
-					start,
-					stmt,
-					transaction_type,
-					&mut budget,
-					&mut false,
+			let res = IN_LIVE_KILL_GATE
+				.scope(
+					(),
+					self.execute_in_own_transaction(
+						kvs,
+						start,
+						stmt,
+						transaction_type,
+						&mut budget,
+						&mut false,
+					),
 				)
-				.await
-			{
+				.await;
+			drop(guard);
+			let e = match res {
 				Ok(value) => return Ok(value),
 				Err(e) => e,
 			};
@@ -3669,6 +3982,63 @@ impl Executor {
 				return Err(e);
 			}
 			attempt += 1;
+		}
+	}
+
+	/// Acquire the datastore's bare `LIVE`/`KILL` contention gate: shared on the
+	/// first attempt so non-conflicting statements run in parallel, exclusive on
+	/// re-runs so contenders wait for in-flight fsynced commits to become visible
+	/// and take turns in FIFO order, checking query cancellation and deadline
+	/// while waiting.
+	async fn acquire_live_kill_gate(
+		&self,
+		gate: &Arc<tokio::sync::RwLock<()>>,
+		exclusive: bool,
+	) -> Result<LiveKillGateGuard> {
+		if IN_LIVE_KILL_GATE.try_with(|()| ()).is_ok() {
+			return Ok(LiveKillGateGuard::None);
+		}
+		self.bail_if_done()?;
+		if exclusive {
+			if let Ok(guard) = Arc::clone(gate).try_write_owned() {
+				return Ok(LiveKillGateGuard::Retry {
+					_guard: guard,
+				});
+			}
+			let mut fut = pin!(Arc::clone(gate).write_owned());
+			loop {
+				tokio::select! {
+					guard = &mut fut => {
+						self.bail_if_done()?;
+						return Ok(LiveKillGateGuard::Retry {
+							_guard: guard,
+						});
+					}
+					_ = common::time::sleep(DOC_IDS_RECLAIM_POLL) => {
+						self.bail_if_done()?;
+					}
+				}
+			}
+		} else {
+			if let Ok(guard) = Arc::clone(gate).try_read_owned() {
+				return Ok(LiveKillGateGuard::FirstAttempt {
+					_guard: guard,
+				});
+			}
+			let mut fut = pin!(Arc::clone(gate).read_owned());
+			loop {
+				tokio::select! {
+					guard = &mut fut => {
+						self.bail_if_done()?;
+						return Ok(LiveKillGateGuard::FirstAttempt {
+							_guard: guard,
+						});
+					}
+					_ = common::time::sleep(DOC_IDS_RECLAIM_POLL) => {
+						self.bail_if_done()?;
+					}
+				}
+			}
 		}
 	}
 
@@ -3831,25 +4201,29 @@ impl Executor {
 		let defers_builds = stmt.awaits_its_build_after_commit();
 		let after_commit =
 			matches!(transaction_type, TransactionType::Write).then(AfterCommitWaits::default);
-		let txn = Arc::new(match &after_commit {
+		let txn = match &after_commit {
 			Some(waits) if defers_builds => txn.with_after_commit_waits(waits),
+			Some(waits) if self.opt.defer_sql_index_builds => {
+				txn.with_conditional_after_commit_waits(waits)
+			}
 			Some(waits) => txn.with_materialise_waits(waits),
 			None => txn,
-		});
+		};
 		let receiver = self.prepare_broker(
 			kvs,
+			&txn,
 			matches!(transaction_type, TransactionType::Write),
 			kvs.live_query_broker(),
 		);
 
-		// The run is boxed so that this future, which also awaits the commit and the
+		// The run boxes itself, so this future, which also awaits the commit and the
 		// cancel, does not hold it inline.
 		let exec_result = match *budget {
 			Some(left) => {
 				let executing = Instant::now();
 				let res = common::time::timeout(
 					left,
-					Box::pin(self.execute_plan_in_transaction(Arc::clone(&txn), start, stmt)),
+					self.execute_plan_in_transaction(Arc::clone(&txn), start, stmt),
 				)
 				.await;
 				*budget = Some(left.saturating_sub(executing.elapsed()));
@@ -3862,7 +4236,7 @@ impl Executor {
 					}
 				}
 			}
-			None => Box::pin(self.execute_plan_in_transaction(Arc::clone(&txn), start, stmt)).await,
+			None => self.execute_plan_in_transaction(Arc::clone(&txn), start, stmt).await,
 		};
 
 		match exec_result {
@@ -4016,16 +4390,70 @@ impl Executor {
 		}
 	}
 
-	/// Replaces the slots recorded from `start` on with the rewrite's
-	/// `recorded` answer, when it has one.
-	fn rewrite_recorded(&mut self, start: usize, rewrite: &SlotRewrite) {
-		let Some(slot) = &rewrite.recorded else {
+	/// Roll back `txn` (when still open), rewrite the slots recorded since
+	/// `start` to `slot` (when `Some`), and emit one corrective
+	/// [`StatementEvent`] with `error_class` for every slot that had already
+	/// recorded `Ok` and was retroactively turned into an error.
+	///
+	/// Keeping transaction cancellation, result-slot rewrite, and corrective
+	/// statement telemetry together ensures no block-unwind path can perform
+	/// one half while omitting another.
+	async fn rollback_block_with_slot(
+		&mut self,
+		kvs: &Datastore,
+		txn: &Arc<Transaction>,
+		start: usize,
+		slot: Option<&SlotValue>,
+		error_class: &'static str,
+	) {
+		// A failed commit leaves the transaction closed: the storage commit marks it
+		// done before it can fail, and every earlier refusal inside
+		// `Transaction::commit` cancels it. A commit abandoned after its time bound
+		// reports `CommitOutcomeUnknown` without the storage having marked the
+		// transaction done, yet its cleanup has already run and the commit may still
+		// land, so it is left alone. A transaction still open otherwise was never
+		// committed, so cancelling releases it without discarding the outcome, which
+		// the slots below carry. The cancel result is secondary to the failure being
+		// reported.
+		if !txn.closed() && !txn.commit_outcome_unknown() {
+			let _ = txn.cancel().await;
+		}
+		let Some(slot) = slot else {
 			return;
 		};
+		let writes_error = !matches!(slot, SlotValue::None);
+		let mut cancelled_count: usize = 0;
 		for res in &mut self.results[start..] {
+			if writes_error && res.result.is_ok() {
+				cancelled_count += 1;
+			}
 			res.query_type = QueryType::Other;
 			res.result = slot_outcome(slot);
 		}
+		// Emit one statement event per result that the rollback retroactively
+		// turned from `Ok` into a failure. The original statement kind is not
+		// retained, so the event is reported as `StatementType::Other`; consumers care
+		// primarily about `outcome="error"` and `error_class`.
+		for _ in 0..cancelled_count {
+			self.emit_statement_event_unexecuted(kvs, StatementType::Other, error_class);
+		}
+	}
+
+	/// Roll back `txn`, apply `finalise_slots(end)` to the slots recorded
+	/// since `start`, and emit corrective statement events for every `Ok`
+	/// slot rewritten to `Err`.
+	async fn rollback_block(
+		&mut self,
+		kvs: &Datastore,
+		txn: &Arc<Transaction>,
+		start: usize,
+		end: &BlockEnd,
+		error_class: &'static str,
+	) -> SlotRewrite {
+		let rewrite = finalise_slots(end);
+		self.rollback_block_with_slot(kvs, txn, start, rewrite.recorded.as_ref(), error_class)
+			.await;
+		rewrite
 	}
 
 	/// Pushes the slot of a statement met while a block runs on to its
@@ -4135,8 +4563,8 @@ impl Executor {
 			match result {
 				Ok(()) => self.emit_held_statement_event(kvs, wait.event, Outcome::Success, None),
 				Err(e) => {
+					let class = classify_anyhow_error(&e);
 					let error = types_error_from_anyhow(e);
-					let class = crate::observe::error_class::classify_types_error(&error);
 					slot.result = Err(error);
 					self.emit_held_statement_event(kvs, wait.event, Outcome::Error, Some(class));
 				}
@@ -4166,7 +4594,7 @@ impl Executor {
 	}
 
 	/// Commit the transaction of a block ended by `COMMIT`.
-	async fn commit_block(&self, txn: &Transaction) -> Result<()> {
+	async fn commit_block(&self, txn: &Arc<Transaction>) -> Result<()> {
 		// Stands in for a lost commit: the writes are discarded and the
 		// conflict is reported as a failed commit is.
 		#[cfg(test)]
@@ -4220,7 +4648,7 @@ impl Executor {
 		&mut self,
 		kvs: &Datastore,
 		options: &BeginOptions,
-	) -> Result<Transaction> {
+	) -> Result<Arc<Transaction>> {
 		let isolation = options.isolation.map(|level| match level {
 			IsolationLevel::Snapshot => Isolation::Snapshot,
 			IsolationLevel::Serializable => Isolation::Serializable,
@@ -4330,7 +4758,7 @@ impl Executor {
 		// a failed build rolls the whole block back, and each queues the wait
 		// for its index to be materialised, which only a committed index can be.
 		let waits = AfterCommitWaits::default();
-		let txn = Arc::new(txn.with_materialise_waits(&waits));
+		let txn = txn.with_materialise_waits(&waits);
 		self.in_block = true;
 		self.let_undo.begin();
 		let block_started = Instant::now();
@@ -4402,33 +4830,23 @@ impl Executor {
 				{
 					Ok(result) => result,
 					Err(_) => {
-						let _ = txn.cancel().await;
-						let timed_out_count = self.results.len().saturating_sub(start_results);
-						for res in &mut self.results[start_results..] {
-							res.query_type = QueryType::Other;
-							res.result = Err(TypesError::query(
-								format!(
-									"The transaction timed out: {}",
-									crate::val::Duration::from(timeout)
-								),
-								Some(QueryError::TimedOut {
-									duration: timeout,
-								}),
-							));
-						}
-						// Emit one statement event per result that the
-						// timeout retroactively turned into a failure.
-						// We don't have the original statement kind any
-						// more (the ast was consumed), so collapse to
-						// `Other`; consumers care primarily about the
-						// `error_class` and the `outcome` here.
-						for _ in 0..timed_out_count {
-							self.emit_statement_event_unexecuted(
-								kvs,
-								StatementType::Other,
-								crate::observe::error_class::TXN_TIMEOUT,
-							);
-						}
+						let timed_out_slot = SlotValue::Error {
+							text: Cow::Owned(format!(
+								"The transaction timed out: {}",
+								crate::val::Duration::from(timeout)
+							)),
+							kind: Some(QueryError::TimedOut {
+								duration: timeout,
+							}),
+						};
+						self.rollback_block_with_slot(
+							kvs,
+							&txn,
+							start_results,
+							Some(&timed_out_slot),
+							crate::observe::error_class::TXN_TIMEOUT,
+						)
+						.await;
 						let reason = Reason::Timedout(timeout.into());
 						let mut first = in_flight.is_some();
 						loop {
@@ -4511,7 +4929,7 @@ impl Executor {
 	{
 		// Create a sender for this transaction only if the context allows for
 		// notifications.
-		let receiver = self.prepare_broker(kvs, true, kvs.live_query_broker());
+		let receiver = self.prepare_broker(kvs, &txn, true, kvs.live_query_broker());
 		let start_results = self.results.len();
 
 		// loop over the statements until we hit a cancel or a commit statement.
@@ -4527,8 +4945,17 @@ impl Executor {
 			let stmt = match stmt {
 				Ok(x) => x,
 				Err(e) => {
-					// make sure the transaction is properly canceled.
-					let _ = txn.cancel().await;
+					self.rollback_block(
+						kvs,
+						&txn,
+						start_results,
+						&BlockEnd::Failed {
+							cause: FailCause::Error,
+							end: FailedEnd::RequestEnd,
+						},
+						classify_anyhow_error(&e),
+					)
+					.await;
 					return Err(e);
 				}
 			};
@@ -4544,18 +4971,22 @@ impl Executor {
 			// check for timeout and cancellation.
 			//
 			// `done` reports a timeout or cancellation as `Ok(Some(reason))` and a
-			// crossed memory threshold as `Err`. Both must cancel the transaction
-			// before unwinding: an abandoned transaction keeps its buffered writes
-			// alive, so returning the memory error without cancelling holds on to
-			// the very memory the threshold check exists to release.
+			// crossed memory threshold as `Err`. Both roll the block back through
+			// `rollback_block` before unwinding: an abandoned transaction keeps its
+			// buffered writes alive, already-recorded `Ok` slots would mislead the
+			// caller, and already-emitted success events need their corrective
+			// failure counterparts.
 			let done = match self.ctx.done(true) {
 				Ok(done) => done,
 				Err(e) => {
-					let _ = txn.cancel().await;
-					// The rollback discards the statements already recorded as
-					// successful, so their results have to say so.
-					let rewrite = finalise_slots(&BlockEnd::MemoryThreshold);
-					self.rewrite_recorded(start_results, &rewrite);
+					self.rollback_block(
+						kvs,
+						&txn,
+						start_results,
+						&BlockEnd::MemoryThreshold,
+						classify_anyhow_error(&e),
+					)
+					.await;
 					return Err(e);
 				}
 			};
@@ -4563,21 +4994,21 @@ impl Executor {
 				// A cancellation happened. Cancel the transaction, fast-forward the remaining
 				// results and then return.
 				self.slow_log_interrupted(done, &stmt, None::<&PlanParams<'_>>);
-				let _ = txn.cancel().await;
-
-				let cancelled_count = self.results.len().saturating_sub(start_results);
-				let rewrite = finalise_slots(&BlockEnd::Interrupted {
-					reason: done,
-					end: InterruptEnd::RequestEnd,
-				});
-				self.rewrite_recorded(start_results, &rewrite);
 				let cancel_class = match done {
 					Reason::Timedout(_) => crate::observe::error_class::CTX_TIMEOUT,
 					Reason::Canceled => crate::observe::error_class::CTX_CANCELLED,
 				};
-				for _ in 0..cancelled_count {
-					self.emit_statement_event_unexecuted(kvs, StatementType::Other, cancel_class);
-				}
+				self.rollback_block(
+					kvs,
+					&txn,
+					start_results,
+					&BlockEnd::Interrupted {
+						reason: done,
+						end: InterruptEnd::RequestEnd,
+					},
+					cancel_class,
+				)
+				.await;
 
 				// The statement pulled when `done` was observed is the first one answered,
 				// then the rest of the block's statements up to its terminator. Each takes
@@ -4673,21 +5104,36 @@ impl Executor {
 				// marks it nested.
 				StatementRole::Begin => {
 					debug_assert!(false, "a BEGIN inside an open block is marked nested");
-					let _ = txn.cancel().await;
-					bail!(EngineError::unreachable(
-						"a BEGIN inside an open block was not marked nested by request lowering"
+					let err = anyhow::Error::new(EngineError::unreachable(
+						"a BEGIN inside an open block was not marked nested by request lowering",
 					));
+					self.rollback_block(
+						kvs,
+						&txn,
+						start_results,
+						&BlockEnd::Failed {
+							cause: FailCause::Error,
+							end: FailedEnd::RequestEnd,
+						},
+						classify_anyhow_error(&err),
+					)
+					.await;
+					return Err(err);
 				}
 				StatementRole::Misplaced(misplaced) => {
 					debug_assert_eq!(misplaced, MisplacedControl::NestedBegin);
-					let _ = txn.cancel().await;
 					// tried to begin a transaction within a transaction.
-
-					let rewrite = finalise_slots(&BlockEnd::Failed {
-						cause: FailCause::NestedBegin,
-						end: FailedEnd::RequestEnd,
-					});
-					self.rewrite_recorded(start_results, &rewrite);
+					self.rollback_block(
+						kvs,
+						&txn,
+						start_results,
+						&BlockEnd::Failed {
+							cause: FailCause::NestedBegin,
+							end: FailedEnd::RequestEnd,
+						},
+						crate::observe::error_class::INTERNAL,
+					)
+					.await;
 
 					*in_flight = None;
 					self.results.push(QueryResult {
@@ -4738,11 +5184,16 @@ impl Executor {
 					});
 				}
 				StatementRole::Cancel => {
-					let _ = txn.cancel().await;
-
 					// update the results indicating cancelation.
-					let rewrite = finalise_slots(&BlockEnd::Cancelled);
-					self.rewrite_recorded(start_results, &rewrite);
+					let rewrite = self
+						.rollback_block(
+							kvs,
+							&txn,
+							start_results,
+							&BlockEnd::Cancelled,
+							crate::observe::error_class::CTX_CANCELLED,
+						)
+						.await;
 
 					// CANCEL returns NONE
 					*in_flight = None;
@@ -4766,13 +5217,13 @@ impl Executor {
 				StatementRole::Commit => {
 					// Commit the transaction.
 					// If error undo results.
+					// Buffered notifications go out only once COMMIT succeeds, with the commit
+					// itself. Rollback and failed COMMIT paths drop them without delivery.
+					let receiver = Self::flush_with_commit(&txn, receiver).await;
 					let e = if let Err(e) = self.commit_block(&txn).await {
 						e
 					} else {
 						// Successfully commited. everything is fine.
-
-						// Flush buffered notifications only after COMMIT succeeds. Rollback and
-						// failed COMMIT paths drop the receiver without delivery.
 						if let Some(prepared) = receiver {
 							flush_live_query_notifications(prepared);
 						}
@@ -4809,8 +5260,15 @@ impl Executor {
 						indeterminate: crate::kvs::is_indeterminate_commit(&e),
 						conflict: crate::kvs::is_retryable_transaction_conflict(&e),
 					};
-					let rewrite = finalise_slots(&commit_failed);
-					self.rewrite_recorded(start_results, &rewrite);
+					let rewrite = self
+						.rollback_block(
+							kvs,
+							&txn,
+							start_results,
+							&commit_failed,
+							classify_anyhow_error(&e),
+						)
+						.await;
 					*in_flight = None;
 					if let Some(slot) = &rewrite.terminator {
 						self.results.push(slot_result(slot, before.elapsed()));
@@ -4836,10 +5294,21 @@ impl Executor {
 				}
 				StatementRole::Option => {
 					let Dispatch::Option(option) = stmt.dispatch() else {
-						let _ = txn.cancel().await;
-						bail!(EngineError::unreachable(
-							"a statement placed as OPTION did not dispatch as OPTION"
+						let err = anyhow::Error::new(EngineError::unreachable(
+							"a statement placed as OPTION did not dispatch as OPTION",
 						));
+						self.rollback_block(
+							kvs,
+							&txn,
+							start_results,
+							&BlockEnd::Failed {
+								cause: FailCause::Error,
+								end: FailedEnd::RequestEnd,
+							},
+							classify_anyhow_error(&err),
+						)
+						.await;
+						return Err(err);
 					};
 					match self.execute_option_statement(&option) {
 						Ok(_) => {
@@ -4847,7 +5316,7 @@ impl Executor {
 							*in_flight = None;
 							self.results.push(QueryResult {
 								time: before.elapsed(),
-								result: Ok(convert_value_to_public_value(Value::None)?),
+								result: Ok(surrealdb_types::Value::None),
 								query_type: QueryType::Other,
 							});
 							self.emit_statement_event_cached(
@@ -4872,40 +5341,70 @@ impl Executor {
 					// post-RETURN value shape.
 					let counters = self.install_statement_state();
 					let statement_index = self.current_index();
-					let r: Result<Value> = match self
+					let outcome = match self
 						.execute_plan_in_transaction(Arc::clone(&txn), &before, stmt)
 						.await
 					{
-						Ok(x) => Ok(x),
 						// A `RETURN` ends its own statement with its value, which is the catch
 						// every path shares. The statements after it run.
-						Err(ControlFlow::Return(value)) => Ok(value),
+						Ok(value) | Err(ControlFlow::Return(value)) => {
+							// Count rows from the internal Value before it's
+							// consumed by the conversion to PublicValue. Non-DML
+							// statement kinds collapse to 0 inside the helper;
+							// DML statements consult the iterator-side counter
+							// so RETURN NONE / fresh CREATE etc. report
+							// accurately.
+							// A streamed statement's rows never reach its value, so the
+							// count comes from what the sink sent rather than from the
+							// value shape, which would read as zero.
+							let rows = match self.streamed_rows(statement_index) {
+								Some(streamed) => streamed,
+								None => Self::count_result_rows(
+									statement_type,
+									Some(counters.as_ref()),
+									Some(&value),
+								),
+							};
+							// A result that cannot be converted to a public value
+							// (e.g. a closure, or a value nested past the depth cap)
+							// fails this statement and aborts the transaction block
+							// just like an execution error, so prior slots in the
+							// block are rewritten as rolled back and statements
+							// after `COMMIT` still execute.
+							match self.convert_statement_result(value) {
+								Ok(public_value) => {
+									stmt_result_rows = rows;
+									Ok(public_value)
+								}
+								Err(e) => Err(e),
+							}
+						}
 						// A `BREAK` or `CONTINUE` no loop of the statement caught is
 						// the statement's error, which fails the block as any other
 						// does.
-						Err(
-							flow @ (ControlFlow::Err(_)
-							| ControlFlow::Break
-							| ControlFlow::Continue),
-						) => {
-							let e = if let ControlFlow::Err(e) = flow {
-								e
-							} else {
-								anyhow!(ExecError::InvalidControlFlow)
-							};
-							let rewrite = finalise_slots(&BlockEnd::Failed {
-								cause: FailCause::Error,
-								end: FailedEnd::RequestEnd,
-							});
-							self.rewrite_recorded(start_results, &rewrite);
-							let pending = DocIdsReclaimPending::of(&e).cloned();
+						Err(ControlFlow::Err(e)) => Err(e),
+						Err(ControlFlow::Break | ControlFlow::Continue) => {
+							Err(anyhow!(ExecError::InvalidControlFlow))
+						}
+					};
 
-							// Convert the anyhow error before pushing so we can both
-							// classify it for the metric attribute and store it on the
-							// result row in a single move.
+					match outcome {
+						Ok(public_value) => Ok(public_value),
+						Err(e) => {
+							let pending = DocIdsReclaimPending::of(&e).cloned();
+							let error_class = classify_anyhow_error(&e);
 							let typed_err = types_error_from_anyhow(e);
-							let error_class =
-								Some(crate::observe::error_class::classify_types_error(&typed_err));
+							self.rollback_block(
+								kvs,
+								&txn,
+								start_results,
+								&BlockEnd::Failed {
+									cause: FailCause::Error,
+									end: FailedEnd::RequestEnd,
+								},
+								error_class,
+							)
+							.await;
 
 							// statement return an error. Consume all the other statement until
 							// we hit a cancel or commit.
@@ -4924,10 +5423,8 @@ impl Executor {
 								&before,
 								Outcome::Error,
 								0,
-								error_class,
+								Some(error_class),
 							);
-
-							let _ = txn.cancel().await;
 
 							// A block cannot be run again here, so its refused index
 							// statement reaches the client as a retryable conflict.
@@ -4977,40 +5474,6 @@ impl Executor {
 								end: FailedEnd::RequestEnd,
 							});
 						}
-					};
-
-					// Count rows from the internal Value before it's
-					// consumed by the conversion to PublicValue. Non-DML
-					// statement kinds collapse to 0 inside the helper;
-					// DML statements consult the iterator-side counter
-					// so RETURN NONE / fresh CREATE etc. report
-					// accurately.
-					// A streamed statement's rows never reach its value, so the
-					// count comes from what the sink sent rather than from the
-					// value shape, which would read as zero.
-					let rows = match self.streamed_rows(statement_index) {
-						Some(streamed) => streamed,
-						None => Self::count_result_rows(
-							statement_type,
-							Some(counters.as_ref()),
-							r.as_ref().ok(),
-						),
-					};
-					stmt_result_rows = rows;
-
-					match r {
-						Ok(value) => match self.convert_statement_result(value) {
-							Ok(value) => Ok(value),
-							Err(err) => {
-								// This returns from the function with the
-								// transaction still open, so cancel it first:
-								// an abandoned transaction is never rolled
-								// back and holds its buffered writes.
-								let _ = txn.cancel().await;
-								return Err(err);
-							}
-						},
-						Err(err) => Err(TypesError::internal(err.to_string())),
 					}
 				}
 			};
@@ -5056,10 +5519,14 @@ impl Executor {
 
 		// we ran out of query but we still have an open transaction.
 		// Be conservative and treat this essentially as a CANCEL statement.
-		let _ = txn.cancel().await;
-
-		let rewrite = finalise_slots(&BlockEnd::Unterminated);
-		self.rewrite_recorded(start_results, &rewrite);
+		self.rollback_block(
+			kvs,
+			&txn,
+			start_results,
+			&BlockEnd::Unterminated,
+			crate::observe::error_class::INTERNAL,
+		)
+		.await;
 
 		Ok(BlockEnd::Unterminated)
 	}
@@ -5149,7 +5616,26 @@ impl Executor {
 	/// The caller commits the transaction whatever the statements answered. An
 	/// `OPTION` applies to the statements after it, as in a block, and a
 	/// statement that fails after writing part of its change refuses that
-	/// commit ([`crate::kvs::Transaction::poison_failed_statement`]).
+	/// commit ([`crate::kvs::Transaction::poison_failed_statement`]). So does the
+	/// request, once any of its statements may have written, when this future is
+	/// dropped before its last statement has returned, or when the rest of the
+	/// batch is abandoned because its consumer has gone
+	/// ([`crate::dbs::request_writer`]): the caller cannot tell which of the
+	/// statements ran.
+	///
+	/// A statement that returns a failure is judged by two things: whether it
+	/// may write at all ([`TopLevelStatement::read_only`], or a closure it ran
+	/// whose body may write), and whether the
+	/// transaction issued a write while it ran ([`Transaction::write_ops`], which
+	/// counts range deletes and a write in flight). One that cannot write never
+	/// refuses the commit, whatever other requests wrote beside it. One that may
+	/// write refuses it when any write was issued while it ran, and one that
+	/// failed before any was leaves the transaction as it was. Two things make a
+	/// failing statement that may write refuse the commit without having changed
+	/// anything: a write the storage refused when asked counts as issued, and the
+	/// count is the transaction's, so a write another request issued while the
+	/// statement ran counts too. Both err towards discarding the transaction,
+	/// never towards committing part of a statement.
 	async fn run_with_transaction(
 		&mut self,
 		kvs: &Datastore,
@@ -5162,7 +5648,9 @@ impl Executor {
 		// commit action rather than when the batch ends. The broker stays installed for the
 		// whole batch: every statement runs through `execute_plan_in_transaction`, which
 		// never clears it, and the context dies with this executor.
-		if let Some(prepared) = self.prepare_broker(kvs, tx.writeable(), kvs.live_query_broker()) {
+		if let Some(prepared) =
+			self.prepare_broker(kvs, &tx, tx.writeable(), kvs.live_query_broker())
+		{
 			tx.on_commit(Box::new(FlushOnCommit::new(prepared))).await;
 		}
 		let batch_start = Instant::now();
@@ -5176,11 +5664,19 @@ impl Executor {
 		// Every statement runs in the caller's transaction, as a block's do.
 		self.in_block = true;
 		self.in_session_txn = true;
+		let writer = crate::dbs::request_writer::RequestWriter::new(Arc::clone(&tx));
+		self.set_request_writer(Some(Arc::clone(&writer)));
+		let request = crate::dbs::request_writer::RunningRequest::new(writer);
+		let mut every_statement_ran = true;
+		// Whether the request's cancel or timeout stopped one of its statements.
+		let mut cut_short = false;
 		for stmt in statements {
 			// See `consumer_gone`: the rest of the batch is abandoned rather
-			// than run. The transaction spans requests and its owner still
-			// decides whether to commit.
+			// than run. The transaction spans requests, and one whose request
+			// may have written part of its change is refused its commit when
+			// `request` drops.
 			if self.consumer_gone() {
+				every_statement_ran = false;
 				break;
 			}
 			trace!(target: TARGET, statement = %stmt.to_sql(), "Executing statement");
@@ -5205,31 +5701,58 @@ impl Executor {
 			// down when the session ends or its principal changes.
 			let query_type = stmt.query_type();
 			let counters = self.install_statement_state();
-			let written = tx.bytes_written();
-			let result = match place.role {
-				StatementRole::Option => self.run_option(&stmt),
-				role @ (StatementRole::Run
-				| StatementRole::Misplaced(_)
-				| StatementRole::Begin
-				| StatementRole::Commit
-				| StatementRole::Cancel) => {
-					// A session grouper marks every transaction-control statement
-					// misplaced, and it reaches the engine with its mark.
-					debug_assert!(!matches!(
-						role,
-						StatementRole::Begin | StatementRole::Commit | StatementRole::Cancel
-					));
-					self.execute_plan_in_transaction(Arc::clone(&tx), &start, stmt).await
+			let may_write = !self.statement_reads_only(&stmt);
+			let writes = tx.write_ops();
+			// A statement the request's cancel or timeout has already stopped does not run, and
+			// does not take the fence. A statement that may write holds the request's writer fence
+			// before it starts, and one refused it once the transaction's commit or cancel has
+			// begun does not run.
+			let result = match self.request_interrupted() {
+				Err(e) => Err(ControlFlow::Err(e)),
+				Ok(Some(reason)) => {
+					cut_short = true;
+					self.slow_log_interrupted(reason, &stmt, None::<&PlanParams<'_>>);
+					Err(ControlFlow::Err(interruption_error(reason)))
 				}
+				Ok(None) => match request.begin_statement(may_write) {
+					Err(e) => Err(ControlFlow::Err(e)),
+					Ok(()) => match place.role {
+						StatementRole::Option => self.run_option(&stmt),
+						role @ (StatementRole::Run
+						| StatementRole::Misplaced(_)
+						| StatementRole::Begin
+						| StatementRole::Commit
+						| StatementRole::Cancel) => {
+							// A session grouper marks every transaction-control statement
+							// misplaced, and it reaches the engine with its mark.
+							debug_assert!(!matches!(
+								role,
+								StatementRole::Begin
+									| StatementRole::Commit | StatementRole::Cancel
+							));
+							self.execute_plan_in_transaction(Arc::clone(&tx), &start, stmt).await
+						}
+					},
+				},
 			};
 			self.misplaced_control = None;
+			// A statement that failed once the request's cancel or timeout had stopped it was cut
+			// short by it: its caller cannot tell how far the request got.
+			if matches!(result, Err(ControlFlow::Err(_)))
+				&& matches!(self.request_interrupted(), Ok(Some(_)))
+			{
+				cut_short = true;
+			}
 			// The caller commits whatever the statement answered, so a statement that failed
 			// after it wrote would leave that part of its change durable without the rest. Its
-			// commit is refused instead. One that failed before writing leaves nothing behind.
-			if matches!(
-				result,
-				Err(ControlFlow::Err(_) | ControlFlow::Continue | ControlFlow::Break)
-			) && tx.bytes_written() > written
+			// commit is refused instead. One that cannot write, or failed before any write was
+			// issued, leaves nothing behind. The fence the request holds is released only once
+			// the request ends, so a commit let through by the release sees this poison.
+			if request.statement_writes()
+				&& matches!(
+					result,
+					Err(ControlFlow::Err(_) | ControlFlow::Continue | ControlFlow::Break)
+				) && tx.write_ops() > writes
 			{
 				tx.poison_failed_statement();
 			}
@@ -5280,6 +5803,16 @@ impl Executor {
 			// The statement is over and this transaction spans requests, so
 			// nothing later in this plan can rewrite it.
 			self.finalise_results().await;
+		}
+		self.set_request_writer(None);
+		// A request stopped during its last statement, or while its answer was handed on, was
+		// cut short as surely as one stopped between two statements: its consumer read no
+		// answer for it, or its caller is answered with an error for the whole request.
+		if every_statement_ran && !cut_short && !self.request_stopped() {
+			request.finish();
+		} else {
+			// Refuses the commit where a statement of the request may have written.
+			drop(request);
 		}
 
 		self.emit_query_event_for_results(kvs, batch_start, &self.results[results_start..]);
@@ -5613,17 +6146,13 @@ impl Executor {
 					))
 					.await;
 					let outcome = Outcome::from(&begin_result);
-					// `execute_begin_statement` returns `anyhow::Result`; on
-					// failure the result is wrapped via
-					// `types_error_from_anyhow` below (see the `if let
-					// Err(e)` arm). We can't classify before that conversion
-					// because we'd consume the error twice, so reach for the
-					// `txn_create_failed` constant, because the only error that
-					// `execute_begin_statement` raises is a failed transaction creation.
-					let error_class = begin_result
-						.as_ref()
-						.err()
-						.map(|_| crate::observe::error_class::TXN_CREATE_FAILED);
+					// Transaction-open failures are handled inside
+					// `execute_begin_statement_impl` (which emits `TXN_CREATE_FAILED`
+					// on each unexecuted statement of the block and returns `Ok(())`).
+					// Any `Err` reaching here is an unwind from inside the block
+					// (memory-threshold refusal, stream/parse error, timeout, etc.),
+					// so classify from `&e` before `types_error_from_anyhow` consumes it.
+					let error_class = begin_result.as_ref().err().map(classify_anyhow_error);
 					self.emit_statement_event_cached(
 						kvs,
 						statement_type,
@@ -5671,7 +6200,6 @@ impl Executor {
 					// that holds it inline copies it whole.
 					let result = Box::pin(self.execute_bare_statement(kvs, &start, stmt)).await;
 					self.misplaced_control = None;
-					let outcome = Outcome::from(&result);
 					// A streamed statement's rows never reach its value, so the
 					// count comes from what the sink sent rather than from the
 					// value shape, which would read as zero.
@@ -5683,19 +6211,19 @@ impl Executor {
 							result.as_ref().ok(),
 						),
 					};
-					let error_class = result.as_ref().err().map(classify_anyhow_error);
-					self.emit_statement_event_cached(
-						kvs,
-						statement_type,
-						statement_read_only,
-						sql_text,
-						&start,
-						outcome,
-						result_rows,
-						error_class,
-					);
-
 					if skip_success_results {
+						let outcome = Outcome::from(&result);
+						let error_class = result.as_ref().err().map(classify_anyhow_error);
+						self.emit_statement_event_cached(
+							kvs,
+							statement_type,
+							statement_read_only,
+							sql_text,
+							&start,
+							outcome,
+							result_rows,
+							error_class,
+						);
 						if let Err(err) = result {
 							self.results.push(QueryResult {
 								time: start.elapsed(),
@@ -5704,18 +6232,30 @@ impl Executor {
 							});
 						}
 					} else {
-						let result = match result {
-							// A conversion failure lands in this statement's own
-							// result slot, so one bad result does not propagate out
-							// and wipe the sibling statements' results too.
-							Ok(value) => self
-								.convert_statement_result(value)
-								.map_err(types_error_from_anyhow),
-							Err(err) => Err(types_error_from_anyhow(err)),
+						// A conversion failure lands in this statement's own
+						// result slot, so one bad result does not propagate out
+						// and wipe the sibling statements' results too.
+						let result = result.and_then(|value| self.convert_statement_result(value));
+						let outcome = Outcome::from(&result);
+						let error_class = result.as_ref().err().map(classify_anyhow_error);
+						let result_rows = if result.is_ok() {
+							result_rows
+						} else {
+							0
 						};
+						self.emit_statement_event_cached(
+							kvs,
+							statement_type,
+							statement_read_only,
+							sql_text,
+							&start,
+							outcome,
+							result_rows,
+							error_class,
+						);
 						self.results.push(QueryResult {
 							time: start.elapsed(),
-							result,
+							result: result.map_err(types_error_from_anyhow),
 							query_type,
 						});
 					}
@@ -5751,18 +6291,38 @@ impl Executor {
 		if crate::exec::compiles::per_statement() {
 			return;
 		}
-		let entries = statements.iter().map(|stmt| self.request_entry(stmt)).collect();
+		let read_only: Vec<bool> = statements.iter().map(TopLevelStatement::read_only).collect();
+		let entries = statements
+			.iter()
+			.zip(&read_only)
+			.map(|(stmt, read_only)| self.classified_request_entry(stmt, *read_only))
+			.collect();
 		self.request = Some(RequestPlan {
 			entries,
 			compiled: None,
 			program: None,
 			taken: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+			read_only,
 		});
+	}
+
+	/// Whether `stmt`, the statement running, can run in a read-only transaction
+	/// ([`TopLevelStatement::read_only`]): as classified when its request was
+	/// recorded, or classified now when the request was not.
+	fn statement_reads_only(&self, stmt: &TopLevelStatement) -> bool {
+		self.position()
+			.and_then(|position| self.request.as_ref()?.read_only.get(position).copied())
+			.unwrap_or_else(|| stmt.read_only())
 	}
 
 	/// What compiling `stmt` with the rest of its request needs.
 	fn request_entry(&self, stmt: &TopLevelStatement) -> RequestEntry {
-		let read_only = stmt.read_only();
+		self.classified_request_entry(stmt, stmt.read_only())
+	}
+
+	/// [`Self::request_entry`] for a statement whose
+	/// [`TopLevelStatement::read_only`] is `read_only`.
+	fn classified_request_entry(&self, stmt: &TopLevelStatement, read_only: bool) -> RequestEntry {
 		match stmt {
 			TopLevelStatement::Plan(op) => RequestEntry::Plan {
 				op: Some(op.as_ref().clone()),
@@ -5774,12 +6334,15 @@ impl Executor {
 						name: binding.name.clone(),
 						kind: binding.kind.clone(),
 						read_only,
-						value: Some(Ok(*binding.value.clone())),
+						value: Some(Ok(crate::exec::logical::binding_value(
+							*binding.value.clone(),
+						))),
 					}
 				} else {
 					RequestEntry::Run {
-						op: Some(Ok(stmt.plan.clone())),
+						op: Some(Ok(RunOp::Parsed(Arc::clone(stmt)))),
 						read_only,
+						memo: Some(Arc::clone(stmt)),
 					}
 				}
 			}
@@ -5805,18 +6368,24 @@ impl Executor {
 					name: stmt.name.to_string(),
 					kind: stmt.kind.clone(),
 					read_only,
-					value: Some(lower(stmt.what.clone()).map(|op| self.traced(op)).map_err(
-						|reason| {
-							ExecError::PlannerUnsupported {
-								reason: reason.to_string(),
-							}
-							.into()
-						},
-					)),
+					value: Some(
+						lower(stmt.what.clone())
+							.map(|op| self.traced(crate::exec::logical::binding_value(op)))
+							.map_err(|reason| {
+								ExecError::PlannerUnsupported {
+									reason: reason.to_string(),
+								}
+								.into()
+							}),
+					),
 				},
 				TopLevelExpr::Expr(expr) => RequestEntry::Run {
-					op: Some(self.lower_bare_expression(expr.clone())),
+					op: Some(
+						self.lower_bare_expression(expr.clone())
+							.map(|op| RunOp::Lowered(Box::new(op))),
+					),
 					read_only,
+					memo: None,
 				},
 			},
 		}
@@ -5883,8 +6452,10 @@ impl Executor {
 				logged: None,
 			});
 		}
+		self.compiled_context = None;
 		let request = self.request.as_mut()?;
-		let compiled = request.compiled.as_mut()?.get_mut(position)?.take()?;
+		let mut compiled = request.compiled.as_mut()?.get_mut(position)?.take()?;
+		self.compiled_context = compiled.context.take();
 		let plan = match compiled.entry {
 			Planned::Compiled(Ok(crate::exec::vm::RequestEntry::Statement(index))) => {
 				Ok(StatementPlan::Ready(request.program.as_ref()?.statement(index)?))
@@ -5949,6 +6520,7 @@ impl Executor {
 			self.ctx.shared_value("session").cloned().unwrap_or_else(|| Arc::new(Value::None)),
 		);
 		let keep_logged = self.ctx.slow_log().is_some();
+		let session_info = self.get_session_info();
 		let mut same_txn = true;
 		let mut changed = false;
 		let mut in_block = self.in_block;
@@ -5967,6 +6539,8 @@ impl Executor {
 		if explicit {
 			block_names.extend(self.let_undo.log.iter().map(|(name, _)| name.to_string()));
 		}
+		// The only statement of a request runs in the context it is compiled in.
+		let single = entries.len() == 1 && first == 0;
 		for (at, entry) in entries.iter_mut().enumerate() {
 			let planning = at >= first;
 			if planning && at > first && !in_block {
@@ -6056,7 +6630,10 @@ impl Executor {
 									false,
 									keep_logged,
 									true,
+									&session_info,
 									&mut builder,
+									None,
+									false,
 								)
 								.await;
 							if first == 0 && judged.is_none() {
@@ -6085,6 +6662,7 @@ impl Executor {
 				RequestEntry::Run {
 					op,
 					read_only,
+					memo,
 				} => {
 					match op.as_ref() {
 						Some(Ok(lowered)) if planning => {
@@ -6094,10 +6672,15 @@ impl Executor {
 									lowered,
 									&mut plan_session,
 									inline,
-									*read_only || is_write_statement(lowered),
+									*read_only
+										|| is_write_statement(lowered)
+										|| crate::exec::vm::serve::is_constant_ddl(lowered),
 									keep_logged,
 									false,
+									&session_info,
 									&mut builder,
+									memo.as_deref().map(|stmt| &stmt.memo),
+									single,
 								)
 								.await;
 							if first == 0 && judged.is_none() {
@@ -6115,6 +6698,7 @@ impl Executor {
 							compiled[at] = Some(PlannedStatement {
 								entry: Planned::Compiled(Err(e)),
 								logged: None,
+								context: None,
 							});
 						}
 						_ => {}
@@ -6130,25 +6714,103 @@ impl Executor {
 				} => {
 					if planning && let Some(plan) = op.take() {
 						let logged = keep_logged.then(|| plan.clone());
-						let entry = if inline {
-							Planned::Compiled(
-								crate::exec::planner::plan_logical_inner(
-									plan,
-									&self.ctx,
-									&self.function_registry,
-									Arc::clone(txn),
-									Some(Arc::clone(&self.opt.auth)),
-									0,
-								)
-								.await
-								.map(crate::exec::vm::RequestEntry::Operator),
+						let caches = inline
+							&& *read_only && self
+							.ctx
+							.compiled_units()
+							.is_some_and(|units| units.caches_statements())
+							&& !crate::exec::planner::fold::changes_the_catalog(&plan)
+							&& !plan.any(|node| matches!(node, LogicalOp::Explain(_)));
+						let mut cached_plan = None;
+						if caches {
+							let ctx =
+								compile_phase!("bind", plan_session.bound_context(&self.ctx, txn));
+							let freed = crate::exec::vm::serve::free_literals(&plan, &ctx);
+							let (kept, mut shadowed, literals) = match freed {
+								Some((kept, literals)) => {
+									let shadowed: Vec<String> =
+										literals.iter().map(|(n, _)| n.clone()).collect();
+									(kept, shadowed, Some(literals))
+								}
+								None => (plan.clone(), Vec::new(), None),
+							};
+							// Keep SQL positional parameters (`$_1`, `$_2`, ...) unbound during
+							// front-end compilation so one cached VM program serves every bound
+							// parameter value (using `BoundOperand::Param` and dynamic `RecordScan`
+							// at scan open time).
+							for param in crate::exec::vm::serve::statement_params(&kept) {
+								if param.starts_with('_')
+									&& param.len() > 1 && param[1..]
+									.bytes()
+									.all(|b| b.is_ascii_digit())
+									&& !shadowed.contains(&param)
+								{
+									shadowed.push(param);
+								}
+							}
+							if let Ok(probe) = crate::exec::context::statement_context(
+								&ctx,
+								&plan_session.opt,
+								session_info.clone(),
+								txn,
+								&tokio_util::sync::CancellationToken::new(),
+								true,
+								crate::exec::context::ContextLevel::Root,
+								None,
 							)
-						} else {
-							served_for(plan, true)
-						};
-						compiled[at] = Some(PlannedStatement {
-							entry,
-							logged,
+							.await && let Ok(operator) = crate::exec::vm::out_of_line(|| {
+								crate::exec::vm::serve::front_end(
+									&probe,
+									kept,
+									Some(Arc::clone(&plan_session.opt.auth)),
+									0,
+									shadowed,
+								)
+							})
+							.await
+							{
+								let operator: Arc<dyn crate::exec::ExecOperator> = match literals {
+									Some(literals) => {
+										Arc::new(crate::exec::vm::serve::LiteralBound::new(
+											operator, literals,
+										))
+									}
+									None => operator,
+								};
+								cached_plan = Some(PlannedStatement {
+									entry: Planned::Compiled(Ok(
+										crate::exec::vm::RequestEntry::Operator(operator),
+									)),
+									logged: logged.clone(),
+									context: single.then_some(probe),
+								});
+							}
+						}
+						compiled[at] = Some(match cached_plan {
+							Some(planned) => planned,
+							None => {
+								let entry = if inline {
+									Planned::Compiled(
+										Box::pin(crate::exec::planner::plan_logical_inner(
+											plan,
+											&self.ctx,
+											&self.function_registry,
+											Arc::clone(txn),
+											Some(Arc::clone(&self.opt.auth)),
+											0,
+										))
+										.await
+										.map(crate::exec::vm::RequestEntry::Operator),
+									)
+								} else {
+									served_for(plan, true)
+								};
+								PlannedStatement {
+									entry,
+									logged,
+									context: None,
+								}
+							}
 						});
 					}
 					changed |= planning && !*read_only;
@@ -6166,6 +6828,12 @@ impl Executor {
 		// others ran fails alone, as any statement that fails to plan does.
 		if first == 0 {
 			self.request_rejection = judged.map(|(_, refusal)| refusal);
+		}
+		// Only a statement compiled into the request reads its program
+		// ([`crate::exec::vm::RequestEntry::Statement`]), so a request whose statements were each
+		// planned to an operator of their own, served or left to be reached puts none together.
+		if builder.is_empty() {
+			return (compiled, None);
 		}
 		let program =
 			compile_phase!("finish", crate::exec::planner::finish_request(builder, steps));
@@ -6197,7 +6865,7 @@ impl Executor {
 			Planned::Compiled(Err(error)) => {
 				let refusal = request_rejection(error)?;
 				Some(
-					self.rejection_of(txn, op, planning, position)
+					Box::pin(self.rejection_of(txn, op, planning, position))
 						.await
 						.unwrap_or((position, refusal)),
 				)
@@ -6208,14 +6876,14 @@ impl Executor {
 			| Planned::Reached {
 				..
 			} => match may_be_rejected(op) {
-				true => {
-					self.rejection_of(txn, op, planning, position).await.filter(|(_, refusal)| {
+				true => Box::pin(self.rejection_of(txn, op, planning, position)).await.filter(
+					|(_, refusal)| {
 						!matches!(
 							refusal,
 							crate::exec::vm::payload::Refusal::SchemaClauseEffect { .. }
 						)
-					})
-				}
+					},
+				),
 				false => None,
 			},
 		}
@@ -6238,6 +6906,7 @@ impl Executor {
 			&self.function_registry,
 			Arc::clone(txn),
 			Some(Arc::clone(&planning.opt.auth)),
+			planning.opt.import,
 			position,
 		)
 		.await
@@ -6269,36 +6938,93 @@ impl Executor {
 		cacheable: bool,
 		keep_logged: bool,
 		binds_rows: bool,
+		session_info: &Option<Arc<crate::exec::context::SessionInfo>>,
 		builder: &mut crate::exec::vm::RequestBuilder,
+		memo: Option<&surrealdb_expr::parser::StatementMemo>,
+		reuse_context: bool,
 	) -> PlannedStatement {
 		let logged = keep_logged.then(|| op.clone());
 		let served = || PlannedStatement {
 			entry: served_for(op.clone(), false),
 			logged: keep_logged.then(|| op.clone()),
+			context: None,
 		};
 		if !inline || (!planning.computed.is_empty() && reads_any(op, &planning.computed)) {
 			return served();
 		}
 		let ctx = compile_phase!("bind", planning.bound_context(&self.ctx, txn));
 		let opt = &planning.opt;
+		// An `INSERT` of literal rows is planned as the `INSERT` of a variable read when it
+		// runs, and runs with the rows bound to it.
+		if let Some((freed, literals)) = crate::exec::vm::serve::free_insert_rows(op, &ctx) {
+			let shadowed: Vec<String> = literals.iter().map(|(name, _)| name.clone()).collect();
+			let planned = Box::pin(crate::exec::planner::plan_request_statement_scoped(
+				freed,
+				&ctx,
+				&self.function_registry,
+				Arc::clone(txn),
+				Some(Arc::clone(&opt.auth)),
+				opt.import,
+				false,
+				&shadowed,
+				binds_rows,
+				Vec::new(),
+			))
+			.await
+			.map(|plan| {
+				crate::exec::vm::RequestEntry::Operator(Arc::new(
+					crate::exec::vm::serve::LiteralBound::new(plan, literals),
+				))
+			});
+			return PlannedStatement {
+				entry: Planned::Compiled(planned),
+				logged,
+				context: None,
+			};
+		}
 		let caches = cacheable
 			&& self.ctx.compiled_units().is_some_and(|units| units.caches_statements())
-			&& !crate::exec::planner::fold::changes_the_catalog(op)
+			&& (!crate::exec::planner::fold::changes_the_catalog(op)
+				|| crate::exec::vm::serve::is_constant_ddl(op))
 			&& !op.any(|node| matches!(node, LogicalOp::Explain(_)));
 		let freed = caches.then(|| crate::exec::vm::serve::free_literals(op, &ctx)).flatten();
 		let (kept, literals) = match &freed {
 			Some((kept, literals)) => (kept, literals.as_slice()),
 			None => (op, &[][..]),
 		};
-		if caches && crate::exec::vm::serve::kept_for_requests(kept, &ctx, literals) {
-			// Served from the cache of compiled statements as the request
-			// arrives, in a context of the session the statements before it
-			// leave. One whose compilation fails is served when it is reached,
-			// which raises its error as a statement planned then does.
-			let probe = crate::exec::context::statement_context(
+		// Where the statement reads its variables, as its plan alone decides it: held with the
+		// parsed statement where the plan kept is the one parsed, worked out for this request
+		// otherwise, and only where the statement may be kept.
+		let held = (caches && freed.is_none())
+			.then(|| memo.map(|memo| kept_op(op, kept, true, Some(memo))))
+			.flatten();
+		let own_uses = std::sync::OnceLock::new();
+		let uses = || match &held {
+			Some(held) => held.uses(),
+			None => own_uses.get_or_init(|| crate::exec::vm::serve::ParamUses::of(kept)),
+		};
+		// The variables the statement reads when it runs, worked out once for the request.
+		let mut reads =
+			caches.then(|| crate::exec::vm::serve::run_time_reads(uses(), &ctx, literals));
+		let keeps = caches
+			&& (reads.as_ref().is_some_and(|reads| {
+				crate::exec::vm::serve::kept_for_requests(kept, held.as_ref(), reads, &ctx)
+			}) || freed.is_none()
+				&& crate::exec::vm::serve::is_constant_read(kept)
+				&& self.ctx.compiled_units().is_some_and(|units| {
+					use std::hash::Hash;
+					let mut hasher = crate::exec::vm::units::SizedHasher::default();
+					kept.hash(&mut hasher);
+					hasher.admitted(|hash| units.admits_constant_statement(hash))
+				}));
+		// A statement that reads the value of an equality when it runs is kept only where the
+		// plan of that read reads the index the plan of the value would.
+		let mut probe = None;
+		let keeps = keeps && {
+			let made = crate::exec::context::statement_context(
 				&ctx,
 				opt,
-				self.extract_session_info(),
+				session_info.clone(),
 				txn,
 				&tokio_util::sync::CancellationToken::new(),
 				true,
@@ -6306,13 +7032,35 @@ impl Executor {
 				None,
 			)
 			.await;
+			let indexed = match &made {
+				Ok(made) => {
+					crate::exec::vm::serve::equality_lookups_stay_indexed(
+						made,
+						Some(&opt.auth),
+						kept,
+						reads.as_ref().expect("the reads are worked out for a cached statement"),
+					)
+					.await
+				}
+				Err(_) => true,
+			};
+			probe = Some(made);
+			indexed
+		};
+		if keeps {
+			// Served from the cache of compiled statements as the request
+			// arrives, in a context of the session the statements before it
+			// leave. One whose compilation fails is served when it is reached,
+			// which raises its error as a statement planned then does.
+			let probe = probe.expect("the probe is made for a kept statement");
+			let reads = reads.take().expect("the reads are worked out for a kept statement");
 			if let Ok(probe) = probe
 				&& let Ok(plan) = crate::exec::vm::out_of_line(|| {
 					crate::exec::vm::serve::kept_request_statement(
 						&probe,
-						kept.clone(),
+						held.unwrap_or_else(|| kept_op(op, kept, freed.is_none(), memo)),
 						Some(Arc::clone(&opt.auth)),
-						literals,
+						reads,
 					)
 				})
 				.await
@@ -6326,11 +7074,14 @@ impl Executor {
 				return PlannedStatement {
 					entry: Planned::Compiled(Ok(crate::exec::vm::RequestEntry::Operator(plan))),
 					logged,
+					context: reuse_context.then_some(probe),
 				};
 			}
 			return served();
 		}
-		let planned = crate::exec::planner::plan_request_statement(
+		// Planned in a future held apart: a statement served from the cache does not reach here,
+		// and does not carry its size.
+		let planned = Box::pin(crate::exec::planner::plan_request_statement(
 			op.clone(),
 			&ctx,
 			&self.function_registry,
@@ -6339,13 +7090,35 @@ impl Executor {
 			Some(Arc::new(opt.clone())),
 			binds_rows,
 			builder,
-		)
+		))
 		.await;
 		PlannedStatement {
 			entry: Planned::Compiled(planned),
 			logged,
+			context: None,
 		}
 	}
+}
+
+/// `kept`, the statement `op` as the cache of compiled statements keeps it, as its key holds it.
+///
+/// Where nothing was freed from `op`, `kept` is `op` itself, and the parsed statement's `memo`,
+/// which every request that runs the statement shares, holds it shared and hashed once. Otherwise,
+/// or without a memo, it is made for this request.
+fn kept_op(
+	op: &LogicalOp,
+	kept: &LogicalOp,
+	unfreed: bool,
+	memo: Option<&surrealdb_expr::parser::StatementMemo>,
+) -> crate::exec::vm::compile_cache::KeptOp {
+	use crate::exec::vm::compile_cache::KeptOp;
+	if unfreed && let Some(memo) = memo {
+		let held = memo.get_or_init(|| Arc::new(KeptOp::new(Arc::new(op.clone()))));
+		if let Some(kept) = held.downcast_ref::<KeptOp>() {
+			return kept.clone();
+		}
+	}
+	KeptOp::new(Arc::new(kept.clone()))
 }
 
 /// Whether `op` may hold a construct a region constraint rejects: a schema
@@ -6582,6 +7355,15 @@ mod tests {
 		assert!(super::estimate_bytes(&line) > crate::exec::trace::CAP_BYTES);
 	}
 
+	#[test]
+	fn a_bigdecimal_is_estimated_with_its_coefficient_heap_bytes() {
+		let big: surrealdb_types::BigDecimal = "1e147000".parse().unwrap();
+		let expected_heap = std::mem::size_of_val(&big) + big.heap_bytes();
+		assert!(expected_heap > 60_000);
+		let value = Value::Number(crate::val::Number::BigDecimal(Box::new(big)));
+		assert_eq!(super::estimate_bytes(&value), std::mem::size_of::<Value>() + expected_heap);
+	}
+
 	#[tokio::test]
 	async fn reached_credentials_replace_inert_request_payloads() {
 		for source in [
@@ -6721,7 +7503,7 @@ mod tests {
 		setup.commit().await.expect("committing the namespace");
 
 		let ses = Session::owner().with_ns("test").with_db("test");
-		let tx = Arc::new(ds.transaction(TransactionType::Write).await.expect("a transaction"));
+		let tx = ds.transaction(TransactionType::Write).await.expect("a transaction");
 		let results = ds
 			.run(
 				QueryRequest::new("BEGIN; COMMIT; CANCEL; RETURN 1", &ses)
@@ -7928,10 +8710,10 @@ mod tests {
 
 		use super::super::STATEMENT_CONFLICT_ATTEMPTS;
 		use crate::dbs::Session;
-		use crate::kvs::Datastore;
 		use crate::kvs::testing::{
 			RetryableConflictSite, inject_retryable_conflicts, retryable_conflict_count,
 		};
+		use crate::kvs::{Datastore, QueryRequest};
 
 		const SITE: RetryableConflictSite = RetryableConflictSite::StatementCommit;
 
@@ -7986,6 +8768,64 @@ mod tests {
 			);
 		}
 
+		/// A write whose subqueries are bound before it runs is one plan, not SurrealQL text. A
+		/// lost commit runs it again all the same.
+		#[cfg(feature = "postgres")]
+		#[tokio::test]
+		async fn a_planned_write_that_loses_its_commit_runs_again_and_applies_once() {
+			use crate::kvs::{QueryRequest, QuerySource};
+
+			let (ds, ses) = new_ds().await;
+			let _guard = inject_retryable_conflicts(
+				SITE,
+				ds.id(),
+				(STATEMENT_CONFLICT_ATTEMPTS - 1) as usize,
+			);
+			let sql = "UPDATE t SET n = n + (SELECT 1) WHERE id = 'counter'";
+			let mut res = ds
+				.run(QueryRequest::new(QuerySource::pgsql(sql), &ses))
+				.await
+				.expect("the query should run");
+			res.remove(0).result.expect("the write should run again until it commits");
+			assert_eq!(retryable_conflict_count(SITE, ds.id()), 0, "every conflict is consumed");
+			assert_eq!(
+				counter(&ds, &ses).await,
+				Value::Number(surrealdb_types::Number::Int(1)),
+				"the write applied once"
+			);
+		}
+
+		#[cfg(feature = "postgres")]
+		#[tokio::test]
+		async fn a_planned_write_that_keeps_losing_reports_the_conflict() {
+			use crate::kvs::{QueryRequest, QuerySource};
+
+			let (ds, ses) = new_ds().await;
+			let _guard =
+				inject_retryable_conflicts(SITE, ds.id(), STATEMENT_CONFLICT_ATTEMPTS as usize);
+			let sql = "UPDATE t SET n = n + (SELECT 1) WHERE id = 'counter'";
+			let mut res = ds
+				.run(QueryRequest::new(QuerySource::pgsql(sql), &ses))
+				.await
+				.expect("the query should run");
+			let err = res.remove(0).result.expect_err("the write should report the conflict");
+			assert_eq!(
+				err.query_details(),
+				Some(&surrealdb_types::QueryError::TransactionConflict),
+				"the conflict must arrive unwrapped: {err}"
+			);
+			assert_eq!(
+				retryable_conflict_count(SITE, ds.id()),
+				0,
+				"exactly the bounded number of attempts is made"
+			);
+			assert_eq!(
+				counter(&ds, &ses).await,
+				Value::Number(surrealdb_types::Number::Int(0)),
+				"nothing applied"
+			);
+		}
+
 		#[tokio::test]
 		async fn a_schema_statement_runs_again_too() {
 			let (ds, ses) = new_ds().await;
@@ -7994,6 +8834,38 @@ mod tests {
 			assert_eq!(retryable_conflict_count(SITE, ds.id()), 0, "every conflict is consumed");
 			let tables = query(&ds, &ses, "RETURN object::keys((INFO FOR DB).tables)").await;
 			assert_eq!(tables, Ok(Value::Array(Vec::<Value>::new().into())), "the table is gone");
+		}
+
+		/// A write supplied as a plan, as a front end that lowers its own statements supplies it,
+		/// runs again as a write of SurrealQL text does.
+		#[tokio::test]
+		async fn a_write_supplied_as_a_plan_runs_again_too() {
+			let (ds, ses) = new_ds().await;
+			let parsed = crate::syn::parse("UPDATE t:counter SET n += 1 RETURN VALUE n")
+				.expect("the statement parses")
+				.expressions;
+			let Some(surrealdb_expr::parser::TopLevelExpr::Expr(expr)) = parsed.into_iter().next()
+			else {
+				panic!("one statement");
+			};
+			let plan = crate::expr::logical::lower(expr).expect("the statement lowers");
+			let _guard = inject_retryable_conflicts(
+				SITE,
+				ds.id(),
+				(STATEMENT_CONFLICT_ATTEMPTS - 1) as usize,
+			);
+			let mut res =
+				ds.run(QueryRequest::new(vec![plan], &ses)).await.expect("the plan should run");
+			assert_eq!(
+				res.remove(0).result.map_err(|e| e.to_string()),
+				Ok(Value::Array(vec![Value::Number(surrealdb_types::Number::Int(1))].into()))
+			);
+			assert_eq!(retryable_conflict_count(SITE, ds.id()), 0, "every conflict is consumed");
+			assert_eq!(
+				counter(&ds, &ses).await,
+				Value::Number(surrealdb_types::Number::Int(1)),
+				"the write applied once"
+			);
 		}
 
 		#[tokio::test]
@@ -8367,6 +9239,244 @@ mod tests {
 			assert_eq!(sink.stage, Stage::Off);
 			assert_eq!(rx.len(), 1, "a committed attempt's held rows go out");
 		}
+
+		/// Discarding a failed attempt resets unreported inner-lookup walks and
+		/// their byte count so a retry's `report()` neither leaks stale edges
+		/// nor trips `WALKED_BYTES`, while leaving an earlier statement's
+		/// unfolded trace intact.
+		#[tokio::test]
+		async fn discard_staged_clears_inner_walks_and_walked_bytes_for_a_retried_attempt() {
+			use surrealdb_rpc::TraceKinds;
+
+			use crate::exec::trace::{Walk, WalkKind};
+			use crate::expr::Dir;
+			use crate::val::{RecordId, RecordIdKey, Value as InternalValue};
+
+			let rid = |tb: &str, key: String| RecordId {
+				table: tb.into(),
+				key: RecordIdKey::String(key.into()),
+			};
+			let long = |tag: &str, n: usize| format!("{tag}{n}{}", "x".repeat(100_000));
+
+			let (tx, _rx) = async_channel::unbounded();
+			let mut sink = sink(tx, 1000);
+			sink.trace = TraceKinds::RELATIONS.union(TraceKinds::REFERENCES);
+
+			// Statement 0 records a relation, then statement 1 fails before
+			// `reads_for(1)` folds statement 0: `discard_staged(1)` must not
+			// wipe statement 0's trace.
+			let stmt0 = sink.reads_for(0).expect("trace enabled");
+			stmt0.relation(
+				Some(rid("person", "a".into())),
+				rid("knows", "stmt0".into()),
+				Some(rid("person", "b".into())),
+			);
+			sink.begin_staging();
+			assert!(!sink.discard_staged(1));
+
+			// Statement 1 begins: folds statement 0 and records inner-lookup
+			// walks (> 600 KiB plus a walk to `person:b`) before failing prior
+			// to `report()`.
+			sink.begin_staging();
+			let attempt1 = sink.reads_for(1).expect("trace enabled");
+			assert!(
+				sink.statement_traces.contains_key(&0),
+				"statement 0's trace survived discard_staged(1)"
+			);
+			attempt1.hold(vec![
+				Walk {
+					source: rid("person", "a".into()),
+					reached: rid("knows", "stale".into()),
+					kind: WalkKind::Edge {
+						dir: Dir::Out,
+						far: rid("person", "b".into()),
+						ends: None,
+					},
+				},
+				Walk {
+					source: rid("person", "b".into()),
+					reached: rid("post", "stale".into()),
+					kind: WalkKind::Reference,
+				},
+			]);
+			for n in 0..3 {
+				attempt1.hold(vec![Walk {
+					source: rid("person", long("aborted", n)),
+					reached: rid("knows", long("aborted", n)),
+					kind: WalkKind::Edge {
+						dir: Dir::Out,
+						far: rid("person", "other".into()),
+						ends: None,
+					},
+				}]);
+			}
+
+			assert!(!sink.discard_staged(1));
+			let answer = InternalValue::RecordId(rid("person", "b".into()));
+			attempt1.report(Vec::new(), &answer);
+			assert!(
+				attempt1.take().is_empty(),
+				"existing Arc<StatementTrace> clones are cleared too"
+			);
+
+			// Retry of statement 1 holds another > 600 KiB of walks plus a
+			// fresh edge to `person:b`, then reports against `person:b`.
+			sink.begin_staging();
+			let attempt2 = sink.reads_for(1).expect("trace enabled");
+			for n in 0..3 {
+				attempt2.hold(vec![Walk {
+					source: rid("person", long("retried", n)),
+					reached: rid("knows", long("retried", n)),
+					kind: WalkKind::Edge {
+						dir: Dir::Out,
+						far: rid("person", "unused".into()),
+						ends: None,
+					},
+				}]);
+			}
+			attempt2.hold(vec![Walk {
+				source: rid("person", "c".into()),
+				reached: rid("knows", "fresh".into()),
+				kind: WalkKind::Edge {
+					dir: Dir::Out,
+					far: rid("person", "b".into()),
+					ends: None,
+				},
+			}]);
+			attempt2.report(Vec::new(), &answer);
+
+			let trace = attempt2.take();
+			assert!(
+				trace.truncated.is_empty(),
+				"aborted attempt's walk bytes must not trip WALKED_BYTES on retry"
+			);
+			assert!(trace.references.is_empty(), "aborted attempt's reference walk was cleared");
+			let edges: Vec<_> = trace.relations.iter().map(|r| r.edge.clone()).collect();
+			assert_eq!(edges, vec![surrealdb_types::RecordId::new("knows", "fresh")]);
+		}
+
+		/// End-to-end: when a standalone traced write statement records
+		/// `LookupTrace::Inner` walks (`StatementTrace::hold`) without reaching
+		/// `report()` and then loses its commit to a retryable
+		/// `TransactionConflict`, the committed retry does not report edges
+		/// walked only by the aborted attempt.
+		#[tokio::test]
+		async fn a_retried_write_does_not_report_inner_walks_from_a_conflicted_attempt() {
+			use surrealdb_rpc::TraceKinds;
+
+			let (ds, ses) = new_ds(ConfigMap::empty()).await;
+			let seed = "
+				DEFINE TABLE person;
+				DEFINE TABLE knows TYPE RELATION;
+				DEFINE TABLE gate;
+				CREATE person:a, person:b, person:c;
+				CREATE gate:1 SET phase = 1;
+				RELATE person:a->knows:stale->person:b;
+				RELATE person:c->knows:kept->person:b;
+			";
+			for res in ds.execute(seed, &ses, None).await.expect("seed runs") {
+				res.result.expect("seed statement succeeds");
+			}
+
+			// When attempt 1 enters `commit()` (with `knows:stale` held in
+			// `StatementTrace::walks` because `RETURN [person:b]` exited the
+			// filter before `trace::anchor` called `report()`), delete
+			// `knows:stale`, advance `gate:1.phase` to 2, and fence attempt 1
+			// so its commit fails with a retryable `TransactionConflict`.
+			let bg_ds = Arc::clone(&ds);
+			let bg_ses = ses.clone();
+			ds.commit_triggers().set_before_commit_hook(Box::new(move || {
+				Box::pin(async move {
+					for res in bg_ds
+						.execute("DELETE knows:stale; UPDATE gate:1 SET phase = 2;", &bg_ses, None)
+						.await
+						.expect("concurrent update runs")
+					{
+						res.result.expect("concurrent update succeeds");
+					}
+					let live = bg_ds.transaction_factory().live_writes();
+					live.fence_through(live.advance());
+				})
+			}));
+
+			let sql = "
+				{
+					UPDATE t:counter SET n += 1;
+					IF gate:1.phase = 1 {
+						RETURN (person:a->knows->person)[WHERE { RETURN [person:b]; }];
+					};
+					RETURN person:c->knows->person;
+				}
+			";
+			let parsed = crate::syn::parse(sql).expect("statement parses").expressions;
+			let Some(surrealdb_expr::parser::TopLevelExpr::Expr(expr)) = parsed.into_iter().next()
+			else {
+				panic!("expected a single expression statement");
+			};
+			let plan = crate::expr::logical::lower(expr).expect("statement lowers");
+			let (tx, rx) = async_channel::bounded(QUERY_STREAM_BUFFER);
+			let req = QueryRequest::new(vec![plan], &ses).with_trace(TraceKinds::RELATIONS);
+			let job = ds.run_streaming(req, tx).expect("query starts");
+			let drain = async {
+				let mut items = Vec::new();
+				while let Ok(item) = rx.recv().await {
+					items.push(item);
+				}
+				items
+			};
+			let (outcome, items) = futures::future::join(job.run, drain).await;
+			outcome.expect("streaming execution completes");
+
+			let mut edges = Vec::new();
+			let mut finished_err = None;
+			for item in &items {
+				match item {
+					QueryStreamItem::Trace {
+						index: 0,
+						trace,
+					} => {
+						assert!(trace.truncated.is_empty(), "trace must not be truncated");
+						edges.extend(trace.relations.iter().map(|r| r.edge.clone()));
+					}
+					QueryStreamItem::Finished {
+						index: 0,
+						error,
+						..
+					} => {
+						finished_err = error.as_ref().map(ToString::to_string);
+					}
+					QueryStreamItem::Rows {
+						..
+					}
+					| QueryStreamItem::Frame {
+						..
+					}
+					| QueryStreamItem::Value {
+						..
+					}
+					| QueryStreamItem::Trace {
+						..
+					}
+					| QueryStreamItem::Finished {
+						..
+					} => {}
+				}
+			}
+
+			assert_eq!(finished_err, None, "the second attempt commits");
+			assert_eq!(
+				edges,
+				vec![surrealdb_types::RecordId::new("knows", "kept")],
+				"deleted edge walked only by the conflicted attempt must not be reported"
+			);
+			let counter = ds
+				.execute("SELECT VALUE n FROM ONLY t:counter", &ses, None)
+				.await
+				.expect("counter read")
+				.remove(0)
+				.result;
+			assert_eq!(counter, Ok(int(1)), "the write applied once");
+		}
 	}
 
 	/// A bare `LIVE` or `KILL` that loses a retryable commit conflict runs
@@ -8554,6 +9664,76 @@ mod tests {
 			assert_eq!(Value::Uuid(created.id), id);
 		}
 
+		/// A commit action that reports it has been reached, then holds the commit until opened.
+		struct CommitGate {
+			reached: tokio::sync::oneshot::Sender<()>,
+			open: tokio::sync::oneshot::Receiver<()>,
+		}
+
+		impl surrealdb_datastore::close::CommitAction for CommitGate {
+			fn run(
+				self: Box<Self>,
+			) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+				Box::pin(async move {
+					let _ = self.reached.send(());
+					let _ = self.open.await;
+				})
+			}
+
+			fn scope(&self) -> surrealdb_datastore::close::ActionScope {
+				surrealdb_datastore::close::ActionScope::Transaction
+			}
+		}
+
+		/// A statement or block whose request is dropped while its own commit is still running
+		/// delivers its notifications once the commit lands: the flush runs with the commit, not
+		/// after the future that awaited it.
+		#[tokio::test]
+		async fn a_commit_whose_request_is_dropped_still_delivers_its_notifications() {
+			for (sql, record) in
+				[("CREATE person:1", "person:1"), ("BEGIN; CREATE person:2; COMMIT;", "person:2")]
+			{
+				let (ds, recv, ses) = new_ds().await;
+				let id = live(&ds, &ses).await;
+				let (reached, at_gate) = tokio::sync::oneshot::channel();
+				let (open, gate) = tokio::sync::oneshot::channel();
+				super::super::BEFORE_COMMIT_FLUSH.with(|slot| {
+					*slot.borrow_mut() = Some(Box::new(CommitGate {
+						reached,
+						open: gate,
+					}))
+				});
+				{
+					let request = ds.execute(sql, &ses, None);
+					tokio::select! {
+						answered = request => panic!("{sql:?} answered past its commit gate: {:?}", answered.map(|_| ())),
+						reached = at_gate => reached.expect("the commit reaches its gate"),
+					}
+				}
+				assert!(
+					recv.try_recv().is_err(),
+					"{sql:?}: nothing is delivered before the commit ends"
+				);
+				open.send(()).expect("the dropped commit runs on");
+				let created = tokio::time::timeout(Duration::from_secs(5), recv.recv())
+					.await
+					.unwrap_or_else(|_| {
+						panic!("{sql:?}: the committed write's notification arrives")
+					})
+					.expect("the channel should be open");
+				assert_eq!(created.action, Action::Create, "{sql:?}");
+				assert_eq!(Value::Uuid(created.id), id, "{sql:?}");
+				let landed = ds
+					.execute(&format!("RETURN record::exists({record})"), &ses, None)
+					.await
+					.expect("the read runs")
+					.remove(0)
+					.result
+					.expect("the read succeeds");
+				assert_eq!(landed, Value::Bool(true), "{sql:?}: the commit landed");
+			}
+		}
+
 		#[tokio::test]
 		async fn a_statement_in_a_transaction_block_is_not_retried() {
 			let (ds, _recv, ses) = new_ds().await;
@@ -8575,6 +9755,43 @@ mod tests {
 				"the lost commit is reported, not run again: {res:?}"
 			);
 			assert_eq!(lives(&ds, &ses).await, vec![id_of(&id)], "the KILL did not apply");
+		}
+
+		#[tokio::test]
+		async fn a_contended_gate_wait_honours_query_timeout() {
+			let (send, _recv) = crate::channel::bounded(64);
+			let ds = Datastore::builder()
+				.with_notify(send)
+				.with_query_timeout(Some(Duration::from_millis(50)))
+				.build_with_path("memory")
+				.await
+				.expect("datastore should open");
+			let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+			let txn = ds
+				.transaction(crate::kvs::TransactionType::Write)
+				.await
+				.expect("transaction should open");
+			txn.ensure_ns_db(None, "test", "test").await.expect("ns and db should be created");
+			txn.commit().await.expect("commit should succeed");
+			ds.execute("DEFINE TABLE person", &ses, None)
+				.await
+				.expect("DEFINE TABLE should run")
+				.remove(0)
+				.result
+				.expect("DEFINE TABLE should succeed");
+			let _held = ds.live_kill_gate.write().await;
+			let res = tokio::time::timeout(
+				Duration::from_secs(2),
+				ds.execute("LIVE SELECT * FROM person", &ses, None),
+			)
+			.await
+			.expect("query timeout must interrupt the gate wait")
+			.expect("LIVE should answer a query result");
+			let err = res[0].result.as_ref().expect_err("LIVE should time out while gated");
+			assert!(
+				err.to_string().contains("exceeded the timeout"),
+				"expected query timeout error, got: {err}"
+			);
 		}
 	}
 
@@ -9018,5 +10235,1300 @@ mod tests {
 		assert!(exec.apply_session_effects(true).is_err());
 		assert!(exec.carry_crossed);
 		assert_eq!(exec.ctx.value("b"), None);
+	}
+
+	/// A write statement on a caller-owned transaction whose future is dropped
+	/// after writing part of its change poisons the transaction so a later
+	/// `commit` is refused, whereas a statement dropped before writing anything
+	/// leaves earlier completed writes committable.
+	#[tokio::test]
+	async fn a_dropped_statement_poisons_a_caller_owned_transaction_only_after_writing() {
+		use std::time::Duration;
+
+		use surrealdb_kvs::TransactionType::Write;
+
+		use crate::catalog::providers::CatalogProvider;
+		use crate::kvs::QueryRequest;
+
+		let ds = Datastore::builder()
+			.without_maintenance_tasks()
+			.build_with_path("memory")
+			.await
+			.expect("in-memory datastore");
+		let setup_tx = ds.transaction(Write).await.expect("setup tx");
+		setup_tx.ensure_ns_db(None, "test", "test").await.expect("ns/db");
+		setup_tx.commit().await.expect("commit setup");
+
+		let session = Session::owner().with_ns("test").with_db("test");
+		let setup = ds
+			.execute(
+				"DEFINE TABLE item SCHEMALESS;
+				 DEFINE TABLE marker SCHEMALESS;
+				 CREATE marker:1 SET n = 0 RETURN NONE;
+				 DEFINE EVENT slow ON item WHEN $after.slow = true
+				     THEN { UPDATE marker:1 SET n += 1 RETURN NONE; sleep(1h) };",
+				&session,
+				None,
+			)
+			.await
+			.expect("schema setup");
+		for res in setup {
+			res.result.expect("schema statement");
+		}
+
+		// Dropping a `CREATE` mid-event after both `item:half` and `marker:1`
+		// have been written to `txn` must poison `txn` so `commit` is refused.
+		let txn = ds.transaction(Write).await.expect("caller txn");
+		let first = ds
+			.run(
+				QueryRequest::new("CREATE item:kept SET slow = false RETURN NONE;", &session)
+					.with_transaction(Arc::clone(&txn)),
+			)
+			.await
+			.expect("completed write");
+		first[0].result.as_ref().expect("first statement succeeded");
+
+		let before = txn.write_mutations();
+		{
+			let mut mid_write = std::pin::pin!(
+				ds.run(
+					QueryRequest::new("CREATE item:half SET slow = true RETURN NONE;", &session)
+						.with_transaction(Arc::clone(&txn)),
+				)
+			);
+			let mut observed_write = false;
+			for _ in 0..2_000 {
+				if txn.write_mutations() > before {
+					observed_write = true;
+					break;
+				}
+				let step = tokio::time::timeout(Duration::from_millis(5), mid_write.as_mut()).await;
+				assert!(step.is_err(), "slow event should not finish before being dropped");
+			}
+			assert!(observed_write, "statement should write before parking in sleep");
+		}
+
+		let err = txn.commit().await.expect_err("commit of half-applied statement must fail");
+		assert!(
+			err.to_string().contains("A statement failed after writing part of its change"),
+			"unexpected commit refusal: {err}",
+		);
+
+		let check = ds
+			.execute(
+				"SELECT VALUE id FROM item ORDER BY id; SELECT VALUE n FROM marker;",
+				&session,
+				None,
+			)
+			.await
+			.expect("verify rollback");
+		assert_eq!(check[0].result.as_ref().expect("items").to_sql(), "[]");
+		assert_eq!(check[1].result.as_ref().expect("marker").to_sql(), "[0]");
+
+		// Dropping a statement that wrote nothing must NOT poison `txn`: the
+		// earlier completed write still commits cleanly.
+		let txn = ds.transaction(Write).await.expect("second caller txn");
+		let completed = ds
+			.run(
+				QueryRequest::new("CREATE item:clean SET slow = false RETURN NONE;", &session)
+					.with_transaction(Arc::clone(&txn)),
+			)
+			.await
+			.expect("completed write");
+		completed[0].result.as_ref().expect("completed write succeeded");
+
+		let pre_write = ds.run(
+			QueryRequest::new("RETURN sleep(1h);", &session).with_transaction(Arc::clone(&txn)),
+		);
+		let timed_out = tokio::time::timeout(Duration::from_millis(25), pre_write).await;
+		assert!(timed_out.is_err(), "pre-write sleep should time out");
+
+		txn.commit().await.expect("pre-write drop must leave transaction committable");
+		let check = ds
+			.execute("SELECT VALUE id FROM item ORDER BY id;", &session, None)
+			.await
+			.expect("verify commit");
+		assert_eq!(check[0].result.as_ref().expect("items").to_sql(), "[item:clean]");
+	}
+
+	/// so shared references to `Executor::ctx` do not prevent compiling the
+	/// subscription's unit and `Executor::ctx` is never left holding a
+	/// cancelled read transaction.
+	mod live_arrival_context {
+		use std::sync::Arc;
+		use std::time::Duration;
+
+		use surrealdb_catalog::providers::CatalogProvider;
+		use surrealdb_expr::parser::TopLevelExpr;
+		use surrealdb_types::{Action, Notification};
+		use web_time::Instant;
+
+		use super::super::{AFTER_LIVE_ARRIVAL, Executor, context_mut};
+		use crate::dbs::{Session, TopLevelStatement};
+		use crate::expr::statements::LiveStatement;
+		use crate::kvs::{Datastore, TransactionType};
+		use crate::val::Value;
+
+		async fn setup_executor_with_params()
+		-> (Arc<Datastore>, async_channel::Receiver<Notification>, Session, Executor) {
+			let (send, recv) = crate::channel::bounded(64);
+			let ds = Datastore::builder()
+				.with_notify(send)
+				.build_with_path("memory")
+				.await
+				.expect("datastore should open");
+			let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+			let txn =
+				ds.transaction(TransactionType::Write).await.expect("transaction should open");
+			txn.ensure_ns_db(None, "test", "test").await.expect("ns and db should be created");
+			txn.commit().await.expect("commit should succeed");
+			ds.execute("DEFINE TABLE person", &ses, None)
+				.await
+				.expect("DEFINE TABLE should run")
+				.remove(0)
+				.result
+				.expect("DEFINE TABLE should succeed");
+
+			let opt = ds.setup_options(&ses);
+			let mut ctx = ds.setup_ctx().expect("context should build");
+			ctx.attach_session(&ses).expect("session should attach");
+			ctx.add_value("tb", Arc::new(Value::from("person")));
+			ctx.add_value("min", Arc::new(Value::from(18_i64)));
+			let exec = Executor::new(&ds, ctx.freeze(), opt);
+			(ds, recv, ses, exec)
+		}
+
+		fn parse_live(sql: &str) -> (TopLevelExpr, LiveStatement) {
+			let mut expr = crate::syn::parse(sql)
+				.expect("LIVE statement should parse")
+				.expressions
+				.into_iter()
+				.next()
+				.expect("query should contain one statement");
+			expr.prepare_credentials();
+			let TopLevelExpr::Live(ref live) = expr else {
+				panic!("expected TopLevelExpr::Live, got {expr:?}");
+			};
+			let cloned = (**live).clone();
+			(expr, cloned)
+		}
+
+		#[tokio::test]
+		async fn compile_arrived_live_succeeds_with_shared_context_and_leaves_ctx_untouched() {
+			let (ds, _recv, _ses, mut exec) = setup_executor_with_params().await;
+			let (_expr, live) = parse_live("LIVE SELECT * FROM type::table($tb) WHERE age >= $min");
+
+			let held = Arc::clone(&exec.ctx);
+			assert_eq!(Arc::strong_count(&exec.ctx), 2);
+			assert!(exec.ctx.try_tx().is_none());
+
+			let arrived = exec.compile_arrived_live(&ds, &live).await;
+			assert!(
+				arrived.is_some(),
+				"arrival compilation should succeed even when Executor::ctx has extra Arc clones"
+			);
+			assert!(
+				exec.ctx.try_tx().is_none(),
+				"Executor::ctx must not hold the temporary read transaction"
+			);
+			assert_eq!(
+				Arc::strong_count(&exec.ctx),
+				2,
+				"child context must be dropped before compile_arrived_live returns"
+			);
+			drop(held);
+
+			// Also verify that an existing transaction on `exec.ctx` is preserved
+			// untouched across `compile_arrived_live`, even when `exec.ctx` is shared.
+			let prior_txn = ds
+				.transaction(TransactionType::Read)
+				.await
+				.expect("prior read transaction should open");
+			context_mut(&mut exec.ctx)
+				.expect("context is unique here")
+				.set_transaction(Arc::clone(&prior_txn));
+			let held = Arc::clone(&exec.ctx);
+			assert_eq!(Arc::strong_count(&exec.ctx), 2);
+
+			let arrived = exec.compile_arrived_live(&ds, &live).await;
+			assert!(arrived.is_some(), "arrival compilation should still succeed");
+			let installed = exec.ctx.try_tx().expect("prior transaction must stay installed");
+			assert!(
+				Arc::ptr_eq(installed, &prior_txn),
+				"Executor::ctx must keep its original transaction rather than the temporary one"
+			);
+			drop(held);
+			drop(exec);
+			prior_txn.cancel().await.expect("prior read transaction should cancel");
+		}
+
+		#[tokio::test]
+		async fn arrive_live_leaves_no_cancelled_transaction_on_unshared_context_when_aborted_early()
+		 {
+			let (ds, _recv, _ses, mut exec) = setup_executor_with_params().await;
+			let (expr, live) = parse_live("LIVE SELECT * FROM type::table($tb) WHERE age >= $min");
+
+			assert_eq!(Arc::strong_count(&exec.ctx), 1);
+			assert!(exec.ctx.try_tx().is_none());
+
+			exec.arrive_live(&ds, live).await;
+			assert!(
+				exec.arrived_live.as_ref().and_then(|(_, arrived)| arrived.as_ref()).is_some(),
+				"arrive_live should store a compiled unit"
+			);
+			assert!(
+				exec.ctx.try_tx().is_none(),
+				"arrive_live must not leave a cancelled read transaction on Executor::ctx"
+			);
+			exec.arrived_live = None;
+
+			// Now run a bare LIVE statement whose execution is cancelled right after
+			// `compile_arrived_live` finishes, before `run_live` opens or installs
+			// the registration write transaction on `exec.ctx`.
+			let (arrived_tx, arrived_rx) = futures::channel::oneshot::channel::<()>();
+			let hook: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+				Box::pin(async move {
+					let _ = arrived_tx.send(());
+					std::future::pending::<()>().await;
+				});
+			AFTER_LIVE_ARRIVAL.with(|slot| *slot.borrow_mut() = Some(hook));
+			let start = Instant::now();
+			tokio::select! {
+				res = exec.execute_bare_statement(&ds, &start, TopLevelStatement::Ast(expr)) => {
+					panic!("statement was parked in AFTER_LIVE_ARRIVAL, got {res:?}");
+				}
+				signaled = arrived_rx => {
+					signaled.expect("arrival hook should signal after compile_arrived_live");
+				}
+			}
+			assert!(
+				exec.ctx.try_tx().is_none(),
+				"early termination after compile_arrived_live must leave no transaction on Executor::ctx"
+			);
+		}
+
+		#[tokio::test]
+		async fn live_select_arrives_with_shared_context_and_delivers_matching_notifications() {
+			let (ds, recv, ses, mut exec) = setup_executor_with_params().await;
+			let (expr, _live) = parse_live("LIVE SELECT * FROM type::table($tb) WHERE age >= $min");
+
+			// Hold an extra Arc clone across `compile_arrived_live`, verifying it
+			// remains shared and transaction-free at the end of arrival, then drop
+			// the extra reference before statement-boundary broker installation.
+			let held = Arc::clone(&exec.ctx);
+			assert_eq!(Arc::strong_count(&exec.ctx), 2);
+			let hook: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+				Box::pin(async move {
+					assert_eq!(
+						Arc::strong_count(&held),
+						2,
+						"extra Arc clone was held throughout compile_arrived_live"
+					);
+					assert!(
+						held.try_tx().is_none(),
+						"compile_arrived_live left no transaction on Executor::ctx"
+					);
+					drop(held);
+				});
+			AFTER_LIVE_ARRIVAL.with(|slot| *slot.borrow_mut() = Some(hook));
+
+			let res = exec
+				.execute_bare_statement(&ds, &Instant::now(), TopLevelStatement::Ast(expr))
+				.await
+				.expect("LIVE SELECT should succeed");
+			let Value::Uuid(live_id) = res else {
+				panic!("LIVE SELECT should return a uuid, got {res:?}");
+			};
+
+			ds.execute("CREATE person:young SET age = 12", &ses, None)
+				.await
+				.expect("CREATE young should run")
+				.remove(0)
+				.result
+				.expect("CREATE young should succeed");
+			ds.execute("CREATE person:adult SET age = 21", &ses, None)
+				.await
+				.expect("CREATE adult should run")
+				.remove(0)
+				.result
+				.expect("CREATE adult should succeed");
+
+			let notification = tokio::time::timeout(Duration::from_secs(1), recv.recv())
+				.await
+				.expect("a notification should arrive")
+				.expect("notification channel should remain open");
+			assert_eq!(notification.action, Action::Create);
+			assert_eq!(notification.id.to_string(), live_id.to_string());
+			assert!(
+				recv.try_recv().is_err(),
+				"only the record matching captured `$min` should notify"
+			);
+		}
+	}
+
+	/// End-to-end tests for non-transactional side effects across save point
+	/// rollbacks inside transactions that go on to commit:
+	/// 1. Inline live-query notifications (`DefaultBroker` and `LiveRecheck`),
+	/// 2. Scope-contingent vs transaction-scoped commit actions (`SendKill` vs
+	///    `ReleaseBuildOwnership`), and
+	/// 3. Scope-contingent rollback compensations (`CleanUncommittedBuild` for `DEFINE INDEX`).
+	#[cfg(feature = "kv-mem")]
+	mod save_point_side_effects_tests {
+		use std::sync::Arc;
+		use std::time::Duration;
+
+		use surrealdb_catalog::providers::{
+			CatalogProvider, DatabaseProvider, NamespaceProvider, TableProvider,
+		};
+		use surrealdb_kvs::TransactionType;
+		use surrealdb_types::{Action, Notification, ToSql, Value};
+
+		use crate::dbs::Session;
+		use crate::idx::IndexKeyBase;
+		use crate::key::KVKeyDecode;
+		use crate::key::schema::{BuildStateKey, DbRoot};
+		use crate::kvs::index::{IndexBuildPhase, IndexBuildState};
+		use crate::kvs::{Datastore, QueryRequest};
+
+		async fn new_inline_ds() -> (Arc<Datastore>, async_channel::Receiver<Notification>, Session)
+		{
+			let (send, recv) = crate::channel::bounded(128);
+			let ds = Datastore::builder()
+				.without_maintenance_tasks()
+				.with_notify(send)
+				.build_with_path("memory")
+				.await
+				.expect("datastore should open");
+			let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+			let txn =
+				ds.transaction(TransactionType::Write).await.expect("transaction should open");
+			txn.ensure_ns_db(None, "test", "test").await.expect("ns and db should be created");
+			txn.commit().await.expect("commit should succeed");
+			(ds, recv, ses)
+		}
+
+		async fn exec_all(ds: &Datastore, ses: &Session, sql: &str) -> Vec<Value> {
+			ds.execute(sql, ses, None)
+				.await
+				.expect("query batch should run")
+				.into_iter()
+				.map(|res| res.result.expect("statement should succeed"))
+				.collect()
+		}
+
+		async fn recv_one(recv: &async_channel::Receiver<Notification>) -> Notification {
+			tokio::time::timeout(Duration::from_secs(5), recv.recv())
+				.await
+				.expect("notification should arrive within timeout")
+				.expect("notification channel should remain open")
+		}
+
+		fn record_id_sql(notif: &Notification) -> String {
+			match &notif.result {
+				Value::Object(map) => {
+					map.get("id").map(ToSql::to_sql).unwrap_or_else(|| notif.result.to_sql())
+				}
+				other @ (Value::None
+				| Value::Null
+				| Value::Bool(_)
+				| Value::Number(_)
+				| Value::String(_)
+				| Value::Duration(_)
+				| Value::Datetime(_)
+				| Value::Uuid(_)
+				| Value::Array(_)
+				| Value::Bytes(_)
+				| Value::RecordId(_)
+				| Value::Table(_)
+				| Value::File(_)
+				| Value::Range(_)
+				| Value::Regex(_)
+				| Value::Geometry(_)
+				| Value::Date(_)
+				| Value::Time(_)
+				| Value::Timestamp(_)
+				| Value::Interval(_)
+				| Value::Set(_)) => other.to_sql(),
+			}
+		}
+
+		async fn all_build_state_keys(ds: &Datastore) -> Vec<BuildStateKey<'static>> {
+			let tx = ds.transaction(TransactionType::Read).await.expect("read tx");
+			let ns = tx.get_ns_by_name("test", None).await.unwrap().unwrap().namespace_id;
+			let db = tx.get_db_by_name("test", "test", None).await.unwrap().unwrap().database_id;
+			let range = DbRoot {
+				ns,
+				db,
+			}
+			.range()
+			.expect("db root range");
+			let raw = tx.keys_raw(range, u32::MAX, 0, None).await.expect("raw key scan");
+			tx.cancel().await.expect("cancel read tx");
+			raw.into_iter()
+				.filter(|k| Datastore::is_index_build_state_key(k))
+				.map(|k| {
+					let decoded = BuildStateKey::decode_key(&k).expect("valid BuildStateKey");
+					BuildStateKey {
+						ns: decoded.ns,
+						db: decoded.db,
+						tb: std::borrow::Cow::Owned(decoded.tb.into_owned()),
+						ix: decoded.ix,
+					}
+				})
+				.collect()
+		}
+
+		/// Item 1: Caught `INSERT ... ON DUPLICATE KEY UPDATE`, `UPSERT`,
+		/// `INSERT IGNORE` per-row failures, and nested `DEFINE API` save points
+		/// deliver no phantom inline `LIVE SELECT` notifications when the
+		/// surrounding transaction commits, while preserving notifications from
+		/// surviving scopes in exact order.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+		async fn caught_odku_upsert_and_nested_save_points_drop_rolled_back_inline_notifications() {
+			let (ds, recv, ses) = new_inline_ds().await;
+			exec_all(
+				&ds,
+				&ses,
+				"DEFINE TABLE person SCHEMALESS;
+				 CREATE person:1 SET v = 1 RETURN NONE;
+				 DEFINE API '/odku_fail' FOR get THEN {
+				     INSERT INTO person [{ id: person:1, v: 2 }]
+				         ON DUPLICATE KEY UPDATE v = 2
+				         RETURN <int>'not-an-int';
+				     { status: 200 };
+				 };
+				 DEFINE API '/upsert_fail' FOR get THEN {
+				     UPSERT person:1 SET v = 777 RETURN <int>'not-an-int';
+				     { status: 200 };
+				 };
+				 DEFINE API '/create_ok' FOR get THEN {
+				     CREATE person:released SET v = 20 RETURN NONE;
+				     { status: 200 };
+				 };
+				 DEFINE API '/inner_ok' FOR get THEN {
+				     CREATE person:folded_into_outer SET v = 31 RETURN NONE;
+				     { status: 200 };
+				 };
+				 DEFINE API '/outer_fail' FOR get THEN {
+				     CREATE person:outer_undone SET v = 30 RETURN NONE;
+				     LET $inner = api::invoke('/inner_ok');
+				     THROW 'abort outer scope';
+				 };",
+			)
+			.await;
+
+			let live_id = exec_all(&ds, &ses, "LIVE SELECT * FROM person;").await.remove(0);
+
+			// Standalone caught ODKU and UPSERT failures commit their outer
+			// `api::invoke` statement while rolling back the inner write scope:
+			// storage must stay at `v = 1` and zero notifications may arrive.
+			exec_all(&ds, &ses, "RETURN api::invoke('/odku_fail');").await;
+			exec_all(&ds, &ses, "RETURN api::invoke('/upsert_fail');").await;
+
+			let stored = exec_all(&ds, &ses, "SELECT VALUE v FROM ONLY person:1;").await.remove(0);
+			assert_eq!(stored, Value::from_t(1_i64), "person:1 must remain v = 1");
+
+			// Mixed `BEGIN ... COMMIT` block combining outer writes, caught ODKU,
+			// caught UPSERT, a released inner save point, a nested released-then-
+			// rolled-back save point, and an `INSERT IGNORE` with one good row
+			// and one failing row.
+			exec_all(
+				&ds,
+				&ses,
+				"BEGIN;
+				 CREATE person:before SET v = 10 RETURN NONE;
+				 LET $a = api::invoke('/odku_fail');
+				 LET $b = api::invoke('/create_ok');
+				 LET $c = api::invoke('/outer_fail');
+				 LET $d = api::invoke('/upsert_fail');
+				 INSERT IGNORE INTO person [
+				     { id: person:good_row, v: 40 },
+				     { id: person:1, v: 999 }
+				 ] RETURN NONE;
+				 CREATE person:after SET v = 50 RETURN NONE;
+				 COMMIT;",
+			)
+			.await;
+
+			let ids =
+				exec_all(&ds, &ses, "SELECT VALUE id FROM person ORDER BY id;").await.remove(0);
+			assert_eq!(
+				ids.to_sql(),
+				"[person:1, person:after, person:before, person:good_row, person:released]"
+			);
+
+			let mut seen = Vec::new();
+			for _ in 0..4 {
+				let notif = recv_one(&recv).await;
+				assert_eq!(Value::Uuid(notif.id), live_id);
+				seen.push((notif.action, record_id_sql(&notif)));
+			}
+			assert_eq!(
+				seen,
+				vec![
+					(Action::Create, "person:before".to_string()),
+					(Action::Create, "person:released".to_string()),
+					(Action::Create, "person:good_row".to_string()),
+					(Action::Create, "person:after".to_string()),
+				],
+				"only notifications from surviving scopes should be delivered, in order"
+			);
+			assert!(
+				recv.try_recv().is_err(),
+				"no phantom notification from rolled-back save points may remain queued"
+			);
+		}
+
+		/// Item 1 (caller-owned transactions & `LiveRecheck`): A save point
+		/// opened on a caller-owned transaction before a batch and rolled back
+		/// after it drops both buffered inline notifications (`DefaultBroker`)
+		/// and unseen-subscription recheck entries (`LiveRecheck`) from the
+		/// rolled-back batch, while delivering surviving batches to both
+		/// pre-existing and concurrently registered `LIVE SELECT` subscribers.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+		async fn caller_owned_transaction_and_live_recheck_drop_rolled_back_save_points() {
+			let (ds, recv, ses) = new_inline_ds().await;
+			exec_all(
+				&ds,
+				&ses,
+				"DEFINE TABLE person SCHEMALESS;
+				 CREATE person:existing SET v = 0 RETURN NONE;",
+			)
+			.await;
+
+			let live_initial = exec_all(&ds, &ses, "LIVE SELECT * FROM person;").await.remove(0);
+
+			let txn = ds.transaction(TransactionType::Write).await.expect("caller write txn");
+			ds.run(
+				QueryRequest::new("CREATE person:kept_before SET v = 1 RETURN NONE;", &ses)
+					.with_transaction(Arc::clone(&txn)),
+			)
+			.await
+			.expect("first batch")[0]
+				.result
+				.as_ref()
+				.expect("first batch ok");
+
+			// Open a save point directly on `txn` BEFORE running the second batch.
+			txn.new_save_point().await.expect("open caller save point");
+			ds.run(
+				QueryRequest::new(
+					"UPDATE person:existing SET v = 999 RETURN NONE;
+					 CREATE person:ghost SET v = 2 RETURN NONE;",
+					&ses,
+				)
+				.with_transaction(Arc::clone(&txn)),
+			)
+			.await
+			.expect("second batch")[0]
+				.result
+				.as_ref()
+				.expect("second batch ok");
+
+			// Concurrently register a second `LIVE SELECT` while `txn` is open.
+			// Its snapshot is newer than `txn`'s, so `txn` reaches it solely
+			// through `LiveRecheck`. Note that `person:existing` exists in
+			// storage (`v = 0`), so if `LiveRecheck` kept the rolled-back
+			// `UPDATE person:existing`, `images_for` would find the row present
+			// and emit a phantom `Action::Update`!
+			let live_concurrent = exec_all(&ds, &ses, "LIVE SELECT * FROM person;").await.remove(0);
+
+			txn.rollback_to_save_point().await.expect("rollback caller save point");
+
+			ds.run(
+				QueryRequest::new("CREATE person:kept_after SET v = 3 RETURN NONE;", &ses)
+					.with_transaction(Arc::clone(&txn)),
+			)
+			.await
+			.expect("third batch")[0]
+				.result
+				.as_ref()
+				.expect("third batch ok");
+
+			txn.commit().await.expect("commit caller txn");
+
+			// Both `live_initial` (via `DefaultBroker`) and `live_concurrent`
+			// (via `LiveRecheck`) must receive `person:kept_before` and
+			// `person:kept_after`, and neither may ever see `person:existing`
+			// or `person:ghost`.
+			let mut for_initial = Vec::new();
+			let mut for_concurrent = Vec::new();
+			while for_initial.len() < 2 || for_concurrent.len() < 2 {
+				let notif = recv_one(&recv).await;
+				let rid = record_id_sql(&notif);
+				assert!(
+					rid != "person:existing" && rid != "person:ghost",
+					"rolled-back write leaked notification: {notif:?}"
+				);
+				if Value::Uuid(notif.id) == live_initial {
+					for_initial.push((notif.action, rid));
+				} else if Value::Uuid(notif.id) == live_concurrent {
+					for_concurrent.push((notif.action, rid));
+				} else {
+					panic!("unexpected subscription id: {notif:?}");
+				}
+			}
+			assert_eq!(
+				for_initial,
+				vec![
+					(Action::Create, "person:kept_before".to_string()),
+					(Action::Create, "person:kept_after".to_string()),
+				]
+			);
+			// Each batch on a caller-owned transaction spawns its own background
+			// `LiveRecheck` read, so sort `for_concurrent` by record id while
+			// requiring exact FIFO order on `for_initial`.
+			for_concurrent.sort_by(|a, b| a.1.cmp(&b.1));
+			assert_eq!(
+				for_concurrent,
+				vec![
+					(Action::Create, "person:kept_after".to_string()),
+					(Action::Create, "person:kept_before".to_string()),
+				]
+			);
+
+			// Commit a sentinel write afterwards and read both sentinel
+			// notifications to ensure any background recheck deliveries have
+			// settled without late phantom notifications.
+			exec_all(&ds, &ses, "CREATE person:sentinel SET v = 4 RETURN NONE;").await;
+			for _ in 0..2 {
+				let notif = recv_one(&recv).await;
+				assert_eq!(record_id_sql(&notif), "person:sentinel");
+			}
+			assert!(recv.try_recv().is_err(), "no extra notifications may arrive");
+		}
+
+		/// Item 2: Rolling back a save point inside a committing transaction
+		/// drops scope-contingent commit actions (`KILL` and `REMOVE TABLE`'s
+		/// `SendKill`) so live subscriptions remain active and un-killed, while
+		/// retaining transaction-scoped cleanup actions (`REBUILD INDEX`'s
+		/// `ReleaseBuildOwnership`) so the rebuilt HNSW index does not end up
+		/// stranded `Online` with its `owner` still set.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+		async fn rolled_back_save_point_drops_kill_commit_actions_and_keeps_release_build_ownership()
+		 {
+			let (ds, recv, ses) = new_inline_ds().await;
+			exec_all(
+				&ds,
+				&ses,
+				"DEFINE TABLE person SCHEMALESS;
+				 DEFINE TABLE doomed SCHEMALESS;
+				 DEFINE TABLE marker SCHEMALESS;
+				 DEFINE TABLE vec_item SCHEMALESS;
+				 CREATE vec_item:1 SET vec = [1.0, 0.0] RETURN NONE;
+				 DEFINE INDEX hx ON vec_item FIELDS vec HNSW DIMENSION 2 DIST EUCLIDEAN TYPE F32;",
+			)
+			.await;
+
+			let live_person = exec_all(&ds, &ses, "LIVE SELECT * FROM person;").await.remove(0);
+			let live_doomed = exec_all(&ds, &ses, "LIVE SELECT * FROM doomed;").await.remove(0);
+
+			// 1. `KILL $id` inside a rolled-back save point on a caller-owned
+			// transaction that then commits must NOT send `Action::Killed`.
+			let caller_txn =
+				ds.transaction(TransactionType::Write).await.expect("caller write txn");
+			ds.run(
+				QueryRequest::new("CREATE marker:caller_ok SET boom = false RETURN NONE;", &ses)
+					.with_transaction(Arc::clone(&caller_txn)),
+			)
+			.await
+			.expect("caller marker")[0]
+				.result
+				.as_ref()
+				.expect("caller marker ok");
+			caller_txn.new_save_point().await.expect("open kill save point");
+			ds.run(
+				QueryRequest::new("KILL $id;", &ses)
+					.with_variables(Some(surrealdb_types::vars! { id: live_person.clone() }))
+					.with_transaction(Arc::clone(&caller_txn)),
+			)
+			.await
+			.expect("KILL in save point")[0]
+				.result
+				.as_ref()
+				.expect("KILL ok before rollback");
+			caller_txn.rollback_to_save_point().await.expect("rollback KILL save point");
+			caller_txn.commit().await.expect("commit caller_txn");
+
+			// 2. `REMOVE TABLE doomed` (`StoreInstr::KillOnCommit` -> `SendKill`)
+			// and `REBUILD INDEX hx ON vec_item` (`ReleaseBuildOwnership`) inside
+			// an event caught by `DEFINE API` inside a committing transaction:
+			// `SendKill` must be dropped while `ReleaseBuildOwnership` runs.
+			exec_all(
+				&ds,
+				&ses,
+				"DEFINE EVENT abort_side_effects ON marker WHEN $after.boom = true THEN {
+				     REMOVE TABLE doomed;
+				     REBUILD INDEX hx ON vec_item;
+				     THROW 'rollback event scope';
+				 };
+				 DEFINE API '/caught_side_effects' FOR get THEN {
+				     CREATE marker:bad SET boom = true RETURN NONE;
+				     { status: 200 };
+				 };",
+			)
+			.await;
+
+			exec_all(
+				&ds,
+				&ses,
+				"BEGIN;
+				 CREATE marker:good SET boom = false RETURN NONE;
+				 LET $r = api::invoke('/caught_side_effects');
+				 COMMIT;",
+			)
+			.await;
+
+			let markers =
+				exec_all(&ds, &ses, "SELECT VALUE id FROM marker ORDER BY id;").await.remove(0);
+			assert_eq!(markers.to_sql(), "[marker:caller_ok, marker:good]");
+
+			// Neither `live_person` nor `live_doomed` may have received `Killed`,
+			// and both subscriptions must still deliver subsequent writes.
+			exec_all(
+				&ds,
+				&ses,
+				"CREATE person:alive SET v = 1 RETURN NONE;
+				 CREATE doomed:alive SET v = 1 RETURN NONE;",
+			)
+			.await;
+
+			let first = recv_one(&recv).await;
+			let second = recv_one(&recv).await;
+			assert_eq!(first.action, Action::Create, "expected Create, got {first:?}");
+			assert_eq!(second.action, Action::Create, "expected Create, got {second:?}");
+			assert_eq!(
+				(Value::Uuid(first.id), record_id_sql(&first)),
+				(live_person, "person:alive".to_string())
+			);
+			assert_eq!(
+				(Value::Uuid(second.id), record_id_sql(&second)),
+				(live_doomed, "doomed:alive".to_string())
+			);
+			assert!(recv.try_recv().is_err(), "no Killed notification may be sent");
+
+			// `REBUILD INDEX hx ON vec_item` ran inside the rolled-back save
+			// point, so its `ReleaseBuildOwnership` (`ActionScope::Transaction`)
+			// must still have run when the outer transaction committed, leaving
+			// `phase == Online` and `owner == None`.
+			let tx = ds.transaction(TransactionType::Read).await.expect("read tx");
+			let ns = tx.get_ns_by_name("test", None).await.unwrap().unwrap().namespace_id;
+			let db = tx.get_db_by_name("test", "test", None).await.unwrap().unwrap().database_id;
+			let tb = crate::val::TableName::from("vec_item");
+			let ix = tx.expect_tb_index(ns, db, &tb, "hx").await.expect("hx index exists");
+			tx.cancel().await.expect("cancel read tx");
+			let ikb = IndexKeyBase::new(ns, db, tb, ix.index_id);
+
+			let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+			loop {
+				let tx = ds.transaction(TransactionType::Read).await.expect("read tx");
+				let state: IndexBuildState = tx
+					.get_key(&ikb.new_bs_key(), None)
+					.await
+					.expect("get build state")
+					.expect("hx build state must exist");
+				tx.cancel().await.expect("cancel read tx");
+				if state.phase == IndexBuildPhase::Online && state.owner.is_none() {
+					break;
+				}
+				assert!(
+					tokio::time::Instant::now() < deadline,
+					"ReleaseBuildOwnership failed to clear build owner after commit: {state:?}"
+				);
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		}
+
+		/// Item 3: `DEFINE INDEX` executed inside a rolled-back save point cleans
+		/// up its separately committed `!bs` durable build state via
+		/// `CleanUncommittedBuild` (`ActionScope::SavePoint`) even when the
+		/// outer transaction commits, leaves zero orphaned build-state entries
+		/// across repeated caught failures, and does not clobber a subsequent
+		/// `DEFINE INDEX` of the same name in the same outer transaction.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+		async fn rolled_back_save_point_cleans_uncommitted_define_index_build_state() {
+			let (ds, _recv, ses) = new_inline_ds().await;
+			exec_all(
+				&ds,
+				&ses,
+				"DEFINE TABLE account SCHEMALESS;
+				 CREATE account:1 SET email = 'one@example.com' RETURN NONE;
+				 DEFINE TABLE trigger_ix SCHEMALESS;
+				 DEFINE TABLE marker SCHEMALESS;
+				 DEFINE EVENT define_and_fail ON trigger_ix WHEN $event = 'CREATE' THEN {
+				     DEFINE INDEX email_ix ON account FIELDS email;
+				     THROW 'abort after define index';
+				 };
+				 DEFINE API '/caught_ix' FOR get THEN {
+				     CREATE trigger_ix RETURN NONE;
+				     { status: 200 };
+				 };",
+			)
+			.await;
+
+			// Repeated caught `DEFINE INDEX` failures inside one outer
+			// transaction that commits must leave zero `!bs` entries in storage.
+			exec_all(
+				&ds,
+				&ses,
+				"BEGIN;
+				 CREATE marker:1 RETURN NONE;
+				 LET $first = api::invoke('/caught_ix');
+				 LET $second = api::invoke('/caught_ix');
+				 COMMIT;",
+			)
+			.await;
+
+			assert_eq!(
+				exec_all(&ds, &ses, "SELECT VALUE id FROM marker;").await.remove(0).to_sql(),
+				"[marker:1]"
+			);
+			let leaked = all_build_state_keys(&ds).await;
+			assert!(
+				leaked.is_empty(),
+				"rolled-back DEFINE INDEX inside committing transaction leaked !bs keys: {leaked:?}"
+			);
+
+			// Now run a caught `DEFINE INDEX email_ix` failure followed in the
+			// SAME outer transaction by a succeeding `DEFINE INDEX email_ix`:
+			// the first build must be cleaned up without clobbering the second.
+			exec_all(
+				&ds,
+				&ses,
+				"BEGIN;
+				 LET $failed = api::invoke('/caught_ix');
+				 DEFINE INDEX email_ix ON account FIELDS email;
+				 CREATE account:2 SET email = 'two@example.com' RETURN NONE;
+				 COMMIT;",
+			)
+			.await;
+
+			let indexed = exec_all(
+				&ds,
+				&ses,
+				"SELECT VALUE id FROM account WITH INDEX email_ix
+				 WHERE email IN ['one@example.com', 'two@example.com']
+				 ORDER BY id;",
+			)
+			.await
+			.remove(0);
+			assert_eq!(indexed.to_sql(), "[account:1, account:2]");
+
+			let bs_keys = all_build_state_keys(&ds).await;
+			assert_eq!(
+				bs_keys.len(),
+				1,
+				"only the committed email_ix build state may remain: {bs_keys:?}"
+			);
+			let tx = ds.transaction(TransactionType::Read).await.expect("read tx");
+			let ns = tx.get_ns_by_name("test", None).await.unwrap().unwrap().namespace_id;
+			let db = tx.get_db_by_name("test", "test", None).await.unwrap().unwrap().database_id;
+			let tb = crate::val::TableName::from("account");
+			let ix = tx.expect_tb_index(ns, db, &tb, "email_ix").await.expect("email_ix exists");
+			assert_eq!(bs_keys[0].ix, ix.index_id);
+			let ikb = IndexKeyBase::new(ns, db, tb, ix.index_id);
+			let state: IndexBuildState = tx
+				.get_key(&ikb.new_bs_key(), None)
+				.await
+				.expect("read !bs")
+				.expect("committed !bs exists");
+			tx.cancel().await.expect("cancel read tx");
+			assert_eq!(state.phase, IndexBuildPhase::Online);
+			assert_eq!(state.owner, None);
+		}
+	}
+
+	mod begin_block_observability_and_unwind {
+		use std::sync::{Arc, Mutex};
+		use std::time::Duration;
+
+		use futures::StreamExt;
+		use surrealdb_expr::parser::TopLevelExpr;
+		use surrealdb_types::{QueryError, ToSql};
+
+		use crate::catalog::providers::CatalogProvider;
+		use crate::dbs::Session;
+		use crate::dbs::executor::{Executor, classify_anyhow_error};
+		use crate::err::EngineError;
+		use crate::iam::{Level, PolicyError, Role};
+		use crate::kvs::testing::{NonRetryableErrorSite, inject_non_retryable_error};
+		use crate::kvs::{Datastore, DatastoreError, Error as KvsError, TransactionType};
+		use crate::observe::error_class::{
+			CTX_CANCELLED, INTERNAL, PARSE, PERMISSION, STORAGE, TIMEOUT, TXN_CONFLICT,
+			TXN_CREATE_FAILED, TXN_TIMEOUT,
+		};
+		use crate::observe::{ExecutionObserver, Outcome, StatementEvent, StatementType};
+		use crate::syn::ParseError;
+
+		type RecordedStmt = (StatementType, Outcome, Option<&'static str>);
+
+		#[derive(Default)]
+		struct EventRecorder {
+			statements: Mutex<Vec<RecordedStmt>>,
+		}
+
+		impl EventRecorder {
+			fn take_statements(&self) -> Vec<RecordedStmt> {
+				std::mem::take(&mut *self.statements.lock().expect("statements lock"))
+			}
+		}
+
+		impl ExecutionObserver for EventRecorder {
+			fn on_statement_complete(&self, event: &StatementEvent) {
+				self.statements.lock().expect("statements lock").push((
+					event.safe.kind,
+					event.safe.outcome,
+					event.safe.error_class,
+				));
+			}
+		}
+
+		async fn datastore_with_recorder() -> (Arc<Datastore>, Session, Arc<EventRecorder>) {
+			let recorder = Arc::new(EventRecorder::default());
+			let observer: Arc<dyn ExecutionObserver> = Arc::clone(&recorder) as _;
+			let ds = Datastore::builder()
+				.without_maintenance_tasks()
+				.with_auth(true)
+				.with_observer(observer)
+				.build_with_path("memory")
+				.await
+				.expect("in-memory datastore");
+			let setup = ds.transaction(TransactionType::Write).await.expect("setup tx");
+			setup.ensure_ns_db(None, "test", "test").await.expect("ns/db");
+			setup.commit().await.expect("commit setup");
+			let session = Session::owner().with_ns("test").with_db("test");
+			ds.execute("DEFINE TABLE a SCHEMALESS;", &session, None).await.expect("define table a");
+			let _ = recorder.take_statements();
+			(ds, session, recorder)
+		}
+
+		#[test]
+		fn classify_anyhow_error_preserves_layer_error_classes() {
+			assert_eq!(
+				classify_anyhow_error(&anyhow::Error::new(
+					DatastoreError::QueryBeyondMemoryThreshold
+				)),
+				INTERNAL,
+			);
+			assert_eq!(
+				classify_anyhow_error(&anyhow::Error::new(DatastoreError::TransactionTimedout(
+					Duration::from_secs(1).into(),
+				))),
+				TXN_TIMEOUT,
+			);
+			let parse_err = crate::syn::parse("SELECT FROM ???").expect_err("invalid query");
+			assert_eq!(classify_anyhow_error(&parse_err), PARSE);
+			assert_eq!(
+				classify_anyhow_error(&anyhow::Error::new(ParseError::QueryTooLarge)),
+				INTERNAL,
+			);
+			assert_eq!(
+				classify_anyhow_error(&anyhow::Error::new(EngineError::QueryTimedout(
+					Duration::from_secs(2),
+				))),
+				TIMEOUT,
+			);
+			assert_eq!(
+				classify_anyhow_error(&anyhow::Error::new(EngineError::QueryCancelled)),
+				CTX_CANCELLED,
+			);
+			assert_eq!(
+				classify_anyhow_error(&anyhow::Error::new(KvsError::TransactionConflict(
+					"busy".to_string(),
+				))),
+				TXN_CONFLICT,
+			);
+			assert_eq!(
+				classify_anyhow_error(&anyhow::Error::new(
+					KvsError::Datastore("disk".to_string(),)
+				)),
+				STORAGE,
+			);
+			assert_eq!(
+				classify_anyhow_error(&anyhow::Error::new(PolicyError::InvalidRole(
+					"nope".to_string(),
+				))),
+				PERMISSION,
+			);
+		}
+
+		/// A memory-threshold refusal mid-way
+		/// through `BEGIN ... COMMIT` cancels the transaction, rewrites all
+		/// prior `Ok` statement slots to `Cancelled`, emits one corrective
+		/// `StatementEvent` per rewritten `Ok` statement, and classifies the
+		/// `BEGIN` failure as `internal` rather than `txn_create_failed`.
+		#[tokio::test]
+		async fn begin_block_memory_bail_classifies_error_rewrites_slots_and_emits_corrective_events()
+		 {
+			let (ds, ses, recorder) = datastore_with_recorder().await;
+			let opt = ds.setup_options(&ses);
+			let mut ctx = ds.setup_ctx().expect("context");
+			ctx.attach_session(&ses).expect("attach session");
+
+			let ast =
+				crate::syn::parse("BEGIN; CREATE a:1; CREATE a:2; COMMIT;").expect("parse block");
+			let ds_id = ds.id();
+			let guard_slot = Mutex::new(None);
+			let stream = futures::stream::iter(ast.expressions).map(|expr| {
+				if matches!(expr, TopLevelExpr::Commit) {
+					// Arm the deep-check memory refusal after both CREATEs have
+					// already succeeded and emitted their initial events.
+					*guard_slot.lock().expect("guard lock") = Some(inject_non_retryable_error(
+						NonRetryableErrorSite::ContextDeepCheckMemoryThreshold,
+						ds_id,
+					));
+				}
+				Ok(expr)
+			});
+
+			let results = Executor::execute_stream(&ds, ctx.freeze(), opt, false, stream)
+				.await
+				.expect("batch returns per-statement results");
+			drop(guard_slot);
+			assert_eq!(results.len(), 4);
+			assert!(results[0].result.is_ok(), "BEGIN slot holds NONE");
+			for idx in [1, 2] {
+				let err = results[idx].result.as_ref().expect_err("rolled-back CREATE must be Err");
+				assert_eq!(err.query_details(), Some(&QueryError::Cancelled));
+			}
+			let bail_err =
+				results[3].result.as_ref().expect_err("memory bail appends terminal Err");
+			assert!(bail_err.is_internal(), "unexpected bail error: {bail_err:?}");
+
+			let events = recorder.take_statements();
+			assert!(
+				events.iter().all(|(_, _, class)| *class != Some(TXN_CREATE_FAILED)),
+				"memory bail must never report txn_create_failed: {events:?}",
+			);
+			assert_eq!(
+				events,
+				vec![
+					(StatementType::Create, Outcome::Success, None),
+					(StatementType::Create, Outcome::Success, None),
+					(StatementType::Other, Outcome::Error, Some(INTERNAL)),
+					(StatementType::Other, Outcome::Error, Some(INTERNAL)),
+					(StatementType::Begin, Outcome::Error, Some(INTERNAL)),
+				],
+			);
+
+			let persisted =
+				ds.execute("SELECT VALUE id FROM a;", &ses, None).await.expect("verify rollback");
+			assert_eq!(persisted[0].result.as_ref().expect("rows").to_sql(), "[]");
+		}
+
+		/// Mid-block stream errors
+		/// (`TransactionTimedout`, `ParseError`) cancel the transaction,
+		/// rewrite prior `Ok` slots, emit matching corrective statement events,
+		/// and classify `BEGIN` by the underlying error rather than
+		/// `txn_create_failed`, while a genuine transaction-open failure still
+		/// emits `txn_create_failed`.
+		#[tokio::test]
+		async fn begin_block_timeout_and_parse_unwinds_classify_accurately_and_keep_real_txn_create_failed()
+		 {
+			let (ds, ses, recorder) = datastore_with_recorder().await;
+
+			// 1. Mid-block `DatastoreError::TransactionTimedout`.
+			{
+				let opt = ds.setup_options(&ses);
+				let mut ctx = ds.setup_ctx().expect("context");
+				ctx.attach_session(&ses).expect("attach session");
+				let ast = crate::syn::parse("BEGIN; CREATE a:1;").expect("parse");
+				let items: Vec<anyhow::Result<TopLevelExpr>> = ast
+					.expressions
+					.into_iter()
+					.map(Ok)
+					.chain(std::iter::once(Err(anyhow::Error::new(
+						DatastoreError::TransactionTimedout(Duration::from_millis(50).into()),
+					))))
+					.collect();
+				let results = Executor::execute_stream(
+					&ds,
+					ctx.freeze(),
+					opt,
+					false,
+					futures::stream::iter(items),
+				)
+				.await
+				.expect("batch completes");
+				assert_eq!(results.len(), 3);
+				assert_eq!(
+					results[1]
+						.result
+						.as_ref()
+						.expect_err("prior CREATE rewritten on stream timeout")
+						.query_details(),
+					Some(&QueryError::NotExecuted),
+				);
+				assert!(matches!(
+					results[2].result.as_ref().expect_err("timeout row").query_details(),
+					Some(QueryError::TimedOut { .. })
+				));
+				assert_eq!(
+					recorder.take_statements(),
+					vec![
+						(StatementType::Create, Outcome::Success, None),
+						(StatementType::Other, Outcome::Error, Some(TXN_TIMEOUT)),
+						(StatementType::Begin, Outcome::Error, Some(TXN_TIMEOUT)),
+					],
+				);
+			}
+
+			// 2. Mid-block `ParseError::InvalidQuery`.
+			{
+				let opt = ds.setup_options(&ses);
+				let mut ctx = ds.setup_ctx().expect("context");
+				ctx.attach_session(&ses).expect("attach session");
+				let ast = crate::syn::parse("BEGIN; CREATE a:2;").expect("parse");
+				let parse_err =
+					crate::syn::parse("SELECT FROM ???").expect_err("malformed trailing fragment");
+				let items: Vec<anyhow::Result<TopLevelExpr>> = ast
+					.expressions
+					.into_iter()
+					.map(Ok)
+					.chain(std::iter::once(Err(parse_err)))
+					.collect();
+				let results = Executor::execute_stream(
+					&ds,
+					ctx.freeze(),
+					opt,
+					false,
+					futures::stream::iter(items),
+				)
+				.await
+				.expect("batch completes");
+				assert_eq!(results.len(), 3);
+				assert_eq!(
+					results[1]
+						.result
+						.as_ref()
+						.expect_err("prior CREATE rewritten on stream parse error")
+						.query_details(),
+					Some(&QueryError::NotExecuted),
+				);
+				assert!(results[2].result.as_ref().expect_err("parse error row").is_validation());
+				assert_eq!(
+					recorder.take_statements(),
+					vec![
+						(StatementType::Create, Outcome::Success, None),
+						(StatementType::Other, Outcome::Error, Some(PARSE)),
+						(StatementType::Begin, Outcome::Error, Some(PARSE)),
+					],
+				);
+			}
+
+			// Neither aborted transaction persisted its row.
+			let persisted =
+				ds.execute("SELECT VALUE id FROM a;", &ses, None).await.expect("verify rollback");
+			assert_eq!(persisted[0].result.as_ref().expect("rows").to_sql(), "[]");
+			let _ = recorder.take_statements();
+
+			// 3. Real transaction-creation failure (`$missing` in MAX STALENESS)
+			// still reports `TXN_CREATE_FAILED` on the unexecuted block statements.
+			let open_failed = ds
+				.execute(
+					"BEGIN READ ONLY MAX STALENESS $missing; SELECT * FROM a; COMMIT;",
+					&ses,
+					None,
+				)
+				.await
+				.expect("failed begin fast-forwards cleanly");
+			assert_eq!(open_failed.len(), 3);
+			assert!(open_failed[1].result.is_err());
+			assert!(open_failed[2].result.is_err());
+			assert_eq!(
+				recorder.take_statements(),
+				vec![
+					(StatementType::Select, Outcome::Error, Some(TXN_CREATE_FAILED)),
+					(StatementType::Commit, Outcome::Error, Some(TXN_CREATE_FAILED)),
+					(StatementType::Begin, Outcome::Success, None),
+				],
+			);
+		}
+
+		/// An unconvertible statement result inside
+		/// `BEGIN ... COMMIT` rewrites all prior `Ok` rows to `NotExecuted`,
+		/// emits one corrective `StatementEvent` per rewritten `Ok` row (without
+		/// double-counting any slot that had already recorded `Err`), and still
+		/// runs statements after `COMMIT`.
+		#[tokio::test]
+		async fn begin_block_unconvertible_result_rewrites_slots_and_emits_corrective_events() {
+			let (ds, ses, recorder) = datastore_with_recorder().await;
+
+			let results = ds
+				.execute(
+					"BEGIN; CREATE a:1; CREATE a:2; RETURN |$x| $x; CREATE a:3; COMMIT; RETURN 'after';",
+					&ses,
+					None,
+				)
+				.await
+				.expect("query batch executes");
+			assert_eq!(results.len(), 7);
+			assert!(results[0].result.is_ok(), "BEGIN slot");
+			assert_eq!(
+				results[1].result.as_ref().expect_err("CREATE a:1 rewritten").query_details(),
+				Some(&QueryError::NotExecuted),
+			);
+			assert_eq!(
+				results[2].result.as_ref().expect_err("CREATE a:2 rewritten").query_details(),
+				Some(&QueryError::NotExecuted),
+			);
+			assert!(results[3].result.is_err(), "closure RETURN fails conversion");
+			assert_eq!(
+				results[4].result.as_ref().expect_err("CREATE a:3 skipped").query_details(),
+				Some(&QueryError::Cancelled),
+			);
+			assert_eq!(
+				results[5].result.as_ref().expect_err("COMMIT aborted").query_details(),
+				Some(&QueryError::NotExecuted),
+			);
+			assert_eq!(results[6].result.as_ref().expect("post-block RETURN").to_sql(), "'after'");
+
+			assert_eq!(
+				recorder.take_statements(),
+				vec![
+					(StatementType::Create, Outcome::Success, None),
+					(StatementType::Create, Outcome::Success, None),
+					(StatementType::Other, Outcome::Error, Some(INTERNAL)),
+					(StatementType::Other, Outcome::Error, Some(INTERNAL)),
+					(StatementType::Return, Outcome::Error, Some(INTERNAL)),
+					(StatementType::Begin, Outcome::Success, None),
+					(StatementType::Return, Outcome::Success, None),
+				],
+			);
+
+			let persisted =
+				ds.execute("SELECT VALUE id FROM a;", &ses, None).await.expect("verify rollback");
+			assert_eq!(persisted[0].result.as_ref().expect("rows").to_sql(), "[]");
+
+			// Verify an already-`Err` slot inside the block (denied `OPTION IMPORT`
+			// for a `Viewer` caller) is NOT double-counted as a second corrective
+			// statement event when a later statement aborts the block.
+			ds.execute("DEFINE TABLE pub_item SCHEMALESS PERMISSIONS FULL;", &ses, None)
+				.await
+				.expect("define public table");
+			let _ = recorder.take_statements();
+			let viewer =
+				Session::for_level(Level::Root, Role::Viewer).with_ns("test").with_db("test");
+			let mixed = ds
+				.execute(
+					"BEGIN; SELECT * FROM pub_item; OPTION IMPORT; RETURN |$x| $x; COMMIT;",
+					&viewer,
+					None,
+				)
+				.await
+				.expect("mixed block executes");
+			assert_eq!(mixed.len(), 5);
+			let mixed_events = recorder.take_statements();
+			let corrective_other_count = mixed_events
+				.iter()
+				.filter(|(kind, outcome, _)| {
+					*kind == StatementType::Other && *outcome == Outcome::Error
+				})
+				.count();
+			assert_eq!(
+				corrective_other_count, 1,
+				"only the 1 prior Ok slot should emit a corrective event, not the already-Err OPTION slot: {mixed_events:?}",
+			);
+		}
 	}
 }

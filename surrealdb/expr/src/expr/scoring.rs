@@ -1,6 +1,6 @@
 use std::hash::{Hash, Hasher};
 
-use surrealdb_types::{SqlFormat, ToSql, write_sql};
+use surrealdb_types::{SqlFormat, ToSql};
 
 #[derive(Clone, Debug, PartialOrd)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
@@ -9,6 +9,8 @@ pub enum Scoring {
 		k1: f32,
 		b: f32,
 	}, // BestMatching25
+	// Written by no index definition the parser accepts.
+	#[cfg_attr(feature = "arbitrary", arbitrary(skip))]
 	Vs, // VectorSearch
 }
 
@@ -58,13 +60,39 @@ impl Default for Scoring {
 }
 
 impl ToSql for Scoring {
-	fn fmt_sql(&self, f: &mut String, sql_fmt: SqlFormat) {
+	fn fmt_sql(&self, f: &mut String, _fmt: SqlFormat) {
 		match self {
 			Self::Bm {
 				k1,
 				b,
-			} => write_sql!(f, sql_fmt, "BM25({},{})", k1, b),
-			Self::Vs => write_sql!(f, sql_fmt, "VS"),
+			} => {
+				f.push_str("BM25(");
+				fmt_bm25_param(f, *k1);
+				f.push(',');
+				fmt_bm25_param(f, *b);
+				f.push(')');
+			}
+			Self::Vs => f.push_str("VS"),
 		}
+	}
+}
+
+/// Writes a `BM25` parameter as a float literal that reads back to the same `f32`.
+///
+/// The clause takes a number or `Infinity`, each with an optional sign, or `NaN`. A
+/// value too large for a 64-bit integer is written with an exponent, as its plain
+/// digits would read as an overflowing integer.
+fn fmt_bm25_param(f: &mut String, v: f32) {
+	use std::fmt::Write;
+	if v.is_nan() {
+		f.push_str("NaN");
+	} else if v == f32::INFINITY {
+		f.push_str("Infinity");
+	} else if v == f32::NEG_INFINITY {
+		f.push_str("-Infinity");
+	} else if v.abs() >= 1e18 {
+		let _ = write!(f, "{v:e}");
+	} else {
+		let _ = write!(f, "{v}");
 	}
 }

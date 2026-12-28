@@ -19,7 +19,7 @@ use crate::exec::field_rules::{
 	implied_definition, implied_definitions, implied_definitions_dropped,
 };
 use crate::expr::statements::define::DefineKind;
-use crate::expr::{Base, Idiom, Kind};
+use crate::expr::{Base, Kind};
 use crate::iam::{Action, ResourceKind};
 use crate::kvs::Transaction;
 use crate::val::{TableName, Value};
@@ -571,101 +571,12 @@ pub(crate) async fn define_field_statement_validate_computed_cycles(
 	// Fields are named by the key a record holds them under, which is how a
 	// clause names a field it reads. A nested field is read by nobody, so no
 	// edge leads to it and it cannot be on a cycle.
-	let Some(field_name) = definition.name.field_name() else {
+	if definition.name.field_name().is_none() {
 		return Ok(());
-	};
+	}
 
 	let fields = txn.all_tb_fields(ns, db, &definition.table, None).await?;
-
-	// Build adjacency list: field_name -> the fields its clauses read.
-	// Deps are always extracted on the fly (they are not stored).
-	// BTreeMap ensures deterministic iteration order for consistent cycle error messages.
-	let mut graph: std::collections::BTreeMap<String, Vec<String>> =
-		std::collections::BTreeMap::new();
-
-	for fd in fields.iter() {
-		// A derived component reads only the id, which no clause of its own
-		// can reach: it is a leaf of the graph.
-		if fd.is_key_part() {
-			continue;
-		}
-		if !fd.has_production_clause() {
-			continue;
-		}
-		let Some(name) = fd.name.field_name() else {
-			continue;
-		};
-		// Skip the field being defined; its new definition is inserted below.
-		if name == field_name {
-			continue;
-		}
-		graph.insert(name.to_owned(), fd.production_dependencies());
-	}
-
-	// Insert/replace the field being defined with its freshly-extracted deps
-	graph.insert(field_name.to_owned(), definition.production_dependencies());
-
-	// Iterative DFS cycle detection.
-	// States: 0 = unvisited, 1 = in current path, 2 = fully visited
-	let mut state: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new();
-	for key in graph.keys() {
-		state.insert(key.as_str(), 0);
-	}
-
-	// For each unvisited node, run DFS
-	for start in graph.keys() {
-		if state.get(start.as_str()) == Some(&2) {
-			continue;
-		}
-
-		// Stack holds (node, index_into_neighbors)
-		let mut stack: Vec<(&str, usize)> = vec![(start.as_str(), 0)];
-		// Track the path for error reporting
-		let mut path: Vec<&str> = vec![start.as_str()];
-		state.insert(start.as_str(), 1);
-
-		while let Some((node, idx)) = stack.last_mut() {
-			let neighbors = graph.get(*node).map(|v| v.as_slice()).unwrap_or(&[]);
-			if *idx < neighbors.len() {
-				let neighbor = neighbors[*idx].as_str();
-				*idx += 1;
-
-				// Only check neighbors that have a clause of their own (in the graph)
-				if !graph.contains_key(neighbor) {
-					continue;
-				}
-
-				match state.get(neighbor) {
-					Some(1) => {
-						// Found a cycle! Build the cycle path for the error message.
-						let cycle_start = path.iter().position(|&n| n == neighbor).unwrap_or(0);
-						// The names are shown as a statement writes them
-						let shown = |name: &str| Idiom::field(name).to_raw_string();
-						let cycle: Vec<String> =
-							path[cycle_start..].iter().map(|s| shown(s)).collect();
-						let cycle_str = format!("{} -> {}", cycle.join(" -> "), shown(neighbor));
-						bail!(ExecError::ComputedFieldCycle(cycle_str));
-					}
-					Some(0) | None => {
-						// Unvisited: push onto stack
-						state.insert(neighbor, 1);
-						path.push(neighbor);
-						stack.push((neighbor, 0));
-					}
-					_ => {
-						// Already fully visited (state 2), skip
-					}
-				}
-			} else {
-				// Done with this node's neighbors
-				state.insert(node, 2);
-				path.pop();
-				stack.pop();
-			}
-		}
-	}
-
-	Ok(())
+	crate::exec::field_rules::computed_cycles(&fields, definition)
 }
 
 /// Whether `definition` over `existing` can change the value the field derives
@@ -1001,7 +912,7 @@ mod tests {
 		for response in ds.execute(sql, &session, None).await.unwrap() {
 			response.result.unwrap();
 		}
-		let txn = Arc::new(ds.transaction(TransactionType::Write).await.unwrap());
+		let txn = ds.transaction(TransactionType::Write).await.unwrap();
 		let database = txn.expect_db_by_name("test", "test").await.unwrap();
 		let (ns, db) = (database.namespace_id, database.database_id);
 		let definition = catalog::FieldDefinition {

@@ -228,20 +228,56 @@ impl FullTextDelta {
 	}
 }
 
+/// One frame's term changes, by index and then by term: a change to a term the
+/// frame already holds is found by the term's text, with no key built for it.
+type TermFrame = HashMap<BufferedIndex, HashMap<String, FullTextDelta>>;
+
 /// Folds the term changes of `frame` into the enclosing `into`. A term `into`
 /// holds no change of takes `frame`'s delta as it is.
-fn fold_term_changes(
-	into: &mut HashMap<BufferedTerm, FullTextDelta>,
-	frame: HashMap<BufferedTerm, FullTextDelta>,
-) {
-	for (term, delta) in frame {
-		match into.entry(term) {
-			Entry::Occupied(mut held) => held.get_mut().apply(&delta),
-			Entry::Vacant(slot) => {
-				slot.insert(delta);
+fn fold_term_changes(into: &mut TermFrame, frame: TermFrame) {
+	for (index, terms) in frame {
+		let held = into.entry(index).or_default();
+		for (term, delta) in terms {
+			match held.entry(term) {
+				Entry::Occupied(mut held) => held.get_mut().apply(&delta),
+				Entry::Vacant(slot) => {
+					slot.insert(delta);
+				}
 			}
 		}
 	}
+}
+
+/// Records one change of a document's membership of a term in the term's `delta`
+/// ([`IndexDeltaBuffer::buffer_term_change`]), and answers 1 where the set it lands in was
+/// empty before it, 0 otherwise.
+fn record_term_change(
+	delta: &mut FullTextDelta,
+	doc_id: u64,
+	add: bool,
+	posting: Option<(u64, u64)>,
+	nid: Uuid,
+) -> u32 {
+	delta.nid = nid;
+	// A direction emptied again by a later change keeps the charge it already took,
+	// over-counting by one in that case — the safe direction for a limit.
+	let first = u32::from(delta.record(doc_id, add));
+	match posting {
+		Some((frequency, length)) if add && frequency > 0 => {
+			// A posting too large to hold is kept as none, so its document is read from what
+			// it stores.
+			let (frequency, length) = match (u32::try_from(frequency), u32::try_from(length)) {
+				(Ok(frequency), Ok(length)) => (frequency, length),
+				_ => (0, 0),
+			};
+			delta.set_posting(doc_id, frequency, length);
+		}
+		// A change carrying no posting on an index that keeps them: an earlier posting of the
+		// document no longer holds.
+		Some(_) => delta.set_posting(doc_id, 0, 0),
+		None => {}
+	}
+	first
 }
 
 /// Folds one document-statistics contribution into a frame's entry for an index.
@@ -269,7 +305,7 @@ pub struct IndexDeltaBuffer {
 	compactions: Mutex<Vec<HashMap<BufferedIndex, Uuid>>>,
 	/// Document ids this transaction moved into or out of each full-text term,
 	/// and the summed document-length and count contribution per index.
-	term_changes: Mutex<Vec<HashMap<BufferedTerm, FullTextDelta>>>,
+	term_changes: Mutex<Vec<TermFrame>>,
 	doc_stats: Mutex<Vec<HashMap<BufferedIndex, (DocLengthAndCount, Uuid)>>>,
 	/// Adjacency scopes that asked for a fold, and the node id to tag the
 	/// queue entry with.
@@ -382,39 +418,46 @@ impl IndexDeltaBuffer {
 	#[must_use]
 	pub fn buffer_term_change(
 		&self,
-		term: BufferedTerm,
+		term: &BufferedTerm,
 		doc_id: u64,
 		add: bool,
 		posting: Option<(u64, u64)>,
 		nid: Uuid,
 	) -> u32 {
+		self.buffer_term_changes(&term.index, [(term.term.as_str(), doc_id, add, posting)], nid)
+	}
+
+	/// [`Self::buffer_term_change`] of each of `changes` to terms of one index, `(term, doc_id,
+	/// add, posting)`, under one lock, answering how many of them land in a set that was
+	/// empty. A term the frame already holds is found by its text: only a term new to the frame
+	/// is copied into it.
+	#[must_use]
+	pub fn buffer_term_changes<'a>(
+		&self,
+		index: &BufferedIndex,
+		changes: impl IntoIterator<Item = (&'a str, u64, bool, Option<(u64, u64)>)>,
+		nid: Uuid,
+	) -> u32 {
 		let mut frames = self.term_changes.lock();
 		let frame = frames.last_mut().expect("the transaction frame is always present");
-		let delta = frame.entry(term).or_default();
-		delta.nid = nid;
-		// A direction emptied again by a later change keeps the charge it
-		// already took, over-counting by one in that case — the safe direction
-		// for a limit.
-		let first = u32::from(delta.record(doc_id, add));
-		match posting {
-			Some((frequency, length)) if add && frequency > 0 => {
-				// A posting too large to hold is kept as none, so its document is
-				// read from what it stores.
-				let (frequency, length) = match (u32::try_from(frequency), u32::try_from(length)) {
-					(Ok(frequency), Ok(length)) => (frequency, length),
-					_ => (0, 0),
-				};
-				delta.set_posting(doc_id, frequency, length);
-				first
-			}
-			// A change carrying no posting on an index that keeps them: an
-			// earlier posting of the document no longer holds.
-			Some(_) => {
-				delta.set_posting(doc_id, 0, 0);
-				first
-			}
-			None => first,
+		let terms = match frame.get_mut(index) {
+			Some(terms) => terms,
+			None => frame.entry(index.clone()).or_default(),
+		};
+		let mut fresh = 0;
+		for (term, doc_id, add, posting) in changes {
+			fresh += match terms.get_mut(term) {
+				Some(delta) => record_term_change(delta, doc_id, add, posting, nid),
+				None => record_term_change(
+					terms.entry(term.to_owned()).or_default(),
+					doc_id,
+					add,
+					posting,
+					nid,
+				),
+			};
 		}
+		fresh
 	}
 
 	/// This transaction's own contribution to one term, so a query in the same
@@ -425,7 +468,7 @@ impl IndexDeltaBuffer {
 	pub fn pending_term_change(&self, term: &BufferedTerm) -> (RoaringTreemap, RoaringTreemap) {
 		let mut merged = FullTextDelta::default();
 		for frame in self.term_changes.lock().iter() {
-			if let Some(delta) = frame.get(term) {
+			if let Some(delta) = frame.get(&term.index).and_then(|terms| terms.get(&term.term)) {
 				merged.apply_membership(delta);
 			}
 		}
@@ -442,7 +485,7 @@ impl IndexDeltaBuffer {
 	pub fn pending_term_change_of(&self, term: &BufferedTerm, doc_id: u64) -> i64 {
 		let mut net = 0i64;
 		for frame in self.term_changes.lock().iter() {
-			if let Some(delta) = frame.get(term) {
+			if let Some(delta) = frame.get(&term.index).and_then(|terms| terms.get(&term.term)) {
 				let change = i64::from(delta.added.contains(doc_id))
 					- i64::from(delta.removed.contains(doc_id));
 				net = (net + change).clamp(-1, 1);
@@ -486,7 +529,22 @@ impl IndexDeltaBuffer {
 			merged
 		};
 		frames.push(HashMap::new());
-		merged.into_iter().filter(|(_, delta)| !delta.is_empty()).collect()
+		merged
+			.into_iter()
+			.flat_map(|(index, terms)| {
+				terms.into_iter().filter(|(_, delta)| !delta.is_empty()).map(
+					move |(term, delta)| {
+						(
+							BufferedTerm {
+								index: index.clone(),
+								term,
+							},
+							delta,
+						)
+					},
+				)
+			})
+			.collect()
 	}
 
 	/// Drain the accumulated document statistics.
@@ -775,27 +833,27 @@ mod tests {
 		let nid = Uuid::nil();
 		let removed = Some((0, 0));
 		// One key for the term's additions, which carry their postings.
-		assert_eq!(buffer.buffer_term_change(term(), 7, true, Some((1, 10)), nid), 1);
-		assert_eq!(buffer.buffer_term_change(term(), 9, true, Some((2, 20)), nid), 0);
-		let _ = buffer.buffer_term_change(term(), 5, true, Some((3, 30)), nid);
-		let _ = buffer.buffer_term_change(term(), 7, true, Some((4, 40)), nid);
+		assert_eq!(buffer.buffer_term_change(&term(), 7, true, Some((1, 10)), nid), 1);
+		assert_eq!(buffer.buffer_term_change(&term(), 9, true, Some((2, 20)), nid), 0);
+		let _ = buffer.buffer_term_change(&term(), 5, true, Some((3, 30)), nid);
+		let _ = buffer.buffer_term_change(&term(), 7, true, Some((4, 40)), nid);
 		// Added then removed: the sum is nothing, the document is still named,
 		// and its posting no longer holds.
-		let _ = buffer.buffer_term_change(term(), 9, false, removed, nid);
+		let _ = buffer.buffer_term_change(&term(), 9, false, removed, nid);
 		buffer.push_save_point();
-		let _ = buffer.buffer_term_change(term(), 5, true, Some((5, 50)), nid);
+		let _ = buffer.buffer_term_change(&term(), 5, true, Some((5, 50)), nid);
 		buffer.rollback_save_point();
 		buffer.push_save_point();
-		let _ = buffer.buffer_term_change(term(), 11, true, Some((6, 60)), nid);
+		let _ = buffer.buffer_term_change(&term(), 11, true, Some((6, 60)), nid);
 		buffer.release_save_point();
 		// Added in the transaction, removed in a save point released into it.
-		let _ = buffer.buffer_term_change(term(), 21, true, Some((8, 80)), nid);
+		let _ = buffer.buffer_term_change(&term(), 21, true, Some((8, 80)), nid);
 		buffer.push_save_point();
-		let _ = buffer.buffer_term_change(term(), 21, false, removed, nid);
+		let _ = buffer.buffer_term_change(&term(), 21, false, removed, nid);
 		buffer.release_save_point();
 		// Removed, then re-added: the re-addition's posting holds.
-		let _ = buffer.buffer_term_change(term(), 23, false, removed, nid);
-		let _ = buffer.buffer_term_change(term(), 23, true, Some((9, 90)), nid);
+		let _ = buffer.buffer_term_change(&term(), 23, false, removed, nid);
+		let _ = buffer.buffer_term_change(&term(), 23, true, Some((9, 90)), nid);
 		let changes = buffer.take_term_changes();
 		let [(_, delta)] = changes.as_slice() else {
 			panic!("one term changed: {}", changes.len());
@@ -814,8 +872,8 @@ mod tests {
 		let buffer = IndexDeltaBuffer::new();
 		let nid = Uuid::nil();
 		for update in 1..=1000u64 {
-			let _ = buffer.buffer_term_change(term(), 7, false, Some((0, 0)), nid);
-			let _ = buffer.buffer_term_change(term(), 7, true, Some((update, 10 + update)), nid);
+			let _ = buffer.buffer_term_change(&term(), 7, false, Some((0, 0)), nid);
+			let _ = buffer.buffer_term_change(&term(), 7, true, Some((update, 10 + update)), nid);
 		}
 		let changes = buffer.take_term_changes();
 		let [(_, delta)] = changes.as_slice() else {
@@ -831,7 +889,7 @@ mod tests {
 		let nid = Uuid::nil();
 
 		buffer.push_save_point();
-		let _ = buffer.buffer_term_change(term(), 7, true, None, nid);
+		let _ = buffer.buffer_term_change(&term(), 7, true, None, nid);
 		buffer.buffer_doc_stats(term().index, stats(100, 1), nid);
 		buffer.rollback_save_point();
 
@@ -908,7 +966,7 @@ mod tests {
 		let nid = Uuid::nil();
 
 		buffer.push_save_point();
-		let _ = buffer.buffer_term_change(term(), 7, true, None, nid);
+		let _ = buffer.buffer_term_change(&term(), 7, true, None, nid);
 		buffer.buffer_doc_stats(term().index, stats(100, 1), nid);
 		buffer.release_save_point();
 
@@ -933,12 +991,12 @@ mod tests {
 
 		// The abandoned create attempt indexed a term the final record lacks.
 		buffer.push_save_point();
-		let _ = buffer.buffer_term_change(term(), 7, true, None, nid);
+		let _ = buffer.buffer_term_change(&term(), 7, true, None, nid);
 		buffer.buffer_doc_stats(term().index, stats(100, 1), nid);
 		buffer.rollback_save_point();
 
 		// The retry indexes the record it actually stored.
-		let _ = buffer.buffer_term_change(term(), 9, true, None, nid);
+		let _ = buffer.buffer_term_change(&term(), 9, true, None, nid);
 		buffer.buffer_doc_stats(term().index, stats(40, 1), nid);
 
 		let flushed = buffer.take_term_changes();
@@ -957,9 +1015,9 @@ mod tests {
 		let buffer = IndexDeltaBuffer::new();
 		let nid = Uuid::nil();
 
-		let _ = buffer.buffer_term_change(term(), 7, false, None, nid);
+		let _ = buffer.buffer_term_change(&term(), 7, false, None, nid);
 		buffer.buffer_doc_stats(term().index, stats(-100, -1), nid);
-		let _ = buffer.buffer_term_change(term(), 7, true, None, nid);
+		let _ = buffer.buffer_term_change(&term(), 7, true, None, nid);
 		buffer.buffer_doc_stats(term().index, stats(100, 1), nid);
 
 		let (added, removed) = buffer.pending_term_change(&term());
@@ -1020,11 +1078,11 @@ mod tests {
 			let buffer = IndexDeltaBuffer::new();
 			let nid = Uuid::nil();
 			for add in parent {
-				let _ = buffer.buffer_term_change(term(), 7, *add, None, nid);
+				let _ = buffer.buffer_term_change(&term(), 7, *add, None, nid);
 			}
 			buffer.push_save_point();
 			for add in child {
-				let _ = buffer.buffer_term_change(term(), 7, *add, None, nid);
+				let _ = buffer.buffer_term_change(&term(), 7, *add, None, nid);
 			}
 			let (added, removed) = buffer.pending_term_change(&term());
 			let pending = i64::from(added.contains(7)) - i64::from(removed.contains(7));
@@ -1067,10 +1125,11 @@ mod tests {
 				steps.push(step);
 				match step {
 					Step::Add(doc_id) => {
-						let _ = buffer.buffer_term_change(term(), doc_id, true, None, Uuid::nil());
+						let _ = buffer.buffer_term_change(&term(), doc_id, true, None, Uuid::nil());
 					}
 					Step::Remove(doc_id) => {
-						let _ = buffer.buffer_term_change(term(), doc_id, false, None, Uuid::nil());
+						let _ =
+							buffer.buffer_term_change(&term(), doc_id, false, None, Uuid::nil());
 					}
 					Step::Push => buffer.push_save_point(),
 					Step::Release => buffer.release_save_point(),

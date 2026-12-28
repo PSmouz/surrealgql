@@ -155,7 +155,8 @@ pub(crate) enum WalkStep<'a> {
 	First,
 	/// `[$]`.
 	Last,
-	/// `[e]`, a computed index or key, evaluated by [`FetchIndex`].
+	/// `[e]`, a computed index or key, evaluated by [`FetchIndex`] over the row the fetch is
+	/// taken over.
 	Index,
 	/// A step the walk does not go through.
 	Unsupported,
@@ -166,11 +167,13 @@ pub(crate) trait FetchWalk: Sync {
 	fn step(&self) -> WalkStep<'_>;
 }
 
-/// The value of the computed index of a step, evaluated in `ctx`.
+/// The value of the computed index of a step, evaluated in `ctx` over `row`, the value the fetch
+/// is taken over as it was before any of its paths was walked.
 pub(crate) trait FetchIndex<S>: Sync {
 	fn index<'a>(
 		&'a self,
 		ctx: &'a ExecutionContext,
+		row: &'a Value,
 		step: &'a S,
 	) -> crate::exec::BoxFut<'a, crate::expr::FlowResult<Value>>;
 }
@@ -187,7 +190,8 @@ pub(crate) struct FetchLinks<'a> {
 }
 
 /// Fetch all specified fields for a value, over paths of steps held in any
-/// form, their computed indexes evaluated by `index`.
+/// form, their computed indexes evaluated by `index` over `value` as it was
+/// before any path was walked.
 pub(crate) async fn fetch_fields_with<S: FetchWalk, E: FetchIndex<S>>(
 	ctx: &ExecutionContext,
 	mut value: Value,
@@ -195,8 +199,16 @@ pub(crate) async fn fetch_fields_with<S: FetchWalk, E: FetchIndex<S>>(
 	index: &E,
 	links: FetchLinks<'_>,
 ) -> crate::expr::FlowResult<Value> {
+	// The walk rewrites `value` in place, so a computed index reads a copy of the row, taken only
+	// where a path holds one.
+	let computed = fields.iter().flatten().any(|step| matches!(step.step(), WalkStep::Index));
+	let row = if computed {
+		value.clone()
+	} else {
+		Value::None
+	};
 	for field in fields {
-		fetch_field_path(ctx, &mut value, field, index, links, Slot::Unread).await?;
+		fetch_field_path(ctx, &mut value, field, index, &row, links, Slot::Unread).await?;
 	}
 	Ok(value)
 }
@@ -209,12 +221,14 @@ pub(crate) async fn fetch_fields_with<S: FetchWalk, E: FetchIndex<S>>(
 /// fully recursive traversal.
 ///
 /// `first` is what a window holds for `value`, read when `value` is a record id: it serves the
-/// first record the walk fetches, and every later fetch of the walk reads for itself.
+/// first record the walk fetches, and every later fetch of the walk reads for itself. `row` is the
+/// value a computed index is evaluated over.
 fn fetch_field_path<'a, S: FetchWalk, E: FetchIndex<S>>(
 	ctx: &'a ExecutionContext,
 	value: &'a mut Value,
 	path: &'a [S],
 	index: &'a E,
+	row: &'a Value,
 	links: FetchLinks<'a>,
 	first: Slot<'a>,
 ) -> crate::exec::BoxFut<'a, crate::expr::FlowResult<()>> {
@@ -256,6 +270,7 @@ fn fetch_field_path<'a, S: FetchWalk, E: FetchIndex<S>>(
 							arr.as_mut_slice(),
 							&path[depth..],
 							index,
+							row,
 							links,
 						)
 						.await;
@@ -270,12 +285,20 @@ fn fetch_field_path<'a, S: FetchWalk, E: FetchIndex<S>>(
 							arr.as_mut_slice(),
 							&path[depth + 1..],
 							index,
+							row,
 							links,
 						)
 						.await;
 					} else if let Value::Object(obj) = current {
-						return fetch_each(ctx, obj.values_mut(), &path[depth + 1..], index, links)
-							.await;
+						return fetch_each(
+							ctx,
+							obj.values_mut(),
+							&path[depth + 1..],
+							index,
+							row,
+							links,
+						)
+						.await;
 					} else {
 						return Ok(());
 					}
@@ -306,7 +329,7 @@ fn fetch_field_path<'a, S: FetchWalk, E: FetchIndex<S>>(
 				// (string or numeric-as-string key); anything else is a no-op,
 				// matching how other unsupported parts are handled.
 				WalkStep::Index => {
-					let index_value = index.index(ctx, &path[depth]).await?;
+					let index_value = index.index(ctx, row, &path[depth]).await?;
 					let next = match (&mut *current, &index_value) {
 						(Value::Array(arr), Value::Number(n)) => {
 							n.as_array_index().and_then(|idx| arr.get_mut(idx))
@@ -336,10 +359,11 @@ async fn fetch_each<'a, S: FetchWalk, E: FetchIndex<S>>(
 	values: impl Iterator<Item = &'a mut Value>,
 	remaining_path: &'a [S],
 	index: &'a E,
+	row: &'a Value,
 	links: FetchLinks<'a>,
 ) -> crate::expr::FlowResult<()> {
 	for item in values {
-		fetch_field_path(ctx, item, remaining_path, index, links, Slot::Unread).await?;
+		fetch_field_path(ctx, item, remaining_path, index, row, links, Slot::Unread).await?;
 	}
 	Ok(())
 }
@@ -352,6 +376,7 @@ async fn fetch_each_element<'a, S: FetchWalk, E: FetchIndex<S>>(
 	elements: &'a mut [Value],
 	remaining_path: &'a [S],
 	index: &'a E,
+	row: &'a Value,
 	links: FetchLinks<'a>,
 ) -> crate::expr::FlowResult<()> {
 	let include = |rid: &RecordId| links.ahead.is_none_or(|ahead| !ahead.holds(rid));
@@ -371,7 +396,7 @@ async fn fetch_each_element<'a, S: FetchWalk, E: FetchIndex<S>>(
 		} else {
 			Slot::Unread
 		};
-		fetch_field_path(ctx, &mut elements[at], remaining_path, index, links, slot).await?;
+		fetch_field_path(ctx, &mut elements[at], remaining_path, index, row, links, slot).await?;
 	}
 	Ok(())
 }
@@ -552,6 +577,21 @@ pub(crate) async fn fetch_raw_deref_slot(
 	}
 }
 
+/// Whether a locking read in `mode` reads its row with a conflict-registering read
+/// ([`fetch_raw_record_for_update`]), so that a write to the row committed by another transaction
+/// after the lock was taken fails one of the two at commit, wherever that writer runs.
+///
+/// An exclusive lock always does. A shared lock (`FOR SHARE`) does where locked reads conflict
+/// only with writes ([`crate::kvs::Transaction::shared_locked_reads`]); elsewhere two shared
+/// holders of one row would fail each other's commit, so it reads the row plainly and the lock
+/// binds only the writers that consult it.
+pub(crate) fn locked_read_registers(
+	txn: &crate::kvs::Transaction,
+	mode: surrealdb_datastore::row_locks::RowLockMode,
+) -> bool {
+	mode == surrealdb_datastore::row_locks::RowLockMode::Exclusive || txn.shared_locked_reads()
+}
+
 /// Fetch a single raw record value as a locked read, registering the
 /// record key for commit-time conflict detection.
 ///
@@ -582,6 +622,90 @@ pub(crate) async fn fetch_raw_record_for_update(
 	let mut data = record.data.clone();
 	crate::exec::migrate::replay_record(ctx, &rid.table, &mut data, generation).await?;
 	Ok(Some(data))
+}
+
+/// What the caller still owes before it may hold a pessimistic row lock on a record of a table,
+/// as [`lock_authority`] answers it.
+pub(crate) enum LockAuthority {
+	/// The caller may lock any record of the table.
+	Granted,
+	/// The caller may lock a record of the table only where the table's `PERMISSIONS FOR update`
+	/// guard admits it: [`LockAuthority::admit`] judges the record once it is read.
+	Judge(PhysicalPermission),
+}
+
+impl LockAuthority {
+	/// Refuses the lock on `rid`, whose stored image is `row`, unless the caller may update it.
+	pub(crate) async fn admit(
+		&self,
+		ctx: &ExecutionContext,
+		rid: &RecordId,
+		row: &Value,
+	) -> crate::expr::FlowResult<()> {
+		match self {
+			LockAuthority::Granted => Ok(()),
+			LockAuthority::Judge(guard) => {
+				let admitted = check_permission_for_value(guard, row, None, ctx)
+					.await
+					.context("Permission check failed")?;
+				if admitted {
+					Ok(())
+				} else {
+					Err(lock_refused(ctx, &rid.table))
+				}
+			}
+		}
+	}
+}
+
+/// Whether the caller may hold a pessimistic row lock (`FOR UPDATE`, `FOR SHARE` and the SQL
+/// front ends' other locking clauses) on records of `table`, answered before the lock is taken.
+///
+/// A lock held on a record blocks the writers of every other session, so it needs the authority to
+/// write the record, whichever front end asks for it:
+///
+/// - A system user (`ROOT`, `NAMESPACE`, `DATABASE`) needs [`Action::Edit`] on the database: an
+///   `OWNER` or `EDITOR` may lock, a `VIEWER` is refused. This is the rule the SQL front ends apply
+///   to a viewer before planning, which then also requires the SQL `UPDATE` grant.
+/// - A record user, or a guest where authentication is enabled, needs the table's `PERMISSIONS FOR
+///   update`: `FULL` grants, `NONE` and a table with no definition refuse, and a `WHERE` guard is
+///   judged per record ([`LockAuthority::Judge`]) against the record as stored.
+/// - A frame that runs without permission checks (an event body, a permission guard, a `SECURITY
+///   DEFINER` API) and a session the database does not check (authentication disabled) may lock.
+///
+/// A refusal is an error, never a lock silently not taken: a caller that reads with `FOR UPDATE`
+/// relies on the lock for the write it makes next.
+pub(crate) async fn lock_authority(
+	ctx: &ExecutionContext,
+	table: &TableName,
+) -> crate::expr::FlowResult<LockAuthority> {
+	use crate::iam::ResourceKind;
+
+	let db_ctx = ctx.database().context("a locked read requires a database context")?;
+	if !should_check_perms(db_ctx, Action::Edit).context("Failed to check permissions")? {
+		return Ok(LockAuthority::Granted);
+	}
+	validate_record_user_access(db_ctx)?;
+	let auth = &ctx.root().auth;
+	if !auth.is_record() && !auth.is_anon() {
+		ctx.is_allowed(Action::Edit, ResourceKind::Record, crate::expr::Base::Db)
+			.map_err(crate::expr::ControlFlow::Err)?;
+		return Ok(LockAuthority::Granted);
+	}
+	match crate::exec::vm::descriptor::update_permission(ctx, table).await? {
+		PhysicalPermission::Allow => Ok(LockAuthority::Granted),
+		PhysicalPermission::Deny => Err(lock_refused(ctx, table)),
+		guard @ PhysicalPermission::Conditional(_) => Ok(LockAuthority::Judge(guard)),
+	}
+}
+
+/// The refusal of a row lock on a record of `table` to a caller that may not update it.
+fn lock_refused(ctx: &ExecutionContext, table: &TableName) -> crate::expr::ControlFlow {
+	crate::expr::ControlFlow::Err(anyhow::Error::new(crate::iam::PolicyError::NotAllowed {
+		actor: ctx.root().auth.id().to_owned(),
+		action: Action::Edit.to_string(),
+		resource: format!("lock on a record of table {table}"),
+	}))
 }
 
 /// Process a fetched record: check table-level permissions, evaluate computed
@@ -690,8 +814,8 @@ pub(crate) async fn fetch_record_no_perms_slot(
 	rid: &RecordId,
 	slot: Slot<'_>,
 ) -> crate::expr::FlowResult<Value> {
-	if ctx.refuses_dereference() {
-		return Err(anyhow::Error::new(crate::exec::migrate::MigrationError::Dereference).into());
+	if let Some(refusal) = ctx.dereference_refusal(rid) {
+		return Err(refusal.into());
 	}
 	// When the program has a unit for the record's table,
 	// the record is read through that unit.
@@ -754,8 +878,8 @@ pub(crate) async fn fetch_record_slot(
 	rid: &RecordId,
 	slot: Slot<'_>,
 ) -> crate::expr::FlowResult<Value> {
-	if ctx.refuses_dereference() {
-		return Err(anyhow::Error::new(crate::exec::migrate::MigrationError::Dereference).into());
+	if let Some(refusal) = ctx.dereference_refusal(rid) {
+		return Err(refusal.into());
 	}
 	// When the program has a unit for the record's table,
 	// the record is read through that unit.
@@ -802,8 +926,8 @@ pub(crate) async fn record_exists(
 	rid: &RecordId,
 	check_perms: bool,
 ) -> crate::expr::FlowResult<bool> {
-	if ctx.refuses_dereference() {
-		return Err(anyhow::Error::new(crate::exec::migrate::MigrationError::Dereference).into());
+	if let Some(refusal) = ctx.dereference_refusal(rid) {
+		return Err(refusal.into());
 	}
 	let Some(val) = fetch_raw_deref(ctx, rid, ctx.version_stamp()).await? else {
 		return Ok(false);
@@ -828,6 +952,69 @@ pub(crate) async fn record_exists(
 					.context("Permission check failed")
 			}
 		}
+	})
+	.await
+}
+
+/// Whether `rid` names an edge record the caller can see, for `record::is_edge`
+/// and `.is_edge()`.
+///
+/// Answered under the same tenant and table `SELECT` permission gates as
+/// [`record_exists`], without materialising the record's fields (only computed
+/// fields that a conditional table `SELECT` permission itself reads are derived
+/// by its [`ComputedFieldGuard`](crate::exec::permission::ComputedFieldGuard)):
+/// a record the caller may not select is hidden (`false`), so edge existence is
+/// never leaked across permission boundaries. `check_perms` false reads the
+/// record without permissions, as a dereference made while a permission is
+/// judged does.
+pub(crate) async fn record_is_edge(
+	ctx: &ExecutionContext,
+	rid: &RecordId,
+	check_perms: bool,
+) -> crate::expr::FlowResult<bool> {
+	if let Some(refusal) = ctx.dereference_refusal(rid) {
+		return Err(refusal.into());
+	}
+	let db_ctx = ctx.database().context("record_is_edge requires database context")?;
+	if check_perms {
+		validate_record_user_access(db_ctx)?;
+	}
+	let txn = db_ctx.txn();
+	let version = ctx.version_stamp();
+	let (record, generation) = crate::exec::migrate::stamped_record(
+		&txn,
+		db_ctx.ns_ctx.ns.namespace_id,
+		db_ctx.db.database_id,
+		&rid.table,
+		&rid.key,
+		version,
+	)
+	.await
+	.context("Failed to fetch record")?;
+	if record.data.is_none() {
+		return Ok(false);
+	}
+	let is_edge = record.is_edge();
+	if !check_perms
+		|| !should_check_perms(db_ctx, Action::View).context("Failed to check permissions")?
+	{
+		return Ok(is_edge);
+	}
+	let (ctx, rid) = (ctx.clone(), rid.clone());
+	crate::exec::trampoline::nest(async move {
+		let select_perm = table_select_permission(&ctx, &rid.table).await?;
+		let allowed = match &select_perm {
+			PhysicalPermission::Deny => false,
+			PhysicalPermission::Allow => true,
+			PhysicalPermission::Conditional(_) => {
+				let mut val = record.data.clone();
+				crate::exec::migrate::replay_record(&ctx, &rid.table, &mut val, generation).await?;
+				check_permission_for_value(&select_perm, &val, None, &ctx)
+					.await
+					.context("Permission check failed")?
+			}
+		};
+		Ok(allowed && is_edge)
 	})
 	.await
 }

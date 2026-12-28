@@ -83,46 +83,49 @@ impl StatementStream {
 		buffer: &mut BytesMut,
 		complete: bool,
 	) -> Result<Option<TopLevelExpr>, RenderedError> {
-		let slice = &buffer[..buffer.len().min(u32::MAX as usize)];
-		// Bytes that are not UTF-8 end the input that can be read: statements
-		// before them still parse, and a statement that reaches them fails.
-		let mut invalid = false;
-		let src = match std::str::from_utf8(slice) {
-			Ok(s) => s,
-			Err(e) => {
-				// A character split at the end of a partial buffer waits for
-				// its remaining bytes.
-				invalid = e.error_len().is_some() || complete;
-				std::str::from_utf8(&slice[..e.valid_up_to()]).expect("validated prefix")
+		super::lit::with_parse_regex_scope(|| {
+			let slice = &buffer[..buffer.len().min(u32::MAX as usize)];
+			// Bytes that are not UTF-8 end the input that can be read: statements
+			// before them still parse, and a statement that reaches them fails.
+			let mut invalid = false;
+			let src = match std::str::from_utf8(slice) {
+				Ok(s) => s,
+				Err(e) => {
+					// A character split at the end of a partial buffer waits for
+					// its remaining bytes.
+					invalid = e.error_len().is_some() || complete;
+					std::str::from_utf8(&slice[..e.valid_up_to()]).expect("validated prefix")
+				}
+			};
+			let complete = complete && !invalid && src.len() == buffer.len();
+			let parsed = entry::statement(src, &self.settings.next(), complete);
+			if invalid && matches!(parsed, Statement::NeedMore | Statement::Empty { .. }) {
+				return Err(SyntaxError::new("Invalid, non valid UTF-8 bytes, in source")
+					.render_on(src)
+					.offset_location(self.line_offset, self.col_offset));
 			}
-		};
-		let complete = complete && !invalid && src.len() == buffer.len();
-		let parsed = entry::statement(src, &self.settings.next(), complete);
-		if invalid && matches!(parsed, Statement::NeedMore | Statement::Empty { .. }) {
-			return Err(SyntaxError::new("Invalid, non valid UTF-8 bytes, in source")
-				.render_on(src)
-				.offset_location(self.line_offset, self.col_offset));
-		}
-		match parsed {
-			Statement::Empty {
-				consumed,
-			} => {
-				let eaten = buffer.split_to(consumed as usize);
-				self.accumulate_line_col(&eaten);
-				Ok(None)
+			match parsed {
+				Statement::Empty {
+					consumed,
+				} => {
+					let eaten = buffer.split_to(consumed as usize);
+					self.accumulate_line_col(&eaten);
+					Ok(None)
+				}
+				Statement::NeedMore => Ok(None),
+				Statement::Parsed {
+					stmt,
+					consumed,
+				} => {
+					let eaten = buffer.split_to(consumed as usize);
+					self.accumulate_line_col(&eaten);
+					Ok(Some(*stmt))
+				}
+				Statement::Rejected(e) => {
+					Err(super::api::render(src, &e)
+						.offset_location(self.line_offset, self.col_offset))
+				}
 			}
-			Statement::NeedMore => Ok(None),
-			Statement::Parsed {
-				stmt,
-				consumed,
-			} => {
-				let eaten = buffer.split_to(consumed as usize);
-				self.accumulate_line_col(&eaten);
-				Ok(Some(*stmt))
-			}
-			Statement::Rejected(e) => {
-				Err(super::api::render(src, &e).offset_location(self.line_offset, self.col_offset))
-			}
-		}
+		})
 	}
 }

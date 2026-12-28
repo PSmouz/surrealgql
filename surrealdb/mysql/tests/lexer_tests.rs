@@ -199,6 +199,80 @@ fn test_executable_comments() {
 }
 
 #[test]
+fn an_ordinary_comment_does_not_nest_and_ends_at_its_first_close() {
+	// A `/*!` inside an ordinary, line or hash comment opens nothing: the statement is what
+	// follows the comment.
+	for sql in [
+		"/* x /*! y */ SELECT 1",
+		"/* a */ /* /*! */ SELECT 1",
+		"-- c /*! d\nSELECT 1",
+		"# c /*! d\nSELECT 1",
+		"/*!99999 x */ SELECT 1",
+		"/*M!100000 x */ SELECT 1",
+	] {
+		let tokens = tokenize(sql).unwrap_or_else(|e| panic!("{sql:?}: {e}"));
+		assert_eq!(tokens[0].kind, TokenKind::Keyword(Keyword::Select), "{sql:?}");
+		assert_eq!(tokens[1].kind, TokenKind::IntLiteral(1), "{sql:?}");
+		assert_eq!(tokens[2].kind, TokenKind::Eof, "{sql:?}");
+	}
+	// The comment ends at its first `*/`, so a second one is not part of it, and an unclosed
+	// comment is refused.
+	let tokens = tokenize("/* x /*! y */ */ SELECT 1").unwrap();
+	assert_eq!(tokens[0].kind, TokenKind::Star);
+	assert_eq!(tokens[1].kind, TokenKind::Slash);
+	assert!(tokenize("/* x /*! y").is_err());
+}
+
+#[test]
+fn executable_comments_are_expanded_where_the_lexer_reads_them() {
+	use surrealdb_mysql::lexer::expand_executable_comments;
+
+	let expand = |sql: &str| expand_executable_comments(sql).expect(sql).into_owned();
+	// The marks and the version digits become spaces and no other byte moves.
+	assert_eq!(
+		expand("/*! SET @a = 1 */"),
+		format!("{} SET @a = 1 {}", " ".repeat(3), " ".repeat(2))
+	);
+	assert_eq!(
+		expand("/*!80000 SELECT 1 */;"),
+		format!("{} SELECT 1 {};", " ".repeat(8), " ".repeat(2))
+	);
+	assert_eq!(
+		expand("SELECT /*!50000 1 */ + 1"),
+		format!("SELECT {} 1 {} + 1", " ".repeat(8), " ".repeat(2))
+	);
+	// Two executable comments, and a nested one, each give up their marks.
+	assert_eq!(expand("/*! a */ /*! b */").trim(), format!("a{}b", " ".repeat(8)));
+	assert_eq!(
+		expand("/*! SELECT /*! 1 */ */").split_whitespace().collect::<Vec<_>>(),
+		["SELECT", "1"]
+	);
+	// An ordinary comment that holds the marks stays as written, and so does what follows it.
+	assert_eq!(
+		expand("/* a /*! b */ /*! SELECT 1 */").trim(),
+		format!("/* a /*! b */{}SELECT 1", " ".repeat(5))
+	);
+	for sql in [
+		"/*!99999 SELECT 1 */",
+		"/* x /*! y */ SELECT 1",
+		"-- c /*! d\nSELECT 1",
+		"# c /*! d\nSELECT 1",
+		"SELECT '/*! x */'",
+		"SELECT `/*!`",
+		"SELECT 1",
+		"",
+	] {
+		let expanded = expand_executable_comments(sql).expect(sql);
+		assert!(matches!(expanded, std::borrow::Cow::Borrowed(_)), "{sql:?}");
+		assert_eq!(expanded, sql);
+	}
+	// What the lexer refuses is refused.
+	for sql in ["/*! SELECT 1", "/*! SELECT 'x */", "/*! SELECT /*! 1 */"] {
+		assert!(expand_executable_comments(sql).is_err(), "{sql:?}");
+	}
+}
+
+#[test]
 fn test_charset_introducers() {
 	let tokens = tokenize("_utf8mb4'hello' _binary 0x01AF _latin1'test' _utf8mb4").unwrap();
 	assert_eq!(tokens[0].kind, TokenKind::CharsetIntro("utf8mb4".to_string()));

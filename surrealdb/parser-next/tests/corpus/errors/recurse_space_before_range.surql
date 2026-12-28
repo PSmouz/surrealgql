@@ -1,0 +1,1 @@
+a.{ ..+collect}(->knows->person)

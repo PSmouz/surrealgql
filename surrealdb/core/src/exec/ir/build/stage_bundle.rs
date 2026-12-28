@@ -161,6 +161,7 @@ mod tests {
 			unit: unit(),
 			serves_late: false,
 			late_bound: false,
+			import: false,
 		};
 		bind_catalog_unit(&input, &effects, Some(&crate::exec::surface::FULL))
 	}

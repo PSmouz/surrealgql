@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use url::Url;
 
 use super::{Client, RouterState};
-use crate::conn::{Route, Router};
+use crate::conn::{Reply, Route, Router};
 use crate::engine::{SessionError, session_error_to_error};
 use crate::method::BoxFuture;
 #[cfg(any(feature = "native-tls", feature = "rustls"))]
@@ -168,18 +168,18 @@ pub(crate) async fn run_router(
 				}
 
 				let session_id = route.request.session_id;
-				let command = route.request.command.clone();
+				let command = super::replay_copy(&route.request.command);
 
 				// Get session state for this session_id
 				let session_state = match state.sessions.get(&session_id) {
 					Some(Ok(state)) => state,
 					Some(Err(error)) => {
-						route.response.send(Err(session_error_to_error(error))).await.ok();
+						route.response.send(Err(session_error_to_error(error))).ok();
 						continue;
 					}
 					None => {
 						let error = session_error_to_error(SessionError::NotFound(session_id));
-						route.response.send(Err(error)).await.ok();
+						route.response.send(Err(error)).ok();
 						continue;
 					}
 				};
@@ -209,11 +209,12 @@ pub(crate) async fn run_router(
 
 					// Convert api::err::Error to wire error type
 					let db_result = result;
-					route.response.send(db_result).await.ok();
+					route.response.send(db_result.map(Reply::from)).ok();
 				});
 			}
 		}
 	}
+	route_rx.close();
 	// The loop only ends once the SDK has closed its session channel, so no
 	// further `Drop` events will arrive to detach what is left.
 	state.detach_all().await;

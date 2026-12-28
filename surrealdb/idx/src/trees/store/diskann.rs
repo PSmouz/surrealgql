@@ -60,6 +60,12 @@ impl DiskAnnIndexes {
 		Ok(ix.expect("wrapper is always present after creation"))
 	}
 
+	/// Returns the cached DiskANN wrapper when one is already resident.
+	pub(super) async fn peek(&self, tb: TableId, ikb: &IndexKeyBase) -> Option<SharedDiskAnnIndex> {
+		let key = (ikb.ns(), ikb.db(), tb, ikb.index());
+		self.0.read().await.get(&key).cloned()
+	}
+
 	/// Drops the process-local wrapper for an index after catalog/index removal.
 	pub(super) async fn remove(&self, tb: TableId, ikb: &IndexKeyBase) -> Result<()> {
 		let key = (ikb.ns(), ikb.db(), tb, ikb.index());

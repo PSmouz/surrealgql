@@ -132,7 +132,7 @@ async fn a_value_a_let_binds_is_the_value_the_statement_reads() {
 }
 
 #[tokio::test]
-async fn a_write_is_compiled_with_its_request() {
+async fn a_write_keyed_by_a_record_call_is_served_from_the_cache() {
 	let db = TestDb::new(PEOPLE).await;
 	let (ds, owner) = (db.datastore(), TestDb::owner());
 	let base = ds.statement_cache_stats();
@@ -143,7 +143,7 @@ async fn a_write_is_compiled_with_its_request() {
 		answer(ds, &owner, "UPDATE type::record('person', $n) SET age = 1", Some(number(n))).await;
 		answer(ds, &owner, "DELETE type::record('person', $n)", Some(number(n))).await;
 	}
-	assert_eq!(now(), stats(0, 0, 0));
+	assert_eq!(now(), stats(9, 3, 0));
 }
 
 #[tokio::test]
@@ -970,4 +970,791 @@ async fn a_source_variable_a_statement_filters_or_orders_is_compiled_with_its_re
 		}
 	}
 	assert_eq!(since(base, ds.statement_cache_stats()), stats(0, 0, 0));
+}
+
+fn vector(values: &[f64]) -> surrealdb_types::Value {
+	surrealdb_types::Value::Array(surrealdb_types::Array::from(
+		values
+			.iter()
+			.map(|v| surrealdb_types::Value::Number(surrealdb_types::Number::from(*v)))
+			.collect::<Vec<_>>(),
+	))
+}
+
+/// The query vector of an approximate nearest-neighbour operator is read when the statement runs:
+/// requests that bind other vectors to it are served the one compilation kept, and each answers as
+/// the statement with the vector written in place does.
+#[tokio::test]
+async fn the_query_vector_of_an_approximate_search_is_read_when_the_statement_runs() {
+	let db = TestDb::new(SOURCES).await;
+	let reference = TestDb::new(SOURCES).await;
+	let ds = db.datastore();
+	let base = ds.statement_cache_stats();
+	let sql = "SELECT VALUE id FROM pts WHERE v <|2,40|> $q";
+	let queries: [&[f64]; 4] = [&[0.0, 0.0], &[9.0, 9.0], &[3.0, 3.0], &[9.0, 9.0]];
+	for query in queries {
+		let written = format!("SELECT VALUE id FROM pts WHERE v <|2,40|> {:?}", query);
+		let expected = either(reference.datastore(), &written, None).await;
+		assert_eq!(either(ds, sql, bound("q", vector(query))).await, expected, "{query:?}");
+	}
+	let now = since(base, ds.statement_cache_stats());
+	assert_eq!(now.misses, 1, "{now:?}");
+	assert_eq!(now.hits, 3, "{now:?}");
+}
+
+/// A query vector the search cannot rank is refused when the statement runs, with the error the
+/// statement with that value written in place raises, every time.
+#[tokio::test]
+async fn a_query_vector_of_the_wrong_shape_is_refused_when_the_statement_runs() {
+	let db = TestDb::new(SOURCES).await;
+	let ds = db.datastore();
+	let sql = "SELECT VALUE id FROM pts WHERE v <|2,40|> $q";
+	let wrong_dimension = vector(&[1.0, 2.0, 3.0]);
+	let not_a_vector = surrealdb_types::Value::Number(surrealdb_types::Number::from(5_i64));
+	let empty = vector(&[]);
+	for (round, value) in [
+		vector(&[1.0, 1.0]),
+		wrong_dimension.clone(),
+		not_a_vector.clone(),
+		empty.clone(),
+		vector(&[9.0, 9.0]),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let got = either(ds, sql, bound("q", value.clone())).await;
+		let written = format!("SELECT VALUE id FROM pts WHERE v <|2,40|> {}", value.to_sql());
+		let want = either(ds, &written, None).await;
+		assert_eq!(got.starts_with("error"), want.starts_with("error"), "round {round}: {got}");
+		if !got.starts_with("error") {
+			assert_eq!(got, want, "round {round}");
+		}
+	}
+}
+
+/// A catalog change the kept compilation depends on makes it stale: after the index is removed
+/// the statement is compiled again for the catalog it now reads.
+#[tokio::test]
+async fn a_catalog_change_is_read_by_a_kept_approximate_search() {
+	let db = TestDb::new(SOURCES).await;
+	let ds = db.datastore();
+	let sql = "SELECT VALUE id FROM pts WHERE v <|2,40|> $q";
+	let vars = || bound("q", vector(&[1.0, 1.0]));
+	let before = either(ds, sql, vars()).await;
+	assert_eq!(either(ds, sql, vars()).await, before);
+	db.run("REMOVE INDEX hnsw ON pts").await;
+	let after = either(ds, sql, vars()).await;
+	assert!(after.starts_with("error"), "no index serves the search: {after}");
+}
+
+/// A read that names no request variable is kept for its own text from the second time it is
+/// written, and every later request is served the one kept, answering as the statement compiled
+/// with its request does. A statement written once is not kept.
+#[tokio::test]
+async fn a_read_with_no_request_variable_is_kept_for_its_text_once_repeated() {
+	let db = TestDb::new(PEOPLE).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	let base = ds.statement_cache_stats();
+	let now = || since(base, ds.statement_cache_stats());
+	let sql = "SELECT VALUE name FROM person WHERE age = 25 ORDER BY name";
+	for _ in 0..5 {
+		assert_eq!(answer(ds, &owner, sql, None).await, "['bob', 'dan']");
+	}
+	assert_eq!(now(), stats(3, 1, 0), "kept on the second request, served from the third");
+	for age in 100..130 {
+		let sql = format!("SELECT VALUE name FROM person WHERE age = {age}");
+		assert_eq!(answer(ds, &owner, &sql, None).await, "[]");
+	}
+	assert_eq!(now(), stats(3, 1, 0), "a statement written once is not kept");
+}
+
+/// A scan write, a statement that reads a variable a `LET` binds and a statement that reads a
+/// request variable elsewhere than where one compilation serves every value are not kept as a
+/// constant statement. A constant point write and a repeatable `DEFINE FIELD` are kept from the
+/// second time they are written.
+#[tokio::test]
+async fn a_constant_statement_that_is_not_a_read_is_compiled_with_its_request() {
+	let db = TestDb::new(PEOPLE).await;
+	let ds = db.datastore();
+	let base = ds.statement_cache_stats();
+	for sql in [
+		"UPDATE person SET age = 31 WHERE age = 99 RETURN NONE",
+		"LET $a = 25; SELECT VALUE name FROM person WHERE age = $a ORDER BY name",
+		"SELECT VALUE name FROM person WHERE age IN [$n] ORDER BY name",
+	] {
+		for _ in 0..3 {
+			let _ = either(ds, sql, Some(number(25))).await;
+		}
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(0, 0, 0));
+
+	let base = ds.statement_cache_stats();
+	for sql in [
+		"UPDATE person:1 SET age = 31 RETURN NONE",
+		"DEFINE FIELD OVERWRITE note ON person TYPE option<string>",
+	] {
+		for _ in 0..3 {
+			let _ = either(ds, sql, None).await;
+		}
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(2, 2, 0));
+}
+
+/// A `DEFINE FIELD` whose name, table or comment reads a request variable is compiled with its
+/// request: the walks that find a statement's variables do not enter a schema statement, so a
+/// kept compilation would act on the catalog object the first binding named.
+#[tokio::test]
+async fn a_define_field_whose_operands_read_a_variable_is_compiled_with_its_request() {
+	let db = TestDb::new(PEOPLE).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	db.run("DEFINE TABLE pet").await;
+	let bind = |name: &str, value: surrealdb_types::Value| {
+		let mut vars = Variables::new();
+		vars.insert(name, value);
+		Some(vars)
+	};
+	let text = |s: &str| surrealdb_types::Value::String(s.to_owned());
+	let base = ds.statement_cache_stats();
+	let sql = "DEFINE FIELD OVERWRITE note ON person TYPE option<string> COMMENT $c";
+	for comment in ["one", "two", "three"] {
+		let _ = answer(ds, &owner, sql, bind("c", text(comment))).await;
+	}
+	let sql = "DEFINE FIELD OVERWRITE tag ON $t TYPE option<string>";
+	for name in ["person", "person", "pet"] {
+		let _ = answer(ds, &owner, sql, bind("t", text(name))).await;
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(0, 0, 0));
+
+	let person = last_answer(ds, &owner, "INFO FOR TABLE person").await;
+	assert!(person.contains("COMMENT 'three'"), "the last `$c` is the comment: {person}");
+	let pet = last_answer(ds, &owner, "INFO FOR TABLE pet").await;
+	assert!(pet.contains("tag"), "`$t` = pet defines `tag` on pet: {pet}");
+}
+
+/// A catalog change the kept compilation depends on makes it stale: the statement is compiled
+/// again for the catalog it reads, and answers from the new one. A change of the data is read as
+/// it is.
+#[tokio::test]
+async fn a_catalog_change_is_read_by_a_kept_constant_read() {
+	let db = TestDb::new(PEOPLE).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	let sql = "SELECT VALUE nick FROM person WHERE age = 25 ORDER BY name";
+	for _ in 0..3 {
+		assert_eq!(answer(ds, &owner, sql, None).await, "[NONE, NONE]");
+	}
+	db.run("DEFINE FIELD nick ON person COMPUTED string::uppercase(name)").await;
+	for _ in 0..3 {
+		assert_eq!(answer(ds, &owner, sql, None).await, "['BOB', 'DAN']");
+	}
+	db.run("UPDATE person:2 SET age = 26").await;
+	assert_eq!(answer(ds, &owner, sql, None).await, "['DAN']");
+}
+
+/// A read that holds a long list of literals is not kept, however often it is written: the cache
+/// bounds the number of statements it keeps and not their size.
+#[tokio::test]
+async fn a_read_that_holds_a_long_list_of_literals_is_not_kept() {
+	let db = TestDb::new(PEOPLE).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	let base = ds.statement_cache_stats();
+	let list = (0..20_000).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+	let long = format!("SELECT VALUE name FROM person WHERE age IN [{list}] ORDER BY name");
+	for _ in 0..4 {
+		let _ = answer(ds, &owner, &long, None).await;
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(0, 0, 0));
+	let short = "SELECT VALUE name FROM person WHERE age IN [25, 40] ORDER BY name";
+	for _ in 0..4 {
+		let _ = answer(ds, &owner, short, None).await;
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(2, 1, 0));
+}
+
+/// A request variable a closure's subquery reads as its source is a value the plan folds, so a
+/// statement that holds a closure is compiled with its request, and each request reads the rows
+/// its own variable names.
+#[tokio::test]
+async fn a_variable_a_closure_reads_as_a_source_is_read_by_each_request() {
+	let db = TestDb::new(PEOPLE).await;
+	let ds = db.datastore();
+	let sql = "SELECT VALUE (|$n| (SELECT VALUE name FROM $rows))(1) FROM person LIMIT 1";
+	let base = ds.statement_cache_stats();
+	for (row, name) in [(1, "ann"), (2, "bob"), (3, "cat"), (2, "bob"), (1, "ann")] {
+		let got = either(ds, sql, bound("rows", record("person", row))).await;
+		assert_eq!(got, format!("[['{name}']]"), "$rows = person:{row}");
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(0, 0, 0));
+}
+
+const MIXED: &str = "
+	DEFINE TABLE m SCHEMALESS;
+	DEFINE INDEX m_v ON m FIELDS v;
+	CREATE m:1 SET v = 1, w = 1;
+	CREATE m:2 SET v = 'a', w = 'a';
+	CREATE m:3 SET v = [1, 2], w = [1, 2];
+	CREATE m:4 SET w = NONE;
+	CREATE m:5 SET v = NULL, w = NULL;
+	CREATE m:6 SET v = { a: 1 }, w = { a: 1 };
+	CREATE m:7 SET v = 1.5, w = 1.5;
+	CREATE m:8 SET v = true, w = true;
+	CREATE m:9 SET v = 2, w = 2;
+	CREATE m:10 SET v = 'zz', w = 'zz';
+";
+
+/// The value `sql` writes.
+async fn value_of(ds: &Datastore, sql: &str) -> surrealdb_types::Value {
+	ds.execute(&format!("RETURN {sql}"), &TestDb::owner(), None)
+		.await
+		.expect("runs")
+		.remove(0)
+		.result
+		.expect("a value")
+}
+
+/// A request variable compared with a field in a filter is read when the statement runs: requests
+/// that bind other values to it are served the one compilation kept, and each answers as the
+/// statement with the value written in place does, whatever the value's type and whether the field
+/// is indexed.
+#[tokio::test]
+async fn a_variable_compared_with_a_field_is_read_when_the_statement_runs() {
+	let db = TestDb::new(MIXED).await;
+	let ds = db.datastore();
+	let values = [
+		"1", "'a'", "[1, 2]", "NULL", "NONE", "{ a: 1 }", "1.5", "true", "2", "'zz'", "9999", "[]",
+	];
+	let base = ds.statement_cache_stats();
+	let mut runs = 0;
+	for field in ["v", "w"] {
+		for op in ["=", "=="] {
+			for value in values {
+				let param = format!("SELECT VALUE id FROM m WHERE {field} {op} $x");
+				let written = format!("SELECT VALUE id FROM m WHERE {field} {op} {value}");
+				let want = either(ds, &written, None).await;
+				let got = either(ds, &param, bound("x", value_of(ds, value).await)).await;
+				assert_eq!(got, want, "{field} {op} {value}");
+				runs += 1;
+			}
+		}
+	}
+	// One compilation per statement text, served to every other value.
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(runs - 4, 4, 0));
+}
+
+/// A variable a filter compares with a field is read when the statement runs only where the
+/// comparison is the whole condition of a filter that holds no subquery: a variable that is part
+/// of an expression or of a longer condition, or that a subquery reads, is folded into the plan by
+/// its value and keeps the statement out of the cache.
+#[tokio::test]
+async fn a_variable_read_elsewhere_in_a_filter_is_compiled_with_its_request() {
+	let db = TestDb::new(MIXED).await;
+	let ds = db.datastore();
+	let base = ds.statement_cache_stats();
+	for sql in [
+		"SELECT VALUE id FROM m WHERE v = $x + 0",
+		"SELECT VALUE id FROM m WHERE v IN [$x]",
+		"SELECT VALUE id FROM m WHERE v = $x OR w = 1",
+		"SELECT VALUE id FROM m WHERE v = $x AND w = (SELECT VALUE w FROM m:1)",
+		"SELECT VALUE id FROM m WHERE v = $x AND w = $x",
+	] {
+		for x in [1, 2, 1] {
+			let _ = either(
+				ds,
+				sql,
+				bound("x", surrealdb_types::Value::Number(surrealdb_types::Number::from(x as i64))),
+			)
+			.await;
+		}
+	}
+	let now = since(base, ds.statement_cache_stats());
+	assert_eq!(now, stats(0, 0, 0), "{now:?}");
+}
+
+/// A variable a range comparison or an inequality reads is folded into the plan by its value, as
+/// the access path of a range reads its bound when the plan is made: the statement is compiled
+/// with its request and answers as the statement with the value written in place does.
+#[tokio::test]
+async fn a_variable_a_range_comparison_reads_is_compiled_with_its_request() {
+	let db = TestDb::new(MIXED).await;
+	let ds = db.datastore();
+	let base = ds.statement_cache_stats();
+	for op in ["!=", "<", "<=", ">", ">="] {
+		for value in ["1", "'a'", "[1, 2]", "NULL", "NONE", "9999"] {
+			let param = format!("SELECT VALUE id FROM m WHERE v {op} $x ORDER BY id");
+			let written = format!("SELECT VALUE id FROM m WHERE v {op} {value} ORDER BY id");
+			let want = either(ds, &written, None).await;
+			let got = either(ds, &param, bound("x", value_of(ds, value).await)).await;
+			assert_eq!(got, want, "v {op} {value}");
+		}
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(0, 0, 0));
+}
+
+/// A variable compared with the record id, or with a path into a field, is folded into the plan
+/// by its value: the plan reads the record the value names, or reads an index of the path, and the
+/// statement is compiled with its request.
+#[tokio::test]
+async fn a_variable_compared_with_a_record_id_or_a_path_is_compiled_with_its_request() {
+	let db = TestDb::new(MIXED).await;
+	let ds = db.datastore();
+	let base = ds.statement_cache_stats();
+	for (sql, values) in [
+		("SELECT VALUE v FROM m WHERE id = $x", ["m:1", "m:2", "m:3"]),
+		("SELECT VALUE id FROM m WHERE v[0] = $x", ["1", "2", "3"]),
+		("SELECT VALUE id FROM m WHERE v.a = $x", ["1", "2", "3"]),
+	] {
+		for value in values {
+			let written = sql.replace("$x", value);
+			let want = either(ds, &written, None).await;
+			let got = either(ds, sql, bound("x", value_of(ds, value).await)).await;
+			assert_eq!(got, want, "{sql} with $x = {value}");
+		}
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(0, 0, 0));
+}
+
+/// A statement that reads a source `WITH` an index hint is compiled with its request: the hint
+/// makes the index the one the plan reads, and the keys it reads are built from the value when the
+/// plan is made.
+#[tokio::test]
+async fn a_variable_compared_in_a_statement_with_an_index_hint_is_compiled_with_its_request() {
+	let db = TestDb::new(MIXED).await;
+	let ds = db.datastore();
+	let base = ds.statement_cache_stats();
+	for sql in [
+		"SELECT VALUE id FROM m WITH INDEX m_v WHERE v = $x ORDER BY id",
+		"SELECT VALUE id FROM m WITH NOINDEX WHERE v = $x ORDER BY id",
+	] {
+		for value in ["1", "'a'", "NULL"] {
+			let want = either(ds, &sql.replace("$x", value), None).await;
+			let got = either(ds, sql, bound("x", value_of(ds, value).await)).await;
+			assert_eq!(got, want, "{sql} with $x = {value}");
+		}
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(0, 0, 0));
+}
+
+/// A statement that compares fields with variables is compiled with its request where the plan
+/// that reads the values when it runs would read no index: a table whose only index covers
+/// several fields, and one a permission governs for the caller. A caller no permission governs is
+/// served the kept plan of a table with permissions.
+#[tokio::test]
+async fn a_variable_an_index_the_value_plan_reads_would_not_serve_is_compiled_with_its_request() {
+	let db = TestDb::new(
+		"DEFINE ACCESS user ON DATABASE TYPE RECORD;
+		DEFINE TABLE pair SCHEMALESS;
+		DEFINE INDEX pair_gn ON pair FIELDS g, n;
+		CREATE pair:1 SET g = 1, n = 1; CREATE pair:2 SET g = 1, n = 2; CREATE pair:3 SET g = 2, n = 1;
+		DEFINE TABLE gated SCHEMALESS PERMISSIONS FOR select WHERE true;
+		DEFINE INDEX gated_n ON gated FIELDS n;
+		CREATE gated:1 SET n = 1; CREATE gated:2 SET n = 2;
+		DEFINE TABLE single SCHEMALESS;
+		DEFINE INDEX single_n ON single FIELDS n;
+		CREATE single:1 SET n = 1; CREATE single:2 SET n = 2;",
+	)
+	.await;
+	let ds = db.datastore();
+	let user = Session::for_record(
+		"test",
+		"test",
+		"user",
+		surrealdb_types::Value::RecordId(RecordId::new("user", "u")),
+	);
+	for (sql, session, kept) in [
+		("SELECT VALUE id FROM pair WHERE g = $g AND n = $n", TestDb::owner(), false),
+		("SELECT VALUE id FROM pair WHERE g = $g", TestDb::owner(), false),
+		("SELECT VALUE id FROM single WHERE n = $n", TestDb::owner(), true),
+		("SELECT VALUE id FROM gated WHERE n = $n", TestDb::owner(), true),
+		("SELECT VALUE id FROM gated WHERE n = $n", user.clone(), false),
+	] {
+		let base = ds.statement_cache_stats();
+		for (g, n) in [(1, 1), (2, 2), (3, 3), (4, 4)] {
+			let mut vars = Variables::new();
+			vars.insert("g", g);
+			vars.insert("n", n);
+			let written = sql.replace("$g", &g.to_string()).replace("$n", &n.to_string());
+			let want = answers_as(ds, &session, &written, None).await;
+			let got = answers_as(ds, &session, sql, Some(vars)).await;
+			assert_eq!(got, want, "{sql} with g = {g}, n = {n}");
+		}
+		let now = since(base, ds.statement_cache_stats());
+		if kept {
+			assert!(now.hits >= 2, "{sql}: {now:?}");
+		} else {
+			assert_eq!(now.hits, 0, "{sql}: {now:?}");
+		}
+	}
+}
+
+/// The answer of `sql` with `vars` bound, as `session`, as SurrealQL, or its error.
+async fn answers_as(
+	ds: &Datastore,
+	session: &Session,
+	sql: &str,
+	vars: Option<Variables>,
+) -> String {
+	match ds.execute(sql, session, vars).await.expect("the request runs").remove(0).result {
+		Ok(value) => value.to_sql(),
+		Err(e) => format!("error: {}", e.message()),
+	}
+}
+
+/// A statement that orders is compiled with its request: an index that delivers the order is a
+/// candidate beside the equality's own, and a plan that holds no value for the equality may read
+/// the whole of that index.
+#[tokio::test]
+async fn a_variable_compared_in_a_statement_that_orders_is_compiled_with_its_request() {
+	let db = TestDb::new(
+		"DEFINE TABLE ord SCHEMALESS;
+		DEFINE INDEX ord_n ON ord FIELDS n;
+		DEFINE INDEX ord_m ON ord FIELDS m;
+		CREATE ord:1 SET n = 1, m = 3; CREATE ord:2 SET n = 2, m = 2; CREATE ord:3 SET n = 3, m = 1;",
+	)
+	.await;
+	let ds = db.datastore();
+	let base = ds.statement_cache_stats();
+	for sql in [
+		"SELECT VALUE id FROM ord WHERE n = $x ORDER BY m LIMIT 1",
+		"SELECT VALUE id FROM ord WHERE n = $x ORDER BY m",
+		"SELECT VALUE id FROM ord WHERE n = $x ORDER BY id",
+	] {
+		for x in [1, 2, 3, 4] {
+			let want = either(ds, &sql.replace("$x", &x.to_string()), None).await;
+			let got = either(ds, sql, bound("x", surrealdb_types::Value::Number(x.into()))).await;
+			assert_eq!(got, want, "{sql} with $x = {x}");
+		}
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(0, 0, 0));
+}
+
+/// A comparison that is one conjunct of a longer condition is compiled with its request: the plan
+/// that holds no value for it ranks the indexes that serve the other conjuncts differently, and
+/// reads an approximate nearest-neighbour search without the allow-list the equality's index
+/// builds.
+#[tokio::test]
+async fn a_variable_compared_beside_other_conjuncts_is_compiled_with_its_request() {
+	let db = TestDb::new(
+		"DEFINE TABLE tenant SCHEMALESS;
+		DEFINE INDEX tenant_t ON tenant FIELDS t;
+		DEFINE INDEX tenant_u ON tenant FIELDS u;
+		DEFINE INDEX tenant_v ON tenant FIELDS v HNSW DIMENSION 2 DIST EUCLIDEAN;
+		CREATE tenant:1 SET t = 1, u = 1, v = [1, 1]; CREATE tenant:2 SET t = 1, u = 2, v = [3, 3];
+		CREATE tenant:3 SET t = 2, u = 3, v = [9, 9];",
+	)
+	.await;
+	let ds = db.datastore();
+	let base = ds.statement_cache_stats();
+	for (sql, names) in [
+		("SELECT VALUE id FROM tenant WHERE t = $t AND u = $u", ["t", "u"]),
+		("SELECT VALUE id FROM tenant WHERE t = $t AND v <|2, 40|> [2, 2]", ["t", "unused"]),
+	] {
+		for (t, u) in [(1, 1), (1, 2), (2, 3), (3, 4)] {
+			let mut vars = Variables::new();
+			vars.insert(names[0], t);
+			vars.insert(names[1], u);
+			let written = sql.replace("$t", &t.to_string()).replace("$u", &u.to_string());
+			assert_eq!(
+				either(ds, sql, Some(vars)).await,
+				either(ds, &written, None).await,
+				"{sql} with t = {t}, u = {u}"
+			);
+		}
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()).hits, 0);
+}
+
+/// A variable that bounds a page, `LIMIT $n` or `START $n`, is read when the statement runs:
+/// requests that bind other values to it are served the one compilation kept, and each answers, or
+/// fails, as the statement with the value written in place does. A statement that sorts is
+/// compiled with its request, since a sort bounded by a limit known when the plan is made keeps
+/// only the rows that fit.
+#[tokio::test]
+async fn a_variable_that_bounds_a_page_is_read_when_the_statement_runs() {
+	let db = TestDb::new(PEOPLE).await;
+	let ds = db.datastore();
+	let values = [
+		"0",
+		"1",
+		"2",
+		"3",
+		"100",
+		"-1",
+		"'2'",
+		"2.0",
+		"2.5",
+		"NONE",
+		"NULL",
+		"[]",
+		"9223372036854775807",
+	];
+	for (shape, kept) in [
+		("SELECT VALUE name FROM person LIMIT $x", true),
+		("SELECT VALUE name FROM person LIMIT 2 START $x", true),
+		("SELECT VALUE name FROM person WHERE age > 20 LIMIT $x", true),
+		("SELECT VALUE name FROM person LIMIT $x START $x", true),
+		("SELECT VALUE name FROM person ORDER BY age, name LIMIT $x", false),
+		("SELECT VALUE name FROM person ORDER BY age, name LIMIT 2 START $x", false),
+	] {
+		let base = ds.statement_cache_stats();
+		for value in values {
+			let want = either(ds, &shape.replace("$x", value), None).await;
+			let got = either(ds, shape, bound("x", value_of(ds, value).await)).await;
+			assert_eq!(got, want, "{shape} with $x = {value}");
+		}
+		let now = since(base, ds.statement_cache_stats());
+		if kept {
+			assert!(now.hits >= 12 && now.misses <= 2, "{shape}: {now:?}");
+		} else {
+			assert_eq!(now, stats(0, 0, 0), "{shape}");
+		}
+	}
+}
+
+/// A statement that holds a closure is compiled with its request, whatever else it compares with a
+/// variable: a variable the closure's body reads as a source is read where the closure runs.
+#[tokio::test]
+async fn a_variable_compared_beside_a_closure_is_compiled_with_its_request() {
+	let db = TestDb::new(PEOPLE).await;
+	let ds = db.datastore();
+	let sql =
+		"SELECT VALUE (|$n| (SELECT VALUE name FROM $rows))(1) FROM person WHERE age = $x LIMIT 1";
+	let base = ds.statement_cache_stats();
+	for (row, name) in [(1, "ann"), (2, "bob"), (3, "cat"), (2, "bob")] {
+		let mut vars = Variables::new();
+		vars.insert("rows", record("person", row));
+		vars.insert("x", 25);
+		let got = either(ds, sql, Some(vars)).await;
+		assert_eq!(got, format!("[['{name}']]"), "$rows = person:{row}");
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()), stats(0, 0, 0));
+}
+
+/// A view's record ids name the components its `GROUP BY` derives, so a plan that holds no value
+/// for an equality over one of its fields reads the view whole: the statement is compiled with its
+/// request.
+#[tokio::test]
+async fn a_variable_compared_over_a_view_is_compiled_with_its_request() {
+	let db = TestDb::new(
+		"DEFINE TABLE sales SCHEMALESS;
+		CREATE sales:1 SET region = 'a', amount = 1; CREATE sales:2 SET region = 'a', amount = 2;
+		CREATE sales:3 SET region = 'b', amount = 3;
+		DEFINE TABLE by_region AS SELECT region, count() AS n FROM sales GROUP BY region;
+		DEFINE INDEX by_region_n ON by_region FIELDS n;",
+	)
+	.await;
+	let ds = db.datastore();
+	let base = ds.statement_cache_stats();
+	let sql = "SELECT VALUE region FROM by_region WHERE n = $x";
+	for x in [1, 2, 3, 4] {
+		let want = either(ds, &sql.replace("$x", &x.to_string()), None).await;
+		let got = either(ds, sql, bound("x", surrealdb_types::Value::Number(x.into()))).await;
+		assert_eq!(got, want, "$x = {x}");
+	}
+	assert_eq!(since(base, ds.statement_cache_stats()).hits, 0);
+}
+
+/// Cached `CREATE`, `UPDATE`, and `DELETE` units (both static request-cached writes and dynamic
+/// stage-bundle writes) on a table with a `DEFINE EVENT ... WHEN ... THEN ...` referencing
+/// `$param` observe `DEFINE PARAM OVERWRITE` rather than serving stale parameter values, and
+/// request-scoped variable bindings do not poison cached event units.
+#[tokio::test]
+async fn cached_writes_with_table_event_reflect_param_overwrite_and_context_vars() {
+	let db = TestDb::new(
+		"DEFINE PARAM $gate VALUE 10;
+		DEFINE PARAM $tag VALUE 'v1';
+		DEFINE TABLE log SCHEMALESS;
+		DEFINE TABLE item SCHEMALESS;
+		DEFINE EVENT on_write ON TABLE item WHEN ($after.x ?? $before.x) >= $gate THEN (
+			CREATE log SET rec = ($after.id ?? $before.id), ev = $event, tag = $tag
+		);",
+	)
+	.await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+
+	// Populate the statement and stage-bundle caches under `$gate = 10`, `$tag = 'v1'`.
+	answer(ds, &owner, "CREATE item:1 SET x = 10", None).await;
+	answer(ds, &owner, "CREATE item:2 SET x = 10", None).await;
+	answer(ds, &owner, "UPDATE item:1 SET x = 12", None).await;
+	answer(ds, &owner, "UPDATE item:2 SET x = 14", None).await;
+	answer(ds, &owner, "DELETE item:2", None).await;
+	assert_eq!(
+		answer(ds, &owner, "SELECT rec, ev, tag FROM log ORDER BY rec, ev", None).await,
+		"[{ ev: 'CREATE', rec: item:1, tag: 'v1' }, { ev: 'UPDATE', rec: item:1, tag: 'v1' }, { ev: 'CREATE', rec: item:2, tag: 'v1' }, { ev: 'DELETE', rec: item:2, tag: 'v1' }, { ev: 'UPDATE', rec: item:2, tag: 'v1' }]",
+	);
+
+	// Overwrite database parameters and run the same cached `CREATE`, `UPDATE` and `DELETE` shapes.
+	db.run(
+		"DELETE log; DEFINE PARAM OVERWRITE $gate VALUE 20; DEFINE PARAM OVERWRITE $tag VALUE 'v2';",
+	)
+	.await;
+	answer(ds, &owner, "CREATE item:3 SET x = 15", None).await;
+	answer(ds, &owner, "UPDATE item:1 SET x = 18", None).await;
+	answer(ds, &owner, "DELETE item:1", None).await;
+	assert_eq!(
+		answer(ds, &owner, "SELECT * FROM log", None).await,
+		"[]",
+		"writes below the new `$gate = 20` must not fire under a stale `$gate = 10`",
+	);
+
+	answer(ds, &owner, "CREATE item:4 SET x = 25", None).await;
+	answer(ds, &owner, "UPDATE item:3 SET x = 30", None).await;
+	answer(ds, &owner, "DELETE item:4", None).await;
+	assert_eq!(
+		answer(ds, &owner, "SELECT rec, ev, tag FROM log ORDER BY rec, ev", None).await,
+		"[{ ev: 'UPDATE', rec: item:3, tag: 'v2' }, { ev: 'CREATE', rec: item:4, tag: 'v2' }, { ev: 'DELETE', rec: item:4, tag: 'v2' }]",
+	);
+
+	// Also exercise dynamic writes (`serve_stage_bundle`) across request-bound variables and
+	// subsequent `DEFINE PARAM OVERWRITE`.
+	db.run("DELETE log;").await;
+	let mut poisoned_vars = Variables::new();
+	poisoned_vars.insert("id", 5_i64);
+	poisoned_vars.insert("gate", 100_i64);
+	poisoned_vars.insert("tag", "ctx_ignored");
+	answer(ds, &owner, "CREATE type::record('item', $id) SET x = 25", Some(poisoned_vars)).await;
+
+	let mut next_vars = Variables::new();
+	next_vars.insert("id", 6_i64);
+	answer(ds, &owner, "CREATE type::record('item', $id) SET x = 25", Some(next_vars)).await;
+	assert_eq!(
+		answer(ds, &owner, "SELECT rec, ev, tag FROM log ORDER BY rec", None).await,
+		"[{ ev: 'CREATE', rec: item:5, tag: 'v2' }, { ev: 'CREATE', rec: item:6, tag: 'v2' }]",
+	);
+
+	db.run(
+		"DELETE log; DEFINE PARAM OVERWRITE $gate VALUE 30; DEFINE PARAM OVERWRITE $tag VALUE 'v3';",
+	)
+	.await;
+	let mut after_overwrite = Variables::new();
+	after_overwrite.insert("id", 7_i64);
+	answer(ds, &owner, "CREATE type::record('item', $id) SET x = 25", Some(after_overwrite)).await;
+	let mut high_record = Variables::new();
+	high_record.insert("id", 8_i64);
+	answer(ds, &owner, "CREATE type::record('item', $id) SET x = 35", Some(high_record)).await;
+	assert_eq!(
+		answer(ds, &owner, "SELECT rec, ev, tag FROM log ORDER BY rec", None).await,
+		"[{ ev: 'CREATE', rec: item:8, tag: 'v3' }]",
+	);
+}
+
+/// Cached `CREATE`, `UPDATE`, `DELETE` and `SELECT count()` units on tables with conditional /
+/// expression `DEFINE INDEX`es or `REFERENCE ... MATERIALIZE` filters referencing `$param`
+/// reflect `DEFINE PARAM OVERWRITE` and context-bound `$param` updates.
+#[tokio::test]
+async fn cached_writes_and_counts_with_conditional_and_expr_index_reflect_param_overwrite() {
+	let db = TestDb::new(
+		"DEFINE PARAM $min VALUE 10;
+		DEFINE PARAM $kind VALUE 'a';
+		DEFINE PARAM $want_active VALUE true;
+		DEFINE TABLE metric SCHEMALESS;
+		DEFINE INDEX active_cnt ON TABLE metric COUNT WHERE score >= $min;
+		DEFINE INDEX by_kind ON TABLE metric FIELDS entries[WHERE k = $kind].v;
+		DEFINE TABLE parent SCHEMALESS;
+		DEFINE FIELD kids ON TABLE parent TYPE array<record<child>> DEFAULT [] READONLY;
+		DEFINE TABLE child SCHEMALESS;
+		DEFINE FIELD p ON TABLE child TYPE option<record<parent>>
+			REFERENCE ON DELETE IGNORE
+			MATERIALIZE INTO parent.kids WHERE active = $want_active;
+		CREATE parent:1;",
+	)
+	.await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+
+	// Prime cached `CREATE`, `UPDATE` and `SELECT count()` under `$min = 10`, `$kind = 'a'`.
+	answer(
+		ds,
+		&owner,
+		"CREATE metric:1 SET score = 10, entries = [{ k: 'a', v: 100 }, { k: 'b', v: 200 }]",
+		None,
+	)
+	.await;
+	answer(
+		ds,
+		&owner,
+		"CREATE metric:2 SET score = 5, entries = [{ k: 'a', v: 300 }, { k: 'b', v: 400 }]",
+		None,
+	)
+	.await;
+	answer(
+		ds,
+		&owner,
+		"UPDATE metric:2 SET score = 12, entries = [{ k: 'a', v: 300 }, { k: 'b', v: 400 }]",
+		None,
+	)
+	.await;
+	assert_eq!(
+		answer(ds, &owner, "SELECT count() FROM metric WHERE score >= $min GROUP ALL", None).await,
+		"[{ count: 2 }]",
+	);
+	assert_eq!(
+		answer(
+			ds,
+			&owner,
+			"SELECT VALUE id FROM metric WHERE entries[WHERE k = $kind].v CONTAINS 100",
+			None,
+		)
+		.await,
+		"[metric:1]",
+	);
+
+	// Overwrite `$min` and `$kind`; subsequent cached `CREATE`, `UPDATE` and `SELECT count()`
+	// must reflect the new values.
+	db.run("DEFINE PARAM OVERWRITE $min VALUE 15; DEFINE PARAM OVERWRITE $kind VALUE 'b';").await;
+	answer(
+		ds,
+		&owner,
+		"CREATE metric:3 SET score = 12, entries = [{ k: 'a', v: 500 }, { k: 'b', v: 600 }]",
+		None,
+	)
+	.await;
+	answer(
+		ds,
+		&owner,
+		"CREATE metric:4 SET score = 20, entries = [{ k: 'a', v: 700 }, { k: 'b', v: 800 }]",
+		None,
+	)
+	.await;
+	answer(
+		ds,
+		&owner,
+		"UPDATE metric:1 SET score = 14, entries = [{ k: 'a', v: 100 }, { k: 'b', v: 200 }]",
+		None,
+	)
+	.await;
+	assert_eq!(
+		answer(ds, &owner, "SELECT count() FROM metric WHERE score >= $min GROUP ALL", None).await,
+		"[{ count: 1 }]",
+	);
+	assert_eq!(
+		answer(
+			ds,
+			&owner,
+			"SELECT VALUE id FROM metric WHERE entries[WHERE k = $kind].v CONTAINS 600",
+			None,
+		)
+		.await,
+		"[metric:3]",
+	);
+
+	// Exercise `MATERIALIZE ... WHERE active = $want_active` across context-var changes and
+	// `DEFINE PARAM OVERWRITE`.
+	let mut want_true = Variables::new();
+	want_true.insert("want_active", true);
+	answer(ds, &owner, "CREATE child:1 SET p = parent:1, active = true", Some(want_true)).await;
+	assert_eq!(answer(ds, &owner, "SELECT VALUE kids FROM ONLY parent:1", None).await, "[child:1]");
+
+	let mut want_false = Variables::new();
+	want_false.insert("want_active", false);
+	answer(ds, &owner, "CREATE child:2 SET p = parent:1, active = false", Some(want_false)).await;
+	assert_eq!(
+		answer(ds, &owner, "SELECT VALUE kids FROM ONLY parent:1", None).await,
+		"[child:1, child:2]",
+		"`child:2` must materialize when `$want_active` is bound to `false` in the request context",
+	);
+
+	db.run("DEFINE PARAM OVERWRITE $want_active VALUE false;").await;
+	answer(ds, &owner, "CREATE child:3 SET p = parent:1, active = false", None).await;
+	assert_eq!(
+		answer(ds, &owner, "SELECT VALUE kids FROM ONLY parent:1", None).await,
+		"[child:1, child:2, child:3]",
+	);
 }

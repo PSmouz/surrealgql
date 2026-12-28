@@ -340,6 +340,11 @@ impl<'a, 's> Parser<'a, 's> {
 				if self.at_kw(Kw::Start) {
 					self.expr_clause(Cl::Start)?;
 				}
+				// `INCREMENT` is not a keyword: it is matched by its text, and stays an
+				// identifier everywhere else.
+				if self.is_word(self.tok, "INCREMENT") {
+					self.expr_clause(Cl::Increment)?;
+				}
 				if self.at_kw(Kw::Timeout) {
 					self.expr_clause(Cl::Timeout)?;
 				}
@@ -501,9 +506,13 @@ impl<'a, 's> Parser<'a, 's> {
 			rec[define::X2] = self.kind()?;
 		}
 		rec[define::X3] = self.block()?;
+		let mut security = false;
 		loop {
 			if self.tok.kw == Kw::Comment {
 				self.expr_clause(Cl::Comment)?;
+			} else if self.tok.kind == T::Ident && self.tok.kw == Kw::Security && !security {
+				security = true;
+				self.security_clause()?;
 			} else if self.tok.kw == Kw::Permissions {
 				self.perm_value_clause()?;
 			} else if self.tok.kw == Kw::GraphqlAlias {
@@ -986,7 +995,7 @@ impl<'a, 's> Parser<'a, 's> {
 		loop {
 			if self.tok.kind == T::Ident && self.tok.kw == Kw::Security && !security {
 				security = true;
-				self.api_security_clause()?;
+				self.security_clause()?;
 			} else if self.tok.kind == T::Ident && self.tok.kw == Kw::Comment && !comment {
 				comment = true;
 				self.expr_clause(Cl::Comment)?;
@@ -997,8 +1006,8 @@ impl<'a, 's> Parser<'a, 's> {
 		Ok(())
 	}
 
-	/// `SECURITY DEFINER | INVOKER`, as a [`Cl::ApiSecurity`] clause.
-	pub(crate) fn api_security_clause(&mut self) -> R<()> {
+	/// `SECURITY DEFINER | INVOKER`, as a [`Cl::Security`] clause.
+	pub(crate) fn security_clause(&mut self) -> R<()> {
 		let t = self.bump();
 		let first = self.ast.nodes.len();
 		let invoker = if self.tok.kind == T::Ident && self.tok.kw == Kw::Definer {
@@ -1009,7 +1018,7 @@ impl<'a, 's> Parser<'a, 's> {
 			return Err(self.unexpected("`DEFINER` or `INVOKER`"));
 		};
 		self.bump();
-		self.push_clause(Cl::ApiSecurity, u32::from(invoker), 0, t.start, first)
+		self.push_clause(Cl::Security, u32::from(invoker), 0, t.start, first)
 	}
 
 	/// `[PERMISSIONS …] [MIDDLEWARE f(…), …]`, repeated, as a
@@ -1340,8 +1349,34 @@ impl<'a, 's> Parser<'a, 's> {
 			if t.kw == Kw::Fields {
 				self.bump();
 				let first = self.ast.nodes.len();
-				let list = self.expr_list(true)?;
+				let mark = self.vals.len() as u32;
+				let mut expr_clauses: Vec<(u32, u32, u32, usize)> = Vec::new();
+				let mut col_idx = 0u32;
+				loop {
+					if self.ident_is(self.tok, "EXPRESSION", true) && self.peek1().kind == T::LParen
+					{
+						let expr_start = self.tok.start;
+						let expr_first = self.ast.nodes.len();
+						self.bump(); // EXPRESSION
+						self.bump(); // (
+						let e = self.expr(true)?;
+						self.expect(T::RParen, ")")?;
+						self.vals.push(e);
+						expr_clauses.push((col_idx, e, expr_start, expr_first));
+					} else {
+						let e = self.expr(true)?;
+						self.vals.push(e);
+					}
+					col_idx += 1;
+					if !self.eat(T::Comma) {
+						break;
+					}
+				}
+				let list = self.list_from(mark).0;
 				self.push_clause(Cl::Fields, list, 0, t.start, first)?;
+				for (idx, e, start, ef) in expr_clauses {
+					self.push_clause(Cl::IndexExpr, idx, e, start, ef)?;
+				}
 				fields = true;
 			} else if t.kw == Kw::Unique {
 				self.bump();
@@ -1407,6 +1442,8 @@ impl<'a, 's> Parser<'a, 's> {
 			} else if t.kw == Kw::Hnsw {
 				self.vector_index(Cl::Hnsw)?;
 				one_column = true;
+			} else if t.kw == Kw::Where {
+				self.expr_clause(Cl::Where)?;
 			} else if t.kw == Kw::Concurrently {
 				self.flag_clause(Cl::Concurrently)?;
 			} else if t.kw == Kw::Comment {
@@ -1494,6 +1531,23 @@ impl<'a, 's> Parser<'a, 's> {
 			} else if n.kw == Kw::KeepPrunedConnections && cl == Cl::Hnsw {
 				self.bump();
 				flags |= 2;
+			} else if n.kw == Kw::None && self.text_of(n).eq_ignore_ascii_case("QUANTIZER") {
+				self.bump();
+				let q = self.tok;
+				if q.kind != T::Ident || !self.text_of(q).eq_ignore_ascii_case("BINARY") {
+					return Err(self.unexpected("a quantizer"));
+				}
+				self.bump();
+				rec[vector::QUANTIZER] = self.leaf(Tag::Name, 0, q);
+				rec[vector::OVERSAMPLE] = NONE;
+				let o = self.tok;
+				if o.kind == T::Ident
+					&& o.kw == Kw::None
+					&& self.text_of(o).eq_ignore_ascii_case("OVERSAMPLE")
+				{
+					self.bump();
+					rec[vector::OVERSAMPLE] = self.uint_lit()?;
+				}
 			} else if n.kw == Kw::None && cl == Cl::Diskann {
 				let text = self.text_of(n);
 				if text.eq_ignore_ascii_case("DEGREE") {

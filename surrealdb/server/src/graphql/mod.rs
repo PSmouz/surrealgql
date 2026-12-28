@@ -29,7 +29,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::header::{CONTENT_TYPE, HeaderValue};
 use surrealdb_core::dbs::Session;
-use surrealdb_observe::Outcome;
+use surrealdb_observe::{NetworkBytesEventCtx, Outcome};
 use surrealdb_rpc::capabilities::RouteTarget;
 use tower_service::Service;
 use web_time::Instant;
@@ -162,16 +162,10 @@ where
 				.map(is_accept_multipart_mixed)
 				.unwrap_or_default();
 
-			// Snapshot tenant ctx for the metric. Cheap clones (Option<String>).
-			let metric_ns = session_ctx.ns.clone();
-			let metric_db = session_ctx.db.clone();
-			let metric_user = if session_ctx.au.is_anon() {
-				None
-			} else if session_ctx.au.is_record() {
-				Some("<record>".to_owned())
-			} else {
-				Some(session_ctx.au.id().to_owned())
-			};
+			// Snapshot tenant ctx for the metric via the shared `Session`
+			// projection so anonymous sessions drop `namespace`, `database`,
+			// and `user` and record principals collapse to `<record>`.
+			let metric_ctx = NetworkBytesEventCtx::from(session_ctx.as_ref());
 
 			if is_accept_multipart_mixed {
 				let graphql_req =
@@ -238,9 +232,9 @@ where
 							outcome,
 							error_class,
 							started_at.elapsed(),
-							metric_ns.as_deref(),
-							metric_db.as_deref(),
-							metric_user.as_deref(),
+							metric_ctx.namespace.as_deref(),
+							metric_ctx.database.as_deref(),
+							metric_ctx.user.as_deref(),
 						);
 					}
 					Ok(as_application_json(GraphQLResponse::from(response).into_response()))
@@ -304,9 +298,9 @@ where
 						outcome,
 						error_class,
 						started_at.elapsed(),
-						metric_ns.as_deref(),
-						metric_db.as_deref(),
-						metric_user.as_deref(),
+						metric_ctx.namespace.as_deref(),
+						metric_ctx.database.as_deref(),
+						metric_ctx.user.as_deref(),
 					);
 				}
 				Ok(as_application_json(GraphQLResponse(response).into_response()))

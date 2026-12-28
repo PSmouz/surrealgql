@@ -18,7 +18,10 @@ impl UnnamedFieldsAttributes {
 		for attr in attrs {
 			if attr.path().is_ident("surreal") {
 				attr.parse_nested_meta(|meta| {
-					if meta.path.is_ident("rename") {
+					if meta.path.is_ident("crate") {
+						let value = meta.value()?;
+						let _: LitStr = value.parse()?;
+					} else if meta.path.is_ident("rename") {
 						let Ok(value) = meta.value() else {
 							panic!("Failed to parse rename attribute");
 						};

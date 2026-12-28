@@ -187,22 +187,6 @@ async fn test_mywire_truncate_starts_the_auto_increment_count_over() {
 	shutdown.cancel();
 }
 
-/// Reads a text result set that carries one row, announced without `CLIENT_DEPRECATE_EOF`: the
-/// column count, the column definitions, an EOF packet, the rows and an EOF packet. Returns the
-/// first cell of the first row.
-async fn first_cell_of_result_set(stream: &mut TcpStream) -> String {
-	let columns = read_packet(stream).await;
-	for _ in 0..columns[0] {
-		read_packet(stream).await;
-	}
-	assert_eq!(read_packet(stream).await[0], 0xfe, "the column definitions end with an EOF packet");
-	let row = read_packet(stream).await;
-	let len = usize::from(row[0]);
-	let cell = String::from_utf8(row[1..=len].to_vec()).expect("a text cell");
-	assert_eq!(read_packet(stream).await[0], 0xfe, "the rows end with an EOF packet");
-	cell
-}
-
 #[tokio::test]
 async fn test_mywire_a_truncate_in_a_batch_starts_the_count_over_for_the_statements_after_it() {
 	let (addr, shutdown) = start_test_mysql_server().await;
@@ -217,8 +201,8 @@ async fn test_mywire_a_truncate_in_a_batch_starts_the_count_over_for_the_stateme
 		assert_eq!(draw(&mut stream, "trunc_batch").await, expected);
 	}
 
-	// The TRUNCATE is answered by an OK packet, and the two inserts after it by the rows they
-	// insert, numbered from 1.
+	// Each statement is answered by an OK packet in turn: the TRUNCATE reports no row, and the two
+	// inserts after it report one row each, numbered from 1.
 	send_query(
 		&mut stream,
 		"TRUNCATE TABLE trunc_batch; INSERT INTO trunc_batch (name) VALUES ('x'); \
@@ -226,8 +210,8 @@ async fn test_mywire_a_truncate_in_a_batch_starts_the_count_over_for_the_stateme
 	)
 	.await;
 	assert_eq!(ok_counters(&read_packet(&mut stream).await), (0, 0));
-	assert_eq!(first_cell_of_result_set(&mut stream).await, "1");
-	assert_eq!(first_cell_of_result_set(&mut stream).await, "2");
+	assert_eq!(ok_counters(&read_packet(&mut stream).await), (1, 1));
+	assert_eq!(ok_counters(&read_packet(&mut stream).await), (1, 2));
 
 	shutdown.cancel();
 }

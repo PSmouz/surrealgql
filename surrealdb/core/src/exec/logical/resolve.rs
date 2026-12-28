@@ -255,6 +255,7 @@ pub(super) async fn resolve(
 		clause: PermissionKind::Select,
 		in_progress: Vec::new(),
 		version: Version::Current,
+		in_explain: false,
 	};
 	resolver.resolve_op(op, &scope)
 }
@@ -313,6 +314,19 @@ struct TableFacts {
 	/// standing in another one.
 	write: Vec<(PermissionKind, LogicalPermission)>,
 	fields: Vec<FieldFacts>,
+	/// Whether any field's declared kind may hold an inline enum or named union type, the only
+	/// shapes [`super::enum_order`] rewrites.
+	has_enum_or_named_kind: bool,
+	/// Whether any field carries a non-`Full` select permission.
+	has_restricted_fields: bool,
+	/// Pre-classified `(name, body)` pairs when every `@key` field on the table is an unrestricted
+	/// single-segment record-id component, in catalog order. Empty slice when the table declares
+	/// no computed fields; `None` when any `@key` field is restricted or when computed fields
+	/// exist without `@key` fields.
+	pure_key_parts: Option<Box<[(Strand, LogicalExpr)]>>,
+	/// Prebuilt `@computed @key` layer columns matching `pure_key_parts` one-for-one when the
+	/// table declares no non-`@key` computed fields.
+	pure_key_columns: Option<Box<[LogicalField]>>,
 }
 
 impl TableFacts {
@@ -1126,12 +1140,120 @@ fn table_facts(
 			openness: crate::expr::logical::Openness::Open,
 		},
 	};
+	let has_enum_or_named_kind =
+		fields.iter().filter_map(|field| field.kind.as_ref()).any(kind_may_be_enum);
+	let has_restricted_fields = fields.iter().any(FieldFacts::restricted);
+	let (pure_key_parts, pure_key_columns) = classify_pure_key_parts(&fields);
 	Ok(Some(TableFacts {
 		schema: Arc::new(schema),
 		select,
 		write,
 		fields,
+		has_enum_or_named_kind,
+		has_restricted_fields,
+		pure_key_parts,
+		pure_key_columns,
 	}))
+}
+
+/// Whether `kind` can hold an inline enum or a named type at its top level (including inside a
+/// nullable `Either`), which are the only shapes [`super::enum_order`] rewrites.
+fn kind_may_be_enum(kind: &Kind) -> bool {
+	match kind {
+		Kind::Enum(_) | Kind::Named(_) => true,
+		Kind::Either(kinds) => kinds.iter().any(|k| matches!(k, Kind::Enum(_) | Kind::Named(_))),
+		Kind::Any
+		| Kind::None
+		| Kind::Null
+		| Kind::Bool
+		| Kind::Bytes
+		| Kind::Datetime
+		| Kind::Date
+		| Kind::Time
+		| Kind::Timestamp
+		| Kind::Interval
+		| Kind::Decimal
+		| Kind::BigDecimal
+		| Kind::Duration
+		| Kind::Float
+		| Kind::Int
+		| Kind::I8
+		| Kind::U8
+		| Kind::I16
+		| Kind::U16
+		| Kind::I32
+		| Kind::U32
+		| Kind::U64
+		| Kind::F16
+		| Kind::F32
+		| Kind::Number
+		| Kind::Object
+		| Kind::String
+		| Kind::Uuid
+		| Kind::Regex
+		| Kind::Table(_)
+		| Kind::Record(_)
+		| Kind::Geometry(_)
+		| Kind::Set(..)
+		| Kind::Array(..)
+		| Kind::Function(..)
+		| Kind::Range
+		| Kind::Literal(_)
+		| Kind::File(_) => false,
+	}
+}
+
+type PureKeyParts = (Option<Box<[(Strand, LogicalExpr)]>>, Option<Box<[LogicalField]>>);
+
+/// Prebuilds `(name, body)` pairs for unrestricted single-segment `@key` fields, plus prebuilt
+/// `@computed @key` layer columns when the table declares no non-`@key` computed fields.
+fn classify_pure_key_parts(fields: &[FieldFacts]) -> PureKeyParts {
+	let mut parts: Vec<(Strand, LogicalExpr)> = Vec::new();
+	let mut columns: Vec<LogicalField> = Vec::new();
+	let mut has_non_key_computed = false;
+	for field in fields {
+		let Some(body) = &field.computed else {
+			continue;
+		};
+		if field.key_part.is_none() {
+			has_non_key_computed = true;
+			continue;
+		}
+		if !matches!(field.select, LogicalPermission::Full)
+			|| field.auth.is_some()
+			|| field.path.as_field().is_none()
+			|| body.any(|e| matches!(e, LogicalExpr::Subquery(_)))
+		{
+			return (None, None);
+		}
+		let name = field.root().clone();
+		if parts.iter().any(|(held, _)| *held == name) || parts.len() >= u64::BITS as usize {
+			return (None, None);
+		}
+		if !has_non_key_computed {
+			columns.push(LogicalField::column(
+				name.as_str(),
+				body.clone(),
+				field.kind.clone(),
+				EvalFrame::key_part(),
+			));
+		}
+		parts.push((name, body.clone()));
+	}
+	if has_non_key_computed {
+		if parts.is_empty()
+			|| fields.iter().any(|field| {
+				field.key_part.is_none()
+					&& field.computed.is_some()
+					&& parts.iter().any(|(held, _)| held == field.root())
+			}) {
+			(None, None)
+		} else {
+			(Some(parts.into_boxed_slice()), None)
+		}
+	} else {
+		(Some(parts.into_boxed_slice()), Some(columns.into_boxed_slice()))
+	}
 }
 
 /// The `AUTH LIMIT` a definition runs under when it narrows the caller. The
@@ -1175,6 +1297,9 @@ struct Scope {
 	/// The tables whose bodies are being expanded on the way here.
 	in_progress: Vec<TableName>,
 	version: Version,
+	/// Whether an enclosing stage is `EXPLAIN`, which records user-written predicate surface text
+	/// during IR binding before `PushBelowLayer` rewrites key-part reads.
+	in_explain: bool,
 }
 
 impl Scope {
@@ -1353,6 +1478,9 @@ impl Resolver<'_> {
 		// The innermost `VERSION` is the one the leaf reads under.
 		let mut scope = scope.clone();
 		for stage in &stages {
+			if matches!(stage, LogicalOp::Explain(_)) {
+				scope.in_explain = true;
+			}
 			if let LogicalOp::VersionScope(LogicalVersionScope {
 				version,
 				..
@@ -1413,23 +1541,42 @@ impl Resolver<'_> {
 					drop_refused_leaves(input);
 				}
 				// The `WHERE` of an `UPDATE`, `DELETE` or `UPSERT` compares the enum fields of the
-				// table it writes by declaration, as a `SELECT`'s does.
+				// table it writes by declaration, as a `SELECT`'s does, and reads named record-id
+				// components written as `id.<name>` directly from the derived component field.
 				if let LogicalOp::Write(write) = &mut op
 					&& let Some(table) = written_table(&write.source)
-					&& let Some(cond) = write.cond.as_mut()
 					&& let Some(facts) = self.facts(&table, &scope)
+					&& facts.has_enum_or_named_kind
 				{
-					super::enum_order::rewrite_condition(
-						cond,
-						&|name| {
-							facts
-								.fields
-								.iter()
-								.find(|f| f.name == name)
-								.and_then(|f| f.kind.as_ref())
-						},
-						&|name| self.snapshot.unions.get(name).cloned(),
-					);
+					if has_key_components(&facts) {
+						if let Some(cond) = write.cond.as_mut() {
+							super::id_components::rewrite_condition(cond, &|name| {
+								key_component(&facts, name)
+							});
+						}
+						if matches!(
+							write.statement,
+							crate::expr::logical::LogicalWriteStatement::Update(_)
+						) && let Some(data) = write.data.as_mut()
+						{
+							super::id_components::rewrite_update_data(data, &|name| {
+								key_component(&facts, name)
+							});
+						}
+					}
+					if let Some(cond) = write.cond.as_mut() {
+						super::enum_order::rewrite_condition(
+							cond,
+							&|name| {
+								facts
+									.fields
+									.iter()
+									.find(|f| f.name == name)
+									.and_then(|f| f.kind.as_ref())
+							},
+							&|name| self.snapshot.unions.get(name).cloned(),
+						);
+					}
 				}
 				self.resolve_scalars(&mut op, &scope)?;
 				op
@@ -1465,18 +1612,25 @@ impl Resolver<'_> {
 				self.resolve_scalars(&mut leaf, &scope)?;
 				match (facts, table) {
 					(Some(facts), Some(table)) => {
-						super::enum_order::rewrite_stages(
-							&mut stages,
-							&|name| {
-								facts
-									.fields
-									.iter()
-									.find(|f| f.name == name)
-									.and_then(|f| f.kind.as_ref())
-							},
-							&|name| self.snapshot.unions.get(name).cloned(),
-						);
-						self.table_stack(leaf, &table, &facts, &stages, &scope)?
+						if has_key_components(&facts) {
+							super::id_components::rewrite_stages(&mut stages, &|name| {
+								key_component(&facts, name)
+							});
+						}
+						if facts.has_enum_or_named_kind {
+							super::enum_order::rewrite_stages(
+								&mut stages,
+								&|name| {
+									facts
+										.fields
+										.iter()
+										.find(|f| f.name == name)
+										.and_then(|f| f.kind.as_ref())
+								},
+								&|name| self.snapshot.unions.get(name).cloned(),
+							);
+						}
+						self.table_stack_in_pipeline(leaf, &table, &facts, &mut stages, &scope)?
 					}
 					(None, _) | (Some(_), None) => leaf,
 				}
@@ -1513,24 +1667,41 @@ impl Resolver<'_> {
 						.collect();
 					if !sources.is_empty() && sources.iter().all(Option::is_some) {
 						let tables: Vec<&Arc<TableFacts>> = sources.iter().flatten().collect();
-						fn declared<'f>(facts: &'f TableFacts, name: &str) -> Option<&'f Kind> {
-							facts
-								.fields
-								.iter()
-								.find(|f| f.name == name)
-								.and_then(|f| f.kind.as_ref())
+						if tables.iter().all(|facts| has_key_components(facts)) {
+							super::id_components::rewrite_stages(&mut stages, &|name| {
+								let first = key_component(tables[0], name)?;
+								let mut same_pos = first.position;
+								for facts in &tables[1..] {
+									let next = key_component(facts, name)?;
+									if next.position != same_pos {
+										same_pos = None;
+									}
+								}
+								Some(super::id_components::ComponentSlot {
+									position: same_pos,
+								})
+							});
 						}
-						super::enum_order::rewrite_stages(
-							&mut stages,
-							&|name| {
-								let first = declared(tables[0], name)?;
-								tables[1..]
+						if tables[0].has_enum_or_named_kind {
+							fn declared<'f>(facts: &'f TableFacts, name: &str) -> Option<&'f Kind> {
+								facts
+									.fields
 									.iter()
-									.all(|facts| declared(facts, name) == Some(first))
-									.then_some(first)
-							},
-							&|name| self.snapshot.unions.get(name).cloned(),
-						);
+									.find(|f| f.name == name)
+									.and_then(|f| f.kind.as_ref())
+							}
+							super::enum_order::rewrite_stages(
+								&mut stages,
+								&|name| {
+									let first = declared(tables[0], name)?;
+									tables[1..]
+										.iter()
+										.all(|facts| declared(facts, name) == Some(first))
+										.then_some(first)
+								},
+								&|name| self.snapshot.unions.get(name).cloned(),
+							);
+						}
 					}
 				}
 				LogicalOp::UnionAll(LogicalUnionAll {
@@ -1701,7 +1872,13 @@ impl Resolver<'_> {
 			&& !stages.is_empty()
 			&& let Some(table) = table
 			&& let Some(facts) = self.facts(&table, scope)
+			&& facts.has_enum_or_named_kind
 		{
+			if has_key_components(&facts) {
+				super::id_components::rewrite_stages(&mut stages, &|name| {
+					key_component(&facts, name)
+				});
+			}
 			super::enum_order::rewrite_stages(
 				&mut stages,
 				&|name| facts.fields.iter().find(|f| f.name == name).and_then(|f| f.kind.as_ref()),
@@ -1833,6 +2010,7 @@ impl Resolver<'_> {
 			LogicalPermission::Specific(guard) => {
 				let mut predicate = guard.clone();
 				self.resolve_expr(&mut predicate, &self.permission_scope(table, scope))?;
+				Self::fold_boolean_short_circuit(&mut predicate);
 				predicate
 			}
 		};
@@ -1842,6 +2020,130 @@ impl Resolver<'_> {
 			auth: None,
 			guard,
 		}))
+	}
+
+	/// [`Self::table_stack`] for a single-source pipeline whose `stages` sit directly above `leaf`.
+	///
+	/// When the table has no restricted fields in scope and every `@key` field is an unrestricted
+	/// record-id component, a movable `WHERE` filter directly above the source that reads no
+	/// non-`@key` computed field is placed beneath the layer stack with its bare component reads
+	/// substituted by `id[pos]` (except under `EXPLAIN`, which binds the filter first to record its
+	/// written surface text), so only columns demanded by the stages remaining above the stack are
+	/// derived.
+	fn table_stack_in_pipeline(
+		&mut self,
+		leaf: LogicalOp,
+		table: &TableName,
+		facts: &TableFacts,
+		stages: &mut Vec<LogicalOp>,
+		scope: &Scope,
+	) -> Result<LogicalOp, Error> {
+		if (!scope.checks || !facts.has_restricted_fields)
+			&& let (Some(parts), Some(columns)) = (&facts.pure_key_parts, &facts.pure_key_columns)
+		{
+			if parts.is_empty() {
+				return self.filtered_source(leaf, facts, table, scope);
+			}
+			let full_table = matches!(
+				leaf,
+				LogicalOp::Source(LogicalSource {
+					source: SourceRef::Table(_),
+					..
+				})
+			);
+			self.refuse_matches_slice(stages, parts, full_table)?;
+			let mut source = self.filtered_source(leaf, facts, table, scope)?;
+			if !scope.in_explain
+				&& let Some(LogicalOp::Filter(LogicalFilter {
+					predicate,
+					..
+				})) = stages.last()
+				&& self.can_push_below_key_layer(predicate)
+			{
+				let Some(LogicalOp::Filter(mut filter)) = stages.pop() else {
+					unreachable!("checked last stage is a Filter");
+				};
+				super::reads::substitute_bare_key_parts(&mut filter.predicate, parts);
+				*filter.input = source;
+				source = LogicalOp::Filter(filter);
+			}
+			return Ok(self.wrap_pure_key_layer(source, stages, parts, columns));
+		}
+		if (!scope.checks || !facts.has_restricted_fields)
+			&& !scope.in_explain
+			&& let Some(parts) = &facts.pure_key_parts
+			&& let Some(LogicalOp::Filter(LogicalFilter {
+				predicate,
+				..
+			})) = stages.last()
+			&& self.can_push_below_key_layer(predicate)
+		{
+			let non_key_computed: HashSet<Strand> = facts
+				.fields
+				.iter()
+				.filter(|field| field.computed.is_some() && field.key_part.is_none())
+				.map(|field| field.root().clone())
+				.collect();
+			if !reads_any_of(predicate, &non_key_computed, ROW_PARAMS)
+				&& let Some(layers) =
+					self.plan_layers(table, facts, &stages[..stages.len() - 1], scope)?
+			{
+				let full_table = matches!(
+					leaf,
+					LogicalOp::Source(LogicalSource {
+						source: SourceRef::Table(_),
+						..
+					})
+				);
+				let columns: HashSet<Strand> = facts
+					.fields
+					.iter()
+					.filter(|field| {
+						field.computed.is_some() || (scope.checks && field.restricted())
+					})
+					.map(|field| field.root().clone())
+					.collect();
+				self.refuse_matches(stages, &columns, full_table)?;
+				let Some(LogicalOp::Filter(mut filter)) = stages.pop() else {
+					unreachable!("checked last stage is a Filter");
+				};
+				super::reads::substitute_bare_key_parts(&mut filter.predicate, parts);
+				let mut source = self.filtered_source(leaf, facts, table, scope)?;
+				*filter.input = source;
+				source = LogicalOp::Filter(filter);
+				return Ok(layers.over(source));
+			}
+		}
+		self.table_stack(leaf, table, facts, stages, scope)
+	}
+
+	/// Folds short-circuited boolean literals (`false AND …` -> `false`, `true OR …`
+	/// -> `true`) bottom-up so dead branches in permission guards do not retain
+	/// unreachable custom function calls.
+	fn fold_boolean_short_circuit(expr: &mut LogicalExpr) {
+		let Ok(()) = expr.visit_mut(&mut |node| -> Result<(), std::convert::Infallible> {
+			let replacement = if let LogicalExpr::Binary {
+				left,
+				op,
+				..
+			} = node && let LogicalExpr::Literal(LogicalLiteral::Bool(lhs)) =
+				&**left
+			{
+				if !*lhs && *op == BinaryOperator::And {
+					Some(LogicalExpr::Literal(LogicalLiteral::Bool(false)))
+				} else if *lhs && *op == BinaryOperator::Or {
+					Some(LogicalExpr::Literal(LogicalLiteral::Bool(true)))
+				} else {
+					None
+				}
+			} else {
+				None
+			};
+			if let Some(replacement) = replacement {
+				*node = replacement;
+			}
+			Ok(())
+		});
 	}
 
 	/// The table source `leaf` with its declarations written above it: the
@@ -1863,6 +2165,16 @@ impl Resolver<'_> {
 				..
 			})
 		);
+		if (!scope.checks || !facts.has_restricted_fields)
+			&& let (Some(parts), Some(columns)) = (&facts.pure_key_parts, &facts.pure_key_columns)
+		{
+			if parts.is_empty() {
+				return self.filtered_source(leaf, facts, table, scope);
+			}
+			self.refuse_matches_slice(stages, parts, full_table)?;
+			let source = self.filtered_source(leaf, facts, table, scope)?;
+			return Ok(self.wrap_pure_key_layer(source, stages, parts, columns));
+		}
 		let Some(layers) = self.plan_layers(table, facts, stages, scope)? else {
 			return Ok(leaf);
 		};
@@ -1878,6 +2190,164 @@ impl Resolver<'_> {
 		self.refuse_matches(stages, &columns, full_table)?;
 		let source = self.filtered_source(leaf, facts, table, scope)?;
 		Ok(layers.over(source))
+	}
+
+	/// Wraps `source` in a single `@computed @key` layer containing only the `columns` demanded by
+	/// `stages`, or returns `source` unchanged when `stages` read none of `parts`.
+	fn wrap_pure_key_layer(
+		&self,
+		source: LogicalOp,
+		stages: &[LogicalOp],
+		parts: &[(Strand, LogicalExpr)],
+		columns: &[LogicalField],
+	) -> LogicalOp {
+		let mask = self.key_part_reads_mask(stages, parts);
+		if mask == 0 {
+			return source;
+		}
+		let mut fields = Vec::with_capacity((mask.count_ones() as usize) + 1);
+		fields.push(LogicalField::All);
+		for (idx, col) in columns.iter().enumerate() {
+			if (mask & (1u64 << idx)) != 0 {
+				fields.push(col.clone());
+			}
+		}
+		LogicalOp::Project(LogicalProject {
+			input: Box::new(source),
+			fields: LogicalFields::Select(fields),
+			omit: Vec::new(),
+		})
+	}
+
+	/// Bitmask of `parts` read by `stages` (or all bits when any stage reads the whole row).
+	fn key_part_reads_mask(&self, stages: &[LogicalOp], parts: &[(Strand, LogicalExpr)]) -> u64 {
+		let all_mask = if parts.len() >= u64::BITS as usize {
+			u64::MAX
+		} else {
+			(1u64 << parts.len()) - 1
+		};
+		let mut mask = 0u64;
+		for stage in stages {
+			if let LogicalOp::Project(LogicalProject {
+				fields,
+				..
+			})
+			| LogicalOp::Aggregate(LogicalAggregate {
+				fields,
+				..
+			}) = stage && fields.has_all_selection()
+			{
+				return all_mask;
+			}
+			let mut whole = false;
+			let Ok(()) = stage.visit_scalars(&mut |scalar| {
+				if self.reads_whole_row(scalar, ROW_PARAMS, self.row_scoped) {
+					whole = true;
+					return Ok::<_, std::convert::Infallible>(());
+				}
+				collect_reads_mask(scalar, parts, ROW_PARAMS, &mut mask);
+				Ok(())
+			});
+			if whole || mask == all_mask {
+				return all_mask;
+			}
+		}
+		mask
+	}
+
+	/// Whether `expr` can be moved as a whole `WHERE` predicate directly beneath a pure `@key`
+	/// layer, with bare `LogicalExpr::Field` component reads substituted by `id[pos]`.
+	fn can_push_below_key_layer(&self, expr: &LogicalExpr) -> bool {
+		!expr.any(|e| match e {
+			LogicalExpr::Doc
+			| LogicalExpr::Current
+			| LogicalExpr::Closure(_)
+			| LogicalExpr::Subquery(_)
+			| LogicalExpr::Invoke {
+				..
+			}
+			| LogicalExpr::Method {
+				..
+			}
+			| LogicalExpr::Filter {
+				..
+			}
+			| LogicalExpr::Destructure {
+				..
+			}
+			| LogicalExpr::Optional {
+				..
+			}
+			| LogicalExpr::Lookup {
+				..
+			}
+			| LogicalExpr::Recurse(_)
+			| LogicalExpr::RepeatRecurse(_)
+			| LogicalExpr::Broadcast {
+				..
+			}
+			| LogicalExpr::SetField {
+				..
+			}
+			| LogicalExpr::Throw(_)
+			| LogicalExpr::Break
+			| LogicalExpr::Continue => true,
+			LogicalExpr::Call(call) => {
+				evaluates_against_row(call, self.registry)
+					|| super::reads::invokes_an_unseen_body(e, self.registry)
+			}
+			LogicalExpr::Param(param) => {
+				let p = param.as_str();
+				p == "value" || ROW_PARAMS.contains(&p) || self.row_scoped.contains(&p)
+			}
+			LogicalExpr::Binary {
+				op: BinaryOperator::Matches(_) | BinaryOperator::NearestNeighbor(_),
+				..
+			} => true,
+			LogicalExpr::Literal(_)
+			| LogicalExpr::Array(_)
+			| LogicalExpr::Set(_)
+			| LogicalExpr::Object(_)
+			| LogicalExpr::RecordId(_)
+			| LogicalExpr::Table(_)
+			| LogicalExpr::Mock(_)
+			| LogicalExpr::Constant(_)
+			| LogicalExpr::Field(_)
+			| LogicalExpr::Access {
+				..
+			}
+			| LogicalExpr::Index {
+				..
+			}
+			| LogicalExpr::First(_)
+			| LogicalExpr::Last(_)
+			| LogicalExpr::Each(_)
+			| LogicalExpr::Flatten {
+				..
+			}
+			| LogicalExpr::Prefix {
+				..
+			}
+			| LogicalExpr::Postfix {
+				..
+			}
+			| LogicalExpr::Binary {
+				..
+			}
+			| LogicalExpr::If(_) => false,
+		})
+	}
+
+	/// Zero-`HashSet` twin of [`Self::refuse_matches`] over a slice of `(name, _)` key parts.
+	fn refuse_matches_slice(
+		&self,
+		stages: &[LogicalOp],
+		parts: &[(Strand, LogicalExpr)],
+		full_table: bool,
+	) -> Result<(), Error> {
+		self.refuse_matches_by(stages, full_table, parts.is_empty(), |name| {
+			parts.iter().any(|(part, _)| part == name)
+		})
 	}
 
 	/// The layer stack for `table` beneath `stages`, or `None` when its
@@ -2017,12 +2487,6 @@ impl Resolver<'_> {
 				}
 			}
 		}
-		// A re-derivation reads the reduced record; a body reading it as a
-		// whole has no expression for that view.
-		if rederived.iter().any(|name| whole_row.contains(name)) {
-			return Ok(None);
-		}
-
 		// The fields outside Cr whose select guard a checked caller is judged
 		// by before the body runs, or denied by without it: neither has a
 		// derivation column. A field in Cr keeps its re-derivation column,
@@ -2049,6 +2513,7 @@ impl Resolver<'_> {
 			if let LogicalPermission::Specific(guard) = &field.select {
 				let mut predicate = guard.clone();
 				self.resolve_expr(&mut predicate, &self.permission_scope(table, scope))?;
+				Self::fold_boolean_short_circuit(&mut predicate);
 				guards.insert(field.name.clone(), predicate);
 			}
 		}
@@ -2074,6 +2539,11 @@ impl Resolver<'_> {
 				.copied()
 				.filter(|field| needed.contains(field.root()) && rederived.contains(field.root()))
 				.collect();
+			// A re-derivation that will actually run reads the reduced record;
+			// a body reading it as a whole has no expression for that view.
+			if rederived_needed.iter().any(|field| whole_row.contains(field.root())) {
+				return Ok(None);
+			}
 			rederived_needed.sort_by_key(|field| rank_of[field.root()]);
 			for field in &rederived_needed {
 				if !bodies.contains_key(field.root()) {
@@ -2303,7 +2773,19 @@ impl Resolver<'_> {
 		columns: &HashSet<Strand>,
 		full_table: bool,
 	) -> Result<(), Error> {
-		if !full_table || columns.is_empty() {
+		self.refuse_matches_by(stages, full_table, columns.is_empty(), |name| {
+			columns.contains(name)
+		})
+	}
+
+	fn refuse_matches_by(
+		&self,
+		stages: &[LogicalOp],
+		full_table: bool,
+		empty: bool,
+		contains: impl Fn(&Strand) -> bool,
+	) -> Result<(), Error> {
+		if !full_table || empty {
 			return Ok(());
 		}
 		let check = |expr: &LogicalExpr| -> Result<(), Error> {
@@ -2313,7 +2795,7 @@ impl Resolver<'_> {
 					op: BinaryOperator::Matches(_),
 					..
 				} = e && let Some((name, _)) = leading_field(left, ROW_PARAMS)
-					&& columns.contains(name)
+					&& contains(name)
 				{
 					return std::ops::ControlFlow::Break(e.to_sql());
 				}
@@ -2445,10 +2927,10 @@ impl Resolver<'_> {
 					return true;
 				}
 				let mut whole = false;
-				row_scalars(plan, &mut |scalar| {
+				let opaque = row_scalars(plan, &mut |scalar| {
 					whole |= self.reads_whole_row(scalar, row_params, nested_scoped);
 				});
-				whole
+				whole || opaque
 			}
 			LogicalExpr::Literal(_)
 			| LogicalExpr::Array(_)
@@ -2627,7 +3109,11 @@ impl Resolver<'_> {
 					args,
 					..
 				} => {
-					if args.iter().any(|arg| self.reads_whole_row(arg, row_params, nested_scoped)) {
+					if super::reads::invokes_an_unseen_body(current, self.registry)
+						|| args
+							.iter()
+							.any(|arg| self.reads_whole_row(arg, row_params, nested_scoped))
+					{
 						return true;
 					}
 					current = base;
@@ -3203,7 +3689,16 @@ fn reads_row(guard: &LogicalExpr, registry: &FunctionRegistry) -> bool {
 	guard.any(|e| match e {
 		LogicalExpr::Field(_) | LogicalExpr::Doc | LogicalExpr::Current => true,
 		LogicalExpr::Param(param) => ROW_PARAMS.contains(&param.as_str()),
-		LogicalExpr::Subquery(plan) => plan_mentions_params(plan, ROW_PARAMS),
+		LogicalExpr::Subquery(plan) => {
+			if plan_mentions_params(plan, ROW_PARAMS) {
+				return true;
+			}
+			let mut reads = false;
+			let opaque = row_scalars(plan, &mut |scalar| {
+				reads |= reads_row(scalar, registry);
+			});
+			reads || opaque
+		}
 		LogicalExpr::Call(call) => evaluates_against_row(call, registry),
 		// A call whose body is not in the guard: `$pred()`, `$o.check()`, a
 		// method the registry does not define. What it reads off the row
@@ -3411,18 +3906,19 @@ fn dereferences_own_id(body: &LogicalExpr) -> bool {
 		.is_some_and(|(name, has_rest)| name.as_str() == "id" && !has_rest)
 }
 
-/// The fields in `names` that `expr` reads off the row, not entering nested
-/// plans, whose rows are their own.
+/// The fields in `names` that `expr` reads off the row by name. A nested
+/// plan contributes only the scalars [`row_scalars`] evaluates against the
+/// row; callers pair this with `Resolver::reads_whole_row`, which covers a nested
+/// `Write` or `Match`.
 fn reads_of(expr: &LogicalExpr, names: &HashSet<Strand>, row_params: &[&str]) -> HashSet<Strand> {
 	let mut out = HashSet::new();
 	collect_reads(expr, names, row_params, &mut out);
 	out
 }
 
-/// [`reads_of`], accumulating into `out`. A nested statement that inherits
-/// the row ([`LogicalOp::inherits_row`]) evaluates its own scalars against
-/// it, so those are read as well; a relational plan supplies its own rows and
-/// is not entered.
+/// [`reads_of`], accumulating into `out`. The scalars of a nested plan that
+/// [`row_scalars`] evaluates against the row are read as well; its opaque
+/// verdict is left to `Resolver::reads_whole_row`.
 fn collect_reads(
 	expr: &LogicalExpr,
 	names: &HashSet<Strand>,
@@ -3436,26 +3932,84 @@ fn collect_reads(
 			out.insert(name.clone());
 		}
 		if let LogicalExpr::Subquery(plan) = e {
-			row_scalars(plan, &mut |scalar| collect_reads(scalar, names, row_params, out));
+			let _ = row_scalars(plan, &mut |scalar| collect_reads(scalar, names, row_params, out));
+		}
+		std::ops::ControlFlow::<()>::Continue(())
+	});
+}
+
+fn collect_reads_mask(
+	expr: &LogicalExpr,
+	parts: &[(Strand, LogicalExpr)],
+	row_params: &[&str],
+	mask: &mut u64,
+) {
+	let _ = expr.visit(&mut |e| {
+		if let Some((name, _)) = leading_field(e, row_params)
+			&& let Some(idx) = parts.iter().position(|(part, _)| part == name)
+		{
+			*mask |= 1u64 << idx;
+		}
+		if let LogicalExpr::Subquery(plan) = e {
+			row_scalars(plan, &mut |scalar| collect_reads_mask(scalar, parts, row_params, mask));
 		}
 		std::ops::ControlFlow::<()>::Continue(())
 	});
 }
 
 /// Applies `f` to every scalar of `plan` that is evaluated against the row
-/// of the statement holding `plan`: nothing for a relational plan, and for a
-/// statement that inherits the row its own scalars and those of the
-/// statements nested in it that inherit the row in turn.
-fn row_scalars(plan: &LogicalOp, f: &mut impl FnMut(&LogicalExpr)) {
-	if !plan.inherits_row() {
-		return;
-	}
-	let Ok(()) = plan.visit_scalars(&mut |scalar| {
-		f(scalar);
-		Ok::<_, std::convert::Infallible>(())
-	});
-	for child in plan.children() {
-		row_scalars(child, f);
+/// of the statement holding `plan`, returning `true` when an operator (`Write`
+/// or `Match`) may read the enclosing row without naming a scalar.
+fn row_scalars(plan: &LogicalOp, f: &mut impl FnMut(&LogicalExpr)) -> bool {
+	match plan {
+		LogicalOp::Match(_) | LogicalOp::Write(_) => true,
+		LogicalOp::Source(_)
+		| LogicalOp::Values(_)
+		| LogicalOp::Limit(_)
+		| LogicalOp::Timeout(_)
+		| LogicalOp::VersionScope(_)
+		| LogicalOp::Explain(_)
+		| LogicalOp::Eval(_)
+		| LogicalOp::Sequence(_)
+		| LogicalOp::Let(_)
+		| LogicalOp::Return(_)
+		| LogicalOp::Foreach(_)
+		| LogicalOp::If(_)
+		| LogicalOp::Throw(_)
+		| LogicalOp::Break(_)
+		| LogicalOp::Continue(_)
+		| LogicalOp::Info(_)
+		| LogicalOp::Ddl(_)
+		| LogicalOp::Sleep(_) => {
+			let Ok(()) = plan.visit_scalars(&mut |scalar| {
+				f(scalar);
+				Ok::<_, std::convert::Infallible>(())
+			});
+			let mut opaque = false;
+			for child in plan.children() {
+				opaque |= row_scalars(child, f);
+			}
+			opaque
+		}
+		LogicalOp::Subquery(_)
+		| LogicalOp::UnionAll(_)
+		| LogicalOp::Join(_)
+		| LogicalOp::Filter(_)
+		| LogicalOp::PermissionFilter(_)
+		| LogicalOp::Split(_)
+		| LogicalOp::Aggregate(_)
+		| LogicalOp::Distinct(_)
+		| LogicalOp::Window(_)
+		| LogicalOp::Sort(_)
+		| LogicalOp::Project(_)
+		| LogicalOp::Fetch(_)
+		| LogicalOp::Only(_) => {
+			let mut opaque = false;
+			for child in plan.children() {
+				opaque |= row_scalars(child, f);
+			}
+			opaque
+		}
 	}
 }
 
@@ -5063,6 +5617,196 @@ mod tests {
 		let plan = fixture.bind_as(&record_user(), "SELECT peek FROM reading").await;
 		assert!(plan.contains("@permission"), "{plan}");
 	}
+
+	/// Bare component reads in movable `WHERE` predicates are substituted with
+	/// `id[pos]` and placed beneath the pure `@key` layer during binding so
+	/// unprojected components are never derived, while whole-row reads,
+	/// computed-field disjunctions, `EXPLAIN` surface text, and `MATCHES`
+	/// refusals preserve their invariants.
+	#[tokio::test]
+	async fn point_and_range_filters_push_beneath_pure_key_layer_at_bind_time() {
+		let fixture = Fixture::new(READINGS).await;
+		let bound = fixture.bound_as(&owner(), vec![]).await;
+		let bx = fixture.bind_context(&bound);
+
+		// Unprojected point lookup: `@key` layer is completely elided at bind time.
+		let plan = fixture
+			.bind_as(
+				&owner(),
+				"SELECT temp FROM reading WHERE city = 'London' AND time = d'2024-01-02T00:00:00Z'",
+			)
+			.await;
+		assert!(layers(&plan).is_empty(), "{plan}");
+		assert!(
+			plan.contains("Filter[id[0] = 'London' AND id[1] = d'2024-01-02T00:00:00Z']"),
+			"{plan}"
+		);
+
+		// Partial component projection on a point lookup: `@key` derives `city` alone, above
+		// `Filter`.
+		let plan = fixture
+			.bind_as(
+				&owner(),
+				"SELECT city, temp FROM reading WHERE city = 'London' AND time = d'2024-01-02T00:00:00Z'",
+			)
+			.await;
+		assert_eq!(layers(&plan), ["Project[*, id[0] AS city : string @computed @key]"], "{plan}");
+		let layer_pos = plan.find("id[0] AS city").expect("city key layer");
+		let filter_pos = plan.find("Filter[id[0] = 'London'").expect("rewritten filter");
+		assert!(layer_pos < filter_pos, "Filter must sit beneath @key layer:\n{plan}");
+
+		// Whole-row point lookup: `Filter` sits beneath `@key` (`city`, `time`) and `@computed`
+		// (`label`).
+		let plan = fixture
+			.bind_as(
+				&owner(),
+				"SELECT * FROM reading WHERE city = 'London' AND time = d'2024-01-02T00:00:00Z'",
+			)
+			.await;
+		assert_eq!(layers(&plan).len(), 2, "{plan}");
+		let key_pos = plan.find("id[0] AS city").expect("key layer");
+		let filter_pos = plan.find("Filter[id[0] = 'London'").expect("rewritten filter");
+		assert!(key_pos < filter_pos, "Filter must sit beneath @key layer:\n{plan}");
+
+		// Partial prefix + ORDER BY on trailing component: `city` is substituted in `Filter`, only
+		// `time` is derived.
+		let plan = fixture
+			.bind_as(&owner(), "SELECT temp FROM reading WHERE city = 'London' ORDER BY time")
+			.await;
+		assert_eq!(
+			layers(&plan),
+			["Project[*, id[1] AS time : datetime @computed @key]"],
+			"{plan}"
+		);
+		assert!(plan.contains("Filter[id[0] = 'London']"), "{plan}");
+
+		// Range bounds on trailing component: `Filter` uses `id[0]` and `id[1]`, `@key` derives
+		// projected `time` alone.
+		let plan = fixture
+			.bind_as(
+				&owner(),
+				"SELECT time, temp FROM reading WHERE city = 'London' AND time >= d'2024-01-01T00:00:00Z' AND time < d'2024-01-03T00:00:00Z'",
+			)
+			.await;
+		assert_eq!(
+			layers(&plan),
+			["Project[*, id[1] AS time : datetime @computed @key]"],
+			"{plan}"
+		);
+		assert!(plan.contains("id[0] = 'London'"), "{plan}");
+		assert!(plan.contains("id[1] >= d'2024-01-01T00:00:00Z'"), "{plan}");
+		assert!(plan.contains("id[1] < d'2024-01-03T00:00:00Z'"), "{plan}");
+
+		// Whole-row `$this.city` and disjunction with computed `label` stay above `@key`.
+		for sql in [
+			"SELECT temp FROM reading WHERE $this.city = 'Paris'",
+			"SELECT temp FROM reading WHERE city = 'London' OR label = 'Paris-6'",
+		] {
+			let plan = fixture.bind_as(&owner(), sql).await;
+			assert!(plan.contains("id[0] AS city : string @computed @key"), "{sql}\n{plan}");
+		}
+
+		// Under `EXPLAIN`, binding leaves `Filter` unpushed so surface-text `LocOrigin::Written`
+		// sees `city = 'London'`.
+		let explain = super::super::bind(
+			super::super::lower_test("EXPLAIN SELECT temp FROM reading WHERE city = 'London'"),
+			&bx,
+		)
+		.await
+		.expect("explain binds")
+		.to_string();
+		assert!(explain.contains("Filter[city = 'London']"), "{explain}");
+
+		// `@@` (`MATCHES`) on a component still refuses with `NoIndexFoundForMatch` even when no
+		// component is projected, on both mixed (`@key` + `@computed`) and pure `@key` tables.
+		use crate::idx::Error as IdxError;
+		let err = super::super::bind(
+			super::super::lower_test("SELECT temp FROM reading WHERE city @@ 'Lon'"),
+			&bx,
+		)
+		.await
+		.expect_err("MATCHES without an index must be refused");
+		assert!(
+			matches!(err, Error::Idx(IdxError::NoIndexFoundForMatch { .. })),
+			"unexpected error for MATCHES on key component: {err:?}"
+		);
+
+		let pure = Fixture::new(
+			"DEFINE TABLE reading SCHEMAFULL PERMISSIONS FULL;
+			 DEFINE FIELD id ON reading TYPE [city: string, time: datetime];
+			 DEFINE FIELD temp ON reading TYPE int;",
+		)
+		.await;
+		let pure_plan = pure
+			.bind_as(
+				&owner(),
+				"SELECT temp FROM reading WHERE city = 'London' AND time = d'2024-01-02T00:00:00Z'",
+			)
+			.await;
+		assert!(layers(&pure_plan).is_empty(), "{pure_plan}");
+		assert!(
+			pure_plan.contains("Filter[id[0] = 'London' AND id[1] = d'2024-01-02T00:00:00Z']"),
+			"{pure_plan}"
+		);
+		let pure_all = pure
+			.bind_as(
+				&owner(),
+				"SELECT * FROM reading WHERE city = 'London' AND time = d'2024-01-02T00:00:00Z'",
+			)
+			.await;
+		assert_eq!(layers(&pure_all).len(), 1, "{pure_all}");
+		let pure_bound = pure.bound_as(&owner(), vec![]).await;
+		let pure_bx = pure.bind_context(&pure_bound);
+		let pure_err = super::super::bind(
+			super::super::lower_test("SELECT temp FROM reading WHERE city @@ 'Lon'"),
+			&pure_bx,
+		)
+		.await
+		.expect_err("MATCHES without an index must be refused on pure @key table");
+		assert!(
+			matches!(pure_err, Error::Idx(IdxError::NoIndexFoundForMatch { .. })),
+			"unexpected error for MATCHES on pure @key component: {pure_err:?}"
+		);
+	}
+
+	/// `id.<component>` resolves to the `@key` column like `<component>`, keeps
+	/// its `id.<component>` output path when unaliased, switches to `id[pos]`
+	/// in `ORDER BY` when `<component>` is aliased in `SELECT` or shadowed by
+	/// `FETCH`, and leaves non-component `id.<field>` reads untouched.
+	#[tokio::test]
+	async fn id_dot_component_resolves_to_key_column_and_preserves_output_path() {
+		let fixture = Fixture::new(
+			"DEFINE TABLE reading SCHEMAFULL PERMISSIONS FULL;
+			 DEFINE FIELD id ON reading TYPE [city: string, time: datetime];
+			 DEFINE FIELD temp ON reading TYPE int;
+			 DEFINE FIELD secret ON reading TYPE string PERMISSIONS FOR select NONE;",
+		)
+		.await;
+		let plan = fixture
+			.bind_as(
+				&record_user(),
+				"SELECT id.city, temp FROM reading WHERE id.city = 'London' ORDER BY id.time",
+			)
+			.await;
+		assert!(!plan.contains("@permission"), "{plan}");
+		assert!(plan.contains("@computed @key"), "{plan}");
+		assert!(plan.contains("city AS `id`.`city`") || plan.contains("city AS id.city"), "{plan}");
+
+		// An `AS city` projection alias must not capture `ORDER BY id.city`.
+		let aliased = fixture
+			.bind_as(
+				&owner(),
+				"SELECT temp AS city FROM reading WHERE id.city = 'London' ORDER BY id.city DESC",
+			)
+			.await;
+		assert!(aliased.contains("id[0] DESC"), "{aliased}");
+
+		// Non-component `id.secret` is left untouched as a record-id access
+		// rather than rewritten to `secret` or `@key`.
+		let secret_plan = fixture.bind_as(&record_user(), "SELECT id.secret FROM reading").await;
+		assert!(secret_plan.contains("Project[id.secret]"), "{secret_plan}");
+		assert!(!secret_plan.contains("@key"), "{secret_plan}");
+	}
 }
 
 /// The one table a mutation writes, where its subjects name one: the table its rows are read
@@ -5097,4 +5841,18 @@ fn written_table(source: &crate::expr::logical::LogicalWriteSource) -> Option<Ta
 		},
 		LogicalWriteSource::Inserts(_) => None,
 	}
+}
+
+/// Whether `facts` declares any named record-id components.
+fn has_key_components(facts: &TableFacts) -> bool {
+	facts.fields.iter().any(|f| f.key_part.is_some())
+}
+
+/// The component slot of `name` on `facts`, when `name` is a named record-id component.
+fn key_component(facts: &TableFacts, name: &str) -> Option<super::id_components::ComponentSlot> {
+	facts.fields.iter().find(|f| f.name == name).and_then(|f| f.key_part).map(|pos| {
+		super::id_components::ComponentSlot {
+			position: Some(pos),
+		}
+	})
 }

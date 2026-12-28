@@ -208,8 +208,12 @@ impl IndexBuilder {
 				}
 				// The index is gone from the catalog, so there is nothing for
 				// this mutation to maintain and nothing that will ever replay a
-				// queued one. The write proceeds without it.
+				// queued one. Drop the cached reservation so later mutations in
+				// this user transaction hit `CachedIndexAdmission::Retired`
+				// instead of rechecking `!bs` and advancing `next_mutation_seq`
+				// on the retired ticket.
 				CachedAdmission::Retired => {
+					ctx.tx().remove_cached_index_build_reservation(&cache_key).await;
 					ctx.tx()
 						.insert_cached_index_admission(cache_key, CachedIndexAdmission::Retired);
 					Ok(ConsumeResult::Retired)
@@ -285,7 +289,7 @@ impl IndexBuilder {
 			NonRetryableErrorSite::ConcurrentIndexAfterReservationRegistration,
 			ctx.node_id(),
 		)?;
-		let fence = self
+		let fence = match self
 			.fence_durable_admission(
 				ctx,
 				ikb,
@@ -296,7 +300,14 @@ impl IndexBuilder {
 				release,
 				Some(&mutation),
 			)
-			.await?;
+			.await
+		{
+			Ok(fence) => fence,
+			Err(err) => {
+				ctx.tx().remove_cached_index_build_reservation(&cache_key).await;
+				return Err(err);
+			}
+		};
 		match fence {
 			DurableAdmissionFence::Queue => {
 				let admitted = AdmittedMutation::from_lookup(first_use);
@@ -783,8 +794,8 @@ impl IndexBuilder {
 		if let Some(building) = &building {
 			building.abort();
 		}
-		// An index created later under the same key starts with nothing counted.
-		self.forget_pending_deletes(&IndexKeyBase::new(ns, db, tb.clone(), ix));
+		// An index created later under the same key starts with nothing kept.
+		self.forget_index(&IndexKeyBase::new(ns, db, tb.clone(), ix));
 		building
 	}
 

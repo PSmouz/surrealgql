@@ -33,7 +33,11 @@ impl Groups {
 
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
-pub struct Group(pub Idiom);
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct Group(
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::basic_idiom))]
+	pub  Idiom,
+);
 
 impl Group {
 	/// Whether evaluating this group key can be done on a read-only

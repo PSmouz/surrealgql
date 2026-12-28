@@ -227,11 +227,16 @@ impl Groups {
 		}
 		self.firsts.extend((0..functions.len()).map(|_| None));
 		self.len += 1;
-		self.bytes += crate::exec::memory::size::values_bytes(&self.key)
-			+ self.width() * std::mem::size_of::<AccumulatorState>()
-			+ functions.len() * std::mem::size_of::<Option<Value>>()
-			+ GROUP_OVERHEAD;
+		self.bytes += crate::exec::memory::size::values_bytes(&self.key) + self.shell_bytes();
 		self.len - 1
+	}
+
+	/// What a group holds beside its key and the values it grew by: its accumulators' slots,
+	/// its first values' slots and its entry in the index.
+	fn shell_bytes(&self) -> usize {
+		self.width() * std::mem::size_of::<AccumulatorState>()
+			+ self.fields() * std::mem::size_of::<Option<Value>>()
+			+ GROUP_OVERHEAD
 	}
 
 	/// What the open groups hold, estimated.
@@ -306,10 +311,11 @@ impl Groups {
 		let (width, fields, total, count) = (self.width(), self.fields(), self.bytes, self.len);
 		let mut parts: Vec<Groups> =
 			(0..splitters.partitions()).map(|_| self.empty_like()).collect();
+		let mut keys: Vec<Vec<Key>> = (0..parts.len()).map(|_| Vec::new()).collect();
 		let mut finished = self.finish();
 		for (key, from) in std::mem::take(&mut finished.keys) {
-			let part = &mut parts[splitters.route(key.as_slice())];
-			let at = part.len;
+			let at = splitters.route(key.as_slice());
+			let part = &mut parts[at];
 			part.len += 1;
 			part.accumulators.extend(
 				finished.accumulators[from * width..(from + 1) * width]
@@ -319,15 +325,10 @@ impl Groups {
 			part.firsts.extend(
 				finished.firsts[from * fields..(from + 1) * fields].iter_mut().map(Option::take),
 			);
-			match (&mut part.index, key) {
-				(KeyIndex::One(index), Key::One(value)) => {
-					index.insert(value, at);
-				}
-				(KeyIndex::Many(index), Key::Many(values)) => {
-					index.insert(values, at);
-				}
-				_ => unreachable!("a keyed group's key is of its groups' kind"),
-			}
+			keys[at].push(key);
+		}
+		for (part, keys) in parts.iter_mut().zip(keys) {
+			part.index = KeyIndex::of_sorted(&part.index, keys);
 		}
 		// What the groups hold is shared out by how many each part holds, the last part that
 		// holds any taking the remainder, so the parts hold what the whole did.
@@ -344,8 +345,44 @@ impl Groups {
 		parts
 	}
 
+	/// `parts` put together as one set of groups: the groups of every part, each part's keys
+	/// ordering after the keys of the parts before it, as the parts [`Self::split`] answers do.
+	/// `None` of no parts. Fails when a part is of another kind than the first, or holds terms a
+	/// merge still has to fold.
+	pub(super) fn concat(parts: Vec<Groups>) -> anyhow::Result<Option<Groups>> {
+		let mut parts = parts.into_iter();
+		let Some(first) = parts.next() else {
+			return Ok(None);
+		};
+		if !first.spillable() {
+			anyhow::bail!("groups of no key were put together");
+		}
+		let mut whole = first.empty_like();
+		let mut keys = Vec::new();
+		for part in std::iter::once(first).chain(parts) {
+			if whole.starts != part.starts
+				|| !whole.index.same_kind(&part.index)
+				|| part.logged.is_some()
+			{
+				anyhow::bail!("a region merged groups of another kind");
+			}
+			let base = whole.len;
+			whole.len += part.len;
+			whole.bytes += part.bytes;
+			let finished = part.finish();
+			whole.accumulators.extend(finished.accumulators);
+			whole.firsts.extend(finished.firsts);
+			keys.extend(finished.keys.into_iter().map(|(key, at)| (key, base + at)));
+		}
+		if keys.windows(2).any(|pair| pair[0].0.as_slice() >= pair[1].0.as_slice()) {
+			anyhow::bail!("groups put together out of key order");
+		}
+		whole.index = KeyIndex::of_sorted_at(&whole.index, keys);
+		Ok(Some(whole))
+	}
+
 	/// No groups, of the shape these are.
-	fn empty_like(&self) -> Self {
+	pub(super) fn empty_like(&self) -> Self {
 		Self {
 			index: match &self.index {
 				KeyIndex::All => KeyIndex::All,
@@ -614,6 +651,44 @@ impl Groups {
 		Ok(None)
 	}
 
+	/// Fold or log a known numeric value `number` handed to call `call` of field `field` without
+	/// boxing a [`Value`].
+	#[inline]
+	pub(super) fn update_number(
+		&mut self,
+		field: usize,
+		call: usize,
+		number: Number,
+	) -> anyhow::Result<()> {
+		let (start, end) = (self.starts[field] as usize, self.starts[field + 1] as usize);
+		if start + call >= end {
+			return Ok(());
+		}
+		if let Some(logged) = self.logged.as_mut()
+			&& let Ok(at) = logged.slots.binary_search(&(start + call))
+		{
+			let Some(block) =
+				logged.numbers[at].last_mut().filter(|block| block.len() < block.capacity())
+			else {
+				anyhow::bail!("a row handed a logged accumulator a number past its block");
+			};
+			block.push(number);
+			logged.bytes += std::mem::size_of::<Number>();
+			return Ok(());
+		}
+		if let Some(accumulator) = self.accumulator(field, call) {
+			let mut grew = 0;
+			if accumulator.holds_inputs() {
+				grew = crate::exec::memory::size::value_bytes(&Value::Number(number.clone()));
+			}
+			if let Err(e) = accumulator.update_number(number) {
+				tracing::debug!(error = %e, "Accumulator update failed, skipping value");
+			}
+			self.grew(grew);
+		}
+		Ok(())
+	}
+
 	/// What the values kept for the merge hold, in bytes.
 	pub(super) fn logged_bytes(&self) -> usize {
 		self.logged.as_ref().map_or(0, |logged| logged.bytes)
@@ -669,13 +744,16 @@ impl Groups {
 	/// Fold `part`, the groups a later batch of the same aggregate built,
 	/// into these: a group only `part` opened is moved in whole, and a group
 	/// both opened has each accumulator merged and each first value kept
-	/// unless this side has none.
+	/// unless this side has none. What `part` held is counted here, less what
+	/// a group both opened no longer holds: `part`'s key and shell for it, and
+	/// a first value of `part`'s this side already has.
 	pub(super) fn absorb(&mut self, part: Groups) -> anyhow::Result<()> {
 		if self.starts != part.starts || !self.index.same_kind(&part.index) {
 			anyhow::bail!("a region merged groups of another kind");
 		}
-		let (width, fields) = (self.width(), self.fields());
-		self.bytes += part.bytes;
+		let (width, fields, shell) = (self.width(), self.fields(), self.shell_bytes());
+		let mut freed = 0usize;
+		let held = part.bytes;
 		let mut part = part;
 		let logged = part.logged.take();
 		let mut part = part.finish();
@@ -690,6 +768,12 @@ impl Groups {
 			let firsts = &mut part.firsts[from * fields..(from + 1) * fields];
 			match found {
 				Some(into) => {
+					freed += shell
+						+ match &key {
+							Key::All => 0,
+							Key::One(value) => crate::exec::memory::size::value_bytes(value),
+							Key::Many(values) => crate::exec::memory::size::values_bytes(values),
+						};
 					for (j, state) in accumulators.iter_mut().enumerate() {
 						// A logged accumulator holds nothing to merge: its values are folded
 						// below.
@@ -706,6 +790,8 @@ impl Groups {
 						let slot = &mut self.firsts[into * fields + j];
 						if slot.is_none() {
 							*slot = value.take();
+						} else if let Some(value) = value.as_ref() {
+							freed += crate::exec::memory::size::value_bytes(value);
 						}
 					}
 				}
@@ -730,6 +816,9 @@ impl Groups {
 				}
 			}
 		}
+		// A part's bytes may be its share of a division's estimate rather than its own count, so
+		// what it freed is taken from it no further than to nothing.
+		self.bytes += held.saturating_sub(freed);
 		match logged {
 			Some(logged) => self.fold_logged(*logged),
 			None => Ok(()),
@@ -822,6 +911,40 @@ impl KeyIndex {
 				| (KeyIndex::One(_), KeyIndex::One(_))
 				| (KeyIndex::Many(_), KeyIndex::Many(_))
 		)
+	}
+
+	/// An index of the kind `like` is over `keys`, which are in ascending key order, the `i`th
+	/// key's group at `i`.
+	fn of_sorted(like: &KeyIndex, keys: Vec<Key>) -> KeyIndex {
+		Self::of_sorted_at(like, keys.into_iter().enumerate().map(|(at, key)| (key, at)).collect())
+	}
+
+	/// An index of the kind `like` is over `keys`, which are in ascending key order, each with its
+	/// group's place. Built in one pass over the ordered keys.
+	fn of_sorted_at(like: &KeyIndex, keys: Vec<(Key, usize)>) -> KeyIndex {
+		match like {
+			KeyIndex::All => KeyIndex::All,
+			KeyIndex::One(_) => KeyIndex::One(
+				keys.into_iter()
+					.map(|(key, at)| match key {
+						Key::One(value) => (value, at),
+						Key::All | Key::Many(_) => {
+							unreachable!("a keyed group's key is of its groups' kind")
+						}
+					})
+					.collect(),
+			),
+			KeyIndex::Many(_) => KeyIndex::Many(
+				keys.into_iter()
+					.map(|(key, at)| match key {
+						Key::Many(values) => (values, at),
+						Key::All | Key::One(_) => {
+							unreachable!("a keyed group's key is of its groups' kind")
+						}
+					})
+					.collect(),
+			),
+		}
 	}
 }
 
@@ -1059,6 +1182,44 @@ mod tests {
 		let mut part = Groups::new(1, &functions);
 		fold(&mut part, &functions, &rows[3..]);
 		main.absorb(part).expect("same shape");
+		assert_eq!(answers(main), answers(serial));
+	}
+
+	/// Folding a later batch into groups that hold some of its keys counts each key's group once,
+	/// as the serial fold of the batches' rows does, its first value counted where it is kept.
+	#[test]
+	fn absorbing_a_later_batch_counts_what_the_serial_fold_holds() {
+		let functions = functions();
+		let counted = |groups: &mut Groups, rows: &[(i64, i64)]| {
+			for &(key, value) in rows {
+				groups.set_key(0, Value::Number(Number::Int(key)));
+				groups.select(&functions);
+				if groups.first(0).is_none() {
+					let first = Value::Number(Number::Int(key * 10));
+					groups.grew(crate::exec::memory::size::value_bytes(&first));
+					*groups.first_mut(0) = Some(first);
+				}
+				groups.accumulator(1, 0).expect("count").update(Value::None).expect("counts");
+				groups
+					.accumulator(1, 1)
+					.expect("sum")
+					.update(Value::Number(Number::Int(value)))
+					.expect("sums");
+			}
+		};
+		let rows = [(3, 1), (1, 2), (3, 4), (2, 8), (1, 16), (4, 32), (3, 64), (2, 128)];
+		let mut serial = Groups::new(1, &functions);
+		counted(&mut serial, &rows);
+		let mut main = Groups::new(1, &functions);
+		counted(&mut main, &rows[..4]);
+		let mut part = Groups::new(1, &functions);
+		counted(&mut part, &rows[4..]);
+		assert!(
+			main.bytes() + part.bytes() > serial.bytes(),
+			"the batches hold groups of the same keys"
+		);
+		main.absorb(part).expect("same shape");
+		assert_eq!(main.bytes(), serial.bytes());
 		assert_eq!(answers(main), answers(serial));
 	}
 

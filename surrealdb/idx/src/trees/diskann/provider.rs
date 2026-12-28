@@ -89,18 +89,26 @@ use surrealdb_datastore::Transaction;
 use tracing::warn;
 
 use crate::IndexKeyBase;
-use crate::catalog::{DatabaseId, IndexId, NamespaceId, TableId, keeps_element_codes};
+use crate::catalog::{DatabaseId, IndexId, NamespaceId, Quantizer, TableId, keeps_element_codes};
 use crate::key::schema::DiskannElementKey;
 use crate::key::{KVKey, KVValue};
-use crate::trees::diskann::cache::{CacheView, Continuity, DiskAnnCache, Stamp};
+use crate::quant::{BinaryCode, hamming, words_for};
+use crate::trees::diskann::cache::{CacheView, Continuity, DiskAnnCache, IndexSlabs, Stamp};
 use crate::trees::diskann::frame::{DiskAnnBuildFrame, FrameKv, TaskGuard};
 use crate::trees::diskann::{
 	DiskAnnElement, DiskAnnElementCode, DiskAnnNode, DiskAnnState, ElementId,
 };
 use crate::trees::kernels::dot_narrow;
+#[cfg(target_arch = "x86_64")]
+use crate::trees::kernels::prefetch;
 use crate::trees::vector::SerializedVector;
 #[cfg(test)]
 use crate::trees::vector::Vector;
+
+/// How many codes ahead of the one being scored a coded walk asks the CPU to load. More in
+/// flight would outrun the lines the CPU can track and stall the loads behind them.
+#[cfg(target_arch = "x86_64")]
+const CODE_PREFETCH_AHEAD: usize = 2;
 
 /// Whose choice an adjacency list written to the graph is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,10 +216,46 @@ pub(super) trait DiskAnnVectorElement:
 	/// Whether an index keeping codes keeps one for vectors of this type. The 8-bit types are
 	/// already that narrow, so it keeps none of theirs.
 	const CODED: bool = false;
+	/// Whether an index keeping binary codes keeps one for vectors of this type.
+	const BINARY_CODED: bool = false;
 	/// The 8-bit code an index keeping codes stores for a vector of this type, or `None` for a
 	/// type it keeps no code of.
 	fn encode_code(_slice: &[Self]) -> Option<DiskAnnElementCode> {
 		None
+	}
+	/// The sign-bit code an index keeping binary codes stores for a vector of this type, or
+	/// `None` for an unsigned type, whose components carry no sign.
+	fn encode_binary_code(_slice: &[Self]) -> Option<DiskAnnElementCode> {
+		None
+	}
+}
+
+/// Returns `Ok` when `code` covers exactly `dim` components: an 8-bit code holds one byte per
+/// component, a sign-bit code the words that hold `dim` bits.
+fn check_code_width(code: &DiskAnnElementCode, dim: usize) -> ANNResult<()> {
+	let held = match code {
+		DiskAnnElementCode::Int8 {
+			code,
+			..
+		} => code.len(),
+		DiskAnnElementCode::Binary(words) if words.len() == words_for(dim) => dim,
+		DiskAnnElementCode::Binary(words) => words.len() * 64,
+	};
+	if held != dim {
+		return Err(vector_len_mismatch(held, dim));
+	}
+	Ok(())
+}
+
+/// Asks the CPU to start loading the bytes of `code`.
+#[cfg(target_arch = "x86_64")]
+fn prefetch_code(code: &DiskAnnElementCode) {
+	match code {
+		DiskAnnElementCode::Int8 {
+			code,
+			..
+		} => prefetch(code),
+		DiskAnnElementCode::Binary(words) => prefetch(words),
 	}
 }
 
@@ -239,9 +283,14 @@ impl DiskAnnVectorElement for f32 {
 	}
 
 	const CODED: bool = true;
+	const BINARY_CODED: bool = true;
 
 	fn encode_code(slice: &[Self]) -> Option<DiskAnnElementCode> {
 		Some(DiskAnnElementCode::encode(slice))
+	}
+
+	fn encode_binary_code(slice: &[Self]) -> Option<DiskAnnElementCode> {
+		Some(DiskAnnElementCode::Binary(BinaryCode::from_f32(slice).into_words()))
 	}
 
 	fn as_slice(vector: &SerializedVector, dim: usize) -> ANNResult<&[Self]> {
@@ -258,10 +307,16 @@ impl DiskAnnVectorElement for Half {
 	}
 
 	const CODED: bool = true;
+	const BINARY_CODED: bool = true;
 
 	fn encode_code(slice: &[Self]) -> Option<DiskAnnElementCode> {
 		let wide: Vec<f32> = slice.iter().map(|v| v.to_f32()).collect();
 		Some(DiskAnnElementCode::encode(&wide))
+	}
+
+	fn encode_binary_code(slice: &[Self]) -> Option<DiskAnnElementCode> {
+		let code = BinaryCode::from_signs(slice.len(), |i| slice[i].to_f32() > 0.0);
+		Some(DiskAnnElementCode::Binary(code.into_words()))
 	}
 
 	fn as_slice(vector: &SerializedVector, dim: usize) -> ANNResult<&[Self]> {
@@ -274,8 +329,15 @@ impl DiskAnnVectorElement for Half {
 }
 
 impl DiskAnnVectorElement for i8 {
+	const BINARY_CODED: bool = true;
+
 	fn serialized_from_slice(slice: &[Self]) -> SerializedVector {
 		SerializedVector::I8(slice.to_vec())
+	}
+
+	fn encode_binary_code(slice: &[Self]) -> Option<DiskAnnElementCode> {
+		let code = BinaryCode::from_signs(slice.len(), |i| slice[i] > 0);
+		Some(DiskAnnElementCode::Binary(code.into_words()))
 	}
 
 	fn as_slice(vector: &SerializedVector, dim: usize) -> ANNResult<&[Self]> {
@@ -309,10 +371,15 @@ pub(super) struct DiskAnnProvider {
 	table_id: TableId,
 	format_version: u16,
 	cache: DiskAnnCache,
+	/// The cache's element codes and adjacency lists of this index by element id.
+	slabs: Arc<IndexSlabs>,
 	/// This wrapper's owner id for the graph entries it publishes.
 	owner: u64,
 	dim: usize,
 	metric: Metric,
+	/// The oversampling factor of this index's binary quantizer, or `None` for an index that
+	/// keeps 8-bit codes.
+	binary_oversample: Option<u8>,
 }
 
 impl DiskAnnProvider {
@@ -325,15 +392,42 @@ impl DiskAnnProvider {
 		dim: usize,
 		metric: Metric,
 	) -> Self {
+		let slabs = cache.slabs((ikb.ns(), ikb.db(), table_id, ikb.index(), format_version));
 		Self {
 			ikb,
 			table_id,
 			format_version,
 			owner: cache.new_owner(),
 			cache,
+			slabs,
 			dim,
 			metric,
+			binary_oversample: None,
 		}
+	}
+
+	/// This provider with the index's quantizer applied: a binary quantizer keeps a sign-bit code
+	/// of every element, of any signed vector type, in place of the 8-bit code.
+	pub(super) fn with_quantizer(mut self, quantizer: Quantizer) -> Self {
+		self.binary_oversample = match quantizer {
+			Quantizer::None => None,
+			Quantizer::Binary {
+				oversample,
+			} => Some(oversample),
+		};
+		self
+	}
+
+	/// How many results a coded walk ranks exactly per requested neighbour: the binary
+	/// quantizer's oversampling factor, or two for 8-bit codes, close enough to exact that the
+	/// `k` nearest lie among the `2k` nearest coded.
+	pub(super) fn rerank_factor(&self) -> usize {
+		self.binary_oversample.map_or(2, |o| usize::from(o).max(1))
+	}
+
+	/// Whether this index scores sign-bit codes.
+	pub(super) fn is_binary(&self) -> bool {
+		self.binary_oversample.is_some()
 	}
 
 	/// A provider for the same index that publishes under this provider's cache owner, so what a
@@ -344,9 +438,11 @@ impl DiskAnnProvider {
 			table_id: self.table_id,
 			format_version: self.format_version,
 			cache: self.cache.clone(),
+			slabs: Arc::clone(&self.slabs),
 			owner: self.owner,
 			dim: self.dim,
 			metric: self.metric,
+			binary_oversample: self.binary_oversample,
 		}
 	}
 
@@ -369,7 +465,23 @@ impl DiskAnnProvider {
 	/// keeps them for `T`, and the codes' integer dot product cannot overflow its `i32` sum.
 	pub(super) fn scores_codes<T: DiskAnnVectorElement>(&self) -> bool {
 		const MAX_DIMENSION: usize = (i32::MAX / (127 * 127)) as usize;
+		if self.is_binary() {
+			return T::BINARY_CODED && self.keeps_codes();
+		}
 		T::CODED && self.keeps_codes() && self.dim <= MAX_DIMENSION
+	}
+
+	/// The code this index keeps for `slice`: a sign-bit code under a binary quantizer, an 8-bit
+	/// code otherwise, or `None` when it keeps no code of vectors of type `T`.
+	fn encode_element_code<T: DiskAnnVectorElement>(
+		&self,
+		slice: &[T],
+	) -> Option<DiskAnnElementCode> {
+		if self.is_binary() {
+			T::encode_binary_code(slice)
+		} else {
+			T::encode_code(slice)
+		}
 	}
 
 	/// Returns the cache scope tuple for this provider's index.
@@ -535,13 +647,19 @@ impl DiskAnnProvider {
 					Arc::clone(&element),
 				);
 				if let Some(code) = code {
-					self.cache.insert_code(self.cache_index(), element_id, stamp, code.clone());
+					self.cache.insert_code(
+						&self.slabs,
+						self.cache_index(),
+						element_id,
+						stamp,
+						code.clone(),
+					);
 				}
 			}
 			None => {
 				self.cache.remove_element(self.cache_index(), element_id);
 				if code.is_some() {
-					self.cache.remove_code(self.cache_index(), element_id);
+					self.cache.remove_code(&self.slabs, self.cache_index(), element_id);
 				}
 			}
 		};
@@ -564,13 +682,14 @@ impl DiskAnnProvider {
 		let through = || match context.view.write_through() {
 			Some(stamp) => {
 				self.cache.insert_shared_node(
+					&self.slabs,
 					self.cache_index(),
 					element_id,
 					stamp,
 					Arc::clone(&node),
 				);
 			}
-			None => self.cache.remove_node(self.cache_index(), element_id),
+			None => self.cache.remove_node(&self.slabs, self.cache_index(), element_id),
 		};
 		match context.frame() {
 			Some(frame) => {
@@ -589,9 +708,38 @@ impl DiskAnnProvider {
 		node: DiskAnnNode,
 		write: NodeWrite,
 	) -> Result<()> {
-		context.kv().set_key(&context.ikb.new_dn_key(element_id), &node).await?;
+		match context.frame() {
+			// A frame keeps the latest list of each node in its overlay and writes the lists to its
+			// transaction once, in [`Self::flush_frame_nodes`], so concurrent tasks never queue on
+			// the transaction and a list rewritten by several inserts is written once.
+			Some(frame) => frame.check()?,
+			None => context.kv().set_key(&context.ikb.new_dn_key(element_id), &node).await?,
+		}
 		self.write_node_through(context, element_id, node, write);
 		Ok(())
+	}
+
+	/// Writes every adjacency list the frame of `context` recorded to the frame's transaction, in
+	/// element order. A no-op outside a frame, whose lists are written as they are set.
+	///
+	/// Runs once the frame's tasks have finished and before its transaction commits: a list the
+	/// frame set is in the overlay from the moment it is set, so the frame's own reads never need
+	/// the transaction to hold it.
+	pub(super) async fn flush_frame_nodes(&self, context: &DiskAnnProviderContext) -> Result<()> {
+		let Some(frame) = context.frame() else {
+			return Ok(());
+		};
+		for (element_id, node) in frame.nodes_to_flush() {
+			context.kv().set_key(&context.ikb.new_dn_key(element_id), &*node).await?;
+		}
+		Ok(())
+	}
+
+	/// The slabs a read through `context` goes through: a query's, never a compaction frame's. A
+	/// frame reads the lists it and its siblings keep rewriting, so a slot it filled would be
+	/// cleared by the next write.
+	fn slabs_for(&self, context: &DiskAnnProviderContext) -> Option<&IndexSlabs> {
+		context.frame().is_none().then_some(&*self.slabs)
 	}
 
 	/// Reads element vector/status pairs in input order, by [`Self::read_batched`]. A frame
@@ -636,14 +784,18 @@ impl DiskAnnProvider {
 		element_ids: &[ElementId],
 	) -> Result<Vec<Option<Arc<DiskAnnElementCode>>>> {
 		let index = self.cache_index();
+		#[cfg(target_arch = "x86_64")]
+		if let Some(slabs) = self.slabs_for(context) {
+			slabs.prefetch_codes(element_ids);
+		}
 		self.read_batched(
 			context,
 			element_ids,
 			"element codes",
 			None,
-			|id| self.cache.get_code(index, id, &context.view),
+			|id| self.cache.get_code_in(self.slabs_for(context), index, id, &context.view),
 			|id| context.ikb.new_da_key(id),
-			|id, stamp, code| self.cache.insert_code(index, id, stamp, code),
+			|id, stamp, code| self.cache.insert_code(&self.slabs, index, id, stamp, code),
 			|_, _, _| {},
 		)
 		.await
@@ -666,14 +818,20 @@ impl DiskAnnProvider {
 			context.frame().map(|frame| {
 				frame.written_nodes_of(element_ids).into_iter().map(|own| own.map(Some)).collect()
 			}),
-			|id| self.cache.get_node(index, id, &context.view),
+			|id| self.cache.get_node_in(self.slabs_for(context), index, id, &context.view),
 			|id| context.ikb.new_dn_key(id),
-			|id, stamp, node| self.cache.insert_node(index, id, stamp, node),
+			|id, stamp, node| self.cache.insert_node(&self.slabs, index, id, stamp, node),
 			|frame, stamp, read| {
 				frame.publish_clean_nodes(
 					read.iter().map(|(id, _, node)| (*id, node)),
 					|id, node| {
-						self.cache.insert_shared_node(index, id, stamp, Arc::clone(node));
+						self.cache.insert_shared_node(
+							&self.slabs,
+							index,
+							id,
+							stamp,
+							Arc::clone(node),
+						);
 					},
 				);
 			},
@@ -1169,7 +1327,7 @@ where
 		// vector does not change, and its id is not reused once committed. It is written only
 		// where a walk can score it, so an index too wide for the codes' `i32` sum keeps none.
 		let code = if self.scores_codes::<T>() {
-			T::encode_code(element)
+			self.encode_element_code(element)
 		} else {
 			None
 		};
@@ -1227,7 +1385,7 @@ impl Delete for DiskAnnProvider {
 		// Release removes the element record entirely, so remove any cached vector/status too.
 		let evict = || {
 			self.cache.remove_element(self.cache_index(), id);
-			self.cache.remove_code(self.cache_index(), id);
+			self.cache.remove_code(&self.slabs, self.cache_index(), id);
 		};
 		match context.frame() {
 			Some(frame) => frame.wrote_element(id, None, evict),
@@ -1315,7 +1473,7 @@ where
 			query: T::query_distance(query, provider.metric),
 			starting_points: tokio::sync::OnceCell::new(),
 			coded: if coded && provider.scores_codes::<T>() {
-				T::encode_code(query)
+				provider.encode_element_code(query)
 			} else {
 				None
 			},
@@ -1351,23 +1509,52 @@ where
 		query: &DiskAnnElementCode,
 		element: &DiskAnnElementCode,
 		metric: Metric,
-	) -> f32 {
-		let ip = dot_narrow::<i8>(&query.code, &element.code);
-		match metric {
+	) -> ANNResult<f32> {
+		let (
+			DiskAnnElementCode::Int8 {
+				scale: query_scale,
+				norm: query_norm,
+				code: query_code,
+			},
+			DiskAnnElementCode::Int8 {
+				scale: element_scale,
+				norm: element_norm,
+				code: element_code,
+			},
+		) = (query, element)
+		else {
+			return Self::binary_distance(query, element);
+		};
+		let ip = dot_narrow::<i8>(query_code, element_code);
+		Ok(match metric {
 			Metric::Cosine | Metric::CosineNormalized => {
-				let norms = query.norm * element.norm;
+				let norms = query_norm * element_norm;
 				if norms == 0.0 {
 					1.0
 				} else {
 					1.0 - ip / norms
 				}
 			}
-			Metric::InnerProduct => -(query.scale * element.scale * ip),
+			Metric::InnerProduct => -(query_scale * element_scale * ip),
 			Metric::L2 => {
-				let q = query.scale * query.norm;
-				let v = element.scale * element.norm;
-				(q * q + v * v - 2.0 * query.scale * element.scale * ip).max(0.0)
+				let q = query_scale * query_norm;
+				let v = element_scale * element_norm;
+				(q * q + v * v - 2.0 * query_scale * element_scale * ip).max(0.0)
 			}
+		})
+	}
+
+	/// The Hamming distance between two sign-bit codes, which ranks candidates for every metric:
+	/// the exact distance is only computed for the nearest ones afterwards. Fails for a pair that
+	/// is not two binary codes of the same width, as a corrupt code would be.
+	fn binary_distance(query: &DiskAnnElementCode, element: &DiskAnnElementCode) -> ANNResult<f32> {
+		match (query, element) {
+			(DiskAnnElementCode::Binary(q), DiskAnnElementCode::Binary(e))
+				if q.len() == e.len() =>
+			{
+				Ok(hamming(q, e) as f32)
+			}
+			_ => Err(ANNError::message("DiskANN element code does not match the query's code")),
 		}
 	}
 
@@ -1386,13 +1573,25 @@ where
 					.read_codes(self.context, ids)
 					.await
 					.map_err(|e| self.context.ann_err(e))?;
-				for (&id, code) in ids.iter().zip(codes) {
+				// Each code's bytes are asked for a few codes ahead of scoring it, so its loads
+				// overlap the scoring of the one before rather than waiting on memory.
+				#[cfg(target_arch = "x86_64")]
+				for code in codes.iter().take(CODE_PREFETCH_AHEAD).flatten() {
+					prefetch_code(code);
+				}
+				#[cfg(target_arch = "x86_64")]
+				let mut ahead = codes.iter().skip(CODE_PREFETCH_AHEAD);
+				for (&id, code) in ids.iter().zip(&codes) {
+					#[cfg(target_arch = "x86_64")]
+					if let Some(Some(next)) = ahead.next() {
+						prefetch_code(next);
+					}
 					match code {
 						Some(code) => {
 							// A stored code of another length is as corrupt as a
 							// vector of another length, which `distance_to` refuses.
-							check_dim(&code.code, self.provider.dim)?;
-							f(id, Self::coded_distance(query, &code, self.provider.metric))
+							check_code_width(code, self.provider.dim)?;
+							f(id, Self::coded_distance(query, code, self.provider.metric)?)
 						}
 						None => exact.push(id),
 					}
@@ -1410,7 +1609,20 @@ where
 			.map_err(|e| self.context.ann_err(e))?;
 		for (id, element) in exact.into_iter().zip(elements) {
 			if let Some(element) = element {
-				f(id, self.distance_to(&element)?);
+				// A binary walk ranks on Hamming distance, a different scale from the exact
+				// metric, so an element without a code is coded from its vector rather than
+				// scored exactly.
+				let distance = match &self.coded {
+					Some(query @ DiskAnnElementCode::Binary(_)) => {
+						let slice = T::as_slice(&element.vector, self.provider.dim)?;
+						let code = self.provider.encode_element_code(slice).ok_or_else(|| {
+							ANNError::message("DiskANN element has no binary code")
+						})?;
+						Self::coded_distance(query, &code, self.provider.metric)?
+					}
+					_ => self.distance_to(&element)?,
+				};
+				f(id, distance);
 			}
 		}
 		Ok(())
@@ -1857,7 +2069,8 @@ mod tests {
 					&q,
 					&DiskAnnElementCode::encode(other),
 					metric,
-				);
+				)
+				.expect("coded distance");
 				let span = match metric {
 					Metric::L2 => norm(&query).powi(2) + norm(other).powi(2),
 					Metric::InnerProduct => norm(&query) * norm(other),
@@ -1877,7 +2090,7 @@ mod tests {
 	#[tokio::test]
 	async fn an_element_code_lives_and_dies_with_its_element() -> Result<()> {
 		let ds = TestIndexStore::new().await;
-		let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+		let tx = ds.transaction(TransactionType::Write).await?;
 		let format = crate::catalog::INDEX_FORMAT_VERSION;
 		let provider = DiskAnnProvider::new(
 			ikb(),
@@ -1904,7 +2117,7 @@ mod tests {
 
 	async fn provider_and_context() -> Result<(DiskAnnProvider, DiskAnnProviderContext)> {
 		let ds = TestIndexStore::new().await;
-		let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+		let tx = ds.transaction(TransactionType::Write).await?;
 		let ikb = ikb();
 		let provider =
 			DiskAnnProvider::new(ikb, TableId(4), 0, DiskAnnCache::new(1024 * 1024), 2, Metric::L2);

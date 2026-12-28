@@ -8,6 +8,7 @@ use futures::stream::select_all;
 use surrealdb_rpc::DbResultStats;
 
 use crate::method::live::Stream;
+use crate::method::query::{Lead, raw_item, raw_items, raw_single};
 use crate::notification::Notification;
 use crate::types::{SurrealValue, Value};
 use crate::{Error, IndexedResults as QueryResponse, Result};
@@ -39,7 +40,7 @@ mod query_result {
 impl QueryResult<Value> for usize {}
 impl query_result::Sealed<Value> for usize {
 	fn query_result(self, response: &mut QueryResponse) -> Result<Value> {
-		match response.results.swap_remove(&self) {
+		match response.take_decoded(self) {
 			Some((_, result)) => Ok(result?),
 			None => Ok(Value::None),
 		}
@@ -56,7 +57,30 @@ where
 	T: SurrealValue,
 {
 	fn query_result(self, response: &mut QueryResponse) -> Result<Option<T>> {
-		let value = match response.results.swap_remove(&self) {
+		let internal = |e: crate::types::Error| Error::internal(e.to_string());
+		match response.raw_lead(self) {
+			Some(Lead::Array(0)) => {
+				response.take_raw(self);
+				return Ok(None);
+			}
+			Some(Lead::Array(1)) => {
+				let raw = response.take_raw(self).expect("held as it arrived");
+				return raw_single::<T>(&raw).map_err(internal);
+			}
+			Some(Lead::Array(_)) => {
+				response.take_raw(self);
+				return Err(Error::internal(
+					"Tried to take only a single result from a query that contains multiple"
+						.to_string(),
+				));
+			}
+			Some(Lead::Plain) => {
+				let raw = response.take_raw(self).expect("held as it arrived");
+				return raw_item::<T>(&raw).map(Some).map_err(internal);
+			}
+			Some(Lead::Decode) | None => {}
+		}
+		let value = match response.take_decoded(self) {
 			Some((_, Err(err))) => return Err(err),
 			Some((_, Ok(value))) => value,
 			None => return Ok(None),
@@ -160,7 +184,7 @@ where
 		let value = match value {
 			Value::Array(vec) => match &mut vec[..] {
 				[] => {
-					response.results.swap_remove(&index);
+					response.take_decoded(index);
 					return Ok(None);
 				}
 				[value] => value,
@@ -195,12 +219,12 @@ where
 		};
 		match value {
 			Value::None => {
-				response.results.swap_remove(&index);
+				response.take_decoded(index);
 				Ok(None)
 			}
 			Value::Object(object) => {
 				if object.is_empty() {
-					response.results.swap_remove(&index);
+					response.take_decoded(index);
 					return Ok(None);
 				}
 				let Some(value) = object.remove(key) else {
@@ -242,7 +266,19 @@ where
 	T: SurrealValue,
 {
 	fn query_result(self, response: &mut QueryResponse) -> Result<Vec<T>> {
-		let vec = match response.results.swap_remove(&self) {
+		let internal = |e: crate::types::Error| Error::internal(e.to_string());
+		match response.raw_lead(self) {
+			Some(Lead::Array(_)) => {
+				let raw = response.take_raw(self).expect("held as it arrived");
+				return raw_items::<T>(&raw, internal);
+			}
+			Some(Lead::Plain) => {
+				let raw = response.take_raw(self).expect("held as it arrived");
+				return Ok(vec![raw_item::<T>(&raw).map_err(internal)?]);
+			}
+			Some(Lead::Decode) | None => {}
+		}
+		let vec = match response.take_decoded(self) {
 			Some((_, result)) => match result? {
 				Value::Array(arr) => arr.into_vec(),
 				vec @ (Value::None
@@ -351,7 +387,7 @@ where
 	T: SurrealValue,
 {
 	fn query_result(self, response: &mut QueryResponse) -> Result<LinkedList<T>> {
-		let vec = match response.results.swap_remove(&self) {
+		let vec = match response.take_decoded(self) {
 			Some((_, result)) => match result? {
 				Value::Array(arr) => arr.into_vec(),
 				vec @ (Value::None
@@ -460,7 +496,7 @@ where
 	T: SurrealValue + Hash + Eq,
 {
 	fn query_result(self, response: &mut QueryResponse) -> Result<HashSet<T>> {
-		let vec = match response.results.swap_remove(&self) {
+		let vec = match response.take_decoded(self) {
 			Some((_, result)) => match result? {
 				Value::Array(arr) => arr.into_vec(),
 				vec @ (Value::None
@@ -635,7 +671,7 @@ impl query_stream::Sealed<Value> for usize {
 			.and_then(|result| match result {
 				Err(e) => {
 					if e.message().contains("is not a live query") {
-						response.results.swap_remove(&self);
+						response.take_decoded(self);
 						None
 					} else {
 						Some(Err(e))
@@ -665,7 +701,7 @@ impl query_stream::Sealed<Value> for () {
 				Ok(stream) => streams.push(stream),
 				Err(e) => {
 					if e.message().contains("is not a live query") {
-						match response.results.swap_remove(&index) {
+						match response.take_decoded(index) {
 							Some((_, Err(err))) => {
 								return Err(err);
 							}
@@ -704,7 +740,7 @@ where
 			.and_then(|result| match result {
 				Err(e) => {
 					if e.message().contains("is not a live query") {
-						response.results.swap_remove(&self);
+						response.take_decoded(self);
 						None
 					} else {
 						Some(Err(e))
@@ -742,7 +778,7 @@ where
 				Ok(stream) => stream,
 				Err(e) => {
 					if e.message().contains("is not a live query") {
-						match response.results.swap_remove(&index) {
+						match response.take_decoded(index) {
 							Some((_, Err(err))) => {
 								return Err(err);
 							}

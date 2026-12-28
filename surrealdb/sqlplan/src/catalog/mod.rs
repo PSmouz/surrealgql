@@ -6,6 +6,53 @@ use surrealdb_expr::expr::{Expr, Kind};
 
 use crate::declared_type::DeclaredSqlType;
 
+/// Sentinel stored in [`metadata::Row::RecordIdColumn`] when a table declares a SQL column named
+/// `"id"` that cannot be stored in SurrealDB's native record `id` (for example, a non-keyable
+/// type such as `BINARY(16)` / `NUMERIC` / enum, a composite primary key, or a table with no
+/// primary key). The SQL `"id"` column is stored in [`DETACHED_ID_FIELD`] while SurrealDB's
+/// native record `id` remains an auto-generated hidden row key.
+pub const DETACHED_ID_MARKER: &str = "";
+
+/// SurrealDB field name holding a table's SQL `"id"` column when its `record_id_column` is
+/// [`DETACHED_ID_MARKER`].
+pub const DETACHED_ID_FIELD: &str = "__sql_id";
+
+/// Whether `record_id_column` marks a table whose SQL `"id"` column is stored in
+/// [`DETACHED_ID_FIELD`] rather than SurrealDB's native record `id`.
+pub fn is_detached_id(record_id_column: Option<&str>) -> bool {
+	record_id_column == Some(DETACHED_ID_MARKER)
+}
+
+/// Map a SQL column name to its stored SurrealDB field name given the table's `record_id_column`.
+pub fn stored_field_name<'a>(column: &'a str, record_id_column: Option<&str>) -> &'a str {
+	match record_id_column {
+		Some(DETACHED_ID_MARKER) if column == "id" => DETACHED_ID_FIELD,
+		Some(pk) if !pk.is_empty() && pk == column => "id",
+		_ => column,
+	}
+}
+
+/// Map a stored SurrealDB field name back to its SQL column name given the table's
+/// `record_id_column`.
+pub fn sql_field_name<'a>(stored: &'a str, record_id_column: Option<&'a str>) -> &'a str {
+	match record_id_column {
+		Some(DETACHED_ID_MARKER) if stored == DETACHED_ID_FIELD => "id",
+		Some(pk) if !pk.is_empty() && stored == "id" => pk,
+		_ => stored,
+	}
+}
+
+/// Metadata describing an identity or generated column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedColumn {
+	/// Identity (`ALWAYS` / `BY DEFAULT`) or generated expression (`STORED` / `VIRTUAL`).
+	pub mode: metadata::GeneratedColumnMode,
+	/// SQL generation expression text for `STORED` / `VIRTUAL` columns (`None` for identity).
+	pub expression: Option<String>,
+	/// Optional explicit PostgreSQL identity sequence parameters.
+	pub identity: Option<metadata::IdentityMeta>,
+}
+
 /// Information about a single column in a table schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
@@ -17,6 +64,10 @@ pub struct ColumnInfo {
 	pub data_type: Option<String>,
 	/// Whether column is nullable.
 	pub is_nullable: bool,
+	/// The `DEFAULT` of the column, when it is one the system views print as PostgreSQL does (see
+	/// [`ColumnDefault`](crate::column_default::ColumnDefault)). A column that a sequence numbers
+	/// lists the draw from the sequence instead.
+	pub default: Option<crate::column_default::ColumnDefault>,
 	/// The sequence that numbers the column when a write gives it no value, as `pg_sequences`
 	/// lists it.
 	pub sequence: Option<String>,
@@ -31,6 +82,15 @@ pub struct ColumnInfo {
 	/// The SQL type the column is declared with (`SQL TYPE`), which the system views report in
 	/// place of the type its kind maps to.
 	pub declared: Option<DeclaredSqlType>,
+	/// The comment of the column, which `col_description` and `pg_description` answer.
+	pub comment: Option<String>,
+	/// The fractional digits of the `ON UPDATE CURRENT_TIMESTAMP` attribute of a MySQL column
+	/// (see [`crate::on_update`]), which `information_schema.columns` lists in `EXTRA`.
+	pub on_update: Option<u8>,
+	/// Identity or generated-expression metadata for the column.
+	pub generated: Option<GeneratedColumn>,
+	/// Declared SQL collation name (`utf8mb4_0900_ai_ci`, `und-u-ks-level1`, `citext`, ...).
+	pub collation: Option<String>,
 }
 
 impl ColumnInfo {
@@ -40,12 +100,41 @@ impl ColumnInfo {
 			ordinal,
 			data_type: None,
 			is_nullable: true,
+			default: None,
 			sequence: None,
 			enum_held: None,
 			domain: None,
 			composite: None,
 			declared: None,
+			comment: None,
+			on_update: None,
+			generated: None,
+			collation: None,
 		}
+	}
+
+	/// This column, declared with the SQL collation `collation`.
+	pub fn with_collation(mut self, collation: impl Into<String>) -> Self {
+		self.collation = Some(collation.into());
+		self
+	}
+
+	/// This column, carrying identity or generated-expression metadata.
+	pub fn with_generated(mut self, generated: GeneratedColumn) -> Self {
+		self.generated = Some(generated);
+		self
+	}
+
+	/// This column, with the `ON UPDATE CURRENT_TIMESTAMP` attribute of `precision` digits.
+	pub fn with_on_update(mut self, precision: u8) -> Self {
+		self.on_update = Some(precision);
+		self
+	}
+
+	/// This column, carrying the comment `comment`.
+	pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+		self.comment = Some(comment.into());
+		self
 	}
 
 	/// This column, declared with the SQL type `declared`.
@@ -63,6 +152,12 @@ impl ColumnInfo {
 	/// This column, declared with the user-defined composite type `name`.
 	pub fn with_composite(mut self, name: impl Into<String>) -> Self {
 		self.composite = Some(name.into());
+		self
+	}
+
+	/// This column, with the default `default`.
+	pub fn with_default(mut self, default: crate::column_default::ColumnDefault) -> Self {
+		self.default = Some(default);
 		self
 	}
 
@@ -84,25 +179,141 @@ impl ColumnInfo {
 }
 
 /// An index of a table, as the system views list it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexInfo {
 	/// Index name.
 	pub name: String,
-	/// The indexed columns, in index order.
+	/// The indexed columns, in index order. For expression/functional key parts,
+	/// the slot holds an empty string and the matching entry of [`Self::key_exprs`]
+	/// carries the rendered expression.
 	pub columns: Vec<String>,
 	/// Whether the index rejects duplicate entries.
 	pub unique: bool,
+	/// Rendered key expressions for expression/functional index key parts, parallel
+	/// to [`Self::columns`]. Empty when every key part is a plain column.
+	pub key_exprs: Vec<Option<String>>,
+	/// Rendered partial index `WHERE` predicate, if any.
+	pub predicate: Option<String>,
 }
 
-/// What happens to a referencing row when the row it references is deleted.
+impl IndexInfo {
+	/// Whether this index has a partial `WHERE` predicate.
+	pub fn is_partial(&self) -> bool {
+		self.predicate.is_some()
+	}
+
+	/// Whether any key part of this index is an expression rather than a plain column.
+	pub fn has_exprs(&self) -> bool {
+		self.key_exprs.iter().any(Option::is_some)
+	}
+}
+
+/// A MySQL `FULLTEXT` index: the engine holds it as one full-text index over each column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FulltextIndexInfo {
+	/// The name the index has in MySQL.
+	pub name: String,
+	/// The columns the index covers, in the order the index lists them.
+	pub columns: Vec<String>,
+	/// The names of the engine's indexes that hold it, one for each column in the same order.
+	pub members: Vec<String>,
+}
+
+/// A MySQL `SPATIAL` index, backed by SurrealDB's native `Index::Spatial` over one geometry column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpatialIndexInfo {
+	/// Index name.
+	pub name: String,
+	/// The geometry column this index covers.
+	pub column: String,
+}
+
+/// What a client bound to a parameter of a prepared statement, as far as a lowering that reads
+/// the text of a search string needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParameterValue {
+	/// `NULL`.
+	Null,
+	/// A value, in the text MySQL reads it as.
+	Text(String),
+}
+
+/// An index of a table that the system views do not list, and the columns it reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlistedIndex {
+	/// Index name.
+	pub name: String,
+	/// The columns of the table the index reads, each named by the field its path starts with (an
+	/// index over `a.b` reads the column `a`), and no column for an index over none, such as a
+	/// count index with no condition. `None` when the definition does not say which columns it
+	/// reads: a path that does not start with a field, or a condition that reads fields it names
+	/// by a computation.
+	pub columns: Option<Vec<String>>,
+}
+
+impl UnlistedIndex {
+	/// The index `name`, which reads `columns`.
+	pub fn reading(name: impl Into<String>, columns: &[&str]) -> Self {
+		Self {
+			name: name.into(),
+			columns: Some(columns.iter().map(|column| (*column).to_owned()).collect()),
+		}
+	}
+
+	/// The index `name`, whose columns the catalog cannot tell.
+	pub fn unread(name: impl Into<String>) -> Self {
+		Self {
+			name: name.into(),
+			columns: None,
+		}
+	}
+}
+
+/// What a view reads of the rows of the tables it reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewReads {
+	/// The fields it reads by name, each named by its first part (a read of `a.b` is a read of
+	/// the field `a`): a projection, its filter and a group key name them.
+	pub columns: Vec<String>,
+	/// Whether `columns` is all it reads. It is not for a `*`, which takes every field a row has
+	/// now and will have, and not for an expression whose reads cannot be told, such as a
+	/// subquery or the call of a function that runs against the row. The view may then read any
+	/// field the table has.
+	pub complete: bool,
+}
+
+impl ViewReads {
+	/// A view that reads exactly the fields `columns`.
+	pub fn of(columns: &[&str]) -> Self {
+		Self {
+			columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+			complete: true,
+		}
+	}
+
+	/// A view that reads the fields `columns` and possibly others.
+	pub fn of_at_least(columns: &[&str]) -> Self {
+		Self {
+			complete: false,
+			..Self::of(columns)
+		}
+	}
+}
+
+/// What happens to a referencing row when the row it references is deleted or its key changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReferentialAction {
 	/// The delete is refused.
 	NoAction,
+	/// The delete is refused at once. A key that is a record link cannot tell this from
+	/// [`Self::NoAction`] and lists as `NO ACTION`.
+	Restrict,
 	/// The referencing row is deleted too.
 	Cascade,
 	/// The referencing column is set to `NONE`.
 	SetNull,
+	/// The referencing column is set to its default.
+	SetDefault,
 }
 
 impl ReferentialAction {
@@ -110,8 +321,22 @@ impl ReferentialAction {
 	pub const fn pg_code(self) -> char {
 		match self {
 			Self::NoAction => 'a',
+			Self::Restrict => 'r',
 			Self::Cascade => 'c',
 			Self::SetNull => 'n',
+			Self::SetDefault => 'd',
+		}
+	}
+
+	/// The action whose [`Self::pg_code`] is `code`.
+	pub fn of_pg_code(code: &str) -> Option<Self> {
+		match code {
+			"a" => Some(Self::NoAction),
+			"r" => Some(Self::Restrict),
+			"c" => Some(Self::Cascade),
+			"n" => Some(Self::SetNull),
+			"d" => Some(Self::SetDefault),
+			_ => None,
 		}
 	}
 
@@ -119,21 +344,412 @@ impl ReferentialAction {
 	pub const fn sql(self) -> &'static str {
 		match self {
 			Self::NoAction => "NO ACTION",
+			Self::Restrict => "RESTRICT",
 			Self::Cascade => "CASCADE",
 			Self::SetNull => "SET NULL",
+			Self::SetDefault => "SET DEFAULT",
+		}
+	}
+
+	/// The action the `ON DELETE` strategy of the `REFERENCE` of the column `column` carries out.
+	/// A `THEN` that is the strategy of `SET DEFAULT` for that column
+	/// ([`crate::set_default`]) is that action; any other `THEN`, a block a user wrote included,
+	/// and `IGNORE`, are no action a foreign key has and list as `NO ACTION`.
+	pub fn of_strategy(
+		strategy: &surrealdb_expr::expr::reference::ReferenceDeleteStrategy,
+		column: &str,
+	) -> Self {
+		use surrealdb_expr::expr::reference::ReferenceDeleteStrategy as Strategy;
+		match strategy {
+			Strategy::Cascade => Self::Cascade,
+			Strategy::Unset => Self::SetNull,
+			Strategy::Custom(_) if crate::set_default::is_strategy(strategy, column) => {
+				Self::SetDefault
+			}
+			Strategy::Reject | Strategy::Ignore | Strategy::Custom(_) => Self::NoAction,
 		}
 	}
 }
 
-/// A column that holds record links to the primary key (`id`) of another table.
+/// A foreign key: a column that holds record links to the primary key (`id`) of another table, or
+/// a key over any columns of a table that refers to the columns of a unique key of another, which
+/// is enforced by the events of [`foreign_keys`] and leaves its columns holding the values they
+/// are written with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyInfo {
-	/// The referencing column.
+	/// The name the statement that defined the key gave its constraint, when it is not the
+	/// default `{table}_{column}_fkey`.
+	pub name: Option<String>,
+	/// The referencing column; the first of `columns`.
 	pub column: String,
+	/// Every referencing column, in the order the key names them.
+	pub columns: Vec<String>,
 	/// The referenced table.
 	pub target_table: String,
+	/// The referenced columns, in the order the key names them. Empty for a record link, which
+	/// refers to the `id` of the target.
+	pub target_columns: Vec<String>,
 	/// What deleting the referenced row does to this one.
 	pub on_delete: ReferentialAction,
+	/// What changing the referenced key does to this one. A record link refers to an `id`, which
+	/// never changes: `NO ACTION`.
+	pub on_update: ReferentialAction,
+	/// Whether the foreign key is declared `DEFERRABLE`.
+	pub deferrable: bool,
+	/// Whether the foreign key is declared `INITIALLY DEFERRED`.
+	pub initially_deferred: bool,
+}
+
+impl ForeignKeyInfo {
+	/// The key of the column `column`, a record link to the `id` of `target_table`.
+	pub fn link(
+		name: Option<String>,
+		column: impl Into<String>,
+		target_table: impl Into<String>,
+		on_delete: ReferentialAction,
+	) -> Self {
+		let column = column.into();
+		Self {
+			name,
+			columns: vec![column.clone()],
+			column,
+			target_table: target_table.into(),
+			target_columns: Vec::new(),
+			on_delete,
+			on_update: ReferentialAction::NoAction,
+			deferrable: false,
+			initially_deferred: false,
+		}
+	}
+
+	/// Attach `DEFERRABLE` / `INITIALLY DEFERRED` timing attributes to this foreign key.
+	pub fn with_timing(mut self, deferrable: bool, initially_deferred: bool) -> Self {
+		self.deferrable = deferrable;
+		self.initially_deferred = initially_deferred;
+		self
+	}
+
+	/// Whether the key is enforced by events over columns that hold plain values, rather than
+	/// being a record link.
+	pub fn is_emulated(&self) -> bool {
+		!self.target_columns.is_empty()
+	}
+
+	/// The referenced columns: those the key names, or the `id` of a record link.
+	pub fn referenced_columns(&self) -> Vec<&str> {
+		if self.target_columns.is_empty() {
+			vec!["id"]
+		} else {
+			self.target_columns.iter().map(String::as_str).collect()
+		}
+	}
+
+	/// Whether the key holds the column `column`.
+	pub fn holds_column(&self, column: &str) -> bool {
+		self.columns.iter().any(|held| held == column)
+	}
+
+	/// The name the listings of constraints give the key, of a key of the table `table`.
+	pub fn constraint_name(&self, table: &str) -> String {
+		self.name.clone().unwrap_or_else(|| {
+			if self.columns.len() <= 1 {
+				format!("{table}_{}_fkey", self.column)
+			} else {
+				format!("{table}_{}_fkey", self.columns.join("_"))
+			}
+		})
+	}
+}
+
+/// What a relation of the database is, as `DROP` and `REFRESH` tell relations apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationKind {
+	/// A table that is not a view.
+	Table,
+	/// A view that a `CREATE VIEW` defines, or that `DEFINE TABLE ... AS SELECT` does.
+	View,
+	/// The table that a `CREATE MATERIALIZED VIEW` defines, which a row of the metadata table says
+	/// ([`metadata::Row::MaterializedView`]).
+	MaterializedView,
+}
+
+/// What a catalog says of a relation it is asked for by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relation {
+	/// The relation exists and is of this kind.
+	Is(RelationKind),
+	/// The catalog lists tables and the relation is none of them.
+	Absent,
+	/// The catalog does not say: it lists no table, because the session may not view definitions,
+	/// because it only records what it is asked, or because the database holds none.
+	Unknown,
+}
+
+/// Authenticated SQL principal used for ACL evaluation, `has_table_privilege` /
+/// `has_column_privilege`, and row-level security enforcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlPrincipal {
+	/// Effective SQL username / role name (`current_user`).
+	pub user: String,
+	/// Whether this principal is an owner / superuser (`Role::Owner` without a lowered `SET ROLE`,
+	/// or anonymous when server auth is disabled).
+	pub is_owner: bool,
+	/// Whether this principal holds SurrealDB Editor-level write capability (before SQL ACLs).
+	pub is_editor: bool,
+	/// Whether this principal holds SurrealDB Viewer-level read capability (before SQL ACLs).
+	pub is_viewer: bool,
+	/// Whether datastore authentication is enabled.
+	pub auth_enabled: bool,
+}
+
+impl SqlPrincipal {
+	/// Whether this principal matches a policy/grant role entry (`PUBLIC`, `CURRENT_USER`, or
+	/// case-insensitive username match).
+	pub fn matches_role(&self, role: &str) -> bool {
+		role.eq_ignore_ascii_case("PUBLIC") || role.eq_ignore_ascii_case(&self.user)
+	}
+}
+
+/// Persisted SQL table and column privileges granted to one grantee (`['grant', table, grantee]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableGrantInfo {
+	/// Lowercased grantee name (`"public"` or username/role).
+	pub grantee: String,
+	/// Uppercase table-level privilege names (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`,
+	/// `REFERENCES`, `TRIGGER`, `ALL`).
+	pub privileges: Vec<String>,
+	/// Column-level privilege strings formatted as `PRIV:column` (e.g. `SELECT:email`).
+	pub column_privileges: Vec<String>,
+}
+
+/// One PostgreSQL row-level security policy (`['policy', table, name]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RlsPolicyInfo {
+	pub name: String,
+	pub permissive: bool,
+	pub command: String,
+	pub roles: Vec<String>,
+	pub using_expr: Option<String>,
+	pub check_expr: Option<String>,
+}
+
+/// Metadata for one PostgreSQL role registered via `CREATE ROLE` / `ALTER ROLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleInfo {
+	pub name: String,
+	pub superuser: bool,
+	pub inherit: bool,
+	pub create_role: bool,
+	pub create_db: bool,
+	pub can_login: bool,
+	pub replication: bool,
+	pub bypass_rls: bool,
+	pub conn_limit: i64,
+}
+
+/// Persisted SQL view definition (`Row::SqlView`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlViewInfo {
+	/// Dialect that created the view (`"pgsql"` or `"mysql"`).
+	pub dialect: String,
+	/// SQL `SELECT` query text of the view.
+	pub sql: String,
+	/// Explicit or inferred output column names.
+	pub columns: Vec<String>,
+	/// Engine table names referenced by the view.
+	pub sources: Vec<String>,
+	/// When `true`, the view is backed by a placeholder table and expanded as a subquery on read;
+	/// when `false`, the view is a native SurrealDB table view and `sql` supplies
+	/// `VIEW_DEFINITION`.
+	pub virtual_view: bool,
+}
+
+/// The name of the call that carries the bounds and the increment of the bounded sequences to the
+/// lowering of `nextval`, `currval` and `setval`, as their last argument.
+pub(crate) const SEQUENCE_BOUNDS_FN: &str = "__sql_sequence_bounds";
+
+/// Persisted standalone PostgreSQL sequence metadata (`Row::SequenceMeta`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequenceInfo {
+	/// Engine sequence name (unqualified for `public`, `schema.name` otherwise).
+	pub name: String,
+	/// Schema name (`"public"` or user schema).
+	pub schema: String,
+	/// SQL integer type name (`"bigint"`, `"integer"`, `"smallint"`).
+	pub data_type: String,
+	pub start: i64,
+	pub increment: i64,
+	pub min_value: i64,
+	pub max_value: i64,
+	pub cache: i64,
+	pub cycle: bool,
+}
+
+impl SequenceInfo {
+	/// Whether the values of the sequence are not the engine sequence's own: bounded below
+	/// `bigint`'s range from 1, wrapping, or counting down, whose values the engine counts up in
+	/// reverse (`lower::ddl::user_sequence`).
+	pub fn is_bounded(&self) -> bool {
+		self.min_value != 1 || self.max_value != i64::MAX || self.cycle || self.descends()
+	}
+
+	/// Whether the sequence counts down: its `INCREMENT` is negative.
+	pub fn descends(&self) -> bool {
+		self.increment < 0
+	}
+
+	/// Whether the sequence is bounded by a `MINVALUE`, a `MAXVALUE` or `CYCLE` of its own, and
+	/// not only by the range of its `AS` type, or counts down: a bare draw of the engine sequence,
+	/// as a column `DEFAULT` makes, would not follow it.
+	pub fn has_explicit_bounds(&self) -> bool {
+		let type_max = match self.data_type.as_str() {
+			"smallint" => i64::from(i16::MAX),
+			"integer" => i64::from(i32::MAX),
+			_ => i64::MAX,
+		};
+		self.min_value != 1 || self.max_value != type_max || self.cycle || self.descends()
+	}
+}
+
+/// Persisted PostgreSQL index catalog properties (`Row::IndexMeta`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexMetaInfo {
+	/// Access method (`"btree"`, `"hash"`, `"gin"`, `"gist"`, `"brin"`, `"spgist"`, `"hnsw"`).
+	pub method: String,
+	/// Storage parameter strings (`["fillfactor=70", ...]`).
+	pub options: Vec<String>,
+	/// Per-key PostgreSQL `indoption` bitmasks (`1` = DESC, `2` = NULLS FIRST).
+	pub column_options: Vec<i64>,
+	/// Per-key operator class names (empty string for default).
+	pub opclasses: Vec<String>,
+	/// Per-key original SQL expression texts (empty string for plain columns).
+	pub key_sql: Vec<String>,
+	/// Original SQL `WHERE` predicate text, if partial.
+	pub where_sql: Option<String>,
+	/// Whether this unique index backs a SQL `UNIQUE` constraint (`pg_constraint.contype = 'u'`).
+	pub is_unique_constraint: bool,
+}
+
+/// Complete SQL ACL & RLS security configuration of a single table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableSecurityInfo {
+	pub rls_enabled: bool,
+	pub rls_forced: bool,
+	pub acl_enforced: bool,
+	pub grants: Vec<TableGrantInfo>,
+	pub policies: Vec<RlsPolicyInfo>,
+}
+
+impl TableSecurityInfo {
+	/// Format PostgreSQL `pg_class.relacl` text array representation, or `None` when no explicit
+	/// grants exist.
+	pub fn format_pg_acl(&self) -> Option<String> {
+		if self.grants.is_empty() {
+			return None;
+		}
+		let mut items = Vec::new();
+		for g in &self.grants {
+			let mut codes = String::new();
+			let has = |p: &str| {
+				g.privileges
+					.iter()
+					.any(|x| x.eq_ignore_ascii_case("ALL") || x.eq_ignore_ascii_case(p))
+			};
+			if has("INSERT") {
+				codes.push('a');
+			}
+			if has("SELECT") {
+				codes.push('r');
+			}
+			if has("UPDATE") {
+				codes.push('w');
+			}
+			if has("DELETE") {
+				codes.push('d');
+			}
+			if has("TRUNCATE") {
+				codes.push('D');
+			}
+			if has("REFERENCES") {
+				codes.push('x');
+			}
+			if has("TRIGGER") {
+				codes.push('t');
+			}
+			if !codes.is_empty() {
+				let grantee = if g.grantee.eq_ignore_ascii_case("public") {
+					""
+				} else {
+					g.grantee.as_str()
+				};
+				items.push(format!("{grantee}={codes}/root"));
+			}
+		}
+		if items.is_empty() {
+			None
+		} else {
+			Some(format!("{{{}}}", items.join(",")))
+		}
+	}
+
+	/// Check whether `user` (with `is_owner`) holds table-level privilege `priv_name` (uppercase).
+	/// When `acl_enforced` is false, non-owners fall back to SurrealDB role defaults (`is_editor` /
+	/// `is_viewer`); when `acl_enforced` is true, an explicit matching grant (to `user` or
+	/// `PUBLIC`) is required.
+	pub fn user_has_table_privilege(
+		&self,
+		user: &str,
+		is_owner: bool,
+		is_editor: bool,
+		is_viewer: bool,
+		priv_name: &str,
+	) -> bool {
+		if is_owner {
+			return true;
+		}
+		let wanted = priv_name.trim().to_ascii_uppercase();
+		if !self.acl_enforced {
+			return match wanted.as_str() {
+				"SELECT" => is_viewer || is_editor,
+				"INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "REFERENCES" | "TRIGGER" => is_editor,
+				_ => false,
+			};
+		}
+		self.grants.iter().any(|g| {
+			(g.grantee.eq_ignore_ascii_case("public") || g.grantee.eq_ignore_ascii_case(user))
+				&& g.privileges
+					.iter()
+					.any(|p| p.eq_ignore_ascii_case("ALL") || p.eq_ignore_ascii_case(&wanted))
+		})
+	}
+
+	/// Check whether `user` holds privilege `priv_name` on `column` (either via a table-level
+	/// grant or a column-level grant `PRIV:column`).
+	pub fn user_has_column_privilege(
+		&self,
+		user: &str,
+		is_owner: bool,
+		is_editor: bool,
+		is_viewer: bool,
+		column: &str,
+		priv_name: &str,
+	) -> bool {
+		if self.user_has_table_privilege(user, is_owner, is_editor, is_viewer, priv_name) {
+			return true;
+		}
+		if !self.acl_enforced {
+			return false;
+		}
+		let wanted = priv_name.trim().to_ascii_uppercase();
+		let col_target = format!("{wanted}:{}", column.to_ascii_lowercase());
+		let all_target = format!("ALL:{}", column.to_ascii_lowercase());
+		self.grants.iter().any(|g| {
+			(g.grantee.eq_ignore_ascii_case("public") || g.grantee.eq_ignore_ascii_case(user))
+				&& g.column_privileges.iter().any(|cp| {
+					cp.eq_ignore_ascii_case(&col_target) || cp.eq_ignore_ascii_case(&all_target)
+				})
+		})
+	}
 }
 
 /// Metadata about a table or view schema.
@@ -147,15 +763,50 @@ pub struct TableSchema {
 	pub columns: Vec<ColumnInfo>,
 	/// The indexes the system views list for the table.
 	pub indexes: Vec<IndexInfo>,
+	/// The exclusion constraints of the table, each enforced by the index of the same name in
+	/// `indexes`.
+	pub exclusions: Vec<exclusions::ExclusionInfo>,
 	/// The columns that reference another table, listed as foreign keys.
 	pub foreign_keys: Vec<ForeignKeyInfo>,
+	/// The `CHECK` constraints of the table, in the order of their names.
+	pub checks: Vec<CheckInfo>,
 	/// Whether `columns` is every column the table has, so that a name outside it is an error.
 	/// A table whose list is a subset of what a client may read (a system catalog table) or that
 	/// declares no columns (a schemaless table) is not closed.
 	pub closed: bool,
-	/// The tables a view reads, empty for a table that is not a view. A table cannot be removed
-	/// while a view reads it.
+	/// The indexes the system views do not list: full-text, vector, count and spatial indexes, and
+	/// those over a computed or nested path. `DROP INDEX` finds them by name, and a cascading
+	/// drop of a type removes the ones that read a column it drops.
+	pub unlisted_indexes: Vec<UnlistedIndex>,
+	/// The tables a view or a materialized view reads, empty for a table that is neither. A table
+	/// cannot be removed while a view reads it.
 	pub view_over: Vec<String>,
+	/// What the view reads of the rows of the tables in `view_over`; `None` for a table that is
+	/// not a view, and for a catalog that does not say.
+	pub view_reads: Option<ViewReads>,
+	/// Whether the table is the one that a `CREATE MATERIALIZED VIEW` defined.
+	pub materialized: bool,
+	/// The comment of the table, which `obj_description` and `pg_description` answer.
+	pub comment: Option<String>,
+	/// The SQL column name whose values are stored directly in SurrealDB's record `id`, when that
+	/// column is not literally named `id`.
+	pub record_id_column: Option<String>,
+	/// Row-level security and SQL ACL metadata for this table (`__sql_metadata` `rls`/`grant`/
+	/// `policy` rows).
+	pub security: TableSecurityInfo,
+	/// Stored SQL view metadata (`Row::SqlView`), when this relation is a SQL view.
+	pub sql_view: Option<SqlViewInfo>,
+	/// Stored SQL query text of a materialized view (`Row::MaterializedView.sql`), if any.
+	pub materialized_sql: Option<String>,
+	/// Stored PostgreSQL index properties (`Row::IndexMeta`), keyed by index name.
+	pub index_meta: std::collections::BTreeMap<String, IndexMetaInfo>,
+	/// Explicit primary-key constraint name (`CONSTRAINT "name" PRIMARY KEY (...)`), if given.
+	pub primary_key_name: Option<String>,
+	/// MySQL `FULLTEXT` indexes on this table, for `INFORMATION_SCHEMA.STATISTICS`.
+	pub fulltext_indexes: Vec<FulltextIndexInfo>,
+	/// MySQL `SPATIAL` indexes on this table, for `INFORMATION_SCHEMA.STATISTICS` and `SHOW CREATE
+	/// TABLE`.
+	pub spatial_indexes: Vec<SpatialIndexInfo>,
 }
 
 impl TableSchema {
@@ -165,10 +816,81 @@ impl TableSchema {
 			schema: None,
 			columns,
 			indexes: Vec::new(),
+			exclusions: Vec::new(),
 			foreign_keys: Vec::new(),
+			checks: Vec::new(),
 			closed: false,
+			unlisted_indexes: Vec::new(),
 			view_over: Vec::new(),
+			view_reads: None,
+			materialized: false,
+			comment: None,
+			record_id_column: None,
+			security: TableSecurityInfo::default(),
+			sql_view: None,
+			materialized_sql: None,
+			index_meta: std::collections::BTreeMap::new(),
+			primary_key_name: None,
+			fulltext_indexes: Vec::new(),
+			spatial_indexes: Vec::new(),
 		}
+	}
+
+	/// Attach MySQL `FULLTEXT` indexes to this table schema.
+	pub fn with_fulltext_indexes(mut self, fulltext_indexes: Vec<FulltextIndexInfo>) -> Self {
+		self.fulltext_indexes = fulltext_indexes;
+		self
+	}
+
+	/// Attach MySQL `SPATIAL` indexes to this table schema.
+	pub fn with_spatial_indexes(mut self, spatial_indexes: Vec<SpatialIndexInfo>) -> Self {
+		self.spatial_indexes = spatial_indexes;
+		self
+	}
+
+	/// Attach SQL view metadata to this relation.
+	pub fn with_sql_view(mut self, view: SqlViewInfo) -> Self {
+		self.sql_view = Some(view);
+		self
+	}
+
+	/// Attach the SQL definition of a materialized view.
+	pub fn with_materialized_sql(mut self, sql: impl Into<String>) -> Self {
+		self.materialized_sql = Some(sql.into());
+		self
+	}
+
+	/// Attach persisted PostgreSQL index metadata keyed by index name.
+	pub fn with_index_meta(
+		mut self,
+		index_meta: std::collections::BTreeMap<String, IndexMetaInfo>,
+	) -> Self {
+		self.index_meta = index_meta;
+		self
+	}
+
+	/// Attach an explicit primary-key constraint name.
+	pub fn with_primary_key_name(mut self, name: impl Into<String>) -> Self {
+		self.primary_key_name = Some(name.into());
+		self
+	}
+
+	/// Attach SQL ACL and row-level security metadata to this table schema.
+	pub fn with_security(mut self, security: TableSecurityInfo) -> Self {
+		self.security = security;
+		self
+	}
+
+	/// This table, storing the SQL primary-key column `column` in SurrealDB's record `id`.
+	pub fn with_record_id_column(mut self, column: impl Into<String>) -> Self {
+		self.record_id_column = Some(column.into());
+		self
+	}
+
+	/// This table, carrying the comment `comment`.
+	pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+		self.comment = Some(comment.into());
+		self
 	}
 
 	pub fn with_view_over(mut self, tables: Vec<String>) -> Self {
@@ -176,8 +898,38 @@ impl TableSchema {
 		self
 	}
 
+	/// This view, reading `reads` of the rows of the tables it reads.
+	pub fn with_view_reads(mut self, reads: ViewReads) -> Self {
+		self.view_reads = Some(reads);
+		self
+	}
+
+	/// Declare the table the one that a `CREATE MATERIALIZED VIEW` defined.
+	pub fn as_materialized(mut self) -> Self {
+		self.materialized = true;
+		self
+	}
+
+	/// What the relation is: a materialized view when it was declared one, otherwise a view when
+	/// it reads tables.
+	pub fn kind(&self) -> RelationKind {
+		if self.materialized {
+			RelationKind::MaterializedView
+		} else if !self.view_over.is_empty() || self.sql_view.is_some() {
+			RelationKind::View
+		} else {
+			RelationKind::Table
+		}
+	}
+
 	pub fn with_indexes(mut self, indexes: Vec<IndexInfo>) -> Self {
 		self.indexes = indexes;
+		self
+	}
+
+	/// This table, carrying the exclusion constraints `exclusions`.
+	pub fn with_exclusions(mut self, exclusions: Vec<exclusions::ExclusionInfo>) -> Self {
+		self.exclusions = exclusions;
 		self
 	}
 
@@ -186,9 +938,21 @@ impl TableSchema {
 		self
 	}
 
+	/// This table, carrying the `CHECK` constraints `checks`.
+	pub fn with_checks(mut self, checks: Vec<CheckInfo>) -> Self {
+		self.checks = checks;
+		self
+	}
+
 	/// Declare `columns` to be every column the table has.
 	pub fn as_closed(mut self) -> Self {
 		self.closed = true;
+		self
+	}
+
+	/// This table, carrying the indexes `indexes` that the system views do not list.
+	pub fn with_unlisted_indexes(mut self, indexes: Vec<UnlistedIndex>) -> Self {
+		self.unlisted_indexes = indexes;
 		self
 	}
 
@@ -212,9 +976,17 @@ impl TableSchema {
 	}
 }
 
+pub mod checks;
+pub mod foreign_keys;
+pub mod materialized;
+pub mod metadata;
+pub mod mysql_info;
 pub mod relations;
 pub mod staged;
 pub mod system;
+
+pub use checks::CheckInfo;
+pub use materialized::{MaterializedViewInfo, refresh_function_name};
 
 /// The assertion of a column, as far as a statement that changes the column's type needs to read
 /// it.
@@ -237,6 +1009,15 @@ pub struct ColumnShape {
 	pub assert: ColumnAssert,
 	/// Whether the column has a `DEFAULT`.
 	pub has_default: bool,
+	/// The expression of the `DEFAULT`, when the column has one that can be written again on
+	/// another definition of the column: it reads no other field of the row. A column with a
+	/// default that cannot be restated has `has_default` and no expression.
+	pub default: Option<Expr>,
+	/// The fractional digits of the column's `ON UPDATE CURRENT_TIMESTAMP` attribute, when it has
+	/// one (see [`crate::on_update`]).
+	pub on_update: Option<u8>,
+	/// Whether the field definition currently carries a `REFERENCE` clause.
+	pub has_reference: bool,
 }
 
 impl ColumnShape {
@@ -251,7 +1032,29 @@ impl ColumnShape {
 			kind,
 			assert,
 			has_default,
+			default: None,
+			on_update: None,
+			has_reference: false,
 		}
+	}
+
+	/// The shape with the `ON UPDATE CURRENT_TIMESTAMP` attribute of `precision` digits.
+	pub fn with_on_update(mut self, precision: u8) -> Self {
+		self.on_update = Some(precision);
+		self
+	}
+
+	/// The shape with the `REFERENCE` clause presence flag set.
+	pub fn with_reference(mut self, has_reference: bool) -> Self {
+		self.has_reference = has_reference;
+		self
+	}
+
+	/// The shape with the `DEFAULT` expression `default`, which the column then has.
+	pub fn with_default(mut self, default: Expr) -> Self {
+		self.has_default = true;
+		self.default = Some(default);
+		self
 	}
 }
 
@@ -829,8 +1632,56 @@ pub fn kind_admits_null(kind: &Kind) -> bool {
 	}
 }
 
+/// What a client said of the type of a parameter when it prepared the statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParameterType {
+	/// The client left the type to the server: the parameter has the type `unknown`, and takes
+	/// the type of what the statement compares it with.
+	Unspecified,
+	/// The client declared the type, by the OID PostgreSQL gives it.
+	Declared(i32),
+}
+
+impl ParameterType {
+	/// What a prepared statement's `Parse` message says of a parameter by its OID: zero leaves the
+	/// type to the server.
+	pub fn from_declared(oid: i32) -> Self {
+		match oid {
+			0 => Self::Unspecified,
+			oid => Self::Declared(oid),
+		}
+	}
+
+	/// The type of the parameter `$number`, counted from one, among the `declared` ones in order: a
+	/// parameter past the end is left to the server.
+	pub fn declared_at(declared: &[Self], number: usize) -> Self {
+		number
+			.checked_sub(1)
+			.and_then(|position| declared.get(position))
+			.copied()
+			.unwrap_or(Self::Unspecified)
+	}
+}
+
 /// Narrow catalog trait required by the binder to resolve table and column names.
 pub trait BinderCatalog: Send + Sync {
+	/// What the client declared for the type of the parameter `$number`, counted from one, when it
+	/// prepared the statement the binder is analysing. A catalog answers `None` when nothing is
+	/// said of the parameters (a statement lowered to run, whose parameters the statement
+	/// preparing it already analysed), and the binder then makes no claim about the type of a
+	/// parameter. A catalog that is asked to analyse a statement answers for every parameter.
+	fn parameter_type(&self, _number: usize) -> Option<ParameterType> {
+		None
+	}
+
+	/// Effective PostgreSQL type OID used when decoding the bound value of parameter `$number`
+	/// (1-based) on the wire (combining client-declared and server-inferred OIDs). When `Some(114)`
+	/// (`json`) or `Some(3802)` (`jsonb`), the parameter value has already been JSON-decoded on the
+	/// wire and must not be JSON-decoded a second time during writes.
+	fn bound_parameter_type(&self, _number: usize) -> Option<i32> {
+		None
+	}
+
 	/// Look up a table schema by optional namespace and table name.
 	fn get_table(&self, schema: Option<&str>, name: &str) -> Option<TableSchema>;
 
@@ -874,9 +1725,101 @@ pub trait BinderCatalog: Send + Sync {
 		None
 	}
 
+	/// Whether the statement runs in a database that is not the connection's own, so that every
+	/// table it names must be named with that database: a table named without one would be the
+	/// connection's, which the statement does not run in. A MySQL statement then refuses a table
+	/// named alone, a table of `information_schema`, and a function that reports the database.
+	fn requires_database_qualifier(&self) -> bool {
+		false
+	}
+
+	/// Whether a MySQL statement may reference tables qualified with foreign database `db`.
+	fn allows_foreign_database(&self, _db: &str) -> bool {
+		false
+	}
+
+	/// Internal parameter name holding pre-read rows of `(db, table)` when executing a single
+	/// MySQL statement across multiple databases.
+	fn foreign_rows_param(&self, _db: &str, _table: &str) -> Option<String> {
+		None
+	}
+
+	/// Whether this catalog carries any cross-database foreign table row bindings.
+	fn has_foreign_rows(&self) -> bool {
+		false
+	}
+
+	/// The connection's active database when a cross-database write executes in another database,
+	/// so `DATABASE()` and `SCHEMA()` continue to report the connection's database.
+	fn connection_database(&self) -> Option<&str> {
+		None
+	}
+
+	/// Whether `name` is an internal backing table (`__sql_tmp_<session>_...`) owned by the
+	/// current session and therefore permitted through the reserved-table guard.
+	fn allows_temp_table(&self, _name: &str) -> bool {
+		false
+	}
+
+	/// Effective SQL principal of the current session, when known.
+	fn current_principal(&self) -> Option<SqlPrincipal> {
+		None
+	}
+
+	/// SQL ACL and row-level security metadata for `table`, when loaded by this catalog.
+	fn table_security(&self, _schema: Option<&str>, table: &str) -> Option<TableSecurityInfo> {
+		self.constraint_tables()
+			.into_iter()
+			.find(|listed| listed.name == table)
+			.map(|listed| listed.security)
+	}
+
 	/// Return all user-defined table schemas in the catalog.
 	fn all_tables(&self) -> Vec<TableSchema> {
 		Vec::new()
+	}
+
+	/// Return all user-defined PostgreSQL schema names (excluding built-in `public`, `pg_catalog`,
+	/// `information_schema`, `pg_toast`), sorted by name.
+	fn schemas(&self) -> Vec<String> {
+		Vec::new()
+	}
+
+	/// Return all user-defined PostgreSQL roles registered via `CREATE ROLE`, sorted by name.
+	fn roles(&self) -> Vec<RoleInfo> {
+		Vec::new()
+	}
+
+	/// Return all standalone user-defined PostgreSQL sequences registered via `CREATE SEQUENCE`.
+	fn user_sequences(&self) -> Vec<SequenceInfo> {
+		Vec::new()
+	}
+
+	/// Other accessible databases in the same namespace and their tables, exposed in
+	/// `pg_database` (PostgreSQL) and `information_schema.*` (MySQL).
+	fn other_databases(&self) -> Vec<(String, Vec<TableSchema>)> {
+		Vec::new()
+	}
+
+	/// Return the stored SQL view definition for `(schema, table)` when it is a SQL view.
+	fn sql_view(&self, schema: Option<&str>, table: &str) -> Option<SqlViewInfo> {
+		self.get_table(schema, table).and_then(|t| t.sql_view)
+	}
+
+	/// Whether [`BinderCatalog::all_tables`] is the complete list of the tables of the database, so
+	/// that an empty list says the database has none. A catalog that only records what a
+	/// lowering asks of it, or that may not list the tables of the session's database, lists none
+	/// whatever the database holds, and its silence proves nothing.
+	fn lists_every_table(&self) -> bool {
+		false
+	}
+
+	/// Whether the table the front ends keep their metadata rows in ([`metadata::TABLE`]) is there,
+	/// when the catalog knows: a statement that removes or defines an object then removes the rows
+	/// of that object without asking the database at run time. `None` is a catalog that cannot say,
+	/// and the statement asks as it runs.
+	fn metadata_table(&self) -> Option<bool> {
+		None
 	}
 
 	/// The tables a statement resolves constraint names and serial columns against: `ALTER TABLE`
@@ -885,6 +1828,84 @@ pub trait BinderCatalog: Send + Sync {
 	/// records what is asked of it can tell this question from the binder's.
 	fn constraint_tables(&self) -> Vec<TableSchema> {
 		self.all_tables()
+	}
+
+	/// The `ON DELETE` action of the foreign key of column `column` of table `table`, with the
+	/// table named as [`BinderCatalog::constraint_tables`] names it and counting the keys that
+	/// earlier statements of the request create or remove. `None` for a column that has no
+	/// foreign key, and for a catalog that lists no table.
+	fn foreign_key_action(
+		&self,
+		_schema: Option<&str>,
+		table: &str,
+		column: &str,
+	) -> Option<ReferentialAction> {
+		self.constraint_tables()
+			.iter()
+			.find(|listed| listed.name == table)?
+			.foreign_keys
+			.iter()
+			.find(|key| key.column == column && !key.is_emulated())
+			.map(|key| key.on_delete)
+	}
+
+	/// The foreign keys of the table `table`, named as [`BinderCatalog::constraint_tables`] names
+	/// it and counting the keys that earlier statements of the request create or remove, with the
+	/// constraint name each was declared with. `None` for a table the catalog does not know,
+	/// which includes every table of a catalog that lists no table.
+	fn foreign_keys(&self, _schema: Option<&str>, table: &str) -> Option<Vec<ForeignKeyInfo>> {
+		self.constraint_tables()
+			.into_iter()
+			.find(|listed| listed.name == table)
+			.map(|listed| listed.foreign_keys)
+	}
+
+	/// Whether an index of the table `table`, named as [`BinderCatalog::constraint_tables`]
+	/// names it, reads the column `column`, counting the indexes that earlier statements of the
+	/// request create.
+	fn column_indexed(&self, _schema: Option<&str>, table: &str, column: &str) -> bool {
+		self.constraint_tables().iter().any(|listed| {
+			listed.name == table
+				&& listed
+					.indexes
+					.iter()
+					.any(|index| index.columns.iter().any(|read| read == column))
+		})
+	}
+
+	/// The index `name` of the table `table`, named as [`BinderCatalog::constraint_tables`] names
+	/// it, counting the indexes that earlier statements of the request create or remove. `None`
+	/// for an index the catalog does not list, and for a catalog that lists no table.
+	fn named_index(&self, table: &str, name: &str) -> Option<IndexInfo> {
+		self.constraint_tables()
+			.into_iter()
+			.find(|listed| listed.name == table)?
+			.indexes
+			.into_iter()
+			.find(|index| index.name == name)
+	}
+
+	/// What the catalog says of the table `table`, the name it is stored by, which a name outside
+	/// the `public` schema spells with its schema (`schema.name`). Answered from
+	/// [`BinderCatalog::constraint_tables`], so that a catalog that records what is asked of it
+	/// lists the tables for the lowering that follows.
+	fn relation(&self, table: &str) -> Relation {
+		let listed = self.constraint_tables();
+		if listed.is_empty() {
+			return Relation::Unknown;
+		}
+		match listed.iter().find(|listed| listed.name == table) {
+			Some(found) => Relation::Is(found.kind()),
+			None => Relation::Absent,
+		}
+	}
+
+	/// Whether table `table` is a `SCHEMAFULL` table, not a view, that defines no `id` field, so
+	/// that a row written without an `id` is given a key the engine generates, which is random.
+	/// `false` for a table the catalog does not describe, and for one it does not say so of. The
+	/// table is named as the lowering names it and compared exactly.
+	fn generates_key(&self, _schema: Option<&str>, _table: &str) -> bool {
+		false
 	}
 
 	/// Every column of `table` whose type is declared, in no particular order. A schemaless
@@ -958,6 +1979,12 @@ pub trait BinderCatalog: Send + Sync {
 		false
 	}
 
+	/// Whether the session enforces foreign keys (MySQL's `foreign_key_checks`). With it off, a
+	/// table that a foreign key refers to can be dropped.
+	fn foreign_key_checks(&self) -> bool {
+		true
+	}
+
 	/// The table that column `column` of table `table` holds record links to.
 	///
 	/// A column holds links to one table when its declared type names exactly that table:
@@ -1019,6 +2046,18 @@ pub trait BinderCatalog: Send + Sync {
 		Vec::new()
 	}
 
+	/// The columns of table `table` in the order the table declares them in, which is the order
+	/// PostgreSQL gives the values of an `INSERT` that lists no columns to: all of them, with `id`
+	/// among them only where the table declares it.
+	///
+	/// A stored table keeps no such order (see [`TableSchema::column_names`], which lists `id`
+	/// and then the other columns by name), so a catalog answers only for a table whose
+	/// declaration it has seen, and `None` for every other table. The table is named as the
+	/// lowering names it and compared exactly.
+	fn positional_columns(&self, _schema: Option<&str>, _table: &str) -> Option<Vec<String>> {
+		None
+	}
+
 	/// The columns of table `table` that take a default in a row written without a value for them,
 	/// with the expression that gives it: the columns the table declares with a `DEFAULT` clause
 	/// and without a `VALUE` or a `COMPUTED` one. A `REPLACE` over an existing row writes the row
@@ -1068,6 +2107,47 @@ pub trait BinderCatalog: Send + Sync {
 	) -> Vec<(String, crate::vector::VectorMetric)> {
 		Vec::new()
 	}
+
+	/// The `FULLTEXT` indexes of table `table`. An index that is being removed is not one.
+	fn fulltext_indexes(&self, _schema: Option<&str>, _table: &str) -> Vec<FulltextIndexInfo> {
+		Vec::new()
+	}
+
+	/// Identity or generated-expression metadata for column `column` of table `table`, when it is
+	/// an identity or generated column.
+	fn column_generated(
+		&self,
+		schema: Option<&str>,
+		table: &str,
+		column: &str,
+	) -> Option<GeneratedColumn> {
+		self.get_table(schema, table)
+			.and_then(|table| table.find_column(column, false).and_then(|c| c.generated.clone()))
+	}
+
+	/// Declared SQL collation name for column `column` of table `table`, when it carries an
+	/// explicit or non-default collation (`citext`, `und-u-ks-level1`, `utf8mb4_0900_ai_ci`, ...).
+	fn column_collation(&self, schema: Option<&str>, table: &str, column: &str) -> Option<String> {
+		self.get_table(schema, table).and_then(|table| {
+			table
+				.find_column(column, false)
+				.or_else(|| table.find_column(column, true))
+				.and_then(|c| c.collation.clone())
+		})
+	}
+
+	/// The SQL column name stored directly in SurrealDB's record `id` for `table`, when that
+	/// primary-key column is not literally named `id`.
+	fn record_id_column(&self, schema: Option<&str>, table: &str) -> Option<String> {
+		self.get_table(schema, table).and_then(|table| table.record_id_column)
+	}
+
+	/// What the client bound to the parameter `?` number `number`, counted from one, when the
+	/// statement is lowered to run. A catalog answers `None` when it is not told: a search string
+	/// that is a parameter is then not known, and the lowering that needs it refuses.
+	fn parameter_value(&self, _number: usize) -> Option<ParameterValue> {
+		None
+	}
 }
 
 /// An empty or schemaless catalog.
@@ -1088,6 +2168,16 @@ impl BinderCatalog for EmptyCatalog {
 /// An in-memory catalog used for tests and static schema definitions.
 #[derive(Debug, Default, Clone)]
 pub struct MemoryCatalog {
+	/// Whether the session does not enforce foreign keys; see
+	/// [`BinderCatalog::foreign_key_checks`].
+	foreign_key_checks_off: bool,
+	/// Whether the catalog holds no schema and leaves a refusal that rests on one to whoever
+	/// lowers the statement against the schema; see [`BinderCatalog::defers_schema_checks`].
+	defers_schema_checks: bool,
+	/// Whether `listed` is every table of the database; see [`BinderCatalog::lists_every_table`].
+	lists_every_table: bool,
+	/// Whether the table of the metadata rows is there; see [`BinderCatalog::metadata_table`].
+	metadata_table: Option<bool>,
 	tables: HashMap<(Option<String>, String), TableSchema>,
 	/// Tables that [`BinderCatalog::all_tables`] lists in the system views and
 	/// [`BinderCatalog::get_table`] does not resolve, so a statement naming one binds against it
@@ -1097,6 +2187,9 @@ pub struct MemoryCatalog {
 	/// from `tables`: describing a link column does not describe its table.
 	links: HashMap<(Option<String>, String, String), String>,
 	current_db: Option<String>,
+	/// Whether every table is named with its database; see
+	/// [`BinderCatalog::requires_database_qualifier`].
+	requires_database_qualifier: bool,
 	column_types: HashMap<(String, String), crate::SqlType>,
 	/// How columns are declared, by (table, column).
 	shapes: HashMap<(String, String), ColumnShape>,
@@ -1104,6 +2197,11 @@ pub struct MemoryCatalog {
 	nullable_links: std::collections::HashSet<(String, String)>,
 	/// The columns that hold NULL in a row written without them, by table.
 	null_columns: HashMap<String, Vec<String>>,
+	/// The tables that define no `id` field; see [`BinderCatalog::generates_key`].
+	generated_keys: std::collections::HashSet<String>,
+	/// The columns of each table in the order it declares them in, by table; see
+	/// [`BinderCatalog::positional_columns`].
+	positional: HashMap<String, Vec<String>>,
 	default_columns: HashMap<String, Vec<(String, Expr)>>,
 	/// The dimensions of the vector columns, by (table, column).
 	vectors: HashMap<(String, String), usize>,
@@ -1111,6 +2209,10 @@ pub struct MemoryCatalog {
 	write_types: HashMap<(String, String), crate::SqlType>,
 	/// The HNSW indexes, by table, as the column each covers and its metric.
 	hnsw: HashMap<String, Vec<(String, crate::vector::VectorMetric)>>,
+	/// The `FULLTEXT` indexes, by table.
+	fulltext: HashMap<String, Vec<FulltextIndexInfo>>,
+	/// What the client bound to each parameter, by position, when the statement is lowered to run.
+	parameter_values: Option<Vec<Option<ParameterValue>>>,
 	/// The user-defined enum types.
 	enums: Vec<EnumType>,
 	/// The columns that hold enum labels, by (table, column).
@@ -1121,13 +2223,133 @@ pub struct MemoryCatalog {
 	composites: Vec<CompositeType>,
 	/// The SQL types columns are declared with, by (table, column).
 	sql_types: HashMap<(String, String), DeclaredSqlType>,
+	/// What the client declared for each parameter, by position, when the catalog analyses a
+	/// prepared statement; see [`BinderCatalog::parameter_type`].
+	parameters: Option<Vec<ParameterType>>,
+	/// Effective PostgreSQL OIDs used when decoding bound parameter values on the wire; see
+	/// [`BinderCatalog::bound_parameter_type`].
+	bound_parameters: Option<Vec<i32>>,
+	/// User-defined PostgreSQL schemas (excluding built-ins like `public`).
+	schemas: Vec<String>,
+	/// User-defined PostgreSQL roles registered via `CREATE ROLE`.
+	roles: Vec<RoleInfo>,
+	/// Standalone user-defined PostgreSQL sequences registered via `CREATE SEQUENCE`.
+	user_sequences: Vec<SequenceInfo>,
+	/// Other accessible databases in the same namespace and their tables.
+	other_databases: Vec<(String, Vec<TableSchema>)>,
+	/// Stored SQL view definitions keyed by engine table name.
+	sql_views: HashMap<String, SqlViewInfo>,
+	/// Identity or generated-expression metadata by `(table, column)`.
+	generated_columns: HashMap<(String, String), GeneratedColumn>,
+	/// Declared SQL collation names by `(table, column)`.
+	column_collations: HashMap<(String, String), String>,
+	/// SQL primary-key column name backed by SurrealDB record `id`, by table.
+	record_id_columns: HashMap<String, String>,
+	/// Per-database catalogs for foreign databases referenced in a cross-database MySQL statement,
+	/// keyed by lowercased database name.
+	foreign_catalogs: HashMap<String, MemoryCatalog>,
+	/// Internal parameter names (`__xdb_N`) holding pre-read rows for `(db_lower, table)` in a
+	/// cross-database MySQL statement.
+	foreign_rows: HashMap<(String, String), String>,
+	/// Connection's active database when a cross-database write executes inside another database.
+	connection_db: Option<String>,
+	/// Per-session backing table prefix (`__sql_tmp_<session>_`) permitted by this catalog.
+	temp_table_prefix: Option<String>,
+	/// Effective SQL principal for ACL / privilege checks.
+	principal: Option<SqlPrincipal>,
+	/// Per-table SQL ACL and RLS metadata keyed by table name.
+	table_security: HashMap<String, TableSecurityInfo>,
 }
 
 impl MemoryCatalog {
+	/// Analyse a statement whose parameters the client declared with `oids`, in order: an OID of
+	/// zero leaves the type to the server, and a parameter past the end is left to it too.
+	pub fn set_parameter_types(&mut self, oids: &[i32]) {
+		self.parameters = Some(oids.iter().copied().map(ParameterType::from_declared).collect());
+	}
+
+	/// Record the effective PostgreSQL OIDs used to decode bound parameter values on the wire.
+	pub fn set_bound_parameter_types(&mut self, oids: &[i32]) {
+		self.bound_parameters = Some(oids.to_vec());
+	}
+
+	/// Run a statement whose parameters the client bound to `values`, in order; see
+	/// [`BinderCatalog::parameter_value`].
+	pub fn set_parameter_values(&mut self, values: &[Option<ParameterValue>]) {
+		self.parameter_values = Some(values.to_vec());
+	}
+
+	/// Declare that table `table` has the `FULLTEXT` index `index`; see
+	/// [`BinderCatalog::fulltext_indexes`].
+	pub fn add_fulltext_index(&mut self, table: &str, index: FulltextIndexInfo) -> &mut Self {
+		self.fulltext.entry(table.to_owned()).or_default().push(index);
+		self
+	}
+
+	/// The catalog of a statement whose parameters the client declared with `oids`; see
+	/// [`Self::set_parameter_types`].
+	pub fn with_parameter_types(mut self, oids: &[i32]) -> Self {
+		self.set_parameter_types(oids);
+		self
+	}
+
+	/// Clear any declared parameter OIDs so [`BinderCatalog::parameter_type`] returns `None`.
+	pub fn without_parameter_types(mut self) -> Self {
+		self.parameters = None;
+		self
+	}
+
+	/// Declare identity or generated-expression metadata for `(table, column)`.
+	pub fn add_generated_column(
+		&mut self,
+		table: &str,
+		column: &str,
+		generated: GeneratedColumn,
+	) -> &mut Self {
+		self.generated_columns.insert((table.to_owned(), column.to_owned()), generated);
+		self
+	}
+
+	/// Declare a SQL collation name for `(table, column)`.
+	pub fn add_column_collation(
+		&mut self,
+		table: &str,
+		column: &str,
+		collation: impl Into<String>,
+	) -> &mut Self {
+		self.column_collations.insert((table.to_owned(), column.to_owned()), collation.into());
+		self
+	}
+
+	/// This catalog with `(table, column)` carrying SQL collation `collation`.
+	pub fn with_column_collation(
+		mut self,
+		table: &str,
+		column: &str,
+		collation: impl Into<String>,
+	) -> Self {
+		self.add_column_collation(table, column, collation);
+		self
+	}
+
+	/// Declare that `column` of `table` is stored directly in SurrealDB's record `id`.
+	pub fn add_record_id_column(&mut self, table: &str, column: &str) -> &mut Self {
+		self.record_id_columns.insert(table.to_owned(), column.to_owned());
+		self
+	}
+
 	/// Declare that column `column` of table `table` holds the labels of an enum; see
 	/// [`BinderCatalog::column_enum`].
 	pub fn with_enum_column(mut self, table: &str, column: &str, held: EnumColumn) -> Self {
 		self.enum_columns.insert((table.to_owned(), column.to_owned()), held);
+		self
+	}
+
+	/// This catalog as one that holds no schema and defers every refusal that rests on one
+	/// ([`BinderCatalog::defers_schema_checks`]): a statement is bound against it to check what
+	/// does not depend on the schema.
+	pub fn deferring_schema_checks(mut self) -> Self {
+		self.defers_schema_checks = true;
 		self
 	}
 
@@ -1149,26 +2371,130 @@ impl MemoryCatalog {
 		self
 	}
 
+	/// This catalog with the user-defined PostgreSQL schema names `schemas`.
+	pub fn with_schemas(mut self, mut schemas: Vec<String>) -> Self {
+		schemas.sort();
+		schemas.dedup();
+		self.schemas = schemas;
+		self
+	}
+
+	/// Register user-defined PostgreSQL roles exposed in `pg_roles`.
+	pub fn with_roles(mut self, mut roles: Vec<RoleInfo>) -> Self {
+		roles.sort_by(|a, b| a.name.cmp(&b.name));
+		self.roles = roles;
+		self
+	}
+
+	/// Register standalone user-defined PostgreSQL sequences exposed in `pg_sequences`.
+	pub fn with_user_sequences(mut self, mut sequences: Vec<SequenceInfo>) -> Self {
+		sequences.sort_by(|a, b| a.name.cmp(&b.name));
+		self.user_sequences = sequences;
+		self
+	}
+
+	/// Attach a stored SQL view definition for `table`.
+	pub fn add_sql_view(&mut self, table: &str, view: SqlViewInfo) -> &mut Self {
+		self.sql_views.insert(table.to_owned(), view);
+		self
+	}
+
 	pub fn new() -> Self {
 		Self {
+			foreign_key_checks_off: false,
+			defers_schema_checks: false,
+			lists_every_table: false,
+			metadata_table: None,
+			parameters: None,
+			bound_parameters: None,
 			tables: HashMap::new(),
 			listed: Vec::new(),
 			links: HashMap::new(),
 			current_db: None,
+			requires_database_qualifier: false,
 			column_types: HashMap::new(),
 			shapes: HashMap::new(),
 			nullable_links: std::collections::HashSet::new(),
 			null_columns: HashMap::new(),
+			generated_keys: std::collections::HashSet::new(),
+			positional: HashMap::new(),
 			default_columns: HashMap::new(),
 			vectors: HashMap::new(),
 			write_types: HashMap::new(),
 			hnsw: HashMap::new(),
+			fulltext: HashMap::new(),
+			parameter_values: None,
 			enums: Vec::new(),
 			enum_columns: HashMap::new(),
 			domains: Vec::new(),
 			composites: Vec::new(),
 			sql_types: HashMap::new(),
+			schemas: Vec::new(),
+			roles: Vec::new(),
+			user_sequences: Vec::new(),
+			other_databases: Vec::new(),
+			sql_views: HashMap::new(),
+			generated_columns: HashMap::new(),
+			column_collations: HashMap::new(),
+			record_id_columns: HashMap::new(),
+			foreign_catalogs: HashMap::new(),
+			foreign_rows: HashMap::new(),
+			connection_db: None,
+			temp_table_prefix: None,
+			principal: None,
+			table_security: HashMap::new(),
 		}
+	}
+
+	/// Attach the schema catalog of a foreign database referenced by a cross-database MySQL
+	/// statement.
+	pub fn add_foreign_database(&mut self, db: &str, catalog: MemoryCatalog) -> &mut Self {
+		self.foreign_catalogs.insert(db.to_ascii_lowercase(), catalog);
+		self
+	}
+
+	/// Bind `(db, table)` to an internal query parameter holding its pre-read rows.
+	pub fn add_foreign_rows_param(
+		&mut self,
+		db: &str,
+		table: &str,
+		param: impl Into<String>,
+	) -> &mut Self {
+		self.foreign_rows.insert((db.to_ascii_lowercase(), table.to_owned()), param.into());
+		self
+	}
+
+	/// Record the connection's active database when a cross-database write executes in another
+	/// database.
+	pub fn set_connection_database(&mut self, db: Option<String>) {
+		self.connection_db = db;
+	}
+
+	/// Permit internal temporary backing tables with `prefix` (`__sql_tmp_<session>_`) belonging
+	/// to the current session.
+	pub fn set_temp_table_prefix(&mut self, prefix: Option<String>) {
+		self.temp_table_prefix = prefix;
+	}
+
+	/// Builder variant of [`Self::set_temp_table_prefix`].
+	pub fn with_temp_table_prefix(mut self, prefix: Option<String>) -> Self {
+		self.temp_table_prefix = prefix;
+		self
+	}
+
+	/// Record the effective SQL principal for ACL checks and `has_*_privilege`.
+	pub fn set_principal(&mut self, principal: Option<SqlPrincipal>) {
+		self.principal = principal;
+	}
+
+	/// Record SQL ACL / RLS metadata for `table`.
+	pub fn set_table_security(&mut self, table: impl Into<String>, security: TableSecurityInfo) {
+		self.table_security.insert(table.into(), security);
+	}
+
+	fn foreign_catalog(&self, schema: Option<&str>) -> Option<&MemoryCatalog> {
+		let db = schema?;
+		self.foreign_catalogs.get(&db.to_ascii_lowercase())
 	}
 
 	/// Declare that column `column` of table `table` is declared with the SQL type `declared`; see
@@ -1219,6 +2545,34 @@ impl MemoryCatalog {
 		self
 	}
 
+	/// Declare that table `table` defines no `id` field; see [`BinderCatalog::generates_key`].
+	pub fn add_generated_key(&mut self, table: &str) -> &mut Self {
+		self.generated_keys.insert(table.to_owned());
+		self
+	}
+
+	/// Declare that a table defines no `id` field, as [`Self::add_generated_key`] does.
+	pub fn with_generated_key(mut self, table: &str) -> Self {
+		self.add_generated_key(table);
+		self
+	}
+
+	/// Declare the columns of table `table` in the order it declares them in; see
+	/// [`BinderCatalog::positional_columns`].
+	pub fn add_positional_columns(&mut self, table: &str, columns: Vec<String>) -> &mut Self {
+		self.positional.insert(table.to_owned(), columns);
+		self
+	}
+
+	/// Declare the positional columns of a table, as [`Self::add_positional_columns`] does.
+	pub fn with_positional_columns(mut self, table: &str, columns: &[&str]) -> Self {
+		self.add_positional_columns(
+			table,
+			columns.iter().map(|column| (*column).to_owned()).collect(),
+		);
+		self
+	}
+
 	/// Declare the NULL-holding columns of a table, as [`Self::add_null_columns`] does.
 	pub fn with_null_columns(mut self, table: &str, columns: &[&str]) -> Self {
 		self.add_null_columns(table, columns.iter().map(|column| (*column).to_owned()).collect());
@@ -1247,7 +2601,20 @@ impl MemoryCatalog {
 	/// Declare how column `column` of table `table` is declared; see
 	/// [`BinderCatalog::column_shape`].
 	pub fn with_column_shape(mut self, table: &str, column: &str, shape: ColumnShape) -> Self {
+		self.add_column_shape(table, column, shape);
+		self
+	}
+
+	/// Declare a column's shape, as [`Self::with_column_shape`] does.
+	pub fn add_column_shape(&mut self, table: &str, column: &str, shape: ColumnShape) -> &mut Self {
 		self.shapes.insert((table.to_owned(), column.to_owned()), shape);
+		self
+	}
+
+	/// Attach accessible sibling databases in the same namespace and their tables, for
+	/// `pg_database` (PostgreSQL) and `information_schema.*` (MySQL).
+	pub fn with_other_databases(mut self, other: Vec<(String, Vec<TableSchema>)>) -> Self {
+		self.other_databases = other;
 		self
 	}
 
@@ -1294,9 +2661,24 @@ impl MemoryCatalog {
 
 	/// List `tables` in the system views (`information_schema.tables`, `pg_class`, ...) without
 	/// describing them to the binder: a table named in a statement stays as described, or
-	/// undescribed, as it was.
+	/// undescribed, as it was. `tables` are every table of the database, so the catalog proves a
+	/// table it does not list is not there (see [`BinderCatalog::lists_every_table`]).
 	pub fn with_listed_tables(mut self, tables: Vec<TableSchema>) -> Self {
 		self.listed = tables;
+		self.lists_every_table = true;
+		self
+	}
+
+	/// This catalog, which knows whether the table of the metadata rows is there; see
+	/// [`BinderCatalog::metadata_table`].
+	pub fn with_metadata_table(mut self, present: bool) -> Self {
+		self.metadata_table = Some(present);
+		self
+	}
+
+	/// A catalog whose session does not enforce foreign keys (MySQL's `foreign_key_checks = 0`).
+	pub fn without_foreign_key_checks(mut self) -> Self {
+		self.foreign_key_checks_off = true;
 		self
 	}
 
@@ -1309,6 +2691,13 @@ impl MemoryCatalog {
 	/// Set the active database name mutably.
 	pub fn set_database(&mut self, db: Option<String>) {
 		self.current_db = db;
+	}
+
+	/// Require every table to be named with its database; see
+	/// [`BinderCatalog::requires_database_qualifier`].
+	pub fn requiring_database_qualifier(mut self) -> Self {
+		self.requires_database_qualifier = true;
+		self
 	}
 
 	/// Register a table schema.
@@ -1359,8 +2748,74 @@ impl MemoryCatalog {
 }
 
 impl BinderCatalog for MemoryCatalog {
+	fn foreign_key_checks(&self) -> bool {
+		!self.foreign_key_checks_off
+	}
+
+	fn lists_every_table(&self) -> bool {
+		self.lists_every_table
+	}
+
+	fn metadata_table(&self) -> Option<bool> {
+		self.metadata_table
+	}
+
+	fn defers_schema_checks(&self) -> bool {
+		self.defers_schema_checks
+	}
+
+	fn parameter_type(&self, number: usize) -> Option<ParameterType> {
+		self.parameters.as_deref().map(|declared| ParameterType::declared_at(declared, number))
+	}
+
+	fn bound_parameter_type(&self, number: usize) -> Option<i32> {
+		let idx = number.checked_sub(1)?;
+		self.bound_parameters.as_deref()?.get(idx).copied().filter(|&oid| oid != 0)
+	}
+
 	fn current_database(&self) -> Option<&str> {
 		self.current_db.as_deref()
+	}
+
+	fn requires_database_qualifier(&self) -> bool {
+		self.requires_database_qualifier
+	}
+
+	fn allows_foreign_database(&self, db: &str) -> bool {
+		self.foreign_catalogs.contains_key(&db.to_ascii_lowercase())
+	}
+
+	fn foreign_rows_param(&self, db: &str, table: &str) -> Option<String> {
+		self.foreign_rows.get(&(db.to_ascii_lowercase(), table.to_owned())).cloned()
+	}
+
+	fn has_foreign_rows(&self) -> bool {
+		!self.foreign_rows.is_empty()
+	}
+
+	fn connection_database(&self) -> Option<&str> {
+		self.connection_db.as_deref()
+	}
+
+	fn allows_temp_table(&self, name: &str) -> bool {
+		self.temp_table_prefix.as_deref().is_some_and(|prefix| name.starts_with(prefix))
+	}
+
+	fn current_principal(&self) -> Option<SqlPrincipal> {
+		self.principal.clone()
+	}
+
+	fn table_security(&self, schema: Option<&str>, table: &str) -> Option<TableSecurityInfo> {
+		if let Some(sec) = self.table_security.get(table) {
+			return Some(sec.clone());
+		}
+		if let Some(listed) = self.listed.iter().find(|t| t.name == table) {
+			return Some(listed.security.clone());
+		}
+		self.tables
+			.get(&(schema.map(str::to_owned), table.to_owned()))
+			.or_else(|| self.tables.get(&(None, table.to_owned())))
+			.map(|t| t.security.clone())
 	}
 
 	fn enum_type(&self, name: &str) -> Option<EnumType> {
@@ -1387,20 +2842,136 @@ impl BinderCatalog for MemoryCatalog {
 		self.composites.clone()
 	}
 
+	fn schemas(&self) -> Vec<String> {
+		self.schemas.clone()
+	}
+
+	fn roles(&self) -> Vec<RoleInfo> {
+		self.roles.clone()
+	}
+
+	fn user_sequences(&self) -> Vec<SequenceInfo> {
+		self.user_sequences.clone()
+	}
+
+	fn other_databases(&self) -> Vec<(String, Vec<TableSchema>)> {
+		self.other_databases.clone()
+	}
+
+	fn sql_view(&self, schema: Option<&str>, table: &str) -> Option<SqlViewInfo> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.sql_view(None, table);
+		}
+		if let Some(v) = self.sql_views.get(table) {
+			return Some(v.clone());
+		}
+		if let Some(v) = self.get_table(schema, table).and_then(|t| t.sql_view) {
+			return Some(v);
+		}
+		self.listed.iter().find(|t| t.name == table).and_then(|t| t.sql_view.clone())
+	}
+
+	fn column_generated(
+		&self,
+		schema: Option<&str>,
+		table: &str,
+		column: &str,
+	) -> Option<GeneratedColumn> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.column_generated(None, table, column);
+		}
+		if let Some(found) = self.generated_columns.get(&(table.to_owned(), column.to_owned())) {
+			return Some(found.clone());
+		}
+		if let Some(found) = self
+			.get_table(schema, table)
+			.and_then(|t| t.find_column(column, false).and_then(|c| c.generated.clone()))
+		{
+			return Some(found);
+		}
+		self.listed
+			.iter()
+			.find(|t| t.name == table)
+			.and_then(|t| t.find_column(column, false).and_then(|c| c.generated.clone()))
+	}
+
+	fn column_collation(&self, schema: Option<&str>, table: &str, column: &str) -> Option<String> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.column_collation(None, table, column);
+		}
+		if let Some(found) = self.column_collations.get(&(table.to_owned(), column.to_owned())) {
+			return Some(found.clone());
+		}
+		if let Some((_, found)) = self
+			.column_collations
+			.iter()
+			.find(|((t, c), _)| t == table && c.eq_ignore_ascii_case(column))
+		{
+			return Some(found.clone());
+		}
+		if let Some(found) = self.get_table(schema, table).and_then(|t| {
+			t.find_column(column, false)
+				.or_else(|| t.find_column(column, true))
+				.and_then(|c| c.collation.clone())
+		}) {
+			return Some(found);
+		}
+		self.listed.iter().find(|t| t.name == table).and_then(|t| {
+			t.find_column(column, false)
+				.or_else(|| t.find_column(column, true))
+				.and_then(|c| c.collation.clone())
+		})
+	}
+
+	fn record_id_column(&self, schema: Option<&str>, table: &str) -> Option<String> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.record_id_column(None, table);
+		}
+		if let Some(col) = self.record_id_columns.get(table) {
+			return Some(col.clone());
+		}
+		if let Some(col) = self.get_table(schema, table).and_then(|t| t.record_id_column) {
+			return Some(col);
+		}
+		self.listed.iter().find(|t| t.name == table).and_then(|t| t.record_id_column.clone())
+	}
+
 	fn all_tables(&self) -> Vec<TableSchema> {
 		let mut seen =
 			std::collections::HashSet::with_capacity(self.tables.len() + self.listed.len());
-		self.tables
-			.values()
-			.chain(&self.listed)
+		// `self.listed` carries full schema metadata (column types, defaults, indexes,
+		// foreign keys, checks), whereas `self.tables` may hold stripped `declared_columns`
+		// stubs added for regular-query binding; prefer the full listing when both hold a table,
+		// preserving `closed` when the declared-columns lookup marked the table closed.
+		self.listed
+			.iter()
+			.chain(self.tables.values())
 			.filter(|t| seen.insert((t.schema.as_deref().unwrap_or("public"), t.name.as_str())))
-			.cloned()
+			.map(|t| {
+				let mut out = t.clone();
+				if !out.closed
+					&& (self
+						.tables
+						.get(&(t.schema.clone(), t.name.clone()))
+						.is_some_and(|declared| declared.closed)
+						|| self
+							.tables
+							.get(&(None, t.name.clone()))
+							.is_some_and(|declared| declared.closed))
+				{
+					out.closed = true;
+				}
+				out
+			})
 			.collect()
 	}
 
 	fn get_table(&self, schema: Option<&str>, name: &str) -> Option<TableSchema> {
 		if let Some(sys_tbl) = system::get_system_table_schema(schema, name) {
 			return Some(sys_tbl);
+		}
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.get_table(None, name);
 		}
 		let key = (schema.map(|s| s.to_string()), name.to_string());
 		if let Some(tbl) = self.tables.get(&key) {
@@ -1430,6 +3001,9 @@ impl BinderCatalog for MemoryCatalog {
 	}
 
 	fn column_type(&self, schema: Option<&str>, table: &str, column: &str) -> crate::SqlType {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.column_type(None, table, column);
+		}
 		if let Some(ty) = self.column_types.get(&(table.to_owned(), column.to_owned())) {
 			return *ty;
 		}
@@ -1446,26 +3020,58 @@ impl BinderCatalog for MemoryCatalog {
 			.unwrap_or(crate::SqlType::Unknown)
 	}
 
-	fn link_admits_none(&self, _schema: Option<&str>, table: &str, column: &str) -> bool {
+	fn link_admits_none(&self, schema: Option<&str>, table: &str, column: &str) -> bool {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.link_admits_none(None, table, column);
+		}
 		self.nullable_links.contains(&(table.to_owned(), column.to_owned()))
 	}
 
 	fn column_enum(&self, schema: Option<&str>, table: &str, column: &str) -> Option<EnumColumn> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.column_enum(None, table, column);
+		}
 		if schema.is_some_and(|schema| schema != "public") {
 			return None;
 		}
 		self.enum_columns.get(&(table.to_owned(), column.to_owned())).cloned()
 	}
 
-	fn null_columns(&self, _schema: Option<&str>, table: &str) -> Vec<String> {
+	fn null_columns(&self, schema: Option<&str>, table: &str) -> Vec<String> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.null_columns(None, table);
+		}
 		self.null_columns.get(table).cloned().unwrap_or_default()
 	}
 
-	fn default_columns(&self, _schema: Option<&str>, table: &str) -> Vec<(String, Expr)> {
+	fn generates_key(&self, schema: Option<&str>, table: &str) -> bool {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.generates_key(None, table);
+		}
+		schema.is_none_or(|schema| schema == "public") && self.generated_keys.contains(table)
+	}
+
+	fn positional_columns(&self, schema: Option<&str>, table: &str) -> Option<Vec<String>> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.positional_columns(None, table);
+		}
+		if schema.is_some_and(|schema| schema != "public") {
+			return None;
+		}
+		self.positional.get(table).cloned()
+	}
+
+	fn default_columns(&self, schema: Option<&str>, table: &str) -> Vec<(String, Expr)> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.default_columns(None, table);
+		}
 		self.default_columns.get(table).cloned().unwrap_or_default()
 	}
 
 	fn column_shape(&self, schema: Option<&str>, table: &str, column: &str) -> Option<ColumnShape> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.column_shape(None, table, column);
+		}
 		if schema.is_some_and(|schema| schema != "public") {
 			return None;
 		}
@@ -1474,9 +3080,12 @@ impl BinderCatalog for MemoryCatalog {
 
 	fn declared_column_types(
 		&self,
-		_schema: Option<&str>,
+		schema: Option<&str>,
 		table: &str,
 	) -> Vec<(String, crate::SqlType)> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.declared_column_types(None, table);
+		}
 		self.column_types
 			.iter()
 			.filter(|((name, _), _)| name == table)
@@ -1490,6 +3099,9 @@ impl BinderCatalog for MemoryCatalog {
 		table: &str,
 		column: &str,
 	) -> Option<DeclaredSqlType> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.column_sql_type(None, table, column);
+		}
 		if let Some(declared) = self.sql_types.get(&(table.to_owned(), column.to_owned())) {
 			return Some(declared.clone());
 		}
@@ -1502,6 +3114,9 @@ impl BinderCatalog for MemoryCatalog {
 		schema: Option<&str>,
 		table: &str,
 	) -> Vec<(String, DeclaredSqlType)> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.declared_sql_types(None, table);
+		}
 		let mut declared: Vec<(String, DeclaredSqlType)> = self
 			.sql_types
 			.iter()
@@ -1520,11 +3135,17 @@ impl BinderCatalog for MemoryCatalog {
 		declared
 	}
 
-	fn vector_dimension(&self, _schema: Option<&str>, table: &str, column: &str) -> Option<usize> {
+	fn vector_dimension(&self, schema: Option<&str>, table: &str, column: &str) -> Option<usize> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.vector_dimension(None, table, column);
+		}
 		self.vectors.get(&(table.to_owned(), column.to_owned())).copied()
 	}
 
-	fn write_type(&self, _schema: Option<&str>, table: &str, column: &str) -> crate::SqlType {
+	fn write_type(&self, schema: Option<&str>, table: &str, column: &str) -> crate::SqlType {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.write_type(None, table, column);
+		}
 		self.write_types
 			.get(&(table.to_owned(), column.to_owned()))
 			.copied()
@@ -1533,13 +3154,30 @@ impl BinderCatalog for MemoryCatalog {
 
 	fn hnsw_indexes(
 		&self,
-		_schema: Option<&str>,
+		schema: Option<&str>,
 		table: &str,
 	) -> Vec<(String, crate::vector::VectorMetric)> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.hnsw_indexes(None, table);
+		}
 		self.hnsw.get(table).cloned().unwrap_or_default()
 	}
 
+	fn fulltext_indexes(&self, schema: Option<&str>, table: &str) -> Vec<FulltextIndexInfo> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.fulltext_indexes(None, table);
+		}
+		self.fulltext.get(table).cloned().unwrap_or_default()
+	}
+
+	fn parameter_value(&self, number: usize) -> Option<ParameterValue> {
+		self.parameter_values.as_ref()?.get(number.checked_sub(1)?)?.clone()
+	}
+
 	fn link_table(&self, schema: Option<&str>, table: &str, column: &str) -> Option<String> {
+		if let Some(sub) = self.foreign_catalog(schema) {
+			return sub.link_table(None, table, column);
+		}
 		let key = (schema.map(str::to_string), table.to_string(), column.to_string());
 		if let Some(target) = self.links.get(&key) {
 			return Some(target.clone());
@@ -1561,3 +3199,5 @@ impl BinderCatalog for MemoryCatalog {
 		None
 	}
 }
+
+pub mod exclusions;

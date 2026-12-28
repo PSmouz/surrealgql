@@ -19,12 +19,28 @@
 //! The answer is an execution-planning input only. Whether a schema clause may
 //! hold what it reaches is decided by [`crate::exec::clause_effects`].
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::catalog::providers::DatabaseProvider;
-use crate::catalog::{DatabaseId, Error as CatalogError, NamespaceId};
+use crate::catalog::{DatabaseId, Error as CatalogError, FunctionDefinition, NamespaceId};
 use crate::expr::function_facts::{ClosurePositions, FunctionFacts};
 use crate::kvs::Transaction;
+
+/// The most callees a memoized [`CalleeSubgraph`] holds; a call graph reaching
+/// more is resolved each time, so an epoch cache entry stays small.
+const MAX_MEMOIZED_CALLEES: usize = 64;
+
+/// What walking the call graph reached from one called function found, kept
+/// for the catalog epoch it was read under.
+struct CalleeSubgraph {
+	write: Option<String>,
+	opaque_effects: bool,
+	undefined_callee: bool,
+	reached: Vec<Arc<FunctionDefinition>>,
+	read_functions: Vec<String>,
+}
 
 /// Where a provable write was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +108,133 @@ pub(crate) async fn resolve_mutability(
 		keeps_row_order: keeps_row_order(root),
 	};
 
+	if resolved.write.is_some() || root.calls.is_empty() {
+		return Ok(resolved);
+	}
+
+	// The reached bodies are scanned for the closure positions `closures`
+	// declares, so a memo is only shared by calls scanning with the same ones.
+	let memo_tag = closures.map_or(0, |closures| (closures.id() << 2) | 0b01);
+
+	if version.is_none()
+		&& root.calls.len() == 1
+		&& let Some(entry) = root.calls.iter().next()
+		&& let Some(cached) = txn.epoch_function_memo::<CalleeSubgraph>(ns, db, memo_tag, entry)
+	{
+		for fn_name in &cached.read_functions {
+			txn.record_function_read(ns, db, fn_name);
+		}
+		if let Some(writer) = &cached.write {
+			resolved.write = Some(WriteSource::Function(writer.clone()));
+			return Ok(resolved);
+		}
+		resolved.opaque_effects |= cached.opaque_effects;
+		resolved.undefined_callee |= cached.undefined_callee;
+		if !resolved.keeps_row_order {
+			resolved.keeps_row_order = cached.reached.iter().any(|def| {
+				keeps_row_order(
+					&def.function_facts_with(closures.map(|c| c as &dyn ClosurePositions)),
+				)
+			});
+		}
+		return Ok(resolved);
+	}
+
+	crate::exec::vm::out_of_line(|| {
+		resolve_mutability_uncached(
+			txn,
+			ns,
+			db,
+			version,
+			root,
+			keeps_row_order,
+			closures,
+			memo_tag,
+			resolved,
+		)
+	})
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_mutability_uncached(
+	txn: &Transaction,
+	ns: NamespaceId,
+	db: DatabaseId,
+	version: Option<u64>,
+	root: &FunctionFacts,
+	keeps_row_order: &(dyn Fn(&FunctionFacts) -> bool + Sync),
+	closures: Option<&(dyn ClosurePositions + Sync)>,
+	memo_tag: u64,
+	mut resolved: ResolvedMutability,
+) -> anyhow::Result<ResolvedMutability> {
+	if version.is_none()
+		&& resolved.write.is_none()
+		&& root.calls.len() == 1
+		&& let Some(entry) = root.calls.iter().next()
+	{
+		let mut visited: HashSet<String> = HashSet::from([entry.clone()]);
+		let mut pending: Vec<String> = vec![entry.clone()];
+		let mut write: Option<String> = None;
+		let mut subgraph_opaque = false;
+		let mut subgraph_undefined = false;
+		let mut reached: Vec<Arc<FunctionDefinition>> = Vec::new();
+		let mut read_functions: Vec<String> = Vec::new();
+
+		while write.is_none() {
+			let Some(name) = pending.pop() else {
+				break;
+			};
+			read_functions.push(name.clone());
+			let def = match txn.get_db_function(ns, db, &name, None).await {
+				Ok(def) => def,
+				Err(e) => {
+					if matches!(
+						e.downcast_ref::<CatalogError>(),
+						Some(CatalogError::FcNotFound { .. })
+					) {
+						subgraph_undefined = true;
+						continue;
+					}
+					return Err(e);
+				}
+			};
+			let facts = def.function_facts_with(closures.map(|c| c as &dyn ClosurePositions));
+			if facts.direct_writes {
+				write = Some(name);
+				break;
+			}
+			subgraph_opaque |= facts.opaque_effects;
+			resolved.keeps_row_order |= keeps_row_order(&facts);
+			for call in &facts.calls {
+				if visited.insert(call.clone()) {
+					pending.push(call.clone());
+				}
+			}
+			drop(facts);
+			reached.push(def);
+		}
+
+		let memo = Arc::new(CalleeSubgraph {
+			write: write.clone(),
+			opaque_effects: subgraph_opaque,
+			undefined_callee: subgraph_undefined,
+			reached,
+			read_functions,
+		});
+		if memo.read_functions.len() <= MAX_MEMOIZED_CALLEES {
+			txn.keep_epoch_function_memo(ns, db, memo_tag, entry, &memo);
+		}
+
+		if let Some(writer) = write {
+			resolved.write = Some(WriteSource::Function(writer));
+		} else {
+			resolved.opaque_effects |= subgraph_opaque;
+			resolved.undefined_callee |= subgraph_undefined;
+		}
+		return Ok(resolved);
+	}
+
 	let mut visited: HashSet<String> = root.calls.iter().cloned().collect();
 	// Seed from the ordered `calls` set, not from `visited`, so the writer
 	// reported when several are reachable does not depend on HashSet
@@ -102,11 +245,8 @@ pub(crate) async fn resolve_mutability(
 		let Some(name) = pending.pop() else {
 			break;
 		};
-		let facts = match txn.get_db_function(ns, db, &name, version).await {
-			Ok(def) => match closures {
-				Some(closures) => def.block.function_facts_with(Some(closures)),
-				None => def.block.function_facts(),
-			},
+		let def = match txn.get_db_function(ns, db, &name, version).await {
+			Ok(def) => def,
 			Err(e) => {
 				if matches!(e.downcast_ref::<CatalogError>(), Some(CatalogError::FcNotFound { .. }))
 				{
@@ -118,15 +258,17 @@ pub(crate) async fn resolve_mutability(
 				return Err(e);
 			}
 		};
+		let facts: Cow<'_, FunctionFacts> =
+			def.function_facts_with(closures.map(|c| c as &dyn ClosurePositions));
 		if facts.direct_writes {
 			resolved.write = Some(WriteSource::Function(name));
 			break;
 		}
 		resolved.opaque_effects |= facts.opaque_effects;
 		resolved.keeps_row_order |= keeps_row_order(&facts);
-		for call in facts.calls {
+		for call in &facts.calls {
 			if visited.insert(call.clone()) {
-				pending.push(call);
+				pending.push(call.clone());
 			}
 		}
 	}

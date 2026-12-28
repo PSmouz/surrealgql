@@ -1920,6 +1920,13 @@ impl<'a> Lowerer<'a> {
 				match (attrs.mode, attrs.on_fail) {
 					(ConvertMode::Cast, OnFail::Error) => {
 						let src = self.value(subject)?;
+						if matches!(attrs.kind, crate::expr::Kind::Regex)
+							&& let Operand::Const(index) = src
+							&& let Some(value) = self.em.constants().get(index as usize).cloned()
+							&& let Ok(casted) = value.cast_to_kind(&attrs.kind)
+						{
+							return Ok(Operand::Const(self.em.constant(casted)?));
+						}
 						let kind = self.em.kind(attrs.kind.clone())?;
 						let dst = self.em.reg()?;
 						self.emit(Instr::Unary {
@@ -2374,6 +2381,27 @@ impl<'a> Lowerer<'a> {
 		self.em.host_code(built?)
 	}
 
+	/// The host pipeline, of the program's host pipelines, that emits `value` once, over the row
+	/// the host hands it, which each block argument of `rows` names.
+	///
+	/// The pipeline is built beside the one in flight and shares only the program's pools with it.
+	/// The row may be any value: a field of it is read as a field of a value of its own.
+	pub(super) fn host_code_over(
+		&mut self,
+		rows: &[ValueId],
+		value: ValueId,
+	) -> Result<u16, IrError> {
+		let aside = self.em.set_aside();
+		let beside = self.beside();
+		for row in rows {
+			self.bind_row(*row, false);
+		}
+		let built = self.value(value).and_then(|operand| self.emit_value_pipeline(operand));
+		self.rejoin(beside);
+		self.em.restore(aside);
+		self.em.host_code(built?)
+	}
+
 	/// The host pipeline, of the program's host pipelines, that emits the value `region` yields
 	/// once, over the row the host hands it, which the region's one block argument names.
 	///
@@ -2655,17 +2683,32 @@ impl<'a> Lowerer<'a> {
 			self.unread(right, owner)?;
 			return Ok(Operand::Const(self.em.constant(Value::Bool(false))?));
 		};
-		let (registered, executor_tables) = (attr.registered, attr.executor_tables.clone());
+		let (registered, executor_tables, subscriber_table) =
+			(attr.registered, attr.executor_tables.clone(), attr.subscriber_table.clone());
 		let left_expr = path_expr(ir, left);
+		let subscriber_image = if left_expr.is_none() && subscriber_table.is_some() {
+			crate::exec::ir::phys::matches::subscriber_image_path(ir, left)
+		} else {
+			None
+		};
 		// A left operand the container is handed as a value reads the position the decision
 		// resolved. Only a single field: a longer path crosses a record link, which is read off
 		// the row, and the handed value is not the row.
-		let decided = match &left_expr {
-			Some(_) => None,
-			None => attr.field.clone().filter(|path| path.segments().len() == 1),
+		let decided = match (&left_expr, &subscriber_image) {
+			(None, None) => attr.field.clone().filter(|path| path.segments().len() == 1),
+			(Some(_), _) | (_, Some(_)) => None,
 		};
-		let path = left_expr.is_some() || decided.is_some();
-		let field = left_expr.as_ref().and_then(LogicalExpr::field_path).or(decided);
+		let path = left_expr.is_some() || subscriber_image.is_some() || decided.is_some();
+		let field = left_expr
+			.as_ref()
+			.and_then(LogicalExpr::field_path)
+			.or_else(|| subscriber_image.as_ref().map(|(_, p)| p.clone()))
+			.or(decided);
+		let reads_checked = self.units.as_deref().is_none_or(|units| units.reads_checked());
+		let right_named = self.named_args.get(&right).cloned();
+		let right_is_doc_param = right_named
+			.as_ref()
+			.is_some_and(|name| matches!(name.as_str(), "before" | "after" | "event" | "value"));
 		let (probe, right_expr, read_query) = match (path, query_operand(ir, right)) {
 			(path, QueryOperand::Literal(value)) => {
 				let query = value.to_raw_string();
@@ -2681,8 +2724,15 @@ impl<'a> Lowerer<'a> {
 				});
 				(probe, shown, false)
 			}
+			(_, QueryOperand::Named(_)) if right_is_doc_param => {
+				let shown =
+					right_named.map(|name| LogicalExpr::Param(crate::expr::Param::from(name)));
+				(None, shown, false)
+			}
 			(path, QueryOperand::Named(name)) => {
-				let shown = name.map(|name| LogicalExpr::Param(crate::expr::Param::from(name)));
+				let shown = name
+					.or(right_named)
+					.map(|name| LogicalExpr::Param(crate::expr::Param::from(name)));
 				let probe = path.then(|| MatchProbe {
 					field: field.clone(),
 					query: None,
@@ -2695,7 +2745,8 @@ impl<'a> Lowerer<'a> {
 						ir,
 						right,
 						path_row(ir, left),
-						self.units.as_deref().is_none_or(|units| units.reads_checked()),
+						&self.named_args,
+						reads_checked,
 					) =>
 			{
 				let probe = MatchProbe {
@@ -2707,7 +2758,13 @@ impl<'a> Lowerer<'a> {
 			(_, QueryOperand::Other) => (None, shown_expr(ir, right), false),
 		};
 		let left_is_path = left_expr.is_some();
-		let left_shown = left_expr.or_else(|| shown_expr(ir, left));
+		let left_shown = left_expr
+			.or_else(|| {
+				subscriber_image
+					.as_ref()
+					.map(|(param, img_path)| subscriber_image_logical_expr(param, img_path))
+			})
+			.or_else(|| shown_expr(ir, left));
 		let sql = match (left_shown, right_expr, subquery_root(self.units.as_deref(), ir, right)) {
 			// A statement operand is named by the operator at the top of the plan `EXPLAIN`
 			// renders for it, as an expression holding the statement shows it.
@@ -2752,6 +2809,7 @@ impl<'a> Lowerer<'a> {
 			probe,
 			registered,
 			executor_tables,
+			subscriber_table,
 			sql,
 			left: left_code,
 		})?;
@@ -2779,10 +2837,16 @@ impl<'a> Lowerer<'a> {
 		use crate::exec::function::IndexContextKind;
 		use crate::exec::ir::phys::matches::ClauseQuery;
 		let ir = self.ir;
+		let owner = self.owner()?;
+		if ir.subscriber_call(owner) {
+			return Err(IrError::Rejected(Box::new(crate::exec::vm::payload::Refusal::Query {
+				message: format!("Index function '{name}' is not supported in a LIVE SELECT query"),
+			})));
+		}
 		let Some(function) = self.registry.get_index_function(name) else {
 			return Err(IrError::Stale("ir_lower::expr: an index function"));
 		};
-		let Some(scope) = ir.index_scope(self.owner()?) else {
+		let Some(scope) = ir.index_scope(owner) else {
 			return Err(self.unbound_index_call(
 				name,
 				args,
@@ -2931,6 +2995,7 @@ impl<'a> Lowerer<'a> {
 			plan_depth: self.depth,
 			index: Some(binding),
 			closure_args: Vec::new(),
+			inline: false,
 		})?;
 		self.emit(Instr::CallAllowed {
 			call,
@@ -3071,6 +3136,11 @@ impl<'a> Lowerer<'a> {
 	/// ([`IndexBinding::KnnHolds`](super::super::program::IndexBinding::KnnHolds)).
 	fn nearest(&mut self, left: ValueId, right: ValueId) -> Result<Operand, IrError> {
 		let owner = self.owner()?;
+		if self.ir.subscriber_knn(owner) {
+			return Err(IrError::Rejected(Box::new(crate::exec::vm::payload::Refusal::Query {
+				message: "A KNN operator is not supported in a LIVE SELECT query".to_owned(),
+			})));
+		}
 		if self.ir.knn_unsearched(owner) {
 			return not_yet("ir_lower::expr: a KNN operator no search answers");
 		}
@@ -3084,6 +3154,7 @@ impl<'a> Lowerer<'a> {
 					slot: self.em.knn_slot(),
 				}),
 				closure_args: Vec::new(),
+				inline: false,
 			})?;
 			self.keeps_row_order = true;
 			let dst = self.em.reg()?;
@@ -3327,11 +3398,19 @@ impl<'a> Lowerer<'a> {
 		let closure_args: Vec<u16> = registry.get(name).map_or_else(Vec::new, |function| {
 			function.closure_args().iter().filter_map(|&at| u16::try_from(at).ok()).collect()
 		});
+		let inline = registry.get_projection(name).is_none()
+			&& registry.get(name).is_some_and(|function| {
+				function.is_pure()
+					&& !function.is_async()
+					&& function.metered().is_none()
+					&& function.closure_args().is_empty()
+			});
 		self.em.call(CallSpec {
 			name: name.to_owned(),
 			plan_depth: self.depth,
 			index: None,
 			closure_args,
+			inline,
 		})
 	}
 
@@ -3749,12 +3828,36 @@ fn subquery_root(units: Option<&dyn UnitSink>, ir: &Ir, value: ValueId) -> Optio
 	units?.region_root_name(ir, *data.regions.first()?)
 }
 
+/// Renders `$before.<path>` or `$after.<path>` as a [`LogicalExpr`] for error formatting.
+fn subscriber_image_logical_expr(
+	param: &'static str,
+	path: &crate::expr::logical::FieldPath,
+) -> LogicalExpr {
+	let mut expr = LogicalExpr::Param(crate::expr::Param::from(Strand::new(param)));
+	for segment in path.segments() {
+		expr = match segment {
+			crate::expr::logical::FieldSegment::Field(name) => LogicalExpr::Access {
+				base: Box::new(expr),
+				field: name.clone(),
+			},
+			crate::expr::logical::FieldSegment::All => LogicalExpr::Each(Box::new(expr)),
+		};
+	}
+	expr
+}
+
 /// Whether the plan resolves `value`, the query of a `MATCHES`: it reads neither `row`, a session
 /// parameter, nor a statement in value position or any other region, and, where the caller's
 /// reads are `checked`, no record. It is then read from literals, names bound around the statement
 /// and, for an unchecked caller, the records it names; a checked caller reads a record under its
 /// table's permissions, which no plan resolves.
-fn resolved_query(ir: &Ir, value: ValueId, row: Option<ValueId>, checked: bool) -> bool {
+fn resolved_query(
+	ir: &Ir,
+	value: ValueId,
+	row: Option<ValueId>,
+	named_args: &FxHashMap<ValueId, Strand>,
+	checked: bool,
+) -> bool {
 	let mut pending = vec![value];
 	let mut budget = 64usize;
 	while let Some(value) = pending.pop() {
@@ -3763,6 +3866,12 @@ fn resolved_query(ir: &Ir, value: ValueId, row: Option<ValueId>, checked: bool) 
 		};
 		budget = budget_left;
 		if Some(value) == row {
+			return false;
+		}
+		if let Some(name) = named_args.get(&value)
+			&& (matches!(name.as_str(), "session" | "before" | "after" | "event" | "value")
+				|| (checked && name.as_str() == "auth"))
+		{
 			return false;
 		}
 		let Some(data) = ir.value(value) else {

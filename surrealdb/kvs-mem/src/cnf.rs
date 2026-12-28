@@ -9,11 +9,14 @@ pub struct MemoryConfig {
 	/// Path for persistence files (from URL path, e.g. `mem:///tmp/data`). If set, enables disk
 	/// persistence.
 	pub persist_path: Option<String>,
-	/// Sync mode. Requires `persist_path`.
+	/// Sync mode. Requires `persist_path`; any mode other than `Never` is refused at startup
+	/// when `persist_path` is unset. See [`crate::Datastore::new`].
 	pub sync_mode: SyncMode,
-	/// AOL (Append-Only Log) mode. Requires `persist_path`.
+	/// AOL (Append-Only Log) mode. Requires `persist_path`; any mode other than `Never` is
+	/// refused at startup when `persist_path` is unset. See [`crate::Datastore::new`].
 	pub aol_mode: AolMode,
-	/// Snapshot interval. Requires `persist_path`.
+	/// Snapshot interval. Requires `persist_path`; any mode other than `Never` is refused at
+	/// startup when `persist_path` is unset. See [`crate::Datastore::new`].
 	pub snapshot_mode: SnapshotMode,
 	/// Whether MVCC versioning was requested.
 	///
@@ -53,10 +56,11 @@ impl Config for MemoryConfig {
 		})
 		.parse_key("datastore_aol", &mut self.aol_mode)
 		.parse_key("datastore_snapshot", &mut self.snapshot_mode)
-		.parse_key("datastore_versioned", &mut self.versioned)
+		.parse_key_bool("datastore_versioned", &mut self.versioned)
 		.parse_key_with("datastore_retention", &mut self.retention, |x| parse_duration(x).ok());
 
 		if map.has_key("datastore_sync") {
+			let _ = map.has_key("datastore_sync_data");
 			map.parse_key("datastore_sync", &mut self.sync_mode);
 		} else {
 			map.parse_key("datastore_sync_data", &mut self.sync_mode);
@@ -92,6 +96,11 @@ mod test {
 		let config = map.load::<MemoryConfig>();
 		assert!(config.versioned);
 		assert_eq!(config.retention, Duration::from_secs(30 * 24 * 60 * 60));
+
+		let upper = ConfigMap::from_config_string("Versioned=TRUE")
+			.map_keys(|x| format!("datastore_{x}"))
+			.load::<MemoryConfig>();
+		assert!(upper.versioned);
 	}
 
 	#[test]

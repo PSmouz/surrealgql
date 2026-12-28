@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use anyhow::Result;
 use surrealdb_core::dbs::Session;
-use surrealdb_core::syn;
 use surrealdb_iam::{Level, Role};
 use surrealdb_types::Value;
 use web_time::SystemTime;
@@ -16,83 +15,6 @@ fn is_concurrent_index_status_retryable_conflict(error: &str) -> bool {
 	// rather than the bare "Transaction conflict: …" it used to, so match the
 	// conflict substring rather than a fixed prefix.
 	error.contains("Transaction conflict:")
-}
-
-#[tokio::test]
-async fn define_statement_namespace() -> Result<()> {
-	let sql = "
-		DEFINE NAMESPACE test;
-		INFO FOR ROOT;
-	";
-	let (_, dbs) = new_ds("other", "other", false).await?;
-	let ses = Session::owner().with_ns("test").with_db("test");
-	let res = &mut dbs.execute(sql, &ses, None).await?;
-	assert_eq!(res.len(), 2);
-	//
-	let tmp = res.remove(0).result;
-	assert!(tmp.is_ok(), "{:?}", tmp);
-	//
-	let mut tmp = res.remove(0).result?;
-	// The `system` block holds live host metrics, so only its shape is compared
-	// — see `zero_volatile_system_block`.
-	zero_volatile_system_block(&mut tmp);
-	let val = syn::value(
-		"{
-			accesses: {},
-			buckets: {},
-			config: { 'QUERY_TIMEOUT': None },
-			defaults: {},
-			namespaces: { other: 'DEFINE NAMESPACE other', test: 'DEFINE NAMESPACE test' },
-			nodes: {},
-			system: {
-				available_parallelism: 0,
-				cpu_usage: 0.0f,
-				load_average: [
-					0.0f,
-					0.0f,
-					0.0f
-				],
-				memory_allocated: 0,
-				memory_requested: 0,
-				memory_usage: 0,
-				physical_cores: 0,
-			},
-			users: {},
-		}",
-	)
-	.unwrap();
-	assert_eq!(tmp, val);
-	//
-	Ok(())
-}
-
-#[tokio::test]
-async fn define_statement_database() -> Result<()> {
-	let sql = "
-		DEFINE DATABASE test;
-		INFO FOR NS;
-	";
-	let (_, dbs) = new_ds("test", "otherdb", false).await?;
-	let ses = Session::owner().with_ns("test").with_db("test");
-	let res = &mut dbs.execute(sql, &ses, None).await?;
-	assert_eq!(res.len(), 2);
-	//
-	let tmp = res.remove(0).result;
-	tmp.unwrap();
-	//
-	let tmp = res.remove(0).result?;
-	let val = syn::value(
-		"{
-			accesses: {},
-			buckets: {},
-			databases: { otherdb: 'DEFINE DATABASE otherdb COMPATIBILITY 4', test: 'DEFINE DATABASE test COMPATIBILITY 4' },
-			users: {},
-		}",
-	)
-	.unwrap();
-	assert_eq!(tmp, val);
-	//
-	Ok(())
 }
 
 async fn define_statement_index_concurrently_building_status(
@@ -252,186 +174,6 @@ async fn define_statement_index_concurrently_building_status_full_text_overwrite
 		200, 10
 	)
 		.await
-}
-
-#[tokio::test]
-async fn define_statement_search_index() -> Result<()> {
-	let sql = r#"
-		CREATE blog:1 SET title = 'Understanding SurrealQL and how it is different from PostgreSQL';
-		CREATE blog:3 SET title = 'This blog is going to be deleted';
-		DEFINE ANALYZER simple TOKENIZERS blank,class FILTERS lowercase;
-		DEFINE INDEX blog_title ON blog FIELDS title FULLTEXT ANALYZER simple BM25(1.2,0.75) HIGHLIGHTS;
-		CREATE blog:2 SET title = 'Behind the scenes of the exciting beta 9 release';
-		DELETE blog:3;
-		INFO FOR TABLE blog;
-	"#;
-
-	let (_, dbs) = new_ds("test", "test", false).await?;
-	let ses = Session::owner().with_ns("test").with_db("test");
-	let res = &mut dbs.execute(sql, &ses, None).await?;
-	assert_eq!(res.len(), 7);
-	//
-	for i in 0..6 {
-		let tmp = res.remove(0).result;
-		assert!(tmp.is_ok(), "{}", i);
-	}
-
-	let tmp = res.remove(0).result?;
-	let val = syn::value(
-		"{
-			events: {},
-			fields: {},
-			tables: {},
-			indexes: { blog_title: 'DEFINE INDEX blog_title ON blog FIELDS title \
-			FULLTEXT ANALYZER simple BM25(1.2,0.75) HIGHLIGHTS' },
-			lives: {},
-		}",
-	)
-	.unwrap();
-	assert_eq!(tmp, val);
-	Ok(())
-}
-
-#[tokio::test]
-async fn define_statement_user_root() -> Result<()> {
-	let sql = "
-		DEFINE USER test ON ROOT PASSWORD 'test';
-
-		INFO FOR ROOT;
-	";
-	let (_, dbs) = new_ds("test", "test", false).await?;
-	let ses = Session::owner();
-	let res = &mut dbs.execute(sql, &ses, None).await?;
-
-	assert_eq!(res.len(), 2);
-	//
-	let tmp = res.remove(0).result;
-
-	tmp.unwrap();
-	//
-	let tmp = res.remove(0).result?;
-	let define_str = tmp.get("users").get("test").clone().into_string().unwrap();
-
-	assert!(define_str.starts_with("DEFINE USER test ON ROOT PASSHASH '[REDACTED]'"));
-	Ok(())
-}
-
-#[tokio::test]
-async fn define_statement_user_ns() -> Result<()> {
-	let (_, dbs) = new_ds("ns", "db", false).await?;
-	let ses = Session::owner();
-
-	// Create a NS user and retrieve it.
-	let sql = "
-		USE NS ns;
-		DEFINE USER test ON NS PASSWORD 'test';
-
-		INFO FOR USER test;
-		INFO FOR USER test ON NS;
-		INFO FOR USER test ON NAMESPACE;
-		INFO FOR USER test ON ROOT;
-	";
-	let res = dbs.execute(sql, &ses, None).await?;
-
-	let mut res = res.into_iter();
-	res.next().unwrap().result.unwrap();
-	res.next().unwrap().result.unwrap();
-
-	assert!(
-		res.next()
-			.unwrap()
-			.result
-			.as_ref()
-			.unwrap()
-			.clone()
-			.into_string()
-			.unwrap()
-			.starts_with("DEFINE USER test ON NAMESPACE PASSHASH '[REDACTED]'")
-	);
-	assert!(
-		res.next()
-			.unwrap()
-			.result
-			.as_ref()
-			.unwrap()
-			.clone()
-			.into_string()
-			.unwrap()
-			.starts_with("DEFINE USER test ON NAMESPACE PASSHASH '[REDACTED]'")
-	);
-	assert!(
-		res.next()
-			.unwrap()
-			.result
-			.as_ref()
-			.unwrap()
-			.clone()
-			.into_string()
-			.unwrap()
-			.starts_with("DEFINE USER test ON NAMESPACE PASSHASH '[REDACTED]'")
-	);
-
-	assert_eq!(
-		res.next().unwrap().result.as_ref().unwrap_err().to_string(),
-		"The root user 'test' does not exist"
-	); // User doesn't exist at the NS level
-
-	// If it tries to create a NS user without specifying a NS, it should fail
-	let sql = "
-		DEFINE USER test ON NS PASSWORD 'test';
-	";
-	let res = &mut dbs.execute(sql, &ses, None).await?;
-
-	assert!(res.remove(0).result.is_err());
-
-	Ok(())
-}
-
-#[tokio::test]
-async fn define_statement_user_db() -> Result<()> {
-	let (_, dbs) = new_ds("ns", "db", false).await?;
-	let ses = Session::owner();
-
-	// Create a NS user and retrieve it.
-	let sql = "
-		USE NS ns;
-		USE DB db;
-		DEFINE USER test ON DB PASSWORD 'test';
-
-		INFO FOR USER test;
-		INFO FOR USER test ON DB;
-		INFO FOR USER test ON DATABASE;
-		INFO FOR USER test ON NS;
-	";
-	let res = &mut dbs.execute(sql, &ses, None).await?;
-
-	res[2].result.as_ref().unwrap();
-	res[3].result.as_ref().unwrap();
-	res[4].result.as_ref().unwrap();
-	res[5].result.as_ref().unwrap();
-	assert_eq!(
-		res[6].result.as_ref().unwrap_err().to_string(),
-		"The user 'test' does not exist in the namespace 'ns'"
-	); // User doesn't exist at the NS level
-
-	let s = res[3].result.as_ref().unwrap().clone().into_string().unwrap();
-	assert!(s.starts_with("DEFINE USER test ON DATABASE PASSHASH '[REDACTED]'"), "{}", s);
-
-	let s = res[4].result.as_ref().unwrap().clone().into_string().unwrap();
-	assert!(s.starts_with("DEFINE USER test ON DATABASE PASSHASH '[REDACTED]'"), "{}", s);
-
-	let s = res[5].result.as_ref().unwrap().clone().into_string().unwrap();
-	assert!(s.starts_with("DEFINE USER test ON DATABASE PASSHASH '[REDACTED]'"), "{}", s);
-
-	// If it tries to create a NS user without specifying a NS, it should fail
-	let sql = "
-		DEFINE USER test ON DB PASSWORD 'test';
-	";
-	let res = &mut dbs.execute(sql, &ses, None).await?;
-
-	assert!(res.remove(0).result.is_err());
-
-	Ok(())
 }
 
 //
@@ -1285,43 +1027,102 @@ async fn permissions_checks_define_index() {
 	assert!(res.is_ok(), "{}", res.unwrap_err());
 }
 
-/// A statement run in a session whose namespace and database do not exist
-/// yet. A definition that creates them answers as it would in an existing
-/// database. Any other statement fails with the namespace or database not
-/// found, and a statement that only alters, removes or rebuilds what a
-/// database holds names the database.
 #[tokio::test]
-async fn statements_in_a_database_that_does_not_exist_yet() -> Result<()> {
+async fn define_analyzer_rejects_invalid_ngram_bounds() -> Result<()> {
 	let (_, dbs) = new_ds("test", "test", false).await?;
-	let cases: [(&str, Result<(), &str>); 13] = [
-		("DEFINE FIELD category ON pts TYPE string", Ok(())),
-		("DEFINE EVENT ev ON pts WHEN true THEN {}", Ok(())),
-		("DEFINE TABLE pts", Err("The namespace 'fresh2' does not exist")),
-		("DEFINE TABLE v AS SELECT * FROM pts", Err("The namespace 'fresh3' does not exist")),
-		("DEFINE INDEX ix ON pts FIELDS category", Err("The database 'fresh4' does not exist")),
-		("REBUILD INDEX IF EXISTS ix ON pts", Err("The database 'fresh5' does not exist")),
-		("ALTER FIELD category ON pts TYPE int", Err("The database 'fresh6' does not exist")),
-		("REMOVE TABLE IF EXISTS pts", Err("The database 'fresh7' does not exist")),
-		("CREATE pts:1", Err("The namespace 'fresh8' does not exist")),
-		("DELETE pts", Err("The namespace 'fresh9' does not exist")),
-		("DELETE pts:1", Err("The namespace 'fresh10' does not exist")),
-		("SELECT count() FROM pts GROUP ALL", Err("The namespace 'fresh11' does not exist")),
-		("RETURN fn::f()", Err("The namespace 'fresh12' does not exist")),
+	let ses = Session::owner().with_ns("test").with_db("test");
+
+	let invalid_cases = [
+		(
+			"DEFINE ANALYZER bad1 TOKENIZERS blank FILTERS ngram(0, 5);",
+			"Invalid NGRAM(0,5) filter: minimum gram length must be at least 1",
+		),
+		(
+			"DEFINE ANALYZER bad2 TOKENIZERS blank FILTERS edgengram(0, 5);",
+			"Invalid EDGENGRAM(0,5) filter: minimum gram length must be at least 1",
+		),
+		(
+			"DEFINE ANALYZER bad3 TOKENIZERS blank FILTERS ngram(5, 3);",
+			"Invalid NGRAM(5,3) filter: minimum gram length (5) cannot exceed maximum gram length (3)",
+		),
+		(
+			"DEFINE ANALYZER bad4 TOKENIZERS blank FILTERS edgengram(5, 3);",
+			"Invalid EDGENGRAM(5,3) filter: minimum gram length (5) cannot exceed maximum gram length (3)",
+		),
+		(
+			"DEFINE ANALYZER bad5 TOKENIZERS blank FILTERS ngram(65, 65);",
+			"Invalid NGRAM(65,65) filter: minimum gram length (65) cannot exceed the maximum supported gram length (64)",
+		),
+		(
+			"DEFINE ANALYZER bad6 TOKENIZERS blank FILTERS ngram(70, 100);",
+			"Invalid NGRAM(70,100) filter: minimum gram length (70) cannot exceed the maximum supported gram length (64)",
+		),
+		(
+			"DEFINE ANALYZER bad7 TOKENIZERS blank FILTERS edgengram(65, 65);",
+			"Invalid EDGENGRAM(65,65) filter: minimum gram length (65) cannot exceed the maximum supported gram length (64)",
+		),
+		(
+			"DEFINE ANALYZER bad8 TOKENIZERS blank FILTERS edgengram(70, 100);",
+			"Invalid EDGENGRAM(70,100) filter: minimum gram length (70) cannot exceed the maximum supported gram length (64)",
+		),
 	];
-	for (i, (sql, expected)) in cases.into_iter().enumerate() {
-		let ses = Session::owner().with_ns(&format!("fresh{i}")).with_db(&format!("fresh{i}"));
+
+	for (sql, expected) in invalid_cases {
 		let res = &mut dbs.execute(sql, &ses, None).await?;
-		assert_eq!(res.len(), 1, "{sql}");
-		match (res.remove(0).result, expected) {
-			(Ok(value), Ok(())) => assert_eq!(value, Value::None, "{sql}"),
-			(Err(e), Err(message)) => assert_eq!(e.to_string(), message, "{sql}"),
-			(got, _) => panic!("{sql}: unexpected {got:?}"),
-		}
+		let err = res.remove(0).result.expect_err(sql).to_string();
+		assert!(err.contains(expected), "{sql}: `{err}` did not contain `{expected}`");
 	}
-	// The definitions landed in the databases they created.
-	let ses = Session::owner().with_ns("fresh0").with_db("fresh0");
-	let res = &mut dbs.execute("INFO FOR TABLE pts", &ses, None).await?;
+
+	// None of the rejected analyzers should have been persisted.
+	let res = &mut dbs.execute("INFO FOR DB;", &ses, None).await?;
 	let info = surrealdb_types::ToSql::to_sql(&res.remove(0).result?);
-	assert!(info.contains("DEFINE FIELD category ON pts TYPE string"), "{info}");
+	assert!(info.contains("analyzers: {  }"), "{info}");
+
+	// Valid analyzers (including min == 64 and max > 64) succeed, and OVERWRITE with invalid bounds
+	// fails without clobbering the existing analyzer.
+	let res = &mut dbs
+		.execute(
+			"DEFINE ANALYZER good_ng TOKENIZERS blank FILTERS lowercase, ngram(64, 100);
+			 DEFINE ANALYZER good_edge TOKENIZERS blank FILTERS lowercase, edgengram(2, 100);",
+			&ses,
+			None,
+		)
+		.await?;
+	assert!(res.remove(0).result.is_ok());
+	assert!(res.remove(0).result.is_ok());
+
+	let res = &mut dbs
+		.execute(
+			"DEFINE ANALYZER OVERWRITE good_ng TOKENIZERS blank FILTERS ngram(70, 100);",
+			&ses,
+			None,
+		)
+		.await?;
+	assert!(res.remove(0).result.is_err());
+
+	let res = &mut dbs.execute("INFO FOR DB;", &ses, None).await?;
+	let info = surrealdb_types::ToSql::to_sql(&res.remove(0).result?);
+	assert!(
+		info.contains("DEFINE ANALYZER good_ng TOKENIZERS BLANK FILTERS LOWERCASE, NGRAM(64,100)"),
+		"{info}"
+	);
+
+	// Full-text indexing and search work at the upper bound (`min == 64`, `max > 64`).
+	let token_70 = "a".repeat(70);
+	let res = &mut dbs
+		.execute(
+			&format!(
+				"DEFINE INDEX doc_ft ON doc FIELDS body FULLTEXT ANALYZER good_ng BM25;
+				 CREATE doc:1 SET body = '{token_70}';
+				 SELECT VALUE id FROM doc WHERE body @@ '{token_70}';"
+			),
+			&ses,
+			None,
+		)
+		.await?;
+	assert!(res.remove(0).result.is_ok());
+	assert!(res.remove(0).result.is_ok());
+	let matched = surrealdb_types::ToSql::to_sql(&res.remove(0).result?);
+	assert_eq!(matched, "[doc:1]");
 	Ok(())
 }

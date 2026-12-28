@@ -276,7 +276,7 @@ impl Datastore {
 			.with_ns(location.ns().map(Into::into))
 			.with_db(location.db().map(Into::into));
 		let mut ctx = self.setup_ctx()?;
-		let txn = Arc::new(self.transaction(crate::kvs::TransactionType::Read).await?);
+		let txn = self.transaction(crate::kvs::TransactionType::Read).await?;
 		ctx.set_transaction(Arc::clone(&txn));
 		ctx.attach_session(session)?;
 		let ctx = ctx.freeze();

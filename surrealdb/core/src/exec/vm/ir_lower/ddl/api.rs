@@ -198,6 +198,7 @@ impl Ddl<'_, '_> {
 	}
 
 	/// `DEFINE CONFIG`: the definition is written through the store's replace.
+	#[inline(never)]
 	pub(super) fn define_config(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -240,23 +241,24 @@ impl Ddl<'_, '_> {
 		self.answer_none()
 	}
 
-	/// `ALTER CONFIG`: the session's database's config of the kind is written whether or not it
-	/// existed, unless the statement asks `IF EXISTS`. The statement's comment is not stored.
+	/// `ALTER CONFIG`: the root's default config or the session's database's config of the kind
+	/// is written whether or not it existed, unless the statement asks `IF EXISTS`. The
+	/// statement's comment is not stored.
+	#[inline(never)]
 	pub(super) fn alter_config(
 		&mut self,
 		attrs: &AlterAttrs,
 		config: &ConfigShape,
 	) -> Result<(), IrError> {
 		let template = Self::alter_template(attrs)?;
-		let (_, cg) = config_kind(config);
+		let (kind, cg) = config_kind(config);
 		self.guard()?;
-		let (ns, db) = self.session_ids()?;
 		let cg = self.constant(Value::String(cg.into()))?;
-		let key = self.object(&[("ns", Operand::Reg(ns)), ("db", Operand::Reg(db)), ("ty", cg)])?;
+		let (route, key) = self.config_key(&kind, cg, false)?;
 		if attrs.if_exists {
 			let existing = self.reg()?;
 			self.store(StoreInstr::Get {
-				route: RouteId::named("DbConfigKey"),
+				route: RouteId::named(route),
 				key,
 				ty: TypeId::named("StoredConfigDefinition"),
 				dst: existing,
@@ -270,17 +272,21 @@ impl Ddl<'_, '_> {
 			self.answer_none()?;
 			self.bind(present)?;
 		}
-		self.check_altered_types(
-			template,
-			(ns, db),
-			crate::exec::vm::schema_host::config_named_types,
-			|| "The API config".to_owned(),
-		)?;
+		let written: crate::catalog::ConfigDefinition =
+			super::definition_of(&template.value, template.ty)?;
+		let names = crate::exec::vm::schema_host::config_named_types(&written);
+		// A named type is a type of a database, so only a database's config can name one.
+		if !names.is_empty() && route == "DbConfigKey" {
+			let (ns, db) = (self.reg()?, self.reg()?);
+			self.get_field(key, "ns", ns)?;
+			self.get_field(key, "db", db)?;
+			self.check_types_defined((ns, db), names, || "The API config".to_owned());
+		}
 		let constant = self.constant(template.value.clone())?;
 		let definition = self.load(constant)?;
 		self.fill_config(definition, config, &template.value)?;
 		self.store(StoreInstr::Put {
-			route: RouteId::named("DbConfigKey"),
+			route: RouteId::named(route),
 			key,
 			ty: TypeId::named("StoredConfigDefinition"),
 			value: definition,
@@ -292,6 +298,7 @@ impl Ddl<'_, '_> {
 	/// `DEFINE API`: the path is parsed after the existence check, and a method in more than one
 	/// `FOR` clause is refused once it is parsed. The path's middleware, then each action's, is
 	/// evaluated before the comment.
+	#[inline(never)]
 	pub(super) fn define_api(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -417,6 +424,7 @@ impl Ddl<'_, '_> {
 	/// template holds, per clause, the stored values the clause sets: the configuration and the
 	/// fallback of a `FOR ANY`, the methods and the action of a `FOR`, or the methods a `DROP`
 	/// removes; and the types the clauses name, which the database must define.
+	#[inline(never)]
 	pub(super) fn alter_api(
 		&mut self,
 		attrs: &AlterAttrs,

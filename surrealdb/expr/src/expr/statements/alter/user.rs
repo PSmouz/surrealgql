@@ -8,6 +8,7 @@ use crate::expr::{Base, CoverStmts, Expr, Literal};
 use crate::iam::ScramCredential;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterUserStatement {
 	pub name: Expr,
 	pub base: Base,
@@ -18,7 +19,9 @@ pub struct AlterUserStatement {
 	/// SCRAM verifier change. Outer `Option`: whether the SCRAM field is being
 	/// changed at all; inner `Option`: the new value (`None` clears it — e.g.
 	/// when the password is set via `PASSHASH`, invalidating any prior verifier).
+	#[cfg_attr(feature = "arbitrary", arbitrary(default))]
 	pub scram: Option<Option<ScramCredential>>,
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_alter_vec1))]
 	pub roles: AlterKind<Vec<String>>,
 	pub token_duration: AlterKind<Option<Duration>>,
 	pub session_duration: AlterKind<Option<Duration>>,

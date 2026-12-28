@@ -14,6 +14,7 @@ pub(crate) mod recursion;
 pub(crate) mod scan;
 mod sort;
 mod split;
+pub(crate) mod traverse;
 pub(crate) mod write;
 
 #[cfg(test)]
@@ -37,7 +38,7 @@ pub(crate) use project::projection_writes;
 // Scan operators (storage I/O)
 pub use scan::CountOutput;
 pub(crate) use sort::{SortDirection, compare_values};
-pub(crate) use split::{SplitTarget, split_row, split_target};
+pub(crate) use split::{SplitRows, SplitTarget, split_target};
 
 use crate::err::EngineError;
 use crate::exec::{ExecutionContext, FlowResult, OutputShape, ValueBatchStream};

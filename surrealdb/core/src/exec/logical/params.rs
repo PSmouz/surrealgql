@@ -22,8 +22,9 @@
 //!   only with a transaction and a database; without them the name stays a runtime lookup.
 //! - **Row-scoped names** (`BindContext::row_scoped`): bound per row at execution, so their
 //!   plan-time value, if any, is the wrong one.
-//! - **Names the plan binds itself:** a `LET` in a block or a `FOR` loop variable. Each is a
-//!   runtime lookup wherever it appears, and a context value under the same name never wins.
+//! - **Names the plan binds itself:** a `LET` in a block, a `FOR` loop variable, or a name a
+//!   recursion's markers bind for its hop expressions (`->($e = road)`). Each is a runtime lookup
+//!   wherever it appears, and a context value under the same name never wins.
 //! - **Names the plan defines or removes:** a `DEFINE PARAM` or `REMOVE PARAM` in a block changes
 //!   what the name reads for the statements after it, so the name is a runtime lookup wherever it
 //!   appears in the plan.
@@ -249,6 +250,16 @@ fn referenced_and_bound(op: &LogicalOp) -> ReferencedNames {
 	let mut reads = Reads::default();
 	let mut bound: HashSet<String> = HashSet::new();
 	visit_deep(op, &mut |node| {
+		// A recursion binds the names its body's markers bind, per hop, for its modifiers.
+		let Ok(()) = node.visit_scalars(&mut |scalar| {
+			let _ = visit_binding(scalar, &mut |expr| {
+				if let LogicalExpr::Recurse(recurse) = expr {
+					bound.extend(recurse.marks.iter().map(|mark| mark.as_str().to_owned()));
+				}
+				ControlFlow::<()>::Continue(())
+			});
+			Ok::<_, Infallible>(())
+		});
 		match node {
 			LogicalOp::Let(LogicalLet {
 				name,

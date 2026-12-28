@@ -38,6 +38,7 @@ pub use type_definition::{RemoveTypeStatement, SqlTypeObject};
 pub use user::RemoveUserStatement;
 
 #[derive(Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum RemoveStatement {
 	Namespace(RemoveNamespaceStatement),
 	Database(RemoveDatabaseStatement),
@@ -50,6 +51,8 @@ pub enum RemoveStatement {
 	Field(RemoveFieldStatement),
 	Index(RemoveIndexStatement),
 	User(RemoveUserStatement),
+	// The parser has no `REMOVE MODEL`.
+	#[cfg_attr(feature = "arbitrary", arbitrary(skip))]
 	Model(RemoveModelStatement),
 	Api(RemoveApiStatement),
 	Bucket(RemoveBucketStatement),

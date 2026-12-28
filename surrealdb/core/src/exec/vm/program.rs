@@ -438,12 +438,14 @@ pub(super) enum Instr {
 	/// in `src`: an array of what the hops reach, flattened over an array of origins, or `NONE`
 	/// from a value that is neither a record id nor an object. Read in permission
 	/// frame `frame` when set, a computed field's frame of the statement's
-	/// own principal.
+	/// own principal. `bounds` are the values of the key bounds the hops name by
+	/// [`HopBound::Taken`], read when the lookup is taken.
 	Lookup {
 		lookup: u32,
 		src: Operand,
 		dst: Reg,
 		frame: Option<u16>,
+		bounds: Vec<Operand>,
 	},
 	/// Signal `BREAK`, or `CONTINUE` when not `brk`, out of the expression; in
 	/// a permission frame `frame`, which has nowhere to send it, an error.
@@ -502,11 +504,14 @@ pub(super) enum Instr {
 		dst: Reg,
 	},
 	/// `dst` = recursion `spec` from the value in `src`, the row as its
-	/// document; a shortest path's target is the value in `target`.
+	/// document; a shortest path's target is the value in `target`, and the
+	/// values a recursion's modifiers name are those in `values`, in the order
+	/// [`RecurseCollect::Modified`] says.
 	Recurse {
 		src: Operand,
 		spec: Arc<RecurseSpec>,
 		target: Option<Operand>,
+		values: Box<[Operand]>,
 		dst: Reg,
 	},
 	/// `dst` = the destructure of the value in `src` into `fields`, in
@@ -1291,6 +1296,14 @@ pub(crate) enum StoreInstr {
 		resource: crate::iam::ResourceKind,
 		base: crate::expr::Base,
 	},
+	/// The check of a schema statement on the table named in `tb`, a string, made once the name
+	/// is resolved: raise unless the session may change the schema of that table. Only the SQL
+	/// front ends' metadata table is held to more than [`Self::Allow`]: an owner changes it, or a
+	/// SQL dialect request
+	/// ([`require_authority_to_write_sql_metadata`](crate::exec::operators::write::ctx::require_authority_to_write_sql_metadata)).
+	AllowTableSchema {
+		tb: Reg,
+	},
 	/// `dst` = the value stored at the key, decoded as `ty`, or `NONE`.
 	Get {
 		route: RouteId,
@@ -1904,6 +1917,7 @@ pub(crate) enum StoreInstr {
 		db: Reg,
 		tb: Reg,
 		index: Reg,
+		prior: Option<(Reg, Reg)>,
 	},
 	/// Build the index defined in `index` over the table defined in `table`
 	/// with the index builder; when `blocking`, wait for the build to finish.
@@ -2263,6 +2277,8 @@ pub(crate) enum StoreInstr {
 		db: Reg,
 		table: Reg,
 		columns: Reg,
+		concurrently: bool,
+		prior: Option<(Reg, Reg)>,
 	},
 	/// Alter the field the text in `name` names of the table named in
 	/// `table` by the clauses of `statement`, as `ALTER FIELD` alters it once
@@ -2967,6 +2983,12 @@ impl FieldRefusal {
 			| E::InvalidRecursionTarget {
 				..
 			}
+			| E::RecursionCycleWithoutResult {
+				..
+			}
+			| E::InvalidRecursionModifier {
+				..
+			}
 			| E::ComputedFieldReadByView {
 				..
 			}
@@ -3244,6 +3266,15 @@ pub(crate) enum FieldCheck {
 		field: Reg,
 		table: Reg,
 	},
+	/// When the definition in `field`, which replaces the table's definition of
+	/// the field, has a value-producing clause (`DEFAULT`, `VALUE` or
+	/// `COMPUTED`), it forms no dependency cycle with the producing clauses of
+	/// the fields of the table defined in `table` — the table's fields read
+	/// when the check runs (`field_rules::computed_cycles`).
+	ComputedCycles {
+		field: Reg,
+		table: Reg,
+	},
 	/// The definition in `field`, which replaces the table's definition of the
 	/// field, is held by the fields of the table defined in `table` it is
 	/// nested in, and its kind holds those nested in it, with the definitions
@@ -3337,6 +3368,8 @@ pub(crate) enum ClauseConversion {
 	Integer,
 	/// A sequence's `BATCH`: cast to an integer, which must be a batch size.
 	Batch,
+	/// A sequence's `INCREMENT`: cast to an integer, which must be at least 1.
+	Increment,
 	/// `ALTER SYSTEM QUERY_TIMEOUT`: cast to a duration.
 	RequiredDuration,
 }
@@ -4372,6 +4405,59 @@ impl ArithOp {
 		})
 	}
 
+	/// The operator applied to two scalars when both are numbers, avoiding [`Value`] allocation.
+	#[inline]
+	pub(super) fn apply_scalar(
+		self,
+		left: &Scalar<'_>,
+		right: &Scalar<'_>,
+	) -> Option<anyhow::Result<Scalar<'static>>> {
+		let (Some(a), Some(b)) = (left.as_number(), right.as_number()) else {
+			return None;
+		};
+		match self {
+			ArithOp::Add => {
+				if let (crate::val::Number::Int(x), crate::val::Number::Int(y)) = (a, b)
+					&& let Some(sum) = x.checked_add(*y)
+				{
+					return Some(Ok(Scalar::Number(crate::val::Number::Int(sum))));
+				}
+				Some(
+					operate::add(Value::Number(a.clone()), Value::Number(b.clone()))
+						.map(Scalar::owned),
+				)
+			}
+			ArithOp::Subtract => {
+				if let (crate::val::Number::Int(x), crate::val::Number::Int(y)) = (a, b)
+					&& let Some(diff) = x.checked_sub(*y)
+				{
+					return Some(Ok(Scalar::Number(crate::val::Number::Int(diff))));
+				}
+				Some(
+					operate::sub(Value::Number(a.clone()), Value::Number(b.clone()))
+						.map(Scalar::owned),
+				)
+			}
+			ArithOp::Multiply => {
+				if let (crate::val::Number::Int(x), crate::val::Number::Int(y)) = (a, b)
+					&& let Some(prod) = x.checked_mul(*y)
+				{
+					return Some(Ok(Scalar::Number(crate::val::Number::Int(prod))));
+				}
+				Some(
+					operate::mul(Value::Number(a.clone()), Value::Number(b.clone()))
+						.map(Scalar::owned),
+				)
+			}
+			ArithOp::Divide
+			| ArithOp::Remainder
+			| ArithOp::Power
+			| ArithOp::Range {
+				..
+			} => None,
+		}
+	}
+
 	/// The operator applied to two values, raising what it refuses.
 	pub(super) fn apply(self, left: Value, right: Value) -> anyhow::Result<Value> {
 		use std::ops::Bound;
@@ -4856,6 +4942,11 @@ pub(super) enum FrameMode {
 	/// record [`Instr::BeginComputing`] last set as the one a
 	/// self-dereference answers from.
 	IndexEntry,
+	/// An index's `WHERE` clause or one of its `EXPRESSION` keys, evaluated as
+	/// [`FrameMode::IndexEntry`] is, where a read of a record by its id is
+	/// refused
+	/// ([`ExecutionContext::evaluating_index_predicate`](crate::exec::ExecutionContext::evaluating_index_predicate)).
+	IndexPredicate,
 	/// A `COMPUTED` field's body derived onto a copy of a record for a
 	/// permission predicate that reads it, in the predicate's own frame:
 	/// writes are refused, reads are not permission-checked, and the body
@@ -4888,6 +4979,9 @@ impl PermissionSpec {
 				.privileged_frame()
 				.refusing_writes(crate::dbs::NoWriteFrame::WritePermission),
 			FrameMode::IndexEntry => ctx.clone().privileged_frame(),
+			FrameMode::IndexPredicate => {
+				ctx.clone().privileged_frame().evaluating_index_predicate()
+			}
 			FrameMode::Computed => {
 				let frame = ctx.clone().privileged_frame().computing_field();
 				match &self.auth {
@@ -5055,6 +5149,17 @@ pub(super) struct RecurseSpec {
 	/// The values of the running program the body reads, bound once in the
 	/// context every depth runs in ([`UnitInput`]).
 	pub(super) inputs: Vec<UnitInput>,
+	/// The units a recursion's modifiers evaluate per hop, in the order
+	/// [`RecurseCollect::Modified`] says.
+	pub(super) hops: Vec<HopUnit>,
+}
+
+/// A unit a recursion evaluates per hop, over the node the hop reaches, with
+/// the inputs it reads bound in a context of its own.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct HopUnit {
+	pub(super) unit: UnitId,
+	pub(super) inputs: Vec<UnitInput>,
 }
 
 /// A value of the program that runs a unit, which the unit reads from its
@@ -5121,7 +5226,46 @@ pub(crate) struct UnitFrame {
 	pub(super) checked: bool,
 }
 
+/// A [`UnitFrame`] borrowing the names it holds, which a request looks a unit up by: the owned
+/// frame is made only where the cache keeps a frame it did not hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameRef<'a> {
+	pub(super) class_digest: u64,
+	pub(super) ns: Option<&'a str>,
+	pub(super) db: Option<&'a str>,
+	pub(super) perms_suppressed: bool,
+	pub(super) checked: bool,
+}
+
+impl FrameRef<'_> {
+	/// Whether `frame` is the frame this one borrows the parts of.
+	pub(crate) fn is(&self, frame: &UnitFrame) -> bool {
+		*self == frame.as_ref()
+	}
+
+	pub(crate) fn into_owned(self) -> UnitFrame {
+		UnitFrame {
+			class_digest: self.class_digest,
+			ns: self.ns.map(str::to_owned),
+			db: self.db.map(str::to_owned),
+			perms_suppressed: self.perms_suppressed,
+			checked: self.checked,
+		}
+	}
+}
+
 impl UnitFrame {
+	/// The frame, borrowed.
+	pub(crate) fn as_ref(&self) -> FrameRef<'_> {
+		FrameRef {
+			class_digest: self.class_digest,
+			ns: self.ns.as_deref(),
+			db: self.db.as_deref(),
+			perms_suppressed: self.perms_suppressed,
+			checked: self.checked,
+		}
+	}
+
 	/// The frame of code lowered for no principal and no database: permissions apply, none are
 	/// suppressed, and the class digest is `0`, so any principal's run is admitted.
 	pub(crate) fn unprincipled() -> Self {
@@ -5294,6 +5438,11 @@ pub(super) enum RecurseCollect {
 	/// The shortest path to the target [`Instr::Recurse`] reads.
 	Shortest {
 		inclusive: bool,
+	},
+	/// A recursion with modifiers: what it returns and how, which values
+	/// [`Instr::Recurse`] reads for it and which [`RecurseSpec::hops`] it runs.
+	Modified {
+		shape: crate::exec::ir::logical::ops::RecurseModifiersShape,
 	},
 }
 
@@ -5798,6 +5947,23 @@ pub(crate) struct LookupSpec {
 	pub(super) window: bool,
 	/// What a query trace does with the lookup ([`crate::exec::trace`]).
 	pub(super) trace: crate::expr::logical::LookupTrace,
+	/// The marker whose elements the lookup answers with each record its last hop reaches.
+	pub(super) mark: Option<LookupMarkSpec>,
+}
+
+/// The marker of a lookup that answers each record its last hop reaches as
+/// `[record, { name: element }]`
+/// ([`LookupAttrs::mark`](crate::exec::ir::logical::ops::LookupAttrs)).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LookupMarkSpec {
+	pub(super) name: Strand,
+	/// The hop whose elements are bound: each record it reaches, or for a hop through an edge to
+	/// the vertex beyond it (`through`), the edge the vertex was reached through.
+	pub(super) hop: usize,
+	pub(super) through: bool,
+	/// Whether the records of the elements are read as one batch: the recursion's hop
+	/// expressions read their fields, and read them from the transaction's cache.
+	pub(super) reads: bool,
 }
 
 /// `START` and `LIMIT` of a lookup's last hop, written as integers.
@@ -5882,7 +6048,7 @@ impl HopRead {
 		targets: Option<Vec<TableName>>,
 		target_specs: Vec<EdgeSpec>,
 	) -> Self {
-		// The bounds are constant host scalars, which hold no closure.
+		// The bounds are constants, which hold no closure.
 		let fixed = KeyRanges::fixed(&specs, &target_specs).and_then(|ranges| {
 			super::plain::ValueData::new(Arc::new(ranges), "a hop's key ranges").ok()
 		});
@@ -5916,15 +6082,15 @@ impl KeyRanges {
 	/// The key ranges of `specs` and `target_specs` where every bound is a
 	/// constant, read as record keys.
 	fn fixed(specs: &[EdgeSpec], target_specs: &[EdgeSpec]) -> Option<Self> {
-		let bound = |bound: &std::ops::Bound<HostScalar>| {
+		let bound = |bound: &std::ops::Bound<HopBound>| {
 			use std::ops::Bound;
-			let key = |scalar: &HostScalar| match scalar {
-				HostScalar::Const(value) => {
+			let key = |bound: &HopBound| match bound {
+				HopBound::Const(value) => {
 					Some(crate::exec::operators::scan::common::value_to_record_id_key(
 						Value::clone(value),
 					))
 				}
-				HostScalar::Code(_) => None,
+				HopBound::Taken(_) => None,
 			};
 			Some(match bound {
 				Bound::Unbounded => Bound::Unbounded,
@@ -5946,14 +6112,24 @@ impl KeyRanges {
 	}
 }
 
+/// One bound of the key range of a hop's subject, its value read as a record
+/// key.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum HopBound {
+	/// A value the program holds.
+	Const(super::plain::ValueData<Value>),
+	/// Value `n` of the `bounds` the [`Instr::Lookup`] taking the hop reads,
+	/// evaluated where the lookup stands, once each time it is taken.
+	Taken(u16),
+}
+
 /// One edge table a graph hop reads: its edges whose foreign key the bounds
-/// admit, each bound a host scalar evaluated with no row when the hop is
-/// taken, its value read as a record key.
+/// admit.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EdgeSpec {
 	pub(super) table: TableName,
-	pub(super) start: std::ops::Bound<HostScalar>,
-	pub(super) end: std::ops::Bound<HostScalar>,
+	pub(super) start: std::ops::Bound<HopBound>,
+	pub(super) end: std::ops::Bound<HopBound>,
 }
 
 impl EdgeSpec {
@@ -5975,14 +6151,13 @@ impl EdgeSpec {
 
 /// The referencing records one subject of `<~` names: those of `table`, or
 /// of every table, holding the reference in `field`, or in any field, whose
-/// keys the bounds admit (host scalars evaluated with no row when the hop is
-/// taken, as [`EdgeSpec`]'s are).
+/// keys the bounds admit, as [`EdgeSpec`]'s do.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReferenceSubject {
 	pub(super) table: Option<TableName>,
 	pub(super) field: Option<String>,
-	pub(super) start: std::ops::Bound<HostScalar>,
-	pub(super) end: std::ops::Bound<HostScalar>,
+	pub(super) start: std::ops::Bound<HopBound>,
+	pub(super) end: std::ops::Bound<HopBound>,
 	/// `table` and `field` encoded, the prefix of a cached entry naming them;
 	/// none without a table.
 	pub(super) prefix: Option<Vec<u8>>,
@@ -6210,6 +6385,16 @@ pub(super) struct CallSpec {
 	/// ([`ScalarFunction::closure_args`](crate::exec::function::ScalarFunction::closure_args)):
 	/// the operands [`Instr::Call`] links a unit for before the call.
 	pub(super) closure_args: Vec<u16>,
+	/// Whether the builtin answers from its arguments alone, in the interpreter: it is no
+	/// projection function, needs no execution context ([`ScalarFunction::is_pure`]), is not
+	/// async, walks no input in stretches ([`ScalarFunction::metered`]) and runs no closure. A
+	/// call of it in the frame the body runs in, against the row, runs in the body once the
+	/// run has checked that the session may call it
+	/// ([`State::builtins`](super::interp::State::builtins)).
+	///
+	/// [`ScalarFunction::is_pure`]: crate::exec::function::ScalarFunction::is_pure
+	/// [`ScalarFunction::metered`]: crate::exec::function::ScalarFunction::metered
+	pub(super) inline: bool,
 }
 
 /// A `MATCHES` operator a body evaluates against the row: what it probes
@@ -6224,6 +6409,9 @@ pub(super) struct MatchesSpec {
 	pub(super) registered: bool,
 	/// The tables whose rows an index answers for.
 	pub(super) executor_tables: crate::exec::vm::matches::ExecutorTables,
+	/// The watched table when this operator belongs to a `LIVE SELECT`
+	/// subscriber clause.
+	pub(super) subscriber_table: Option<crate::val::TableName>,
 	/// The expression as an error names it.
 	pub(super) sql: String,
 	/// The pipeline of [`Program::host_code`] that reads the left operand off
@@ -6358,7 +6546,8 @@ pub(crate) enum FetchStepSpec {
 	/// `[$]`: the last element of an array.
 	Last,
 	/// `[e]`: a computed index into an array or key into an object, the one
-	/// value of host pipeline [`Program::host_code`]`[pipeline]`.
+	/// value of host pipeline [`Program::host_code`]`[pipeline]` over the row
+	/// the fetch is taken over.
 	Index {
 		pipeline: u16,
 	},
@@ -6532,20 +6721,25 @@ pub(super) enum Source {
 	/// The records B-tree index `index` lists under `access`, in its key
 	/// order along `direction`.
 	Index {
+		table: TableName,
 		index: crate::exec::index::access_path::IndexRef,
 		access: super::plain::ValueData<crate::exec::index::access_path::BTreeAccess>,
 		direction: crate::kvs::Direction,
 		/// The top-level fields read from each record; `None` reads whole
 		/// records.
 		decode: Option<crate::exec::operators::scan::common::DecodeFields>,
+		/// What the scan judges of a listed record's stored bytes before it
+		/// decodes the record.
+		prefilter: Option<super::plain::ValueData<crate::exec::pre_decode_filter::PreDecodeShape>>,
 	},
 	/// The records of `table` B-tree index `index` lists under an equality to
-	/// the key `key` reads when the pipeline opens. Every record of `table`,
-	/// in key order, where the key is one the index may not list every equal
-	/// record under ([`super::payload::Plan::IndexLookup`]).
+	/// the key `key` reads when the pipeline opens (or direct primary-key `id`
+	/// record fetch when `index` is `None`). Every record of `table`, in key
+	/// order, where the key is one the lookup may not resolve directly
+	/// ([`super::payload::Plan::IndexLookup`]).
 	Lookup {
 		table: TableName,
-		index: crate::exec::index::access_path::IndexRef,
+		index: Option<crate::exec::index::access_path::IndexRef>,
 		key: LookupKey,
 	},
 	/// The records the B-tree scans `branches` list, each once: branch by
@@ -6569,6 +6763,11 @@ pub(super) enum Source {
 		fallback: Option<Box<Source>>,
 		/// As for [`Source::Index`].
 		decode: Option<crate::exec::operators::scan::common::DecodeFields>,
+		/// Where a bounded sort above orders first by a sum of the scores of clauses the root's
+		/// `AND` answers, the sort and the sum: each batch of the intersection's doc ids is scored
+		/// under every summed clause, and the doc ids whose sum cannot beat the sort's threshold
+		/// are passed over before their records are read.
+		topk: Option<UnionTopK>,
 	},
 	/// The records full-text index `index` lists for `query`.
 	FullText {
@@ -6582,6 +6781,15 @@ pub(super) enum Source {
 		/// the scan rejects a hit by before reading its record: the hit's score, computed with
 		/// its batch, against the sort's ([`TopKScan::sort`]). Its path is empty.
 		topk: Option<TopKScan>,
+		/// Whether a read at the current version builds the rows from the ids the hits name,
+		/// reading no record: nothing above the source reads more of a row than its `id`.
+		ids_only: bool,
+		/// Whether, at the current version, every row the source hands on reaches the sort
+		/// above it: none is dropped between them ([`crate::exec::ir::phys::knn_ids`]).
+		reaches_sort: bool,
+		/// The B-tree index whose order the bounded sort above asks for, which the scan reads its
+		/// hits in where they are many ([`FullTextOrder`]).
+		order: Option<FullTextOrder>,
 	},
 	/// The records KNN index `index` lists for nearest neighbors of `vector`.
 	Knn {
@@ -6832,6 +7040,17 @@ pub(super) struct TopKScan {
 	pub(super) coarse: Option<super::payload::CoarseCutoff>,
 }
 
+/// The order a full-text scan may read its hits in: the entries of B-tree index `index` along
+/// `direction`, which list the table's records in the order of the first key of the bounded sort
+/// above, each entry's record kept where it is a hit. The read ends at the first record whose key
+/// cannot beat the threshold the sort publishes ([`TopKScan::sort`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct FullTextOrder {
+	pub(super) index: crate::exec::index::access_path::IndexRef,
+	pub(super) direction: crate::kvs::Direction,
+	pub(super) topk: TopKScan,
+}
+
 /// The threshold the full-text branches of an index union reject hits by
 /// ([`Source::IndexUnion`]): the sort's, against the sum of the hit's clause
 /// scores the sort's first key adds up.
@@ -6975,11 +7194,12 @@ impl Source {
 			Source::Scan {
 				prefilter,
 				..
-			} => prefilter.as_deref(),
-			Source::Record {
-				..
 			}
 			| Source::Index {
+				prefilter,
+				..
+			} => prefilter.as_deref(),
+			Source::Record {
 				..
 			}
 			| Source::Lookup {
@@ -7135,6 +7355,10 @@ impl Source {
 			Source::IndexUnion {
 				topk,
 				..
+			}
+			| Source::Bitmap {
+				topk,
+				..
 			} => topk.is_some(),
 			Source::Scan {
 				..
@@ -7146,9 +7370,6 @@ impl Source {
 				..
 			}
 			| Source::Lookup {
-				..
-			}
-			| Source::Bitmap {
 				..
 			}
 			| Source::Knn {
@@ -7311,8 +7532,9 @@ pub(crate) struct Pipeline {
 	/// a scan of a range runs inside the storage cursor, on the stored bytes.
 	pub(super) in_place: bool,
 	/// Whether the body holds no instruction that hands back to the host and
-	/// reads rows a sort hands on, so a sorted record held as its stored bytes
-	/// runs on those bytes, as [`Self::in_place`] does inside a cursor.
+	/// reads rows a sort hands on, or the records a value found when the
+	/// statement runs names, so such a record held as its stored bytes runs on
+	/// those bytes, as [`Self::in_place`] does inside a cursor.
 	pub(super) stored_rows: bool,
 	/// Whether the body reads fields of its row and holds no instruction that takes the row whole
 	/// ([`reads_row`]). It matters to a body that runs in place ([`Self::in_place`]): such a body
@@ -7356,6 +7578,9 @@ pub(crate) struct Pipeline {
 	/// The half of the pipeline a morsel runs, encoded for a host's places
 	/// ([`super::morsel::wire`]); `None` for a pipeline whose morsels run only on the node.
 	pub(super) unit: Option<crate::exec::places::MorselUnit>,
+	/// Whether surviving rows from this pipeline's storage scan must be locked for update
+	/// (`SELECT ... FOR UPDATE`).
+	pub(super) for_update: bool,
 }
 
 impl Pipeline {
@@ -7369,9 +7594,11 @@ impl Pipeline {
 	/// Whether the body hands each row on as it is and does nothing else, so
 	/// that its run over a row held in memory answers that row: no
 	/// enforcement of the table's permissions, computed fields and field
-	/// permissions is put on the row first ([`Self::enforce`]).
+	/// permissions is put on the row first ([`Self::enforce`]), and no
+	/// row-level `FOR UPDATE` lock is registered.
 	pub(super) fn hands_row_on(&self) -> bool {
-		self.enforce.is_none()
+		!self.for_update
+			&& self.enforce.is_none()
 			&& matches!(
 				self.code.as_slice(),
 				[
@@ -7579,6 +7806,22 @@ fn row_use(instr: &Instr) -> RowUse {
 			src: value,
 			..
 		} => RowUse::of(*value),
+		// A builtin called in the frame the body runs in reads the row only through the operands
+		// it takes, and a region that reads an error as `NONE` reads no row.
+		Instr::Call {
+			args,
+			frame: None,
+			elem: None,
+			..
+		} => args.iter().fold(RowUse::Neither, |used, operand| used.and(RowUse::of(*operand))),
+		Instr::CallAllowed {
+			frame: None,
+			..
+		}
+		| Instr::TryNone {
+			..
+		}
+		| Instr::TryEnd => RowUse::Neither,
 		// The rest hand back to the host, take the row whole, or read it through a register that
 		// is not a field: none runs in place on a packed record.
 		Instr::CoerceField {
@@ -7627,6 +7870,7 @@ fn row_use(instr: &Instr) -> RowUse {
 			..
 		}
 		| Instr::CallAllowed {
+			frame: Some(_),
 			..
 		}
 		| Instr::Call {
@@ -7752,10 +7996,6 @@ fn row_use(instr: &Instr) -> RowUse {
 		| Instr::Write(..)
 		| Instr::Store(..)
 		| Instr::Block(..)
-		| Instr::TryNone {
-			..
-		}
-		| Instr::TryEnd
 		| Instr::MethodRegion {
 			..
 		}
@@ -7914,6 +8154,13 @@ fn reads_the_row_register(instr: &Instr) -> bool {
 	} = instr
 	{
 		return row(src);
+	}
+	if let Instr::Call {
+		args,
+		..
+	} = instr
+	{
+		return args.iter().any(row);
 	}
 	false
 }

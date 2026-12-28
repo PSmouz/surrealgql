@@ -68,7 +68,8 @@ use crate::cache::tx::TransactionCache;
 // The transaction holds the queue because only it knows when the outcome is
 // settled; what to run belongs to the layer that registered it.
 use crate::close::{
-	ActionScope, AfterCommitQueue, AfterCommitWait, AfterCommitWaits, CommitAction, RollbackAction,
+	ActionScope, AfterCommitQueue, AfterCommitWait, AfterCommitWaits, CommitAction, PreCommitCheck,
+	RollbackAction, SavePointBuffer,
 };
 use crate::feature::{FeatureLevelCell, FeatureLevelState, LevelledMode, Readable};
 use crate::index_shapes::{IndexShapes, ShapeRecorder, TableIndexShapes, ValueShape};
@@ -126,6 +127,11 @@ use crate::{
 	is_retryable_transaction_conflict, storage_error, util,
 };
 
+// The index-build bookkeeping transactions commit through `commit_store` directly, which does not
+// record the stored-format ledger entry. That is sound only while the value they write is not
+// levelled, because a levelled write needs the entry committed first.
+const _: () = assert!(!<IndexBuildState as KVValue>::LEVELLED);
+
 /// How many times a commit covers its pending-state guards before it
 /// reports the conflict. Covering conflicts only with another writer covering
 /// the same guard, or on a shared store with a guard step, and a retry then
@@ -133,6 +139,9 @@ use crate::{
 /// bound only keeps a misbehaving store from looping. Each retry backs off
 /// first ([`pending_guard_arm_backoff`]).
 const PENDING_GUARD_ARM_ATTEMPTS: u32 = 8;
+
+/// Why a construction-time builder may take the transaction's only reference.
+const SOLE_OWNER: &str = "a construction-time builder is applied to a freshly opened transaction";
 
 /// The wait before retrying a pending-state guard covering that lost a conflict on
 /// attempt number `attempt`: 1 ms doubling per attempt up to 16 ms, each drawn
@@ -247,6 +256,31 @@ struct PendingGuardFences {
 	leases_relied: Option<(chrono::DateTime<Utc>, Vec<Uncovered>)>,
 }
 
+/// Why a commit was abandoned before it reached the store, for the log line
+/// of a cleanup that failed ([`Transaction::cancel_abandoned_commit`]). The
+/// errors are the ones the commit reports.
+enum CommitAbandoned<'a> {
+	/// The transaction was refused its commit ([`Transaction::poisoned`]).
+	Poisoned,
+	/// Storing the per-index aggregates failed.
+	IndexDeltas(&'a anyhow::Error),
+	/// Storing the changefeed entries failed.
+	Changes(&'a anyhow::Error),
+	/// Arming the pending-state guards failed.
+	Arming(&'a anyhow::Error),
+	/// The admission every write commit passes ([`Transaction::admit_commit`]) refused it.
+	Refused,
+}
+
+/// `make`'s future, built in a frame of its own, boxed, and polled through a
+/// function pointer taken there: for an await on a path a commit takes rarely,
+/// so that its body is generated once, outside the caller's poll function, and
+/// the caller holds a pointer to it rather than its size.
+#[inline(never)]
+fn cold<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<OutOfLine<F>>> {
+	Box::pin(OutOfLine::new(make()))
+}
+
 /// An index's guards a commit covers: the index, the shards whose guards it
 /// covers, its place among the commit's shared fences, and, elsewhere than on
 /// a sole writer, the shards whose writer leases the fence records held
@@ -259,10 +293,17 @@ fn shard_bits(shards: &[u16]) -> u64 {
 }
 
 impl PendingGuardFences {
-	/// Release the fences once the commit has returned, first forgetting what
-	/// was known of a wiped index's guards and leases, whatever the commit's
-	/// outcome.
+	/// Release the fences once the commit has returned ([`Drop`]).
 	fn finish(self) {
+		drop(self);
+	}
+}
+
+impl Drop for PendingGuardFences {
+	/// Forgets what was known of a wiped index's guards and leases before the fences are
+	/// released, whatever the commit's outcome, and whether it returned or its close was dropped
+	/// unfinished.
+	fn drop(&mut self) {
 		for fence in &self.wiped {
 			fence.forget_all();
 		}
@@ -621,18 +662,453 @@ impl DrawRecording<'_> {
 	/// The draws made since this recording opened, including those of any
 	/// recording opened inside it.
 	pub fn finish(self) -> Vec<ProvisionalDraw> {
-		let log = self.tx.provisional_draw_log.lock();
+		let log = self.tx.cold().provisional_draw_log.lock();
 		log.draws.get(self.start..).map(<[_]>::to_vec).unwrap_or_default()
 	}
 }
 
 impl Drop for DrawRecording<'_> {
 	fn drop(&mut self) {
-		let mut log = self.tx.provisional_draw_log.lock();
+		let mut log = self.tx.cold().provisional_draw_log.lock();
 		log.recordings -= 1;
 		if log.recordings == 0 {
 			log.draws = Vec::new();
 		}
+	}
+}
+
+/// The bit of [`Transaction::running_writers`] the first [`Transaction::commit`] or
+/// [`Transaction::cancel`] sets as it begins. Once it is set no statement that may write arms,
+/// and every later commit or cancel runs nothing: it waits for the close to end, then fails
+/// with [`KvsError::TransactionFinished`] ([`Transaction::await_close`]).
+const CLOSING: u64 = 1 << 63;
+
+/// The bit of [`Transaction::running_writers`] set, with [`CLOSING`], by a commit or cancel that
+/// found statements that may write still running: the transaction's cancel is owed. The last of
+/// those statements to disarm clears it and starts that cancel ([`Transaction::disarm_writer`]).
+/// While it is set every write is refused ([`Transaction::write_change`]).
+const CANCEL_OWED: u64 = 1 << 62;
+
+/// The bit of [`Transaction::running_writers`] set once the transaction's close has ended: its
+/// commit or cancel ran to its end, or the future running it was dropped unfinished ([`CloseEnd`]).
+/// The commits and cancels that began after the first wait for it ([`Transaction::await_close`]).
+const CLOSE_ENDED: u64 = 1 << 61;
+
+/// The bit of [`Transaction::running_writers`] set with [`CLOSE_ENDED`] where the future running
+/// the close was dropped before its end, leaving its storage commit or rollback, or its actions,
+/// unfinished. Only the datastore dropping the closes it still keeps once its storage has shut down
+/// ([`ParkedCloses::discard`]), or a holder dropped while its thread panics ([`CloseRun`]), does
+/// that.
+const CLOSE_LEFT: u64 = 1 << 60;
+
+/// The bit of [`Transaction::running_writers`] a commit or cancel sets as it waits for the close
+/// an earlier one began ([`Transaction::await_close`]), so that the end of that close, or its
+/// keeping with the datastore, wakes it ([`Transaction::wake_close_waiters`]).
+const CLOSE_AWAITED: u64 = 1 << 59;
+
+/// The bits of [`Transaction::running_writers`] that count the statements that may write running
+/// in the transaction.
+const WRITERS: u64 = CLOSE_AWAITED - 1;
+
+/// One count of [`Transaction::running_writers`], held from [`Transaction::arm_writer_held`] and
+/// released when dropped ([`Transaction::disarm_writer`]).
+#[must_use = "the arm is released as soon as the guard is dropped"]
+pub struct WriterArm(Arc<Transaction>);
+
+impl Drop for WriterArm {
+	fn drop(&mut self) {
+		self.0.disarm_writer();
+	}
+}
+
+/// What a commit or cancel that has begun must do ([`Transaction::begin_close`]).
+enum Close {
+	/// End the transaction now.
+	Now,
+	/// Nothing yet: statements that may write are running, and the last of them to disarm starts
+	/// the cancel ([`Transaction::disarm_writer`]).
+	Owed,
+	/// Nothing: an earlier commit or cancel began the transaction's close, which this one waits
+	/// for ([`Transaction::await_close`]).
+	Begun,
+}
+
+/// A transaction's commit or cancel, boxed so that it can be handed from one holder to another
+/// ([`CloseRun`]). It owns its transaction, and records the end of the close when it ends or is
+/// dropped ([`CloseEnd`]).
+type CloseFuture = common::future::BoxFut<'static, Result<()>>;
+
+/// Records the end of a transaction's close in [`Transaction::running_writers`] when dropped, and
+/// wakes the commits and cancels waiting for it. Owned by the boxed close from before its first
+/// poll: ended by [`Self::finished`] once the close has run to its end, and dropped otherwise only
+/// with the future running it, which records the close as left ([`CLOSE_LEFT`]). So a future
+/// dropped before it ever ran records its end too.
+struct CloseEnd {
+	tx: Arc<Transaction>,
+	finished: bool,
+}
+
+impl CloseEnd {
+	fn new(tx: Arc<Transaction>) -> Self {
+		Self {
+			tx,
+			finished: false,
+		}
+	}
+
+	/// The close has run to its end.
+	fn finished(mut self) {
+		self.finished = true;
+	}
+}
+
+impl Drop for CloseEnd {
+	fn drop(&mut self) {
+		let left = if self.finished {
+			0
+		} else {
+			CLOSE_LEFT
+		};
+		let before = self.tx.running_writers.fetch_or(CLOSE_ENDED | left, Ordering::AcqRel);
+		if before & CLOSE_AWAITED != 0 {
+			self.tx.close_ended.notify_waiters();
+		}
+	}
+}
+
+/// The holder of a transaction's close future ([`CloseFuture`]) while it runs.
+///
+/// A close future lives in exactly one place from its start to its end: a holder polling it in
+/// the caller of the commit or cancel that started it, a holder in a task of its own, or kept with
+/// the datastore ([`ParkedCloses`]), from where a later commit or cancel of the transaction, a
+/// task the datastore's next transaction, commit or cancel spawns, or the datastore's shutdown
+/// takes it into a holder again. A holder dropped before the future has ended hands it on rather
+/// than dropping it: one polled in place to a task of its own where one can be spawned, and to the
+/// datastore otherwise; one in a task of its own, which a runtime shutting down drops unrun, to the
+/// datastore. So the storage commit or rollback inside the close, the guards held across it, and
+/// the commit or rollback actions after it, are never dropped part-way, whoever stops waiting for
+/// them. Once the datastore has begun finishing the closes it keeps, no task is spawned for one,
+/// which is kept for that finishing instead ([`ParkedCloses::finish`]).
+struct CloseRun {
+	tx: Arc<Transaction>,
+	/// `None` once the future has ended.
+	run: Option<CloseFuture>,
+	/// Whether this holder is a task of its own, counted in [`ParkedCloses::running`] until it
+	/// is dropped.
+	spawned: bool,
+}
+
+impl CloseRun {
+	/// A holder for `run`, the close of `tx`, polled where it is awaited.
+	fn inline(tx: Arc<Transaction>, run: CloseFuture) -> Self {
+		Self {
+			tx,
+			run: Some(run),
+			spawned: false,
+		}
+	}
+
+	/// Hands `run`, the close of `tx`, to a task of its own, or keeps it with the datastore where
+	/// no task can be spawned from here.
+	fn hand_on(tx: Arc<Transaction>, run: CloseFuture) {
+		if can_spawn() {
+			Self::spawn(tx, run);
+		} else {
+			tracing::debug!(
+				target: "surrealdb::core::kvs::tx",
+				"a transaction's commit or cancel is kept for its next commit or cancel, or its datastore's next transaction: no runtime to run it on"
+			);
+			ParkedCloses::park(tx, run);
+		}
+	}
+
+	/// Spawns a task to run `run`, the close of `tx`, or keeps it for the datastore's own
+	/// finishing once that has begun ([`ParkedCloses::finish`]).
+	fn spawn(tx: Arc<Transaction>, run: CloseFuture) {
+		let parked = &tx.triggers.parked_closes;
+		// Counted before the flag is read, both sequentially consistent with the flag's set and
+		// the count's read in [`ParkedCloses::finish`], so a finishing that has begun either sees
+		// this task counted and waits for it, or is seen here.
+		parked.running.fetch_add(1, Ordering::SeqCst);
+		if parked.finishing.load(Ordering::SeqCst) {
+			// Kept before the count drops, so a finishing woken by the count finds it.
+			let triggers = Arc::clone(&tx.triggers);
+			ParkedCloses::park(tx, run);
+			triggers.parked_closes.end_running();
+			return;
+		}
+		let holder = Self {
+			tx,
+			run: Some(run),
+			spawned: true,
+		};
+		common::rt::spawn_detached(async move {
+			if let Err(err) = holder.await {
+				tracing::warn!(
+					target: "surrealdb::core::kvs::tx",
+					"a commit or cancel its caller stopped waiting for failed: {err}"
+				);
+			}
+		});
+	}
+}
+
+impl Future for CloseRun {
+	type Output = Result<()>;
+
+	fn poll(
+		mut self: Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Self::Output> {
+		let Some(run) = self.run.as_mut() else {
+			return std::task::Poll::Ready(Err(KvsError::TransactionFinished.into()));
+		};
+		let ended = std::task::ready!(run.as_mut().poll(cx));
+		// Dropped at once, releasing the transaction it owns.
+		self.run = None;
+		std::task::Poll::Ready(ended)
+	}
+}
+
+impl Drop for CloseRun {
+	fn drop(&mut self) {
+		if let Some(run) = self.run.take() {
+			// A future that panicked panics again when polled, so one dropped while a panic
+			// unwinds is dropped, which records its close as left.
+			if std::thread::panicking() {
+				drop(run);
+			} else if self.spawned {
+				ParkedCloses::park(Arc::clone(&self.tx), run);
+			} else {
+				Self::hand_on(Arc::clone(&self.tx), run);
+			}
+		}
+		if self.spawned {
+			self.tx.triggers.parked_closes.end_running();
+		}
+	}
+}
+
+/// The closes whose future lost its holder where it could not be handed to a task of its own
+/// ([`CloseRun`]), kept by their datastore until one can run them, and a count of the tasks
+/// running one.
+///
+/// A future is kept here where no runtime is running to spawn a task on, or where the runtime its
+/// task was spawned on drops that task unfinished, as one shutting down does. The next commit or
+/// cancel of the transaction takes its own and runs it ([`Transaction::await_close`]), the next
+/// transaction the datastore opens, and the next commit or cancel of any of its transactions,
+/// spawns a task to run each one kept ([`Self::resume`]), since a kept commit may hold an index's
+/// guard fence or a live-write or epoch count that another transaction's close waits on; and the
+/// datastore's shutdown runs them itself and waits for the tasks still running one
+/// ([`Self::finish`]), keeping again whatever it had not finished if it is dropped part-way. Once
+/// that finishing has begun no task is spawned to run a close, neither when a transaction opens or
+/// closes nor when a holder is dropped: each is kept for the finishing instead. The shutdown fences
+/// writes once its bound runs out, and a close started after that would have its commit or
+/// rollback actions refused or race the storage backend closing. A kept future owns its
+/// transaction, which holds its datastore's [`crate::triggers::CommitTriggers`], so one never run
+/// keeps both alive until the datastore discards it ([`Self::discard`]).
+#[derive(Default)]
+pub(crate) struct ParkedCloses {
+	/// Whether any close is kept, so a transaction's opening reads one atomic where none is.
+	parked: AtomicBool,
+	/// The kept closes, each with the transaction it closes.
+	closes: parking_lot::Mutex<Vec<(Arc<Transaction>, CloseFuture)>>,
+	/// How many spawned tasks are running a close; such a task is counted until its holder is
+	/// dropped, having kept its close here if it had not ended.
+	running: AtomicU64,
+	/// Woken when the last counted task ends ([`Self::running`]).
+	idle: tokio::sync::Notify,
+	/// Whether the datastore has begun finishing the kept closes itself ([`Self::finish`]), after
+	/// which no task is spawned to run a close ([`CloseRun::spawn`]).
+	finishing: AtomicBool,
+	/// Woken each time a close is kept, so a finishing polling a batch takes the closes kept
+	/// meanwhile into it ([`Self::finish_kept`]).
+	arrived: tokio::sync::Notify,
+}
+
+impl ParkedCloses {
+	/// Keeps `run`, the close of `tx`, until something can run it, and wakes a commit or cancel of
+	/// `tx` that waits for the close, so that it takes it. Never spawns, since a runtime shutting
+	/// down drops whatever it is given.
+	fn park(tx: Arc<Transaction>, run: CloseFuture) {
+		let triggers = Arc::clone(&tx.triggers);
+		let waiting = Arc::clone(&tx);
+		{
+			let mut closes = triggers.parked_closes.closes.lock();
+			closes.push((tx, run));
+			triggers.parked_closes.parked.store(true, Ordering::Release);
+		}
+		// After the close is kept: a finishing registers before it takes the queue, so it either
+		// takes this close or is woken to.
+		triggers.parked_closes.arrived.notify_waiters();
+		// Read after the close is kept: a waiter sets the bit before it looks for a kept close,
+		// under the same lock, so either it finds this one or the bit is read set here.
+		waiting.wake_close_waiters();
+	}
+
+	/// Takes the kept close of `tx`, if there is one.
+	fn take_of(&self, tx: &Transaction) -> Option<CloseFuture> {
+		let mut closes = self.closes.lock();
+		let at = closes.iter().position(|(kept, _)| std::ptr::eq(Arc::as_ptr(kept), tx))?;
+		let (_, run) = closes.swap_remove(at);
+		if closes.is_empty() {
+			self.parked.store(false, Ordering::Release);
+		}
+		Some(run)
+	}
+
+	/// Drops every kept close unfinished, once the storage backend has closed and no close can
+	/// run any more, as a crash at that point would leave them. A kept close owns a transaction
+	/// that holds the datastore's [`crate::triggers::CommitTriggers`], which hold this, so one
+	/// left here would keep both, and the storage engine the transaction holds, alive. A close
+	/// that drops another's holder as it is dropped has that one kept again, so this repeats
+	/// until none is left.
+	pub(crate) fn discard(&self) {
+		loop {
+			let kept = self.take();
+			if kept.is_empty() {
+				return;
+			}
+			drop(kept);
+		}
+	}
+
+	fn take(&self) -> Vec<(Arc<Transaction>, CloseFuture)> {
+		if !self.parked.load(Ordering::Acquire) {
+			return Vec::new();
+		}
+		let mut closes = self.closes.lock();
+		self.parked.store(false, Ordering::Release);
+		std::mem::take(&mut *closes)
+	}
+
+	/// Spawns a task to run each kept close, if a task can be spawned from here and the datastore
+	/// has not begun finishing them itself. The closes it takes are counted as running from
+	/// before they leave the queue until each is counted by its own task ([`Self::counted`]), so a
+	/// finishing never finds them neither kept nor running.
+	pub(crate) fn resume(&self) {
+		if !self.parked.load(Ordering::Acquire)
+			|| self.finishing.load(Ordering::Acquire)
+			|| !can_spawn()
+		{
+			return;
+		}
+		let Some(_counted) = self.counted() else {
+			return;
+		};
+		for (tx, run) in self.take() {
+			CloseRun::spawn(tx, run);
+		}
+	}
+
+	/// Counts the caller as running a close for as long as the answer is held, unless the
+	/// datastore has begun finishing its kept closes, which answers `None`. A caller takes a kept
+	/// close out of the queue only while counted: counted before the flag is read, both
+	/// sequentially consistent with the flag's set and the count's read in [`Self::finish`], so a
+	/// finishing that has begun either waits for the caller, or is seen here and finds the close
+	/// still kept.
+	fn counted(&self) -> Option<RunningClose<'_>> {
+		self.running.fetch_add(1, Ordering::SeqCst);
+		if self.finishing.load(Ordering::SeqCst) {
+			self.end_running();
+			return None;
+		}
+		Some(RunningClose(self))
+	}
+
+	/// Runs each kept close, and waits for every spawned task running one to end, running in
+	/// turn the closes those that end unrun keep here. Unbounded: a close runs its commit or
+	/// rollback actions, so a caller that must not wait for ever bounds it. From the first call on
+	/// no task is spawned to run a close, so whatever a bounded call left unfinished stays kept
+	/// until a later call finishes it or the datastore discards it ([`Self::discard`]).
+	///
+	/// A close is finished here when a task running it, or a caller taking it out of the queue
+	/// ([`Self::counted`]), was counted by the time this last reads the count, or it was kept by
+	/// the time this last reads whether any is kept. One kept later,
+	/// while this returns or after, is not run: the datastore's shutdown fences writes once this
+	/// returns, and a close started after that would have its commit or rollback actions refused
+	/// or race the storage backend closing.
+	pub(crate) async fn finish(&self) {
+		// Sequentially consistent with the count's increment and the flag's read in
+		// [`CloseRun::spawn`]: a spawn either finds the flag set, and keeps its close here, or is
+		// counted before the count below is read, and is waited for.
+		self.finishing.store(true, Ordering::SeqCst);
+		loop {
+			let idle = self.idle.notified();
+			let mut idle = std::pin::pin!(idle);
+			// Registered before the count is read, so a task that ends after is not missed.
+			idle.as_mut().enable();
+			self.finish_kept().await;
+			// Read before the kept closes, so a spawn counted after this read, which keeps its
+			// close rather than spawning, is either seen kept below or comes after the finishing
+			// returned.
+			let running = self.running.load(Ordering::SeqCst);
+			// A close kept meanwhile is run on the next pass, without waiting for a task.
+			if self.parked.load(Ordering::Acquire) {
+				continue;
+			}
+			if running == 0 {
+				return;
+			}
+			idle.await;
+		}
+	}
+
+	/// Runs the kept closes, without waiting for the spawned tasks running one. Each is taken into
+	/// a holder, so one dropped part-way keeps again those it had not finished.
+	///
+	/// They are polled together, and a close kept while they run joins them: a kept close may
+	/// wait on a fence or count that another kept close holds, including one whose holder is
+	/// dropped while this runs, so one awaited apart could wait on a close nothing polls.
+	async fn finish_kept(&self) {
+		let mut kept: Vec<CloseRun> = Vec::new();
+		let mut arrived = std::pin::pin!(self.arrived.notified());
+		std::future::poll_fn(|cx| {
+			loop {
+				// Registered before the queue is taken, so a close kept after the take wakes this.
+				arrived.as_mut().enable();
+				kept.extend(self.take().into_iter().map(|(tx, run)| CloseRun::inline(tx, run)));
+				kept.retain_mut(|close| match Pin::new(close).poll(cx) {
+					std::task::Poll::Pending => true,
+					std::task::Poll::Ready(ended) => {
+						if let Err(err) = ended {
+							tracing::warn!(
+								target: "surrealdb::core::kvs::tx",
+								"a commit or cancel its caller stopped waiting for failed: {err}"
+							);
+						}
+						false
+					}
+				});
+				if arrived.as_mut().poll(cx).is_ready() {
+					arrived.set(self.arrived.notified());
+					continue;
+				}
+				return if kept.is_empty() {
+					std::task::Poll::Ready(())
+				} else {
+					std::task::Poll::Pending
+				};
+			}
+		})
+		.await;
+	}
+
+	/// Counts one spawned task, or one counted caller ([`Self::counted`]), as no longer running a
+	/// close.
+	fn end_running(&self) {
+		if self.running.fetch_sub(1, Ordering::AcqRel) == 1 {
+			self.idle.notify_waiters();
+		}
+	}
+}
+
+/// A caller counted as running a close ([`ParkedCloses::counted`]), until dropped.
+struct RunningClose<'a>(&'a ParkedCloses);
+
+impl Drop for RunningClose<'_> {
+	fn drop(&mut self) {
+		self.0.end_running();
 	}
 }
 
@@ -655,21 +1131,15 @@ pub struct Transaction {
 	/// originating session via [`crate::ctx::Context::tenant_identity`] and
 	/// surfaced as the `*Ctx` half of the emitted [`TransactionEvent`].
 	///
-	/// `OnceLock` so callers that wrap the [`Transaction`] in an `Arc` before
-	/// the session is known (a client-owned transaction handed to
-	/// `Datastore::run`) can still attach identity after the fact via
+	/// `OnceLock` because a transaction is shared from the moment it opens, so
+	/// identity is attached through `&self`: when the session is known only
+	/// later (a client-owned transaction handed to `Datastore::run`), by
 	/// [`Self::set_tenant_identity`].
 	tenant_identity: OnceLock<Arc<TenantIdentity>>,
 	/// The underlying transactor.
 	pub(crate) tr: Transactor,
 	/// The query cache for this store
 	cache: TransactionCache,
-	/// The caches speculations read through, each with the speculative state
-	/// its entries describe and the [`Self::state_changes`] reading of this
-	/// transaction they were read over: a speculation starting from the same
-	/// overlay reads through its cache again while this transaction has not
-	/// changed since.
-	speculative_caches: Mutex<Vec<(crate::speculation::Overlay, u64, Arc<cache::tx::Cache>)>>,
 	/// The sequences for this store
 	sequences: Sequences,
 	/// The feature level the store was last read at, shared with every transaction of the store
@@ -711,6 +1181,9 @@ pub struct Transaction {
 	/// the entry. A writer that holds a format it resolved at one value of the epoch holds it only
 	/// while the epoch is unchanged ([`Self::layout_epoch`]).
 	layout_epoch: AtomicU64,
+	/// Counts save point rollbacks that may have undone index-shape writes in this transaction
+	/// ([`Self::shape_epoch`]).
+	shape_epoch: AtomicU64,
 	/// How many range deletes this transaction has issued. A save point rollback that finds it
 	/// moved may have restored keys a delete removed, including layouts of a table the
 	/// transaction had not yet read when the delete ran.
@@ -727,14 +1200,29 @@ pub struct Transaction {
 	stored_format_absent: AtomicBool,
 	/// Set when a schema statement failed after writing part of its change, so the writes the
 	/// transaction holds are a state no caller asked for. A transaction with it set refuses to
-	/// commit, as for the other poisons ([`Self::poisoned`]); a save point rollback does not clear
-	/// it.
+	/// commit, as for the other poisons ([`Self::poisoned`]). Only a clean rollback to a save
+	/// point opened before it was set with [`Self::new_statement_save_point`] clears it; any
+	/// other save point rollback leaves it set.
 	catalog_write_poisoned: AtomicBool,
-	/// Set when a statement failed after writing part of its change, in a transaction its caller
-	/// commits whatever the statement answered ([`Self::poison_failed_statement`]). A transaction
-	/// with it set refuses to commit, as for the other poisons ([`Self::poisoned`]); a save point
-	/// rollback does not clear it.
+	/// Set when a statement failed or was dropped after writing part of its change, in a
+	/// transaction its caller commits whatever the statement answered
+	/// ([`Self::poison_failed_statement`]). A transaction with it set refuses to commit, as for
+	/// the other poisons ([`Self::poisoned`]). Only a clean rollback to a save point opened before
+	/// it was set with [`Self::new_statement_save_point`] clears it; any other save point rollback
+	/// leaves it set.
 	failed_statement_poisoned: AtomicBool,
+	/// The fence between this transaction's close and the statements that may write to it while
+	/// they run ([`Self::arm_writer`]), and the state of that close: [`CLOSING`] once a commit or
+	/// cancel has begun, [`CANCEL_OWED`] while a cancel waits for the running statements,
+	/// [`CLOSE_ENDED`] once the close has ended, with [`CLOSE_LEFT`] where it was dropped
+	/// unfinished, [`CLOSE_AWAITED`] once a later commit or cancel waits for that end, and in
+	/// [`WRITERS`] the number of such statements running.
+	running_writers: AtomicU64,
+	/// Woken when the close ends, or its future is kept with the datastore, for the commits and
+	/// cancels that wait for it ([`Self::await_close`]).
+	close_ended: tokio::sync::Notify,
+	/// How many writes this transaction has issued ([`Self::write_ops`]).
+	write_ops: AtomicU64,
 	/// How many times this transaction has stamped a table's catalog version
 	/// ([`Self::bump_catalog_version`]). It only grows, so a reader that saw
 	/// the same count earlier in the transaction knows no table's version has
@@ -782,25 +1270,8 @@ pub struct Transaction {
 	/// The records created in the tables a write of this transaction is
 	/// reading ([`Self::watch_creations`]).
 	creations: crate::creations::Creations,
-	/// The encoded record keys written or deleted by this transaction, in order.
-	written_records: parking_lot::Mutex<Vec<Vec<u8>>>,
 	/// The changefeed buffer.
 	changefeed: OnceLock<Changefeed>,
-	/// The state each open save point returns the transaction to, innermost
-	/// last: the changefeed, the live-event buffer, the commit- and
-	/// rollback-action queues, the after-commit waits and the provisional
-	/// sequences (see [`SavePointMarks`]). A rollback truncates the two buffers
-	/// back to their marks, drops the save-point-scoped commit actions and every
-	/// after-commit wait queued since its mark, runs the save-point-scoped
-	/// rollback actions (see [`ActionScope`]), and restores the provisional
-	/// sequences, so nothing the rollback undid is published to a change feed
-	/// or a live query, acted on or awaited at commit, left uncompensated, or
-	/// drawn from.
-	///
-	/// One frame per save point, pushed and popped under a synchronous mutex
-	/// that is never held across an await: a single stack cannot fall out of
-	/// step with itself when a task is cancelled between two awaits.
-	save_point_marks: parking_lot::Mutex<Vec<SavePointMarks>>,
 	/// The live-query event buffer (dedicated keyspace, Router engine).
 	live_events: OnceLock<LiveEventBuffer>,
 	/// Per-transaction aggregation of count-index deltas and compaction
@@ -822,9 +1293,6 @@ pub struct Transaction {
 	trigger_table_migration: AtomicBool,
 	/// Whether a commit of this transaction queued a reclaim entry.
 	trigger_reclaim: AtomicBool,
-	/// The keys of the table migration requests this transaction wrote, which no other
-	/// transaction sees until it commits ([`Self::hold_table_for_removal`]).
-	migration_requests_made: parking_lot::Mutex<Vec<Vec<u8>>>,
 	/// The live-transaction bucket this transaction counted itself into
 	/// ([`crate::triggers::LiveTransactions`]), or [`crate::triggers::NO_LIVE_BUCKET`].
 	live_bucket: u8,
@@ -841,9 +1309,16 @@ pub struct Transaction {
 	/// transaction.
 	snapshot_live_epoch: u64,
 	/// Whether the transaction pins [`Self::snapshot_live_epoch`] among its datastore's live-query
-	/// registrations, from when it was first set aside until it is dropped
+	/// registrations and its write fences, from when it was first set aside until it is dropped
 	/// ([`Self::park_live_write`]).
 	pins_snapshot_epoch: AtomicBool,
+	/// Whether this write transaction is counted in its datastore's
+	/// [`crate::triggers::GraphFoldGate`] until the transaction itself ends
+	/// ([`Self::end_graph_fold_write`]); `false` for read transactions, fold
+	/// passes, and once counted out. Unlike [`Self::live_write_epoch`], setting
+	/// the transaction aside for an index build ([`Self::park_live_write`])
+	/// keeps this set because the transaction's snapshot stays open.
+	graph_fold_write: AtomicBool,
 	/// This transaction's number, unique among the transactions of the process
 	/// ([`Self::serial`]).
 	serial: u64,
@@ -865,10 +1340,10 @@ pub struct Transaction {
 	/// leaving the transaction unbounded. Armed once — by the executor for
 	/// its own statement transactions via [`Self::with_write_keys_limit`],
 	/// or through [`Self::arm_write_keys_limit`] for externally-supplied
-	/// (client-owned, `Arc`-wrapped) transactions when statements execute on
-	/// them. `OnceLock` for the same reason as `tenant_identity`: the
-	/// external path only sees the transaction after it is wrapped in an
-	/// `Arc`.
+	/// (client-owned) transactions when statements execute on them.
+	/// `OnceLock` for the same reason as `tenant_identity`: a transaction is
+	/// shared from the moment it opens, so the limit is armed through
+	/// `&self`.
 	write_keys_limit: OnceLock<NonZeroU64>,
 	/// Set when the write-cardinality guard trips. A poisoned transaction
 	/// refuses COMMIT (rolling back instead), because the writes buffered
@@ -922,6 +1397,83 @@ pub struct Transaction {
 	/// and a range delete reserves one slot regardless of its (unreported)
 	/// per-key expansion.
 	guarded_writes: AtomicU64,
+	/// The indexes this transaction defined and cannot read
+	/// ([`Self::mark_index_unseen`]).
+	///
+	/// Set once, by the first `DEFINE INDEX` of the transaction whose build
+	/// leaves entries it cannot see, so every other transaction holds a null
+	/// pointer. Each of its speculations takes a copy, because the views they
+	/// read through choose indexes as it does and what they record is their
+	/// own. Out of line, because `Transaction` is held on the stack through
+	/// deep recursive paths where the inline size matters.
+	pub(crate) unseen_indexes:
+		OnceLock<Arc<parking_lot::Mutex<crate::unseen_indexes::UnseenIndexes>>>,
+	/// Whether [`ColdState::provisional_sequences`] has ever been written to.
+	///
+	/// Every `sequence::nextval` asks whether this transaction defined the
+	/// sequence it is drawing from, and in all but a `DEFINE SEQUENCE`
+	/// transaction the answer is no. This answers that without taking the
+	/// lock, so the per-id path pays an atomic load rather than a mutex.
+	defines_any_sequence: AtomicBool,
+	/// Work queued for this transaction's owner to await once it has committed.
+	///
+	/// `None` unless the owner promised to await it, by building the
+	/// transaction [`Self::with_after_commit_waits`] or
+	/// [`Self::with_materialise_waits`]: a statement that finds no queue does
+	/// its work inline, or not at all. Held weakly, because the owner holds the
+	/// queue (see [`AfterCommitWaits`]); discarded by [`Self::cancel`] and by a
+	/// failed commit. A save point rollback drops the waits queued since the
+	/// save point opened: a wait is work for the statement that queued it, so
+	/// unlike a transaction-scoped action, none outlives its scope.
+	after_commit_waits: Option<std::sync::Weak<AfterCommitQueue>>,
+	/// Whether a statement running in this transaction has done something outside it that its
+	/// cancel cannot undo: sent a request that may change a remote endpoint, written a bucket,
+	/// run a script or a module ([`Self::note_external_effect`]). A transaction that lost a
+	/// conflict without it can be run again from the start with nothing observable done twice.
+	external_effect: AtomicBool,
+	/// How the owner of [`Self::after_commit_waits`] treats blocking index builds:
+	/// `None` (materialisation waits only), `WhenNeeded` (defer only when the
+	/// transaction wrote records or minted uncommitted migrations on the table),
+	/// or `Always` (defer every new index on an existing table or rebuild).
+	after_commit_build_mode: AfterCommitBuildMode,
+	/// The state only a transaction that writes, keeps save points, builds indexes or
+	/// draws sequences holds ([`ColdState`]), made on its first use: every other
+	/// transaction opens, closes and drops without it.
+	cold: OnceLock<Box<ColdState>>,
+}
+
+/// The state of a [`Transaction`] that a transaction which only reads never touches, made
+/// when it is first used ([`Transaction::cold`]).
+#[derive(Default)]
+struct ColdState {
+	/// The caches speculations read through, each with the speculative state
+	/// its entries describe and the [`Transaction::state_changes`] reading of this
+	/// transaction they were read over: a speculation starting from the same
+	/// overlay reads through its cache again while this transaction has not
+	/// changed since.
+	speculative_caches: Mutex<Vec<(crate::speculation::Overlay, u64, Arc<cache::tx::Cache>)>>,
+	/// The state each open save point returns the transaction to, innermost
+	/// last: the changefeed, the live-event buffer, the commit- and
+	/// rollback-action queues, the after-commit waits and the provisional
+	/// sequences (see [`SavePointMarks`]). A rollback truncates the two buffers
+	/// back to their marks, drops the save-point-scoped commit actions and every
+	/// after-commit wait queued since its mark, runs the save-point-scoped
+	/// rollback actions (see [`ActionScope`]), and restores the provisional
+	/// sequences, so nothing the rollback undid is published to a change feed
+	/// or a live query, acted on or awaited at commit, left uncompensated, or
+	/// drawn from.
+	///
+	/// One frame per save point, pushed and popped under a synchronous mutex
+	/// that is never held across an await: a single stack cannot fall out of
+	/// step with itself when a task is cancelled between two awaits.
+	save_point_marks: parking_lot::Mutex<Vec<SavePointMarks>>,
+	/// Buffers kept above the datastore (such as the inline live-query
+	/// notification broker and recheck table) whose save point frames move in
+	/// step with this transaction's ([`Transaction::track_save_point_buffer`]).
+	save_point_buffers: parking_lot::Mutex<Vec<std::sync::Weak<dyn SavePointBuffer>>>,
+	/// The keys of the table migration requests this transaction wrote, which no other
+	/// transaction sees until it commits ([`Transaction::hold_table_for_removal`]).
+	migration_requests_made: parking_lot::Mutex<Vec<Vec<u8>>>,
 	/// Durable index-build reservations to release once this transaction is closed.
 	///
 	/// Writers enqueue index appendings for a durable concurrent index build after
@@ -943,11 +1495,11 @@ pub struct Transaction {
 		Mutex<HashMap<CachedIndexBuildReservationKey, CachedIndexBuildReservation>>,
 	/// The admission decision of each index this transaction has written
 	/// through that needed no build reservation, with the table catalog stamps
-	/// ([`Self::catalog_stamps`]) it was made at.
+	/// ([`Transaction::catalog_stamps`]) it was made at.
 	///
 	/// A decision is reused for the rest of the user transaction while this
 	/// transaction stamps no catalog version and starts or removes no build
-	/// ([`Self::clear_cached_index_admissions`]). A build that starts
+	/// ([`Transaction::clear_cached_index_admissions`]). A build that starts
 	/// elsewhere after the decision is covered as it is for the first write
 	/// of the transaction, whose decision is just as old by the time the
 	/// transaction commits: the commit conflicts with the builder's writes,
@@ -955,17 +1507,6 @@ pub struct Transaction {
 	/// speculation.
 	cached_index_admissions:
 		parking_lot::Mutex<HashMap<CachedIndexBuildReservationKey, (u64, CachedIndexAdmission)>>,
-	/// The indexes this transaction defined and cannot read
-	/// ([`Self::mark_index_unseen`]).
-	///
-	/// Set once, by the first `DEFINE INDEX` of the transaction whose build
-	/// leaves entries it cannot see, so every other transaction holds a null
-	/// pointer. Each of its speculations takes a copy, because the views they
-	/// read through choose indexes as it does and what they record is their
-	/// own. Out of line, because `Transaction` is held on the stack through
-	/// deep recursive paths where the inline size matters.
-	pub(crate) unseen_indexes:
-		OnceLock<Arc<parking_lot::Mutex<crate::unseen_indexes::UnseenIndexes>>>,
 	/// Allocators for sequences this transaction has defined and not committed.
 	///
 	/// The node's allocator reads definitions through transactions of its own,
@@ -986,13 +1527,6 @@ pub struct Transaction {
 	/// A name maps to an empty slot from the moment the statement defines it
 	/// until something draws from it.
 	provisional_sequences: Mutex<HashMap<(NamespaceId, DatabaseId, String), ProvisionalSequence>>,
-	/// Whether [`Self::provisional_sequences`] has ever been written to.
-	///
-	/// Every `sequence::nextval` asks whether this transaction defined the
-	/// sequence it is drawing from, and in all but a `DEFINE SEQUENCE`
-	/// transaction the answer is no. This answers that without taking the
-	/// lock, so the per-id path pays an atomic load rather than a mutex.
-	defines_any_sequence: AtomicBool,
 	/// The values drawn from sequences this transaction defined (see
 	/// [`Self::provisional_sequences`]) while a [`DrawRecording`] is open.
 	/// Empty whenever none is, so a transaction that draws without recording
@@ -1005,10 +1539,18 @@ pub struct Transaction {
 	/// They are not transactional - stopping a process-local index builder, or
 	/// telling a subscriber its subscription is gone - so running them before the
 	/// commit would leave them standing after a rollback undid what they answer
-	/// to. Drained by [`Self::commit`]; discarded by [`Self::cancel`] and by a
+	/// to. Drained by [`Transaction::commit`]; discarded by [`Transaction::cancel`] and by a
 	/// failed commit. A synchronous mutex: never held across an await, and a
 	/// save point reads its length on every row.
 	commit_actions: parking_lot::Mutex<Vec<Box<dyn CommitAction>>>,
+	/// Fallible checks queued inside this transaction to validate immediately
+	/// before storage commit (or earlier via `SET CONSTRAINTS ... IMMEDIATE`).
+	/// Scoped to save points: rolling back a save point truncates checks queued
+	/// inside it. A synchronous mutex: never held across an await.
+	pre_commit_checks: parking_lot::Mutex<Vec<Box<dyn PreCommitCheck>>>,
+	/// Per-transaction deferred constraint mode set by `SET CONSTRAINTS`,
+	/// snapshotted across save points.
+	deferred_constraints: parking_lot::Mutex<DeferredConstraints>,
 	/// Effects owed if this transaction does *not* commit.
 	///
 	/// Registered by callers that wrote durable state from a separate transaction
@@ -1016,41 +1558,34 @@ pub struct Transaction {
 	/// commits. `DEFINE INDEX` is the case in point: it starts the builder while
 	/// the schema transaction is still open, and the builder may commit build
 	/// state and index data of its own before the schema transaction terminates.
-	/// Drained by [`Self::cancel`] and by a failed commit; discarded once the
+	/// Drained by [`Transaction::cancel`] and by a failed commit; discarded once the
 	/// commit succeeds. A save point rollback runs the save-point-scoped ones
 	/// queued since it opened (see [`ActionScope`]). A synchronous mutex:
 	/// never held across an await.
 	rollback_actions: parking_lot::Mutex<Vec<Box<dyn RollbackAction>>>,
-	/// Work queued for this transaction's owner to await once it has committed.
-	///
-	/// `None` unless the owner promised to await it, by building the
-	/// transaction [`Self::with_after_commit_waits`] or
-	/// [`Self::with_materialise_waits`]: a statement that finds no queue does
-	/// its work inline, or not at all. Held weakly, because the owner holds the
-	/// queue (see [`AfterCommitWaits`]); discarded by [`Self::cancel`] and by a
-	/// failed commit. A save point rollback drops the waits queued since the
-	/// save point opened: a wait is work for the statement that queued it, so
-	/// unlike a transaction-scoped action, none outlives its scope.
-	after_commit_waits: Option<std::sync::Weak<AfterCommitQueue>>,
-	/// Whether a statement running in this transaction has done something outside it that its
-	/// cancel cannot undo: sent a request that may change a remote endpoint, written a bucket,
-	/// run a script or a module ([`Self::note_external_effect`]). A transaction that lost a
-	/// conflict without it can be run again from the start with nothing observable done twice.
-	external_effect: AtomicBool,
-	/// Whether the owner of [`Self::after_commit_waits`] also accepts a
-	/// blocking build's wait for its index to come online, rather than only the
-	/// wait for that index to be materialised. See
-	/// [`Self::accepts_after_commit_waits`].
-	defers_build_waits: bool,
 	/// Per-table memo of the settled `graph_doc_ids` marker, backing
 	/// [`Self::graph_doc_ids_settled`]. The first read per table is locked
 	/// (`getu`), and its conflict registration covers the rest of the
 	/// transaction, so later calls — one per record in a multi-record
 	/// delete — reuse the answer instead of re-issuing an uncached engine
-	/// read each. Cleared by [`Self::rollback_to_save_point`], which may
+	/// read each. Cleared by [`Transaction::rollback_to_save_point`], which may
 	/// release the registration on rollback-scoped engines.
 	/// A synchronous mutex: never held across an await.
 	graph_doc_ids_settled: parking_lot::Mutex<HashMap<(NamespaceId, DatabaseId, TableName), bool>>,
+}
+
+/// Controls when a transaction's owner accepts after-commit waits for blocking index builds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AfterCommitBuildMode {
+	/// Only materialisation waits are accepted; index builds run inline.
+	#[default]
+	None,
+	/// Index builds defer until after commit when the transaction has already written records or
+	/// minted uncommitted migrations on the table; otherwise they build inline so constraints
+	/// on newly created tables enforce immediately inside the transaction.
+	WhenNeeded,
+	/// Every blocking new index on an existing table or rebuild defers until after commit.
+	Always,
 }
 
 /// A storage savepoint rollback in progress. Dropped before it is done — its
@@ -1114,7 +1649,7 @@ impl Drop for Compensations<'_> {
 				Box::new(ResumeCompensation(parking_lot::Mutex::new(Some(run))));
 			(before, action)
 		});
-		let mut queue = self.tx.rollback_actions.lock();
+		let mut queue = self.tx.cold().rollback_actions.lock();
 		for (requeued, (before, action)) in
 			in_flight.into_iter().chain(self.pending.drain(..)).enumerate()
 		{
@@ -1143,13 +1678,32 @@ impl RollbackAction for ResumeCompensation {
 	}
 }
 
+/// Transaction-local `SET CONSTRAINTS` timing overrides.
+#[derive(Clone, Debug, Default)]
+struct DeferredConstraints {
+	/// Override applied by `SET CONSTRAINTS ALL {DEFERRED | IMMEDIATE}`.
+	all_deferred: Option<bool>,
+	/// Per-constraint overrides keyed by ASCII-lowercased constraint name.
+	per_constraint: HashMap<String, bool>,
+}
+
 /// What an open save point returns the transaction's buffers to; see
 /// [`Transaction::save_point_marks`].
 struct SavePointMarks {
 	commit_actions: usize,
+	pre_commit_checks: usize,
+	deferred_constraints: DeferredConstraints,
 	rollback_actions: usize,
 	/// How many after-commit waits were queued ([`Transaction::after_commit_waits`]).
 	after_commit_waits: usize,
+	/// Whether a clean rollback to this save point restores the poison flags
+	/// below ([`Transaction::new_statement_save_point`]).
+	restores_poisons: bool,
+	/// Poison flags as they stood when the save point opened, restored on a clean
+	/// rollback of a statement save point.
+	failed_statement_poisoned: bool,
+	catalog_write_poisoned: bool,
+	interrupted_write_poisoned: bool,
 	/// [`Transaction::provisional_sequences`] as it stood when the save point
 	/// opened.
 	///
@@ -1171,9 +1725,8 @@ struct SavePointMarks {
 	layout_epoch: u64,
 	range_deletes: u64,
 	stored_format_admitted: bool,
+	mutations: u64,
 	written: crate::triggers::WrittenMark,
-	/// How many record writes had been noted; a rollback drops those noted after it.
-	written_records: usize,
 	/// The unseen-index registry as it stood when the save point opened.
 	unseen_indexes: Option<crate::unseen_indexes::UnseenIndexes>,
 }
@@ -1311,18 +1864,18 @@ impl IndexBuildReservationRelease {
 			NonRetryableErrorSite::ConcurrentIndexReservationRelease,
 			self.node,
 		) {
-			let _ = tx.tr.cancel().await;
+			let _ = tx.tr.storage_cancel().await;
 			return Err(err);
 		}
 
 		match tx.tr.delc(self.key.as_borrowed(), Some(&self.val)).await {
 			Ok(()) => {}
 			Err(KvsError::TransactionConditionNotMet) => {
-				let _ = tx.tr.cancel().await;
+				let _ = tx.tr.storage_cancel().await;
 				return Ok(());
 			}
 			Err(err) => {
-				let _ = tx.tr.cancel().await;
+				let _ = tx.tr.storage_cancel().await;
 				return Err(err.into());
 			}
 		}
@@ -1332,12 +1885,12 @@ impl IndexBuildReservationRelease {
 			RetryableConflictSite::ConcurrentIndexReservationRelease,
 			self.node,
 		) {
-			let _ = tx.tr.cancel().await;
+			let _ = tx.tr.storage_cancel().await;
 			return Err(err);
 		}
 
 		if let Err(err) = tx.commit_store().await {
-			let _ = tx.tr.cancel().await;
+			let _ = tx.tr.storage_cancel().await;
 			return Err(err.into());
 		}
 		Ok(())
@@ -1380,23 +1933,23 @@ impl IndexBuildReservationRelease {
 			let current_reservation = match tx.tr.get(self.key.as_borrowed(), None).await {
 				Ok(current) => current,
 				Err(err) => {
-					let _ = tx.tr.cancel().await;
+					let _ = tx.tr.storage_cancel().await;
 					return Err(err.into());
 				}
 			};
 			if current_reservation.as_deref() != Some(self.val.as_slice()) {
-				let _ = tx.tr.cancel().await;
+				let _ = tx.tr.storage_cancel().await;
 				return Ok(());
 			}
 
 			match tx.tr.keys(range.clone().into_key_range(), 1, 0, None).await {
 				Ok(res) if !res.keys.is_empty() => {
-					let _ = tx.tr.cancel().await;
+					let _ = tx.tr.storage_cancel().await;
 					return Ok(());
 				}
 				Ok(_) => {}
 				Err(err) => {
-					let _ = tx.tr.cancel().await;
+					let _ = tx.tr.storage_cancel().await;
 					return Err(err.into());
 				}
 			}
@@ -1404,18 +1957,18 @@ impl IndexBuildReservationRelease {
 			let current = match tx.get_key(&bs, None).await {
 				Ok(Some(current_state)) => current_state,
 				Ok(None) => {
-					let _ = tx.tr.cancel().await;
+					let _ = tx.tr.storage_cancel().await;
 					return Ok(());
 				}
 				Err(err) => {
-					let _ = tx.tr.cancel().await;
+					let _ = tx.tr.storage_cancel().await;
 					return Err(err);
 				}
 			};
 			if current.generation != br.generation
 				|| !matches!(current.phase, IndexBuildPhase::Building | IndexBuildPhase::Closing)
 			{
-				let _ = tx.tr.cancel().await;
+				let _ = tx.tr.storage_cancel().await;
 				return Ok(());
 			}
 
@@ -1430,7 +1983,7 @@ impl IndexBuildReservationRelease {
 			match tx.set_key(&bs, &next).await {
 				Ok(()) => {}
 				Err(err) => {
-					let _ = tx.tr.cancel().await;
+					let _ = tx.tr.storage_cancel().await;
 					return Err(err);
 				}
 			}
@@ -1438,11 +1991,11 @@ impl IndexBuildReservationRelease {
 			match tx.commit_store().await {
 				Ok(()) => return Ok(()),
 				Err(err) if err.is_retryable() => {
-					let _ = tx.tr.cancel().await;
+					let _ = tx.tr.storage_cancel().await;
 					sleep(INDEX_BUILD_RESERVATION_RELEASE_RETRY_SLEEP).await;
 				}
 				Err(err) => {
-					let _ = tx.tr.cancel().await;
+					let _ = tx.tr.storage_cancel().await;
 					return Err(err.into());
 				}
 			}
@@ -1517,7 +2070,7 @@ impl IndexBuildReservationRelease {
 					// is part of the normal release contract, not a failure.
 				}
 				Err(_) => {
-					let _ = tx.tr.cancel().await;
+					let _ = tx.tr.storage_cancel().await;
 					return Err(reservations);
 				}
 			}
@@ -1525,7 +2078,7 @@ impl IndexBuildReservationRelease {
 		match tx.commit_store().await {
 			Ok(()) => Ok(()),
 			Err(_) => {
-				let _ = tx.tr.cancel().await;
+				let _ = tx.tr.storage_cancel().await;
 				Err(reservations)
 			}
 		}
@@ -1613,10 +2166,10 @@ impl CommitAction for ReleaseDefinitionHold {
 		Box::pin(async move { self.0.end() })
 	}
 
-	/// The commit half of a pair registered on both outcomes, which a rollback of a save point
-	/// must not discard, or the transaction's end would not release the hold.
+	/// The commit half of a pair registered on both outcomes, scoped to the save point of the
+	/// first definition on the table: a rollback of it drops this half and runs the other.
 	fn scope(&self) -> ActionScope {
-		ActionScope::Transaction
+		ActionScope::SavePoint
 	}
 }
 
@@ -1631,10 +2184,11 @@ impl RollbackAction for ReleaseDefinitionHold {
 		})
 	}
 
-	/// The rollback half of the same pair: a save point rollback leaves it queued, so the hold
-	/// lasts until the transaction itself ends.
+	/// The rollback half of the same pair: a rollback of the save point the first definition on
+	/// the table was made in undoes every definition on it, so it ends the hold then, as one whose
+	/// definition did not commit, and a later definition on the table holds it again.
 	fn scope(&self) -> ActionScope {
-		ActionScope::Transaction
+		ActionScope::SavePoint
 	}
 }
 
@@ -1933,14 +2487,45 @@ impl RollbackAction for ReleaseTableRemoval {
 	}
 }
 
+impl Transaction {
+	/// The state only a transaction that writes, keeps save points, builds indexes or draws
+	/// sequences holds, made on first use. A site that only reads or clears that state uses
+	/// `self.cold.get()` instead, where nothing made means nothing held.
+	fn cold(&self) -> &ColdState {
+		self.cold.get_or_init(Box::default)
+	}
+
+	/// How many save points are open.
+	fn save_point_depth(&self) -> usize {
+		self.cold.get().map_or(0, |cold| cold.save_point_marks.lock().len())
+	}
+}
+
 impl Drop for Transaction {
 	fn drop(&mut self) {
+		if *self.running_writers.get_mut() & (CLOSE_LEFT | CANCEL_OWED) != 0 {
+			// A test may leave a close unfinished deliberately, so this is only a warning there;
+			// anywhere else what the close left undone is a leak.
+			#[cfg(any(test, feature = "test-hooks"))]
+			tracing::warn!(
+				target: "surrealdb::core::kvs::tx",
+				"a transaction was dropped with its commit or cancel unfinished"
+			);
+			#[cfg(not(any(test, feature = "test-hooks")))]
+			tracing::error!(
+				target: "surrealdb::core::kvs::tx",
+				"a transaction was dropped with its commit or cancel unfinished"
+			);
+		}
 		if self.live_bucket != crate::triggers::NO_LIVE_BUCKET {
 			self.triggers.live.close(self.live_bucket);
 		}
 		self.end_live_write();
+		self.end_graph_fold_write();
+		self.release_all_row_locks();
 		if self.pins_snapshot_epoch.load(Ordering::SeqCst) {
 			self.triggers.live_registrations.unpin(self.snapshot_live_epoch, self.serial);
+			self.triggers.live_writes.unpin_snapshot(self.snapshot_live_epoch);
 		}
 	}
 }
@@ -2324,7 +2909,8 @@ impl Transaction {
 		db: DatabaseId,
 		tb: &TableName,
 	) -> Result<bool> {
-		if let Some(&settled) = self.graph_doc_ids_settled.lock().get(&(ns, db, tb.clone())) {
+		if let Some(&settled) = self.cold().graph_doc_ids_settled.lock().get(&(ns, db, tb.clone()))
+		{
 			return Ok(settled);
 		}
 		let key = TableKey {
@@ -2333,7 +2919,7 @@ impl Transaction {
 			tb: Cow::Borrowed(tb),
 		};
 		let settled = self.getu_key(&key).await?.is_some_and(|stored| stored.graph_doc_ids);
-		self.graph_doc_ids_settled.lock().insert((ns, db, tb.clone()), settled);
+		self.cold().graph_doc_ids_settled.lock().insert((ns, db, tb.clone()), settled);
 		Ok(settled)
 	}
 
@@ -2357,6 +2943,9 @@ impl Transaction {
 	///
 	/// `feature` is the store's feature level cell, shared by every transaction of
 	/// the store.
+	///
+	/// Spawns a task to run each commit or cancel the datastore keeps for want of one
+	/// ([`ParkedCloses::resume`]).
 	#[expect(clippy::too_many_arguments, reason = "each argument is a distinct shared handle")]
 	pub fn new(
 		local: bool,
@@ -2370,15 +2959,16 @@ impl Transaction {
 		sole_writer: bool,
 		feature: Arc<FeatureLevelCell>,
 	) -> Transaction {
+		triggers.parked_closes.resume();
 		Transaction {
 			local,
 			started_at: Instant::now(),
 			observer,
 			metrics: TransactionMetrics::new(),
 			tenant_identity: OnceLock::new(),
+			cold: OnceLock::new(),
 			tr,
 			cache: TransactionCache::new(config.transaction_cache_size),
-			speculative_caches: Mutex::new(Vec::new()),
 			sequences,
 			feature,
 			sole_writer,
@@ -2387,17 +2977,20 @@ impl Transaction {
 			held_spans: Default::default(),
 			births: Default::default(),
 			layout_epoch: AtomicU64::new(0),
+			shape_epoch: AtomicU64::new(0),
 			range_deletes: AtomicU64::new(0),
 			stored_format_admitted: AtomicBool::new(false),
 			stored_format_absent: AtomicBool::new(false),
 			catalog_write_poisoned: AtomicBool::new(false),
 			failed_statement_poisoned: AtomicBool::new(false),
+			running_writers: AtomicU64::new(0),
+			close_ended: tokio::sync::Notify::new(),
+			write_ops: AtomicU64::new(0),
 			catalog_stamps: AtomicU64::new(0),
 			catalog_touched: AtomicBool::new(false),
 			object_stamps: AtomicU64::new(0),
 			stamped_tables: Default::default(),
 			creations: Default::default(),
-			written_records: Default::default(),
 			shaped_indexes: Default::default(),
 			doc_lookups: Default::default(),
 			catalog_epoch,
@@ -2405,7 +2998,6 @@ impl Transaction {
 			state_changes: Arc::new(AtomicU64::new(0)),
 			catalog_reads: Default::default(),
 			changefeed: OnceLock::new(),
-			save_point_marks: parking_lot::Mutex::new(Vec::new()),
 			live_events: OnceLock::new(),
 			index_deltas: OnceLock::new(),
 			triggers,
@@ -2414,12 +3006,12 @@ impl Transaction {
 			trigger_graph_fold: AtomicBool::new(false),
 			trigger_table_migration: AtomicBool::new(false),
 			trigger_reclaim: AtomicBool::new(false),
-			migration_requests_made: parking_lot::Mutex::default(),
 			live_bucket: crate::triggers::NO_LIVE_BUCKET,
 			live_write_epoch: AtomicU64::new(NO_LIVE_EPOCH),
 			live_shard: crate::triggers::LiveShard::default(),
 			snapshot_live_epoch: NO_LIVE_EPOCH,
 			pins_snapshot_epoch: AtomicBool::new(false),
+			graph_fold_write: AtomicBool::new(false),
 			serial: next_serial(),
 			opened_at: None,
 			write_fence_exempt: AtomicBool::new(false),
@@ -2432,19 +3024,11 @@ impl Transaction {
 			interrupted_write_poisoned: AtomicBool::new(false),
 			commit_outcome_unknown: AtomicBool::new(false),
 			guarded_writes: AtomicU64::new(0),
-			pending_index_build_reservations: Mutex::new(Vec::new()),
-			cached_index_build_reservations: Mutex::new(HashMap::new()),
-			cached_index_admissions: Default::default(),
 			unseen_indexes: OnceLock::new(),
-			provisional_sequences: Mutex::new(HashMap::new()),
 			defines_any_sequence: AtomicBool::new(false),
-			provisional_draw_log: parking_lot::Mutex::new(DrawLog::default()),
-			commit_actions: parking_lot::Mutex::new(Vec::new()),
-			rollback_actions: parking_lot::Mutex::new(Vec::new()),
 			after_commit_waits: None,
 			external_effect: AtomicBool::new(false),
-			defers_build_waits: false,
-			graph_doc_ids_settled: parking_lot::Mutex::new(HashMap::new()),
+			after_commit_build_mode: AfterCommitBuildMode::None,
 		}
 	}
 
@@ -2464,15 +3048,14 @@ impl Transaction {
 	/// more than the limit. The accounting rules (range deletes, commit-time
 	/// feed writes, reservations never being refunded) are documented on
 	/// `TransactionConfig::transaction_max_write_keys`.
-	pub fn with_write_keys_limit(self, limit: Option<NonZeroU64>) -> Self {
+	pub fn with_write_keys_limit(self: Arc<Self>, limit: Option<NonZeroU64>) -> Arc<Self> {
 		self.arm_write_keys_limit(limit);
 		self
 	}
 
-	/// Arms the write-cardinality guard on a transaction that is already
-	/// wrapped in an `Arc` — the externally-supplied (client-owned)
-	/// transactions that statements execute on when one is set on a
-	/// `Datastore::run` request.
+	/// Arms the write-cardinality guard through a shared reference — for the
+	/// externally-supplied (client-owned) transactions that statements
+	/// execute on when one is set on a `Datastore::run` request.
 	/// Same contract as [`Self::with_write_keys_limit`]. Idempotent: the
 	/// first arming wins and later calls are silently ignored, so repeated
 	/// statement executions on one transaction keep a single limit.
@@ -2493,7 +3076,7 @@ impl Transaction {
 	/// guard is dropped, which the caller holds until the write has taken
 	/// effect.
 	fn reserve_write_slot(&self) -> Result<StateChange<'_>> {
-		let changed = self.state_change();
+		let changed = self.write_change()?;
 		// A speculation's writes never reach the storage, so they spend none
 		// of the statement's write allowance.
 		if self.tr.speculating() {
@@ -2523,18 +3106,21 @@ impl Transaction {
 	/// [`TransactionEvent`] carries the active session's namespace,
 	/// database, user, session id, and client IP. Typically called by the
 	/// [`crate::Datastore`] entry points that create a transaction
-	/// against an authenticated session, before the transaction is enclosed
-	/// in an `Arc`. Idempotent: subsequent calls are silently ignored.
-	pub fn with_tenant_identity(self, identity: Option<Arc<TenantIdentity>>) -> Self {
+	/// against an authenticated session. Idempotent: subsequent calls are
+	/// silently ignored.
+	pub fn with_tenant_identity(
+		self: Arc<Self>,
+		identity: Option<Arc<TenantIdentity>>,
+	) -> Arc<Self> {
 		if let Some(id) = identity {
 			let _ = self.tenant_identity.set(id);
 		}
 		self
 	}
 
-	/// Attach pre-resolved tenant identity to a transaction that is already
-	/// wrapped in an `Arc`. Idempotent: subsequent calls are silently
-	/// ignored.
+	/// Attach pre-resolved tenant identity through a shared reference, for a
+	/// transaction whose session is known only after it was handed out.
+	/// Idempotent: subsequent calls are silently ignored.
 	pub fn set_tenant_identity(&self, identity: Arc<TenantIdentity>) {
 		let _ = self.tenant_identity.set(identity);
 	}
@@ -2596,7 +3182,7 @@ impl Transaction {
 		&self,
 		release: IndexBuildReservationRelease,
 	) {
-		self.pending_index_build_reservations.lock().await.push(release);
+		self.cold().pending_index_build_reservations.lock().await.push(release);
 	}
 
 	/// Look up an admission reservation cached for this user transaction.
@@ -2621,7 +3207,7 @@ impl Transaction {
 		&self,
 		key: &CachedIndexBuildReservationKey,
 	) -> Result<Option<CachedIndexBuildReservationLookup>> {
-		let mut cache = self.cached_index_build_reservations.lock().await;
+		let mut cache = self.cold().cached_index_build_reservations.lock().await;
 		let Some(entry) = cache.get_mut(key) else {
 			return Ok(None);
 		};
@@ -2654,7 +3240,7 @@ impl Transaction {
 		initial_complete: bool,
 		next_mutation_seq: BuildTicketMutationSeq,
 	) {
-		self.cached_index_build_reservations.lock().await.insert(
+		self.cold().cached_index_build_reservations.lock().await.insert(
 			key,
 			CachedIndexBuildReservation {
 				generation,
@@ -2677,7 +3263,8 @@ impl Transaction {
 			return None;
 		}
 		let stamps = self.catalog_stamps();
-		self.cached_index_admissions
+		self.cold()
+			.cached_index_admissions
 			.lock()
 			.get(key)
 			.and_then(|(at, decision)| (*at == stamps).then_some(*decision))
@@ -2693,27 +3280,32 @@ impl Transaction {
 		if self.tr.speculating() {
 			return;
 		}
-		self.cached_index_admissions.lock().insert(key, (self.catalog_stamps(), decision));
+		self.cold().cached_index_admissions.lock().insert(key, (self.catalog_stamps(), decision));
 	}
 
 	/// Forget every cached admission decision. Called where this transaction
 	/// starts or removes an index build, which changes what a write must
 	/// decide without stamping a catalog version.
 	pub fn clear_cached_index_admissions(&self) {
-		self.cached_index_admissions.lock().clear();
+		if let Some(cold) = self.cold.get() {
+			cold.cached_index_admissions.lock().clear();
+		}
 	}
 
 	/// Remove a per-user-transaction admission reservation from the cache.
 	///
-	/// Called by admission when the first-use fence releases the ticket it
-	/// reserved, because the build went online or the index was retired: the
-	/// next mutation must not reuse that ticket, or it would hit a stale cache
-	/// entry and write `!bg(old_gen, *)` that no builder will replay.
+	/// Called by admission when the first-use fence does not queue under the
+	/// ticket it reserved (because the build went online, the index was
+	/// retired, or the fence rejected the write), or when a cached
+	/// reservation's recheck observes that the index was retired: the next
+	/// mutation must not hit a stale reservation entry, which would shadow a
+	/// cached admission decision, re-read `!bs`, or write `!bg(old_gen, *)`
+	/// under a released ticket.
 	pub async fn remove_cached_index_build_reservation(
 		&self,
 		key: &CachedIndexBuildReservationKey,
 	) {
-		self.cached_index_build_reservations.lock().await.remove(key);
+		self.cold().cached_index_build_reservations.lock().await.remove(key);
 	}
 
 	/// Publish a freshly allocated admission reservation into the per-user-txn
@@ -2732,7 +3324,7 @@ impl Transaction {
 		ticket: BuildTicket,
 		initial_complete: bool,
 	) -> CachedIndexBuildReservationLookup {
-		let mut cache = self.cached_index_build_reservations.lock().await;
+		let mut cache = self.cold().cached_index_build_reservations.lock().await;
 		cache.insert(
 			key,
 			CachedIndexBuildReservation {
@@ -2781,9 +3373,94 @@ impl Transaction {
 
 	/// Queue work to run once this transaction commits.
 	///
-	/// See [`Self::commit_actions`] for why an effect waits.
+	/// See [`ColdState::commit_actions`] for why an effect waits.
 	pub async fn on_commit(&self, action: Box<dyn CommitAction>) {
-		self.commit_actions.lock().push(action);
+		self.cold().commit_actions.lock().push(action);
+	}
+
+	/// Queue a fallible pre-commit check to validate inside this transaction
+	/// immediately before storage commit (or earlier via `SET CONSTRAINTS ... IMMEDIATE`).
+	///
+	/// Rolling back a save point drops every check queued since that save point opened.
+	pub fn add_pre_commit_check(&self, check: Box<dyn PreCommitCheck>) {
+		self.cold().pre_commit_checks.lock().push(check);
+	}
+
+	/// Set transaction-local `SET CONSTRAINTS` timing (`None` means `ALL`).
+	pub fn set_constraints_deferred(&self, names: Option<&[String]>, deferred: bool) {
+		let mut state = self.cold().deferred_constraints.lock();
+		match names {
+			None => {
+				state.all_deferred = Some(deferred);
+				state.per_constraint.clear();
+			}
+			Some(list) => {
+				for name in list {
+					state.per_constraint.insert(name.to_ascii_lowercase(), deferred);
+				}
+			}
+		}
+	}
+
+	/// Whether a `DEFERRABLE` constraint named `name` is currently deferred in
+	/// this transaction, given its declared `initially_deferred` mode.
+	pub fn is_constraint_deferred(&self, name: &str, initially_deferred: bool) -> bool {
+		let Some(cold) = self.cold.get() else {
+			return initially_deferred;
+		};
+		let state = cold.deferred_constraints.lock();
+		if let Some(&override_val) = state.per_constraint.get(&name.to_ascii_lowercase()) {
+			return override_val;
+		}
+		state.all_deferred.unwrap_or(initially_deferred)
+	}
+
+	/// Run and drain matching pre-commit checks (`None` runs all queued checks;
+	/// `Some(names)` runs checks whose `constraint_name()` matches any name in
+	/// `names`, case-insensitively).
+	///
+	/// If a check fails, that check and every unrun check after it are returned
+	/// to the queue so a caller recovering via savepoint or inspecting failure
+	/// does not lose unsatisfied checks.
+	pub async fn run_pre_commit_checks(self: &Arc<Self>, names: Option<&[String]>) -> Result<()> {
+		let Some(cold) = self.cold.get() else {
+			return Ok(());
+		};
+		let selected: Vec<Box<dyn PreCommitCheck>> = {
+			let mut queue = cold.pre_commit_checks.lock();
+			if queue.is_empty() {
+				return Ok(());
+			}
+			match names {
+				None => std::mem::take(&mut *queue),
+				Some(filter) => {
+					let mut keep = Vec::new();
+					let mut run = Vec::new();
+					for check in queue.drain(..) {
+						let matches = check.constraint_name().is_some_and(|cname| {
+							filter.iter().any(|n| n.eq_ignore_ascii_case(cname))
+						});
+						if matches {
+							run.push(check);
+						} else {
+							keep.push(check);
+						}
+					}
+					*queue = keep;
+					run
+				}
+			}
+		};
+		let mut iter = selected.into_iter();
+		while let Some(check) = iter.next() {
+			if let Err(err) = check.check(self).await {
+				let mut queue = self.cold().pre_commit_checks.lock();
+				queue.push(check);
+				queue.extend(iter);
+				return Err(err);
+			}
+		}
+		Ok(())
 	}
 
 	/// Accept work that statements leave for the owner to await after commit,
@@ -2795,9 +3472,31 @@ impl Transaction {
 	/// statement's. Only a transaction holding nothing but one blocking index
 	/// statement offers this: a build awaited after the commit may still fail,
 	/// and the definition it takes back must be all the transaction wrote.
-	pub fn with_after_commit_waits(mut self, waits: &AfterCommitWaits) -> Self {
-		self.after_commit_waits = Some(waits.downgrade());
-		self.defers_build_waits = true;
+	///
+	/// Applies to a freshly opened transaction only: it panics when the
+	/// transaction is already shared.
+	pub fn with_after_commit_waits(mut self: Arc<Self>, waits: &AfterCommitWaits) -> Arc<Self> {
+		let tx = Arc::get_mut(&mut self).expect(SOLE_OWNER);
+		tx.after_commit_waits = Some(waits.downgrade());
+		tx.after_commit_build_mode = AfterCommitBuildMode::Always;
+		self
+	}
+
+	/// Accept after-commit waits for blocking index builds whenever the transaction
+	/// has already written records or minted uncommitted migrations on the indexed
+	/// table, while still building inline when the table is untouched so constraints
+	/// such as `UNIQUE` on newly created tables enforce immediately within the
+	/// transaction.
+	///
+	/// Applies to a freshly opened transaction only: it panics when the
+	/// transaction is already shared.
+	pub fn with_conditional_after_commit_waits(
+		mut self: Arc<Self>,
+		waits: &AfterCommitWaits,
+	) -> Arc<Self> {
+		let tx = Arc::get_mut(&mut self).expect(SOLE_OWNER);
+		tx.after_commit_waits = Some(waits.downgrade());
+		tx.after_commit_build_mode = AfterCommitBuildMode::WhenNeeded;
 		self
 	}
 
@@ -2809,17 +3508,32 @@ impl Transaction {
 	/// The owner takes on awaiting what is queued, as for
 	/// [`Self::with_after_commit_waits`], and reporting each wait's outcome as
 	/// the result of the statement that queued it.
-	pub fn with_materialise_waits(mut self, waits: &AfterCommitWaits) -> Self {
-		self.after_commit_waits = Some(waits.downgrade());
-		self.defers_build_waits = false;
+	///
+	/// Applies to a freshly opened transaction only: it panics when the
+	/// transaction is already shared.
+	pub fn with_materialise_waits(mut self: Arc<Self>, waits: &AfterCommitWaits) -> Arc<Self> {
+		let tx = Arc::get_mut(&mut self).expect(SOLE_OWNER);
+		tx.after_commit_waits = Some(waits.downgrade());
+		tx.after_commit_build_mode = AfterCommitBuildMode::None;
 		self
 	}
 
-	/// Whether this transaction's owner awaits a blocking build after it
+	/// Whether this transaction's owner always awaits a blocking build after it
 	/// commits, rather than the statement awaiting it inside the transaction
 	/// (see [`Self::with_after_commit_waits`]).
 	pub fn accepts_after_commit_waits(&self) -> bool {
-		self.defers_build_waits && self.accepts_materialise_waits()
+		self.after_commit_build_mode == AfterCommitBuildMode::Always
+			&& self.accepts_materialise_waits()
+	}
+
+	/// Whether this transaction's owner can await a blocking build after commit
+	/// when the transaction has already written records or minted uncommitted
+	/// migrations on the indexed table (true for both
+	/// [`Self::with_after_commit_waits`] and
+	/// [`Self::with_conditional_after_commit_waits`]).
+	pub fn accepts_conditional_after_commit_waits(&self) -> bool {
+		self.after_commit_build_mode != AfterCommitBuildMode::None
+			&& self.accepts_materialise_waits()
 	}
 
 	/// Whether this transaction's owner awaits, after it commits, a blocking
@@ -2863,16 +3577,69 @@ impl Transaction {
 
 	/// Queue work to run if this transaction does not commit.
 	///
-	/// See [`Self::rollback_actions`] for what belongs here.
+	/// See [`ColdState::rollback_actions`] for what belongs here.
 	pub async fn on_rollback(&self, action: Box<dyn RollbackAction>) {
-		self.rollback_actions.lock().push(action);
+		self.cold().rollback_actions.lock().push(action);
+	}
+
+	/// Register `buffer` so its save point frames open, fold and unwind in step
+	/// with this transaction's, and are cleared when the transaction is
+	/// cancelled.
+	///
+	/// Held weakly: a buffer kept in a layer above the datastore may hold
+	/// contexts that reach this transaction, while the caller that flushes the
+	/// buffer once the transaction commits owns the strong handle. If save
+	/// points are already open on this transaction when `buffer` is attached
+	/// (for instance when a batch runs on a caller-owned transaction inside an
+	/// open save point), `buffer` is advanced to the same save point depth
+	/// first.
+	pub fn track_save_point_buffer<B: SavePointBuffer>(&self, buffer: &Arc<B>) {
+		let depth = self.save_point_depth();
+		for _ in 0..depth {
+			buffer.push_save_point();
+		}
+		let weak = Arc::downgrade(buffer) as std::sync::Weak<dyn SavePointBuffer>;
+		let mut buffers = self.cold().save_point_buffers.lock();
+		buffers.retain(|existing| existing.strong_count() > 0);
+		buffers.push(weak);
+	}
+
+	/// Drive every still-live [`SavePointBuffer`] registered with
+	/// [`Self::track_save_point_buffer`], dropping expired weak handles and
+	/// running `f` outside the save point buffers.
+	fn with_save_point_buffers(&self, f: impl Fn(&dyn SavePointBuffer)) {
+		let live: Vec<Arc<dyn SavePointBuffer>> = {
+			let Some(cold) = self.cold.get() else {
+				return;
+			};
+			let mut buffers = cold.save_point_buffers.lock();
+			if buffers.is_empty() {
+				return;
+			}
+			let mut live = Vec::with_capacity(buffers.len());
+			buffers.retain(|weak| match weak.upgrade() {
+				Some(strong) => {
+					live.push(strong);
+					true
+				}
+				None => false,
+			});
+			live
+		};
+		for buffer in &live {
+			f(buffer.as_ref());
+		}
 	}
 
 	/// Records that this transaction has defined `sq`, so a draw from it is
 	/// served by this transaction rather than from the node's allocator map.
-	/// See [`Self::provisional_sequences`].
+	/// See [`ColdState::provisional_sequences`].
 	pub async fn sequence_defined_here(&self, ns: NamespaceId, db: DatabaseId, sq: String) {
-		self.provisional_sequences.lock().await.insert((ns, db, sq), Arc::new(Mutex::new(None)));
+		self.cold()
+			.provisional_sequences
+			.lock()
+			.await
+			.insert((ns, db, sq), Arc::new(Mutex::new(None)));
 		self.defines_any_sequence.store(true, Ordering::Release);
 	}
 
@@ -2887,7 +3654,7 @@ impl Transaction {
 	/// Starts collecting the values drawn from sequences this transaction
 	/// defined. See [`DrawRecording`].
 	pub fn record_provisional_draws(&self) -> DrawRecording<'_> {
-		let mut log = self.provisional_draw_log.lock();
+		let mut log = self.cold().provisional_draw_log.lock();
 		log.recordings += 1;
 		DrawRecording {
 			tx: self,
@@ -2904,7 +3671,7 @@ impl Transaction {
 		sq: &str,
 		value: i64,
 	) {
-		let mut log = self.provisional_draw_log.lock();
+		let mut log = self.cold().provisional_draw_log.lock();
 		if log.recordings > 0 {
 			log.draws.push(ProvisionalDraw {
 				ns,
@@ -2915,12 +3682,12 @@ impl Transaction {
 		}
 	}
 
-	/// Captures [`Self::provisional_sequences`] for a save point opening now.
+	/// Captures [`ColdState::provisional_sequences`] for a save point opening now.
 	async fn snapshot_provisional_sequences(&self) -> ProvisionalSnapshot {
 		if !self.defines_any_sequence.load(Ordering::Acquire) {
 			return Vec::new();
 		}
-		let held = self.provisional_sequences.lock().await;
+		let held = self.cold().provisional_sequences.lock().await;
 		let mut snapshot = Vec::with_capacity(held.len());
 		for (key, slot) in held.iter() {
 			snapshot.push((key.clone(), slot.lock().await.clone()));
@@ -2928,12 +3695,12 @@ impl Transaction {
 		snapshot
 	}
 
-	/// Puts [`Self::provisional_sequences`] back as `snapshot` captured it.
+	/// Puts [`ColdState::provisional_sequences`] back as `snapshot` captured it.
 	async fn restore_provisional_sequences(&self, snapshot: ProvisionalSnapshot) {
 		if !self.defines_any_sequence.load(Ordering::Acquire) {
 			return;
 		}
-		*self.provisional_sequences.lock().await = snapshot
+		*self.cold().provisional_sequences.lock().await = snapshot
 			.into_iter()
 			.map(|(key, allocator)| (key, Arc::new(Mutex::new(allocator))))
 			.collect();
@@ -2950,7 +3717,7 @@ impl Transaction {
 		if !self.defines_any_sequence.load(Ordering::Acquire) {
 			return None;
 		}
-		self.provisional_sequences.lock().await.get(&(ns, db, sq.to_owned())).cloned()
+		self.cold().provisional_sequences.lock().await.get(&(ns, db, sq.to_owned())).cloned()
 	}
 
 	/// The sequence allocators this transaction was opened with.
@@ -2970,7 +3737,7 @@ impl Transaction {
 	/// concurrently, so work that reads committed state on many tasks can read
 	/// it through one each, where reads through a single shared transaction
 	/// would queue. The caller cancels it when done.
-	pub async fn open_read_snapshot(&self) -> Result<Transaction> {
+	pub async fn open_read_snapshot(&self) -> Result<Arc<Transaction>> {
 		self.sequences
 			.transaction_factory()
 			.transaction(TransactionType::Read, self.sequences.clone())
@@ -2980,11 +3747,6 @@ impl Transaction {
 	/// Check if the transaction is local or remote
 	pub fn is_local(&self) -> bool {
 		self.local
-	}
-
-	/// Enclose this transaction in an [`Arc`]
-	pub fn enclose(self) -> Arc<Transaction> {
-		Arc::new(self)
 	}
 
 	/// Check if the transaction is finished.
@@ -3000,12 +3762,42 @@ impl Transaction {
 	/// Cancel a transaction.
 	///
 	/// This reverses all changes made within the transaction.
+	///
+	/// A cancel that finds a statement that may write still running in the transaction
+	/// ([`Self::arm_writer`]) returns at once: nothing of the transaction persists, and the last
+	/// such statement to end starts the cancel ([`Self::disarm_writer`]), so what the statement
+	/// registers for the rollback is undone with the rest. A cancel after the transaction's commit
+	/// or cancel has begun runs nothing: it waits for that close to end, running it itself where
+	/// it was kept for want of a task, and fails with [`KvsError::TransactionFinished`]
+	/// ([`Self::await_close`]).
+	///
+	/// A caller may drop this future: the cancel runs to its end all the same ([`CloseRun`]).
 	#[cfg_attr(
 		feature = "observability",
 		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::tx", skip_all)
 	)]
-	pub async fn cancel(&self) -> Result<()> {
-		self.cancel_sealed().await
+	pub async fn cancel(self: &Arc<Self>) -> Result<()> {
+		// A close kept with the datastore may hold what this one waits for: an index's guard
+		// fence, or a live-write or epoch count.
+		self.triggers.parked_closes.resume();
+		match self.begin_close() {
+			Close::Now => {}
+			Close::Owed => return Ok(()),
+			Close::Begun => return self.close_begun().await,
+		}
+		CloseRun::inline(Arc::clone(self), self.cancel_run()).await
+	}
+
+	/// The cancel of a transaction whose close has begun, boxed to be run by whichever holder has
+	/// it ([`CloseRun`]).
+	#[inline(never)]
+	fn cancel_run(self: &Arc<Self>) -> CloseFuture {
+		let end = CloseEnd::new(Arc::clone(self));
+		Box::pin(async move {
+			let cancelled = end.tx.cancel_body().await;
+			end.finished();
+			cancelled
+		})
 	}
 
 	#[inline(never)]
@@ -3022,6 +3814,10 @@ impl Transaction {
 		if let Some(live_events) = self.live_events.get() {
 			live_events.clear();
 		}
+		self.with_save_point_buffers(SavePointBuffer::clear);
+		if let Some(cold) = self.cold.get() {
+			cold.save_point_buffers.lock().clear();
+		}
 		// Discard any buffered index deltas
 		if let Some(index_deltas) = self.index_deltas.get() {
 			index_deltas.clear();
@@ -3036,8 +3832,10 @@ impl Transaction {
 		// the only thing that earns `Success`. `Outcome::Error` stays reserved
 		// for a cancel the driver itself failed to perform, which leaves the
 		// transaction's durability unknown rather than known-discarded.
-		let result = self.tr.cancel().await;
+		let result = self.tr.storage_cancel().await;
+		self.release_all_row_locks();
 		self.end_live_write();
+		self.end_graph_fold_write();
 		let cleanup_result = self.run_rollback_actions().await;
 		let release_result = self.release_index_build_reservations().await;
 		self.discard_commit_actions().await;
@@ -3082,6 +3880,18 @@ impl Transaction {
 			}
 			.into());
 		}
+		if self.stored_format_admitted.load(Ordering::Acquire)
+			&& !self.feature.stored_format_recorded()
+			&& let Err(e) = Box::pin(self.ensure_stored_format_recorded()).await
+		{
+			if let Err(err) = self.cancel_bare().await {
+				tracing::warn!(
+					target: "surrealdb::core::kvs::tx",
+					"transaction cleanup failed after recording the stored-format ledger entry failed: {err}"
+				);
+			}
+			return Err(e);
+		}
 		// Admitted, and bounded, as every write commit is ([`Self::admit_commit`]).
 		let committing = match self.admit_commit() {
 			Ok(committing) => committing,
@@ -3097,6 +3907,7 @@ impl Transaction {
 		};
 		let committed = self.commit_store_bounded().await;
 		drop(committing);
+		self.release_all_row_locks();
 		Ok(committed?)
 	}
 
@@ -3118,8 +3929,8 @@ impl Transaction {
 	///   See [`Self::poison_interrupted_write`].
 	/// - A schema statement that failed after writing part of its change leaves a catalog change
 	///   the statement did not finish. See [`Self::catalog_write_poisoned`].
-	/// - Any statement that failed after writing part of its change, in a transaction its caller
-	///   owns, leaves that part. See [`Self::poison_failed_statement`].
+	/// - Any statement that failed or was dropped after writing part of its change, in a
+	///   transaction its caller owns, leaves that part. See [`Self::poison_failed_statement`].
 	///
 	/// Each is reachable at an explicit COMMIT: a client-owned (RPC/SDK)
 	/// transaction survives the statement error that set the flag. An explicit
@@ -3176,25 +3987,178 @@ impl Transaction {
 	}
 
 	/// Refuses this transaction's COMMIT, because a statement run in it failed
-	/// after it had written part of its change.
+	/// or was dropped after it had written part of its change.
 	///
 	/// A statement's writes reach the transaction as it runs, and nothing takes
-	/// them back when it fails: a `DEFINE INDEX` has written its definition when
-	/// its build is refused, a `CREATE` has written its record when a `UNIQUE`
-	/// index refuses the value, and a multi-row `INSERT` has written the rows
-	/// before the one refused. A transaction the statement ran alone in is
-	/// cancelled, and a `BEGIN` block is cancelled whole; but a transaction its
-	/// caller owns (RPC/SDK) survives the error and can still issue COMMIT, which
-	/// would make the part durable without the rest. The flag makes the refusal
-	/// the transaction's own, whatever the caller does with the error, and the
-	/// refused commit cancels the transaction, so what the statement left
-	/// outside it is cleaned up as for any cancel.
+	/// them back when it fails or its future is dropped: a `DEFINE INDEX` has
+	/// written its definition when its build is refused, a `CREATE` has written
+	/// its record when a `UNIQUE` index refuses the value or a request deadline
+	/// cuts its events short, and a multi-row `INSERT` has written the rows
+	/// before the one refused or interrupted. A transaction the statement ran
+	/// alone in is cancelled, and a `BEGIN` block is cancelled whole; but a
+	/// transaction its caller owns (RPC/SDK) survives the error or timeout and
+	/// can still issue COMMIT, which would make the part durable without the
+	/// rest. The flag makes the refusal the transaction's own, whatever the
+	/// caller does next, and the refused commit cancels the transaction, so what
+	/// the statement left outside it is cleaned up as for any cancel.
 	///
-	/// A statement that fails before it writes anything leaves the transaction
+	/// A statement that stops before it writes anything leaves the transaction
 	/// as it was, and its caller may still commit what the other statements
 	/// wrote.
 	pub fn poison_failed_statement(&self) {
 		self.failed_statement_poisoned.store(true, Ordering::Relaxed);
+	}
+
+	/// Records that a statement that may write is running in this transaction, until
+	/// [`Self::disarm_writer`] is called for it.
+	///
+	/// A transaction its caller owns (RPC/SDK) can run several requests at once, and can be sent
+	/// its COMMIT or CANCEL while one of them is still running. Once either has begun this
+	/// refuses with [`KvsError::TransactionFinished`], so the statement must not start. A commit
+	/// or cancel that finds statements armed persists nothing and leaves the cancel owed, for the
+	/// last of them to disarm to start ([`Self::begin_close`], [`Self::disarm_writer`]). Each side
+	/// is one atomic read-modify-write of [`Self::running_writers`], so they are ordered and the
+	/// later one sees the earlier: a statement armed first defers the close, and a close begun
+	/// first refuses the statement. Neither leaves a write the commit has passed over, nor a
+	/// cleanup the statement registers after the cancel has drained them.
+	pub fn arm_writer(&self) -> Result<()> {
+		self.running_writers
+			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+				(state & CLOSING == 0).then_some(state + 1)
+			})
+			.map(drop)
+			.map_err(|_| KvsError::TransactionFinished.into())
+	}
+
+	/// [`Self::arm_writer`], ended when the returned guard is dropped ([`Self::disarm_writer`]).
+	///
+	/// For work that may write and can outlive the statement that started it, such as a task the
+	/// statement spawned and abandoned: while the guard is held, a commit or cancel begun meanwhile
+	/// persists nothing, refuses the work's writes ([`CANCEL_OWED`]), and runs its cancel only once
+	/// the guard is dropped.
+	pub fn arm_writer_held(self: &Arc<Self>) -> Result<WriterArm> {
+		self.arm_writer()?;
+		Ok(WriterArm(Arc::clone(self)))
+	}
+
+	/// Ends what [`Self::arm_writer`] recorded, for a statement that returned or was dropped.
+	///
+	/// Anything the statement decided about the transaction — a poison it set, such as
+	/// [`Self::poison_failed_statement`] — must be set before this is called. The release here
+	/// orders it before the commit that observes the count fall, which reads the poisons only
+	/// after.
+	///
+	/// The statement that takes the count to zero while a cancel is owed ([`CANCEL_OWED`]) clears
+	/// it, in the same read-modify-write, and starts that cancel: exactly once, since one
+	/// decrement takes the count to zero while the bit is set, and the bit is set at most once,
+	/// [`CLOSING`] refusing every later close and arm. This is called from a guard's `Drop`, which
+	/// cannot await, so the cancel runs on a task of its own, or is kept with the datastore where
+	/// no task can be spawned, for the transaction's next commit or cancel, or its datastore, to
+	/// run ([`CloseRun::hand_on`]).
+	///
+	/// A call with no statement armed changes nothing, so it cannot borrow from the bits above
+	/// [`WRITERS`].
+	pub fn disarm_writer(self: &Arc<Self>) {
+		let Ok(before) =
+			self.running_writers.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+				if state & WRITERS == 0 {
+					return None;
+				}
+				let after = state - 1;
+				Some(if after & WRITERS == 0 {
+					after & !CANCEL_OWED
+				} else {
+					after
+				})
+			})
+		else {
+			debug_assert!(false, "a statement disarmed without being armed");
+			return;
+		};
+		if before & WRITERS == 1 && before & CANCEL_OWED != 0 {
+			CloseRun::hand_on(Arc::clone(self), self.cancel_run());
+		}
+	}
+
+	/// Begins this transaction's commit or cancel, as one read-modify-write of
+	/// [`Self::running_writers`]:
+	///
+	/// - Another commit or cancel began first: [`Close::Begun`], and nothing changes. The caller
+	///   runs nothing, and waits for that close to end ([`Self::await_close`]).
+	/// - No statement that may write is running: [`Close::Now`], and the caller ends the
+	///   transaction itself.
+	/// - Some are running: [`Close::Owed`]. The transaction persists nothing, and the last of them
+	///   to disarm starts the cancel ([`Self::disarm_writer`]).
+	///
+	/// [`CLOSING`] is set in every case, so no statement that may write arms after this.
+	fn begin_close(&self) -> Close {
+		let before =
+			self.running_writers.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+				if state & CLOSING != 0 {
+					None
+				} else if state & WRITERS == 0 {
+					Some(state | CLOSING)
+				} else {
+					Some(state | CLOSING | CANCEL_OWED)
+				}
+			});
+		match before {
+			Err(_) => Close::Begun,
+			Ok(state) if state & WRITERS == 0 => Close::Now,
+			Ok(_) => Close::Owed,
+		}
+	}
+
+	/// The answer of a commit or cancel that found the transaction's close begun
+	/// ([`Close::Begun`]): [`KvsError::TransactionFinished`], once that close has ended
+	/// ([`Self::await_close`]).
+	async fn close_begun(self: &Arc<Self>) -> Result<()> {
+		// Boxed: only a close that overlaps another pays for the wait's size.
+		Box::pin(self.await_close()).await;
+		Err(KvsError::TransactionFinished.into())
+	}
+
+	/// Waits until the transaction's close has ended ([`CLOSE_ENDED`]): the close an earlier
+	/// commit or cancel began, or the cancel owed to the statements still running, once the last
+	/// of them has started it ([`Self::disarm_writer`]). A close kept with the datastore for want
+	/// of a task ([`ParkedCloses`]) is taken and run here, so a transaction whose last close is
+	/// this one has its close finished by it.
+	///
+	/// No wake-up is lost: this registers with [`Self::close_ended`] before the read-modify-write
+	/// that sets [`CLOSE_AWAITED`], and both the end of the close and its keeping read that bit
+	/// after they are recorded ([`CloseEnd`], [`ParkedCloses::park`]).
+	async fn await_close(self: &Arc<Self>) {
+		loop {
+			let ended = self.close_ended.notified();
+			let mut ended = std::pin::pin!(ended);
+			ended.as_mut().enable();
+			if self.running_writers.fetch_or(CLOSE_AWAITED, Ordering::AcqRel) & CLOSE_ENDED != 0 {
+				return;
+			}
+			// Counted while it takes and runs its own kept close, so the datastore's finishing
+			// waits for it; once that finishing has begun, the close is left kept for it to run.
+			if let Some(counted) = self.triggers.parked_closes.counted()
+				&& let Some(run) = self.triggers.parked_closes.take_of(self)
+			{
+				if let Err(err) = CloseRun::inline(Arc::clone(self), run).await {
+					tracing::warn!(
+						target: "surrealdb::core::kvs::tx",
+						"a commit or cancel its caller stopped waiting for failed: {err}"
+					);
+				}
+				drop(counted);
+				continue;
+			}
+			ended.await;
+		}
+	}
+
+	/// Wakes the commits and cancels waiting for this transaction's close, if any waits
+	/// ([`CLOSE_AWAITED`]).
+	fn wake_close_waiters(&self) {
+		if self.running_writers.load(Ordering::Acquire) & CLOSE_AWAITED != 0 {
+			self.close_ended.notify_waiters();
+		}
 	}
 
 	/// Record that a statement in this transaction has done something outside it that its
@@ -3224,11 +4188,18 @@ impl Transaction {
 	/// to commit. The flag makes the refusal the transaction's own, whatever the
 	/// caller does with the error.
 	///
-	/// A rollback to a save point does not clear it, even one taken ahead of the
-	/// stopped write, matching the write-cardinality guard. A statement that rolls
-	/// back past the stopped write and completes — an `INSERT IGNORE` skipping the
-	/// row — still has its transaction's commit refused: that costs the caller a
-	/// retry, where committing a half-indexed record would cost a corrupt index.
+	/// A rollback to a save point opened with [`Self::new_save_point`] does not
+	/// clear it, even one taken ahead of the stopped write, matching the
+	/// write-cardinality guard: the engine's own scopes (a write's retry attempt, a
+	/// `catch` scope) roll back past the stopped write and carry on, and a
+	/// statement that completes that way — an `INSERT IGNORE` skipping the row —
+	/// still has its transaction's commit refused. That costs the caller a retry,
+	/// where committing a half-indexed record would cost a corrupt index.
+	///
+	/// A clean rollback to a save point opened ahead of the stopped write with
+	/// [`Self::new_statement_save_point`] clears it: that rollback undid the whole
+	/// failed SQL statement, record and index entries alike, and the SQL client
+	/// was told the statement failed.
 	pub fn poison_interrupted_write(&self) {
 		self.interrupted_write_poisoned.store(true, Ordering::Relaxed);
 	}
@@ -3259,35 +4230,79 @@ impl Transaction {
 	/// Cancel without draining the registered close-time actions. See
 	/// [`Self::commit_bare`].
 	pub async fn cancel_bare(&self) -> Result<()> {
-		let cancelled = self.tr.cancel().await;
+		let cancelled = self.tr.storage_cancel().await;
 		self.end_live_write();
+		self.end_graph_fold_write();
 		Ok(cancelled?)
 	}
 
 	/// Commit a transaction.
 	///
 	/// This attempts to commit all changes made within the transaction.
+	///
+	/// A commit that finds a statement that may write still running in the transaction
+	/// ([`Self::arm_writer`]) is refused with
+	/// [`crate::error::DatastoreError::CommitWithStatementRunning`]: nothing persists, and the
+	/// transaction is cancelled once the last such statement has ended, as for [`Self::cancel`].
+	/// A commit after the transaction's commit or cancel has begun runs nothing: it waits for that
+	/// close to end, running it itself where it was kept for want of a task, and fails with
+	/// [`KvsError::TransactionFinished`] ([`Self::await_close`]).
+	///
+	/// A caller may drop this future: the commit runs to its end all the same, its storage commit
+	/// included, and lands or fails as it would have had the caller waited ([`CloseRun`]).
 	#[cfg_attr(
 		feature = "observability",
 		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::tx", skip_all)
 	)]
-	pub async fn commit(&self) -> Result<()> {
-		self.commit_sealed().await
+	pub async fn commit(self: &Arc<Self>) -> Result<()> {
+		// A close kept with the datastore may hold what this one waits for: an index's guard
+		// fence, or a live-write or epoch count.
+		self.triggers.parked_closes.resume();
+		// Close the fence against statements that may write ([`Self::arm_writer`]) before
+		// anything else, and refuse if one is still running: what it writes would land in the
+		// commit part-way, or not at all. The refusal leaves the transaction's cancel owed, for
+		// the last running statement to start, as [`Self::cancel`] does: every caller has claimed
+		// the transaction from its owner before committing it, so nothing else would end it.
+		// The poisons are read after the fence: a statement disarms only once it has set any
+		// poison it owes.
+		match self.begin_close() {
+			Close::Now => {}
+			Close::Owed => {
+				return Err(crate::error::DatastoreError::CommitWithStatementRunning.into());
+			}
+			Close::Begun => return self.close_begun().await,
+		}
+		CloseRun::inline(Arc::clone(self), self.commit_run()).await
 	}
 
+	/// The commit of a transaction whose close has begun, boxed to be run by whichever holder has
+	/// it ([`CloseRun`]).
 	#[inline(never)]
-	fn commit_sealed(&self) -> OutOfLine<impl Future<Output = Result<()>>> {
-		OutOfLine::new(self.commit_body())
+	fn commit_run(self: &Arc<Self>) -> CloseFuture {
+		let end = CloseEnd::new(Arc::clone(self));
+		Box::pin(async move {
+			let committed = end.tx.commit_body().await;
+			end.finished();
+			committed
+		})
 	}
 
-	async fn commit_body(&self) -> Result<()> {
+	/// The body of a commit that has begun the transaction's close itself ([`Close::Now`]). Every
+	/// refusal below cancels in place, past the fence the commit closed.
+	async fn commit_body(self: &Arc<Self>) -> Result<()> {
 		// Refuse a commit the transaction is no longer allowed to make, and roll
 		// back instead. See [`Self::poisoned`].
 		if let Err(e) = self.poisoned() {
-			if let Err(err) = self.cancel().await {
+			cold(|| self.cancel_abandoned_commit(CommitAbandoned::Poisoned)).await;
+			return Err(e);
+		}
+		// Run queued pre-commit checks (such as deferred SQL constraints) against
+		// this transaction's uncommitted writes before storage commit.
+		if let Err(e) = self.run_pre_commit_checks(None).await {
+			if let Err(err) = self.cancel_sealed().await {
 				tracing::warn!(
 					target: "surrealdb::core::kvs::tx",
-					"transaction cleanup failed after a poisoned commit was refused: {err}"
+					"transaction cleanup failed after pre-commit check failed; preserving original error {e}: {err}"
 				);
 			}
 			return Err(e);
@@ -3296,27 +4311,17 @@ impl Transaction {
 		// part of this transaction's write set. Failure falls into the same
 		// cancel-and-report path as the changefeed flush below.
 		if let Err(e) = self.store_index_deltas().await {
-			if let Err(err) = self.cancel().await {
-				tracing::warn!(
-					target: "surrealdb::core::kvs::tx",
-					"transaction cleanup failed after index-delta storage failed; preserving original error {e}: {err}"
-				);
-			}
+			cold(|| self.cancel_abandoned_commit(CommitAbandoned::IndexDeltas(&e))).await;
 			return Err(e);
 		}
 		// Store any buffered changefeed entries. Failure here falls into
 		// `cancel`, which itself emits the transaction event, so avoid
 		// double-emission from this path.
 		if let Err(e) = self.store_changes().await {
-			if let Err(err) = self.cancel().await {
-				tracing::warn!(
-					target: "surrealdb::core::kvs::tx",
-					"transaction cleanup failed after changefeed storage failed; preserving original store_changes error {e}: {err}"
-				);
-			}
 			// The cleanup error is secondary here. Callers need the original
 			// store_changes error so retry/error classification uses the
 			// operation that first made commit impossible.
+			cold(|| self.cancel_abandoned_commit(CommitAbandoned::Changes(&e))).await;
 			return Err(e);
 		}
 		// Arm the pending-state guards this transaction wrote under,
@@ -3325,22 +4330,30 @@ impl Transaction {
 		// that buffered a guard: the arming holds a transaction of its own, which
 		// would otherwise grow every commit's future by its size.
 		let arming = if self.index_deltas.get().is_some_and(|buffer| buffer.has_pending_guards()) {
-			Box::pin(self.arm_pending_guards()).await
+			cold(|| self.arm_pending_guards()).await
 		} else {
 			Ok(PendingGuardFences::default())
 		};
 		let guard_fences = match arming {
 			Ok(fences) => fences,
 			Err(e) => {
-				if let Err(err) = self.cancel().await {
-					tracing::warn!(
-						target: "surrealdb::core::kvs::tx",
-						"transaction cleanup failed after arming pending-state guards failed; preserving original error {e}: {err}"
-					);
-				}
+				cold(|| self.cancel_abandoned_commit(CommitAbandoned::Arming(&e))).await;
 				return Err(e);
 			}
 		};
+		if self.stored_format_admitted.load(Ordering::Acquire)
+			&& !self.feature.stored_format_recorded()
+			&& let Err(e) = Box::pin(self.ensure_stored_format_recorded()).await
+		{
+			guard_fences.finish();
+			if let Err(err) = self.cancel_sealed().await {
+				tracing::warn!(
+					target: "surrealdb::core::kvs::tx",
+					"transaction cleanup failed after recording the stored-format ledger entry failed; preserving original error {e}: {err}"
+				);
+			}
+			return Err(e);
+		}
 		#[cfg(any(test, feature = "test-hooks"))]
 		if let Some(hook) = self.triggers.take_before_commit_hook() {
 			hook().await;
@@ -3350,20 +4363,18 @@ impl Transaction {
 			Ok(committing) => committing,
 			Err(refused) => {
 				guard_fences.finish();
-				if let Err(err) = self.cancel().await {
-					tracing::warn!(
-						target: "surrealdb::core::kvs::tx",
-						"transaction cleanup failed after its commit was refused: {err}"
-					);
-				}
+				cold(|| self.cancel_abandoned_commit(CommitAbandoned::Refused)).await;
 				return Err(refused.into());
 			}
 		};
 		let committed = self.commit_store_bounded().await;
 		drop(committing);
+		self.release_all_row_locks();
 		#[cfg(any(test, feature = "test-hooks"))]
 		let committed = match committed {
-			Ok(()) if !self.rollback_actions.lock().is_empty() => {
+			Ok(())
+				if self.cold.get().is_some_and(|cold| !cold.rollback_actions.lock().is_empty()) =>
+			{
 				match self.triggers.take_commit_applied_unknown() {
 					Some(hook) => {
 						if let Some(hook) = hook {
@@ -3379,95 +4390,14 @@ impl Transaction {
 			committed => committed,
 		};
 		if committed.is_ok() && guard_fences.leases_relied.is_some() {
-			Box::pin(self.recover_writer_leases(&guard_fences)).await;
+			cold(|| self.recover_writer_leases(&guard_fences)).await;
 		}
 		if committed.is_ok() && !guard_fences.wiped.is_empty() {
-			Box::pin(self.arm_guards_after_wipe(&guard_fences)).await;
+			cold(|| self.arm_guards_after_wipe(&guard_fences)).await;
 		}
 		guard_fences.finish();
 		if let Err(e) = committed {
-			// Record the write-set size, which is what separates an over-large
-			// transaction from an unhealthy cluster and which storage-layer
-			// errors do not carry.
-			//
-			// Outcomes callers expect and already handle are excluded, so
-			// ordinary traffic cannot amplify into the level operators alert
-			// on: retryable conflicts are re-driven in a loop, `Shutdown`
-			// arrives once per draining transaction on every graceful restart,
-			// and the conditional-write misses are how `put_compare` and
-			// `del_compare` report a lost race, which on last-writer-wins
-			// backends surfaces here at commit rather than at the call.
-			//
-			// The error text is omitted rather than interpolated: backend
-			// errors can embed encoded record keys. The error itself reaches
-			// the caller, and the backend logs its own cause under this span.
-			let expected_outcome = e.is_retryable()
-				|| matches!(
-					e,
-					KvsError::Shutdown
-						| KvsError::TransactionConditionNotMet
-						| KvsError::TransactionKeyAlreadyExists
-				);
-			if !expected_outcome {
-				let written = self.metrics.snapshot();
-				tracing::warn!(
-					target: "surrealdb::core::kvs::tx",
-					keys_written = written.keys_written,
-					bytes_written = written.total_bytes_written,
-					// Write ops only: `ops_total` counts reads as well, which
-					// would make a read-heavy transaction look write-heavy.
-					write_ops = written
-						.ops_put
-						.saturating_add(written.ops_set)
-						.saturating_add(written.ops_del),
-					"transaction commit failed",
-				);
-			}
-			// A commit refused because the datastore is shutting down was
-			// rejected before it applied (the engine gate blocks it ahead of
-			// `inner.commit()`), so the cleanup below is correct: nothing was
-			// written. All other cleanup writes it triggers are refused the
-			// same way while shutdown is in progress, so a shutting-down
-			// datastore stays consistent without special-casing here.
-			if matches!(e, KvsError::CommitOutcomeUnknown(_)) {
-				self.commit_outcome_unknown.store(true, Ordering::Release);
-			}
-			let cleanup_result = self.run_rollback_actions().await;
-			let release_result = self.release_index_build_reservations().await;
-			self.discard_commit_actions().await;
-			// The `lq` rows the queued KILLEDs were owed for are still there,
-			// so their clients must not be told otherwise. Nothing drains the
-			// queue on this path, but leaving it full makes that a latent
-			// hazard rather than an impossibility.
-			// Classify the commit failure so the surrealdb.transaction.* metric
-			// family can carry an `error_class` attribute. `e` is a concrete
-			// `kvs::Error` here -- the transactor's `commit` returns
-			// `kvs::Result<()>` (see `kvs/tr.rs`) -- so we apply the
-			// kvs-layer rule directly: retryable variants collapse to
-			// `txn_conflict`, everything else to `storage`. The shared
-			// `classify_anyhow_error` helper applies the same rule from
-			// the `anyhow::Error` path used by the executor.
-			let class = if e.is_retryable() {
-				surrealdb_observe::error_class::TXN_CONFLICT
-			} else {
-				surrealdb_observe::error_class::STORAGE
-			};
-			self.emit_transaction_event_with_class(Outcome::Error, Some(class));
-			if let Err(err) = release_result {
-				tracing::warn!(
-					target: "surrealdb::core::kvs::tx",
-					"durable index-build reservation cleanup failed after transaction commit failed; preserving original commit error {e}: {err}"
-				);
-			}
-			if let Err(err) = cleanup_result {
-				tracing::warn!(
-					target: "surrealdb::core::kvs::tx",
-					"uncommitted index-build cleanup failed after transaction commit failed; preserving original commit error {e}: {err}"
-				);
-			}
-			// The cleanup error is secondary here. Callers need the commit
-			// error so retryable transaction conflicts keep their retry path.
-			anyhow::bail!(e);
+			return cold(|| self.commit_failed(e)).await;
 		}
 		if let Err(err) = self.release_index_build_reservations().await {
 			tracing::warn!(
@@ -3504,6 +4434,129 @@ impl Transaction {
 		}
 		self.emit_transaction_event(Outcome::Success);
 		Ok(())
+	}
+
+	/// Reports a commit the storage failed with `e`, after undoing what the
+	/// transaction left outside it: its rollback actions run, its index-build
+	/// reservations are released, and its queued commit actions are dropped.
+	///
+	/// Always returns the commit error itself, so retryable transaction
+	/// conflicts keep their retry path; a failure of the cleanup is only logged.
+	/// Out of line because it runs only for a transaction whose commit failed.
+	async fn commit_failed(&self, e: KvsError) -> Result<()> {
+		// Record the write-set size, which is what separates an over-large
+		// transaction from an unhealthy cluster and which storage-layer
+		// errors do not carry.
+		//
+		// Outcomes callers expect and already handle are excluded, so
+		// ordinary traffic cannot amplify into the level operators alert
+		// on: retryable conflicts are re-driven in a loop, `Shutdown`
+		// arrives once per draining transaction on every graceful restart,
+		// and the conditional-write misses are how `put_compare` and
+		// `del_compare` report a lost race, which on last-writer-wins
+		// backends surfaces here at commit rather than at the call.
+		//
+		// The error text is omitted rather than interpolated: backend
+		// errors can embed encoded record keys. The error itself reaches
+		// the caller, and the backend logs its own cause under this span.
+		let expected_outcome = e.is_retryable()
+			|| matches!(
+				e,
+				KvsError::Shutdown
+					| KvsError::TransactionConditionNotMet
+					| KvsError::TransactionKeyAlreadyExists
+			);
+		if !expected_outcome {
+			let written = self.metrics.snapshot();
+			tracing::warn!(
+				target: "surrealdb::core::kvs::tx",
+				keys_written = written.keys_written,
+				bytes_written = written.total_bytes_written,
+				// Write ops only: `ops_total` counts reads as well, which
+				// would make a read-heavy transaction look write-heavy.
+				write_ops = written
+					.ops_put
+					.saturating_add(written.ops_set)
+					.saturating_add(written.ops_del),
+				"transaction commit failed",
+			);
+		}
+		// A commit refused because the datastore is shutting down was
+		// rejected before it applied (the engine gate blocks it ahead of
+		// `inner.commit()`), so the cleanup below is correct: nothing was
+		// written. All other cleanup writes it triggers are refused the
+		// same way while shutdown is in progress, so a shutting-down
+		// datastore stays consistent without special-casing here.
+		if matches!(e, KvsError::CommitOutcomeUnknown(_)) {
+			self.commit_outcome_unknown.store(true, Ordering::Release);
+		}
+		let cleanup_result = self.run_rollback_actions().await;
+		let release_result = self.release_index_build_reservations().await;
+		self.discard_commit_actions().await;
+		// The `lq` rows the queued KILLEDs were owed for are still there,
+		// so their clients must not be told otherwise. Nothing drains the
+		// queue on this path, but leaving it full makes that a latent
+		// hazard rather than an impossibility.
+		// Classify the commit failure so the surrealdb.transaction.* metric
+		// family can carry an `error_class` attribute. `e` is a concrete
+		// `kvs::Error` here -- the transactor's `commit` returns
+		// `kvs::Result<()>` (see `kvs/tr.rs`) -- so we apply the
+		// kvs-layer rule directly: retryable variants collapse to
+		// `txn_conflict`, everything else to `storage`. The shared
+		// `classify_anyhow_error` helper applies the same rule from
+		// the `anyhow::Error` path used by the executor.
+		let class = if e.is_retryable() {
+			surrealdb_observe::error_class::TXN_CONFLICT
+		} else {
+			surrealdb_observe::error_class::STORAGE
+		};
+		self.emit_transaction_event_with_class(Outcome::Error, Some(class));
+		if let Err(err) = release_result {
+			tracing::warn!(
+				target: "surrealdb::core::kvs::tx",
+				"durable index-build reservation cleanup failed after transaction commit failed; preserving original commit error {e}: {err}"
+			);
+		}
+		if let Err(err) = cleanup_result {
+			tracing::warn!(
+				target: "surrealdb::core::kvs::tx",
+				"uncommitted index-build cleanup failed after transaction commit failed; preserving original commit error {e}: {err}"
+			);
+		}
+		// The cleanup error is secondary here. Callers need the commit
+		// error so retryable transaction conflicts keep their retry path.
+		anyhow::bail!(e);
+	}
+
+	/// Cancels this transaction after its commit was abandoned for the reason
+	/// `abandoned` names, logging a failure of the cleanup. The error the commit
+	/// reports is the caller's own: the cleanup's is secondary to it.
+	async fn cancel_abandoned_commit(&self, abandoned: CommitAbandoned<'_>) {
+		let Err(err) = self.cancel_sealed().await else {
+			return;
+		};
+		match abandoned {
+			CommitAbandoned::Poisoned => tracing::warn!(
+				target: "surrealdb::core::kvs::tx",
+				"transaction cleanup failed after a poisoned commit was refused: {err}"
+			),
+			CommitAbandoned::IndexDeltas(e) => tracing::warn!(
+				target: "surrealdb::core::kvs::tx",
+				"transaction cleanup failed after index-delta storage failed; preserving original error {e}: {err}"
+			),
+			CommitAbandoned::Changes(e) => tracing::warn!(
+				target: "surrealdb::core::kvs::tx",
+				"transaction cleanup failed after changefeed storage failed; preserving original store_changes error {e}: {err}"
+			),
+			CommitAbandoned::Arming(e) => tracing::warn!(
+				target: "surrealdb::core::kvs::tx",
+				"transaction cleanup failed after arming pending-state guards failed; preserving original error {e}: {err}"
+			),
+			CommitAbandoned::Refused => tracing::warn!(
+				target: "surrealdb::core::kvs::tx",
+				"transaction cleanup failed after its commit was refused: {err}"
+			),
+		}
 	}
 
 	/// Check if a key exists in the datastore.
@@ -4328,6 +5381,9 @@ impl Transaction {
 	{
 		let _changed = self.reserve_write_slot()?;
 		let range = key.raw_range()?.into_key_range();
+		if range_may_hold_definitions(&range.start) {
+			self.touches_catalog();
+		}
 		let spans_layouts = self.begin_range_delete(&range);
 		let cleared = self.tr.clrr(range).await;
 		if spans_layouts {
@@ -5118,6 +6174,7 @@ impl Transaction {
 	/// enclosing scope survives an inner rollback, and an outer rollback that
 	/// undoes it must drop the shapes read again in between.
 	fn forget_shaped_indexes(&self) {
+		self.shape_epoch.fetch_add(1, Ordering::Release);
 		for (ns, db, tb, ix) in self.shaped_indexes.lock().iter() {
 			self.cache.remove(&cache::tx::Lookup::Ish(*ns, *db, tb.as_str(), *ix));
 			self.cache.remove(&cache::tx::Lookup::Cv(*ns, *db, tb.as_str()));
@@ -5652,44 +6709,6 @@ impl Transaction {
 		}))
 	}
 
-	fn note_written_key(&self, key: &[u8]) {
-		// RecordKey format: `/*{ns:4}*{db:4}*{tb}\0*{id}`
-		if key.len() > 13
-			&& key.starts_with(b"/*")
-			&& key.get(6) == Some(&b'*')
-			&& key.get(11) == Some(&b'*')
-			&& let Some(nul) = key[12..].iter().position(|&b| b == 0)
-			&& key.get(12 + nul + 1) == Some(&b'*')
-		{
-			self.written_records.lock().push(key.to_vec());
-		}
-	}
-
-	/// Returns the distinct record IDs written or deleted on `tb` by this transaction,
-	/// in order of first write.
-	pub fn written_record_ids(
-		&self,
-		ns: NamespaceId,
-		db: DatabaseId,
-		tb: &TableName,
-	) -> Result<Vec<RecordIdKey>> {
-		let raw = self.written_records.lock();
-		#[expect(clippy::mutable_key_type)]
-		let mut seen = HashSet::new();
-		let mut out = Vec::new();
-		for encoded in raw.iter() {
-			if let Ok(decoded) = RecordKey::decode_key(encoded)
-				&& decoded.ns == ns
-				&& decoded.db == db
-				&& decoded.tb.as_ref() == tb
-				&& seen.insert(decoded.id.clone())
-			{
-				out.push(decoded.id.into_owned());
-			}
-		}
-		Ok(out)
-	}
-
 	/// Moves the floor of `tb` to `floor`, the oldest generation a row may still carry, and
 	/// retires the descriptors of every generation before it.
 	///
@@ -6140,7 +7159,7 @@ impl Transaction {
 		// hold.
 		let mut requests = self.getr(Self::migration_requests(ns, db, tb).range()?, None).await?;
 		{
-			let made = self.migration_requests_made.lock();
+			let made = self.cold().migration_requests_made.lock();
 			requests.retain(|(key, _)| !made.contains(key));
 		}
 		let queued = requests.iter().fold(seen.clone(), |state, (_, request)| request.apply(state));
@@ -6207,7 +7226,7 @@ impl Transaction {
 			uid: Uuid::now_v7(),
 		};
 		self.put_key(&key, &request).await?;
-		self.migration_requests_made.lock().push(key.encode_key()?.to_vec());
+		self.cold().migration_requests_made.lock().push(key.encode_key()?.to_vec());
 		self.trigger_table_migration();
 		Ok(())
 	}
@@ -6362,7 +7381,7 @@ impl Transaction {
 		if matches!(self.memoised_conformance(ns, db, tb), Some(HeldConformance::Forfeited)) {
 			return Ok(());
 		}
-		let _changed = self.state_change();
+		let _changed = self.write_change()?;
 		let key = TableConformanceKey {
 			ns,
 			db,
@@ -6535,7 +7554,7 @@ impl Transaction {
 		tb: &TableName,
 		value: TableConformance,
 	) -> Result<()> {
-		let _changed = self.state_change();
+		let _changed = self.write_change()?;
 		let key = TableConformanceKey {
 			ns,
 			db,
@@ -6820,6 +7839,13 @@ impl Transaction {
 		if let Some(entry) = self.cache.get(&qey) {
 			return Ok(*entry.try_into_type::<Option<Uuid>>()?);
 		}
+		if let Some((epoch, shared)) = self.epoch_catalog()
+			&& let Some(version) = shared.get::<Option<Uuid>>(
+				&crate::cache::epoch::Lookup::ObjectVersion(epoch, ns, db, kind, name, sub),
+			) {
+			self.cache.insert(qey, cache::tx::Entry::Any(version.clone()));
+			return Ok(*version);
+		}
 		let key = ObjectVersionKey {
 			ns,
 			db,
@@ -6834,7 +7860,12 @@ impl Transaction {
 			}
 			None => None,
 		};
-		self.cache.insert(qey, cache::tx::Entry::Any(Arc::new(version)));
+		let held = Arc::new(version);
+		self.cache.insert(qey, cache::tx::Entry::Any(held.clone()));
+		self.keep_for_epoch(
+			|epoch| crate::cache::epoch::Lookup::ObjectVersion(epoch, ns, db, kind, name, sub),
+			&held,
+		);
 		Ok(version)
 	}
 
@@ -6987,7 +8018,12 @@ impl Transaction {
 				read.as_deref()
 			}
 		};
-		Ok((prior != val).then_some(Defined::Object(defined)))
+		if prior != val {
+			self.touches_catalog();
+			Ok(Some(Defined::Object(defined)))
+		} else {
+			Ok(None)
+		}
 	}
 
 	/// Print the version this transaction last stamped `table` with again,
@@ -7392,6 +8428,22 @@ impl Transaction {
 		self.catalog_reads.answered(crate::catalog_reads::CatalogRead::Function(ns, db, fc));
 	}
 
+	/// Record a live catalog read of function `fc` of `ns`/`db` (checking
+	/// sealed scopes in debug builds, just like `get_db_function`).
+	pub fn record_function_read(&self, ns: NamespaceId, db: DatabaseId, fc: &str) {
+		self.catalog_reads.note(crate::catalog_reads::CatalogRead::Function(ns, db, fc));
+	}
+
+	/// Record a live catalog read of table `tb` of `ns`/`db`.
+	pub fn record_table_read(&self, ns: NamespaceId, db: DatabaseId, tb: &TableName) {
+		self.catalog_reads.note(crate::catalog_reads::CatalogRead::Table(ns, db, tb));
+	}
+
+	/// Record a live catalog read of database `db` of namespace `ns` by name.
+	pub fn record_database_read(&self, ns: &str, db: &str) {
+		self.catalog_reads.note(crate::catalog_reads::CatalogRead::Database(ns, db));
+	}
+
 	/// Note in the open recordings a read of database `db` of namespace `ns`,
 	/// by name, that the caller answered without reading it.
 	pub fn note_database_read(&self, ns: &str, db: &str) {
@@ -7413,16 +8465,22 @@ impl Transaction {
 		tb: &TableName,
 	) -> Result<Arc<[catalog::FieldDefinition]>> {
 		let qey = cache::tx::Lookup::Fds(ns, db, tb.as_str());
-		if let Some(val) = self.cache.get(&qey) {
-			return val.try_into_fds();
-		}
+		// The epoch answers first. A write keeps what it answered, as its
+		// reads may later be tracked, where the epoch no longer answers; a
+		// read-only transaction reads the same definitions from its
+		// snapshot, so it keeps no copy.
 		if let Some((epoch, shared)) = self.epoch_catalog()
 			&& let Some(held) = shared.get::<Arc<[catalog::FieldDefinition]>>(
 				&crate::cache::epoch::Lookup::Fields(epoch, ns, db, tb),
 			) {
 			let val = Arc::clone(&*held);
-			self.cache.insert(qey, cache::tx::Entry::Fds(Arc::clone(&val)));
+			if self.writeable() {
+				self.cache.insert(qey, cache::tx::Entry::Fds(Arc::clone(&val)));
+			}
 			return Ok(val);
+		}
+		if let Some(val) = self.cache.get(&qey) {
+			return val.try_into_fds();
 		}
 		let range = FieldPrefix {
 			ns,
@@ -7566,6 +8624,37 @@ impl Transaction {
 		StateChange(&self.state_changes)
 	}
 
+	/// How many writes this transaction has issued, range deletes included.
+	///
+	/// It only grows, and grows as each write starts, before the storage is asked to make it,
+	/// so a reading taken after a write began counts it whether the write took effect, failed,
+	/// or was dropped part-way. A save point rollback is not a write and is not counted. It is
+	/// the transaction's count, not a statement's: the writes of every request sharing the
+	/// transaction move it.
+	///
+	/// The count orders nothing else: a reader compares two of its readings taken on one task, so
+	/// it is read and incremented relaxed.
+	pub fn write_ops(&self) -> u64 {
+		self.write_ops.load(Ordering::Relaxed)
+	}
+
+	/// [`Self::state_change`] for a write: counts it in [`Self::write_ops`] at once.
+	///
+	/// Refused with [`KvsError::TransactionFinished`], and not counted, while a cancel is owed
+	/// ([`CANCEL_OWED`]): the transaction will persist nothing, so a statement still running fails
+	/// at its next write rather than writing on until it ends, and the owed cancel runs once it has
+	/// disarmed. The writes of the commit or cancel that ends the transaction are not refused:
+	/// [`CANCEL_OWED`] is clear by then.
+	fn write_change(&self) -> Result<StateChange<'_>> {
+		// Only how soon the statement stops depends on this load, never what persists: the owed
+		// cancel waits for the statement to disarm whether or not it sees the bit.
+		if self.running_writers.load(Ordering::Relaxed) & CANCEL_OWED != 0 {
+			return Err(KvsError::TransactionFinished.into());
+		}
+		self.write_ops.fetch_add(1, Ordering::Relaxed);
+		Ok(self.state_change())
+	}
+
 	/// Open a recording of the catalog reads this transaction answers until
 	/// it is finished ([`crate::catalog_reads`]).
 	pub fn record_catalog_reads(&self) -> crate::catalog_reads::CatalogReadRecording<'_> {
@@ -7590,7 +8679,9 @@ impl Transaction {
 	/// without one ([`Self::catalog_touched`]). Its commit is counted among the
 	/// datastore's catalog commits, and it names no catalog epoch.
 	fn changed_catalog(&self) -> bool {
-		self.catalog_stamps() > 0 || self.catalog_touched.load(Ordering::Acquire)
+		self.catalog_stamps() > 0
+			|| self.catalog_object_stamps() > 0
+			|| self.catalog_touched.load(Ordering::Acquire)
 	}
 
 	/// Note a write of a definition that moves the catalog epoch without
@@ -7625,7 +8716,7 @@ impl Transaction {
 	/// `inner.sole_writer()` holds (`factory.rs`, where each transaction is
 	/// opened), and [`Self::catalog_epoch`] answers `None` for that value
 	/// whatever the settled count is.
-	fn epoch_catalog(&self) -> Option<(u64, &crate::cache::epoch::EpochCatalog)> {
+	pub(crate) fn epoch_catalog(&self) -> Option<(u64, &crate::cache::epoch::EpochCatalog)> {
 		if self.writeable() && self.plain_reads_tracked() {
 			return None;
 		}
@@ -7635,7 +8726,7 @@ impl Transaction {
 	/// Keep `value`, read for `lookup`, among the definitions of this
 	/// transaction's catalog epoch. The epoch is asked after the read, which it
 	/// then covers.
-	fn keep_for_epoch<'k, T: Send + Sync + 'static>(
+	pub(crate) fn keep_for_epoch<'k, T: Send + Sync + 'static>(
 		&self,
 		lookup: impl FnOnce(u64) -> crate::cache::epoch::Lookup<'k>,
 		value: &Arc<T>,
@@ -7643,6 +8734,47 @@ impl Transaction {
 		if let Some(epoch) = self.catalog_epoch() {
 			self.triggers.epoch_catalog.insert(lookup(epoch), Arc::clone(value));
 		}
+	}
+
+	/// [`Self::keep_for_epoch`], also answering this thread's next read of
+	/// `lookup` with `value` itself ([`crate::cache::epoch::EpochCatalog::insert_local`]).
+	fn keep_for_epoch_local<'k, T: Send + Sync + 'static>(
+		&self,
+		lookup: impl FnOnce(u64) -> crate::cache::epoch::Lookup<'k>,
+		value: &Arc<T>,
+	) {
+		if let Some(epoch) = self.catalog_epoch() {
+			self.triggers.epoch_catalog.insert_local(lookup(epoch), Arc::clone(value));
+		}
+	}
+
+	/// Look up an epoch-scoped memoized function-call-graph property (`T`)
+	/// under `(ns, db, tag, name)` for this transaction's catalog epoch.
+	pub fn epoch_function_memo<T: Send + Sync + 'static>(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tag: u64,
+		name: &str,
+	) -> Option<Arc<T>> {
+		let (epoch, shared) = self.epoch_catalog()?;
+		shared.get::<T>(&crate::cache::epoch::Lookup::FunctionMemo(epoch, ns, db, tag, name))
+	}
+
+	/// Keep an epoch-scoped memoized function-call-graph property (`T`) under
+	/// `(ns, db, tag, name)` for this transaction's catalog epoch.
+	pub fn keep_epoch_function_memo<T: Send + Sync + 'static>(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tag: u64,
+		name: &str,
+		value: &Arc<T>,
+	) {
+		self.keep_for_epoch(
+			|epoch| crate::cache::epoch::Lookup::FunctionMemo(epoch, ns, db, tag, name),
+			value,
+		);
 	}
 
 	pub fn catalog_stamps(&self) -> u64 {
@@ -7780,9 +8912,10 @@ impl Transaction {
 		let committed = if self.sync_deferred.load(Ordering::Relaxed) {
 			self.tr.commit_deferred().await
 		} else {
-			self.tr.commit().await
+			self.tr.storage_commit().await
 		};
 		self.end_live_write();
+		self.end_graph_fold_write();
 		committed
 	}
 
@@ -7862,6 +8995,7 @@ impl Transaction {
 			Err(_) => {
 				self.hold_abandoned_commit(crate::triggers::ABANDONED_COMMIT_SETTLE);
 				self.end_live_write();
+				self.end_graph_fold_write();
 				Err(KvsError::CommitOutcomeUnknown(format!(
 					"the commit did not return within {bound:?}"
 				)))
@@ -8229,7 +9363,7 @@ impl Transaction {
 	where
 		K: KVKey + Debug,
 	{
-		let changed = self.state_change();
+		let changed = self.write_change()?;
 		let key = key.encode_key()?;
 		let (val, prior) = self.encode_levelled(&key, val).await?;
 		self.write_encoded(changed, WriteOp::Set, key, val, held(&prior)).await
@@ -8279,7 +9413,6 @@ impl Transaction {
 		for (key, val) in &entries {
 			changed.push(self.reserve_write_slot()?);
 			sizes.push((key.len() as u64, val.len() as u64));
-			self.note_written_key(key);
 			defined.push(self.changed_definition(key, Some(val), None).await?);
 		}
 		self.tr.setm(entries).await?;
@@ -8317,7 +9450,6 @@ impl Transaction {
 		for key in &keys {
 			changed.push(self.reserve_write_slot()?);
 			key_bytes.push(key.len() as u64);
-			self.note_written_key(key);
 			defined.push(self.changed_definition(key, None, None).await?);
 		}
 		self.tr.delm(keys).await?;
@@ -8373,7 +9505,7 @@ impl Transaction {
 	)]
 	pub async fn put_held(&self, key: Key<'_>, val: Vec<u8>) -> Result<()> {
 		let changed = self.reserve_write_slot()?;
-		let op = if self.save_point_marks.lock().is_empty() {
+		let op = if self.save_point_depth() == 0 {
 			WriteOp::PutHeld
 		} else {
 			WriteOp::Put
@@ -8554,6 +9686,21 @@ impl Transaction {
 		Ok(res.values)
 	}
 
+	/// Fetch encoded keys in one call, recording the read, and lend each value to `visit` as
+	/// `(index in keys, value)` where the datastore holds it, without copying it out. A value is
+	/// valid only inside the call to `visit`.
+	pub async fn getm_encoded_with(
+		&self,
+		keys: &[Key<'static>],
+		version: Option<u64>,
+		visit: &mut (dyn FnMut(usize, Option<surrealdb_kvs::api::Lent<'_>>) + Send),
+	) -> Result<()> {
+		let key_bytes: u64 = keys.iter().map(|k| k.len() as u64).sum();
+		let stats = self.tr.getm_with(keys, version, visit).await?;
+		self.metrics.record_get(stats.records, key_bytes, stats.value_bytes);
+		Ok(())
+	}
+
 	/// Write an encoded key and value with `op`, then restamp any catalog
 	/// definition the key names. `prior` is what the caller already read at `key`.
 	/// `changed` is held until the write has taken effect or failed.
@@ -8579,7 +9726,6 @@ impl Transaction {
 	) -> Result<()> {
 		let key_bytes = key.len() as u64;
 		let value_bytes = val.len() as u64;
-		self.note_written_key(&key);
 		let defined = self.changed_definition(&key, Some(&val), prior).await?;
 		match op {
 			WriteOp::Set => {
@@ -8622,7 +9768,6 @@ impl Transaction {
 		all_versions: bool,
 	) -> Result<()> {
 		let key_bytes = key.len() as u64;
-		self.note_written_key(&key);
 		let defined = self.changed_definition(&key, None, None).await?;
 		if all_versions {
 			self.tr.clr(key).await?;
@@ -9272,7 +10417,8 @@ impl Transaction {
 			return None;
 		}
 		let live = &self.triggers.live_writes;
-		let fenced = live.begin_commit(epoch, self.live_shard, &self.tr.written);
+		let fenced =
+			live.begin_commit(epoch, self.snapshot_live_epoch, self.live_shard, &self.tr.written);
 		Some(LiveCommit {
 			fenced,
 			live,
@@ -9334,6 +10480,21 @@ impl Transaction {
 		}
 	}
 
+	pub(crate) fn with_graph_fold_write(self, counted: bool) -> Self {
+		if counted {
+			self.graph_fold_write.store(true, Ordering::Release);
+		}
+		self
+	}
+
+	/// Count this transaction out of [`crate::triggers::GraphFoldGate`] once its commit or cancel
+	/// has returned or when it is dropped. Idempotent.
+	fn end_graph_fold_write(&self) {
+		if self.graph_fold_write.swap(false, Ordering::AcqRel) {
+			self.triggers.exit_write_for_graph_fold();
+		}
+	}
+
 	/// Set this open write transaction aside from the writes a build waits for
 	/// ([`crate::triggers::LiveWrites`]) while the statement holding it awaits a build inside it,
 	/// which would otherwise wait for its own transaction, and so would every other build waiting
@@ -9351,8 +10512,11 @@ impl Transaction {
 		// back into a later epoch, is one its snapshot may miss, and nothing else keeps it: pinned
 		// while the transaction is still counted, so none has been dropped yet, and until it is
 		// dropped, after it has asked for them ([`crate::triggers::LiveRegistrations::pin`]).
+		// So are the fences its snapshot may still meet
+		// ([`crate::triggers::LiveWrites::pin_snapshot`]).
 		if !self.pins_snapshot_epoch.swap(true, Ordering::SeqCst) {
 			self.triggers.live_registrations.pin(self.snapshot_live_epoch, self.serial);
+			self.triggers.live_writes.pin_snapshot(self.snapshot_live_epoch);
 		}
 		self.end_live_write();
 		Some(ParkedWrite {
@@ -9400,7 +10564,9 @@ impl Transaction {
 	/// than itself ([`Self::definition_hold`]), and ends however the transaction ends: its commit
 	/// and its rollback each carry the end, and dropping the transaction carries it too. This
 	/// transaction is never held back by it. Registered once per table, whatever the number of
-	/// definitions on it.
+	/// definitions on it, in the save point of the first: every later definition on the table is
+	/// made in that save point or one inside it, so a rollback that undoes the first undoes them
+	/// all, and ends the hold.
 	pub async fn hold_writes_for_definition(
 		&self,
 		ns: NamespaceId,
@@ -9515,6 +10681,13 @@ impl Transaction {
 	/// in that format for as long as the value stands, and resolves it again once it changes.
 	pub fn layout_epoch(&self) -> u64 {
 		self.layout_epoch.load(Ordering::Acquire)
+	}
+
+	/// The count of save point rollbacks that may have undone index-shape writes in this
+	/// transaction. A per-statement cache of recorded index shapes is valid only while this epoch
+	/// is unchanged.
+	pub fn shape_epoch(&self) -> u64 {
+		self.shape_epoch.load(Ordering::Acquire)
 	}
 
 	/// Notes that `range` is about to be deleted, and forgets what the transaction holds of the
@@ -9804,6 +10977,13 @@ impl Transaction {
 			return;
 		}
 		memo.entry((ns, db, None)).or_default().insert(tb.clone(), Arc::clone(layouts));
+		drop(memo);
+		if self.epoch_catalog().is_some() {
+			self.keep_for_epoch(
+				|epoch| crate::cache::epoch::Lookup::Layouts(epoch, ns, db, tb),
+				layouts,
+			);
+		}
 	}
 
 	/// The format this transaction writes a record of `tb` in, with the stored-format ledger
@@ -9916,25 +11096,21 @@ impl Transaction {
 		Ok(false)
 	}
 
-	/// Commits the stored-format ledger entry with this transaction's first stored-grammar bytes.
+	/// Marks this transaction as committing stored-grammar bytes, so its commit records the
+	/// stored-format ledger entry first.
 	///
 	/// The entry says that records or catalog entries of the store may be in the stored-value
 	/// grammar, which a release that does not know it refuses to open the store for. It must
-	/// therefore commit in every transaction that commits such bytes, and with no earlier
-	/// transaction's help: the check reads the key through this transaction, so the answer sees
-	/// the transaction's own writes.
-	///
-	/// The storage version stamp `!v` commits with the entry, raised to [`MajorVersion::LATEST`]:
-	/// a release that checks only that stamp, and so cannot read the ledger, refuses the store at
-	/// startup from the first commit that holds the entry.
+	/// therefore be committed before any transaction's stored-grammar bytes are. This call only
+	/// queues the observation; [`Self::ensure_stored_format_recorded`] writes the entry when the
+	/// transaction commits.
 	///
 	/// At most one read per transaction, and none once a committed transaction has observed the
-	/// entry ([`FeatureLevelCell::stored_format_recorded`]). The entry and the stamp are written
-	/// when the entry is absent, uncharged against the write-key allowance, because they are
-	/// bookkeeping the statement did not ask for. The datastore's cell learns of the entry once
-	/// this transaction commits. A save point rollback of a scope that wrote or observed the
-	/// entry discards both this transaction's observation and the queued action, so the next
-	/// stored write checks again, and the cell never claims an entry that did not commit.
+	/// entry ([`FeatureLevelCell::stored_format_recorded`]). The datastore's cell learns of the
+	/// entry once the transaction commits. A save point rollback of a scope that wrote or
+	/// observed the entry discards both this transaction's observation and the queued action, so
+	/// the next stored write checks again, and the cell never claims an entry that did not
+	/// commit.
 	#[inline(never)]
 	pub fn admit_stored_format(&self) -> OutOfLine<impl Future<Output = Result<()>>> {
 		OutOfLine::new(self.admit_stored_format_body())
@@ -9946,23 +11122,108 @@ impl Transaction {
 		{
 			return Ok(());
 		}
-		let key = MigrationKey::new(RECORD_FORMAT_V1.raw());
-		if !self.exists_key(&key, None).await? {
-			let record = MigrationRecord::applied(
-				RECORD_FORMAT_V1_NAME,
-				RECORD_FORMAT_V1_VERSION,
-				self.sequences.node_id(),
-				unix_millis_now(),
-			);
-			self.set_uncharged(key.encode_key()?, record.kv_encode_value()?).await?;
-			self.stamp_latest_storage_version().await?;
-		}
 		self.stored_format_admitted.store(true, Ordering::Release);
 		self.on_commit(Box::new(ObserveStoredFormat {
 			cell: Arc::clone(&self.feature),
 		}))
 		.await;
 		Ok(())
+	}
+
+	/// Ensures the stored-format ledger entry (`RECORD_FORMAT_V1`) and the storage version stamp
+	/// `!v`, raised to [`MajorVersion::LATEST`], are committed before this transaction's
+	/// stored-grammar bytes commit. A release that checks only the stamp, and so cannot read the
+	/// ledger, refuses the store at startup from the first commit that holds the entry.
+	///
+	/// Called from the commit paths of a transaction that admitted a stored write, ahead of the
+	/// user's synced commit. The entry is written uncharged against the write-key allowance,
+	/// because it is bookkeeping the statement did not ask for.
+	///
+	/// The entry and the stamp commit unsynced in a short transaction of their own, retried with
+	/// jittered backoff up to [`PENDING_GUARD_ARM_ATTEMPTS`] times on a conflict, so a
+	/// long-running explicit transaction does not hold the global ledger key in its uncommitted
+	/// write set and conflict with concurrent or background writes. It relies on the store
+	/// admitting a second write transaction while this one is open, as every in-tree backend
+	/// does, so it cannot wait on this transaction. When this transaction already read the entry
+	/// as absent on a backend that validates reads, the entry is written in this transaction
+	/// instead, so the read and the write conflict-check together.
+	///
+	/// A crash after this commit and before the user's commit leaves the entry and the stamp
+	/// with none of the user's data, which is harmless: the next stored write finds the entry or
+	/// writes it again. The user's data therefore never exists without the entry.
+	async fn ensure_stored_format_recorded(&self) -> Result<()> {
+		if self.feature.stored_format_recorded() {
+			return Ok(());
+		}
+		let key = MigrationKey::new(RECORD_FORMAT_V1.raw());
+		if self.tr.validates_reads() && self.stored_format_absent.load(Ordering::Acquire) {
+			if !self.exists_key(&key, None).await? {
+				let record = MigrationRecord::applied(
+					RECORD_FORMAT_V1_NAME,
+					RECORD_FORMAT_V1_VERSION,
+					self.sequences.node_id(),
+					unix_millis_now(),
+				);
+				self.set_uncharged(key.encode_key()?, record.kv_encode_value()?).await?;
+				self.stamp_latest_storage_version().await?;
+			}
+			return Ok(());
+		}
+		let mut attempt = 1;
+		loop {
+			if self.feature.stored_format_recorded() {
+				return Ok(());
+			}
+			let tx = self
+				.sequences
+				.transaction_factory()
+				.transaction(TransactionType::Write, self.sequences.clone())
+				.await?;
+			let wrote: Result<bool> = async {
+				if tx.exists_key(&key, None).await? {
+					return Ok(false);
+				}
+				let record = MigrationRecord::applied(
+					RECORD_FORMAT_V1_NAME,
+					RECORD_FORMAT_V1_VERSION,
+					self.sequences.node_id(),
+					unix_millis_now(),
+				);
+				tx.set_uncharged(key.encode_key()?, record.kv_encode_value()?).await?;
+				tx.stamp_latest_storage_version().await?;
+				Ok(true)
+			}
+			.await;
+			let committed = match wrote {
+				Ok(true) => match tx.tr.commit_unsynced().await {
+					Ok(()) => Ok(()),
+					Err(e) => {
+						let _ = tx.tr.storage_cancel().await;
+						Err(anyhow::Error::from(e))
+					}
+				},
+				Ok(false) => tx.tr.storage_cancel().await.map_err(anyhow::Error::from),
+				Err(e) => {
+					let _ = tx.tr.storage_cancel().await;
+					Err(e)
+				}
+			};
+			match committed {
+				Ok(()) => {
+					self.feature.observe_stored_format();
+					return Ok(());
+				}
+				Err(e)
+					if attempt < PENDING_GUARD_ARM_ATTEMPTS
+						&& (is_retryable_transaction_conflict(&e)
+							|| Self::condition_not_met(&e)) =>
+				{
+					sleep(pending_guard_arm_backoff(attempt)).await;
+					attempt += 1;
+				}
+				Err(e) => return Err(e),
+			}
+		}
 	}
 
 	/// Raises the storage version stamp `!v` to [`MajorVersion::LATEST`] when it carries a lower
@@ -9994,7 +11255,7 @@ impl Transaction {
 	}
 
 	async fn set_uncharged_body(&self, key: Key<'_>, val: Vec<u8>) -> Result<()> {
-		let _changed = self.state_change();
+		let _changed = self.write_change()?;
 		let key_bytes = key.len() as u64;
 		let value_bytes = val.len() as u64;
 		let defined = self.changed_definition(&key, Some(&val), None).await?;
@@ -10394,6 +11655,60 @@ impl Transaction {
 		self.getu_raw(key.encode_key()?).await
 	}
 
+	/// Acquire a pessimistic row lock on raw encoded record `key` for this transaction.
+	pub async fn acquire_row_lock(
+		&self,
+		key: Vec<u8>,
+		mode: crate::row_locks::RowLockMode,
+		wait: crate::row_locks::RowLockWait,
+	) -> Result<crate::row_locks::RowLockOutcome> {
+		Ok(self.triggers.row_locks.acquire(self.serial, key, mode, wait).await?)
+	}
+
+	/// Wait until no other transaction holds a pessimistic row lock on raw encoded record `key`,
+	/// without registering a new lock for this transaction.
+	pub async fn wait_if_row_locked(&self, key: &[u8], timeout: Option<Duration>) -> Result<bool> {
+		Ok(self.triggers.row_locks.wait_if_locked(self.serial, key, timeout).await?)
+	}
+
+	/// Release a single pessimistic row lock on raw encoded record `key` held by this transaction.
+	pub fn release_row_lock(&self, key: &[u8]) {
+		self.triggers.row_locks.release_single(self.serial, key);
+	}
+
+	/// Give back what an acquisition on raw encoded record `key` changed
+	/// ([`crate::row_locks::RowLockOutcome::Acquired`]), leaving the lock as this transaction held
+	/// it before: release a lock it took new, and turn back to `Shared` a `Shared` lock it raised
+	/// to `Exclusive`. For a candidate row a locking read does not return.
+	pub fn restore_row_lock(&self, key: &[u8], change: crate::row_locks::RowLockChange) {
+		match change {
+			crate::row_locks::RowLockChange::New => {
+				self.triggers.row_locks.release_single(self.serial, key)
+			}
+			crate::row_locks::RowLockChange::Upgraded => {
+				self.triggers.row_locks.downgrade_single(self.serial, key)
+			}
+		}
+	}
+
+	/// A position in this transaction's row-lock history, for [`Self::release_row_locks_since`].
+	pub fn row_lock_mark(&self) -> u64 {
+		self.triggers.row_locks.mark()
+	}
+
+	/// Undo the pessimistic row locks this transaction took at or after `mark`: release the rows
+	/// it first locked then, and turn back to `Shared` the rows it raised from `Shared` to
+	/// `Exclusive` then. For PostgreSQL `ROLLBACK TO SAVEPOINT`; a savepoint rollback of the
+	/// transaction's writes does not call it.
+	pub fn release_row_locks_since(&self, mark: u64) {
+		self.triggers.row_locks.release_since(self.serial, mark);
+	}
+
+	/// Release all pessimistic row locks held by this transaction.
+	pub fn release_all_row_locks(&self) {
+		self.triggers.row_locks.release_all(self.serial);
+	}
+
 	/// Every value of a range that this build can read, in key order.
 	///
 	/// An entry that a newer release wrote, and that this build therefore
@@ -10694,7 +12009,7 @@ impl Transaction {
 			return None;
 		}
 		let base_state = self.state_changes();
-		let kept = self.speculative_caches.try_lock().ok().and_then(|kept| {
+		let kept = self.cold().speculative_caches.try_lock().ok().and_then(|kept| {
 			kept.iter()
 				.find(|(from, at, _)| from.writes_as(&overlay) && *at == base_state)
 				.map(|(_, _, c)| Arc::clone(c))
@@ -10716,9 +12031,9 @@ impl Transaction {
 			observer: Arc::new(surrealdb_observe::NoopObserver),
 			metrics: TransactionMetrics::new(),
 			tenant_identity: OnceLock::new(),
+			cold: OnceLock::new(),
 			tr,
 			cache,
-			speculative_caches: Mutex::new(Vec::new()),
 			catalog_reads: Default::default(),
 			sequences: self.sequences.clone(),
 			feature: Arc::clone(&self.feature),
@@ -10728,17 +12043,20 @@ impl Transaction {
 			held_spans: Default::default(),
 			births: parking_lot::Mutex::new(self.births.lock().clone()),
 			layout_epoch: AtomicU64::new(0),
+			shape_epoch: AtomicU64::new(0),
 			range_deletes: AtomicU64::new(0),
 			stored_format_admitted: AtomicBool::new(false),
 			stored_format_absent: AtomicBool::new(false),
 			catalog_write_poisoned: AtomicBool::new(false),
 			failed_statement_poisoned: AtomicBool::new(false),
+			running_writers: AtomicU64::new(0),
+			close_ended: tokio::sync::Notify::new(),
+			write_ops: AtomicU64::new(0),
 			catalog_stamps: AtomicU64::new(self.catalog_stamps()),
 			catalog_touched: AtomicBool::new(self.catalog_touched.load(Ordering::Acquire)),
 			object_stamps: AtomicU64::new(self.catalog_object_stamps()),
 			stamped_tables: Default::default(),
 			creations: Default::default(),
-			written_records: parking_lot::Mutex::new(self.written_records.lock().clone()),
 			shaped_indexes: Default::default(),
 			doc_lookups: Default::default(),
 			catalog_epoch: NO_CATALOG_EPOCH,
@@ -10753,12 +12071,12 @@ impl Transaction {
 			trigger_graph_fold: AtomicBool::new(false),
 			trigger_table_migration: AtomicBool::new(false),
 			trigger_reclaim: AtomicBool::new(false),
-			migration_requests_made: parking_lot::Mutex::default(),
 			live_bucket: crate::triggers::NO_LIVE_BUCKET,
 			live_write_epoch: AtomicU64::new(NO_LIVE_EPOCH),
 			live_shard: crate::triggers::LiveShard::default(),
 			snapshot_live_epoch: NO_LIVE_EPOCH,
 			pins_snapshot_epoch: AtomicBool::new(false),
+			graph_fold_write: AtomicBool::new(false),
 			serial: next_serial(),
 			opened_at: None,
 			write_fence_exempt: AtomicBool::new(false),
@@ -10770,9 +12088,6 @@ impl Transaction {
 			interrupted_write_poisoned: AtomicBool::new(false),
 			commit_outcome_unknown: AtomicBool::new(false),
 			guarded_writes: AtomicU64::new(0),
-			pending_index_build_reservations: Mutex::new(Vec::new()),
-			cached_index_build_reservations: Mutex::new(HashMap::new()),
-			cached_index_admissions: Default::default(),
 			// The view chooses indexes as this transaction does, so it reads
 			// what this transaction cannot read of them. What it records is
 			// its own, so it takes a copy.
@@ -10781,17 +12096,11 @@ impl Transaction {
 				.get()
 				.map(|registry| Arc::new(parking_lot::Mutex::new(registry.lock().clone())))
 				.map_or_else(OnceLock::new, OnceLock::from),
-			provisional_sequences: Mutex::new(HashMap::new()),
 			defines_any_sequence: AtomicBool::new(false),
-			save_point_marks: parking_lot::Mutex::new(Vec::new()),
 			compensation_poisoned: AtomicBool::new(false),
-			provisional_draw_log: parking_lot::Mutex::new(DrawLog::default()),
-			commit_actions: parking_lot::Mutex::new(Vec::new()),
-			rollback_actions: parking_lot::Mutex::new(Vec::new()),
 			after_commit_waits: None,
 			external_effect: AtomicBool::new(false),
-			defers_build_waits: false,
-			graph_doc_ids_settled: parking_lot::Mutex::new(HashMap::new()),
+			after_commit_build_mode: AfterCommitBuildMode::None,
 		};
 		Some(Speculation {
 			base: Arc::clone(self),
@@ -10874,7 +12183,7 @@ impl Transaction {
 	/// it has written ([`Self::wrote_records_of`]), the notes of the records it
 	/// created ([`crate::creations`]), the commit actions that answer to the
 	/// scope's writes, the after-commit waits it queued and the provisional
-	/// sequences ([`Self::save_point_marks`]), and the transaction cache.
+	/// sequences ([`ColdState::save_point_marks`]), and the transaction cache.
 	///
 	/// A commit or rollback action scoped to the transaction
 	/// ([`ActionScope::Transaction`]) survives the rollback: it is cleanup owed
@@ -10888,7 +12197,31 @@ impl Transaction {
 	/// An after-commit wait ([`Self::wait_after_commit`]) is never owed
 	/// beyond its scope, so a rollback drops every one queued since the save
 	/// point opened, and a release leaves them queued for the enclosing scope.
+	///
+	/// A rollback to this save point leaves the commit-refusing poisons
+	/// ([`Self::poison_failed_statement`], [`Self::poison_interrupted_write`] and
+	/// the catalog-write poison) as they stand; only a save point opened with
+	/// [`Self::new_statement_save_point`] restores them.
 	pub async fn new_save_point(&self) -> Result<()> {
+		self.open_save_point(false).await
+	}
+
+	/// Set a new save point that scopes one client statement, or a client
+	/// `SAVEPOINT`, of an SQL wire protocol session.
+	///
+	/// Scopes everything [`Self::new_save_point`] scopes. A clean rollback to it
+	/// also restores the commit-refusing poisons ([`Self::poison_failed_statement`],
+	/// [`Self::poison_interrupted_write`] and the catalog-write poison) to their
+	/// state when it opened: the storage rollback undid every write the failed
+	/// statement made, record and index entries alike, and the SQL client owns
+	/// the decision to continue the transaction, as PostgreSQL and MySQL let it
+	/// after a failed statement. A rollback whose storage or compensation step
+	/// fails restores nothing, and its own poisons refuse the commit.
+	pub async fn new_statement_save_point(&self) -> Result<()> {
+		self.open_save_point(true).await
+	}
+
+	async fn open_save_point(&self, restores_poisons: bool) -> Result<()> {
 		// Everything that awaits happens before the storage save point opens,
 		// and nothing after it does: a task cancelled at an await then leaves
 		// no frame pushed on one stack and missing from another.
@@ -10914,21 +12247,29 @@ impl Transaction {
 		self.index_deltas.get_or_init(|| Box::new(IndexDeltaBuffer::new())).push_save_point();
 		self.changefeed.get_or_init(Changefeed::new).push_save_point();
 		self.live_events.get_or_init(LiveEventBuffer::new).push_save_point();
+		self.with_save_point_buffers(SavePointBuffer::push_save_point);
 		self.cache.push_save_point();
 		self.tr.with_record_writes(|writes| writes.push_save_point());
 		self.creations.push_save_point();
 		// The commit actions queued from here on answer to this scope's writes, and the layout
 		// state a rollback must judge is the state as it stands now.
-		self.save_point_marks.lock().push(SavePointMarks {
-			commit_actions: self.commit_actions.lock().len(),
-			rollback_actions: self.rollback_actions.lock().len(),
+		let cold = self.cold();
+		cold.save_point_marks.lock().push(SavePointMarks {
+			commit_actions: cold.commit_actions.lock().len(),
+			pre_commit_checks: cold.pre_commit_checks.lock().len(),
+			deferred_constraints: cold.deferred_constraints.lock().clone(),
+			rollback_actions: cold.rollback_actions.lock().len(),
 			after_commit_waits: self.queued_after_commit_waits(),
+			restores_poisons,
+			failed_statement_poisoned: self.failed_statement_poisoned.load(Ordering::Acquire),
+			catalog_write_poisoned: self.catalog_write_poisoned.load(Ordering::Acquire),
+			interrupted_write_poisoned: self.interrupted_write_poisoned.load(Ordering::Acquire),
 			provisional,
 			layout_epoch: self.layout_epoch.load(Ordering::Acquire),
 			range_deletes: self.range_deletes.load(Ordering::Acquire),
 			stored_format_admitted: self.stored_format_admitted.load(Ordering::Acquire),
+			mutations: self.tr.write_mutations(),
 			written: self.tr.written.lock().mark(),
-			written_records: self.written_records.lock().len(),
 			unseen_indexes: self.unseen_indexes.get().map(|u| u.lock().clone()),
 		});
 		Ok(())
@@ -10950,6 +12291,7 @@ impl Transaction {
 		if let Some(live_events) = self.live_events.get() {
 			live_events.release_save_point();
 		}
+		self.with_save_point_buffers(SavePointBuffer::release_save_point);
 		self.cache.release_save_point();
 		self.tr.with_record_writes(|writes| writes.release_save_point());
 		self.creations.release_save_point();
@@ -10957,7 +12299,7 @@ impl Transaction {
 		// describe the state an outer rollback returns to. The views the
 		// scope's snapshot of the unseen-index registry alone still holds are
 		// cancelled.
-		let marks = self.save_point_marks.lock().pop();
+		let marks = self.cold().save_point_marks.lock().pop();
 		if let Some(mut marks) = marks
 			&& let Some(mut unseen) = marks.unseen_indexes.take()
 			&& !self.tr.speculating()
@@ -11002,6 +12344,7 @@ impl Transaction {
 		if let Some(live_events) = self.live_events.get() {
 			live_events.rollback_save_point();
 		}
+		self.with_save_point_buffers(SavePointBuffer::rollback_save_point);
 		// A record or definition cached since the save point may describe a
 		// write the rollback undid, and a read must not be answered from it.
 		self.cache.rollback_save_point();
@@ -11010,7 +12353,9 @@ impl Transaction {
 		// Whether a locked read's conflict registration survives a savepoint
 		// rollback is engine-defined, so no memo of one may outlive it: the
 		// next `graph_doc_ids_settled` call re-issues the locked read.
-		self.graph_doc_ids_settled.lock().clear();
+		if let Some(cold) = self.cold.get() {
+			cold.graph_doc_ids_settled.lock().clear();
+		}
 		// The rollback may undo a shape write and the catalog stamp beside it,
 		// and a later write of the same shape must find it unrecorded.
 		self.forget_shaped_indexes();
@@ -11021,24 +12366,39 @@ impl Transaction {
 		// The frame is popped, and everything synchronous it restores is
 		// restored, before the first await, so a cancelled task leaves the
 		// stacks in step with the storage save point that was just rolled back.
-		let marks = self.save_point_marks.lock().pop();
+		let marks = self.cold().save_point_marks.lock().pop();
 		let mut compensations = Vec::new();
 		let mut requeue_at = 0;
 		let mut stale_unseen = None;
 		let provisional = marks.map(|marks| {
+			self.tr.restore_write_mutations(marks.mutations);
 			self.tr.written.lock().restore(marks.written);
-			self.written_records.lock().truncate(marks.written_records);
 			if let Some(registry) = self.unseen_indexes.get() {
 				stale_unseen = Some(std::mem::replace(
 					&mut *registry.lock(),
 					marks.unseen_indexes.unwrap_or_default(),
 				));
 			}
-			let mut actions = self.commit_actions.lock();
+			let mut actions = self.cold().commit_actions.lock();
 			let mark = marks.commit_actions.min(actions.len());
 			let queued = actions.split_off(mark);
 			actions.extend(queued.into_iter().filter(|a| a.scope() == ActionScope::Transaction));
 			drop(actions);
+			{
+				let mut checks = self.cold().pre_commit_checks.lock();
+				let mark = marks.pre_commit_checks.min(checks.len());
+				checks.truncate(mark);
+			}
+			*self.cold().deferred_constraints.lock() = marks.deferred_constraints;
+			// A statement save point's clean storage rollback undid the failed
+			// statement's writes, so its poisons go back to where they stood.
+			if marks.restores_poisons {
+				self.failed_statement_poisoned
+					.store(marks.failed_statement_poisoned, Ordering::Release);
+				self.catalog_write_poisoned.store(marks.catalog_write_poisoned, Ordering::Release);
+				self.interrupted_write_poisoned
+					.store(marks.interrupted_write_poisoned, Ordering::Release);
+			}
 			// A wait answers to the statement that queued it, whose writes the rollback undid.
 			if let Some(waits) = self.after_commit_waits.as_ref().and_then(std::sync::Weak::upgrade)
 			{
@@ -11046,7 +12406,7 @@ impl Transaction {
 				let mark = marks.after_commit_waits.min(waits.len());
 				waits.truncate(mark);
 			}
-			let mut actions = self.rollback_actions.lock();
+			let mut actions = self.cold().rollback_actions.lock();
 			let mark = marks.rollback_actions.min(actions.len());
 			requeue_at = mark;
 			for action in actions.split_off(mark) {
@@ -11090,7 +12450,9 @@ impl Transaction {
 		// The caches kept for later speculations were filled by reads that saw
 		// the writes the rollback undoes, and the journal above reaches only this
 		// transaction's own cache, so none of them may outlive the rollback.
-		self.speculative_caches.lock().await.clear();
+		if let Some(cold) = self.cold.get() {
+			cold.speculative_caches.lock().await.clear();
+		}
 		if let Some(provisional) = provisional {
 			self.restore_provisional_sequences(provisional).await;
 		}
@@ -11112,7 +12474,14 @@ impl Transaction {
 		let drain_started_at = Instant::now();
 		let mut first_error = None;
 		while let Some((before, action)) = compensations.pending.pop_front() {
-			let (_, run) = compensations.in_flight.insert((before, action.run(drain_started_at)));
+			// Save-point compensations may run while a sealed VM program unwinds a
+			// `CatchScope` or per-row write; they inspect committed state through
+			// maintenance transactions of their own rather than reading catalog
+			// facts for the running program.
+			let (_, run) = compensations.in_flight.insert((
+				before,
+				Box::pin(crate::catalog_reads::sealed(false, action.run(drain_started_at))),
+			));
 			let result = run.await;
 			compensations.in_flight = None;
 			if let Err(err) = result
@@ -11213,6 +12582,13 @@ impl Transaction {
 	/// buffer holds until it commits: deletes count their keys.
 	pub fn bytes_written(&self) -> u64 {
 		self.metrics.bytes_written()
+	}
+
+	/// How many non-speculative storage mutations this transaction has made,
+	/// including range and prefix deletes whose byte counts are unknown,
+	/// restored when a save point rolls back.
+	pub fn write_mutations(&self) -> u64 {
+		self.tr.write_mutations()
 	}
 
 	/// Whether the backend bounds the memory its write buffer takes, so what
@@ -11653,7 +13029,7 @@ impl Transaction {
 				Ok(())
 			}
 			.await;
-			let _ = probe.tr.cancel().await;
+			let _ = probe.tr.storage_cancel().await;
 			probed?;
 			if !holding.is_empty() {
 				// Armed as a sole writer arms, with no lease: the entries have
@@ -11956,14 +13332,14 @@ impl Transaction {
 							Ok(())
 						}
 						Err(e) => {
-							let _ = arm.tr.cancel().await;
+							let _ = arm.tr.storage_cancel().await;
 							Err(anyhow::Error::from(e))
 						}
 					}
 				}
-				Ok(false) => arm.tr.cancel().await.map_err(anyhow::Error::from),
+				Ok(false) => arm.tr.storage_cancel().await.map_err(anyhow::Error::from),
 				Err(e) => {
-					let _ = arm.tr.cancel().await;
+					let _ = arm.tr.storage_cancel().await;
 					Err(e)
 				}
 			};
@@ -12152,7 +13528,7 @@ impl Transaction {
 			Ok(stepped) if wrote => match step.tr.commit_unsynced().await {
 				Ok(()) => Ok(stepped),
 				Err(e) => {
-					let _ = step.tr.cancel().await;
+					let _ = step.tr.storage_cancel().await;
 					let e = anyhow::Error::from(e);
 					// Lost to a concurrent write of a guard, which a backend checking
 					// conditional writes at commit reports as an unmet condition: the
@@ -12164,9 +13540,9 @@ impl Transaction {
 					}
 				}
 			},
-			Ok(_) => step.tr.cancel().await.map(|()| false).map_err(anyhow::Error::from),
+			Ok(_) => step.tr.storage_cancel().await.map(|()| false).map_err(anyhow::Error::from),
 			Err(e) => {
-				let _ = step.tr.cancel().await;
+				let _ = step.tr.storage_cancel().await;
 				Err(e)
 			}
 		};
@@ -12230,22 +13606,43 @@ impl Transaction {
 		posting: Option<(u64, u64)>,
 		nid: Uuid,
 	) -> Result<()> {
-		let fresh =
-			self.index_deltas.get_or_init(|| Box::new(IndexDeltaBuffer::new())).buffer_term_change(
-				BufferedTerm {
-					index: BufferedIndex {
-						ns,
-						db,
-						tb: tb.clone(),
-						ix,
-					},
-					term: term.to_string(),
-				},
-				doc_id,
-				add,
-				posting,
-				nid,
-			);
+		let index = BufferedIndex {
+			ns,
+			db,
+			tb: tb.clone(),
+			ix,
+		};
+		let fresh = self
+			.index_deltas
+			.get_or_init(|| Box::new(IndexDeltaBuffer::new()))
+			.buffer_term_changes(&index, [(term, doc_id, add, posting)], nid);
+		for _ in 0..fresh {
+			let _changed = self.reserve_write_slot()?;
+		}
+		Ok(())
+	}
+
+	/// [`Self::buffer_term_change`] of each of `changes`, `(term, doc_id, add, posting)`, to terms
+	/// of one index, buffered together: one document's terms as an index records them.
+	pub fn buffer_term_changes<'a>(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+		ix: IndexId,
+		changes: impl IntoIterator<Item = (&'a str, u64, bool, Option<(u64, u64)>)>,
+		nid: Uuid,
+	) -> Result<()> {
+		let index = BufferedIndex {
+			ns,
+			db,
+			tb: tb.clone(),
+			ix,
+		};
+		let fresh = self
+			.index_deltas
+			.get_or_init(|| Box::new(IndexDeltaBuffer::new()))
+			.buffer_term_changes(&index, changes, nid);
 		for _ in 0..fresh {
 			let _changed = self.reserve_write_slot()?;
 		}
@@ -12646,9 +14043,9 @@ impl Transaction {
 		}
 		// Take the queued reservations under the lock so concurrent registrations
 		// see an empty queue while releases are in flight.
-		let reservations = {
-			let mut pending = self.pending_index_build_reservations.lock().await;
-			std::mem::take(&mut *pending)
+		let reservations = match self.cold.get() {
+			Some(cold) => std::mem::take(&mut *cold.pending_index_build_reservations.lock().await),
+			None => Vec::new(),
 		};
 		if reservations.is_empty() {
 			return Ok(());
@@ -12699,14 +14096,15 @@ impl Transaction {
 	/// transaction that queued several cannot turn one allowance into several.
 	async fn run_rollback_actions(&self) -> Result<()> {
 		// Take the queue under the lock to detach it from concurrent registrations
-		let actions = {
-			let mut pending = self.rollback_actions.lock();
-			std::mem::take(&mut *pending)
+		let actions = match self.cold.get() {
+			Some(cold) => std::mem::take(&mut *cold.rollback_actions.lock()),
+			None => Vec::new(),
 		};
 		let drain_started_at = Instant::now();
 		let mut first_error = None;
 		for action in actions {
-			if let Err(err) = action.run(drain_started_at).await
+			if let Err(err) =
+				crate::catalog_reads::sealed(false, action.run(drain_started_at)).await
 				&& first_error.is_none()
 			{
 				first_error = Some(err);
@@ -12723,7 +14121,9 @@ impl Transaction {
 	/// Invoked once the commit has succeeded: the state they would remove is no
 	/// longer provisional.
 	async fn discard_rollback_actions(&self) {
-		self.rollback_actions.lock().clear();
+		if let Some(cold) = self.cold.get() {
+			cold.rollback_actions.lock().clear();
+		}
 	}
 
 	/// Run every queued commit action.
@@ -12731,12 +14131,12 @@ impl Transaction {
 	/// Invoked after a successful commit, so everything they name is durably in
 	/// place. Infallible by contract; an action logs its own failures.
 	async fn run_commit_actions(&self) {
-		let actions = {
-			let mut pending = self.commit_actions.lock();
-			std::mem::take(&mut *pending)
+		let actions = match self.cold.get() {
+			Some(cold) => std::mem::take(&mut *cold.commit_actions.lock()),
+			None => Vec::new(),
 		};
 		for action in actions {
-			action.run().await;
+			crate::catalog_reads::sealed(false, action.run()).await;
 		}
 	}
 
@@ -12746,7 +14146,10 @@ impl Transaction {
 	/// Invoked on cancel and on commit failure: the change each answers to never
 	/// became durable, so the effect must not happen either.
 	async fn discard_commit_actions(&self) {
-		self.commit_actions.lock().clear();
+		if let Some(cold) = self.cold.get() {
+			cold.commit_actions.lock().clear();
+			cold.pre_commit_checks.lock().clear();
+		}
 		if let Some(waits) = self.after_commit_waits.as_ref().and_then(std::sync::Weak::upgrade) {
 			waits.lock().clear();
 		}
@@ -12845,6 +14248,16 @@ impl Transaction {
 	)]
 	pub fn clear_cache(&self) {
 		self.cache.clear()
+	}
+
+	/// Advance the underlying read snapshot to the latest committed state for `READ COMMITTED`
+	/// transactions while keeping uncommitted writes, savepoints, and conflict tracking intact.
+	/// No-op for `Snapshot` and `Serializable` transactions.
+	pub async fn refresh_read_snapshot(&self) -> Result<()> {
+		if self.tr.inner.refresh_read_snapshot().await? {
+			self.clear_cache();
+		}
+		Ok(())
 	}
 
 	#[cfg_attr(
@@ -13096,15 +14509,21 @@ impl NamespaceProvider for Transaction {
 		Box::pin(async move {
 			let qey = cache::tx::Lookup::NsByName(ns);
 			if version.is_none() {
-				if let Some(val) = self.cache.get(&qey) {
-					return val.try_into_type().map(Some);
-				}
+				// The epoch answers first. A write keeps what it answered,
+				// as its reads may later be tracked, where the epoch no
+				// longer answers; a read-only transaction reads the same
+				// definitions from its snapshot, so it keeps no copy.
 				if let Some((epoch, shared)) = self.epoch_catalog()
-					&& let Some(def) = shared.get::<NamespaceDefinition>(
+					&& let Some(def) = shared.get_local::<NamespaceDefinition>(
 						&crate::cache::epoch::Lookup::Namespace(epoch, ns),
 					) {
-					self.cache.insert(qey, cache::tx::Entry::Any(def.clone()));
+					if self.writeable() {
+						self.cache.insert(qey, cache::tx::Entry::Any(def.clone()));
+					}
 					return Ok(Some(def));
+				}
+				if let Some(val) = self.cache.get(&qey) {
+					return val.try_into_type().map(Some);
 				}
 			}
 			let name = ns;
@@ -13119,7 +14538,7 @@ impl NamespaceProvider for Transaction {
 			if version.is_none() {
 				let entr = cache::tx::Entry::Any(ns.clone());
 				self.cache.insert(qey, entr);
-				self.keep_for_epoch(
+				self.keep_for_epoch_local(
 					|epoch| crate::cache::epoch::Lookup::Namespace(epoch, name),
 					&ns,
 				);
@@ -13223,15 +14642,21 @@ impl DatabaseProvider for Transaction {
 				self.catalog_reads.note(crate::catalog_reads::CatalogRead::Database(ns, db));
 				let qey = cache::tx::Lookup::DbByName(ns, db);
 				if version.is_none() {
-					if let Some(val) = self.cache.get(&qey) {
-						return val.try_into_type().map(Some);
-					}
+					// The epoch answers first. A write keeps what it answered,
+					// as its reads may later be tracked, where the epoch no
+					// longer answers; a read-only transaction reads the same
+					// definitions from its snapshot, so it keeps no copy.
 					if let Some((epoch, shared)) = self.epoch_catalog()
-						&& let Some(def) = shared.get::<DatabaseDefinition>(
+						&& let Some(def) = shared.get_local::<DatabaseDefinition>(
 							&crate::cache::epoch::Lookup::Database(epoch, ns, db),
 						) {
-						self.cache.insert(qey, cache::tx::Entry::Any(def.clone()));
+						if self.writeable() {
+							self.cache.insert(qey, cache::tx::Entry::Any(def.clone()));
+						}
 						return Ok(Some(def));
+					}
+					if let Some(val) = self.cache.get(&qey) {
+						return val.try_into_type().map(Some);
 					}
 				}
 				let ns_name = ns;
@@ -13251,7 +14676,7 @@ impl DatabaseProvider for Transaction {
 				if version.is_none() {
 					let entry = cache::tx::Entry::Any(val.clone());
 					self.cache.insert(qey, entry);
-					self.keep_for_epoch(
+					self.keep_for_epoch_local(
 						|epoch| crate::cache::epoch::Lookup::Database(epoch, ns_name, db),
 						&val,
 					);
@@ -13588,7 +15013,14 @@ impl DatabaseProvider for Transaction {
 				let val = self.tr.getr(range.into_key_range(), version).await?;
 				let stored: Arc<[StoredConfigDefinition]> =
 					util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
-				let val = catalog::from_stored_all(&stored)?;
+				// Filter out any legacy orphan `Default` config stored under `DbConfigPrefix`:
+				// `DEFAULT` is root-scoped and never belongs to a database.
+				let val: Arc<[catalog::ConfigDefinition]> = stored
+					.iter()
+					.filter(|cfg| !matches!(cfg, StoredConfigDefinition::Default(_)))
+					.map(catalog::ConfigDefinition::from_stored)
+					.collect::<Result<Vec<_>>>()?
+					.into();
 				if version.is_none() {
 					let entry = cache::tx::Entry::Cgs(Arc::clone(&val));
 					self.cache.insert(qey, entry);
@@ -13724,10 +15156,17 @@ impl DatabaseProvider for Transaction {
 			async move {
 				self.catalog_reads.note(crate::catalog_reads::CatalogRead::Function(ns, db, fc));
 				let qey = cache::tx::Lookup::Fc(ns, db, fc);
-				if version.is_none()
-					&& let Some(val) = self.cache.get(&qey)
-				{
-					return val.try_into_type();
+				if version.is_none() {
+					if let Some(val) = self.cache.get(&qey) {
+						return val.try_into_type();
+					}
+					if let Some((epoch, shared)) = self.epoch_catalog()
+						&& let Some(held) = shared.get::<catalog::FunctionDefinition>(
+							&crate::cache::epoch::Lookup::Function(epoch, ns, db, fc),
+						) {
+						self.cache.insert(qey, cache::tx::Entry::Any(held.clone()));
+						return Ok(held);
+					}
 				}
 				let key = FunctionKey {
 					ns,
@@ -13740,6 +15179,10 @@ impl DatabaseProvider for Transaction {
 					})?;
 				let val = Arc::new(catalog::FunctionDefinition::from_stored(&val)?);
 				if version.is_none() {
+					self.keep_for_epoch(
+						|epoch| crate::cache::epoch::Lookup::Function(epoch, ns, db, fc),
+						&val,
+					);
 					let entry = cache::tx::Entry::Any(val.clone());
 					self.cache.insert(qey, entry);
 				}
@@ -13798,10 +15241,17 @@ impl DatabaseProvider for Transaction {
 			async move {
 				self.catalog_reads.note(crate::catalog_reads::CatalogRead::Param(ns, db, pa));
 				let qey = cache::tx::Lookup::Pa(ns, db, pa);
-				if version.is_none()
-					&& let Some(val) = self.cache.get(&qey)
-				{
-					return val.try_into_type();
+				if version.is_none() {
+					if let Some(val) = self.cache.get(&qey) {
+						return val.try_into_type();
+					}
+					if let Some((epoch, shared)) = self.epoch_catalog()
+						&& let Some(held) = shared.get::<catalog::ParamDefinition>(
+							&crate::cache::epoch::Lookup::Param(epoch, ns, db, pa),
+						) {
+						self.cache.insert(qey, cache::tx::Entry::Any(held.clone()));
+						return Ok(held);
+					}
 				}
 				let key = ParamKey {
 					ns,
@@ -13814,6 +15264,10 @@ impl DatabaseProvider for Transaction {
 					})?;
 				let val = Arc::new(catalog::ParamDefinition::from_stored(&val)?);
 				if version.is_none() {
+					self.keep_for_epoch(
+						|epoch| crate::cache::epoch::Lookup::Param(epoch, ns, db, pa),
+						&val,
+					);
 					let entry = cache::tx::Entry::Any(val.clone());
 					self.cache.insert(qey, entry);
 				}
@@ -14206,17 +15660,23 @@ impl TableProvider for Transaction {
 			self.catalog_reads.note(crate::catalog_reads::CatalogRead::TableByName(ns, db, tb));
 			let qey = cache::tx::Lookup::TbByName(ns, db, tb.as_str());
 			if version.is_none() {
-				if let Some(val) = self.cache.get(&qey) {
-					return val.try_into_type().map(Some);
-				}
+				// The epoch answers first. A write keeps what it answered,
+				// as its reads may later be tracked, where the epoch no
+				// longer answers; a read-only transaction reads the same
+				// definitions from its snapshot, so it keeps no copy.
 				if let Some((epoch, shared)) = self.epoch_catalog()
-					&& let Some(def) = shared.get::<TableDefinition>(
+					&& let Some(def) = shared.get_local::<TableDefinition>(
 						&crate::cache::epoch::Lookup::Table(epoch, ns, db, tb),
 					) {
 					// What a read through the database would have noted.
 					self.catalog_reads.note(crate::catalog_reads::CatalogRead::Database(ns, db));
-					self.cache.insert(qey, cache::tx::Entry::Any(def.clone()));
+					if self.writeable() {
+						self.cache.insert(qey, cache::tx::Entry::Any(def.clone()));
+					}
 					return Ok(Some(def));
+				}
+				if let Some(val) = self.cache.get(&qey) {
+					return val.try_into_type().map(Some);
 				}
 			}
 			let (ns_name, db_name) = (ns, db);
@@ -14237,7 +15697,7 @@ impl TableProvider for Transaction {
 			if version.is_none() {
 				let entr = cache::tx::Entry::Any(tb.clone());
 				self.cache.insert(qey, entr);
-				self.keep_for_epoch(
+				self.keep_for_epoch_local(
 					|epoch| crate::cache::epoch::Lookup::Table(epoch, ns_name, db_name, &tb.name),
 					&tb,
 				);
@@ -14341,19 +15801,25 @@ impl TableProvider for Transaction {
 			async move {
 				self.catalog_reads.note(crate::catalog_reads::CatalogRead::Table(ns, db, tb));
 				let qey = cache::tx::Lookup::Evs(ns, db, tb.as_str());
-				if version.is_none()
-					&& let Some(val) = self.cache.get(&qey)
-				{
-					return val.try_into_evs();
-				}
+				// The epoch answers first. A write keeps what it answered,
+				// as its reads may later be tracked, where the epoch no
+				// longer answers; a read-only transaction reads the same
+				// definitions from its snapshot, so it keeps no copy.
 				if version.is_none()
 					&& let Some((epoch, shared)) = self.epoch_catalog()
 					&& let Some(held) = shared.get::<Arc<[catalog::EventDefinition]>>(
 						&crate::cache::epoch::Lookup::Events(epoch, ns, db, tb),
 					) {
 					let val = Arc::clone(&*held);
-					self.cache.insert(qey, cache::tx::Entry::Evs(Arc::clone(&val)));
+					if self.writeable() {
+						self.cache.insert(qey, cache::tx::Entry::Evs(Arc::clone(&val)));
+					}
 					return Ok(val);
+				}
+				if version.is_none()
+					&& let Some(val) = self.cache.get(&qey)
+				{
+					return val.try_into_evs();
 				}
 				let range = EventPrefix {
 					ns,
@@ -14499,18 +15965,24 @@ impl TableProvider for Transaction {
 			async move {
 				self.catalog_reads.note(crate::catalog_reads::CatalogRead::Table(ns, db, tb));
 				let qey = cache::tx::Lookup::Tb(ns, db, tb.as_str());
+				// The epoch answers first. A write keeps what it answered,
+				// as its reads may later be tracked, where the epoch no
+				// longer answers; a read-only transaction reads the same
+				// definitions from its snapshot, so it keeps no copy.
+				if version.is_none()
+					&& let Some((epoch, shared)) = self.epoch_catalog()
+					&& let Some(def) = shared.get_local::<TableDefinition>(
+						&crate::cache::epoch::Lookup::TableById(epoch, ns, db, tb),
+					) {
+					if self.writeable() {
+						self.cache.insert(qey, cache::tx::Entry::Any(def.clone()));
+					}
+					return Ok(Some(def));
+				}
 				if version.is_none()
 					&& let Some(val) = self.cache.get(&qey)
 				{
 					return val.try_into_type().map(Some);
-				}
-				if version.is_none()
-					&& let Some((epoch, shared)) = self.epoch_catalog()
-					&& let Some(def) = shared.get::<TableDefinition>(
-						&crate::cache::epoch::Lookup::TableById(epoch, ns, db, tb),
-					) {
-					self.cache.insert(qey, cache::tx::Entry::Any(def.clone()));
-					return Ok(Some(def));
 				}
 				let key = TableKey {
 					ns,
@@ -14524,7 +15996,7 @@ impl TableProvider for Transaction {
 				if version.is_none() {
 					let entry = cache::tx::Entry::Any(val.clone());
 					self.cache.insert(qey, entry);
-					self.keep_for_epoch(
+					self.keep_for_epoch_local(
 						|epoch| crate::cache::epoch::Lookup::TableById(epoch, ns, db, tb),
 						&val,
 					);
@@ -16586,8 +18058,15 @@ fn range_may_hold_definitions(start: &[u8]) -> bool {
 		_ if bound.get(6) == Some(&b'*') && bound.len() <= 11 => true,
 		_ => {
 			bound.get(6) == Some(&b'*')
-				&& bound.get(11) == Some(&b'!')
-				&& bound.get(11..14) == Some(b"!tb".as_slice())
+				&& matches!(
+					bound.get(11..14),
+					Some(
+						b"!tb"
+							| b"!fn" | b"!pa" | b"!ac"
+							| b"!ml" | b"!md" | b"!az"
+							| b"!sd" | b"!ap"
+					)
+				)
 		}
 	}
 }
@@ -17150,7 +18629,7 @@ mod save_point_scope_tests {
 	const NS: NamespaceId = NamespaceId(1);
 	const DB: DatabaseId = DatabaseId(1);
 
-	async fn transaction() -> Transaction {
+	async fn transaction() -> Arc<Transaction> {
 		let builder = surrealdb_kvs_any::Backends::community()
 			.new_transaction_builder("mem://", Default::default(), ConfigMap::default())
 			.await
@@ -17331,6 +18810,36 @@ mod save_point_scope_tests {
 		assert!(tx.commit().await.is_err(), "the transaction refuses to commit");
 	}
 
+	/// Only a statement save point's clean rollback restores the poisons a statement left: an
+	/// engine scope (a write's retry attempt, a `catch` scope) leaves them set.
+	#[tokio::test]
+	async fn only_a_statement_save_point_rollback_restores_the_poisons() {
+		let tx = transaction().await;
+		tx.new_save_point().await.unwrap();
+		tx.poison_failed_statement();
+		tx.poison_interrupted_write();
+		tx.catalog_write_poisoned.store(true, Ordering::Relaxed);
+		tx.rollback_to_save_point().await.unwrap();
+		assert!(tx.failed_statement_poisoned.load(Ordering::Acquire));
+		assert!(tx.interrupted_write_poisoned.load(Ordering::Acquire));
+		assert!(tx.catalog_write_poisoned.load(Ordering::Acquire));
+		assert!(tx.commit().await.is_err(), "an engine scope's rollback leaves the poisons");
+
+		let tx = transaction().await;
+		tx.new_statement_save_point().await.unwrap();
+		tx.new_save_point().await.unwrap();
+		tx.poison_failed_statement();
+		tx.poison_interrupted_write();
+		tx.catalog_write_poisoned.store(true, Ordering::Relaxed);
+		tx.rollback_to_save_point().await.unwrap();
+		assert!(tx.failed_statement_poisoned.load(Ordering::Acquire));
+		tx.rollback_to_save_point().await.unwrap();
+		assert!(!tx.failed_statement_poisoned.load(Ordering::Acquire));
+		assert!(!tx.interrupted_write_poisoned.load(Ordering::Acquire));
+		assert!(!tx.catalog_write_poisoned.load(Ordering::Acquire));
+		tx.commit().await.unwrap();
+	}
+
 	/// A save point rollback cancelled before it starts any compensation —
 	/// while it waits on one of its own locks — still requeues them all.
 	#[tokio::test]
@@ -17342,7 +18851,7 @@ mod save_point_scope_tests {
 		// The one await before the compensations: restoring the provisional
 		// sequences, taken when the transaction defined one.
 		tx.defines_any_sequence.store(true, std::sync::atomic::Ordering::Release);
-		let held = tx.provisional_sequences.lock().await;
+		let held = tx.cold().provisional_sequences.lock().await;
 		let cancelled =
 			tokio::time::timeout(std::time::Duration::from_millis(50), tx.rollback_to_save_point())
 				.await;
@@ -17423,7 +18932,7 @@ mod save_point_scope_tests {
 		let tx = transaction().await;
 		tx.new_save_point().await.unwrap();
 		tx.defines_any_sequence.store(true, std::sync::atomic::Ordering::Release);
-		let held = tx.provisional_sequences.lock().await;
+		let held = tx.cold().provisional_sequences.lock().await;
 		let cancelled =
 			tokio::time::timeout(std::time::Duration::from_millis(50), tx.rollback_to_save_point())
 				.await;
@@ -17686,7 +19195,7 @@ impl Speculation {
 		if let Some(cache) = cache
 			&& overlay.writes_as(&self.from)
 			&& self.base.state_changes() == self.base_state
-			&& let Ok(mut kept) = self.base.speculative_caches.try_lock()
+			&& let Ok(mut kept) = self.base.cold().speculative_caches.try_lock()
 		{
 			kept.retain(|(from, _, _)| !from.writes_as(&self.from));
 			// A handful of states is all a block's planning revisits.
@@ -17771,7 +19280,7 @@ mod speculation_tests {
 		use crate::val::TableName;
 
 		let (tf, sequences) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sequences).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sequences).await.unwrap();
 		let opened = tx.live_write_epoch().expect("a write transaction is counted");
 		let registrations = &tf.commit_triggers().live_registrations;
 		let live = tf.live_writes();
@@ -17803,7 +19312,7 @@ mod speculation_tests {
 		use crate::val::TableName;
 
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq.clone()).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq.clone()).await.unwrap();
 		let (ns, db, tb) = (NamespaceId(1), DatabaseId(1), TableName::new("t"));
 
 		let reading = tx.speculate(Overlay::default()).expect("not a view");
@@ -17831,7 +19340,7 @@ mod speculation_tests {
 		use crate::val::TableName;
 
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq.clone()).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq.clone()).await.unwrap();
 		let (ns, db, tb) = (NamespaceId(1), DatabaseId(1), TableName::new("t"));
 
 		tx.new_save_point().await.unwrap();
@@ -17858,7 +19367,7 @@ mod speculation_tests {
 		use crate::val::TableName;
 
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq.clone()).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq.clone()).await.unwrap();
 		let (ns, db, tb) = (NamespaceId(1), DatabaseId(1), TableName::new("t"));
 
 		tx.new_save_point().await.unwrap();
@@ -17897,7 +19406,7 @@ mod speculation_tests {
 		use crate::sequences::CatalogSequence;
 
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq.clone()).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq.clone()).await.unwrap();
 		let tables = CatalogSequence::Tables(NamespaceId(1), DatabaseId(1));
 		let hold = |speculation: &super::Speculation, id: u32| {
 			assert!(speculation.txn().note_speculative_hold((tables.clone(), id)));
@@ -17930,7 +19439,7 @@ mod speculation_tests {
 	#[tokio::test]
 	async fn a_speculation_reads_its_writes_and_leaves_the_storage_alone() {
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq.clone()).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq.clone()).await.unwrap();
 		tx.set(key(b"/a1"), b"stored".to_vec()).await.unwrap();
 		tx.set(key(b"/a2"), b"stored".to_vec()).await.unwrap();
 		let range = || KeyRange {
@@ -18009,7 +19518,7 @@ mod speculation_tests {
 		use surrealdb_kvs::timestamp::{BoxTimeStampImpl, MAX_TIMESTAMP_BYTES};
 
 		let (tf, sq) = factory_on(url).await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq).await.unwrap();
 		let speculation = tx.speculate(Overlay::default()).expect("not a view");
 		let view = speculation.txn();
 		let now = chrono::Utc::now();
@@ -18091,6 +19600,1341 @@ mod state_changes_tests {
 }
 
 #[cfg(test)]
+mod close_fence_tests {
+	use std::future::Future;
+	use std::pin::Pin;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+	use std::time::Duration;
+
+	use anyhow::Result;
+	use surrealdb_cnf::ConfigMap;
+	use surrealdb_kvs::api::{BoxFut, KeysResult, ScanResult, Transactable};
+	use surrealdb_kvs::err::Result as KvsResult;
+	use surrealdb_kvs::key::{KVKey, RawRange};
+	use surrealdb_kvs::snapshot::ViewCapabilities;
+	use surrealdb_kvs::{
+		Estimate, Key, KeyRange, Metrics, Snapshot, SplitTarget, TransactionBuilder,
+		TransactionType, Val,
+	};
+	use web_time::Instant;
+
+	use super::{IndexBuildReservationRelease, Transaction};
+	use crate::catalog::{DatabaseId, IndexId, NamespaceId};
+	use crate::close::{ActionScope, CommitAction, RollbackAction};
+	use crate::factory::TransactionFactory;
+	use crate::key::schema::BuildStateKey;
+	use crate::sequences::Sequences;
+	use crate::val::TableName;
+
+	const RUNNING: &str = "cannot commit while a statement that may write is still running";
+	const FINISHED: &str = "finished transaction";
+
+	/// A point a commit or cancel passes, which holds it there while armed, until opened.
+	#[derive(Default)]
+	struct Gate {
+		armed: AtomicBool,
+		/// How many passes go through while armed before one is held.
+		let_through: AtomicUsize,
+		/// How many passes have been held.
+		held: AtomicUsize,
+		opened: tokio::sync::Notify,
+	}
+
+	impl Gate {
+		/// Holds the pass after the next `after`.
+		fn hold(&self, after: usize) {
+			self.let_through.store(after, Ordering::SeqCst);
+			self.armed.store(true, Ordering::SeqCst);
+		}
+
+		fn open(&self) {
+			self.armed.store(false, Ordering::SeqCst);
+			self.opened.notify_waiters();
+		}
+
+		async fn pass(&self) {
+			if !self.armed.load(Ordering::SeqCst)
+				|| self
+					.let_through
+					.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+					.is_ok()
+			{
+				return;
+			}
+			self.held.fetch_add(1, Ordering::SeqCst);
+			loop {
+				let opened = self.opened.notified();
+				let mut opened = std::pin::pin!(opened);
+				opened.as_mut().enable();
+				if !self.armed.load(Ordering::SeqCst) {
+					return;
+				}
+				opened.await;
+			}
+		}
+
+		/// Waits, at most ten seconds, until a pass is held here.
+		async fn reached(&self) {
+			tokio::time::timeout(Duration::from_secs(10), async {
+				while self.held.load(Ordering::SeqCst) == 0 {
+					tokio::time::sleep(Duration::from_millis(1)).await;
+				}
+			})
+			.await
+			.expect("nothing reached the gate");
+		}
+	}
+
+	/// The gates of an in-memory store's transactions: their storage commit, their storage cancel,
+	/// and a count of their conditional deletes, which is how a durable index-build reservation is
+	/// released.
+	#[derive(Default)]
+	struct Gates {
+		commit: Gate,
+		cancel: Gate,
+		delc: AtomicUsize,
+	}
+
+	struct GatedBuilder {
+		inner: Box<dyn TransactionBuilder>,
+		gates: Arc<Gates>,
+	}
+
+	struct GatedTx {
+		inner: Box<dyn Transactable>,
+		gates: Arc<Gates>,
+	}
+
+	impl TransactionBuilder for GatedBuilder {
+		fn name(&self) -> &'static str {
+			self.inner.name()
+		}
+		fn new_transaction(
+			&self,
+			write: TransactionType,
+		) -> BoxFut<'_, KvsResult<(Box<dyn Transactable>, bool)>> {
+			Box::pin(async move {
+				let (inner, local) = self.inner.new_transaction(write).await?;
+				let tx: Box<dyn Transactable> = Box::new(GatedTx {
+					inner,
+					gates: Arc::clone(&self.gates),
+				});
+				Ok((tx, local))
+			})
+		}
+		fn shutdown(&self) -> BoxFut<'_, KvsResult<()>> {
+			self.inner.shutdown()
+		}
+		fn register_metrics(&self) -> Option<Metrics> {
+			self.inner.register_metrics()
+		}
+		fn collect_u64_metric(&self, metric: &str) -> Option<u64> {
+			self.inner.collect_u64_metric(metric)
+		}
+	}
+
+	impl Transactable for GatedTx {
+		fn kind(&self) -> &'static str {
+			self.inner.kind()
+		}
+		fn sole_writer(&self) -> bool {
+			self.inner.sole_writer()
+		}
+		fn closed(&self) -> bool {
+			self.inner.closed()
+		}
+		fn writeable(&self) -> bool {
+			self.inner.writeable()
+		}
+		fn cancel<'a>(&'a self) -> BoxFut<'a, KvsResult<()>> {
+			Box::pin(async move {
+				self.gates.cancel.pass().await;
+				self.inner.cancel().await
+			})
+		}
+		fn commit<'a>(&'a self) -> BoxFut<'a, KvsResult<()>> {
+			Box::pin(async move {
+				self.gates.commit.pass().await;
+				self.inner.commit().await
+			})
+		}
+		fn exists<'a>(&'a self, key: Key<'a>, version: Option<u64>) -> BoxFut<'a, KvsResult<bool>> {
+			self.inner.exists(key, version)
+		}
+		fn get<'a>(
+			&'a self,
+			key: Key<'a>,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<Option<Val>>> {
+			self.inner.get(key, version)
+		}
+		fn getu<'a>(&'a self, key: Key<'a>) -> BoxFut<'a, KvsResult<Option<Val>>> {
+			self.inner.getu(key)
+		}
+		fn shared_locked_reads(&self) -> bool {
+			self.inner.shared_locked_reads()
+		}
+		fn set<'a>(&'a self, key: Key<'a>, val: Val) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.set(key, val)
+		}
+		fn put<'a>(&'a self, key: Key<'a>, val: Val) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.put(key, val)
+		}
+		fn putc<'a>(
+			&'a self,
+			key: Key<'a>,
+			val: Val,
+			chk: Option<Val>,
+		) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.putc(key, val, chk)
+		}
+		fn del<'a>(&'a self, key: Key<'a>) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.del(key)
+		}
+		fn delc<'a>(&'a self, key: Key<'a>, chk: Option<&'a [u8]>) -> BoxFut<'a, KvsResult<()>> {
+			self.gates.delc.fetch_add(1, Ordering::SeqCst);
+			self.inner.delc(key, chk)
+		}
+		fn delr<'a>(&'a self, rng: KeyRange<'a>) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.delr(rng)
+		}
+		fn clrr<'a>(&'a self, rng: KeyRange<'a>) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.clrr(rng)
+		}
+		fn keys<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			limit: u32,
+			skip: u32,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<KeysResult>> {
+			self.inner.keys(rng, limit, skip, version)
+		}
+		fn keysr<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			limit: u32,
+			skip: u32,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<KeysResult>> {
+			self.inner.keysr(rng, limit, skip, version)
+		}
+		fn scan<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			limit: u32,
+			skip: u32,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<ScanResult>> {
+			self.inner.scan(rng, limit, skip, version)
+		}
+		fn scanr<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			limit: u32,
+			skip: u32,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<ScanResult>> {
+			self.inner.scanr(rng, limit, skip, version)
+		}
+		fn snapshot(&self) -> Option<Arc<dyn Snapshot>> {
+			self.inner.snapshot()
+		}
+		fn view_capabilities(&self) -> ViewCapabilities {
+			self.inner.view_capabilities()
+		}
+		fn estimate<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<Estimate>> {
+			self.inner.estimate(rng, version)
+		}
+		fn estimate_many<'a>(
+			&'a self,
+			ranges: Vec<KeyRange<'a>>,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<Vec<Estimate>>> {
+			self.inner.estimate_many(ranges, version)
+		}
+		fn approximate<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<Option<Estimate>>> {
+			self.inner.approximate(rng, version)
+		}
+		fn split<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			target: SplitTarget,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<Vec<Key<'static>>>> {
+			self.inner.split(rng, target, version)
+		}
+		fn new_save_point(&self) -> BoxFut<'_, KvsResult<()>> {
+			self.inner.new_save_point()
+		}
+		fn release_last_save_point(&self) -> BoxFut<'_, KvsResult<()>> {
+			self.inner.release_last_save_point()
+		}
+		fn rollback_to_save_point(&self) -> BoxFut<'_, KvsResult<()>> {
+			self.inner.rollback_to_save_point()
+		}
+	}
+
+	async fn factory() -> (TransactionFactory, Sequences) {
+		let (tf, sq, _) = gated_factory().await;
+		(tf, sq)
+	}
+
+	/// A factory over `mem://` whose transactions pass the gates answered.
+	async fn gated_factory() -> (TransactionFactory, Sequences, Arc<Gates>) {
+		let gates = Arc::new(Gates::default());
+		let builder = surrealdb_kvs_any::Backends::community()
+			.new_transaction_builder("mem://", Default::default(), ConfigMap::default())
+			.await
+			.unwrap();
+		let tf = TransactionFactory::new(
+			Arc::new(crate::triggers::CommitTriggers::new()),
+			Box::new(GatedBuilder {
+				inner: builder,
+				gates: Arc::clone(&gates),
+			}),
+			Arc::new(Default::default()),
+		);
+		let sequences = Sequences::new(tf.clone(), uuid::Uuid::new_v4());
+		(tf, sequences, gates)
+	}
+
+	async fn open(tf: &TransactionFactory, sq: &Sequences) -> Arc<Transaction> {
+		tf.transaction(TransactionType::Write, sq.clone()).await.unwrap()
+	}
+
+	fn key() -> Key<'static> {
+		Key::from(b"/close-fence".to_vec())
+	}
+
+	fn reservation_key() -> Key<'static> {
+		Key::from(b"/close-fence-reservation".to_vec())
+	}
+
+	async fn stored_at(
+		tf: &TransactionFactory,
+		sq: &Sequences,
+		at: Key<'static>,
+	) -> Option<Vec<u8>> {
+		let read = tf.transaction(TransactionType::Read, sq.clone()).await.unwrap();
+		let value = read.get(at, None).await.unwrap();
+		read.cancel().await.unwrap();
+		value
+	}
+
+	async fn stored(tf: &TransactionFactory, sq: &Sequences) -> Option<Vec<u8>> {
+		stored_at(tf, sq, key()).await
+	}
+
+	/// How often an action started, and how often it ran to its end.
+	#[derive(Clone, Default)]
+	struct Runs {
+		started: Arc<AtomicUsize>,
+		finished: Arc<AtomicUsize>,
+	}
+
+	impl Runs {
+		fn counts(&self) -> (usize, usize) {
+			(self.started.load(Ordering::SeqCst), self.finished.load(Ordering::SeqCst))
+		}
+
+		async fn run(&self, gate: Option<&Gate>) {
+			self.started.fetch_add(1, Ordering::SeqCst);
+			if let Some(gate) = gate {
+				gate.pass().await;
+			}
+			self.finished.fetch_add(1, Ordering::SeqCst);
+		}
+	}
+
+	/// A commit or rollback action that counts its runs, held by `gate` while it runs.
+	struct Counted {
+		runs: Runs,
+		gate: Option<Arc<Gate>>,
+		/// The transaction, to record how many statements were still armed when it ran.
+		tx: Option<std::sync::Weak<Transaction>>,
+		armed_when_run: Arc<AtomicUsize>,
+	}
+
+	impl Counted {
+		async fn run(self) {
+			if let Some(tx) = self.tx.as_ref().and_then(std::sync::Weak::upgrade) {
+				let armed = tx.running_writers.load(Ordering::Acquire) & super::WRITERS;
+				self.armed_when_run.fetch_add(armed as usize, Ordering::SeqCst);
+			}
+			self.runs.run(self.gate.as_deref()).await;
+		}
+	}
+
+	impl CommitAction for Counted {
+		fn run(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+			Box::pin(Counted::run(*self))
+		}
+
+		fn scope(&self) -> ActionScope {
+			ActionScope::Transaction
+		}
+	}
+
+	impl RollbackAction for Counted {
+		fn run(
+			self: Box<Self>,
+			_drain_started_at: Instant,
+		) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+			Box::pin(async move {
+				Counted::run(*self).await;
+				Ok(())
+			})
+		}
+
+		fn scope(&self) -> ActionScope {
+			ActionScope::Transaction
+		}
+	}
+
+	/// What a test registers on a transaction: a commit action and a rollback action, each
+	/// counted and held by its gate while it runs, and how many statements were armed when the
+	/// rollback action ran.
+	#[derive(Default)]
+	struct Registered {
+		commit: Runs,
+		rollback: Runs,
+		commit_gate: Arc<Gate>,
+		rollback_gate: Arc<Gate>,
+		armed_when_run: Arc<AtomicUsize>,
+	}
+
+	async fn register(tx: &Arc<Transaction>) -> Registered {
+		let registered = Registered::default();
+		tx.on_commit(Box::new(Counted {
+			runs: registered.commit.clone(),
+			gate: Some(Arc::clone(&registered.commit_gate)),
+			tx: None,
+			armed_when_run: Arc::default(),
+		}))
+		.await;
+		tx.on_rollback(Box::new(Counted {
+			runs: registered.rollback.clone(),
+			gate: Some(Arc::clone(&registered.rollback_gate)),
+			tx: Some(Arc::downgrade(tx)),
+			armed_when_run: Arc::clone(&registered.armed_when_run),
+		}))
+		.await;
+		registered
+	}
+
+	/// Writes a durable index-build reservation in a transaction of its own, and queues its
+	/// release on `tx`, to be released once `tx` ends.
+	async fn reserve(tf: &TransactionFactory, sq: &Sequences, tx: &Arc<Transaction>) {
+		let writer = open(tf, sq).await;
+		writer.set(reservation_key(), b"reserved".to_vec()).await.unwrap();
+		writer.commit().await.unwrap();
+		tx.register_index_build_reservation_release(IndexBuildReservationRelease::new(
+			tf.clone(),
+			sq.clone(),
+			uuid::Uuid::new_v4(),
+			reservation_key(),
+			b"reserved".to_vec(),
+		))
+		.await;
+	}
+
+	/// Waits, at most ten seconds, until the close of `tx` has ended.
+	async fn ended(tx: &Transaction) {
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while tx.running_writers.load(Ordering::Acquire) & super::CLOSE_ENDED == 0 {
+				tokio::time::sleep(Duration::from_millis(1)).await;
+			}
+		})
+		.await
+		.expect("the close never ended");
+	}
+
+	/// Polls `close` until `reached` answers, then drops it there.
+	async fn drop_at(close: impl Future<Output = Result<()>>, reached: impl Future<Output = ()>) {
+		let mut close = std::pin::pin!(close);
+		tokio::select! {
+			biased;
+			answered = &mut close => panic!("the close answered before it was dropped: {answered:?}"),
+			() = reached => {}
+		}
+	}
+
+	fn assert_err_contains(result: Result<()>, contains: &str) {
+		match result {
+			Err(e) => assert!(e.to_string().contains(contains), "expected {contains:?}, got {e}"),
+			Ok(()) => panic!("expected an error containing {contains:?}"),
+		}
+	}
+
+	/// Every write is counted as it starts, a range delete included, which records no bytes; a
+	/// read and a rollback to a save point are not writes.
+	#[tokio::test]
+	async fn every_write_is_counted_range_deletes_included() {
+		let (tf, sq) = factory().await;
+		let tx = open(&tf, &sq).await;
+		let start = tx.write_ops();
+		tx.get(key(), None).await.unwrap();
+		assert_eq!(tx.write_ops(), start, "a read is not a write");
+		tx.set(key(), b"1".to_vec()).await.unwrap();
+		let written = tx.write_ops();
+		assert!(written > start, "a write is counted");
+		tx.new_save_point().await.unwrap();
+		tx.rollback_to_save_point().await.unwrap();
+		assert_eq!(tx.write_ops(), written, "a save point rollback is not a write");
+		let bytes = tx.bytes_written();
+		tx.delr(RawRange::of_bytes(b"/close-fence", b"/close-fencf")).await.unwrap();
+		let deleted = tx.write_ops();
+		assert!(deleted > written, "a range delete is counted");
+		tx.clrr(RawRange::of_bytes(b"/close-fence", b"/close-fencf")).await.unwrap();
+		assert!(tx.write_ops() > deleted, "a range clear is counted");
+		assert_eq!(tx.bytes_written(), bytes, "range deletes record no bytes");
+		tx.cancel().await.unwrap();
+	}
+
+	/// A commit sent while a statement that may write is running is refused and persists nothing,
+	/// and the transaction's rollback waits for the statement: its next write is refused, and what
+	/// it registers after the refusal is rolled back too, once, after it has disarmed. A commit and
+	/// a cancel sent meanwhile wait for that rollback to end, and answer that the transaction was
+	/// finished. No statement that may write arms after the refusal.
+	#[tokio::test]
+	async fn a_commit_refused_for_a_running_writer_cancels_once_it_ends() {
+		let (tf, sq) = factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.arm_writer().unwrap();
+		tx.set(key(), b"before".to_vec()).await.unwrap();
+		let before = register(&tx).await;
+		assert_err_contains(tx.commit().await, RUNNING);
+		// The statement runs on past the refusal, fails at its next write, and registers its
+		// cleanup then.
+		let writes = tx.write_ops();
+		assert_err_contains(tx.set(key(), b"after".to_vec()).await, FINISHED);
+		assert_eq!(tx.write_ops(), writes, "a refused write was counted");
+		let after = register(&tx).await;
+		assert!(!tx.closed(), "the running statement keeps its transaction");
+		assert_eq!(before.rollback.counts(), (0, 0), "rolled back under a running statement");
+		assert_err_contains(tx.arm_writer(), FINISHED);
+		let commit = tokio::spawn({
+			let tx = Arc::clone(&tx);
+			async move { tx.commit().await }
+		});
+		let cancel = tokio::spawn({
+			let tx = Arc::clone(&tx);
+			async move { tx.cancel().await }
+		});
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		assert!(!commit.is_finished(), "a commit answered while the cancel was owed");
+		assert!(!cancel.is_finished(), "a cancel answered while the cancel was owed");
+		tx.disarm_writer();
+		let woken = Duration::from_secs(10);
+		let commit = tokio::time::timeout(woken, commit).await.expect("the commit was never woken");
+		assert_err_contains(commit.unwrap(), FINISHED);
+		let cancel = tokio::time::timeout(woken, cancel).await.expect("the cancel was never woken");
+		assert_err_contains(cancel.unwrap(), FINISHED);
+		assert!(tx.closed(), "the owed cancel ended the storage transaction");
+		for registered in [&before, &after] {
+			assert_eq!(registered.rollback.counts(), (1, 1), "each cleanup runs once");
+			assert_eq!(registered.commit.counts(), (0, 0), "a refused commit ran a commit action");
+			assert_eq!(
+				registered.armed_when_run.load(Ordering::SeqCst),
+				0,
+				"the cleanup ran while a statement was armed"
+			);
+		}
+		assert_err_contains(tx.cancel().await, FINISHED);
+		assert_eq!(before.rollback.counts(), (1, 1), "a later cancel ran the cleanup again");
+		assert_eq!(stored(&tf, &sq).await, None, "the refused commit persisted");
+	}
+
+	/// A cancel sent while a statement that may write is running returns at once, refuses any
+	/// statement that may write from then on and any write of those running, and leaves the
+	/// rollback to the last running statement: one that ends with another still armed runs
+	/// nothing.
+	#[tokio::test]
+	async fn a_cancel_sent_while_writers_run_is_owed_to_the_last_of_them() {
+		let (tf, sq) = factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.arm_writer().unwrap();
+		tx.arm_writer().unwrap();
+		tx.set(key(), b"written".to_vec()).await.unwrap();
+		tx.cancel().await.unwrap();
+		assert_err_contains(tx.arm_writer(), FINISHED);
+		assert_err_contains(tx.set(key(), b"late".to_vec()).await, FINISHED);
+		assert_err_contains(
+			tx.delr(RawRange::of_bytes(b"/close-fence", b"/close-fencf")).await,
+			FINISHED,
+		);
+		let late = register(&tx).await;
+		tx.disarm_writer();
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		assert!(!tx.closed(), "a statement ending with another still armed cancelled");
+		assert_eq!(late.rollback.counts(), (0, 0));
+		tx.disarm_writer();
+		ended(&tx).await;
+		assert!(tx.closed());
+		assert_eq!(late.rollback.counts(), (1, 1), "the owed cancel runs once");
+		assert_eq!(late.armed_when_run.load(Ordering::SeqCst), 0);
+		assert_err_contains(tx.commit().await, FINISHED);
+		assert_eq!(late.rollback.counts(), (1, 1), "a later close ran the cleanup again");
+		assert_eq!(stored(&tf, &sq).await, None, "the cancelled write persisted");
+	}
+
+	/// With no statement that may write running, a commit and a cancel end the transaction
+	/// themselves, and whichever comes second runs nothing.
+	#[tokio::test]
+	async fn with_no_writer_running_the_first_close_ends_the_transaction() {
+		let (tf, sq) = factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.arm_writer().unwrap();
+		tx.set(key(), b"kept".to_vec()).await.unwrap();
+		tx.disarm_writer();
+		tx.commit().await.unwrap();
+		assert_err_contains(tx.cancel().await, FINISHED);
+		assert_err_contains(tx.arm_writer(), FINISHED);
+		assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"kept"[..]));
+
+		let tx = open(&tf, &sq).await;
+		let registered = register(&tx).await;
+		tx.cancel().await.unwrap();
+		assert!(tx.closed(), "a cancel with nothing running ends the transaction in place");
+		assert_eq!(registered.rollback.counts(), (1, 1));
+		assert_err_contains(tx.commit().await, FINISHED);
+	}
+
+	/// Disarms a statement of `tx` on a thread with no runtime, where no task can be spawned.
+	fn disarm_with_no_runtime(tx: &Arc<Transaction>) {
+		let tx = Arc::clone(tx);
+		std::thread::spawn(move || tx.disarm_writer()).join().expect("the disarm panicked");
+	}
+
+	/// Which close is sent to the transaction.
+	#[derive(Clone, Copy, Debug)]
+	enum Sent {
+		Commit,
+		Cancel,
+	}
+
+	/// The cancel a close sent while a statement that may write was running leaves to the last
+	/// such statement, which disarms where no task can be spawned, is kept with the datastore and
+	/// run by the transaction's next close: the rollback actions run once, after the statement has
+	/// disarmed, the storage transaction ends, nothing persists, and the next close answers that
+	/// the transaction was finished.
+	async fn an_owed_cancel_with_no_runtime_is_finished_by_the_next_close(first: Sent, next: Sent) {
+		let (tf, sq) = factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.arm_writer().unwrap();
+		tx.set(key(), b"owed".to_vec()).await.unwrap();
+		let registered = register(&tx).await;
+		match first {
+			Sent::Commit => assert_err_contains(tx.commit().await, RUNNING),
+			Sent::Cancel => tx.cancel().await.unwrap(),
+		}
+		disarm_with_no_runtime(&tx);
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		assert_eq!(registered.rollback.counts(), (0, 0), "nothing could have run it yet");
+		assert!(!tx.closed(), "nothing could have ended the storage transaction yet");
+		match next {
+			Sent::Commit => assert_err_contains(tx.commit().await, FINISHED),
+			Sent::Cancel => assert_err_contains(tx.cancel().await, FINISHED),
+		}
+		assert!(tx.closed(), "the next close left the storage transaction open");
+		assert_eq!(registered.rollback.counts(), (1, 1), "the next close ran no rollback");
+		assert_eq!(registered.armed_when_run.load(Ordering::SeqCst), 0);
+		assert_err_contains(tx.cancel().await, FINISHED);
+		assert_err_contains(tx.commit().await, FINISHED);
+		assert_err_contains(tx.arm_writer(), FINISHED);
+		assert_eq!(registered.rollback.counts(), (1, 1), "a later close ran the rollback again");
+		assert_eq!(stored(&tf, &sq).await, None, "the cancelled write persisted");
+	}
+
+	#[tokio::test]
+	async fn an_owed_cancel_from_a_commit_with_no_runtime_is_finished_by_the_next_cancel() {
+		an_owed_cancel_with_no_runtime_is_finished_by_the_next_close(Sent::Commit, Sent::Cancel)
+			.await;
+	}
+
+	#[tokio::test]
+	async fn an_owed_cancel_from_a_cancel_with_no_runtime_is_finished_by_the_next_cancel() {
+		an_owed_cancel_with_no_runtime_is_finished_by_the_next_close(Sent::Cancel, Sent::Cancel)
+			.await;
+	}
+
+	#[tokio::test]
+	async fn an_owed_cancel_with_no_runtime_is_finished_by_the_next_commit() {
+		an_owed_cancel_with_no_runtime_is_finished_by_the_next_close(Sent::Cancel, Sent::Commit)
+			.await;
+	}
+
+	/// An owed cancel kept with the datastore before it ever ran, and dropped by the datastore's
+	/// shutdown, records the end of the transaction's close: a later close answers rather than
+	/// waiting for a close nothing will run.
+	#[tokio::test]
+	async fn an_owed_cancel_discarded_before_it_ran_does_not_hold_a_later_close() {
+		let (tf, sq) = factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.arm_writer().unwrap();
+		tx.set(key(), b"owed".to_vec()).await.unwrap();
+		tx.cancel().await.unwrap();
+		disarm_with_no_runtime(&tx);
+		tf.shutdown().await.unwrap();
+		for close in [Sent::Cancel, Sent::Commit] {
+			let answered = tokio::time::timeout(Duration::from_secs(10), async {
+				match close {
+					Sent::Commit => tx.commit().await,
+					Sent::Cancel => tx.cancel().await,
+				}
+			})
+			.await
+			.expect("a close waited for a discarded close");
+			assert_err_contains(answered, FINISHED);
+		}
+	}
+
+	/// A close sent while the cancel another left is still owed to a running statement waits for
+	/// that statement, and runs the cancel once it has disarmed where no task can be spawned: the
+	/// rollback actions run once, the storage transaction ends, and nothing persists, with no
+	/// later close needed.
+	async fn an_owed_cancel_with_no_runtime_is_finished_by_a_close_that_waited(
+		first: Sent,
+		next: Sent,
+	) {
+		let (tf, sq) = factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.arm_writer().unwrap();
+		tx.set(key(), b"owed".to_vec()).await.unwrap();
+		let registered = register(&tx).await;
+		match first {
+			Sent::Commit => assert_err_contains(tx.commit().await, RUNNING),
+			Sent::Cancel => tx.cancel().await.unwrap(),
+		}
+		let waiting = tokio::spawn({
+			let tx = Arc::clone(&tx);
+			async move {
+				match next {
+					Sent::Commit => tx.commit().await,
+					Sent::Cancel => tx.cancel().await,
+				}
+			}
+		});
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		assert!(!waiting.is_finished(), "a close answered while the cancel was owed");
+		disarm_with_no_runtime(&tx);
+		let answered = tokio::time::timeout(Duration::from_secs(10), waiting)
+			.await
+			.expect("the waiting close was never woken")
+			.unwrap();
+		assert_err_contains(answered, FINISHED);
+		assert!(tx.closed(), "the waiting close left the storage transaction open");
+		assert_eq!(registered.rollback.counts(), (1, 1), "the waiting close ran no rollback");
+		assert_eq!(registered.armed_when_run.load(Ordering::SeqCst), 0);
+		assert_err_contains(tx.cancel().await, FINISHED);
+		assert_eq!(registered.rollback.counts(), (1, 1), "a later close ran the rollback again");
+		assert_eq!(stored(&tf, &sq).await, None, "the cancelled write persisted");
+	}
+
+	#[tokio::test]
+	async fn an_owed_cancel_with_no_runtime_is_finished_by_a_cancel_that_waited() {
+		an_owed_cancel_with_no_runtime_is_finished_by_a_close_that_waited(
+			Sent::Cancel,
+			Sent::Cancel,
+		)
+		.await;
+	}
+
+	#[tokio::test]
+	async fn an_owed_cancel_from_a_commit_with_no_runtime_is_finished_by_a_commit_that_waited() {
+		an_owed_cancel_with_no_runtime_is_finished_by_a_close_that_waited(
+			Sent::Commit,
+			Sent::Commit,
+		)
+		.await;
+	}
+
+	/// The task the last statement to disarm spawns for an owed cancel and the transaction's next
+	/// close overlap, and the rollback runs once whichever ends first.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn an_owed_cancel_runs_once_however_the_next_close_overlaps_it() {
+		let (tf, sq) = factory().await;
+		for i in 0..50 {
+			let tx = open(&tf, &sq).await;
+			tx.arm_writer().unwrap();
+			tx.set(key(), b"owed".to_vec()).await.unwrap();
+			let registered = register(&tx).await;
+			tx.cancel().await.unwrap();
+			tx.disarm_writer();
+			// A head start for the spawned task that grows over the iterations, so that it ends
+			// before the close below in some and after it in others.
+			let head_start = Instant::now() + Duration::from_micros(i);
+			while Instant::now() < head_start {
+				std::hint::spin_loop();
+			}
+			assert_err_contains(tx.cancel().await, FINISHED);
+			assert!(tx.closed());
+			assert_eq!(registered.rollback.counts(), (1, 1), "the rollback ran other than once");
+			assert_eq!(stored(&tf, &sq).await, None, "the cancelled write persisted");
+		}
+	}
+
+	/// Where a commit is dropped ([`a_commit_dropped_part_way_runs_to_its_end`]).
+	#[derive(Clone, Copy, Debug)]
+	enum CommitPoint {
+		/// Before its storage commit.
+		BeforeStoring,
+		/// In its storage commit.
+		Storing,
+		/// In a commit action.
+		CommitAction,
+		/// In the release of its durable index-build reservation.
+		ReservationRelease,
+	}
+
+	/// A commit whose future is dropped at any of its awaits runs to its end all the same, on a
+	/// task of its own: the storage commit lands, each commit action runs once, no rollback
+	/// action runs, and the durable index-build reservation is released once.
+	async fn a_commit_dropped_part_way_runs_to_its_end(point: CommitPoint) {
+		let (tf, sq, gates) = gated_factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.set(key(), b"committed".to_vec()).await.unwrap();
+		let registered = register(&tx).await;
+		reserve(&tf, &sq, &tx).await;
+		let held: Arc<Gate> = match point {
+			CommitPoint::BeforeStoring => {
+				let gate = Arc::new(Gate::default());
+				gate.hold(0);
+				let hook_gate = Arc::clone(&gate);
+				tf.triggers().set_before_commit_hook(Box::new(move || {
+					Box::pin(async move { hook_gate.pass().await })
+				}));
+				gate
+			}
+			CommitPoint::Storing => {
+				gates.commit.hold(0);
+				Arc::new(Gate::default())
+			}
+			CommitPoint::CommitAction => {
+				registered.commit_gate.hold(0);
+				Arc::clone(&registered.commit_gate)
+			}
+			CommitPoint::ReservationRelease => {
+				gates.commit.hold(1);
+				Arc::new(Gate::default())
+			}
+		};
+		let reached = async {
+			match point {
+				CommitPoint::Storing | CommitPoint::ReservationRelease => {
+					gates.commit.reached().await
+				}
+				CommitPoint::BeforeStoring | CommitPoint::CommitAction => held.reached().await,
+			}
+		};
+		let delc_before = gates.delc.load(Ordering::SeqCst);
+		drop_at(tx.commit(), reached).await;
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		assert_eq!(registered.commit.counts().1, 0, "{point:?}: the commit went on past its gate");
+		held.open();
+		gates.commit.open();
+		ended(&tx).await;
+		assert!(tx.closed(), "{point:?}: the storage transaction was left open");
+		assert_eq!(registered.commit.counts(), (1, 1), "{point:?}: each commit action runs once");
+		assert_eq!(registered.rollback.counts(), (0, 0), "{point:?}: a rollback action ran");
+		assert_eq!(
+			gates.delc.load(Ordering::SeqCst) - delc_before,
+			1,
+			"{point:?}: the reservation was not released once"
+		);
+		assert_eq!(stored_at(&tf, &sq, reservation_key()).await, None, "{point:?}: reservation");
+		assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]), "{point:?}");
+		assert_err_contains(tx.commit().await, FINISHED);
+		assert_eq!(registered.commit.counts(), (1, 1), "{point:?}: a later close ran it again");
+	}
+
+	#[tokio::test]
+	async fn a_commit_dropped_before_its_storage_commit_runs_to_its_end() {
+		a_commit_dropped_part_way_runs_to_its_end(CommitPoint::BeforeStoring).await;
+	}
+
+	#[tokio::test]
+	async fn a_commit_dropped_during_its_storage_commit_runs_to_its_end() {
+		a_commit_dropped_part_way_runs_to_its_end(CommitPoint::Storing).await;
+	}
+
+	#[tokio::test]
+	async fn a_commit_dropped_during_a_commit_action_runs_to_its_end() {
+		a_commit_dropped_part_way_runs_to_its_end(CommitPoint::CommitAction).await;
+	}
+
+	#[tokio::test]
+	async fn a_commit_dropped_while_releasing_its_reservation_runs_to_its_end() {
+		a_commit_dropped_part_way_runs_to_its_end(CommitPoint::ReservationRelease).await;
+	}
+
+	/// Where a cancel is dropped ([`a_cancel_dropped_part_way_runs_to_its_end`]).
+	#[derive(Clone, Copy, Debug)]
+	enum CancelPoint {
+		/// In its storage rollback.
+		RollingBack,
+		/// In a rollback action.
+		RollbackAction,
+		/// In the release of its durable index-build reservation.
+		ReservationRelease,
+		/// In a rollback action of a poisoned commit, refused and cancelled in place.
+		RefusedCommit,
+	}
+
+	/// A cancel whose future is dropped at any of its awaits runs to its end all the same, on a
+	/// task of its own: nothing persists, each rollback action runs once, no commit action runs,
+	/// and the durable index-build reservation is released once. So does a commit refused for a
+	/// poison, which cancels in place.
+	async fn a_cancel_dropped_part_way_runs_to_its_end(point: CancelPoint) {
+		let (tf, sq, gates) = gated_factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.set(key(), b"cancelled".to_vec()).await.unwrap();
+		let registered = register(&tx).await;
+		reserve(&tf, &sq, &tx).await;
+		match point {
+			CancelPoint::RollingBack => gates.cancel.hold(0),
+			CancelPoint::RollbackAction | CancelPoint::RefusedCommit => {
+				registered.rollback_gate.hold(0)
+			}
+			CancelPoint::ReservationRelease => gates.commit.hold(0),
+		}
+		let reached = async {
+			match point {
+				CancelPoint::RollingBack => gates.cancel.reached().await,
+				CancelPoint::RollbackAction | CancelPoint::RefusedCommit => {
+					registered.rollback_gate.reached().await
+				}
+				CancelPoint::ReservationRelease => gates.commit.reached().await,
+			}
+		};
+		let delc_before = gates.delc.load(Ordering::SeqCst);
+		match point {
+			CancelPoint::RefusedCommit => {
+				tx.poison_failed_statement();
+				drop_at(tx.commit(), reached).await;
+			}
+			CancelPoint::RollingBack
+			| CancelPoint::RollbackAction
+			| CancelPoint::ReservationRelease => drop_at(tx.cancel(), reached).await,
+		}
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		match point {
+			// The rollback actions run before the reservations are released.
+			CancelPoint::ReservationRelease => assert!(
+				stored_at(&tf, &sq, reservation_key()).await.is_some(),
+				"{point:?}: the cancel went on past its gate"
+			),
+			CancelPoint::RollingBack | CancelPoint::RollbackAction | CancelPoint::RefusedCommit => {
+				assert_eq!(
+					registered.rollback.counts().1,
+					0,
+					"{point:?}: the cancel went on past its gate"
+				)
+			}
+		}
+		registered.rollback_gate.open();
+		gates.cancel.open();
+		gates.commit.open();
+		ended(&tx).await;
+		assert!(tx.closed(), "{point:?}: the storage transaction was left open");
+		assert_eq!(registered.rollback.counts(), (1, 1), "{point:?}: each rollback runs once");
+		assert_eq!(registered.commit.counts(), (0, 0), "{point:?}: a commit action ran");
+		assert_eq!(
+			gates.delc.load(Ordering::SeqCst) - delc_before,
+			1,
+			"{point:?}: the reservation was not released once"
+		);
+		assert_eq!(stored_at(&tf, &sq, reservation_key()).await, None, "{point:?}: reservation");
+		assert_eq!(stored(&tf, &sq).await, None, "{point:?}: the cancelled write persisted");
+		assert_err_contains(tx.cancel().await, FINISHED);
+		assert_eq!(registered.rollback.counts(), (1, 1), "{point:?}: a later close ran it again");
+	}
+
+	#[tokio::test]
+	async fn a_cancel_dropped_during_its_storage_rollback_runs_to_its_end() {
+		a_cancel_dropped_part_way_runs_to_its_end(CancelPoint::RollingBack).await;
+	}
+
+	#[tokio::test]
+	async fn a_cancel_dropped_during_a_rollback_action_runs_to_its_end() {
+		a_cancel_dropped_part_way_runs_to_its_end(CancelPoint::RollbackAction).await;
+	}
+
+	#[tokio::test]
+	async fn a_cancel_dropped_while_releasing_its_reservation_runs_to_its_end() {
+		a_cancel_dropped_part_way_runs_to_its_end(CancelPoint::ReservationRelease).await;
+	}
+
+	#[tokio::test]
+	async fn a_refused_commit_dropped_during_a_rollback_action_runs_to_its_end() {
+		a_cancel_dropped_part_way_runs_to_its_end(CancelPoint::RefusedCommit).await;
+	}
+
+	fn build_state_key(tb: &TableName) -> Key<'static> {
+		BuildStateKey {
+			ns: NamespaceId(1),
+			db: DatabaseId(1),
+			tb: std::borrow::Cow::Borrowed(tb),
+			ix: IndexId(1),
+		}
+		.encode_key()
+		.unwrap()
+	}
+
+	/// A schema commit dropped while its storage commit is under way stays counted among the
+	/// datastore's catalog and build-state commits until that storage commit has landed, so no
+	/// transaction opened meanwhile names a catalog or a build state it cannot see; and once it
+	/// has landed, on a store this datastore alone writes, it holds back no write barrier.
+	#[tokio::test]
+	async fn a_schema_commit_dropped_while_storing_counts_until_it_lands() {
+		let (tf, sq, gates) = gated_factory().await;
+		let triggers = Arc::clone(tf.triggers());
+		let catalog = triggers.catalog_epoch.settled().expect("no catalog commit is under way");
+		let build = triggers.build_epoch.settled().expect("no build-state commit is under way");
+		let tb = TableName::new("t");
+		let tx = open(&tf, &sq).await;
+		assert!(tx.sole_writer(), "the memory store is written by its datastore alone");
+		tx.bump_catalog_version(NamespaceId(1), DatabaseId(1), &tb).await.unwrap();
+		tx.set(build_state_key(&tb), b"state".to_vec()).await.unwrap();
+		gates.commit.hold(0);
+		drop_at(tx.commit(), gates.commit.reached()).await;
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		assert_eq!(triggers.catalog_epoch.settled(), None, "the catalog settled before the commit");
+		assert_eq!(triggers.build_epoch.settled(), None, "the build state settled before it");
+		let opened = open(&tf, &sq).await;
+		assert_eq!(opened.catalog_epoch(), None, "a transaction named a catalog under way");
+		opened.cancel().await.unwrap();
+		gates.commit.open();
+		ended(&tx).await;
+		assert_eq!(triggers.catalog_epoch.settled(), Some(catalog + 1));
+		assert_eq!(triggers.build_epoch.settled(), Some(build + 1));
+		let since = triggers.live_writes.advance();
+		assert!(triggers.live_writes.ended_since(since), "the landed commit is held as under way");
+		assert_eq!(stored_at(&tf, &sq, build_state_key(&tb)).await.as_deref(), Some(&b"state"[..]));
+	}
+
+	/// A commit or cancel sent while another runs waits for it to end, then answers that the
+	/// transaction was finished, having run nothing.
+	#[tokio::test]
+	async fn a_second_close_waits_for_the_running_one() {
+		let (tf, sq, gates) = gated_factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.set(key(), b"committed".to_vec()).await.unwrap();
+		let registered = register(&tx).await;
+		gates.commit.hold(0);
+		let first = tokio::spawn({
+			let tx = Arc::clone(&tx);
+			async move { tx.commit().await }
+		});
+		gates.commit.reached().await;
+		let cancel = tokio::spawn({
+			let tx = Arc::clone(&tx);
+			async move { tx.cancel().await }
+		});
+		let commit = tokio::spawn({
+			let tx = Arc::clone(&tx);
+			async move { tx.commit().await }
+		});
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		assert!(!cancel.is_finished(), "a cancel answered while the commit ran");
+		assert!(!commit.is_finished(), "a commit answered while the commit ran");
+		gates.commit.open();
+		let woken = Duration::from_secs(10);
+		tokio::time::timeout(woken, first).await.unwrap().unwrap().unwrap();
+		assert_err_contains(tokio::time::timeout(woken, cancel).await.unwrap().unwrap(), FINISHED);
+		assert_err_contains(tokio::time::timeout(woken, commit).await.unwrap().unwrap(), FINISHED);
+		assert_eq!(registered.commit.counts(), (1, 1));
+		assert_eq!(registered.rollback.counts(), (0, 0));
+		assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]));
+	}
+
+	/// Polls `close` until the commit gate holds it, then drops it on a thread with no runtime,
+	/// where no task can be spawned to run it.
+	async fn drop_with_no_runtime(
+		close: Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>,
+		gates: &Gates,
+	) {
+		let mut close = close;
+		tokio::select! {
+			biased;
+			answered = &mut close => panic!("the close answered before it was dropped: {answered:?}"),
+			() = gates.commit.reached() => {}
+		}
+		std::thread::scope(|scope| {
+			scope.spawn(move || drop(close)).join().expect("the drop panicked");
+		});
+	}
+
+	/// A commit dropped where no runtime is running is kept with its datastore, and the
+	/// transaction's next close runs it to its end before it answers that the transaction was
+	/// finished.
+	#[tokio::test]
+	async fn a_commit_dropped_with_no_runtime_is_run_by_the_next_close() {
+		let (tf, sq, gates) = gated_factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.set(key(), b"committed".to_vec()).await.unwrap();
+		let registered = register(&tx).await;
+		gates.commit.hold(0);
+		drop_with_no_runtime(Box::pin(tx.commit()), &gates).await;
+		assert!(tf.triggers().parked_closes.parked.load(Ordering::SeqCst), "the commit was lost");
+		gates.commit.open();
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		assert_eq!(registered.commit.counts(), (0, 0), "nothing could have run it yet");
+		assert_err_contains(tx.cancel().await, FINISHED);
+		assert_eq!(registered.commit.counts(), (1, 1), "the next close ran no commit action");
+		assert_eq!(registered.rollback.counts(), (0, 0));
+		assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]));
+	}
+
+	/// A commit dropped where no runtime is running is kept with its datastore, and the next
+	/// transaction the datastore opens spawns a task that runs it to its end.
+	#[tokio::test]
+	async fn a_commit_dropped_with_no_runtime_is_run_by_the_next_transaction() {
+		let (tf, sq, gates) = gated_factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.set(key(), b"committed".to_vec()).await.unwrap();
+		let registered = register(&tx).await;
+		gates.commit.hold(0);
+		drop_with_no_runtime(Box::pin(tx.commit()), &gates).await;
+		gates.commit.open();
+		let next = open(&tf, &sq).await;
+		ended(&tx).await;
+		assert!(tx.closed());
+		assert_eq!(registered.commit.counts(), (1, 1));
+		next.cancel().await.unwrap();
+		assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]));
+	}
+
+	/// A commit dropped where no runtime is running is kept with its datastore, and the next
+	/// commit or cancel of a transaction already open spawns a task that runs it to its end, with
+	/// no transaction opened after it: a kept commit may hold what that close waits on.
+	#[tokio::test]
+	async fn a_commit_dropped_with_no_runtime_is_run_by_another_transactions_close() {
+		for close in [Sent::Commit, Sent::Cancel] {
+			let (tf, sq, gates) = gated_factory().await;
+			let other = open(&tf, &sq).await;
+			let tx = open(&tf, &sq).await;
+			tx.set(key(), b"committed".to_vec()).await.unwrap();
+			let registered = register(&tx).await;
+			gates.commit.hold(0);
+			drop_with_no_runtime(Box::pin(tx.commit()), &gates).await;
+			gates.commit.open();
+			match close {
+				Sent::Commit => other.commit().await.unwrap(),
+				Sent::Cancel => other.cancel().await.unwrap(),
+			}
+			ended(&tx).await;
+			assert!(tx.closed(), "{close:?}");
+			assert_eq!(registered.commit.counts(), (1, 1), "{close:?}");
+			assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]), "{close:?}");
+		}
+	}
+
+	/// A finishing that begins while a caller has taken a kept close out of the queue but not yet
+	/// handed it to a task waits for that caller, and runs the close it hands back: the close is
+	/// never left unfinished between being taken and being counted by its task.
+	#[tokio::test]
+	async fn a_finishing_waits_for_a_close_taken_but_not_yet_spawned() {
+		let (tf, sq, gates) = gated_factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.set(key(), b"committed".to_vec()).await.unwrap();
+		gates.commit.hold(0);
+		drop_with_no_runtime(Box::pin(tx.commit()), &gates).await;
+		gates.commit.open();
+		let parked = &tx.triggers.parked_closes;
+		// A resume, part-way: counted, and the kept closes taken out of the queue.
+		let counted = parked.counted().expect("no finishing has begun");
+		let taken = parked.take();
+		assert_eq!(taken.len(), 1);
+		let finishing = tokio::spawn({
+			let tf = tf.clone();
+			async move { tf.finish_parked_closes().await }
+		});
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		assert!(!finishing.is_finished(), "the finishing ended with a close taken and unspawned");
+		for (tx, run) in taken {
+			super::CloseRun::spawn(tx, run);
+		}
+		drop(counted);
+		tokio::time::timeout(Duration::from_secs(10), finishing)
+			.await
+			.expect("the finishing never ended")
+			.unwrap();
+		assert!(tx.running_writers.load(Ordering::Acquire) & super::CLOSE_ENDED != 0, "unfinished");
+		assert!(tx.closed());
+		assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]));
+	}
+
+	/// The datastore's finishing runs its kept closes together: one that waits on another kept
+	/// after it, as a close waits on a fence or count another holds, ends once that one runs.
+	#[tokio::test]
+	async fn a_finishing_runs_a_kept_close_that_waits_on_a_later_one() {
+		let (tf, sq) = factory().await;
+		let waiter = open(&tf, &sq).await;
+		let holder = open(&tf, &sq).await;
+		let (release, released) = tokio::sync::oneshot::channel::<()>();
+		super::ParkedCloses::park(
+			Arc::clone(&waiter),
+			Box::pin(async move {
+				released.await.map_err(|_| anyhow::anyhow!("the holder never released"))
+			}),
+		);
+		super::ParkedCloses::park(
+			Arc::clone(&holder),
+			Box::pin(async move {
+				// The receiver is gone only once the waiter has ended.
+				let _ = release.send(());
+				Ok(())
+			}),
+		);
+		tokio::time::timeout(Duration::from_secs(10), tf.finish_parked_closes())
+			.await
+			.expect("a kept close waited on one the finishing never ran");
+		assert!(!tf.triggers().parked_closes.parked.load(Ordering::SeqCst));
+		waiter.cancel().await.unwrap();
+		holder.cancel().await.unwrap();
+	}
+
+	/// A close kept while the datastore's finishing polls a batch joins that batch: a kept close
+	/// that waits on one kept after the finishing took its batch ends once that one runs.
+	#[tokio::test]
+	async fn a_finishing_runs_a_close_kept_while_it_polls_a_batch() {
+		let (tf, sq) = factory().await;
+		let waiter = open(&tf, &sq).await;
+		let holder = open(&tf, &sq).await;
+		let (release, released) = tokio::sync::oneshot::channel::<()>();
+		super::ParkedCloses::park(
+			Arc::clone(&waiter),
+			Box::pin(async move {
+				released.await.map_err(|_| anyhow::anyhow!("the holder never released"))
+			}),
+		);
+		let finishing = tokio::spawn({
+			let tf = tf.clone();
+			async move { tf.finish_parked_closes().await }
+		});
+		// The finishing has taken the waiter's batch and is polling it.
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		assert!(!finishing.is_finished(), "the waiter ended with nothing to release it");
+		assert!(!tf.triggers().parked_closes.parked.load(Ordering::SeqCst), "the batch is taken");
+		super::ParkedCloses::park(
+			Arc::clone(&holder),
+			Box::pin(async move {
+				let _ = release.send(());
+				Ok(())
+			}),
+		);
+		tokio::time::timeout(Duration::from_secs(10), finishing)
+			.await
+			.expect("a close kept while the finishing polled a batch was never run")
+			.unwrap();
+		assert!(!tf.triggers().parked_closes.parked.load(Ordering::SeqCst));
+		waiter.cancel().await.unwrap();
+		holder.cancel().await.unwrap();
+	}
+
+	/// A commit whose caller stopped waiting, on a runtime that then shuts down with the task
+	/// running it, is kept with its datastore, and the datastore's finishing of the closes it
+	/// keeps runs it to its end.
+	#[tokio::test]
+	async fn a_commit_whose_runtime_shuts_down_is_finished_by_the_datastore() {
+		let (tf, sq, gates) = gated_factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.set(key(), b"committed".to_vec()).await.unwrap();
+		let registered = register(&tx).await;
+		gates.commit.hold(0);
+		std::thread::scope(|scope| {
+			scope
+				.spawn(|| {
+					let runtime =
+						tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+					runtime.block_on(drop_at(tx.commit(), gates.commit.reached()));
+					// The commit was handed to a task of this runtime, which its shutdown drops.
+					drop(runtime);
+				})
+				.join()
+				.expect("the runtime panicked");
+		});
+		assert!(tf.triggers().parked_closes.parked.load(Ordering::SeqCst), "the commit was lost");
+		assert_eq!(registered.commit.counts(), (0, 0));
+		gates.commit.open();
+		tokio::time::timeout(Duration::from_secs(10), tf.finish_parked_closes())
+			.await
+			.expect("the kept commit was never finished");
+		assert!(tx.closed());
+		assert_eq!(registered.commit.counts(), (1, 1));
+		assert_eq!(registered.rollback.counts(), (0, 0));
+		assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]));
+	}
+
+	/// The cancel of a read transaction, dropped during its storage rollback, runs to its end all
+	/// the same, whether its caller still holds the transaction or another holder does: the
+	/// storage transaction does not stay open behind a close that answers as ended.
+	#[tokio::test]
+	async fn a_read_transactions_cancel_dropped_part_way_runs_to_its_end() {
+		for shared in [false, true] {
+			let (tf, sq, gates) = gated_factory().await;
+			let read = tf.transaction(TransactionType::Read, sq.clone()).await.unwrap();
+			let held = shared.then(|| Arc::clone(&read));
+			gates.cancel.hold(0);
+			drop_at(read.cancel(), gates.cancel.reached()).await;
+			gates.cancel.open();
+			ended(&read).await;
+			assert!(read.closed(), "shared {shared}: the storage transaction was left open");
+			assert_err_contains(read.cancel().await, FINISHED);
+			drop(held);
+		}
+	}
+
+	/// A commit dropped after one poll, on a store whose storage commit runs on its own, still
+	/// lands, and its write is read once its close has ended.
+	#[cfg(feature = "kv-surrealkv")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_commit_dropped_after_one_poll_lands_on_surrealkv() {
+		let dir = temp_dir::TempDir::new().unwrap();
+		let builder = surrealdb_kvs_any::Backends::community()
+			.new_transaction_builder(
+				&format!("surrealkv://{}", dir.path().display()),
+				Default::default(),
+				ConfigMap::default(),
+			)
+			.await
+			.unwrap();
+		let tf = TransactionFactory::new(
+			Arc::new(crate::triggers::CommitTriggers::new()),
+			builder,
+			Arc::new(Default::default()),
+		);
+		let sq = Sequences::new(tf.clone(), uuid::Uuid::new_v4());
+		let tx = open(&tf, &sq).await;
+		tx.set(key(), b"committed".to_vec()).await.unwrap();
+		{
+			let mut commit = std::pin::pin!(tx.commit());
+			// Polled once, then dropped wherever it stood.
+			std::future::poll_fn(|cx| {
+				let _ = commit.as_mut().poll(cx);
+				std::task::Poll::Ready(())
+			})
+			.await;
+		}
+		ended(&tx).await;
+		assert!(tx.closed());
+		assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]));
+		tf.shutdown().await.unwrap();
+	}
+}
+
+#[cfg(test)]
 mod catalog_epoch_tests {
 	use std::sync::Arc;
 
@@ -18137,7 +20981,7 @@ mod catalog_epoch_tests {
 		assert_eq!(writer.catalog_epoch(), None, "a transaction that stamped a version");
 		writer.commit().await.unwrap();
 		assert_eq!(before.catalog_epoch(), None, "a transaction open across a catalog commit");
-		let after = Arc::new(tf.transaction(TransactionType::Read, sq.clone()).await.unwrap());
+		let after = tf.transaction(TransactionType::Read, sq.clone()).await.unwrap();
 		assert_eq!(after.catalog_epoch(), Some(epoch + 1));
 		let view = after.speculate(crate::speculation::Overlay::default()).expect("not a view");
 		assert_eq!(view.txn().catalog_epoch(), None, "a speculation");
@@ -18187,7 +21031,11 @@ mod build_epoch_tests {
 		(tf, sequences)
 	}
 
-	async fn open(tf: &TransactionFactory, sq: &Sequences, kind: TransactionType) -> Transaction {
+	async fn open(
+		tf: &TransactionFactory,
+		sq: &Sequences,
+		kind: TransactionType,
+	) -> Arc<Transaction> {
 		tf.transaction(kind, sq.clone()).await.unwrap()
 	}
 
@@ -18229,7 +21077,7 @@ mod build_epoch_tests {
 		assert_eq!(writer.build_epoch(), None, "a transaction that wrote a build state key");
 		writer.commit().await.unwrap();
 		assert_eq!(before.build_epoch(), None, "a transaction open across the commit");
-		let after = Arc::new(open(&tf, &sq, TransactionType::Read).await);
+		let after = open(&tf, &sq, TransactionType::Read).await;
 		assert_eq!(after.build_epoch(), Some(epoch + 1));
 		let view = after.speculate(crate::speculation::Overlay::default()).expect("not a view");
 		assert_eq!(view.txn().build_epoch(), None, "a speculation");
@@ -18450,7 +21298,7 @@ mod object_version_tests {
 		(tf, sequences)
 	}
 
-	async fn write(tf: &TransactionFactory, sq: &Sequences) -> Transaction {
+	async fn write(tf: &TransactionFactory, sq: &Sequences) -> Arc<Transaction> {
 		tf.transaction(TransactionType::Write, sq.clone()).await.unwrap()
 	}
 
@@ -18808,7 +21656,7 @@ mod older_build_write_tests {
 		(tf, sequences)
 	}
 
-	async fn txn(tf: &TransactionFactory, sq: &Sequences) -> Transaction {
+	async fn txn(tf: &TransactionFactory, sq: &Sequences) -> Arc<Transaction> {
 		tf.transaction(TransactionType::Write, sq.clone()).await.unwrap()
 	}
 
@@ -18975,12 +21823,28 @@ mod older_build_write_tests {
 		tx.commit().await.unwrap();
 		let tx = txn(&tf, &sq).await;
 		assert!(tx.catalog_object_version(NS, DB, object).await.unwrap().is_some());
+		// An older build redefines the function: `!fn` changes, `!ov` stays. On a sole-writer
+		// store it writes only while this build is stopped, so the datastore that reads next
+		// starts with no epoch cache.
 		tx.tr.set(key.clone(), b"redefined".to_vec()).await.unwrap();
 		tx.commit().await.unwrap();
+		let tf = tf.restarted();
 		let tx = txn(&tf, &sq).await;
 		assert_eq!(tx.catalog_object_version(NS, DB, object).await.unwrap(), None);
 		tx.set(key.clone(), b"defined again".to_vec()).await.unwrap();
 		assert!(tx.catalog_object_version(NS, DB, object).await.unwrap().is_some());
+		tx.commit().await.unwrap();
+
+		// On a shared store during a rolling upgrade, another process may rewrite `!fn` live
+		// without restarting this datastore; `epoch_catalog()` is inactive so the next read sees
+		// the unstamped definition immediately.
+		tf.triggers().assume_shared_store();
+		let tx = txn(&tf, &sq).await;
+		assert!(tx.catalog_object_version(NS, DB, object).await.unwrap().is_some());
+		tx.tr.set(key.clone(), b"redefined on shared store".to_vec()).await.unwrap();
+		tx.commit().await.unwrap();
+		let tx = txn(&tf, &sq).await;
+		assert_eq!(tx.catalog_object_version(NS, DB, object).await.unwrap(), None);
 		tx.cancel().await.unwrap();
 	}
 
@@ -19319,7 +22183,7 @@ mod record_writes_tests {
 	#[tokio::test]
 	async fn a_speculations_writes_mark_nothing() {
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq.clone()).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq.clone()).await.unwrap();
 		let speculation = tx.speculate(Default::default()).unwrap();
 		speculation.txn().set(record("user", 1), b"v".to_vec()).await.unwrap();
 		assert!(!wrote(speculation.txn(), "user"));
@@ -19376,7 +22240,7 @@ mod parked_write_tests {
 	/// tables (`None` for a wait on every table).
 	async fn commits_past(others: &[Option<&[&str]>]) -> bool {
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq).await.unwrap();
 		tx.set(record("a"), b"v".to_vec()).await.unwrap();
 		let mut parked = tx.park_live_write().expect("a write transaction is counted");
 		let own = tf.begin_write_wait(Some(&[table("a")]));
@@ -19419,7 +22283,7 @@ mod parked_write_tests {
 	#[tokio::test]
 	async fn a_wait_running_when_a_writer_is_parked_passes_it() {
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq.clone()).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq.clone()).await.unwrap();
 		tx.set(record("a"), b"v".to_vec()).await.unwrap();
 		let running = tf.begin_write_wait(Some(&[table("a")]));
 		let parked = tx.park_live_write().expect("a write transaction is counted");
@@ -19427,7 +22291,7 @@ mod parked_write_tests {
 		drop(parked);
 		assert!(tx.commit().await.is_err(), "the running wait may not have waited for it");
 
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq).await.unwrap();
 		tx.set(record("a"), b"v".to_vec()).await.unwrap();
 		drop(tx.park_live_write().expect("a write transaction is counted"));
 		let later = tf.begin_write_wait(Some(&[table("a")]));
@@ -19440,7 +22304,7 @@ mod parked_write_tests {
 	#[tokio::test]
 	async fn a_write_after_the_rejoin_counts_against_a_passed_wait() {
 		let (tf, sq) = factory().await;
-		let tx = Arc::new(tf.transaction(TransactionType::Write, sq).await.unwrap());
+		let tx = tf.transaction(TransactionType::Write, sq).await.unwrap();
 		tx.set(record("a"), b"v".to_vec()).await.unwrap();
 		let parked = tx.park_live_write().expect("a write transaction is counted");
 		drop(tf.begin_write_wait(Some(&[table("b")])));
@@ -19457,7 +22321,7 @@ mod parked_write_tests {
 	}
 
 	async fn writer(tf: &TransactionFactory, sq: &Sequences) -> Arc<super::Transaction> {
-		Arc::new(tf.transaction(TransactionType::Write, sq.clone()).await.unwrap())
+		tf.transaction(TransactionType::Write, sq.clone()).await.unwrap()
 	}
 
 	/// A transaction that defines an index on table `tb` and builds it inside itself, whose build
@@ -19589,16 +22453,36 @@ mod parked_write_tests {
 		after.wait_for_definition_holds(NS, DB, &name("a"), || None).await.unwrap();
 	}
 
-	/// A rollback to a save point does not end a hold: the definition may have been undone, but the
-	/// transaction, which may still commit, ends it.
+	/// A rollback to a save point ends a hold first taken inside it, since it undoes every
+	/// definition the hold covers, and a later definition on the table takes the hold again.
 	#[tokio::test]
-	async fn a_save_point_rollback_does_not_end_a_hold() {
+	async fn a_save_point_rollback_ends_a_hold_taken_inside_it() {
 		let (tf, sq) = factory().await;
 		let definer = writer(&tf, &sq).await;
 		definer.new_save_point().await.unwrap();
 		definer.hold_writes_for_definition(NS, DB, &name("a")).await;
+		assert!(tf.live_writes().holds_writes());
+		definer.rollback_to_save_point().await.unwrap();
+		assert!(!tf.live_writes().holds_writes(), "the rollback undoes the definition");
+		assert!(definer.definition_hold(NS, DB, &name("a")).is_none());
+		definer.hold_writes_for_definition(NS, DB, &name("a")).await;
+		assert!(tf.live_writes().holds_writes(), "a later definition holds the table again");
+		definer.commit().await.unwrap();
+		assert!(!tf.live_writes().holds_writes());
+	}
+
+	/// A rollback to a save point leaves a hold first taken before it: the definition it covers
+	/// stays, and the transaction, which may still commit, ends the hold.
+	#[tokio::test]
+	async fn a_save_point_rollback_keeps_a_hold_taken_before_it() {
+		let (tf, sq) = factory().await;
+		let definer = writer(&tf, &sq).await;
+		definer.hold_writes_for_definition(NS, DB, &name("a")).await;
+		definer.new_save_point().await.unwrap();
+		definer.hold_writes_for_definition(NS, DB, &name("a")).await;
 		definer.rollback_to_save_point().await.unwrap();
 		assert!(tf.live_writes().holds_writes());
+		assert!(definer.definition_hold(NS, DB, &name("a")).is_some());
 		definer.commit().await.unwrap();
 		assert!(!tf.live_writes().holds_writes());
 	}
@@ -19993,6 +22877,89 @@ mod save_point_buffer_tests {
 		tx.rollback_to_save_point().await.unwrap();
 		assert_eq!(flushed(&tx), (vec![record("kept")], vec![record("kept")]));
 		tx.cancel().await.unwrap();
+	}
+
+	#[derive(Default)]
+	struct RecordedBuffer {
+		state: parking_lot::Mutex<(Vec<&'static str>, Vec<usize>)>,
+	}
+
+	impl RecordedBuffer {
+		fn push(&self, item: &'static str) {
+			self.state.lock().0.push(item);
+		}
+
+		fn items(&self) -> Vec<&'static str> {
+			self.state.lock().0.clone()
+		}
+	}
+
+	impl SavePointBuffer for RecordedBuffer {
+		fn push_save_point(&self) {
+			let mut state = self.state.lock();
+			let len = state.0.len();
+			state.1.push(len);
+		}
+
+		fn release_save_point(&self) {
+			self.state.lock().1.pop();
+		}
+
+		fn rollback_save_point(&self) {
+			let mut state = self.state.lock();
+			if let Some(mark) = state.1.pop() {
+				state.0.truncate(mark);
+			}
+		}
+
+		fn clear(&self) {
+			let mut state = self.state.lock();
+			state.0.clear();
+			state.1.clear();
+		}
+	}
+
+	/// A buffer attached through [`Transaction::track_save_point_buffer`]
+	/// unwinds rolled-back scopes, preserves released inner scopes inside
+	/// surviving outer scopes, aligns with save points already open when it is
+	/// attached, and is cleared when the transaction is cancelled.
+	#[tokio::test]
+	async fn tracked_save_point_buffers_follow_open_release_rollback_and_cancel() {
+		let (tf, sq) = factory().await;
+		let tx = tf.transaction(TransactionType::Write, sq).await.unwrap();
+
+		let outer_buf = Arc::new(RecordedBuffer::default());
+		tx.track_save_point_buffer(&outer_buf);
+		outer_buf.push("before");
+
+		// Open an outer save point, then attach a second buffer while that
+		// save point is already open (as a batch on a caller-owned transaction
+		// does).
+		tx.new_save_point().await.unwrap();
+		let attached_mid_scope = Arc::new(RecordedBuffer::default());
+		tx.track_save_point_buffer(&attached_mid_scope);
+
+		outer_buf.push("outer_undone");
+		attached_mid_scope.push("batch_undone");
+
+		// Nested save point released into the outer one, then rolled back with it.
+		tx.new_save_point().await.unwrap();
+		outer_buf.push("inner_released_then_undone");
+		attached_mid_scope.push("batch_inner_released_then_undone");
+		tx.release_last_save_point().await.unwrap();
+
+		tx.rollback_to_save_point().await.unwrap();
+		assert_eq!(outer_buf.items(), vec!["before"]);
+		assert!(attached_mid_scope.items().is_empty());
+
+		// Surviving save point that releases keeps its items until cancel clears all.
+		tx.new_save_point().await.unwrap();
+		outer_buf.push("kept_after_release");
+		tx.release_last_save_point().await.unwrap();
+		assert_eq!(outer_buf.items(), vec!["before", "kept_after_release"]);
+
+		tx.cancel().await.unwrap();
+		assert!(outer_buf.items().is_empty());
 	}
 }
 

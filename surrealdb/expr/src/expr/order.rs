@@ -8,6 +8,7 @@ use crate::expr::Value;
 use crate::expr::idiom::Idiom;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Ordering {
 	Random,
 	Order(OrderList),
@@ -35,7 +36,11 @@ impl surrealdb_types::ToSql for Ordering {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
-pub struct OrderList(pub Vec<Order>);
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct OrderList(
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
+	pub  Vec<Order>,
+);
 
 impl OrderList {
 	/// Whether evaluating every ordering key can be done on a read-only
@@ -87,8 +92,10 @@ impl IntoIterator for OrderList {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Order {
 	/// The value to order by
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::basic_idiom))]
 	pub value: Idiom,
 	pub collate: bool,
 	pub numeric: bool,

@@ -66,7 +66,9 @@ pub mod key;
 pub mod layouts;
 pub mod out_of_line;
 pub mod pending_guard;
+pub mod read_committed;
 mod record_writes;
+pub mod row_locks;
 pub mod sequences;
 pub mod speculation;
 pub mod tasklease;
@@ -192,6 +194,7 @@ mod storage_error_tests {
 	}
 }
 
+pub use close::PreCommitCheck;
 pub use config::TransactionConfig;
 pub use factory::{ReadRequest, TransactionFactory};
 pub use feature::{FeatureLevelCell, FeatureLevelState, LevelledMode, Readable};
@@ -203,7 +206,7 @@ pub use surrealdb_kvs::{
 	timestamp,
 };
 pub use tr::Transactor;
-pub use tx::{DocIdsReclaimClaim, Transaction, WriteBatch};
+pub use tx::{DocIdsReclaimClaim, Transaction, WriteBatch, WriterArm};
 pub mod error;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod testing;

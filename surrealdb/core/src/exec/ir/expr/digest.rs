@@ -11,14 +11,18 @@
 //! and every variable-length field a `u32` little-endian length prefix, so no two payloads share a
 //! byte string by shifting a boundary. A [`Value`] is written through its `revision` encoding,
 //! never through `Hash`, `PartialEq` or text: `Number`'s `Hash` and `PartialEq` equate `1`, `1f`
-//! and `1dec`, and `0f` with `-0f`. A payload type of the language that has no structure of its own
-//! here is written as its `Debug` text, which keeps variant names and so tells apart what equality
-//! may normalise. The digest names an identity within one process; nothing persists it, so it is
-//! not stable across builds.
+//! and `1dec`, and `0f` with `-0f`. A value that encoding refuses (one holding a closure) has no
+//! canonical bytes, so an op that holds one is opaque. A payload type of the language that has no
+//! structure of its own here is written as the stream its `Hash` feeds a hasher, length-prefixed:
+//! that stream names the variant and every field, and holds no number of the value language whose
+//! `Hash` equates representations, except the order of a Minkowski distance, which computes the
+//! same distance either way. No identity is read from `Debug` text, which a build may shorten to
+//! the type or variant name (`-Zfmt-debug=shallow`) or drop. The digest names an identity within
+//! one process; nothing persists it, so it is not stable across builds.
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
 use std::ops::Bound;
 
 use sha2::{Digest, Sha256};
@@ -28,6 +32,8 @@ use super::ops::{
 	NowWhich, OnFail, RaiseKind, ShortCircuitOp,
 };
 use crate::exec::ir::iface::identity::AttrDigest;
+use crate::exec::logical::pipelines::AggregateCombine;
+use crate::expr::Mock;
 use crate::val::Value;
 
 /// The first bytes of every canonical byte string.
@@ -35,8 +41,9 @@ const DOMAIN: &[u8] = b"expr\0";
 
 impl ExprOp {
 	/// The digest of the op's identity-bearing attributes, or [`AttrDigest::OPAQUE`] for
-	/// `closure_create`, the only op whose attributes are not digested: its `body_sql` is not the
-	/// identity of its body, because two bodies can print alike.
+	/// `closure_create`, whose `body_sql` is not the identity of its body because two bodies can
+	/// print alike, and for a literal whose value the `revision` encoding refuses (one holding a
+	/// closure).
 	///
 	/// No other op answers `OPAQUE`: a digest whose bytes equal `OPAQUE`'s has its last byte
 	/// XORed with `0x01`, so a computed digest never equals it.
@@ -55,19 +62,25 @@ impl ExprOp {
 
 	/// Whether `self` and `other` have equal identity-bearing attributes: their canonical byte
 	/// strings are equal, byte for byte. A digest hit is a match only when this holds, so two ops
-	/// whose digests collide are never one value. `closure_create` equals no op, itself included.
+	/// whose digests collide are never one value. An op whose digest is opaque equals no op, itself
+	/// included.
 	pub(crate) fn attrs_eq(&self, other: &ExprOp) -> bool {
 		let mut left = Canon::new(self, Vec::new());
 		let mut right = Canon::new(other, Vec::new());
 		self.canon(&mut left) && other.canon(&mut right) && left.0 == right.0
 	}
 
-	/// Writes the op's attributes to `c`. Answers `false`, with nothing written past the mnemonic,
-	/// for `closure_create`, whose attributes are not digested.
+	/// Writes the op's attributes to `c`. Answers `false` for an op whose attributes are not
+	/// digested: `closure_create`, and a literal whose value has no canonical bytes. What was
+	/// written by then is never compared.
 	fn canon<S: Sink>(&self, c: &mut Canon<S>) -> bool {
 		match self {
 			ExprOp::ClosureCreate(_) => return false,
-			ExprOp::Literal(v) => c.value(v),
+			ExprOp::Literal(v) => {
+				if !c.value(v) {
+					return false;
+				}
+			}
 			ExprOp::Array
 			| ExprOp::Set
 			| ExprOp::Doc
@@ -115,18 +128,18 @@ impl ExprOp {
 			// part, so two writes that differ only in their target never share a key.
 			ExprOp::TupleRow {
 				places,
-			} => c.debug(places),
+			} => c.hashed(places),
 			ExprOp::Table {
 				name,
 			} => c.text(name.as_str()),
-			ExprOp::Mock(mock) => c.debug(mock),
+			ExprOp::Mock(mock) => c.mock(mock),
 			ExprOp::Constant {
 				c: constant,
-			} => c.debug(constant),
+			} => c.hashed(constant),
 			ExprOp::ComputedRead(attrs) => {
 				c.text(attrs.field.as_str());
-				c.debug(&attrs.def.0);
-				c.debug(&attrs.def.1);
+				c.hashed(&attrs.def.0);
+				c.hashed(&attrs.def.1);
 			}
 			ExprOp::Deref {
 				table_hint,
@@ -150,13 +163,13 @@ impl ExprOp {
 			ExprOp::Destructure {
 				shape,
 			} => c.entries(shape),
-			ExprOp::Prefix(op) => c.debug(op),
+			ExprOp::Prefix(op) => c.hashed(op),
 			ExprOp::Convert(attrs) => {
 				c.byte(match attrs.mode {
 					ConvertMode::Cast => 0,
 					ConvertMode::Coerce => 1,
 				});
-				c.debug(&attrs.kind);
+				c.hashed(&attrs.kind);
 				c.u32(attrs.site.0);
 				c.byte(match attrs.on_fail {
 					OnFail::Error => 0,
@@ -165,10 +178,10 @@ impl ExprOp {
 			}
 			ExprOp::Postfix {
 				op,
-			} => c.debug(op),
+			} => c.hashed(op),
 			ExprOp::Binary {
 				op,
-			} => c.debug(op),
+			} => c.hashed(op),
 			ExprOp::ShortCircuit {
 				op,
 			} => c.byte(match op {
@@ -177,13 +190,23 @@ impl ExprOp {
 				ShortCircuitOp::NullCoalescing => 2,
 				ShortCircuitOp::TernaryCondition => 3,
 			}),
-			ExprOp::Call(function) => c.debug(function),
+			ExprOp::Call(call) => {
+				c.hashed(&call.function);
+				c.byte(call.row_names);
+				c.hashed(&call.callee);
+				c.byte(u8::from(call.argument_only));
+			}
 			ExprOp::Agg {
 				kind,
 				combine,
 			} => {
 				c.text(kind);
-				c.debug(combine);
+				c.byte(match combine {
+					AggregateCombine::Exact => 0,
+					AggregateCombine::Appending => 1,
+					AggregateCombine::InexactFloat => 2,
+					AggregateCombine::NotDecomposable => 3,
+				});
 			}
 			ExprOp::Now {
 				which,
@@ -202,11 +225,11 @@ impl ExprOp {
 				RaiseKind::InvalidControlFlow => c.byte(1),
 				RaiseKind::Misplaced(control) => {
 					c.byte(2);
-					c.debug(control);
+					c.hashed(control);
 				}
 				RaiseKind::Refused(refusal) => {
 					c.byte(3);
-					c.debug(refusal);
+					c.hashed(refusal);
 				}
 			},
 			ExprOp::DepthCharge {
@@ -214,6 +237,20 @@ impl ExprOp {
 			} => c.u32(*levels),
 		}
 		true
+	}
+}
+
+/// A [`Hasher`] that keeps every byte written to it: the stream a `Hash` implementation feeds.
+/// Only the bytes are read; [`Hasher::finish`] is never called.
+struct HashStream(Vec<u8>);
+
+impl Hasher for HashStream {
+	fn write(&mut self, bytes: &[u8]) {
+		self.0.extend_from_slice(bytes);
+	}
+
+	fn finish(&self) -> u64 {
+		0
 	}
 }
 
@@ -278,23 +315,25 @@ impl<S: Sink> Canon<S> {
 		}
 	}
 
-	/// A payload type of the language that has no structure here: its `Debug` text.
-	fn debug(&mut self, v: &impl Debug) {
-		self.text(&format!("{v:?}"));
+	/// A payload type of the language that has no structure here: the stream its `Hash` feeds a
+	/// hasher, as one length-prefixed field. The stream holds the variant and every field, and
+	/// does not depend on how the build formats `Debug`.
+	fn hashed(&mut self, v: &impl Hash) {
+		let mut stream = HashStream(Vec::new());
+		v.hash(&mut stream);
+		self.bytes(&stream.0);
 	}
 
-	/// A value through its `revision` encoding. A value that encoding refuses, a closure, is
-	/// written as its `Debug` text under its own discriminant, so the digest stays total.
-	fn value(&mut self, v: &Value) {
+	/// A value through its `revision` encoding. Answers `false`, with nothing written, for a value
+	/// that encoding refuses (one holding a closure), which has no canonical bytes.
+	#[must_use]
+	fn value(&mut self, v: &Value) -> bool {
 		match revision::to_vec(v) {
 			Ok(encoded) => {
-				self.byte(0);
 				self.bytes(&encoded);
+				true
 			}
-			Err(_) => {
-				self.byte(1);
-				self.debug(v);
-			}
+			Err(_) => false,
 		}
 	}
 
@@ -337,11 +376,11 @@ impl<S: Sink> Canon<S> {
 			}
 			KeyShape::Uuid(u) => {
 				self.byte(2);
-				self.debug(u);
+				self.hashed(u);
 			}
 			KeyShape::Generate(g) => {
 				self.byte(3);
-				self.debug(g);
+				self.hashed(g);
 			}
 			KeyShape::Array {
 				len,
@@ -360,6 +399,36 @@ impl<S: Sink> Canon<S> {
 				self.bound(&range.start);
 				self.bound(&range.end);
 			}
+		}
+	}
+
+	fn mock(&mut self, mock: &Mock) {
+		match mock {
+			Mock::Count(table, count) => {
+				self.byte(0);
+				self.text(table.as_str());
+				self.i64(*count);
+			}
+			Mock::Range(table, range) => {
+				self.byte(1);
+				self.text(table.as_str());
+				self.i64_bound(&range.start);
+				self.i64_bound(&range.end);
+			}
+		}
+	}
+
+	fn i64_bound(&mut self, bound: &Bound<i64>) {
+		match bound {
+			Bound::Included(n) => {
+				self.byte(0);
+				self.i64(*n);
+			}
+			Bound::Excluded(n) => {
+				self.byte(1);
+				self.i64(*n);
+			}
+			Bound::Unbounded => self.byte(2),
 		}
 	}
 
@@ -389,11 +458,11 @@ impl<S: Sink> Canon<S> {
 			}
 			KeyBound::Uuid(u) => {
 				self.byte(2);
-				self.debug(u);
+				self.hashed(u);
 			}
 			KeyBound::Generate(g) => {
 				self.byte(3);
-				self.debug(g);
+				self.hashed(g);
 			}
 			KeyBound::Array {
 				len,
@@ -463,8 +532,8 @@ mod tests {
 
 	use super::*;
 	use crate::exec::ir::expr::ops::{
-		ClosureAttrs, ComputedReadAttrs, ConvertAttrs, ConvertSite, ExprTag, FoldedError, KeyRange,
-		NestedStrategy, RecordIdAttrs,
+		CallAttrs, ClosureAttrs, ComputedReadAttrs, ConvertAttrs, ConvertSite, ExprTag,
+		FoldedError, KeyRange, NestedStrategy, RecordIdAttrs,
 	};
 	use crate::exec::ir::iface::statements::{Place, PlacePart, UnaddressedPart};
 	use crate::exec::ir::iface::{CatalogObjectKey, IndexRef};
@@ -472,8 +541,9 @@ mod tests {
 	use crate::exec::logical::pipelines::AggregateCombine;
 	use crate::exec::vm::compile_cache::ObjectVersion;
 	use crate::expr::logical::LogicalPostfixOperator;
-	use crate::expr::{BinaryOperator, Constant, Function, Kind, Mock, PrefixOperator};
+	use crate::expr::{BinaryOperator, Constant, Function, Kind, PrefixOperator};
 	use crate::val::Number;
+	use crate::val::range::TypedRange;
 
 	fn strand(text: &str) -> Strand {
 		Strand::new(text)
@@ -726,6 +796,152 @@ mod tests {
 			tuple_row(vec![vec![PlacePart::Unaddressed(UnaddressedPart::Method, "x()".into())]]),
 			tuple_row(vec![vec![PlacePart::Unaddressed(UnaddressedPart::Method, "y()".into())]]),
 		]);
+	}
+
+	/// Calls of two functions over one argument are two values, whichever of a builtin, a
+	/// user-defined function or a module each names, and a call whose body reads its arguments
+	/// alone is another value than the same call judged as any other.
+	#[test]
+	fn the_function_called_decides_the_digest() {
+		let normal = |name: &str| ExprOp::call(Function::Normal(name.to_owned()));
+		let mut passing = CallAttrs::of(Function::Custom("f".to_owned()));
+		passing.row_names = 1;
+		let mut argument_only = CallAttrs::of(Function::Custom("f".to_owned()));
+		argument_only.argument_only = true;
+		assert_all_distinct(&[
+			normal("math::abs"),
+			normal("math::floor"),
+			normal("string::len"),
+			normal("string::uppercase"),
+			normal("type::is_string"),
+			ExprOp::call(Function::Custom("f".to_owned())),
+			ExprOp::call(Function::Custom("g".to_owned())),
+			ExprOp::Call(Box::new(passing)),
+			ExprOp::Call(Box::new(argument_only)),
+			ExprOp::call(Function::Module("m".to_owned(), None, crate::expr::ExtPrefix::Ext)),
+			ExprOp::call(Function::Module(
+				"m".to_owned(),
+				Some("f".to_owned()),
+				crate::expr::ExtPrefix::Ext,
+			)),
+		]);
+	}
+
+	/// The kind a conversion targets, a prefix cast's kind and an operator's own fields are part
+	/// of the attributes, nested kinds included.
+	#[test]
+	fn kinds_and_operator_fields_decide_the_digest() {
+		let cast_to = |kind: Kind| {
+			ExprOp::Convert(Box::new(ConvertAttrs {
+				mode: ConvertMode::Cast,
+				kind,
+				site: ConvertSite(0),
+				on_fail: OnFail::Error,
+			}))
+		};
+		let array_of = |kind: Kind| Kind::Array(Box::new(kind), None);
+		assert_all_distinct(&[
+			cast_to(Kind::Int),
+			cast_to(Kind::String),
+			cast_to(array_of(Kind::Int)),
+			cast_to(array_of(Kind::String)),
+			ExprOp::Prefix(Box::new(PrefixOperator::Cast(Kind::Int))),
+			ExprOp::Prefix(Box::new(PrefixOperator::Cast(Kind::String))),
+			ExprOp::Prefix(Box::new(PrefixOperator::Negate)),
+			ExprOp::Postfix {
+				op: LogicalPostfixOperator::Range,
+			},
+			ExprOp::Postfix {
+				op: LogicalPostfixOperator::RangeSkip,
+			},
+			ExprOp::Mock(Box::new(Mock::Count(table("t"), 1))),
+			ExprOp::Mock(Box::new(Mock::Count(table("t"), 2))),
+			ExprOp::Mock(Box::new(Mock::Count(table("u"), 2))),
+			ExprOp::Mock(Box::new(Mock::Range(
+				table("t"),
+				TypedRange {
+					start: Bound::Included(0),
+					end: Bound::Excluded(2),
+				},
+			))),
+			ExprOp::Mock(Box::new(Mock::Range(
+				table("a"),
+				TypedRange {
+					start: Bound::Included(5000),
+					end: Bound::Excluded(5002),
+				},
+			))),
+			ExprOp::Mock(Box::new(Mock::Range(
+				table("b"),
+				TypedRange {
+					start: Bound::Included(6000),
+					end: Bound::Excluded(6002),
+				},
+			))),
+			ExprOp::Mock(Box::new(Mock::Range(
+				table("e"),
+				TypedRange {
+					start: Bound::Included(2000),
+					end: Bound::Excluded(2100),
+				},
+			))),
+			ExprOp::Mock(Box::new(Mock::Range(
+				table("e"),
+				TypedRange {
+					start: Bound::Included(900),
+					end: Bound::Excluded(2000),
+				},
+			))),
+			ExprOp::Mock(Box::new(Mock::Range(
+				table("e"),
+				TypedRange {
+					start: Bound::Included(900),
+					end: Bound::Included(2000),
+				},
+			))),
+			ExprOp::Mock(Box::new(Mock::Range(
+				table("e"),
+				TypedRange {
+					start: Bound::Excluded(900),
+					end: Bound::Excluded(2000),
+				},
+			))),
+			ExprOp::Mock(Box::new(Mock::Range(
+				table("e"),
+				TypedRange {
+					start: Bound::Unbounded,
+					end: Bound::Excluded(2000),
+				},
+			))),
+			ExprOp::Mock(Box::new(Mock::Range(
+				table("e"),
+				TypedRange {
+					start: Bound::Included(900),
+					end: Bound::Unbounded,
+				},
+			))),
+		]);
+	}
+
+	/// A payload written through its `Hash` keeps every field, whatever its `Debug` text says: a
+	/// build may shorten derived `Debug` output to the type or variant name.
+	#[test]
+	fn no_identity_is_read_from_debug_text() {
+		#[derive(Hash)]
+		struct Shallow(u8);
+		impl std::fmt::Debug for Shallow {
+			fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("Shallow")
+			}
+		}
+		let canon = |payload: Shallow| {
+			let mut c = Canon::new(&ExprOp::Array, Vec::new());
+			c.hashed(&payload);
+			c.0
+		};
+		assert_eq!(format!("{:?}", Shallow(1)), format!("{:?}", Shallow(2)));
+		assert_ne!(canon(Shallow(1)), canon(Shallow(2)));
+		assert_eq!(canon(Shallow(1)), canon(Shallow(1)));
 	}
 
 	#[test]

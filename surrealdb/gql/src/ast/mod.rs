@@ -242,6 +242,19 @@ pub struct PathPattern {
 	pub prefix: Option<PathPatternPrefix>,
 	pub start: NodePattern,
 	pub steps: Vec<PathStep>,
+	/// The hop cost of a weighted path search (`COST <expr>`, a vendor extension
+	/// written after the pattern's last step), or `None` when absent.
+	pub cost: Option<PathCost>,
+}
+
+/// The `COST <expr>` clause of a weighted path search: the expression evaluated
+/// once per hop of the pattern's quantified edge, with that edge's variable bound
+/// to the hop's single edge. A path's cost is the sum of its hop costs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathCost {
+	pub expr: GqlExpr,
+	/// Covers `COST <expr>`.
+	pub span: Span,
 }
 
 /// A parsed path-pattern prefix (`pathPatternPrefix`, GQL.g4:896-962): a
@@ -281,6 +294,33 @@ pub enum PathSearchKind {
 	ShortestGroups {
 		count: Option<u32>,
 	},
+	/// `ALL CHEAPEST`: every path of the minimum total cost (a vendor extension;
+	/// the cost is the pattern's [`PathCost`]).
+	AllCheapest,
+	/// `ANY CHEAPEST`: one path of the minimum total cost.
+	AnyCheapest,
+	/// `CHEAPEST k`: the `k` cheapest paths.
+	CheapestCounted {
+		count: u32,
+	},
+	/// `CHEAPEST [k] GROUP(S)`: every path in the `k` smallest total-cost groups
+	/// (`None` ⇒ 1).
+	CheapestGroups {
+		count: Option<u32>,
+	},
+}
+
+impl PathSearchKind {
+	/// Whether this search ranks paths by their `COST` rather than by length.
+	pub fn is_weighted(self) -> bool {
+		matches!(
+			self,
+			PathSearchKind::AllCheapest
+				| PathSearchKind::AnyCheapest
+				| PathSearchKind::CheapestCounted { .. }
+				| PathSearchKind::CheapestGroups { .. }
+		)
+	}
 }
 
 /// An ISO path mode (`pathMode`, GQL.g4:907-912): the node/edge repetition

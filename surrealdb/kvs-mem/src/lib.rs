@@ -22,11 +22,10 @@ const TARGET: &str = "surrealdb::core::kvs::mem";
 #[cfg(not(target_family = "wasm"))]
 use surrealdb_kvs::Snapshot;
 use surrealdb_kvs::api::{
-	BoxFut, GetMultiResult, KeySpan, KeyValSpan, KeyVisitor, KeysBatch, KeysResult,
-	RangeKeyVisitor, ScanChunkStats, ScanCursorKeys, ScanCursorVals, ScanResult, Transactable,
-	ValVisitor, ValsBatch,
+	BoxFut, GetMultiResult, GetMultiStats, KeySpan, KeyValSpan, KeyVisitor, KeysBatch, KeysResult,
+	Lent, RangeKeyVisitor, ScanChunkStats, ScanCursorKeys, ScanCursorVals, ScanResult,
+	Transactable, ValVisitor, ValsBatch,
 };
-#[cfg(not(target_family = "wasm"))]
 use surrealdb_kvs::config::{AolMode, SnapshotMode, SyncMode};
 use surrealdb_kvs::cursor::{fill_vals_batch, update_range};
 use surrealdb_kvs::err::{Error, Result};
@@ -124,6 +123,47 @@ pub struct Transaction {
 	inner: Arc<RwLock<Tx>>,
 }
 
+/// Refuse persistence durability settings when no directory was configured.
+///
+/// `aol`, `snapshot`, and `sync` only take effect when `persist_path` names a
+/// directory; accepting them on a memory-only store would run without the
+/// durability the caller asked for and lose every write on restart.
+fn check_persistence_options(config: &MemoryConfig) -> Result<()> {
+	if config.persist_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+		return Ok(());
+	}
+
+	let mut active = Vec::with_capacity(3);
+	if config.aol_mode != AolMode::Never {
+		active.push(("aol", config.aol_mode.to_string()));
+	}
+	if config.snapshot_mode != SnapshotMode::Never {
+		active.push(("snapshot", config.snapshot_mode.to_string()));
+	}
+	if config.sync_mode != SyncMode::Never {
+		active.push(("sync", config.sync_mode.to_string()));
+	}
+
+	if active.is_empty() {
+		return Ok(());
+	}
+
+	let query = active.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+	let msg = match active.as_slice() {
+		[(only, _)] => format!(
+			"The `{only}` option on the memory backend requires a persistence directory in the path, e.g. `mem://path/to/dir?{query}`"
+		),
+		[(first, _), (second, _)] => format!(
+			"The `{first}` and `{second}` options on the memory backend require a persistence directory in the path, e.g. `mem://path/to/dir?{query}`"
+		),
+		[(first, _), (second, _), (third, _), ..] => format!(
+			"The `{first}`, `{second}` and `{third}` options on the memory backend require a persistence directory in the path, e.g. `mem://path/to/dir?{query}`"
+		),
+		[] => return Ok(()),
+	};
+	Err(Error::Datastore(msg))
+}
+
 impl Datastore {
 	/// Open a new database
 	pub async fn new(config: MemoryConfig) -> Result<Datastore> {
@@ -133,6 +173,8 @@ impl Datastore {
 		if config.versioned || !config.retention.is_zero() {
 			return Err(Error::UnsupportedVersionedQueries);
 		}
+		// Refuse durability settings when no persistence directory is configured.
+		check_persistence_options(&config)?;
 		// Create the shared blocking threadpool (idempotent)
 		surrealdb_kvs::threadpool::initialise();
 		#[cfg(not(target_family = "wasm"))]
@@ -429,6 +471,40 @@ impl Transactable for Transaction {
 	/// snapshot. The lock set is never visible to other transactions.
 	fn shared_locked_reads(&self) -> bool {
 		true
+	}
+
+	/// As [`Self::getm`], lending each value to `visit` where SurrealMX holds it rather than
+	/// copying it out first.
+	fn getm_with<'a>(
+		&'a self,
+		keys: &'a [Key<'a>],
+		version: Option<u64>,
+		visit: &'a mut (dyn FnMut(usize, Option<Lent<'_>>) + Send),
+	) -> BoxFut<'a, Result<GetMultiStats>> {
+		Box::pin(async move {
+			// The memory backend does not support versioned queries.
+			if version.is_some() {
+				return Err(Error::UnsupportedVersionedQueries);
+			}
+			// Check to see if transaction is closed
+			if self.closed() {
+				return Err(Error::TransactionFinished);
+			}
+			// Load the inner transaction
+			let inner = self.inner.read().await;
+			let keys = keys.iter().map(|x| x.as_slice()).collect();
+			// Get the keys
+			let res = inner.getm(keys).map_err(kvs_error)?;
+			let mut stats = GetMultiStats::default();
+			for (at, value) in res.iter().enumerate() {
+				if let Some(value) = value {
+					stats.records += 1;
+					stats.value_bytes += value.len() as u64;
+				}
+				visit(at, value.as_ref().map(Lent::Shared));
+			}
+			Ok(stats)
+		})
 	}
 
 	/// Fetch multiple keys from the database.
@@ -1477,6 +1553,39 @@ mod tests {
 
 	/// Two transactions that each read both keys and write one of them commit
 	/// under snapshot isolation (write skew) and conflict under serializable.
+	/// `getm_with` lends each stored value as SurrealMX's shared allocation, the transaction's
+	/// own writes included, and a value the visitor keeps outlives the transaction.
+	#[tokio::test]
+	async fn getm_with_lends_shared_values() {
+		let long = vec![7u8; 64];
+		let ds = Datastore::new(MemoryConfig::default()).await.unwrap();
+		let seed = ds.transaction(TransactionType::Write).await.unwrap();
+		seed.set(key("a"), long.clone()).await.unwrap();
+		seed.commit().await.unwrap();
+		let tx = ds.transaction(TransactionType::Write).await.unwrap();
+		tx.set(key("b"), b"own".to_vec()).await.unwrap();
+		let keys = [key("a"), key("b"), key("c")];
+		let mut kept = Vec::new();
+		let stats = tx
+			.getm_with(&keys, None, &mut |at, value| {
+				kept.push((
+					at,
+					value.map(|lent| match lent {
+						Lent::Shared(bytes) => bytes.clone(),
+						Lent::Borrowed(_) => panic!("key {at} was not lent as a shared value"),
+					}),
+				));
+			})
+			.await
+			.unwrap();
+		tx.cancel().await.unwrap();
+		assert_eq!((stats.records, stats.value_bytes), (2, 67));
+		assert_eq!(kept.len(), 3);
+		assert_eq!(kept[0].1.as_deref(), Some(long.as_slice()));
+		assert_eq!(kept[1].1.as_deref(), Some(b"own".as_slice()));
+		assert_eq!(kept[2], (2, None));
+	}
+
 	#[tokio::test]
 	async fn serializable_refuses_the_write_skew_snapshot_allows() {
 		for (isolation, conflicts) in
@@ -1568,6 +1677,126 @@ mod tests {
 			Datastore::new(config).await.err(),
 			Some(Error::UnsupportedVersionedQueries)
 		));
+	}
+
+	/// Durability settings (`aol`, `snapshot`, `sync`) require a persistence
+	/// directory; setting any of them to a non-`never` mode without
+	/// `persist_path` is refused at startup rather than silently ignored.
+	#[tokio::test]
+	async fn persistence_options_without_path_rejected_at_startup() {
+		use surrealdb_cnf::ConfigMap;
+
+		// Plain defaults and explicit `never` values succeed without a path.
+		Datastore::new(MemoryConfig::default()).await.unwrap();
+		let explicit_never = ConfigMap::from_config_string("aol=never&snapshot=never&sync=never")
+			.map_keys(|k| format!("datastore_{k}"))
+			.load::<MemoryConfig>();
+		Datastore::new(explicit_never).await.unwrap();
+
+		// Each individual option set to a non-`never` value without `persist_path` is refused.
+		for (query, expected_opt, expected_example) in [
+			("aol=sync", "`aol`", "mem://path/to/dir?aol=sync"),
+			("aol=async", "`aol`", "mem://path/to/dir?aol=async"),
+			("snapshot=60s", "`snapshot`", "mem://path/to/dir?snapshot=1m"),
+			("sync=every", "`sync`", "mem://path/to/dir?sync=every"),
+			("sync=5s", "`sync`", "mem://path/to/dir?sync=5s"),
+			("sync_data=every", "`sync`", "mem://path/to/dir?sync=every"),
+		] {
+			let config = ConfigMap::from_config_string(query)
+				.map_keys(|k| format!("datastore_{k}"))
+				.load::<MemoryConfig>();
+			let Some(Error::Datastore(msg)) = Datastore::new(config).await.err() else {
+				panic!("expected Error::Datastore for `{query}`");
+			};
+			assert!(msg.contains(expected_opt), "`{query}` error missing {expected_opt}: {msg}");
+			assert!(
+				msg.contains(expected_example),
+				"`{query}` error missing {expected_example}: {msg}"
+			);
+		}
+
+		// Multiple options name all active options in the error message.
+		let both = ConfigMap::from_config_string("aol=sync&snapshot=60s")
+			.map_keys(|k| format!("datastore_{k}"))
+			.load::<MemoryConfig>();
+		let Some(Error::Datastore(msg)) = Datastore::new(both).await.err() else {
+			panic!("expected Error::Datastore for `aol=sync&snapshot=60s`");
+		};
+		assert!(msg.contains("`aol` and `snapshot`"), "got: {msg}");
+		assert!(msg.contains("mem://path/to/dir?aol=sync&snapshot=1m"), "got: {msg}");
+
+		let all_three = ConfigMap::from_config_string("aol=sync&snapshot=60s&sync=every")
+			.map_keys(|k| format!("datastore_{k}"))
+			.load::<MemoryConfig>();
+		let Some(Error::Datastore(msg)) = Datastore::new(all_three).await.err() else {
+			panic!("expected Error::Datastore for `aol=sync&snapshot=60s&sync=every`");
+		};
+		assert!(msg.contains("`aol`, `snapshot` and `sync`"), "got: {msg}");
+		assert!(msg.contains("mem://path/to/dir?aol=sync&snapshot=1m&sync=every"), "got: {msg}");
+
+		// `ConfigMap` keys populated from `SURREAL_DATASTORE_*` env vars behave identically.
+		for (key, bad_val) in [
+			("datastore_aol", "sync"),
+			("datastore_aol", "async"),
+			("datastore_snapshot", "60s"),
+			("datastore_sync", "every"),
+			("datastore_sync", "5s"),
+		] {
+			let config = ConfigMap::empty().with_key_value(key, bad_val).load::<MemoryConfig>();
+			assert!(
+				matches!(Datastore::new(config).await.err(), Some(Error::Datastore(_))),
+				"{key}={bad_val} without persist_path should be refused"
+			);
+
+			let never_cfg = ConfigMap::empty().with_key_value(key, "never").load::<MemoryConfig>();
+			Datastore::new(never_cfg).await.unwrap();
+		}
+	}
+
+	/// When `persist_path` names a directory, `aol`, `snapshot`, and `sync` are
+	/// accepted and persist committed writes.
+	#[tokio::test]
+	async fn persistence_options_with_path_succeed() {
+		use std::sync::atomic::AtomicU64;
+
+		use surrealdb_cnf::ConfigMap;
+
+		static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+		struct TempPersistDir(std::path::PathBuf);
+		impl Drop for TempPersistDir {
+			fn drop(&mut self) {
+				let _ = std::fs::remove_dir_all(&self.0);
+			}
+		}
+
+		let dir = TempPersistDir(std::env::temp_dir().join(format!(
+			"surrealdb-kvs-mem-test-{}-{}",
+			std::process::id(),
+			NEXT_ID.fetch_add(1, Ordering::Relaxed)
+		)));
+		let dir_str = dir.0.to_string_lossy().into_owned();
+
+		let config = ConfigMap::from_config_string("aol=sync&snapshot=60s&sync=every")
+			.with_key_value("persist", dir_str.clone())
+			.map_keys(|k| format!("datastore_{k}"))
+			.load::<MemoryConfig>();
+		let ds = Datastore::new(config).await.unwrap();
+		let tx = ds.transaction(TransactionType::Write).await.unwrap();
+		tx.set(key("persisted"), b"val".to_vec()).await.unwrap();
+		tx.commit().await.unwrap();
+		ds.shutdown().await.unwrap();
+		drop(ds);
+
+		// Reopen the persisted directory and verify the write survived.
+		let reopen = ConfigMap::from_config_string("aol=sync&snapshot=60s")
+			.with_key_value("persist", dir_str)
+			.map_keys(|k| format!("datastore_{k}"))
+			.load::<MemoryConfig>();
+		let ds = Datastore::new(reopen).await.unwrap();
+		let tx = ds.transaction(TransactionType::Read).await.unwrap();
+		assert_eq!(tx.get(key("persisted"), None).await.unwrap().as_deref(), Some(&b"val"[..]));
+		tx.cancel().await.unwrap();
+		ds.shutdown().await.unwrap();
 	}
 
 	/// A plain read, by `get` or `getm`, never joins the conflict set: the reader commits although

@@ -572,6 +572,7 @@ fn remainder(
 			id_text: &mut *id_text,
 			json: None,
 			v2: true,
+			validated: false,
 		}
 		.stored_value(value, depth + 2)?;
 	}
@@ -596,6 +597,7 @@ fn dynamic(
 				id_text,
 				json: None,
 				v2: true,
+				validated: false,
 			}
 			.stored_value(value, depth);
 		}
@@ -763,6 +765,7 @@ pub(super) fn write_document(
 		id_text: &mut *stored.id_text,
 		json: None,
 		v2: true,
+		validated: false,
 	}
 	.stored_object_rest(object, 1)?;
 	w.close_var()?;

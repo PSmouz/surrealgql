@@ -14,6 +14,9 @@ define_pure_function!(StringUppercase, "string::uppercase", effects: EffectSet::
 define_pure_function!(StringWords, "string::words", effects: EffectSet::PURE, fallibility: Fallibility::INFALLIBLE, (value: String) -> Any, crate::fnc::string::words);
 
 // Two string argument functions
+define_pure_function!(StringCollationKey, "string::collation_key", effects: EffectSet::PURE, fallibility: Fallibility::VALUE, (value: Any, mode: String) -> Any, crate::fnc::string::collation_key);
+define_pure_function!(StringCollationMax, "string::collation_max", effects: EffectSet::PURE, fallibility: Fallibility::VALUE, (values: Any, mode: String) -> Any, crate::fnc::string::collation_max);
+define_pure_function!(StringCollationMin, "string::collation_min", effects: EffectSet::PURE, fallibility: Fallibility::VALUE, (values: Any, mode: String) -> Any, crate::fnc::string::collation_min);
 define_pure_function!(StringContains, "string::contains", effects: EffectSet::PURE, fallibility: Fallibility::INFALLIBLE, (value: String, search: String) -> Bool, crate::fnc::string::contains);
 define_pure_function!(StringEndsWith, "string::ends_with", effects: EffectSet::PURE, fallibility: Fallibility::INFALLIBLE, (value: String, suffix: String) -> Bool, crate::fnc::string::ends_with);
 define_pure_function!(StringMatches, "string::matches", effects: EffectSet::PURE, fallibility: Fallibility::VALUE, (value: String, pattern: String) -> Bool, crate::fnc::string::matches);
@@ -84,6 +87,9 @@ define_pure_function!(StringSemverSetPatch, "string::semver::set::patch", effect
 /// The `string::*` scalar builtins.
 pub(super) const SCALARS: &[&dyn ScalarFunction] = &[
 	&StringCapitalize,
+	&StringCollationKey,
+	&StringCollationMax,
+	&StringCollationMin,
 	&StringConcat,
 	&StringContains,
 	&StringDistanceDamerauLevenshtein,

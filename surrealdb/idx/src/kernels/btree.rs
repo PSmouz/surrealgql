@@ -64,7 +64,7 @@ use crate::catalog::{
 use crate::entry::IndexEntryValue;
 use crate::expr::BinaryOperator;
 use crate::key::schema::{EntryFdOpenPrefix, EntryFdPrefix, EntryPrefix, UniqueKey};
-use crate::key::{KVKey, KVRange, KVValue, Key, KeyRange, TypedRange};
+use crate::key::{KVKey, KVKeyDecode, KVRange, KVValue, Key, KeyRange, TypedRange};
 use crate::val::{
 	Array, IndexFormat, IndexIdFormat, Number, Object, Range, RecordId, RecordIdKey,
 	RecordIdKeyRange, TableName, Value,
@@ -135,6 +135,10 @@ impl DatetimeSpelling {
 		Ok(Key::from(bytes.map_err(surrealdb_kvs::key::Error::from_refusal)?))
 	}
 }
+
+/// The byte that ends a bare unique-slot key (`raw 0x02` in the `unique` route
+/// of the key schema).
+const UNIQUE_SLOT: u8 = 0x02;
 
 /// The byte that follows a non-unique entry's values and precedes its record
 /// id (`raw 0x03` in the `entry` route of the key schema).
@@ -250,6 +254,25 @@ impl<'a> IndexKeyspace<'a> {
 		})
 	}
 
+	/// Decodes the indexed values of `key` when it is a bare unique-slot key in
+	/// this index's keyspace; `None` for a non-unique entry key or any key
+	/// outside this index.
+	///
+	/// Both `Datetime` spellings ([`DatetimeSpelling`]) decode under
+	/// `IndexFormat`, so a slot written under any stamp decodes here.
+	pub fn decode_unique_slot_values(&self, key: &[u8]) -> Option<Vec<Value>> {
+		if key.last() != Some(&UNIQUE_SLOT) {
+			return None;
+		}
+		let decoded = UniqueKey::decode_key(key).ok()?;
+		if (decoded.ns, decoded.db, decoded.tb.as_ref(), decoded.ix)
+			!= (self.ns, self.db, self.tb, self.ix)
+		{
+			return None;
+		}
+		Some(decoded.fd.into_owned())
+	}
+
 	/// Whether a tuple holding `v` takes no part in uniqueness on a `UNIQUE`
 	/// index: `NONE` never does, and `NULL` does only under
 	/// `NULLS NOT DISTINCT`.
@@ -257,12 +280,20 @@ impl<'a> IndexKeyspace<'a> {
 		exempts_from_uniqueness(self.nulls_not_distinct, v)
 	}
 
+	/// Whether `fd` holds a value exempt from uniqueness on this index (`NONE`,
+	/// or `NULL` unless the index is `NULLS NOT DISTINCT`), so its entry on a
+	/// `UNIQUE` index belongs at [`Self::entry_key`] rather than
+	/// [`Self::unique_key`].
+	pub fn is_exempt_tuple(&self, fd: &[Value]) -> bool {
+		fd.iter().any(|v| self.exempt(v))
+	}
+
 	/// Where the entry for values `fd` of the record keyed `id` is stored, on
 	/// an index that is `unique` or not. On a `UNIQUE` index a tuple holding
 	/// an exempt value ([`Self::exempt`]) is stored under the non-unique key,
 	/// which names the record, so any number of them coexist.
 	pub fn stored_key(&self, unique: bool, fd: &[Value], id: &RecordIdKey) -> Result<StoredKey> {
-		if unique && !fd.iter().any(|v| self.exempt(v)) {
+		if unique && !self.is_exempt_tuple(fd) {
 			Ok(StoredKey {
 				key: self.unique_key(fd)?,
 				unique: true,
@@ -1457,6 +1488,82 @@ mod tests {
 				assert!(decode_entry(&bytes).is_err());
 				assert!(decode_trailer(&bytes).is_err());
 			}
+		}
+	}
+
+	#[test]
+	fn decode_unique_slot_values_accepts_slots_under_every_stamp_and_rejects_entries() {
+		let tb = TableName::from("t");
+		let other_tb = TableName::from("u");
+		let versions = [
+			0,
+			DATETIME_ORDER_FORMAT_VERSION - 1,
+			DATETIME_ORDER_FORMAT_VERSION,
+			BTREE_NORMALISED_DECIMAL_KEYS_FORMAT_VERSION,
+			BTREE_IDENTITY_ENTRY_IDS_FORMAT_VERSION,
+			INDEX_FORMAT_VERSION,
+		];
+		let tuples: Vec<Vec<Value>> = vec![
+			vec![Value::from("k"), Value::None],
+			vec![Value::from("k"), Value::Null],
+			vec![Value::None, Value::Null],
+			vec![datetime("2026-08-28T09:00:00.500Z"), Value::None],
+			vec![dec("2.50"), Value::Null],
+			vec![Value::from("a\0\x01\x02\x03\u{ff}b"), Value::None],
+			vec![Value::Array(Array::from(vec![Value::from(1), Value::None]))],
+		];
+		let ids = [
+			RecordIdKey::from("r".to_owned()),
+			RecordIdKey::from("ends\x02".to_owned()),
+			RecordIdKey::from(2i64),
+			RecordIdKey::Array(Array::from(vec![Value::from(2i64)])),
+		];
+		for v in versions {
+			let ks = IndexKeyspace::new(NamespaceId(1), DatabaseId(2), &tb, IndexId(3), v);
+			let foreign_ix = IndexKeyspace::new(NamespaceId(1), DatabaseId(2), &tb, IndexId(4), v);
+			let foreign_tb =
+				IndexKeyspace::new(NamespaceId(1), DatabaseId(2), &other_tb, IndexId(3), v);
+			for tuple in &tuples {
+				let slot = ks.unique_key(tuple).unwrap();
+				let decoded = ks
+					.decode_unique_slot_values(slot.as_slice())
+					.expect("unique slot should decode");
+				assert_eq!(decoded, *tuple, "format_version={v} tuple={tuple:?}");
+				assert_eq!(ks.unique_key(&decoded).unwrap(), slot);
+				assert!(foreign_ix.decode_unique_slot_values(slot.as_slice()).is_none());
+				assert!(foreign_tb.decode_unique_slot_values(slot.as_slice()).is_none());
+				for id in &ids {
+					let entry = ks.entry_key(tuple, id).unwrap();
+					assert!(
+						ks.decode_unique_slot_values(entry.as_slice()).is_none(),
+						"entry key decoded as unique slot: format_version={v} id={id:?}"
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn is_exempt_tuple_agrees_with_stored_key_on_nulls_not_distinct() {
+		let tb = TableName::from("t");
+		let id = RecordIdKey::from("r".to_owned());
+		let distinct = space(&tb);
+		let not_distinct = space(&tb).with_nulls_not_distinct(true);
+
+		for (ks, fd, expected) in [
+			(distinct, &[Value::from("k"), Value::from("v")][..], false),
+			(distinct, &[Value::from("k"), Value::None][..], true),
+			(distinct, &[Value::from("k"), Value::Null][..], true),
+			(distinct, &[Value::None][..], true),
+			(distinct, &[Value::Null][..], true),
+			(not_distinct, &[Value::from("k"), Value::from("v")][..], false),
+			(not_distinct, &[Value::from("k"), Value::Null][..], false),
+			(not_distinct, &[Value::Null][..], false),
+			(not_distinct, &[Value::from("k"), Value::None][..], true),
+			(not_distinct, &[Value::Null, Value::None][..], true),
+		] {
+			assert_eq!(ks.is_exempt_tuple(fd), expected, "{fd:?}");
+			assert_eq!(!ks.stored_key(true, fd, &id).unwrap().unique, expected, "{fd:?}");
 		}
 	}
 }

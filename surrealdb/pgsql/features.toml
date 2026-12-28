@@ -34,12 +34,44 @@ execution = "the calls left and right of the registered functions"
 unsupported = []
 
 [[features]]
+key = "ddl.exclusion_constraints"
+source = "postgresql-15-grammar"
+productions = ["ConstraintElem", "ExclusionConstraintList", "ExclusionConstraintElem"]
+supported = ["[CONSTRAINT name] EXCLUDE [USING method] (column WITH operator, ...) as a table constraint of CREATE TABLE and of ALTER TABLE ADD"]
+execution = "an exclusion over the equality of plain columns is kept as a unique index that bears the constraint's name and carries a marker, which pg_constraint lists as contype 'x'; it refuses the rows a UNIQUE constraint refuses (a NULL conflicts with nothing), as 23505"
+unsupported = ["an operator other than =, which needs an index the engine does not have", "an expression, an operator class, an ordering or an INCLUDE list in an element", "WHERE and WITH (storage parameters) after the element list", "an access method other than gist, btree and hash"]
+
+[[features]]
+key = "ddl.constraint_timing"
+source = "postgresql-15-grammar"
+productions = ["ConstraintAttributeSpec", "ConstraintAttributeElem", "ColConstraint", "ConstraintElem"]
+supported = ["[NOT] DEFERRABLE and INITIALLY {IMMEDIATE | DEFERRED}, in either order, on a PRIMARY KEY, UNIQUE, REFERENCES or FOREIGN KEY and EXCLUDE constraint of CREATE TABLE and of ALTER TABLE ADD", "NOT DEFERRABLE and INITIALLY IMMEDIATE on a CHECK"]
+execution = "a constraint is checked when the statement that writes the row runs, which is what NOT DEFERRABLE and DEFERRABLE INITIALLY IMMEDIATE ask for; a constraint declared INITIALLY DEFERRED is refused as an unsupported statement (0A000)"
+unsupported = ["a constraint checked at the end of the transaction, and SET CONSTRAINTS ... DEFERRED", "the other constraint attributes NOT VALID and NO INHERIT"]
+
+[[features]]
 key = "ddl.create_extension"
 source = "postgresql-15-grammar"
 productions = ["CreateExtensionStmt", "create_extension_opt_list", "create_extension_opt_item"]
 supported = ["IF NOT EXISTS", "WITH", "SCHEMA", "VERSION", "CASCADE"]
-execution = "only the vector extension is available; naming it changes nothing"
+execution = "the vector and uuid-ossp extensions are available; naming one changes nothing"
 unsupported = ["FROM old_version"]
+
+[[features]]
+key = "ddl.check_constraints"
+source = "postgresql-15-grammar"
+productions = ["TableConstraint", "ConstraintElem", "ColConstraint", "ColConstraintElem", "AlterTableCmd"]
+supported = ["[CONSTRAINT name] CHECK (expr) as a column constraint and as a table constraint of CREATE TABLE", "ALTER TABLE ADD [COLUMN] with a column CHECK, ADD [CONSTRAINT name] CHECK (expr), and DROP CONSTRAINT [IF EXISTS] name of a check"]
+execution = "a check is a table event named after the constraint that refuses, as 23514, a row for which the condition is false; a condition that is NULL passes, as in PostgreSQL; pg_constraint and information_schema.table_constraints list it and pg_get_constraintdef answers its definition"
+unsupported = ["NOT VALID, NO INHERIT and the other constraint attributes", "CONSTRAINT name before a column constraint other than CHECK", "a condition the write expressions cannot lower, such as LIKE and a subquery", "a CHECK together with a DEFAULT in ADD COLUMN", "a condition that is not boolean, which PostgreSQL refuses", "a constraint name that a key, a unique constraint or a foreign key of the table holds, which only another check refuses", "the text PostgreSQL gives pg_get_constraintdef, which parenthesises every operator and casts every literal"]
+
+[[features]]
+key = "ddl.database"
+source = "postgresql-15-grammar"
+productions = ["CreatedbStmt", "createdb_opt_list", "createdb_opt_item", "createdb_opt_name", "DropdbStmt", "drop_option_list", "drop_option"]
+supported = ["CREATE DATABASE name", "DROP DATABASE [IF EXISTS] name"]
+execution = "lowered to DEFINE DATABASE and REMOVE DATABASE in the namespace of the connection"
+unsupported = ["the options of CREATE DATABASE (TEMPLATE, ENCODING, OWNER, TABLESPACE, CONNECTION LIMIT and the others), which are parsed and refused", "DROP DATABASE WITH (FORCE), which is parsed and refused"]
 
 [[features]]
 key = "ddl.enum_types"
@@ -64,6 +96,22 @@ productions = ["DefineStmt", "CreateDomainStmt", "AlterDomainStmt", "ColQualList
 supported = ["CREATE DOMAIN name [AS] type with DEFAULT, NULL, NOT NULL and CHECK elements, each optionally named", "ALTER DOMAIN SET DEFAULT, DROP DEFAULT, SET NOT NULL, DROP NOT NULL, ADD [CONSTRAINT name] CHECK, DROP CONSTRAINT [IF EXISTS] name, and VALIDATE CONSTRAINT", "CREATE TYPE name AS (attribute type, ...), including the empty list", "DROP DOMAIN [IF EXISTS] name [, ...] [CASCADE | RESTRICT]"]
 execution = "parsed only; lowering refuses these statements with the 0A000 feature error until the domain and composite catalog entities exist"
 unsupported = ["COLLATE on a domain or an attribute", "DEFAULT under a constraint name", "a second DEFAULT", "NOT VALID and NO INHERIT", "the OWNER, RENAME and SET SCHEMA actions", "column and wire effects of a domain or a composite type"]
+
+[[features]]
+key = "ddl.materialized_views"
+source = "postgresql-15-grammar"
+productions = ["CreateMatViewStmt", "create_mv_target", "OptNoLog", "RefreshMatViewStmt", "opt_with_data", "opt_concurrently", "DropStmt"]
+supported = ["CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [(columns)] [USING method] [WITH (storage parameters)] [TABLESPACE name] AS query [WITH [NO] DATA]", "REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]", "DROP MATERIALIZED VIEW [IF EXISTS] name [, ...] [CASCADE | RESTRICT]"]
+execution = "a materialized view is the engine's table view with the table comment that marks it as materialized; it follows its source table as every table view does, so REFRESH has nothing to recompute and answers its tag"
+unsupported = ["WITH NO DATA on CREATE or REFRESH", "an access method other than heap", "a tablespace other than pg_default", "the unique index check of REFRESH CONCURRENTLY", "ALTER MATERIALIZED VIEW", "the stale rows between a write and a REFRESH"]
+
+[[features]]
+key = "ddl.comment_on"
+source = "postgresql-15-grammar"
+productions = ["CommentStmt", "comment_text", "object_type_any_name"]
+supported = ["COMMENT ON TABLE, VIEW, MATERIALIZED VIEW, INDEX and SEQUENCE name IS text | NULL", "COMMENT ON COLUMN [schema.]table.column IS text | NULL", "COMMENT ON SCHEMA, TYPE and DOMAIN name IS text | NULL", "the text as a plain, an E'...' or a dollar-quoted string constant"]
+execution = "COMMENT ON TABLE, VIEW and COLUMN keep the text in the comment of the table or of the field, which obj_description, col_description and pg_description read back; the other objects are refused with the 0A000 feature error"
+unsupported = ["COMMENT ON an object of another kind: a function, a role, a constraint, a trigger, a collation", "COMMENT ON MATERIALIZED VIEW, whose table comment marks it as materialized", "COMMENT ON an index, a schema, a type, a domain or a sequence", "shobj_description, which reads the comments of shared objects"]
 
 [[features]]
 key = "types.interval_field_qualifiers"

@@ -70,18 +70,22 @@ impl Body<'_, '_, '_> {
 ///
 /// A path starts from the value the region is evaluated against and continues through field
 /// reads, every element, the first or last element and computed indices; a computed index is the
-/// host pipeline that evaluates it. A broadcast is its base's steps followed by its body's, which
-/// continue the same path over each element. Any other form is [`FetchStepSpec::Unsupported`],
-/// after the steps of its base where it is a step of a path (a flatten, an element filter, a
-/// method, a destructure, an optional chain, a lookup, a recursion), and the walk ends there: a
-/// path rooted anywhere but the evaluated value fetches nothing.
+/// host pipeline that evaluates it over the value the region is evaluated against, the row the
+/// fetch is taken over, wherever in the path it stands: a field it names is a field of that row,
+/// within the body of a broadcast as well. A broadcast is its base's steps followed by its body's,
+/// which continue the same path over each element. Any other form is
+/// [`FetchStepSpec::Unsupported`], after the steps of its base where it is a step of a path (a
+/// flatten, an element filter, a method, a destructure, an optional chain, a lookup, a recursion),
+/// and the walk ends there: a path rooted anywhere but the evaluated value fetches nothing.
 pub(in crate::exec::vm::ir_lower) fn path_steps(
 	lowerer: &mut Lowerer<'_>,
 	ir: &Ir,
 	region: RegionId,
 ) -> Result<Vec<FetchStepSpec>, IrError> {
 	let mut steps = Vec::new();
-	collect(lowerer, ir, yielded_value(ir, region)?, first_arg(ir, region), &mut steps)?;
+	let row = first_arg(ir, region);
+	let rows: Vec<ValueId> = row.into_iter().collect();
+	collect(lowerer, ir, yielded_value(ir, region)?, row, &rows, &mut steps)?;
 	if let Some(end) = steps.iter().position(|step| matches!(step, FetchStepSpec::Unsupported)) {
 		steps.truncate(end + 1);
 	}
@@ -89,11 +93,15 @@ pub(in crate::exec::vm::ir_lower) fn path_steps(
 }
 
 /// Appends to `out` the steps that lead from `root` to `at`, root first.
+///
+/// `rows` are the block arguments a computed index reads as the row the fetch is taken over: the
+/// argument of the path's region, and the element of each broadcast whose body holds the step.
 fn collect(
 	lowerer: &mut Lowerer<'_>,
 	ir: &Ir,
 	at: ValueId,
 	root: Option<ValueId>,
+	rows: &[ValueId],
 	out: &mut Vec<FetchStepSpec>,
 ) -> Result<(), IrError> {
 	if Some(at) == root {
@@ -121,26 +129,26 @@ fn collect(
 		OpKind::Expr(ExprOp::Access {
 			field,
 		}) => {
-			collect(lowerer, ir, operand(0)?, root, out)?;
+			collect(lowerer, ir, operand(0)?, root, rows, out)?;
 			out.push(FetchStepSpec::Field(field.clone()));
 		}
 		OpKind::Expr(ExprOp::Each) => {
-			collect(lowerer, ir, operand(0)?, root, out)?;
+			collect(lowerer, ir, operand(0)?, root, rows, out)?;
 			out.push(FetchStepSpec::All);
 		}
 		OpKind::Expr(ExprOp::First) => {
-			collect(lowerer, ir, operand(0)?, root, out)?;
+			collect(lowerer, ir, operand(0)?, root, rows, out)?;
 			out.push(FetchStepSpec::First);
 		}
 		OpKind::Expr(ExprOp::Last) => {
-			collect(lowerer, ir, operand(0)?, root, out)?;
+			collect(lowerer, ir, operand(0)?, root, rows, out)?;
 			out.push(FetchStepSpec::Last);
 		}
 		OpKind::Expr(ExprOp::Index) => {
 			let [from, index] = <[ValueId; 2]>::try_from(producer.operands.as_slice())
 				.map_err(|_| invariant("an index step with other than two operands"))?;
-			collect(lowerer, ir, from, root, out)?;
-			let pipeline = lowerer.host_code(index)?;
+			collect(lowerer, ir, from, root, rows, out)?;
+			let pipeline = lowerer.host_code_over(rows, index)?;
 			out.push(FetchStepSpec::Index {
 				pipeline,
 			});
@@ -155,14 +163,14 @@ fn collect(
 			}
 			| ExprOp::Optional,
 		) => {
-			collect(lowerer, ir, operand(0)?, root, out)?;
+			collect(lowerer, ir, operand(0)?, root, rows, out)?;
 			out.push(FetchStepSpec::Unsupported);
 		}
 		// A method's operands are its dispatch, then its receiver.
 		OpKind::Expr(ExprOp::Method {
 			..
 		}) => {
-			collect(lowerer, ir, operand(1)?, root, out)?;
+			collect(lowerer, ir, operand(1)?, root, rows, out)?;
 			out.push(FetchStepSpec::Unsupported);
 		}
 		OpKind::Logical(LogOp::Loop {
@@ -176,18 +184,22 @@ fn collect(
 			..
 		}) => match kind {
 			LoopKind::Broadcast => {
-				collect(lowerer, ir, operand(0)?, root, out)?;
+				collect(lowerer, ir, operand(0)?, root, rows, out)?;
 				let body = *producer
 					.regions
 					.first()
 					.ok_or_else(|| invariant("a broadcast with no body"))?;
 				match body_yield(ir, body) {
-					Some(value) => collect(lowerer, ir, value, first_arg(ir, body), out)?,
+					Some(value) => {
+						let element = first_arg(ir, body);
+						let rows: Vec<ValueId> = rows.iter().copied().chain(element).collect();
+						collect(lowerer, ir, value, element, &rows, out)?
+					}
 					None => out.push(FetchStepSpec::Unsupported),
 				}
 			}
 			LoopKind::ElementFilter | LoopKind::GraphStep | LoopKind::Recurse => {
-				collect(lowerer, ir, operand(0)?, root, out)?;
+				collect(lowerer, ir, operand(0)?, root, rows, out)?;
 				out.push(FetchStepSpec::Unsupported);
 			}
 			// A closure builtin written as a method of its collection is a step of the path over
@@ -203,7 +215,7 @@ fn collect(
 					)
 				}) =>
 			{
-				collect(lowerer, ir, operand(0)?, root, out)?;
+				collect(lowerer, ir, operand(0)?, root, rows, out)?;
 				out.push(FetchStepSpec::Unsupported);
 			}
 			LoopKind::Select | LoopKind::Write | LoopKind::For | LoopKind::Closure => {
@@ -370,6 +382,36 @@ mod tests {
 			]]]
 		);
 		assert_eq!(program.host_code.len(), 1);
+	}
+
+	/// A computed index that names a field reads it from the row the fetch hands its host
+	/// pipeline.
+	#[test]
+	fn a_computed_index_reads_the_row_the_fetch_is_taken_over() {
+		let b = fetching(vec![Box::new(|b, row| {
+			let a = field(b, row, "a");
+			let index = field(b, row, "x");
+			b.add(ExprOp::Index, &[a, index])
+		})]);
+		let lowered = lowered(&b);
+		let program = &lowered.program;
+		assert_eq!(
+			paths_of(program),
+			vec![vec![vec![
+				FetchStepSpec::Field(Strand::from("a")),
+				FetchStepSpec::Index {
+					pipeline: 0
+				},
+			]]]
+		);
+		let [index] = &program.host_code[..] else {
+			panic!("one host pipeline: {:?}", program.host_code);
+		};
+		assert!(
+			index.code.iter().any(|instr| matches!(instr, Instr::LoadRow { .. })),
+			"{:?}",
+			index.code
+		);
 	}
 
 	/// A path not rooted at the evaluated value walks nothing; a step the fetch cannot walk ends

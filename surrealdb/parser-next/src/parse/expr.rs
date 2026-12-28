@@ -716,6 +716,7 @@ impl<'a, 's> Parser<'a, 's> {
 								let (list, d) = self.list_from(mark);
 								v = self.node(Tag::Block, 0, list, 0, start, d)?;
 							} else {
+								self.refuse_nested_txn_control()?;
 								self.push_frame(Frame::Block {
 									start,
 									mark,
@@ -737,6 +738,7 @@ impl<'a, 's> Parser<'a, 's> {
 						if self.eat(T::Semi) {
 							while self.eat(T::Semi) {}
 							if !self.at(T::RBrace) {
+								self.refuse_nested_txn_control()?;
 								self.push_frame(Frame::Block {
 									start,
 									mark,
@@ -1477,6 +1479,7 @@ impl<'a, 's> Parser<'a, 's> {
 				}
 			};
 		}
+		self.refuse_nested_txn_control()?;
 		self.push_frame(Frame::Closure {
 			start,
 			args,
@@ -1819,12 +1822,46 @@ impl<'a, 's> Parser<'a, 's> {
 		if self.at(T::Semi) {
 			return self.block_open(start);
 		}
+		self.refuse_nested_txn_control()?;
 		self.push_frame(Frame::BlockOrSet {
 			start,
 			mark: self.vals.len() as u32,
 			covered: self.at(T::LParen),
 		})?;
 		Ok(PUSHED)
+	}
+
+	/// Refuses `BEGIN`, `CANCEL`, and `COMMIT` standing alone as a statement
+	/// of a nested body (block, branch, loop, closure, function, or event).
+	/// Transaction control only takes effect at the top level, so a nested
+	/// bare keyword would otherwise be read as a field name and ignored. Any
+	/// other use of the words, such as `SELECT commit FROM t`, `WHERE cancel`,
+	/// or `RETURN cancel`, is an ordinary identifier.
+	pub(crate) fn refuse_nested_txn_control(&mut self) -> R<()> {
+		let t = self.tok;
+		if t.kind != T::Ident || !(t.kw == Kw::Begin || t.kw == Kw::Cancel || t.kw == Kw::Commit) {
+			return Ok(());
+		}
+		let n = self.peek1();
+		let alone = n.kind == T::Semi
+			|| n.kind == T::RBrace
+			|| n.kind == T::Eof
+			|| (n.kind == T::Ident
+				&& (n.kw == Kw::End
+					|| n.kw == Kw::Else
+					|| (n.kw == Kw::Transaction && t.kw != Kw::Begin)));
+		if !alone {
+			return Ok(());
+		}
+		let label = if t.kw == Kw::Cancel {
+			"Use `THROW` to abort a transaction from inside a block, or escape as `{text}` to name an identifier"
+		} else {
+			"Move `{found}` to the top level, or escape as `{text}` to name an identifier"
+		};
+		Err(self.diag(
+			Diag::message(t.start, t.end, "`{found}` is only allowed as a top-level statement")
+				.with_label(label),
+		))
 	}
 
 	/// The statements of a block after its `{`. Returns the empty block, or
@@ -1835,6 +1872,7 @@ impl<'a, 's> Parser<'a, 's> {
 			let idx = self.empty_list();
 			return self.node(Tag::Block, 0, idx, 0, start, 0);
 		}
+		self.refuse_nested_txn_control()?;
 		self.push_frame(Frame::Block {
 			start,
 			mark: self.vals.len() as u32,

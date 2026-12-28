@@ -9,6 +9,7 @@ use crate::expr::{CoverStmts, Expr, Kind};
 pub type MatchRef = u8;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum PrefixOperator {
 	/// `!`
 	Not,
@@ -37,6 +38,7 @@ impl ToSql for PrefixOperator {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum PostfixOperator {
 	Range,
 	RangeSkip,
@@ -67,6 +69,7 @@ impl ToSql for PostfixOperator {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum BinaryOperator {
 	/// `-`
 	Subtract,
@@ -151,6 +154,7 @@ pub enum BinaryOperator {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct MatchesOperator {
 	pub rf: Option<MatchRef>,
 	pub operator: BooleanOperator,
@@ -170,6 +174,7 @@ impl ToSql for MatchesOperator {
 /// Boolean operation executed by the full-text index
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum BooleanOperator {
 	And,
 	Or,
@@ -185,6 +190,7 @@ impl ToSql for BooleanOperator {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum NearestNeighbor {
 	/// `<|k, dist|>`
 	K(u32, Distance),
@@ -259,6 +265,7 @@ impl ToSql for BinaryOperator {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum AssignOperator {
 	Assign,
 	Add,

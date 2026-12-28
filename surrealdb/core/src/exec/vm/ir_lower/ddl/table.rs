@@ -53,6 +53,7 @@ impl Ddl<'_, '_> {
 	/// view removes the view's registration from every table the view read, whatever the new
 	/// definition is; a view is then registered on the tables it reads and filled from them
 	/// ([`Ddl::define_view`]).
+	#[inline(never)]
 	pub(super) fn define_table(
 		&mut self,
 		attrs: &DefineAttrs,
@@ -546,6 +547,7 @@ impl Ddl<'_, '_> {
 	/// The adjacency each of the table's edges left on its endpoints is purged, the table's indexes
 	/// are retired and its subscriptions killed before the definition and its data go; each table a
 	/// view of it read is rewritten with its tables stamp refreshed.
+	#[inline(never)]
 	pub(super) fn remove_table(
 		&mut self,
 		name: OperandSlot,
@@ -675,6 +677,7 @@ impl Ddl<'_, '_> {
 	/// against the table as it was. A relation's `in` and `out` fields are formed from the type
 	/// the statement sets. A changefeed that replaces another is recorded as the table rewritten,
 	/// and a cache built under one cap regime is cleared when the cap changes.
+	#[inline(never)]
 	pub(super) fn alter_table(
 		&mut self,
 		attrs: &AlterAttrs,

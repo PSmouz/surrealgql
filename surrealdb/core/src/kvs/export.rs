@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -17,6 +19,9 @@ use crate::catalog::{
 	DatabaseId, Error, NamespaceId, Record, TableDefinition, TableType, ViewDefinition,
 };
 use crate::exec::ExecutionContext;
+use crate::exec::analyzer_function::StreamingAnalyzerFunction;
+use crate::exec::permission::{PhysicalIndexEntry, index_entry_physical};
+use crate::exec::planner::Planner;
 use crate::expr::access::AccessDuration;
 use crate::expr::access_type::{
 	AccessType, BearerAccess, BearerAccessSubject, BearerAccessType, JwtAccess, JwtAccessIssue,
@@ -33,8 +38,9 @@ use crate::expr::{
 	Algorithm, Base, DefineAnalyzerStatement, Expr, Expr as SqlExpr, Idiom, Idiom as SqlIdiom,
 	Literal, Literal as SqlLiteral, Param, Part,
 };
-use crate::idx::IndexKeyBase;
-use crate::idx::ft::fulltext::mean_tokens_per_document;
+use crate::idx::ft::fulltext::FullTextIndex;
+use crate::idx::index::IndexOperation;
+use crate::idx::spatial::CoverConfig;
 use crate::key::schema::{RecordKey, RecordPrefix};
 use crate::key::{KVKeyDecode, KVSubspace};
 use crate::kvs::LayoutSet;
@@ -73,19 +79,18 @@ impl<F: fmt::Display> fmt::Display for InlineCommentDisplay<F> {
 	}
 }
 
-/// Renders a config definition as the `DEFINE CONFIG` statement that recreates it.
+/// Renders a config definition as `DEFINE CONFIG OVERWRITE …`, for idempotent
+/// re-import into a target database that may already hold a config of that kind.
 ///
-/// A config definition's own `ToSql` is its body alone — `GRAPHQL …`, `API …` —
-/// which is the form `INFO FOR DB` reports and is not a statement. An export is
-/// replayed as SurrealQL, so it carries the statement instead; the body on its own
-/// fails to parse, and because the config section precedes every table, a dump
-/// carrying one restores nothing at all.
+/// [`catalog::ConfigDefinition`]'s own `ToSql` emits `DEFINE CONFIG …` without
+/// `OVERWRITE`, so this writes the `OVERWRITE` header and delegates to
+/// [`catalog::ConfigDefinition::fmt_clause_sql`] for the clause body.
 struct DefineConfig<'a>(&'a catalog::ConfigDefinition);
 
 impl ToSql for DefineConfig<'_> {
 	fn fmt_sql(&self, f: &mut String, fmt: surrealdb_types::SqlFormat) {
 		f.push_str("DEFINE CONFIG OVERWRITE ");
-		self.0.fmt_sql(f, fmt);
+		self.0.fmt_clause_sql(f, fmt);
 	}
 }
 
@@ -108,12 +113,14 @@ impl ToSql for ExportUser {
 }
 
 /// What an export reads a table's rows in: the context a row is brought
-/// through its table's pending migration steps in, and the options it runs
-/// with. `ctx` carries the transaction the export reads in.
+/// through its table's pending migration steps in, the options it runs with,
+/// and the datastore's configured write-cardinality guard (`None` when
+/// disabled). `ctx` carries the transaction the export reads in.
 pub(crate) struct RowFrame {
 	pub(crate) ctx: crate::ctx::FrozenContext,
 	pub(crate) opt: crate::dbs::Options,
 	pub(crate) include_user_secrets: bool,
+	pub(crate) max_write_keys: Option<NonZeroU64>,
 }
 
 /// Writes the full database contents as binary SQL.
@@ -142,6 +149,7 @@ pub(crate) async fn export(
 		})
 	})?;
 	let include_user_secrets = frame.include_user_secrets;
+	let max_write_keys = frame.max_write_keys;
 	let exec = ExecutionContext::privileged_database(
 		frame.ctx,
 		frame.opt,
@@ -152,7 +160,17 @@ pub(crate) async fn export(
 	// Output OPTIONS, DATABASE, USERS, ACCESSES, PARAMS, FUNCTIONS, ANALYZERS
 	export_metadata(tx, &cfg, &chn, &db, include_user_secrets).await?;
 	// Output TABLES
-	export_tables(tx, &exec, &cfg, &chn, db.namespace_id, db.database_id, batch_size).await?;
+	export_tables(
+		tx,
+		&exec,
+		&cfg,
+		&chn,
+		db.namespace_id,
+		db.database_id,
+		batch_size,
+		max_write_keys,
+	)
+	.await?;
 	Ok(())
 }
 
@@ -378,6 +396,7 @@ where
 	Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn export_tables(
 	tx: &Transaction,
 	exec: &ExecutionContext,
@@ -386,6 +405,7 @@ async fn export_tables(
 	ns: NamespaceId,
 	db: DatabaseId,
 	batch_size: u32,
+	max_write_keys: Option<NonZeroU64>,
 ) -> Result<()> {
 	// Check if tables are included in the export config
 	if !cfg.tables.is_any() {
@@ -448,7 +468,7 @@ async fn export_tables(
 	for table in &read_by_a_view {
 		export_table_structure(tx, ns, db, table, chn).await?;
 		if cfg.records {
-			export_table_data(tx, exec, ns, db, table, chn, batch_size).await?;
+			export_table_data(tx, exec, ns, db, table, chn, batch_size, max_write_keys).await?;
 		}
 	}
 	// A view is derived state: replaying its `DEFINE TABLE` recomputes it from
@@ -557,7 +577,7 @@ async fn export_tables(
 		// have is a product decision rather than an exporter's, so the order
 		// is unchanged until it is made.
 		if cfg.records {
-			export_table_data(tx, exec, ns, db, table, chn, batch_size).await?;
+			export_table_data(tx, exec, ns, db, table, chn, batch_size, max_write_keys).await?;
 		}
 		export_table_structure(tx, ns, db, table, chn).await?;
 	}
@@ -575,7 +595,7 @@ async fn export_tables(
 	for table in &unread {
 		export_table_structure(tx, ns, db, table, chn).await?;
 		if cfg.records {
-			export_table_data(tx, exec, ns, db, table, chn, batch_size).await?;
+			export_table_data(tx, exec, ns, db, table, chn, batch_size, max_write_keys).await?;
 		}
 	}
 
@@ -836,8 +856,43 @@ async fn export_table_structure(
 		// The components a named `id` declares are derived from it, so the `id`
 		// statement is their only definition; a line of their own would be refused
 		// on import as a field that clashes with the record id.
-		for field in fields.iter().filter(|field| !field.is_key_part()) {
-			chn.send(bytes!(format!("{};", field.to_sql_overwrite()))).await?;
+		//
+		// Order by `FieldDefinition::storage_name`, where every field's name is a
+		// strict prefix of any definition nested in it, so a restore defines each
+		// parent before replaying the element or nested definitions over what its
+		// kind implies. When two stored keys in the band derive the same storage
+		// name, keep the definition stored at that storage name — the one point
+		// operations address — so the dump emits one statement per field path.
+		let mut ordered: Vec<(String, &catalog::FieldDefinition)> = fields
+			.iter()
+			.filter(|field| !field.is_key_part())
+			.map(|field| (catalog::FieldDefinition::storage_name(&field.name), field))
+			.collect();
+		if ordered.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+			for (_, field) in ordered {
+				chn.send(bytes!(format!("{};", field.to_sql_overwrite()))).await?;
+			}
+		} else {
+			ordered.sort_by(|a, b| a.0.cmp(&b.0));
+			let mut idx = 0;
+			while idx < ordered.len() {
+				let name = &ordered[idx].0;
+				let mut end = idx + 1;
+				while end < ordered.len() && ordered[end].0 == *name {
+					end += 1;
+				}
+				let sql = if end == idx + 1 {
+					ordered[idx].1.to_sql_overwrite()
+				} else if let Some(addressable) =
+					tx.get_tb_field(ns, db, &tb_name, name, None).await?
+				{
+					addressable.to_sql_overwrite()
+				} else {
+					ordered[idx].1.to_sql_overwrite()
+				};
+				chn.send(bytes!(format!("{sql};"))).await?;
+				idx = end;
+			}
 		}
 	}
 	chn.send(bytes!("")).await?;
@@ -857,41 +912,47 @@ async fn export_table_structure(
 	Ok(())
 }
 
-/// Target number of KV keys the records of one emitted `INSERT` should write on
-/// re-import.
+/// Default ceiling on the KV keys one emitted `INSERT` writes on re-import.
 ///
 /// An import executes one statement per transaction, so how many records an
 /// `INSERT` line carries decides how large a transaction is on the way back in.
 /// What a transaction costs is not its record count but the number of keys those
-/// records write, and a table's index set moves that by two orders of magnitude:
-/// a bare record writes 2 keys, eight b-tree indexes take it to 12, and a single
-/// full-text index roughly one per distinct term in the document. Sizing by keys
-/// keeps a transaction's cost roughly constant across index sets instead of
-/// leaving it to vary with the schema.
+/// records write, and a table's index set moves that by orders of magnitude: a
+/// bare record writes one key, a relation record writes its record plus four
+/// graph keys, an array-valued index expands per element, and a full-text index
+/// writes up to one delta-log key per distinct term in the document.
 ///
-/// The value is chosen so a table whose records write few keys keeps using the
-/// whole `export_batch_size` — the cap below — and only a table carrying an
-/// index whose per-record key count is large groups its records more tightly.
+/// When the exporting datastore enforces a tighter `transaction_max_write_keys`
+/// guard, [`insert_record_budget`] clamps this ceiling down to that limit so an
+/// export never outgrows the datastore's own import guard.
 const INSERT_KEY_BUDGET: usize = 20_000;
 
-/// Keys a statement writes once rather than per record: an index whose maintenance
-/// is batched per transaction — the full-text and count families — contributes a
-/// delta entry and a compaction-queue entry at commit whatever the group's size.
-/// Plain and unique indexes contribute neither, so this is an allowance for the
-/// tables that have them and a small overcharge for the tables that do not.
-///
-/// Flat rather than per-index, because it is taken off the budget before the index
-/// set is known. What it costs is a group's last few records: one for a table whose
-/// records are expensive enough to group tightly, more for a cheap table already
-/// grouping near the whole batch, where a handful of records either way is not what
-/// decides transaction size.
+/// Keys reserved from the statement budget for writes a statement makes once
+/// however many records it carries: `OPTION IMPORT` table-conformance forfeit
+/// and verification-job restart, a table changefeed entry, and headroom.
 const KEYS_PER_STATEMENT: usize = 32;
 
-/// Keys a record writes for itself, independent of any index.
+/// Keys reserved per table index from the statement budget: recording a
+/// column's value shape, writing a transaction-batched stats or count delta,
+/// and enqueuing one compaction trigger at commit.
+const KEYS_PER_INDEX_STATEMENT: usize = 3;
+
+/// Base keys a record writes for itself, independent of edges, references, or
+/// indexes.
 const KEYS_PER_RECORD: usize = 2;
 
-/// Keys a record writes per index whose per-record key count is fixed and small:
-/// plain, unique, and count indexes each write a bounded number of entries.
+/// Additional keys a graph edge record (`INSERT RELATION`) writes beyond
+/// [`KEYS_PER_RECORD`]: the four forward and reverse adjacency keys (`ltr`,
+/// `etl`, `etr`, `rtl`), plus up to two endpoint `EdgeCacheKey` rewrites when
+/// both endpoint tables configure `INLINE EDGES`.
+const KEYS_PER_EDGE: usize = 6;
+
+/// Table-scoped shared document-ID keys (`!dj` forward and `!dd` reverse)
+/// written once per record when the table carries any index that assigns
+/// document IDs.
+const KEYS_PER_DOC_ID: usize = 2;
+
+/// Keys charged per B-tree index entry (`Idx` or `Uniq`).
 const KEYS_PER_VALUE_INDEX: usize = 2;
 
 /// Keys a record writes per record id held in a `REFERENCE` field.
@@ -904,116 +965,155 @@ const KEYS_PER_VALUE_INDEX: usize = 2;
 /// re-import can exceed the write-cardinality guard.
 const KEYS_PER_REFERENCE: usize = 2;
 
-/// Keys a full-text index writes per indexed term: its share of the delta log.
-///
-/// A record's postings are one key, not one per term — a document's whole term
-/// map is a single value. So the only cost that scales with term count is the
-/// delta log, and because that is batched per transaction, a group's delta cost
-/// is its *distinct vocabulary*: at most one key per posting, when no record in
-/// the group shares a word with another, and less the more they overlap.
-///
-/// One key per term is therefore the ceiling rather than the going rate, which is
-/// the direction to err in: over-sizing groups more tightly than needed and costs
-/// throughput that is flat across small groupings, where under-sizing leaves the
-/// oversized transaction that grouping exists to avoid.
-///
-/// It covers the delta log and nothing else. The keys that do not scale with term
-/// count get [`KEYS_PER_FULLTEXT_RECORD`], because at the ceiling — a group whose
-/// records share no vocabulary — there is no slack in this allowance to absorb
-/// them, and a group sized as though there were is one that fails its own
-/// re-import against the write-cardinality guard.
+/// Keys a full-text index writes per distinct indexed term in the document: its
+/// ceiling share of the transaction's `!tx` delta log when no two records in
+/// the group share vocabulary.
 const KEYS_PER_FULLTEXT_TERM: usize = 1;
 
-/// Keys a record writes for a full-text index however long its document is: the
-/// term map, the document length, and the table's forward and reverse doc-id
-/// mapping.
-///
-/// The doc-id pair is table-scoped rather than per index, so a table carrying
-/// several full-text indexes is charged for it more than once. That is the safe
-/// direction, and the alternative — accounting for it once per table — would put
-/// per-record cost somewhere other than the per-index loop that derives it.
-const KEYS_PER_FULLTEXT_RECORD: usize = 4;
+/// Fixed keys a full-text index writes per record regardless of document
+/// length: the document's term map (`!dt`) and its length (`!dl`). The table's
+/// shared doc-ID pair is accounted for once per record by [`KEYS_PER_DOC_ID`].
+const KEYS_PER_FULLTEXT_RECORD: usize = 2;
 
-/// Fallback allowance for one index whose per-record key count scales with the
-/// indexed content rather than being fixed, used when the index carries no
-/// statistic to derive it from — an index with no documents yet, or a vector
-/// index, whose per-record cost follows graph connectivity rather than a length
-/// the index records.
-///
-/// Deliberately generous. Overestimating only groups records more tightly, and
-/// throughput is flat across a wide range of small groupings, whereas
-/// underestimating leaves the oversized transaction in place — so the error that
-/// costs nothing is the one to make.
-const KEYS_PER_CONTENT_INDEX_FALLBACK: usize = 256;
+/// Keys a vector index (`HNSW` or `DISKANN`) writes per record on the write
+/// path: one coalesced pending-update entry (`!hw`/`!hr` or `!dw`) and one
+/// pending-guard shard bump (`!hy` or `!dy`), with headroom. Both engines pack
+/// all vectors extracted from one record into that single pending entry.
+const KEYS_PER_VECTOR_INDEX: usize = 4;
 
-/// Records sampled from a batch to price a value index's fan-out.
+/// Per-statement key budget available to the records of one emitted `INSERT`,
+/// net of statement-level and per-index commit overhead.
 ///
-/// A table's records are usually alike in shape, so a handful is enough to tell
-/// a scalar field from an array one and to size the array within an order of
-/// magnitude. The sample is taken per batch, so a table whose shape varies down
-/// its key range is re-priced as the export walks it.
-const FAN_OUT_SAMPLE: usize = 8;
+/// Clamps [`INSERT_KEY_BUDGET`] to `max_write_keys` whenever the exporting
+/// datastore configures `transaction_max_write_keys > 0` below the default
+/// ceiling. Saturates at zero for tiny limits; [`InsertGroup`] still admits one
+/// record into an empty group so progress is guaranteed.
+fn insert_record_budget(max_write_keys: Option<NonZeroU64>, index_count: usize) -> usize {
+	let ceiling = max_write_keys.map_or(INSERT_KEY_BUDGET, |limit| {
+		INSERT_KEY_BUDGET.min(usize::try_from(limit.get()).unwrap_or(usize::MAX))
+	});
+	let overhead =
+		KEYS_PER_STATEMENT.saturating_add(index_count.saturating_mul(KEYS_PER_INDEX_STATEMENT));
+	ceiling.saturating_sub(overhead)
+}
 
-/// The number of index entries one record produces for an index over `cols`.
+/// Whether `col` stores an array value as a single composite entry rather than
+/// expanding its elements (`Part::Flatten`, matching `surrealdb_idx`).
+fn stores_arrays_whole(col: &Idiom) -> bool {
+	matches!(col.0.last(), Some(&Part::Flatten))
+}
+
+/// The number of B-tree index entries (`Idx` / `Uniq`) a record produces from
+/// its evaluated column `values`.
 ///
-/// A value index over an array-valued field does not write one entry: the
-/// indexer expands a non-flattened array into one entry per element, so a
-/// record with a 500-element `tags` array writes 500 entries to a single index.
-/// Ignoring that would leave exactly the schema this budget exists for — records
-/// that write far more keys than their count suggests — producing oversized
-/// transactions.
+/// Matches `surrealdb_idx::index::Combinator`: each non-flattened `Array`
+/// column expands to `len.max(1)` positions (an empty array still yields one
+/// empty-slot combination) and every other value or flattened column yields 1,
+/// combined by cartesian product across columns.
+fn btree_fan_out(values: &[val::Value], cols: &[Idiom]) -> usize {
+	values.iter().zip(cols).fold(1usize, |acc, (value, col)| {
+		let factor = match value {
+			val::Value::Array(arr) if !stores_arrays_whole(col) => arr.len().max(1),
+			val::Value::None
+			| val::Value::Null
+			| val::Value::Bool(_)
+			| val::Value::Number(_)
+			| val::Value::String(_)
+			| val::Value::Duration(_)
+			| val::Value::Datetime(_)
+			| val::Value::Date(_)
+			| val::Value::Time(_)
+			| val::Value::Timestamp(_)
+			| val::Value::Interval(_)
+			| val::Value::Uuid(_)
+			| val::Value::Array(_)
+			| val::Value::Set(_)
+			| val::Value::Object(_)
+			| val::Value::Geometry(_)
+			| val::Value::Bytes(_)
+			| val::Value::Table(_)
+			| val::Value::RecordId(_)
+			| val::Value::File(_)
+			| val::Value::Regex(_)
+			| val::Value::Range(_)
+			| val::Value::Closure(_) => 1,
+		};
+		acc.saturating_mul(factor)
+	})
+}
+
+/// Upper bound on the Hilbert-cell index entries a `SPATIAL` index writes for
+/// evaluated column `values`.
 ///
-/// Counted over the positions the column's path reaches, so a path with a
-/// wildcard is priced across every one of them, and a container at a position
-/// by its length. Nested containers therefore price at the total rather than the
-/// outer length, overstating what the indexer expands: overstating groups
-/// records more tightly and costs throughput that is flat across small
-/// groupings, where understating leaves the oversized transaction that grouping
-/// exists to avoid.
-///
-/// Takes the largest fan-out across the index's columns rather than their
-/// product: the combinator advances one column per step, so the entry count
-/// tracks the longest array rather than every combination of them.
-///
-/// The positions are visited by reference. A length is all this needs, and
-/// reading them out to take it copies a whole array per column, per sampled
-/// record, per batch.
-fn index_fan_out(data: &val::Value, cols: &[Idiom]) -> usize {
-	fn entries(v: &val::Value) -> usize {
-		if let val::Value::Array(a) = v {
-			a.len().max(1)
-		} else if let val::Value::Set(set) = v {
-			set.len().max(1)
-		} else {
-			1
-		}
-	}
-	cols.iter()
-		.map(|col| {
-			let mut entries_for_column = 0;
-			data.walk_ref(col, &mut |v| entries_for_column += entries(v));
-			entries_for_column.max(1)
-		})
-		.max()
-		.unwrap_or(1)
+/// Leading prefix columns expand via [`btree_fan_out`], and each geometry
+/// element in the trailing spatial column writes at most `max_cells` covering
+/// cells.
+fn spatial_fan_out(values: &[val::Value], cols: &[Idiom], max_cells: usize) -> usize {
+	let Some((last, prefix)) = values.split_last() else {
+		return 0;
+	};
+	let prefix_cols = &cols[..prefix.len().min(cols.len())];
+	let prefix_entries = btree_fan_out(prefix, prefix_cols);
+	let trailing_geometries = match last {
+		val::Value::None | val::Value::Null => 0,
+		val::Value::Array(arr) => arr.iter().fold(0usize, |acc, elem| {
+			let slots = match elem {
+				val::Value::None | val::Value::Null => 0,
+				val::Value::Set(set) => set.len(),
+				val::Value::Bool(_)
+				| val::Value::Number(_)
+				| val::Value::String(_)
+				| val::Value::Duration(_)
+				| val::Value::Datetime(_)
+				| val::Value::Date(_)
+				| val::Value::Time(_)
+				| val::Value::Timestamp(_)
+				| val::Value::Interval(_)
+				| val::Value::Uuid(_)
+				| val::Value::Array(_)
+				| val::Value::Object(_)
+				| val::Value::Geometry(_)
+				| val::Value::Bytes(_)
+				| val::Value::Table(_)
+				| val::Value::RecordId(_)
+				| val::Value::File(_)
+				| val::Value::Regex(_)
+				| val::Value::Range(_)
+				| val::Value::Closure(_) => 1,
+			};
+			acc.saturating_add(slots)
+		}),
+		val::Value::Set(set) => set.len(),
+		val::Value::Bool(_)
+		| val::Value::Number(_)
+		| val::Value::String(_)
+		| val::Value::Duration(_)
+		| val::Value::Datetime(_)
+		| val::Value::Date(_)
+		| val::Value::Time(_)
+		| val::Value::Timestamp(_)
+		| val::Value::Interval(_)
+		| val::Value::Uuid(_)
+		| val::Value::Object(_)
+		| val::Value::Geometry(_)
+		| val::Value::Bytes(_)
+		| val::Value::Table(_)
+		| val::Value::RecordId(_)
+		| val::Value::File(_)
+		| val::Value::Regex(_)
+		| val::Value::Range(_)
+		| val::Value::Closure(_) => 1,
+	};
+	prefix_entries.saturating_mul(trailing_geometries.saturating_mul(max_cells))
 }
 
 /// The number of reference keys one record produces for a `REFERENCE` field.
 ///
 /// A reference field holds record ids, and one key is written per distinct id it
 /// names — so an `array<record<person>>` holding 20 ids writes 20 keys from a
-/// single field. The count is taken over the field's walked occurrences, the way
-/// the write path collects them, so a path with a wildcard is priced across every
-/// position it reaches.
-///
-/// Floors at one. Unlike an index, a reference field can legitimately hold no id
-/// in every sampled record while later records in the same table hold many, and a
-/// sample that prices those at zero is one that sizes their group as though the
-/// keys were free.
-///
-/// The occurrences are visited by reference. A count is all this needs, and
-/// reading them out to take it copies every id the field holds — hundreds, for
-/// the array-valued field this exists to price — per sampled record, per batch.
+/// single field. The count is taken over the field's walked occurrences on the
+/// record itself, so a record holding none pays zero and a record holding many
+/// pays for every id it carries.
 fn reference_fan_out(data: &val::Value, name: &Idiom) -> usize {
 	fn record_ids(v: &val::Value) -> usize {
 		match v {
@@ -1042,115 +1142,296 @@ fn reference_fan_out(data: &val::Value, name: &Idiom) -> usize {
 			| val::Value::Closure(_) => 0,
 		}
 	}
-	let mut ids = 0;
-	data.walk_ref(name, &mut |v| ids += record_ids(v));
-	ids.max(1)
+	let mut ids = 0usize;
+	data.walk_ref(name, &mut |v| ids = ids.saturating_add(record_ids(v)));
+	ids
 }
 
-/// Estimates the keys one record of `table` writes, given its index set and a
-/// sample of the records about to be emitted.
-///
-/// Two index kinds cost more per record than the schema alone reveals, and both
-/// are resolved from data rather than guessed:
-///
-/// - A full-text index writes per distinct term, so a table of 8 KB documents costs an order of
-///   magnitude more per record than one of 700 B documents. Derived from the mean document length
-///   the index already maintains for BM25 scoring, using the token mean as a stand-in for the
-///   distinct-term count. Usually above it, since documents repeat words, which is the direction
-///   that costs nothing — but not a bound: the mean is truncated, and a mean is not a ceiling for a
-///   group whose vocabulary sits in a few long documents.
-/// - A value index over an array field writes one entry per element. Derived from the sampled
-///   records, since no statistic records it.
-///
-/// Falls back to a fixed allowance where neither is available: a full-text index
-/// with no documents to average, and the vector indexes, whose per-record cost
-/// follows graph connectivity rather than anything visible here.
-///
-/// A `REFERENCE` field is the third such kind and is charged alongside the index
-/// set: its keys are maintained on the import path like any other write, and a
-/// field holding many ids writes one key each from a record the schema makes look
-/// ordinary.
-async fn keys_per_record(
-	tx: &Transaction,
-	ns: NamespaceId,
-	db: DatabaseId,
-	table: &TableName,
-	indexes: &[catalog::IndexDefinition],
-	fields: &[catalog::FieldDefinition],
-	sample: &[val::Value],
-) -> Result<usize> {
-	let mut keys = KEYS_PER_RECORD;
-	for fd in fields.iter().filter(|fd| fd.reference.is_some()) {
-		let fan_out =
-			sample.iter().map(|data| reference_fan_out(data, &fd.name)).max().unwrap_or(1);
-		keys = keys.saturating_add(KEYS_PER_REFERENCE.saturating_mul(fan_out));
-	}
-	for ix in indexes {
-		// Saturating, so a table whose statistics are implausible sizes its group at
-		// one record rather than wrapping to a large one.
-		keys = keys.saturating_add(match ix.index {
-			catalog::Index::FullText(_) => {
-				let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
-				match mean_tokens_per_document(tx, &ikb).await? {
-					Some(mean) => KEYS_PER_FULLTEXT_RECORD
-						.saturating_add((mean as usize).saturating_mul(KEYS_PER_FULLTEXT_TERM)),
-					None => KEYS_PER_CONTENT_INDEX_FALLBACK,
-				}
-			}
-			catalog::Index::Hnsw(_) | catalog::Index::DiskAnn(_) | catalog::Index::Spatial => {
-				KEYS_PER_CONTENT_INDEX_FALLBACK
-			}
-			catalog::Index::Idx | catalog::Index::Uniq | catalog::Index::Count(_) => {
-				let fan_out =
-					sample.iter().map(|data| index_fan_out(data, &ix.cols)).max().unwrap_or(1);
-				KEYS_PER_VALUE_INDEX.saturating_mul(fan_out)
-			}
+/// Whether `record` is exported through `INSERT RELATION [ … ];` rather than
+/// `INSERT [ … ];`.
+fn is_edge_record(record: &Record) -> bool {
+	record.is_edge()
+		&& matches!(record.data.pick(&IN), val::Value::RecordId(_))
+		&& matches!(record.data.pick(&OUT), val::Value::RecordId(_))
+}
+
+/// Per-index state compiled once per table to upper-bound each record's write
+/// keys as rows stream out.
+enum IndexPricing {
+	/// `Idx` or `Uniq` B-tree index.
+	BTree {
+		cols: Vec<Idiom>,
+		entry: PhysicalIndexEntry,
+	},
+	/// `FullText` search index, priced by running its analyzer per record.
+	FullText {
+		entry: PhysicalIndexEntry,
+		fulltext: FullTextIndex,
+	},
+	/// `Spatial` index, priced by prefix fan-out times covering cell ceiling.
+	Spatial {
+		cols: Vec<Idiom>,
+		entry: PhysicalIndexEntry,
+		max_cells: usize,
+	},
+	/// `Hnsw` or `DiskAnn` vector index (coalesced per-record pending write).
+	Vector,
+	/// `Count` index (transaction-batched delta only; zero per-record keys).
+	Count,
+	/// An index whose clause or analyzer could not be opened in this build
+	/// (e.g. optional cargo feature disabled); forces one record per statement.
+	Unpriceable,
+}
+
+/// Compiled schema state for pricing individual records of one table and
+/// bounding each emitted `INSERT` / `INSERT RELATION` group.
+struct TablePricing {
+	record_budget: usize,
+	uses_doc_ids: bool,
+	reference_fields: Vec<Idiom>,
+	indexes: Vec<IndexPricing>,
+}
+
+impl TablePricing {
+	async fn new(
+		exec: &ExecutionContext,
+		ns: NamespaceId,
+		db: DatabaseId,
+		table: &TableDefinition,
+		indexes: &[catalog::IndexDefinition],
+		fields: &[catalog::FieldDefinition],
+		max_write_keys: Option<NonZeroU64>,
+	) -> Result<Self> {
+		let record_budget = insert_record_budget(max_write_keys, indexes.len());
+		let reference_fields =
+			fields.iter().filter(|fd| fd.reference.is_some()).map(|fd| fd.name.clone()).collect();
+		let uses_doc_ids = indexes.iter().any(|ix| match ix.index {
+			catalog::Index::Idx
+			| catalog::Index::Uniq
+			| catalog::Index::FullText(_)
+			| catalog::Index::Spatial
+			| catalog::Index::Hnsw(_)
+			| catalog::Index::DiskAnn(_) => true,
+			catalog::Index::Count(_) => false,
 		});
+		let key_structure = catalog::table_key(table, fields)
+			.filter(|key| key.origin == catalog::KeyOrigin::IdField);
+		let planner = Planner::new(exec.ctx(), exec.function_registry());
+		let spatial_max_cells = CoverConfig::default_index().max_cells;
+		let mut compiled_indexes = Vec::with_capacity(indexes.len());
+
+		for ix in indexes {
+			let pricing = match &ix.index {
+				catalog::Index::Count(_) => IndexPricing::Count,
+				catalog::Index::Hnsw(_) | catalog::Index::DiskAnn(_) => IndexPricing::Vector,
+				catalog::Index::Idx | catalog::Index::Uniq => {
+					match index_entry_physical(ix, &planner, key_structure.as_deref()).await {
+						Ok(entry) => IndexPricing::BTree {
+							cols: ix.cols.clone(),
+							entry,
+						},
+						Err(_) => {
+							exec.ctx().expect_not_done(None).await?;
+							IndexPricing::Unpriceable
+						}
+					}
+				}
+				catalog::Index::Spatial => {
+					match index_entry_physical(ix, &planner, key_structure.as_deref()).await {
+						Ok(entry) => IndexPricing::Spatial {
+							cols: ix.cols.clone(),
+							entry,
+							max_cells: spatial_max_cells,
+						},
+						Err(_) => {
+							exec.ctx().expect_not_done(None).await?;
+							IndexPricing::Unpriceable
+						}
+					}
+				}
+				catalog::Index::FullText(_) => {
+					let entry =
+						match index_entry_physical(ix, &planner, key_structure.as_deref()).await {
+							Ok(entry) => entry,
+							Err(_) => {
+								exec.ctx().expect_not_done(None).await?;
+								compiled_indexes.push(IndexPricing::Unpriceable);
+								continue;
+							}
+						};
+					match IndexOperation::create_fulltext_index(exec.ctx(), ns, db, ix, None).await
+					{
+						Ok(Some(fulltext)) => IndexPricing::FullText {
+							entry,
+							fulltext,
+						},
+						Ok(None) => IndexPricing::Unpriceable,
+						Err(_) => {
+							exec.ctx().expect_not_done(None).await?;
+							IndexPricing::Unpriceable
+						}
+					}
+				}
+			};
+			compiled_indexes.push(pricing);
+		}
+
+		Ok(Self {
+			record_budget,
+			uses_doc_ids,
+			reference_fields,
+			indexes: compiled_indexes,
+		})
 	}
-	Ok(keys)
-}
 
-/// Decodes up to `limit` records from the head of a scan batch, for sizing.
-///
-/// Sizing has to look at record content, and the alternative to decoding a few
-/// twice is threading decoded records through the emit path — which would hold a
-/// whole batch's `Value`s alive for the sake of a handful used to measure.
-///
-/// A record is read as the emit path reads it, through the table's pending migration steps: a
-/// step can change how many entries an index writes for a record, and the group is priced by the
-/// records it will carry.
-///
-/// The caller has admitted every row's generation against the table's layouts, and passes the
-/// generation each row was admitted at.
-async fn decode_sample(
-	batch: &[(Vec<u8>, Vec<u8>)],
-	stamps: &[Option<catalog::Generation>],
-	rows: &RowSource<'_>,
-	limit: usize,
-) -> Result<Vec<val::Value>> {
-	let mut sample = Vec::with_capacity(limit.min(batch.len()));
-	for ((k, v), stamp) in batch.iter().zip(stamps).take(limit) {
-		sample.push(rows.read(k, v, *stamp).await?.data);
+	/// Upper-bounds the KV write slots re-importing `record` can reserve.
+	async fn keys_for_record(
+		&self,
+		record: &Record,
+		is_edge: bool,
+		exec: &ExecutionContext,
+		az_fn: &StreamingAnalyzerFunction<'_>,
+	) -> Result<usize> {
+		let mut keys = KEYS_PER_RECORD;
+		if is_edge {
+			keys = keys.saturating_add(KEYS_PER_EDGE);
+		}
+		if self.uses_doc_ids {
+			keys = keys.saturating_add(KEYS_PER_DOC_ID);
+		}
+		for field in &self.reference_fields {
+			let refs = reference_fan_out(&record.data, field);
+			keys = keys.saturating_add(KEYS_PER_REFERENCE.saturating_mul(refs));
+		}
+		for ix in &self.indexes {
+			let index_keys = match ix {
+				IndexPricing::Count => 0,
+				IndexPricing::Vector => KEYS_PER_VECTOR_INDEX,
+				IndexPricing::Unpriceable => return Ok(usize::MAX),
+				IndexPricing::BTree {
+					cols,
+					entry,
+				} => match entry.values(&record.data, exec).await {
+					Ok(Some(values)) => {
+						KEYS_PER_VALUE_INDEX.saturating_mul(btree_fan_out(&values, cols))
+					}
+					Ok(None) => 0,
+					Err(_) => {
+						exec.ctx().expect_not_done(None).await?;
+						return Ok(usize::MAX);
+					}
+				},
+				IndexPricing::Spatial {
+					cols,
+					entry,
+					max_cells,
+				} => match entry.values(&record.data, exec).await {
+					Ok(Some(values)) => spatial_fan_out(&values, cols, *max_cells),
+					Ok(None) => 0,
+					Err(_) => {
+						exec.ctx().expect_not_done(None).await?;
+						return Ok(usize::MAX);
+					}
+				},
+				IndexPricing::FullText {
+					entry,
+					fulltext,
+				} => {
+					let values = match entry.values(&record.data, exec).await {
+						Ok(Some(values)) => values,
+						Ok(None) => continue,
+						Err(_) => {
+							exec.ctx().expect_not_done(None).await?;
+							return Ok(usize::MAX);
+						}
+					};
+					match fulltext.distinct_terms(az_fn, values).await {
+						Ok(terms) => KEYS_PER_FULLTEXT_RECORD
+							.saturating_add(terms.saturating_mul(KEYS_PER_FULLTEXT_TERM)),
+						Err(_) => {
+							exec.ctx().expect_not_done(None).await?;
+							return Ok(usize::MAX);
+						}
+					}
+				}
+			};
+			keys = keys.saturating_add(index_keys);
+		}
+		Ok(keys)
 	}
-	Ok(sample)
 }
 
-/// Chooses how many records to put in one emitted `INSERT`, from the keys the
-/// table's index set makes each record write.
+/// Accumulates rendered records for one `INSERT [ … ];` or
+/// `INSERT RELATION [ … ];` statement under a per-statement key budget and
+/// record-count cap.
 ///
-/// Never exceeds `batch_size`, so `export_batch_size` remains the bound a
-/// deployment can already configure and this only ever groups more tightly than
-/// it asks for.
-///
-/// The budget is spent net of what a statement writes once however many records it
-/// carries, so the per-record division has the whole of what is left. Without that
-/// the estimate lands exactly on the budget for a group whose records fill it, and
-/// the statement's own entries carry it over.
-fn records_per_insert(keys_per_record: usize, batch_size: u32) -> usize {
-	let budget = INSERT_KEY_BUDGET.saturating_sub(KEYS_PER_STATEMENT);
-	(budget / keys_per_record.max(1)).clamp(1, batch_size.max(1) as usize)
+/// An empty group always admits its first record even when that single record's
+/// cost exceeds `record_budget`, so a single oversized document or a tiny
+/// configured `transaction_max_write_keys` still exports one record per
+/// statement rather than stalling. Once non-empty, [`Self::would_overflow`]
+/// signals that the caller must flush before pushing a record that would carry
+/// the group past `max_records` or `record_budget`.
+struct InsertGroup {
+	prefix: &'static str,
+	sql: String,
+	records: usize,
+	keys: usize,
+	record_budget: usize,
+	max_records: usize,
 }
 
+impl InsertGroup {
+	fn new(prefix: &'static str, record_budget: usize, batch_size: u32) -> Self {
+		Self {
+			prefix,
+			sql: String::new(),
+			records: 0,
+			keys: 0,
+			record_budget,
+			max_records: batch_size.max(1) as usize,
+		}
+	}
+
+	fn is_empty(&self) -> bool {
+		self.records == 0
+	}
+
+	fn would_overflow(&self, record_keys: usize) -> bool {
+		if self.records == 0 {
+			return false;
+		}
+		self.records >= self.max_records
+			|| self.keys.checked_add(record_keys).is_none_or(|next| next > self.record_budget)
+	}
+
+	fn push(&mut self, record_sql: &str, record_keys: usize) {
+		if !self.sql.is_empty() {
+			self.sql.push_str(", ");
+		}
+		self.sql.push_str(record_sql);
+		self.records += 1;
+		self.keys = self.keys.saturating_add(record_keys);
+	}
+
+	fn take_statement(&mut self) -> Option<String> {
+		if self.is_empty() {
+			return None;
+		}
+		let body = std::mem::take(&mut self.sql);
+		self.records = 0;
+		self.keys = 0;
+		Some(format!("{} [ {} ];", self.prefix, body))
+	}
+
+	async fn flush(&mut self, chn: &Sender<Vec<u8>>) -> Result<()> {
+		if let Some(stmt) = self.take_statement() {
+			chn.send(bytes!(stmt)).await?;
+		}
+		Ok(())
+	}
+}
+
+#[expect(clippy::too_many_arguments)]
 async fn export_table_data(
 	tx: &Transaction,
 	exec: &ExecutionContext,
@@ -1159,6 +1440,7 @@ async fn export_table_data(
 	table: &TableDefinition,
 	chn: &Sender<Vec<u8>>,
 	batch_size: u32,
+	max_write_keys: Option<NonZeroU64>,
 ) -> Result<()> {
 	chn.send(bytes!("-- ------------------------------")).await?;
 	chn.send(bytes!(format!("-- TABLE DATA: {}", InlineCommentDisplay(&table.name)))).await?;
@@ -1205,22 +1487,13 @@ async fn export_table_data(
 		return Ok(());
 	}
 
-	// How many records one `INSERT` carries is a separate question from how many
-	// keys one scan reads: the scan size trades KV round trips against memory,
-	// while the `INSERT` size sets the size of a transaction on re-import. The
-	// index set only bears on the second.
-	let indexes = tx.all_tb_indexes(ns, db, &tb_name, None).await?;
-	// A `REFERENCE` field writes back-reference keys on every write path, a
-	// restore included, so its fan-out is part of what one record costs. Only a
-	// definition with a `REFERENCE` is read from the list, so the derived
-	// definitions of named record id components (which have none) are inert here.
-	let fields = tx.all_tb_fields(ns, db, &tb_name, None).await?;
 	// A record's value decodes only with its own key's record id, so the table's
-	// records are read as bytes and decoded per key by `export_regular_data`.
+	// records are read as bytes, decoded and migrated once, priced individually,
+	// and accumulated into bounded `INSERT` statements.
 	let records = RecordPrefix {
 		ns,
 		db,
-		tb: std::borrow::Cow::Borrowed(&tb_name),
+		tb: Cow::Borrowed(&tb_name),
 	};
 	let mut next = Some(records.range()?);
 	// The table's layouts, loaded on the first row that names a generation above 0.
@@ -1230,6 +1503,10 @@ async fn export_table_data(
 	let replay = crate::exec::migrate::replay_for(exec, &tb_name, None)
 		.await
 		.map_err(crate::exec::migrate::into_error)?;
+	// Compiled lazily on the first non-empty batch so empty tables skip catalog
+	// and analyzer setup altogether.
+	let mut pricing: Option<TablePricing> = None;
+	let az_fn = StreamingAnalyzerFunction::new(exec);
 
 	while let Some(rng) = next {
 		let batch = tx.batch_keys_vals_raw(rng, batch_size, None).await?;
@@ -1240,6 +1517,17 @@ async fn export_table_data(
 		if batch.result.is_empty() {
 			break;
 		}
+		let pricing = match &pricing {
+			Some(pricing) => pricing,
+			None => {
+				let indexes = tx.all_tb_indexes(ns, db, &tb_name, None).await?;
+				let fields = tx.all_tb_fields(ns, db, &tb_name, None).await?;
+				pricing.insert(
+					TablePricing::new(exec, ns, db, table, &indexes, &fields, max_write_keys)
+						.await?,
+				)
+			}
+		};
 		// Each row's generation is checked before any row is decoded.
 		let mut stamps = Vec::with_capacity(batch.result.len());
 		for (_, value) in &batch.result {
@@ -1248,62 +1536,17 @@ async fn export_table_data(
 		// The layouts that admitted the batch's rows: a packed row is decoded with them. The set
 		// holds none when no row names a generation above 0, and no row is then packed.
 		let table_layouts = layouts.layouts_of(&tb_name).map(|held| &**held);
-		// Price this batch from its own records. Sizing needs to see the data
-		// because a value index over an array field writes one entry per
-		// element, which the schema does not state.
 		let rows = RowSource {
 			exec,
 			layouts: table_layouts,
 			replay: replay.as_ref(),
 		};
-		let sample = decode_sample(&batch.result, &stamps, &rows, FAN_OUT_SAMPLE).await?;
-		let per_insert = records_per_insert(
-			keys_per_record(tx, ns, db, &tb_name, &indexes, &fields, &sample).await?,
-			batch_size,
-		);
-		for (group, stamps) in batch.result.chunks(per_insert).zip(stamps.chunks(per_insert)) {
-			export_regular_data(group, stamps, &rows, chn).await?;
-		}
+		export_regular_data(&batch.result, &stamps, &rows, pricing, &az_fn, batch_size, chn)
+			.await?;
 	}
 
 	chn.send(bytes!("")).await?;
 	Ok(())
-}
-
-/// Processes a record and categorizes it for SQL export.
-///
-/// This function processes a record, categorizing it into either normal
-/// records or graph edge records, and writes it to the appropriate string
-/// buffer for later SQL generation.
-///
-/// Note: Only the latest version of each record is exported. Historical
-/// versions must be exported at the KV level.
-///
-/// # Arguments
-///
-/// * `record` - The record to be processed. The `id` field must already be present in `data` (this
-///   is the case when the record was produced by [`Record::kv_decode_value_with_id`]).
-/// * `records_relate` - A mutable reference to a string buffer for graph edge records.
-/// * `records_normal` - A mutable reference to a string buffer for normal records.
-fn process_record(record: &Record, records_relate: &mut String, records_normal: &mut String) {
-	// Match on the value to determine if it is a graph edge record or a normal record.
-	if record.is_edge()
-		&& let crate::val::Value::RecordId(_) = record.data.pick(&IN)
-		&& let crate::val::Value::RecordId(_) = record.data.pick(&OUT)
-	{
-		// If the value is a graph edge record (indicated by EDGE, IN, and OUT fields):
-		// Write the value to the records_relate string.
-		if !records_relate.is_empty() {
-			records_relate.push_str(", ");
-		}
-		records_relate.push_str(&record.data.to_sql());
-	} else {
-		// If the value is a normal record, write it to the records_normal string.
-		if !records_normal.is_empty() {
-			records_normal.push_str(", ");
-		}
-		records_normal.push_str(&record.data.to_sql());
-	}
 }
 
 /// What a batch of a table's rows is decoded with and read through.
@@ -1341,57 +1584,39 @@ impl RowSource<'_> {
 	}
 }
 
-/// Exports regular data to the provided channel.
-///
-/// This function processes a list of regular values, converting them into
-/// SQL commands and sending them to the provided channel. It handles both
-/// normal records and graph edge records, and ensures that the appropriate
-/// SQL commands are generated for each type of record.
-///
-/// # Arguments
-///
-/// * `regular_values` - A vector of tuples containing the regular values to be exported. Each tuple
-///   consists of a key and a value. The caller has admitted each value's generation against its
-///   table's layouts.
-/// * `stamps` - The generation each value was admitted at, in the order of `regular_values`.
-/// * `rows` - What a value is decoded with and brought through the table's steps by.
-/// * `chn` - A reference to the channel to which the SQL commands will be sent.
-///
-/// # Returns
-///
-/// * `Result<()>` - Returns `Ok(())` if the operation is successful, or an `Error` if an error
-///   occurs.
+/// Streams a scan batch of decoded records into bounded `INSERT [ … ];` and
+/// `INSERT RELATION [ … ];` statements, pricing each record individually and
+/// flushing an accumulator before adding any record that would carry it past
+/// the statement key budget.
 async fn export_regular_data(
 	regular_values: &[(Vec<u8>, Vec<u8>)],
 	stamps: &[Option<catalog::Generation>],
 	rows: &RowSource<'_>,
+	pricing: &TablePricing,
+	az_fn: &StreamingAnalyzerFunction<'_>,
+	batch_size: u32,
 	chn: &Sender<Vec<u8>>,
 ) -> Result<()> {
-	// Initialize strings to hold normal records and graph edge records.
-	// Write directly to strings to avoid unnecessary allocations.
-	let mut records_normal = String::new();
-	let mut records_relate = String::new();
+	let mut normal = InsertGroup::new("INSERT", pricing.record_budget, batch_size);
+	let mut relate = InsertGroup::new("INSERT RELATION", pricing.record_budget, batch_size);
 
-	// Process each regular value.
 	for ((k, v), stamp) in regular_values.iter().zip(stamps) {
-		let v = rows.read(k, v, *stamp).await?;
-		// Process the value and categorize it into records_relate or records_normal.
-		process_record(&v, &mut records_relate, &mut records_normal);
+		let record = rows.read(k, v, *stamp).await?;
+		let is_edge = is_edge_record(&record);
+		let record_keys = pricing.keys_for_record(&record, is_edge, rows.exec, az_fn).await?;
+		let group = if is_edge {
+			&mut relate
+		} else {
+			&mut normal
+		};
+		if group.would_overflow(record_keys) {
+			group.flush(chn).await?;
+		}
+		group.push(&record.data.to_sql(), record_keys);
 	}
 
-	// If there are normal records, generate and send the INSERT SQL command.
-	if !records_normal.is_empty() {
-		let sql = format!("INSERT [ {} ];", records_normal);
-		chn.send(bytes!(sql)).await?;
-	}
-
-	// If there are graph edge records, generate and send the INSERT RELATION SQL
-	// command.
-	if !records_relate.is_empty() {
-		let sql = format!("INSERT RELATION [ {} ];", records_relate);
-		chn.send(bytes!(sql)).await?;
-	}
-
+	normal.flush(chn).await?;
+	relate.flush(chn).await?;
 	Ok(())
 }
 
@@ -1587,7 +1812,13 @@ fn in_dependency_order(
 
 #[cfg(test)]
 mod tests {
-	use super::{HashSet, INSERT_KEY_BUDGET, TableName, records_per_insert, view_order};
+	use std::num::NonZeroU64;
+
+	use super::{
+		HashSet, INSERT_KEY_BUDGET, Idiom, InsertGroup, Part, TableName, btree_fan_out,
+		insert_record_budget, view_order,
+	};
+	use crate::val;
 
 	/// The fewest keys a statement writes once, whatever its group size: one index
 	/// whose maintenance is batched per transaction contributes a delta entry and a
@@ -1595,6 +1826,28 @@ mod tests {
 	/// allowance, so this measures the grouping against what a statement costs
 	/// instead of against the number the grouping already used.
 	const STATEMENT_FLOOR: usize = 2;
+
+	/// Runs `costs` through [`InsertGroup`] and returns `(records_in_group, keys_in_group)`
+	/// for each emitted statement.
+	fn group_costs(
+		record_budget: usize,
+		batch_size: u32,
+		costs: impl IntoIterator<Item = usize>,
+	) -> Vec<(usize, usize)> {
+		let mut group = InsertGroup::new("INSERT", record_budget, batch_size);
+		let mut emitted = Vec::new();
+		for cost in costs {
+			if group.would_overflow(cost) {
+				emitted.push((group.records, group.keys));
+				let _ = group.take_statement();
+			}
+			group.push("{}", cost);
+		}
+		if !group.is_empty() {
+			emitted.push((group.records, group.keys));
+		}
+		emitted
+	}
 
 	/// A group's records must leave room for what the statement writes once, or a
 	/// group whose per-record cost divides the budget evenly lands exactly on it and
@@ -1605,12 +1858,14 @@ mod tests {
 		// shape where the last record and the statement's entries compete.
 		let per_record = 100;
 		assert_eq!(INSERT_KEY_BUDGET % per_record, 0, "the case only bites on an exact division");
-		let group = records_per_insert(per_record, u32::MAX);
+		let budget = insert_record_budget(None, 1);
+		let groups = group_costs(budget, u32::MAX, std::iter::repeat_n(per_record, 200));
+		assert_eq!(groups.len(), 2, "the 200th record must spill into a second statement");
+		let (first_records, first_keys) = groups[0];
 		assert!(
-			group * per_record + STATEMENT_FLOOR <= INSERT_KEY_BUDGET,
-			"a group of {group} at {per_record} keys each writes {} plus the statement's own, \
-			 over a budget of {INSERT_KEY_BUDGET}",
-			group * per_record
+			first_keys + STATEMENT_FLOOR <= INSERT_KEY_BUDGET,
+			"a group of {first_records} at {per_record} keys each writes {first_keys} plus the \
+			 statement's own, over a budget of {INSERT_KEY_BUDGET}"
 		);
 	}
 
@@ -1618,13 +1873,91 @@ mod tests {
 	/// expensive to share a statement still gets one of its own.
 	#[test]
 	fn grouping_respects_the_batch_and_never_reaches_zero() {
-		assert_eq!(records_per_insert(1, 10), 10, "a cheap record groups at the batch");
+		let budget = insert_record_budget(None, 0);
 		assert_eq!(
-			records_per_insert(INSERT_KEY_BUDGET * 2, 10),
-			1,
-			"a record costing more than the whole budget still gets a statement"
+			group_costs(budget, 10, std::iter::repeat_n(1, 25)),
+			vec![(10, 10), (10, 10), (5, 5)],
+			"a cheap record groups at the batch"
 		);
-		assert_eq!(records_per_insert(0, 10), 10, "a zero estimate must not divide by zero");
+		assert_eq!(
+			group_costs(budget, 10, [INSERT_KEY_BUDGET * 2, INSERT_KEY_BUDGET * 2]),
+			vec![(1, INSERT_KEY_BUDGET * 2), (1, INSERT_KEY_BUDGET * 2)],
+			"a record costing more than the whole budget still gets a statement of its own"
+		);
+		assert_eq!(
+			group_costs(budget, 10, std::iter::repeat_n(0, 10)),
+			vec![(10, 0)],
+			"a zero cost caps cleanly at the batch"
+		);
+	}
+
+	/// A deployment configuring `transaction_max_write_keys` below
+	/// `INSERT_KEY_BUDGET` clamps the statement budget down to its own guard,
+	/// while a tiny limit smaller than statement overhead still emits one record
+	/// per statement.
+	#[test]
+	fn budget_clamps_to_configured_transaction_max_write_keys() {
+		let tighter = NonZeroU64::new(5_000).expect("non-zero");
+		let looser = NonZeroU64::new(100_000).expect("non-zero");
+		let tiny = NonZeroU64::new(10).expect("non-zero");
+
+		let tighter_budget = insert_record_budget(Some(tighter), 1);
+		assert!(tighter_budget + STATEMENT_FLOOR <= 5_000);
+		assert_eq!(insert_record_budget(Some(looser), 1), insert_record_budget(None, 1));
+		assert_eq!(insert_record_budget(Some(tiny), 1), 0);
+		assert_eq!(
+			group_costs(insert_record_budget(Some(tiny), 1), 100, [2, 2, 2]),
+			vec![(1, 2), (1, 2), (1, 2)],
+			"a saturated zero budget must still emit one record per statement"
+		);
+	}
+
+	/// Skewed record costs flush the open group as soon as the next record would
+	/// push it past the budget, rather than sizing the whole batch from a mean or
+	/// head sample.
+	#[test]
+	fn skewed_records_flush_before_exceeding_budget() {
+		let budget = insert_record_budget(None, 1);
+		let costs = std::iter::repeat_n(7usize, 992).chain(std::iter::repeat_n(10_006usize, 8));
+		let groups = group_costs(budget, 1000, costs);
+		for (records, keys) in &groups {
+			assert!(*records >= 1);
+			assert!(
+				*keys <= budget,
+				"every group of priceable records must stay within {budget}, got {keys} \
+				 ({groups:?})"
+			);
+		}
+		assert_eq!(groups.iter().map(|(r, _)| *r).sum::<usize>(), 1000);
+	}
+
+	/// Multi-column B-tree indexes expand non-flattened array columns by cartesian
+	/// product, while a `Part::Flatten` column stores its array whole as a single
+	/// entry.
+	#[test]
+	fn btree_fan_out_multiplies_non_flattened_array_columns() {
+		let plain_a = Idiom::field("a");
+		let plain_b = Idiom::field("b");
+		let mut flattened = Idiom::field("a");
+		flattened.0.push(Part::Flatten);
+
+		let arr3 = val::Value::Array(
+			vec![val::Value::from(1), val::Value::from(2), val::Value::from(3)].into(),
+		);
+		let arr4 = val::Value::Array(
+			vec![
+				val::Value::from(1),
+				val::Value::from(2),
+				val::Value::from(3),
+				val::Value::from(4),
+			]
+			.into(),
+		);
+		let empty = val::Value::Array(val::Array::new());
+
+		assert_eq!(btree_fan_out(&[arr3.clone(), arr4], &[plain_a.clone(), plain_b]), 12);
+		assert_eq!(btree_fan_out(&[arr3], &[flattened]), 1);
+		assert_eq!(btree_fan_out(&[empty], &[plain_a]), 1);
 	}
 
 	/// A view's definition recomputes it from its sources, so a view reading
@@ -1771,5 +2104,52 @@ mod tests {
 			redacted.contains("PASSSCRAM '[REDACTED]'"),
 			"non-owner export must redact PASSSCRAM: {redacted}"
 		);
+	}
+
+	/// `DefineConfig` emits `DEFINE CONFIG OVERWRITE <clause>` without
+	/// duplicating `DEFINE CONFIG`'s own prefix.
+	#[test]
+	fn define_config_emits_single_overwrite_header() {
+		use surrealdb_types::ToSql;
+
+		use crate::catalog::{
+			ApiConfig, ConfigDefinition, DefaultConfig, GraphQLConfig, GraphQLFunctionsConfig,
+			GraphQLIntrospectionConfig, GraphQLTablesConfig, MiddlewareDefinition, Permission,
+		};
+		use crate::val::{Duration, TableName, Value};
+
+		let cases = [
+			(
+				ConfigDefinition::Default(DefaultConfig {
+					namespace: Some("ns".to_owned()),
+					database: Some("db".to_owned()),
+				}),
+				"DEFINE CONFIG OVERWRITE DEFAULT NAMESPACE ns DATABASE db",
+			),
+			(
+				ConfigDefinition::GraphQL(GraphQLConfig {
+					tables: GraphQLTablesConfig::Exclude(vec![TableName::from("audit_log")]),
+					functions: GraphQLFunctionsConfig::None,
+					depth_limit: None,
+					complexity_limit: None,
+					introspection: GraphQLIntrospectionConfig::Auto,
+				}),
+				"DEFINE CONFIG OVERWRITE GRAPHQL TABLES EXCLUDE audit_log FUNCTIONS NONE",
+			),
+			(
+				ConfigDefinition::Api(ApiConfig {
+					middleware: vec![MiddlewareDefinition {
+						name: "api::timeout".into(),
+						args: vec![Value::Duration(Duration::from_secs(1))],
+					}],
+					permissions: Permission::Full,
+				}),
+				"DEFINE CONFIG OVERWRITE API MIDDLEWARE api::timeout(1s) PERMISSIONS FULL",
+			),
+		];
+
+		for (cfg, expected) in cases {
+			assert_eq!(super::DefineConfig(&cfg).to_sql(), expected);
+		}
 	}
 }

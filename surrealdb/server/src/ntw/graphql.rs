@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use async_graphql::Data;
 use async_graphql::http::{ALL_WEBSOCKET_PROTOCOLS, WebSocketProtocols, WsMessage};
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use axum::extract::{DefaultBodyLimit, State, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::HeaderMap;
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use axum::response::IntoResponse;
@@ -16,14 +16,12 @@ use surrealdb_rpc::capabilities::RouteTarget;
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::instrument;
 
-use crate::cnf::{
-	HTTP_MAX_GRAPHQL_BODY_SIZE, WEBSOCKET_MAX_MESSAGE_SIZE, WEBSOCKET_MAX_WRITE_BUFFER_SIZE,
-	WEBSOCKET_READ_BUFFER_SIZE, WEBSOCKET_WRITE_BUFFER_SIZE,
-};
+use crate::cnf::HTTP_MAX_GRAPHQL_BODY_SIZE;
 use crate::graphql::GraphQLService;
 use crate::ntw::AppState;
 use crate::ntw::error::Error as NetError;
 use crate::rpc::RpcState;
+use crate::rpc::socket::{RpcSocket, RpcUpgrade};
 
 pub fn router() -> Router<Arc<RpcState>> {
 	Router::new()
@@ -34,7 +32,7 @@ pub fn router() -> Router<Arc<RpcState>> {
 
 #[instrument(skip_all)]
 async fn ws_handler(
-	ws: WebSocketUpgrade,
+	ws: RpcUpgrade,
 	headers: HeaderMap,
 	Extension(state): Extension<AppState>,
 	Extension(session): Extension<Session>,
@@ -77,22 +75,31 @@ async fn ws_handler(
 	data.insert(Arc::clone(&rpc_state.notification_router));
 
 	let protocol = select_ws_protocol(&headers);
+	let permit = match rpc_state.websocket_limiter.try_acquire() {
+		Ok(permit) => permit,
+		Err(limit) => return NetError::TooManyWebSocketConnections(limit).into_response(),
+	};
+	let metrics_observer = state.metrics_observer.clone();
 
-	// Bind the same frame and buffer limits the /sql and /rpc WebSocket
-	// handlers apply, so a GraphQL subscription socket cannot exhaust memory
-	// with oversized frames or an unbounded write buffer.
+	// The same frame and buffer limits as every other WebSocket, so a GraphQL subscription
+	// socket cannot exhaust memory with oversized frames or an unbounded write buffer.
 	ws.protocols(ALL_WEBSOCKET_PROTOCOLS)
-		.max_frame_size(*WEBSOCKET_MAX_MESSAGE_SIZE)
-		.max_message_size(*WEBSOCKET_MAX_MESSAGE_SIZE)
-		.read_buffer_size(*WEBSOCKET_READ_BUFFER_SIZE)
-		.write_buffer_size(*WEBSOCKET_WRITE_BUFFER_SIZE)
-		.max_write_buffer_size(*WEBSOCKET_MAX_WRITE_BUFFER_SIZE)
-		.on_failed_upgrade(|err| {
-			warn!("Failed to upgrade GraphQL WebSocket connection: {err}");
-		})
-		.on_upgrade(move |socket| async move {
-			serve_graphql_ws(socket, schema, protocol, data).await;
-		})
+		.on_upgrade(
+			crate::rpc::socket::config(),
+			|err| warn!("Failed to upgrade GraphQL WebSocket connection: {err}"),
+			move |socket| async move {
+				let _permit = permit;
+				let connected_at = web_time::Instant::now();
+				serve_graphql_ws(socket, schema, protocol, data).await;
+				if let Some(obs) = metrics_observer.as_ref() {
+					obs.record_websocket_closed(
+						crate::rpc::WebsocketCloseReason::Normal.as_str(),
+						connected_at.elapsed(),
+					);
+				}
+			},
+		)
+		.into_response()
 }
 
 fn select_ws_protocol(headers: &HeaderMap) -> WebSocketProtocols {
@@ -110,7 +117,7 @@ fn select_ws_protocol(headers: &HeaderMap) -> WebSocketProtocols {
 
 #[instrument(skip_all)]
 async fn serve_graphql_ws(
-	socket: WebSocket,
+	socket: RpcSocket,
 	schema: async_graphql::dynamic::Schema,
 	protocol: WebSocketProtocols,
 	data: Data,

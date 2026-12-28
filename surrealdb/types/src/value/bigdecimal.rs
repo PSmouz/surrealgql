@@ -288,6 +288,13 @@ impl BigDecimal {
 		self.scale
 	}
 
+	/// An estimate of the heap bytes this decimal's coefficient holds: the
+	/// minimum whole bytes needed for its bits, excluding allocator capacity
+	/// and overhead.
+	pub fn heap_bytes(&self) -> usize {
+		(self.coefficient.bits() as usize).div_ceil(8)
+	}
+
 	/// Whether the value is zero, regardless of its sign or scale.
 	pub fn is_zero(&self) -> bool {
 		self.coefficient.is_zero()

@@ -4,6 +4,7 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 
 /// Where `ALTER TYPE ... ADD VALUE` places a new label.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum EnumPosition {
 	/// Immediately before the named label.
 	Before(String),
@@ -13,6 +14,7 @@ pub enum EnumPosition {
 
 /// A change `ALTER TYPE` makes to the labels of a union type.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum AlterTypeAction {
 	/// `ADD VALUE [IF NOT EXISTS] 'x' [BEFORE 'y' | AFTER 'y']`; with no position the label is
 	/// appended.
@@ -31,10 +33,12 @@ pub enum AlterTypeAction {
 /// `ALTER TYPE [IF EXISTS] name` with its `ADD VALUE` and `RENAME VALUE` changes, which apply
 /// only to a type whose body is a union of string literals.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterTypeStatement {
 	pub name: Strand,
 	pub if_exists: bool,
 	/// The changes in source order.
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
 	pub actions: Vec<AlterTypeAction>,
 }
 

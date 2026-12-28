@@ -264,12 +264,11 @@ async fn run_in_transaction(
 ) -> Run {
 	FORCE_SCAN_READ_AHEAD.with(|pinned| pinned.set(forced));
 	let db = open(setup, disk, &[SERIAL]).await;
-	let txn = Arc::new(
-		db.datastore()
-			.transaction(crate::kvs::TransactionType::Write)
-			.await
-			.expect("a transaction"),
-	);
+	let txn = db
+		.datastore()
+		.transaction(crate::kvs::TransactionType::Write)
+		.await
+		.expect("a transaction");
 	let session = TestDb::owner();
 	probe::reset();
 	RECORDS_SCANNED.with(|scanned| scanned.set(0));
@@ -343,12 +342,11 @@ async fn a_scan_in_a_transaction_reads_what_the_transaction_wrote() {
 async fn dropped_mid_run(disk: Option<Disk<'_>>) {
 	FORCE_SCAN_READ_AHEAD.with(|forced| forced.set(Some(true)));
 	let db = open(&rows(3000), disk, &[SERIAL, SMALL_PAGES]).await;
-	let txn = Arc::new(
-		db.datastore()
-			.transaction(crate::kvs::TransactionType::Write)
-			.await
-			.expect("a transaction"),
-	);
+	let txn = db
+		.datastore()
+		.transaction(crate::kvs::TransactionType::Write)
+		.await
+		.expect("a transaction");
 	let session = TestDb::owner();
 	probe::reset();
 	let reached = Arc::new(tokio::sync::Notify::new());

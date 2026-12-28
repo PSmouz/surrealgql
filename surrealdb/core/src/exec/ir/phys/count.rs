@@ -43,7 +43,7 @@ use crate::catalog::{Index, IndexId};
 use crate::exec::function::FunctionRegistry;
 use crate::exec::index::access_path::{
 	AccessPath, BTreeAccess, BoundOperand, IndexRef as AccessIndexRef, access_fans_out,
-	range_matches_comparison,
+	range_matches_comparison_with_params,
 };
 use crate::exec::index::analysis::IndexAnalyzer;
 use crate::exec::index::derived_columns::{guard_counts, range_is_widened};
@@ -65,7 +65,7 @@ use crate::exec::ir::logical::ops::{
 };
 use crate::exec::ir::op_kind::{OpKind, Terminator};
 use crate::exec::operators::scan::CountOutput;
-use crate::exec::planner::util::strip_index_conditions_in;
+use crate::exec::planner::util::strip_index_conditions_in_with_params;
 use crate::exec::vm::payload::{CountCap, CountSelect};
 use crate::expr::BinaryOperator;
 use crate::expr::logical::LogicalExpr;
@@ -145,9 +145,11 @@ pub(super) fn offer(ir: &mut Ir, facts: &mut FactCache, cx: &PhysCx<'_>) -> Resu
 			continue;
 		};
 		if let Some(decision) = decide(ir, &matched, cx)? {
-			// The plan beside a count under a conditional permission is the statement the
-			// aggregate heads, which a paged count does not copy.
-			if matched.paged.is_some() && decision.select == CountSelect::Conditional {
+			// The plan beside a count under a conditional permission or a runtime query parameter
+			// is the statement the aggregate heads, which a paged count does not copy.
+			let needs_ordinary =
+				decision.select == CountSelect::Conditional || decision.shape.has_param();
+			if matched.paged.is_some() && needs_ordinary {
 				continue;
 			}
 			decided.push((matched, decision));
@@ -757,25 +759,29 @@ fn btree_walk(
 	else {
 		return None;
 	};
-	let walks = if *op == BinaryOperator::Inside {
-		in_list_walks(&analyzer, cond)?
-	} else if *op == BinaryOperator::Or {
+	if *op == BinaryOperator::Inside {
+		let walks = in_list_walks(&analyzer, cond)?;
+		return (walks.len() == 1 || (walks.len() >= 2 && walks_are_disjoint(&walks)))
+			.then_some(walks);
+	}
+	if *op == BinaryOperator::Or {
 		let mut branches = Vec::new();
 		flatten_or(cond, &mut branches);
-		branches
+		let walks = branches
 			.into_iter()
 			.map(|branch| covering_walk(&analyzer, answers, branch))
-			.collect::<Option<Vec<_>>>()?
-	} else {
-		return None;
-	};
-	(walks.len() >= 2 && walks_are_disjoint(&walks)).then_some(walks)
+			.collect::<Option<Vec<_>>>()?;
+		return (walks.len() >= 2 && walks_are_disjoint(&walks)).then_some(walks);
+	}
+	None
 }
 
 /// A walk that counts each record of its range once, and only records its predicate admits.
 fn walk_counts_exactly(index: &AccessIndexRef, access: &BTreeAccess) -> bool {
-	(0..index.cols.len()).all(|at| index.one_entry_per_record(at))
-		&& range_matches_comparison(index, access)
+	!index.is_partial()
+		&& !index.has_key_exprs()
+		&& (0..index.cols.len()).all(|at| index.one_entry_per_record(at))
+		&& range_matches_comparison_with_params(index, access)
 		&& !access_fans_out(&index.cols, access)
 		&& !range_is_widened(index, access)
 }
@@ -792,7 +798,7 @@ fn covering_walk(
 		}
 		// The index consumed the whole condition. A conjunct that reads a component of the record
 		// id as `id[i]` is the column the index holds for it.
-		if strip_index_conditions_in(
+		if strip_index_conditions_in_with_params(
 			cond,
 			&candidate.access,
 			&candidate.index_ref.cols,
@@ -813,30 +819,51 @@ fn in_list_walks(
 	analyzer: &IndexAnalyzer<'_>,
 	cond: &LogicalExpr,
 ) -> Option<Vec<(AccessIndexRef, BTreeAccess)>> {
-	let AccessPath::Union {
-		paths,
-		dedupe: false,
-	} = analyzer.try_in_expansion(Some(cond), Direction::Forward)?
-	else {
-		return None;
-	};
-	let walks = paths
-		.into_iter()
-		.map(|path| {
-			let AccessPath::BTreeScan {
-				index_ref,
-				access,
-				..
-			} = path
-			else {
-				return None;
-			};
-			walk_counts_exactly(&index_ref, &access).then_some((index_ref, access))
-		})
-		.collect::<Option<Vec<_>>>()?;
-	// `cond` is the list itself, so the walks answer all of it: the expansion pins the list's
-	// field, the leading column, to one value per walk.
-	Some(walks)
+	match analyzer.try_in_expansion(Some(cond), Direction::Forward)? {
+		AccessPath::BTreeScan {
+			index_ref,
+			access,
+			..
+		} => walk_counts_exactly(&index_ref, &access).then_some(vec![(index_ref, access)]),
+		AccessPath::Union {
+			paths,
+			dedupe: false,
+		} => {
+			let walks = paths
+				.into_iter()
+				.map(|path| {
+					let AccessPath::BTreeScan {
+						index_ref,
+						access,
+						..
+					} = path
+					else {
+						return None;
+					};
+					walk_counts_exactly(&index_ref, &access).then_some((index_ref, access))
+				})
+				.collect::<Option<Vec<_>>>()?;
+			// `cond` is the list itself, so the walks answer all of it: the expansion pins the
+			// list's field, the leading column, to one distinct index key per walk.
+			Some(walks)
+		}
+		AccessPath::TableScan
+		| AccessPath::EmptyScan
+		| AccessPath::KeyRange(_)
+		| AccessPath::FullTextSearch {
+			..
+		}
+		| AccessPath::KnnSearch {
+			..
+		}
+		| AccessPath::Union {
+			dedupe: true,
+			..
+		}
+		| AccessPath::BitmapFusion {
+			..
+		} => None,
+	}
 }
 
 /// Whether no record can be in the ranges of two of `walks`: they walk one index, each pins a
@@ -854,11 +881,7 @@ fn walks_are_disjoint(walks: &[(AccessIndexRef, BTreeAccess)]) -> bool {
 	else {
 		return false;
 	};
-	prefixes.iter().enumerate().all(|(at, a)| {
-		prefixes[at + 1..]
-			.iter()
-			.all(|b| crate::exec::index::access_path::prefixes_are_disjoint(a, b))
-	})
+	crate::exec::index::access_path::all_prefixes_disjoint(&prefixes)
 }
 
 /// The leading columns `access` pins each to one value, when it pins at least one and bounds
@@ -901,9 +924,12 @@ fn bitmap_fusion(
 	with: Option<&With>,
 	registry: &FunctionRegistry,
 ) -> Option<crate::exec::index::access_path::BitmapPlan> {
+	// One index answers a fusion only through a predicate counted from it alone:
+	// a point-only spatial predicate or a full-text `MATCHES`.
 	if answers.indexes.len() < 2
-		&& !answers.indexes.iter().any(|ix| matches!(ix.index, crate::catalog::Index::Spatial))
-	{
+		&& !answers.indexes.iter().any(|ix| {
+			matches!(ix.index, crate::catalog::Index::Spatial | crate::catalog::Index::FullText(_))
+		}) {
 		return None;
 	}
 	let columns = answers.columns.as_ref()?;
@@ -1008,7 +1034,7 @@ fn copies(
 	if let Some(condition) = decision.condition {
 		rw.clone_region_from(before, condition, count)?;
 	}
-	if decision.select != CountSelect::Conditional {
+	if decision.select != CountSelect::Conditional && !decision.shape.has_param() {
 		return Ok(());
 	}
 	let (region, block) = rw.create_region(count, RegionKind::Subquery, &[])?;

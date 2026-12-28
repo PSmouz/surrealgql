@@ -17,6 +17,10 @@ pub(crate) fn static_type(expr: &BoundExpr, dialect: SqlDialect) -> SqlType {
 			target_type,
 			..
 		} => cast_type(target_type, dialect),
+		BoundExpr::Collate {
+			expr,
+			..
+		} => static_type(expr, dialect),
 		BoundExpr::FunctionCall {
 			name,
 			args,
@@ -32,7 +36,7 @@ pub(crate) fn static_type(expr: &BoundExpr, dialect: SqlDialect) -> SqlType {
 					}
 				})
 				.collect();
-			FunctionRegistry::infer_return_type_of_call_in(name, dialect, &types)
+			FunctionRegistry::infer_return_type_of_arguments(name, dialect, &types)
 		}
 		BoundExpr::Binary {
 			left,

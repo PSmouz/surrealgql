@@ -234,16 +234,33 @@ impl<'a, 's> Parser<'a, 's> {
 		Ok(PartStep::Done)
 	}
 
-	/// `.{min..max +instruction}(nested idiom)` after `.{`.
+	/// `.{min..max +modifier…}(nested idiom)` after `.{`.
+	///
+	/// The record is `[kind 0 fixed | 1 range, min, max, output 0 none | 1 path | 2 collect |
+	/// 3 shortest | 4 levels, shortest target or NONE, inclusive, nest, mode 0 none | 1 walk |
+	/// 2 acyclic | 3 simple, until, prune, limit, ranks, each, weight, heuristic, budget,
+	/// modified]`. `modified` is 1 when the recursion uses a modifier beyond `+path`,
+	/// `+collect`, `+shortest=<param | record id>` and `+inclusive`; the lowering then builds its
+	/// modifiers whole rather than the instruction those four describe.
 	fn recurse_part(&mut self, start: u32) -> R<NodeId> {
 		let first = self.ast.nodes.len();
-		// `[kind 0 fixed | 1 range, min, max, instruction 0 none | 1 path | 2
-		// collect | 3 shortest, expects, inclusive, nest]`
-		let mut rec = [0, NONE, NONE, 0, NONE, 0, NONE];
+		let mut rec =
+			[0, NONE, NONE, 0, NONE, 0, NONE, 0, NONE, NONE, NONE, NONE, 0, NONE, NONE, NONE, 0];
+		// The span of each modifier given, by its slot, for the errors below.
+		let mut spans = [(0u32, 0u32); 17];
 		if self.at(T::Digits) {
 			rec[1] = self.uint_lit()?;
 		}
-		if self.at(T::DotDot) && !self.tok.ws() {
+		if self.at(T::DotDot) && self.tok.ws() {
+			let t = self.tok;
+			return Err(self.error(
+				t.start,
+				t.end,
+				"Unexpected whitespace before `..`: a recursion's depth range is written without \
+				 spaces, as in `.{..}`, `.{1..3}` or `.{..+collect}`",
+			));
+		}
+		if self.at(T::DotDot) {
 			self.bump();
 			rec[0] = 1;
 			if self.at(T::Digits) && !self.tok.ws() {
@@ -258,45 +275,91 @@ impl<'a, 's> Parser<'a, 's> {
 				"Unexpected token `{found}` expected an integer or ..",
 			));
 		}
-		if self.eat(T::Plus) {
+		while self.eat(T::Plus) {
 			let k = self.ident()?;
 			let word = |w: &str| self.ident_is(k, w, true);
-			rec[3] = if word("path") {
-				1
+			let (slot, code) = if word("path") {
+				(3, 1)
 			} else if word("collect") {
-				2
+				(3, 2)
 			} else if word("shortest") {
-				3
+				(3, 3)
+			} else if word("levels") {
+				(3, 4)
+			} else if word("walk") {
+				(7, 1)
+			} else if word("acyclic") {
+				(7, 2)
+			} else if word("simple") {
+				(7, 3)
+			} else if word("inclusive") {
+				(5, 1)
+			} else if word("each") {
+				(12, 1)
+			} else if word("until") {
+				(8, 0)
+			} else if word("prune") {
+				(9, 0)
+			} else if word("limit") {
+				(10, 0)
+			} else if word("ranks") {
+				(11, 0)
+			} else if word("weight") {
+				(13, 0)
+			} else if word("heuristic") {
+				(14, 0)
+			} else if word("budget") {
+				(15, 0)
 			} else {
 				return Err(self.error(
 					k.start,
 					k.end,
-					"Unexpected instruction `{text}` expected `path`, `collect`, or `shortest`",
+					"Unexpected recursion modifier `{text}` expected `path`, `collect`, `levels`, \
+					 `shortest`, `walk`, `acyclic`, `simple`, `until`, `prune`, `limit`, `ranks`, \
+					 `each`, `weight`, `heuristic`, `budget`, or `inclusive`",
 				));
 			};
-			if rec[3] == 3 {
-				self.expect(T::Eq, "=")?;
-				let t = self.tok;
-				rec[4] = if t.kind == T::Param {
-					self.bump();
-					self.leaf(Tag::Param, 0, t)
-				} else if t.is_ident() {
-					self.record_id_only()?
-				} else {
-					return Err(self.unexpected("a param or record-id"));
+			let taken = match slot {
+				3 | 7 => rec[slot] != 0,
+				5 | 12 => rec[slot] != 0,
+				_ => rec[slot] != NONE,
+			};
+			if taken {
+				let message = match slot {
+					3 => "A recursion returns one output: `+{text}` follows another",
+					7 => "A recursion takes one mode: `+{text}` follows another",
+					_ => "The recursion modifier `+{text}` is given twice",
 				};
+				return Err(self.error(k.start, k.end, message));
 			}
-			while self.eat(T::Plus) {
-				let o = self.ident()?;
-				if !self.ident_is(o, "inclusive", true) {
-					return Err(self.error(
-						o.start,
-						o.end,
-						"Unexpected option `{text}` expected `inclusive`",
-					));
+			spans[slot] = (k.start, k.end);
+			match (slot, code) {
+				(3 | 7 | 5 | 12, _) => rec[slot] = code,
+				_ => {
+					self.expect(T::Eq, "=")?;
+					if slot == 8 {
+						self.expect_recurse_target()?;
+					}
+					rec[slot] = self.recurse_value()?;
 				}
-				rec[5] = 1;
 			}
+			if slot == 3 && code == 3 && self.eat(T::Eq) {
+				self.expect_recurse_target()?;
+				let legacy = matches!(self.tok.kind, T::Param) || self.tok.is_ident();
+				rec[4] = self.recurse_value()?;
+				if !legacy {
+					rec[16] = 1;
+				}
+			}
+		}
+		self.check_recurse(&rec, &spans)?;
+		if rec[3] == 4
+			|| rec[7] != 0
+			|| rec[12] != 0
+			|| (rec[3] == 3 && rec[4] == NONE)
+			|| [8, 9, 10, 11, 13, 14, 15].iter().any(|&i| rec[i] != NONE)
+		{
+			rec[16] = 1;
 		}
 		self.close(T::RBrace, start)?;
 		if self.at(T::LParen) {
@@ -310,6 +373,142 @@ impl<'a, 's> Parser<'a, 's> {
 		}
 		let idx = self.record(&rec);
 		self.stmt_node(Tag::PartRecurse, 0, idx, 0, start, first)
+	}
+
+	/// A target (`+shortest=…`, `+until=…`) is a parameter, a record id, an array of record ids or
+	/// a parenthesised expression: any other value can never be a node a path reaches.
+	fn expect_recurse_target(&mut self) -> R<()> {
+		let t = self.tok;
+		if matches!(t.kind, T::Param | T::LBracket | T::LParen) || t.is_ident() {
+			return Ok(());
+		}
+		Err(self.unexpected(
+			"a param, a record-id, an array of record-ids or a parenthesised condition",
+		))
+	}
+
+	/// The value of a recursion modifier (`+until=…`): a parameter, a record id, or one
+	/// primary expression (a number, an array, a parenthesised expression, …).
+	fn recurse_value(&mut self) -> R<NodeId> {
+		let t = self.tok;
+		if t.kind == T::Param {
+			self.bump();
+			Ok(self.leaf(Tag::Param, 0, t))
+		} else if t.is_ident() {
+			self.record_id_only()
+		} else {
+			// A field read in a condition reads the node a hop reaches.
+			self.atom(true)
+		}
+	}
+
+	/// The combinations of recursion modifiers that have a meaning. Anything else is refused at
+	/// the modifier it does not fit, as no modifier is ever ignored.
+	fn check_recurse(&mut self, rec: &[u32; 17], spans: &[(u32, u32); 17]) -> R<()> {
+		let output = rec[3];
+		let given = |slot: usize| match slot {
+			3 | 5 | 7 | 12 => rec[slot] != 0,
+			_ => rec[slot] != NONE,
+		};
+		let until = given(8);
+		let target = output == 3 && rec[4] != NONE;
+		match rec[7] {
+			1 if !matches!(output, 0 | 1) => {
+				return Err(self.error(
+					spans[7].0,
+					spans[7].1,
+					"`+{text}` applies to the default output and to `+path` only",
+				));
+			}
+			2 | 3 if !matches!(output, 1..=3) => {
+				return Err(self.error(
+					spans[7].0,
+					spans[7].1,
+					"`+{text}` applies to `+path`, `+collect` and `+shortest` only",
+				));
+			}
+			_ => {}
+		}
+		if output == 0 && given(5) {
+			return Err(self.error(
+				spans[5].0,
+				spans[5].1,
+				"`+{text}` needs an output that holds the start: `+path`, `+collect`, `+levels` or `+shortest`",
+			));
+		}
+		if until && !(1..=3).contains(&output) {
+			return Err(self.error(
+				spans[8].0,
+				spans[8].1,
+				"`+{text}` applies to `+path`, `+collect` and `+shortest` only",
+			));
+		}
+		if until && target {
+			return Err(self.error(
+				spans[8].0,
+				spans[8].1,
+				"The target is given twice: use `+shortest=X` or `+shortest+until=X`",
+			));
+		}
+		if output == 3 && !target && !until {
+			return Err(self.error(
+				spans[3].0,
+				spans[3].1,
+				"`+{text}` needs a target: `+shortest=X` or `+shortest+until=X`",
+			));
+		}
+		if given(10) && !(matches!(output, 1 | 3) || (output == 2 && until)) {
+			return Err(self.error(
+				spans[10].0,
+				spans[10].1,
+				"`+{text}` selects paths: use it with `+path`, `+shortest`, or `+collect` with `+until`",
+			));
+		}
+		if given(11) && !(output == 3 || (matches!(output, 1 | 2) && until)) {
+			return Err(self.error(
+				spans[11].0,
+				spans[11].1,
+				"`+{text}` needs a target: use it with `+shortest` or with `+until`",
+			));
+		}
+		if given(12) && !(until || target) {
+			return Err(self.error(
+				spans[12].0,
+				spans[12].1,
+				"`+{text}` needs a target: use it with `+until` or `+shortest=X`",
+			));
+		}
+		if given(13) && !(1..=3).contains(&output) {
+			return Err(self.error(
+				spans[13].0,
+				spans[13].1,
+				"`+{text}` applies to `+path`, `+collect` and `+shortest` only",
+			));
+		}
+		if given(15) && !given(13) {
+			return Err(self.error(
+				spans[15].0,
+				spans[15].1,
+				"`+{text}` needs `+weight`: it caps the total weight of a path",
+			));
+		}
+		if given(14) && !(given(13) && (output == 3 || (output == 1 && until))) {
+			return Err(self.error(
+				spans[14].0,
+				spans[14].1,
+				"`+{text}` needs `+weight` and a target (`+shortest` or `+until`)",
+			));
+		}
+		if output == 1
+			&& until && !given(10)
+			&& !given(11)
+			&& !matches!(rec[7], 2 | 3)
+			&& rec[0] == 1
+			&& rec[2] == NONE
+		{
+			return Err(self.error(spans[8].0, spans[8].1, "`+path+{text}` with no upper depth, no `+limit` or `+ranks`, and no `+acyclic` or `+simple` would never end on a cyclic graph"));
+		}
+		Ok(())
 	}
 
 	/// `.{ field, field: expr, field.*, field.{…}, … }` after `.{`, as a
@@ -425,9 +624,15 @@ impl<'a, 's> Parser<'a, 's> {
 		self.stmt_node(Tag::PartGraph, dir, idx, 0, start, first)
 	}
 
-	/// `( [SELECT fields FROM [ONLY]] subjects [WHERE …] … [AS alias] )`.
+	/// `( [$name =] [SELECT fields FROM [ONLY]] subjects [WHERE …] … [AS alias] )`.
 	fn lookup_clauses(&mut self, rec: &mut [u32], flags: &mut u32) -> R<()> {
 		let open = self.bump().start;
+		if self.tok.kind == T::Param && self.peek1().kind == T::Eq {
+			let t = self.tok;
+			self.bump();
+			self.bump();
+			rec[crate::ast::lookup::MARK] = self.leaf(Tag::Param, 0, t);
+		}
 		let select = self.eat_kw(Kw::Select);
 		if select {
 			*flags |= 128;

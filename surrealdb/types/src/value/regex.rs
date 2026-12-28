@@ -32,6 +32,18 @@ impl Regex {
 	pub fn into_inner(self) -> regex_engine::Regex {
 		self.0
 	}
+
+	/// Upper bound on the compiled automaton size in bytes.
+	#[inline]
+	pub fn compiled_bytes(&self) -> usize {
+		self.0.compiled_bytes()
+	}
+
+	/// Total approximate heap footprint in bytes (pattern string plus compiled automaton).
+	#[inline]
+	pub fn heap_bytes(&self) -> usize {
+		self.0.heap_bytes()
+	}
 }
 
 impl From<regex_engine::Regex> for Regex {
@@ -44,7 +56,10 @@ impl FromStr for Regex {
 	type Err = RegexError;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
-		Ok(Regex(regex_engine::compile(&s.replace("\\/", "/"), None)?))
+		Ok(Regex(regex_engine::compile_cached(
+			&regex_engine::unescape_slashes(s),
+			Some(regex_engine::configured_size_limit()),
+		)?))
 	}
 }
 
@@ -84,23 +99,20 @@ impl Deref for Regex {
 
 impl Debug for Regex {
 	fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-		let t = self.0.to_string().replace('/', "\\/");
-		write!(f, "/{}/", &t)
+		regex_engine::fmt_sql(self.0.as_str(), f)
 	}
 }
 
 impl Display for Regex {
 	fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-		let t = self.0.to_string().replace('/', "\\/");
-		write!(f, "/{}/", &t)
+		regex_engine::fmt_sql(self.0.as_str(), f)
 	}
 }
 
 impl ToSql for Regex {
 	fn fmt_sql(&self, f: &mut String, _fmt: SqlFormat) {
-		f.push('/');
-		f.push_str(&self.0.to_string().replace('/', "\\/"));
-		f.push('/');
+		f.reserve(self.0.as_str().len() + 2);
+		let _ = regex_engine::fmt_sql(self.0.as_str(), f);
 	}
 }
 
@@ -144,9 +156,12 @@ impl<'de> Deserialize<'de> for Regex {
 					where
 						E: de::Error,
 					{
-						regex_engine::compile(value, None)
-							.map(Regex)
-							.map_err(|e| de::Error::custom(format_args!("invalid regex: {e}")))
+						regex_engine::compile_cached(
+							value,
+							Some(regex_engine::configured_size_limit()),
+						)
+						.map(Regex)
+						.map_err(|e| de::Error::custom(format_args!("invalid regex: {e}")))
 					}
 				}
 
@@ -171,9 +186,7 @@ mod arb {
 			if src.is_empty() {
 				return Err(::arbitrary::Error::IncorrectFormat);
 			}
-			let regex = regex_engine::compile(src, None)
-				.map_err(|_| ::arbitrary::Error::IncorrectFormat)?;
-			Ok(Regex(regex))
+			src.parse().map_err(|_| ::arbitrary::Error::IncorrectFormat)
 		}
 	}
 }

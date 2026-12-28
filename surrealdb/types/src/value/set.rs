@@ -85,11 +85,19 @@ impl ToSql for Set {
 			return;
 		}
 
-		// Format as Python-style set literal: `{,}`, `{val,}`, `{val, val, val}`
+		// Format as Python-style set literal: `{,}`, `{val,}`, `{val, val, val}`.
+		// A leading record id is parenthesised so `{table:key, ...}` cannot be read
+		// back as an object literal `{ table: key, ... }`.
 		f.push('{');
 		let len = self.len();
 		for (i, v) in self.iter().enumerate() {
-			v.fmt_sql(f, fmt);
+			if i == 0 && v.is_record() {
+				f.push('(');
+				v.fmt_sql(f, fmt);
+				f.push(')');
+			} else {
+				v.fmt_sql(f, fmt);
+			}
 			if len == 1 {
 				f.push(',');
 			} else if i < len - 1 {

@@ -39,6 +39,7 @@ arbitrary = [
     "surrealdb-types/arbitrary",
     "surrealdb-strand/arbitrary",
     "common/arbitrary",
+    "surrealdb-iam/arbitrary",
 ]
 
 [dependencies]

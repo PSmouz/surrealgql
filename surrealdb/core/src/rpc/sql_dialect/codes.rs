@@ -37,7 +37,9 @@ const NOT_NULL_VIOLATION: Code = code("23502", "23000", 1048);
 const MISSING_VALUE: Code = code("23502", "HY000", 1364);
 const WRONG_VALUE: Code = code("42804", "HY000", 1366);
 const CHECK_VIOLATION: Code = code("23514", "HY000", 3819);
-const FOREIGN_KEY_VIOLATION: Code = code("23503", "23000", 1451);
+const FOREIGN_KEY_REFERENCED: Code = code("23503", "23000", 1451);
+const FOREIGN_KEY_MISSING_PARENT: Code = code("23503", "23000", 1452);
+const NULL_VALUE: Code = code("23502", "22004", 1138);
 const SYNTAX: Code = code("42601", "42000", 1064);
 const UNSUPPORTED: Code = code("0A000", "42000", 1235);
 const OTHER: Code = code("XX000", "HY000", 1105);
@@ -48,6 +50,13 @@ const PLANNER_FORMS: &[(&str, &str, Code)] = &[
 	("schema or table \"", "\" does not exist", UNDEFINED_TABLE),
 	("missing FROM-clause entry for table \"", "\"", code("42P01", "42S22", 1054)),
 	("column \"", "\" does not exist", UNDEFINED_COLUMN),
+	// MySQL's own words for a column it does not find, in each clause it names.
+	("Unknown column '", "' in 'field list'", UNDEFINED_COLUMN),
+	("Unknown column '", "' in 'where clause'", UNDEFINED_COLUMN),
+	("Unknown column '", "' in 'group statement'", UNDEFINED_COLUMN),
+	("Unknown column '", "' in 'having clause'", UNDEFINED_COLUMN),
+	("Unknown column '", "' in 'order clause'", UNDEFINED_COLUMN),
+	("Unknown column '", "' in 'on clause'", UNDEFINED_COLUMN),
 	("column reference \"", "\" is ambiguous", code("42702", "23000", 1052)),
 	("GROUP BY position ", " is not in select list", code("42P10", "42S22", 1054)),
 	("ORDER BY position ", " is not in select list", code("42P10", "42S22", 1054)),
@@ -67,6 +76,12 @@ const PLANNER_FORMS: &[(&str, &str, Code)] = &[
 	("unsupported statement: ", "", UNSUPPORTED),
 	("unsupported expression: ", "", UNSUPPORTED),
 	("constraint \"", "\" does not exist", code("42704", "42000", 1091)),
+	("'", "' is not VIEW", code("42809", "HY000", 1347)),
+	("Failed to open the referenced table '", "'", code("42P01", "HY000", 1824)),
+	("Constraint '", "' does not exist.", code("42704", "HY000", 3940)),
+	("Cannot drop table '", "", code("2BP01", "HY000", 3730)),
+	("cannot drop table ", " because other objects depend on it", code("2BP01", "HY000", 3730)),
+	("cannot drop sequence ", " because other objects depend on it", code("2BP01", "HY000", 1105)),
 	("invalid parameter value: ", "", code("22023", "HY000", 1105)),
 	("data exception: ", "", code("22000", "HY000", 1105)),
 	("program limit exceeded: ", "", code("54000", "HY000", 1105)),
@@ -98,6 +113,10 @@ fn planner_code(message: &str) -> Option<Code> {
 		"bigint out of range" => return Some(code("22003", "22003", 1690)),
 		"division by zero" => return Some(code("22012", "22012", 1365)),
 		"subquery in FROM must have an alias" => return Some(code("42601", "42000", 1248)),
+		"Incorrect column name ''" => return Some(code("42602", "42000", 1166)),
+		"subquery must return only one column"
+		| "subquery has too many columns"
+		| "subquery has too few columns" => return Some(code("42601", "HY000", 1105)),
 		_ => {}
 	}
 	PLANNER_FORMS.iter().find_map(|(start, end, code)| {
@@ -123,6 +142,14 @@ fn is_unique_violation(message: &str) -> bool {
 			&& rest.ends_with('`'))
 }
 
+/// The code of the engine's refusal of a NULL by the assertion a `NOT NULL` column lowers to,
+/// over a type that admits NULL. Any other message gives `None`.
+fn not_null_assertion_code(message: &str) -> Option<Code> {
+	(message.starts_with("Found NULL for field `")
+		&& message.ends_with(" but field must conform to: $value != NONE AND $value != NULL"))
+	.then_some(NOT_NULL_VIOLATION)
+}
+
 fn engine_code(message: &str) -> Option<Code> {
 	if ["MySQL parse error: ", "PostgreSQL parse error: ", "Parse error: "]
 		.iter()
@@ -135,6 +162,10 @@ fn engine_code(message: &str) -> Option<Code> {
 		Some(UNIQUE_VIOLATION)
 	} else if message.starts_with("The field '") && message.ends_with("' already exists") {
 		Some(DUPLICATE_COLUMN)
+	} else if message.starts_with("The sequence '") && message.ends_with("' already exists") {
+		Some(DUPLICATE_TABLE)
+	} else if message.starts_with("The sequence '") && message.ends_with("' does not exist") {
+		Some(UNDEFINED_TABLE)
 	} else if message.starts_with("Found field '") {
 		Some(UNDEFINED_COLUMN)
 	} else if message.starts_with("Couldn't coerce value for field `") {
@@ -148,21 +179,75 @@ fn engine_code(message: &str) -> Option<Code> {
 		} else {
 			Some(WRONG_VALUE)
 		}
+	} else if let Some(code) = not_null_assertion_code(message) {
+		Some(code)
 	} else if message.starts_with("Found ")
 		&& message.contains(" for field `")
 		&& message.contains(", but field must conform to: ")
 	{
 		Some(CHECK_VIOLATION)
+	} else if message.starts_with("Cannot generate a record id of type `") {
+		// A row written without the value of a key that the engine cannot make up.
+		Some(MISSING_VALUE)
 	} else if message.starts_with("Could not cast into `") {
 		Some(WRONG_VALUE)
-	} else if message.starts_with("Cannot delete ")
-		&& (message.contains(" is referenced by ") || message.contains("it is referenced by "))
-		&& message.ends_with("with an ON DELETE REJECT clause")
+	} else if (message.starts_with("Cannot delete ")
+		|| message.starts_with("An error occurred while updating references"))
+		&& message.contains(" as it is referenced by ")
+		&& message.ends_with(" with an ON DELETE REJECT clause")
 	{
-		Some(FOREIGN_KEY_VIOLATION)
+		Some(FOREIGN_KEY_REFERENCED)
 	} else {
 		None
 	}
+}
+
+/// The text a `THROW` raised, which an event's failure carries after its own prefix
+/// (`Error while processing event <name>: `), once for each event that ran inside another.
+fn thrown_text(message: &str) -> Option<&str> {
+	const MARKER: &str = "An error occurred: ";
+	if message.starts_with("Error while processing event ") {
+		let at = message.find(MARKER)?;
+		Some(&message[at + MARKER.len()..])
+	} else {
+		message.strip_prefix(MARKER)
+	}
+}
+
+/// Whether `message` is the `THROW` of a foreign key's check of the writes of its own table: the
+/// existence assertion of a record link, or the event of any other key.
+fn is_foreign_key_violation(message: &str) -> bool {
+	let Some(rest) =
+		thrown_text(message).and_then(|text| text.strip_prefix("insert or update on table \""))
+	else {
+		return false;
+	};
+	rest.strip_suffix('"')
+		.is_some_and(|middle| middle.contains("\" violates foreign key constraint \""))
+}
+
+/// Whether `message` is the `THROW` of the event that refuses to delete or change a row that
+/// another row of a key refers to.
+fn is_referenced_row_violation(message: &str) -> bool {
+	thrown_text(message)
+		.and_then(|text| text.strip_prefix("update or delete on table \""))
+		.is_some_and(|rest| {
+			rest.split_once("\" violates foreign key constraint \"").is_some_and(|(_, rest)| {
+				rest.split_once("\" on table \"").is_some_and(|(_, table)| table.ends_with('"'))
+			})
+		})
+}
+
+/// Whether `message` refuses a column that holds `NULL` where a `NOT NULL` constraint is added: the
+/// statement the lowering writes ahead of the constraint throws it.
+fn is_null_rows_violation(message: &str) -> bool {
+	let Some(rest) = message.strip_prefix("An error occurred: ") else {
+		return false;
+	};
+	rest == "Invalid use of NULL value"
+		|| (rest.starts_with("column \"")
+			&& rest.contains("\" of relation \"")
+			&& rest.ends_with("\" contains null values"))
 }
 
 /// The SQLSTATE of `err`, and for MySQL its error number.
@@ -199,6 +284,19 @@ pub(super) fn classify(err: &Error, dialect: Dialect) -> (&'static str, Option<i
 		ErrorDetails::AlreadyExists(_) => UNIQUE_VIOLATION,
 		ErrorDetails::NotAllowed(_) => code("42501", "42000", 1142),
 		ErrorDetails::Configuration(_) => UNSUPPORTED,
+		// An event that threw reports its failure under the event's own text, which the engine
+		// gives no kind of its own: the violations of a key held by events arrive as such.
+		ErrorDetails::Thrown | ErrorDetails::Internal
+			if is_foreign_key_violation(err.message()) =>
+		{
+			FOREIGN_KEY_MISSING_PARENT
+		}
+		ErrorDetails::Thrown | ErrorDetails::Internal
+			if is_referenced_row_violation(err.message()) =>
+		{
+			FOREIGN_KEY_REFERENCED
+		}
+		ErrorDetails::Thrown if is_null_rows_violation(err.message()) => NULL_VALUE,
 		ErrorDetails::Thrown => code("P0001", "45000", 1644),
 		ErrorDetails::Validation(Some(ValidationError::Parse)) => SYNTAX,
 		ErrorDetails::Validation(_)
@@ -263,6 +361,16 @@ mod tests {
 		);
 		assert_eq!(pg(&record), "23505");
 		assert_eq!(my(&record), ("23000", Some(1062)));
+		let index = Error::already_exists(
+			"m".to_string(),
+			Some(AlreadyExistsError::Index {
+				name: "u_email".to_string(),
+				value: "'a@x.com'".to_string(),
+				record: "t:1".to_string(),
+			}),
+		);
+		assert_eq!(pg(&index), "23505");
+		assert_eq!(my(&index), ("23000", Some(1062)));
 		let conflict = Error::query("m".to_string(), Some(QueryError::TransactionConflict));
 		assert_eq!(pg(&conflict), "40001");
 		assert_eq!(my(&conflict), ("40001", Some(1213)));
@@ -279,13 +387,35 @@ mod tests {
 	}
 
 	#[test]
+	fn a_sequence_that_is_taken_or_missing_has_the_code_of_a_relation_that_is() {
+		let taken = Error::internal("The sequence 'orders_seq' already exists".to_string());
+		assert_eq!(pg(&taken), "42P07");
+		assert_eq!(my(&taken), ("42S01", Some(1050)));
+		let missing = Error::internal("The sequence 'orders_seq' does not exist".to_string());
+		assert_eq!(pg(&missing), "42P01");
+		assert_eq!(my(&missing), ("42S02", Some(1146)));
+		assert_eq!(
+			pg(&Error::internal("The sequence 'orders_seq' is exhausted".to_string())),
+			"XX000"
+		);
+	}
+
+	#[test]
 	fn the_form_of_a_message_gives_the_code_of_an_untyped_error() {
+		assert_eq!(
+			my(&untyped("MySQL DDL lowering error: Incorrect column name ''")),
+			("42000", Some(1166))
+		);
 		assert_eq!(
 			pg(&untyped("PostgreSQL SELECT lowering error: schema or table \"t\" does not exist")),
 			"42P01"
 		);
 		assert_eq!(
 			my(&untyped("MySQL SELECT lowering error: column \"c\" does not exist")),
+			("42S22", Some(1054))
+		);
+		assert_eq!(
+			my(&untyped("MySQL SELECT lowering error: Unknown column 't.c' in 'where clause'")),
 			("42S22", Some(1054))
 		);
 		assert_eq!(
@@ -310,6 +440,20 @@ mod tests {
 			)),
 			"42804"
 		);
+		// The assertion of a `NOT NULL` column refuses a NULL as 1048, and a key the engine cannot
+		// make up is a value left out.
+		assert_eq!(
+			my(&untyped(
+				"Found NULL for field `a`, with record `t:1`, but field must conform to: $value != NONE AND $value != NULL"
+			)),
+			("23000", Some(1048))
+		);
+		assert_eq!(
+			my(&untyped(
+				"Cannot generate a record id of type `i32` for the `t` table; specify an explicit record id, or declare the `id` field as `uuid` or `string` to auto-generate one."
+			)),
+			("HY000", Some(1364))
+		);
 		assert_eq!(
 			pg(&untyped(
 				"Found 5 for field `a`, with record `t:1`, but field must conform to: $value > 10"
@@ -317,11 +461,87 @@ mod tests {
 			"23514"
 		);
 		assert_eq!(pg(&untyped("PostgreSQL parse error: at 1..2: unexpected")), "42601");
+		for message in [
+			"subquery must return only one column",
+			"subquery has too many columns",
+			"subquery has too few columns",
+		] {
+			assert_eq!(
+				pg(&untyped(&format!("PostgreSQL UPDATE lowering error: {message}"))),
+				"42601"
+			);
+		}
 		assert_eq!(
 			pg(&untyped(
 				"The table is `Database index ` already contains somewhere in a quoted value"
 			)),
 			"XX000"
 		);
+		let missing_parent = Error::thrown(
+			"An error occurred: insert or update on table \"post\" violates foreign key constraint \"post_author_fkey\""
+				.to_string(),
+		);
+		assert_eq!(pg(&missing_parent), "23503");
+		assert_eq!(my(&missing_parent), ("23000", Some(1452)));
+		// The events that enforce a key over several columns raise the same refusals, wrapped in
+		// the failure of the event.
+		let event_missing = Error::thrown(
+			"Error while processing event FK_post: An error occurred: insert or update on table \"post\" violates foreign key constraint \"FK_post\""
+				.to_string(),
+		);
+		assert_eq!(pg(&event_missing), "23503");
+		assert_eq!(my(&event_missing), ("23000", Some(1452)));
+		let event_referenced = Error::thrown(
+			"Error while processing event fk_ref:4:post:FK_post: An error occurred: update or delete on table \"member\" violates foreign key constraint \"FK_post\" on table \"post\""
+				.to_string(),
+		);
+		assert_eq!(pg(&event_referenced), "23503");
+		assert_eq!(my(&event_referenced), ("23000", Some(1451)));
+		let referenced = untyped(
+			"Cannot delete `member:1` as it is referenced by `post:1` with an ON DELETE REJECT clause",
+		);
+		assert_eq!(pg(&referenced), "23503");
+		assert_eq!(my(&referenced), ("23000", Some(1451)));
+		let null_rows = Error::thrown(
+			"An error occurred: column \"a\" of relation \"snn\" contains null values".to_string(),
+		);
+		assert_eq!(pg(&null_rows), "23502");
+		let null_key = Error::thrown("An error occurred: Invalid use of NULL value".to_string());
+		assert_eq!(pg(&null_key), "23502");
+		assert_eq!(my(&null_key), ("22004", Some(1138)));
+		// A thrown message that only resembles them stays a user's own error.
+		assert_eq!(
+			pg(&Error::thrown("An error occurred: column x contains null values".to_string())),
+			"P0001"
+		);
+	}
+
+	#[test]
+	fn a_drop_refused_for_what_depends_on_it_has_the_code_the_reference_gives() {
+		assert_eq!(
+			pg(&untyped(
+				"PostgreSQL DDL lowering error: cannot drop table dr_parent because other objects depend on it"
+			)),
+			"2BP01"
+		);
+		assert_eq!(
+			pg(&untyped(
+				"PostgreSQL DDL lowering error: cannot drop sequence ds_s because other objects depend on it"
+			)),
+			"2BP01"
+		);
+		let dropped = untyped(
+			"MySQL DDL lowering error: Cannot drop table 'dr_parent' referenced by a foreign key constraint 'dr_child_ibfk_1' on table 'dr_child'.",
+		);
+		assert_eq!(my(&dropped), ("HY000", Some(3730)));
+	}
+
+	#[test]
+	fn a_key_to_a_missing_table_and_an_unknown_constraint_have_the_codes_the_reference_gives() {
+		let missing_parent =
+			untyped("MySQL DDL lowering error: Failed to open the referenced table 'nowhere'");
+		assert_eq!(my(&missing_parent), ("HY000", Some(1824)));
+		let unknown = untyped("MySQL DDL lowering error: Constraint 'no_such' does not exist.");
+		assert_eq!(my(&unknown), ("HY000", Some(3940)));
 	}
 }

@@ -16,7 +16,7 @@ use surrealdb_iam::{Actor, Auth, Level, Role};
 use surrealdb_mywire::auth::AUTH_PLUGIN_CACHING_SHA2_PASSWORD;
 use surrealdb_mywire::constants::*;
 use surrealdb_mywire::{
-	AuthFuture, AuthRequest, Authenticator, Io, ServeOptions, Start, greeting_packet, serve,
+	AuthFuture, AuthRequest, Authenticator, Io, ServeOptions, Shared, Start, greeting_packet, serve,
 };
 use tokio::io::{
 	AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
@@ -151,6 +151,7 @@ async fn exchange(user: &str, password: &str) -> Vec<u8> {
 	let tls = tls();
 	let (client, server) = duplex(1 << 16);
 	let ds = Datastore::new("memory").await.expect("datastore");
+	let shared = Arc::new(Shared::with_datastore(Arc::clone(&ds), CancellationToken::new()));
 	tokio::spawn(serve(
 		Duplex(server),
 		ds,
@@ -163,6 +164,7 @@ async fn exchange(user: &str, password: &str) -> Vec<u8> {
 			ready: Arc::new(AtomicBool::new(true)),
 			shutdown: CancellationToken::new(),
 			authenticator: Some(Arc::new(Fixed)),
+			shared,
 		},
 	));
 	timeout(IO_TIMEOUT, async move {
@@ -209,6 +211,7 @@ async fn an_external_authenticator_refuses_a_wrong_password() {
 async fn a_secured_connection_takes_its_handshake_response_in_clear() {
 	let (mut client, server) = duplex(1 << 16);
 	let ds = Datastore::new("memory").await.expect("datastore");
+	let shared = Arc::new(Shared::with_datastore(Arc::clone(&ds), CancellationToken::new()));
 	tokio::spawn(serve(
 		Duplex(server),
 		ds,
@@ -221,6 +224,7 @@ async fn a_secured_connection_takes_its_handshake_response_in_clear() {
 			ready: Arc::new(AtomicBool::new(true)),
 			shutdown: CancellationToken::new(),
 			authenticator: Some(Arc::new(Fixed)),
+			shared,
 		},
 	));
 	timeout(IO_TIMEOUT, async {
@@ -235,4 +239,54 @@ async fn a_secured_connection_takes_its_handshake_response_in_clear() {
 	})
 	.await
 	.expect("the exchange timed out");
+}
+
+/// Signs in `alice` on a connection handed over with its TLS ended, as connection `id`.
+async fn secured_session(ds: &Arc<Datastore>, shared: &Arc<Shared>, id: u32) -> DuplexStream {
+	let (mut client, server) = duplex(1 << 16);
+	tokio::spawn(serve(
+		Duplex(server),
+		Arc::clone(ds),
+		ServeOptions {
+			peer: "203.0.113.7:3306".parse().expect("address"),
+			tls: None,
+			start: Start::Secured {
+				connection_id: id,
+			},
+			ready: Arc::new(AtomicBool::new(true)),
+			shutdown: CancellationToken::new(),
+			authenticator: Some(Arc::new(Fixed)),
+			shared: Arc::clone(shared),
+		},
+	));
+	timeout(IO_TIMEOUT, async {
+		packet(&mut client, 2, &handshake_response("alice")).await;
+		read_packet(&mut client).await;
+		packet(&mut client, 4, b"secret\0").await;
+		let (_, payload) = read_packet(&mut client).await;
+		assert_eq!(payload[0], 0x00, "an OK packet");
+	})
+	.await
+	.expect("the sign-in timed out");
+	client
+}
+
+/// Connections served over separate streams with one `Shared` reach one another with `KILL`.
+#[tokio::test]
+async fn served_connections_sharing_state_can_kill_one_another() {
+	let ds = Datastore::new("memory").await.expect("datastore");
+	let shared = Arc::new(Shared::with_datastore(Arc::clone(&ds), CancellationToken::new()));
+	let mut target = secured_session(&ds, &shared, 7).await;
+	let mut killer = secured_session(&ds, &shared, 8).await;
+	timeout(IO_TIMEOUT, async {
+		let mut query = vec![COM_QUERY];
+		query.extend_from_slice(b"KILL 7");
+		packet(&mut killer, 0, &query).await;
+		let (_, payload) = read_packet(&mut killer).await;
+		assert_eq!(payload[0], 0x00, "KILL reaches the other connection: {payload:?}");
+		let mut rest = Vec::new();
+		target.read_to_end(&mut rest).await.expect("read the killed connection");
+	})
+	.await
+	.expect("the killed connection did not close");
 }

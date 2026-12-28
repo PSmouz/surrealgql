@@ -2,24 +2,56 @@
 
 use std::collections::HashMap;
 
+mod column_types;
 mod common_type;
+#[cfg(test)]
+mod enum_array_tests;
+#[cfg(test)]
+mod enum_cast_operands_tests;
+#[cfg(test)]
+mod enum_clause_order_tests;
+#[cfg(test)]
+mod enum_operator_pairing_tests;
+mod frame_offset_parameters;
+#[cfg(test)]
+mod frame_offset_types_tests;
+#[cfg(test)]
+mod from_clause_order_tests;
+mod operator_parameters;
+#[cfg(test)]
+mod operator_parameters_tests;
 pub mod pgsql;
+mod set_operand_parameters;
 #[cfg(test)]
 mod user_types_tests;
+#[cfg(test)]
+mod window_frame_order_tests;
+#[cfg(test)]
+mod window_frame_parameters_tests;
+#[cfg(test)]
+mod with_query_order_tests;
+mod with_query_parameters;
+#[cfg(test)]
+mod wrapped_enum_operands_tests;
+#[cfg(test)]
+mod write_enum_parameters_tests;
 
 use surrealdb_expr::expr::statements::define::SqlTypeDialect;
 use surrealdb_expr::expr::statements::define::declared_type::DeclaredSqlType;
 use surrealdb_expr::expr::statements::define::sql_types::range::shape as range_shape;
 
+use self::column_types::integer_constant_type;
 use self::common_type::is_null_literal;
 use crate::catalog::BinderCatalog;
 use crate::dialect::{DialectPolicy, SqlDialect};
 use crate::functions::FunctionRegistry;
 use crate::ir::{
-	BoundBinaryOp, BoundExpr, BoundLiteral, BoundSelect, BoundTableSource, BoundTarget,
-	BoundUnaryOp, BoundWindowFrameBound,
+	BoundBinaryOp, BoundExpr, BoundJoinCondition, BoundLiteral, BoundSelect, BoundTableSource,
+	BoundTarget, BoundUnaryOp,
 };
 use crate::output_keys::output_keys;
+
+mod subquery_parameters;
 
 /// Abstract strongly-typed SQL data type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -798,9 +830,21 @@ impl SqlType {
 		if let Some(elem) = lower.strip_suffix("[]") {
 			return Self::array_of(Self::from_name(elem)).unwrap_or(Self::Unknown);
 		}
-		// `numeric(40,10)` is a numeric: its precision and scale do not change how it travels.
+		// Length/precision qualifiers such as `numeric(40,10)`, `binary(1)`, `varbinary(16)` or
+		// `varchar(255)` do not change how the type travels.
 		let lower = match lower.split_once('(') {
-			Some((base, _)) if matches!(base.trim(), "numeric" | "decimal" | "dec") => {
+			Some((base, _))
+				if matches!(
+					base.trim(),
+					"numeric"
+						| "decimal" | "dec"
+						| "binary" | "varbinary"
+						| "char" | "character"
+						| "varchar" | "character varying"
+						| "bpchar" | "bit" | "varbit"
+						| "bit varying"
+				) =>
+			{
 				base.trim().to_string()
 			}
 			Some(_) | None => lower,
@@ -815,7 +859,8 @@ impl SqlType {
 			"bool" | "boolean" => Self::Bool,
 			"int2" | "smallint" => Self::Int2,
 			"int4" | "int" | "integer" => Self::Int4,
-			"int8" | "bigint" => Self::Int8,
+			"int8" | "bigint" | "signed" | "signed integer" => Self::Int8,
+			"unsigned" | "unsigned integer" => Self::UInt8,
 			"float4" | "real" => Self::Float4,
 			"float8" | "double" | "double precision" | "float" => Self::Float8,
 			"numeric" | "decimal" => Self::Numeric,
@@ -824,7 +869,8 @@ impl SqlType {
 			"varchar" | "character varying" => Self::Varchar,
 			"bpchar" | "char" | "character" => Self::Bpchar,
 			"\"char\"" => Self::Char,
-			"bytea" | "blob" | "bytes" => Self::Bytea,
+			"bytea" | "blob" | "bytes" | "binary" | "varbinary" | "tinyblob" | "mediumblob"
+			| "longblob" => Self::Bytea,
 			"date" => Self::Date,
 			"time" | "time without time zone" => Self::Time,
 			"timetz" | "time with time zone" => Self::Timetz,
@@ -987,6 +1033,86 @@ pub struct ResultDescriptor {
 	pub columns: Vec<ResultColumn>,
 }
 
+/// The name the result descriptor gives the column of `target`: its alias, else the column,
+/// function, window function, field or variable it reads, else the dialect's name for an
+/// expression without one (`?column?` in PostgreSQL).
+pub(crate) fn column_label(target: &BoundTarget, dialect: SqlDialect) -> String {
+	match &target.alias {
+		Some(alias) => alias.clone(),
+		None => match &target.expr {
+			BoundExpr::Column(col) => col.column.clone(),
+			BoundExpr::FunctionCall {
+				name,
+				..
+			} if name == crate::functions::ARRAY_CONSTRUCTOR => "array".to_string(),
+			BoundExpr::FunctionCall {
+				name,
+				..
+			}
+			| BoundExpr::WindowFunction {
+				name,
+				..
+			} => name.clone(),
+			// A field of a composite value, `(c).f`, is named by the field.
+			BoundExpr::Access {
+				field,
+				..
+			} => field.clone(),
+			BoundExpr::UserVar(name) => format!("@{name}"),
+			BoundExpr::SystemVar {
+				name,
+				is_global,
+			} => {
+				if *is_global {
+					format!("@@global.{name}")
+				} else {
+					format!("@@{name}")
+				}
+			}
+			BoundExpr::Literal(_)
+			| BoundExpr::Param {
+				..
+			}
+			| BoundExpr::Binary {
+				..
+			}
+			| BoundExpr::Unary {
+				..
+			}
+			| BoundExpr::Case {
+				..
+			}
+			| BoundExpr::Between {
+				..
+			}
+			| BoundExpr::InList {
+				..
+			}
+			| BoundExpr::IsNull {
+				..
+			}
+			| BoundExpr::Cast {
+				..
+			}
+			| BoundExpr::Collate {
+				..
+			}
+			| BoundExpr::ScalarSubquery(_)
+			| BoundExpr::Exists(_)
+			| BoundExpr::InSubquery {
+				..
+			}
+			| BoundExpr::ArraySubquery(_) => {
+				if dialect == SqlDialect::Postgres {
+					"?column?".to_string()
+				} else {
+					"?".to_string()
+				}
+			}
+		},
+	}
+}
+
 /// The two-dimensional array of the scalar `inner`, or `None` when `inner` is not a scalar that
 /// has an array type. [`SqlType::array_of`] is the only caller; each scalar is listed so that its
 /// array is a constant and can be borrowed for `'static`.
@@ -1067,6 +1193,10 @@ pub struct ParameterDescriptor {
 	/// or assigned to, which gives the parameter that type on the wire. Empty when no parameter
 	/// has one.
 	pub enum_params: Vec<Option<u32>>,
+	/// For parameters 1..N, the id of the enum type of the list of labels (`mood[]`) whose column
+	/// the parameter is compared with or assigned to, which gives the parameter that type's array
+	/// on the wire. Empty when no parameter has one.
+	pub enum_array_params: Vec<Option<u32>>,
 }
 
 /// Descriptor of a prepared statement before execution.
@@ -1079,6 +1209,8 @@ pub enum StatementDescriptor {
 		tag: &'static str,
 	},
 }
+
+mod aggregate_order;
 
 impl BoundSelect {
 	/// Whether a projection is `*` or `t.*` over a relation whose columns the
@@ -1157,7 +1289,7 @@ impl BoundSelect {
 	) -> ResultDescriptor {
 		let mut columns = Vec::with_capacity(self.targets.len());
 		let mut keys = output_keys(&self.targets).map(Vec::into_iter);
-		for target in &self.targets {
+		for (index, target) in self.targets.iter().enumerate() {
 			let key = keys.as_mut().and_then(Iterator::next);
 			if target.is_wildcard {
 				columns.push(ResultColumn {
@@ -1173,89 +1305,16 @@ impl BoundSelect {
 				});
 				continue;
 			}
-			let (name, table, orig_col) = match &target.alias {
-				Some(alias) => (alias.clone(), None, None),
-				None => match &target.expr {
-					BoundExpr::Column(col) => (
-						col.column.clone(),
-						Some(col.relation_name.clone()),
-						Some(col.column.clone()),
-					),
-					BoundExpr::FunctionCall {
-						name,
-						..
-					}
-					| BoundExpr::WindowFunction {
-						name,
-						..
-					} => (name.clone(), None, None),
-					// A field of a composite value, `(c).f`, is named by the field.
-					BoundExpr::Access {
-						field,
-						..
-					} => (field.clone(), None, None),
-					BoundExpr::UserVar(name) => (format!("@{name}"), None, None),
-					BoundExpr::SystemVar {
-						name,
-						is_global,
-					} => (
-						if *is_global {
-							format!("@@global.{name}")
-						} else {
-							format!("@@{name}")
-						},
-						None,
-						None,
-					),
-					BoundExpr::Literal(_)
-					| BoundExpr::Param {
-						..
-					}
-					| BoundExpr::Binary {
-						..
-					}
-					| BoundExpr::Unary {
-						..
-					}
-					| BoundExpr::Case {
-						..
-					}
-					| BoundExpr::Between {
-						..
-					}
-					| BoundExpr::InList {
-						..
-					}
-					| BoundExpr::IsNull {
-						..
-					}
-					| BoundExpr::Cast {
-						..
-					}
-					| BoundExpr::ScalarSubquery(_)
-					| BoundExpr::Exists(_)
-					| BoundExpr::InSubquery {
-						..
-					}
-					| BoundExpr::ArraySubquery(_) => {
-						if dialect.dialect == SqlDialect::Postgres {
-							("?column?".to_string(), None, None)
-						} else {
-							("?".to_string(), None, None)
-						}
-					}
-				},
+			let name = column_label(target, dialect.dialect);
+			let (table, orig_col) = match (&target.alias, &target.expr) {
+				(None, BoundExpr::Column(col)) => {
+					(Some(col.relation_name.clone()), Some(col.column.clone()))
+				}
+				_ => (None, None),
 			};
-			let mut ty = self.infer_expr_type(&target.expr, catalog);
-			if dialect.dialect == SqlDialect::Postgres && is_case_of_integer_constants(&target.expr)
-			{
-				ty = SqlType::Int4;
-			} else if dialect.dialect == SqlDialect::Postgres
-				&& let Some(narrow) = self.pg_narrow_integer_arithmetic(&target.expr, catalog)
-			{
-				ty = narrow;
-			} else if dialect.dialect == SqlDialect::MySql
-				&& self.is_sum_of_float(&target.expr, catalog)
+			let mut ty = self.result_column_type(index, catalog, dialect);
+			if dialect.dialect == SqlDialect::MySql
+				&& self.is_sum_of_float(&target.expr, catalog, dialect)
 			{
 				// MySQL adds approximate values as `DOUBLE`.
 				ty = SqlType::Float8;
@@ -1271,7 +1330,11 @@ impl BoundSelect {
 				enum_type: self.result_enum(&target.expr, catalog),
 				composite: self.result_composite(&target.expr, catalog),
 				declared: match &target.expr {
-					BoundExpr::Column(col) => col.declared_sql.as_deref().cloned(),
+					BoundExpr::Column(col) => col
+						.declared_sql
+						.as_deref()
+						.filter(|_| !self.widened_by_set_operation(index, catalog, dialect))
+						.cloned(),
 					BoundExpr::Literal(_)
 					| BoundExpr::Access {
 						..
@@ -1301,6 +1364,9 @@ impl BoundSelect {
 						..
 					}
 					| BoundExpr::Cast {
+						..
+					}
+					| BoundExpr::Collate {
 						..
 					}
 					| BoundExpr::ScalarSubquery(_)
@@ -1391,6 +1457,9 @@ impl BoundSelect {
 			| BoundExpr::Cast {
 				..
 			}
+			| BoundExpr::Collate {
+				..
+			}
 			| BoundExpr::ScalarSubquery(_)
 			| BoundExpr::Exists(_)
 			| BoundExpr::InSubquery {
@@ -1442,11 +1511,19 @@ impl BoundSelect {
 		})
 	}
 
-	/// Infer the SQL type of an expression in the context of this SELECT.
-	pub fn infer_expr_type(&self, expr: &BoundExpr, catalog: &dyn BinderCatalog) -> SqlType {
+	/// Infer the SQL type of an expression in the context of this SELECT, as `policy`'s dialect
+	/// types it. PostgreSQL gives an integer constant the type `integer` when it fits one, as
+	/// `bigint` otherwise, so that an expression over constants is an `integer` as well; MySQL
+	/// gives every integer constant the type `BIGINT`.
+	pub fn infer_expr_type(
+		&self,
+		expr: &BoundExpr,
+		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
+	) -> SqlType {
 		match expr {
 			BoundExpr::Literal(lit) => match lit {
-				BoundLiteral::Integer(_) => SqlType::Int8,
+				BoundLiteral::Integer(n) => integer_constant_type(*n, policy),
 				// An exact unsigned 64-bit value is announced as such, not as `numeric`.
 				BoundLiteral::Unsigned(_) => SqlType::UInt8,
 				BoundLiteral::Float(_) => SqlType::Float8,
@@ -1473,6 +1550,10 @@ impl BoundSelect {
 				target_type,
 				..
 			} => SqlType::from_name(target_type),
+			BoundExpr::Collate {
+				expr,
+				..
+			} => self.infer_expr_type(expr, catalog, policy),
 			BoundExpr::Binary {
 				left,
 				op,
@@ -1499,19 +1580,31 @@ impl BoundSelect {
 				BoundBinaryOp::JsonExtractText | BoundBinaryOp::JsonPathExtractText => {
 					SqlType::Text
 				}
-				BoundBinaryOp::JsonContains => SqlType::Bool,
+				BoundBinaryOp::JsonContains
+				| BoundBinaryOp::JsonKeyExists
+				| BoundBinaryOp::JsonAnyKeyExists
+				| BoundBinaryOp::JsonAllKeysExist
+				| BoundBinaryOp::ArrayContains
+				| BoundBinaryOp::ArrayContainedBy
+				| BoundBinaryOp::ArrayOverlaps => SqlType::Bool,
 				BoundBinaryOp::VectorDistance(_) => SqlType::Float8,
 				BoundBinaryOp::Add
 				| BoundBinaryOp::Subtract
 				| BoundBinaryOp::Multiply
 				| BoundBinaryOp::Divide
 				| BoundBinaryOp::Remainder => {
-					let lt = self.infer_expr_type(left, catalog);
-					let rt = self.infer_expr_type(right, catalog);
+					let lt = self.infer_expr_type(left, catalog, policy);
+					let rt = self.infer_expr_type(right, catalog, policy);
 					if let Some(temporal) = SqlType::temporal_arithmetic(lt, *op, rt) {
 						return temporal;
 					}
-					if lt == SqlType::Float8
+					if policy.dialect == SqlDialect::Postgres
+						&& lt == SqlType::Float4
+						&& rt == SqlType::Float4
+					{
+						// PostgreSQL adds single-precision values as `real`, MySQL as `DOUBLE`.
+						SqlType::Float4
+					} else if lt == SqlType::Float8
 						|| rt == SqlType::Float8
 						|| lt == SqlType::Float4
 						|| rt == SqlType::Float4
@@ -1537,9 +1630,17 @@ impl BoundSelect {
 				expr,
 			} => match op {
 				BoundUnaryOp::Not => SqlType::Bool,
-				BoundUnaryOp::Positive | BoundUnaryOp::Negate => {
-					self.infer_expr_type(expr, catalog)
+				// PostgreSQL reads the sign of a constant as part of it, so the lowest `integer`
+				// is an `integer`.
+				BoundUnaryOp::Negate => {
+					if let BoundExpr::Literal(BoundLiteral::Integer(n)) = &**expr {
+						n.checked_neg()
+							.map_or(SqlType::Int8, |negated| integer_constant_type(negated, policy))
+					} else {
+						self.infer_expr_type(expr, catalog, policy)
+					}
 				}
+				BoundUnaryOp::Positive => self.infer_expr_type(expr, catalog, policy),
 			},
 			BoundExpr::IsNull {
 				..
@@ -1557,9 +1658,11 @@ impl BoundSelect {
 			} => {
 				let arg_types: Vec<Option<SqlType>> = args
 					.iter()
-					.map(|a| (!is_null_literal(a)).then(|| self.infer_expr_type(a, catalog)))
+					.map(|a| {
+						(!is_null_literal(a)).then(|| self.infer_expr_type(a, catalog, policy))
+					})
 					.collect();
-				FunctionRegistry::infer_return_type_of_arguments(name, &arg_types)
+				FunctionRegistry::infer_return_type_of_arguments(name, policy.dialect, &arg_types)
 			}
 			BoundExpr::WindowFunction {
 				name,
@@ -1567,8 +1670,8 @@ impl BoundSelect {
 				..
 			} => {
 				let arg_types: Vec<_> =
-					args.iter().map(|a| self.infer_expr_type(a, catalog)).collect();
-				FunctionRegistry::infer_return_type_any(name, &arg_types)
+					args.iter().map(|a| self.infer_expr_type(a, catalog, policy)).collect();
+				FunctionRegistry::infer_return_type(name, policy.dialect, &arg_types)
 			}
 			BoundExpr::Param {
 				..
@@ -1589,16 +1692,10 @@ impl BoundSelect {
 						.map(|(_, then_expr)| then_expr)
 						.chain(else_expr.as_deref())
 						.filter(|branch| !is_null_literal(branch))
-						.map(|branch| self.infer_expr_type(branch, catalog)),
+						.map(|branch| self.infer_expr_type(branch, catalog, policy)),
 				)
 			}
-			BoundExpr::ScalarSubquery(sub) => {
-				if let Some(target) = sub.targets.first() {
-					self.infer_expr_type(&target.expr, catalog)
-				} else {
-					SqlType::Unknown
-				}
-			}
+			BoundExpr::ScalarSubquery(sub) => sub.result_column_type(0, catalog, policy),
 			BoundExpr::Exists(_) => SqlType::Bool,
 			BoundExpr::InSubquery {
 				..
@@ -1618,44 +1715,145 @@ impl BoundSelect {
 		}
 	}
 
-	/// Infer parameter types based on their usage in expressions and predicates.
+	/// Infer parameter types based on their usage in expressions and predicates, typing the
+	/// constants a parameter is compared with as PostgreSQL does.
 	pub fn describe_parameters(&self, catalog: &dyn BinderCatalog) -> ParameterDescriptor {
+		self.describe_parameters_with(catalog, &DialectPolicy::postgres())
+	}
+
+	/// As [`Self::describe_parameters`], typing the constants as `policy`'s dialect does.
+	pub fn describe_parameters_with(
+		&self,
+		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
+	) -> ParameterDescriptor {
+		self.describe_parameters_within(catalog, policy, &[])
+	}
+
+	/// As [`Self::describe_parameters_with`], for a select under the common table expressions
+	/// whose queries are `described`, which have been described already: a derived table that is
+	/// one of them (the copy a reference to it is bound as) is not described again.
+	///
+	/// A parameter that several parts of this select use takes the type the first of them gives
+	/// it, in the order PostgreSQL analyses a select: the queries of its `WITH` clause, each in
+	/// full and in the order they are written; its `FROM` clause, as
+	/// [`Self::collect_source_parameters`] reads it; its select list, the sort keys of its
+	/// aggregates among it; its `WHERE` clause; the clauses
+	/// [`Self::collect_clause_parameters`] reads; `OFFSET`, then `LIMIT`; its windows, frames
+	/// included, as [`Self::collect_window_parameters`] reads them; and last the queries combined
+	/// with it in a set operation.
+	///
+	/// A parameter that several parts compare with columns of different enums, or of lists of the
+	/// labels of different enums, which PostgreSQL refuses, takes the enum of the first of them in
+	/// the same order. A parameter set beside both a label and a list of labels is described as
+	/// the label.
+	pub(super) fn describe_parameters_within(
+		&self,
+		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
+		described: &[&BoundSelect],
+	) -> ParameterDescriptor {
+		self.describe_parameters_ordered(catalog, policy, described, ListOrder::BeforeWhere)
+	}
+
+	/// The parameters of the select a write is analysed as (see [`pgsql::PgWriteAnalysis`]),
+	/// whose select list is the write's `RETURNING` list: described as
+	/// [`Self::describe_parameters_within`] describes a select, except that the `WHERE` clause is
+	/// typed before the select list, as PostgreSQL analyses the condition of an `UPDATE` or a
+	/// `DELETE` before its `RETURNING` list.
+	pub(crate) fn describe_write_parameters(
+		&self,
+		catalog: &dyn BinderCatalog,
+	) -> ParameterDescriptor {
+		self.describe_parameters_ordered(
+			catalog,
+			&DialectPolicy::postgres(),
+			&[],
+			ListOrder::AfterWhere,
+		)
+	}
+
+	fn describe_parameters_ordered(
+		&self,
+		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
+		described: &[&BoundSelect],
+		list_order: ListOrder,
+	) -> ParameterDescriptor {
 		let mut param_map = HashMap::new();
+		// The enums of the parameters, and the enums of the lists of labels they stand for, are
+		// taken part by part with their types, each keeping the first a part gives it.
+		let mut enum_params = HashMap::new();
+		let mut enum_arrays = HashMap::new();
 
-		if let Some(where_clause) = &self.where_clause {
-			self.collect_param_types_from_expr(where_clause, catalog, &mut param_map);
+		let mut described = described.to_vec();
+		self.collect_with_query_parameters(
+			catalog,
+			policy,
+			&mut param_map,
+			&mut enum_params,
+			&mut described,
+		);
+
+		if let Some(source) = &self.from {
+			self.collect_source_parameters(
+				source,
+				catalog,
+				policy,
+				&mut param_map,
+				&mut enum_params,
+				&described,
+			);
 		}
 
-		for target in &self.targets {
-			self.collect_param_types_from_expr(&target.expr, catalog, &mut param_map);
-		}
-
-		for order in &self.order_by {
-			self.collect_param_types_from_expr(&order.expr, catalog, &mut param_map);
-		}
-
-		if let Some(with) = &self.with {
-			for cte in &with.ctes {
-				if let Some(where_clause) = &cte.query.where_clause {
-					cte.query.collect_param_types_from_expr(where_clause, catalog, &mut param_map);
-				}
-				for target in &cte.query.targets {
-					cte.query.collect_param_types_from_expr(&target.expr, catalog, &mut param_map);
-				}
+		// A select that stands for a parenthesised query holds that query's select list, which the
+		// query types when it is described, after its FROM clause. The windows of the window
+		// functions of the list are read with the windows of the select.
+		let list = |param_map: &mut HashMap<usize, SqlType>,
+		            enum_params: &mut HashMap<usize, u32>,
+		            enum_arrays: &mut HashMap<usize, u32>| {
+			if self.group.is_some() {
+				return;
+			}
+			for target in &self.targets {
+				self.collect_param_types(&target.expr, catalog, policy, param_map);
+			}
+			self.collect_aggregate_order_parameters(catalog, policy, param_map);
+			for target in &self.targets {
+				Self::collect_enum_params_reading(&target.expr, false, catalog, enum_params);
+				Self::collect_enum_array_params_reading(&target.expr, false, catalog, enum_arrays);
+			}
+			self.collect_aggregate_order_enum_params(catalog, enum_params);
+		};
+		let condition = |param_map: &mut HashMap<usize, SqlType>,
+		                 enum_params: &mut HashMap<usize, u32>,
+		                 enum_arrays: &mut HashMap<usize, u32>| {
+			if let Some(where_clause) = &self.where_clause {
+				self.collect_param_types(where_clause, catalog, policy, param_map);
+				Self::collect_enum_params(where_clause, catalog, enum_params);
+				Self::collect_enum_array_params(where_clause, catalog, enum_arrays);
+			}
+		};
+		match list_order {
+			ListOrder::BeforeWhere => {
+				list(&mut param_map, &mut enum_params, &mut enum_arrays);
+				condition(&mut param_map, &mut enum_params, &mut enum_arrays);
+			}
+			ListOrder::AfterWhere => {
+				condition(&mut param_map, &mut enum_params, &mut enum_arrays);
+				list(&mut param_map, &mut enum_params, &mut enum_arrays);
 			}
 		}
 
-		for win in &self.windows {
-			for p in &win.spec.partition_by {
-				self.collect_param_types_from_expr(p, catalog, &mut param_map);
-			}
-			for o in &win.spec.order_by {
-				self.collect_param_types_from_expr(&o.expr, catalog, &mut param_map);
-			}
-		}
+		self.collect_clause_parameters(catalog, policy, &mut param_map);
+		self.collect_clause_enum_params(catalog, &mut enum_params, &mut enum_arrays);
+		let clause_enums = self.clause_enum_slots(catalog);
 
-		for expression in self.limit.iter().chain(self.offset.iter()) {
-			self.collect_param_types_from_expr(expression, catalog, &mut param_map);
+		// A parameter that is the whole of `OFFSET` or `LIMIT` and that nothing before it has
+		// typed is a `bigint`, the type PostgreSQL coerces them to.
+		for expression in self.offset.iter().chain(self.limit.iter()) {
+			self.collect_param_types(expression, catalog, policy, &mut param_map);
+			Self::collect_enum_params(expression, catalog, &mut enum_params);
 			if let BoundExpr::Param {
 				index,
 				..
@@ -1668,9 +1866,19 @@ impl BoundSelect {
 			}
 		}
 
-		if let Some(source) = &self.from {
-			self.collect_source_parameters(source, catalog, &mut param_map);
-		}
+		// The windows are the last part of this select to be typed, and the queries that follow it
+		// in a set operation are typed after all of it, as PostgreSQL types each query in full
+		// before the next.
+		self.collect_window_parameters(catalog, policy, &mut param_map);
+		self.collect_window_enum_params(catalog, &mut enum_params, &mut enum_arrays);
+
+		self.collect_set_operand_parameters(
+			catalog,
+			policy,
+			&mut param_map,
+			&mut enum_params,
+			&described,
+		);
 
 		let max_idx = param_map.keys().copied().max().unwrap_or(0);
 		let mut param_types = Vec::with_capacity(max_idx);
@@ -1678,18 +1886,212 @@ impl BoundSelect {
 			param_types.push(param_map.get(&idx).copied().unwrap_or(SqlType::Unknown));
 		}
 
-		let mut enum_params = HashMap::new();
-		for expr in self
-			.where_clause
-			.iter()
-			.chain(self.having.iter())
-			.chain(self.targets.iter().map(|target| &target.expr))
-		{
-			Self::collect_enum_params(expr, catalog, &mut enum_params);
-		}
+		let enum_params = Self::enum_slots_of(&enum_params, &clause_enums, param_types.len());
+		// The client is told one type for a parameter: one set beside both a label and a list of
+		// labels is described as the label.
+		enum_arrays.retain(|index, _| {
+			index.checked_sub(1).and_then(|slot| enum_params.get(slot)).is_none_or(Option::is_none)
+		});
 		ParameterDescriptor {
-			enum_params: Self::enum_param_slots(&enum_params, param_types.len()),
+			enum_params,
+			enum_array_params: Self::enum_param_slots(&enum_arrays, param_types.len()),
 			param_types,
+		}
+	}
+
+	/// Takes the parameter types that the windows of this select give, for the parameters nothing
+	/// else has typed yet: those of the windows of the `WINDOW` clause, then those of the windows
+	/// written in the `OVER` of a window function of the select list, `ORDER BY` or `DISTINCT ON`,
+	/// in the order they are written, each in full before the next as
+	/// [`Self::collect_window_spec_parameters`] reads it. PostgreSQL analyses the windows of a
+	/// select after its other clauses, `LIMIT` included, and accepts a window function in no other
+	/// clause of a select: it refuses one in `WHERE`, `GROUP BY`, `HAVING`, `LIMIT`,
+	/// `OFFSET`, a join condition, a `FILTER` clause, the arguments or sort keys of an aggregate,
+	/// the arguments of a window function and the keys of a window. A window function inside a
+	/// subquery is the subquery's own, and is read when the subquery is described. A select that
+	/// stands for a parenthesised query holds that query's select list, whose windows the query
+	/// reads when it is described, after its own clauses.
+	fn collect_window_parameters(
+		&self,
+		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
+		params: &mut HashMap<usize, SqlType>,
+	) {
+		if self.group.is_some() {
+			return;
+		}
+		for window in &self.windows {
+			self.collect_window_spec_parameters(&window.spec, catalog, policy, params);
+		}
+		self.for_each_clause_expr(&mut |clause, expr| {
+			if matches!(
+				clause,
+				clause_parameters::Clause::SelectList
+					| clause_parameters::Clause::OrderBy
+					| clause_parameters::Clause::DistinctOn
+			) {
+				self.collect_window_function_parameters(expr, catalog, policy, params);
+			}
+		});
+	}
+
+	/// Takes the parameter types that the windows written in the `OVER` of the window functions
+	/// `expr` holds give, outside a subquery, in the order they are written.
+	fn collect_window_function_parameters(
+		&self,
+		expr: &BoundExpr,
+		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
+		params: &mut HashMap<usize, SqlType>,
+	) {
+		if let BoundExpr::WindowFunction {
+			spec,
+			..
+		} = expr
+		{
+			self.collect_window_spec_parameters(spec, catalog, policy, params);
+		}
+		expr.for_each_child(&mut |child| {
+			self.collect_window_function_parameters(child, catalog, policy, params)
+		});
+	}
+
+	/// Takes the parameter types the partition keys, then the sort keys, then the frame bounds of
+	/// the window `spec` give, the bounds as [`Self::collect_frame_parameters`] reads them.
+	fn collect_window_spec_parameters(
+		&self,
+		spec: &crate::ir::BoundWindowSpec,
+		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
+		params: &mut HashMap<usize, SqlType>,
+	) {
+		for p in &spec.partition_by {
+			self.collect_param_types(p, catalog, policy, params);
+		}
+		for o in &spec.order_by {
+			self.collect_param_types(&o.expr, catalog, policy, params);
+		}
+		self.collect_frame_parameters(spec, catalog, policy, params);
+	}
+
+	/// Notes the enums that the `HAVING` condition, the `ORDER BY` keys, the `GROUP BY` keys and
+	/// the `DISTINCT ON` keys of this select compare parameters with, in that order, the order
+	/// [`Self::collect_clause_parameters`] types them in, in `enum_params`, and the lists of labels
+	/// `HAVING` compares them with in `enum_arrays`. The windows of the window functions of
+	/// `ORDER BY` and `DISTINCT ON` are read with the windows of the select
+	/// ([`Self::collect_window_enum_params`]).
+	fn collect_clause_enum_params(
+		&self,
+		catalog: &dyn BinderCatalog,
+		enum_params: &mut HashMap<usize, u32>,
+		enum_arrays: &mut HashMap<usize, u32>,
+	) {
+		use clause_parameters::Clause;
+		for wanted in [Clause::Having, Clause::OrderBy, Clause::GroupBy, Clause::DistinctOn] {
+			self.for_each_clause_expr(&mut |clause, expr| {
+				if clause != wanted {
+					return;
+				}
+				Self::collect_enum_params_reading(expr, false, catalog, enum_params);
+				if clause == Clause::Having {
+					Self::collect_enum_array_params(expr, catalog, enum_arrays);
+				}
+			});
+		}
+	}
+
+	/// Notes the enums that the windows of this select compare parameters with, in the order
+	/// [`Self::collect_window_parameters`] types them in: the windows of the `WINDOW` clause, then
+	/// those written in the `OVER` of a window function of the select list, `ORDER BY` or
+	/// `DISTINCT ON`, in `enum_params`, and the lists of labels the windows of the window functions
+	/// of the select list compare them with in `enum_arrays`. A select that stands for a
+	/// parenthesised query holds that query's select list, whose windows the query reads.
+	fn collect_window_enum_params(
+		&self,
+		catalog: &dyn BinderCatalog,
+		enum_params: &mut HashMap<usize, u32>,
+		enum_arrays: &mut HashMap<usize, u32>,
+	) {
+		if self.group.is_some() {
+			return;
+		}
+		for window in &self.windows {
+			Self::for_each_window_spec_expr(&window.spec, &mut |expr| {
+				Self::collect_enum_params(expr, catalog, enum_params);
+			});
+		}
+		self.for_each_clause_expr(&mut |clause, expr| {
+			use clause_parameters::Clause;
+			let arrays = match clause {
+				Clause::SelectList => Some(&mut *enum_arrays),
+				Clause::OrderBy | Clause::DistinctOn => None,
+				Clause::Where
+				| Clause::Having
+				| Clause::GroupBy
+				| Clause::Window
+				| Clause::Limit
+				| Clause::Offset
+				| Clause::JoinOn
+				| Clause::Lateral => return,
+			};
+			Self::collect_window_function_enum_params(expr, catalog, enum_params, arrays);
+		});
+	}
+
+	/// Notes the enums that the windows written in the `OVER` of the window functions `expr` holds
+	/// outside a subquery compare parameters with, in the order they are written, in
+	/// `enum_params`, and the lists of labels they compare them with in `enum_arrays` where it is
+	/// given.
+	fn collect_window_function_enum_params(
+		expr: &BoundExpr,
+		catalog: &dyn BinderCatalog,
+		enum_params: &mut HashMap<usize, u32>,
+		mut enum_arrays: Option<&mut HashMap<usize, u32>>,
+	) {
+		if let BoundExpr::WindowFunction {
+			spec,
+			..
+		} = expr
+		{
+			Self::for_each_window_spec_expr(spec, &mut |key| {
+				Self::collect_enum_params(key, catalog, enum_params);
+				if let Some(arrays) = enum_arrays.as_deref_mut() {
+					Self::collect_enum_array_params(key, catalog, arrays);
+				}
+			});
+		}
+		expr.for_each_child(&mut |child| {
+			Self::collect_window_function_enum_params(
+				child,
+				catalog,
+				enum_params,
+				enum_arrays.as_deref_mut(),
+			);
+		});
+	}
+
+	/// Calls `visit` with the partition keys, then the sort keys, then the frame offsets of the
+	/// window `spec`, the order [`Self::collect_window_spec_parameters`] types them in.
+	fn for_each_window_spec_expr(
+		spec: &crate::ir::BoundWindowSpec,
+		visit: &mut dyn FnMut(&BoundExpr),
+	) {
+		for key in &spec.partition_by {
+			visit(key);
+		}
+		for order in &spec.order_by {
+			visit(&order.expr);
+		}
+		if let Some(frame) = &spec.frame {
+			for bound in std::iter::once(&frame.start).chain(&frame.end) {
+				match bound {
+					crate::ir::BoundWindowFrameBound::Preceding(offset)
+					| crate::ir::BoundWindowFrameBound::Following(offset) => visit(offset),
+					crate::ir::BoundWindowFrameBound::CurrentRow
+					| crate::ir::BoundWindowFrameBound::UnboundedPreceding
+					| crate::ir::BoundWindowFrameBound::UnboundedFollowing => {}
+				}
+			}
 		}
 	}
 
@@ -1704,89 +2106,101 @@ impl BoundSelect {
 		(1..=count).map(|index| enum_params.get(&index).copied()).collect()
 	}
 
-	/// Notes the parameters that `expr` compares with, or assigns to, a column holding one enum
-	/// label, by the id of the enum's type.
+	/// Notes the parameters that `expr`, or an expression it is built from, compares with, or
+	/// assigns to, a column holding a list of the labels of one enum (`mood[]`), by the id of the
+	/// enum's type. A parameter that stands for a whole list is noted; one that stands for an
+	/// element of it, or an expression over a column of another shape, is not. A parameter set
+	/// beside two such columns keeps the enum of the first, as `out` keeps one it already holds.
+	pub(crate) fn collect_enum_array_params(
+		expr: &BoundExpr,
+		catalog: &dyn BinderCatalog,
+		out: &mut HashMap<usize, u32>,
+	) {
+		Self::collect_enum_array_params_reading(expr, true, catalog, out);
+	}
+
+	/// As [`Self::collect_enum_array_params`], reading the windows of the window functions among
+	/// `expr` only where `windows` is set.
+	fn collect_enum_array_params_reading(
+		expr: &BoundExpr,
+		windows: bool,
+		catalog: &dyn BinderCatalog,
+		out: &mut HashMap<usize, u32>,
+	) {
+		for (index, id) in Self::compared_enum_params(expr, true, catalog)
+			.into_iter()
+			.chain(Self::wrapped_enum_params(expr, true, catalog))
+		{
+			out.entry(index).or_insert(id);
+		}
+		Self::for_each_enum_operand(expr, windows, &mut |child| {
+			Self::collect_enum_array_params_reading(child, windows, catalog, out);
+		});
+	}
+
+	/// Notes the parameters that `expr`, or an expression it is built from, compares with, or
+	/// assigns to, a column holding one enum label, by the id of the enum's type. The selects of
+	/// the subqueries among them are read as [`Self::collect_enum_slots`] reads a select. A
+	/// parameter set beside two such columns keeps the enum of the first, as `out` keeps one it
+	/// already holds.
 	pub(crate) fn collect_enum_params(
 		expr: &BoundExpr,
 		catalog: &dyn BinderCatalog,
 		out: &mut HashMap<usize, u32>,
 	) {
-		let enum_id = |expr: &BoundExpr| -> Option<u32> {
-			let reference = crate::lower::enum_rank::scalar_enum(expr)?;
-			match reference {
-				crate::catalog::EnumRef::Named(name) => {
-					catalog.enum_type(name).map(|definition| definition.id)
-				}
-				crate::catalog::EnumRef::Inline(_) => None,
-			}
-		};
+		Self::collect_enum_params_reading(expr, true, catalog, out);
+	}
+
+	/// Calls `visit` with each expression `expr` is directly built from, as
+	/// [`BoundExpr::for_each_child`] does, leaving out the expressions of the window of a window
+	/// function unless `windows` is set: PostgreSQL types the windows of a select after its other
+	/// clauses, where [`Self::collect_window_enum_params`] reads them.
+	fn for_each_enum_operand(expr: &BoundExpr, windows: bool, visit: &mut dyn FnMut(&BoundExpr)) {
+		if let BoundExpr::WindowFunction {
+			args,
+			..
+		} = expr && !windows
+		{
+			args.iter().for_each(visit);
+		} else {
+			expr.for_each_child(visit);
+		}
+	}
+
+	/// As [`Self::collect_enum_params`], reading the windows of the window functions among `expr`
+	/// only where `windows` is set.
+	fn collect_enum_params_reading(
+		expr: &BoundExpr,
+		windows: bool,
+		catalog: &dyn BinderCatalog,
+		out: &mut HashMap<usize, u32>,
+	) {
 		match expr {
+			BoundExpr::ScalarSubquery(subquery)
+			| BoundExpr::Exists(subquery)
+			| BoundExpr::ArraySubquery(subquery)
+			| BoundExpr::InSubquery {
+				subquery,
+				..
+			} => subquery.collect_enum_slots(catalog, out),
 			BoundExpr::Binary {
-				left,
-				right,
-				..
-			} => {
-				for (param, other) in [(&**left, &**right), (&**right, &**left)] {
-					if let BoundExpr::Param {
-						index,
-						..
-					} = param && let Some(id) = enum_id(other)
-					{
-						out.insert(*index, id);
-					}
-				}
-				Self::collect_enum_params(left, catalog, out);
-				Self::collect_enum_params(right, catalog, out);
-			}
-			BoundExpr::Unary {
-				expr,
 				..
 			}
-			| BoundExpr::IsNull {
-				expr,
+			| BoundExpr::InList {
 				..
-			} => Self::collect_enum_params(expr, catalog, out),
-			BoundExpr::InList {
-				expr,
-				list,
-				..
-			} => {
-				if let Some(id) = enum_id(expr) {
-					for item in list {
-						if let BoundExpr::Param {
-							index,
-							..
-						} = item
-						{
-							out.insert(*index, id);
-						}
-					}
-				}
 			}
-			BoundExpr::Between {
-				expr,
-				low,
-				high,
+			| BoundExpr::Between {
 				..
-			} => {
-				if let Some(id) = enum_id(expr) {
-					for bound in [low, high] {
-						if let BoundExpr::Param {
-							index,
-							..
-						} = &**bound
-						{
-							out.insert(*index, id);
-						}
-					}
-				}
 			}
-			BoundExpr::Literal(_)
+			| BoundExpr::Literal(_)
 			| BoundExpr::Column(_)
 			| BoundExpr::Access {
 				..
 			}
 			| BoundExpr::Param {
+				..
+			}
+			| BoundExpr::Unary {
 				..
 			}
 			| BoundExpr::FunctionCall {
@@ -1795,15 +2209,15 @@ impl BoundSelect {
 			| BoundExpr::Case {
 				..
 			}
+			| BoundExpr::IsNull {
+				..
+			}
 			| BoundExpr::Cast {
 				..
 			}
-			| BoundExpr::ScalarSubquery(_)
-			| BoundExpr::Exists(_)
-			| BoundExpr::InSubquery {
+			| BoundExpr::Collate {
 				..
 			}
-			| BoundExpr::ArraySubquery(_)
 			| BoundExpr::WindowFunction {
 				..
 			}
@@ -1812,42 +2226,442 @@ impl BoundSelect {
 				..
 			} => {}
 		}
+		for (index, id) in Self::compared_enum_params(expr, false, catalog)
+			.into_iter()
+			.chain(Self::wrapped_enum_params(expr, false, catalog))
+		{
+			out.entry(index).or_insert(id);
+		}
+		Self::for_each_enum_operand(expr, windows, &mut |child| {
+			Self::collect_enum_params_reading(child, windows, catalog, out);
+		});
 	}
 
+	/// The parameters that `expr` itself compares with an expression of a named enum (a column,
+	/// or an expression [`Self::expr_enum_id`] resolves through), each with the id of that enum,
+	/// where the parameter holds a list of its labels if `list` is set and one label otherwise, in
+	/// the order they are compared. PostgreSQL compares the two sides of a comparison, the subject
+	/// of an `IN` list with each item, the subject of a `BETWEEN` with each bound, and the operand
+	/// of a simple `CASE` with the value of each branch, and types a parameter on either side by
+	/// the other; it compares no two items, no two bounds and no two values with each other, so
+	/// `'ok' IN (feel, $1)` and `CASE 'ok' WHEN feel THEN 1 WHEN $1 THEN 2 END` give `$1` the type
+	/// of `'ok'`. The binary operators that relate their two sides so are those
+	/// [`Self::resolves_operands_together`] names.
+	fn compared_enum_params(
+		expr: &BoundExpr,
+		list: bool,
+		catalog: &dyn BinderCatalog,
+	) -> Vec<(usize, u32)> {
+		let pairs: Vec<(&BoundExpr, &BoundExpr)> = match expr {
+			BoundExpr::Binary {
+				left,
+				op,
+				right,
+			} if Self::resolves_operands_together(*op, list) => vec![(&**left, &**right)],
+			BoundExpr::Binary {
+				..
+			} => return Vec::new(),
+			BoundExpr::InList {
+				expr: subject,
+				list: items,
+				..
+			} => items.iter().map(|item| (&**subject, item)).collect(),
+			BoundExpr::Between {
+				expr: subject,
+				low,
+				high,
+				..
+			} => vec![(&**subject, &**low), (&**subject, &**high)],
+			BoundExpr::Case {
+				operand: Some(operand),
+				branches,
+				..
+			} => branches.iter().map(|(value, _)| (&**operand, value)).collect(),
+			BoundExpr::Literal(_)
+			| BoundExpr::Column(_)
+			| BoundExpr::Access {
+				..
+			}
+			| BoundExpr::Param {
+				..
+			}
+			| BoundExpr::Unary {
+				..
+			}
+			| BoundExpr::FunctionCall {
+				..
+			}
+			| BoundExpr::Case {
+				operand: None,
+				..
+			}
+			| BoundExpr::IsNull {
+				..
+			}
+			| BoundExpr::Cast {
+				..
+			}
+			| BoundExpr::Collate {
+				..
+			}
+			| BoundExpr::ScalarSubquery(_)
+			| BoundExpr::Exists(_)
+			| BoundExpr::ArraySubquery(_)
+			| BoundExpr::InSubquery {
+				..
+			}
+			| BoundExpr::WindowFunction {
+				..
+			}
+			| BoundExpr::UserVar(_)
+			| BoundExpr::SystemVar {
+				..
+			} => return Vec::new(),
+		};
+		let mut found = Vec::new();
+		for (one, other) in pairs {
+			for (param, other) in [(one, other), (other, one)] {
+				if let BoundExpr::Param {
+					index,
+					..
+				} = param && let Some(id) = Self::expr_enum_id(other, list, catalog)
+				{
+					found.push((*index, id));
+				}
+			}
+		}
+		found
+	}
+
+	/// The id of the named enum whose labels `expr` holds, a list of them where `list` is set and
+	/// one of them otherwise: a column of that shape, an explicit cast to that shape
+	/// (`'sad'::mood`, `NULL::mood[]`), or a `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` or `CASE`
+	/// one of whose operands of one type (the arguments of the function, the results of the
+	/// `CASE`) holds them, as PostgreSQL resolves the type of these expressions from those
+	/// operands. The search follows the expression tree down from `expr`, so it is bounded by the
+	/// depth of that tree.
+	fn expr_enum_id(expr: &BoundExpr, list: bool, catalog: &dyn BinderCatalog) -> Option<u32> {
+		match expr {
+			BoundExpr::Cast {
+				target_type,
+				..
+			} => Self::cast_enum_id(target_type, list, catalog),
+			BoundExpr::FunctionCall {
+				name,
+				args,
+				..
+			} if Self::resolves_args_together(name) => {
+				args.iter().find_map(|arg| Self::expr_enum_id(arg, list, catalog))
+			}
+			BoundExpr::Case {
+				branches,
+				else_expr,
+				..
+			} => branches
+				.iter()
+				.map(|(_, result)| result)
+				.chain(else_expr.as_deref())
+				.find_map(|result| Self::expr_enum_id(result, list, catalog)),
+			BoundExpr::Column(_) => {
+				let reference = if list {
+					crate::lower::enum_rank::array_enum(expr)
+				} else {
+					crate::lower::enum_rank::scalar_enum(expr)
+				}?;
+				match reference {
+					crate::catalog::EnumRef::Named(name) => {
+						catalog.enum_type(name).map(|definition| definition.id)
+					}
+					crate::catalog::EnumRef::Inline(_) => None,
+				}
+			}
+			BoundExpr::FunctionCall {
+				..
+			}
+			| BoundExpr::Literal(_)
+			| BoundExpr::Access {
+				..
+			}
+			| BoundExpr::Param {
+				..
+			}
+			| BoundExpr::Binary {
+				..
+			}
+			| BoundExpr::Unary {
+				..
+			}
+			| BoundExpr::Between {
+				..
+			}
+			| BoundExpr::InList {
+				..
+			}
+			| BoundExpr::IsNull {
+				..
+			}
+			| BoundExpr::Collate {
+				..
+			}
+			| BoundExpr::ScalarSubquery(_)
+			| BoundExpr::Exists(_)
+			| BoundExpr::ArraySubquery(_)
+			| BoundExpr::InSubquery {
+				..
+			}
+			| BoundExpr::WindowFunction {
+				..
+			}
+			| BoundExpr::UserVar(_)
+			| BoundExpr::SystemVar {
+				..
+			} => None,
+		}
+	}
+
+	/// The id of the named enum a cast to `target_type` makes its value a list of the labels of
+	/// where `list` is set, and one label of otherwise. The binder writes a cast to an enum as
+	/// `enum:<name>` followed by one `[]` for each array level; PostgreSQL gives an array of any
+	/// number of levels the enum's one array type, so every level counts as a list. A cast to any
+	/// other type, a domain among them, names no enum.
+	fn cast_enum_id(target_type: &str, list: bool, catalog: &dyn BinderCatalog) -> Option<u32> {
+		let mut name = target_type.strip_prefix("enum:")?;
+		let mut levels = 0usize;
+		while let Some(element) = name.strip_suffix("[]") {
+			name = element;
+			levels += 1;
+		}
+		if (levels > 0) != list {
+			return None;
+		}
+		catalog.enum_type(name).map(|definition| definition.id)
+	}
+
+	/// Whether PostgreSQL resolves a parameter on one side of `op` to the type of an enum, or of a
+	/// list of its labels where `list` is set, on the other: a comparison (`=`, `<>`, `<`, `<=`,
+	/// `>`, `>=`, `IS [NOT] DISTINCT FROM`) for either, and the array operators `@>`, `<@`, `&&`
+	/// and `||` for a list. `||` beside one label reads the parameter as `text`, and the other
+	/// operators take no enum operand.
+	fn resolves_operands_together(op: BoundBinaryOp, list: bool) -> bool {
+		match op {
+			BoundBinaryOp::Equal
+			| BoundBinaryOp::NotEqual
+			| BoundBinaryOp::LessThan
+			| BoundBinaryOp::LessThanEqual
+			| BoundBinaryOp::GreaterThan
+			| BoundBinaryOp::GreaterThanEqual
+			| BoundBinaryOp::NullSafeEqual
+			| BoundBinaryOp::DistinctFrom => true,
+			BoundBinaryOp::ArrayContains
+			| BoundBinaryOp::ArrayContainedBy
+			| BoundBinaryOp::ArrayOverlaps
+			| BoundBinaryOp::Concat => list,
+			BoundBinaryOp::Add
+			| BoundBinaryOp::Subtract
+			| BoundBinaryOp::Multiply
+			| BoundBinaryOp::Divide
+			| BoundBinaryOp::Remainder
+			| BoundBinaryOp::And
+			| BoundBinaryOp::Or
+			| BoundBinaryOp::Like
+			| BoundBinaryOp::ILike
+			| BoundBinaryOp::Regexp
+			| BoundBinaryOp::RegexpCi
+			| BoundBinaryOp::Power
+			| BoundBinaryOp::IntDiv
+			| BoundBinaryOp::JsonExtract
+			| BoundBinaryOp::JsonExtractText
+			| BoundBinaryOp::JsonPathExtract
+			| BoundBinaryOp::JsonPathExtractText
+			| BoundBinaryOp::JsonContains
+			| BoundBinaryOp::JsonKeyExists
+			| BoundBinaryOp::JsonAnyKeyExists
+			| BoundBinaryOp::JsonAllKeysExist
+			| BoundBinaryOp::VectorDistance(_) => false,
+		}
+	}
+
+	/// Whether `name` is a function whose arguments PostgreSQL resolves to one type: `COALESCE`,
+	/// `NULLIF`, `GREATEST` and `LEAST`.
+	fn resolves_args_together(name: &str) -> bool {
+		["coalesce", "nullif", "greatest", "least"]
+			.iter()
+			.any(|peer| name.eq_ignore_ascii_case(peer))
+	}
+
+	/// The parameters that `expr` itself puts beside an expression of a named enum (a column, or
+	/// an expression [`Self::expr_enum_id`] resolves through), each with the id of that enum, where
+	/// the parameter holds a list of its labels if `list` is set and one label otherwise:
+	///
+	/// - In `x op ANY (array)` and `x op ALL (array)`, the array is a list of the labels of the
+	///   enum of `x`, and `x` is a label of the enum of a list of labels.
+	/// - The operands PostgreSQL resolves to one type are of the type of the one that is such an
+	///   expression: the arguments of `COALESCE`, `NULLIF`, `GREATEST` and `LEAST`, and the results
+	///   of a `CASE`, its `ELSE` among them.
+	/// - A parameter cast to an enum, or to a list of its labels (`$1::mood`, `$1::mood[]`), is of
+	///   that type, as PostgreSQL gives a parameter the type it is cast to; a cast applied to that
+	///   cast (`$1::mood::text`) does not change it.
+	///
+	/// A parameter is noted where it is itself such an operand, not where it sits inside one:
+	/// PostgreSQL resolves `COALESCE($1, NULL)` to `text` from its own arguments before the
+	/// expression around it is read. A comparison, an `IN` list, a `BETWEEN` and the values a
+	/// simple `CASE` compares with its operand are read by [`Self::compared_enum_params`].
+	fn wrapped_enum_params(
+		expr: &BoundExpr,
+		list: bool,
+		catalog: &dyn BinderCatalog,
+	) -> Vec<(usize, u32)> {
+		let mut found = Vec::new();
+		let mut note = |operand: &BoundExpr, id: u32| {
+			if let BoundExpr::Param {
+				index,
+				..
+			} = operand
+			{
+				found.push((*index, id));
+			}
+		};
+		if let BoundExpr::Cast {
+			expr: operand,
+			target_type,
+		} = expr && let Some(id) = Self::cast_enum_id(target_type, list, catalog)
+		{
+			note(operand, id);
+		}
+		if let BoundExpr::FunctionCall {
+			name,
+			args,
+			..
+		} = expr && name == crate::functions::QUANTIFIED_ARRAY
+			&& let [subject, array, ..] = args.as_slice()
+		{
+			let (operand, other) = if list {
+				(array, subject)
+			} else {
+				(subject, array)
+			};
+			if let Some(id) = Self::expr_enum_id(other, !list, catalog) {
+				note(operand, id);
+			}
+		}
+		let mut peers: Vec<Vec<&BoundExpr>> = Vec::new();
+		if let BoundExpr::FunctionCall {
+			name,
+			args,
+			..
+		} = expr && Self::resolves_args_together(name)
+		{
+			peers.push(args.iter().collect());
+		}
+		if let BoundExpr::Case {
+			branches,
+			else_expr,
+			..
+		} = expr
+		{
+			peers.push(
+				branches.iter().map(|(_, result)| result).chain(else_expr.as_deref()).collect(),
+			);
+		}
+		for group in peers {
+			if let Some(id) = group.iter().find_map(|peer| Self::expr_enum_id(peer, list, catalog))
+			{
+				for peer in group {
+					note(peer, id);
+				}
+			}
+		}
+		found
+	}
+
+	/// Takes the parameter types of the derived tables, the lateral select lists and the join
+	/// conditions of `source`, for the parameters nothing else has typed yet, in the order
+	/// PostgreSQL analyses a `FROM` clause: its items in the order they are written, and a join's
+	/// condition after both of the relations it joins. Each derived table is described in full
+	/// where it stands. A derived table that is the query of one of the common table expressions
+	/// `described` holds, already described, is skipped. The enums the same parts compare
+	/// parameters with are noted in `enum_params`, in the same order, for the parameters nothing
+	/// else has given one.
 	fn collect_source_parameters(
 		&self,
 		source: &BoundTableSource,
 		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
 		params: &mut HashMap<usize, SqlType>,
+		enum_params: &mut HashMap<usize, u32>,
+		described: &[&BoundSelect],
 	) {
 		match source {
 			BoundTableSource::Subquery {
 				query,
 				..
+			}
+			| BoundTableSource::LateralQuery {
+				query,
+				..
 			} => {
-				for (index, ty) in
-					query.describe_parameters(catalog).param_types.into_iter().enumerate()
-				{
+				if described.iter().any(|definition| query.is_copy_of(definition)) {
+					return;
+				}
+				let query = query.describe_parameters_within(catalog, policy, described);
+				for (index, ty) in query.param_types.into_iter().enumerate() {
 					let existing = params.entry(index + 1).or_insert(ty);
 					if *existing == SqlType::Unknown {
 						*existing = ty;
+					}
+				}
+				for (index, id) in query.enum_params.into_iter().enumerate() {
+					if let Some(id) = id {
+						enum_params.entry(index + 1).or_insert(id);
 					}
 				}
 			}
 			BoundTableSource::Join {
 				left,
 				right,
+				condition,
 				..
 			} => {
-				self.collect_source_parameters(left, catalog, params);
-				self.collect_source_parameters(right, catalog, params);
+				self.collect_source_parameters(
+					left,
+					catalog,
+					policy,
+					params,
+					enum_params,
+					described,
+				);
+				self.collect_source_parameters(
+					right,
+					catalog,
+					policy,
+					params,
+					enum_params,
+					described,
+				);
+				if let Some(BoundJoinCondition::On(on)) = condition {
+					self.collect_param_types(on, catalog, policy, params);
+					Self::collect_enum_params(on, catalog, enum_params);
+				}
 			}
+			// A lateral select list is a query of its own: its expressions, then the windows of its
+			// window functions, frames included. A sort key over a column of the row it extends is
+			// typed in this select, which holds that relation.
 			BoundTableSource::Lateral {
 				targets,
 				..
 			} => {
 				for target in targets {
-					self.collect_param_types_from_expr(&target.expr, catalog, params);
+					self.collect_param_types(&target.expr, catalog, policy, params);
+					Self::collect_enum_params_reading(&target.expr, false, catalog, enum_params);
+				}
+				for target in targets {
+					self.collect_window_function_parameters(&target.expr, catalog, policy, params);
+					Self::collect_window_function_enum_params(
+						&target.expr,
+						catalog,
+						enum_params,
+						None,
+					);
 				}
 			}
 			BoundTableSource::Table {
@@ -1867,8 +2681,10 @@ impl BoundSelect {
 		&self,
 		peers: impl IntoIterator<Item = &'e BoundExpr> + Clone,
 		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
 		params: &mut HashMap<usize, SqlType>,
 	) {
+		Self::type_declared_peers(peers.clone(), catalog, params);
 		let typed = peers
 			.clone()
 			.into_iter()
@@ -1879,7 +2695,7 @@ impl BoundSelect {
 						| BoundExpr::Literal(BoundLiteral::String(_) | BoundLiteral::Null)
 				)
 			})
-			.map(|peer| self.infer_expr_type(peer, catalog))
+			.map(|peer| self.infer_expr_type(peer, catalog, policy))
 			.collect::<Vec<_>>();
 		let ty = SqlType::common(typed);
 		if ty == SqlType::Unknown {
@@ -1911,9 +2727,35 @@ impl BoundSelect {
 		left: &BoundExpr,
 		right: &BoundExpr,
 		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
 		params: &mut HashMap<usize, SqlType>,
 	) {
 		for (operand, other) in [(left, right), (right, left)] {
+			if let BoundExpr::FunctionCall {
+				name,
+				args,
+				..
+			} = operand && name == crate::functions::ARRAY_CONSTRUCTOR
+				&& let SqlType::Array(elem) = self.infer_expr_type(other, catalog, policy)
+				&& *elem != SqlType::Unknown
+			{
+				for arg in args {
+					if let BoundExpr::Param {
+						index,
+						..
+					} = arg
+					{
+						params
+							.entry(*index)
+							.and_modify(|existing| {
+								if *existing == SqlType::Unknown {
+									*existing = *elem;
+								}
+							})
+							.or_insert(*elem);
+					}
+				}
+			}
 			let BoundExpr::Param {
 				index,
 				..
@@ -1926,9 +2768,14 @@ impl BoundSelect {
 				..
 			} = other
 			{
-				params.get(other_index).copied().unwrap_or(SqlType::Unknown)
+				params
+					.get(other_index)
+					.copied()
+					.filter(|ty| *ty != SqlType::Unknown)
+					.or_else(|| crate::binder::containment::declared_parameter_type(other, catalog))
+					.unwrap_or(SqlType::Unknown)
 			} else {
-				self.infer_expr_type(other, catalog)
+				self.infer_expr_type(other, catalog, policy)
 			};
 			if ty != SqlType::Unknown {
 				params
@@ -1943,10 +2790,23 @@ impl BoundSelect {
 		}
 	}
 
+	/// Record the parameter types `expr` gives in `params`, typing the constants it compares them
+	/// with as PostgreSQL does.
 	fn collect_param_types_from_expr(
 		&self,
 		expr: &BoundExpr,
 		catalog: &dyn BinderCatalog,
+		params: &mut HashMap<usize, SqlType>,
+	) {
+		self.collect_param_types(expr, catalog, &DialectPolicy::postgres(), params);
+	}
+
+	/// As [`Self::collect_param_types_from_expr`], typing the constants as `policy`'s dialect does.
+	fn collect_param_types(
+		&self,
+		expr: &BoundExpr,
+		catalog: &dyn BinderCatalog,
+		policy: &DialectPolicy,
 		params: &mut HashMap<usize, SqlType>,
 	) {
 		match expr {
@@ -1955,6 +2815,7 @@ impl BoundSelect {
 				op,
 				right,
 			} => {
+				Self::type_operator_params(*op, left, right, catalog, params);
 				// A parameter of a distance is the vector it is the distance to.
 				if let BoundBinaryOp::VectorDistance(_) = op {
 					for operand in [left, right] {
@@ -1967,9 +2828,50 @@ impl BoundSelect {
 						}
 					}
 				}
-				self.type_comparison_params(left, right, catalog, params);
-				self.collect_param_types_from_expr(left, catalog, params);
-				self.collect_param_types_from_expr(right, catalog, params);
+				if matches!(
+					op,
+					BoundBinaryOp::JsonKeyExists
+						| BoundBinaryOp::JsonAnyKeyExists
+						| BoundBinaryOp::JsonAllKeysExist
+				) {
+					if let BoundExpr::Param {
+						index,
+						..
+					} = &**left
+					{
+						params
+							.entry(*index)
+							.and_modify(|existing| {
+								if *existing == SqlType::Unknown {
+									*existing = SqlType::Json;
+								}
+							})
+							.or_insert(SqlType::Json);
+					}
+					if let BoundExpr::Param {
+						index,
+						..
+					} = &**right
+					{
+						let rhs_ty = if *op == BoundBinaryOp::JsonKeyExists {
+							SqlType::Text
+						} else {
+							SqlType::Array(&SqlType::Text)
+						};
+						params
+							.entry(*index)
+							.and_modify(|existing| {
+								if *existing == SqlType::Unknown {
+									*existing = rhs_ty;
+								}
+							})
+							.or_insert(rhs_ty);
+					}
+				} else {
+					self.type_comparison_params(left, right, catalog, policy, params);
+				}
+				self.collect_param_types(left, catalog, policy, params);
+				self.collect_param_types(right, catalog, policy, params);
 			}
 			BoundExpr::Cast {
 				expr,
@@ -1985,7 +2887,7 @@ impl BoundSelect {
 						params.insert(*index, ty);
 					}
 				}
-				self.collect_param_types_from_expr(expr, catalog, params);
+				self.collect_param_types(expr, catalog, policy, params);
 			}
 			BoundExpr::Unary {
 				expr,
@@ -1995,13 +2897,18 @@ impl BoundSelect {
 				expr,
 				..
 			} => {
-				self.collect_param_types_from_expr(expr, catalog, params);
+				self.collect_param_types(expr, catalog, policy, params);
 			}
 			BoundExpr::FunctionCall {
 				name,
 				args,
 				..
 			} => {
+				Self::type_quantified_element_params(name, args, catalog, params);
+				Self::type_function_peers(name, args, catalog, params);
+				if name == crate::functions::ARRAY_CONSTRUCTOR {
+					self.type_peer_params(args.iter(), catalog, policy, params);
+				}
 				// `x op ANY/ALL ($n)`: the parameter is an array of x's type. An operand whose
 				// type the catalog cannot state is presented as text everywhere else, so its
 				// array is `text[]`.
@@ -2014,7 +2921,7 @@ impl BoundSelect {
 						},
 						..,
 					] = args.as_slice()
-					&& let element = self.infer_expr_type(lhs, catalog)
+					&& let element = self.infer_expr_type(lhs, catalog, policy)
 					&& let Some(array_ty) = SqlType::array_of(if element == SqlType::Unknown {
 						SqlType::Text
 					} else {
@@ -2029,6 +2936,26 @@ impl BoundSelect {
 						})
 						.or_insert(array_ty);
 				}
+				// `substring(s, start [, count])`: positional start and count parameters are
+				// `int4`.
+				if matches!(name.as_str(), "substring" | "substr") {
+					for arg in args.iter().skip(1).take(2) {
+						if let BoundExpr::Param {
+							index,
+							..
+						} = arg
+						{
+							params
+								.entry(*index)
+								.and_modify(|existing| {
+									if *existing == SqlType::Unknown {
+										*existing = SqlType::Int4;
+									}
+								})
+								.or_insert(SqlType::Int4);
+						}
+					}
+				}
 				// A parameter handed to a vector function is the vector it takes.
 				if crate::vector::is_distance_function(name) || name == "inner_product" {
 					for arg in args {
@@ -2042,7 +2969,7 @@ impl BoundSelect {
 					}
 				}
 				for arg in args {
-					self.collect_param_types_from_expr(arg, catalog, params);
+					self.collect_param_types(arg, catalog, policy, params);
 				}
 			}
 			BoundExpr::Case {
@@ -2050,15 +2977,22 @@ impl BoundSelect {
 				branches,
 				else_expr,
 			} => {
+				Self::type_case_peers(
+					operand.as_deref(),
+					branches,
+					else_expr.as_deref(),
+					catalog,
+					params,
+				);
 				if let Some(op) = operand {
-					self.collect_param_types_from_expr(op, catalog, params);
+					self.collect_param_types(op, catalog, policy, params);
 				}
 				for (cond, val) in branches {
-					self.collect_param_types_from_expr(cond, catalog, params);
-					self.collect_param_types_from_expr(val, catalog, params);
+					self.collect_param_types(cond, catalog, policy, params);
+					self.collect_param_types(val, catalog, policy, params);
 				}
 				if let Some(el) = else_expr {
-					self.collect_param_types_from_expr(el, catalog, params);
+					self.collect_param_types(el, catalog, policy, params);
 				}
 			}
 			BoundExpr::Between {
@@ -2069,55 +3003,48 @@ impl BoundSelect {
 			} => {
 				// `a BETWEEN b AND c` is typed as `a >= b` then `a <= c`, so a parameter takes its
 				// type from the first comparison that fixes it.
-				self.type_comparison_params(expr, low, catalog, params);
-				self.type_comparison_params(expr, high, catalog, params);
-				self.collect_param_types_from_expr(expr, catalog, params);
-				self.collect_param_types_from_expr(low, catalog, params);
-				self.collect_param_types_from_expr(high, catalog, params);
+				self.type_comparison_params(expr, low, catalog, policy, params);
+				self.type_comparison_params(expr, high, catalog, policy, params);
+				self.collect_param_types(expr, catalog, policy, params);
+				self.collect_param_types(low, catalog, policy, params);
+				self.collect_param_types(high, catalog, policy, params);
 			}
 			BoundExpr::InList {
 				expr,
 				list,
 				..
 			} => {
-				self.type_peer_params(std::iter::once(&**expr).chain(list), catalog, params);
-				self.collect_param_types_from_expr(expr, catalog, params);
+				self.type_peer_params(
+					std::iter::once(&**expr).chain(list),
+					catalog,
+					policy,
+					params,
+				);
+				self.collect_param_types(expr, catalog, policy, params);
 				for item in list {
-					self.collect_param_types_from_expr(item, catalog, params);
+					self.collect_param_types(item, catalog, policy, params);
 				}
 			}
 			BoundExpr::InSubquery {
 				expr,
 				..
 			} => {
-				self.collect_param_types_from_expr(expr, catalog, params);
+				self.collect_param_types(expr, catalog, policy, params);
 			}
+			BoundExpr::Collate {
+				expr,
+				..
+			} => {
+				self.collect_param_types(expr, catalog, policy, params);
+			}
+			// The window of the function is read apart from its arguments, after the rest of the
+			// query that holds it (see `collect_window_parameters`).
 			BoundExpr::WindowFunction {
 				args,
-				spec,
 				..
 			} => {
 				for arg in args {
-					self.collect_param_types_from_expr(arg, catalog, params);
-				}
-				for p in &spec.partition_by {
-					self.collect_param_types_from_expr(p, catalog, params);
-				}
-				for o in &spec.order_by {
-					self.collect_param_types_from_expr(&o.expr, catalog, params);
-				}
-				if let Some(frame) = &spec.frame {
-					if let BoundWindowFrameBound::Preceding(e)
-					| BoundWindowFrameBound::Following(e) = &frame.start
-					{
-						self.collect_param_types_from_expr(e, catalog, params);
-					}
-					if let Some(
-						BoundWindowFrameBound::Preceding(e) | BoundWindowFrameBound::Following(e),
-					) = &frame.end
-					{
-						self.collect_param_types_from_expr(e, catalog, params);
-					}
+					self.collect_param_types(arg, catalog, policy, params);
 				}
 			}
 			BoundExpr::Param {
@@ -2139,96 +3066,27 @@ impl BoundSelect {
 				..
 			} => {}
 		}
+		Self::collect_subquery_parameters(expr, catalog, policy, params);
 	}
 }
 
+/// Which of a select's list and its `WHERE` clause types a parameter both use: PostgreSQL reads
+/// the select list of a select before its `WHERE` clause, and the condition of an `UPDATE` or a
+/// `DELETE` before its `RETURNING` list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListOrder {
+	BeforeWhere,
+	AfterWhere,
+}
+
 impl BoundSelect {
-	/// The type PostgreSQL gives an arithmetic expression over a `smallint` or `integer` operand
-	/// and an integer constant that fits `integer`: the constant is an `integer` there, so the
-	/// result keeps the narrow type (`smallint` only for two `smallint` operands). `None` for any
-	/// other expression.
-	fn pg_narrow_integer_arithmetic(
+	/// Whether `expr` is a `SUM`, plain or windowed, over a single-precision column or expression.
+	fn is_sum_of_float(
 		&self,
 		expr: &BoundExpr,
 		catalog: &dyn BinderCatalog,
-	) -> Option<SqlType> {
-		match expr {
-			BoundExpr::Binary {
-				left,
-				op,
-				right,
-			} => {
-				if !matches!(
-					op,
-					BoundBinaryOp::Add
-						| BoundBinaryOp::Subtract
-						| BoundBinaryOp::Multiply
-						| BoundBinaryOp::Divide
-						| BoundBinaryOp::Remainder
-				) {
-					return None;
-				}
-				match (
-					self.pg_narrow_operand(left, catalog)?,
-					self.pg_narrow_operand(right, catalog)?,
-				) {
-					(SqlType::Int2, SqlType::Int2) => Some(SqlType::Int2),
-					(SqlType::Float4, SqlType::Float4) => Some(SqlType::Float4),
-					(SqlType::Float4, _) | (_, SqlType::Float4) => None,
-					_ => Some(SqlType::Int4),
-				}
-			}
-			BoundExpr::Unary {
-				op: BoundUnaryOp::Negate | BoundUnaryOp::Positive,
-				expr,
-			} => self.pg_narrow_operand(expr, catalog),
-			BoundExpr::Literal(_)
-			| BoundExpr::Column(_)
-			| BoundExpr::Access {
-				..
-			}
-			| BoundExpr::Param {
-				..
-			}
-			| BoundExpr::Unary {
-				..
-			}
-			| BoundExpr::FunctionCall {
-				..
-			}
-			| BoundExpr::Case {
-				..
-			}
-			| BoundExpr::Between {
-				..
-			}
-			| BoundExpr::InList {
-				..
-			}
-			| BoundExpr::IsNull {
-				..
-			}
-			| BoundExpr::Cast {
-				..
-			}
-			| BoundExpr::ScalarSubquery(_)
-			| BoundExpr::Exists(_)
-			| BoundExpr::InSubquery {
-				..
-			}
-			| BoundExpr::ArraySubquery(_)
-			| BoundExpr::WindowFunction {
-				..
-			}
-			| BoundExpr::UserVar(_)
-			| BoundExpr::SystemVar {
-				..
-			} => None,
-		}
-	}
-
-	/// Whether `expr` is a `SUM`, plain or windowed, over a single-precision column or expression.
-	fn is_sum_of_float(&self, expr: &BoundExpr, catalog: &dyn BinderCatalog) -> bool {
+		policy: &DialectPolicy,
+	) -> bool {
 		let (BoundExpr::FunctionCall {
 			name,
 			args,
@@ -2243,89 +3101,8 @@ impl BoundSelect {
 			return false;
 		};
 		name.eq_ignore_ascii_case("sum")
-			&& matches!(args.as_slice(), [arg] if self.infer_expr_type(arg, catalog) == SqlType::Float4)
+			&& matches!(args.as_slice(), [arg] if self.infer_expr_type(arg, catalog, policy) == SqlType::Float4)
 	}
-
-	/// The narrow type of an operand of such an arithmetic expression: an integer constant that
-	/// fits `integer` is an `integer`, a `smallint`, `integer` or `real` column or expression keeps
-	/// its type, and a sign or an enclosed arithmetic expression is read through.
-	fn pg_narrow_operand(&self, expr: &BoundExpr, catalog: &dyn BinderCatalog) -> Option<SqlType> {
-		if let BoundExpr::Literal(BoundLiteral::Integer(n)) = expr
-			&& i32::try_from(*n).is_ok()
-		{
-			return Some(SqlType::Int4);
-		}
-		if is_case_of_integer_constants(expr) {
-			return Some(SqlType::Int4);
-		}
-		if let Some(ty) = self.pg_narrow_choice(expr, catalog) {
-			return Some(ty);
-		}
-		let ty = self.infer_expr_type(expr, catalog);
-		if matches!(ty, SqlType::Int2 | SqlType::Int4 | SqlType::Float4) {
-			Some(ty)
-		} else {
-			self.pg_narrow_integer_arithmetic(expr, catalog)
-		}
-	}
-}
-
-impl BoundSelect {
-	/// The narrow type of a `COALESCE`, `GREATEST` or `LEAST` whose every argument other than a
-	/// NULL constant is a narrow operand of one type family, or of a `NULLIF`, whose type is its
-	/// first argument's: PostgreSQL gives these calls the type their arguments share, so
-	/// `i + COALESCE(1, 2)` is `integer` as `i + 1` is. `None` for any other expression.
-	fn pg_narrow_choice(&self, expr: &BoundExpr, catalog: &dyn BinderCatalog) -> Option<SqlType> {
-		let BoundExpr::FunctionCall {
-			name,
-			args,
-			..
-		} = expr
-		else {
-			return None;
-		};
-		let chosen: Vec<&BoundExpr> = match name.to_ascii_lowercase().as_str() {
-			"nullif" => args.first().into_iter().collect(),
-			"coalesce" | "greatest" | "least" => args
-				.iter()
-				.filter(|arg| !matches!(arg, BoundExpr::Literal(BoundLiteral::Null)))
-				.collect(),
-			_ => return None,
-		};
-		let mut types = Vec::with_capacity(chosen.len());
-		for arg in chosen {
-			types.push(self.pg_narrow_operand(arg, catalog)?);
-		}
-		let integer = |ty: &SqlType| matches!(ty, SqlType::Int2 | SqlType::Int4);
-		if types.is_empty() {
-			None
-		} else if types.iter().all(|ty| *ty == SqlType::Int2) {
-			Some(SqlType::Int2)
-		} else if types.iter().all(integer) {
-			Some(SqlType::Int4)
-		} else if types.iter().all(|ty| *ty == SqlType::Float4) {
-			Some(SqlType::Float4)
-		} else {
-			None
-		}
-	}
-}
-
-/// Whether `expr` is a CASE whose every result is an integer constant that fits `integer`, which
-/// PostgreSQL types as `integer`, as it types the constants.
-fn is_case_of_integer_constants(expr: &BoundExpr) -> bool {
-	let BoundExpr::Case {
-		branches,
-		else_expr,
-		..
-	} = expr
-	else {
-		return false;
-	};
-	let fits_int4 = |expr: &BoundExpr| matches!(expr, BoundExpr::Literal(BoundLiteral::Integer(n)) if i32::try_from(*n).is_ok());
-	!branches.is_empty()
-		&& branches.iter().all(|(_, then)| fits_int4(then))
-		&& else_expr.as_deref().is_none_or(fits_int4)
 }
 
 #[cfg(test)]
@@ -2441,6 +3218,8 @@ mod tests {
 		}
 	}
 }
+
+mod clause_parameters;
 
 #[cfg(test)]
 mod declared_type_tests {

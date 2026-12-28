@@ -202,6 +202,14 @@ impl StatementTrace {
 		}
 	}
 
+	/// Discard everything recorded for the running attempt, including walks
+	/// held for a path that has not yet reported.
+	pub(crate) fn reset(&self) {
+		*self.held() = Held::default();
+		let mut walks = self.walks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		*walks = (Vec::new(), 0);
+	}
+
 	/// Everything recorded since the last take, which is cleared.
 	pub(crate) fn take(&self) -> surrealdb_rpc::Trace {
 		self.take_sized().0
@@ -482,5 +490,111 @@ mod tests {
 		let truncated = trace.take().truncated;
 		assert!(truncated.contains(TraceKinds::REFERENCES));
 		assert!(!truncated.contains(TraceKinds::RELATIONS));
+	}
+
+	/// Resetting a trace clears held entries, deduplication sets, flags, and
+	/// unreported inner-lookup walks along with their byte count.
+	#[test]
+	fn reset_clears_held_entries_flags_and_unreported_walks() {
+		let kinds = TraceKinds::RELATIONS.union(TraceKinds::REFERENCES).union(TraceKinds::LINKS);
+		let trace = StatementTrace::new(kinds).expect("all kinds are recorded");
+		let long = |tag: &str, n: usize| format!("{tag}{n}{}", "x".repeat(100_000));
+
+		trace.relation(
+			Some(id("person", "a".into())),
+			id("knows", "reused".into()),
+			Some(id("person", "b".into())),
+		);
+		trace.reference(id("post", "reused".into()), id("person", "b".into()));
+		trace.link(id("post", "reused".into()), "author".into(), id("person", "b".into()));
+		trace.mark_partial(TraceKinds::RELATIONS);
+		trace.truncate(TraceKinds::REFERENCES);
+
+		// Populate > 600 KiB of unreported inner walks (more than half of WALKED_BYTES)
+		// plus walks leading to `person:b`.
+		trace.hold(vec![
+			Walk {
+				source: id("person", "a".into()),
+				reached: id("knows", "stale".into()),
+				kind: WalkKind::Edge {
+					dir: Dir::Out,
+					far: id("person", "b".into()),
+					ends: None,
+				},
+			},
+			Walk {
+				source: id("person", "b".into()),
+				reached: id("post", "stale".into()),
+				kind: WalkKind::Reference,
+			},
+		]);
+		for n in 0..3 {
+			trace.hold(vec![Walk {
+				source: id("person", long("aborted", n)),
+				reached: id("knows", long("aborted", n)),
+				kind: WalkKind::Edge {
+					dir: Dir::Out,
+					far: id("person", "other".into()),
+					ends: None,
+				},
+			}]);
+		}
+
+		trace.reset();
+		assert!(trace.take().is_empty(), "reset leaves nothing held");
+
+		// Another > 600 KiB of walks fits without tripping WALKED_BYTES, proving
+		// `walks.1` was reset to zero.
+		for n in 0..3 {
+			trace.hold(vec![Walk {
+				source: id("person", long("retried", n)),
+				reached: id("knows", long("retried", n)),
+				kind: WalkKind::Edge {
+					dir: Dir::Out,
+					far: id("person", "unused".into()),
+					ends: None,
+				},
+			}]);
+		}
+		trace.hold(vec![Walk {
+			source: id("person", "c".into()),
+			reached: id("knows", "fresh".into()),
+			kind: WalkKind::Edge {
+				dir: Dir::Out,
+				far: id("person", "b".into()),
+				ends: None,
+			},
+		}]);
+
+		// Reporting against `person:b` keeps only post-reset walks, and entries
+		// with the same keys as pre-reset ones are admitted again.
+		trace.report(Vec::new(), &Value::RecordId(id("person", "b".into())));
+		trace.relation(
+			Some(id("person", "a".into())),
+			id("knows", "reused".into()),
+			Some(id("person", "b".into())),
+		);
+		trace.reference(id("post", "reused".into()), id("person", "b".into()));
+		trace.link(id("post", "reused".into()), "author".into(), id("person", "b".into()));
+
+		let taken = trace.take();
+		assert!(!taken.partial);
+		assert!(taken.truncated.is_empty(), "stale walk bytes must not truncate retry");
+		let edges: Vec<_> = taken.relations.iter().map(|r| r.edge.clone()).collect();
+		assert_eq!(
+			edges,
+			vec![
+				surrealdb_types::RecordId::new("knows", "fresh"),
+				surrealdb_types::RecordId::new("knows", "reused"),
+			]
+		);
+		assert_eq!(
+			taken.references,
+			vec![(
+				surrealdb_types::RecordId::new("post", "reused"),
+				surrealdb_types::RecordId::new("person", "b"),
+			)]
+		);
+		assert_eq!(taken.links.len(), 1);
 	}
 }

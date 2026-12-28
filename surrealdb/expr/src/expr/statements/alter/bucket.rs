@@ -6,11 +6,13 @@ use crate::expr::permission::Permission;
 use crate::expr::{Base, CoverStmts, Expr, Literal};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterBucketStatement {
 	pub name: Expr,
 	/// The level the bucket lives at; `DATABASE` when the statement names none.
 	pub base: Base,
 	pub if_exists: bool,
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_alter_no_drop))]
 	pub backend: AlterKind<String>,
 	pub permissions: Option<Permission>,
 	pub readonly: AlterKind<()>,

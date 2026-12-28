@@ -451,6 +451,7 @@ mod tests {
 				name: name.into(),
 				batch,
 				start,
+				increment: 1,
 				timeout: None,
 			}
 		}

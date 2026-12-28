@@ -61,6 +61,9 @@ pub(crate) fn link_column(expr: &BoundExpr) -> Option<(&BoundColumnRef, &str)> {
 		| BoundExpr::Cast {
 			..
 		}
+		| BoundExpr::Collate {
+			..
+		}
 		| BoundExpr::ScalarSubquery(_)
 		| BoundExpr::Exists(_)
 		| BoundExpr::InSubquery {
@@ -188,6 +191,7 @@ fn link_operand_with(
 			}
 			crate::lower::id_key::KeyOperand::Int(_)
 			| crate::lower::id_key::KeyOperand::Str(_)
+			| crate::lower::id_key::KeyOperand::Uuid(_)
 			| crate::lower::id_key::KeyOperand::Param(_) => record_of_operand_typed(table, &key, key_read),
 		}));
 	}

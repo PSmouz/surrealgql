@@ -3,6 +3,7 @@ use std::fmt;
 use surrealdb_types::{SqlFormat, ToSql, write_sql};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Base {
 	#[default]
 	Root,

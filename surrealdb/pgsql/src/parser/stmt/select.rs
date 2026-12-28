@@ -2,7 +2,7 @@
 //!
 //! gram.y: SelectStmt
 
-use crate::ast::expr::{ColumnRef, Expr};
+use crate::ast::expr::{ColumnRef, Expr, OrderByItem};
 use crate::ast::stmt::{
 	DistinctClause, JoinCondition, JoinType, LockingClause, LockingStrength, LockingWaitPolicy,
 	ResTarget, SelectStmt, SetOpKind, SetOperation, TableAlias, TableRef, WindowDef,
@@ -13,17 +13,174 @@ use crate::lexer::token::TokenKind;
 use crate::parser::Parser;
 use crate::span::Span;
 
+/// An operand of a set operation as parsed.
+struct SetOperand {
+	query: SelectStmt,
+	/// Whether the query is a unit of its own: written in parentheses, or a `VALUES` list of
+	/// several rows. The `ORDER BY`, `LIMIT` and `OFFSET` after any other query belong to the
+	/// whole of the set operation it ends.
+	closed: bool,
+	/// Whether the query read the `ORDER BY`, `LIMIT` and `OFFSET` that follow it as its own, as
+	/// a plain `SELECT` does. Those after a parenthesised query or a `VALUES` list are still to
+	/// be read.
+	reads_own_clauses: bool,
+}
+
+impl SetOperand {
+	/// The statement that stands for the operand in a chain of set operations: the query itself,
+	/// or a group where the chain could not keep what the query is, a set operation, a query with
+	/// an `ORDER BY`, `LIMIT` or `OFFSET` of its own, or a query with common table expressions
+	/// that the other operands cannot read.
+	fn into_statement(self) -> SelectStmt {
+		if self.closed
+			&& (self.query.set_op.is_some()
+				|| self.query.group.is_some()
+				|| self.query.has_row_clauses()
+				|| self.query.with.is_some())
+		{
+			SelectStmt::grouping(self.query)
+		} else {
+			self.query
+		}
+	}
+}
+
+/// The `ORDER BY`, `LIMIT` and `OFFSET` that follow a set operation.
+#[derive(Default)]
+struct RowClauses {
+	order_by: Vec<OrderByItem>,
+	limit: Option<Expr>,
+	offset: Option<Expr>,
+}
+
+impl RowClauses {
+	/// Take the clauses of `query`.
+	fn take_from(query: &mut SelectStmt) -> Self {
+		Self {
+			order_by: std::mem::take(&mut query.order_by),
+			limit: query.limit.take(),
+			offset: query.offset.take(),
+		}
+	}
+
+	/// Add these clauses to `query`, the parenthesised query they follow, as clauses of its own:
+	/// PostgreSQL reads `(a UNION b LIMIT 1) OFFSET 1` as `a UNION b LIMIT 1 OFFSET 1`. The
+	/// clauses of both apply in the order they do to any query, `ORDER BY`, then `OFFSET`, then
+	/// `LIMIT`, so a clause of each kind may be written once, in whichever place. A kind that
+	/// both have is refused with the message PostgreSQL gives, naming the first one it finds in
+	/// that order.
+	fn add_to(self, query: &mut SelectStmt) -> Result<(), &'static str> {
+		if !self.order_by.is_empty() && !query.order_by.is_empty() {
+			return Err("multiple ORDER BY clauses not allowed");
+		}
+		if self.offset.is_some() && query.offset.is_some() {
+			return Err("multiple OFFSET clauses not allowed");
+		}
+		if self.limit.is_some() && query.limit.is_some() {
+			return Err("multiple LIMIT clauses not allowed");
+		}
+		self.put_on(query);
+		Ok(())
+	}
+
+	fn put_on(self, query: &mut SelectStmt) {
+		if !self.order_by.is_empty() {
+			query.order_by = self.order_by;
+		}
+		if self.limit.is_some() {
+			query.limit = self.limit;
+		}
+		if self.offset.is_some() {
+			query.offset = self.offset;
+		}
+	}
+}
+
+/// A set operator, whether it keeps duplicates, and the query it applies to.
+type Link = (SetOpKind, bool, SelectStmt);
+
+/// A set operator that is not `INTERSECT` with the query it applies to, and the `INTERSECT` links
+/// that bind to that query.
+type Term = (SetOpKind, bool, SelectStmt, Vec<Link>);
+
+/// Join `first`, the first query, and `links`, the operations that follow it, in a chain of set
+/// operations that apply from left to right, with the `ORDER BY`, `LIMIT` and `OFFSET` after them.
+///
+/// `INTERSECT` binds tighter than `UNION` and `EXCEPT`, so a run of `INTERSECT` links that
+/// follows another operator is a group of its own; one that starts the chain reads the same
+/// from left to right.
+fn chain_set_operations(
+	first: SetOperand,
+	links: Vec<(SetOpKind, bool, SetOperand)>,
+	outer: RowClauses,
+) -> SelectStmt {
+	let head = first.into_statement();
+	let mut chain = Vec::new();
+	// The term being read after an operator that is not `INTERSECT`: that operator and its
+	// operand, then the `INTERSECT` links that bind to the operand.
+	let mut term: Option<Term> = None;
+	for (op, all, operand) in links {
+		let right = operand.into_statement();
+		match (op, term.as_mut()) {
+			(SetOpKind::Intersect, Some((.., intersected))) => intersected.push((op, all, right)),
+			(SetOpKind::Intersect, None) => chain.push((op, all, right)),
+			(SetOpKind::Union | SetOpKind::Except, _) => {
+				end_term(term.take(), &mut chain);
+				term = Some((op, all, right, Vec::new()));
+			}
+		}
+	}
+	end_term(term, &mut chain);
+	let mut root = link_set_operations(head, chain);
+	outer.put_on(&mut root);
+	root
+}
+
+/// Add the term read so far to `chain`: its operand alone, or a group of the operand and the
+/// `INTERSECT` links that bind to it.
+fn end_term(term: Option<Term>, chain: &mut Vec<Link>) {
+	let Some((op, all, operand, intersected)) = term else {
+		return;
+	};
+	if intersected.is_empty() {
+		chain.push((op, all, operand));
+	} else {
+		chain.push((op, all, SelectStmt::grouping(link_set_operations(operand, intersected))));
+	}
+}
+
+/// `head` followed by `links`, each the `set_op` of the operand before it.
+fn link_set_operations(mut head: SelectStmt, links: Vec<Link>) -> SelectStmt {
+	let mut next: Option<SetOperation> = None;
+	for (op, all, mut right) in links.into_iter().rev() {
+		if let Some(rest) = &next {
+			right.span = right.span.merge(rest.right.span);
+		}
+		right.set_op = next.take();
+		next = Some(SetOperation {
+			op,
+			all,
+			right: Box::new(right),
+		});
+	}
+	if let Some(rest) = &next {
+		head.span = head.span.merge(rest.right.span);
+	}
+	head.set_op = next;
+	head
+}
+
 impl<'a> Parser<'a> {
 	/// Parse a PostgreSQL `SELECT` statement.
 	///
 	/// gram.y: SelectStmt
 	pub fn parse_select_stmt(&mut self) -> ParseResult<SelectStmt> {
 		self.enter_recursion(self.peek().span)?;
-		let mut root = self.parse_select_single()?;
+		let first = self.parse_select_operand()?;
+		let mut links: Vec<(SetOpKind, bool, SetOperand)> = Vec::new();
 		let mut set_depth: u32 = 0;
 
 		// Iterative loop over set operations: UNION, INTERSECT, EXCEPT
-		let mut current = &mut root;
 		loop {
 			let set_op_kind = if self.peek().kind == TokenKind::Keyword(Keyword::Union) {
 				Some(SetOpKind::Union)
@@ -38,87 +195,90 @@ impl<'a> Parser<'a> {
 			let Some(op) = set_op_kind else {
 				break;
 			};
-			if current.set_op.is_some() {
+			let before = links.last().map_or(&first, |(.., operand)| operand);
+			if !before.closed && before.query.has_row_clauses() {
 				return Err(ParseError::new(
 					self.peek().span,
 					ErrorKind::InvalidStatement(
-						"a set operation cannot be the left operand of another set operation",
+						"ORDER BY, LIMIT and OFFSET before a set operator need parentheses around the query",
 					),
 				));
 			}
 
+			// Every link of a chain nests one level deeper in the tree later stages walk.
 			self.enter_recursion(self.peek().span)?;
 			set_depth = set_depth.saturating_add(1);
 
 			self.bump()?; // consume UNION / INTERSECT / EXCEPT
 			let all = self.eat(&TokenKind::Keyword(Keyword::All))?;
-			let right = self.parse_select_single()?;
-			current.span = current.span.merge(right.span);
-			current.set_op = Some(SetOperation {
-				op,
-				all,
-				right: Box::new(right),
-			});
-			if let Some(ref mut so) = current.set_op {
-				current = so.right.as_mut();
-			} else {
-				break;
-			}
+			let right = self.parse_select_operand()?;
+			links.push((op, all, right));
 		}
 
-		// Optional outer ORDER BY and LIMIT after set operations
-		if root.set_op.is_some() {
-			if self.eat(&TokenKind::Keyword(Keyword::Order))? {
-				self.expect(&TokenKind::Keyword(Keyword::By), "'BY'")?;
-				root.order_by = self.parse_order_by_clause()?;
+		let root = if links.is_empty() {
+			let mut query = first.query;
+			// A query in parentheses, or a `VALUES` list, takes the clauses that follow it as its
+			// own.
+			if !first.reads_own_clauses {
+				let at = self.peek().span;
+				self.parse_row_clauses()?
+					.add_to(&mut query)
+					.map_err(|message| ParseError::new(at, ErrorKind::InvalidStatement(message)))?;
 			}
-			loop {
-				if root.limit.is_none() && self.eat(&TokenKind::Keyword(Keyword::Limit))? {
-					root.limit = Some(self.parse_expr()?);
-					continue;
+			query
+		} else {
+			// The clauses after the last query of a chain that is a plain `SELECT` were read as
+			// its own, and belong to the whole chain; any other last query leaves them to be
+			// read.
+			let outer = match links.last_mut() {
+				Some((.., last)) if last.reads_own_clauses => {
+					RowClauses::take_from(&mut last.query)
 				}
-				if root.offset.is_none() && self.eat(&TokenKind::Keyword(Keyword::Offset))? {
-					root.offset = Some(self.parse_expr()?);
-					if self.peek().kind == TokenKind::Keyword(Keyword::Row)
-						|| self.peek().kind == TokenKind::Keyword(Keyword::Rows)
-					{
-						self.bump()?;
-					}
-					continue;
-				}
-				break;
-			}
-
-			// If outer order_by, limit or offset was not parsed separately, hoist from rightmost
-			// child
-			if root.order_by.is_empty() && root.limit.is_none() && root.offset.is_none() {
-				let mut curr = &mut root.set_op;
-				let mut hoisted_order = None;
-				let mut hoisted_limit = None;
-				let mut hoisted_offset = None;
-				while let Some(so) = curr {
-					if so.right.set_op.is_none() {
-						hoisted_order = Some(std::mem::take(&mut so.right.order_by));
-						hoisted_limit = so.right.limit.take();
-						hoisted_offset = so.right.offset.take();
-						break;
-					}
-					curr = &mut so.right.set_op;
-				}
-				if let Some(o) = hoisted_order {
-					root.order_by = o;
-				}
-				if hoisted_limit.is_some() {
-					root.limit = hoisted_limit;
-				}
-				if hoisted_offset.is_some() {
-					root.offset = hoisted_offset;
-				}
-			}
-		}
+				Some(_) | None => self.parse_row_clauses()?,
+			};
+			chain_set_operations(first, links, outer)
+		};
 
 		self.leave_recursion_by(1 + set_depth);
 		Ok(root)
+	}
+
+	/// Parse the optional `ORDER BY`, `LIMIT` and `OFFSET` that follow a set operation.
+	fn parse_row_clauses(&mut self) -> ParseResult<RowClauses> {
+		let mut clauses = RowClauses::default();
+		if self.eat(&TokenKind::Keyword(Keyword::Order))? {
+			self.expect(&TokenKind::Keyword(Keyword::By), "'BY'")?;
+			clauses.order_by = self.parse_order_by_clause()?;
+		}
+		loop {
+			if clauses.limit.is_none() && self.eat(&TokenKind::Keyword(Keyword::Limit))? {
+				clauses.limit = Some(self.parse_expr()?);
+				continue;
+			}
+			if clauses.offset.is_none() && self.eat(&TokenKind::Keyword(Keyword::Offset))? {
+				clauses.offset = Some(self.parse_expr()?);
+				if self.peek().kind == TokenKind::Keyword(Keyword::Row)
+					|| self.peek().kind == TokenKind::Keyword(Keyword::Rows)
+				{
+					self.bump()?;
+				}
+				continue;
+			}
+			break;
+		}
+		Ok(clauses)
+	}
+
+	/// Parse a query of a set operation, noting whether it is a unit of its own.
+	fn parse_select_operand(&mut self) -> ParseResult<SetOperand> {
+		let parenthesised = self.peek().kind == TokenKind::LParen;
+		let values = self.peek().kind == TokenKind::Keyword(Keyword::Values);
+		let query = self.parse_select_single()?;
+		Ok(SetOperand {
+			closed: parenthesised || query.set_op.is_some(),
+			reads_own_clauses: !(parenthesised || values),
+			query,
+		})
 	}
 
 	fn parse_select_single(&mut self) -> ParseResult<SelectStmt> {
@@ -199,6 +359,7 @@ impl<'a> Parser<'a> {
 					offset: None,
 					locking: vec![],
 					set_op,
+					group: None,
 					with: None,
 					span: Span::empty(0),
 				});
@@ -216,6 +377,7 @@ impl<'a> Parser<'a> {
 				offset: None,
 				locking: vec![],
 				set_op: None,
+				group: None,
 				with: None,
 				span: Span::empty(0),
 			}));
@@ -421,6 +583,7 @@ impl<'a> Parser<'a> {
 			offset,
 			locking,
 			set_op: None,
+			group: None,
 			span,
 		};
 
@@ -572,13 +735,12 @@ impl<'a> Parser<'a> {
 	/// parenthesized join).
 	/// gram.y: table_ref, func_table, func_alias_clause.
 	pub fn parse_table_factor(&mut self) -> ParseResult<TableRef> {
-		let lateral = self.eat(&TokenKind::Keyword(Keyword::Lateral))?;
-		if lateral && self.peek().kind != TokenKind::LParen {
-			return Err(ParseError::new(
-				self.peek().span,
-				ErrorKind::InvalidStatement("LATERAL is supported on a subquery only"),
-			));
-		}
+		let lateral_span = if self.peek().kind == TokenKind::Keyword(Keyword::Lateral) {
+			Some(self.bump()?.span)
+		} else {
+			None
+		};
+		let lateral = lateral_span.is_some();
 		if self.eat(&TokenKind::LParen)? {
 			if matches!(self.peek().kind, TokenKind::Keyword(Keyword::Select | Keyword::Values)) {
 				// Subquery: `(SELECT ...) AS alias`, or a list of rows: `(VALUES (...), ...) AS
@@ -591,7 +753,7 @@ impl<'a> Parser<'a> {
 						ErrorKind::InvalidStatement("subquery in FROM must have an alias"),
 					)
 				})?;
-				let span = query.span.merge(alias.span);
+				let span = lateral_span.unwrap_or(query.span).merge(alias.span);
 				Ok(TableRef::Subquery {
 					lateral,
 					query: Box::new(query),
@@ -602,7 +764,9 @@ impl<'a> Parser<'a> {
 				if lateral {
 					return Err(ParseError::new(
 						self.peek().span,
-						ErrorKind::InvalidStatement("LATERAL is supported on a subquery only"),
+						ErrorKind::InvalidStatement(
+							"LATERAL is supported on a subquery or function call only",
+						),
 					));
 				}
 				// Parenthesized join: `(t1 JOIN t2 ON ...)`
@@ -611,6 +775,14 @@ impl<'a> Parser<'a> {
 				Ok(inner)
 			}
 		} else if self.peek().kind == TokenKind::Keyword(Keyword::GraphTable) {
+			if lateral {
+				return Err(ParseError::new(
+					self.peek().span,
+					ErrorKind::InvalidStatement(
+						"LATERAL is supported on a subquery or function call only",
+					),
+				));
+			}
 			let tok = self.bump()?;
 			self.parse_graph_table_tail(tok.span)
 		} else if self.peek().kind == TokenKind::Keyword(Keyword::JsonTable) {
@@ -633,12 +805,20 @@ impl<'a> Parser<'a> {
 			)
 		) {
 			let function = self.parse_primary_expr()?;
-			self.parse_function_table_tail(function)
+			self.parse_function_table_tail(function, lateral_span)
 		} else {
 			let name = self.parse_qualified_name()?;
 			if self.peek().kind == TokenKind::LParen {
 				let function = self.parse_ident_or_func(name)?;
-				return self.parse_function_table_tail(function);
+				return self.parse_function_table_tail(function, lateral_span);
+			}
+			if lateral {
+				return Err(ParseError::new(
+					name.span,
+					ErrorKind::InvalidStatement(
+						"LATERAL is supported on a subquery or function call only",
+					),
+				));
 			}
 			let alias = self.parse_table_alias()?;
 			let span = if let Some(ref a) = alias {
@@ -656,7 +836,11 @@ impl<'a> Parser<'a> {
 
 	/// gram.y: func_table -> func_expr_windowless opt_ordinality; table_ref attaches
 	/// func_alias_clause.
-	fn parse_function_table_tail(&mut self, function: Expr) -> ParseResult<TableRef> {
+	fn parse_function_table_tail(
+		&mut self,
+		function: Expr,
+		lateral_span: Option<Span>,
+	) -> ParseResult<TableRef> {
 		if !matches!(
 			&function,
 			Expr::FunctionCall {
@@ -669,8 +853,8 @@ impl<'a> Parser<'a> {
 				ErrorKind::InvalidStatement("FROM requires a windowless function call"),
 			));
 		}
-		let start = function.span();
-		let mut end = start;
+		let start = lateral_span.unwrap_or_else(|| function.span());
+		let mut end = function.span();
 		let with_ordinality = if self.eat(&TokenKind::Keyword(Keyword::With))? {
 			end = self.expect(&TokenKind::Keyword(Keyword::Ordinality), "ORDINALITY")?.span;
 			true
@@ -682,6 +866,7 @@ impl<'a> Parser<'a> {
 			end = alias.span;
 		}
 		Ok(TableRef::Function {
+			lateral: lateral_span.is_some(),
 			function: Box::new(function),
 			alias,
 			with_ordinality,
@@ -746,13 +931,31 @@ impl<'a> Parser<'a> {
 		let mut left = self.parse_table_factor()?;
 
 		// Parse joined relations
-		while let Some(join_type) = self.peek_join_type()? {
+		loop {
+			let natural = self.eat(&TokenKind::Keyword(Keyword::Natural))?;
+			let Some(join_type) = self.peek_join_type()? else {
+				if natural {
+					self.expect(&TokenKind::Keyword(Keyword::Join), "'JOIN' after NATURAL")?;
+				}
+				break;
+			};
+			if natural && matches!(join_type, JoinType::Cross) {
+				return Err(ParseError::new(
+					self.current.span,
+					ErrorKind::UnexpectedToken {
+						expected: "'JOIN' after NATURAL",
+						found: self.current.kind.to_string(),
+					},
+				));
+			}
 			self.enter_recursion(self.peek().span)?;
 			join_depth += 1;
 			self.consume_join_type(join_type)?;
 			let right = self.parse_table_factor()?;
 
-			let condition = if join_type == JoinType::Cross {
+			let condition = if natural {
+				Some(JoinCondition::Natural)
+			} else if join_type == JoinType::Cross {
 				None
 			} else if self.eat(&TokenKind::Keyword(Keyword::On))? {
 				Some(JoinCondition::On(self.parse_expr()?))
@@ -864,7 +1067,7 @@ impl<'a> Parser<'a> {
 	}
 
 	/// Determine if current token can be an unquoted/quoted identifier alias.
-	fn is_table_or_col_alias_start(&self) -> bool {
+	pub(crate) fn is_table_or_col_alias_start(&self) -> bool {
 		if matches!(self.peek().kind, TokenKind::Ident(_) | TokenKind::QuotedIdent(_)) {
 			true
 		} else if let TokenKind::Keyword(kw) = &self.peek().kind {

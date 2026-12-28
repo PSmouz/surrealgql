@@ -1,6 +1,6 @@
 use syn::Ident;
 
-use crate::Fields;
+use crate::{CratePath, Fields};
 
 pub struct EnumVariant {
 	pub ident: Ident,
@@ -8,10 +8,10 @@ pub struct EnumVariant {
 }
 
 impl EnumVariant {
-	pub fn parse(variant: &syn::Variant) -> Self {
+	pub fn parse(variant: &syn::Variant, crate_path: &CratePath) -> Self {
 		EnumVariant {
 			ident: variant.ident.clone(),
-			fields: Fields::parse(&variant.fields, &variant.attrs),
+			fields: Fields::parse(&variant.fields, &variant.attrs, crate_path),
 		}
 	}
 

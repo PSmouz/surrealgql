@@ -397,13 +397,12 @@ pub(super) fn layer_effects_unobservable(
 
 #[cfg(test)]
 mod tests {
-	use smallvec::smallvec;
 	use surrealdb_strand::Strand;
 
 	use super::*;
 
 	fn some(fields: &[&str]) -> FieldSet {
-		FieldSet::Some(fields.iter().map(|field| Strand::new(*field)).collect())
+		FieldSet::of(&fields.iter().map(|field| Strand::new(*field)).collect::<Vec<_>>())
 	}
 
 	#[test]
@@ -411,8 +410,8 @@ mod tests {
 		assert!(fields_meet(&FieldSet::All, &FieldSet::All));
 		assert!(fields_meet(&FieldSet::All, &some(&["a"])));
 		assert!(fields_meet(&some(&["a"]), &FieldSet::All));
-		assert!(!fields_meet(&FieldSet::All, &FieldSet::Some(smallvec![])));
-		assert!(!fields_meet(&FieldSet::Some(smallvec![]), &FieldSet::All));
+		assert!(!fields_meet(&FieldSet::All, &FieldSet::none()));
+		assert!(!fields_meet(&FieldSet::none(), &FieldSet::All));
 		assert!(fields_meet(&some(&["a", "b"]), &some(&["b"])));
 		assert!(!fields_meet(&some(&["a"]), &some(&["b"])));
 	}

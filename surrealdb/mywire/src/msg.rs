@@ -282,6 +282,8 @@ pub struct OkPacket {
 	pub status_flags: u16,
 	pub warnings: u16,
 	pub info: String,
+	/// Encoded `CLIENT_SESSION_TRACK` session state change payload (only emitted when non-empty).
+	pub session_state_changes: Vec<u8>,
 }
 
 impl OkPacket {
@@ -292,6 +294,7 @@ impl OkPacket {
 			status_flags: SERVER_STATUS_AUTOCOMMIT,
 			warnings: 0,
 			info: String::new(),
+			session_state_changes: Vec::new(),
 		}
 	}
 
@@ -310,6 +313,16 @@ impl OkPacket {
 		self
 	}
 
+	/// Attach `CLIENT_SESSION_TRACK` session state change bytes and mark
+	/// `SERVER_SESSION_STATE_CHANGED` in `status_flags`.
+	pub fn with_session_track(mut self, changes: Vec<u8>) -> Self {
+		if !changes.is_empty() {
+			self.status_flags |= SERVER_SESSION_STATE_CHANGED;
+			self.session_state_changes = changes;
+		}
+		self
+	}
+
 	pub fn serialize(&self) -> Vec<u8> {
 		self.serialize_with_header(OK_HEADER)
 	}
@@ -319,17 +332,46 @@ impl OkPacket {
 	}
 
 	pub fn serialize_with_header(&self, header: u8) -> Vec<u8> {
-		let mut buf = Vec::with_capacity(32);
+		let mut buf = Vec::with_capacity(32 + self.session_state_changes.len());
 		buf.push(header);
 		write_lenenc_int(&mut buf, self.affected_rows);
 		write_lenenc_int(&mut buf, self.last_insert_id);
 		buf.extend_from_slice(&self.status_flags.to_le_bytes());
 		buf.extend_from_slice(&self.warnings.to_le_bytes());
-		if !self.info.is_empty() {
+		if !self.session_state_changes.is_empty() {
+			write_lenenc_str(&mut buf, &self.info);
+			write_lenenc_int(&mut buf, self.session_state_changes.len() as u64);
+			buf.extend_from_slice(&self.session_state_changes);
+		} else if !self.info.is_empty() {
 			write_lenenc_str(&mut buf, &self.info);
 		}
 		buf
 	}
+}
+
+/// Encode a `SESSION_TRACK_SCHEMA` (`0x01`) entry for `CLIENT_SESSION_TRACK`.
+pub fn encode_session_track_schema(schema: &str) -> Vec<u8> {
+	let mut inner = Vec::with_capacity(schema.len() + 9);
+	write_lenenc_str(&mut inner, schema);
+	let mut out = Vec::with_capacity(1 + 9 + inner.len());
+	out.push(SESSION_TRACK_SCHEMA);
+	write_lenenc_int(&mut out, inner.len() as u64);
+	out.extend_from_slice(&inner);
+	out
+}
+
+/// Encode one or more `SESSION_TRACK_SYSTEM_VARIABLES` (`0x00`) entries for `CLIENT_SESSION_TRACK`.
+pub fn encode_session_track_sysvars(vars: &[(&str, &str)]) -> Vec<u8> {
+	let mut out = Vec::new();
+	for &(name, value) in vars {
+		let mut inner = Vec::with_capacity(name.len() + value.len() + 18);
+		write_lenenc_str(&mut inner, name);
+		write_lenenc_str(&mut inner, value);
+		out.push(SESSION_TRACK_SYSTEM_VARIABLES);
+		write_lenenc_int(&mut out, inner.len() as u64);
+		out.extend_from_slice(&inner);
+	}
+	out
 }
 
 /// ERR_Packet sent on command or authentication failure.

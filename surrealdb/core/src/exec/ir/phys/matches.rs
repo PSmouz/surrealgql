@@ -51,8 +51,9 @@ use crate::expr::operator::{MatchRef, PrefixOperator};
 use crate::expr::{BinaryOperator, Function};
 use crate::val::TableName;
 
-/// How deep two operand cones are compared before they are taken as different.
-const SAME_DEPTH: usize = 32;
+/// How deep two operand cones are compared before they are taken as different. Registration-time
+/// validation of subscriber `MATCHES` walks `WHERE` to the same depth.
+pub(crate) const SAME_DEPTH: usize = 32;
 
 /// What the physical plan decides for one `MATCHES` operator.
 #[derive(Clone, Debug)]
@@ -61,6 +62,8 @@ pub(crate) struct MatchesAttr {
 	pub(crate) registered: bool,
 	/// The tables whose rows an index answers the operator for.
 	pub(crate) executor_tables: ExecutorTables,
+	/// The watched table when this operator belongs to a `LIVE SELECT` subscriber clause.
+	pub(crate) subscriber_table: Option<TableName>,
 	/// The declared position the operator's left operand reads off the row ([`field_path`]),
 	/// resolved where the operator is decided. A container the decision is carried into may hold
 	/// the left operand as a value it is handed, which names no position of its own.
@@ -84,6 +87,12 @@ pub(crate) struct MatchesTable {
 	/// The literals that stand for a `KNN` operator no search answers
 	/// ([`crate::exec::ir::phys::knn`]): each reads the row as the operator it replaces does.
 	unanswered: SideMap<OpId, ()>,
+	/// The `KNN` operators held directly by a `LIVE SELECT` subscriber clause, refused on
+	/// lowering.
+	subscriber_knn: SideMap<OpId, ()>,
+	/// The index function calls held directly by a `LIVE SELECT` subscriber clause, refused on
+	/// lowering.
+	subscriber_calls: SideMap<OpId, ()>,
 	/// The scope each index function call held by a select loop reports against, keyed by the id
 	/// of its `expr.call` op.
 	calls: SideMap<OpId, Arc<IndexScope>>,
@@ -189,6 +198,8 @@ impl MatchesTable {
 			knn: SideMap::new(),
 			unsearched: SideMap::new(),
 			unanswered: SideMap::new(),
+			subscriber_knn: SideMap::new(),
+			subscriber_calls: SideMap::new(),
 			calls: SideMap::new(),
 			regions: SideMap::new(),
 		}
@@ -235,12 +246,24 @@ impl MatchesTable {
 		self.unanswered.insert(op, ());
 	}
 
+	/// Whether `op` is a `KNN` operator held directly by a `LIVE SELECT` subscriber clause.
+	pub(crate) fn subscriber_knn(&self, op: OpId) -> bool {
+		self.subscriber_knn.contains_key(op)
+	}
+
+	/// Whether `op` is an index function call held directly by a `LIVE SELECT` subscriber clause.
+	pub(crate) fn subscriber_call(&self, op: OpId) -> bool {
+		self.subscriber_calls.contains_key(op)
+	}
+
 	/// Whether this table holds a decision for `op`.
 	pub(in crate::exec::ir) fn holds(&self, op: OpId) -> bool {
 		self.matches.contains_key(op)
 			|| self.knn.contains_key(op)
 			|| self.unsearched.contains_key(op)
 			|| self.unanswered.contains_key(op)
+			|| self.subscriber_knn.contains_key(op)
+			|| self.subscriber_calls.contains_key(op)
 			|| self.calls.contains_key(op)
 	}
 
@@ -257,6 +280,12 @@ impl MatchesTable {
 		}
 		if self.unanswered.contains_key(from) {
 			self.unanswered.insert(to, ());
+		}
+		if self.subscriber_knn.contains_key(from) {
+			self.subscriber_knn.insert(to, ());
+		}
+		if self.subscriber_calls.contains_key(from) {
+			self.subscriber_calls.insert(to, ());
 		}
 		if let Some(scope) = self.calls.get(from).cloned() {
 			self.calls.insert(to, scope);
@@ -297,6 +326,12 @@ impl MatchesTable {
 			}
 			if source.unanswered.contains_key(from) {
 				self.unanswered.insert(to, ());
+			}
+			if source.subscriber_knn.contains_key(from) {
+				self.subscriber_knn.insert(to, ());
+			}
+			if source.subscriber_calls.contains_key(from) {
+				self.subscriber_calls.insert(to, ());
 			}
 			if let Some(scope) = source.calls.get(from) {
 				self.calls.insert(to, remap(scope));
@@ -434,6 +469,7 @@ pub(crate) fn run(ir: &mut Ir, registry: &FunctionRegistry) {
 			let attr = MatchesAttr {
 				registered: is_registered,
 				executor_tables: executor_tables.clone(),
+				subscriber_table: None,
 				field: left_field(ir, op),
 				scoped,
 			};
@@ -441,6 +477,7 @@ pub(crate) fn run(ir: &mut Ir, registry: &FunctionRegistry) {
 		}
 	}
 	subjects_scopes(ir, registry, &mut table);
+	subscriber_scopes(ir, registry, &mut table);
 	*ir.matches_table_mut() = table;
 }
 
@@ -551,10 +588,105 @@ fn subjects_scopes(ir: &Ir, registry: &FunctionRegistry, table: &mut MatchesTabl
 				MatchesAttr {
 					registered: is_registered,
 					executor_tables: executor_tables.clone(),
+					subscriber_table: None,
 					field: left_field(ir, op),
 					scoped,
 				},
 			);
+		}
+	}
+}
+
+/// Decides the `MATCHES` operators, `KNN` operators and index function calls held directly by a
+/// `LIVE SELECT` subscriber's clauses (`WHERE` and projection). Nested subqueries inside those
+/// clauses keep the decisions their own loops gave them.
+fn subscriber_scopes(ir: &Ir, registry: &FunctionRegistry, table: &mut MatchesTable) {
+	let Some(sub_table) = ir.subscription_table().cloned() else {
+		return;
+	};
+	for subscriber in ops_in(ir, ir.top()) {
+		let Some(data) = ir.op(subscriber) else {
+			continue;
+		};
+		let OpKind::Logical(LogOp::Subscriber(attrs)) = &data.kind else {
+			continue;
+		};
+		let clause_start = attrs.admitted() + attrs.viewed();
+		let Some(clauses) = data.regions.get(clause_start..) else {
+			continue;
+		};
+		let mut registered = FxHashSet::default();
+		let mut written = Vec::new();
+		if attrs.cond
+			&& let Some(cond_region) = clauses.first()
+			&& let Some(value) = yielded(ir, *cond_region)
+		{
+			collect(ir, value, &mut registered, &mut written, 0);
+		}
+		let mut held = Held::default();
+		for region in clauses {
+			subscriber_operators_in(ir, registry, *region, &mut held);
+		}
+		for op in held.nearest {
+			table.subscriber_knn.insert(op, ());
+		}
+		for op in held.calls {
+			table.subscriber_calls.insert(op, ());
+		}
+		let scoped = !registered.is_empty();
+		for op in held.matches {
+			if table.get(op).is_some() {
+				continue;
+			}
+			let is_registered = registered.contains(&op)
+				|| registered.iter().any(|other| same_op(ir, *other, op, 0));
+			let field = ir.op(op).and_then(|d| d.operands.first().copied()).and_then(|left| {
+				field_path(ir, left)
+					.or_else(|| subscriber_image_path(ir, left).map(|(_, path)| path))
+			});
+			table.matches.insert(
+				op,
+				MatchesAttr {
+					registered: is_registered,
+					executor_tables: ExecutorTables::none(),
+					subscriber_table: Some(sub_table.clone()),
+					field,
+					scoped,
+				},
+			);
+		}
+	}
+}
+
+/// Adds to `out` every `MATCHES` operator, `KNN` operator and index function call held directly by
+/// `region`, stopping at nested statements (`Subquery`), closures, function bodies and nested
+/// frames.
+fn subscriber_operators_in(ir: &Ir, registry: &FunctionRegistry, region: RegionId, out: &mut Held) {
+	let mut pending = vec![region];
+	while let Some(region) = pending.pop() {
+		let entered = ir.region(region).is_some_and(|held| {
+			!matches!(
+				held.kind,
+				RegionKind::ClosureBody
+					| RegionKind::FunctionBody
+					| RegionKind::PermissionFrame
+					| RegionKind::FieldFrame(_)
+					| RegionKind::EventFrame
+					| RegionKind::SubscriberFrame
+			)
+		});
+		if !entered {
+			continue;
+		}
+		for op in ops_in(ir, region) {
+			let Some(data) = ir.op(op) else {
+				continue;
+			};
+			operator_of(ir, registry, op, out);
+			if matches!(data.kind, OpKind::Expr(ExprOp::Subquery(_))) {
+				continue;
+			}
+			pending.extend(data.regions.iter().rev().copied());
 		}
 	}
 }
@@ -755,7 +887,7 @@ fn operators_in(ir: &Ir, registry: &FunctionRegistry, region: RegionId, out: &mu
 	if !entered {
 		return;
 	}
-	for op in ops_in(ir, region).collect::<Vec<_>>() {
+	for op in ops_in(ir, region) {
 		let Some(data) = ir.op(op) else {
 			continue;
 		};
@@ -821,6 +953,19 @@ fn left_field(ir: &Ir, op: OpId) -> Option<FieldPath> {
 
 /// The declared position `value` reads off a row: fields, accesses and `.*` over a block argument.
 pub(crate) fn field_path(ir: &Ir, value: ValueId) -> Option<FieldPath> {
+	field_path_from(ir, value, None)
+}
+
+fn field_path_from(
+	ir: &Ir,
+	value: ValueId,
+	current: Option<(ValueId, &FieldPath)>,
+) -> Option<FieldPath> {
+	if let Some((arg, prefix)) = current
+		&& value == arg
+	{
+		return Some(prefix.clone());
+	}
 	let ValueDef::OpResult {
 		op,
 		..
@@ -829,6 +974,56 @@ pub(crate) fn field_path(ir: &Ir, value: ValueId) -> Option<FieldPath> {
 		return None;
 	};
 	let data = ir.op(op)?;
+	if let OpKind::Phys(crate::exec::ir::phys::ops::PhysOp::Pipeline(_)) = &data.kind {
+		let ([], [body]) = (data.operands.as_slice(), data.regions.as_slice()) else {
+			return None;
+		};
+		let [block] = ir.region(*body)?.blocks.as_slice() else {
+			return None;
+		};
+		let closing = ir.op(*ir.block(*block)?.ops.last()?)?;
+		if !matches!(closing.kind, OpKind::Phys(crate::exec::ir::phys::ops::PhysOp::Yield)) {
+			return None;
+		}
+		let [yielded] = closing.operands.as_slice() else {
+			return None;
+		};
+		return field_path_from(ir, *yielded, current);
+	}
+	if let OpKind::Logical(LogOp::Loop {
+		kind: LoopKind::Broadcast,
+		step: None,
+		..
+	})
+	| OpKind::Phys(crate::exec::ir::phys::ops::PhysOp::Loop {
+		kind: LoopKind::Broadcast,
+		step: None,
+		..
+	}) = &data.kind
+	{
+		let ([source], [body]) = (data.operands.as_slice(), data.regions.as_slice()) else {
+			return None;
+		};
+		let prefix = field_path_from(ir, *source, current)?;
+		let [block] = ir.region(*body)?.blocks.as_slice() else {
+			return None;
+		};
+		let block_data = ir.block(*block)?;
+		let arg = *block_data.args.first()?;
+		let closing = ir.op(*block_data.ops.last()?)?;
+		if !matches!(
+			closing.kind,
+			OpKind::Expr(ExprOp::Yield)
+				| OpKind::Logical(LogOp::Yield)
+				| OpKind::Phys(crate::exec::ir::phys::ops::PhysOp::Yield)
+		) {
+			return None;
+		}
+		let [yielded] = closing.operands.as_slice() else {
+			return None;
+		};
+		return field_path_from(ir, *yielded, Some((arg, &prefix)));
+	}
 	let OpKind::Expr(kind) = &data.kind else {
 		return None;
 	};
@@ -836,7 +1031,7 @@ pub(crate) fn field_path(ir: &Ir, value: ValueId) -> Option<FieldPath> {
 	match kind {
 		ExprOp::Field {
 			name,
-		} => match ir.value(base)?.def {
+		} if current.is_none() => match ir.value(base)?.def {
 			ValueDef::BlockArg {
 				..
 			} => Some(FieldPath::field(name.clone())),
@@ -844,10 +1039,13 @@ pub(crate) fn field_path(ir: &Ir, value: ValueId) -> Option<FieldPath> {
 				..
 			} => None,
 		},
+		ExprOp::Field {
+			..
+		} => None,
 		ExprOp::Access {
 			field,
-		} => Some(field_path(ir, base)?.child(FieldSegment::Field(field.clone()))),
-		ExprOp::Each => Some(field_path(ir, base)?.child(FieldSegment::All)),
+		} => Some(field_path_from(ir, base, current)?.child(FieldSegment::Field(field.clone()))),
+		ExprOp::Each => Some(field_path_from(ir, base, current)?.child(FieldSegment::All)),
 		ExprOp::Literal(_)
 		| ExprOp::Array
 		| ExprOp::Set
@@ -869,6 +1067,140 @@ pub(crate) fn field_path(ir: &Ir, value: ValueId) -> Option<FieldPath> {
 		}
 		| ExprOp::Mock(_)
 		| ExprOp::Constant {
+			..
+		}
+		| ExprOp::ComputedRead(_)
+		| ExprOp::Doc
+		| ExprOp::Deref {
+			..
+		}
+		| ExprOp::Index
+		| ExprOp::First
+		| ExprOp::Last
+		| ExprOp::Flatten {
+			..
+		}
+		| ExprOp::Dispatch(_)
+		| ExprOp::Method {
+			..
+		}
+		| ExprOp::Destructure {
+			..
+		}
+		| ExprOp::Optional
+		| ExprOp::RepeatRecurse
+		| ExprOp::SetField {
+			..
+		}
+		| ExprOp::TupleRow {
+			..
+		}
+		| ExprOp::Prefix(_)
+		| ExprOp::Convert(_)
+		| ExprOp::Postfix {
+			..
+		}
+		| ExprOp::Invoke
+		| ExprOp::Binary {
+			..
+		}
+		| ExprOp::ShortCircuit {
+			..
+		}
+		| ExprOp::Call(_)
+		| ExprOp::ClosureCreate(_)
+		| ExprOp::If
+		| ExprOp::Throw
+		| ExprOp::Subquery(_)
+		| ExprOp::Yield
+		| ExprOp::Truthy
+		| ExprOp::Agg {
+			..
+		}
+		| ExprOp::Now {
+			..
+		}
+		| ExprOp::Raise(_)
+		| ExprOp::DepthCharge {
+			..
+		} => None,
+	}
+}
+
+/// The declared position `value` reads off `$before` or `$after` in a `SubscriberFrame`, with the
+/// parameter's name (`"before"` or `"after"`).
+pub(crate) fn subscriber_image_path(ir: &Ir, value: ValueId) -> Option<(&'static str, FieldPath)> {
+	let top_region = ir.region(ir.top())?;
+	if top_region.kind != RegionKind::SubscriberFrame {
+		return None;
+	}
+	let top_block = *top_region.blocks.first()?;
+	let ValueDef::OpResult {
+		op,
+		..
+	} = ir.value(value)?.def
+	else {
+		return None;
+	};
+	let data = ir.op(op)?;
+	let OpKind::Expr(kind) = &data.kind else {
+		return None;
+	};
+	let base = *data.operands.first()?;
+	match kind {
+		ExprOp::Access {
+			field,
+		} => match ir.value(base)?.def {
+			ValueDef::BlockArg {
+				block,
+				index,
+			} if block == top_block => match index
+				.checked_sub(1)
+				.and_then(|i| crate::exec::ir::unit::SUBSCRIBER_NAMES.get(usize::from(i)).copied())
+			{
+				Some(param @ ("before" | "after")) => {
+					Some((param, FieldPath::field(field.clone())))
+				}
+				Some(_) | None => None,
+			},
+			ValueDef::BlockArg {
+				..
+			} => None,
+			ValueDef::OpResult {
+				..
+			} => {
+				let (param, parent) = subscriber_image_path(ir, base)?;
+				Some((param, parent.child(FieldSegment::Field(field.clone()))))
+			}
+		},
+		ExprOp::Each => {
+			let (param, parent) = subscriber_image_path(ir, base)?;
+			Some((param, parent.child(FieldSegment::All)))
+		}
+		ExprOp::Literal(_)
+		| ExprOp::Array
+		| ExprOp::Set
+		| ExprOp::Object {
+			..
+		}
+		| ExprOp::RecordId(_)
+		| ExprOp::FreeParam {
+			..
+		}
+		| ExprOp::SessionParam {
+			..
+		}
+		| ExprOp::CatalogParam {
+			..
+		}
+		| ExprOp::Table {
+			..
+		}
+		| ExprOp::Mock(_)
+		| ExprOp::Constant {
+			..
+		}
+		| ExprOp::Field {
 			..
 		}
 		| ExprOp::ComputedRead(_)

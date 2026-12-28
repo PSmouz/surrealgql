@@ -58,6 +58,22 @@ pub(super) fn check_not_transaction_state(key: &str) -> Result<(), surrealdb_typ
 	Ok(())
 }
 
+/// The prefix of the session variables a SQL wire listener keeps a connection's identity and
+/// state under (`surrealdb_sqlplan::session_vars`): the PostgreSQL `current_user` and
+/// `session_user` the SQL grants and row-level security are checked against among them.
+const SQL_SESSION_PREFIX: &str = "__sql_";
+
+/// Refuse a client binding of a variable a SQL wire listener keeps the connection's identity and
+/// state under ([`SQL_SESSION_PREFIX`]): through `set`/`let` or `unset`, or as a variable of a
+/// `pgsql` or `mysql` call. Only the listener, which derives them from the authenticated session,
+/// writes them.
+pub(super) fn check_not_sql_session_state(key: &str) -> Result<(), surrealdb_types::Error> {
+	if key.starts_with(SQL_SESSION_PREFIX) {
+		return Err(invalid_params(format!("Cannot set protected variable: {key}")));
+	}
+	Ok(())
+}
+
 /// The isolation level and access mode a statement asks a transaction to have. A field that is
 /// `None` leaves the one the session defaults to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +84,7 @@ pub(super) struct TxnModes {
 
 fn isolation_name(isolation: crate::kvs::Isolation) -> &'static str {
 	match isolation {
+		crate::kvs::Isolation::ReadCommitted => "read_committed",
 		crate::kvs::Isolation::Snapshot => "snapshot",
 		crate::kvs::Isolation::Serializable => "serializable",
 	}

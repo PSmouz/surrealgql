@@ -37,7 +37,9 @@ const BUDGET: &[(&str, u64)] = &[
 	("idx_eq_limit", 2),
 	("uniq_eq", 2),
 	("range_limit", 1),
-	("filter_limit", 1),
+	// A filtered `LIMIT` reads its first chunk as long as the limit; a predicate that
+	// drops rows of it reads on in full batches.
+	("filter_limit", 2),
 	("id_range", 1),
 	("order_limit", 2),
 	// A whole-table scan sizes its pages from the stored size of its range,

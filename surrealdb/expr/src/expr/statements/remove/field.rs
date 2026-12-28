@@ -3,6 +3,7 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 use crate::expr::{CoverStmts, Expr, Literal};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RemoveFieldStatement {
 	pub name: Expr,
 	pub table_name: Expr,

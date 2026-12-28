@@ -319,9 +319,7 @@ fn pg_scalar(declared: &DeclaredSqlType) -> Option<PgScalar> {
 	};
 	let (length, scale) = match base.modifiers {
 		PgModifiers::None => (None, None),
-		PgModifiers::Numeric => {
-			(declared.precision().and_then(|p| i64::try_from(p).ok()), declared.scale())
-		}
+		PgModifiers::Numeric => (modifier(0), modifier(1)),
 		PgModifiers::VarLength
 		| PgModifiers::FixedLength
 		| PgModifiers::FixedBits
@@ -589,6 +587,16 @@ pub fn pg_format_type(oid: i64, typmod: i64) -> Option<String> {
 	})
 }
 
+/// When `oid` is a built-in array type OID, returns `(element_oid, format_type(element_oid,
+/// typmod))`.
+pub fn pg_element_format_type(oid: i64, typmod: i64) -> Option<(i64, String)> {
+	let (base, true) = pg_base_of_oid(oid)? else {
+		return None;
+	};
+	let typmod = i32::try_from(typmod).unwrap_or(-1);
+	Some((i64::from(base.oid), pg_format(base, typmod)))
+}
+
 /// A declared type as MySQL reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MySqlReportedType {
@@ -833,7 +841,7 @@ fn mysql_native(declared: &DeclaredSqlType) -> Option<MySqlReportedType> {
 	let zerofill = declared.attributes().iter().any(|word| word == "zerofill");
 	let fsp = || u32::try_from(modifier(0).unwrap_or(0).clamp(0, 6)).unwrap_or(0);
 	let mut report = match base {
-		"double precision" => double(),
+		"double precision" => mysql_double(modifier(0), modifier(1), unsigned),
 		"national char" | "national character" => {
 			mysql_chars(mysql_code::STRING, "char", modifier(0).unwrap_or(1))
 		}
@@ -875,10 +883,12 @@ fn mysql_native(declared: &DeclaredSqlType) -> Option<MySqlReportedType> {
 				mysql_integer(mysql_code::LONGLONG, "bigint", unsigned, (20, 20), (19, 20))
 			}
 			"serial" => mysql_integer(mysql_code::LONGLONG, "bigint", true, (20, 20), (19, 20)),
-			"float4" => float(),
-			"float" if modifier(0).is_some_and(|p| p > 24) && modifier(1).is_none() => double(),
-			"float" => float(),
-			"float8" | "double" | "real" => double(),
+			"float4" => mysql_float(modifier(0), modifier(1), unsigned),
+			"float" if modifier(0).is_some_and(|p| p > 24) && modifier(1).is_none() => {
+				mysql_double(None, None, unsigned)
+			}
+			"float" => mysql_float(modifier(0), modifier(1), unsigned),
+			"float8" | "double" | "real" => mysql_double(modifier(0), modifier(1), unsigned),
 			"decimal" | "dec" | "numeric" | "fixed" => mysql_decimal(
 				declared.precision().and_then(|p| i64::try_from(p).ok()).unwrap_or(10),
 				declared.scale().unwrap_or(0),
@@ -965,6 +975,39 @@ fn mysql_native(declared: &DeclaredSqlType) -> Option<MySqlReportedType> {
 		}
 	}
 	Some(report)
+}
+
+/// MySQL `FLOAT` or `FLOAT(M,D)`.
+fn mysql_float(m: Option<i64>, d: Option<i64>, unsigned: bool) -> MySqlReportedType {
+	let mut report = float();
+	apply_float_modifiers(&mut report, "float", m, d, unsigned);
+	report
+}
+
+/// MySQL `DOUBLE` or `DOUBLE(M,D)`.
+fn mysql_double(m: Option<i64>, d: Option<i64>, unsigned: bool) -> MySqlReportedType {
+	let mut report = double();
+	apply_float_modifiers(&mut report, "double", m, d, unsigned);
+	report
+}
+
+fn apply_float_modifiers(
+	report: &mut MySqlReportedType,
+	name: &str,
+	m: Option<i64>,
+	d: Option<i64>,
+	unsigned: bool,
+) {
+	if let (Some(m), Some(d)) = (m, d) {
+		report.column_type = format!("{name}({m},{d})");
+		report.numeric_precision = Some(m);
+		report.numeric_scale = Some(d);
+		report.decimals = u8::try_from(d.max(0)).unwrap_or(NOT_FIXED_DEC);
+	}
+	if unsigned {
+		report.unsigned = true;
+		report.column_type.push_str(" unsigned");
+	}
 }
 
 /// MySQL `FLOAT`.

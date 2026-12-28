@@ -51,6 +51,9 @@ pub enum SelectItem {
 		/// The source text of the expression as written, parentheses included and the alias
 		/// left out.
 		span: Span,
+		/// That text, when the statement was parsed from text: the name MySQL gives a column
+		/// that has no alias and does not read a column.
+		text: Option<String>,
 	},
 }
 
@@ -63,9 +66,11 @@ impl SelectItem {
 			Self::Expr {
 				expr,
 				span,
+				text,
 				..
 			} => {
 				*span = zero;
+				*text = None;
 				expr.normalize_spans();
 			}
 		}
@@ -136,6 +141,8 @@ pub enum JoinType {
 pub enum JoinCondition {
 	On(Expr),
 	Using(Vec<String>),
+	/// `NATURAL JOIN`: the columns both operands hold are the ones joined on.
+	Natural,
 }
 
 /// An index hint type in MySQL (`USE`, `FORCE`, `IGNORE`).
@@ -166,6 +173,8 @@ pub enum TableRef {
 	Subquery {
 		subquery: Box<SelectStmt>,
 		alias: String,
+		/// Whether the subquery may read the relations to its left (`LATERAL`).
+		lateral: bool,
 		span: Span,
 	},
 	Join {
@@ -228,6 +237,13 @@ pub enum SetOpKind {
 }
 
 /// A set operation chaining two queries in MySQL.
+///
+/// The operations of a chain apply from left to right: `a UNION b EXCEPT c` is
+/// `(a UNION b) EXCEPT c`. `right` is the operand that follows the operator, and its own `set_op`
+/// is the next operation of the chain. An operand is a plain query or a [`SelectStmt::group`]: the
+/// parser nests an `INTERSECT` run that follows another operator in a group, as `INTERSECT` binds
+/// tighter than `UNION` and `EXCEPT`, and a parenthesised operand with a set operation or an ORDER
+/// BY or LIMIT of its own is a group.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetOperation {
 	pub op: SetOpKind,
@@ -291,11 +307,63 @@ pub struct SelectStmt {
 	pub order_by: Vec<OrderByExpr>,
 	pub limit: Option<LimitClause>,
 	pub lock: Option<LockClause>,
+	/// The set operations that follow this query, which is their first operand. The `ORDER BY` and
+	/// `LIMIT` of a statement that has them order and limit the result of all of its operations.
 	pub set_op: Option<SetOperation>,
+	/// The parenthesised query this statement stands for as an operand of a set operation: one
+	/// with an `ORDER BY` or `LIMIT` of its own, a `WITH` clause of its own, or one that is itself
+	/// a set operation. Every other field is empty except `with`, the common table expressions
+	/// the group and the operations after it can read, `set_op`, the operations that follow the
+	/// group, and the clauses after them. A statement with a group has a `set_op` unless it is
+	/// itself an operand.
+	pub group: Option<Box<SelectStmt>>,
 	pub span: Span,
 }
 
 impl SelectStmt {
+	/// A statement that stands for `query` as an operand of a set operation.
+	#[must_use]
+	pub fn grouping(query: SelectStmt) -> Self {
+		let span = query.span;
+		Self {
+			with: None,
+			distinct: false,
+			projection: Vec::new(),
+			from: None,
+			where_clause: None,
+			group_by: Vec::new(),
+			with_rollup: false,
+			having: None,
+			window: Vec::new(),
+			order_by: Vec::new(),
+			limit: None,
+			lock: None,
+			set_op: None,
+			group: Some(Box::new(query)),
+			span,
+		}
+	}
+
+	/// The statement that the common table expressions of `with` are visible in, from its first
+	/// query to every operand of its set operations: this statement, or a group of it when it has
+	/// common table expressions of its own, which only its query can read.
+	#[must_use]
+	pub fn with_ctes(self, with: WithClause) -> Self {
+		let mut statement = if self.with.is_some() {
+			Self::grouping(self)
+		} else {
+			self
+		};
+		statement.with = Some(with);
+		statement
+	}
+
+	/// Whether the statement has an `ORDER BY` or `LIMIT`.
+	#[must_use]
+	pub fn has_row_clauses(&self) -> bool {
+		!self.order_by.is_empty() || self.limit.is_some()
+	}
+
 	pub fn normalize_spans(&mut self) {
 		let zero = Span::empty(0);
 		self.span = zero;
@@ -332,6 +400,9 @@ impl SelectStmt {
 		if let Some(s) = &mut self.set_op {
 			s.normalize_spans();
 		}
+		if let Some(g) = &mut self.group {
+			g.normalize_spans();
+		}
 	}
 }
 
@@ -367,6 +438,7 @@ pub struct TruncateStmt {
 /// A MySQL `UPDATE` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateStmt {
+	pub with: Option<WithClause>,
 	pub table: TableRef,
 	pub assignments: Vec<(String, Expr)>,
 	pub where_clause: Option<Expr>,
@@ -378,10 +450,26 @@ pub struct UpdateStmt {
 /// A MySQL `DELETE` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeleteStmt {
+	pub with: Option<WithClause>,
 	pub table: QualifiedName,
 	pub where_clause: Option<Expr>,
 	pub order_by: Vec<OrderByExpr>,
 	pub limit: Option<Expr>,
+	pub span: Span,
+}
+
+/// Storage mode of a MySQL generated column (`[GENERATED ALWAYS] AS (expr) [VIRTUAL | STORED]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratedStorage {
+	Stored,
+	Virtual,
+}
+
+/// Generated column definition on a MySQL column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneratedColumn {
+	pub expr: Expr,
+	pub storage: GeneratedStorage,
 	pub span: Span,
 }
 
@@ -391,10 +479,42 @@ pub struct ColumnDef {
 	pub name: String,
 	pub data_type: String,
 	pub not_null: bool,
+	/// The column carries the `NULL` attribute, which says it may hold NULL. MySQL refuses it on a
+	/// column of a primary key, and so does a lowering of the statement.
+	pub explicit_null: bool,
 	pub default: Option<Expr>,
+	/// Whether the `DEFAULT` expression was wrapped in parentheses (`DEFAULT (now())`), which
+	/// MySQL 8.4 stores as an expression default rather than normalizing `NOW()` to
+	/// `CURRENT_TIMESTAMP`.
+	pub default_parenthesized: bool,
+	/// The `ON UPDATE` attribute, which sets the column to the current time whenever a write
+	/// changes another column of the row.
+	pub on_update: Option<OnUpdateTimestamp>,
 	pub auto_increment: bool,
 	pub primary_key: bool,
 	pub unique: bool,
+	/// `[GENERATED ALWAYS] AS (expr) [VIRTUAL | STORED]`.
+	pub generated: Option<GeneratedColumn>,
+	/// `COMMENT 'text'`.
+	pub comment: Option<String>,
+	/// Inline `[CONSTRAINT name] CHECK (expr)`.
+	pub check: Option<(Option<String>, Expr)>,
+	/// Optional column character set (`CHARACTER SET <name>` / `CHARSET <name>`).
+	pub charset: Option<String>,
+	/// Optional column collation (`COLLATE <name>`).
+	pub collate: Option<String>,
+	pub span: Span,
+}
+
+/// The `ON UPDATE` attribute of a column: `ON UPDATE {CURRENT_TIMESTAMP | NOW() | LOCALTIME |
+/// LOCALTIMESTAMP | LOCALTIME() | LOCALTIMESTAMP()}[(precision)]`. The function is the current time
+/// whichever of the words is written; what a column accepts is checked when the statement is
+/// lowered, so a precision the column does not have is carried as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnUpdateTimestamp {
+	/// The fractional-seconds precision written in the parentheses, or `None` when the word is
+	/// written without them or with empty ones.
+	pub precision: Option<u64>,
 	pub span: Span,
 }
 
@@ -420,6 +540,44 @@ pub enum TableConstraint {
 		on_update: Option<String>,
 		span: Span,
 	},
+	Check {
+		name: Option<String>,
+		expr: Expr,
+		span: Span,
+	},
+}
+
+/// The kind of a `CREATE TABLE` index that is not a key or a unique constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKind {
+	/// `INDEX` or `KEY`.
+	Plain,
+	/// `FULLTEXT [INDEX | KEY]`.
+	Fulltext,
+	/// `SPATIAL [INDEX | KEY]`.
+	Spatial,
+}
+
+/// A column of an index and how the index covers it: `column [(prefix_length)] [ASC | DESC]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexKeyPart {
+	pub column: String,
+	/// The number of leading characters or bytes the index covers, when the column is indexed by a
+	/// prefix.
+	pub prefix_length: Option<u64>,
+	pub descending: bool,
+}
+
+/// An index that a `CREATE TABLE` declares, other than a primary key or a unique constraint:
+/// `{INDEX | KEY} [name] [USING {BTREE | HASH}] (key_part, ...)`, or a `FULLTEXT` or `SPATIAL` one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableIndex {
+	pub name: Option<String>,
+	pub kind: IndexKind,
+	/// The index type as written, `BTREE` or `HASH`, upper-cased.
+	pub using: Option<String>,
+	pub columns: Vec<IndexKeyPart>,
+	pub span: Span,
 }
 
 /// A MySQL `CREATE TABLE` statement.
@@ -430,6 +588,20 @@ pub struct CreateTableStmt {
 	pub name: QualifiedName,
 	pub columns: Vec<ColumnDef>,
 	pub constraints: Vec<TableConstraint>,
+	/// The indexes the statement declares, in the order it writes them.
+	pub indexes: Vec<TableIndex>,
+	/// Table option `AUTO_INCREMENT [=] N`, when specified.
+	pub auto_increment: Option<u64>,
+	/// Table option `COMMENT [=] 'text'`, when specified.
+	pub comment: Option<String>,
+	/// Table option `[DEFAULT] CHARACTER SET [=] <name>` / `CHARSET [=] <name>`, when specified.
+	pub charset: Option<String>,
+	/// Table option `[DEFAULT] COLLATE [=] <name>`, when specified.
+	pub collate: Option<String>,
+	/// `CREATE TABLE name LIKE other` / `CREATE TABLE name (LIKE other)`.
+	pub like: Option<QualifiedName>,
+	/// `CREATE TABLE name [(...)] [AS] SELECT ...`.
+	pub query: Option<Box<SelectStmt>>,
 	pub span: Span,
 }
 
@@ -499,6 +671,15 @@ pub enum ShowStmt {
 		table: QualifiedName,
 		span: Span,
 	},
+	CreateView {
+		view: QualifiedName,
+		span: Span,
+	},
+	CreateDatabase {
+		if_not_exists: bool,
+		database: String,
+		span: Span,
+	},
 	Variables {
 		is_global: bool,
 		like: Option<String>,
@@ -532,6 +713,10 @@ pub enum ShowStmt {
 	},
 	Charset {
 		like: Option<String>,
+		span: Span,
+	},
+	Grants {
+		target: Option<String>,
 		span: Span,
 	},
 }
@@ -595,9 +780,16 @@ pub struct DropDatabaseStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateIndexStmt {
 	pub unique: bool,
+	/// `CREATE FULLTEXT INDEX`.
+	pub fulltext: bool,
+	/// `CREATE SPATIAL INDEX`.
+	pub spatial: bool,
 	pub name: String,
 	pub table: QualifiedName,
 	pub columns: Vec<String>,
+	/// Optional per-column functional index expressions (`CREATE INDEX i ON t ((LOWER(email)))`).
+	/// Empty when all key parts are plain columns; otherwise aligns 1:1 with `columns`.
+	pub key_exprs: Vec<Option<Expr>>,
 	pub span: Span,
 }
 
@@ -639,11 +831,35 @@ pub enum AlterTableAction {
 		old_name: String,
 		new_def: ColumnDef,
 	},
+	/// `RENAME COLUMN old_name TO new_name` (MySQL 8.0+).
+	RenameColumn {
+		old_name: String,
+		new_name: String,
+	},
 	AddConstraint(TableConstraint),
+	/// `ADD {INDEX | KEY} [name] [USING {BTREE | HASH}] (key_part, ...)`.
+	AddIndex(TableIndex),
 	DropPrimaryKey,
+	/// `DROP FOREIGN KEY name`.
+	DropForeignKey {
+		name: String,
+	},
+	/// `DROP CONSTRAINT name`, which drops a foreign key, a unique key or a check by the name it
+	/// was declared with.
+	DropConstraint {
+		name: String,
+	},
+	/// `DROP CHECK name`.
+	DropCheck {
+		name: String,
+	},
 	DropIndex {
 		name: String,
 	},
+	/// `COMMENT [=] 'text'` table option.
+	TableComment(String),
+	/// `AUTO_INCREMENT [=] N` table option.
+	AutoIncrement(u64),
 	RenameTable {
 		new_name: QualifiedName,
 	},
@@ -763,6 +979,10 @@ pub enum Statement {
 	CreateView(Box<CreateViewStmt>),
 	DropView(DropViewStmt),
 	AlterTable(Box<AlterTableStmt>),
+	RenameTable {
+		pairs: Vec<(QualifiedName, QualifiedName)>,
+		span: Span,
+	},
 	CreateUser(CreateUserStmt),
 	DropUser(DropUserStmt),
 	Grant(GrantStmt),
@@ -799,6 +1019,10 @@ impl Statement {
 			Self::CreateView(s) => s.span,
 			Self::DropView(s) => s.span,
 			Self::AlterTable(s) => s.span,
+			Self::RenameTable {
+				span,
+				..
+			} => *span,
 			Self::CreateUser(s) => s.span,
 			Self::DropUser(s) => s.span,
 			Self::Grant(s) => s.span,
@@ -835,6 +1059,14 @@ impl Statement {
 					span,
 					..
 				}
+				| ShowStmt::CreateView {
+					span,
+					..
+				}
+				| ShowStmt::CreateDatabase {
+					span,
+					..
+				}
 				| ShowStmt::Variables {
 					span,
 					..
@@ -865,6 +1097,10 @@ impl Statement {
 					..
 				}
 				| ShowStmt::Charset {
+					span,
+					..
+				}
+				| ShowStmt::Grants {
 					span,
 					..
 				} => *span,
@@ -963,10 +1199,26 @@ impl Statement {
 			Self::CreateTable(s) => {
 				s.span = zero;
 				s.name.span = zero;
+				if let Some(like) = &mut s.like {
+					like.span = zero;
+				}
+				if let Some(query) = &mut s.query {
+					query.normalize_spans();
+				}
 				for c in &mut s.columns {
 					c.span = zero;
 					if let Some(d) = &mut c.default {
 						d.normalize_spans();
+					}
+					if let Some(on_update) = &mut c.on_update {
+						on_update.span = zero;
+					}
+					if let Some(gen_col) = &mut c.generated {
+						gen_col.span = zero;
+						gen_col.expr.normalize_spans();
+					}
+					if let Some((_, expr)) = &mut c.check {
+						expr.normalize_spans();
 					}
 				}
 				for t in &mut s.constraints {
@@ -987,7 +1239,18 @@ impl Statement {
 							*span = zero;
 							ref_table.span = zero;
 						}
+						TableConstraint::Check {
+							expr,
+							span,
+							..
+						} => {
+							*span = zero;
+							expr.normalize_spans();
+						}
 					}
+				}
+				for index in &mut s.indexes {
+					index.span = zero;
 				}
 			}
 			Self::DropTable(s) => {
@@ -1027,6 +1290,16 @@ impl Statement {
 							if let Some(d) = &mut c.default {
 								d.normalize_spans();
 							}
+							if let Some(on_update) = &mut c.on_update {
+								on_update.span = zero;
+							}
+							if let Some(gen_col) = &mut c.generated {
+								gen_col.span = zero;
+								gen_col.expr.normalize_spans();
+							}
+							if let Some((_, expr)) = &mut c.check {
+								expr.normalize_spans();
+							}
 						}
 						AlterTableAction::ChangeColumn {
 							new_def,
@@ -1035,6 +1308,16 @@ impl Statement {
 							new_def.span = zero;
 							if let Some(d) = &mut new_def.default {
 								d.normalize_spans();
+							}
+							if let Some(on_update) = &mut new_def.on_update {
+								on_update.span = zero;
+							}
+							if let Some(gen_col) = &mut new_def.generated {
+								gen_col.span = zero;
+								gen_col.expr.normalize_spans();
+							}
+							if let Some((_, expr)) = &mut new_def.check {
+								expr.normalize_spans();
 							}
 						}
 						AlterTableAction::AddConstraint(c) => match c {
@@ -1054,7 +1337,16 @@ impl Statement {
 								*span = zero;
 								ref_table.span = zero;
 							}
+							TableConstraint::Check {
+								expr,
+								span,
+								..
+							} => {
+								*span = zero;
+								expr.normalize_spans();
+							}
 						},
+						AlterTableAction::AddIndex(index) => index.span = zero,
 						AlterTableAction::RenameTable {
 							new_name,
 						} => {
@@ -1063,11 +1355,35 @@ impl Statement {
 						AlterTableAction::DropColumn {
 							..
 						}
+						| AlterTableAction::RenameColumn {
+							..
+						}
 						| AlterTableAction::DropPrimaryKey
+						| AlterTableAction::DropForeignKey {
+							..
+						}
+						| AlterTableAction::DropConstraint {
+							..
+						}
+						| AlterTableAction::DropCheck {
+							..
+						}
+						| AlterTableAction::TableComment(_)
+						| AlterTableAction::AutoIncrement(_)
 						| AlterTableAction::DropIndex {
 							..
 						} => {}
 					}
+				}
+			}
+			Self::RenameTable {
+				pairs,
+				span,
+			} => {
+				*span = zero;
+				for (old, new) in pairs {
+					old.span = zero;
+					new.span = zero;
 				}
 			}
 			Self::CreateUser(s) => s.span = zero,
@@ -1113,6 +1429,18 @@ impl Statement {
 					*span = zero;
 					table.span = zero;
 				}
+				ShowStmt::CreateView {
+					view,
+					span,
+					..
+				} => {
+					*span = zero;
+					view.span = zero;
+				}
+				ShowStmt::CreateDatabase {
+					span,
+					..
+				} => *span = zero,
 				ShowStmt::Index {
 					table,
 					span,
@@ -1163,6 +1491,10 @@ impl Statement {
 					..
 				}
 				| ShowStmt::Charset {
+					span,
+					..
+				}
+				| ShowStmt::Grants {
 					span,
 					..
 				} => *span = zero,

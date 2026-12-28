@@ -188,6 +188,45 @@ fn test_parse_delete_comprehensive() {
 }
 
 #[test]
+fn test_parse_update_and_delete_target_alias() {
+	for sql in [
+		"UPDATE users u SET name = 'bob' FROM cities c WHERE u.city_id = c.id",
+		"UPDATE users AS u SET name = 'bob' FROM cities AS c WHERE u.city_id = c.id",
+		r#"UPDATE "users" "u" SET name = 'bob'"#,
+	] {
+		let Statement::Update(update) = parse_statement(sql).expect("parse update") else {
+			panic!("expected Update statement for {sql}");
+		};
+		assert_eq!(update.relation.parts.last().map(String::as_str), Some("users"), "{sql}");
+		assert_eq!(update.alias.as_deref(), Some("u"), "{sql}");
+		assert_eq!(update.assignments[0].column, "name", "{sql}");
+	}
+	for sql in [
+		"DELETE FROM users u USING cities c WHERE u.city_id = c.id",
+		"DELETE FROM users AS u USING cities c WHERE u.city_id = c.id",
+		"DELETE FROM users u WHERE u.id = 1",
+	] {
+		let Statement::Delete(delete) = parse_statement(sql).expect("parse delete") else {
+			panic!("expected Delete statement for {sql}");
+		};
+		assert_eq!(delete.alias.as_deref(), Some("u"), "{sql}");
+	}
+	// Without an alias, the keyword that follows the table is not taken for one.
+	let Statement::Update(update) = parse_statement("UPDATE users SET name = 'bob'").unwrap()
+	else {
+		panic!("expected Update statement");
+	};
+	assert_eq!(update.alias, None);
+	let Statement::Delete(delete) =
+		parse_statement("DELETE FROM users USING cities WHERE true").unwrap()
+	else {
+		panic!("expected Delete statement");
+	};
+	assert_eq!(delete.alias, None);
+	assert!(delete.using.is_some());
+}
+
+#[test]
 fn test_parse_create_table_comprehensive() {
 	let sql = "CREATE TEMPORARY TABLE IF NOT EXISTS users ( id INT PRIMARY KEY, email VARCHAR(255) NOT NULL UNIQUE, created_at INT DEFAULT 0, org_id INT REFERENCES orgs(id), CONSTRAINT fk_org FOREIGN KEY (org_id) REFERENCES orgs (id) )";
 	let stmt = parse_statement(sql).expect("parse create table");
@@ -269,12 +308,61 @@ fn test_parse_misc_statements() {
 	};
 	assert_eq!(s.name, "ALL");
 
+	for (sql, expected_print) in [
+		("DISCARD ALL", "DISCARD ALL"),
+		("DISCARD PLANS", "DISCARD PLANS"),
+		("DISCARD SEQUENCES", "DISCARD SEQUENCES"),
+		("DISCARD TEMP", "DISCARD TEMP"),
+		("DISCARD TEMPORARY", "DISCARD TEMP"),
+	] {
+		let parsed = parse_statement(sql).expect("parse discard");
+		assert!(matches!(parsed, Statement::Discard(_)), "expected Discard for {sql}");
+		assert_eq!(parsed.to_pgsql_string(), expected_print);
+	}
+	assert!(parse_statement("DISCARD UNKNOWN").is_err());
+
 	let explain = parse_statement("EXPLAIN (ANALYZE, VERBOSE) SELECT 1").expect("parse explain");
 	let Statement::Explain(e) = explain else {
 		panic!("expected Explain statement, got {:?}", explain);
 	};
-	assert_eq!(e.options, vec!["analyze", "verbose"]);
+	let names: Vec<&str> = e.options.iter().map(|o| o.name.as_str()).collect();
+	assert_eq!(names, ["analyze", "verbose"]);
+	assert!(e.options.iter().all(|o| o.arg.is_none()));
 	assert!(matches!(*e.statement, Statement::Select(_)));
+}
+
+#[test]
+fn test_parse_explain_options_with_arguments() {
+	let mut explain = parse_statement(
+		"EXPLAIN (VERBOSE, FORMAT JSON, ANALYZE false, BUFFERS 'on', COSTS 0) EXECUTE s2(NULL)",
+	)
+	.expect("parse explain with option arguments");
+	let printed = explain.to_pgsql_string();
+	let mut reparsed = parse_statement(&printed).expect("reparse the printed text");
+	explain.normalize_spans();
+	reparsed.normalize_spans();
+	assert_eq!(explain, reparsed, "printed as: {printed}");
+	let Statement::Explain(e) = explain else {
+		panic!("expected Explain statement, got {:?}", explain);
+	};
+	let options: Vec<(&str, Option<&str>)> =
+		e.options.iter().map(|o| (o.name.as_str(), o.arg.as_deref())).collect();
+	assert_eq!(
+		options,
+		[
+			("verbose", None),
+			("format", Some("json")),
+			("analyze", Some("false")),
+			("buffers", Some("on")),
+			("costs", Some("0")),
+		]
+	);
+	assert!(matches!(*e.statement, Statement::Execute(_)));
+	let booleans: Vec<Option<bool>> = e.options.iter().map(|o| o.boolean()).collect();
+	assert_eq!(booleans, [Some(true), None, Some(false), Some(true), Some(false)]);
+	assert!(parse_statement("EXPLAIN (FORMAT) SELECT 1").is_ok(), "an option may have no argument");
+	assert!(parse_statement("EXPLAIN (FORMAT JSON JSON) SELECT 1").is_err());
+	assert!(parse_statement("EXPLAIN (FORMAT +) SELECT 1").is_err());
 }
 
 #[test]
@@ -362,13 +450,45 @@ fn test_parse_foreign_key_referential_actions() {
 		panic!("expected AlterTable");
 	};
 	let AlterTableAction::AddConstraint(TableConstraint::ForeignKey {
+		name,
 		on_delete,
+		on_update,
 		..
 	}) = &alter.actions[0]
 	else {
 		panic!("expected an added foreign key");
 	};
+	assert_eq!(name.as_deref(), Some("fk"));
 	assert_eq!(*on_delete, ReferentialAction::NoAction);
+	assert_eq!(*on_update, ReferentialAction::NoAction);
+
+	// A foreign key over several columns keeps its name and both actions, and prints them back.
+	let sql = "ALTER TABLE t ADD CONSTRAINT \"fk_2\" FOREIGN KEY (a, b) REFERENCES u (c, d) ON DELETE \
+		 CASCADE ON UPDATE SET NULL";
+	let stmt = parse_statement(sql).expect("parse a composite foreign key");
+	let Statement::AlterTable(alter) = &stmt else {
+		panic!("expected AlterTable");
+	};
+	let AlterTableAction::AddConstraint(TableConstraint::ForeignKey {
+		name,
+		columns,
+		ref_columns,
+		on_delete,
+		on_update,
+		..
+	}) = &alter.actions[0]
+	else {
+		panic!("expected an added foreign key");
+	};
+	assert_eq!(name.as_deref(), Some("fk_2"));
+	assert_eq!(columns, &vec!["a", "b"]);
+	assert_eq!(ref_columns, &vec!["c", "d"]);
+	assert_eq!(*on_delete, ReferentialAction::Cascade);
+	assert_eq!(*on_update, ReferentialAction::SetNull);
+	assert_eq!(
+		stmt.to_string(),
+		"ALTER TABLE t ADD CONSTRAINT fk_2 FOREIGN KEY (a, b) REFERENCES u (c, d) ON DELETE CASCADE ON UPDATE SET NULL"
+	);
 
 	// An action prints back, so the statement survives a round trip.
 	let sql = "CREATE TABLE t (a INT REFERENCES u(id) ON DELETE CASCADE)";
@@ -408,7 +528,19 @@ fn test_parse_lateral_subquery() {
 	let printed = Statement::Select(select).to_string();
 	assert!(printed.contains("LATERAL ("), "{printed}");
 
-	assert!(parse_statement("SELECT 1 FROM t, LATERAL generate_series(1, 2) AS g").is_err());
+	let stmt = parse_statement("SELECT 1 FROM t, LATERAL generate_series(1, 2) AS g")
+		.expect("LATERAL function call in FROM");
+	let Statement::Select(select) = stmt else {
+		panic!("expected Select");
+	};
+	assert!(matches!(
+		&select.from[1],
+		TableRef::Function {
+			lateral: true,
+			..
+		}
+	));
+	assert!(Statement::Select(select).to_string().contains("LATERAL generate_series("));
 	assert!(parse_statement("SELECT 1 FROM t, LATERAL (t2 JOIN t3 ON true)").is_err());
 }
 
@@ -537,6 +669,60 @@ fn create_domain_parses_base_type_and_constraints_in_order() {
 	};
 	assert_eq!(create.constraints.len(), 1);
 	assert!(matches!(create.constraints[0].kind, DomainConstraintKind::Null));
+}
+
+#[test]
+fn create_sequence_parses_the_start_value() {
+	use surrealdb_pgsql::ast::stmt::Statement;
+	for (sql, if_not_exists, start) in [
+		("CREATE SEQUENCE s", false, None),
+		("CREATE SEQUENCE IF NOT EXISTS s", true, None),
+		("CREATE SEQUENCE s START 5", false, Some(5)),
+		("create sequence s start with 7", false, Some(7)),
+		("CREATE SEQUENCE IF NOT EXISTS s START WITH -3", true, Some(-3)),
+	] {
+		let Statement::CreateSequence(create) =
+			parse_statement(sql).unwrap_or_else(|e| panic!("failed to parse '{sql}': {e}"))
+		else {
+			panic!("expected CreateSequence for '{sql}'");
+		};
+		assert_eq!(create.name.parts, ["s"], "{sql}");
+		assert_eq!(create.if_not_exists, if_not_exists, "{sql}");
+		assert_eq!(create.start, start, "{sql}");
+	}
+	let Statement::CreateSequence(create) =
+		parse_statement("CREATE SEQUENCE app.counter START 2;").expect("parse")
+	else {
+		panic!("expected CreateSequence");
+	};
+	assert_eq!(create.name.parts, ["app", "counter"]);
+	assert_eq!(create.to_string(), "CREATE SEQUENCE app.counter START 2");
+}
+
+#[test]
+fn create_sequence_with_a_malformed_or_repeated_start_is_a_syntax_error() {
+	for sql in [
+		"CREATE SEQUENCE s START",
+		"CREATE SEQUENCE s START (1)",
+		"CREATE SEQUENCE s START 'one'",
+		"CREATE SEQUENCE s START 1 START 2",
+		"CREATE SEQUENCE",
+	] {
+		assert!(parse_statement(sql).is_err(), "{sql}");
+	}
+}
+
+#[test]
+fn drop_sequence_parses_like_the_other_objects() {
+	use surrealdb_pgsql::ast::stmt::{DropObjectType, Statement};
+	let Statement::Drop(drop) =
+		parse_statement("DROP SEQUENCE IF EXISTS s, app.t CASCADE").expect("parse")
+	else {
+		panic!("expected Drop");
+	};
+	assert_eq!(drop.object_type, DropObjectType::Sequence);
+	assert!(drop.if_exists && drop.cascade);
+	assert_eq!(drop.names.len(), 2);
 }
 
 #[test]

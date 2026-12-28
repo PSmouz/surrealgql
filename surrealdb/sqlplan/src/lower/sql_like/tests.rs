@@ -6,7 +6,7 @@ use surrealdb_expr::expr::Function;
 use surrealdb_expr::expr::logical::{LogicalExpr, LogicalLiteral};
 use surrealdb_strand::Strand;
 
-use super::like_pattern_regex;
+use super::{LikeSubstring, like_pattern_regex};
 use crate::error::PlanError;
 use crate::semantics::{like_matches, sql_like_to_regex};
 
@@ -204,4 +204,46 @@ fn a_literal_pattern_too_long_to_compile_is_an_error_not_a_mismatch() {
 	);
 	assert!(like_matches(&sql_like_to_regex("a_", false), "ab").expect("a short pattern"));
 	assert!(!like_matches(&sql_like_to_regex("a_", false), "abc").expect("a short pattern"));
+}
+
+/// A pattern read as a substring test answers as the pattern does, and only a pattern with `%` at
+/// an end, no `_` and no `%` between literal characters is read as one.
+#[test]
+fn a_substring_pattern_answers_as_the_pattern_does() {
+	let mut random = Random(0x6a09_e667_f3bc_c909);
+	let mut read = 0;
+	for _ in 0..50_000 {
+		let pattern = random.text(PATTERN_ALPHABET, 8);
+		let text: String = pattern.iter().collect();
+		let Some(substring) = LikeSubstring::of(&text) else {
+			continue;
+		};
+		read += 1;
+		for _ in 0..8 {
+			let subject = random.text(SUBJECT_ALPHABET, 8);
+			let subject_text: String = subject.iter().collect();
+			let answer = match &substring {
+				LikeSubstring::Contains(needle) => subject_text.contains(needle.as_str()),
+				LikeSubstring::StartsWith(prefix) => subject_text.starts_with(prefix.as_str()),
+				LikeSubstring::EndsWith(suffix) => subject_text.ends_with(suffix.as_str()),
+			};
+			assert_eq!(answer, like(&subject, &pattern), "{subject_text:?} LIKE {text:?}");
+		}
+	}
+	assert!(read > 1_000, "too few patterns were substring tests: {read}");
+	for (pattern, expected) in [
+		("%google%", Some(LikeSubstring::Contains("google".into()))),
+		("http%", Some(LikeSubstring::StartsWith("http".into()))),
+		("%.com", Some(LikeSubstring::EndsWith(".com".into()))),
+		("%%a%%", Some(LikeSubstring::Contains("a".into()))),
+		("%50\\%%", Some(LikeSubstring::Contains("50%".into()))),
+		("%a\\_b%", Some(LikeSubstring::Contains("a_b".into()))),
+		("%", Some(LikeSubstring::EndsWith(String::new()))),
+		("abc", None),
+		("a%b", None),
+		("%a_b%", None),
+		("%a%b%", None),
+	] {
+		assert_eq!(LikeSubstring::of(pattern), expected, "{pattern:?}");
+	}
 }

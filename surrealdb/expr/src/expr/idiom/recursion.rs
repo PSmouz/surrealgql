@@ -2,6 +2,7 @@
 
 use crate::expr::Part;
 use crate::expr::part::{RecurseInstruction, RecursionPlan};
+use crate::val::array::Flatten;
 use crate::val::{Array, Value};
 
 #[derive(Clone, Copy, Debug)]
@@ -90,8 +91,65 @@ pub fn get_final(v: &Value) -> Value {
 
 pub fn clean_iteration(v: Value) -> Value {
 	if let Value::Array(v) = v {
-		Value::from(v.0.into_iter().filter(|v| !is_final(v)).collect::<Vec<Value>>()).flatten()
+		Value::from(v.flatten().0.into_iter().filter(|v| !is_final(v)).collect::<Vec<Value>>())
 	} else {
 		v
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::val::{RecordId, RecordIdKey};
+
+	fn rid(table: &str, key: &str) -> Value {
+		Value::RecordId(RecordId {
+			table: table.into(),
+			key: RecordIdKey::String(key.into()),
+		})
+	}
+
+	#[test]
+	fn clean_iteration_flattens_and_strips_dead_ends_from_branch_arrays() {
+		let b = rid("p", "b");
+		let c = rid("p", "c");
+		let d = rid("p", "d");
+
+		// Missing link field (`NONE`) beside a live branch `[p:b, p:c]`.
+		assert_eq!(
+			clean_iteration(Value::from(vec![
+				Value::None,
+				Value::from(vec![b.clone(), c.clone()])
+			])),
+			Value::from(vec![b.clone(), c.clone()]),
+		);
+
+		// Empty link array (`[]`) beside a live branch `[p:b, p:c]`.
+		assert_eq!(
+			clean_iteration(Value::from(vec![
+				Value::from(Vec::<Value>::new()),
+				Value::from(vec![b.clone(), c.clone()]),
+			])),
+			Value::from(vec![b, c]),
+		);
+
+		// Dead-end sibling beside a branch that itself contains a partial `NONE` / `NULL`.
+		assert_eq!(
+			clean_iteration(Value::from(vec![
+				Value::None,
+				Value::from(vec![Value::None, Value::Null, d.clone()]),
+			])),
+			Value::from(vec![d]),
+		);
+
+		// All branches dead ends -> empty array (which `is_final` recognizes).
+		let cleaned = clean_iteration(Value::from(vec![
+			Value::None,
+			Value::Null,
+			Value::from(Vec::<Value>::new()),
+			Value::from(vec![Value::None, Value::Null]),
+		]));
+		assert_eq!(cleaned, Value::from(Vec::<Value>::new()));
+		assert!(is_final(&cleaned));
 	}
 }

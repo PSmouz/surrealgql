@@ -48,6 +48,9 @@ pub struct TransactionFactory {
 	read_only: Arc<OnceLock<String>>,
 	/// The window the rate-limited fall-back policy counts in.
 	fallbacks: Arc<std::sync::Mutex<(Instant, u32)>>,
+	/// Whether the write transactions this factory opens count against
+	/// [`crate::triggers::GraphFoldGate`]. Cleared by [`Self::uncounted`].
+	counts_writers: bool,
 }
 
 /// A request to open a read-only transaction over a snapshot no older than
@@ -83,6 +86,19 @@ impl TransactionFactory {
 			feature: Arc::new(FeatureLevelCell::unsettled()),
 			read_only: Arc::new(OnceLock::new()),
 			fallbacks: Arc::new(std::sync::Mutex::new((Instant::now(), 0))),
+			counts_writers: true,
+		}
+	}
+
+	/// A factory over the same store whose write transactions do not count against
+	/// [`crate::triggers::GraphFoldGate`], so they never wait on a graph-fold pass.
+	///
+	/// For work that runs inside a graph-fold pass, which already holds the gate: a counted
+	/// transaction opened there would wait for the pass to end while the pass waits for it.
+	pub fn uncounted(&self) -> Self {
+		Self {
+			counts_writers: false,
+			..self.clone()
 		}
 	}
 
@@ -135,7 +151,7 @@ impl TransactionFactory {
 		&self,
 		write: TransactionType,
 		sequences: Sequences,
-	) -> OutOfLine<impl Future<Output = Result<Transaction>>> {
+	) -> OutOfLine<impl Future<Output = Result<Arc<Transaction>>>> {
 		OutOfLine::new(self.transaction_body(write, sequences))
 	}
 
@@ -143,7 +159,7 @@ impl TransactionFactory {
 		&self,
 		write: TransactionType,
 		sequences: Sequences,
-	) -> Result<Transaction> {
+	) -> Result<Arc<Transaction>> {
 		// A write transaction on a read-only store is refused before the backend opens one.
 		if matches!(write, TransactionType::Write)
 			&& let Some(features) = self.read_only.get()
@@ -154,6 +170,19 @@ impl TransactionFactory {
 			.into());
 		}
 		self.open(write, sequences).await
+	}
+
+	/// Opens a write transaction for a graph-fold pass that already coordinates with
+	/// [`CommitTriggers::acquire_graph_fold_pass`], so it does not count itself against
+	/// [`crate::triggers::GraphFoldGate`].
+	pub async fn fold_write_transaction(&self, sequences: Sequences) -> Result<Arc<Transaction>> {
+		if let Some(features) = self.read_only.get() {
+			return Err(DatastoreError::StoreReadOnly {
+				features: features.clone(),
+			}
+			.into());
+		}
+		self.open_inner(TransactionType::Write, false, sequences).await
 	}
 
 	/// Opens a transaction at `isolation`.
@@ -169,7 +198,60 @@ impl TransactionFactory {
 		write: TransactionType,
 		isolation: Isolation,
 		sequences: Sequences,
-	) -> Result<Transaction> {
+	) -> Result<Arc<Transaction>> {
+		if isolation == Isolation::ReadCommitted {
+			if matches!(write, TransactionType::Write)
+				&& let Some(features) = self.read_only.get()
+			{
+				return Err(DatastoreError::StoreReadOnly {
+					features: features.clone(),
+				}
+				.into());
+			}
+			let count_for_graph_fold =
+				self.counts_writers && matches!(write, TransactionType::Write);
+			if count_for_graph_fold {
+				self.triggers.graph_fold_gate.enter_write().await;
+			}
+			let live_bucket = self.triggers.live.open();
+			let live_write = self.open_live_write(write);
+			let (inner, local) = match crate::read_committed::ReadCommittedTx::open(
+				Arc::clone(&self.builder),
+				write,
+			)
+			.await
+			{
+				Ok(opened) => opened,
+				Err(e) => {
+					self.triggers.live.close(live_bucket);
+					if let Some((epoch, shard, _)) = live_write {
+						self.triggers.live_writes.close(epoch, shard);
+					}
+					if count_for_graph_fold {
+						self.triggers.exit_write_for_graph_fold();
+					}
+					return Err(e.into());
+				}
+			};
+			// A `READ COMMITTED` transaction refreshes its read snapshot between statements, so
+			// it must never pin a transaction-start sole-writer catalog or build epoch.
+			let tx = Transaction::new(
+				local,
+				sequences,
+				Arc::clone(&self.triggers),
+				Arc::clone(&self.observer),
+				Transactor::new(inner),
+				&self.config,
+				crate::tx::NO_CATALOG_EPOCH,
+				crate::tx::NO_BUILD_EPOCH,
+				false,
+				Arc::clone(&self.feature),
+			)
+			.with_live_bucket(live_bucket)
+			.with_live_write(live_write)
+			.with_graph_fold_write(count_for_graph_fold);
+			return Ok(Arc::new(tx));
+		}
 		let handle = self
 			.builder
 			.extension(TypeId::of::<IsolationLevelsHandle>())
@@ -201,6 +283,10 @@ impl TransactionFactory {
 			.into());
 		}
 		// Counted, and dated, as `Self::open` counts and dates a transaction it opens.
+		let count_for_graph_fold = self.counts_writers && matches!(write, TransactionType::Write);
+		if count_for_graph_fold {
+			self.triggers.graph_fold_gate.enter_write().await;
+		}
 		let settled = self.triggers.catalog_epoch.settled();
 		let build_settled = self.triggers.build_epoch.settled();
 		let live_bucket = self.triggers.live.open();
@@ -212,6 +298,9 @@ impl TransactionFactory {
 				if let Some((epoch, shard, _)) = live_write {
 					self.triggers.live_writes.close(epoch, shard);
 				}
+				if count_for_graph_fold {
+					self.triggers.exit_write_for_graph_fold();
+				}
 				return Err(e.into());
 			}
 		};
@@ -219,7 +308,7 @@ impl TransactionFactory {
 		let catalog_epoch = settled.filter(|_| sole_writer).unwrap_or(crate::tx::NO_CATALOG_EPOCH);
 		let build_epoch =
 			build_settled.filter(|_| sole_writer).unwrap_or(crate::tx::NO_BUILD_EPOCH);
-		Ok(Transaction::new(
+		let tx = Transaction::new(
 			local,
 			sequences,
 			Arc::clone(&self.triggers),
@@ -232,7 +321,9 @@ impl TransactionFactory {
 			Arc::clone(&self.feature),
 		)
 		.with_live_bucket(live_bucket)
-		.with_live_write(live_write))
+		.with_live_write(live_write)
+		.with_graph_fold_write(count_for_graph_fold);
+		Ok(Arc::new(tx))
 	}
 
 	/// Opens a read-only transaction over a snapshot no older than the
@@ -251,7 +342,7 @@ impl TransactionFactory {
 		&self,
 		request: ReadRequest,
 		sequences: Sequences,
-	) -> Result<(Transaction, SnapshotInfo)> {
+	) -> Result<(Arc<Transaction>, SnapshotInfo)> {
 		let maximum = self.config.read_snapshot_max_staleness;
 		if request.max_staleness > maximum {
 			return Err(DatastoreError::StalenessAboveMaximum {
@@ -324,7 +415,7 @@ impl TransactionFactory {
 		tier: &Arc<dyn StaleReads>,
 		request: ReadSnapshotRequest,
 		sequences: Sequences,
-	) -> Result<std::result::Result<(Transaction, SnapshotInfo), Duration>> {
+	) -> Result<std::result::Result<(Arc<Transaction>, SnapshotInfo), Duration>> {
 		let settled = self.triggers.catalog_epoch.settled();
 		let build_settled = self.triggers.build_epoch.settled();
 		let live_bucket = self.triggers.live.open();
@@ -369,18 +460,19 @@ impl TransactionFactory {
 					Arc::clone(&self.feature),
 				)
 				.with_live_bucket(live_bucket);
-				Ok(Ok((tx, info)))
+				Ok(Ok((Arc::new(tx), info)))
 			}
 		}
 	}
 
 	/// Opens a write transaction that ignores the read-only mark.
 	///
-	/// Reserved for a node's own membership rows and for the durable copies of attached RPC
-	/// sessions (written, and purged once expired), which must still be written on a read-only
-	/// store. Nothing else may call it: a statement, any other maintenance job or a feature-state
-	/// write goes through [`Self::transaction`].
-	pub async fn bookkeeping(&self, sequences: Sequences) -> Result<Transaction> {
+	/// Reserved for a node's own membership rows, for the entries a node left of the definitions
+	/// it built inside their transactions (`!wd`, removed), which other nodes' writes wait on, and
+	/// for the durable copies of attached RPC sessions (written, and purged once expired), which
+	/// must still be written on a read-only store. Nothing else may call it: a statement, any other
+	/// maintenance job or a feature-state write goes through [`Self::transaction`].
+	pub async fn bookkeeping(&self, sequences: Sequences) -> Result<Arc<Transaction>> {
 		self.open(TransactionType::Write, sequences).await
 	}
 
@@ -406,7 +498,24 @@ impl TransactionFactory {
 		}
 	}
 
-	async fn open(&self, write: TransactionType, sequences: Sequences) -> Result<Transaction> {
+	async fn open(&self, write: TransactionType, sequences: Sequences) -> Result<Arc<Transaction>> {
+		self.open_inner(
+			write,
+			self.counts_writers && matches!(write, TransactionType::Write),
+			sequences,
+		)
+		.await
+	}
+
+	async fn open_inner(
+		&self,
+		write: TransactionType,
+		count_for_graph_fold: bool,
+		sequences: Sequences,
+	) -> Result<Arc<Transaction>> {
+		if count_for_graph_fold {
+			self.triggers.graph_fold_gate.enter_write().await;
+		}
 		// The catalog commits finished before the transaction opens, read
 		// before it opens so that its snapshot holds at least those.
 		let settled = self.triggers.catalog_epoch.settled();
@@ -423,6 +532,9 @@ impl TransactionFactory {
 				if let Some((epoch, shard, _)) = live_write {
 					self.triggers.live_writes.close(epoch, shard);
 				}
+				if count_for_graph_fold {
+					self.triggers.exit_write_for_graph_fold();
+				}
 				return Err(e.into());
 			}
 		};
@@ -430,7 +542,7 @@ impl TransactionFactory {
 		let catalog_epoch = settled.filter(|_| sole_writer).unwrap_or(crate::tx::NO_CATALOG_EPOCH);
 		let build_epoch =
 			build_settled.filter(|_| sole_writer).unwrap_or(crate::tx::NO_BUILD_EPOCH);
-		Ok(Transaction::new(
+		let tx = Transaction::new(
 			local,
 			sequences,
 			Arc::clone(&self.triggers),
@@ -443,7 +555,9 @@ impl TransactionFactory {
 			Arc::clone(&self.feature),
 		)
 		.with_live_bucket(live_bucket)
-		.with_live_write(live_write))
+		.with_live_write(live_write)
+		.with_graph_fold_write(count_for_graph_fold);
+		Ok(Arc::new(tx))
 	}
 
 	/// Release the writer leases this datastore holds on indexes it has
@@ -537,6 +651,7 @@ impl TransactionFactory {
 			feature: Arc::clone(&self.feature),
 			read_only: Arc::clone(&self.read_only),
 			fallbacks: Arc::clone(&self.fallbacks),
+			counts_writers: self.counts_writers,
 		}
 	}
 
@@ -558,9 +673,26 @@ impl TransactionFactory {
 		self.config.transaction_max_write_keys
 	}
 
+	/// Runs the commits and cancels this datastore keeps for want of a task to run them: those
+	/// whose caller stopped waiting where no runtime was running to spawn a task on, or whose task
+	/// a runtime dropped unrun. Waits too for every task still running one a caller stopped
+	/// waiting for. Unbounded, since a close runs its commit or rollback actions. From the first
+	/// call on no task is spawned to run such a close: each is kept for this, so a close a bounded
+	/// call gave up on stays unfinished until a later call finishes it.
+	pub async fn finish_parked_closes(&self) {
+		self.triggers.parked_closes.finish().await;
+	}
+
 	/// Closes the storage backend. No transaction may be opened afterwards.
+	///
+	/// It runs no kept commit or cancel, since one may run user-defined work without end: a
+	/// caller runs them first, within a bound of its own, through [`Self::finish_parked_closes`].
+	/// Whatever is still kept once the backend has closed is dropped unfinished, as a crash would
+	/// leave it.
 	pub async fn shutdown(&self) -> Result<()> {
-		Ok(self.builder.shutdown().await?)
+		let closed = self.builder.shutdown().await;
+		self.triggers.parked_closes.discard();
+		Ok(closed?)
 	}
 
 	/// Waits until the backend is able to serve transactions.

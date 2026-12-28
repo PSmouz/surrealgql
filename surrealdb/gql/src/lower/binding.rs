@@ -515,14 +515,29 @@ fn analyze_pattern(
 
 /// Validate a path pattern carrying a `pathPatternPrefix`. Any prefix requires a
 /// single variable-length segment (`(a)-[:e]->{m,n}(b)`) — the only shape the
-/// `PathExpand` / `ShortestPathExpand` operators realise. The selective forms
-/// (everything but plain `ALL` / a bare path mode) additionally reject a
+/// `PathExpand` / `ShortestPathExpand` / `CheapestPathExpand` operators realise. The selective
+/// forms (everything but plain `ALL` / a bare path mode) additionally reject a
 /// self-loop `start == end` binding, which collapses the per-endpoint partition
 /// and trips the hidden-binding + id-equality self-loop rewrite. A reverse
 /// anchor (the pattern bound on its far node) IS allowed: per-endpoint grouping
 /// and path length are symmetric, and the operator flips the emitted path/group
 /// back to written order.
+///
+/// A weighted search (`CHEAPEST`) and a `COST` come together: either without the
+/// other is rejected.
 fn validate_path_prefix(pattern: &PathPattern) -> Result<(), SyntaxError> {
+	let weighted = pattern.prefix.as_ref().is_some_and(|prefix| prefix.kind.is_weighted());
+	match (&pattern.cost, &pattern.prefix) {
+		(Some(cost), _) if !weighted => bail!(
+			"`COST` requires a `CHEAPEST` path search prefix",
+			@cost.span => "start the pattern with `ANY CHEAPEST`, `ALL CHEAPEST` or `CHEAPEST k`"
+		),
+		(None, Some(prefix)) if weighted => bail!(
+			"A `CHEAPEST` path search requires a `COST` expression after its pattern",
+			@prefix.span => "add the cost of one hop after the pattern, e.g. `COST r.km`"
+		),
+		_ => {}
+	}
 	let Some(prefix) = pattern.prefix.as_ref() else {
 		return Ok(());
 	};

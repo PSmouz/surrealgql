@@ -39,7 +39,7 @@ use crate::exec::ir::op_kind::{
 	Arity, IsaCaps, LeafClass, NativeLowering, OperandRule, Terminator,
 };
 use crate::expr::logical::{EffectSet, MisplacedControl};
-use crate::expr::{BinaryOperator, Function, PrefixOperator};
+use crate::expr::{BinaryOperator, Function, Mock, PrefixOperator};
 
 /// The answer of a pure op: no effect, no footprint, nothing to roll back, deterministic. `class`
 /// is the only fact the caller states.
@@ -310,7 +310,6 @@ impl ExprOp {
 			| ExprOp::Table {
 				..
 			}
-			| ExprOp::Mock(..)
 			| ExprOp::Constant {
 				..
 			}
@@ -332,6 +331,10 @@ impl ExprOp {
 			| ExprOp::DepthCharge {
 				..
 			} => Rule::pure(infallible),
+			ExprOp::Mock(mock) => match &**mock {
+				Mock::Count(..) => Rule::declared(EffectSet::ENTROPY, value),
+				Mock::Range(..) => Rule::pure(value),
+			},
 			ExprOp::RecordId(attrs) => match &attrs.key_shape {
 				KeyShape::Number(..)
 				| KeyShape::String(..)
@@ -1125,7 +1128,8 @@ mod tests {
 	use crate::exec::vm::payload::Refusal;
 	use crate::expr::logical::LogicalPostfixOperator;
 	use crate::expr::operator::{BooleanOperator, MatchesOperator, NearestNeighbor};
-	use crate::expr::{Constant, Kind, Mock, RecordIdKeyGen};
+	use crate::expr::{Constant, Kind, RecordIdKeyGen};
+	use crate::val::range::TypedRange;
 	use crate::val::{Uuid, Value};
 
 	/// A semantic catalog that holds no definition.
@@ -1250,7 +1254,13 @@ mod tests {
 			ExprTag::Table => ExprOp::Table {
 				name: table("t"),
 			},
-			ExprTag::Mock => ExprOp::Mock(Box::new(Mock::Count(table("t"), 1))),
+			ExprTag::Mock => ExprOp::Mock(Box::new(Mock::Range(
+				table("t"),
+				TypedRange {
+					start: Bound::Included(1),
+					end: Bound::Excluded(2),
+				},
+			))),
 			ExprTag::Constant => ExprOp::Constant {
 				c: Constant::MathE,
 			},
@@ -1536,6 +1546,7 @@ mod tests {
 		ops.extend(binary_operators().into_iter().map(binary));
 		ops.extend(prefix_operators().into_iter().map(prefix));
 		ops.extend(key_shapes().into_iter().map(record_id));
+		ops.push(ExprOp::Mock(Box::new(Mock::Count(table("t"), 1))));
 		ops.extend(raise_kinds().into_iter().map(raise));
 		for op in [
 			ShortCircuitOp::And,
@@ -1842,6 +1853,8 @@ mod tests {
 			EffectSet::ENTROPY,
 			VALUE,
 		);
+		exact(fixture(ExprTag::Mock), pure, VALUE);
+		exact(ExprOp::Mock(Box::new(Mock::Count(table("t"), 1))), EffectSet::ENTROPY, VALUE);
 		exact(
 			fixture(ExprTag::Access),
 			EffectSet::READS_DATA | EffectSet::READS_CATALOG | EffectSet::OPAQUE_BODY,

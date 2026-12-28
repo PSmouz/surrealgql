@@ -15,7 +15,7 @@
 
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
-use surrealdb_core::dbs::{Session, SessionData};
+use surrealdb_core::dbs::{Session, SessionData, canonical_roles, token_claims_digest};
 use surrealdb_iam::{Level, Role};
 
 /// Extract the authenticated `Session` from HTTP request parts in the
@@ -68,25 +68,31 @@ pub(crate) fn extract_session_from_parts(parts: &http::request::Parts) -> Option
 pub(crate) struct BoundSubject {
 	level: Level,
 	identity: String,
-	/// The highest role the token granted. Roles are totally ordered, so this
-	/// captures the effective privilege without depending on the order the
-	/// claim happened to list them in.
+	/// The highest role the token granted, rendered into [`Self::audit_label`].
 	privilege: Option<Role>,
+	/// Sorted, deduplicated roles held by the principal.
+	roles: Vec<Role>,
 	/// The access method's `CONTEXT` payload, compared by [`SessionData`]'s own
 	/// order-insensitive equality so a rescan that reorders an unchanged grant
 	/// list does not read as a different subject.
 	data: Option<SessionData>,
+	/// Digest of non-volatile `$token` claims (`iat`, `nbf`, `exp`, `jti`
+	/// stripped), so rotating a token with altered or revoked custom claims
+	/// forces re-initialization instead of running under the handshake token.
+	token_claims: Option<[u8; 32]>,
 }
 
 impl BoundSubject {
-	/// Compute the fingerprint from the authenticated `Session.au`, plus the
-	/// `CONTEXT` payload the session was authenticated with.
+	/// Compute the fingerprint from the authenticated `Session.au`, `CONTEXT`
+	/// payload, and normalized `$token` claims.
 	pub(crate) fn from_session(session: &Session) -> Self {
 		Self {
 			level: session.au.level().clone(),
 			identity: session.au.id().to_string(),
 			privilege: session.au.max_role(),
+			roles: canonical_roles(&session.au),
 			data: session.data.clone(),
+			token_claims: token_claims_digest(session.tk.as_ref(), session.au.is_record()),
 		}
 	}
 
@@ -119,9 +125,14 @@ impl BoundSubject {
 /// [`RequestContext`] and extract the authenticated `Session`. Returns
 /// `None` when no parts are attached (the stdio transport path) or when
 /// no session is in the parts' extensions (a misconfigured proxy).
-pub(crate) fn incoming_subject(ctx: &RequestContext<RoleServer>) -> Option<BoundSubject> {
+pub(crate) fn incoming_session(ctx: &RequestContext<RoleServer>) -> Option<Session> {
 	let parts = ctx.extensions.get::<http::request::Parts>()?;
-	let session = extract_session_from_parts(parts)?;
+	extract_session_from_parts(parts)
+}
+
+/// Extract the [`BoundSubject`] fingerprint from an inbound request context.
+pub(crate) fn incoming_subject(ctx: &RequestContext<RoleServer>) -> Option<BoundSubject> {
+	let session = incoming_session(ctx)?;
 	Some(BoundSubject::from_session(&session))
 }
 
@@ -244,13 +255,17 @@ mod tests {
 			level: Level::Database("ns".into(), "db".into()),
 			identity: "alice".into(),
 			privilege: Some(Role::Editor),
+			roles: vec![Role::Editor],
 			data: None,
+			token_claims: None,
 		};
 		let bob = BoundSubject {
 			level: Level::Database("ns".into(), "db".into()),
 			identity: "bob".into(),
 			privilege: Some(Role::Editor),
+			roles: vec![Role::Editor],
 			data: None,
+			token_claims: None,
 		};
 		assert!(check_subject(&alice, Some(bob)).is_err());
 	}
@@ -278,13 +293,17 @@ mod tests {
 			level: level.clone(),
 			identity: "api/alice".into(),
 			privilege: Some(Role::Editor),
+			roles: vec![Role::Editor],
 			data: None,
+			token_claims: None,
 		};
 		let bob = BoundSubject {
 			level,
 			identity: "api/bob".into(),
 			privilege: Some(Role::Viewer),
+			roles: vec![Role::Viewer],
 			data: None,
+			token_claims: None,
 		};
 		assert!(
 			check_subject(&alice, Some(bob)).is_err(),
@@ -328,13 +347,17 @@ mod tests {
 			level: level.clone(),
 			identity: "api/alice".into(),
 			privilege: Some(Role::Editor),
+			roles: vec![Role::Editor],
 			data: None,
+			token_claims: None,
 		};
 		let viewer = BoundSubject {
 			level,
 			identity: "api/alice".into(),
 			privilege: Some(Role::Viewer),
+			roles: vec![Role::Viewer],
 			data: None,
+			token_claims: None,
 		};
 		assert!(check_subject(&editor, Some(viewer)).is_err());
 	}
@@ -388,7 +411,9 @@ mod tests {
 			level: Level::Root,
 			identity: "root".into(),
 			privilege: Some(Role::Owner),
+			roles: vec![Role::Owner],
 			data: None,
+			token_claims: None,
 		};
 		assert!(auth.audit_label().contains("root"));
 	}
@@ -402,12 +427,56 @@ mod tests {
 			level: Level::Database("ns".into(), "db".into()),
 			identity: "api".into(),
 			privilege: Some(privilege),
+			roles: vec![privilege],
 			data: None,
+			token_claims: None,
 		};
 		let owner = subject(Role::Owner).audit_label();
 		let viewer = subject(Role::Viewer).audit_label();
 		assert!(owner.contains("api"), "label must name the subject, got: {owner}");
 		assert!(owner.contains("Owner"), "label must name the privilege, got: {owner}");
 		assert_ne!(owner, viewer);
+	}
+
+	#[test]
+	fn rotated_token_claims_accept_volatile_fields_and_reject_custom_claim_changes() {
+		use std::collections::BTreeMap;
+
+		use surrealdb_types::{Object, Value as PV};
+
+		let session_with_claims = |org: Option<&str>, iat: i64, exp: i64, jti: &str| {
+			let mut claims = BTreeMap::from([
+				("sub".to_owned(), PV::String("alice".to_owned())),
+				("iat".to_owned(), PV::Number(iat.into())),
+				("nbf".to_owned(), PV::Number(iat.into())),
+				("exp".to_owned(), PV::Number(exp.into())),
+				("jti".to_owned(), PV::String(jti.to_owned())),
+			]);
+			if let Some(org) = org {
+				claims.insert("org".to_owned(), PV::String(org.to_owned()));
+			}
+			Session {
+				au: std::sync::Arc::new(Auth::new(Actor::new(
+					"jwt_ac/alice".to_string(),
+					vec![],
+					Level::Database("ns".into(), "db".into()),
+				))),
+				ac: Some("jwt_ac".into()),
+				tk: Some(PV::Object(Object::from(claims))),
+				..Session::default()
+			}
+		};
+
+		let bound = BoundSubject::from_session(&session_with_claims(Some("acme"), 100, 200, "j1"));
+		let rotated_same =
+			BoundSubject::from_session(&session_with_claims(Some("acme"), 150, 250, "j2"));
+		assert!(check_subject(&bound, Some(rotated_same)).is_ok());
+
+		let changed_org =
+			BoundSubject::from_session(&session_with_claims(Some("globex"), 150, 250, "j2"));
+		assert!(check_subject(&bound, Some(changed_org)).is_err());
+
+		let revoked_org = BoundSubject::from_session(&session_with_claims(None, 150, 250, "j2"));
+		assert!(check_subject(&bound, Some(revoked_org)).is_err());
 	}
 }

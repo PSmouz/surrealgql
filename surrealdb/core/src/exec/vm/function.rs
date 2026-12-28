@@ -23,6 +23,7 @@
 //! PARAM` of the database, or `NONE`. Outside a body the read is the plain
 //! chain read.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use surrealdb_strand::Strand;
@@ -65,36 +66,39 @@ thread_local! {
 	/// is immutable, so its hash is hashed once rather than on every run of
 	/// every program that calls it. An entry holds its definition, so an
 	/// address is never reused for another.
-	static HASHES: std::cell::RefCell<Vec<(Arc<FunctionDefinition>, DefHash)>> =
-		const { std::cell::RefCell::new(Vec::new()) };
+	static HASHES: std::cell::RefCell<HashMap<usize, (Arc<FunctionDefinition>, DefHash)>> =
+		std::cell::RefCell::new(HashMap::new());
 }
 
 /// How many definitions [`HASHES`] holds.
-const HASHED: usize = 16;
+const HASHED: usize = 64;
 
 /// The hash of `definition`, answered from [`HASHES`] where this thread has
 /// hashed that allocation before.
 fn hash_of(definition: &Arc<FunctionDefinition>) -> DefHash {
 	HASHES.with(|hashes| {
 		let mut hashes = hashes.borrow_mut();
-		if let Some((_, hash)) = hashes.iter().find(|(held, _)| Arc::ptr_eq(held, definition)) {
+		let key = Arc::as_ptr(definition) as usize;
+		if let Some((_, hash)) = hashes.get(&key) {
 			return *hash;
 		}
 		let hash = DefHash::of_function(definition);
-		if hashes.len() == HASHED {
-			hashes.remove(0);
+		if hashes.len() >= HASHED {
+			hashes.clear();
 		}
-		hashes.push((Arc::clone(definition), hash));
+		hashes.insert(key, (Arc::clone(definition), hash));
 		hash
 	})
 }
+
+/// The narrowed principals of one thread, by caller and definition address.
+type NarrowedMemo = HashMap<(usize, usize), (Arc<FunctionDefinition>, Narrowed)>;
 
 thread_local! {
 	/// The principals this thread ran function bodies under most recently, by
 	/// the caller's principal and the definition whose `AUTH LIMIT` narrowed
 	/// it, each held so that no other can take its address.
-	static NARROWED: std::cell::RefCell<Vec<(Arc<FunctionDefinition>, Narrowed)>> =
-		const { std::cell::RefCell::new(Vec::new()) };
+	static NARROWED: std::cell::RefCell<NarrowedMemo> = std::cell::RefCell::new(HashMap::new());
 }
 
 /// The principal a definition's body runs under for one caller.
@@ -114,7 +118,7 @@ pub(super) struct Narrowed {
 }
 
 /// How many principals [`NARROWED`] holds.
-const NARROWINGS: usize = 8;
+const NARROWINGS: usize = 64;
 
 /// The principal `caller`'s call of `definition` runs its body under: answered
 /// from [`NARROWED`] where this thread derived it before, and derived (and
@@ -124,14 +128,8 @@ fn narrowed_for(
 	definition: &Arc<FunctionDefinition>,
 	func_name: &str,
 ) -> FlowResult<Narrowed> {
-	let held = NARROWED.with(|held| {
-		held.borrow()
-			.iter()
-			.find(|(def, narrowed)| {
-				Arc::ptr_eq(def, definition) && Arc::ptr_eq(&narrowed.caller, caller)
-			})
-			.map(|(_, narrowed)| narrowed.clone())
-	});
+	let key = (Arc::as_ptr(definition) as usize, Arc::as_ptr(caller) as usize);
+	let held = NARROWED.with(|held| held.borrow().get(&key).map(|(_, narrowed)| narrowed.clone()));
 	if let Some(held) = held {
 		return Ok(held);
 	}
@@ -149,10 +147,10 @@ fn narrowed_for(
 	};
 	NARROWED.with(|held| {
 		let mut held = held.borrow_mut();
-		if held.len() == NARROWINGS {
-			held.remove(0);
+		if held.len() >= NARROWINGS {
+			held.clear();
 		}
-		held.push((Arc::clone(definition), narrowed.clone()));
+		held.insert(key, (Arc::clone(definition), narrowed.clone()));
 	});
 	Ok(narrowed)
 }
@@ -399,6 +397,11 @@ pub(super) fn returned(
 /// declares, run the body's unit one re-entry deeper under the definer's
 /// auth, and coerce what it returns.
 ///
+/// The body of a `SECURITY DEFINER` definition runs with permission
+/// enforcement suppressed, for the body alone: the arguments were evaluated in
+/// the caller's frame, and the `PERMISSIONS` clause was judged there, so
+/// neither reads past what the caller may.
+///
 /// The unit is `spec.unchecked_body` where the call is evaluated with
 /// permissions skipped and the body was bound for a checked principal, and
 /// `spec.body` otherwise. A call whose program lowered neither was lowered
@@ -426,7 +429,7 @@ pub(super) async fn call(
 		limited.check_dive_by(spec.depth.deepest.saturating_add(1))?;
 		limited.dive_by(spec.depth.body)
 	};
-	let limited_ctx = &if entered.limited.per_expression_depth() {
+	let limited_ctx = if entered.limited.per_expression_depth() {
 		entering(&entered.limited).map_err(ControlFlow::Err)?
 	} else if spec.depth.writes {
 		let block = entered
@@ -438,6 +441,14 @@ pub(super) async fn call(
 	} else {
 		entered.limited.clone()
 	};
+	// SECURITY: a definer's body is lowered for a suppressed frame
+	// ([`crate::exec::planner::Planner::prepare_snapshot`]) and is admitted
+	// only in one, so an invoker's body never runs with permissions lifted.
+	let limited_ctx = match entered.definition.security {
+		crate::catalog::FunctionSecurity::Definer => limited_ctx.with_perms_suppressed(true),
+		crate::catalog::FunctionSecurity::Invoker => limited_ctx,
+	};
+	let limited_ctx = &limited_ctx;
 	let skips = ctx.skip_fetch_perms;
 	let unit = match (skips && spec.checked, spec.unchecked_body, spec.body) {
 		// A call lowered past the computation-depth budget holds no body.
@@ -494,6 +505,7 @@ pub(super) async fn call(
 		ctx.computing_record.as_ref(),
 	)?;
 	let result = crate::exec::trampoline::nest(gather_program(body, running)).await;
+	ctx.exec_ctx.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
 	let result = match result {
 		Ok(v) => v,
 		Err(ControlFlow::Return(v)) => v,
@@ -606,11 +618,12 @@ async fn call_light(
 			},
 		};
 	super::host::host_frames(body, &mut state, limited);
-	match super::host::out_of_line(|| {
+	let ran = super::host::out_of_line(|| {
 		super::host::run_cow_row_from(body, pipeline, row, &mut state, limited, start)
 	})
-	.await
-	{
+	.await;
+	limited.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+	match ran {
 		Ok(_) => Ok(state.output.pop().unwrap_or(Value::None)),
 		Err(ControlFlow::Return(value)) => Ok(value),
 		Err(ControlFlow::Break | ControlFlow::Continue) => {

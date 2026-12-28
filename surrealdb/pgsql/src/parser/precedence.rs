@@ -31,7 +31,10 @@ pub fn infix_binding_power(token: &TokenKind<'_>) -> Option<(u8, u8, Associativi
 		Some((40, 41, Associativity::None))
 	} else if let TokenKind::Operator("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") = token {
 		Some((40, 41, Associativity::None))
-	} else if let TokenKind::Operator("->" | "->>" | "#>" | "#>>" | "@>" | "<@") = token {
+	} else if let TokenKind::Operator(
+		"->" | "->>" | "#>" | "#>>" | "@>" | "<@" | "?" | "?|" | "?&",
+	) = token
+	{
 		Some((50, 51, Associativity::Left))
 	} else if let TokenKind::Operator("<<" | ">>" | "#") = token {
 		Some((55, 56, Associativity::Left))

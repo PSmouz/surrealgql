@@ -122,6 +122,8 @@ pub enum JoinCondition {
 	On(Expr),
 	/// `USING (col1, col2)` list.
 	Using(Vec<String>),
+	/// `NATURAL JOIN`: the columns both operands hold are the ones joined on.
+	Natural,
 }
 
 /// A reference to a table, subquery, or join in a `FROM` clause.
@@ -136,8 +138,11 @@ pub enum TableRef {
 		/// Source span.
 		span: Span,
 	},
-	/// A single function expression in FROM (`func_table`), optionally with ordinality.
+	/// A single function expression in FROM (`func_table`), optionally lateral and/or with
+	/// ordinality.
 	Function {
+		/// Whether the function call was preceded by `LATERAL`.
+		lateral: bool,
 		/// Function expression; window calls are excluded from a table factor.
 		function: Box<Expr>,
 		/// Optional table and column aliases.
@@ -200,6 +205,13 @@ pub enum SetOpKind {
 }
 
 /// A set operation chaining two SELECT statements.
+///
+/// The operations of a chain apply from left to right: `a UNION b EXCEPT c` is
+/// `(a UNION b) EXCEPT c`. `right` is the operand that follows the operator, and its own
+/// `set_op` is the next operation of the chain. An operand is a plain query or a
+/// [`SelectStmt::group`]: the parser nests an `INTERSECT` run that follows another operator in a
+/// group, as `INTERSECT` binds tighter than `UNION` and `EXCEPT`, and a parenthesised operand with
+/// a set operation or an ORDER BY, LIMIT or OFFSET of its own is a group.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetOperation {
 	/// The operation kind.
@@ -248,10 +260,64 @@ pub struct SelectStmt {
 	pub offset: Option<Expr>,
 	/// `FOR UPDATE / SHARE` locking clauses.
 	pub locking: Vec<LockingClause>,
-	/// Optional chained set operation (`UNION`, etc.).
+	/// The set operations that follow this query, which is their first operand. The `ORDER BY`,
+	/// `LIMIT` and `OFFSET` of a statement that has them order and limit the result of all of its
+	/// operations.
 	pub set_op: Option<SetOperation>,
+	/// The parenthesised query this statement stands for as an operand of a set operation: one
+	/// with an `ORDER BY`, `LIMIT` or `OFFSET` of its own, a `WITH` clause of its own, or one that
+	/// is itself a set operation. Every other field is empty except `with`, the common table
+	/// expressions the group and the operations after it can read, `set_op`, the operations that
+	/// follow the group, and the clauses after them. A statement with a group has a `set_op`
+	/// unless it is itself an operand.
+	pub group: Option<Box<SelectStmt>>,
 	/// Statement span.
 	pub span: Span,
+}
+
+impl SelectStmt {
+	/// A statement that stands for `query` as an operand of a set operation.
+	#[must_use]
+	pub fn grouping(query: SelectStmt) -> Self {
+		let span = query.span;
+		Self {
+			with: None,
+			distinct: None,
+			targets: Vec::new(),
+			from: Vec::new(),
+			where_clause: None,
+			group_by: Vec::new(),
+			having: None,
+			window: Vec::new(),
+			order_by: Vec::new(),
+			limit: None,
+			offset: None,
+			locking: Vec::new(),
+			set_op: None,
+			group: Some(Box::new(query)),
+			span,
+		}
+	}
+
+	/// The statement that the common table expressions of `with` are visible in, from its first
+	/// query to every operand of its set operations: this statement, or a group of it when it has
+	/// common table expressions of its own, which only its query can read.
+	#[must_use]
+	pub fn with_ctes(self, with: WithClause) -> Self {
+		let mut statement = if self.with.is_some() {
+			Self::grouping(self)
+		} else {
+			self
+		};
+		statement.with = Some(with);
+		statement
+	}
+
+	/// Whether the statement has an `ORDER BY`, `LIMIT` or `OFFSET`.
+	#[must_use]
+	pub fn has_row_clauses(&self) -> bool {
+		!self.order_by.is_empty() || self.limit.is_some() || self.offset.is_some()
+	}
 }
 
 /// A column assignment in an `UPDATE` statement (`col = expr`).
@@ -291,6 +357,15 @@ pub struct OnConflictClause {
 	pub span: Span,
 }
 
+/// `OVERRIDING {SYSTEM | USER} VALUE` on `INSERT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOverriding {
+	/// `OVERRIDING SYSTEM VALUE`.
+	System,
+	/// `OVERRIDING USER VALUE`.
+	User,
+}
+
 /// A PostgreSQL `INSERT` statement AST node.
 ///
 /// Implements `gram.y: InsertStmt`.
@@ -304,6 +379,8 @@ pub struct InsertStmt {
 	pub alias: Option<String>,
 	/// Explicit column list (e.g. `INSERT INTO t (a, b)`).
 	pub columns: Vec<String>,
+	/// Optional `OVERRIDING {SYSTEM | USER} VALUE`.
+	pub overriding: Option<InsertOverriding>,
 	/// Values rows (`VALUES (...), (...)`).
 	pub values: Option<Vec<Vec<Expr>>>,
 	/// Subquery providing values (`INSERT INTO t SELECT ...`).
@@ -325,6 +402,8 @@ pub struct UpdateStmt {
 	pub with: Option<WithClause>,
 	/// Target table name.
 	pub relation: QualifiedName,
+	/// Alias of the target table (`UPDATE t AS a`, `UPDATE t a`).
+	pub alias: Option<String>,
 	/// Assignments (`SET col1 = val1, col2 = val2`).
 	pub assignments: Vec<SetClause>,
 	/// Optional `FROM` clause for table joins.
@@ -346,6 +425,8 @@ pub struct DeleteStmt {
 	pub with: Option<WithClause>,
 	/// Target table name.
 	pub relation: QualifiedName,
+	/// Alias of the target table (`DELETE FROM t AS a`, `DELETE FROM t a`).
+	pub alias: Option<String>,
 	/// Optional `USING` clause.
 	pub using: Option<Vec<TableRef>>,
 	/// Optional `WHERE` condition.
@@ -385,20 +466,73 @@ impl ReferentialAction {
 	}
 }
 
+/// When a constraint is checked: the `[NOT] DEFERRABLE [INITIALLY {IMMEDIATE | DEFERRED}]` that
+/// may follow a key, a foreign key or an exclusion constraint. The default is `NOT DEFERRABLE`,
+/// which is also what `INITIALLY IMMEDIATE` alone means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ConstraintTiming {
+	/// Whether a transaction may postpone the check to its end (`DEFERRABLE`). `INITIALLY
+	/// DEFERRED` implies it.
+	pub deferrable: bool,
+	/// Whether the check is postponed to the end of the transaction unless the transaction says
+	/// otherwise (`INITIALLY DEFERRED`).
+	pub initially_deferred: bool,
+}
+
+impl ConstraintTiming {
+	/// The clause as the SQL text writes it after the constraint, with a leading space, and empty
+	/// for the default.
+	pub const fn sql(self) -> &'static str {
+		match (self.deferrable, self.initially_deferred) {
+			(false, _) => "",
+			(true, false) => " DEFERRABLE",
+			(true, true) => " DEFERRABLE INITIALLY DEFERRED",
+		}
+	}
+}
+
+/// Whether an identity column is `GENERATED ALWAYS` or `GENERATED BY DEFAULT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityGeneration {
+	/// `GENERATED ALWAYS AS IDENTITY`.
+	Always,
+	/// `GENERATED BY DEFAULT AS IDENTITY`.
+	ByDefault,
+}
+
+/// Storage mode of a generated column (`GENERATED ALWAYS AS (expr) [STORED | VIRTUAL]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratedStorage {
+	/// `STORED` (persisted on write).
+	Stored,
+	/// `VIRTUAL` (computed on read).
+	Virtual,
+}
+
 /// Column constraint in `CREATE TABLE`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColumnConstraint {
-	/// `PRIMARY KEY`.
-	PrimaryKey,
+	/// `[CONSTRAINT name] PRIMARY KEY [timing]`.
+	PrimaryKey {
+		/// The name given by `CONSTRAINT name`.
+		name: Option<String>,
+		/// When the key is checked.
+		timing: ConstraintTiming,
+	},
 	/// `NOT NULL`.
 	NotNull,
 	/// `NULL`.
 	Null,
 	/// `DEFAULT <expr>`.
 	Default(Expr),
-	/// `UNIQUE`.
-	Unique,
-	/// `REFERENCES table(col) [ON DELETE action]`.
+	/// `[CONSTRAINT name] UNIQUE [timing]`.
+	Unique {
+		/// The name given by `CONSTRAINT name`.
+		name: Option<String>,
+		/// When the key is checked.
+		timing: ConstraintTiming,
+	},
+	/// `REFERENCES table(col) [ON DELETE action] [ON UPDATE action] [timing]`.
 	References {
 		/// Referenced table name.
 		table: QualifiedName,
@@ -406,6 +540,38 @@ pub enum ColumnConstraint {
 		column: Option<String>,
 		/// What deleting the referenced row does to this one.
 		on_delete: ReferentialAction,
+		/// What changing the referenced key does to this one.
+		on_update: ReferentialAction,
+		/// When the foreign key is checked.
+		timing: ConstraintTiming,
+	},
+	/// `[CONSTRAINT name] CHECK (expr)`.
+	Check {
+		/// The name given by `CONSTRAINT name`.
+		name: Option<String>,
+		/// The condition every row must satisfy.
+		expr: Expr,
+	},
+	/// `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(sequence_options)]`.
+	Identity {
+		/// Generation policy.
+		generation: IdentityGeneration,
+		/// Optional sequence options declared for the identity column.
+		options: IdentityOptions,
+	},
+	/// `GENERATED ALWAYS AS (expr) [STORED | VIRTUAL]`.
+	Generated {
+		/// Expression computing the column value.
+		expr: Expr,
+		/// Whether persisted on write (`STORED`) or computed on read (`VIRTUAL`).
+		storage: GeneratedStorage,
+	},
+	/// `COLLATE <collation>`.
+	Collate(QualifiedName),
+	/// A clause PostgreSQL reads and the wire does not carry out; see [`UnsupportedStmt`].
+	Unsupported {
+		/// What the clause is called in a refusal.
+		feature: &'static str,
 	},
 }
 
@@ -422,15 +588,52 @@ pub struct ColumnDef {
 	pub span: Span,
 }
 
-/// Table-level constraint in `CREATE TABLE`.
+/// One element of an `EXCLUDE` constraint: `column WITH operator`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExclusionElement {
+	/// The constrained column.
+	pub column: String,
+	/// The operator two rows conflict by, as written (`=`, `&&`).
+	pub operator: String,
+}
+
+/// Table-level constraint in `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq)]
 pub enum TableConstraint {
-	/// `PRIMARY KEY (col1, col2)`.
-	PrimaryKey(Vec<String>),
-	/// `UNIQUE (col1, col2)`.
-	Unique(Vec<String>),
-	/// `FOREIGN KEY (cols) REFERENCES ref_table (ref_cols) [ON DELETE action]`.
+	/// `[CONSTRAINT name] EXCLUDE [USING method] (column WITH operator, ...) [timing]`.
+	Exclude {
+		/// The name given by `CONSTRAINT name`.
+		name: Option<String>,
+		/// The access method, when `USING` names one.
+		method: Option<String>,
+		/// The elements, each a column and the operator two rows conflict by.
+		elements: Vec<ExclusionElement>,
+		/// When the constraint is checked.
+		timing: ConstraintTiming,
+	},
+	/// `[CONSTRAINT name] PRIMARY KEY (col1, col2) [timing]`.
+	PrimaryKey {
+		/// The name given by `CONSTRAINT name`.
+		name: Option<String>,
+		/// The key columns.
+		columns: Vec<String>,
+		/// When the key is checked.
+		timing: ConstraintTiming,
+	},
+	/// `[CONSTRAINT name] UNIQUE (col1, col2) [timing]`.
+	Unique {
+		/// The name given by `CONSTRAINT name`.
+		name: Option<String>,
+		/// The key columns.
+		columns: Vec<String>,
+		/// When the key is checked.
+		timing: ConstraintTiming,
+	},
+	/// `[CONSTRAINT name] FOREIGN KEY (cols) REFERENCES ref_table (ref_cols) [ON DELETE action]
+	/// [ON UPDATE action] [timing]`.
 	ForeignKey {
+		/// The name given by `CONSTRAINT name`.
+		name: Option<String>,
 		/// Local columns.
 		columns: Vec<String>,
 		/// Foreign table.
@@ -439,7 +642,48 @@ pub enum TableConstraint {
 		ref_columns: Vec<String>,
 		/// What deleting the referenced row does to a referencing row.
 		on_delete: ReferentialAction,
+		/// What changing the referenced key does to a referencing row.
+		on_update: ReferentialAction,
+		/// When the foreign key is checked.
+		timing: ConstraintTiming,
 	},
+	/// `[CONSTRAINT name] CHECK (expr)`.
+	Check {
+		/// The name given by `CONSTRAINT name`.
+		name: Option<String>,
+		/// The condition every row must satisfy.
+		expr: Expr,
+	},
+}
+
+/// A `LIKE source_table [{INCLUDING | EXCLUDING} option ...]` element in `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableLike {
+	/// Source table whose columns are copied.
+	pub source: QualifiedName,
+	/// Copy column defaults.
+	pub including_defaults: bool,
+	/// Copy CHECK constraints.
+	pub including_constraints: bool,
+	/// Copy indexes and primary/unique constraints.
+	pub including_indexes: bool,
+	/// Copy column comments.
+	pub including_comments: bool,
+	/// Copy generated column definitions.
+	pub including_generated: bool,
+	/// Copy identity specifications.
+	pub including_identity: bool,
+}
+
+/// `ON COMMIT` action for a PostgreSQL temporary table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnCommitAction {
+	/// `ON COMMIT PRESERVE ROWS` (default).
+	PreserveRows,
+	/// `ON COMMIT DELETE ROWS`.
+	DeleteRows,
+	/// `ON COMMIT DROP`.
+	Drop,
 }
 
 /// A PostgreSQL `CREATE TABLE` statement AST node.
@@ -451,10 +695,36 @@ pub struct CreateTableStmt {
 	pub if_not_exists: bool,
 	/// True if `TEMPORARY` or `TEMP` table.
 	pub temporary: bool,
+	/// Optional `ON COMMIT` action for temporary tables.
+	pub on_commit: Option<OnCommitAction>,
 	/// Column definitions.
 	pub columns: Vec<ColumnDef>,
 	/// Table-level constraints.
 	pub constraints: Vec<TableConstraint>,
+	/// `LIKE source_table [...]` clauses.
+	pub likes: Vec<TableLike>,
+	/// Statement span.
+	pub span: Span,
+}
+
+/// A PostgreSQL `CREATE [TEMP] TABLE [IF NOT EXISTS] name [(cols)] [ON COMMIT ...] AS query [WITH
+/// [NO] DATA]` statement AST node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTableAsStmt {
+	/// Table name.
+	pub name: QualifiedName,
+	/// True if `IF NOT EXISTS` was specified.
+	pub if_not_exists: bool,
+	/// True if `TEMPORARY` or `TEMP` table.
+	pub temporary: bool,
+	/// Optional `ON COMMIT` action for temporary tables.
+	pub on_commit: Option<OnCommitAction>,
+	/// Optional explicit output column names.
+	pub columns: Vec<String>,
+	/// Query supplying columns and rows.
+	pub query: Box<SelectStmt>,
+	/// True unless `WITH NO DATA` was specified.
+	pub with_data: bool,
 	/// Statement span.
 	pub span: Span,
 }
@@ -468,12 +738,16 @@ pub enum DropObjectType {
 	Index,
 	/// View object.
 	View,
+	/// Materialized view object.
+	MaterializedView,
 	/// Schema object.
 	Schema,
 	/// Type object.
 	Type,
 	/// Domain object.
 	Domain,
+	/// Sequence object.
+	Sequence,
 }
 
 /// A PostgreSQL `DROP` statement AST node.
@@ -487,6 +761,44 @@ pub struct DropStmt {
 	pub names: Vec<QualifiedName>,
 	/// True if `CASCADE` was specified (vs `RESTRICT`).
 	pub cascade: bool,
+	/// Statement span.
+	pub span: Span,
+}
+
+/// The kind of object a `COMMENT ON` statement names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentObjectType {
+	/// `COMMENT ON TABLE`.
+	Table,
+	/// `COMMENT ON VIEW`.
+	View,
+	/// `COMMENT ON MATERIALIZED VIEW`.
+	MaterializedView,
+	/// `COMMENT ON COLUMN`, whose name ends in the column.
+	Column,
+	/// `COMMENT ON INDEX`.
+	Index,
+	/// `COMMENT ON SCHEMA`.
+	Schema,
+	/// `COMMENT ON TYPE`.
+	Type,
+	/// `COMMENT ON DOMAIN`.
+	Domain,
+	/// `COMMENT ON SEQUENCE`.
+	Sequence,
+}
+
+/// A PostgreSQL `COMMENT ON` statement AST node.
+///
+/// gram.y: CommentStmt
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentOnStmt {
+	/// The kind of object that is commented.
+	pub object_type: CommentObjectType,
+	/// The name of the object; for a column, the name of its table followed by the column.
+	pub name: QualifiedName,
+	/// The comment, or `None` for `IS NULL`, which removes it.
+	pub comment: Option<String>,
 	/// Statement span.
 	pub span: Span,
 }
@@ -566,11 +878,60 @@ pub struct ResetStmt {
 	pub span: Span,
 }
 
+/// Target of a PostgreSQL `DISCARD` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardTarget {
+	/// `DISCARD ALL`.
+	All,
+	/// `DISCARD PLANS`.
+	Plans,
+	/// `DISCARD SEQUENCES`.
+	Sequences,
+	/// `DISCARD TEMP` / `DISCARD TEMPORARY`.
+	Temp,
+}
+
+/// A PostgreSQL `DISCARD { ALL | PLANS | SEQUENCES | TEMPORARY | TEMP }` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardStmt {
+	/// What session state to discard.
+	pub target: DiscardTarget,
+	/// Statement span.
+	pub span: Span,
+}
+
+/// One element of the parenthesised option list of an `EXPLAIN`: an option name and the argument
+/// it may take (`VERBOSE`, `FORMAT JSON`, `ANALYZE false`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainOption {
+	/// The option name, in lower case.
+	pub name: String,
+	/// The argument as written, or `None` for an option that has none. A string constant is its
+	/// content.
+	pub arg: Option<String>,
+}
+
+impl ExplainOption {
+	/// The value of a boolean option: no argument turns it on, and `true`, `on`, `yes` and `1`
+	/// (or `false`, `off`, `no` and `0`) say which way. `None` for an argument that is none of
+	/// these.
+	pub fn boolean(&self) -> Option<bool> {
+		let Some(arg) = &self.arg else {
+			return Some(true);
+		};
+		match arg.to_ascii_lowercase().as_str() {
+			"true" | "on" | "yes" | "t" | "y" | "1" => Some(true),
+			"false" | "off" | "no" | "f" | "n" | "0" => Some(false),
+			_ => None,
+		}
+	}
+}
+
 /// A PostgreSQL `EXPLAIN [options] <stmt>` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExplainStmt {
-	/// Options specified in parentheses (e.g. `ANALYZE`, `VERBOSE`).
-	pub options: Vec<String>,
+	/// Options specified in parentheses (e.g. `ANALYZE`, `VERBOSE`, `FORMAT JSON`).
+	pub options: Vec<ExplainOption>,
 	/// Query being explained.
 	pub statement: Box<Statement>,
 	/// Statement span.
@@ -637,6 +998,9 @@ pub struct CreateViewStmt {
 	pub temporary: bool,
 	/// `RECURSIVE`.
 	pub recursive: bool,
+	/// The clauses of `CREATE MATERIALIZED VIEW` beyond those of `CREATE VIEW`, which a
+	/// materialized view alone takes; `None` for a plain view.
+	pub materialized: Option<MaterializedViewClauses>,
 	/// View name.
 	pub name: QualifiedName,
 	/// Optional column aliases.
@@ -645,6 +1009,76 @@ pub struct CreateViewStmt {
 	pub query: Box<SelectStmt>,
 	/// Source span.
 	pub span: Span,
+}
+
+/// The clauses only `CREATE MATERIALIZED VIEW` takes.
+///
+/// gram.y: CreateMatViewStmt, create_mv_target, opt_with_data
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterializedViewClauses {
+	/// `IF NOT EXISTS`.
+	pub if_not_exists: bool,
+	/// `USING access_method`.
+	pub access_method: Option<String>,
+	/// `WITH (storage_parameter [= value], ...)`.
+	pub options: Vec<RelOption>,
+	/// `TABLESPACE tablespace_name`.
+	pub tablespace: Option<String>,
+	/// `WITH DATA` (`Some(true)`) or `WITH NO DATA` (`Some(false)`); `None` when neither is
+	/// written, which is `WITH DATA`.
+	pub with_data: Option<bool>,
+}
+
+/// A PostgreSQL `REFRESH MATERIALIZED VIEW` statement.
+///
+/// gram.y: RefreshMatViewStmt
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefreshMaterializedViewStmt {
+	/// `CONCURRENTLY`.
+	pub concurrently: bool,
+	/// Name of the materialized view.
+	pub name: QualifiedName,
+	/// `WITH DATA` (`Some(true)`) or `WITH NO DATA` (`Some(false)`); `None` when neither is
+	/// written, which is `WITH DATA`.
+	pub with_data: Option<bool>,
+	/// Source span.
+	pub span: Span,
+}
+
+/// Sequence options declared on a PostgreSQL identity column (`GENERATED ... AS IDENTITY (...)` or
+/// `ALTER COLUMN ... SET <sequence_option>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityOptions {
+	/// Custom sequence name parts (`SEQUENCE NAME [schema.]name`).
+	pub sequence_name: Option<Vec<String>>,
+	/// `START [WITH] n`.
+	pub start: Option<i64>,
+	/// `INCREMENT [BY] n`.
+	pub increment: Option<i64>,
+	/// `MINVALUE n` (`Some(Some(n))`) or `NO MINVALUE` (`Some(None)`).
+	pub min_value: Option<Option<i64>>,
+	/// `MAXVALUE n` (`Some(Some(n))`) or `NO MAXVALUE` (`Some(None)`).
+	pub max_value: Option<Option<i64>>,
+	/// `CACHE n`.
+	pub cache: Option<i64>,
+	/// `CYCLE` (`Some(true)`) or `NO CYCLE` (`Some(false)`).
+	pub cycle: Option<bool>,
+	/// `RESTART` (`Some(None)`) or `RESTART [WITH] n` (`Some(Some(n))`).
+	pub restart: Option<Option<i64>>,
+}
+
+impl IdentityOptions {
+	/// Whether no sequence option was explicitly set.
+	pub const fn is_empty(&self) -> bool {
+		self.sequence_name.is_none()
+			&& self.start.is_none()
+			&& self.increment.is_none()
+			&& self.min_value.is_none()
+			&& self.max_value.is_none()
+			&& self.cache.is_none()
+			&& self.cycle.is_none()
+			&& self.restart.is_none()
+	}
 }
 
 /// Action in an `ALTER TABLE` statement.
@@ -661,10 +1095,12 @@ pub enum AlterTableAction {
 		name: String,
 		cascade: bool,
 	},
-	/// `ALTER [COLUMN] col_name TYPE data_type`.
+	/// `ALTER [COLUMN] col_name [SET DATA] TYPE data_type [COLLATE collation] [USING expr]`.
 	AlterColumnType {
 		name: String,
 		data_type: TypeName,
+		collation: Option<QualifiedName>,
+		using: Option<Expr>,
 	},
 	/// `ALTER [COLUMN] col_name SET DEFAULT expr`.
 	SetDefault {
@@ -683,6 +1119,25 @@ pub enum AlterTableAction {
 	DropNotNull {
 		column: String,
 	},
+	/// `ALTER [COLUMN] col_name ADD GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)]`.
+	AddGeneratedIdentity {
+		column: String,
+		generation: IdentityGeneration,
+		options: IdentityOptions,
+	},
+	/// `ALTER [COLUMN] col_name SET GENERATED {ALWAYS | BY DEFAULT}` and/or identity sequence
+	/// option changes (`SET INCREMENT BY`, `SET START WITH`, `SET MINVALUE`, `SET MAXVALUE`,
+	/// `SET CACHE`, `SET CYCLE`, `SET NO ...`, `RESTART`).
+	SetGeneratedIdentity {
+		column: String,
+		generation: Option<IdentityGeneration>,
+		options: IdentityOptions,
+	},
+	/// `ALTER [COLUMN] col_name DROP IDENTITY [IF EXISTS]`.
+	DropIdentity {
+		column: String,
+		if_exists: bool,
+	},
 	/// `ADD table_constraint`.
 	AddConstraint(TableConstraint),
 	/// `DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]`.
@@ -696,9 +1151,27 @@ pub enum AlterTableAction {
 		old_name: String,
 		new_name: String,
 	},
+	/// `RENAME CONSTRAINT old_name TO new_name`.
+	RenameConstraint {
+		old_name: String,
+		new_name: String,
+	},
 	/// `RENAME TO new_table_name`.
 	RenameTable {
 		new_name: String,
+	},
+	/// `ENABLE ROW LEVEL SECURITY`.
+	EnableRowLevelSecurity,
+	/// `DISABLE ROW LEVEL SECURITY`.
+	DisableRowLevelSecurity,
+	/// `FORCE ROW LEVEL SECURITY`.
+	ForceRowLevelSecurity,
+	/// `NO FORCE ROW LEVEL SECURITY`.
+	NoForceRowLevelSecurity,
+	/// An action PostgreSQL reads and the wire does not carry out; see [`UnsupportedStmt`].
+	Unsupported {
+		/// What the action is called in a refusal.
+		feature: &'static str,
 	},
 }
 
@@ -754,6 +1227,11 @@ pub enum AlterTypeAction {
 		/// Its new name.
 		to: String,
 	},
+	/// `RENAME TO new_name`.
+	RenameTo {
+		/// The new type name.
+		new_name: String,
+	},
 }
 
 /// A PostgreSQL `ALTER TYPE` statement over an enum.
@@ -800,6 +1278,79 @@ pub struct CreateDomainStmt {
 	pub data_type: TypeName,
 	/// The `DEFAULT`, `NOT NULL`, `NULL` and `CHECK` elements in declaration order.
 	pub constraints: Vec<DomainConstraint>,
+	/// Source span.
+	pub span: Span,
+}
+
+/// A PostgreSQL `CREATE SEQUENCE [IF NOT EXISTS] name [options...]` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateSequenceStmt {
+	/// Sequence name.
+	pub name: QualifiedName,
+	/// True if `IF NOT EXISTS` was specified.
+	pub if_not_exists: bool,
+	/// Optional `AS data_type` (`smallint`, `integer`, `bigint`).
+	pub as_type: Option<String>,
+	/// `INCREMENT [BY] n`.
+	pub increment: Option<i64>,
+	/// `MINVALUE n` (`Some(Some(n))`) or `NO MINVALUE` (`Some(None)`).
+	pub min_value: Option<Option<i64>>,
+	/// `MAXVALUE n` (`Some(Some(n))`) or `NO MAXVALUE` (`Some(None)`).
+	pub max_value: Option<Option<i64>>,
+	/// The `START [WITH] n` value, the first one the sequence issues; `None` starts at 1.
+	pub start: Option<i64>,
+	/// `CACHE n`.
+	pub cache: Option<i64>,
+	/// `CYCLE` (`Some(true)`) or `NO CYCLE` (`Some(false)`).
+	pub cycle: Option<bool>,
+	/// `OWNED BY table.col` (`Some(Some(name))`) or `OWNED BY NONE` (`Some(None)`).
+	pub owned_by: Option<Option<QualifiedName>>,
+	/// Source span.
+	pub span: Span,
+}
+
+/// A PostgreSQL `ALTER INDEX [IF EXISTS] name RENAME TO new_name` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterIndexStmt {
+	/// Index name (optionally schema-qualified).
+	pub name: QualifiedName,
+	/// True if `IF EXISTS` was specified.
+	pub if_exists: bool,
+	/// New index name (unqualified).
+	pub new_name: String,
+	/// Source span.
+	pub span: Span,
+}
+
+/// A PostgreSQL `ALTER SEQUENCE [IF EXISTS] name [options...]` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterSequenceStmt {
+	/// Sequence name.
+	pub name: QualifiedName,
+	/// True if `IF EXISTS` was specified.
+	pub if_exists: bool,
+	/// Optional `AS data_type`.
+	pub as_type: Option<String>,
+	/// `RESTART` (`Some(None)`) or `RESTART [WITH] n` (`Some(Some(n))`).
+	pub restart: Option<Option<i64>>,
+	/// `START [WITH] n`.
+	pub start: Option<i64>,
+	/// `INCREMENT [BY] n`.
+	pub increment: Option<i64>,
+	/// `MINVALUE n` (`Some(Some(n))`) or `NO MINVALUE` (`Some(None)`).
+	pub min_value: Option<Option<i64>>,
+	/// `MAXVALUE n` (`Some(Some(n))`) or `NO MAXVALUE` (`Some(None)`).
+	pub max_value: Option<Option<i64>>,
+	/// `CACHE n`.
+	pub cache: Option<i64>,
+	/// `CYCLE` (`Some(true)`) or `NO CYCLE` (`Some(false)`).
+	pub cycle: Option<bool>,
+	/// `OWNED BY table.col` (`Some(Some(name))`) or `OWNED BY NONE` (`Some(None)`).
+	pub owned_by: Option<Option<QualifiedName>>,
+	/// `RENAME TO new_name`.
+	pub rename_to: Option<String>,
+	/// `SET SCHEMA new_schema`.
+	pub set_schema: Option<String>,
 	/// Source span.
 	pub span: Span,
 }
@@ -881,6 +1432,46 @@ pub struct CreateSchemaStmt {
 	pub span: Span,
 }
 
+/// A PostgreSQL `CREATE DATABASE` statement.
+///
+/// gram.y: CreatedbStmt
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateDatabaseStmt {
+	/// Database name.
+	pub name: String,
+	/// The options written after the name, in the order written.
+	pub options: Vec<DatabaseOption>,
+	/// Source span.
+	pub span: Span,
+}
+
+/// An option of `CREATE DATABASE`, such as `ENCODING 'UTF8'`, `OWNER = alice` or
+/// `CONNECTION LIMIT 5`.
+///
+/// gram.y: createdb_opt_item
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseOption {
+	/// The option's name folded to lower case; `CONNECTION LIMIT` is `connection limit`.
+	pub name: String,
+	/// The value as written (a number, a name or the text of a string), `None` for `DEFAULT`.
+	pub value: Option<String>,
+}
+
+/// A PostgreSQL `DROP DATABASE` statement.
+///
+/// gram.y: DropdbStmt
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropDatabaseStmt {
+	/// `IF EXISTS`.
+	pub if_exists: bool,
+	/// Database name.
+	pub name: String,
+	/// The `FORCE` option of `WITH (FORCE)`.
+	pub force: bool,
+	/// Source span.
+	pub span: Span,
+}
+
 /// A PostgreSQL `CREATE EXTENSION` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateExtensionStmt {
@@ -939,6 +1530,9 @@ pub struct TruncateStmt {
 	/// Whether the statement says `RESTART IDENTITY`: the sequences owned by the tables' columns
 	/// start over. `CONTINUE IDENTITY`, the default, leaves them running.
 	pub restart_identity: bool,
+	/// Whether the statement says `CASCADE`: tables with foreign-key references to any listed
+	/// table are truncated too.
+	pub cascade: bool,
 	/// Source span.
 	pub span: Span,
 }
@@ -994,6 +1588,175 @@ pub struct CopyOptions {
 	pub escape: Option<u8>,
 }
 
+/// A table/column privilege keyword in PostgreSQL `GRANT` / `REVOKE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrivilegeKind {
+	Select,
+	Insert,
+	Update,
+	Delete,
+	Truncate,
+	References,
+	Trigger,
+	All,
+}
+
+impl PrivilegeKind {
+	/// Canonical uppercase SQL keyword name.
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Select => "SELECT",
+			Self::Insert => "INSERT",
+			Self::Update => "UPDATE",
+			Self::Delete => "DELETE",
+			Self::Truncate => "TRUNCATE",
+			Self::References => "REFERENCES",
+			Self::Trigger => "TRIGGER",
+			Self::All => "ALL",
+		}
+	}
+}
+
+/// One privilege specification in `GRANT` / `REVOKE`, with optional column list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TablePrivilege {
+	pub kind: PrivilegeKind,
+	pub columns: Vec<String>,
+}
+
+/// PostgreSQL `GRANT ... ON [TABLE] ... TO ... [WITH GRANT OPTION]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantStmt {
+	pub privileges: Vec<TablePrivilege>,
+	pub tables: Vec<QualifiedName>,
+	pub grantees: Vec<String>,
+	pub with_grant_option: bool,
+	pub span: Span,
+}
+
+/// PostgreSQL `REVOKE [GRANT OPTION FOR] ... ON [TABLE] ... FROM ... [CASCADE | RESTRICT]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeStmt {
+	pub grant_option_for: bool,
+	pub privileges: Vec<TablePrivilege>,
+	pub tables: Vec<QualifiedName>,
+	pub grantees: Vec<String>,
+	pub cascade: bool,
+	pub span: Span,
+}
+
+/// Command scope of a PostgreSQL row-level security policy (`FOR ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PolicyCommand {
+	All,
+	Select,
+	Insert,
+	Update,
+	Delete,
+}
+
+impl PolicyCommand {
+	/// Canonical uppercase SQL keyword name (matches `pg_policies.cmd`).
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::All => "ALL",
+			Self::Select => "SELECT",
+			Self::Insert => "INSERT",
+			Self::Update => "UPDATE",
+			Self::Delete => "DELETE",
+		}
+	}
+}
+
+/// PostgreSQL `CREATE POLICY name ON table [AS PERMISSIVE | RESTRICTIVE] [FOR cmd] [TO roles]
+/// [USING (expr)] [WITH CHECK (expr)]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatePolicyStmt {
+	pub name: String,
+	pub table: QualifiedName,
+	pub permissive: bool,
+	pub command: PolicyCommand,
+	pub roles: Vec<String>,
+	pub using: Option<Expr>,
+	pub with_check: Option<Expr>,
+	pub span: Span,
+}
+
+/// PostgreSQL `DROP POLICY [IF EXISTS] name ON table [CASCADE | RESTRICT]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropPolicyStmt {
+	pub if_exists: bool,
+	pub name: String,
+	pub table: QualifiedName,
+	pub cascade: bool,
+	pub span: Span,
+}
+
+/// PostgreSQL `ALTER POLICY name ON table { RENAME TO new_name | [TO roles] [USING (expr)] [WITH
+/// CHECK (expr)] }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterPolicyStmt {
+	pub name: String,
+	pub table: QualifiedName,
+	pub rename_to: Option<String>,
+	pub roles: Option<Vec<String>>,
+	pub using: Option<Expr>,
+	pub with_check: Option<Expr>,
+	pub span: Span,
+}
+
+/// Optional role attributes specified by `CREATE ROLE` / `ALTER ROLE`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleOptions {
+	pub superuser: Option<bool>,
+	pub create_db: Option<bool>,
+	pub create_role: Option<bool>,
+	pub inherit: Option<bool>,
+	pub login: Option<bool>,
+	pub replication: Option<bool>,
+	pub bypass_rls: Option<bool>,
+	pub connection_limit: Option<i64>,
+}
+
+/// PostgreSQL `CREATE ROLE name [[WITH] options...]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRoleStmt {
+	pub name: String,
+	pub options: RoleOptions,
+	pub span: Span,
+}
+
+/// Action performed by `ALTER ROLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterRoleAction {
+	RenameTo(String),
+	SetOptions(RoleOptions),
+}
+
+/// PostgreSQL `ALTER ROLE name { RENAME TO new_name | [WITH] options... }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterRoleStmt {
+	pub name: String,
+	pub action: AlterRoleAction,
+	pub span: Span,
+}
+
+/// PostgreSQL `DROP ROLE [IF EXISTS] name [, ...]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropRoleStmt {
+	pub if_exists: bool,
+	pub names: Vec<String>,
+	pub span: Span,
+}
+
+/// PostgreSQL `DO [LANGUAGE lang] $$ ... $$ [LANGUAGE lang]` anonymous code block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoStmt {
+	pub language: Option<String>,
+	pub body: String,
+	pub span: Span,
+}
+
 /// Top-level PostgreSQL statement AST node.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -1011,20 +1774,32 @@ pub enum Statement {
 	Truncate(Box<TruncateStmt>),
 	/// `CREATE TABLE` DDL.
 	CreateTable(Box<CreateTableStmt>),
+	/// `CREATE TABLE ... AS query` DDL.
+	CreateTableAs(Box<CreateTableAsStmt>),
 	/// `CREATE INDEX` DDL.
 	CreateIndex(Box<CreateIndexStmt>),
-	/// `CREATE VIEW` DDL.
+	/// `CREATE VIEW` and `CREATE MATERIALIZED VIEW` DDL.
 	CreateView(Box<CreateViewStmt>),
+	/// `REFRESH MATERIALIZED VIEW`.
+	RefreshMaterializedView(Box<RefreshMaterializedViewStmt>),
 	/// `ALTER TABLE` DDL.
 	AlterTable(Box<AlterTableStmt>),
 	/// `CREATE SCHEMA` DDL.
 	CreateSchema(CreateSchemaStmt),
+	/// `CREATE DATABASE` DDL.
+	CreateDatabase(CreateDatabaseStmt),
+	/// `DROP DATABASE` DDL.
+	DropDatabase(DropDatabaseStmt),
 	/// `CREATE TYPE ... AS ENUM` DDL.
 	CreateType(Box<CreateTypeStmt>),
 	/// `ALTER TYPE` DDL over an enum.
 	AlterType(Box<AlterTypeStmt>),
 	/// `CREATE DOMAIN` DDL.
 	CreateDomain(Box<CreateDomainStmt>),
+	/// `CREATE SEQUENCE` DDL.
+	CreateSequence(Box<CreateSequenceStmt>),
+	/// `ALTER SEQUENCE` DDL.
+	AlterSequence(Box<AlterSequenceStmt>),
 	/// `ALTER DOMAIN` DDL.
 	AlterDomain(Box<AlterDomainStmt>),
 	/// `CREATE TYPE ... AS (attributes)` DDL over a composite type.
@@ -1033,6 +1808,28 @@ pub enum Statement {
 	CreateExtension(CreateExtensionStmt),
 	/// `DROP` DDL.
 	Drop(Box<DropStmt>),
+	/// `COMMENT ON` DDL.
+	CommentOn(Box<CommentOnStmt>),
+	/// `GRANT` table/column privileges.
+	Grant(Box<GrantStmt>),
+	/// `REVOKE` table/column privileges.
+	Revoke(Box<RevokeStmt>),
+	/// `CREATE POLICY` row-level security policy.
+	CreatePolicy(Box<CreatePolicyStmt>),
+	/// `ALTER POLICY` row-level security policy.
+	AlterPolicy(Box<AlterPolicyStmt>),
+	/// `DROP POLICY` row-level security policy.
+	DropPolicy(Box<DropPolicyStmt>),
+	/// `CREATE ROLE` DDL.
+	CreateRole(Box<CreateRoleStmt>),
+	/// `ALTER ROLE` DDL.
+	AlterRole(Box<AlterRoleStmt>),
+	/// `DROP ROLE` DDL.
+	DropRole(Box<DropRoleStmt>),
+	/// `DO` anonymous code block.
+	Do(Box<DoStmt>),
+	/// `ALTER INDEX [IF EXISTS] name RENAME TO new_name`.
+	AlterIndex(Box<AlterIndexStmt>),
 	/// Transaction control statement.
 	Transaction(TransactionStmt),
 	/// `SET` configuration parameter.
@@ -1041,6 +1838,8 @@ pub enum Statement {
 	Show(ShowStmt),
 	/// `RESET` configuration parameter.
 	Reset(ResetStmt),
+	/// `DISCARD` session state.
+	Discard(DiscardStmt),
 	/// `EXPLAIN` query plan analysis.
 	Explain(Box<ExplainStmt>),
 	/// `PREPARE` statement.
@@ -1053,8 +1852,24 @@ pub enum Statement {
 	CreatePropertyGraph(Box<crate::ast::graph::CreatePropertyGraphStmt>),
 	/// `DROP PROPERTY GRAPH` DDL (SQL:2023 Part 16).
 	DropPropertyGraph(Box<crate::ast::graph::DropPropertyGraphStmt>),
+	/// A statement PostgreSQL reads and the wire does not carry out.
+	Unsupported(Box<UnsupportedStmt>),
 	/// Empty statement (e.g. standalone semicolon `;`).
 	Empty,
+}
+
+/// A statement, or a clause of one, that PostgreSQL accepts and the wire does not carry out.
+///
+/// The parser reads it to its end without interpreting what follows the words that identify it,
+/// so the statement is refused by name as an unsupported feature (SQLSTATE `0A000`) and not as
+/// a syntax error. Text that does not begin like such a statement is still a syntax error, and a
+/// malformed statement of a feature the wire does carry out stays one too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnsupportedStmt {
+	/// What the statement is called in a refusal, such as `CREATE SEQUENCE`.
+	pub feature: &'static str,
+	/// Source span of the statement as far as it was read.
+	pub span: Span,
 }
 
 impl SelectStmt {
@@ -1114,6 +1929,9 @@ impl SelectStmt {
 		if let Some(op) = &mut self.set_op {
 			op.right.normalize_spans();
 		}
+		if let Some(group) = &mut self.group {
+			group.normalize_spans();
+		}
 	}
 }
 
@@ -1127,17 +1945,34 @@ impl Statement {
 			Self::Delete(s) => s.span,
 			Self::Truncate(s) => s.span,
 			Self::CreateTable(s) => s.span,
+			Self::CreateTableAs(s) => s.span,
 			Self::CreateIndex(s) => s.span,
 			Self::CreateView(s) => s.span,
+			Self::RefreshMaterializedView(s) => s.span,
 			Self::AlterTable(s) => s.span,
 			Self::CreateSchema(s) => s.span,
+			Self::CreateDatabase(s) => s.span,
+			Self::DropDatabase(s) => s.span,
 			Self::CreateExtension(s) => s.span,
 			Self::CreateType(s) => s.span,
 			Self::AlterType(s) => s.span,
 			Self::CreateDomain(s) => s.span,
+			Self::CreateSequence(s) => s.span,
+			Self::AlterSequence(s) => s.span,
 			Self::AlterDomain(s) => s.span,
 			Self::CreateCompositeType(s) => s.span,
 			Self::Drop(s) => s.span,
+			Self::CommentOn(s) => s.span,
+			Self::Grant(s) => s.span,
+			Self::Revoke(s) => s.span,
+			Self::CreatePolicy(s) => s.span,
+			Self::AlterPolicy(s) => s.span,
+			Self::DropPolicy(s) => s.span,
+			Self::CreateRole(s) => s.span,
+			Self::AlterRole(s) => s.span,
+			Self::DropRole(s) => s.span,
+			Self::Do(s) => s.span,
+			Self::AlterIndex(s) => s.span,
 			Self::Transaction(tx) => match tx {
 				TransactionStmt::Begin {
 					span,
@@ -1165,6 +2000,7 @@ impl Statement {
 			Self::Set(s) => s.span,
 			Self::Show(s) => s.span,
 			Self::Reset(s) => s.span,
+			Self::Discard(s) => s.span,
 			Self::Explain(s) => s.span,
 			Self::Prepare(s) => s.span,
 			Self::Execute(s) => s.span,
@@ -1172,6 +2008,7 @@ impl Statement {
 			Self::CreatePropertyGraph(s) => s.span,
 			Self::DropPropertyGraph(s) => s.span,
 			Self::Copy(s) => s.span,
+			Self::Unsupported(s) => s.span,
 			Self::Empty => Span::empty(0),
 		}
 	}
@@ -1292,14 +2129,29 @@ impl Statement {
 					for c in &mut col.constraints {
 						if let ColumnConstraint::Default(e) = c {
 							e.normalize_spans();
+						} else if let ColumnConstraint::Collate(name) = c {
+							name.span = zero;
 						} else if let ColumnConstraint::References {
 							table,
 							..
 						} = c
 						{
 							table.span = zero;
+						} else if let ColumnConstraint::Check {
+							expr,
+							..
+						}
+						| ColumnConstraint::Generated {
+							expr,
+							..
+						} = c
+						{
+							expr.normalize_spans();
 						}
 					}
+				}
+				for like in &mut s.likes {
+					like.source.span = zero;
 				}
 				for c in &mut s.constraints {
 					if let TableConstraint::ForeignKey {
@@ -1308,8 +2160,19 @@ impl Statement {
 					} = c
 					{
 						ref_table.span = zero;
+					} else if let TableConstraint::Check {
+						expr,
+						..
+					} = c
+					{
+						expr.normalize_spans();
 					}
 				}
+			}
+			Self::CreateTableAs(s) => {
+				s.span = zero;
+				s.name.span = zero;
+				s.query.normalize_spans();
 			}
 			Self::CreateIndex(s) => {
 				s.span = zero;
@@ -1335,6 +2198,18 @@ impl Statement {
 				s.span = zero;
 				s.name.span = zero;
 				s.query.normalize_spans();
+				if let Some(materialized) = &mut s.materialized {
+					for option in &mut materialized.options {
+						option.span = zero;
+						if let Some(value) = &mut option.value {
+							value.normalize_spans();
+						}
+					}
+				}
+			}
+			Self::RefreshMaterializedView(s) => {
+				s.span = zero;
+				s.name.span = zero;
 			}
 			Self::AlterTable(s) => {
 				s.span = zero;
@@ -1348,16 +2223,41 @@ impl Statement {
 						column.span = zero;
 						column.data_type.span = zero;
 						for c in &mut column.constraints {
-							if let ColumnConstraint::Default(e) = c {
+							if let ColumnConstraint::Default(e)
+							| ColumnConstraint::Check {
+								expr: e,
+								..
+							}
+							| ColumnConstraint::Generated {
+								expr: e,
+								..
+							} = c
+							{
 								e.normalize_spans();
+							} else if let ColumnConstraint::Collate(name) = c {
+								name.span = zero;
 							}
 						}
+					} else if let AlterTableAction::AddConstraint(TableConstraint::Check {
+						expr,
+						..
+					}) = a
+					{
+						expr.normalize_spans();
 					} else if let AlterTableAction::AlterColumnType {
 						data_type,
+						collation,
+						using,
 						..
 					} = a
 					{
 						data_type.span = zero;
+						if let Some(coll) = collation {
+							coll.span = zero;
+						}
+						if let Some(expr) = using {
+							expr.normalize_spans();
+						}
 					} else if let AlterTableAction::SetDefault {
 						default,
 						..
@@ -1368,9 +2268,25 @@ impl Statement {
 				}
 			}
 			Self::CreateSchema(s) => s.span = zero,
+			Self::CreateDatabase(s) => s.span = zero,
+			Self::DropDatabase(s) => s.span = zero,
 			Self::CreateExtension(s) => s.span = zero,
 			Self::CreateType(s) => s.span = zero,
 			Self::AlterType(s) => s.span = zero,
+			Self::CreateSequence(s) => {
+				s.span = zero;
+				s.name.span = zero;
+				if let Some(Some(owner)) = &mut s.owned_by {
+					owner.span = zero;
+				}
+			}
+			Self::AlterSequence(s) => {
+				s.span = zero;
+				s.name.span = zero;
+				if let Some(Some(owner)) = &mut s.owned_by {
+					owner.span = zero;
+				}
+			}
 			Self::CreateDomain(s) => {
 				s.span = zero;
 				s.name.span = zero;
@@ -1419,6 +2335,54 @@ impl Statement {
 					n.span = zero;
 				}
 			}
+			Self::CommentOn(s) => {
+				s.span = zero;
+				s.name.span = zero;
+			}
+			Self::Grant(s) => {
+				s.span = zero;
+				for t in &mut s.tables {
+					t.span = zero;
+				}
+			}
+			Self::Revoke(s) => {
+				s.span = zero;
+				for t in &mut s.tables {
+					t.span = zero;
+				}
+			}
+			Self::CreatePolicy(s) => {
+				s.span = zero;
+				s.table.span = zero;
+				if let Some(e) = &mut s.using {
+					e.normalize_spans();
+				}
+				if let Some(e) = &mut s.with_check {
+					e.normalize_spans();
+				}
+			}
+			Self::AlterPolicy(s) => {
+				s.span = zero;
+				s.table.span = zero;
+				if let Some(e) = &mut s.using {
+					e.normalize_spans();
+				}
+				if let Some(e) = &mut s.with_check {
+					e.normalize_spans();
+				}
+			}
+			Self::DropPolicy(s) => {
+				s.span = zero;
+				s.table.span = zero;
+			}
+			Self::CreateRole(s) => s.span = zero,
+			Self::AlterRole(s) => s.span = zero,
+			Self::DropRole(s) => s.span = zero,
+			Self::Do(s) => s.span = zero,
+			Self::AlterIndex(s) => {
+				s.name.span = zero;
+				s.span = zero;
+			}
 			Self::Transaction(tx) => match tx {
 				TransactionStmt::Begin {
 					span,
@@ -1464,6 +2428,7 @@ impl Statement {
 				}
 			}
 			Self::Deallocate(s) => s.span = zero,
+			Self::Discard(s) => s.span = zero,
 			Self::CreatePropertyGraph(s) => s.normalize_spans(),
 			Self::DropPropertyGraph(s) => s.normalize_spans(),
 			Self::Copy(s) => {
@@ -1480,6 +2445,7 @@ impl Statement {
 					}
 				}
 			}
+			Self::Unsupported(s) => s.span = zero,
 			Self::Empty => {}
 		}
 	}

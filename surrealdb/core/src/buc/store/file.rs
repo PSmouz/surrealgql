@@ -397,19 +397,22 @@ const READ_CHUNK_SIZE: usize = 256 * 1024;
 const WRITE_BUFFER_SIZE: usize = 1024 * 1024;
 
 /// A file being written to a temporary path in its target's own directory, to
-/// be renamed into place once it is complete.
+/// be moved into place once it is complete: renamed over the target, or linked
+/// at it when the target must be vacant.
 ///
-/// The rename makes the write atomic *with respect to a concurrent reader*: a
-/// reader sees either the previous object or the whole new one, never a
-/// half-written file at a live key. It is not a durability guarantee — nothing
-/// is fsynced — and it does not need to be, since the property being protected
-/// is what `head` and `get` report, not what survives a power cut.
+/// Either move makes the write atomic *with respect to a concurrent reader*: a
+/// reader sees either the previous object (or none) or the whole new one, never
+/// an empty or half-written file at a live key. It is not a durability
+/// guarantee — nothing is fsynced — and it does not need to be, since the
+/// property being protected is what `head` and `get` report, not what survives
+/// a power cut.
 ///
 /// A streamed upload can be abandoned at any point: the client disconnects, or
 /// the signed size limit trips. Writing straight to the target would leave a
 /// truncated file that reads back as a complete object.
 struct StagedWrite {
-	file: BufWriter<File>,
+	/// The staged file, open until [`Self::close`] flushes and closes it.
+	file: Option<BufWriter<File>>,
 	temp: PathBuf,
 	target: PathBuf,
 	committed: bool,
@@ -432,7 +435,7 @@ impl StagedWrite {
 			File::create(&temp).await.map_err(|e| format!("Failed to create file: {}", e))?;
 
 		Ok(Self {
-			file: BufWriter::with_capacity(WRITE_BUFFER_SIZE, file),
+			file: Some(BufWriter::with_capacity(WRITE_BUFFER_SIZE, file)),
 			temp,
 			target: target.to_path_buf(),
 			committed: false,
@@ -451,15 +454,27 @@ impl StagedWrite {
 	}
 
 	async fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-		self.file.write_all(data).await.map_err(|e| format!("Failed to write to file: {}", e))
+		let file = self.file.as_mut().ok_or_else(|| "The staged file is closed".to_owned())?;
+		file.write_all(data).await.map_err(|e| format!("Failed to write to file: {}", e))
 	}
 
-	/// Flush the staged file and move it onto the target key.
+	/// Flush the staged file and close it.
 	///
 	/// The flush is what makes the buffering safe: every byte written has to
-	/// reach the file before the rename publishes it.
+	/// reach the file before a commit publishes it. Closing before the move
+	/// means no handle to the staged file is open once it is published, which a
+	/// platform that refuses to remove an open file needs.
+	async fn close(&mut self) -> Result<(), String> {
+		if let Some(mut file) = self.file.take() {
+			file.flush().await.map_err(|e| format!("Failed to flush file: {}", e))?;
+		}
+		Ok(())
+	}
+
+	/// Flush the staged file and move it onto the target key, replacing any
+	/// object there.
 	async fn commit(mut self) -> Result<(), String> {
-		self.file.flush().await.map_err(|e| format!("Failed to flush file: {}", e))?;
+		self.close().await?;
 		tokio::fs::rename(&self.temp, &self.target)
 			.await
 			.map_err(|e| format!("Failed to write to file: {}", e))?;
@@ -467,33 +482,37 @@ impl StagedWrite {
 		Ok(())
 	}
 
-	/// Flush and move onto the target only if the target is free.
+	/// Flush the staged file and publish it at the target only if the target is
+	/// free.
 	///
-	/// The reservation is what makes this decidable: `create_new` fails if the
-	/// path exists, and it is one syscall, so two uploads racing for a free key
-	/// cannot both win it. The staged file is then renamed over the placeholder
-	/// this call just made, which is why the rename that follows is allowed to
-	/// clobber.
+	/// The staged file is complete and closed before anything appears at the
+	/// target. It is then published with a hard link, which fails with
+	/// `AlreadyExists` if the target exists and otherwise creates the target
+	/// with every byte already in it, in one syscall. So two writers racing for
+	/// a free key cannot both win it, and no failure or cut-off at any point
+	/// leaves an empty or partial object at the key: the target holds either
+	/// nothing this call made or the whole object.
 	///
 	/// A plain `exists`-then-`rename` cannot uphold this: both writers would
 	/// observe the key free and the second would silently replace the first.
+	///
+	/// The filesystem must support hard links. One that does not (FAT, some
+	/// network and FUSE mounts) fails the write rather than publish it without
+	/// the guarantee.
 	async fn commit_if_vacant(mut self) -> Result<(), PutError> {
-		match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&self.target).await {
-			Ok(_) => {}
+		self.close().await.map_err(PutError::Failed)?;
+		match tokio::fs::hard_link(&self.temp, &self.target).await {
+			Ok(()) => {}
 			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
 				return Err(PutError::AlreadyExists);
 			}
 			Err(e) => return Err(PutError::Failed(format!("Failed to write to file: {}", e))),
 		}
-
-		self.file
-			.flush()
-			.await
-			.map_err(|e| PutError::Failed(format!("Failed to flush file: {}", e)))?;
-		tokio::fs::rename(&self.temp, &self.target)
-			.await
-			.map_err(|e| PutError::Failed(format!("Failed to write to file: {}", e)))?;
-		self.committed = true;
+		// The object is published, and the staged name is a second link to it.
+		// A removal that fails here is retried when `self` is dropped.
+		if tokio::fs::remove_file(&self.temp).await.is_ok() {
+			self.committed = true;
+		}
 		Ok(())
 	}
 }
@@ -507,6 +526,10 @@ impl Drop for StagedWrite {
 		// future, and a cancelled future's `Drop` cannot await. One `unlink` is
 		// cheap enough to run inline, and spawning a task to do it would leak
 		// the file whenever the runtime is already shutting down.
+		//
+		// The handle is closed first: a platform that refuses to remove an open
+		// file would otherwise keep the staged file.
+		drop(self.file.take());
 		let _ = std::fs::remove_file(&self.temp);
 	}
 }
@@ -1439,6 +1462,64 @@ mod tests {
 			.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
 			.collect();
 		assert!(left.is_empty(), "the bucket directory should be empty, found {left:?}");
+	}
+
+	#[tokio::test]
+	async fn a_conditional_write_that_fails_after_staging_leaves_the_key_vacant() {
+		// A conditional write that fails once its body is staged, before it is
+		// published, must leave nothing at the key: an empty object there would
+		// read back as an object another writer created, and keep the key taken.
+		let dir = TempDir::new().unwrap();
+		let (store, root) = open_store(dir.path(), "").await;
+		let target = root.join("lock");
+
+		let mut staged = StagedWrite::open(&target).await.unwrap();
+		staged.write_all(b"0123456789abcdef").await.unwrap();
+		// The staged file is gone when it is published, so the publish fails
+		std::fs::remove_file(&staged.temp).unwrap();
+		let failed = staged.commit_if_vacant().await.unwrap_err();
+		assert!(matches!(failed, PutError::Failed(_)), "{failed:?}");
+
+		assert!(
+			on_disk_names(&root).is_empty(),
+			"the directory should be empty: {:?}",
+			on_disk_names(&root)
+		);
+		// The key is still free to create
+		store
+			.put_streamed(
+				&ObjectKey::new("/lock"),
+				Box::pin(futures::stream::iter(vec![Ok(Bytes::from_static(b"second"))])),
+				PutCondition::IfNotExists.into(),
+			)
+			.await
+			.unwrap();
+		assert_eq!(
+			store.get(&ObjectKey::new("/lock")).await.unwrap().as_deref(),
+			Some(&b"second"[..])
+		);
+		assert_eq!(on_disk_names(&root), ["lock"]);
+	}
+
+	#[tokio::test]
+	async fn a_conditional_write_to_an_occupied_key_leaves_it_untouched() {
+		let dir = TempDir::new().unwrap();
+		let (store, root) = open_store(dir.path(), "").await;
+		let key = ObjectKey::new("/lock");
+		store.put(&key, Bytes::from_static(b"first")).await.unwrap();
+
+		let refused = store
+			.put_streamed(
+				&key,
+				Box::pin(futures::stream::iter(vec![Ok(Bytes::from_static(b"second"))])),
+				PutCondition::IfNotExists.into(),
+			)
+			.await
+			.unwrap_err();
+		assert!(matches!(refused, PutError::AlreadyExists), "{refused:?}");
+		assert_eq!(store.get(&key).await.unwrap().as_deref(), Some(&b"first"[..]));
+		// The refused write's staged file is removed
+		assert_eq!(on_disk_names(&root), ["lock"]);
 	}
 
 	#[tokio::test]

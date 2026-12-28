@@ -26,6 +26,12 @@ use crate::values::graph::GraphFoldScope;
 /// prune kept, so the fences it cannot drop are not scanned on every new index.
 const PENDING_GUARD_FENCE_PRUNE_AT: usize = 1024;
 
+/// How many tables' fences [`LiveWrites`] holds, of each kind, before it drops those no write
+/// transaction yet to commit can meet ([`LiveWrites::prune_fences`]). After a prune, the next one
+/// waits until the map has doubled from what the prune kept, so the fences it cannot drop are not
+/// scanned on every new one.
+const LIVE_FENCE_PRUNE_AT: usize = 1024;
+
 /// How many read-observed hot adjacency scopes are held before further
 /// observations are dropped. Dropping is harmless: the scope stays hot, so
 /// a later traversal re-observes it, and deletions reach the fold queue
@@ -486,6 +492,9 @@ pub struct CommitTriggers {
 	/// The tables a transaction open through the datastore is removing, whose rows the table
 	/// migration job leaves alone until that transaction ends; see [`TableRemovals`].
 	pub(crate) table_removals: TableRemovals,
+	/// Gate ordering background graph-fold passes around non-fold write transactions opened
+	/// through this datastore; see [`GraphFoldGate`].
+	pub(crate) graph_fold_gate: GraphFoldGate,
 	/// The transactions open through the datastore, by the epoch they opened
 	/// in; see [`LiveTransactions`].
 	pub(crate) live: LiveTransactions,
@@ -499,6 +508,12 @@ pub struct CommitTriggers {
 	/// whose heartbeat has lapsed from committing writes to a store it shares; see
 	/// [`WriteFence`].
 	pub(crate) write_fence: WriteFence,
+	/// The commits and cancels kept for want of a task to run them; see
+	/// [`crate::tx::ParkedCloses`].
+	pub(crate) parked_closes: crate::tx::ParkedCloses,
+	/// In-process pessimistic row-lock table with deadlock detection; see
+	/// [`crate::row_locks::RowLockManager`].
+	pub(crate) row_locks: crate::row_locks::RowLockManager,
 	/// Adjacency scopes a read found carrying enough unfolded keys to be
 	/// worth packing. In memory because reads cannot write a queue entry;
 	/// a flush drains this set into the durable queue: the fold drain's own
@@ -655,6 +670,233 @@ impl CommitTriggers {
 	/// Drain the read-observed scopes, for a flush into the durable queue.
 	pub fn drain_graph_fold_observations(&self) -> Vec<GraphFoldScope> {
 		self.graph_fold_observations.lock().drain().collect()
+	}
+
+	/// End one non-fold write transaction counted in [`Self::graph_fold_gate`], waking a waiting
+	/// fold pass or firing a deferred graph-fold wake-up once no write transaction remains open.
+	pub(crate) fn exit_write_for_graph_fold(&self) {
+		self.graph_fold_gate.exit_write(&self.graph_fold);
+	}
+
+	/// Acquire exclusive access to run one bounded graph-fold write pass on this datastore once no
+	/// ordinary write transaction is open, waiting at most `wait_bound`.
+	///
+	/// When `defer_if_busy` is set and an open write transaction outlasts `wait_bound`, returns
+	/// `None` and records a deferred wake-up so [`Self::graph_fold`] is notified as soon as the
+	/// last open write transaction ends.
+	pub async fn acquire_graph_fold_pass(
+		self: &Arc<Self>,
+		wait_bound: std::time::Duration,
+		defer_if_busy: bool,
+	) -> Option<GraphFoldPassGuard> {
+		self.graph_fold_gate.acquire_pass(self, wait_bound, defer_if_busy).await
+	}
+}
+
+/// Orders bounded graph-fold write passes around ordinary write transactions opened through one
+/// datastore so an asynchronous fold pass never commits over an open client write transaction's
+/// snapshot or while a new write transaction is taking its snapshot.
+///
+/// An edge delete inside `BEGIN ... COMMIT` writes tombstones at the same `GraphPointerKey`s that
+/// a background fold pass packs and deletes via `del_compare`, and a multi-statement `BEGIN ...
+/// COMMIT` block cannot replay its earlier statements if `COMMIT` loses a write conflict. Counting
+/// ordinary write transactions in before their snapshot is taken and out after their storage
+/// commit or rollback returns ensures every gated fold pass runs strictly between client write
+/// transactions.
+///
+/// While one or more write transactions are already open (`writers > 0`) and no fold pass holds
+/// the gate, additional write transactions never wait: a nested write transaction (such as a
+/// sequence window allocation or an index-build batch awaited by an open transaction) cannot
+/// deadlock, and a long-lived interactive transaction cannot head-of-line block other clients.
+#[derive(Default)]
+pub(crate) struct GraphFoldGate {
+	state: Mutex<GraphFoldGateState>,
+	writers_wake: Notify,
+	folds_wake: Notify,
+}
+
+#[derive(Default)]
+struct GraphFoldGateState {
+	/// Open non-fold write transactions whose storage snapshot has been (or is being) taken and
+	/// whose storage commit or cancel has not yet returned.
+	writers: usize,
+	/// `true` while a graph-fold pass holds [`GraphFoldPassGuard`].
+	fold_exclusive: bool,
+	/// Graph-fold passes currently waiting for `writers` to reach zero.
+	fold_waiters: usize,
+	/// Set when a background fold pass timed out waiting for `writers` to reach zero, so the last
+	/// writer to close notifies [`CommitTriggers::graph_fold`].
+	deferred: bool,
+}
+
+/// Guard held across one bounded graph-fold write transaction, from before its snapshot is opened
+/// until after its commit or cancel has completed.
+pub struct GraphFoldPassGuard {
+	triggers: Arc<CommitTriggers>,
+}
+
+impl Drop for GraphFoldPassGuard {
+	fn drop(&mut self) {
+		let (wake_folds, wake_writers, wake_deferred) = {
+			let mut s = self.triggers.graph_fold_gate.state.lock();
+			s.fold_exclusive = false;
+			if s.fold_waiters > 0 && s.writers == 0 {
+				(true, false, false)
+			} else {
+				let wake_deferred = s.writers == 0 && std::mem::replace(&mut s.deferred, false);
+				(false, true, wake_deferred)
+			}
+		};
+		if wake_folds {
+			self.triggers.graph_fold_gate.folds_wake.notify_one();
+		}
+		if wake_writers {
+			self.triggers.graph_fold_gate.writers_wake.notify_waiters();
+		}
+		if wake_deferred {
+			self.triggers.graph_fold.notify_one();
+		}
+	}
+}
+
+impl GraphFoldGate {
+	/// Count a non-fold write transaction in before its storage snapshot is taken.
+	///
+	/// Waits only while a fold pass holds [`GraphFoldPassGuard`], or at a quiescent boundary
+	/// (`writers == 0`) where a waiting fold pass is ready to run.
+	pub(crate) async fn enter_write(&self) {
+		{
+			let mut s = self.state.lock();
+			if !s.fold_exclusive && (s.writers > 0 || s.fold_waiters == 0) {
+				s.writers += 1;
+				return;
+			}
+		}
+		loop {
+			let notified = self.writers_wake.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			{
+				let mut s = self.state.lock();
+				if !s.fold_exclusive && (s.writers > 0 || s.fold_waiters == 0) {
+					s.writers += 1;
+					return;
+				}
+			}
+			notified.await;
+		}
+	}
+
+	/// Count one non-fold write transaction out once its storage commit or cancel has returned, or
+	/// on drop.
+	pub(crate) fn exit_write(&self, graph_fold_trigger: &Notify) {
+		let (wake_folds, wake_deferred) = {
+			let mut s = self.state.lock();
+			s.writers = s.writers.saturating_sub(1);
+			if s.writers == 0 {
+				let wake_folds = s.fold_waiters > 0 && !s.fold_exclusive;
+				let wake_deferred = !wake_folds && std::mem::replace(&mut s.deferred, false);
+				(wake_folds, wake_deferred)
+			} else {
+				(false, false)
+			}
+		};
+		if wake_folds {
+			self.folds_wake.notify_one();
+		}
+		if wake_deferred {
+			graph_fold_trigger.notify_one();
+		}
+	}
+
+	async fn acquire_pass(
+		&self,
+		triggers: &Arc<CommitTriggers>,
+		wait_bound: std::time::Duration,
+		defer_if_busy: bool,
+	) -> Option<GraphFoldPassGuard> {
+		{
+			let mut s = self.state.lock();
+			if !s.fold_exclusive && s.writers == 0 {
+				s.fold_exclusive = true;
+				s.deferred = false;
+				return Some(GraphFoldPassGuard {
+					triggers: Arc::clone(triggers),
+				});
+			}
+			s.fold_waiters += 1;
+		}
+
+		struct WaiterGuard<'a> {
+			triggers: &'a CommitTriggers,
+			defer_on_drop: bool,
+		}
+
+		impl Drop for WaiterGuard<'_> {
+			fn drop(&mut self) {
+				let (wake_folds, wake_writers, wake_deferred) = {
+					let mut s = self.triggers.graph_fold_gate.state.lock();
+					s.fold_waiters = s.fold_waiters.saturating_sub(1);
+					if self.defer_on_drop {
+						s.deferred = true;
+					}
+					if !s.fold_exclusive && s.writers == 0 && s.fold_waiters > 0 {
+						(true, false, false)
+					} else if !s.fold_exclusive && s.fold_waiters == 0 {
+						let wake_deferred =
+							s.writers == 0 && std::mem::replace(&mut s.deferred, false);
+						(false, true, wake_deferred)
+					} else {
+						(false, false, false)
+					}
+				};
+				if wake_folds {
+					self.triggers.graph_fold_gate.folds_wake.notify_one();
+				}
+				if wake_writers {
+					self.triggers.graph_fold_gate.writers_wake.notify_waiters();
+				}
+				if wake_deferred {
+					self.triggers.graph_fold.notify_one();
+				}
+			}
+		}
+
+		let mut waiter = WaiterGuard {
+			triggers,
+			defer_on_drop: false,
+		};
+		let wait = async {
+			loop {
+				let notified = self.folds_wake.notified();
+				tokio::pin!(notified);
+				notified.as_mut().enable();
+				{
+					let mut s = self.state.lock();
+					if !s.fold_exclusive && s.writers == 0 {
+						s.fold_exclusive = true;
+						s.fold_waiters = s.fold_waiters.saturating_sub(1);
+						s.deferred = false;
+						return GraphFoldPassGuard {
+							triggers: Arc::clone(triggers),
+						};
+					}
+				}
+				notified.await;
+			}
+		};
+
+		match common::time::timeout(wait_bound, wait).await {
+			Ok(guard) => {
+				std::mem::forget(waiter);
+				Some(guard)
+			}
+			Err(_) => {
+				waiter.defer_on_drop = defer_if_busy;
+				drop(waiter);
+				None
+			}
+		}
 	}
 }
 
@@ -953,15 +1195,47 @@ pub struct LiveWrites {
 	/// Write transactions of an epoch below a table's entry that write that table are refused at
 	/// commit. Keyed by the table's encoded root, as [`WrittenTables`] records it.
 	table_fences: parking_lot::Mutex<HashMap<Vec<u8>, u64>>,
-	/// Whether [`Self::table_fences`] holds any fence, set once one is, so a commit that no
-	/// table fence can refuse reads neither the fences nor the tables it wrote.
-	has_table_fences: AtomicBool,
+	/// The highest fence [`Self::table_fences`] holds, 0 while it holds none: a transaction
+	/// counted into this epoch or a later one, as every one counted in after the fence was set
+	/// is, no table fence can refuse, so its commit reads neither the fences nor the tables it
+	/// wrote.
+	table_fence_max: AtomicU64,
+	/// Write transactions whose snapshot was taken in an epoch below a table's entry, and that
+	/// write that table, are refused at commit, however often they were counted back in since
+	/// ([`Self::rejoin`]): a definition built inside its transaction committed an index on the
+	/// table that no such snapshot can see ([`Self::end_hold`]). Keyed by the table's encoded
+	/// root, as [`WrittenTables`] records it.
+	definition_fences: parking_lot::Mutex<HashMap<Vec<u8>, u64>>,
+	/// Write transactions whose snapshot was taken in an epoch below this are refused at commit,
+	/// whatever they write: the fence of a committed definition on a table whose root cannot be
+	/// encoded.
+	definition_fence_every: AtomicU64,
+	/// The highest fence [`Self::definition_fences`] holds, 0 while it holds none: a transaction
+	/// whose snapshot was taken in this epoch or a later one, as that of every one opened after
+	/// the fence was set is, no fence of a committed definition can refuse, so its commit reads
+	/// neither the fences nor the tables it wrote.
+	definition_fence_max: AtomicU64,
+	/// The size [`Self::table_fences`] is next pruned at, past [`LIVE_FENCE_PRUNE_AT`]
+	/// ([`Self::prune_fences`]).
+	table_fences_prune_at: AtomicUsize,
+	/// The size [`Self::definition_fences`] is next pruned at, past [`LIVE_FENCE_PRUNE_AT`]
+	/// ([`Self::prune_fences`]).
+	definition_fences_prune_at: AtomicUsize,
+	/// The epochs whose snapshots write transactions set aside keep, counted by how many keep
+	/// each, from when each was first set aside until it is dropped ([`Self::pin_snapshot`]):
+	/// such a transaction is counted out, or back into a later epoch, while its snapshot stays
+	/// as old.
+	snapshot_pins: parking_lot::Mutex<std::collections::BTreeMap<u64, usize>>,
 	/// The waits running and the transactions set aside, so a transaction set aside for a while
 	/// learns which tables the waits that may have passed it wait on ([`Self::park`]).
 	waits: parking_lot::Mutex<Waits>,
 	/// The write barriers builds through this datastore raised and its answer has not yet passed
 	/// ([`Self::answers_only_own`]).
 	own_barriers: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
+	/// The first write barrier a build through this datastore raised, or 0 before any: raises are
+	/// serialised ([`Self::lock_raises`]) and each takes a barrier past every earlier one, so it
+	/// is the lowest ([`Self::first_own_barrier`]).
+	first_own_barrier: AtomicU64,
 	/// Held across a raise of the write barrier and its record as this datastore's own, and by an
 	/// answer while it reads the barrier and judges whose it is, so no answer sees a barrier this
 	/// datastore raised before it is recorded as its own.
@@ -984,6 +1258,10 @@ pub type FencedTable =
 /// is refused with a retryable conflict ([`DefinitionHold`]): a transaction a client leaves open
 /// holds a table's writes back for no longer than this at a time.
 pub const DEFINITION_HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The owner of a hold of a definition another node builds ([`LiveWrites::hold_for_another_node`]):
+/// no transaction of this datastore is numbered it, so the hold holds back every one.
+const ANOTHER_NODE: u64 = u64::MAX;
 
 /// A new index that is built inside the transaction that defines it, until that transaction ends.
 ///
@@ -1042,6 +1320,29 @@ impl DefinitionHold {
 	/// The table whose writes this holds back.
 	pub fn table(&self) -> &FencedTable {
 		&self.table
+	}
+
+	/// Whether the defining transaction has ended the hold: it committed, rolled back, was
+	/// dropped, or rolled back the save point the hold was taken in.
+	pub fn has_ended(&self) -> bool {
+		matches!(*self.phase.borrow(), HoldPhase::Ended { .. })
+	}
+
+	/// Wait, however long the defining transaction stays open, for the hold to end, and answer
+	/// whether it ended without handing a commit to the storage engine: the definitions it covers
+	/// can no longer land.
+	pub async fn released(&self) -> bool {
+		let mut phase = self.phase.subscribe();
+		match phase.wait_for(|phase| matches!(phase, HoldPhase::Ended { .. })).await {
+			Ok(phase) => matches!(
+				*phase,
+				HoldPhase::Ended {
+					committing: false
+				}
+			),
+			// The sender lives as long as the hold, which the caller holds.
+			Err(_) => false,
+		}
 	}
 
 	/// Wait for the defining transaction to end, for at most `bound`.
@@ -1511,29 +1812,44 @@ impl LiveWrites {
 		}
 	}
 
-	/// Count a commit of a transaction of `epoch` that wrote `written` as under way, answering
-	/// whether a fence refuses it. Counted before the fences are read; a wait sets a fence before
-	/// it reads the commits under way, so one of the two sees the other. `written` is read only
-	/// where some table is fenced.
+	/// Count a commit of a transaction of `epoch`, whose snapshot was taken in epoch `snapshot`,
+	/// that wrote `written` as under way, answering whether a fence refuses it. Counted before the
+	/// fences are read; a wait sets a fence before it reads the commits under way, so one of the
+	/// two sees the other. `written` is read only where some table's fence lies past `epoch`, or
+	/// past `snapshot`.
+	///
+	/// A wait's fence is judged by `epoch`, the epoch the transaction is counted in now, so a
+	/// transaction counted back in after its own build fenced the epochs before is not refused by
+	/// it ([`Self::rejoin`]). A committed definition's fence is judged by `snapshot`, since what
+	/// the snapshot lacks does not change as the transaction is counted back in
+	/// ([`Self::end_hold`]).
 	pub(crate) fn begin_commit(
 		&self,
 		epoch: u64,
+		snapshot: u64,
 		shard: LiveShard,
 		written: &parking_lot::Mutex<WrittenTables>,
 	) -> bool {
 		self.counts(shard).lock().entry(epoch).or_default().committing += 1;
-		if epoch < self.fence.load(Ordering::SeqCst) {
+		if epoch < self.fence.load(Ordering::SeqCst)
+			|| snapshot < self.definition_fence_every.load(Ordering::SeqCst)
+		{
 			return true;
 		}
-		if !self.has_table_fences.load(Ordering::SeqCst) {
+		let tables = epoch < self.table_fence_max.load(Ordering::SeqCst);
+		let definitions = snapshot < self.definition_fence_max.load(Ordering::SeqCst);
+		if !tables && !definitions {
 			return false;
 		}
 		let written = written.lock();
-		let fences = self.table_fences.lock();
-		if written.every {
-			return fences.values().any(|fence| epoch < *fence);
-		}
-		written.roots.iter().any(|root| fences.get(root).is_some_and(|fence| epoch < *fence))
+		let refuses = |fences: &HashMap<Vec<u8>, u64>, epoch: u64| {
+			if written.every {
+				return fences.values().any(|fence| epoch < *fence);
+			}
+			written.roots.iter().any(|root| fences.get(root).is_some_and(|fence| epoch < *fence))
+		};
+		(tables && refuses(&self.table_fences.lock(), epoch))
+			|| (definitions && refuses(&self.definition_fences.lock(), snapshot))
 	}
 
 	/// Count a commit of a transaction of `epoch`, abandoned before its outcome was known, as under
@@ -1645,17 +1961,104 @@ impl LiveWrites {
 	/// waits for.
 	/// A table whose root cannot be encoded is fenced as every table is.
 	pub fn fence_tables_through(&self, since: u64, tables: &[FencedTable]) {
-		let mut fences = self.table_fences.lock();
-		for table in tables {
-			let Some(root) = encoded_root(table) else {
-				drop(fences);
-				self.fence_through(since);
-				return;
-			};
-			let fence = fences.entry(root).or_default();
-			*fence = (*fence).max(since.saturating_add(1));
+		{
+			let mut fences = self.table_fences.lock();
+			for table in tables {
+				let Some(root) = encoded_root(table) else {
+					drop(fences);
+					self.fence_through(since);
+					return;
+				};
+				let fence = fences.entry(root).or_default();
+				*fence = (*fence).max(since.saturating_add(1));
+			}
+			self.table_fence_max.fetch_max(since.saturating_add(1), Ordering::SeqCst);
 		}
-		self.has_table_fences.store(true, Ordering::SeqCst);
+		self.prune_fences(&self.table_fences, &self.table_fences_prune_at);
+	}
+
+	/// Refuse at commit every write transaction whose snapshot was taken in `since` or an earlier
+	/// epoch that writes `table`, however often it is counted back in: a definition of an index on
+	/// the table committed, and none of those snapshots can see it ([`Self::end_hold`]). A table
+	/// whose root cannot be encoded is fenced as every table is.
+	fn fence_snapshots_through(&self, since: u64, table: &FencedTable) {
+		match encoded_root(table) {
+			Some(root) => {
+				let mut fences = self.definition_fences.lock();
+				let fence = fences.entry(root).or_default();
+				*fence = (*fence).max(since.saturating_add(1));
+			}
+			None => {
+				self.definition_fence_every.fetch_max(since.saturating_add(1), Ordering::SeqCst);
+			}
+		}
+		self.definition_fence_max.fetch_max(since.saturating_add(1), Ordering::SeqCst);
+		self.prune_fences(&self.definition_fences, &self.definition_fences_prune_at);
+	}
+
+	/// Drop, once `fences` holds as many as `prune_at` asks, every fence no write transaction yet
+	/// to commit can meet: one through an epoch below the oldest a transaction may still commit
+	/// from, or have taken its snapshot in ([`Self::oldest_live_epoch`]). A fence refuses only
+	/// transactions counted into, or with snapshots of, an epoch below it, so one at or below that
+	/// epoch refuses nothing any more. The highest fence each map has held is kept as it is: no
+	/// transaction to come lies below a fence dropped, so a commit that reads the map finds nothing
+	/// there it would have found before.
+	///
+	/// The oldest epoch is read before the map is locked, so no shard is locked under the map's
+	/// lock: it only grows, so it still bounds every transaction once the lock is taken.
+	fn prune_fences(
+		&self,
+		fences: &parking_lot::Mutex<HashMap<Vec<u8>, u64>>,
+		prune_at: &AtomicUsize,
+	) {
+		let due = prune_at.load(Ordering::Relaxed).max(LIVE_FENCE_PRUNE_AT);
+		if fences.lock().len() < due {
+			return;
+		}
+		let oldest = self.oldest_live_epoch();
+		let mut fences = fences.lock();
+		fences.retain(|_, fence| *fence > oldest);
+		prune_at.store(LIVE_FENCE_PRUNE_AT.max(fences.len() * 2), Ordering::Relaxed);
+	}
+
+	/// An epoch no write transaction yet to commit is counted into, or took its snapshot in, an
+	/// earlier one than: the current epoch, the oldest a transaction is counted in now, and the
+	/// oldest snapshot a transaction set aside keeps ([`Self::pin_snapshot`]).
+	///
+	/// The current epoch is read first, so a transaction counted in after that read is counted into
+	/// it or a later one, and the shards before the pins, since a transaction pins its snapshot
+	/// while it is still counted, before it leaves its shard
+	/// ([`crate::tx::Transaction::park_live_write`]).
+	fn oldest_live_epoch(&self) -> u64 {
+		let mut oldest = self.epoch.load(Ordering::SeqCst);
+		for shard in &self.epochs {
+			if let Some((epoch, _)) = shard.0.lock().first_key_value() {
+				oldest = oldest.min(*epoch);
+			}
+		}
+		if let Some((epoch, _)) = self.snapshot_pins.lock().first_key_value() {
+			oldest = oldest.min(*epoch);
+		}
+		oldest
+	}
+
+	/// Keep the fences a write transaction whose snapshot was taken in `epoch` may still meet,
+	/// until [`Self::unpin_snapshot`]: one about to be set aside, which may be counted back into a
+	/// later epoch with its snapshot as old ([`crate::tx::Transaction::park_live_write`]). Pinned
+	/// while it is still counted.
+	pub(crate) fn pin_snapshot(&self, epoch: u64) {
+		*self.snapshot_pins.lock().entry(epoch).or_default() += 1;
+	}
+
+	/// Release a pin of [`Self::pin_snapshot`], as the transaction that took it is dropped.
+	pub(crate) fn unpin_snapshot(&self, epoch: u64) {
+		let mut pins = self.snapshot_pins.lock();
+		if let Some(count) = pins.get_mut(&epoch) {
+			*count = count.saturating_sub(1);
+			if *count == 0 {
+				pins.remove(&epoch);
+			}
+		}
 	}
 
 	/// Whether no commit of a transaction counted into `since` or an earlier epoch is under way:
@@ -1692,6 +2095,13 @@ impl LiveWrites {
 		(waits.begun, waits.running.len() as u64)
 	}
 
+	/// How many write transactions have been set aside ([`Self::park`]) since this datastore
+	/// started: one waiting for a definition built inside another transaction is set aside while
+	/// it waits.
+	pub fn parks(&self) -> u64 {
+		self.waits.lock().parked_count
+	}
+
 	/// Set aside a write transaction about to count itself out of its epoch, answering the id to
 	/// hand to [`Self::rejoin`]. Every wait running now, and every wait that begins before the
 	/// rejoin, may read its epoch once the transaction has left it, so may not wait for it: each
@@ -1726,6 +2136,18 @@ impl LiveWrites {
 	/// Record that a build through this datastore raised write barrier `barrier`.
 	pub fn note_own_barrier(&self, barrier: u64) {
 		self.own_barriers.lock().insert(barrier);
+		// Only the first is kept; a later one is past it.
+		let _ =
+			self.first_own_barrier.compare_exchange(0, barrier, Ordering::SeqCst, Ordering::SeqCst);
+	}
+
+	/// The first write barrier a build through this datastore raised, once one has. Read while the
+	/// raises are held ([`Self::lock_raises`]), so no raise is between its commit and its record.
+	pub fn first_own_barrier(&self) -> Option<u64> {
+		match self.first_own_barrier.load(Ordering::SeqCst) {
+			0 => None,
+			barrier => Some(barrier),
+		}
 	}
 
 	/// Whether every write barrier after `answered` up to `asked`, which an answer of `asked`
@@ -1778,6 +2200,57 @@ impl LiveWrites {
 		holds.push(Arc::clone(&hold));
 		self.has_holds.store(true, Ordering::SeqCst);
 		(hold, true)
+	}
+
+	/// Register a definition of an index on `table` that another node builds inside its defining
+	/// transaction, as holding back this datastore's writes of the table that cannot see the
+	/// index ([`DefinitionHold`]). The hold has no owner here, so it holds back every one of them,
+	/// from the epoch a wait begins it at ([`Self::advance_holding_each`]), and ends with
+	/// [`Self::end_hold_as`] once this datastore learns how the definition ended. Each call
+	/// registers a hold of its own.
+	pub fn hold_for_another_node(&self, table: FencedTable) -> Arc<DefinitionHold> {
+		let mut holds = self.holds.lock();
+		let (phase, _) = tokio::sync::watch::channel(HoldPhase::Open);
+		let hold = Arc::new(DefinitionHold {
+			table,
+			owner: ANOTHER_NODE,
+			from: AtomicU64::new(u64::MAX),
+			phase,
+		});
+		holds.push(Arc::clone(&hold));
+		self.has_holds.store(true, Ordering::SeqCst);
+		hold
+	}
+
+	/// [`Self::advance`], which also begins each of `holds` that has not begun yet, as
+	/// [`Self::advance_holding`] begins one.
+	pub fn advance_holding_each(&self, holds: &[Arc<DefinitionHold>]) -> u64 {
+		let mut shards: Vec<_> = self.epochs.iter().map(|shard| shard.0.lock()).collect();
+		let since = self.epoch.fetch_add(1, Ordering::SeqCst);
+		for hold in holds {
+			hold.from.fetch_min(since, Ordering::SeqCst);
+		}
+		for epochs in &mut shards {
+			self.forget_if_settled(epochs, since);
+		}
+		since
+	}
+
+	/// End a hold of a definition another node builds ([`Self::hold_for_another_node`]), as one
+	/// that `committed`, or that did not. A committed definition ends it as a local hold whose
+	/// transaction was committing ends ([`Self::end_hold`]): the writes it held back are refused,
+	/// and every write of the table counted in so far is fenced. Idempotent.
+	pub fn end_hold_as(&self, hold: &Arc<DefinitionHold>, committed: bool) {
+		if committed {
+			hold.phase.send_if_modified(|phase| {
+				let open = *phase == HoldPhase::Open;
+				if open {
+					*phase = HoldPhase::Committing;
+				}
+				open
+			});
+		}
+		self.end_hold(hold);
 	}
 
 	/// Whether any definition holds back writes now. A write asks before it asks which
@@ -1833,14 +2306,15 @@ impl LiveWrites {
 	/// A transaction that handed a commit to the storage engine may have landed it. Every write
 	/// counted in so far, that writes the table, is then fenced, since none of them can see the
 	/// index: those that were held back are refused as they learn it ([`HoldVerdict::Committing`]),
-	/// and one that has not reached the table yet when its commit comes. A write counted in after
-	/// this took its snapshot after the commit landed, and sees the index.
+	/// and one that has not reached the table yet when its commit comes. The fence is judged by
+	/// the epoch the write's snapshot was taken in ([`Self::begin_commit`]), so a write set aside
+	/// meanwhile and counted back in later is refused too. A write counted in after this took its
+	/// snapshot after the commit landed, and sees the index.
+	///
+	/// The hold ends, then the fence is set, and only then is the hold dropped from those a write
+	/// asks: a write that finds the hold learns how it ended, and one that no longer finds it is
+	/// fenced.
 	pub fn end_hold(&self, hold: &Arc<DefinitionHold>) {
-		{
-			let mut holds = self.holds.lock();
-			holds.retain(|held| !Arc::ptr_eq(held, hold));
-			self.has_holds.store(!holds.is_empty(), Ordering::SeqCst);
-		}
 		let mut committing = false;
 		hold.phase.send_if_modified(|phase| {
 			if matches!(phase, HoldPhase::Ended { .. }) {
@@ -1854,8 +2328,13 @@ impl LiveWrites {
 		});
 		if committing {
 			let since = self.advance();
+			self.fence_snapshots_through(since, &hold.table);
+			// A wait on the table no longer waits for the writes this fence refuses.
 			self.fence_tables_through(since, std::slice::from_ref(&hold.table));
 		}
+		let mut holds = self.holds.lock();
+		holds.retain(|held| !Arc::ptr_eq(held, hold));
+		self.has_holds.store(!holds.is_empty(), Ordering::SeqCst);
 	}
 
 	/// How long a write waits for a definition's transaction to end.
@@ -2456,7 +2935,7 @@ mod tests {
 		assert!(!live.ended_since_for(second, Some(&[])), "a wait on no table it can name");
 		// A commit of the fenced epoch under way still holds the wait up.
 		assert!(
-			!live.begin_commit(held, S, &parking_lot::Mutex::new(WrittenTables::default())),
+			!live.begin_commit(held, held, S, &parking_lot::Mutex::new(WrittenTables::default())),
 			"it writes no fenced table"
 		);
 		assert!(!live.ended_since_for(second, Some(std::slice::from_ref(&t))));
@@ -2491,6 +2970,70 @@ mod tests {
 		assert!(live.counts(S).lock().is_empty());
 	}
 
+	/// Fences `count` tables named after `prefix`, each through a later epoch, as definitions
+	/// committing on them do, answering the epoch the last was fenced through.
+	fn fence_many(live: &LiveWrites, prefix: &str, count: usize) -> u64 {
+		let mut since = 0;
+		for i in 0..count {
+			let table = table(1, 2, &format!("{prefix}{i}"));
+			since = live.advance();
+			live.fence_snapshots_through(since, &table);
+			live.fence_tables_through(since, std::slice::from_ref(&table));
+		}
+		since
+	}
+
+	#[test]
+	fn fences_no_transaction_can_meet_are_dropped() {
+		let live = LiveWrites::default();
+		fence_many(&live, "t", 4 * LIVE_FENCE_PRUNE_AT);
+		assert!(live.table_fences.lock().len() <= LIVE_FENCE_PRUNE_AT, "the tables' fences");
+		assert!(live.definition_fences.lock().len() <= LIVE_FENCE_PRUNE_AT, "the definitions'");
+		// A transaction counted in now meets none of them.
+		let epoch = live.open(S);
+		let every = WrittenTables {
+			every: true,
+			..WrittenTables::default()
+		};
+		assert!(!live.begin_commit(epoch, epoch, S, &parking_lot::Mutex::new(every)));
+		live.end_commit(epoch, S);
+		live.close(epoch, S);
+	}
+
+	#[test]
+	fn a_fence_an_open_or_set_aside_transaction_may_meet_is_kept() {
+		let live = LiveWrites::default();
+		let a = table(1, 2, "a");
+		let writes_a = parking_lot::Mutex::new(written(&[&record_key(1, 2, "a")]));
+		// Open while `a` is fenced by its wait, and a snapshot of a transaction set aside, taken
+		// before a definition on `a` committed.
+		let open = live.open(S);
+		live.fence_tables_through(open, std::slice::from_ref(&a));
+		let snapshot = live.advance();
+		live.pin_snapshot(snapshot);
+		live.fence_snapshots_through(snapshot, &a);
+		fence_many(&live, "t", 4 * LIVE_FENCE_PRUNE_AT);
+		assert!(live.begin_commit(open, open, S, &writes_a), "the open transaction's fence");
+		live.end_commit(open, S);
+		live.close(open, S);
+		// With the open transaction gone, the pin alone keeps the definition's fence.
+		fence_many(&live, "u", 4 * LIVE_FENCE_PRUNE_AT);
+		let rejoined = live.open(S);
+		assert!(live.begin_commit(rejoined, snapshot, S, &writes_a), "the pinned snapshot's");
+		live.end_commit(rejoined, S);
+		live.close(rejoined, S);
+		// Once neither remains, the next prune of each map drops both.
+		live.unpin_snapshot(snapshot);
+		let due = live
+			.table_fences_prune_at
+			.load(Ordering::Relaxed)
+			.max(live.definition_fences_prune_at.load(Ordering::Relaxed));
+		fence_many(&live, "v", due);
+		let root = encoded_root(&a).unwrap();
+		assert!(!live.table_fences.lock().contains_key(&root), "the table's fence");
+		assert!(!live.definition_fences.lock().contains_key(&root), "the definition's fence");
+	}
+
 	#[test]
 	fn a_commit_reads_no_written_table_while_no_table_is_fenced() {
 		let live = LiveWrites::default();
@@ -2498,11 +3041,11 @@ mod tests {
 		let written = parking_lot::Mutex::new(written(&[&record_key(1, 2, "a")]));
 		// Held, so a commit that reads it would block.
 		let held = written.lock();
-		assert!(!live.begin_commit(epoch, S, &written), "no table is fenced");
+		assert!(!live.begin_commit(epoch, epoch, S, &written), "no table is fenced");
 		live.end_commit(epoch, S);
 		drop(held);
 		live.fence_tables_through(epoch, &[table(1, 2, "a")]);
-		assert!(live.begin_commit(epoch, S, &written), "the fenced table's write");
+		assert!(live.begin_commit(epoch, epoch, S, &written), "the fenced table's write");
 		live.end_commit(epoch, S);
 		live.close(epoch, S);
 	}
@@ -2623,7 +3166,7 @@ mod tests {
 		let epoch = live.advance();
 		live.fence_tables_through(epoch, &[table(1, 2, "a")]);
 		let refused = |written: WrittenTables| {
-			let refused = live.begin_commit(epoch, S, &parking_lot::Mutex::new(written));
+			let refused = live.begin_commit(epoch, epoch, S, &parking_lot::Mutex::new(written));
 			live.end_commit(epoch, S);
 			refused
 		};
@@ -2637,6 +3180,7 @@ mod tests {
 		let later = live.advance();
 		assert!(
 			!live.begin_commit(
+				later,
 				later,
 				S,
 				&parking_lot::Mutex::new(written(&[&record_key(1, 2, "a")]))
@@ -2653,7 +3197,7 @@ mod tests {
 	/// Whether a commit of a transaction of `epoch` that writes a record of table `tb` is refused.
 	fn commit_refused(live: &LiveWrites, epoch: u64, tb: &str) -> bool {
 		let writes = parking_lot::Mutex::new(written(&[&record_key(1, 2, tb)]));
-		let refused = live.begin_commit(epoch, S, &writes);
+		let refused = live.begin_commit(epoch, epoch, S, &writes);
 		live.end_commit(epoch, S);
 		refused
 	}
@@ -2771,6 +3315,51 @@ mod tests {
 		assert!(!commit_refused(&live, after, "t"), "a write that began after sees the index");
 		live.close(held, S);
 		live.close(after, S);
+	}
+
+	#[tokio::test]
+	async fn a_committed_hold_refuses_a_write_counted_back_in_after_it_ended() {
+		let live = LiveWrites::default();
+		let t = table(1, 2, "t");
+		let (hold, _) = live.hold_table(t.clone(), OWNER);
+		live.advance_holding(Some(&hold));
+		// Opened before the definition committed, then set aside and counted out.
+		let snapshot = live.open(S);
+		let parked = live.park();
+		live.close(snapshot, S);
+		live.begin_definition_commit(OWNER);
+		live.end_hold(&hold);
+		assert!(live.hold_on(&t, snapshot, WRITER).is_none(), "the hold is gone");
+		// Counted back into an epoch past the fence a wait judges by.
+		let rejoined = live.open(S);
+		let passed = live.rejoin(parked);
+		assert!(passed.is_empty(), "no wait passed it");
+		let refused = |snapshot: u64, tb: &str| {
+			let writes = parking_lot::Mutex::new(written(&[&record_key(1, 2, tb)]));
+			let refused = live.begin_commit(rejoined, snapshot, S, &writes);
+			live.end_commit(rejoined, S);
+			refused
+		};
+		assert!(refused(snapshot, "t"), "its snapshot cannot see the index");
+		assert!(!refused(snapshot, "u"), "another table's");
+		assert!(!refused(rejoined, "t"), "a snapshot taken after the commit sees the index");
+		live.close(rejoined, S);
+	}
+
+	#[tokio::test]
+	async fn a_hold_ends_before_it_stops_holding_back() {
+		let live = LiveWrites::default();
+		let t = table(1, 2, "t");
+		let (hold, _) = live.hold_table(t.clone(), OWNER);
+		live.advance_holding(Some(&hold));
+		let held = live.open(S);
+		live.begin_definition_commit(OWNER);
+		// A write that finds the hold while it ends learns that it committed.
+		let found = live.hold_on(&t, held, WRITER).expect("held");
+		live.end_hold(&hold);
+		assert_eq!(found.ended(BOUND).await, HoldVerdict::Committing);
+		assert!(commit_refused(&live, held, "t"));
+		live.close(held, S);
 	}
 
 	#[tokio::test]

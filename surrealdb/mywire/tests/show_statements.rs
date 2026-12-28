@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use surrealdb_core::dbs::Session;
 use surrealdb_core::kvs::{Datastore, QueryRequest};
+use surrealdb_mysql::show::field_name_reader;
 use surrealdb_mysql::system_vars::{mysql_system_variable_scope, mysql_system_variables};
 use surrealdb_mywire::auth::compute_mysql_native_password_scramble;
 use surrealdb_mywire::constants::*;
@@ -182,6 +183,17 @@ impl Server {
 
 	async fn surql(&self, surql: &str) {
 		self.surql_in("test", "test", surql).await;
+	}
+
+	/// The SurrealQL text of what the last statement of `surql` answers, run as the owner of
+	/// `test/test`.
+	async fn answer(&self, surql: &str) -> String {
+		use surrealdb_types::ToSql;
+		let session = Session::owner().with_ns("test").with_db("test");
+		let responses =
+			self.ds.run(QueryRequest::new(surql, &session)).await.expect("query was refused");
+		let last = responses.into_iter().last().expect("an answer");
+		last.result.unwrap_or_else(|e| panic!("`{surql}` failed: {e}")).to_sql()
 	}
 
 	/// Connect as `user` to `database` (`ns/db`).
@@ -671,9 +683,10 @@ async fn show_create_table_answers_with_the_tables_definition() {
 	assert_eq!(rows.len(), 1);
 	assert_eq!(rows[0][0], Some("ledger"));
 	let definition = rows[0][1].expect("a definition");
-	assert!(definition.contains("DEFINE TABLE ledger"), "{definition}");
-	assert!(definition.contains("DEFINE FIELD n ON ledger TYPE int"), "{definition}");
-	assert!(definition.contains("DEFINE FIELD amount ON ledger TYPE int"), "{definition}");
+	assert!(definition.starts_with("CREATE TABLE `ledger` ("), "{definition}");
+	assert!(definition.contains("`n` bigint NOT NULL"), "{definition}");
+	assert!(definition.contains("`amount` bigint NOT NULL"), "{definition}");
+	assert!(definition.contains("ENGINE=InnoDB"), "{definition}");
 }
 
 #[tokio::test]
@@ -867,7 +880,18 @@ async fn show_engines_collation_and_character_set_list_what_the_server_supports(
 			("Pad_attribute", TEXT),
 		]
 	);
-	assert_eq!(reply.first_column(), ["utf8mb4_0900_ai_ci"]);
+	assert_eq!(
+		reply.first_column(),
+		[
+			"utf8mb4_0900_ai_ci",
+			"utf8mb4_0900_as_ci",
+			"utf8mb4_0900_as_cs",
+			"utf8mb4_unicode_ci",
+			"utf8mb4_general_ci",
+			"utf8mb4_bin",
+			"binary",
+		]
+	);
 	assert!(reply.cells().iter().flatten().all(Option::is_some));
 	let reply = c.query("SHOW CHARACTER SET").await;
 	assert_eq!(
@@ -1034,9 +1058,10 @@ async fn without_a_database_selected_a_statement_is_refused() {
 	let server = shop().await;
 	let mut c = server.connect_without_database().await;
 
-	// No namespace or database is chosen, so there is nothing for these statements to read.
-	for sql in ["SHOW DATABASES", "SHOW TABLES", "SHOW COLUMNS FROM accounts", "DESCRIBE accounts"]
-	{
+	// `SHOW DATABASES` lists databases across the namespace even before a database is chosen.
+	assert!(matches!(c.query("SHOW DATABASES").await, Reply::Rows { .. }));
+	// Database-scoped statements require a selected database.
+	for sql in ["SHOW TABLES", "SHOW COLUMNS FROM accounts", "DESCRIBE accounts"] {
 		let reply = c.query(sql).await;
 		assert!(matches!(reply, Reply::Err { .. }), "{sql} answered {reply:?}");
 	}
@@ -1054,16 +1079,228 @@ async fn an_instance_that_denies_functions_refuses_the_statements_that_call_them
 		.expect("capabilities");
 	let mut c = server.connect().await;
 
-	// The catalog is read through functions, so with none allowed no listing is given.
-	for sql in [
-		"SHOW DATABASES",
-		"SHOW TABLES",
-		"SHOW COLUMNS FROM ledger",
-		"SHOW INDEX FROM accounts",
-		"SHOW CREATE TABLE ledger",
-	] {
+	// Statements that inspect the catalog through SurrealQL functions are refused when functions
+	// are denied; `SHOW CREATE TABLE` renders DDL without calling functions and still succeeds.
+	for sql in
+		["SHOW DATABASES", "SHOW TABLES", "SHOW COLUMNS FROM ledger", "SHOW INDEX FROM accounts"]
+	{
 		let reply = c.query(sql).await;
 
 		assert!(matches!(reply, Reply::Err { .. }), "{sql} answered {reply:?}");
 	}
+	assert!(matches!(c.query("SHOW CREATE TABLE ledger").await, Reply::Rows { .. }));
+}
+
+/// The names a `DEFINE FIELD` spells between backticks, each with the name it stands for as a
+/// SurrealQL string literal. The catalog writes a field's name back with the quote and the
+/// backslash escaped, and the control characters it has a spelling for: the escapes a reader of
+/// that text has to undo in the right order.
+const FIELD_NAMES: &[(&str, &str)] = &[
+	("`a-b`", "'a-b'"),
+	("`1a`", "'1a'"),
+	("`select`", "'select'"),
+	("`\u{e9}`", "'\u{e9}'"),
+	("`a.b`", "'a.b'"),
+	// a, a backtick, b
+	("`a\\`b`", "'a`b'"),
+	// a, a backslash, b
+	("`a\\\\b`", "'a\\\\b'"),
+	// a backslash, an n
+	("`\\\\n`", "'\\\\n'"),
+	// a backslash, a backtick, b
+	("`\\\\\\`b`", "'\\\\`b'"),
+	// two backslashes, an n
+	("`\\\\\\\\n`", "'\\\\\\\\n'"),
+	// a backslash, a line feed
+	("`\\\\\\n`", "'\\\\\\n'"),
+	("`a\\nb`", "'a\\nb'"),
+	("`a\\tb`", "'a\\tb'"),
+	("`a\\rb`", "'a\\rb'"),
+	("`a\\fb`", "'a\\fb'"),
+	("`a\\u{8}b`", "'a\\u{8}b'"),
+	("`a\\0b`", "'a\\0b'"),
+	("`\\\\`", "'\\\\'"),
+	("`\\``", "'`'"),
+];
+
+#[tokio::test]
+async fn the_reader_of_a_field_name_gives_back_each_name_the_catalog_writes_for_it() {
+	let server = Server::start().await;
+	let mut define = String::from(
+		"DEFINE TABLE awkward SCHEMAFULL; \
+		 DEFINE FIELD plain ON awkward TYPE int; \
+		 DEFINE FIELD tags ON awkward TYPE array; \
+		 DEFINE FIELD tags[*] ON awkward TYPE int; \
+		 DEFINE FIELD obj ON awkward TYPE object; \
+		 DEFINE FIELD obj.inner ON awkward TYPE int; \
+		 DEFINE FIELD `a b` ON awkward TYPE object; \
+		 DEFINE FIELD `a b`.inner ON awkward TYPE int;",
+	);
+	let mut expected = vec!["'plain'", "'tags'", "'obj'", "'a b'"];
+	for (spelling, name) in FIELD_NAMES {
+		define.push_str(&format!("DEFINE FIELD {spelling} ON awkward TYPE int;"));
+		expected.push(name);
+	}
+	server.surql(&define).await;
+
+	let answer = server
+		.answer(&format!(
+			"LET $field_name = {reader}; \
+			 LET $read = (INFO FOR TABLE awkward STRUCTURE).fields.map(|$f| $field_name($f.name)); \
+			 RETURN [array::sort($read.filter(|$n| $n != NONE)) = array::sort([{expected}]), \
+			 array::len($read.filter(|$n| $n = NONE))];",
+			reader = field_name_reader(),
+			expected = expected.join(", "),
+		))
+		.await;
+	// Every top-level field reads back as the name it was defined by; the nested ones (`tags.*`,
+	// `obj.inner`, `` `a b`.inner ``) are no column.
+	assert_eq!(answer, "[true, 3]");
+}
+
+/// A MySQL column name and its quoted identifier.
+fn quoted(name: &str) -> String {
+	format!("`{}`", name.replace('`', "``"))
+}
+
+/// The names MySQL 8.4 accepts for a column that SurrealQL cannot write bare or writes escaped.
+const AWKWARD_COLUMNS: &[&str] = &[
+	"a`b",
+	"a b",
+	"a-b",
+	"1a",
+	"select",
+	"value",
+	"\u{e9}",
+	"\u{65e5}\u{672c}",
+	"a\\b",
+	"a\"b",
+	"a'b",
+	"a.b",
+	"a\u{27e9}b",
+	"a`",
+	"`",
+	"\\",
+	"a\\nb",
+	"a\\`b",
+	"a\nb",
+	"a\tb",
+];
+
+#[tokio::test]
+async fn a_primary_key_over_a_name_that_needs_escaping_is_still_the_primary_key() {
+	let server = Server::start().await;
+	let mut c = server.connect().await;
+	for (at, name) in AWKWARD_COLUMNS.iter().enumerate() {
+		let table = format!("awk_{at}");
+		let column = quoted(name);
+		let created = c
+			.query(&format!("CREATE TABLE {table} ({column} INT PRIMARY KEY, v INT, INDEX (v))"))
+			.await;
+		assert!(matches!(created, Reply::Ok), "{name:?}: {created:?}");
+
+		// The index of the key is PRIMARY and lists the column as the client wrote it; the other
+		// index is listed under the name of its column.
+		let index = c.query(&format!("SHOW INDEX FROM {table}")).await;
+		let listed: Vec<_> = index.cells().into_iter().map(|row| (row[2], row[4])).collect();
+		assert_eq!(
+			listed,
+			[(Some("PRIMARY"), Some(*name)), (Some("v"), Some("v"))],
+			"SHOW INDEX over {name:?}"
+		);
+
+		// The column is the key of the table, and the other one starts an index.
+		for statement in [format!("SHOW COLUMNS FROM {table}"), format!("DESCRIBE {table}")] {
+			let reply = c.query(&statement).await;
+			let mut columns: Vec<_> =
+				reply.cells().into_iter().map(|row| (row[0], row[2], row[3])).collect();
+			columns.sort();
+			let mut expected =
+				vec![(Some(*name), Some("NO"), Some("PRI")), (Some("v"), Some("YES"), Some("MUL"))];
+			expected.sort();
+			assert_eq!(columns, expected, "{statement} over {name:?}");
+		}
+
+		// The relations of the information schema say the same.
+		let primary = Some("PRIMARY");
+		for (statement, wanted) in [
+			(
+				format!(
+					"SELECT INDEX_NAME, COLUMN_NAME, SEQ_IN_INDEX, NULLABLE FROM \
+					 information_schema.STATISTICS WHERE TABLE_NAME = '{table}' AND INDEX_NAME = \
+					 'PRIMARY'"
+				),
+				[primary, Some(name), Some("1"), Some("")],
+			),
+			(
+				format!(
+					"SELECT CONSTRAINT_NAME, COLUMN_NAME, ORDINAL_POSITION, TABLE_NAME FROM \
+					 information_schema.KEY_COLUMN_USAGE WHERE TABLE_NAME = '{table}' AND \
+					 CONSTRAINT_NAME = 'PRIMARY'"
+				),
+				[primary, Some(name), Some("1"), Some(table.as_str())],
+			),
+			(
+				format!(
+					"SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE, TABLE_NAME, TABLE_SCHEMA FROM \
+					 information_schema.TABLE_CONSTRAINTS WHERE TABLE_NAME = '{table}' AND \
+					 CONSTRAINT_NAME = 'PRIMARY'"
+				),
+				[primary, Some("PRIMARY KEY"), Some(table.as_str()), Some("test")],
+			),
+			(
+				format!(
+					"SELECT COLUMN_NAME, COLUMN_KEY, IS_NULLABLE, TABLE_NAME FROM \
+					 information_schema.COLUMNS WHERE TABLE_NAME = '{table}' AND COLUMN_KEY = 'PRI'"
+				),
+				[Some(name), Some("PRI"), Some("NO"), Some(table.as_str())],
+			),
+		] {
+			let reply = c.query(&statement).await;
+			assert_eq!(reply.cells(), [wanted], "{statement} over {name:?}");
+		}
+	}
+}
+
+#[tokio::test]
+async fn a_key_over_several_names_that_need_escaping_lists_each_in_its_place() {
+	let server = Server::start().await;
+	let mut c = server.connect().await;
+	let created = c
+		.query(
+			"CREATE TABLE `a``b` (`x y` INT, `c``d` INT, `e\\f` INT, `g-h` INT, \
+			 PRIMARY KEY (`c``d`, `x y`), UNIQUE (`e\\f`, `g-h`))",
+		)
+		.await;
+	assert!(matches!(created, Reply::Ok), "{created:?}");
+
+	let index = c.query("SHOW INDEX FROM `a``b`").await;
+	let listed: Vec<_> = index
+		.cells()
+		.into_iter()
+		.filter(|row| row[2] == Some("PRIMARY"))
+		.map(|row| (row[0], row[1], row[3], row[4]))
+		.collect();
+	assert_eq!(
+		listed,
+		[
+			(Some("a`b"), Some("0"), Some("1"), Some("c`d")),
+			(Some("a`b"), Some("0"), Some("2"), Some("x y")),
+		]
+	);
+	assert_eq!(index.cells().len(), 4, "the key, and the unique index over two columns");
+
+	let reply = c.query("SHOW COLUMNS FROM `a``b`").await;
+	let mut columns: Vec<_> = reply.cells().into_iter().map(|row| (row[0], row[3])).collect();
+	columns.sort();
+	// A column that is part of a unique key of two columns is the first of a key, not a key alone.
+	assert_eq!(
+		columns,
+		[
+			(Some("c`d"), Some("PRI")),
+			(Some("e\\f"), Some("MUL")),
+			(Some("g-h"), Some("")),
+			(Some("x y"), Some("PRI")),
+		]
+	);
 }

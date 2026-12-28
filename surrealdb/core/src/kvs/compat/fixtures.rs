@@ -1092,6 +1092,7 @@ pub fn function_basic() -> StoredFunctionDefinition {
 		auth_limit: AuthLimit::new_no_limit(),
 		graphql_alias: None,
 		graphql_deprecated: None,
+		security: FunctionSecurity::Invoker,
 	}
 }
 
@@ -1110,6 +1111,7 @@ pub fn function_with_args() -> StoredFunctionDefinition {
 		auth_limit: AuthLimit::new_no_limit(),
 		graphql_alias: None,
 		graphql_deprecated: None,
+		security: FunctionSecurity::Invoker,
 	}
 }
 
@@ -1129,6 +1131,8 @@ pub fn index_basic() -> StoredIndexDefinition {
 		prepare_remove: false,
 		format_version: 0,
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	}
 }
 
@@ -1144,6 +1148,8 @@ pub fn index_unique() -> StoredIndexDefinition {
 		prepare_remove: false,
 		format_version: 0,
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	}
 }
 
@@ -1165,11 +1171,14 @@ pub fn index_hnsw() -> StoredIndexDefinition {
 			extend_candidates: false,
 			keep_pruned_connections: true,
 			use_hashed_vector: false,
+			quantizer: Default::default(),
 		}),
 		comment: Some("Vector similarity search index".to_string()),
 		prepare_remove: false,
 		format_version: 0,
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	}
 }
 
@@ -1192,6 +1201,8 @@ pub fn index_fulltext() -> StoredIndexDefinition {
 		prepare_remove: false,
 		format_version: 0,
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	}
 }
 
@@ -1210,6 +1221,8 @@ pub fn index_count() -> StoredIndexDefinition {
 		prepare_remove: true,
 		format_version: 0,
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	}
 }
 
@@ -1262,6 +1275,7 @@ pub fn sequence_basic() -> SequenceDefinition {
 		name: "order_id".into(),
 		batch: 1,
 		start: 1,
+		increment: 1,
 		timeout: None,
 	}
 }
@@ -1272,6 +1286,7 @@ pub fn sequence_with_options() -> SequenceDefinition {
 		name: "invoice_number".into(),
 		batch: 100,
 		start: 1000,
+		increment: 1,
 		timeout: Some(Duration::from_secs(30).into()),
 	}
 }

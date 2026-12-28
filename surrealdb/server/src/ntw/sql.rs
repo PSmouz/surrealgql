@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context;
-use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{DefaultBodyLimit, Query, WebSocketUpgrade};
+use axum::extract::ws::Message;
+use axum::extract::{DefaultBodyLimit, Query};
 use axum::response::IntoResponse;
 use axum::routing::options;
 use axum::{Extension, Router};
@@ -10,6 +10,8 @@ use axum_extra::TypedHeader;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use surrealdb_core::dbs::Session;
+use surrealdb_core::kvs::QueryRequest;
+use surrealdb_core::rpc::format::encoded::{encode_results, execute_encoded};
 use surrealdb_core::rpc::format::json::json_to_value;
 use surrealdb_rpc::RowFormat;
 use surrealdb_rpc::capabilities::RouteTarget;
@@ -20,13 +22,11 @@ use super::AppState;
 use super::error::ResponseError;
 use super::headers::Accept;
 use super::output::Output;
-use crate::cnf::{
-	HTTP_MAX_SQL_BODY_SIZE, WEBSOCKET_MAX_MESSAGE_SIZE, WEBSOCKET_MAX_WRITE_BUFFER_SIZE,
-	WEBSOCKET_READ_BUFFER_SIZE, WEBSOCKET_WRITE_BUFFER_SIZE,
-};
+use crate::cnf::HTTP_MAX_SQL_BODY_SIZE;
 use crate::ntw::error::Error as NetError;
 use crate::ntw::input::bytes_to_utf8;
 use crate::ntw::timeout::with_query_timeout;
+use crate::rpc::socket::{RpcSocket, RpcUpgrade};
 
 pub fn router<S>() -> Router<S>
 where
@@ -100,19 +100,11 @@ async fn post_handler(
 		| Some(Accept::ApplicationFlatbuffers) => None,
 	};
 	if let Some(format) = encoded {
-		let run = surrealdb_core::rpc::format::encoded::execute_encoded(
-			db,
-			sql,
-			&session,
-			Some(vars),
-			format,
-			read_only,
-		);
+		let run = execute_encoded(db, sql, &session, Some(vars), format, read_only);
 		return match with_query_timeout(db.query_timeout(), run).await {
 			Ok(res) => {
 				let mut bytes = Vec::new();
-				match surrealdb_core::rpc::format::encoded::encode_results(format, &res, &mut bytes)
-				{
+				match encode_results(format, &res, &mut bytes) {
 					Ok(()) => Ok(match format {
 						RowFormat::Json => Output::Json(bytes),
 						RowFormat::Cbor => Output::Cbor(bytes),
@@ -125,11 +117,16 @@ async fn post_handler(
 			Err(err) => Err(ResponseError(err.into())),
 		};
 	}
-	let run = db.run(
-		surrealdb_core::kvs::QueryRequest::new(sql, &session)
-			.with_variables(Some(vars))
-			.with_read_only(read_only),
-	);
+	let run = async {
+		let res = db
+			.run_collected(
+				QueryRequest::new(sql, &session)
+					.with_variables(Some(vars))
+					.with_read_only(read_only),
+			)
+			.await?;
+		Ok(res.into_iter().map(|(r, _)| r).collect::<Vec<_>>())
+	};
 	match with_query_timeout(db.query_timeout(), run).await {
 		Ok(res) => match output.as_deref() {
 			// Internal serialization
@@ -205,7 +202,7 @@ fn take_read_only(
 }
 
 async fn get_handler(
-	ws: WebSocketUpgrade,
+	ws: RpcUpgrade,
 	Extension(state): Extension<AppState>,
 	Extension(sess): Extension<Session>,
 ) -> impl IntoResponse {
@@ -220,70 +217,84 @@ async fn get_handler(
 	if !db.allows_query_by_subject(sess.au.as_ref()) {
 		return NetError::ForbiddenRoute(RouteTarget::Sql.to_string()).into_response();
 	}
-	// Now upgrade the WebSocket connection with comprehensive buffer configuration
-	ws
-		// Set the maximum WebSocket frame size to prevent oversized frames
-		.max_frame_size(*WEBSOCKET_MAX_MESSAGE_SIZE)
-		// Set the maximum WebSocket message size to prevent memory exhaustion
-		.max_message_size(*WEBSOCKET_MAX_MESSAGE_SIZE)
-		// Configure read buffer size for incoming data optimization
-		.read_buffer_size(*WEBSOCKET_READ_BUFFER_SIZE)
-		// Configure write buffer size for outgoing data optimization
-		.write_buffer_size(*WEBSOCKET_WRITE_BUFFER_SIZE)
-		// Set maximum write buffer size to apply backpressure when needed
-		.max_write_buffer_size(*WEBSOCKET_MAX_WRITE_BUFFER_SIZE)
+	let permit = match state.websocket_limiter.try_acquire() {
+		Ok(permit) => permit,
+		Err(limit) => return NetError::TooManyWebSocketConnections(limit).into_response(),
+	};
+	// Now upgrade the WebSocket connection, with the limits every WebSocket has
+	ws.on_upgrade(
+		crate::rpc::socket::config(),
 		// Handle WebSocket upgrade failures with appropriate logging
-		.on_failed_upgrade(|err| {
-			warn!("Failed to upgrade WebSocket connection: {err}");
-		})
+		|err| warn!("Failed to upgrade WebSocket connection: {err}"),
 		// Handle the WebSocket upgrade and process messages
-		.on_upgrade(move |socket| handle_socket(state, socket, sess))
+		move |socket| async move {
+			let _permit = permit;
+			handle_socket(state, socket, sess).await;
+		},
+	)
+	.into_response()
 }
 
-async fn handle_socket(state: AppState, ws: WebSocket, session: Session) {
+async fn handle_socket(state: AppState, ws: RpcSocket, session: Session) {
+	let connected_at = web_time::Instant::now();
+	let mut close_reason = crate::rpc::WebsocketCloseReason::Normal;
 	// Split the WebSocket connection
 	let (mut tx, mut rx) = ws.split();
 	// Wait to receive the next message
 	while let Some(res) = rx.next().await {
-		if let Ok(msg) = res
-			&& let Ok(sql) = msg.to_text()
-		{
-			// Get a database reference
-			let db = &state.datastore;
-			// Execute the received sql query under the configured wall-clock
-			// query timeout (default off).
-			let run = surrealdb_core::rpc::format::encoded::execute_encoded(
-				db,
-				sql,
-				&session,
-				None,
-				RowFormat::Json,
-				None,
-			);
-			let _ = match with_query_timeout(db.query_timeout(), run).await {
-				// Write the JSON response around the encoded rows
-				Ok(v) => {
-					let mut bytes = Vec::new();
-					match surrealdb_core::rpc::format::encoded::encode_results(
-						RowFormat::Json,
-						&v,
-						&mut bytes,
-					)
-					.and_then(|()| Ok(String::from_utf8(bytes)?))
-					{
-						// Send the JSON response to the client
-						Ok(v) => tx.send(Message::Text(v.into())).await,
-						// There was an error converting to JSON
-						Err(e) => {
-							tx.send(Message::Text(format!("Failed to parse JSON: {e}",).into()))
-								.await
-						}
-					}
+		match res {
+			Ok(msg) => {
+				if matches!(msg, Message::Close(_)) {
+					break;
 				}
-				// There was an error when executing the query
-				Err(e) => tx.send(Message::Text(e.to_string().into())).await,
-			};
+				if let Ok(sql) = msg.to_text() {
+					// Get a database reference
+					let db = &state.datastore;
+					// Execute the received sql query under the configured wall-clock
+					// query timeout (default off).
+					let run = surrealdb_core::rpc::format::encoded::execute_encoded(
+						db,
+						sql,
+						&session,
+						None,
+						RowFormat::Json,
+						None,
+					);
+					let _ = match with_query_timeout(db.query_timeout(), run).await {
+						// Write the JSON response around the encoded rows
+						Ok(v) => {
+							let mut bytes = Vec::new();
+							match surrealdb_core::rpc::format::encoded::encode_results(
+								RowFormat::Json,
+								&v,
+								&mut bytes,
+							)
+							.and_then(|()| Ok(String::from_utf8(bytes)?))
+							{
+								// Send the JSON response to the client
+								Ok(v) => tx.send(Message::Text(v.into())).await,
+								// There was an error converting to JSON
+								Err(e) => {
+									tx.send(Message::Text(
+										format!("Failed to parse JSON: {e}",).into(),
+									))
+									.await
+								}
+							}
+						}
+						// There was an error when executing the query
+						Err(e) => tx.send(Message::Text(e.to_string().into())).await,
+					};
+				}
+			}
+			Err(_) => {
+				close_reason = crate::rpc::WebsocketCloseReason::TransportError;
+				break;
+			}
 		}
+	}
+	if let Some(obs) = state.metrics_observer.as_ref() {
+		obs.record_websocket_closed(close_reason.as_str(), connected_at.elapsed());
 	}
 }
 

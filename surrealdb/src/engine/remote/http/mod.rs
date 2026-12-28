@@ -75,6 +75,7 @@ pub(crate) mod native;
 #[cfg(target_family = "wasm")]
 pub(crate) mod wasm;
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
 #[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
@@ -84,6 +85,7 @@ use futures::TryStreamExt;
 use reqwest::RequestBuilder;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
+use surrealdb_rpc::wire::RequestBody;
 use surrealdb_rpc::{DbResponse, DbResult, QueryResult, QueryResultBuilder, Token as CoreToken};
 use surrealdb_types::{AuthError, NotAllowedError};
 #[cfg(not(target_family = "wasm"))]
@@ -106,7 +108,7 @@ use crate::engine::remote::{RemoteCommand, RouterRequest};
 use crate::headers::{AUTH_DB, AUTH_NS, DB, NS};
 use crate::opt::IntoEndpoint;
 use crate::opt::auth::{AccessToken, Token};
-use crate::types::{HashMap, SurrealValue, Value};
+use crate::types::{HashMap, SurrealValue, Value, Variables};
 use crate::{Connect, Error, Result, Surreal};
 
 const RPC_PATH: &str = "rpc";
@@ -140,11 +142,20 @@ impl SessionState {
 	/// Clone the session state by reading the current values.
 	/// This is used when cloning a session to create a new independent copy.
 	async fn clone_state(&self) -> Self {
+		let (headers, auth) = self.request_context().await;
 		Self {
-			headers: RwLock::new(self.headers.read().await.clone()),
-			auth: RwLock::new(self.auth.read().await.clone()),
+			headers: RwLock::new(headers),
+			auth: RwLock::new(auth),
 			replay: self.replay.clone(),
 		}
+	}
+
+	/// Clones the current headers and authentication state so both read guards
+	/// are dropped before any network or file I/O awaits.
+	async fn request_context(&self) -> (HeaderMap, Option<Auth>) {
+		let headers = self.headers.read().await.clone();
+		let auth = self.auth.read().await.clone();
+		(headers, auth)
 	}
 }
 
@@ -306,8 +317,7 @@ impl RouterState {
 		self.undetached.remove(&session_id);
 		match found {
 			Some(Ok(state)) => {
-				let headers = state.headers.read().await.clone();
-				let auth = state.auth.read().await.clone();
+				let (headers, auth) = state.request_context().await;
 				self.detach(session_id, &headers, &auth).await;
 			}
 			_ => {
@@ -321,6 +331,9 @@ impl RouterState {
 	/// Detaches every session still attached, as the router exits.
 	async fn detach_all(&self) {
 		for (session_id, _) in self.sessions.to_vec() {
+			self.handle_session_drop(session_id).await;
+		}
+		for (session_id, _) in self.undetached.to_vec() {
 			self.handle_session_drop(session_id).await;
 		}
 	}
@@ -441,7 +454,7 @@ impl Surreal<Client> {
 		address: impl IntoEndpoint<P, Client = Client>,
 	) -> Connect<Client, ()> {
 		Connect {
-			surreal: Arc::clone(&self.inner).into(),
+			surreal: self.share_session(),
 			address: address.into_endpoint(),
 			capacity: 0,
 			response_type: PhantomData,
@@ -687,7 +700,17 @@ pub(crate) async fn health(request: RequestBuilder) -> Result<()> {
 /// without side effects. They are logged as an authenticate with the token the
 /// session holds afterwards, so a replay ends with the credential the session
 /// has now without re-executing `SIGNUP`.
-async fn record_replay(session_state: &SessionState, command: Command) {
+/// A copy of `command` for [`record_replay`], or `None` for a command that leaves nothing in the
+/// replay log, so a request that is never replayed is not copied.
+fn replay_copy(command: &Command) -> Option<Command> {
+	(matches!(command, Command::Refresh { .. }) || command.replayable()).then(|| command.clone())
+}
+
+/// Records `command`, taken by [`replay_copy`], in the session's replay log once it succeeded.
+async fn record_replay(session_state: &SessionState, command: Option<Command>) {
+	let Some(command) = command else {
+		return;
+	};
 	if matches!(
 		command,
 		Command::Refresh { .. } | Command::Authenticate { .. } | Command::Signup { .. }
@@ -819,16 +842,57 @@ async fn send_request(
 	headers: &HeaderMap,
 	auth: &Option<Auth>,
 ) -> Result<Vec<QueryResult>> {
-	let url = base_url.join(RPC_PATH).expect("valid RPC path");
+	send_body(encode_request(req)?, base_url, client, headers, auth).await
+}
 
-	let req_value = req.into_value();
-	let body = surrealdb_rpc::wire::encode_body(req_value)
-		.map_err(|x| format!("Failed to serialize to CBOR: {x}"))
-		.map_err(|e| {
-			crate::Error::internal(format!(
-				"Tried to send a value which could not be serialized: {e}"
-			))
-		})?;
+/// `req` as an RPC request body: plain `cbor`, or `cbor.2` under its content type when it holds a
+/// value plain `cbor` has no form for.
+fn encode_request(req: RouterRequest) -> Result<RequestBody> {
+	surrealdb_rpc::wire::encode_body(&req.into_value()).map_err(|e| {
+		crate::Error::internal(format!(
+			"Tried to send a value which could not be serialized: Failed to serialize to CBOR: {e}"
+		))
+	})
+}
+
+/// A `query` request for `session_id` as an RPC request body, the same bytes and content type
+/// [`encode_request`] gives its router request. It is written straight to plain `cbor`
+/// ([`surrealdb_rpc::wire::encode_query`]); a query holding a value plain `cbor` has no form for
+/// is built as a router request and encoded, which writes it in `cbor.2`.
+fn encode_query_request(
+	session_id: Uuid,
+	txn: Option<Uuid>,
+	query: Cow<'static, str>,
+	variables: Variables,
+) -> Result<RequestBody> {
+	if let Some(bytes) =
+		surrealdb_rpc::wire::encode_query(None, Some(session_id), txn, &query, &variables)
+	{
+		return Ok(RequestBody {
+			bytes,
+			content_type: surrealdb_rpc::wire::CONTENT_TYPE,
+		});
+	}
+	let req = Command::Query {
+		txn,
+		query,
+		variables,
+	}
+	.into_router_request(None, Some(session_id))
+	.expect("command should convert to router request");
+	encode_request(req)
+}
+
+/// Sends an encoded RPC request body to the SurrealDB server and returns the response, as
+/// [`send_request`] does.
+async fn send_body(
+	body: RequestBody,
+	base_url: &Url,
+	client: &reqwest::Client,
+	headers: &HeaderMap,
+	auth: &Option<Auth>,
+) -> Result<Vec<QueryResult>> {
+	let url = base_url.join(RPC_PATH).expect("valid RPC path");
 
 	// Include auth header so the server can authenticate the request and maintain
 	// session state. This is essential for token-based auth flows where the server
@@ -907,15 +971,9 @@ async fn router(
 			}
 			.into_router_request(None, Some(session_id))
 			.expect("USE command should convert to router request");
+			let (headers, auth) = session_state.request_context().await;
 			// Send the USE request to the server to update the session state
-			let out = send_request(
-				req,
-				base_url,
-				client,
-				&*session_state.headers.read().await,
-				&*session_state.auth.read().await,
-			)
-			.await?;
+			let out = send_request(req, base_url, client, &headers, &auth).await?;
 			let mut headers = session_state.headers.write().await;
 
 			// Synchronize local HTTP headers with the server's session state.
@@ -967,14 +1025,8 @@ async fn router(
 			.into_router_request(None, Some(session_id))
 			.expect("signup should be a valid router request");
 
-			let results = send_request(
-				req,
-				base_url,
-				client,
-				&*session_state.headers.read().await,
-				&*session_state.auth.read().await,
-			)
-			.await?;
+			let (headers, auth) = session_state.request_context().await;
+			let results = send_request(req, base_url, client, &headers, &auth).await?;
 
 			// Stash the signup-issued bearer token so subsequent HTTP
 			// requests carry the new credentials and pass the server's
@@ -1005,14 +1057,8 @@ async fn router(
 			.into_router_request(None, Some(session_id))
 			.expect("signin should be a valid router request");
 
-			let results = send_request(
-				req,
-				base_url,
-				client,
-				&*session_state.headers.read().await,
-				&*session_state.auth.read().await,
-			)
-			.await?;
+			let (headers, auth) = session_state.request_context().await;
+			let results = send_request(req, base_url, client, &headers, &auth).await?;
 
 			let value = match results.first() {
 				Some(result) => result.clone().result?,
@@ -1052,14 +1098,8 @@ async fn router(
 			}
 			.into_router_request(None, Some(session_id))
 			.expect("authenticate should be a valid router request");
-			let mut results = send_request(
-				req,
-				base_url,
-				client,
-				&*session_state.headers.read().await,
-				&*session_state.auth.read().await,
-			)
-			.await?;
+			let (headers, auth) = session_state.request_context().await;
+			let mut results = send_request(req, base_url, client, &headers, &auth).await?;
 			if let Some(result) = results.first_mut() {
 				match &mut result.result {
 					Ok(result) => {
@@ -1084,13 +1124,14 @@ async fn router(
 							if error.not_allowed_details().is_some_and(|a| {
 								matches!(a, NotAllowedError::Auth(AuthError::TokenExpired))
 							}) {
+								let (headers, auth) = session_state.request_context().await;
 								// Call the refresh_token helper to get new tokens
 								let (value, refresh_results) = refresh_token(
 									token,
 									base_url,
 									client,
-									&*session_state.headers.read().await,
-									&*session_state.auth.read().await,
+									&headers,
+									&auth,
 									Some(session_id),
 								)
 								.await?;
@@ -1112,15 +1153,9 @@ async fn router(
 		Command::Refresh {
 			token,
 		} => {
-			let (value, results) = refresh_token(
-				token,
-				base_url,
-				client,
-				&*session_state.headers.read().await,
-				&*session_state.auth.read().await,
-				Some(session_id),
-			)
-			.await?;
+			let (headers, auth) = session_state.request_context().await;
+			let (value, results) =
+				refresh_token(token, base_url, client, &headers, &auth, Some(session_id)).await?;
 			*session_state.auth.write().await = Some(Auth::Bearer {
 				token: Token::from_value(value).map_err(|e| Error::internal(e.to_string()))?.access,
 			});
@@ -1131,14 +1166,8 @@ async fn router(
 			let req = Command::Invalidate
 				.into_router_request(None, Some(session_id))
 				.expect("invalidate should be a valid router request");
-			let results = send_request(
-				req,
-				base_url,
-				client,
-				&*session_state.headers.read().await,
-				&*session_state.auth.read().await,
-			)
-			.await?;
+			let (headers, auth) = session_state.request_context().await;
+			let results = send_request(req, base_url, client, &headers, &auth).await?;
 			// Then clear local auth so future requests don't include auth headers
 			*session_state.auth.write().await = None;
 			Ok(results)
@@ -1154,14 +1183,8 @@ async fn router(
 			}
 			.into_router_request(None, Some(session_id))
 			.expect("set should be a valid router request");
-			send_request(
-				req,
-				base_url,
-				client,
-				&*session_state.headers.read().await,
-				&*session_state.auth.read().await,
-			)
-			.await
+			let (headers, auth) = session_state.request_context().await;
+			send_request(req, base_url, client, &headers, &auth).await
 		}
 		Command::Unset {
 			key,
@@ -1172,14 +1195,8 @@ async fn router(
 			}
 			.into_router_request(None, Some(session_id))
 			.expect("unset should be a valid router request");
-			send_request(
-				req,
-				base_url,
-				client,
-				&*session_state.headers.read().await,
-				&*session_state.auth.read().await,
-			)
-			.await
+			let (headers, auth) = session_state.request_context().await;
+			send_request(req, base_url, client, &headers, &auth).await
 		}
 		#[cfg(target_family = "wasm")]
 		Command::ExportFile {
@@ -1201,12 +1218,11 @@ async fn router(
 			let req_path = base_url.join("export").map_err(crate::std_error_to_types_error)?;
 			let config = config.unwrap_or_default();
 			let config_value: Value = config.into_value();
-			let headers = session_state.headers.read().await;
-			let auth = session_state.auth.read().await;
+			let (headers, auth) = session_state.request_context().await;
 			let request = client
 				.post(req_path)
 				.body(json_encode_str(config_value))
-				.headers(headers.clone())
+				.headers(headers)
 				.auth(&auth)
 				.header(CONTENT_TYPE, "application/json")
 				.header(ACCEPT, "application/octet-stream");
@@ -1220,12 +1236,11 @@ async fn router(
 			let req_path = base_url.join("export").map_err(crate::std_error_to_types_error)?;
 			let config = config.unwrap_or_default();
 			let config_value = config.into_value();
-			let headers = session_state.headers.read().await;
-			let auth = session_state.auth.read().await;
+			let (headers, auth) = session_state.request_context().await;
 			let request = client
 				.post(req_path)
 				.body(json_encode_str(config_value))
-				.headers(headers.clone())
+				.headers(headers)
 				.auth(&auth)
 				.header(CONTENT_TYPE, "application/json")
 				.header(ACCEPT, "application/octet-stream");
@@ -1237,11 +1252,10 @@ async fn router(
 			path,
 		} => {
 			let req_path = base_url.join("import").map_err(crate::std_error_to_types_error)?;
-			let headers = session_state.headers.read().await;
-			let auth = session_state.auth.read().await;
+			let (headers, auth) = session_state.request_context().await;
 			let request = client
 				.post(req_path)
-				.headers(headers.clone())
+				.headers(headers)
 				.auth(&auth)
 				.header(CONTENT_TYPE, "application/octet-stream");
 			import(request, path).await?;
@@ -1258,34 +1272,16 @@ async fn router(
 			query,
 			variables,
 		} => {
-			let req = Command::Query {
-				txn,
-				query,
-				variables,
-			}
-			.into_router_request(None, Some(session_id))
-			.expect("command should convert to router request");
-			send_request(
-				req,
-				base_url,
-				client,
-				&*session_state.headers.read().await,
-				&*session_state.auth.read().await,
-			)
-			.await
+			let body = encode_query_request(session_id, txn, query, variables)?;
+			let (headers, auth) = session_state.request_context().await;
+			send_body(body, base_url, client, &headers, &auth).await
 		}
 		cmd => {
 			let req = cmd
 				.into_router_request(None, Some(session_id))
 				.expect("command should convert to router request");
-			let res = send_request(
-				req,
-				base_url,
-				client,
-				&*session_state.headers.read().await,
-				&*session_state.auth.read().await,
-			)
-			.await?;
+			let (headers, auth) = session_state.request_context().await;
+			let res = send_request(req, base_url, client, &headers, &auth).await?;
 			Ok(res)
 		}
 	}
@@ -1318,7 +1314,7 @@ mod tests {
 	/// A successful RPC answer.
 	fn ok() -> Answer {
 		let response = DbResponse::success(None, None, DbResult::Other(Value::None));
-		(200, surrealdb_rpc::wire::encode(response.into_value()).unwrap())
+		(200, surrealdb_rpc::wire::encode(&response.into_value()).unwrap())
 	}
 
 	/// Answers one request per entry in `answers`, each on its own
@@ -1407,6 +1403,62 @@ mod tests {
 			panic!("a request is an object");
 		};
 		assert_eq!(sent["params"], Value::from_t(vec![Value::from_t("r"), regex]));
+	}
+
+	/// A query is sent as the body and content type its router request encodes to, a query
+	/// holding a regex in `cbor.2` and any other in plain `cbor`.
+	#[tokio::test]
+	async fn a_query_is_sent_as_its_router_request_encodes() {
+		use crate::types::Regex;
+
+		let vars = |value: Value| -> Variables {
+			[("a".to_owned(), Value::from_t(1)), ("id".to_owned(), value)].into_iter().collect()
+		};
+		let cases = [
+			(None, Variables::new()),
+			(Some(Uuid::new_v4()), vars(Value::from_t("x"))),
+			(None, vars(Value::Object([("k".to_owned(), Value::None)].into_iter().collect()))),
+			// Plain `cbor` has no form for a regex, so this one is built and encoded.
+			(None, vars(Value::Regex("a+".parse::<Regex>().unwrap()))),
+		];
+		let (base_url, server) = stub_server(cases.iter().map(|_| ok()).collect());
+		let client = reqwest::Client::new();
+		let session_state = SessionState::default();
+		let session_id = Uuid::new_v4();
+		let query = |txn, variables| Command::Query {
+			txn,
+			query: "SELECT * FROM $id WHERE a = $a".into(),
+			variables,
+		};
+		let mut expected = Vec::new();
+		for (i, (txn, variables)) in cases.into_iter().enumerate() {
+			// Every query but the one holding a regex is written straight to plain `cbor`.
+			let direct = surrealdb_rpc::wire::encode_query(
+				None,
+				Some(session_id),
+				txn,
+				"SELECT * FROM $id WHERE a = $a",
+				&variables,
+			);
+			assert_eq!(direct.is_some(), i < 3);
+			let request =
+				query(txn, variables.clone()).into_router_request(None, Some(session_id)).unwrap();
+			expected.push(encode_request(request).unwrap());
+			let request = RequestData {
+				command: query(txn, variables),
+				session_id,
+			};
+			router(request, &base_url, &client, &session_state).await.unwrap();
+		}
+		let received = server.join().unwrap();
+		assert_eq!(received.len(), expected.len());
+		for (received, expected) in received.iter().zip(&expected) {
+			let content_type = format!("content-type: {}", expected.content_type);
+			assert!(received.head.lines().any(|l| l == content_type), "{}", received.head);
+			assert_eq!(received.body, expected.bytes);
+		}
+		assert_eq!(expected[3].content_type, "application/cbor; v=2");
+		assert!(expected[..3].iter().all(|e| e.content_type == "application/cbor"));
 	}
 
 	/// The server only lets a session's owner detach it, so the detach sent
@@ -1566,13 +1618,10 @@ mod tests {
 				.access,
 		});
 
-		record_replay(
-			&session,
-			Command::Refresh {
-				token: CoreToken::Access("original".to_owned()),
-			},
-		)
-		.await;
+		let refresh = Command::Refresh {
+			token: CoreToken::Access("original".to_owned()),
+		};
+		record_replay(&session, replay_copy(&refresh)).await;
 
 		let logged: Vec<_> = session.replay.iter().map(|(_, command)| command.clone()).collect();
 		assert!(
@@ -1584,5 +1633,237 @@ mod tests {
 			),
 			"logged {logged:?}"
 		);
+	}
+
+	fn version_answer(version: &str) -> Answer {
+		let response = DbResponse::success(None, None, DbResult::Other(Value::from_t(version)));
+		(200, surrealdb_rpc::wire::encode(&response.into_value()).unwrap())
+	}
+
+	/// `Surreal::shutdown` waits for the HTTP router task to detach every
+	/// attached session before returning, and further requests fail once shut
+	/// down.
+	#[tokio::test]
+	async fn shutdown_detaches_http_sessions_before_returning() {
+		let current_version = format!("surrealdb-{}", env!("CARGO_PKG_VERSION"));
+		// 0: health, 1: attach, 2: version, 3: detach on shutdown.
+		let (base_url, server) =
+			stub_server(vec![empty(200), ok(), version_answer(&current_version), empty(200)]);
+		let endpoint = format!("{}:{}", base_url.host_str().unwrap(), base_url.port().unwrap());
+
+		let db = Surreal::new::<Http>(&endpoint).await.unwrap();
+		db.shutdown().await.unwrap();
+
+		let received = server.join().unwrap();
+		assert_eq!(received.len(), 4);
+		assert!(is_detach(&received[3]), "shutdown did not send detach before returning");
+		assert!(db.query("RETURN 1").await.is_err(), "requests after shutdown must fail");
+	}
+
+	/// A remote `connect` that fails version verification detaches the session
+	/// its router attached before returning the error.
+	#[tokio::test]
+	async fn failed_version_check_detaches_attached_session() {
+		// 0: health, 1: attach, 2: unsupported version, 3: detach on cleanup.
+		let (base_url, server) =
+			stub_server(vec![empty(200), ok(), version_answer("surrealdb-1.0.0"), empty(200)]);
+		let endpoint = format!("{}:{}", base_url.host_str().unwrap(), base_url.port().unwrap());
+
+		let err = Surreal::new::<Http>(&endpoint).await.unwrap_err();
+		assert!(err.to_string().contains("does not match the range"), "{err}");
+
+		let received = server.join().unwrap();
+		assert_eq!(received.len(), 4);
+		assert!(is_detach(&received[3]), "failed connect did not detach its session");
+	}
+
+	/// Regression test:
+	/// an in-flight HTTP `query` must release `session_state.headers` and
+	/// `session_state.auth` read locks before awaiting network I/O so
+	/// concurrent `use_ns`/`use_db`, `invalidate`, and `signin` calls complete
+	/// without waiting on the slow query response.
+	#[tokio::test]
+	async fn in_flight_http_query_does_not_block_use_or_auth_mutations() {
+		use std::sync::Mutex;
+		use std::time::Duration;
+
+		use crate::opt::auth::Root;
+		use crate::types::Object;
+
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		let (query_entered_tx, query_entered_rx) = tokio::sync::oneshot::channel::<()>();
+		let query_entered_tx = Arc::new(Mutex::new(Some(query_entered_tx)));
+		let (release_query_tx, release_query_rx) = std::sync::mpsc::channel::<()>();
+		let release_query_rx = Arc::new(Mutex::new(Some(release_query_rx)));
+		let version_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+		let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+		let server_stop = Arc::clone(&stop);
+		let server_entered = Arc::clone(&query_entered_tx);
+		let server_release = Arc::clone(&release_query_rx);
+		let server_version_headers = Arc::clone(&version_headers);
+		let server = std::thread::spawn(move || {
+			let mut workers = Vec::new();
+			while let Ok((mut stream, _)) = listener.accept() {
+				if server_stop.load(std::sync::atomic::Ordering::Acquire) {
+					break;
+				}
+				let entered = Arc::clone(&server_entered);
+				let release = Arc::clone(&server_release);
+				let v_headers = Arc::clone(&server_version_headers);
+				workers.push(std::thread::spawn(move || {
+					let mut data = Vec::new();
+					let mut buf = [0u8; 1024];
+					let head_end = loop {
+						if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+							break i + 4;
+						}
+						let Ok(n) = stream.read(&mut buf) else {
+							return;
+						};
+						if n == 0 {
+							return;
+						}
+						data.extend_from_slice(&buf[..n]);
+					};
+					let head = String::from_utf8_lossy(&data[..head_end]).to_lowercase();
+					let length = head
+						.lines()
+						.find_map(|line| line.strip_prefix("content-length: "))
+						.map_or(0, |n| n.trim().parse::<usize>().unwrap());
+					while data.len() < head_end + length {
+						let n = stream.read(&mut buf).unwrap();
+						if n == 0 {
+							break;
+						}
+						data.extend_from_slice(&buf[..n]);
+					}
+
+					let answer_bytes = if head.starts_with("get /health ") {
+						Vec::new()
+					} else {
+						let body = &data[head_end..head_end + length];
+						let Value::Object(mut rpc) = surrealdb_rpc::wire::decode(body).unwrap()
+						else {
+							panic!("expected RPC object");
+						};
+						let Some(Value::String(method)) = rpc.remove("method") else {
+							panic!("expected RPC method");
+						};
+						let db_result = match method.as_str() {
+							"query" => {
+								if let Some(tx) = entered.lock().unwrap().take() {
+									tx.send(()).ok();
+								}
+								if let Some(rx) = release.lock().unwrap().take() {
+									rx.recv().ok();
+								}
+								DbResult::Query(vec![
+									QueryResultBuilder::started_now()
+										.finish_with_result(Ok(Value::from_t(42_i64))),
+								])
+							}
+							"use" => {
+								let mut out = Object::new();
+								if let Some(Value::Array(params)) = rpc.remove("params") {
+									let params = params.into_vec();
+									if let Some(ns @ Value::String(_)) = params.first() {
+										out.insert("namespace", ns.clone());
+									}
+									if let Some(db @ Value::String(_)) = params.get(1) {
+										out.insert("database", db.clone());
+									}
+								}
+								DbResult::Other(Value::Object(out))
+							}
+							"signin" => DbResult::Other(Value::from_t("signed-token")),
+							"version" => {
+								v_headers.lock().unwrap().push(head);
+								DbResult::Other(Value::from_t("surrealdb-3.0.0"))
+							}
+							_ => DbResult::Other(Value::None),
+						};
+						let resp = DbResponse::success(None, None, db_result);
+						surrealdb_rpc::wire::encode(&resp.into_value()).unwrap()
+					};
+
+					let header = format!(
+						"HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+						answer_bytes.len()
+					);
+					stream.write_all(header.as_bytes()).ok();
+					stream.write_all(&answer_bytes).ok();
+				}));
+			}
+			for w in workers {
+				w.join().ok();
+			}
+		});
+
+		let db = Arc::new(Surreal::new::<Http>(addr.to_string()).await.unwrap());
+		db.use_ns("initial_ns").use_db("initial_db").await.unwrap();
+		db.signin(Root {
+			username: "root".to_owned(),
+			password: "root".to_owned(),
+		})
+		.await
+		.unwrap();
+		// Clear the handshake `version` check recorded during `Surreal::new`.
+		version_headers.lock().unwrap().clear();
+
+		let query_db = Arc::clone(&db);
+		let query_task = tokio::spawn(async move { query_db.query("RETURN 42").await });
+
+		tokio::time::timeout(Duration::from_secs(5), query_entered_rx)
+			.await
+			.expect("query should reach HTTP server")
+			.expect("query entered signal");
+
+		// While the HTTP query is still blocked on `release_query_tx`, `use_ns`
+		// (`headers.write()`), `invalidate` (`auth.write()`), and `signin`
+		// (`auth.write()`) must all complete without waiting on the query.
+		tokio::time::timeout(Duration::from_secs(2), async {
+			db.use_ns("switched_ns").await.expect("use_ns must not wait on in-flight HTTP query");
+			db.invalidate().await.expect("invalidate must not wait on in-flight HTTP query");
+			let _ = db.version().await.expect("version after invalidate should succeed");
+			db.signin(Root {
+				username: "root".to_owned(),
+				password: "root".to_owned(),
+			})
+			.await
+			.expect("signin must not wait on in-flight HTTP query");
+			let _ = db.version().await.expect("version after re-signin should succeed");
+		})
+		.await
+		.expect("concurrent use_ns/invalidate/signin timed out behind in-flight HTTP query");
+
+		assert!(!query_task.is_finished(), "query must still be waiting on release gate");
+
+		let recorded = version_headers.lock().unwrap().clone();
+		assert_eq!(recorded.len(), 2);
+		assert!(
+			recorded[0].contains("surreal-ns: switched_ns")
+				&& !recorded[0].contains("authorization:"),
+			"first version call should carry switched_ns and cleared auth, got: {}",
+			recorded[0]
+		);
+		assert!(
+			recorded[1].contains("surreal-ns: switched_ns")
+				&& recorded[1].contains("authorization: bearer signed-token"),
+			"second version call should carry switched_ns and new bearer token, got: {}",
+			recorded[1]
+		);
+
+		release_query_tx.send(()).unwrap();
+		let mut res = query_task.await.unwrap().expect("in-flight query should succeed");
+		let answer: Option<i64> = res.take(0).unwrap();
+		assert_eq!(answer, Some(42));
+
+		drop(db);
+		stop.store(true, std::sync::atomic::Ordering::Release);
+		// Wake `listener.accept()` so the server thread exits cleanly.
+		let _ = std::net::TcpStream::connect(addr);
+		server.join().unwrap();
 	}
 }

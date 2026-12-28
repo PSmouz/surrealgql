@@ -19,14 +19,26 @@ pub struct BoundSelect {
 	pub windows: Vec<BoundWindowDef>,
 	/// Ordering expressions in ORDER BY.
 	pub order_by: Vec<BoundOrder>,
+	/// The ordering the aggregates of this query fold their rows in (`agg(x ORDER BY y)`): the
+	/// rows are sorted by it before they are grouped. Empty when no aggregate asks for one.
+	pub aggregate_order: Vec<BoundOrder>,
 	/// LIMIT count expression.
 	pub limit: Option<BoundExpr>,
 	/// OFFSET count expression.
 	pub offset: Option<BoundExpr>,
 	/// Optional DISTINCT modifier.
 	pub distinct: Option<BoundDistinct>,
-	/// Optional set operation (UNION, INTERSECT, EXCEPT).
+	/// The set operations that follow this query, which is their first operand, applied from left
+	/// to right: each operand is the `right` of an operation, and its own `set_op` holds the
+	/// operations that follow it. The ORDER BY, LIMIT and OFFSET of a select with a `set_op` order
+	/// and limit the result of all of them.
 	pub set_op: Option<BoundSetOperation>,
+	/// The parenthesised query this select stands for as an operand of a set operation, which
+	/// answers its own rows however the set operations around it combine them: one with an ORDER
+	/// BY, LIMIT or OFFSET of its own, or one that is itself a set operation. `targets` are its
+	/// columns, and every other field describes what follows it: `set_op`, and the ORDER BY, LIMIT
+	/// and OFFSET after the operations.
+	pub group: Option<Box<BoundSelect>>,
 	/// Whether row locking (`FOR UPDATE` / `FOR SHARE`) was requested.
 	pub for_update: bool,
 	/// User-defined tables discovered from catalog (for system catalog introspection).
@@ -34,6 +46,16 @@ pub struct BoundSelect {
 	/// User-defined types discovered from the catalog, for `pg_type`, `pg_enum` and the other
 	/// catalog views that list them.
 	pub user_types: crate::catalog::UserTypes,
+	/// User-defined PostgreSQL schemas discovered from the catalog, for `pg_namespace` and
+	/// `information_schema.schemata`.
+	pub user_schemas: Vec<String>,
+	/// User-defined PostgreSQL roles exposed in `pg_roles`.
+	pub user_roles: Vec<crate::catalog::RoleInfo>,
+	/// Standalone user-defined PostgreSQL sequences exposed in `pg_sequences` / `pg_class`.
+	pub user_sequences: Vec<crate::catalog::SequenceInfo>,
+	/// Other accessible databases in the same namespace and their tables, for `pg_database` and
+	/// MySQL `information_schema` views.
+	pub other_databases: Vec<(String, Vec<crate::catalog::TableSchema>)>,
 	/// The database the statement runs in, which the catalog views name as their catalog.
 	pub database: Option<String>,
 	/// The HNSW indexes over the table the select reads, when it reads one table.
@@ -79,6 +101,27 @@ pub struct BoundCte {
 	pub columns: Vec<String>,
 	pub materialized: Option<bool>,
 	pub query: Box<BoundSelect>,
+	/// The variable that holds the rows of `query`, when the statement the CTE belongs to
+	/// evaluates the query once, before it runs. A reference then reads them from it
+	/// ([`BoundTableSource::Subquery::rows_from`]) instead of evaluating the query again.
+	pub variable: Option<String>,
+	/// The names the columns of `query` answer under, position for position. A query whose
+	/// columns share a name holds each under a field of its own, which is not the name the column
+	/// answers under. `None` when each column is named by its field.
+	pub labels: Option<Vec<String>>,
+}
+
+/// Rows that a statement evaluated before it ran, held by a variable, which a reference to the
+/// query that produced them reads instead of evaluating the query again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldRows {
+	/// The variable that holds the rows: one object each, keyed by the names the query gives its
+	/// columns.
+	pub variable: String,
+	/// The columns the reference names otherwise than the query does, as `(name in the rows, name
+	/// in the reference)`: `FROM c AS d(x)` names the first column of `c` `x`. Empty when the
+	/// reference reads the columns by the names the query gives them.
+	pub renames: Vec<(String, String)>,
 }
 
 /// A set operation kind in Bound IR (e.g. `UNION`, `INTERSECT`, `EXCEPT`).
@@ -133,18 +176,36 @@ pub enum BoundTableSource {
 		relation_index: usize,
 		/// Resolved table alias or table name.
 		alias: String,
+		/// The variable that holds the rows of the table that the query reads, when they are not
+		/// read from storage: the rows a data-modifying statement of a `WITH` clause wrote, as
+		/// they are stored.
+		rows_from: Option<String>,
+		/// The SQL primary-key column name backed by the SurrealDB record `id` field, when it is
+		/// not named `"id"`.
+		record_id_column: Option<String>,
 	},
 	/// Subquery in FROM.
 	Subquery {
 		query: Box<BoundSelect>,
 		relation_index: usize,
 		alias: String,
+		/// The rows of `query`, when the statement evaluates it before it runs: they are read
+		/// from the variable that holds them, and `query` is not evaluated again.
+		rows_from: Option<HeldRows>,
 	},
 	/// A `LATERAL` subquery of expressions: one row of the relation for each combination of
 	/// the set-returning calls in `targets`, evaluated over each row of the relations to its left.
 	/// Each target is a column of the relation, named by its `alias`.
 	Lateral {
 		targets: Vec<BoundTarget>,
+		relation_index: usize,
+		alias: String,
+	},
+	/// A `LATERAL` subquery with a `FROM` clause or any other clause: one row of the relation for
+	/// each row `query` answers over a row of the relations to its left, which `query` reads as
+	/// the columns of its enclosing query.
+	LateralQuery {
+		query: Box<BoundSelect>,
 		relation_index: usize,
 		alias: String,
 	},
@@ -252,6 +313,12 @@ pub struct BoundColumnRef {
 	/// The SQL type a base-table column is declared with (`SQL TYPE`), which the result
 	/// descriptor reports for the wire in place of the type `declared_type` names.
 	pub declared_sql: Option<Box<crate::declared_type::DeclaredSqlType>>,
+	/// The declared SQL collation of a base-table column (`COLLATE <name>` or `citext`),
+	/// retained through direct projections and aliases.
+	pub collation: Option<crate::collation::CollationId>,
+	/// Whether this reference reads a SQL `"id"` column whose table stores it in
+	/// [`crate::catalog::DETACHED_ID_FIELD`] (`"__sql_id"`) rather than SurrealDB's record `id`.
+	pub detached_id: bool,
 	/// Whether the reference reads an output column of an aggregation, from a clause that is
 	/// evaluated over the rows the aggregation produced (`HAVING`, an `ORDER BY` expression).
 	///
@@ -310,6 +377,8 @@ impl BoundColumnRef {
 			&& self.link_table == other.link_table
 			&& self.enum_column == other.enum_column
 			&& self.composite == other.composite
+			&& self.collation == other.collation
+			&& self.detached_id == other.detached_id
 			&& self.aggregate_output == other.aggregate_output
 	}
 }
@@ -397,6 +466,11 @@ impl BoundExpr {
 				target_type,
 			} => matches!(other, BoundExpr::Cast { expr: e, target_type: t }
 				if target_type == t && expr.is_compatible_with(e)),
+			BoundExpr::Collate {
+				expr,
+				collation,
+			} => matches!(other, BoundExpr::Collate { expr: e, collation: c }
+				if collation == c && expr.is_compatible_with(e)),
 			BoundExpr::InSubquery {
 				expr,
 				subquery,
@@ -486,6 +560,19 @@ pub enum BoundBinaryOp {
 	JsonPathExtractText,
 	/// JSON containment (`@>`).
 	JsonContains,
+	/// JSONB top-level key existence (`?`).
+	JsonKeyExists,
+	/// JSONB any-key existence (`?|`).
+	JsonAnyKeyExists,
+	/// JSONB all-keys existence (`?&`).
+	JsonAllKeysExist,
+	/// Array containment (`@>`): every element of the right array is an element of the left.
+	ArrayContains,
+	/// Array containment from the other side (`<@`): every element of the left array is an
+	/// element of the right.
+	ArrayContainedBy,
+	/// Array overlap (`&&`): the arrays have an element in common.
+	ArrayOverlaps,
 	/// A distance between vectors (`<->`, `<=>`, `<#>`, `<+>` in PostgreSQL).
 	VectorDistance(crate::vector::VectorMetric),
 }
@@ -571,6 +658,12 @@ pub enum BoundExpr {
 	Cast {
 		expr: Box<BoundExpr>,
 		target_type: String,
+	},
+
+	/// Explicit `expr COLLATE <collation>` override.
+	Collate {
+		expr: Box<BoundExpr>,
+		collation: crate::collation::CollationId,
 	},
 
 	/// Scalar subquery `(SELECT ...)`.
@@ -732,6 +825,10 @@ impl BoundExpr {
 			BoundExpr::Cast {
 				expr,
 				..
+			}
+			| BoundExpr::Collate {
+				expr,
+				..
 			} => expr.has_params(),
 			BoundExpr::WindowFunction {
 				args,
@@ -815,6 +912,10 @@ impl BoundExpr {
 			BoundExpr::Cast {
 				expr,
 				..
+			}
+			| BoundExpr::Collate {
+				expr,
+				..
 			} => expr.contains_window(),
 			BoundExpr::Case {
 				operand,
@@ -843,6 +944,212 @@ impl BoundExpr {
 			} => false,
 		}
 	}
+
+	/// Calls `visit` with each expression this one is directly built from: its operands,
+	/// arguments, branches, list items and, for a window function, the expressions of its window
+	/// specification. The select of a subquery is not one, since its columns are resolved in a
+	/// scope of its own, but the operand an `IN` subquery tests is.
+	///
+	/// Every kind of expression is named, so that a new kind is a compile error here, not a
+	/// subtree a walk built on this skips.
+	pub fn for_each_child(&self, visit: &mut dyn FnMut(&BoundExpr)) {
+		match self {
+			BoundExpr::Literal(_)
+			| BoundExpr::Column(_)
+			| BoundExpr::Param {
+				..
+			}
+			| BoundExpr::ScalarSubquery(_)
+			| BoundExpr::Exists(_)
+			| BoundExpr::ArraySubquery(_)
+			| BoundExpr::UserVar(_)
+			| BoundExpr::SystemVar {
+				..
+			} => {}
+			BoundExpr::Access {
+				base,
+				..
+			} => visit(base),
+			BoundExpr::Unary {
+				expr,
+				..
+			}
+			| BoundExpr::IsNull {
+				expr,
+				..
+			}
+			| BoundExpr::Cast {
+				expr,
+				..
+			}
+			| BoundExpr::Collate {
+				expr,
+				..
+			}
+			| BoundExpr::InSubquery {
+				expr,
+				..
+			} => visit(expr),
+			BoundExpr::Binary {
+				left,
+				right,
+				..
+			} => {
+				visit(left);
+				visit(right);
+			}
+			BoundExpr::FunctionCall {
+				args,
+				..
+			} => args.iter().for_each(visit),
+			BoundExpr::Case {
+				operand,
+				branches,
+				else_expr,
+			} => {
+				if let Some(operand) = operand {
+					visit(operand);
+				}
+				for (when, then) in branches {
+					visit(when);
+					visit(then);
+				}
+				if let Some(otherwise) = else_expr {
+					visit(otherwise);
+				}
+			}
+			BoundExpr::Between {
+				expr,
+				low,
+				high,
+				..
+			} => {
+				visit(expr);
+				visit(low);
+				visit(high);
+			}
+			BoundExpr::InList {
+				expr,
+				list,
+				..
+			} => {
+				visit(expr);
+				list.iter().for_each(visit);
+			}
+			BoundExpr::WindowFunction {
+				args,
+				spec,
+				..
+			} => {
+				args.iter().for_each(&mut *visit);
+				spec.partition_by.iter().for_each(&mut *visit);
+				for order in &spec.order_by {
+					visit(&order.expr);
+				}
+				if let Some(frame) = &spec.frame {
+					for bound in std::iter::once(&frame.start).chain(&frame.end) {
+						match bound {
+							BoundWindowFrameBound::Preceding(offset)
+							| BoundWindowFrameBound::Following(offset) => visit(offset),
+							BoundWindowFrameBound::CurrentRow
+							| BoundWindowFrameBound::UnboundedPreceding
+							| BoundWindowFrameBound::UnboundedFollowing => {}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+impl BoundExpr {
+	/// Whether this expression calls an aggregate function, however deep in the expression. A
+	/// subquery is not looked into: its aggregates fold the rows of the subquery, so they do not
+	/// make this expression an aggregate of the query it is written in.
+	pub fn contains_aggregate(&self) -> bool {
+		match self {
+			BoundExpr::FunctionCall {
+				name,
+				args,
+				..
+			} => {
+				crate::functions::FunctionRegistry::is_bound_aggregate(name)
+					|| args.iter().any(|a| a.contains_aggregate())
+			}
+			BoundExpr::WindowFunction {
+				args,
+				spec,
+				..
+			} => {
+				args.iter().any(|a| a.contains_aggregate())
+					|| spec.partition_by.iter().any(|p| p.contains_aggregate())
+					|| spec.order_by.iter().any(|o| o.expr.contains_aggregate())
+			}
+			BoundExpr::Binary {
+				left,
+				right,
+				..
+			} => left.contains_aggregate() || right.contains_aggregate(),
+			BoundExpr::Unary {
+				expr,
+				..
+			}
+			| BoundExpr::IsNull {
+				expr,
+				..
+			}
+			| BoundExpr::Cast {
+				expr,
+				..
+			}
+			| BoundExpr::Collate {
+				expr,
+				..
+			}
+			| BoundExpr::InSubquery {
+				expr,
+				..
+			} => expr.contains_aggregate(),
+			BoundExpr::Access {
+				base,
+				..
+			} => base.contains_aggregate(),
+			BoundExpr::Between {
+				expr,
+				low,
+				high,
+				..
+			} => expr.contains_aggregate() || low.contains_aggregate() || high.contains_aggregate(),
+			BoundExpr::InList {
+				expr,
+				list,
+				..
+			} => expr.contains_aggregate() || list.iter().any(|e| e.contains_aggregate()),
+			BoundExpr::Case {
+				operand,
+				branches,
+				else_expr,
+			} => {
+				operand.as_ref().is_some_and(|op| op.contains_aggregate())
+					|| branches
+						.iter()
+						.any(|(w, t)| w.contains_aggregate() || t.contains_aggregate())
+					|| else_expr.as_ref().is_some_and(|el| el.contains_aggregate())
+			}
+			BoundExpr::Literal(_)
+			| BoundExpr::Column(_)
+			| BoundExpr::Param {
+				..
+			}
+			| BoundExpr::ScalarSubquery(_)
+			| BoundExpr::Exists(_)
+			| BoundExpr::ArraySubquery(_)
+			| BoundExpr::UserVar(_)
+			| BoundExpr::SystemVar {
+				..
+			} => false,
+		}
+	}
 }
 
 impl BoundSelect {
@@ -851,9 +1158,11 @@ impl BoundSelect {
 		self.targets.iter().any(|t| t.expr.has_params())
 			|| self.where_clause.as_ref().is_some_and(|w| w.has_params())
 			|| self.having.as_ref().is_some_and(|h| h.has_params())
+			|| self.aggregate_order.iter().any(|o| o.expr.has_params())
 			|| self.windows.iter().any(|w| {
 				w.spec.partition_by.iter().any(|p| p.has_params())
 					|| w.spec.order_by.iter().any(|o| o.expr.has_params())
 			}) || self.set_op.as_ref().is_some_and(|s| s.right.has_params())
+			|| self.group.as_ref().is_some_and(|g| g.has_params())
 	}
 }

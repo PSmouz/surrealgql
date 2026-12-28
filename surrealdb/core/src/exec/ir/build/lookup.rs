@@ -84,6 +84,7 @@ pub(crate) fn statement(lookup: &LogicalLookup, only: bool) -> LogicalOp {
 			LookupTrace::Traced | LookupTrace::Partial | LookupTrace::Inner => LookupTrace::Partial,
 			LookupTrace::None => LookupTrace::None,
 		},
+		mark: None,
 	};
 	let mut op = LogicalOp::Values(LogicalValues {
 		expr: LogicalExpr::Lookup {
@@ -266,6 +267,7 @@ mod tests {
 			start: None,
 			alias: None,
 			trace: crate::expr::logical::LookupTrace::None,
+			mark: None,
 		}
 	}
 

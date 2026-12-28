@@ -47,7 +47,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Counter, Histogram, UpDownCounter};
+use opentelemetry::metrics::{BoundCounter, BoundHistogram, Counter, Histogram, UpDownCounter};
 use surrealdb_core::mem::{RefusalSite, refusal_count};
 use surrealdb_core::observe::process_snapshot;
 use surrealdb_observe::{
@@ -71,6 +71,11 @@ const TASK_QUEUE_AGE_BUCKETS: &[f64] = &[
 	0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
 	3600.0, 7200.0, 21600.0, 86400.0,
 ];
+
+/// Bucket boundaries, in seconds, for WebSocket connection age at disconnect.
+/// Spans short-lived connections through day-long persistent connections so
+/// leaked sockets do not all collapse into the 30s latency view's `+Inf` bucket.
+const WEBSOCKET_AGE_BUCKETS: &[f64] = TASK_QUEUE_AGE_BUCKETS;
 
 /// Bucket boundaries for `surrealdb.index.pending_keys_read`: counts of
 /// uncompacted pending delta keys merged on a single query read, spanning a
@@ -171,6 +176,11 @@ pub struct MetricsObserver {
 	index_compaction_unqueued: Counter<u64>,
 	index_hnsw_cache_discards: Counter<u64>,
 	index_pending_keys_read: Histogram<f64>,
+	// WebSocket transport lifecycle (scope: surrealdb.websocket)
+	websocket_active: UpDownCounter<i64>,
+	websocket_closed: Counter<u64>,
+	websocket_rejected: Counter<u64>,
+	websocket_age: Histogram<f64>,
 }
 
 /// The KV operations a transaction made, by op, as the `kv_op` attribute names them.
@@ -353,7 +363,9 @@ impl TransactionTallies {
 /// once it holds [`GATHER_HOLD`] of them, and whenever the metrics are collected: the
 /// [`TransactionTallies`] callback hands every shard over before the collection reads the
 /// instruments. The instruments receive every measurement, with the attributes it was made with, so
-/// their sums, counts, buckets and bounds are those of measuring each as it is made.
+/// their sums, counts, buckets and bounds are those of measuring each as it is made. A series hands
+/// its measurements to instruments bound to its attributes ([`BoundSeries`]), so a hand-over looks
+/// the attributes up once per series rather than once per measurement.
 struct Gathered {
 	// Statement (scope: surrealdb.statement)
 	statement_total: Counter<u64>,
@@ -440,6 +452,32 @@ struct Series {
 	amount: u64,
 	/// The duration of each measurement, in seconds, for the families that have one.
 	durations: Vec<f64>,
+	/// The instruments of the family, bound to the attributes of this series.
+	bound: BoundSeries,
+}
+
+/// The instruments of a [`Series`]' family bound to its attributes, each bound when the series
+/// first hands a measurement to it. A bound instrument records without looking up the attributes,
+/// into the same data point as an unbound one recording with them. A data point is kept while an
+/// instrument is bound to it, so a series binds only once it has something to hand over, and
+/// releases them when it is let go of.
+#[derive(Default)]
+struct BoundSeries {
+	/// How many measurements were made.
+	count: Option<BoundCounter<u64>>,
+	/// The duration of each measurement.
+	duration: Option<BoundHistogram<f64>>,
+	/// The rows or bytes the measurements count.
+	amount: Option<BoundCounter<u64>>,
+}
+
+/// The instruments a family of [`Gathered`] hands its measurements to.
+struct FamilyInstruments<'a> {
+	count: Option<&'a Counter<u64>>,
+	duration: Option<&'a Histogram<f64>>,
+	amount: Option<&'a Counter<u64>>,
+	/// Whether an amount of zero is added too, rather than left out.
+	zero_amount: bool,
 }
 
 /// A tenant label as [`Series`] keeps it.
@@ -459,6 +497,7 @@ impl Series {
 			count: 0,
 			amount: 0,
 			durations: Vec::new(),
+			bound: BoundSeries::default(),
 		}
 	}
 
@@ -562,26 +601,94 @@ impl Gathered {
 	}
 
 	/// Hand the measurements `series` holds to its family's instruments.
-	fn hand(&self, series: &Series) {
+	fn hand(&self, series: &mut Series) {
+		let instruments = self.instruments(series.family);
+		let amount = series.amount > 0 || instruments.zero_amount;
+		let unbound = |bound: bool, needed: bool, instrument: bool| instrument && needed && !bound;
+		if unbound(series.bound.count.is_some(), series.count > 0, instruments.count.is_some())
+			|| unbound(
+				series.bound.duration.is_some(),
+				!series.durations.is_empty(),
+				instruments.duration.is_some(),
+			) || unbound(series.bound.amount.is_some(), amount, instruments.amount.is_some())
+		{
+			let attrs = self.attributes(series);
+			let bound = &mut series.bound;
+			if bound.count.is_none()
+				&& let Some(count) = instruments.count
+			{
+				bound.count = Some(count.bind(&attrs));
+			}
+			if bound.duration.is_none()
+				&& !series.durations.is_empty()
+				&& let Some(duration) = instruments.duration
+			{
+				bound.duration = Some(duration.bind(&attrs));
+			}
+			if bound.amount.is_none()
+				&& amount && let Some(total) = instruments.amount
+			{
+				bound.amount = Some(total.bind(&attrs));
+			}
+		}
+		let bound = &series.bound;
+		if let Some(count) = &bound.count {
+			count.add(series.count);
+		}
+		if let Some(duration) = &bound.duration {
+			for value in &series.durations {
+				duration.record(*value);
+			}
+		}
+		if amount && let Some(total) = &bound.amount {
+			total.add(series.amount);
+		}
+	}
+
+	/// The instruments the measurements of `family` are handed to.
+	fn instruments(&self, family: Family) -> FamilyInstruments<'_> {
+		let timed = |count, duration, amount| FamilyInstruments {
+			count: Some(count),
+			duration: Some(duration),
+			amount,
+			zero_amount: false,
+		};
+		let bytes = |amount| FamilyInstruments {
+			count: None,
+			duration: None,
+			amount: Some(amount),
+			zero_amount: true,
+		};
+		match family {
+			Family::Statement(_) => {
+				timed(&self.statement_total, &self.statement_duration, Some(&self.statement_rows))
+			}
+			Family::Query => timed(&self.query_total, &self.query_duration, None),
+			Family::Transaction(_) => {
+				timed(&self.transaction_total, &self.transaction_duration, None)
+			}
+			Family::Rpc(_) => timed(&self.rpc_total, &self.rpc_duration, None),
+			Family::Received(_) => bytes(&self.network_received),
+			Family::Sent(_) => bytes(&self.network_sent),
+		}
+	}
+
+	/// The attributes of the measurements of `series`.
+	fn attributes(&self, series: &Series) -> Vec<KeyValue> {
 		let tenant = series.tenant_attributes();
 		match series.family {
 			Family::Statement(kind) => {
-				let attrs = series.attributes(KeyValue::new(attrs::STATEMENT_TYPE, kind), tenant);
-				self.measure(&self.statement_total, &self.statement_duration, series, &attrs);
-				if series.amount > 0 {
-					self.statement_rows.add(series.amount, &attrs);
-				}
+				series.attributes(KeyValue::new(attrs::STATEMENT_TYPE, kind), tenant).to_vec()
 			}
 			Family::Query => {
 				let [namespace, database, user] = tenant;
-				let attrs = [
+				vec![
 					KeyValue::new(attrs::OUTCOME, series.outcome),
 					KeyValue::new(attrs::ERROR_CLASS, series.error_class),
 					namespace,
 					database,
 					user,
-				];
-				self.measure(&self.query_total, &self.query_duration, series, &attrs);
+				]
 			}
 			Family::Transaction(write) => {
 				let write = if write {
@@ -589,38 +696,15 @@ impl Gathered {
 				} else {
 					"false"
 				};
-				let attrs = series.attributes(KeyValue::new(attrs::WRITE, write), tenant);
-				self.measure(&self.transaction_total, &self.transaction_duration, series, &attrs);
+				series.attributes(KeyValue::new(attrs::WRITE, write), tenant).to_vec()
 			}
 			Family::Rpc(method) => {
-				let attrs = series.attributes(KeyValue::new(attrs::RPC_METHOD, method), tenant);
-				self.measure(&self.rpc_total, &self.rpc_duration, series, &attrs);
+				series.attributes(KeyValue::new(attrs::RPC_METHOD, method), tenant).to_vec()
 			}
-			Family::Received(protocol) => {
+			Family::Received(protocol) | Family::Sent(protocol) => {
 				let [namespace, database, user] = tenant;
-				let attrs = [KeyValue::new(attrs::PROTOCOL, protocol), namespace, database, user];
-				self.network_received.add(series.amount, &attrs);
+				vec![KeyValue::new(attrs::PROTOCOL, protocol), namespace, database, user]
 			}
-			Family::Sent(protocol) => {
-				let [namespace, database, user] = tenant;
-				let attrs = [KeyValue::new(attrs::PROTOCOL, protocol), namespace, database, user];
-				self.network_sent.add(series.amount, &attrs);
-			}
-		}
-	}
-
-	/// Count the measurements of `series` in `total`, and record each one's duration in
-	/// `duration`, with `attrs`.
-	fn measure(
-		&self,
-		total: &Counter<u64>,
-		duration: &Histogram<f64>,
-		series: &Series,
-		attrs: &[KeyValue],
-	) {
-		total.add(series.count, attrs);
-		for value in &series.durations {
-			duration.record(*value, attrs);
 		}
 	}
 }
@@ -652,6 +736,7 @@ impl MetricsObserver {
 		let mcp = runtime.meter(scope::MCP);
 		let task = runtime.meter(scope::TASK);
 		let idx = runtime.meter(scope::INDEX);
+		let ws = runtime.meter(scope::WEBSOCKET);
 
 		let gathered = Arc::new(Gathered {
 			statement_total: stmt
@@ -931,7 +1016,56 @@ impl MetricsObserver {
 				)
 				.with_boundaries(INDEX_PENDING_KEYS_READ_BUCKETS.to_vec())
 				.build(),
+			websocket_active: ws
+				.i64_up_down_counter(names::WEBSOCKET_ACTIVE)
+				.with_description("Number of currently-connected WebSockets")
+				.build(),
+			websocket_closed: ws
+				.u64_counter(names::WEBSOCKET_CLOSED)
+				.with_description(
+					"Cumulative count of closed WebSocket connections, by close reason",
+				)
+				.build(),
+			websocket_rejected: ws
+				.u64_counter(names::WEBSOCKET_REJECTED)
+				.with_description(
+					"Cumulative count of refused WebSocket upgrade requests, by rejection reason",
+				)
+				.build(),
+			websocket_age: ws
+				.f64_histogram(names::WEBSOCKET_AGE)
+				.with_description(
+					"Distribution of WebSocket connection age at disconnect, by close reason",
+				)
+				.with_unit("s")
+				.with_boundaries(WEBSOCKET_AGE_BUCKETS.to_vec())
+				.build(),
 		})
+	}
+
+	/// Bump or drop the active WebSocket connection gauge. Kept unlabelled so
+	/// connect (`+1`) and disconnect (`-1`) always balance the same series.
+	pub fn adjust_websocket_active(&self, delta: i64) {
+		if delta == 0 {
+			return;
+		}
+		self.websocket_active.add(delta, &[]);
+	}
+
+	/// Record a closed WebSocket connection and its lifetime, labelled by the
+	/// bounded closure `reason` (`"normal"`, `"pong_timeout"`, `"idle_timeout"`,
+	/// `"client_lagging"`, `"overloaded"`, `"shutdown"`, `"transport_error"`).
+	pub fn record_websocket_closed(&self, reason: &'static str, age: std::time::Duration) {
+		let attrs = [KeyValue::new(attrs::WEBSOCKET_REASON, reason)];
+		self.websocket_closed.add(1, &attrs);
+		self.websocket_age.record(age.as_secs_f64(), &attrs);
+	}
+
+	/// Record a refused WebSocket HTTP upgrade request, labelled by the bounded
+	/// rejection `reason` (`"max_connections"`).
+	pub fn record_websocket_rejected(&self, reason: &'static str) {
+		let attrs = [KeyValue::new(attrs::WEBSOCKET_REASON, reason)];
+		self.websocket_rejected.add(1, &attrs);
 	}
 
 	/// Bump or drop the active LIVE query gauge under the supplied tenant
@@ -2493,6 +2627,96 @@ mod tests {
 			})
 			.expect("pending_keys_read histogram is recorded");
 		assert_eq!(bounds, INDEX_PENDING_KEYS_READ_BUCKETS);
+		provider.shutdown().expect("shutdown");
+	}
+
+	#[tokio::test]
+	async fn websocket_lifecycle_and_rejection_record_under_websocket_scope() {
+		use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+
+		let (provider, reader, runtime) = fresh_runtime();
+		let obs = MetricsObserver::new(&runtime).expect("observer");
+		obs.adjust_websocket_active(2);
+		obs.adjust_websocket_active(-1);
+		obs.record_websocket_closed("pong_timeout", Duration::from_secs(15));
+		obs.record_websocket_closed("idle_timeout", Duration::from_secs(300));
+		obs.record_websocket_rejected("max_connections");
+
+		let names_seen = collect_names(&reader);
+		for expected in [
+			names::WEBSOCKET_ACTIVE,
+			names::WEBSOCKET_CLOSED,
+			names::WEBSOCKET_REJECTED,
+			names::WEBSOCKET_AGE,
+		] {
+			assert!(
+				names_seen.iter().any(|(s, n)| s == scope::WEBSOCKET && n == expected),
+				"missing `{expected}` under `{}`: {names_seen:?}",
+				scope::WEBSOCKET,
+			);
+		}
+
+		let mut rm = ResourceMetrics::default();
+		reader.collect(&mut rm).expect("collect");
+		let active: i64 = rm
+			.scope_metrics()
+			.flat_map(|sm| sm.metrics())
+			.filter(|m| m.name() == names::WEBSOCKET_ACTIVE)
+			.find_map(|m| match m.data() {
+				AggregatedMetrics::I64(MetricData::Sum(s)) => {
+					Some(s.data_points().map(|dp| dp.value()).sum())
+				}
+				AggregatedMetrics::F64(_)
+				| AggregatedMetrics::U64(_)
+				| AggregatedMetrics::I64(_) => None,
+			})
+			.expect("websocket.active recorded");
+		assert_eq!(active, 1);
+
+		let closed_total: u64 = rm
+			.scope_metrics()
+			.flat_map(|sm| sm.metrics())
+			.filter(|m| m.name() == names::WEBSOCKET_CLOSED)
+			.find_map(|m| match m.data() {
+				AggregatedMetrics::U64(MetricData::Sum(s)) => {
+					Some(s.data_points().map(|dp| dp.value()).sum())
+				}
+				AggregatedMetrics::F64(_)
+				| AggregatedMetrics::U64(_)
+				| AggregatedMetrics::I64(_) => None,
+			})
+			.expect("websocket.closed recorded");
+		assert_eq!(closed_total, 2);
+
+		let rejected_total: u64 = rm
+			.scope_metrics()
+			.flat_map(|sm| sm.metrics())
+			.filter(|m| m.name() == names::WEBSOCKET_REJECTED)
+			.find_map(|m| match m.data() {
+				AggregatedMetrics::U64(MetricData::Sum(s)) => {
+					Some(s.data_points().map(|dp| dp.value()).sum())
+				}
+				AggregatedMetrics::F64(_)
+				| AggregatedMetrics::U64(_)
+				| AggregatedMetrics::I64(_) => None,
+			})
+			.expect("websocket.rejected recorded");
+		assert_eq!(rejected_total, 1);
+
+		let bounds: Vec<f64> = rm
+			.scope_metrics()
+			.flat_map(|sm| sm.metrics())
+			.filter(|m| m.name() == names::WEBSOCKET_AGE)
+			.find_map(|m| match m.data() {
+				AggregatedMetrics::F64(MetricData::Histogram(h)) => {
+					h.data_points().next().map(|dp| dp.bounds().collect())
+				}
+				AggregatedMetrics::F64(_)
+				| AggregatedMetrics::U64(_)
+				| AggregatedMetrics::I64(_) => None,
+			})
+			.expect("websocket.age recorded");
+		assert_eq!(bounds, WEBSOCKET_AGE_BUCKETS);
 		provider.shutdown().expect("shutdown");
 	}
 }

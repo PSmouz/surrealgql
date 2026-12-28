@@ -151,16 +151,20 @@ pub(crate) fn field_eval_order(fields: &[FieldDefinition]) -> FieldEvalOrder {
 			}
 		}
 	}
+	let whole_row: Vec<bool> =
+		fields.iter().map(|fd| !fd.is_key_part() && fd.production_reads_whole_row()).collect();
 	// Kahn's algorithm, taking the ready field derived from a record id
-	// component first and otherwise the lowest-numbered one, so that a table
-	// with no inter-field dependencies keeps name order
-	let rank = |i: usize| (!fields[i].is_key_part(), i);
+	// component first, then fields whose producing clauses do not read the
+	// record as a whole, and otherwise the lowest-numbered one, so that a table
+	// with no inter-field dependencies keeps name order while a clause reading
+	// `$this` as a whole runs after its siblings' values have been produced.
+	let rank = |i: usize| (!fields[i].is_key_part(), whole_row[i], i);
 	let mut order = Vec::with_capacity(fields.len());
-	let mut ready: BTreeSet<(bool, usize)> =
+	let mut ready: BTreeSet<(bool, bool, usize)> =
 		indegree.iter().enumerate().filter(|(_, d)| **d == 0).map(|(i, _)| rank(i)).collect();
 	while let Some(first) = ready.iter().next().copied() {
 		ready.remove(&first);
-		let i = first.1;
+		let i = first.2;
 		order.push(i);
 		for &next in &edges[i] {
 			indegree[next] -= 1;
@@ -511,6 +515,7 @@ impl DerefMut for CursorRecord {
 	}
 }
 
+#[cfg(any(feature = "scripting", feature = "surrealism"))]
 impl CursorDoc {
 	pub(crate) fn new<T: Into<CursorRecord>>(rid: Option<Arc<RecordId>>, doc: T) -> Self {
 		Self {
@@ -1068,5 +1073,48 @@ mod tests {
 			);
 			assert_eq!(found.cycle, cycle, "seed {seed}");
 		}
+	}
+
+	/// A field whose `DEFAULT` or `VALUE` reads `$this` as a whole is ordered
+	/// after sibling fields that do not, while multiple whole-record fields
+	/// break ties in name order without forming a cycle, and fields that
+	/// explicitly read or nest under a whole-record field still follow it.
+	#[test]
+	fn whole_record_clauses_follow_siblings_without_forming_cycles() {
+		let fields = vec![
+			valued("a", "$this"),
+			valued("b", "$value * 10"),
+			valued("c", "$this.b"),
+			field("d", Some("$this")),
+		];
+		let order = field_eval_order(&fields);
+		assert!(order.cycle.is_none());
+		assert!(order.required_computed.is_empty());
+		let eval_names = names(&fields, &order.order);
+		let pos = |n: &str| eval_names.iter().position(|x| x == n).unwrap();
+		assert!(pos("b") < pos("c"), "{eval_names:?}");
+		assert!(pos("c") < pos("a"), "{eval_names:?}");
+
+		// Multiple whole-record clauses rank in name order with no cycle.
+		let multi =
+			vec![valued("a1", "$this"), valued("a2", "object::keys($this)"), valued("z", "10")];
+		let order = field_eval_order(&multi);
+		assert!(order.cycle.is_none());
+		assert_eq!(names(&multi, &order.order), ["z", "a1", "a2"]);
+
+		// Explicit dependency and nested child of a whole-record field follow it.
+		let chained = vec![
+			valued("a", "$this"),
+			valued("a.sub", "$value"),
+			valued("after_a", "a.z"),
+			valued("z", "5"),
+		];
+		let order = field_eval_order(&chained);
+		assert!(order.cycle.is_none());
+		let eval_names = names(&chained, &order.order);
+		let pos = |n: &str| eval_names.iter().position(|x| x == n).unwrap();
+		assert!(pos("z") < pos("a"), "{eval_names:?}");
+		assert!(pos("a") < pos("a.sub"), "{eval_names:?}");
+		assert!(pos("a") < pos("after_a"), "{eval_names:?}");
 	}
 }

@@ -122,5 +122,7 @@ fn a_text_literal_compared_with_a_uuid_id_names_the_uuid_key() {
 		"{:?}",
 		pg_select_in("SELECT * FROM t WHERE id = '550e8400-e29b-41d4-a716-446655440000'", &typed)
 	);
-	assert!(plan.contains("Cast(Uuid)"), "{plan}");
+	assert!(plan.contains("key: Uuid("), "{plan}");
+	let param_plan = format!("{:?}", pg_select_in("SELECT * FROM t WHERE id = $1", &typed));
+	assert!(param_plan.contains("Cast(Uuid)"), "{param_plan}");
 }

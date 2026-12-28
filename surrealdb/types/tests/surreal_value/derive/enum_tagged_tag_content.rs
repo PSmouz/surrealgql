@@ -143,6 +143,18 @@ fn test_enum_tagged_with_tag_variant_qux() {
 	// is_value
 	assert!(EnumTaggedWithTagAndContent::is_value(&value));
 	assert!(value.is::<EnumTaggedWithTagAndContent>());
+
+	// Short arrays should fail conversion instead of panicking
+	let empty_arr = Value::Object(
+		object! { tag: Value::String("Qux".to_string()), content: Value::Array(array![]) },
+	);
+	let short_arr = Value::Object(
+		object! { tag: Value::String("Qux".to_string()), content: Value::Array(array![Value::String("qux".to_string())]) },
+	);
+	assert!(!EnumTaggedWithTagAndContent::is_value(&empty_arr));
+	assert!(!EnumTaggedWithTagAndContent::is_value(&short_arr));
+	assert!(EnumTaggedWithTagAndContent::from_value(empty_arr).is_err());
+	assert!(EnumTaggedWithTagAndContent::from_value(short_arr).is_err());
 }
 
 ////////////////////////////////////////////////////

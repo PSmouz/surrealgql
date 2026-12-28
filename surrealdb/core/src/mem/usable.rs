@@ -55,6 +55,14 @@ impl ReservedSize for jemallocator::Jemalloc {
 		// explicit alignment is only needed when the request cannot already be
 		// satisfied by natural alignment.
 		let flags = if layout.align() <= ALIGNOF_MAX_ALIGN_T && layout.align() <= layout.size() {
+			// A naturally aligned request up to 32 KiB takes its size class from the class
+			// formula, which answers what `nallocx` does without a call, where this jemalloc's
+			// classes are the ones the formula computes.
+			if let Some(class) = jemalloc_size_class(layout.size())
+				&& jemalloc_classes_match()
+			{
+				return class;
+			}
 			0
 		} else {
 			jemalloc_sys::MALLOCX_ALIGN(layout.align())
@@ -68,6 +76,86 @@ impl ReservedSize for jemallocator::Jemalloc {
 			layout.size()
 		} else {
 			reserved
+		}
+	}
+}
+
+/// The jemalloc size class of a naturally aligned request of `size` bytes, for `size` from 1
+/// byte to 32 KiB; `None` outside that range.
+///
+/// With jemalloc's default 16-byte quantum the classes are 8, then multiples of 16 to 128, then
+/// four classes to each doubling: a request above 128 bytes is rounded up to a multiple of an
+/// eighth of the power of two at or above it. Above 32 KiB the large classes are spaced by pages
+/// instead, so those sizes are left to `nallocx`. Within the range the class is a few
+/// instructions where `nallocx` is a call. A jemalloc built with other classes, such as an 8-byte
+/// quantum, is detected by [`jemalloc_classes_match`] and keeps calling `nallocx`.
+#[cfg(all(
+	any(target_arch = "x86_64", target_arch = "x86"),
+	any(target_os = "linux", target_os = "macos"),
+	not(target_env = "msvc"),
+))]
+#[inline]
+const fn jemalloc_size_class(size: usize) -> Option<usize> {
+	const MAX: usize = 1 << 15;
+	match size {
+		0 => None,
+		1..=8 => Some(8),
+		9..=128 => Some((size + 15) & !15),
+		129..=MAX => {
+			// An eighth of the power of two at or above `size`.
+			let delta = size.next_power_of_two() >> 3;
+			Some((size + delta - 1) & !(delta - 1))
+		}
+		_ => None,
+	}
+}
+
+/// Sizes at which [`jemalloc_size_class`] is compared with `nallocx` before it is trusted: one in
+/// every band of its classes, and the sizes an 8-byte quantum gives classes of their own.
+#[cfg(all(
+	any(target_arch = "x86_64", target_arch = "x86"),
+	any(target_os = "linux", target_os = "macos"),
+	not(target_env = "msvc"),
+))]
+const JEMALLOC_CLASS_PROBES: [usize; 16] =
+	[1, 8, 9, 17, 24, 40, 56, 100, 129, 200, 1000, 4097, 9000, 16385, 30000, 32768];
+
+/// Whether this jemalloc's size classes are the ones [`jemalloc_size_class`] computes, judged
+/// once by comparing them with `nallocx` at [`JEMALLOC_CLASS_PROBES`] and remembered.
+///
+/// The check calls only `nallocx`, which neither allocates nor locks, so it is safe inside the
+/// global allocator. Threads that race to make it reach the same answer.
+#[cfg(all(
+	any(target_arch = "x86_64", target_arch = "x86"),
+	any(target_os = "linux", target_os = "macos"),
+	not(target_env = "msvc"),
+))]
+#[inline]
+fn jemalloc_classes_match() -> bool {
+	use std::sync::atomic::{AtomicU8, Ordering};
+	const UNKNOWN: u8 = 0;
+	const MATCH: u8 = 1;
+	const DIFFER: u8 = 2;
+	static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
+	match STATE.load(Ordering::Relaxed) {
+		MATCH => true,
+		DIFFER => false,
+		_ => {
+			let matches = JEMALLOC_CLASS_PROBES.iter().all(|&size| {
+				// SAFETY: `nallocx` only computes a size class; flags 0 asks for natural
+				// alignment.
+				let class = unsafe { jemalloc_sys::nallocx(size, 0) };
+				jemalloc_size_class(size) == Some(class)
+			});
+			STATE.store(
+				if matches {
+					MATCH
+				} else {
+					DIFFER
+				},
+				Ordering::Relaxed,
+			);
+			matches
 		}
 	}
 }
@@ -119,5 +207,29 @@ impl ReservedSize for mimalloc::MiMalloc {
 		// errors are deterministic functions of the layout, which is the
 		// property the counters depend on.
 		unsafe { mimalloc_sys::mi_good_size(size) }
+	}
+}
+
+#[cfg(all(
+	test,
+	any(target_arch = "x86_64", target_arch = "x86"),
+	any(target_os = "linux", target_os = "macos"),
+	not(target_env = "msvc"),
+))]
+mod tests {
+	use super::{jemalloc_classes_match, jemalloc_size_class};
+
+	/// The class formula answers what jemalloc's own `nallocx` does for every size it covers, and
+	/// declines the sizes it does not.
+	#[test]
+	fn jemalloc_size_class_matches_nallocx() {
+		for size in 1..=(1 << 15) {
+			// SAFETY: `nallocx` only computes a size class; flags 0 asks for natural alignment.
+			let expected = unsafe { jemalloc_sys::nallocx(size, 0) };
+			assert_eq!(jemalloc_size_class(size), Some(expected), "size {size}");
+		}
+		assert_eq!(jemalloc_size_class(0), None);
+		assert!(jemalloc_classes_match(), "the probes agree with this jemalloc");
+		assert_eq!(jemalloc_size_class((1 << 15) + 1), None);
 	}
 }

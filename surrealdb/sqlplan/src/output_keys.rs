@@ -8,7 +8,7 @@ use crate::ir::{BoundExpr, BoundTarget};
 /// function, window function, user variable or system variable it reads, which is the name the
 /// engine gives the field of a select that is not keyed. `None` for any other expression, which
 /// has no name of its own.
-fn natural_name(target: &BoundTarget) -> Option<String> {
+pub(crate) fn natural_name(target: &BoundTarget) -> Option<String> {
 	if let Some(alias) = &target.alias {
 		return Some(alias.clone());
 	}
@@ -62,6 +62,9 @@ fn natural_name(target: &BoundTarget) -> Option<String> {
 		| BoundExpr::Cast {
 			..
 		}
+		| BoundExpr::Collate {
+			..
+		}
 		| BoundExpr::ScalarSubquery(_)
 		| BoundExpr::Exists(_)
 		| BoundExpr::InSubquery {
@@ -91,28 +94,33 @@ pub(crate) fn output_keys(targets: &[BoundTarget]) -> Option<Vec<String>> {
 		return None;
 	}
 	let naturals: Vec<Option<String>> = targets.iter().map(natural_name).collect();
-	let mut uses: HashMap<&str, usize> = HashMap::with_capacity(naturals.len());
-	for name in naturals.iter().flatten() {
+	Some(distinct_keys(&naturals))
+}
+
+/// One distinct key per column, from the name each column has: a name no other column has is its
+/// own key, and every other column is keyed `?column?N`, N being its 1-based position, extended
+/// with `_` until no column's name is the same.
+pub(crate) fn distinct_keys(names: &[Option<String>]) -> Vec<String> {
+	let mut uses: HashMap<&str, usize> = HashMap::with_capacity(names.len());
+	for name in names.iter().flatten() {
 		*uses.entry(name).or_default() += 1;
 	}
-	Some(
-		naturals
-			.iter()
-			.enumerate()
-			.map(|(index, natural)| {
-				if let Some(name) = natural
-					&& uses.get(name.as_str()) == Some(&1)
-				{
-					return name.clone();
-				}
-				let mut key = format!("?column?{}", index + 1);
-				while uses.contains_key(key.as_str()) {
-					key.push('_');
-				}
-				key
-			})
-			.collect(),
-	)
+	names
+		.iter()
+		.enumerate()
+		.map(|(index, name)| {
+			if let Some(name) = name
+				&& uses.get(name.as_str()) == Some(&1)
+			{
+				return name.clone();
+			}
+			let mut key = format!("?column?{}", index + 1);
+			while uses.contains_key(key.as_str()) {
+				key.push('_');
+			}
+			key
+		})
+		.collect()
 }
 
 #[cfg(test)]

@@ -1,3 +1,7 @@
+/// The default maximum size of a complete WebSocket message (128 MiB),
+/// matching the server's default `SURREAL_WEBSOCKET_MAX_MESSAGE_SIZE`.
+pub(crate) const DEFAULT_MAX_MESSAGE_SIZE: usize = 128 << 20;
+
 /// Configuration options for WebSocket connections.
 ///
 /// This struct provides fine-grained control over WebSocket buffer sizes and message limits,
@@ -31,7 +35,7 @@ pub struct WebsocketConfig {
 	pub(crate) write_buffer_size: usize,
 	/// The maximum size of the write buffer before backpressure is applied (default: unlimited)
 	pub(crate) max_write_buffer_size: usize,
-	/// The maximum size of a complete WebSocket message (default: 64 MiB)
+	/// The maximum size of a complete WebSocket message (default: 128 MiB)
 	pub(crate) max_message_size: Option<usize>,
 }
 
@@ -41,7 +45,8 @@ impl Default for WebsocketConfig {
 	/// The default configuration provides:
 	/// - 128 KiB read and write buffers
 	/// - Unlimited write buffer size (no backpressure)
-	/// - 64 MiB maximum message size
+	/// - 128 MiB maximum message size (matching the server's default
+	///   `SURREAL_WEBSOCKET_MAX_MESSAGE_SIZE`)
 	///
 	/// These defaults are suitable for most applications but can be customized
 	/// based on specific performance and memory requirements.
@@ -50,7 +55,7 @@ impl Default for WebsocketConfig {
 			read_buffer_size: 128 * 1024,
 			write_buffer_size: 128 * 1024,
 			max_write_buffer_size: usize::MAX,
-			max_message_size: Some(64 << 20),
+			max_message_size: Some(DEFAULT_MAX_MESSAGE_SIZE),
 		}
 	}
 }
@@ -155,7 +160,7 @@ impl WebsocketConfig {
 	/// use surrealdb::opt::WebsocketConfig;
 	///
 	/// let config = WebsocketConfig::new()
-	///     .max_message_size(128 << 20); // 128 MiB
+	///     .max_message_size(256 << 20); // 256 MiB
 	///
 	/// // Or disable the limit entirely
 	/// let config = WebsocketConfig::new()
@@ -164,5 +169,32 @@ impl WebsocketConfig {
 	pub fn max_message_size(mut self, max_message_size: impl Into<Option<usize>>) -> Self {
 		self.max_message_size = max_message_size.into();
 		self
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{DEFAULT_MAX_MESSAGE_SIZE, WebsocketConfig};
+	use crate::opt::Config;
+
+	#[test]
+	fn default_max_message_size_matches_server_default() {
+		assert_eq!(DEFAULT_MAX_MESSAGE_SIZE, 128 << 20);
+		assert_eq!(WebsocketConfig::default().max_message_size, Some(128 << 20));
+		assert_eq!(WebsocketConfig::new().max_message_size, Some(128 << 20));
+		assert_eq!(Config::default().websocket.max_message_size, Some(128 << 20));
+	}
+
+	#[test]
+	fn max_message_size_can_be_overridden_or_disabled() {
+		let custom = Config::new()
+			.websocket(WebsocketConfig::new().max_message_size(16 << 20))
+			.expect("custom message size should be accepted");
+		assert_eq!(custom.websocket.max_message_size, Some(16 << 20));
+
+		let unlimited = Config::new()
+			.websocket(WebsocketConfig::new().max_message_size(None))
+			.expect("disabling message size limit should be accepted");
+		assert_eq!(unlimited.websocket.max_message_size, None);
 	}
 }

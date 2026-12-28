@@ -68,6 +68,7 @@ pub mod inline_cache;
 pub mod kernels;
 pub(crate) mod parallel;
 pub mod places;
+pub mod quant;
 pub mod spatial;
 #[cfg(test)]
 pub(crate) mod test_env;
@@ -121,14 +122,15 @@ use crate::key::schema::{
 	BuildBarrierKey, BuildPrimaryGenerationPrefix, BuildPrimaryIxPrefix, BuildPrimaryKey,
 	BuildReservationGenerationPrefix, BuildReservationIxPrefix, BuildReservationKey, BuildStateKey,
 	BuildTicketIxPrefix, BuildTicketKey, DocCountKey, DocLengthKey, DocStatsBatchPrefix,
-	DocStatsKey, DocTermsKey, HnswDocElementsKey, HnswElementDocsKey, HnswElementHashedKey,
-	HnswElementKey, HnswGenerationKey, HnswLayerKey, HnswLayerLayerPrefix, HnswNodeKey,
-	HnswNodeLayerPrefix, HnswPendingLegacyPrefix, HnswRecordPendingKey, HnswRecordPendingPrefix,
-	HnswRecordPendingShardKey, HnswRecordPendingShardPrefix, HnswRecordPendingShardShardPrefix,
-	HnswStateKey, HnswVectorKey, IdxRoot, IndexAppendKey, IndexAppendPrefix, IndexCompactionKey,
-	IndexPrimaryKey, IndexVersionKey, TermBlockKey, TermBlockTermPrefix, TermBlocksKey,
-	TermChangeBatchPrefix, TermChangeBatchTermPrefix, TermChangeSetKey, TermChangesKey,
-	TermDocsKey, TermDocsResidualKey, TermDocsResidualPrefix, TermGenerationKey, TermPostingKey,
+	DocStatsKey, DocTermsKey, HnswDocElementsKey, HnswElementCodeKey, HnswElementDocsKey,
+	HnswElementHashedKey, HnswElementKey, HnswGenerationKey, HnswLayerKey, HnswLayerLayerPrefix,
+	HnswNodeKey, HnswNodeLayerPrefix, HnswPendingLegacyPrefix, HnswRecordPendingKey,
+	HnswRecordPendingPrefix, HnswRecordPendingShardKey, HnswRecordPendingShardPrefix,
+	HnswRecordPendingShardShardPrefix, HnswStateKey, HnswVectorKey, IdxRoot, IndexAppendKey,
+	IndexAppendPrefix, IndexCompactionKey, IndexPrimaryKey, IndexVersionKey, TermBlockKey,
+	TermBlockTermPrefix, TermBlocksKey, TermChangeBatchPrefix, TermChangeBatchTermPrefix,
+	TermChangeSetKey, TermChangesKey, TermDocsKey, TermDocsResidualKey, TermDocsResidualPrefix,
+	TermGenerationKey, TermPostingKey,
 };
 #[cfg(diskann)]
 use crate::key::schema::{
@@ -431,6 +433,16 @@ impl IndexKeyBase {
 
 	fn new_he_key(&self, element_id: ElementId) -> HnswVectorKey<'_> {
 		HnswVectorKey {
+			ns: self.0.ns,
+			db: self.0.db,
+			tb: Cow::Borrowed(&self.0.tb),
+			ix: self.0.ix,
+			element_id,
+		}
+	}
+
+	fn new_hq_key(&self, element_id: ElementId) -> HnswElementCodeKey<'_> {
+		HnswElementCodeKey {
 			ns: self.0.ns,
 			db: self.0.db,
 			tb: Cow::Borrowed(&self.0.tb),
@@ -1295,18 +1307,26 @@ impl IndexKeyBase {
 		}
 	}
 
-	/// Every term's residual (`!tr`), or only those of terms sorting before
-	/// `below` where it is given.
-	fn new_tr_terms_range(&self, below: Option<&str>) -> Result<TypedRange<TermDocsResidual>> {
+	/// The residuals (`!tr`) of the terms sorting from `from`, where it is given,
+	/// and before `below`, where it is given.
+	fn new_tr_terms_range(
+		&self,
+		from: Option<&str>,
+		below: Option<&str>,
+	) -> Result<TypedRange<TermDocsResidual>> {
 		let prefix = TermDocsResidualPrefix {
 			ns: self.0.ns,
 			db: self.0.db,
 			tb: Cow::Borrowed(&self.0.tb),
 			ix: self.0.ix,
 		};
-		match below {
-			Some(below) => prefix.range_where(..Cow::Borrowed(below)),
-			None => prefix.range(),
+		match (from, below) {
+			(Some(from), Some(below)) => {
+				prefix.range_where(Cow::Borrowed(from)..Cow::Borrowed(below))
+			}
+			(Some(from), None) => prefix.range_where(Cow::Borrowed(from)..),
+			(None, Some(below)) => prefix.range_where(..Cow::Borrowed(below)),
+			(None, None) => prefix.range(),
 		}
 	}
 
@@ -1380,14 +1400,35 @@ impl IndexKeyBase {
 		.range()
 	}
 
+	#[cfg(test)]
 	fn new_tt_terms_range(&self) -> Result<TypedRange<String>> {
-		TermChangesKey {
+		self.new_tt_terms_range_from(None)
+	}
+
+	/// The per-document term deltas (`!tt`) of the terms sorting from `from`,
+	/// or of every term where it is not given.
+	fn new_tt_terms_range_from(&self, from: Option<&str>) -> Result<TypedRange<String>> {
+		let range = TermChangesKey {
 			ns: self.0.ns,
 			db: self.0.db,
 			tb: Cow::Borrowed(&self.0.tb),
 			ix: self.0.ix,
 		}
-		.range()
+		.range()?;
+		let Some(from) = from else {
+			return Ok(range);
+		};
+		// Every delta of `from` extends its term-level key, and no delta is
+		// stored at that key itself, so the range resumes just after it.
+		let term = TermChangeSetKey {
+			ns: self.0.ns,
+			db: self.0.db,
+			tb: Cow::Borrowed(&self.0.tb),
+			ix: self.0.ix,
+			term: Cow::Borrowed(from),
+		}
+		.encode_key()?;
+		Ok(crate::key::Resumable::resume_after(range, &term, surrealdb_kvs::Direction::Forward))
 	}
 
 	fn new_tx_term_range<'a>(&'a self, term: &'a str) -> Result<TypedRange<ChangeBatch>> {
@@ -1401,14 +1442,24 @@ impl IndexKeyBase {
 		.range()
 	}
 
+	#[cfg(test)]
 	fn new_tx_terms_range(&self) -> Result<TypedRange<ChangeBatch>> {
-		TermChangeBatchPrefix {
+		self.new_tx_terms_range_from(None)
+	}
+
+	/// The per-transaction term deltas (`!tx`) of the terms sorting from
+	/// `from`, or of every term where it is not given.
+	fn new_tx_terms_range_from(&self, from: Option<&str>) -> Result<TypedRange<ChangeBatch>> {
+		let prefix = TermChangeBatchPrefix {
 			ns: self.0.ns,
 			db: self.0.db,
 			tb: Cow::Borrowed(&self.0.tb),
 			ix: self.0.ix,
+		};
+		match from {
+			Some(from) => prefix.range_where(Cow::Borrowed(from)..),
+			None => prefix.range(),
 		}
-		.range()
 	}
 
 	/// Buffers this index's contribution to one term until the transaction
@@ -1426,6 +1477,29 @@ impl IndexKeyBase {
 	) -> Result<()> {
 		tx.buffer_term_change(
 			self.0.ns, self.0.db, &self.0.tb, self.0.ix, term, doc_id, add, posting, nid,
+		)
+	}
+
+	/// [`Self::buffer_tt`] of one document's additions to several terms, `(term, frequency)`,
+	/// buffered together; the posting, where `blocks`, is each term's frequency with `length`.
+	fn buffer_tts<'a>(
+		&self,
+		tx: &Transaction,
+		doc_id: DocId,
+		nid: Uuid,
+		terms: impl IntoIterator<Item = (&'a str, TermFrequency)>,
+		blocks: bool,
+		length: DocLength,
+	) -> Result<()> {
+		tx.buffer_term_changes(
+			self.0.ns,
+			self.0.db,
+			&self.0.tb,
+			self.0.ix,
+			terms.into_iter().map(|(term, frequency)| {
+				(term, doc_id, true, blocks.then_some((frequency, length)))
+			}),
+			nid,
 		)
 	}
 

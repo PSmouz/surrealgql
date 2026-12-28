@@ -5,6 +5,10 @@
 //! into canonical JSON objects matching PostgreSQL's raw parse tree schema.
 
 use serde_json::{Map, Value, json};
+use surrealdb_pgsql::ast::stmt::{
+	CommentObjectType, CommentOnStmt, ConstraintTiming, CreateDatabaseStmt, DropDatabaseStmt,
+	GeneratedStorage, IdentityGeneration,
+};
 use surrealdb_pgsql::ast::*;
 
 /// A trait for types that can be structurally projected to canonical `pg_query` JSON.
@@ -72,24 +76,49 @@ impl ToPgQueryJson for Statement {
 				json!({ "TruncateStmt": truncate })
 			}
 			Self::CreateTable(s) => s.to_pg_query_json(),
+			Self::CreateTableAs(s) => pg_node(
+				"CreateTableAsStmt",
+				json!({
+					"relname": s.name.parts.last().cloned().unwrap_or_default(),
+					"if_not_exists": s.if_not_exists,
+					"with_data": s.with_data,
+					"query": s.query.to_pg_query_json(),
+				}),
+			),
 			Self::Drop(s) => s.to_pg_query_json(),
+			Self::CommentOn(s) => s.to_pg_query_json(),
 			Self::Transaction(s) => s.to_pg_query_json(),
 			Self::Set(s) => s.to_pg_query_json(),
 			Self::Show(s) => s.to_pg_query_json(),
 			Self::Reset(s) => s.to_pg_query_json(),
 			Self::CreateIndex(s) => s.to_pg_query_json(),
 			Self::CreateView(s) => s.to_pg_query_json(),
+			Self::RefreshMaterializedView(s) => s.to_pg_query_json(),
 			Self::CreateSchema(s) => s.to_pg_query_json(),
+			Self::CreateDatabase(s) => s.to_pg_query_json(),
+			Self::DropDatabase(s) => s.to_pg_query_json(),
 			Self::CreateExtension(s) => s.to_pg_query_json(),
 			Self::CreateType(s) => s.to_pg_query_json(),
 			Self::AlterType(s) => s.to_pg_query_json(),
 			Self::CreateDomain(s) => s.to_pg_query_json(),
+			Self::CreateSequence(s) => s.to_pg_query_json(),
+			Self::AlterSequence(s) => s.to_pg_query_json(),
 			Self::AlterDomain(s) => s.to_pg_query_json(),
 			Self::CreateCompositeType(s) => s.to_pg_query_json(),
 			Self::AlterTable(s) => s.to_pg_query_json(),
 			Self::Prepare(s) => s.to_pg_query_json(),
 			Self::Execute(s) => s.to_pg_query_json(),
 			Self::Deallocate(s) => s.to_pg_query_json(),
+			Self::Discard(s) => json!({
+				"DiscardStmt": {
+					"target": match s.target {
+						DiscardTarget::All => "DISCARD_ALL",
+						DiscardTarget::Plans => "DISCARD_PLANS",
+						DiscardTarget::Sequences => "DISCARD_SEQUENCES",
+						DiscardTarget::Temp => "DISCARD_TEMP",
+					}
+				}
+			}),
 			Self::Explain(s) => s.to_pg_query_json(),
 			Self::CreatePropertyGraph(_) | Self::DropPropertyGraph(_) => {
 				json!({
@@ -101,6 +130,22 @@ impl ToPgQueryJson for Statement {
 					"CopyStmt": {}
 				})
 			}
+			Self::Grant(_) => json!({ "GrantStmt": {} }),
+			Self::Revoke(_) => json!({ "RevokeStmt": {} }),
+			Self::CreatePolicy(_) => json!({ "CreatePolicyStmt": {} }),
+			Self::AlterPolicy(_) => json!({ "AlterPolicyStmt": {} }),
+			Self::DropPolicy(_) => json!({ "DropPolicyStmt": {} }),
+			Self::CreateRole(_) => json!({ "CreateRoleStmt": {} }),
+			Self::AlterRole(_) => json!({ "AlterRoleStmt": {} }),
+			Self::DropRole(_) => json!({ "DropRoleStmt": {} }),
+			Self::Do(_) => json!({ "DoStmt": {} }),
+			Self::AlterIndex(_) => json!({ "RenameStmt": {} }),
+			// libpg_query reads these statements as nodes of their own; no test compares them.
+			Self::Unsupported(s) => json!({
+				"Unsupported": {
+					"feature": s.feature
+				}
+			}),
 			Self::Empty => Value::Null,
 		};
 
@@ -261,18 +306,25 @@ impl ToPgQueryJson for TableRef {
 							let col_list: Vec<Value> = cols.iter().map(|c| pg_str(c)).collect();
 							obj.insert("usingClause".to_string(), Value::Array(col_list));
 						}
+						JoinCondition::Natural => {
+							obj.insert("isNatural".to_string(), json!(true));
+						}
 					}
 				}
 				pg_node("JoinExpr", Value::Object(obj))
 			}
 			// gram.y REL_15_STABLE table_ref (12413), func_table (12826): RangeFunction.
 			Self::Function {
+				lateral,
 				function,
 				alias,
 				with_ordinality,
 				..
 			} => {
 				let mut obj = Map::new();
+				if *lateral {
+					obj.insert("lateral".to_string(), json!(true));
+				}
 				let mut call = function.to_pg_query_json();
 				if let Some(body) = call.get_mut("FuncCall").and_then(Value::as_object_mut) {
 					body.insert("funcformat".to_string(), json!("COERCE_EXPLICIT_CALL"));
@@ -447,6 +499,9 @@ impl ToPgQueryJson for Expr {
 						BinaryOperator::HashLongArrow => "#>>",
 						BinaryOperator::Contains => "@>",
 						BinaryOperator::ContainedBy => "<@",
+						BinaryOperator::JsonKeyExists => "?",
+						BinaryOperator::JsonAnyKeyExists => "?|",
+						BinaryOperator::JsonAllKeysExist => "?&",
 						BinaryOperator::Custom(s) => s.as_str(),
 						BinaryOperator::And | BinaryOperator::Or => unreachable!(),
 					};
@@ -816,6 +871,17 @@ impl ToPgQueryJson for Expr {
 					}),
 				)
 			}
+			Self::AtTimeZone {
+				expr,
+				zone,
+				..
+			} => pg_node(
+				"FuncCall",
+				json!({
+					"funcname": [ pg_str("pg_catalog"), pg_str("timezone") ],
+					"args": [ zone.to_pg_query_json(), expr.to_pg_query_json() ]
+				}),
+			),
 		}
 	}
 }
@@ -1069,7 +1135,11 @@ impl ToPgQueryJson for UpdateStmt {
 			"relation".to_string(),
 			TableRef::Table {
 				name: self.relation.clone(),
-				alias: None,
+				alias: self.alias.clone().map(|name| TableAlias {
+					name,
+					columns: Vec::new(),
+					span: self.relation.span,
+				}),
 				span: self.relation.span,
 			}
 			.to_pg_query_json(),
@@ -1119,7 +1189,11 @@ impl ToPgQueryJson for DeleteStmt {
 			"relation".to_string(),
 			TableRef::Table {
 				name: self.relation.clone(),
-				alias: None,
+				alias: self.alias.clone().map(|name| TableAlias {
+					name,
+					columns: Vec::new(),
+					span: self.relation.span,
+				}),
 				span: self.relation.span,
 			}
 			.to_pg_query_json(),
@@ -1179,11 +1253,35 @@ impl ToPgQueryJson for ColumnDef {
 		let mut obj = Map::new();
 		obj.insert("colname".to_string(), json!(self.name));
 		obj.insert("typeName".to_string(), self.data_type.to_pg_query_json());
-		if !self.constraints.is_empty() {
-			let cons: Vec<Value> = self.constraints.iter().map(|c| c.to_pg_query_json()).collect();
+		let mut cons = Vec::new();
+		for c in &self.constraints {
+			if let ColumnConstraint::Collate(coll) = c {
+				let coll_parts: Vec<Value> = coll.parts.iter().map(|p| pg_str(p)).collect();
+				obj.insert(
+					"collClause".to_string(),
+					pg_node("CollateClause", json!({ "collname": coll_parts })),
+				);
+			} else {
+				cons.push(c.to_pg_query_json());
+			}
+		}
+		if !cons.is_empty() {
 			obj.insert("constraints".to_string(), Value::Array(cons));
 		}
 		pg_node("ColumnDef", Value::Object(obj))
+	}
+}
+
+/// Records `timing` on a `Constraint` node as `deferrable` and `initdeferred`, which pg_query
+/// leaves out when false.
+///
+/// gram.y: ConstraintAttributeSpec (processCASbits)
+fn insert_timing(obj: &mut Map<String, Value>, timing: ConstraintTiming) {
+	if timing.deferrable {
+		obj.insert("deferrable".to_string(), json!(true));
+	}
+	if timing.initially_deferred {
+		obj.insert("initdeferred".to_string(), json!(true));
 	}
 }
 
@@ -1193,8 +1291,62 @@ impl ToPgQueryJson for ColumnConstraint {
 		let contype = match self {
 			Self::NotNull => "CONSTR_NOTNULL",
 			Self::Null => "CONSTR_NULL",
-			Self::PrimaryKey => "CONSTR_PRIMARY",
-			Self::Unique => "CONSTR_UNIQUE",
+			Self::PrimaryKey {
+				name,
+				timing,
+			} => {
+				if let Some(name) = name {
+					obj.insert("conname".to_string(), json!(name));
+				}
+				insert_timing(&mut obj, *timing);
+				"CONSTR_PRIMARY"
+			}
+			Self::Unique {
+				name,
+				timing,
+			} => {
+				if let Some(name) = name {
+					obj.insert("conname".to_string(), json!(name));
+				}
+				insert_timing(&mut obj, *timing);
+				"CONSTR_UNIQUE"
+			}
+			Self::Identity {
+				generation,
+				options,
+			} => {
+				obj.insert(
+					"generated_when".to_string(),
+					json!(match generation {
+						IdentityGeneration::Always => "a",
+						IdentityGeneration::ByDefault => "d",
+					}),
+				);
+				if let Some(start) = options.start {
+					obj.insert("start".to_string(), json!(start));
+				}
+				"CONSTR_IDENTITY"
+			}
+			Self::Generated {
+				expr,
+				storage,
+			} => {
+				obj.insert("raw_expr".to_string(), expr.to_pg_query_json());
+				obj.insert(
+					"storage".to_string(),
+					json!(match storage {
+						GeneratedStorage::Stored => "s",
+						GeneratedStorage::Virtual => "v",
+					}),
+				);
+				"CONSTR_GENERATED"
+			}
+			Self::Unsupported {
+				feature,
+			} => {
+				obj.insert("feature".to_string(), json!(feature));
+				"CONSTR_UNSUPPORTED"
+			}
 			Self::Default(expr) => {
 				obj.insert("raw_expr".to_string(), expr.to_pg_query_json());
 				"CONSTR_DEFAULT"
@@ -1202,8 +1354,10 @@ impl ToPgQueryJson for ColumnConstraint {
 			Self::References {
 				table,
 				column,
+				timing,
 				..
 			} => {
+				insert_timing(&mut obj, *timing);
 				obj.insert(
 					"pktable".to_string(),
 					TableRef::Table {
@@ -1218,6 +1372,23 @@ impl ToPgQueryJson for ColumnConstraint {
 				}
 				"CONSTR_FOREIGN"
 			}
+			Self::Check {
+				name,
+				expr,
+			} => {
+				// gram.y: ColConstraint, CONSTRAINT name ColConstraintElem, and
+				// ColConstraintElem, CHECK '(' a_expr ')': `conname` is set only by a preceding
+				// `CONSTRAINT name`.
+				if let Some(name) = name {
+					obj.insert("conname".to_string(), json!(name));
+				}
+				obj.insert("raw_expr".to_string(), expr.to_pg_query_json());
+				"CONSTR_CHECK"
+			}
+			Self::Collate(coll) => {
+				let coll_parts: Vec<Value> = coll.parts.iter().map(|p| pg_str(p)).collect();
+				return pg_node("CollateClause", json!({ "collname": coll_parts }));
+			}
 		};
 		obj.insert("contype".to_string(), json!(contype));
 		pg_node("Constraint", Value::Object(obj))
@@ -1227,47 +1398,118 @@ impl ToPgQueryJson for ColumnConstraint {
 impl ToPgQueryJson for TableConstraint {
 	fn to_pg_query_json(&self) -> Value {
 		match self {
-			Self::PrimaryKey(columns) => {
-				let keys: Vec<Value> = columns.iter().map(|c| pg_str(c)).collect();
-				pg_node(
-					"Constraint",
-					json!({
-						"contype": "CONSTR_PRIMARY",
-						"keys": keys
-					}),
-				)
+			Self::Exclude {
+				name,
+				method,
+				elements,
+				timing,
+			} => {
+				// gram.y: ConstraintElem, EXCLUDE access_method_clause '(' ExclusionConstraintList
+				// ')': `exclusions` lists, for each element, its index element and the operator
+				// name; `access_method` is the method named by USING, `btree` when there is none.
+				let mut obj = Map::new();
+				if let Some(name) = name {
+					obj.insert("conname".to_string(), json!(name));
+				}
+				obj.insert("contype".to_string(), json!("CONSTR_EXCLUSION"));
+				obj.insert(
+					"access_method".to_string(),
+					json!(method.as_deref().unwrap_or("btree")),
+				);
+				let exclusions: Vec<Value> = elements
+					.iter()
+					.map(|element| {
+						json!([
+							pg_node(
+								"IndexElem",
+								json!({
+									"name": element.column,
+									"ordering": "SORTBY_DEFAULT",
+									"nulls_ordering": "SORTBY_NULLS_DEFAULT"
+								})
+							),
+							[pg_str(&element.operator)]
+						])
+					})
+					.collect();
+				obj.insert("exclusions".to_string(), json!(exclusions));
+				insert_timing(&mut obj, *timing);
+				pg_node("Constraint", Value::Object(obj))
 			}
-			Self::Unique(columns) => {
+			Self::PrimaryKey {
+				name,
+				columns,
+				timing,
+			} => {
 				let keys: Vec<Value> = columns.iter().map(|c| pg_str(c)).collect();
-				pg_node(
-					"Constraint",
-					json!({
-						"contype": "CONSTR_UNIQUE",
-						"keys": keys
-					}),
-				)
+				let mut obj = Map::new();
+				if let Some(name) = name {
+					obj.insert("conname".to_string(), json!(name));
+				}
+				obj.insert("contype".to_string(), json!("CONSTR_PRIMARY"));
+				obj.insert("keys".to_string(), Value::Array(keys));
+				insert_timing(&mut obj, *timing);
+				pg_node("Constraint", Value::Object(obj))
+			}
+			Self::Unique {
+				name,
+				columns,
+				timing,
+			} => {
+				let keys: Vec<Value> = columns.iter().map(|c| pg_str(c)).collect();
+				let mut obj = Map::new();
+				if let Some(name) = name {
+					obj.insert("conname".to_string(), json!(name));
+				}
+				obj.insert("contype".to_string(), json!("CONSTR_UNIQUE"));
+				obj.insert("keys".to_string(), Value::Array(keys));
+				insert_timing(&mut obj, *timing);
+				pg_node("Constraint", Value::Object(obj))
 			}
 			Self::ForeignKey {
+				name,
 				columns,
 				ref_table,
 				ref_columns,
+				timing,
 				..
 			} => {
 				let fk_attrs: Vec<Value> = columns.iter().map(|c| pg_str(c)).collect();
 				let pk_attrs: Vec<Value> = ref_columns.iter().map(|c| pg_str(c)).collect();
-				pg_node(
-					"Constraint",
-					json!({
-						"contype": "CONSTR_FOREIGN",
-						"fk_attrs": fk_attrs,
-						"pktable": TableRef::Table {
-							name: ref_table.clone(),
-							alias: None,
-							span: ref_table.span,
-						}.to_pg_query_json(),
-						"pk_attrs": pk_attrs
-					}),
-				)
+				let mut obj = Map::new();
+				// gram.y: ConstraintElem, FOREIGN KEY: `conname` is set only by a preceding
+				// `CONSTRAINT name`.
+				if let Some(name) = name {
+					obj.insert("conname".to_string(), json!(name));
+				}
+				obj.insert("contype".to_string(), json!("CONSTR_FOREIGN"));
+				obj.insert("fk_attrs".to_string(), json!(fk_attrs));
+				obj.insert(
+					"pktable".to_string(),
+					TableRef::Table {
+						name: ref_table.clone(),
+						alias: None,
+						span: ref_table.span,
+					}
+					.to_pg_query_json(),
+				);
+				obj.insert("pk_attrs".to_string(), json!(pk_attrs));
+				insert_timing(&mut obj, *timing);
+				pg_node("Constraint", Value::Object(obj))
+			}
+			Self::Check {
+				name,
+				expr,
+			} => {
+				// gram.y: ConstraintElem, CHECK '(' a_expr ')': `conname` is set only by a
+				// preceding `CONSTRAINT name`.
+				let mut obj = Map::new();
+				if let Some(name) = name {
+					obj.insert("conname".to_string(), json!(name));
+				}
+				obj.insert("contype".to_string(), json!("CONSTR_CHECK"));
+				obj.insert("raw_expr".to_string(), expr.to_pg_query_json());
+				pg_node("Constraint", Value::Object(obj))
 			}
 		}
 	}
@@ -1279,10 +1521,12 @@ impl ToPgQueryJson for DropStmt {
 		let remove_type = match self.object_type {
 			DropObjectType::Table => "OBJECT_TABLE",
 			DropObjectType::View => "OBJECT_VIEW",
+			DropObjectType::MaterializedView => "OBJECT_MATVIEW",
 			DropObjectType::Index => "OBJECT_INDEX",
 			DropObjectType::Schema => "OBJECT_SCHEMA",
 			DropObjectType::Type => "OBJECT_TYPE",
 			DropObjectType::Domain => "OBJECT_DOMAIN",
+			DropObjectType::Sequence => "OBJECT_SEQUENCE",
 		};
 		obj.insert("removeType".to_string(), json!(remove_type));
 		obj.insert("missing_ok".to_string(), json!(self.if_exists));
@@ -1306,6 +1550,45 @@ impl ToPgQueryJson for DropStmt {
 		obj.insert("objects".to_string(), Value::Array(objs));
 
 		pg_node("DropStmt", Value::Object(obj))
+	}
+}
+
+/// gram.y: CommentStmt, whose action builds a `CommentStmt` with the object type, the name as a
+/// list of strings (a schema as one string, a type or a domain as a `TypeName`) and the text; the
+/// text of `IS NULL` is absent.
+impl ToPgQueryJson for CommentOnStmt {
+	fn to_pg_query_json(&self) -> Value {
+		let mut obj = Map::new();
+		let objtype = match self.object_type {
+			CommentObjectType::Table => "OBJECT_TABLE",
+			CommentObjectType::View => "OBJECT_VIEW",
+			CommentObjectType::MaterializedView => "OBJECT_MATVIEW",
+			CommentObjectType::Column => "OBJECT_COLUMN",
+			CommentObjectType::Index => "OBJECT_INDEX",
+			CommentObjectType::Schema => "OBJECT_SCHEMA",
+			CommentObjectType::Type => "OBJECT_TYPE",
+			CommentObjectType::Domain => "OBJECT_DOMAIN",
+			CommentObjectType::Sequence => "OBJECT_SEQUENCE",
+		};
+		obj.insert("objtype".to_string(), json!(objtype));
+		let parts: Vec<Value> = self.name.parts.iter().map(|p| pg_str(p)).collect();
+		let object = match self.object_type {
+			CommentObjectType::Schema => parts.into_iter().next().unwrap_or(Value::Null),
+			CommentObjectType::Type | CommentObjectType::Domain => {
+				pg_node("TypeName", json!({ "names": parts, "typemod": -1 }))
+			}
+			CommentObjectType::Table
+			| CommentObjectType::View
+			| CommentObjectType::MaterializedView
+			| CommentObjectType::Column
+			| CommentObjectType::Index
+			| CommentObjectType::Sequence => pg_node("List", json!({ "items": parts })),
+		};
+		obj.insert("object".to_string(), object);
+		if let Some(text) = &self.comment {
+			obj.insert("comment".to_string(), json!(text));
+		}
+		pg_node("CommentStmt", Value::Object(obj))
 	}
 }
 
@@ -1440,8 +1723,88 @@ impl ToPgQueryJson for CreateIndexStmt {
 	}
 }
 
+/// gram.y: RefreshMatViewStmt.
+impl ToPgQueryJson for RefreshMaterializedViewStmt {
+	fn to_pg_query_json(&self) -> Value {
+		pg_node(
+			"RefreshMatViewStmt",
+			json!({
+				"concurrent": self.concurrently,
+				"skipData": self.with_data == Some(false),
+				"relation": TableRef::Table {
+					name: self.name.clone(),
+					alias: None,
+					span: self.name.span,
+				}
+				.to_pg_query_json()
+				.get("RangeVar")
+				.cloned()
+				.unwrap_or(Value::Null),
+			}),
+		)
+	}
+}
+
+/// gram.y: CreateMatViewStmt, whose action builds a `CreateTableAsStmt` of object type
+/// `OBJECT_MATVIEW` around an `IntoClause`.
+fn materialized_view_json(view: &CreateViewStmt, clauses: &MaterializedViewClauses) -> Value {
+	let mut into = Map::new();
+	into.insert(
+		"rel".to_string(),
+		TableRef::Table {
+			name: view.name.clone(),
+			alias: None,
+			span: view.name.span,
+		}
+		.to_pg_query_json(),
+	);
+	if !view.columns.is_empty() {
+		into.insert(
+			"colNames".to_string(),
+			Value::Array(view.columns.iter().map(|c| pg_str(c)).collect()),
+		);
+	}
+	if let Some(method) = &clauses.access_method {
+		into.insert("accessMethod".to_string(), json!(method));
+	}
+	if !clauses.options.is_empty() {
+		let options: Vec<Value> = clauses
+			.options
+			.iter()
+			.map(|option| {
+				let mut def = Map::new();
+				def.insert("defname".to_string(), json!(option.name));
+				if let Some(value) = &option.value {
+					def.insert("arg".to_string(), value.to_pg_query_json());
+				}
+				def.insert("defaction".to_string(), json!("DEFELEM_UNSPEC"));
+				pg_node("DefElem", Value::Object(def))
+			})
+			.collect();
+		into.insert("options".to_string(), Value::Array(options));
+	}
+	into.insert("onCommit".to_string(), json!("ONCOMMIT_NOOP"));
+	if let Some(tablespace) = &clauses.tablespace {
+		into.insert("tableSpaceName".to_string(), json!(tablespace));
+	}
+	into.insert("skipData".to_string(), json!(clauses.with_data == Some(false)));
+	pg_node(
+		"CreateTableAsStmt",
+		json!({
+			"query": view.query.to_pg_query_json(),
+			"into": pg_node("IntoClause", Value::Object(into)),
+			"objtype": "OBJECT_MATVIEW",
+			"is_select_into": false,
+			"if_not_exists": clauses.if_not_exists,
+		}),
+	)
+}
+
 impl ToPgQueryJson for CreateViewStmt {
 	fn to_pg_query_json(&self) -> Value {
+		if let Some(clauses) = &self.materialized {
+			return materialized_view_json(self, clauses);
+		}
 		let mut obj = Map::new();
 		obj.insert(
 			"view".to_string(),
@@ -1534,8 +1897,68 @@ impl ToPgQueryJson for AlterTypeStmt {
 				obj.insert("newVal".to_string(), json!(to));
 				obj.insert("skipIfNewValExists".to_string(), json!(false));
 			}
+			AlterTypeAction::RenameTo {
+				new_name,
+			} => {
+				let mut r = Map::new();
+				r.insert("renameType".to_string(), json!("OBJECT_TYPE"));
+				r.insert("object".to_string(), obj.remove("typeName").unwrap_or(Value::Null));
+				r.insert("newname".to_string(), json!(new_name));
+				return pg_node("RenameStmt", Value::Object(r));
+			}
 		}
 		pg_node("AlterEnumStmt", Value::Object(obj))
+	}
+}
+
+/// gram.y: CreateSeqStmt (`sequence`, `options`, `if_not_exists`). `START [WITH] n` is the `start`
+/// `DefElem`.
+impl ToPgQueryJson for CreateSequenceStmt {
+	fn to_pg_query_json(&self) -> Value {
+		let relname = self.name.parts.last().cloned().unwrap_or_default();
+		let mut options: Vec<Value> = Vec::new();
+		if let Some(value) = self.start {
+			options.push(pg_node("DefElem", json!({ "defname": "start", "arg": pg_int(value) })));
+		}
+		if let Some(value) = self.increment {
+			options
+				.push(pg_node("DefElem", json!({ "defname": "increment", "arg": pg_int(value) })));
+		}
+		if let Some(value) = self.cache {
+			options.push(pg_node("DefElem", json!({ "defname": "cache", "arg": pg_int(value) })));
+		}
+		pg_node(
+			"CreateSeqStmt",
+			json!({
+				"sequence": pg_node("RangeVar", json!({ "relname": relname })),
+				"options": options,
+				"if_not_exists": self.if_not_exists
+			}),
+		)
+	}
+}
+
+impl ToPgQueryJson for AlterSequenceStmt {
+	fn to_pg_query_json(&self) -> Value {
+		let relname = self.name.parts.last().cloned().unwrap_or_default();
+		let mut options: Vec<Value> = Vec::new();
+		if let Some(restart) = self.restart {
+			options.push(match restart {
+				Some(v) => pg_node("DefElem", json!({ "defname": "restart", "arg": pg_int(v) })),
+				None => pg_node("DefElem", json!({ "defname": "restart" })),
+			});
+		}
+		if let Some(value) = self.start {
+			options.push(pg_node("DefElem", json!({ "defname": "start", "arg": pg_int(value) })));
+		}
+		pg_node(
+			"AlterSeqStmt",
+			json!({
+				"sequence": pg_node("RangeVar", json!({ "relname": relname })),
+				"options": options,
+				"missing_ok": self.if_exists
+			}),
+		)
 	}
 }
 
@@ -1673,6 +2096,50 @@ impl ToPgQueryJson for CreateSchemaStmt {
 	}
 }
 
+/// gram.y: CreatedbStmt (`dbname`, `options`), whose options are DefElems named as written.
+impl ToPgQueryJson for CreateDatabaseStmt {
+	fn to_pg_query_json(&self) -> Value {
+		let options: Vec<Value> = self
+			.options
+			.iter()
+			.map(|option| {
+				let mut def = Map::new();
+				def.insert("defname".to_string(), json!(option.name));
+				if let Some(value) = &option.value {
+					def.insert("arg".to_string(), pg_str(value));
+				}
+				pg_node("DefElem", Value::Object(def))
+			})
+			.collect();
+		pg_node(
+			"CreatedbStmt",
+			json!({
+				"dbname": self.name,
+				"options": options
+			}),
+		)
+	}
+}
+
+/// gram.y: DropdbStmt (`dbname`, `missing_ok`, `options`), whose only option is `force`.
+impl ToPgQueryJson for DropDatabaseStmt {
+	fn to_pg_query_json(&self) -> Value {
+		let options: Vec<Value> = if self.force {
+			vec![pg_node("DefElem", json!({ "defname": "force" }))]
+		} else {
+			Vec::new()
+		};
+		pg_node(
+			"DropdbStmt",
+			json!({
+				"dbname": self.name,
+				"missing_ok": self.if_exists,
+				"options": options
+			}),
+		)
+	}
+}
+
 impl ToPgQueryJson for AlterTableStmt {
 	fn to_pg_query_json(&self) -> Value {
 		let mut obj = Map::new();
@@ -1727,10 +2194,15 @@ impl ToPgQueryJson for AlterTableAction {
 			Self::AlterColumnType {
 				name,
 				data_type,
+				collation: _,
+				using,
 			} => {
 				obj.insert("subtype".to_string(), json!("AT_AlterColumnType"));
 				obj.insert("name".to_string(), json!(name));
 				obj.insert("def".to_string(), data_type.to_pg_query_json());
+				if let Some(expr) = using {
+					obj.insert("using".to_string(), expr.to_pg_query_json());
+				}
 			}
 			Self::SetDefault {
 				column,
@@ -1757,6 +2229,49 @@ impl ToPgQueryJson for AlterTableAction {
 			} => {
 				obj.insert("subtype".to_string(), json!("AT_DropNotNull"));
 				obj.insert("name".to_string(), json!(column));
+			}
+			Self::AddGeneratedIdentity {
+				column,
+				generation,
+				options,
+			} => {
+				obj.insert("subtype".to_string(), json!("AT_AddIdentity"));
+				obj.insert("name".to_string(), json!(column));
+				obj.insert(
+					"generated_when".to_string(),
+					json!(match generation {
+						IdentityGeneration::Always => "a",
+						IdentityGeneration::ByDefault => "d",
+					}),
+				);
+				if let Some(start) = options.start {
+					obj.insert("start".to_string(), json!(start));
+				}
+			}
+			Self::SetGeneratedIdentity {
+				column,
+				generation,
+				..
+			} => {
+				obj.insert("subtype".to_string(), json!("AT_SetIdentity"));
+				obj.insert("name".to_string(), json!(column));
+				if let Some(generation) = generation {
+					obj.insert(
+						"generated_when".to_string(),
+						json!(match generation {
+							IdentityGeneration::Always => "a",
+							IdentityGeneration::ByDefault => "d",
+						}),
+					);
+				}
+			}
+			Self::DropIdentity {
+				column,
+				if_exists,
+			} => {
+				obj.insert("subtype".to_string(), json!("AT_DropIdentity"));
+				obj.insert("name".to_string(), json!(column));
+				obj.insert("missing_ok".to_string(), json!(if_exists));
 			}
 			Self::AddConstraint(constraint) => {
 				obj.insert("subtype".to_string(), json!("AT_AddConstraint"));
@@ -1787,11 +2302,37 @@ impl ToPgQueryJson for AlterTableAction {
 				obj.insert("old_name".to_string(), json!(old_name));
 				obj.insert("new_name".to_string(), json!(new_name));
 			}
+			Self::RenameConstraint {
+				old_name,
+				new_name,
+			} => {
+				obj.insert("subtype".to_string(), json!("AT_RenameConstraint"));
+				obj.insert("old_name".to_string(), json!(old_name));
+				obj.insert("new_name".to_string(), json!(new_name));
+			}
 			Self::RenameTable {
 				new_name,
 			} => {
 				obj.insert("subtype".to_string(), json!("AT_RenameTable"));
 				obj.insert("new_name".to_string(), json!(new_name));
+			}
+			Self::EnableRowLevelSecurity => {
+				obj.insert("subtype".to_string(), json!("AT_EnableRowSecurity"));
+			}
+			Self::DisableRowLevelSecurity => {
+				obj.insert("subtype".to_string(), json!("AT_DisableRowSecurity"));
+			}
+			Self::ForceRowLevelSecurity => {
+				obj.insert("subtype".to_string(), json!("AT_ForceRowSecurity"));
+			}
+			Self::NoForceRowLevelSecurity => {
+				obj.insert("subtype".to_string(), json!("AT_NoForceRowSecurity"));
+			}
+			Self::Unsupported {
+				feature,
+			} => {
+				obj.insert("subtype".to_string(), json!("AT_Unsupported"));
+				obj.insert("feature".to_string(), json!(feature));
 			}
 		}
 		pg_node("AlterTableCmd", Value::Object(obj))
@@ -1837,7 +2378,20 @@ impl ToPgQueryJson for DeallocateStmt {
 
 impl ToPgQueryJson for ExplainStmt {
 	fn to_pg_query_json(&self) -> Value {
-		let opts: Vec<Value> = self.options.iter().map(|o| pg_str(o)).collect();
+		let opts: Vec<Value> = self
+			.options
+			.iter()
+			.map(|o| match &o.arg {
+				None => pg_str(&o.name),
+				Some(arg) => pg_node(
+					"DefElem",
+					json!({
+						"defname": o.name,
+						"arg": pg_str(arg)
+					}),
+				),
+			})
+			.collect();
 		pg_node(
 			"ExplainStmt",
 			json!({

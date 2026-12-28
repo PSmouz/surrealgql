@@ -169,6 +169,7 @@ pub async fn keeps_history(datastore: &Datastore) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+
 	use surrealdb_datastore::key::schema::KEYSPACE_MAP;
 
 	use super::*;

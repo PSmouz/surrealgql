@@ -131,15 +131,6 @@ async fn run_on(
 	run_as(&TestDb::owner(), backend, pins, config, setup, sql).await
 }
 
-/// The units of fuel a statement run with `config` starts on: the `vm_quantum` it names, or the
-/// datastore's default.
-fn quantum_of(config: &[(&str, &str)]) -> u32 {
-	config.iter().find(|(key, _)| *key == "vm_quantum").map_or_else(
-		|| ExecConfig::default().vm_quantum,
-		|(_, value)| value.parse().expect("`vm_quantum` is a number of units"),
-	)
-}
-
 /// [`run_on`] as the session `session`.
 async fn run_as(
 	session: &Session,
@@ -154,14 +145,9 @@ async fn run_as(
 	for (key, value) in config {
 		map = map.with_key_value(*key, *value);
 	}
-	let mut exec = crate::exec::config::ExecConfig::default();
+	let mut exec = ExecConfig::default();
 	surrealdb_cnf::Config::parse(&mut exec, &map);
 	let (db, _directory) = database(backend, map, setup).await;
-	// A window is filled no wider than the fuel the thread's meter holds, and the setup leaves
-	// the meter at whatever phase its own work ended in. The statement starts on the whole
-	// quantum the run is configured with, so a window is as wide as the knobs the test names make
-	// it and not as the setup's cost left it.
-	super::fuel::refill(quantum_of(config));
 	counters::reset();
 	let ran = super::morsel::batches_of(&db.exec_ctx().await).len();
 	// The thread's meter is what the work before the run left of it, and a fill reads no more
@@ -551,12 +537,11 @@ async fn the_inline_adjacency_caches_of_the_sources_are_probed_in_one_read() {
 async fn run_in_transaction(backend: Backend, pins: Pins, setup: &str, requests: &[&str]) -> Run {
 	pins.set();
 	let (db, _directory) = database(backend, ConfigMap::empty(), setup).await;
-	let txn = std::sync::Arc::new(
-		db.datastore()
-			.transaction(crate::kvs::TransactionType::Write)
-			.await
-			.expect("a transaction"),
-	);
+	let txn = db
+		.datastore()
+		.transaction(crate::kvs::TransactionType::Write)
+		.await
+		.expect("a transaction");
 	let session = TestDb::owner();
 	counters::reset();
 	let mut answers = Vec::new();
@@ -801,7 +786,7 @@ async fn run_folded(windowed: bool, setup: &str, sql: &str) -> Run {
 		let rid = RecordId::new("person".into(), n as i64);
 		for dir in [Dir::In, Dir::Out] {
 			loop {
-				let txn = Arc::new(ds.transaction(Write).await.unwrap());
+				let txn = ds.transaction(Write).await.unwrap();
 				let db = txn.get_db_by_name("test", "test", None).await.unwrap().unwrap();
 				let mut env = ds.setup_ctx().unwrap();
 				env.set_transaction(Arc::clone(&txn));
@@ -1413,13 +1398,14 @@ async fn two_hops(window: bool, corrupt: Option<i64>) -> Hops {
 		page: None,
 		window,
 		trace: crate::expr::logical::LookupTrace::None,
+		mark: None,
 	};
 	let program = program_with(Vec::new(), Vec::new(), Vec::new(), 0);
 	let ctx = db.exec_ctx().await;
 	let mut state = State::new(&program, Vec::new(), ctx.function_registry()).expect("a state");
 	let origin = Value::RecordId(RecordId::new("person".into(), 4));
 	counters::reset();
-	let answered = super::graph::lookup(&program, &spec, origin, None, &mut state, &ctx).await;
+	let answered = super::graph::lookup(&program, &spec, origin, None, &[], &mut state, &ctx).await;
 	let answer = match answered {
 		Ok(value) => value.to_sql(),
 		Err(ControlFlow::Err(error)) => format!("error: {error:#}"),
@@ -1476,12 +1462,13 @@ async fn paged_two_hops(window: bool, needs: usize, corrupt: i64) -> String {
 		}),
 		window,
 		trace: crate::expr::logical::LookupTrace::None,
+		mark: None,
 	};
 	let program = program_with(Vec::new(), Vec::new(), Vec::new(), 0);
 	let ctx = db.exec_ctx().await;
 	let mut state = State::new(&program, Vec::new(), ctx.function_registry()).expect("a state");
 	let origin = Value::RecordId(RecordId::new("person".into(), 4));
-	match super::graph::lookup(&program, &spec, origin, None, &mut state, &ctx).await {
+	match super::graph::lookup(&program, &spec, origin, None, &[], &mut state, &ctx).await {
 		Ok(value) => value.to_sql(),
 		Err(ControlFlow::Err(error)) => format!("error: {error:#}"),
 		Err(other) => format!("error: {other}"),

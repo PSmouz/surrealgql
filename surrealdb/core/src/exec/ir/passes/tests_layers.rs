@@ -17,10 +17,14 @@ use crate::exec::ir::iface::fold::NotYetFolder;
 use crate::exec::ir::iface::ids::{BlockId, FrameId, OpId, ValueId};
 use crate::exec::ir::iface::region_kind::{ClauseRole, FieldRole, RegionKind};
 use crate::exec::ir::iface::types::TypeKnowledge;
-use crate::exec::ir::logical::ops::{FieldShape, FieldsShape, LogOp, LogTag, ProjectAttrs};
+use crate::exec::ir::logical::ops::{
+	ComputedReadsShape, DerivedField, DerivedReads, FieldShape, FieldsShape, LogOp, LogTag,
+	ProjectAttrs,
+};
 use crate::exec::ir::op_kind::{OpKind, OpTag};
 use crate::expr::BinaryOperator;
 use crate::expr::logical::{EvalFrame, OutputPath};
+use crate::val::TableName;
 
 const FILTER: OpTag = OpTag::Logical(LogTag::Filter);
 const LAYER_OR_PROJECT: OpTag = OpTag::Logical(LogTag::Project);
@@ -102,6 +106,7 @@ fn layer_over(
 		computed: Vec::new(),
 		sort_keys: Vec::new(),
 		judged: None,
+		key_positions: None,
 	};
 	let (layer, out) = create(rw, at, OpKind::Logical(LogOp::Project(Box::new(attrs))), &[row], 1);
 	for column in columns {
@@ -429,4 +434,142 @@ async fn a_layer_column_that_is_read_stays() {
 	});
 	let report = run(&Dce, &mut ir).await;
 	assert_eq!(report.rewrites, 0);
+}
+
+/// A permission layer with two guarded columns (`guarded_c` reading computed `boom`, `guarded_a`
+/// reading stored `a`) and a `judged` derivation for `boom` whose body invokes unseen code.
+fn judged_layer_over(rw: &mut Rewriter<'_>, at: InsertPoint, row: ValueId) -> (OpId, ValueId) {
+	let mut perm = rw.ir().frame(FrameId::new(0)).expect("the default frame exists").clone();
+	perm.eval = EvalFrame::permission(None);
+	let perm_frame = rw.intern_frame(perm).expect("the permission frame is interned");
+
+	let columns = [("guarded_c", "boom"), ("guarded_a", "a")];
+	let mut shape = vec![FieldShape::All];
+	shape.extend(columns.iter().map(|(name, _)| FieldShape::Single {
+		alias: Some(OutputPath::field(*name)),
+		kind: None,
+	}));
+	let attrs = ProjectAttrs {
+		fields: FieldsShape::Select(shape.into_boxed_slice()),
+		layer: true,
+		omit: 0,
+		names: Vec::new(),
+		computed: vec![Strand::new("boom")],
+		sort_keys: Vec::new(),
+		judged: Some(Box::new(ComputedReadsShape {
+			table: TableName::from("t"),
+			fields: Some(vec!["boom".to_owned()]),
+			derived: DerivedReads::Stated(
+				vec![DerivedField {
+					name: Strand::new("boom"),
+					kind: None,
+					caller_bound: true,
+				}]
+				.into_boxed_slice(),
+			),
+		})),
+		key_positions: None,
+	};
+	let (layer, out) = create(rw, at, OpKind::Logical(LogOp::Project(Box::new(attrs))), &[row], 1);
+	for (name, _) in columns {
+		let (_, body) = rw
+			.create_region(
+				layer,
+				RegionKind::Clause(ClauseRole::Projection),
+				&[TypeKnowledge::Unknown],
+			)
+			.expect("the stored read is created");
+		let stored_row = rw.ir().block(body).expect("the block exists").args[0];
+		let read = create(rw, InsertPoint::End(body), field(name), &[stored_row], 1).1[0];
+		create(rw, InsertPoint::End(body), yield_op(), &[read], 0);
+	}
+	for (_, guard_reads) in columns {
+		let (_, body) = rw
+			.create_region(
+				layer,
+				RegionKind::FieldFrame(FieldRole::Computed),
+				&[TypeKnowledge::Unknown, TypeKnowledge::Unknown, TypeKnowledge::Unknown],
+			)
+			.expect("the guard frame is created");
+		let frame_row = rw.ir().block(body).expect("the block exists").args[1];
+		let at_end = InsertPoint::End(body);
+		let read = create(rw, at_end, field(guard_reads), &[frame_row], 1).1[0];
+		let mut closing = spec(yield_op(), &[read], 0);
+		closing.frame = perm_frame;
+		rw.create(at_end, closing).expect("the yield is created");
+	}
+	let (_, body) = rw
+		.create_region(
+			layer,
+			RegionKind::FieldFrame(FieldRole::Computed),
+			&[TypeKnowledge::Unknown, TypeKnowledge::Unknown],
+		)
+		.expect("the judged derivation region is created");
+	let deriv_row = rw.ir().block(body).expect("the block exists").args[1];
+	let at_end = InsertPoint::End(body);
+	let callee = create(rw, at_end, field("fn_target"), &[deriv_row], 1).1[0];
+	let invoked = create(rw, at_end, OpKind::Expr(ExprOp::Invoke), &[callee], 1).1[0];
+	let mut closing = spec(yield_op(), &[invoked], 0);
+	closing.frame = perm_frame;
+	rw.create(at_end, closing).expect("the derivation yield is created");
+	(layer, out[0])
+}
+
+/// `ProjectAttrs::judged` exists only for the layer's surviving guards that read a computed field:
+/// erasing all columns erases a judged layer outright, pruning the computed-reading guard drops
+/// `judged` and its derivation regions, and keeping the computed-reading guard retains them.
+#[tokio::test]
+async fn a_judged_layer_drops_its_derivations_once_no_guard_reads_them() {
+	// 1. Nothing reads any layer column (`SELECT VALUE id`): the whole layer goes, derivations
+	//    included.
+	let mut ir = empty_ir();
+	let mut facts = FactCache::new();
+	let at = InsertPoint::End(top_block(&ir));
+	let mut rw = Rewriter::new(&mut ir, &mut facts);
+	let (_, row) = create(&mut rw, at, literal(1), &[], 1);
+	let (_, delivered) = judged_layer_over(&mut rw, at, row[0]);
+	where_filter(&mut rw, at, delivered, &|rw, at, row| vec![compares(rw, at, row, "id")]);
+	let report = run(&Dce, &mut ir).await;
+	assert_eq!(report.rewrites, 1);
+	assert!(ops_of_tag(&ir, LAYER_OR_PROJECT).is_empty());
+
+	// 2. Only `guarded_a` (whose guard reads stored `a`) is read: `guarded_c` and `judged` both go.
+	let mut ir = empty_ir();
+	let mut facts = FactCache::new();
+	let at = InsertPoint::End(top_block(&ir));
+	let mut rw = Rewriter::new(&mut ir, &mut facts);
+	let (_, row) = create(&mut rw, at, literal(1), &[], 1);
+	let (_, delivered) = judged_layer_over(&mut rw, at, row[0]);
+	where_filter(&mut rw, at, delivered, &|rw, at, row| vec![compares(rw, at, row, "guarded_a")]);
+	let report = run(&Dce, &mut ir).await;
+	assert_eq!(report.rewrites, 1);
+	let layer = ops_of_tag(&ir, LAYER_OR_PROJECT)[0];
+	let OpKind::Logical(LogOp::Project(attrs)) = &ir.op(layer).expect("the layer stays").kind
+	else {
+		panic!("a projection");
+	};
+	assert!(attrs.judged.is_none(), "`judged` goes when no kept guard reads a computed field");
+	assert_eq!(ir.op(layer).expect("the layer").regions.len(), 2, "1 stored read + 1 guard frame");
+
+	// 3. `guarded_c` (whose guard reads computed `boom`) is read: `guarded_a` goes, `judged` stays.
+	let mut ir = empty_ir();
+	let mut facts = FactCache::new();
+	let at = InsertPoint::End(top_block(&ir));
+	let mut rw = Rewriter::new(&mut ir, &mut facts);
+	let (_, row) = create(&mut rw, at, literal(1), &[], 1);
+	let (_, delivered) = judged_layer_over(&mut rw, at, row[0]);
+	where_filter(&mut rw, at, delivered, &|rw, at, row| vec![compares(rw, at, row, "guarded_c")]);
+	let report = run(&Dce, &mut ir).await;
+	assert_eq!(report.rewrites, 1);
+	let layer = ops_of_tag(&ir, LAYER_OR_PROJECT)[0];
+	let OpKind::Logical(LogOp::Project(attrs)) = &ir.op(layer).expect("the layer stays").kind
+	else {
+		panic!("a projection");
+	};
+	assert!(attrs.judged.is_some(), "`judged` stays when a kept guard reads a computed field");
+	assert_eq!(
+		ir.op(layer).expect("the layer").regions.len(),
+		3,
+		"1 stored read + 1 guard frame + 1 judged derivation"
+	);
 }

@@ -51,6 +51,21 @@ pub(crate) enum AccumulatorState {
 	Boxed(Box<dyn Accumulator>),
 }
 
+impl Clone for AccumulatorState {
+	fn clone(&self) -> Self {
+		match self {
+			Self::Count(a) => Self::Count(a.clone()),
+			Self::CountField(a) => Self::CountField(a.clone()),
+			Self::CountPresent(a) => Self::CountPresent(a.clone()),
+			Self::Sum(a) => Self::Sum(a.clone()),
+			Self::Mean(a) => Self::Mean(a.clone()),
+			Self::Min(a) => Self::Min(a.clone()),
+			Self::Max(a) => Self::Max(a.clone()),
+			Self::Boxed(a) => Self::Boxed(a.clone_box()),
+		}
+	}
+}
+
 impl AccumulatorState {
 	/// A state left behind where one is moved out, which holds nothing.
 	pub(crate) fn placeholder() -> Self {
@@ -88,7 +103,52 @@ impl AccumulatorState {
 	/// [`Accumulator::update`].
 	#[inline]
 	pub(crate) fn update(&mut self, value: Value) -> anyhow::Result<()> {
-		self.as_accumulator_mut().update(value)
+		match self {
+			Self::Count(a) => a.update(value),
+			Self::CountField(a) => a.update(value),
+			Self::CountPresent(a) => a.update(value),
+			Self::Sum(a) => a.update(value),
+			Self::Mean(a) => a.update(value),
+			Self::Min(a) => a.update(value),
+			Self::Max(a) => a.update(value),
+			Self::Boxed(a) => a.update(value),
+		}
+	}
+
+	/// Fold a known numeric value directly without boxing a [`Value`].
+	#[inline]
+	pub(crate) fn update_number(&mut self, n: crate::val::Number) -> anyhow::Result<()> {
+		match self {
+			Self::Sum(a) => {
+				a.update_number(n);
+				Ok(())
+			}
+			Self::Mean(a) => {
+				a.update_number(n);
+				Ok(())
+			}
+			Self::Min(a) => {
+				a.update_number(n);
+				Ok(())
+			}
+			Self::Max(a) => {
+				a.update_number(n);
+				Ok(())
+			}
+			Self::Count(a) => {
+				a.inc();
+				Ok(())
+			}
+			Self::CountField(a) => {
+				a.update_truthy(n.is_truthy());
+				Ok(())
+			}
+			Self::CountPresent(a) => {
+				a.update_present(true);
+				Ok(())
+			}
+			Self::Boxed(a) => a.update(Value::Number(n)),
+		}
 	}
 
 	/// The state as a value, for an aggregate that spills its groups:

@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Result;
 use surrealdb_datastore::Transaction;
 use surrealdb_datastore::close::{ActionScope, CommitAction, RollbackAction};
+use surrealdb_datastore::values::hnsw::HnswElementCode;
 use tokio::sync::RwLock;
 use tracing::debug;
 use web_time::Instant;
@@ -48,7 +49,7 @@ use crate::trees::hnsw::heuristic::Heuristic;
 use crate::trees::hnsw::index::{HnswContext, ResidentGraph};
 use crate::trees::hnsw::layer::{HnswLayer, LayerState};
 use crate::trees::hnsw::{ElementId, Hnsw, HnswState};
-use crate::trees::knn::{DoublePriorityQueue, Ids64};
+use crate::trees::knn::{DoublePriorityQueue, Ids64, nearer};
 use crate::trees::vector::{SerializedVector, SharedVector, Vector};
 
 /// One vector a staged batch adds to the graph as a new element.
@@ -125,8 +126,12 @@ impl ElementSink for Staged<'_> {
 		ser_vec: &SerializedVector,
 	) -> Result<ElementId> {
 		let level = self.graph.draw_level();
+		let code = self.graph.keeps_binary_codes().then(|| vector.binary_code());
 		let id = self.staging.allocate(vector, level);
 		ctx.tx.set_key(&ctx.ikb.new_he_key(id), ser_vec).await?;
+		if let Some(code) = code {
+			ctx.tx.set_key(&ctx.ikb.new_hq_key(id), &HnswElementCode(code.into_words())).await?;
+		}
 		Ok(id)
 	}
 
@@ -236,7 +241,7 @@ impl BatchInput {
 				continue;
 			}
 			let d = elements.distance(q, &self.elements[j].vector);
-			if nearest.len() < efc || nearest.peek_last_dist().is_some_and(|last| d < last) {
+			if nearest.len() < efc || nearest.peek_last_dist().is_some_and(|last| nearer(d, last)) {
 				nearest.push(d, self.elements[j].id);
 				if nearest.len() > efc {
 					nearest.pop_last();
@@ -872,7 +877,7 @@ mod tests {
 	use surrealdb_datastore::Transaction;
 	use surrealdb_kvs::TransactionType;
 
-	use super::{NewElement, StagedGraph, build, build_on};
+	use super::{BatchInput, NewElement, StagedGraph, build, build_on};
 	use crate::IndexKeyBase;
 	use crate::catalog::{
 		DOC_IDS_FORMAT_VERSION, DatabaseId, Distance, HnswParams, IndexId, NamespaceId, TableId,
@@ -883,6 +888,7 @@ mod tests {
 	use crate::key::{KVKey, RawRange};
 	use crate::test_env::{CountingPlaces, TestIndexEnv, TestIndexStore};
 	use crate::trees::hnsw::batch::GraphBase;
+	use crate::trees::hnsw::elements::HnswElements;
 	use crate::trees::hnsw::flavor::with_hnsw;
 	use crate::trees::hnsw::index::{HnswCompactionOutcome, HnswIndex, ResidentGraph};
 	use crate::trees::vector::{SharedVector, Vector};
@@ -909,6 +915,7 @@ mod tests {
 			extend_candidates,
 			keep_pruned_connections,
 			use_hashed_vector: true,
+			quantizer: Default::default(),
 		}
 	}
 
@@ -1024,6 +1031,48 @@ mod tests {
 			}
 		}
 		Ok(())
+	}
+
+	/// Under COSINE a zero vector is at distance `NaN` from every vector. A
+	/// batch member's `efc` nearest members, once filled with zero vectors
+	/// that precede it, still take every member at a number, nearest first,
+	/// and drop the zero vectors for them.
+	#[tokio::test]
+	async fn batch_nearest_members_rank_vectors_with_no_direction_last() {
+		let ds = TestIndexStore::new().await;
+		let elements = HnswElements::new(
+			TB,
+			ikb(),
+			Distance::Cosine,
+			ds.index_stores().vector_cache().clone(),
+			DOC_IDS_FORMAT_VERSION,
+		);
+		let v =
+			|x: f32, y: f32| -> SharedVector { Vector::F32(Array1::from_vec(vec![x, y])).into() };
+		let vectors =
+			[v(0.0, 0.0), v(0.0, 0.0), v(0.0, 0.0), v(1.0, 0.0), v(1.0, 0.5), v(1.0, 0.1)];
+		let batch = (0..vectors.len())
+			.map(|i| NewElement {
+				id: 10 + i as u64,
+				level: 0,
+				vector: vectors[i].clone(),
+			})
+			.collect();
+		let input = BatchInput::new(10, batch);
+		for efc in [1, 2, 3, 4] {
+			let nearest = input.nearest_members(&elements, 3, 0, efc).to_vec();
+			let ids: Vec<u64> = nearest.iter().map(|(_, id)| *id).collect();
+			let numbers = efc.min(2);
+			assert_eq!(ids[..numbers], [15, 14][..numbers], "efc {efc}: {nearest:?}");
+			assert_eq!(ids.len(), efc, "efc {efc}: {nearest:?}");
+			for (d, id) in &nearest[numbers..] {
+				assert!(d.is_nan() && (10..13).contains(id), "efc {efc}: {nearest:?}");
+			}
+		}
+		// A zero vector's own nearest are all at `NaN`.
+		let nearest = input.nearest_members(&elements, 0, 0, 2).to_vec();
+		assert_eq!(nearest.len(), 2);
+		assert!(nearest.iter().all(|(d, _)| d.is_nan()), "{nearest:?}");
 	}
 
 	/// A store opened on a fresh SurrealKV directory, which gives read views.

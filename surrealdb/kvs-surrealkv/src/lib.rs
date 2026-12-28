@@ -19,8 +19,8 @@ use chrono::{DateTime, Utc};
 pub use cnf::SurrealKvConfig;
 use snapshot::SurrealKvSnapshot;
 use surrealdb_kvs::api::{
-	BoxFut, GetMultiResult, KeysResult, RangeKeyVisitor, ScanChunkStats, ScanCursorVals,
-	ScanResult, Transactable,
+	BoxFut, GetMultiResult, GetMultiStats, KeysResult, Lent, RangeKeyVisitor, ScanChunkStats,
+	ScanCursorVals, ScanResult, Transactable,
 };
 use surrealdb_kvs::config::SyncMode;
 use surrealdb_kvs::err::{Error, Result};
@@ -786,25 +786,60 @@ impl Transactable for Transaction {
 			}
 			// Load the inner transaction once for every key
 			let inner = self.inner.read().await;
-			let mut values = Vec::with_capacity(keys.len());
+			// The keys are read from one capture of the tree, not through its locks for each
+			let slices: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+			let values = match version {
+				Some(ts) => inner.get_many_at(&slices, ts).map_err(kvs_error)?,
+				None => inner.get_many(&slices).map_err(kvs_error)?,
+			};
 			let mut records = 0u64;
 			let mut value_bytes = 0u64;
-			for key in keys {
-				let found = match version {
-					Some(ts) => inner.get_at(key.as_slice(), ts).map_err(kvs_error)?,
-					None => inner.get(key.as_slice()).map_err(kvs_error)?,
-				};
-				if let Some(value) = &found {
-					records += 1;
-					value_bytes += value.len() as u64;
-				}
-				values.push(found);
+			for value in values.iter().flatten() {
+				records += 1;
+				value_bytes += value.len() as u64;
 			}
 			Ok(GetMultiResult {
 				values,
 				records,
 				value_bytes,
 			})
+		})
+	}
+
+	/// Reads the keys as [`Self::getm`] does and lends each value to `visit` where the engine
+	/// holds it, with no copy.
+	#[instrument(level = "trace", target = "surrealdb::core::kvs::api", skip(self, keys, visit))]
+	fn getm_with<'a>(
+		&'a self,
+		keys: &'a [Key<'a>],
+		version: Option<u64>,
+		visit: &'a mut (dyn FnMut(usize, Option<Lent<'_>>) + Send),
+	) -> BoxFut<'a, Result<GetMultiStats>> {
+		Box::pin(async move {
+			// Check to see if transaction is closed
+			if self.closed() {
+				return Err(Error::TransactionFinished);
+			}
+			// Versioned queries require a versioned datastore
+			if !keys.is_empty() {
+				self.ensure_versioned(version)?;
+			}
+			let inner = self.inner.read().await;
+			let slices: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+			let mut stats = GetMultiStats::default();
+			let mut count = |at: usize, value: Option<&[u8]>| {
+				if let Some(value) = value {
+					stats.records += 1;
+					stats.value_bytes += value.len() as u64;
+				}
+				visit(at, value.map(Lent::Borrowed));
+			};
+			match version {
+				Some(ts) => inner.get_many_at_with(&slices, ts, &mut count),
+				None => inner.get_many_with(&slices, &mut count),
+			}
+			.map_err(kvs_error)?;
+			Ok(stats)
 		})
 	}
 
@@ -1113,33 +1148,9 @@ impl Transactable for Transaction {
 						let mut iter = history_iter(&inner, beg.as_slice(), end.as_slice())?;
 						// Seek to the first key
 						iter.seek_first().map_err(kvs_error)?;
-						// History entries are sorted (key ASC, timestamp DESC),
-						// so the first entry with timestamp <= ts is the latest
-						// version for each key. We skip newer versions and only
-						// count non-tombstone entries.
-						while iter.valid() {
-							let key_ref = iter.key();
-							// This is the latest relevant version for this key
-							if key_ref.timestamp() <= ts {
-								// Store the current user key
-								let user_key = key_ref.user_key().to_vec();
-								// Check if this is a tombstone
-								let is_tombstone = key_ref.is_tombstone();
-								// Skip remaining older versions of this key
-								loop {
-									iter.next().map_err(kvs_error)?;
-									if !iter.valid() || iter.key().user_key() != user_key {
-										break;
-									}
-								}
-								// Count values which are not deletes
-								if !is_tombstone {
-									count += 1;
-								}
-							} else {
-								// This version is newer, skip it
-								iter.next().map_err(kvs_error)?;
-							}
+						let mut key = Vec::new();
+						while history_forward(&mut iter, ts, &mut key, None)? {
+							count += 1;
 						}
 					}
 					None => {
@@ -1331,6 +1342,7 @@ impl Transactable for Transaction {
 					let mut iter = history_iter(&inner, beg.as_slice(), end.as_slice())?;
 					iter.seek_first().map_err(kvs_error)?;
 					let mut examined = 0;
+					let mut user_key = Vec::new();
 					while iter.valid() && examined < budget {
 						let key_ref = iter.key();
 						if key_ref.timestamp() > ts {
@@ -1340,11 +1352,12 @@ impl Transactable for Transaction {
 						}
 						// The latest version as of `ts`; its older versions
 						// are passed over.
-						let user_key = key_ref.user_key().to_vec();
+						user_key.clear();
+						user_key.extend_from_slice(key_ref.user_key());
 						let is_tombstone = key_ref.is_tombstone();
 						loop {
 							iter.next().map_err(kvs_error)?;
-							if !iter.valid() || iter.key().user_key() != user_key {
+							if !iter.valid() || iter.key().user_key() != user_key.as_slice() {
 								break;
 							}
 						}

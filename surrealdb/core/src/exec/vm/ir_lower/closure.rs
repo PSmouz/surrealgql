@@ -61,6 +61,7 @@ use std::sync::Arc;
 
 use super::super::program::{ClosureDigest, ClosureValueSpec, Instr, Operand};
 use super::expr::{Lowerer, exactly, invariant, not_yet, region_at};
+use super::nested::call_limit;
 use super::units::UnitRequest;
 use crate::exec::AccessMode;
 use crate::exec::ir::core::ir::{Ir, Walk, WalkOrder};
@@ -235,6 +236,7 @@ impl Lowerer<'_> {
 		let unit = self.unit_for(UnitRequest::ClosureBody {
 			digest,
 			captures: slots.clone(),
+			limit: call_limit(self.ir, data)?,
 		})?;
 		let index = self.em.closure_value(ClosureValueSpec {
 			closure: Arc::clone(literal),
@@ -1027,6 +1029,7 @@ mod tests {
 				request: UnitRequest::ClosureBody {
 					digest: spec.digest,
 					captures: vec!["a".to_owned()],
+					limit: None,
 				},
 				id: spec.body,
 			}]

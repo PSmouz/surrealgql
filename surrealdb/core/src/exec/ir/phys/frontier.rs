@@ -125,8 +125,10 @@ pub(super) fn rows(ir: &Ir, cx: &PhysCx<'_>, pipeline: OpId, rows: &Rows) -> Opt
 		return None;
 	}
 	let source_ok = match kind_of(ir, rows.source)? {
-		PhysOp::TableScan(attrs) => !attrs.lightweight && attrs.topk.is_none(),
-		PhysOp::KeyRangeScan(attrs) => attrs.topk.is_none(),
+		PhysOp::TableScan(attrs) => {
+			!attrs.read.for_update && !attrs.lightweight && attrs.topk.is_none()
+		}
+		PhysOp::KeyRangeScan(attrs) => !attrs.read.for_update && attrs.topk.is_none(),
 		PhysOp::RecordScan(attrs) => !attrs.for_update && !attrs.lightweight,
 		PhysOp::IndexScan(_)
 		| PhysOp::IndexUnion(_)

@@ -247,8 +247,9 @@ impl FieldName {
 pub(super) struct StoredRow<'a> {
 	key: &'a [u8],
 	value: &'a [u8],
+	layouts: Option<&'a TableLayouts>,
 	/// Where the record's fields can be read in place.
-	layout: Layout<'a>,
+	layout: OnceCell<Layout<'a>>,
 	/// The record decoded whole, for a record the layout does not reach and
 	/// for the fields read from the key.
 	decoded: OnceCell<Value>,
@@ -316,14 +317,58 @@ impl<'a> StoredRow<'a> {
 	/// The row of the record `key` names, whose generation `layouts` admitted:
 	/// a document of a generation they vouch for is read in place without a
 	/// walk of its bytes.
-	pub(super) fn admitted(key: &'a [u8], value: &'a [u8], layouts: Option<&TableLayouts>) -> Self {
+	#[inline]
+	pub(super) fn admitted(
+		key: &'a [u8],
+		value: &'a [u8],
+		layouts: Option<&'a TableLayouts>,
+	) -> Self {
 		Self {
 			key,
 			value,
-			layout: Layout::of(value, layouts),
+			layouts,
+			layout: OnceCell::new(),
 			decoded: OnceCell::new(),
 			id: OnceCell::new(),
 		}
+	}
+
+	/// [`Self::admitted`] with the in-place layout resolved up front, for a
+	/// body known to read fields of the row
+	/// ([`Pipeline::reads_row`](super::program::Pipeline::reads_row)).
+	#[inline]
+	pub(super) fn admitted_reading_row(
+		key: &'a [u8],
+		value: &'a [u8],
+		layouts: Option<&'a TableLayouts>,
+	) -> Self {
+		Self {
+			key,
+			value,
+			layouts,
+			layout: OnceCell::from(Layout::of(value, layouts)),
+			decoded: OnceCell::new(),
+			id: OnceCell::new(),
+		}
+	}
+
+	/// The record decoded whole, if a read of this row decoded it.
+	#[inline]
+	pub(super) fn into_decoded(self) -> Option<Value> {
+		self.decoded.into_inner()
+	}
+
+	#[inline]
+	fn layout(&self) -> &Layout<'a> {
+		match self.layout.get() {
+			Some(layout) => layout,
+			None => self.init_layout(),
+		}
+	}
+
+	#[inline(never)]
+	fn init_layout(&self) -> &Layout<'a> {
+		self.layout.get_or_init(|| Layout::of(self.value, self.layouts))
 	}
 
 	/// The `id` of a record whose data is an object: its key, decoded alone.
@@ -346,7 +391,7 @@ impl<'a> StoredRow<'a> {
 		let Layout::Revision {
 			data,
 			fields,
-		} = &self.layout
+		} = self.layout()
 		else {
 			return None;
 		};
@@ -729,12 +774,12 @@ impl RowReader for StoredRow<'_> {
 	fn field(&self, name: &FieldName) -> anyhow::Result<Scalar<'_>> {
 		// A record's `id` is its key, whatever the stored value holds.
 		if name.as_str() == "id" {
-			if let Layout::Stored(_) = &self.layout {
+			if let Layout::Stored(_) = self.layout() {
 				return Ok(Scalar::of(self.key_id()?));
 			}
 			return self.decoded_field("id");
 		}
-		match &self.layout {
+		match self.layout() {
 			Layout::Stored(object) => match stored_field(object, name)? {
 				Some(v) => scalar_from_stored(v),
 				None => Ok(Scalar::None),
@@ -754,12 +799,12 @@ impl RowReader for StoredRow<'_> {
 		// A record's `id` is a record id, never an integer; the read still refuses a record the
 		// whole decode refuses.
 		if name.as_str() == "id" {
-			if let Layout::Whole = &self.layout {
+			if let Layout::Whole = self.layout() {
 				self.decoded()?;
 			}
 			return Ok(None);
 		}
-		if let Layout::Stored(object) = &self.layout {
+		if let Layout::Stored(object) = self.layout() {
 			return Ok(match stored_field(object, name)? {
 				Some(v) => v.as_int()?,
 				None => None,
@@ -809,7 +854,7 @@ impl RowReader for StoredRow<'_> {
 		// value; a record's `id` is its key, never an array.
 		if self.decoded.get().is_none()
 			&& name.as_str() != "id"
-			&& let Layout::Stored(object) = &self.layout
+			&& let Layout::Stored(object) = self.layout()
 		{
 			return match stored_field(object, name)? {
 				Some(value) => stored_numbers(value, out),
@@ -835,12 +880,12 @@ impl RowReader for StoredRow<'_> {
 		if let Some(whole) = self.decoded.get() {
 			return Ok(extract_vector(whole, path, out, limit));
 		}
-		if let Layout::Whole = self.layout {
+		if let Layout::Whole = self.layout() {
 			return Ok(extract_vector(self.decoded()?, path, out, limit));
 		}
 		// A record's `id` is its key, never a vector of numbers; it is read as any other reader
 		// reads it.
-		if let Layout::Stored(object) = &self.layout
+		if let Layout::Stored(object) = self.layout()
 			&& name.as_str() != "id"
 		{
 			let Some(value) = stored_field(object, name)? else {
@@ -855,7 +900,7 @@ impl RowReader for StoredRow<'_> {
 	}
 
 	fn has_any_field(&self, names: &[Strand]) -> anyhow::Result<bool> {
-		if let Layout::Stored(object) = &self.layout {
+		if let Layout::Stored(object) = self.layout() {
 			// The record is an object, so a read gives it the key's `id`.
 			for name in names {
 				if name.as_str() == "id" || object.get(name.as_str())?.is_some() {
@@ -1109,7 +1154,7 @@ mod tests {
 			let value =
 				crate::catalog::encode_record(DOCUMENT, None, &data, keyed).expect("encodes");
 			let row = StoredRow::new(&key, &value);
-			assert!(matches!(row.layout, Layout::Stored(_)), "read in place");
+			assert!(matches!(row.layout(), Layout::Stored(_)), "read in place");
 			for (name, stored) in fields.iter() {
 				let scalar = row.field(&FieldName::new(name)).expect("reads");
 				assert_eq!(scalar.to_value(), *stored, "{name}");
@@ -1223,7 +1268,7 @@ mod tests {
 			crate::catalog::encode_record(DOCUMENT, None, &data, Some(&rid)).expect("encodes");
 		let decoded = decode_record_value(&key, &value, None).expect("decodes");
 		let row = StoredRow::new(&key, &value);
-		assert!(matches!(row.layout, Layout::Stored(_)), "read in place");
+		assert!(matches!(row.layout(), Layout::Stored(_)), "read in place");
 		let (mut got, mut want) = (vec![Number::Int(-1)], vec![Number::Int(-1)]);
 		let mut compare = |row: &StoredRow<'_>| {
 			for parts in &paths {
@@ -1268,7 +1313,7 @@ mod tests {
 		value[b..b + 2].copy_from_slice(b"aa");
 		assert!(decode_record_value(&key, &value, None).is_err(), "a whole decode refuses it");
 		let row = StoredRow::new(&key, &value);
-		assert!(matches!(row.layout, Layout::Whole), "a refused document is decoded whole");
+		assert!(matches!(row.layout(), Layout::Whole), "a refused document is decoded whole");
 		for name in ["aa", "cc", "id"] {
 			let row = StoredRow::new(&key, &value);
 			assert!(row.field(&FieldName::new(name)).is_err(), "{name}");
@@ -1306,12 +1351,12 @@ mod tests {
 		let value =
 			crate::catalog::encode_record(DOCUMENT, None, &Value::from(5), None).expect("encodes");
 		let row = StoredRow::new(&key, &value);
-		assert!(matches!(row.layout, Layout::Whole));
+		assert!(matches!(row.layout(), Layout::Whole));
 		assert!(matches!(row.field(&FieldName::new("a")), Ok(Scalar::None)));
 		assert_eq!(row.record().expect("decodes"), Value::from(5));
 		let broken = [StoredRecord::MARKER, 0x80, 0x00];
 		let row = StoredRow::new(&key, &broken);
-		assert!(matches!(row.layout, Layout::Whole));
+		assert!(matches!(row.layout(), Layout::Whole));
 		assert!(row.field(&FieldName::new("a")).is_err());
 	}
 
@@ -1333,7 +1378,7 @@ mod tests {
 		value[1] |= StoredRecord::KEYED;
 		assert!(decode_record_value(&key, &value, None).is_err(), "a whole decode refuses it");
 		let row = StoredRow::new(&key, &value);
-		assert!(matches!(row.layout, Layout::Whole), "not read in place");
+		assert!(matches!(row.layout(), Layout::Whole), "not read in place");
 		assert!(row.field(&FieldName::new("a")).is_err());
 		let row = StoredRow::new(&key, &value);
 		assert!(row.field(&FieldName::new("id")).is_err());
@@ -1353,7 +1398,7 @@ mod tests {
 		value[at] = 0xFF;
 		assert!(decode_record_value(&key, &value, None).is_err(), "a whole decode refuses it");
 		let row = StoredRow::new(&key, &value);
-		assert!(matches!(row.layout, Layout::Whole), "not read in place");
+		assert!(matches!(row.layout(), Layout::Whole), "not read in place");
 		assert!(row.field(&FieldName::new("a")).is_err(), "the read of a refuses too");
 	}
 
@@ -1387,12 +1432,12 @@ mod tests {
 		};
 
 		let stored_row = StoredRow::new(&key, &stored_bytes);
-		assert!(matches!(stored_row.layout, Layout::Stored(_)));
+		assert!(matches!(stored_row.layout(), Layout::Stored(_)));
 		check(&stored_row);
 		assert!(stored_row.decoded.get().is_none(), "read in place without whole decode");
 
 		let rev_row = StoredRow::new(&key, &rev_bytes);
-		assert!(matches!(rev_row.layout, Layout::Revision { .. }));
+		assert!(matches!(rev_row.layout(), Layout::Revision { .. }));
 		check(&rev_row);
 
 		let value_row = ValueRow(&data);

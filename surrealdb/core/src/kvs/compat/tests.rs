@@ -82,8 +82,10 @@ fn version_writes_current_format(version_name: &str, type_name: &str, fixture: &
 	/// `StoredSubscriptionDefinition` gained the registration watermark
 	/// (2 -> 3) and embeds `Auth`, whose `ResourceKind` gained `Secret`
 	/// (5 -> 6), `StoredApiDefinition` gained `security` (2 -> 3),
-	/// `StoredIndexDefinition` gained `nulls_not_distinct` (2 -> 3), and
-	/// `StoredBucketDefinition` gained `presign_nonce` (1 -> 2).
+	/// `StoredIndexDefinition` gained `nulls_not_distinct` (2 -> 3),
+	/// `StoredBucketDefinition` gained `presign_nonce` (1 -> 2),
+	/// `StoredFunctionDefinition` gained `security` (4 -> 5), and
+	/// `SequenceDefinition` gained `increment` (1 -> 2).
 	/// Their fixtures still decode — the field defaults in — but re-encode a
 	/// revision higher. Each name drops off this list once a snapshot taken
 	/// after its bump exists to pin it, exactly as `V3_3_0_BUMPED` did at
@@ -98,6 +100,8 @@ fn version_writes_current_format(version_name: &str, type_name: &str, fixture: &
 		"DatabaseDefinition",
 		"StoredApiDefinition",
 		"StoredIndexDefinition",
+		"StoredFunctionDefinition",
+		"SequenceDefinition",
 	];
 	/// Fixtures of a type not itself bumped after the newest snapshot that
 	/// nonetheless *embed* one that was, so they carry its revision byte:

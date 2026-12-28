@@ -181,7 +181,7 @@ mod tests {
 		assert_eq!(r.len(), 1);
 	}
 
-	async fn change_feed_ts(tx: Transaction, tb: &TableDefinition, ts: u64) -> Vec<ChangeSet> {
+	async fn change_feed_ts(tx: Arc<Transaction>, tb: &TableDefinition, ts: u64) -> Vec<ChangeSet> {
 		let r = crate::cf::reader::read(
 			&tx,
 			tb.namespace_id,
@@ -197,7 +197,7 @@ mod tests {
 	}
 
 	async fn record_change_feed_entry(
-		tx: Transaction,
+		tx: Arc<Transaction>,
 		tb: &TableDefinition,
 		id: String,
 	) -> RecordId {

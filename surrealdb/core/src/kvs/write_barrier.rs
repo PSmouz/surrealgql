@@ -29,8 +29,12 @@
 //! own write transactions older than that read to end, and recording `!wa`. The barrier was raised
 //! after the build's commit, and the node read it after that, so every transaction of the node's
 //! whose snapshot predates the commit is among those it waited for. A node records its answer to
-//! the current barrier when it registers, before it opens a transaction of its own, so a node that
-//! joins later is never waited for.
+//! the current barrier when it first registers, which assumes the run has opened no write
+//! transaction of its own yet, as a datastore whose maintenance tasks start once it has registered
+//! has not, so a node that joins later is never waited for. A node that starts answering only after
+//! it registered first withdraws any answer recorded under its id, which covers none of the writes
+//! it may have open, and then answers the current barrier as the responder does
+//! ([`Datastore::publish_write_barrier_support`]).
 //!
 //! On a store that fences catalog changes ([`Transaction::fences_catalog_changes`]) a build
 //! that reads against a commit stamping its table's catalog version asks no other node: every
@@ -57,21 +61,68 @@
 //! nodes, and a commit admitted before the fence lapsed must land within what is left of it. A live
 //! node that has never answered a barrier, or whose heartbeat carries no mark, runs a
 //! release without it, and the build then proceeds without waiting, as that release's builds do.
+//!
+//! # A definition built inside its own transaction
+//!
+//! A build that reads before its definition commits, inside the transaction that defines the
+//! index, cannot wait for the writes older than a commit that has not happened. Its node holds back
+//! the writes of the table that open after the build begins waiting, until that transaction ends
+//! ([`DefinitionHold`]). Every other node does the same for its own writes: the build's barrier
+//! carries an entry (`!wd`, [`WriteBarrierHoldKey`]) naming the definition, written in the
+//! transaction that raises the barrier, and a node that answers the barrier holds back its writes
+//! of the table that open after its answer begins ([`Datastore::answer_write_barrier`]). The writes
+//! that opened before are the ones the answer waits for, so the build, which reads once every node
+//! has answered, reads each of them or none of them commits. A node that registers holds back every
+//! write of a table such an entry names, whether or not it answers barriers: one that does answers
+//! every barrier asked so far without waiting, and one that does not may run under an id whose
+//! earlier process recorded an answer a build has already relied on; a task of its own then ends
+//! those holds. It reads the entries once its registration has committed, since until then other
+//! nodes still read that earlier answer, and a barrier raised meanwhile is one the registration
+//! cannot see. That includes an entry an earlier run of the node left under the same id, whose
+//! commit may still land ([`Datastore::hold_back_for_open_definitions_once_registered`]).
+//!
+//! A node learns how the definition ended by polling ([`Datastore::watch_definition_holds`]):
+//!
+//! - The index is in the committed catalog: the definition committed. The writes held back are
+//!   refused as a retryable conflict, and so is every write of the table that opened before, since
+//!   none of them can see the index.
+//! - The entry is gone and the index is not in the catalog: the definition did not commit, and the
+//!   writes held back go on. The defining node removes the entry only once its transaction's commit
+//!   can no longer land: at once after a commit, and [`ABANDONED_COMMIT_SETTLE`] after any other
+//!   end ([`ForgetHoldRecord`]) or a raise that failed or was dropped ([`ArmedHoldRecord`]), or
+//!   once that settle has passed after the node next registers, for the entries its earlier run
+//!   left, one that landed late included.
+//! - The defining node's heartbeat is older than [`exclude_after`], and carries the mark of a node
+//!   that answers barriers (`!wh`), whose write fence refuses its commits once it lapses: no commit
+//!   it admitted can land any more, so the catalog decides as above. Its entries go with its row. A
+//!   defining node without the mark arms no fence, so its definition ends only with its entry or
+//!   its index.
+//!
+//! A node marks each heartbeat it records as one from a release that holds back its writes so
+//! (`!wk{nd}`, [`DefinitionHoldHeartbeatKey`]). A build inside its defining transaction warns
+//! while a live node's current heartbeat lacks the mark, and reads without that node's writes held
+//! back, as a release without the entry does.
 
+use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use surrealdb_datastore::triggers::{DefinitionHold, FencedTable};
+use surrealdb_catalog::IndexId;
+use surrealdb_datastore::close::{ActionScope, CommitAction, RollbackAction};
+use surrealdb_datastore::triggers::{ABANDONED_COMMIT_SETTLE, DefinitionHold, FencedTable};
 use surrealdb_kvs::key::Resumable;
 use uuid::Uuid;
 
-use crate::catalog::providers::NodeProvider;
-use crate::key::KVKeyDecode;
+use crate::catalog::providers::{NodeProvider, TableProvider};
 use crate::key::schema::{
-	CatalogFenceHeartbeatKey, CatalogFenceHeartbeatPrefix, WriteBarrierAckKey,
-	WriteBarrierAckPrefix, WriteBarrierHeartbeatKey, WriteBarrierHeartbeatPrefix, WriteBarrierKey,
-	WriteBarrierTargetKey, WriteBarrierTargetSeqPrefix,
+	CatalogFenceHeartbeatKey, CatalogFenceHeartbeatPrefix, DefinitionHoldHeartbeatKey,
+	DefinitionHoldHeartbeatPrefix, WriteBarrierAckKey, WriteBarrierAckPrefix,
+	WriteBarrierHeartbeatKey, WriteBarrierHeartbeatPrefix, WriteBarrierHoldKey,
+	WriteBarrierHoldPrefix, WriteBarrierHoldSeqPrefix, WriteBarrierKey, WriteBarrierTargetKey,
+	WriteBarrierTargetSeqPrefix,
 };
+use crate::key::{KVKeyDecode, Key, TypedRange};
 use crate::kvs::clock::SystemClock;
 use crate::kvs::sequences::Sequences;
 use crate::kvs::{
@@ -169,7 +220,131 @@ pub(crate) struct WriteBarrier {
 	/// Counts the wait, on `target`, as running for as long as it lives, for a transaction set
 	/// aside while it runs ([`surrealdb_datastore::triggers::LiveWrites::begin_wait`]).
 	_running: surrealdb_datastore::factory::WriteWait,
+	/// The entry that makes every node answering the barrier hold back the writes of `target`,
+	/// for a definition built inside its own transaction ([`HeldDefinition`]), until the defining
+	/// transaction takes over its removal ([`Self::take_hold_record`]).
+	record: Option<ArmedHoldRecord>,
+	/// Whether the wait still asks the nodes that answer whether they hold back their writes for
+	/// the definition the barrier carries ([`answers`]): set as a barrier carrying an entry is
+	/// raised, whoever then takes the entry over ([`Self::take_hold_record`]), and cleared once a
+	/// node that does not has been reported, so each wait reports one once.
+	checks_unheld: bool,
 }
+
+/// A definition built inside the transaction that defines it: the hold that transaction keeps on
+/// this datastore, and the index it defines.
+pub(crate) struct HeldDefinition<'a> {
+	pub(crate) hold: &'a DefinitionHold,
+	pub(crate) ix: IndexId,
+}
+
+/// An entry of a definition built inside its own transaction, whose build raised barrier `seq` on
+/// node `nd` (`!wd`, [`WriteBarrierHoldKey`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HoldRecord {
+	seq: u64,
+	nd: Uuid,
+	table: FencedTable,
+	ix: IndexId,
+}
+
+impl HoldRecord {
+	/// An entry of a definition of index `ix` on `table` built on node `nd`, whose build raised
+	/// barrier `seq`.
+	#[cfg(test)]
+	pub(crate) fn for_test(seq: u64, nd: Uuid, table: FencedTable, ix: IndexId) -> Self {
+		Self {
+			seq,
+			nd,
+			table,
+			ix,
+		}
+	}
+
+	pub(crate) fn key(&self) -> WriteBarrierHoldKey<'_> {
+		let (ns, db, tb) = &self.table;
+		WriteBarrierHoldKey {
+			seq: self.seq,
+			nd: self.nd,
+			ns: *ns,
+			db: *db,
+			tb: Cow::Borrowed(tb),
+			ix: self.ix,
+		}
+	}
+
+	fn decode(key: &[u8]) -> Result<Self> {
+		let key = WriteBarrierHoldKey::decode_key(key)?;
+		Ok(Self {
+			seq: key.seq,
+			nd: key.nd,
+			table: (key.ns, key.db, key.tb.into_owned()),
+			ix: key.ix,
+		})
+	}
+}
+
+/// An entry a raise may have committed ([`raise`]) that nothing else removes yet: dropped while it
+/// still holds the entry — with the raise's commit under way or failed, or with the barrier that
+/// raised it before the defining transaction takes over its removal
+/// ([`WriteBarrier::take_hold_record`]) — it removes the entry once [`ABANDONED_COMMIT_SETTLE`]
+/// has passed, when no commit of the raise can land any more ([`forget_hold_record_after`]).
+pub(crate) struct ArmedHoldRecord {
+	tf: TransactionFactory,
+	sequences: Sequences,
+	record: Option<HoldRecord>,
+}
+
+impl ArmedHoldRecord {
+	fn new(tf: &TransactionFactory, sequences: &Sequences, record: HoldRecord) -> Self {
+		Self {
+			tf: tf.clone(),
+			sequences: sequences.clone(),
+			record: Some(record),
+		}
+	}
+
+	/// Remove nothing: the raise's commit did not apply.
+	fn disarm(mut self) {
+		self.record = None;
+	}
+
+	/// The entry, whose removal the caller takes over.
+	fn into_record(mut self) -> HoldRecord {
+		self.record.take().expect("an armed entry holds its record until taken")
+	}
+}
+
+impl Drop for ArmedHoldRecord {
+	fn drop(&mut self) {
+		if let Some(record) = self.record.take() {
+			let settle = abandoned_settle(record.nd);
+			forget_hold_record_after(self.tf.clone(), self.sequences.clone(), record, settle);
+		}
+	}
+}
+
+/// A hold this datastore keeps for a definition another node builds inside its own transaction,
+/// until it learns how the definition ended ([`Datastore::watch_definition_holds`]).
+pub(crate) struct RemoteHold {
+	record: HoldRecord,
+	hold: Arc<DefinitionHold>,
+}
+
+/// The holds a datastore keeps for definitions built inside their transactions by other nodes,
+/// or by an earlier run of its own node, and whether a task of its own watches them.
+#[derive(Default)]
+pub(crate) struct KeptHolds {
+	kept: Vec<RemoteHold>,
+	/// Whether a task of its own ends these holds ([`watch_holds_of_a_node_without_answers`]),
+	/// as a datastore that answers no write barrier needs: the task clears it as it stops.
+	watched: bool,
+}
+
+/// [`KeptHolds`], shared with the tasks that end them ([`watch_holds_of_a_node_without_answers`],
+/// [`settle_earlier_run_hold`]), which keep only a weak handle: once the datastore is gone, no
+/// write is held back any more.
+pub(crate) type RemoteHolds = Arc<parking_lot::Mutex<KeptHolds>>;
 
 impl WriteBarrier {
 	/// Begin a wait for the write transactions that opened before now. On a store other nodes
@@ -179,20 +354,22 @@ impl WriteBarrier {
 	/// this datastore's own transactions alone (see the module documentation).
 	///
 	/// A build that reads before its definition commits, inside the transaction that defines the
-	/// index, passes that transaction's `hold`, which begins with the wait: the writes of the table
-	/// that open after it cannot see the index, and are held back until the transaction ends
-	/// ([`surrealdb_datastore::triggers::DefinitionHold`]).
+	/// index, passes that definition as `held`. Its transaction's hold begins with the wait: the
+	/// writes of the table that open after it cannot see the index, and are held back until the
+	/// transaction ends ([`surrealdb_datastore::triggers::DefinitionHold`]). The barrier carries
+	/// the definition to every other node, which holds back its own such writes from its answer on
+	/// ([`Self::take_hold_record`]).
 	pub(crate) async fn start(
 		tf: &TransactionFactory,
 		sequences: &Sequences,
 		node: Uuid,
 		target: FencedTable,
-		hold: Option<&DefinitionHold>,
+		held: Option<HeldDefinition<'_>>,
 		stamped: bool,
 	) -> Result<Self> {
 		// Counted before the epoch is read, so a transaction set aside after that read sees it.
 		let running = tf.begin_write_wait(Some(std::slice::from_ref(&target)));
-		let since = tf.live_writes().advance_holding(hold);
+		let since = tf.live_writes().advance_holding(held.as_ref().map(|held| held.hold));
 		let tx = tf.transaction(TransactionType::Read, sequences.clone()).await?;
 		let local_only = if tx.sole_writer() {
 			true
@@ -202,10 +379,12 @@ impl WriteBarrier {
 			false
 		};
 		tx.cancel().await?;
-		let asked = if local_only {
-			None
+		let (asked, record) = if local_only {
+			(None, None)
 		} else {
-			Some(raise(tf, sequences, &target).await?)
+			let held = held.map(|held| (node, held.ix));
+			let (asked, record) = raise(tf, sequences, &target, held).await?;
+			(Some(asked), record)
 		};
 		Ok(Self {
 			since,
@@ -214,7 +393,25 @@ impl WriteBarrier {
 			node,
 			target,
 			_running: running,
+			checks_unheld: record.is_some(),
+			record,
 		})
+	}
+
+	/// The entry that makes every node answering this barrier hold back the writes of its table,
+	/// for a definition built inside its own transaction, for the defining transaction to remove
+	/// as it ends ([`ForgetHoldRecord`]). `None` for every other build, on a store this datastore
+	/// writes alone, and once taken. An entry not taken is removed once the barrier is dropped
+	/// ([`ArmedHoldRecord`]).
+	pub(crate) fn take_hold_record(&mut self) -> Option<HoldRecord> {
+		self.record.take().map(ArmedHoldRecord::into_record)
+	}
+
+	/// Whether the wait still asks the nodes that answer whether they hold back their writes for
+	/// the definition the barrier carries ([`Self::checks_unheld`]).
+	#[cfg(test)]
+	pub(crate) fn checks_unheld(&self) -> bool {
+		self.checks_unheld
 	}
 
 	/// Whether the wait is over: every write transaction of this datastore that opened before it
@@ -237,9 +434,24 @@ impl WriteBarrier {
 		let Some(asked) = self.asked else {
 			return Ok(true);
 		};
+		// The nodes that answer are asked whether they hold back their writes for the definition
+		// the barrier carries, until one that does not has been reported: one may register while
+		// the wait runs.
 		let tx = tf.transaction(TransactionType::Read, sequences.clone()).await?;
-		let answered = catch!(tx, answers(&tx, self.node, asked).await);
+		let (answered, unheld) =
+			catch!(tx, answers(&tx, self.node, asked, self.checks_unheld).await);
 		tx.cancel().await?;
+		if let Some(nd) = unheld {
+			self.checks_unheld = false;
+			warn!(
+				target: "surrealdb::core::kvs::write_barrier",
+				node = %nd,
+				table = %self.target.2,
+				"a live node runs a release that does not hold back its writes for an index built \
+				 inside its defining transaction, so the build may miss a write that node makes to \
+				 the table before that transaction ends"
+			);
+		}
 		match answered {
 			Answers::All => Ok(true),
 			Answers::Pending => Ok(false),
@@ -334,7 +546,33 @@ async fn every_live_node_fences(tx: &Transaction, node: Uuid) -> Result<bool> {
 	Ok(true)
 }
 
-async fn answers(tx: &Transaction, node: Uuid, asked: u64) -> Result<Answers> {
+/// The keys naming the tables of the write barriers from `first` to `last` (`!wt`).
+fn target_span(first: u64, last: u64) -> Result<TypedRange<()>> {
+	Ok(WriteBarrierTargetSeqPrefix {
+		seq: first,
+	}
+	.range()?
+	.resume_after(
+		WriteBarrierTargetSeqPrefix {
+			seq: last,
+		}
+		.range()?
+		.end()
+		.as_slice(),
+		Direction::Backward,
+	))
+}
+
+/// How the live nodes other than `node` stand with barrier `asked`, and, with `holds`, one of
+/// them whose current heartbeat lacks the mark of a release that holds back its writes for a
+/// definition another node builds inside its transaction (`!wk`, [`DefinitionHoldHeartbeatKey`]),
+/// if there is one. A node whose heartbeat is older than [`exclude_after`] is left out.
+async fn answers(
+	tx: &Transaction,
+	node: Uuid,
+	asked: u64,
+	holds: bool,
+) -> Result<(Answers, Option<Uuid>)> {
 	let now = SystemClock::new().now();
 	let excluded_before = now - exclude_after(tx.write_commit_bound());
 	let mut acks = std::collections::HashMap::new();
@@ -345,26 +583,49 @@ async fn answers(tx: &Transaction, node: Uuid, asked: u64) -> Result<Answers> {
 	for (key, value) in tx.scan(WriteBarrierHeartbeatPrefix {}.range()?, u32::MAX, 0, None).await? {
 		beats.insert(WriteBarrierHeartbeatKey::decode_key(&key)?.nd, value);
 	}
+	let mut kept = std::collections::HashMap::new();
+	if holds {
+		for (key, value) in
+			tx.scan(DefinitionHoldHeartbeatPrefix {}.range()?, u32::MAX, 0, None).await?
+		{
+			kept.insert(DefinitionHoldHeartbeatKey::decode_key(&key)?.nd, value);
+		}
+	}
 	let mut pending = false;
+	let mut unheld = None;
 	for nd in tx.all_nodes().await?.iter() {
 		if nd.id == node || nd.heartbeat < excluded_before {
 			continue;
 		}
 		// A node last refreshed by a release without the barrier answers none.
 		if beats.get(&nd.id) != Some(&nd.heartbeat.value) {
-			return Ok(Answers::Unsupported(nd.id));
+			return Ok((Answers::Unsupported(nd.id), unheld));
+		}
+		if holds && unheld.is_none() && kept.get(&nd.id) != Some(&nd.heartbeat.value) {
+			unheld = Some(nd.id);
 		}
 		match acks.get(&nd.id) {
-			None => return Ok(Answers::Unsupported(nd.id)),
+			None => return Ok((Answers::Unsupported(nd.id), unheld)),
 			Some(ack) if *ack < asked => pending = true,
 			Some(_) => {}
 		}
 	}
-	Ok(if pending {
-		Answers::Pending
-	} else {
-		Answers::All
-	})
+	Ok((
+		if pending {
+			Answers::Pending
+		} else {
+			Answers::All
+		},
+		unheld,
+	))
+}
+
+/// A live node other than `node` whose current heartbeat lacks the mark of a release that holds
+/// back its writes for a definition built inside another node's transaction, as a build inside
+/// its defining transaction finds it ([`answers`]).
+#[cfg(test)]
+pub(crate) async fn unheld_node_for_test(tx: &Transaction, node: Uuid) -> Result<Option<Uuid>> {
+	Ok(answers(tx, node, 0, true).await?.1)
 }
 
 /// Raise `!wb` to a barrier of this build's own, past every barrier asked before this call, and
@@ -373,11 +634,24 @@ async fn answers(tx: &Transaction, node: Uuid, asked: u64) -> Result<Answers> {
 /// Every raise takes a barrier no other build shares, so this node's answer to a barrier only
 /// its own builds raised is known to pass no transaction a build elsewhere waits for
 /// ([`surrealdb_datastore::triggers::LiveWrites::answers_only_own`]).
+///
+/// With `held`, the node and index of a definition built inside its own transaction, it records
+/// the entry that makes every node answering the barrier hold back the writes of `target`, in the
+/// same transaction, so a node that reads the barrier reads the entry too. The entry is armed for
+/// removal before the commit is handed to the storage engine ([`ArmedHoldRecord`]): a commit that
+/// fails other than as a retryable conflict, or that is dropped while under way, may still land,
+/// so its entry is removed once [`ABANDONED_COMMIT_SETTLE`] has passed; the raise fails, and so
+/// does its build.
+///
+/// The raise compares `!wb` with the value it read, so it lands only if no other barrier was
+/// raised since that read: a late commit of a raise always takes the barrier just past the one
+/// current when it lands.
 async fn raise(
 	tf: &TransactionFactory,
 	sequences: &Sequences,
 	target: &FencedTable,
-) -> Result<u64> {
+	held: Option<(Uuid, IndexId)>,
+) -> Result<(u64, Option<ArmedHoldRecord>)> {
 	// Held until the barrier is recorded as this datastore's own, so no answer reads it first.
 	let _raising = tf.live_writes().lock_raises().await;
 	loop {
@@ -400,6 +674,15 @@ async fn raise(
 			)
 			.await
 		);
+		let record = held.map(|(nd, ix)| HoldRecord {
+			seq: next,
+			nd,
+			table: target.clone(),
+			ix,
+		});
+		if let Some(record) = &record {
+			catch!(tx, tx.set_key(&record.key(), &()).await);
+		}
 		if let Some(pruned) = next.checked_sub(KEPT_TARGETS) {
 			catch!(
 				tx,
@@ -412,12 +695,26 @@ async fn raise(
 				.await
 			);
 		}
-		match tx.commit().await {
+		// Armed before the commit is handed over: a commit that failed other than as a retryable
+		// conflict, or whose future is dropped while it is under way, may still land, and the
+		// build that raised it ends without registering its removal.
+		let armed = record.map(|record| ArmedHoldRecord::new(tf, sequences, record));
+		let committed = tx.commit().await;
+		#[cfg(test)]
+		if let Some(record) = armed.as_ref().and_then(|armed| armed.record.as_ref()) {
+			test_wait::after_raise_commits(record.nd).await;
+		}
+		match committed {
 			Ok(()) => {
 				tf.live_writes().note_own_barrier(next);
-				return Ok(next);
+				return Ok((next, armed));
 			}
-			Err(err) if is_retryable_transaction_conflict(&err) => continue,
+			Err(err) if is_retryable_transaction_conflict(&err) => {
+				if let Some(armed) = armed {
+					armed.disarm();
+				}
+				continue;
+			}
 			Err(err) => return Err(err),
 		}
 	}
@@ -465,13 +762,180 @@ impl Datastore {
 	/// elsewhere takes this node for one that predates the barrier, and would read past a write it
 	/// holds open. A read-only datastore, or a build without `maintenance-tasks`, whose node
 	/// answers no barrier, records nothing more.
+	///
+	/// An answer recorded under this node's id before then — by an earlier process of it, which
+	/// may have answered every barrier there will be as it shut down — covers none of this
+	/// datastore's writes, which may have opened since it registered. So it first withdraws that
+	/// answer, recording one that covers no barrier, barrier 0: the answer it then makes waits,
+	/// for every barrier asked so far, for the writes it has open, and takes the holds of those
+	/// barriers. A barrier asked later is answered as any other is. The answer is recorded rather
+	/// than removed: a node whose current heartbeat carries the mark of a node that answers
+	/// barriers, as a concurrent publish may record, but that has no answer, is taken for a node
+	/// without the barrier, which no build waits for ([`answers`]).
+	///
+	/// A shutdown that cancels the answer's wait records no heartbeat mark: the node then never
+	/// claims barrier support it has not finished taking up.
+	///
+	/// Before it answers, it holds back, from now on, its writes of every table a definition
+	/// another node builds inside its transaction names (`!wd`), whose holds an answer made since
+	/// this node registered without taking them would cover
+	/// ([`Self::hold_back_for_open_definitions_once_registered`]). Its writes that opened before
+	/// are the ones the answer waits for.
 	pub(crate) async fn publish_write_barrier_support(&self) -> Result<()> {
 		if self.is_read_only() || !cfg!(feature = "maintenance-tasks") {
 			return Ok(());
 		}
+		self.withdraw_write_barrier_answer().await?;
 		self.begin_answering_write_barriers();
+		self.hold_back_for_every_open_definition().await?;
 		self.answer_write_barrier(&self.shutdown).await?;
+		if self.shutdown.is_cancelled() {
+			return Ok(());
+		}
 		self.update_node().await
+	}
+
+	/// Record that this node has answered no write barrier, before it starts answering them
+	/// ([`Self::publish_write_barrier_support`]). A build elsewhere waits for a node that answers
+	/// barriers until its answer covers the build's, and takes one that does not yet for a node
+	/// without the barrier, as it did before.
+	async fn withdraw_write_barrier_answer(&self) -> Result<()> {
+		let tx = self.transaction(TransactionType::Write).await?;
+		catch!(
+			tx,
+			tx.set_key(
+				&WriteBarrierAckKey {
+					nd: self.id(),
+				},
+				&0u64
+			)
+			.await
+		);
+		tx.commit().await
+	}
+
+	/// Hold back, from now on, this datastore's writes of every table a definition another node
+	/// builds inside its transaction names (`!wd`), once this node's registration has committed,
+	/// whether or not it answers write barriers. A node
+	/// that answers them answers every barrier asked so far without waiting; one that answers none
+	/// may run under an id whose earlier process recorded an answer, which a build that has read
+	/// already took as covering this node's writes. A read-only datastore commits no writes, and
+	/// holds none back.
+	///
+	/// Read in a transaction that begins after the registration committed, not in the
+	/// registration's own: until that commit, other nodes still read the answer and heartbeat mark
+	/// an earlier process recorded under this id, so a build that raised its barrier while the
+	/// registration was open may have taken that answer as covering this node, and its entry is
+	/// one the registration's snapshot cannot see. A barrier raised after the commit is answered
+	/// as this node's answer, or its unmarked heartbeat, then says.
+	///
+	/// The first registration of this run that gets this far also takes over, in the same read,
+	/// the entries an earlier run of this node left ([`Self::adopt_hold_records_of_earlier_runs`]),
+	/// and records the barrier it read as the one this run registered at
+	/// ([`Datastore::registered_at_barrier`]). A registration whose read fails records nothing, so
+	/// the one attempted again reads again.
+	///
+	/// A datastore that answers no barrier watches no hold as it answers, so a task of its own
+	/// ends every hold it keeps, these and any it kept from before a restart in place
+	/// ([`watch_holds_of_a_node_without_answers`]).
+	pub(crate) async fn hold_back_for_open_definitions_once_registered(&self) -> Result<()> {
+		use std::sync::atomic::Ordering;
+		let first = self.registered_at_barrier.load(Ordering::SeqCst) == u64::MAX;
+		if self.is_read_only() && !first {
+			return Ok(());
+		}
+		let live = self.transaction_factory().live_writes();
+		// A first registration reads while no raise through this datastore is between its commit
+		// and its record as this run's own, so an entry of this node's id is this run's only from
+		// its first barrier on: a run may raise barriers before its registration completes, as
+		// one whose maintenance tasks start before it registers, or whose registration is
+		// attempted again.
+		let raising = if first {
+			Some(live.lock_raises().await)
+		} else {
+			None
+		};
+		let first_own = live.first_own_barrier();
+		let tx = self.transaction(TransactionType::Read).await?;
+		let read = async {
+			// Read with the entries, which are written with the barrier they carry, so every entry
+			// read here is of a barrier no newer than this one.
+			let registered = if first {
+				Some(tx.get_key(&WriteBarrierKey {}, None).await?.unwrap_or(0))
+			} else {
+				None
+			};
+			let mut others = Vec::new();
+			let mut own = Vec::new();
+			for key in tx.keys(WriteBarrierHoldPrefix {}.range()?, u32::MAX, 0, None).await? {
+				let record = HoldRecord::decode(&key)?;
+				if record.nd != self.id() {
+					others.push(record);
+				} else if first && first_own.is_none_or(|own| record.seq < own) {
+					own.push(record);
+				}
+			}
+			Ok::<_, anyhow::Error>((registered, others, own))
+		}
+		.await;
+		let (registered, others, own) = catch!(tx, read);
+		tx.cancel().await?;
+		drop(raising);
+		if let Some(registered) = registered {
+			self.adopt_hold_records_of_earlier_runs(registered, own);
+		}
+		if !self.is_read_only() && !others.is_empty() {
+			// Every write of the table this node opens from now on is held back.
+			self.begin_definition_holds(others);
+		}
+		if !self.advertises_write_barrier() {
+			self.watch_holds_without_answers();
+		}
+		Ok(())
+	}
+
+	/// End every hold this datastore keeps for a definition another node builds inside its
+	/// transaction, as a shutdown does once its write fence refuses every commit of this node.
+	/// Each ends as one whose definition committed, which refuses the writes it held back at once
+	/// rather than at the end of their wait: none of them could commit any more, and a refusal
+	/// never lets through a write that may lack the index. A watch of the holds finds none left,
+	/// and stops.
+	pub(crate) fn end_definition_holds_for_shutdown(&self) {
+		let ending: Vec<_> =
+			self.remote_holds.lock().kept.drain(..).map(|kept| kept.hold).collect();
+		let live = self.transaction_factory().live_writes();
+		for hold in ending {
+			live.end_hold_as(&hold, true);
+		}
+	}
+
+	/// Start the task that ends the holds this datastore keeps, while it answers no write barrier
+	/// ([`watch_holds_of_a_node_without_answers`]), unless one runs or no hold is kept.
+	pub(crate) fn watch_holds_without_answers(&self) {
+		{
+			let mut kept = self.remote_holds.lock();
+			if kept.kept.is_empty() || kept.watched {
+				return;
+			}
+			kept.watched = true;
+		}
+		watch_holds_of_a_node_without_answers(
+			self.transaction_factory().clone(),
+			self.sequences().clone(),
+			Arc::downgrade(&self.remote_holds),
+		);
+	}
+
+	/// Hold back, from now on, this datastore's writes of every table a definition another node
+	/// builds inside its transaction names (`!wd`), for each one whose hold is not already kept.
+	async fn hold_back_for_every_open_definition(&self) -> Result<()> {
+		let tx = self.transaction(TransactionType::Read).await?;
+		let records = catch!(tx, self.hold_records_of_others(&tx, None).await);
+		tx.cancel().await?;
+		if !records.is_empty() {
+			self.begin_definition_holds(records);
+		}
+		Ok(())
 	}
 
 	/// Whether this node records that it answers write barriers: one that answers them
@@ -481,22 +945,31 @@ impl Datastore {
 		self.is_read_only() || self.answers_write_barriers.load(std::sync::atomic::Ordering::SeqCst)
 	}
 
-	/// Record, in `txn`, this node's answer to the current write barrier, as it registers: the
-	/// node has opened no transaction of its own yet, so it answers every barrier asked so far. A
-	/// read-only datastore commits no writes, so it answers every barrier there will be.
+	/// Record, in `txn`, this node's answer to the current write barrier, as it registers. The
+	/// first registration of this run answers every barrier asked so far, which assumes the run
+	/// has opened no write transaction of its own yet, as a datastore whose maintenance tasks start
+	/// once it has registered has not. A later one, or the first attempted again once its
+	/// commit has landed ([`Datastore::registration_answered`]), may come while this run's write
+	/// transactions are open, so it leaves the answer it finds for the responder to move on once
+	/// they have ended ([`Self::answer_write_barrier`]), and records an answer of 0, which covers
+	/// no barrier, where it finds none. A read-only datastore commits no writes, so it answers
+	/// every barrier there will be. Once the registration has committed, it holds back this node's
+	/// writes for the definitions those barriers carry
+	/// ([`Self::hold_back_for_open_definitions_once_registered`]).
 	pub(crate) async fn register_write_barrier_answer(&self, txn: &Transaction) -> Result<()> {
+		let key = WriteBarrierAckKey {
+			nd: self.id(),
+		};
 		let answer = if self.is_read_only() {
 			u64::MAX
-		} else {
+		} else if !self.registration_answered.load(std::sync::atomic::Ordering::SeqCst) {
 			txn.get_key(&WriteBarrierKey {}, None).await?.unwrap_or(0)
+		} else if txn.get_key(&key, None).await?.is_some() {
+			return Ok(());
+		} else {
+			0
 		};
-		txn.set_key(
-			&WriteBarrierAckKey {
-				nd: self.id(),
-			},
-			&answer,
-		)
-		.await
+		txn.set_key(&key, &answer).await
 	}
 
 	/// Answer every write barrier there will be, as a node shutting down does once its writes
@@ -522,10 +995,22 @@ impl Datastore {
 	/// node's is missing: wait until every write transaction this datastore opened before reading
 	/// the barrier has ended, then record the answer. Where no barrier has been raised the answer
 	/// is 0, which covers none, and is recorded without a wait. Answers whether it recorded one.
+	///
+	/// Each barrier the answer covers that names a definition another node builds inside its
+	/// transaction (`!wd`) makes this datastore hold back its writes of that table that open after
+	/// the answer begins, until it learns how the definition ended. Each call first ends the holds
+	/// whose definitions have ended ([`Self::watch_definition_holds`]).
 	pub(crate) async fn answer_write_barrier(
 		&self,
 		canceller: &tokio_util::sync::CancellationToken,
 	) -> Result<bool> {
+		if let Err(err) = self.watch_definition_holds().await {
+			warn!(
+				target: "surrealdb::core::kvs::write_barrier",
+				error = %err,
+				"could not learn how the index definitions holding back this node's writes ended"
+			);
+		}
 		let live = self.transaction_factory().live_writes();
 		// Read, and judged, while no raise through this datastore is between its commit and its
 		// record as this datastore's own.
@@ -542,6 +1027,33 @@ impl Datastore {
 			)
 			.await
 		);
+		// Read with the barrier, which was raised in the transaction that wrote them, and only
+		// when there is a barrier to answer.
+		let unanswered = match (asked, answered) {
+			(Some(asked), Some(answered)) => answered < asked,
+			(None, Some(_)) => false,
+			(_, None) => true,
+		};
+		let (records, target_keys) = if let (true, Some(last)) = (unanswered, asked) {
+			let first = answered.map_or(0, |answered| answered.saturating_add(1));
+			let records = catch!(tx, self.hold_records_of_others(&tx, Some((first, last))).await);
+			// The targets of `(answered, asked]`, one key per barrier, in order, written with
+			// them.
+			let target_keys = match answered {
+				Some(answered) if last.saturating_sub(answered) <= KEPT_TARGETS => {
+					let covered = catch!(tx, target_span(first, last));
+					Some(catch!(
+						tx,
+						tx.keys(covered, u32::try_from(KEPT_TARGETS).unwrap_or(u32::MAX), 0, None)
+							.await
+					))
+				}
+				_ => None,
+			};
+			(records, target_keys)
+		} else {
+			(Vec::new(), None)
+		};
 		tx.cancel().await?;
 		// A node whose answer is gone — removed with its row while it kept running — answers
 		// again, or every build would take it for a node without the barrier.
@@ -565,29 +1077,8 @@ impl Datastore {
 		// The tables the barriers this answer covers were raised for, and those of the ones other
 		// nodes' builds raised; every table where one of them is no longer kept, or the answer
 		// covers more than are kept.
-		let (targets, others) = match answered {
-			Some(answered) if asked.saturating_sub(answered) <= KEPT_TARGETS => {
-				// The targets of `(answered, asked]`, one key per barrier, in order.
-				let covered = WriteBarrierTargetSeqPrefix {
-					seq: answered.saturating_add(1),
-				}
-				.range()?
-				.resume_after(
-					WriteBarrierTargetSeqPrefix {
-						seq: asked,
-					}
-					.range()?
-					.end()
-					.as_slice(),
-					Direction::Backward,
-				);
-				let tx = self.transaction(TransactionType::Read).await?;
-				let keys = catch!(
-					tx,
-					tx.keys(covered, u32::try_from(KEPT_TARGETS).unwrap_or(u32::MAX), 0, None)
-						.await
-				);
-				tx.cancel().await?;
+		let (targets, others) = match (answered, target_keys) {
+			(Some(answered), Some(keys)) => {
 				let mut seen = std::collections::BTreeSet::new();
 				let mut tables: Vec<FencedTable> = Vec::new();
 				let mut others: Vec<FencedTable> = Vec::new();
@@ -621,7 +1112,10 @@ impl Datastore {
 		let _running = (covers_barrier && !only_own)
 			.then(|| self.transaction_factory().begin_write_wait(others.as_deref()));
 		if covers_barrier {
-			let since = live.advance();
+			// Begun with the epoch the answer waits through: every write of their tables counted
+			// in after it is held back, and every one counted in before is waited for. An answer
+			// of 0 covers no barrier, and so no entry.
+			let since = self.begin_definition_holds(records);
 			let began = web_time::Instant::now();
 			while !local_writes_settled(live, since, began, self.id(), targets.as_deref()) {
 				if canceller.is_cancelled() {
@@ -645,6 +1139,640 @@ impl Datastore {
 		live.forget_own_barriers_through(asked);
 		Ok(true)
 	}
+}
+
+impl Datastore {
+	/// The entries of definitions other nodes build inside their transactions (`!wd`), read in
+	/// `tx`: of every barrier, or of those from the first of `seqs` to the last.
+	async fn hold_records_of_others(
+		&self,
+		tx: &Transaction,
+		seqs: Option<(u64, u64)>,
+	) -> Result<Vec<HoldRecord>> {
+		let (first, last) = seqs.unwrap_or((0, u64::MAX));
+		let mut records = hold_records_between(tx, first, last).await?;
+		records.retain(|record| record.nd != self.id());
+		Ok(records)
+	}
+
+	/// Hold back this datastore's writes of each table `records` names, for the definition each
+	/// names, unless a hold for it is already kept, from the epoch this moves from, which it
+	/// answers ([`surrealdb_datastore::triggers::LiveWrites::advance_holding_each`]): every write
+	/// of their tables counted in after it is held back.
+	///
+	/// Each hold is begun before another caller can find it kept, so a caller that finds it
+	/// kept, and moves the epoch on after, finds it holding back every write counted in after its
+	/// own epoch.
+	fn begin_definition_holds(&self, records: Vec<HoldRecord>) -> u64 {
+		let live = self.transaction_factory().live_writes();
+		let mut kept = self.remote_holds.lock();
+		let mut begun = Vec::new();
+		for record in records {
+			if kept.kept.iter().any(|kept| kept.record == record) {
+				continue;
+			}
+			let hold = live.hold_for_another_node(record.table.clone());
+			begun.push(Arc::clone(&hold));
+			kept.kept.push(RemoteHold {
+				record,
+				hold,
+			});
+		}
+		live.advance_holding_each(&begun)
+	}
+
+	/// End each hold this datastore keeps for a definition another node builds inside its
+	/// transaction whose definition has ended, read in a transaction of its own:
+	///
+	/// - The index is in the committed catalog: it committed, and the hold ends as one whose
+	///   definition committed, refusing the writes it held back.
+	/// - Its entry is gone, or the defining node's heartbeat is older than [`exclude_after`], and
+	///   the index is not in the catalog: no commit of it can land any more, and the writes the
+	///   hold held back go on.
+	///
+	/// Costs nothing while no such hold is kept.
+	pub(crate) async fn watch_definition_holds(&self) -> Result<()> {
+		end_ended_definition_holds(self.transaction_factory(), self.sequences(), &self.remote_holds)
+			.await
+	}
+
+	/// Remove, in `txn`, the entries node `nd` left of the definitions it built inside their
+	/// transactions (`!wd`), as its row is removed.
+	pub(crate) async fn clear_hold_records_of(&self, txn: &Transaction, nd: Uuid) -> Result<()> {
+		for key in txn.keys(WriteBarrierHoldPrefix {}.range()?, u32::MAX, 0, None).await? {
+			if HoldRecord::decode(&key)?.nd == nd {
+				txn.del(Key::from(key.as_slice())).await?;
+			}
+		}
+		Ok(())
+	}
+
+	/// Take over, as this run first registers its node, `own`: the entries an earlier run of this
+	/// node left of the definitions it built inside their transactions (`!wd`), read once the
+	/// registration committed, with the newest barrier then, `registered`
+	/// ([`Self::hold_back_for_open_definitions_once_registered`]). Each is of a barrier older than
+	/// the first this run raised, if it has raised one, so none of them is its own. A later
+	/// registration of this run takes over nothing.
+	///
+	/// An earlier run's commit whose outcome was unknown may still land, so this node holds back
+	/// its own writes of each such table, as for another node's definition, until
+	/// [`ABANDONED_COMMIT_SETTLE`] has passed, when no such commit can land any more: the catalog
+	/// then decides how the hold ends, and the entry is removed ([`settle_earlier_run_hold`]). A
+	/// watch that learns the end sooner ends it sooner ([`Self::watch_definition_holds`]).
+	///
+	/// A raise of the earlier run whose commit lands only after that read leaves an entry no read
+	/// here finds, and which no task of that run removes; once the same settle has passed, the
+	/// entry is removed ([`remove_late_earlier_run_record`]).
+	///
+	/// A read-only datastore commits no writes, so it holds none back; it still removes the
+	/// entries once the settle has passed, through bookkeeping transactions
+	/// ([`forget_hold_record`]), since every other node's writes of their tables wait for them
+	/// while this node's heartbeat stays fresh.
+	fn adopt_hold_records_of_earlier_runs(&self, registered: u64, own: Vec<HoldRecord>) {
+		self.registered_at_barrier.store(registered, std::sync::atomic::Ordering::SeqCst);
+		let settle = abandoned_settle(self.id());
+		remove_late_earlier_run_record(
+			settle,
+			self.transaction_factory().clone(),
+			self.sequences().clone(),
+			self.id(),
+			registered,
+		);
+		if own.is_empty() {
+			return;
+		}
+		// A read-only datastore commits no writes, so it holds none back: it only removes the
+		// entries, once no commit of that run can land.
+		if self.is_read_only() {
+			for record in own {
+				forget_hold_record_after(
+					self.transaction_factory().clone(),
+					self.sequences().clone(),
+					record,
+					settle,
+				);
+			}
+			return;
+		}
+		// Every write of each table this node opens from now on is held back.
+		self.begin_definition_holds(own.clone());
+		// A watch ends each sooner once the catalog shows its index; the entry is removed only
+		// once the settle has passed, by a task of its own.
+		for record in own {
+			settle_earlier_run_hold(
+				settle,
+				self.transaction_factory().clone(),
+				self.sequences().clone(),
+				Arc::downgrade(&self.remote_holds),
+				record,
+			);
+		}
+	}
+}
+
+/// The entries of definitions built inside their transactions (`!wd`) of the barriers from
+/// `first` to `last`, read in `tx`.
+async fn hold_records_between(tx: &Transaction, first: u64, last: u64) -> Result<Vec<HoldRecord>> {
+	if first > last {
+		return Ok(Vec::new());
+	}
+	let range = WriteBarrierHoldSeqPrefix {
+		seq: first,
+	}
+	.range()?
+	.resume_after(
+		WriteBarrierHoldSeqPrefix {
+			seq: last,
+		}
+		.range()?
+		.end()
+		.as_slice(),
+		Direction::Backward,
+	);
+	tx.keys(range, u32::MAX, 0, None).await?.iter().map(|key| HoldRecord::decode(key)).collect()
+}
+
+/// How each of `records` whose definition has ended ended: whether it committed. One whose
+/// definition may still commit is left out.
+///
+/// A defining node's heartbeat older than [`exclude_after`] ends a definition only while that
+/// heartbeat carries the mark of a node that answers write barriers (`!wh`,
+/// [`WriteBarrierHeartbeatKey`]): such a node's write fence refuses its commits once its heartbeat
+/// lapses ([`surrealdb_datastore::triggers::WriteFence`]). A node without the mark, or without a
+/// row, arms no fence and may still commit, so its definition ends only with its entry or its
+/// index.
+async fn definitions_ended(
+	tx: &Transaction,
+	records: &[HoldRecord],
+) -> Result<Vec<(HoldRecord, bool)>> {
+	let now = SystemClock::new().now();
+	let excluded_before = now - exclude_after(tx.write_commit_bound());
+	let mut ended = Vec::new();
+	for record in records {
+		let (ns, db, tb) = &record.table;
+		let indexes = tx.all_tb_indexes(*ns, *db, tb, None).await?;
+		if indexes.iter().any(|ix| ix.index_id == record.ix) {
+			ended.push((record.clone(), true));
+			continue;
+		}
+		let entry: Option<()> = tx.get_key(&record.key(), None).await?;
+		if entry.is_none() {
+			ended.push((record.clone(), false));
+			continue;
+		}
+		// Only the defining node's own row and mark are read, and only while its entry stays.
+		let lapsed = match tx.get_node(record.nd).await? {
+			Some(nd) if nd.heartbeat < excluded_before => {
+				let mark: Option<u64> = tx
+					.get_key(
+						&WriteBarrierHeartbeatKey {
+							nd: record.nd,
+						},
+						None,
+					)
+					.await?;
+				mark == Some(nd.heartbeat.value)
+			}
+			_ => false,
+		};
+		if lapsed {
+			ended.push((record.clone(), false));
+		}
+	}
+	Ok(ended)
+}
+
+/// End each of `holds` whose definition has ended ([`Datastore::watch_definition_holds`]).
+async fn end_ended_definition_holds(
+	tf: &TransactionFactory,
+	sequences: &Sequences,
+	holds: &RemoteHolds,
+) -> Result<()> {
+	let records: Vec<HoldRecord> =
+		holds.lock().kept.iter().map(|kept| kept.record.clone()).collect();
+	if records.is_empty() {
+		return Ok(());
+	}
+	let tx = tf.transaction(TransactionType::Read, sequences.clone()).await?;
+	let ended = catch!(tx, definitions_ended(&tx, &records).await);
+	tx.cancel().await?;
+	if ended.is_empty() {
+		return Ok(());
+	}
+	// Taken out under the lock, and ended once it is released.
+	let mut ending = Vec::new();
+	holds.lock().kept.retain(|kept| {
+		match ended.iter().find(|(record, _)| *record == kept.record) {
+			Some((_, committed)) => {
+				ending.push((Arc::clone(&kept.hold), *committed));
+				false
+			}
+			None => true,
+		}
+	});
+	let live = tf.live_writes();
+	for (hold, committed) in ending {
+		live.end_hold_as(&hold, committed);
+	}
+	Ok(())
+}
+
+/// Watch, every [`WRITE_BARRIER_POLL`], the holds a node that answers no write barrier keeps
+/// ([`Datastore::hold_back_for_open_definitions_once_registered`]), ending each whose definition
+/// has ended ([`end_ended_definition_holds`]), in a task of its own. It stops once no hold is kept,
+/// once the datastore that keeps them is gone, or once the storage engine shuts down, and records
+/// that it stopped ([`KeptHolds::watched`]); a read that fails otherwise is attempted again at the
+/// next poll. A node that later answers barriers ends the same holds as it answers, which is
+/// idempotent.
+fn watch_holds_of_a_node_without_answers(
+	tf: TransactionFactory,
+	sequences: Sequences,
+	holds: std::sync::Weak<parking_lot::Mutex<KeptHolds>>,
+) {
+	common::rt::spawn_detached(async move {
+		loop {
+			common::time::sleep(WRITE_BARRIER_POLL).await;
+			// Without the datastore no write is held back any more.
+			let Some(holds) = holds.upgrade() else {
+				return;
+			};
+			{
+				let mut kept = holds.lock();
+				if kept.kept.is_empty() {
+					kept.watched = false;
+					return;
+				}
+			}
+			if let Err(err) = end_ended_definition_holds(&tf, &sequences, &holds).await {
+				if crate::kvs::is_shutdown_error(&err) {
+					holds.lock().watched = false;
+					return;
+				}
+				warn!(
+					target: "surrealdb::core::kvs::write_barrier",
+					error = %err,
+					"could not learn how the index definitions holding back this node's writes ended"
+				);
+			}
+		}
+	});
+}
+
+/// Remove `record` from the store once `after` has passed, in a task of its own
+/// ([`forget_hold_record`]): on the ambient tokio runtime, or on `wasm32-unknown-unknown`, which
+/// has none, on the JavaScript event loop. Called from drop guards ([`ArmedHoldRecord`],
+/// [`HoldRecordEnd`]), so a native call outside any runtime, such as a transaction dropped after
+/// its runtime shut down, removes nothing: the node's next run takes the entry over and removes it
+/// ([`Datastore::adopt_hold_records_of_earlier_runs`]), and other nodes stop holding back for it
+/// once its heartbeat, marked as one of a node whose write fence is armed, lapses
+/// ([`exclude_after`]).
+pub(crate) fn forget_hold_record_after(
+	tf: TransactionFactory,
+	sequences: Sequences,
+	record: HoldRecord,
+	after: Duration,
+) {
+	let forget = async move {
+		common::time::sleep(after).await;
+		forget_hold_record(&tf, &sequences, &record).await;
+	};
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+	common::rt::spawn_detached(forget);
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+		drop(runtime.spawn(forget));
+	}
+}
+
+/// How many times a read of the settle of a hold is attempted, and how many failed removals of an
+/// entry pass before each further one is logged.
+const HOLD_RECORD_ATTEMPTS: u32 = 8;
+
+/// Remove `record` from the store, in a bookkeeping transaction, retrying a remove that fails, with
+/// a pause that doubles up to [`HOLD_RECORD_RETRY_CAP`], until it succeeds or the storage engine
+/// shuts down: while the entry stays, every node holds back its writes of the table, so a remove is
+/// never given up. The first [`HOLD_RECORD_ATTEMPTS`] failures pass quietly; each failure after
+/// them is logged.
+async fn forget_hold_record(tf: &TransactionFactory, sequences: &Sequences, record: &HoldRecord) {
+	let mut pause = WRITE_BARRIER_POLL;
+	let mut attempt: u32 = 0;
+	loop {
+		attempt = attempt.saturating_add(1);
+		let removed = async {
+			// A bookkeeping write, so a node open read-only still removes the entries its
+			// earlier run left. Exempt from the heartbeat fence, which refuses this node's writes
+			// while its heartbeat has lapsed and from the start of a shutdown: an entry goes only
+			// once the defining transaction's commit cannot land, and while it stays every node
+			// holds back its writes of the table.
+			let tx = tf.bookkeeping(sequences.clone()).await?;
+			tx.exempt_from_write_fence();
+			catch!(tx, tx.clr_key(&record.key()).await);
+			tx.commit().await
+		}
+		.await;
+		match removed {
+			Ok(()) => return,
+			Err(err) if crate::kvs::is_shutdown_error(&err) => return,
+			Err(err) => {
+				if attempt >= HOLD_RECORD_ATTEMPTS {
+					warn!(
+						target: "surrealdb::core::kvs::write_barrier",
+						table = %record.table.2,
+						attempt,
+						error = %err,
+						"could not remove the entry that holds back other nodes' writes for an \
+						 index built inside its defining transaction; retrying"
+					);
+				}
+				common::time::sleep(pause).await;
+				pause = pause.saturating_mul(2).min(HOLD_RECORD_RETRY_CAP);
+			}
+		}
+	}
+}
+
+/// The longest pause between two attempts to remove an entry ([`forget_hold_record`]).
+const HOLD_RECORD_RETRY_CAP: Duration = Duration::from_secs(30);
+
+/// End, once [`ABANDONED_COMMIT_SETTLE`] has passed, the hold a node keeps for `record`, an entry
+/// an earlier run of it left ([`Datastore::adopt_hold_records_of_earlier_runs`]), in a task of its
+/// own: no commit of that run can land any more, so the catalog decides how the hold ends, as a
+/// watch would ([`definitions_ended`]). Then remove the entry. A catalog that cannot be read
+/// after a bounded number of attempts ends the hold as committed, which refuses the writes it
+/// held back rather than letting through one that may lack the index; their retries are not held.
+/// A watch that finds the index in the catalog sooner ends the hold sooner, whether or not the
+/// node answers barriers ([`watch_holds_of_a_node_without_answers`]).
+fn settle_earlier_run_hold(
+	settle: Duration,
+	tf: TransactionFactory,
+	sequences: Sequences,
+	holds: std::sync::Weak<parking_lot::Mutex<KeptHolds>>,
+	record: HoldRecord,
+) {
+	common::rt::spawn_detached(async move {
+		common::time::sleep(settle).await;
+		let mut committed = true;
+		let mut pause = WRITE_BARRIER_POLL;
+		for attempt in 1..=HOLD_RECORD_ATTEMPTS {
+			let read = async {
+				let tx = tf.transaction(TransactionType::Read, sequences.clone()).await?;
+				let (ns, db, tb) = &record.table;
+				let indexes = catch!(tx, tx.all_tb_indexes(*ns, *db, tb, None).await);
+				tx.cancel().await?;
+				Ok::<_, anyhow::Error>(indexes.iter().any(|ix| ix.index_id == record.ix))
+			}
+			.await;
+			match read {
+				Ok(found) => {
+					committed = found;
+					break;
+				}
+				Err(_) if attempt < HOLD_RECORD_ATTEMPTS => {
+					common::time::sleep(pause).await;
+					pause = pause.saturating_mul(2).min(HOLD_RECORD_RETRY_CAP);
+				}
+				Err(_) => {}
+			}
+		}
+		// Without the datastore no write is held back any more; the entry still goes.
+		if let Some(holds) = holds.upgrade() {
+			let mut ending = Vec::new();
+			holds.lock().kept.retain(|kept| {
+				if kept.record == record {
+					ending.push(Arc::clone(&kept.hold));
+					false
+				} else {
+					true
+				}
+			});
+			let live = tf.live_writes();
+			for hold in ending {
+				live.end_hold_as(&hold, committed);
+			}
+		}
+		forget_hold_record(&tf, &sequences, &record).await;
+	});
+}
+
+/// Remove, once `settle` has passed, the entries raises of an earlier run of node `nd` left if
+/// their commits landed only after this run first registered, at barrier `registered`, in a task
+/// of its own. No task of that run removes them, and node `nd`'s heartbeat stays fresh, so until
+/// they go every other node holds back its writes of the tables they name.
+///
+/// Every barrier this run raises is at or past its first own one
+/// ([`surrealdb_datastore::triggers::LiveWrites::first_own_barrier`]), which is set once and read
+/// while no raise of this run is between its commit and its record, so an entry of node `nd` past
+/// `registered` and before that barrier, or past `registered` at all while this run has raised
+/// none, is an earlier run's. A raise lands, if ever, within [`ABANDONED_COMMIT_SETTLE`] of its
+/// commit, which was before this run registered. Its build failed with the raise, so its
+/// definition never commits, and the hold the other nodes keep for it ends once the entry is gone.
+///
+/// A read that fails is attempted again, with a pause that doubles up to
+/// [`HOLD_RECORD_RETRY_CAP`], until it succeeds or the storage engine shuts down.
+fn remove_late_earlier_run_record(
+	settle: Duration,
+	tf: TransactionFactory,
+	sequences: Sequences,
+	nd: Uuid,
+	registered: u64,
+) {
+	common::rt::spawn_detached(async move {
+		common::time::sleep(settle).await;
+		let first = registered.saturating_add(1);
+		let mut pause = WRITE_BARRIER_POLL;
+		let mut attempt: u32 = 0;
+		loop {
+			attempt = attempt.saturating_add(1);
+			let found = async {
+				let live = tf.live_writes();
+				// Judged while no raise of this run is between its commit and its record.
+				let _raising = live.lock_raises().await;
+				let last = live.first_own_barrier().map_or(u64::MAX, |own| own.saturating_sub(1));
+				let tx = tf.transaction(TransactionType::Read, sequences.clone()).await?;
+				let mut records = catch!(tx, hold_records_between(&tx, first, last).await);
+				tx.cancel().await?;
+				records.retain(|record| record.nd == nd);
+				Ok::<_, anyhow::Error>(records)
+			}
+			.await;
+			match found {
+				Ok(records) => {
+					for record in records {
+						forget_hold_record(&tf, &sequences, &record).await;
+					}
+					return;
+				}
+				Err(err) if crate::kvs::is_shutdown_error(&err) => return,
+				Err(err) => {
+					if attempt >= HOLD_RECORD_ATTEMPTS {
+						warn!(
+							target: "surrealdb::core::kvs::write_barrier",
+							attempt,
+							error = %err,
+							"could not look for an entry an earlier run of this node left of an \
+							 index built inside its defining transaction; retrying"
+						);
+					}
+					common::time::sleep(pause).await;
+					pause = pause.saturating_mul(2).min(HOLD_RECORD_RETRY_CAP);
+				}
+			}
+		}
+	});
+}
+
+/// Removes, as the defining transaction ends, the entry that makes every node answering a
+/// barrier hold back the writes of its table for a definition built inside that transaction
+/// ([`WriteBarrier::take_hold_record`]). A node that finds the entry gone, and the index not in the
+/// catalog, lets the writes it held back go on, so the entry goes only once the transaction's
+/// commit can no longer land: at once after a commit, which has landed, and after a rollback whose
+/// commit did not apply; [`ABANDONED_COMMIT_SETTLE`] after a commit whose outcome is unknown, and
+/// after an end that runs neither action, such as a transaction dropped unfinished.
+///
+/// Registered as both the commit and the rollback action of the transaction, which share one
+/// [`HoldRecordEnd`]: whichever runs first removes the entry, and the last to be dropped removes
+/// it after the settle if neither ran. Both are scoped to the save point the definition was made
+/// in ([`ActionScope::SavePoint`]): a rollback of it undoes the definition, and removes the entry
+/// then, while a release leaves both queued for the scope it folds into.
+pub(crate) struct ForgetHoldRecord(Arc<HoldRecordEnd>);
+
+/// The removal both halves of a [`ForgetHoldRecord`] share.
+pub(crate) struct HoldRecordEnd {
+	tf: TransactionFactory,
+	sequences: Sequences,
+	/// The defining transaction, asked on rollback whether its commit may still land.
+	statement: std::sync::Weak<Transaction>,
+	/// Taken by the first removal; still here once both halves are dropped only if neither ran.
+	record: parking_lot::Mutex<Option<HoldRecord>>,
+}
+
+impl ForgetHoldRecord {
+	/// The commit and the rollback halves of the removal of `record`, for `statement`.
+	pub(crate) fn pair(
+		tf: TransactionFactory,
+		sequences: Sequences,
+		statement: &Arc<Transaction>,
+		record: HoldRecord,
+	) -> (Self, Self) {
+		let end = Arc::new(HoldRecordEnd {
+			tf,
+			sequences,
+			statement: Arc::downgrade(statement),
+			record: parking_lot::Mutex::new(Some(record)),
+		});
+		(Self(Arc::clone(&end)), Self(end))
+	}
+
+	/// Register the removal of `record`, the entry a build's barrier carries, on `statement`, the
+	/// transaction that defines its index and holds its table's writes back with `hold`.
+	///
+	/// A transaction that closed before both halves were registered runs neither, and the entry
+	/// goes as its end says ([`Self::forget_as_ended`]). A rollback of the save point the
+	/// definition was made in takes that save point's actions off the transaction before it awaits
+	/// anything, so a pair registered after that waits for the enclosing scope instead; the hold,
+	/// registered in that save point with the definition, ends with the rollback, without a commit,
+	/// and the entry goes then.
+	pub(crate) async fn register(
+		tf: TransactionFactory,
+		sequences: Sequences,
+		statement: &Arc<Transaction>,
+		hold: Option<Arc<DefinitionHold>>,
+		record: HoldRecord,
+	) {
+		let (on_commit, on_rollback) = Self::pair(tf, sequences, statement, record);
+		let ended = on_rollback.share();
+		statement.on_commit(Box::new(on_commit)).await;
+		statement.on_rollback(Box::new(on_rollback)).await;
+		if statement.closed() {
+			ended.forget_as_ended();
+		} else if let Some(hold) = hold {
+			common::rt::spawn_detached(async move {
+				if hold.released().await {
+					ended.forget_as_ended();
+				}
+			});
+		}
+	}
+
+	/// Another handle on the same removal, for a caller that registered both halves on a
+	/// transaction that may have ended first ([`Self::forget_as_ended`]).
+	pub(crate) fn share(&self) -> Self {
+		Self(Arc::clone(&self.0))
+	}
+
+	/// Remove the entry as the defining transaction's end does, for a transaction that ended
+	/// before both halves were registered on it, and so runs neither: at once unless its commit
+	/// may still land. Removes nothing once either half has run.
+	pub(crate) fn forget_as_ended(&self) {
+		self.0.forget_as_ended();
+	}
+}
+
+impl HoldRecordEnd {
+	fn forget(&self, after: Duration) {
+		if let Some(record) = self.record.lock().take() {
+			forget_hold_record_after(self.tf.clone(), self.sequences.clone(), record, after);
+		}
+	}
+
+	/// [`Self::forget`], after [`ABANDONED_COMMIT_SETTLE`] while the defining transaction's commit
+	/// may still land, or once it is gone, and at once otherwise.
+	fn forget_as_ended(&self) {
+		let landing =
+			self.statement.upgrade().is_none_or(|statement| statement.commit_outcome_unknown());
+		self.forget(if landing {
+			ABANDONED_COMMIT_SETTLE
+		} else {
+			Duration::ZERO
+		});
+	}
+}
+
+impl Drop for HoldRecordEnd {
+	fn drop(&mut self) {
+		self.forget(ABANDONED_COMMIT_SETTLE);
+	}
+}
+
+impl CommitAction for ForgetHoldRecord {
+	fn run(self: Box<Self>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+		self.0.forget(Duration::ZERO);
+		Box::pin(async {})
+	}
+
+	/// Scoped to the save point the definition was made in: a rollback of it undoes the
+	/// definition and drops this half, while its rollback half removes the entry at once.
+	fn scope(&self) -> ActionScope {
+		ActionScope::SavePoint
+	}
+}
+
+impl RollbackAction for ForgetHoldRecord {
+	fn run(
+		self: Box<Self>,
+		_drain_started_at: web_time::Instant,
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+		self.0.forget_as_ended();
+		Box::pin(async { Ok(()) })
+	}
+
+	/// Run by a rollback of the save point the definition was made in, which undoes the
+	/// definition: no commit of the transaction can land it any more, so the entry goes at once.
+	fn scope(&self) -> ActionScope {
+		ActionScope::SavePoint
+	}
+}
+
+/// [`ABANDONED_COMMIT_SETTLE`], or a test's shorter settle for `node`, after which a commit `node`
+/// abandoned can no longer land: the holds a node took over from an earlier run of it end
+/// then ([`settle_earlier_run_hold`]), and an entry whose raise was abandoned is removed then
+/// ([`ArmedHoldRecord`]).
+fn abandoned_settle(#[allow(unused_variables)] node: Uuid) -> Duration {
+	#[cfg(test)]
+	if let Some(settle) = test_wait::settle(node) {
+		return settle;
+	}
+	ABANDONED_COMMIT_SETTLE
 }
 
 /// A shorter [`WRITE_BARRIER_WAIT`] per node, for the tests of what a wait that gives up does.
@@ -677,6 +1805,117 @@ pub(crate) mod test_wait {
 
 	pub(super) fn bound(node: Uuid) -> Option<Duration> {
 		bounds().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&node).copied()
+	}
+
+	fn settles() -> &'static Mutex<HashMap<Uuid, Duration>> {
+		static SETTLES: OnceLock<Mutex<HashMap<Uuid, Duration>>> = OnceLock::new();
+		SETTLES.get_or_init(Default::default)
+	}
+
+	/// Settles the commits `node` abandons after `settle` until dropped
+	/// ([`super::abandoned_settle`]).
+	pub(crate) struct Settled(Uuid);
+
+	impl Drop for Settled {
+		fn drop(&mut self) {
+			settles().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+		}
+	}
+
+	pub(crate) fn shorten_abandoned_settle(node: Uuid, settle: Duration) -> Settled {
+		settles().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(node, settle);
+		Settled(node)
+	}
+
+	pub(super) fn settle(node: Uuid) -> Option<Duration> {
+		settles().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&node).copied()
+	}
+
+	/// What runs while a registration of a node is open, just before it commits.
+	type Hook = std::sync::Arc<
+		dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+	>;
+
+	fn hooks() -> &'static Mutex<HashMap<Uuid, Hook>> {
+		static HOOKS: OnceLock<Mutex<HashMap<Uuid, Hook>>> = OnceLock::new();
+		HOOKS.get_or_init(Default::default)
+	}
+
+	/// Runs a hook in each registration of a node until dropped
+	/// ([`before_registration_commits`]).
+	pub(crate) struct Hooked(Uuid);
+
+	impl Drop for Hooked {
+		fn drop(&mut self) {
+			hooks().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+		}
+	}
+
+	/// Run `hook` in every registration of `node` while its transaction is open, once it has read
+	/// what it reads and just before it commits, until the returned guard is dropped.
+	pub(crate) fn before_registration_commits(
+		node: Uuid,
+		hook: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+		+ Send
+		+ Sync
+		+ 'static,
+	) -> Hooked {
+		hooks()
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.insert(node, std::sync::Arc::new(hook));
+		Hooked(node)
+	}
+
+	/// Run the hook set for `node`, if any ([`before_registration_commits`]).
+	pub(crate) async fn registration_committing(node: Uuid) {
+		let hook =
+			hooks().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&node).cloned();
+		if let Some(hook) = hook {
+			hook().await;
+		}
+	}
+
+	fn raise_hooks() -> &'static Mutex<HashMap<Uuid, Hook>> {
+		static HOOKS: OnceLock<Mutex<HashMap<Uuid, Hook>>> = OnceLock::new();
+		HOOKS.get_or_init(Default::default)
+	}
+
+	/// Runs a hook in each raise of a node's builds until dropped ([`once_raise_commits`]).
+	pub(crate) struct RaiseHooked(Uuid);
+
+	impl Drop for RaiseHooked {
+		fn drop(&mut self) {
+			raise_hooks().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+		}
+	}
+
+	/// Run `hook` in every raise that carries an entry of a definition built on `node`, once its
+	/// commit has returned and before the raise answers, until the returned guard is dropped.
+	pub(crate) fn once_raise_commits(
+		node: Uuid,
+		hook: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+		+ Send
+		+ Sync
+		+ 'static,
+	) -> RaiseHooked {
+		raise_hooks()
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.insert(node, std::sync::Arc::new(hook));
+		RaiseHooked(node)
+	}
+
+	/// Run the hook set for `node`, if any ([`once_raise_commits`]).
+	pub(crate) async fn after_raise_commits(node: Uuid) {
+		let hook = raise_hooks()
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.get(&node)
+			.cloned();
+		if let Some(hook) = hook {
+			hook().await;
+		}
 	}
 }
 

@@ -365,6 +365,24 @@ pub(crate) enum Error {
 		value: String,
 	},
 
+	/// An unbounded `+walk` recursion whose frontier repeats with a period above one: it has
+	/// no last depth, so no value
+	#[error(
+		"The recursion repeats every {period} steps from depth {depth} and has no last depth: give it an upper bound"
+	)]
+	RecursionCycleWithoutResult {
+		period: u32,
+		depth: u32,
+	},
+
+	/// A recursion modifier evaluated to a value it cannot use
+	#[error("Expected {expected} for the recursion's `+{modifier}`, but found `{value}`")]
+	InvalidRecursionModifier {
+		modifier: &'static str,
+		expected: &'static str,
+		value: String,
+	},
+
 	/// The `REFERENCE` keyword can only be used in combination with a type
 	/// referencing a record
 	#[error(
@@ -826,6 +844,14 @@ impl LeafError for Error {
 				..
 			}
 			| Error::IdComponentsOutOfOrderWithoutNames {
+				..
+			} => TypesError::validation(message, ValidationError::InvalidRequest),
+			// A recursion with no last depth, or a modifier given a value it
+			// cannot use: the query asks for something it can change.
+			Error::RecursionCycleWithoutResult {
+				..
+			}
+			| Error::InvalidRecursionModifier {
 				..
 			} => TypesError::validation(message, ValidationError::InvalidRequest),
 			// A view that reads itself is a definition no write can maintain,

@@ -25,6 +25,7 @@ use crate::exec::ir::iface::effects::FieldSet;
 use crate::exec::ir::iface::ids::{OpId, RegionId, ValueId};
 use crate::exec::ir::logical::ops::{FieldShape, FieldsShape, LogOp, LoopKind};
 use crate::exec::ir::op_kind::OpKind;
+use crate::expr::Function;
 
 /// What a loop reads of the rows it visits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,11 +135,18 @@ pub(crate) fn pipeline_demand(ir: &Ir, rows: ValueId, runs: &[(ValueId, &[OpId])
 				OpKind::Phys(
 					PhysOp::Filter
 					| PhysOp::PermissionFilter(_)
-					| PhysOp::Layer(_)
 					| PhysOp::Limit {
 						..
 					},
 				) => (true, false),
+				OpKind::Phys(PhysOp::Layer(attrs)) => {
+					if attrs.key_positions.as_ref().is_some_and(|p| !p.is_empty())
+						&& !state.names.iter().any(|name| name.as_str() == "id")
+					{
+						state.names.push(Strand::new("id"));
+					}
+					(true, false)
+				}
 				// A window reads every key and argument through its regions and delivers the row
 				// on, with its calls' fields appended.
 				OpKind::Phys(PhysOp::Window(_)) => (true, false),
@@ -215,6 +223,21 @@ pub(super) fn field_read_name(kind: &OpKind) -> Option<&Strand> {
 	}) = kind
 	{
 		Some(field)
+	} else {
+		None
+	}
+}
+
+/// The number of row names a call passes, where the call is of `search::score`: the function reads
+/// nothing of the row it is called for but its record id (the `id` field, or the row itself where
+/// the row is a record id), and scores that record from the match state of the scan that yielded
+/// it. `None` for any other op.
+pub(crate) fn record_id_scorer_row_names(kind: &OpKind) -> Option<usize> {
+	if let OpKind::Expr(ExprOp::Call(attrs)) = kind
+		&& let Function::Normal(name) = &attrs.function
+		&& name == "search::score"
+	{
+		Some(usize::from(attrs.row_names))
 	} else {
 		None
 	}
@@ -329,6 +352,12 @@ impl State {
 					self.all = true;
 				}
 				if first_is_row {
+					if let OpKind::Logical(LogOp::Project(attrs)) = &data.kind
+						&& attrs.key_positions.as_ref().is_some_and(|p| !p.is_empty())
+						&& !self.names.iter().any(|name| name.as_str() == "id")
+					{
+						self.names.push(Strand::new("id"));
+					}
 					if keeps {
 						self.rows.extend(data.results.iter().copied());
 					}
@@ -342,7 +371,8 @@ impl State {
 	}
 
 	/// [`Self::visit`] for an op inside a region of a pipeline step, where the record id of a row
-	/// is a read of `id`.
+	/// is a read of `id`, and so is a `search::score` call passed the row
+	/// ([`record_id_scorer_row_names`]).
 	fn visit_step_expr(&mut self, ir: &Ir, op: OpId) {
 		if let Some(data) = ir.op(op)
 			&& let OpKind::Expr(ExprOp::Doc) = &data.kind
@@ -350,6 +380,18 @@ impl State {
 			&& self.rows.contains(operand)
 		{
 			if !self.names.iter().any(|name| name.as_str() == "id") {
+				self.names.push(Strand::new("id"));
+			}
+			return;
+		}
+		if let Some(data) = ir.op(op)
+			&& let Some(row_names) = record_id_scorer_row_names(&data.kind)
+			&& let Some(arguments) = data.operands.len().checked_sub(row_names)
+			&& !data.operands[..arguments].iter().any(|operand| self.rows.contains(operand))
+		{
+			if data.operands[arguments..].iter().any(|operand| self.rows.contains(operand))
+				&& !self.names.iter().any(|name| name.as_str() == "id")
+			{
 				self.names.push(Strand::new("id"));
 			}
 			return;
@@ -375,7 +417,7 @@ impl State {
 			stored: if self.all {
 				FieldSet::All
 			} else {
-				FieldSet::Some(self.names)
+				FieldSet::of(&self.names)
 			},
 			computed: self.computed,
 			guarded: SmallVec::new(),

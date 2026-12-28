@@ -16,6 +16,7 @@ use surrealdb_types::{SqlFormat, ToSql};
 	Encode,
 	BorrowDecode,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Dir {
 	/// `<-`
 	In,

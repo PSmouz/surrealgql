@@ -506,6 +506,7 @@ mod tests {
 			extend_candidates: false,
 			keep_pruned_connections: false,
 			use_hashed_vector: false,
+			quantizer: Default::default(),
 		});
 		let diskann = Index::DiskAnn(DiskAnnParams {
 			dimension: 2,
@@ -515,6 +516,7 @@ mod tests {
 			l_build: 40,
 			alpha: Number::Float(1.2),
 			use_hashed_vector: false,
+			quantizer: Default::default(),
 		});
 		let boost = |index: &Index| PrefilterSettings::configured(index).boost;
 		assert_eq!(boost(&hnsw), *surrealdb_cnf::KNN_PREFILTER_HNSW_EF_BOOST);

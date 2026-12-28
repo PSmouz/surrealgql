@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -191,17 +192,59 @@ pub(super) fn build_owner_expired(state: &IndexBuildState, now: DateTime<Utc>) -
 		<= now
 }
 
-/// Whether a builder may claim the build `state` names, as a takeover of its
-/// generation: it names no owner, or its owner's lease has lapsed by `now`.
+/// The instant from which this datastore has been the only process able to
+/// write its store, on an engine that admits no other writer
+/// ([`Transaction::sole_writer`]); unset on every other store, and on a
+/// datastore that did not open its store itself.
 ///
-/// A `Building` or `Closing` state with no owner is one handed back for any
-/// builder to continue ([`super::builder::Building::hand_back`]), or a
-/// generation a committed `REBUILD INDEX` staged. It still fences compaction
-/// ([`build_owner_holds`]), since its index is half built. Only a bounded pass
-/// claims on this; every other claim waits out the lease
-/// ([`build_owner_expired`]).
-pub(super) fn build_claimable(state: &IndexBuildState, now: DateTime<Utc>) -> bool {
-	state.owner.is_none() || build_owner_expired(state, now)
+/// The process that held the store before that instant has released it, and
+/// every builder it ran stopped with it. A build whose lease was last renewed
+/// before that instant therefore has no live owner, however recent the
+/// renewal, and is read as lapsed at once rather than a whole lease later.
+/// Until such a build is adopted, every write that changes its index's fields
+/// waits in admission if it was `Closing`. A lease renewed from that instant
+/// on was renewed in this process and is judged by its age, as everywhere
+/// else. Both instants are read from the wall clock of the one host the store
+/// is held on, so a clock stepped back across the restart only leaves a lease
+/// to be judged by its age.
+#[derive(Clone, Default)]
+pub(crate) struct SoleHold(Arc<OnceLock<DateTime<Utc>>>);
+
+impl SoleHold {
+	/// Record that the store has had no other writer since `at`. Only the
+	/// first call counts.
+	pub(crate) fn begin(&self, at: DateTime<Utc>) {
+		let _ = self.0.set(at);
+	}
+
+	/// Whether this datastore holds its store alone.
+	pub(crate) fn is_held(&self) -> bool {
+		self.0.get().is_some()
+	}
+
+	/// Whether the owner lease of `state` has lapsed by `now`: by its age
+	/// ([`build_owner_expired`]), or because it was last renewed before the
+	/// store was held.
+	pub(super) fn owner_expired(&self, state: &IndexBuildState, now: DateTime<Utc>) -> bool {
+		build_owner_expired(state, now)
+			|| self
+				.0
+				.get()
+				.is_some_and(|since| state.owner_heartbeat_at.unwrap_or(state.updated_at) < *since)
+	}
+
+	/// Whether a builder may claim the build `state` names, as a takeover of
+	/// its generation: it names no owner, or its owner's lease has lapsed by
+	/// `now` ([`Self::owner_expired`]).
+	///
+	/// A `Building` or `Closing` state with no owner is one handed back for any
+	/// builder to continue ([`super::builder::Building::hand_back`]), or a
+	/// generation a committed `REBUILD INDEX` staged. It still fences
+	/// compaction ([`build_owner_holds`]), since its index is half built. Only a
+	/// bounded pass claims on this; every other claim waits out the lease.
+	pub(super) fn claimable(&self, state: &IndexBuildState, now: DateTime<Utc>) -> bool {
+		state.owner.is_none() || self.owner_expired(state, now)
+	}
 }
 
 /// Who holds an index's build, as a compaction pass acts on it.

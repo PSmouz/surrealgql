@@ -166,6 +166,11 @@ impl SqlPrepared {
 		self.statements.get(name).map(|entry| entry.bind(arguments))
 	}
 
+	/// Whether the connection holds a statement `name`.
+	pub(crate) fn contains(&self, name: &str) -> bool {
+		self.statements.contains_key(name)
+	}
+
 	pub(crate) fn deallocate(&mut self, name: &str) -> bool {
 		match self.statements.remove(name) {
 			Some(entry) => {
@@ -252,28 +257,6 @@ fn splice(sql: &str, literals: &[String]) -> String {
 	}
 	out.push_str(&sql[at..]);
 	out
-}
-
-/// The first word of `sql` past whitespace and comments, which is its keyword.
-pub(crate) fn first_keyword(sql: &str) -> &str {
-	let mut rest = sql;
-	loop {
-		rest = rest.trim_start();
-		if let Some(after) = rest.strip_prefix("/*") {
-			let Some(end) = after.find("*/") else {
-				return "";
-			};
-			rest = &after[end + 2..];
-		} else if rest.starts_with("--") {
-			let Some(end) = rest.find('\n') else {
-				return "";
-			};
-			rest = &rest[end..];
-		} else {
-			break;
-		}
-	}
-	rest.split(|c: char| c.is_whitespace() || c == ';' || c == '(').next().unwrap_or("")
 }
 
 #[cfg(test)]
@@ -377,12 +360,5 @@ mod tests {
 		assert!(set.bind("s", &args(&["abs(-1)"])).unwrap().is_ok());
 		assert!(set.bind("s", &args(&["5::int"])).unwrap().is_ok());
 		assert!(set.bind("s", &args(&["'a'"])).unwrap().is_ok());
-	}
-
-	#[test]
-	fn the_keyword_is_found_past_comments() {
-		assert_eq!(first_keyword("-- c\n/* d */ PREPARE s AS select 1"), "PREPARE");
-		assert_eq!(first_keyword("execute s(1)"), "execute");
-		assert_eq!(first_keyword("/* open"), "");
 	}
 }

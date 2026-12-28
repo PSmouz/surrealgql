@@ -123,7 +123,7 @@ pub(crate) fn defined(
 	DefinedCallee {
 		hash: FunctionSnapshot::hash_of(definition),
 		permission,
-		writes: definition.block.function_facts().direct_writes,
+		writes: definition.function_facts().direct_writes,
 		body_depth: clamp(depth.charged()),
 		deepest: clamp(depth.deepest),
 	}

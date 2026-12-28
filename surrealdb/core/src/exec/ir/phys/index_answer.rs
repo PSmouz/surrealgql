@@ -118,6 +118,62 @@ pub(super) fn answers_union(ir: &Ir, conjunct: ValueId, branches: &[SearchProbe<
 	probed.iter().all(|probed| *probed)
 }
 
+/// Whether the conjunct `conjunct` is the disjunction of the members of a bitmap union, `members`,
+/// each the intersection of the posting bitmaps of its probes: an `OR` of terms, each the probe of
+/// a member of one probe or the `AND` of every probe of one member and of nothing else, with every
+/// member among them. A posting bitmap lists exactly the records its probe admits, so a member
+/// lists exactly the records its term admits and the union exactly those the conjunct admits.
+pub(super) fn answers_bitmap_union(
+	ir: &Ir,
+	conjunct: ValueId,
+	members: &[Vec<SearchProbe<'_>>],
+) -> bool {
+	let mut operands = Vec::new();
+	let Ok(expr) = read_conjunct(ir, conjunct, &mut operands) else {
+		return false;
+	};
+	let mut terms = Vec::new();
+	disjuncts(&expr, &mut terms);
+	let mut stated = vec![false; members.len()];
+	for term in terms {
+		let mut factors = Vec::new();
+		conjuncts(term, &mut factors);
+		let Some(at) = members.iter().position(|probes| states_every_probe(&factors, probes))
+		else {
+			return false;
+		};
+		stated[at] = true;
+	}
+	stated.iter().all(|stated| *stated)
+}
+
+/// Whether `factors` are each the probe of one of `probes`, and every one of `probes` is stated.
+fn states_every_probe(factors: &[&LogicalExpr], probes: &[SearchProbe<'_>]) -> bool {
+	let mut probed = vec![false; probes.len()];
+	for factor in factors {
+		let Some(at) = probes.iter().position(|probe| is_probe(factor, probe)) else {
+			return false;
+		};
+		probed[at] = true;
+	}
+	!probes.is_empty() && probed.iter().all(|probed| *probed)
+}
+
+/// The terms of `expr` joined by `AND`, in order.
+fn conjuncts<'a>(expr: &'a LogicalExpr, into: &mut Vec<&'a LogicalExpr>) {
+	if let LogicalExpr::Binary {
+		left,
+		op: BinaryOperator::And,
+		right,
+	} = expr
+	{
+		conjuncts(left, into);
+		conjuncts(right, into);
+	} else {
+		into.push(expr);
+	}
+}
+
 /// Whether the conjunct `conjunct` states the exact spatial predicate `filter` that a point-only
 /// `SPATIAL` index union's inline trailer filter already evaluates.
 pub(super) fn answers_spatial(

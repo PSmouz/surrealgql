@@ -168,6 +168,14 @@ impl IndexShapes {
 		Some(stored)
 	}
 
+	/// Return a copy of these shapes with `shapes` merged into `by`'s recorded set.
+	pub fn with_recorded(&self, shapes: &[(u16, ValueShape)], by: ShapeRecorder) -> Self {
+		match self.with(shapes, by) {
+			Some(stored) => self.replacing(by, stored),
+			None => self.clone(),
+		}
+	}
+
 	/// The bits `by`'s key holds.
 	pub(crate) fn of(&self, by: ShapeRecorder) -> &[u8] {
 		match by {

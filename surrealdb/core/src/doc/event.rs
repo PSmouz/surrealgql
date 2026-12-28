@@ -764,11 +764,11 @@ impl AsyncEventContext {
 		}
 	}
 
-	async fn new_write_tx(&self) -> Result<Transaction> {
+	async fn new_write_tx(&self) -> Result<Arc<Transaction>> {
 		self.tf.transaction(Write, self.sequences.clone()).await
 	}
 
-	async fn new_read_tx(&self) -> Result<Transaction> {
+	async fn new_read_tx(&self) -> Result<Arc<Transaction>> {
 		self.tf.transaction(TransactionType::Read, self.sequences.clone()).await
 	}
 
@@ -987,7 +987,7 @@ impl AsyncEventContext {
 		let err = loop {
 			let tx = self.new_write_tx().await?;
 			let mut ctx = Context::new_child(&base);
-			ctx.set_transaction(Arc::new(tx));
+			ctx.set_transaction(Arc::clone(&tx));
 			// A queued event body is a statement of its own, run outside the
 			// statement that queued it: every clock read in it answers the
 			// instant this attempt started at.
@@ -1001,6 +1001,7 @@ impl AsyncEventContext {
 				if let Some(prepared) = self.broker.clone().and_then(|delivery| {
 					crate::dbs::executor::install_broker(
 						&mut ctx,
+						&tx,
 						delivery,
 						crate::dbs::live_recheck::RecheckSource {
 							tf: self.tf.clone(),
@@ -1008,8 +1009,7 @@ impl AsyncEventContext {
 						},
 					)
 				}) {
-					ctx.tx()
-						.on_commit(Box::new(crate::dbs::executor::FlushOnCommit::new(prepared)))
+					tx.on_commit(Box::new(crate::dbs::executor::FlushOnCommit::new(prepared)))
 						.await;
 				}
 				ctx
@@ -1164,7 +1164,7 @@ impl AsyncEventContext {
 	/// are read the same way: the entry was settled by another processor, and
 	/// nothing here is an error. Returns whether this processor's write is the
 	/// one that landed.
-	async fn settle(&self, tx: Transaction, write: Result<()>) -> Result<bool> {
+	async fn settle(&self, tx: Arc<Transaction>, write: Result<()>) -> Result<bool> {
 		let as_read = match Self::entry_as_read(write) {
 			Ok(true) => {
 				// Stands in for a commit that failed for a reason other than
@@ -1214,7 +1214,7 @@ impl AsyncEventContext {
 	/// Returns whether the entry was requeued.
 	async fn retry_attempt(
 		&self,
-		tx: Transaction,
+		tx: Arc<Transaction>,
 		e: anyhow::Error,
 		ev: &mut AsyncEventRecord,
 	) -> Result<bool> {
@@ -1257,7 +1257,7 @@ impl AsyncEventContext {
 	}
 
 	/// Removes an entry whose error is final, if it still reads as claimed.
-	async fn final_error(&self, tx: Transaction, e: &Error) -> Result<()> {
+	async fn final_error(&self, tx: Arc<Transaction>, e: &Error) -> Result<()> {
 		warn!("Event processing failed: {:?}", e);
 		let write = self.delete_as_read(&tx).await;
 		self.settle(tx, write).await?;

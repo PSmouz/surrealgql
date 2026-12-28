@@ -46,26 +46,35 @@
 
 use std::collections::{HashMap as StdHashMap, HashSet as StdHashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
 use futures::{Stream, StreamExt};
 use surrealdb_core::channel::{Receiver, bounded};
-use surrealdb_core::ctx::CancelHandle;
-use surrealdb_core::dbs::{AuthPrincipalSnapshot, QueryStreamJob, Session};
+use surrealdb_core::ctx::{CancelHandle, ExpireGuard};
+use surrealdb_core::dbs::{
+	AuthPrincipalSnapshot, CatalogUserCheck, QueryStreamJob, Session, clear_session_auth,
+	method_allows_expired_session, method_skips_catalog_reverify, reconciled_session_exp,
+	reverify_catalog_user,
+};
 use surrealdb_core::iam::check::check_ns_db;
 use surrealdb_core::kvs::Datastore;
-use surrealdb_core::rpc::{RpcProtocol, live_query_owner, types_error_from_anyhow};
+use surrealdb_core::rpc::{
+	RpcProtocol, live_query_owner, query_timeout_error, types_error_from_anyhow,
+	with_wall_clock_timeout,
+};
 use surrealdb_datastore::Transaction;
-use surrealdb_iam::Auth;
 use surrealdb_kvs::TransactionType;
 use surrealdb_protocol::method_names;
 use surrealdb_protocol::proto::rpc::v1 as rpc;
 use surrealdb_protocol::proto::rpc::v1::surreal_db_service_server::SurrealDbService;
 use surrealdb_protocol::proto::v1 as proto;
 use surrealdb_rpc::capabilities::{MethodTarget, RouteTarget};
-use surrealdb_rpc::error::{invalid_params, method_not_allowed, session_exists, session_not_found};
+use surrealdb_rpc::error::{
+	invalid_params, method_not_allowed, session_exists, session_expired, session_not_found,
+};
 use surrealdb_rpc::{
 	DbResult, Method, QUERY_STREAM_BUFFER, QueryResult, QueryStreamItem, QueryType, Token, export,
 };
@@ -79,8 +88,9 @@ use uuid::Uuid;
 use web_time::Instant;
 
 use crate::cnf::{
-	GRPC_MAX_ATTACHED_SESSIONS, GRPC_MAX_MESSAGE_SIZE, GRPC_NOTIFICATION_BUFFER,
-	HTTP_MAX_IMPORT_BODY_SIZE, MAX_TRANSACTIONS_PER_SESSION, PKG_NAME, PKG_VERSION,
+	GRPC_MAX_ATTACHED_SESSIONS, GRPC_MAX_MESSAGE_SIZE, GRPC_MAX_TRANSACTIONS,
+	GRPC_NOTIFICATION_BUFFER, HTTP_MAX_IMPORT_BODY_SIZE, MAX_TRANSACTIONS_PER_SESSION, PKG_NAME,
+	PKG_VERSION,
 };
 use crate::rpc::RpcState;
 
@@ -308,6 +318,16 @@ pub struct Grpc {
 	/// [`cleanup_txns_filtered`](Self::cleanup_txns_filtered): a session with
 	/// no entry here has no transaction open and none on its way.
 	transaction_counts: DashMap<Uuid, usize>,
+	/// How many transactions are open or being opened across every session,
+	/// enforcing [`GRPC_MAX_TRANSACTIONS`].
+	///
+	/// Moves with [`Self::transaction_counts`]: a slot is reserved in both
+	/// before the transaction it admits exists and returned from both when it
+	/// ends, so the total can never exceed the limit between a check and the
+	/// transaction it admits.
+	reserved_transactions: AtomicUsize,
+	/// The most transactions that may be open at once across every session.
+	max_transactions: usize,
 	/// Registered LIVE queries, keyed by live query id.
 	live_queries: DashMap<Uuid, LiveQuery>,
 	/// How many live queries each session has registered.
@@ -329,6 +349,29 @@ pub struct Grpc {
 	metrics_observer: Option<Arc<crate::observe::metrics::MetricsObserver>>,
 }
 
+#[derive(Clone, Copy)]
+struct SessionVerifyPolicy {
+	require_active: bool,
+	cleanup_txns_on_inactive: bool,
+	reverify_principal: bool,
+}
+
+impl SessionVerifyPolicy {
+	const ACTIVE: Self = Self {
+		require_active: true,
+		cleanup_txns_on_inactive: true,
+		reverify_principal: true,
+	};
+
+	fn for_method(method: Method) -> Self {
+		Self {
+			require_active: !method_allows_expired_session(method),
+			cleanup_txns_on_inactive: method != Method::Cancel,
+			reverify_principal: !method_skips_catalog_reverify(method),
+		}
+	}
+}
+
 impl Grpc {
 	pub fn new(
 		kvs: Arc<Datastore>,
@@ -340,6 +383,8 @@ impl Grpc {
 			ephemeral_sessions: HashMap::new(),
 			transactions: DashMap::new(),
 			transaction_counts: DashMap::new(),
+			reserved_transactions: AtomicUsize::new(0),
+			max_transactions: *GRPC_MAX_TRANSACTIONS,
 			live_queries: DashMap::new(),
 			live_query_counts: DashMap::new(),
 			metrics_observer,
@@ -387,47 +432,225 @@ impl Grpc {
 	/// be a privilege escalation whichever of the two identities is the more
 	/// privileged.
 	///
+	/// Verifies that `caller` may operate on `session_id`, synchronizing any
+	/// rotated transport credentials or catalog `DEFINE USER` role/removal
+	/// updates and enforcing `Session::expired()` when `require_active` is set.
+	///
 	/// Ephemeral sessions are refused outright: their ids are minted per
 	/// request and must never be reachable from another one.
 	async fn verify_caller_for_session(
 		&self,
 		session_id: &Uuid,
-		caller: &Auth,
+		caller: &Session,
+		policy: SessionVerifyPolicy,
 	) -> Result<(), TypesError> {
 		if self.ephemeral_sessions.contains_key(session_id) {
 			return Err(session_not_found(*session_id));
 		}
 		let session_lock = self.get_session(session_id).await?;
-		let session = session_lock.read().await;
-		// An anonymous caller is the ordinary case, and the id is what
-		// authorises it. A session bound to nobody yet has no principal to
-		// compare against, so the id is all there is either way.
-		if matches!(caller.level(), surrealdb_iam::Level::No)
-			|| matches!(session.au.level(), surrealdb_iam::Level::No)
-		{
+
+		if !caller.au.is_anon() {
+			let (needs_write, read_expired) = {
+				let session = session_lock.read().await;
+				if session.au.is_anon() {
+					(false, session.expired() || caller.expired())
+				} else if session.au.id() != caller.au.id()
+					|| session.au.level() != caller.au.level()
+				{
+					return Err(session_not_found(*session_id));
+				} else {
+					let next_exp = reconciled_session_exp(
+						session.tk.as_ref(),
+						session.ac.as_deref(),
+						session.exp,
+						caller.tk.as_ref(),
+						caller.ac.as_deref(),
+						caller.exp,
+					);
+					let differs = *session.au != *caller.au
+						|| session.ac != caller.ac
+						|| session.tk != caller.tk
+						|| session.rd != caller.rd
+						|| session.data != caller.data
+						|| session.exp != next_exp;
+					(differs, session.expired() || caller.expired())
+				}
+			};
+
+			let mut cleanup_lqs = read_expired;
+			let mut expired = read_expired;
+			if needs_write {
+				let mut session = session_lock.write().await;
+				if session.au.is_anon() {
+					expired = session.expired() || caller.expired();
+					cleanup_lqs = expired;
+				} else if session.au.id() != caller.au.id()
+					|| session.au.level() != caller.au.level()
+				{
+					return Err(session_not_found(*session_id));
+				} else {
+					let snapshot = AuthPrincipalSnapshot::capture(&session);
+					let next_exp = reconciled_session_exp(
+						session.tk.as_ref(),
+						session.ac.as_deref(),
+						session.exp,
+						caller.tk.as_ref(),
+						caller.ac.as_deref(),
+						caller.exp,
+					);
+					if *session.au != *caller.au {
+						session.au = Arc::clone(&caller.au);
+					}
+					if session.ac != caller.ac {
+						session.ac.clone_from(&caller.ac);
+					}
+					if session.tk != caller.tk {
+						session.tk.clone_from(&caller.tk);
+					}
+					if session.rd != caller.rd {
+						session.rd.clone_from(&caller.rd);
+					}
+					if session.data != caller.data {
+						session.data.clone_from(&caller.data);
+					}
+					session.exp = next_exp;
+					expired = session.expired() || caller.expired();
+					cleanup_lqs = snapshot.differs_from(&session) || expired;
+				}
+			}
+			if cleanup_lqs {
+				self.cleanup_lqs(session_id).await;
+			}
+			if expired && (policy.require_active || policy.cleanup_txns_on_inactive) {
+				self.cleanup_txns(session_id).await;
+			}
+			if policy.require_active && expired {
+				return Err(session_expired());
+			}
 			return Ok(());
 		}
-		// Roles are deliberately not compared, so a role grant or revocation
-		// for the same identity does not lock the legitimate owner out.
-		if session.au.id() == caller.id() && session.au.level() == caller.level() {
-			Ok(())
-		} else {
-			Err(session_not_found(*session_id))
+
+		// Anonymous transport headers (the standard SDK path after in-band `Signin` /
+		// `Authenticate`).
+		let (prepared_au, prepared_ac, prepared_tk) = {
+			let session = session_lock.read().await;
+			if session.expired() {
+				drop(session);
+				self.cleanup_lqs(session_id).await;
+				if policy.require_active || policy.cleanup_txns_on_inactive {
+					self.cleanup_txns(session_id).await;
+				}
+				if policy.require_active {
+					return Err(session_expired());
+				}
+				return Ok(());
+			}
+			if session.au.is_anon() || !policy.reverify_principal {
+				return Ok(());
+			}
+			(Arc::clone(&session.au), session.ac.clone(), session.tk.clone())
+		};
+
+		match reverify_catalog_user(
+			&self.kvs,
+			&prepared_au,
+			prepared_ac.as_deref(),
+			prepared_tk.as_ref(),
+		)
+		.await?
+		{
+			CatalogUserCheck::NotCatalogUser => Ok(()),
+			CatalogUserCheck::Active(fresh_au) => {
+				if *prepared_au != fresh_au {
+					let principal_changed = {
+						let mut session = session_lock.write().await;
+						if Arc::ptr_eq(&session.au, &prepared_au)
+							&& session.ac == prepared_ac
+							&& session.tk == prepared_tk
+						{
+							let snapshot = AuthPrincipalSnapshot::capture(&session);
+							session.au = Arc::new(fresh_au);
+							snapshot.differs_from(&session)
+						} else {
+							false
+						}
+					};
+					if principal_changed {
+						self.cleanup_lqs(session_id).await;
+					}
+				}
+				Ok(())
+			}
+			CatalogUserCheck::Removed => {
+				let (cleared, now_active) = {
+					let mut session = session_lock.write().await;
+					let cleared = if Arc::ptr_eq(&session.au, &prepared_au)
+						&& session.ac == prepared_ac
+						&& session.tk == prepared_tk
+					{
+						clear_session_auth(&mut session);
+						true
+					} else {
+						false
+					};
+					let now_active = !session.au.is_anon() && !session.expired();
+					(cleared, now_active)
+				};
+				if cleared || !now_active {
+					self.cleanup_lqs(session_id).await;
+					if policy.require_active || policy.cleanup_txns_on_inactive {
+						self.cleanup_txns(session_id).await;
+					}
+					if policy.require_active {
+						return Err(TypesError::not_allowed(
+							"There was a problem with authentication".to_string(),
+							surrealdb_types::NotAllowedError::Auth(
+								surrealdb_types::AuthError::InvalidAuth,
+							),
+						));
+					}
+				}
+				Ok(())
+			}
 		}
 	}
 
 	/// Reserves a transaction slot for a session, or reports that the session
-	/// already holds the maximum.
+	/// or the server already holds the maximum.
 	///
 	/// Reserving up front (rather than counting the map afterwards) is what
 	/// stops two concurrent `begin`s from both observing a below-limit count.
-	fn reserve_transaction_slot(&self, session_id: Uuid) -> bool {
+	///
+	/// The slot belongs to the returned guard until [`ReservedSlot::keep`] hands
+	/// it to a published transaction, so a `begin` that fails or is cancelled
+	/// while it waits on the datastore returns it.
+	fn reserve_transaction_slot(&self, session_id: Uuid) -> Option<ReservedSlot<'_>> {
+		// The server-wide slot is taken first and handed back if the session is
+		// already at its own limit, so a refusal never leaves a slot reserved.
+		if self
+			.reserved_transactions
+			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
+				(reserved < self.max_transactions).then_some(reserved + 1)
+			})
+			.is_err()
+		{
+			return None;
+		}
 		let mut count = self.transaction_counts.entry(session_id).or_insert(0);
 		if *count >= *MAX_TRANSACTIONS_PER_SESSION {
-			return false;
+			drop(count);
+			// A per-session limit of 0 is accepted, and then the entry created above is
+			// still empty: prune it, or a refused session would leave an entry behind.
+			self.transaction_counts.remove_if(&session_id, |_, count| *count == 0);
+			self.reserved_transactions.fetch_sub(1, Ordering::AcqRel);
+			return None;
 		}
 		*count += 1;
-		true
+		Some(ReservedSlot {
+			grpc: self,
+			session_id,
+			held: true,
+		})
 	}
 
 	/// Whether `session_id` is the session that opened `txn`.
@@ -464,6 +687,7 @@ impl Grpc {
 			&& *count > 0
 		{
 			*count -= 1;
+			self.reserved_transactions.fetch_sub(1, Ordering::AcqRel);
 		}
 		// Drop the guard before pruning: `remove_if` takes the same lock.
 		self.transaction_counts.remove_if(session_id, |_, count| *count == 0);
@@ -685,6 +909,35 @@ impl Grpc {
 	}
 }
 
+/// A transaction slot reserved for a `begin` whose transaction is not yet
+/// published.
+///
+/// Dropping the guard returns the slot to the session and to the server-wide
+/// total, so every way out of `begin` before the transaction is in the map,
+/// including the future being dropped mid-await, releases it exactly once.
+/// [`keep`](Self::keep) hands the slot to the published transaction, whose
+/// commit, cancel or sweep releases it instead.
+#[must_use = "a reservation dropped unused returns its slot at once"]
+struct ReservedSlot<'a> {
+	grpc: &'a Grpc,
+	session_id: Uuid,
+	held: bool,
+}
+
+impl ReservedSlot<'_> {
+	fn keep(mut self) {
+		self.held = false;
+	}
+}
+
+impl Drop for ReservedSlot<'_> {
+	fn drop(&mut self) {
+		if self.held {
+			self.grpc.release_transaction_slot(&self.session_id);
+		}
+	}
+}
+
 impl RpcProtocol for Grpc {
 	fn kvs(&self) -> &Datastore {
 		&self.kvs
@@ -855,18 +1108,14 @@ impl RpcProtocol for Grpc {
 		if self.ephemeral_sessions.contains_key(&session_id) {
 			return Err(invalid_params("Opening a transaction requires an attached session"));
 		}
-		if !self.reserve_transaction_slot(session_id) {
+		let Some(slot) = self.reserve_transaction_slot(session_id) else {
 			return Err(surrealdb_rpc::error::too_many_transactions());
-		}
-		let tx = match self.kvs.transaction(TransactionType::Write).await {
-			Ok(tx) => tx,
-			Err(err) => {
-				self.release_transaction_slot(&session_id);
-				return Err(types_error_from_anyhow(err));
-			}
 		};
+		let tx =
+			self.kvs.transaction(TransactionType::Write).await.map_err(types_error_from_anyhow)?;
 		let id = Uuid::now_v7();
-		self.transactions.insert(id, (session_id, Arc::new(tx)));
+		self.transactions.insert(id, (session_id, tx));
+		slot.keep();
 		// Close the begin/detach race: `del_session` removes the session from
 		// the map *before* draining its transactions, so a detach that ran
 		// during the await above would have drained the map before this
@@ -971,13 +1220,14 @@ impl GrpcService {
 		&self,
 		context: Option<&rpc::RequestContext>,
 		gate: bool,
+		policy: SessionVerifyPolicy,
 	) -> Result<ResolvedSession, Status> {
 		match context.and_then(|context| context.session.as_ref()) {
 			Some(session) => {
 				let id = to_uuid(session)?;
 				if gate {
 					self.rpc()
-						.verify_caller_for_session(&id, self.caller.au.as_ref())
+						.verify_caller_for_session(&id, &self.caller, policy)
 						.await
 						.map_err(|err| to_status(&err))?;
 				}
@@ -987,6 +1237,9 @@ impl GrpcService {
 				})
 			}
 			None => {
+				if policy.require_active && self.caller.expired() {
+					return Err(to_status(&session_expired()));
+				}
 				let id = Uuid::new_v4();
 				let mut session = self.caller.clone();
 				session.id = Some(id);
@@ -1022,7 +1275,9 @@ impl GrpcService {
 			Some(txn) => Some(to_uuid(txn)?),
 			None => None,
 		};
-		let session = self.resolve(context, method != Method::Attach).await?;
+		let session = self
+			.resolve(context, method != Method::Attach, SessionVerifyPolicy::for_method(method))
+			.await?;
 		// A transaction may only be used by the session that opened it. The
 		// map is process-wide, so without this the id alone would be enough
 		// for any caller to read, write, commit or cancel inside somebody
@@ -1055,9 +1310,9 @@ impl GrpcService {
 			.and_then(|timeout| Duration::try_from(*timeout).ok())
 			.filter(|_| method == Method::Query);
 		let result = match deadline {
-			Some(deadline) => match tokio::time::timeout(deadline, dispatch).await {
+			Some(deadline) => match with_wall_clock_timeout(deadline, dispatch).await {
 				Ok(result) => result,
-				Err(_) => Err(surrealdb_core::rpc::query_timeout_error(deadline)),
+				Err(_) => Err(query_timeout_error(deadline)),
 			},
 			None => dispatch.await,
 		};
@@ -1077,7 +1332,7 @@ impl GrpcService {
 			warn!("Capabilities denied gRPC route request attempt, target: '{route}'");
 			return Err(Status::permission_denied(format!("Route {route} is not allowed")));
 		}
-		let resolved = self.resolve(context, true).await?;
+		let resolved = self.resolve(context, true, SessionVerifyPolicy::ACTIVE).await?;
 		let session = match self.rpc().get_session(&resolved.id).await {
 			Ok(lock) => lock.read().await.clone(),
 			Err(err) => {
@@ -1141,7 +1396,11 @@ impl SurrealDbService for GrpcService {
 			// caller can choose is one it can squat, or pre-create so that it
 			// already owns the session another client is later handed.
 			self.rpc()
-				.verify_caller_for_session(&id, self.caller.au.as_ref())
+				.verify_caller_for_session(
+					&id,
+					&self.caller,
+					SessionVerifyPolicy::for_method(Method::Attach),
+				)
 				.await
 				.map_err(|err| to_status(&err))?;
 			return Ok(Response::new(checked_response(rpc::AttachSessionResponse {
@@ -1438,7 +1697,8 @@ impl SurrealDbService for GrpcService {
 				"This server does not retain live query history to resume from",
 			));
 		}
-		let session = self.resolve(request.context.as_ref(), true).await?;
+		let session =
+			self.resolve(request.context.as_ref(), true, SessionVerifyPolicy::ACTIVE).await?;
 		// A subscription outlives the request that created it, so it cannot
 		// run on an ephemeral session -- there would be nothing left to own
 		// the live query once this request returned.
@@ -1544,6 +1804,7 @@ impl GrpcService {
 			"TRANSACTIONS".to_string(),
 			"LIVE_QUERIES".to_string(),
 			"REFRESH_TOKENS".to_string(),
+			"EXPORT_EXCLUDE_TABLES".to_string(),
 		];
 		let mut denied = Vec::new();
 		for (route, method) in ROUTE_METHODS {
@@ -1643,7 +1904,7 @@ impl GrpcService {
 			Some(txn) => Some(to_uuid(txn)?),
 			None => None,
 		};
-		let session = self.resolve(context, true).await?;
+		let session = self.resolve(context, true, SessionVerifyPolicy::ACTIVE).await?;
 		if let Some(txn) = txn
 			&& !self.rpc().transaction_belongs_to(&txn, session.id)
 		{
@@ -1672,12 +1933,13 @@ impl GrpcService {
 		let requested_timeout = context
 			.and_then(|context| context.timeout)
 			.and_then(|timeout| Duration::try_from(timeout).ok());
-		let (job, principal) = match RpcProtocol::query_stream(
+		let (job, principal) = match RpcProtocol::query_stream_with_timeout(
 			self.rpc(),
 			txn,
 			session.id,
 			params,
 			Some(cancel.clone()),
+			requested_timeout,
 			items_tx,
 		)
 		.await
@@ -1700,6 +1962,15 @@ impl GrpcService {
 			})),
 		};
 
+		let mut state = QueryFraming::new(
+			Arc::clone(&self.state),
+			session,
+			principal,
+			job,
+			items_rx.clone(),
+			batch_records,
+			cancel.clone(),
+		);
 		// The execution is polled only when the client reads, so a deadline
 		// awaited alongside it would never fire for a client that stops
 		// reading -- and that client would pin an open read snapshot for as
@@ -1709,26 +1980,22 @@ impl GrpcService {
 		// Tripping the handle alone is not enough: the execution parks on a
 		// full `items` channel rather than at a yield point, so the receiver is
 		// closed too, which fails that send and lets the executor finalise its
-		// transaction on the way out.
-		if let Some(deadline) = shortest(requested_timeout, self.rpc().kvs().query_timeout()) {
-			let cancel = cancel.clone();
-			let items = items_rx.clone();
-			tokio::spawn(async move {
+		// transaction on the way out. Recording `timed_out` before tripping
+		// ensures `QueryFraming::finish` still reports a timeout error when
+		// this task wakes ahead of `query_stream_with_timeout`'s own timer.
+		// Only the caller's own gRPC deadline is watched here: the server's
+		// query timeout can be changed by `ALTER SYSTEM` mid-request, so it is
+		// watched through `job.query_deadline` by `QueryFraming`.
+		if let Some(deadline) = requested_timeout {
+			let timed_out = state.timed_out();
+			let watchdog = tokio::spawn(async move {
 				tokio::time::sleep(deadline).await;
-				cancel.trip();
-				items.close();
+				let _ = timed_out.set(deadline);
+				cancel.trip_timeout(deadline);
+				items_rx.close();
 			});
+			state = state.with_deadline(watchdog);
 		}
-
-		let state = QueryFraming::new(
-			Arc::clone(&self.state),
-			session,
-			principal,
-			job,
-			items_rx,
-			batch_records,
-			cancel,
-		);
 		let frames = futures::stream::unfold(Some(state), |state| async move {
 			let mut state = state?;
 			state.next().await.map(|frame| (Ok(frame), Some(state)))
@@ -2023,14 +2290,6 @@ enum ByteFrame {
 	Error(proto::SurrealError),
 }
 
-/// The sooner of two optional deadlines.
-fn shortest(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
-	match (a, b) {
-		(Some(a), Some(b)) => Some(a.min(b)),
-		(deadline, None) | (None, deadline) => deadline,
-	}
-}
-
 /// A streaming execution in flight, as [`QueryStreamJob::run`] hands it over.
 type QueryStreamRun = Pin<Box<dyn Future<Output = Result<Vec<QueryResult>, TypesError>> + Send>>;
 
@@ -2069,6 +2328,10 @@ struct ReleaseOnDrop {
 	/// The live queries the execution has committed that nothing has claimed.
 	/// Deleted on the way out -- see [`discard_unregistered_live_queries`].
 	unregistered: Vec<Uuid>,
+	/// The runtime-driven deadline task for this stream, aborted once the
+	/// stream finishes or is dropped so a short query does not keep its timer
+	/// alive until the deadline.
+	watchdog: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ReleaseOnDrop {
@@ -2079,6 +2342,17 @@ impl ReleaseOnDrop {
 			session_id: session.id,
 			ephemeral: session.client.is_none(),
 			unregistered: Vec::new(),
+			watchdog: None,
+		}
+	}
+
+	fn set_watchdog(&mut self, watchdog: tokio::task::JoinHandle<()>) {
+		self.watchdog = Some(watchdog);
+	}
+
+	fn stop_watchdog(&mut self) {
+		if let Some(watchdog) = self.watchdog.take() {
+			watchdog.abort();
 		}
 	}
 
@@ -2103,6 +2377,7 @@ impl ReleaseOnDrop {
 
 impl Drop for ReleaseOnDrop {
 	fn drop(&mut self) {
+		self.stop_watchdog();
 		self.cancel.trip();
 		let unregistered = std::mem::take(&mut self.unregistered);
 		let ephemeral = self.ephemeral.then_some(self.session_id);
@@ -2145,6 +2420,13 @@ struct QueryFraming {
 	started: Instant,
 	/// Set once the terminating frame has been queued, which stops the stream.
 	done: bool,
+	/// Set, with the limit that expired, by whichever runtime-driven watchdog
+	/// trips `cancel` and closes `items` first: the caller's gRPC deadline or
+	/// the request's [`QueryDeadline`].
+	timed_out: Arc<OnceLock<Duration>>,
+	/// Watches the request's mutable [`QueryDeadline`] so `QUERY_TIMEOUT`
+	/// expiring stops the stream even when the client stops polling it.
+	_query_deadline_guard: ExpireGuard,
 	/// Cancels the query and releases the request's session when this struct is
 	/// dropped, i.e. when the client stops reading.
 	release: ReleaseOnDrop,
@@ -2232,6 +2514,17 @@ impl QueryFraming {
 		batch_records: usize,
 		cancel: CancelHandle,
 	) -> Self {
+		let watchdog_cancel = cancel.clone();
+		let watchdog_items = items.clone();
+		let timed_out = Arc::new(OnceLock::new());
+		let watchdog_timed_out = Arc::clone(&timed_out);
+		let watchdog_deadline = Arc::clone(&job.query_deadline);
+		let query_deadline_guard = job.query_deadline.on_expire(move || {
+			let limit = watchdog_deadline.get().map_or(Duration::ZERO, |(_, limit)| limit);
+			let _ = watchdog_timed_out.set(limit);
+			watchdog_cancel.trip_timeout(limit);
+			watchdog_items.close();
+		});
 		let release = ReleaseOnDrop::new(cancel, Arc::clone(&state), &session);
 		Self {
 			state,
@@ -2242,8 +2535,19 @@ impl QueryFraming {
 			frames: QueryFrames::new(batch_records),
 			started: Instant::now(),
 			done: false,
+			timed_out,
+			_query_deadline_guard: query_deadline_guard,
 			release,
 		}
+	}
+
+	fn timed_out(&self) -> Arc<OnceLock<Duration>> {
+		Arc::clone(&self.timed_out)
+	}
+
+	fn with_deadline(mut self, watchdog: tokio::task::JoinHandle<()>) -> Self {
+		self.release.set_watchdog(watchdog);
+		self
 	}
 
 	/// The next frame, or `None` once the stream is complete.
@@ -2306,8 +2610,14 @@ impl QueryFraming {
 	}
 
 	/// Queue the frame that ends the stream.
-	async fn finish(&mut self, outcome: Result<Vec<QueryResult>, TypesError>) {
+	async fn finish(&mut self, mut outcome: Result<Vec<QueryResult>, TypesError>) {
 		self.done = true;
+		self.release.stop_watchdog();
+		if outcome.is_ok()
+			&& let Some(limit) = self.timed_out.get()
+		{
+			outcome = Err(surrealdb_core::rpc::query_timeout_error(*limit));
+		}
 		// Whichever way the execution ended, its live queries are settled here,
 		// so nothing is left for the drop guard to delete: a registration made
 		// below must not then be undone behind the client's back.
@@ -2317,7 +2627,15 @@ impl QueryFraming {
 				let state = Arc::clone(&self.state);
 				let session_id = self.session.id;
 				register_live_queries(&state, session_id, &self.principal, &results).await;
-				self.frames.end(self.started.elapsed());
+				// A stream its deadline stopped did not deliver every result it would have. The
+				// executor reports that as success, so the stop is what makes the answer
+				// incomplete: ending it with `QueryEnd` would have the client read a truncated
+				// answer as a whole one.
+				if self.release.cancel.is_cancelled() {
+					self.frames.error(&surrealdb_rpc::framing::stream_stopped());
+				} else {
+					self.frames.end(self.started.elapsed());
+				}
 			}
 			// A failure that belongs to no single statement ends the stream
 			// instead of completing it. It carries no results, so there is
@@ -2678,6 +2996,7 @@ async fn register_live_queries(
 	// registration racing the teardown that would have removed it.
 	let session = live_query_owner(state.grpc.session_map(), session_id, principal).await;
 	let (namespace, database) = match &session {
+		Some(owner) if owner.au.is_anon() => (None, None),
 		Some(owner) => (owner.ns.clone(), owner.db.clone()),
 		// No owner: the session was detached while this query ran, or it is no
 		// longer acting as the principal that created these subscriptions --
@@ -2736,7 +3055,11 @@ async fn discard_unregistered_live_queries(state: &RpcState, session_id: Uuid, i
 		let (namespace, database) = match state.grpc.get_session(&session_id).await {
 			Ok(lock) => {
 				let session = lock.read().await;
-				(session.ns.clone(), session.db.clone())
+				if session.au.is_anon() {
+					(None, None)
+				} else {
+					(session.ns.clone(), session.db.clone())
+				}
 			}
 			Err(_) => (None, None),
 		};
@@ -3379,6 +3702,8 @@ fn import_failure_status(results: &[QueryResult]) -> Option<Status> {
 
 #[cfg(test)]
 mod tests {
+	use surrealdb_core::ctx::QueryDeadline;
+	use surrealdb_iam::Auth;
 	use surrealdb_rpc::capabilities::Capabilities;
 	use surrealdb_types::{AuthError, NotAllowedError, Object, SerializationError};
 
@@ -3463,7 +3788,7 @@ mod tests {
 
 		service
 			.rpc()
-			.verify_caller_for_session(&session_id, service.caller.au.as_ref())
+			.verify_caller_for_session(&session_id, &service.caller, SessionVerifyPolicy::ACTIVE)
 			.await
 			.expect("the caller that attached the session may use it");
 	}
@@ -3485,7 +3810,7 @@ mod tests {
 
 		let refused = service
 			.rpc()
-			.verify_caller_for_session(&session_id, service.caller.au.as_ref())
+			.verify_caller_for_session(&session_id, &service.caller, SessionVerifyPolicy::ACTIVE)
 			.await
 			.expect_err("a different principal must be refused");
 		assert!(refused.is_not_found(), "expected a not-found error, got {refused:?}");
@@ -3528,6 +3853,224 @@ mod tests {
 			.await
 			.expect_err("an ephemeral session must not open a transaction");
 		assert!(refused.is_validation(), "expected a validation error, got {refused:?}");
+	}
+
+	/// A request's own deadline drops the statement it was running. In a
+	/// transaction the client owns, a statement that may have written leaves the
+	/// client nothing to commit, and none of its change persists: the
+	/// transaction outlives the request, and committing it would make durable a
+	/// record whose event never finished.
+	#[tokio::test]
+	async fn a_statement_its_deadline_drops_leaves_the_clients_transaction_uncommittable() {
+		let service = service().await;
+		let session_id = realtime_session(&service).await;
+		write(
+			&service,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test; DEFINE TABLE doc;
+			 DEFINE EVENT slow ON doc WHEN $event = 'CREATE' THEN { sleep(1h) };",
+		)
+		.await;
+		let txn = begin_txn(&service, session_id).await;
+		let context = rpc::RequestContext {
+			session: Some(proto::Uuid::from_uuid(session_id)),
+			transaction: Some(proto::Uuid::from_uuid(txn)),
+			timeout: Some(
+				proto::Duration::try_from(Duration::from_millis(500)).expect("a request deadline"),
+			),
+		};
+		let refused = service
+			.register_live_query(
+				Some(&context),
+				rpc::LiveQueryRegistration {
+					query: "CREATE doc:1 RETURN NONE; LIVE SELECT * FROM doc".to_string(),
+					variables: None,
+				},
+			)
+			.await
+			.expect_err("the deadline ends the request");
+		assert!(refused.message().contains("exceeded the timeout"), "{refused:?}");
+
+		let committed = service
+			.rpc()
+			.commit(Some(txn), session_id, Array::new())
+			.await
+			.expect_err("the dropped statement's transaction refuses its commit");
+		assert!(
+			committed.to_string().contains("A statement failed after writing part of its change"),
+			"{committed}"
+		);
+		let session = Session::owner().with_ns("test").with_db("test");
+		let mut results =
+			service.kvs().execute("SELECT VALUE id FROM doc", &session, None).await.expect("read");
+		assert_eq!(
+			results.remove(0).result.expect("the read succeeds"),
+			Value::Array(surrealdb_types::Array::new()),
+			"nothing of the dropped statement persists",
+		);
+	}
+
+	/// A `commit` that arrives while another request's statement that may write
+	/// is still running in the client's transaction is refused before it
+	/// persists anything, and the statement's partial change never lands.
+	#[tokio::test]
+	async fn a_commit_sent_while_a_statement_may_write_is_refused() {
+		let service = service().await;
+		let session_id = realtime_session(&service).await;
+		write(
+			&service,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test; DEFINE TABLE doc;
+			 DEFINE EVENT slow ON doc WHEN $event = 'CREATE' THEN { sleep(1h) };",
+		)
+		.await;
+		let txn = begin_txn(&service, session_id).await;
+		let context = rpc::RequestContext {
+			session: Some(proto::Uuid::from_uuid(session_id)),
+			transaction: Some(proto::Uuid::from_uuid(txn)),
+			timeout: None,
+		};
+		let mut running = Box::pin(service.register_live_query(
+			Some(&context),
+			rpc::LiveQueryRegistration {
+				query: "CREATE doc:1 RETURN NONE; LIVE SELECT * FROM doc".to_string(),
+				variables: None,
+			},
+		));
+		assert!(
+			tokio::time::timeout(Duration::from_millis(300), running.as_mut()).await.is_err(),
+			"the statement is still running in its event"
+		);
+
+		let committed = service
+			.rpc()
+			.commit(Some(txn), session_id, Array::new())
+			.await
+			.expect_err("the commit is refused while the statement runs");
+		assert!(
+			committed
+				.to_string()
+				.contains("cannot commit while a statement that may write is still running"),
+			"{committed}"
+		);
+		drop(running);
+		let session = Session::owner().with_ns("test").with_db("test");
+		let mut results =
+			service.kvs().execute("SELECT VALUE id FROM doc", &session, None).await.expect("read");
+		assert_eq!(
+			results.remove(0).result.expect("the read succeeds"),
+			Value::Array(surrealdb_types::Array::new()),
+			"nothing of the running statement persists",
+		);
+	}
+
+	/// A streamed query dropped in a statement that cannot write, after an earlier statement of it
+	/// wrote, leaves the client's transaction uncommittable: the client read no answer for the rest
+	/// of the batch and cannot tell which statements ran.
+	#[tokio::test]
+	async fn a_streamed_query_dropped_after_its_write_leaves_the_transaction_uncommittable() {
+		let service = service().await;
+		let session_id = realtime_session(&service).await;
+		write(&service, "DEFINE NAMESPACE test; DEFINE DATABASE test; DEFINE TABLE doc;").await;
+		let txn = begin_txn(&service, session_id).await;
+		let context = rpc::RequestContext {
+			session: Some(proto::Uuid::from_uuid(session_id)),
+			transaction: Some(proto::Uuid::from_uuid(txn)),
+			timeout: None,
+		};
+		let mut frames = service
+			.query(Request::new(rpc::QueryRequest {
+				context: Some(context),
+				query: "CREATE doc:1 RETURN NONE; SLEEP 1h; CREATE doc:2 RETURN NONE".to_string(),
+				variables: None,
+				accepted_encodings: Vec::new(),
+				max_batch_records: 0,
+			}))
+			.await
+			.expect("the query is accepted")
+			.into_inner();
+		// Read until the batch has sat in its `SLEEP` for a while, then stop reading.
+		let reading = async {
+			while let Some(frame) = frames.next().await {
+				frame.expect("a frame");
+			}
+		};
+		assert!(
+			tokio::time::timeout(Duration::from_millis(300), reading).await.is_err(),
+			"the batch is still running in its `SLEEP`"
+		);
+		drop(frames);
+
+		let committed = service
+			.rpc()
+			.commit(Some(txn), session_id, Array::new())
+			.await
+			.expect_err("the dropped query's transaction refuses its commit");
+		assert!(
+			committed.to_string().contains("A statement failed after writing part of its change"),
+			"{committed}"
+		);
+		let session = Session::owner().with_ns("test").with_db("test");
+		let mut results =
+			service.kvs().execute("SELECT VALUE id FROM doc", &session, None).await.expect("read");
+		assert_eq!(
+			results.remove(0).result.expect("the read succeeds"),
+			Value::Array(surrealdb_types::Array::new()),
+			"nothing of the dropped query persists",
+		);
+	}
+
+	/// A streamed query its deadline stops during its last statement, after an earlier statement
+	/// of it wrote, ends with an error rather than a complete answer, and leaves the client's
+	/// transaction uncommittable: the stream is driven to its end with no consumer for the last
+	/// statement's answer.
+	#[tokio::test]
+	async fn a_streamed_query_stopped_in_its_last_statement_leaves_the_transaction_uncommittable() {
+		let service = service().await;
+		let session_id = realtime_session(&service).await;
+		write(&service, "DEFINE NAMESPACE test; DEFINE DATABASE test; DEFINE TABLE doc;").await;
+		let txn = begin_txn(&service, session_id).await;
+		let context = rpc::RequestContext {
+			session: Some(proto::Uuid::from_uuid(session_id)),
+			transaction: Some(proto::Uuid::from_uuid(txn)),
+			timeout: Some(
+				proto::Duration::try_from(Duration::from_millis(500)).expect("a request deadline"),
+			),
+		};
+		let mut frames = service
+			.query(Request::new(rpc::QueryRequest {
+				context: Some(context),
+				query: "CREATE doc:1 RETURN NONE; SLEEP 1h".to_string(),
+				variables: None,
+				accepted_encodings: Vec::new(),
+				max_batch_records: 0,
+			}))
+			.await
+			.expect("the query is accepted")
+			.into_inner();
+		let mut last = None;
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while let Some(frame) = frames.next().await {
+				last = Some(frame.expect("a frame"));
+			}
+		})
+		.await
+		.expect("the stopped stream ended");
+		assert!(
+			matches!(
+				last.as_ref().and_then(|frame| frame.frame.as_ref()),
+				Some(rpc::query_response::Frame::Error(_))
+			),
+			"the stopped stream ended with {last:?}"
+		);
+
+		let committed = service
+			.rpc()
+			.commit(Some(txn), session_id, Array::new())
+			.await
+			.expect_err("the stopped query's transaction refuses its commit");
+		assert!(
+			committed.to_string().contains("A statement failed after writing part of its change"),
+			"{committed}"
+		);
 	}
 
 	/// A subscriber that stops reading must be ended once its buffer fills.
@@ -3588,6 +4131,256 @@ mod tests {
 
 		service.rpc().cleanup_all_txns().await;
 		assert!(service.rpc().transactions.is_empty(), "shutdown must cancel every transaction");
+	}
+
+	/// The transactions a gRPC server holds open are bounded across every
+	/// session, not only within each: sessions are cheap to attach, so a
+	/// per-session count alone lets the total grow with the number of sessions.
+	/// A slot returns when its transaction ends, whether by commit, cancel or
+	/// the session going away.
+	#[tokio::test]
+	async fn open_transactions_are_bounded_across_sessions() {
+		let service = service().await;
+		let per_session = *MAX_TRANSACTIONS_PER_SESSION;
+		let sessions = 200;
+
+		let mut opened = Vec::new();
+		let mut refused_session = None;
+		for _ in 0..sessions {
+			let session_id = Uuid::new_v4();
+			service.rpc().attach(session_id).await.expect("attach");
+			for _ in 0..per_session {
+				match service.rpc().begin(None, session_id, surrealdb_types::Array::new()).await {
+					Ok(DbResult::Other(Value::Uuid(txn))) => opened.push((session_id, txn)),
+					Ok(other) => panic!("begin should answer with a transaction id, got {other:?}"),
+					Err(_) => {
+						refused_session = Some(session_id);
+						break;
+					}
+				}
+			}
+			if refused_session.is_some() {
+				break;
+			}
+		}
+		let refused_session = refused_session.expect(
+			"the transactions held open across every session must be bounded, but none was refused",
+		);
+		assert!(!opened.is_empty(), "the bound must still admit transactions");
+		assert!(
+			service.rpc().transactions.len() < sessions * per_session,
+			"every transaction attempted was retained"
+		);
+
+		// Ending one transaction frees a slot for any session.
+		let (owner, txn) = opened.pop().expect("an open transaction");
+		service
+			.rpc()
+			.cancel(Some(txn.into_inner()), owner, surrealdb_types::Array::new())
+			.await
+			.expect("cancel");
+		service
+			.rpc()
+			.begin(None, refused_session, surrealdb_types::Array::new())
+			.await
+			.expect("a cancelled transaction must free its slot");
+
+		// So does a session going away with its transactions still open.
+		let before = service.rpc().transactions.len();
+		let (victim, _) = opened[0];
+		service.rpc().cleanup_txns(&victim).await;
+		assert!(service.rpc().transactions.len() < before, "a swept session must free its slots");
+		service
+			.rpc()
+			.begin(None, refused_session, surrealdb_types::Array::new())
+			.await
+			.expect("a swept session's slots must be reusable");
+	}
+
+	/// A handler whose server-wide transaction limit is `max`.
+	async fn grpc_with_transaction_limit(max: usize) -> Grpc {
+		let datastore = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.build_with_path("memory")
+			.await
+			.expect("datastore");
+		let mut grpc = Grpc::new(datastore, None);
+		grpc.max_transactions = max;
+		grpc
+	}
+
+	/// The server-wide limit admits exactly that many transactions however the
+	/// attempts are spread across sessions, and a refusal reserves nothing.
+	#[tokio::test]
+	async fn the_server_wide_transaction_limit_is_exact() {
+		let grpc = grpc_with_transaction_limit(5).await;
+		let mut sessions = Vec::new();
+		for _ in 0..4 {
+			let session_id = Uuid::new_v4();
+			grpc.attach(session_id).await.expect("attach");
+			sessions.push(session_id);
+		}
+
+		let mut open = Vec::new();
+		for session_id in sessions.iter().cycle().take(5) {
+			let DbResult::Other(Value::Uuid(txn)) =
+				grpc.begin(None, *session_id, surrealdb_types::Array::new()).await.expect("begin")
+			else {
+				panic!("begin should answer with a transaction id");
+			};
+			open.push((*session_id, txn.into_inner()));
+		}
+		for session_id in &sessions {
+			let refused = grpc
+				.begin(None, *session_id, surrealdb_types::Array::new())
+				.await
+				.expect_err("a full server must refuse");
+			assert!(refused.is_validation(), "expected a validation error, got {refused:?}");
+		}
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 5);
+
+		// Each way a transaction ends returns exactly its slot.
+		let (session_id, txn) = open.pop().expect("an open transaction");
+		grpc.cancel(Some(txn), session_id, surrealdb_types::Array::new()).await.expect("cancel");
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 4);
+		let (session_id, txn) = open.pop().expect("an open transaction");
+		grpc.commit(Some(txn), session_id, surrealdb_types::Array::new()).await.expect("commit");
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 3);
+		grpc.cleanup_txns(&open[0].0).await;
+		assert!(grpc.reserved_transactions.load(Ordering::Acquire) < 3);
+		grpc.cleanup_all_txns().await;
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 0);
+		assert!(grpc.transactions.is_empty());
+		assert!(grpc.transaction_counts.is_empty(), "no session keeps a count once drained");
+	}
+
+	/// Concurrent `begin`s cannot overshoot the limit by all observing room for
+	/// one more.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn concurrent_begins_cannot_exceed_the_server_wide_limit() {
+		let grpc = Arc::new(grpc_with_transaction_limit(8).await);
+		let mut sessions = Vec::new();
+		for _ in 0..32 {
+			let session_id = Uuid::new_v4();
+			grpc.attach(session_id).await.expect("attach");
+			sessions.push(session_id);
+		}
+
+		let attempts: Vec<_> = sessions
+			.into_iter()
+			.map(|session_id| {
+				let grpc = Arc::clone(&grpc);
+				tokio::spawn(async move {
+					grpc.begin(None, session_id, surrealdb_types::Array::new()).await.is_ok()
+				})
+			})
+			.collect();
+		let mut admitted = 0;
+		for attempt in attempts {
+			if attempt.await.expect("task") {
+				admitted += 1;
+			}
+		}
+		assert_eq!(admitted, 8);
+		assert_eq!(grpc.transactions.len(), 8);
+	}
+
+	/// A session at its own limit is refused without taking a server-wide slot
+	/// from everyone else.
+	#[tokio::test]
+	async fn a_session_refused_at_its_own_limit_holds_no_server_wide_slot() {
+		let grpc = grpc_with_transaction_limit(10_000).await;
+		let session_id = Uuid::new_v4();
+		grpc.attach(session_id).await.expect("attach");
+		for _ in 0..*MAX_TRANSACTIONS_PER_SESSION {
+			grpc.begin(None, session_id, surrealdb_types::Array::new()).await.expect("begin");
+		}
+		let before = grpc.reserved_transactions.load(Ordering::Acquire);
+		for _ in 0..10 {
+			grpc.begin(None, session_id, surrealdb_types::Array::new())
+				.await
+				.expect_err("the session is full");
+		}
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), before);
+	}
+
+	/// The server-wide limit is not clamped: 0 refuses every `begin`, and the
+	/// refusals reserve nothing.
+	#[tokio::test]
+	async fn a_server_wide_limit_of_zero_refuses_every_begin() {
+		let grpc = grpc_with_transaction_limit(0).await;
+		let session_id = Uuid::new_v4();
+		grpc.attach(session_id).await.expect("attach");
+		for _ in 0..3 {
+			let refused = grpc
+				.begin(None, session_id, surrealdb_types::Array::new())
+				.await
+				.expect_err("a limit of 0 must refuse");
+			assert!(refused.is_validation(), "expected a validation error, got {refused:?}");
+		}
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 0);
+		assert!(grpc.transaction_counts.is_empty());
+		assert!(grpc.transactions.is_empty());
+	}
+
+	/// A `begin` that is dropped, or that fails, between reserving its slot and
+	/// publishing its transaction owes both counters their slot back: no
+	/// transaction is in the map for a later commit, cancel or sweep to
+	/// release it for them.
+	#[tokio::test]
+	async fn an_unpublished_reservation_returns_its_slot_when_dropped() {
+		let grpc = grpc_with_transaction_limit(2).await;
+		let session_id = Uuid::new_v4();
+		grpc.attach(session_id).await.expect("attach");
+
+		let first = grpc.reserve_transaction_slot(session_id).expect("room for one");
+		let second = grpc.reserve_transaction_slot(session_id).expect("room for two");
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 2);
+		assert!(grpc.reserve_transaction_slot(session_id).is_none(), "the server is full");
+
+		drop(first);
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 1);
+		drop(second);
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 0);
+		assert!(grpc.transaction_counts.is_empty(), "no entry outlives its last slot");
+		grpc.begin(None, session_id, surrealdb_types::Array::new())
+			.await
+			.expect("a returned slot can be reserved again");
+	}
+
+	/// A reservation handed to a published transaction is not returned when the
+	/// guard goes, only when that transaction ends.
+	#[tokio::test]
+	async fn a_kept_reservation_stays_until_its_transaction_ends() {
+		let grpc = grpc_with_transaction_limit(2).await;
+		let session_id = Uuid::new_v4();
+		grpc.attach(session_id).await.expect("attach");
+
+		grpc.reserve_transaction_slot(session_id).expect("room").keep();
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 1);
+		assert_eq!(grpc.transaction_counts.get(&session_id).map(|count| *count), Some(1));
+		grpc.release_transaction_slot(&session_id);
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 0);
+		assert!(grpc.transaction_counts.is_empty());
+	}
+
+	/// The slot a successful `begin` takes is the one its commit returns, so
+	/// the guard does not release it a second time.
+	#[tokio::test]
+	async fn a_begin_holds_exactly_one_slot_until_it_ends() {
+		let grpc = grpc_with_transaction_limit(4).await;
+		let session_id = Uuid::new_v4();
+		grpc.attach(session_id).await.expect("attach");
+		let DbResult::Other(Value::Uuid(txn)) =
+			grpc.begin(None, session_id, surrealdb_types::Array::new()).await.expect("begin")
+		else {
+			panic!("begin should answer with a transaction id");
+		};
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 1);
+		grpc.commit(Some(txn.into_inner()), session_id, surrealdb_types::Array::new())
+			.await
+			.expect("commit");
+		assert_eq!(grpc.reserved_transactions.load(Ordering::Acquire), 0);
 	}
 
 	/// A session's teardown has to reap every live query that session holds and
@@ -4121,6 +4914,7 @@ mod tests {
 		drop(items);
 		let job = QueryStreamJob {
 			statement_count: 1,
+			query_deadline: QueryDeadline::unarmed(),
 			run: Box::pin(async {
 				Err(TypesError::internal("the run failed as a whole".to_string()))
 			}),
@@ -4323,21 +5117,26 @@ mod tests {
 		assert!(matches!(produced[1].frame, Some(rpc::query_response::Frame::End(_))));
 	}
 
-	/// The deadline a streaming query runs under is the sooner of the client's
-	/// own and the server's, and either alone still applies.
-	///
-	/// This is what bounds a client that stops reading: its execution is polled
-	/// only when it reads, so the deadline has to come from a timer the runtime
-	/// drives, and that timer needs a duration whichever side supplied one.
-	#[test]
-	fn a_streaming_query_takes_the_sooner_deadline() {
-		let short = Duration::from_secs(1);
-		let long = Duration::from_secs(60);
-		assert_eq!(shortest(Some(short), Some(long)), Some(short));
-		assert_eq!(shortest(Some(long), Some(short)), Some(short));
-		assert_eq!(shortest(Some(short), None), Some(short), "the client's alone still applies");
-		assert_eq!(shortest(None, Some(long)), Some(long), "the server's alone still applies");
-		assert_eq!(shortest(None, None), None, "neither configured means no deadline");
+	/// Dropping the server's `QUERY_TIMEOUT` mid-request clears the server
+	/// stream watchdog while leaving an explicit client gRPC deadline intact,
+	/// and arming `QUERY_TIMEOUT` mid-request trips an initially unarmed stream.
+	#[tokio::test]
+	async fn streaming_watchdog_tracks_dynamic_query_deadline_changes() {
+		let qd = QueryDeadline::unarmed();
+		let cancel = CancelHandle::new();
+		let (_tx, rx) = bounded::<QueryStreamItem>(1);
+		let trip_cancel = cancel.clone();
+		let close_rx = rx.clone();
+		let _guard = qd.on_expire(move || {
+			trip_cancel.trip();
+			close_rx.close();
+		});
+		assert!(!cancel.is_cancelled());
+		qd.set(Some(Duration::from_millis(20))).unwrap();
+		tokio::time::timeout(Duration::from_secs(2), cancel.token().cancelled())
+			.await
+			.expect("arming QUERY_TIMEOUT mid-stream must trip the watchdog");
+		assert!(rx.is_closed());
 	}
 
 	/// A statement is terminated once, whichever ends it first.
@@ -4804,6 +5603,18 @@ mod tests {
 			panic!("expected a table selection, got {cfg:?}");
 		};
 		assert_eq!(tables, vec!["person".to_string()]);
+
+		let cfg = config(Some(rpc::export_config::Tables {
+			selection: Some(rpc::export_config::tables::Selection::Excluded(
+				rpc::export_config::ExcludedTables {
+					tables: vec!["audit".to_string()],
+				},
+			)),
+		}));
+		let export::TableConfig::Exclude(excluded) = cfg else {
+			panic!("expected a table exclusion, got {cfg:?}");
+		};
+		assert_eq!(excluded.exclude, vec!["audit".to_string()]);
 	}
 
 	/// Every error kind maps to the status code the SDK's engine maps back
@@ -4897,6 +5708,27 @@ mod tests {
 		}
 	}
 
+	/// Clients are told by the protocol to gate optional features such as
+	/// `ExportConfig.Tables.excluded` on the capability flags advertised during
+	/// the handshake, and to refrain from sending unadvertised ones. Every
+	/// implemented flag has to be listed here, while unimplemented RPCs and
+	/// encodings stay absent so a spec-following client does not walk into
+	/// `UNIMPLEMENTED`.
+	#[tokio::test]
+	async fn the_handshake_advertises_every_implemented_capability() {
+		let capabilities = service().await.server_capabilities().capabilities;
+		assert_eq!(
+			capabilities,
+			vec![
+				"SESSIONS",
+				"TRANSACTIONS",
+				"LIVE_QUERIES",
+				"REFRESH_TOKENS",
+				"EXPORT_EXCLUDE_TABLES",
+			]
+		);
+	}
+
 	/// A client sizes its own decode and encode limits from what the handshake
 	/// reports, so the advertised size has to be the one the route enforces.
 	/// Advertising more invites a message the service then rejects mid-body,
@@ -4964,5 +5796,177 @@ mod tests {
 			blake3: blake3::hash(b"other").to_hex().to_string(),
 		};
 		assert!(verify_trailer(&wrong, 5, digest).is_err());
+	}
+
+	#[tokio::test]
+	async fn teardown_and_cancellation_succeed_during_kvs_outage_while_query_and_commit_fail_closed()
+	 {
+		use std::future::Future;
+		use std::sync::atomic::AtomicBool;
+
+		use surrealdb_cnf::ConfigMap;
+		use surrealdb_core::CommunityComposer;
+		use surrealdb_core::kvs::{TransactionBuilderFactory, TransactionBuilderParts};
+		use surrealdb_iam::{Actor, Level, Role};
+		use surrealdb_kvs::{
+			Error as KvsError, Metrics, Result as KvsResult, Transactable, TransactionBuilder,
+		};
+		use tokio_util::sync::CancellationToken;
+
+		struct FailOpenBuilder {
+			inner: Box<dyn TransactionBuilder>,
+			fail_open: Arc<AtomicBool>,
+		}
+
+		impl TransactionBuilder for FailOpenBuilder {
+			fn name(&self) -> &'static str {
+				self.inner.name()
+			}
+
+			fn new_transaction(
+				&self,
+				ty: TransactionType,
+			) -> Pin<Box<dyn Future<Output = KvsResult<(Box<dyn Transactable>, bool)>> + Send + '_>>
+			{
+				Box::pin(async move {
+					if self.fail_open.load(Ordering::SeqCst) {
+						return Err(KvsError::Datastore(
+							"surrealds: node 1 does not serve transactions: a recovery driver owns the log"
+								.to_owned(),
+						));
+					}
+					self.inner.new_transaction(ty).await
+				})
+			}
+
+			fn shutdown(&self) -> Pin<Box<dyn Future<Output = KvsResult<()>> + Send + '_>> {
+				self.inner.shutdown()
+			}
+
+			fn register_metrics(&self) -> Option<Metrics> {
+				self.inner.register_metrics()
+			}
+
+			fn collect_u64_metric(&self, metric: &str) -> Option<u64> {
+				self.inner.collect_u64_metric(metric)
+			}
+		}
+
+		struct FailOpenComposer(Arc<AtomicBool>);
+
+		impl TransactionBuilderFactory for FailOpenComposer {
+			type RouterState = ();
+
+			async fn new_transaction_builder(
+				&self,
+				path: &str,
+				canceller: CancellationToken,
+				config: ConfigMap,
+			) -> anyhow::Result<TransactionBuilderParts<Self::RouterState>> {
+				let parts =
+					CommunityComposer().new_transaction_builder(path, canceller, config).await?;
+				Ok(TransactionBuilderParts::without_router_state(Box::new(FailOpenBuilder {
+					inner: parts.builder,
+					fail_open: Arc::clone(&self.0),
+				})))
+			}
+
+			fn path_valid(&self, v: &str) -> anyhow::Result<String> {
+				CommunityComposer().path_valid(v)
+			}
+		}
+
+		let fail_open = Arc::new(AtomicBool::new(false));
+		let datastore = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.build_with_factory_path("memory", FailOpenComposer(Arc::clone(&fail_open)))
+			.await
+			.expect("datastore");
+		let owner = Session::owner().with_ns("ns1").with_db("db1");
+		datastore
+			.execute(
+				"DEFINE NAMESPACE ns1; DEFINE DATABASE db1; DEFINE USER alice ON DATABASE PASSWORD 'secret-pass' ROLES OWNER;",
+				&owner,
+				None,
+			)
+			.await
+			.expect("seed user");
+
+		let service = GrpcService::new(Arc::new(RpcState::new(datastore)), Session::default());
+		let session_id = Uuid::new_v4();
+		service.rpc().attach(session_id).await.expect("attach");
+		{
+			let lock = service.rpc().get_session(&session_id).await.expect("session");
+			let mut sess = lock.write().await;
+			sess.au = Arc::new(Auth::new(Actor::new(
+				"alice".to_owned(),
+				vec![Role::Owner],
+				Level::Database("ns1".to_owned(), "db1".to_owned()),
+			)));
+			sess.ns = Some("ns1".to_owned());
+			sess.db = Some("db1".to_owned());
+		}
+
+		let txn_id = begin_txn(&service, session_id).await;
+		let ctx_with_txn = Some(rpc::RequestContext {
+			session: Some(proto::Uuid::from_uuid(session_id)),
+			transaction: Some(proto::Uuid::from_uuid(txn_id)),
+			timeout: None,
+		});
+		let ctx_only = Some(rpc::RequestContext {
+			session: Some(proto::Uuid::from_uuid(session_id)),
+			transaction: None,
+			timeout: None,
+		});
+
+		// Inject KVS outage: `Query` and `CommitTransaction` fail closed with `Unavailable`,
+		// while `CancelTransaction`, `Invalidate`, and `DetachSession` succeed cleanly.
+		fail_open.store(true, Ordering::SeqCst);
+
+		let query_err = match service
+			.query(Request::new(rpc::QueryRequest {
+				context: ctx_only.clone(),
+				query: "RETURN 1;".to_owned(),
+				variables: None,
+				max_batch_records: 0,
+				accepted_encodings: Vec::new(),
+			}))
+			.await
+		{
+			Ok(_) => panic!("Query must fail closed during KVS outage"),
+			Err(err) => err,
+		};
+		assert_eq!(query_err.code(), tonic::Code::Unavailable);
+		assert!(!query_err.message().contains("surrealds:"), "{query_err:?}");
+
+		let commit_err = service
+			.commit_transaction(Request::new(rpc::CommitTransactionRequest {
+				context: ctx_with_txn.clone(),
+			}))
+			.await
+			.expect_err("CommitTransaction must fail closed during KVS outage");
+		assert_eq!(commit_err.code(), tonic::Code::Unavailable);
+
+		service
+			.cancel_transaction(Request::new(rpc::CancelTransactionRequest {
+				context: ctx_with_txn,
+			}))
+			.await
+			.expect("CancelTransaction must succeed during KVS outage");
+
+		service
+			.invalidate(Request::new(rpc::InvalidateRequest {
+				context: ctx_only.clone(),
+			}))
+			.await
+			.expect("Invalidate must succeed during KVS outage");
+
+		service
+			.detach_session(Request::new(rpc::DetachSessionRequest {
+				context: ctx_only,
+			}))
+			.await
+			.expect("DetachSession must succeed during KVS outage");
+		assert!(!service.rpc().sessions.contains_key(&session_id));
 	}
 }

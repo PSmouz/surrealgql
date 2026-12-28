@@ -120,7 +120,7 @@ use super::write_place::raises_before_storing;
 use super::write_stmt::StageSink;
 use crate::exec::field_path::FieldPath;
 use crate::exec::function::FunctionRegistry;
-use crate::exec::ir::core::ir::{Ir, Walk, WalkOrder};
+use crate::exec::ir::core::ir::Ir;
 use crate::exec::ir::core::op::OpData;
 use crate::exec::ir::core::walk::ops_in;
 use crate::exec::ir::error::IrError;
@@ -129,9 +129,9 @@ use crate::exec::ir::iface::ids::{FrameId, RegionId};
 use crate::exec::ir::iface::region_kind::{ClauseRole, FieldRole, RegionKind};
 use crate::exec::ir::iface::statements::{ContentMode, OutputShape, WriteForm};
 use crate::exec::ir::logical::ops::{
-	DerivedField, FieldClause, FieldGate, FieldStep, GateClause, ImageLayers, ImageView, LogOp,
-	RepairKind, SchemaRegions, Stored, SubscriberLayer, WriteDerived, WriteGates, WriteImage,
-	WriteStageKind, WriteStored,
+	DerivedField, FieldGate, FieldStep, GateClause, ImageLayers, ImageView, LogOp, RepairKind,
+	SchemaRegions, Stored, SubscriberLayer, WriteDerived, WriteGates, WriteImage, WriteStageKind,
+	WriteStored,
 };
 use crate::exec::ir::logical::stages::{view_reads_data, write_stage_ops};
 use crate::exec::ir::op_kind::OpKind;
@@ -1207,8 +1207,7 @@ impl<'a> Judgement<'a> {
 /// `COMPUTED` field is judged by a second host pipeline that derives each field onto the copy, in
 /// the order the write states them, before the verdict, whatever the image carries under their
 /// names: a value the statement assigned, or one derived for the caller. The image itself is
-/// stored or shown as it stands, so a field is never derived on it. A field under an `AUTH LIMIT`
-/// whose body is lowered for a principal answers `NotYet`.
+/// stored or shown as it stands, so a field is never derived on it.
 fn judge(
 	em: &mut Emitter,
 	cx: &mut Stages<'_, '_>,
@@ -1349,6 +1348,9 @@ fn target_refusal(em: &mut Emitter, run: &StageRun, skip: Label) -> Result<(), I
 ///
 /// Every stage has an arm of its own. A stage that needs a clause the lowering has no form for
 /// answers [`IrError::NotYet`] naming it.
+///
+/// This is the dispatch: an arm of more than a few instructions is a function of its own, so a
+/// statement compiles only the stages it runs.
 pub(super) fn emit_stage(
 	em: &mut Emitter,
 	cx: &mut Stages<'_, '_>,
@@ -1379,104 +1381,21 @@ pub(super) fn emit_stage(
 		// or an edge of a lightweight relation, whose whole state is its adjacency keys. A record
 		// written for the first time in its iteration is written create-only, so a caller holding
 		// `create` alone cannot overwrite one it may not update.
-		WriteStageKind::StoreRecordData => {
-			// Every gate that skips a record before it writes is behind it.
-			em.emit(Instr::Write(WriteInstr::ReachedStore));
-			let unwritten = em.label()?;
-			for fact in
-				[StorageFact::Unmodified, StorageFact::TableDropped, StorageFact::TableLightweight]
-			{
-				jump_if(em, fact, true, unwritten);
-			}
-			let overwrite = em.label()?;
-			jump_if(em, StorageFact::IterationInitial, false, overwrite);
-			em.emit(storage(StorageInstr::Store {
-				create: true,
-				cache: keeps_created(run),
-			}));
-			em.emit(Instr::Jump {
-				target: unwritten,
-			});
-			em.bind(overwrite)?;
-			em.emit(storage(StorageInstr::Store {
-				create: false,
-				cache: false,
-			}));
-			em.bind(unwritten)?;
-		}
+		WriteStageKind::StoreRecordData => store_record_stage(em, cx)?,
 		// An edge the statement relates writes its adjacency keys. An enforced relation admits it
 		// only between endpoints that exist, and no edge may hang off a lightweight relation's
 		// edge. A lightweight relation writes its two pointer keys alone; a stored edge of the
 		// original layout first loses the pointer keys that layout wrote.
-		WriteStageKind::StoreEdgesData => {
-			let end = em.label()?;
-			jump_if(em, StorageFact::TableDropped, true, end);
-			jump_if(em, StorageFact::Related, false, end);
-			let unenforced = em.label()?;
-			jump_if(em, StorageFact::EnforcedRelation, false, unenforced);
-			em.emit(storage(StorageInstr::RequireEndpoints));
-			em.bind(unenforced)?;
-			em.emit(storage(StorageInstr::RefuseLightweightEndpoints));
-			let lightweight = em.label()?;
-			jump_if(em, StorageFact::TableLightweight, true, lightweight);
-			let current = em.label()?;
-			jump_if(em, StorageFact::LegacyLayout, false, current);
-			em.emit(storage(StorageInstr::DeleteLegacyPointers));
-			em.bind(current)?;
-			em.emit(storage(StorageInstr::WriteEdgeKeys {
-				lightweight: false,
-			}));
-			let written = em.label()?;
-			em.emit(Instr::Jump {
-				target: written,
-			});
-			em.bind(lightweight)?;
-			em.emit(storage(StorageInstr::WriteEdgeKeys {
-				lightweight: true,
-			}));
-			em.bind(written)?;
-			em.emit(storage(StorageInstr::CacheEdge));
-			em.emit(storage(StorageInstr::PinEndpoints));
-			em.bind(end)?;
-		}
+		WriteStageKind::StoreEdgesData => store_edges_stage(em)?,
 		// A stored edge of the current layout has its pointer values restamped with the table's
 		// inline payload on every write but its relate, and may not move its endpoints doing so.
-		WriteStageKind::StoreInlineAdjacencyData => {
-			let end = em.label()?;
-			for (fact, when) in [
-				(StorageFact::Related, true),
-				(StorageFact::CurrentLayout, false),
-				(StorageFact::TableDropped, true),
-				(StorageFact::TableLightweight, true),
-				(StorageFact::NoInlineFields, true),
-			] {
-				jump_if(em, fact, when, end);
-			}
-			em.emit(storage(StorageInstr::RequireUnmovedEndpoints));
-			em.emit(storage(StorageInstr::RewriteInlinePointers));
-			em.bind(end)?;
-		}
+		WriteStageKind::StoreInlineAdjacencyData => store_inline_adjacency_stage(em)?,
 		// The record's doc-id released once every index has let go of it: marked for the build's
 		// replay when an in-flight build took the record's delete, and otherwise dropped from the
 		// table's shared doc-id space, unless nothing on the table consumes that space, as the
 		// transaction's settled read of the table's graph marker confirms. The purge removes the
 		// stored record of a `DROP` table as it does any other, so its doc-id goes with it.
-		WriteStageKind::ReclaimDocId => {
-			let release = em.label()?;
-			jump_if(em, StorageFact::DocIdDeferred, false, release);
-			em.emit(storage(StorageInstr::MarkDocIdPending));
-			let done = em.label()?;
-			em.emit(Instr::Jump {
-				target: done,
-			});
-			em.bind(release)?;
-			let consumed = em.label()?;
-			jump_if(em, StorageFact::DocIdConsumer, true, consumed);
-			jump_if(em, StorageFact::GraphDocIdsSettled, false, done);
-			em.bind(consumed)?;
-			em.emit(storage(StorageInstr::ReleaseDocId));
-			em.bind(done)?;
-		}
+		WriteStageKind::ReclaimDocId => reclaim_doc_id_stage(em)?,
 		// The record's change buffered for the change feed and the live-query capture, and the
 		// table's live subscriptions notified of it.
 		WriteStageKind::ProcessChangefeeds => {
@@ -1487,72 +1406,13 @@ pub(super) fn emit_stage(
 		}
 		// A statement with no condition matches every record it reads; one with a condition
 		// judges the snapshot of the record against it, and skips the record it rejects.
-		WriteStageKind::CheckWhereCondition => match run.cond {
-			None => {
-				em.emit(data(DataInstr::Matched));
-			}
-			Some(region) => {
-				let snapshot = cx.deriving_snapshot(em)?;
-				let pipeline = cx.host(em, |lowerer| condition_pipeline(lowerer, region))?;
-				em.emit(data(snapshot));
-				em.emit(data(DataInstr::Where {
-					pipeline,
-					skip,
-				}));
-			}
-		},
+		WriteStageKind::CheckWhereCondition => check_where_stage(em, cx, skip)?,
 		// A record whose data clause was evaluated already, by an earlier stage or order, is not
 		// evaluated again. An `UNSET` evaluates nothing, and a statement with no clause no stage.
-		WriteStageKind::ComputeInputData => {
-			if let Some(clause) = run.data {
-				let snapshot = cx.deriving_snapshot(em)?;
-				let pipeline = match clause.kind {
-					ClauseKind::Unset => None,
-					ClauseKind::Set => {
-						Some(cx.host(em, |lowerer| data_pipeline(lowerer, clause.region, true))?)
-					}
-					ClauseKind::Content(_) => {
-						Some(cx.host(em, |lowerer| data_pipeline(lowerer, clause.region, false))?)
-					}
-				};
-				let evaluated = em.label()?;
-				em.emit(data(DataInstr::JumpIfInput {
-					target: evaluated,
-				}));
-				em.emit(data(snapshot));
-				em.emit(data(DataInstr::ComputeInput {
-					pipeline,
-					binds_input: clause.role == ClauseRole::DuplicateUpdate,
-				}));
-				em.bind(evaluated)?;
-			}
-		}
+		WriteStageKind::ComputeInputData => compute_input_stage(em, cx)?,
 		// A `PATCH` is judged against the snapshot first, so that a pointer that reads a field the
 		// caller may not select is refused; any other clause applies as evaluated.
-		WriteStageKind::ProcessRecordData => {
-			let patch = run
-				.data
-				.is_some_and(|clause| clause.kind == ClauseKind::Content(ContentMode::Patch));
-			if patch {
-				let DataInstr::Snapshot {
-					view,
-					bare,
-					checked,
-				} = cx.snapshot(em)?
-				else {
-					return Err(IrError::Invariant {
-						what: "ir_lower::stage: the snapshot of a PATCH is no snapshot",
-					});
-				};
-				em.emit(data(DataInstr::ApplyPatch {
-					view,
-					bare,
-					checked,
-				}));
-			} else {
-				em.emit(data(DataInstr::ApplyInput));
-			}
-		}
+		WriteStageKind::ProcessRecordData => process_record_stage(em, cx)?,
 		WriteStageKind::CheckDataFields => {
 			em.emit(data(DataInstr::CheckDataFields));
 		}
@@ -1570,26 +1430,7 @@ pub(super) fn emit_stage(
 		}
 		// A `DEFAULT` of the `id` field is the field's own code, run in its privileged frame: a
 		// host pipeline over the record the `DEFAULT` reads, which the stage hosts as a region.
-		WriteStageKind::GenerateRecordId => {
-			stated(run)?;
-			let default = match (run.image.id_default, run.id_default) {
-				(false, None) => None,
-				(true, Some(region)) => {
-					let clause = FieldClause {
-						caller_bound: run.stored.schema.id_default_bound,
-					};
-					Some(cx.host(em, |lowerer| field_clause_pipeline(lowerer, region, clause))?)
-				}
-				(true, None) | (false, Some(_)) => {
-					return Err(IrError::Invariant {
-						what: "ir_lower::stage: the id DEFAULT its image states and the region its stage hosts disagree",
-					});
-				}
-			};
-			em.emit(data(DataInstr::GenerateId {
-				default,
-			}));
-		}
+		WriteStageKind::GenerateRecordId => generate_record_id_stage(em, cx)?,
 		// Tenant confinement runs first, so a caller outside its tenant is refused whatever the
 		// target's own permission says.
 		WriteStageKind::CheckRecordUserAccess => {
@@ -1630,22 +1471,7 @@ pub(super) fn emit_stage(
 		// A table with no field declaration applies no field: the schema is opened and closed
 		// around nothing, which still refuses a field an undeclared `SCHEMAFULL` table lacks. A
 		// table that declares fields applies each one's clauses in the order its schema states.
-		WriteStageKind::ProcessTableFields => match run.stored.fields {
-			Stored::Declared => process_fields(em, cx)?,
-			Stored::Nothing | Stored::Dynamic | Stored::LateBound => {
-				no_clauses(run.stored.fields, "the field declarations of the written table")?;
-				let table = schema_plan(run)?;
-				let end = em.label()?;
-				em.emit(schema(SchemaInstr::Begin {
-					table,
-					end,
-				}));
-				em.emit(schema(SchemaInstr::Finish {
-					computed: Arc::from(Vec::new()),
-				}));
-				em.bind(end)?;
-			}
-		},
+		WriteStageKind::ProcessTableFields => process_table_fields_stage(em, cx)?,
 		WriteStageKind::CleanupTableFields => {
 			let table = match run.stored.fields {
 				Stored::Declared => declared_plan(run)?,
@@ -1670,67 +1496,14 @@ pub(super) fn emit_stage(
 		// record storage holds: synced on a write and released on a delete. A write that discards
 		// a record of a `DROP` table leaves the keys as storage leaves the record.
 		WriteStageKind::ProcessTableReferences | WriteStageKind::CleanupTableReferences => {
-			match run.stored.references {
-				Stored::Declared => {
-					if run.stored.reference_fields.is_empty() {
-						return Err(IrError::Invariant {
-							what: "ir_lower::stage: a table that declares references states no field",
-						});
-					}
-					let release = stage == WriteStageKind::CleanupTableReferences;
-					let references = |instr| storage(StorageInstr::References(instr));
-					let sync = storage(StorageInstr::SyncReferences {
-						fields: run.stored.reference_fields.iter().cloned().collect(),
-						release,
-					});
-					let materialize = materialize_steps(cx, run)?;
-					if discards_dropped_records(run) {
-						let synced = em.label()?;
-						jump_if(em, StorageFact::TableDropped, true, synced);
-						em.emit(sync);
-						if let Some(steps) = materialize {
-							em.emit(references(ReferenceInstr::Materialize {
-								steps,
-								release,
-							}));
-						}
-						em.bind(synced)?;
-					} else {
-						em.emit(sync);
-						if let Some(steps) = materialize {
-							em.emit(references(ReferenceInstr::Materialize {
-								steps,
-								release,
-							}));
-						}
-					}
-				}
-				Stored::Nothing | Stored::Dynamic | Stored::LateBound => {
-					no_clauses(run.stored.references, "the reference fields of the written table")?;
-				}
-			}
+			references_stage(em, cx, stage)?
 		}
 		// Every index of the table is kept in line with the record's images. A table with none
 		// keeps no entries for a statement that cannot define one, and for any other the stage
 		// still checks, against the indexes the table holds when the record is written, that the
 		// table has not gained one. A table with some maintains each from the values its columns
 		// answer for the two images.
-		WriteStageKind::StoreIndexData if run.stored.indexes == Stored::Declared => {
-			store_indexes(em, cx)?;
-		}
-		WriteStageKind::StoreIndexData => {
-			no_clauses(run.stored.indexes, "the indexes of the written table")?;
-			if !run.stored.catalog_fixed {
-				let end = em.label()?;
-				for fact in index_skips(run) {
-					jump_if(em, *fact, true, end);
-				}
-				em.emit(storage(StorageInstr::CheckIndexes {
-					lowered: Arc::new(LoweredIndexes::new(Arc::from(Vec::new()), Vec::new())),
-				}));
-				em.bind(end)?;
-			}
-		}
+		WriteStageKind::StoreIndexData => store_index_stage(em, cx)?,
 		// A deleted record's storage is taken back out, and the references to it repaired.
 		WriteStageKind::PurgeRecordData => purge_stage(em, cx)?,
 		// The views the table feeds are maintained for the record; a table that feeds none holds
@@ -1742,102 +1515,415 @@ pub(super) fn emit_stage(
 		// Nothing is shown or written under `OPTION IMPORT`. Any other shape shows the record's
 		// images through the written table's field view. An unspecified `RETURN` is the
 		// post-image on the orders that leave one, and nothing on the others.
-		WriteStageKind::OutputWrite => {
-			let show = |image, (view, checked)| {
-				Instr::Write(WriteInstr::ShowImage {
-					image,
-					view,
-					checked,
-				})
-			};
-			let set = |output| {
-				Instr::Write(WriteInstr::SetOutput {
-					output,
-				})
-			};
-			let imported = em.label()?;
-			let shown = match run.output {
-				OutputShape::None | OutputShape::Null => None,
-				OutputShape::Default
-				| OutputShape::Diff
-				| OutputShape::After
-				| OutputShape::Before
-				| OutputShape::Fields => Some(cx.shown_view(em)?),
-			};
-			// The projection compiles before any instruction is emitted, so a refused `RETURN`
-			// leaves nothing half-emitted.
-			let projection = match run.output {
-				OutputShape::Fields => return_pipeline(em, cx)?,
-				OutputShape::None
-				| OutputShape::Null
-				| OutputShape::Default
-				| OutputShape::Diff
-				| OutputShape::After
-				| OutputShape::Before => None,
-			};
-			em.emit(Instr::Write(WriteInstr::JumpIfImport {
-				target: imported,
+		WriteStageKind::OutputWrite => output_stage(em, cx)?,
+	}
+	Ok(())
+}
+
+/// The stage that stores the record's data: create-only for a record first written in its
+/// iteration, an overwrite otherwise, and nothing for a record no mutation changed.
+#[inline(never)]
+fn store_record_stage(em: &mut Emitter, cx: &mut Stages<'_, '_>) -> Result<(), IrError> {
+	let run = cx.run;
+	// Every gate that skips a record before it writes is behind it.
+	em.emit(Instr::Write(WriteInstr::ReachedStore));
+	let unwritten = em.label()?;
+	for fact in [StorageFact::Unmodified, StorageFact::TableDropped, StorageFact::TableLightweight]
+	{
+		jump_if(em, fact, true, unwritten);
+	}
+	let overwrite = em.label()?;
+	jump_if(em, StorageFact::IterationInitial, false, overwrite);
+	em.emit(storage(StorageInstr::Store {
+		create: true,
+		cache: keeps_created(run),
+	}));
+	em.emit(Instr::Jump {
+		target: unwritten,
+	});
+	em.bind(overwrite)?;
+	em.emit(storage(StorageInstr::Store {
+		create: false,
+		cache: false,
+	}));
+	em.bind(unwritten)?;
+	Ok(())
+}
+
+/// The stage that writes the adjacency keys of an edge the statement relates.
+#[inline(never)]
+fn store_edges_stage(em: &mut Emitter) -> Result<(), IrError> {
+	let end = em.label()?;
+	jump_if(em, StorageFact::TableDropped, true, end);
+	jump_if(em, StorageFact::Related, false, end);
+	let unenforced = em.label()?;
+	jump_if(em, StorageFact::EnforcedRelation, false, unenforced);
+	em.emit(storage(StorageInstr::RequireEndpoints));
+	em.bind(unenforced)?;
+	em.emit(storage(StorageInstr::RefuseLightweightEndpoints));
+	let lightweight = em.label()?;
+	jump_if(em, StorageFact::TableLightweight, true, lightweight);
+	let current = em.label()?;
+	jump_if(em, StorageFact::LegacyLayout, false, current);
+	em.emit(storage(StorageInstr::DeleteLegacyPointers));
+	em.bind(current)?;
+	em.emit(storage(StorageInstr::WriteEdgeKeys {
+		lightweight: false,
+	}));
+	let written = em.label()?;
+	em.emit(Instr::Jump {
+		target: written,
+	});
+	em.bind(lightweight)?;
+	em.emit(storage(StorageInstr::WriteEdgeKeys {
+		lightweight: true,
+	}));
+	em.bind(written)?;
+	em.emit(storage(StorageInstr::CacheEdge));
+	em.emit(storage(StorageInstr::PinEndpoints));
+	em.bind(end)?;
+	Ok(())
+}
+
+/// The stage that restamps the pointer values of a stored edge with the table's inline
+/// payload.
+#[inline(never)]
+fn store_inline_adjacency_stage(em: &mut Emitter) -> Result<(), IrError> {
+	let end = em.label()?;
+	for (fact, when) in [
+		(StorageFact::Related, true),
+		(StorageFact::CurrentLayout, false),
+		(StorageFact::TableDropped, true),
+		(StorageFact::TableLightweight, true),
+		(StorageFact::NoInlineFields, true),
+	] {
+		jump_if(em, fact, when, end);
+	}
+	em.emit(storage(StorageInstr::RequireUnmovedEndpoints));
+	em.emit(storage(StorageInstr::RewriteInlinePointers));
+	em.bind(end)?;
+	Ok(())
+}
+
+/// The stage that releases the record's doc-id once every index has let go of it.
+#[inline(never)]
+fn reclaim_doc_id_stage(em: &mut Emitter) -> Result<(), IrError> {
+	let release = em.label()?;
+	jump_if(em, StorageFact::DocIdDeferred, false, release);
+	em.emit(storage(StorageInstr::MarkDocIdPending));
+	let done = em.label()?;
+	em.emit(Instr::Jump {
+		target: done,
+	});
+	em.bind(release)?;
+	let consumed = em.label()?;
+	jump_if(em, StorageFact::DocIdConsumer, true, consumed);
+	jump_if(em, StorageFact::GraphDocIdsSettled, false, done);
+	em.bind(consumed)?;
+	em.emit(storage(StorageInstr::ReleaseDocId));
+	em.bind(done)?;
+	Ok(())
+}
+
+/// The stage that judges the record against the statement's condition, skipping the record it
+/// rejects.
+#[inline(never)]
+fn check_where_stage(
+	em: &mut Emitter,
+	cx: &mut Stages<'_, '_>,
+	skip: Label,
+) -> Result<(), IrError> {
+	let run = cx.run;
+	match run.cond {
+		None => {
+			em.emit(data(DataInstr::Matched));
+		}
+		Some(region) => {
+			let snapshot = cx.deriving_snapshot(em)?;
+			let pipeline = cx.host(em, |lowerer| condition_pipeline(lowerer, region))?;
+			em.emit(data(snapshot));
+			em.emit(data(DataInstr::Where {
+				pipeline,
+				skip,
 			}));
-			em.emit(Instr::Write(WriteInstr::ClearCurrentReduced));
-			match (run.output, shown) {
-				(OutputShape::None, _) => {
-					em.emit(set(WriteOutput::None));
-				}
-				(OutputShape::Null, _) => {
-					em.emit(set(WriteOutput::Null));
-				}
-				(OutputShape::After, Some(view)) => {
-					em.emit(show(RecordImage::Current, view));
-					em.emit(set(WriteOutput::Shown(RecordImage::Current)));
-				}
-				(OutputShape::Before, Some(view)) => {
-					em.emit(show(RecordImage::Initial, view));
-					em.emit(set(WriteOutput::Shown(RecordImage::Initial)));
-				}
-				(OutputShape::Diff, Some(view)) => {
-					em.emit(show(RecordImage::Initial, view));
-					em.emit(show(RecordImage::Current, view));
-					em.emit(set(WriteOutput::Diff));
-				}
-				// Both images are shown, because the projection reads them as `$after` and
-				// `$before`. A `RETURN *` alone is the post-image itself.
-				(OutputShape::Fields, Some(view)) => {
-					em.emit(show(RecordImage::Initial, view));
-					em.emit(show(RecordImage::Current, view));
-					em.emit(set(match projection {
-						Some(pipeline) => WriteOutput::Projection(pipeline),
-						None => WriteOutput::Shown(RecordImage::Current),
+		}
+	}
+	Ok(())
+}
+
+/// The stage that evaluates the statement's data clause once per record.
+#[inline(never)]
+fn compute_input_stage(em: &mut Emitter, cx: &mut Stages<'_, '_>) -> Result<(), IrError> {
+	let run = cx.run;
+	if let Some(clause) = run.data {
+		let snapshot = cx.deriving_snapshot(em)?;
+		let pipeline = match clause.kind {
+			ClauseKind::Unset => None,
+			ClauseKind::Set => {
+				Some(cx.host(em, |lowerer| data_pipeline(lowerer, clause.region, true))?)
+			}
+			ClauseKind::Content(_) => {
+				Some(cx.host(em, |lowerer| data_pipeline(lowerer, clause.region, false))?)
+			}
+		};
+		let evaluated = em.label()?;
+		em.emit(data(DataInstr::JumpIfInput {
+			target: evaluated,
+		}));
+		em.emit(data(snapshot));
+		em.emit(data(DataInstr::ComputeInput {
+			pipeline,
+			binds_input: clause.role == ClauseRole::DuplicateUpdate,
+		}));
+		em.bind(evaluated)?;
+	}
+	Ok(())
+}
+
+/// The stage that applies the evaluated data clause, a `PATCH` against the snapshot first.
+#[inline(never)]
+fn process_record_stage(em: &mut Emitter, cx: &mut Stages<'_, '_>) -> Result<(), IrError> {
+	let run = cx.run;
+	let patch =
+		run.data.is_some_and(|clause| clause.kind == ClauseKind::Content(ContentMode::Patch));
+	if patch {
+		let DataInstr::Snapshot {
+			view,
+			bare,
+			checked,
+		} = cx.snapshot(em)?
+		else {
+			return Err(IrError::Invariant {
+				what: "ir_lower::stage: the snapshot of a PATCH is no snapshot",
+			});
+		};
+		em.emit(data(DataInstr::ApplyPatch {
+			view,
+			bare,
+			checked,
+		}));
+	} else {
+		em.emit(data(DataInstr::ApplyInput));
+	}
+	Ok(())
+}
+
+/// The stage that generates the record id, through the `id` field's `DEFAULT` where it declares
+/// one.
+#[inline(never)]
+fn generate_record_id_stage(em: &mut Emitter, cx: &mut Stages<'_, '_>) -> Result<(), IrError> {
+	let run = cx.run;
+	stated(run)?;
+	let default = match (run.image.id_default, run.id_default) {
+		(false, None) => None,
+		(true, Some(region)) => {
+			Some(cx.host(em, |lowerer| field_clause_pipeline(lowerer, region))?)
+		}
+		(true, None) | (false, Some(_)) => {
+			return Err(IrError::Invariant {
+				what: "ir_lower::stage: the id DEFAULT its image states and the region its stage hosts disagree",
+			});
+		}
+	};
+	em.emit(data(DataInstr::GenerateId {
+		default,
+	}));
+	Ok(())
+}
+
+/// The stage that applies the written table's field clauses.
+#[inline(never)]
+fn process_table_fields_stage(em: &mut Emitter, cx: &mut Stages<'_, '_>) -> Result<(), IrError> {
+	let run = cx.run;
+	match run.stored.fields {
+		Stored::Declared => process_fields(em, cx)?,
+		Stored::Nothing | Stored::Dynamic | Stored::LateBound => {
+			no_clauses(run.stored.fields, "the field declarations of the written table")?;
+			let table = schema_plan(run)?;
+			let end = em.label()?;
+			em.emit(schema(SchemaInstr::Begin {
+				table,
+				end,
+			}));
+			em.emit(schema(SchemaInstr::Finish {
+				computed: Arc::from(Vec::new()),
+			}));
+			em.bind(end)?;
+		}
+	}
+	Ok(())
+}
+
+/// The stage that syncs (`ProcessTableReferences`) or releases (`CleanupTableReferences`) the
+/// reference keys of the table's `REFERENCE` fields.
+#[inline(never)]
+fn references_stage(
+	em: &mut Emitter,
+	cx: &mut Stages<'_, '_>,
+	stage: WriteStageKind,
+) -> Result<(), IrError> {
+	let run = cx.run;
+	match run.stored.references {
+		Stored::Declared => {
+			if run.stored.reference_fields.is_empty() {
+				return Err(IrError::Invariant {
+					what: "ir_lower::stage: a table that declares references states no field",
+				});
+			}
+			let release = stage == WriteStageKind::CleanupTableReferences;
+			let references = |instr| storage(StorageInstr::References(instr));
+			let sync = storage(StorageInstr::SyncReferences {
+				fields: run.stored.reference_fields.iter().cloned().collect(),
+				release,
+			});
+			let materialize = materialize_steps(cx, run)?;
+			if discards_dropped_records(run) {
+				let synced = em.label()?;
+				jump_if(em, StorageFact::TableDropped, true, synced);
+				em.emit(sync);
+				if let Some(steps) = materialize {
+					em.emit(references(ReferenceInstr::Materialize {
+						steps,
+						release,
 					}));
 				}
-				(OutputShape::Default, Some(view)) => {
-					let absent = em.label()?;
-					em.emit(Instr::Write(WriteInstr::JumpIfNoPostImage {
-						target: absent,
+				em.bind(synced)?;
+			} else {
+				em.emit(sync);
+				if let Some(steps) = materialize {
+					em.emit(references(ReferenceInstr::Materialize {
+						steps,
+						release,
 					}));
-					em.emit(show(RecordImage::Current, view));
-					em.emit(set(WriteOutput::Shown(RecordImage::Current)));
-					let over = em.label()?;
-					em.emit(Instr::Jump {
-						target: over,
-					});
-					em.bind(absent)?;
-					em.emit(set(WriteOutput::None));
-					em.bind(over)?;
-				}
-				(
-					OutputShape::After
-					| OutputShape::Before
-					| OutputShape::Diff
-					| OutputShape::Default
-					| OutputShape::Fields,
-					None,
-				) => {
-					return Err(IrError::Invariant {
-						what: "ir_lower::stage: a shown output with no view",
-					});
 				}
 			}
-			em.bind(imported)?;
+		}
+		Stored::Nothing | Stored::Dynamic | Stored::LateBound => {
+			no_clauses(run.stored.references, "the reference fields of the written table")?;
+		}
+	}
+	Ok(())
+}
+
+/// The stage that shows the record's images as the statement's output.
+#[inline(never)]
+fn output_stage(em: &mut Emitter, cx: &mut Stages<'_, '_>) -> Result<(), IrError> {
+	let run = cx.run;
+	let show = |image, (view, checked)| {
+		Instr::Write(WriteInstr::ShowImage {
+			image,
+			view,
+			checked,
+		})
+	};
+	let set = |output| {
+		Instr::Write(WriteInstr::SetOutput {
+			output,
+		})
+	};
+	let imported = em.label()?;
+	let shown = match run.output {
+		OutputShape::None | OutputShape::Null => None,
+		OutputShape::Default
+		| OutputShape::Diff
+		| OutputShape::After
+		| OutputShape::Before
+		| OutputShape::Fields => Some(cx.shown_view(em)?),
+	};
+	// The projection compiles before any instruction is emitted, so a refused `RETURN`
+	// leaves nothing half-emitted.
+	let projection = match run.output {
+		OutputShape::Fields => return_pipeline(em, cx)?,
+		OutputShape::None
+		| OutputShape::Null
+		| OutputShape::Default
+		| OutputShape::Diff
+		| OutputShape::After
+		| OutputShape::Before => None,
+	};
+	em.emit(Instr::Write(WriteInstr::JumpIfImport {
+		target: imported,
+	}));
+	em.emit(Instr::Write(WriteInstr::ClearCurrentReduced));
+	match (run.output, shown) {
+		(OutputShape::None, _) => {
+			em.emit(set(WriteOutput::None));
+		}
+		(OutputShape::Null, _) => {
+			em.emit(set(WriteOutput::Null));
+		}
+		(OutputShape::After, Some(view)) => {
+			em.emit(show(RecordImage::Current, view));
+			em.emit(set(WriteOutput::Shown(RecordImage::Current)));
+		}
+		(OutputShape::Before, Some(view)) => {
+			em.emit(show(RecordImage::Initial, view));
+			em.emit(set(WriteOutput::Shown(RecordImage::Initial)));
+		}
+		(OutputShape::Diff, Some(view)) => {
+			em.emit(show(RecordImage::Initial, view));
+			em.emit(show(RecordImage::Current, view));
+			em.emit(set(WriteOutput::Diff));
+		}
+		// Both images are shown, because the projection reads them as `$after` and
+		// `$before`. A `RETURN *` alone is the post-image itself.
+		(OutputShape::Fields, Some(view)) => {
+			em.emit(show(RecordImage::Initial, view));
+			em.emit(show(RecordImage::Current, view));
+			em.emit(set(match projection {
+				Some(pipeline) => WriteOutput::Projection(pipeline),
+				None => WriteOutput::Shown(RecordImage::Current),
+			}));
+		}
+		(OutputShape::Default, Some(view)) => {
+			let absent = em.label()?;
+			em.emit(Instr::Write(WriteInstr::JumpIfNoPostImage {
+				target: absent,
+			}));
+			em.emit(show(RecordImage::Current, view));
+			em.emit(set(WriteOutput::Shown(RecordImage::Current)));
+			let over = em.label()?;
+			em.emit(Instr::Jump {
+				target: over,
+			});
+			em.bind(absent)?;
+			em.emit(set(WriteOutput::None));
+			em.bind(over)?;
+		}
+		(
+			OutputShape::After
+			| OutputShape::Before
+			| OutputShape::Diff
+			| OutputShape::Default
+			| OutputShape::Fields,
+			None,
+		) => {
+			return Err(IrError::Invariant {
+				what: "ir_lower::stage: a shown output with no view",
+			});
+		}
+	}
+	em.bind(imported)?;
+	Ok(())
+}
+/// The stage that keeps the table's indexes in line with the record's images, or, for a table that
+/// declares none, checks that it has not gained one since the plan was made.
+#[inline(never)]
+fn store_index_stage(em: &mut Emitter, cx: &mut Stages<'_, '_>) -> Result<(), IrError> {
+	let run = cx.run;
+	if run.stored.indexes == Stored::Declared {
+		store_indexes(em, cx)?;
+	} else {
+		no_clauses(run.stored.indexes, "the indexes of the written table")?;
+		if !run.stored.catalog_fixed {
+			let end = em.label()?;
+			for fact in index_skips(run) {
+				jump_if(em, *fact, true, end);
+			}
+			em.emit(storage(StorageInstr::CheckIndexes {
+				lowered: Arc::new(LoweredIndexes::new(Arc::from(Vec::new()), Vec::new())),
+			}));
+			em.bind(end)?;
 		}
 	}
 	Ok(())
@@ -2450,8 +2536,8 @@ impl Derive {
 ///
 /// A body under an `AUTH LIMIT` that narrows the caller runs in a frame of the narrowed principal:
 /// a statement or a call of a user-defined function it holds is a unit planned for that principal
-/// (`region_limit`, the call's request). A closure it makes answers `NotYet`
-/// ([`refuse_narrowed`]).
+/// (`region_limit`, the call's request), and so is the body of a closure it makes
+/// ([`UnitRequest::ClosureBody`]).
 ///
 /// A self-dereference reads the row's stored fields unless the row carries a key under one of the
 /// names the derivation computes: those are the fields derived, or `names` when it is stated, which
@@ -2485,7 +2571,6 @@ pub(super) fn derive_fields(
 				what: "ir_lower::stage: a computed field derived outside the frame of its stage",
 			});
 		}
-		refuse_narrowed(ir, *region, field.caller_bound)?;
 		let program = lowerer.em.permission_frame(PermissionSpec {
 			mode,
 			auth: held.eval.auth.clone(),
@@ -2609,21 +2694,58 @@ fn store_indexes(em: &mut Emitter, cx: &mut Stages<'_, '_>) -> Result<(), IrErro
 			per_index.push(IndexPlan::Removed);
 			continue;
 		}
+		// An `EXPRESSION` key reads the record being indexed alone; a column that is a path of
+		// the record is evaluated as it is stored.
 		let columns = (0..index.cols.len())
-			.map(|_| next_index_region(&mut regions))
+			.map(|i| {
+				let mode = if index.key_expr(i).is_some() {
+					FrameMode::IndexPredicate
+				} else {
+					FrameMode::IndexEntry
+				};
+				next_index_region(&mut regions).map(|region| (region, mode))
+			})
 			.collect::<Result<Vec<_>, _>>()?;
 		let columns = cx.host(em, |lowerer| index_columns_pipeline(lowerer, &columns))?;
 		per_index.push(match NativeIndexKind::of(&index.index) {
-			None => IndexPlan::Entries {
-				columns,
-			},
+			None => {
+				let guard = match index.where_cond {
+					Some(_) => {
+						let region = next_index_region(&mut regions)?;
+						Some(cx.host(em, |lowerer| {
+							index_guard_pipeline(lowerer, region, FrameMode::IndexPredicate)
+						})?)
+					}
+					None => None,
+				};
+				let plain_fields = if index.has_key_exprs() || guard.is_some() || run.image.keyed {
+					None
+				} else {
+					index
+						.cols
+						.iter()
+						.map(|idiom| match idiom.0.as_slice() {
+							[crate::expr::part::Part::Field(name)] => Some(name.clone()),
+							_ => None,
+						})
+						.collect::<Option<Vec<_>>>()
+						.map(Vec::into_boxed_slice)
+				};
+				IndexPlan::Entries {
+					columns,
+					plain_fields,
+					guard,
+				}
+			}
 			Some(kind) => IndexPlan::Native {
 				kind,
 				columns,
 				guard: match index.count_cond {
 					Some(_) => {
 						let region = next_index_region(&mut regions)?;
-						Some(cx.host(em, |lowerer| index_guard_pipeline(lowerer, region))?)
+						Some(cx.host(em, |lowerer| {
+							index_guard_pipeline(lowerer, region, FrameMode::IndexEntry)
+						})?)
 					}
 					None => None,
 				},
@@ -2683,11 +2805,14 @@ fn next_index_region(regions: &mut impl Iterator<Item = RegionId>) -> Result<Reg
 /// evaluates its columns in: the statement's own context, privileged, holding none of the caller's
 /// bindings. The region is bound in the frame of the write stage that hosts it, whatever clause
 /// encloses the write, and runs as an index entry under no `AUTH LIMIT` whatever that frame
-/// states. `objects` is whether the image is a record whose fields are read from the row.
+/// states. `objects` is whether the image is a record whose fields are read from the row. `mode`
+/// is [`FrameMode::IndexPredicate`] for a partial index's `WHERE` clause and an `EXPRESSION` key,
+/// which may not read another record, and [`FrameMode::IndexEntry`] for any other column or guard.
 fn index_value(
 	lowerer: &mut Lowerer<'_>,
 	region: RegionId,
 	objects: bool,
+	mode: FrameMode,
 ) -> Result<Operand, IrError> {
 	let ir = lowerer.ir;
 	let container = region_frame(ir, region)?;
@@ -2707,7 +2832,7 @@ fn index_value(
 	})?;
 	lowerer.bind_row(row, objects);
 	let program = lowerer.em.permission_frame(PermissionSpec {
-		mode: FrameMode::IndexEntry,
+		mode,
 		auth: None,
 		column: false,
 	})?;
@@ -2715,11 +2840,11 @@ fn index_value(
 }
 
 /// The host pipeline over an image that emits the array of the values the columns whose regions are
-/// `regions` hold for it, in the definition's order. The image is the record a self-dereference in
-/// a column answers from.
+/// `regions` hold for it, in the definition's order, each evaluated in the frame its mode names
+/// ([`index_value`]). The image is the record a self-dereference in a column answers from.
 fn index_columns_pipeline(
 	lowerer: &mut Lowerer<'_>,
-	regions: &[RegionId],
+	regions: &[(RegionId, FrameMode)],
 ) -> Result<Pipeline, IrError> {
 	let names = lowerer.em.computed_names(Vec::new())?;
 	let id = lowerer.em.field("id")?;
@@ -2732,8 +2857,8 @@ fn index_columns_pipeline(
 	lowerer.emit(Instr::NewArray {
 		dst: values,
 	});
-	for region in regions {
-		let value = index_value(lowerer, *region, true)?;
+	for (region, mode) in regions {
+		let value = index_value(lowerer, *region, true, *mode)?;
 		lowerer.emit(Instr::ArrayPush {
 			array: values,
 			value,
@@ -2742,11 +2867,16 @@ fn index_columns_pipeline(
 	emit_clause(lowerer, values)
 }
 
-/// The host pipeline over an image that emits the value of the guard of a `COUNT` index, whose
-/// region is `region`. The image need not exist, so it is no object row: a field the guard names is
-/// read by the expression that names it.
-fn index_guard_pipeline(lowerer: &mut Lowerer<'_>, region: RegionId) -> Result<Pipeline, IrError> {
-	let value = index_value(lowerer, region, false)?;
+/// The host pipeline over an image that emits the value of an index's guard, whose region is
+/// `region`: a `COUNT` index's guard, or a partial index's `WHERE` clause, in the frame `mode`
+/// names ([`index_value`]). The image need not exist, so it is no object row: a field the guard
+/// names is read by the expression that names it.
+fn index_guard_pipeline(
+	lowerer: &mut Lowerer<'_>,
+	region: RegionId,
+	mode: FrameMode,
+) -> Result<Pipeline, IrError> {
+	let value = index_value(lowerer, region, false, mode)?;
 	let out = lowerer.em.reg()?;
 	lowerer.emit(Instr::Load {
 		dst: out,
@@ -3198,41 +3328,39 @@ fn process_fields(em: &mut Emitter, cx: &mut Stages<'_, '_>) -> Result<(), IrErr
 			}
 			FieldStep::Field(field) => {
 				let default = match field.default {
-					Some(clause) => {
+					Some(_) => {
 						let region = next_region(&mut defaults)?;
-						Some(cx.host(em, |lowerer| field_clause_pipeline(lowerer, region, clause))?)
+						Some(cx.host(em, |lowerer| field_clause_pipeline(lowerer, region))?)
 					}
 					None => None,
 				};
 				let value = match field.value {
-					Some(clause) => {
+					Some(_) => {
 						let region = next_region(&mut values)?;
-						Some(cx.host(em, |lowerer| field_clause_pipeline(lowerer, region, clause))?)
+						Some(cx.host(em, |lowerer| field_clause_pipeline(lowerer, region))?)
 					}
 					None => None,
 				};
-				if let Some(clause) = field.assert {
+				if field.assert.is_some() {
 					let region = next_region(&mut asserts)?;
 					let slot =
 						pipelines.get_mut(usize::from(field.index)).ok_or(IrError::Invariant {
 							what: "ir_lower::stage: a field step names a field the schema does not list",
 						})?;
-					*slot = Some(
-						cx.host(em, |lowerer| field_clause_pipeline(lowerer, region, clause))?,
-					);
+					*slot = Some(cx.host(em, |lowerer| field_clause_pipeline(lowerer, region))?);
 				}
 				let mut gate = |gate: &FieldGate| -> Result<FieldPermission, IrError> {
 					Ok(match gate {
 						FieldGate::Allow => FieldPermission::Allow,
 						FieldGate::Deny => FieldPermission::Deny,
 						FieldGate::Predicate {
-							caller_bound,
 							derives,
+							..
 						} => {
 							let region = next_region(&mut permissions)?;
 							let fields = take_derivations(derives, &mut predicate_derives)?;
 							FieldPermission::Predicate(cx.host(em, |lowerer| {
-								field_predicate_pipeline(lowerer, region, *caller_bound, &fields)
+								field_predicate_pipeline(lowerer, region, &fields)
 							})?)
 						}
 					})
@@ -3353,42 +3481,6 @@ fn derive_step_pipeline(
 	observed_pipeline(lowerer, &[(field, region)], Some(computed))
 }
 
-/// Refuses the clause region `region` of a definition where it runs under an `AUTH LIMIT` that
-/// narrows the caller and makes a closure: the body of a closure is lowered for the principal
-/// that invokes it, and no unit of the narrowed principal is requested for it. A statement or a
-/// call of a user-defined function under the limit is a unit planned for the narrowed principal.
-/// `caller_bound` states whether the clause holds any of the three.
-pub(super) fn refuse_narrowed(
-	ir: &Ir,
-	region: RegionId,
-	caller_bound: bool,
-) -> Result<(), IrError> {
-	if !caller_bound {
-		return Ok(());
-	}
-	let container = region_frame(ir, region)?;
-	let held = ir
-		.frame(container)
-		.ok_or(IrError::Stale("ir_lower::stage: the frame of a definition's clause"))?;
-	if held.eval.auth.is_none() {
-		return Ok(());
-	}
-	let mut closure = false;
-	ir.walk(region, WalkOrder::PreOrder, &mut |op| match ir.op(op).map(|data| &data.kind) {
-		Some(OpKind::Expr(ExprOp::ClosureCreate(_))) => {
-			closure = true;
-			Walk::Stop
-		}
-		_ => Walk::Continue,
-	});
-	match closure {
-		true => Err(not_yet(
-			"ir_lower::stage: a clause of a definition under an AUTH LIMIT that makes a closure",
-		)),
-		false => Ok(()),
-	}
-}
-
 /// Binds the arguments of the clause region `region` of a field's place: the row is the post-image
 /// the pipeline runs over, and `$value` (which `$after` names too), `$before` and `$input` are the
 /// parameters the host binds for the place, read where the clause reads them.
@@ -3423,14 +3515,9 @@ fn bind_place(lowerer: &mut Lowerer<'_>, region: RegionId) -> Result<(), IrError
 /// The host pipeline over the post-image that emits the value of the `DEFAULT`, `VALUE` or `ASSERT`
 /// clause region `region` of a field, in the privileged frame the host binds for the field's
 /// place.
-fn field_clause_pipeline(
-	lowerer: &mut Lowerer<'_>,
-	region: RegionId,
-	clause: FieldClause,
-) -> Result<Pipeline, IrError> {
+fn field_clause_pipeline(lowerer: &mut Lowerer<'_>, region: RegionId) -> Result<Pipeline, IrError> {
 	let ir = lowerer.ir;
 	let container = region_frame(ir, region)?;
-	refuse_narrowed(ir, region, clause.caller_bound)?;
 	bind_place(lowerer, region)?;
 	lowerer.in_host_frame(container, |lowerer| {
 		let value = lowerer.region_value(region)?;
@@ -3450,7 +3537,6 @@ fn field_clause_pipeline(
 fn field_predicate_pipeline(
 	lowerer: &mut Lowerer<'_>,
 	region: RegionId,
-	caller_bound: bool,
 	fields: &[(&DerivedField, RegionId)],
 ) -> Result<Pipeline, IrError> {
 	let ir = lowerer.ir;
@@ -3463,7 +3549,6 @@ fn field_predicate_pipeline(
 			what: "ir_lower::stage: a field permission predicate outside the frame of a permission a write triggers",
 		});
 	}
-	refuse_narrowed(ir, region, caller_bound)?;
 	bind_place(lowerer, region)?;
 	if !fields.is_empty() {
 		derive_fields(lowerer, fields, Derive::Gate, None)?;
@@ -3574,8 +3659,8 @@ mod tests {
 	use crate::exec::ir::iface::statements::{Place, PlacePart};
 	use crate::exec::ir::iface::types::TypeKnowledge;
 	use crate::exec::ir::logical::ops::{
-		AssignAttrs, FieldClauses, FieldShape, FieldsShape, IndexDefs, RepairField, RepairTable,
-		TableDefs, WriteIndexes, WriteRepairs, WriteSchema, WriteViews,
+		AssignAttrs, FieldClause, FieldClauses, FieldShape, FieldsShape, IndexDefs, RepairField,
+		RepairTable, TableDefs, WriteIndexes, WriteRepairs, WriteSchema, WriteViews,
 	};
 	use crate::exec::ir::logical::stages::view_table_for_test;
 	use crate::exec::ir::logical::verify::timestamp_arg;
@@ -4346,14 +4431,14 @@ mod tests {
 	}
 
 	/// A derivation under an `AUTH LIMIT` that narrows the caller lowers when its body holds a
-	/// statement or a call, which run as units planned for the narrowed principal, and answers
-	/// `NotYet` when it makes a closure. With no limit the body is lowered for the caller.
+	/// statement, a call or a closure, which run as units planned for the narrowed principal. With
+	/// no limit the body is lowered for the caller.
 	#[test]
-	fn a_derivation_under_an_auth_limit_that_makes_a_closure_is_not_yet() {
+	fn a_derivation_under_an_auth_limit_that_makes_a_closure_lowers() {
 		let stage = WriteStageKind::CheckUpdatePermissions;
 		let limit = surrealdb_iam::AuthLimit::new(surrealdb_iam::Level::Root, None);
 		for (auth, closure, lowers) in
-			[(None, false, true), (Some(limit.clone()), false, true), (Some(limit), true, false)]
+			[(None, false, true), (Some(limit.clone()), false, true), (Some(limit), true, true)]
 		{
 			let mut b = Builder::new();
 			let hosted = hosting_with(
@@ -4373,7 +4458,7 @@ mod tests {
 				..derived_field("net")
 			}]
 			.into();
-			let lowered = emitted_in(&b.ir, &run, stage);
+			let lowered = emitted_in_context(&b.ir, &run, stage);
 			match lowers {
 				true => assert!(lowered.is_ok(), "{auth:?} {closure}: {:?}", lowered.err()),
 				false => assert!(matches!(lowered, Err(IrError::NotYet { .. }))),
@@ -4497,11 +4582,10 @@ mod tests {
 		assert!(matches!(emitted_in(&b.ir, &wrong, stage), Err(IrError::Invariant { .. })));
 	}
 
-	/// An observed field whose body holds a statement or a call lowers with or without an `AUTH
-	/// LIMIT`; one whose body makes a closure answers `NotYet` only under a limit that narrows the
-	/// caller.
+	/// An observed field whose body holds a statement, a call or a closure lowers with or without
+	/// an `AUTH LIMIT`.
 	#[test]
-	fn an_observed_field_making_a_closure_is_not_yet_only_under_an_auth_limit() {
+	fn an_observed_field_making_a_closure_lowers_under_an_auth_limit() {
 		let stage = WriteStageKind::MaterialiseObservedFields;
 		let bound = || {
 			Some(vec![DerivedField {
@@ -4511,7 +4595,7 @@ mod tests {
 		};
 		let limit = surrealdb_iam::AuthLimit::new(surrealdb_iam::Level::Root, None);
 		for (auth, closure, lowers) in
-			[(None, false, true), (Some(limit.clone()), false, true), (Some(limit), true, false)]
+			[(None, false, true), (Some(limit.clone()), false, true), (Some(limit), true, true)]
 		{
 			let mut b = Builder::new();
 			let run =
@@ -4521,7 +4605,7 @@ mod tests {
 						false => b.literal(Value::from(at as i64)),
 					}
 				});
-			let lowered = emitted_in(&b.ir, &run, stage);
+			let lowered = emitted_in_context(&b.ir, &run, stage);
 			match lowers {
 				true => assert!(lowered.is_ok(), "{auth:?} {closure}: {:?}", lowered.err()),
 				false => assert!(matches!(lowered, Err(IrError::NotYet { .. }))),
@@ -6686,10 +6770,9 @@ mod tests {
 	}
 
 	/// A clause of a field under an `AUTH LIMIT` that narrows the caller lowers when it holds a
-	/// statement or a call, which run as units planned for the narrowed principal, and answers
-	/// `NotYet` when it makes a closure, whose body no unit of that principal is requested for.
+	/// statement, a call or a closure, which run as units planned for the narrowed principal.
 	#[test]
-	fn a_clause_of_a_field_under_an_auth_limit_that_makes_a_closure_is_not_yet() {
+	fn a_clause_of_a_field_under_an_auth_limit_that_makes_a_closure_lowers() {
 		let stage = WriteStageKind::ProcessTableFields;
 		let limit = surrealdb_iam::AuthLimit::new(surrealdb_iam::Level::Root, None);
 		let limited = || EvalFrame {
@@ -6700,7 +6783,7 @@ mod tests {
 			(EvalFrame::caller(), true, false, true),
 			(limited(), false, false, true),
 			(limited(), true, false, true),
-			(limited(), true, true, false),
+			(limited(), true, true, true),
 		] {
 			let mut b = Builder::new();
 			let owner = field_stage_owner(&mut b, stage);
@@ -6737,7 +6820,7 @@ mod tests {
 				..FieldRegions::default()
 			};
 			let run = schema_run(vec![FieldStep::Field(field)], &["a"], &[], regions);
-			let lowered = emitted_in(&b.ir, &run, stage);
+			let lowered = emitted_in_context(&b.ir, &run, stage);
 			match lowers {
 				true => assert!(lowered.is_ok(), "{caller_bound} {closure}: {:?}", lowered.err()),
 				false => assert!(matches!(lowered, Err(IrError::NotYet { .. }))),
@@ -6831,6 +6914,8 @@ mod tests {
 			format_version: 3,
 			comment: None,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -6990,6 +7075,8 @@ mod tests {
 			Arc::from(vec![def]),
 			vec![IndexPlan::Entries {
 				columns: 0,
+				plain_fields: Some(Box::from([Strand::from("name"), Strand::from("age")])),
+				guard: None,
 			}],
 		));
 		assert_eq!(

@@ -59,7 +59,7 @@ pub(super) fn lower_clause(
 	let pattern_bindings = clause_bindings.patterns.as_slice();
 	let mut patterns = Vec::with_capacity(clause.patterns.len());
 	for (pattern, bindings) in clause.patterns.iter().zip(pattern_bindings.iter()) {
-		patterns.push(build_pattern_plan(pattern, bindings)?);
+		patterns.push(build_pattern_plan(pattern, bindings, registry)?);
 	}
 	let mut predicates = lower_predicates(clause, registry, pattern_bindings)?;
 	// A node variable repeated within a single pattern (e.g. the self-loop
@@ -141,6 +141,7 @@ fn node_id_equality(registry: &Registry, first: BindingId, repeat: BindingId) ->
 fn build_pattern_plan(
 	pattern: &PathPattern,
 	pattern_bindings: &PatternBindings,
+	registry: &Registry,
 ) -> Result<PatternPlan, SyntaxError> {
 	let start = NodeStep {
 		binding: pattern_bindings.start,
@@ -175,7 +176,34 @@ fn build_pattern_plan(
 		search: pattern.prefix.as_ref().map(lower_path_prefix),
 		start,
 		steps,
+		cost: lower_path_cost(pattern, pattern_bindings, registry)?,
 	})
+}
+
+/// Lowers the `COST` of a weighted path search in the scope of one hop: the
+/// pattern's single quantified edge (`validate_path_prefix` guarantees there is
+/// exactly one, and that `COST` and a `CHEAPEST` prefix come together) names
+/// that hop's edge record, and no other binding is readable.
+fn lower_path_cost(
+	pattern: &PathPattern,
+	pattern_bindings: &PatternBindings,
+	registry: &Registry,
+) -> Result<Option<LogicalExpr>, SyntaxError> {
+	let Some(cost) = pattern.cost.as_ref() else {
+		return Ok(None);
+	};
+	let Some(&(hop_edge, _)) = pattern_bindings.steps.first() else {
+		bail!(
+			"`COST` requires a pattern with a quantified edge",
+			@cost.span
+		);
+	};
+	let scope = Scope {
+		registry,
+		allow_aggregates: false,
+		hop_edge: Some(hop_edge),
+	};
+	expr::lower_value(&cost.expr, &scope).map(Some)
 }
 
 /// Lowers an AST path-pattern prefix to the IR [`PathPrefixPlan`], resolving the
@@ -200,6 +228,18 @@ fn lower_path_prefix(prefix: &PathPatternPrefix) -> PathPrefixPlan {
 		PathSearchKind::ShortestGroups {
 			count,
 		} => PathSearch::ShortestGroups {
+			count: count.unwrap_or(1),
+		},
+		PathSearchKind::AllCheapest => PathSearch::AllCheapest,
+		PathSearchKind::AnyCheapest => PathSearch::AnyCheapest,
+		PathSearchKind::CheapestCounted {
+			count,
+		} => PathSearch::CheapestCounted {
+			count,
+		},
+		PathSearchKind::CheapestGroups {
+			count,
+		} => PathSearch::CheapestGroups {
 			count: count.unwrap_or(1),
 		},
 	};
@@ -310,6 +350,7 @@ fn lower_predicates(
 		registry,
 		// Aggregates are not allowed in WHERE predicates or property equalities.
 		allow_aggregates: false,
+		hop_edge: None,
 	};
 	let mut out = Vec::with_capacity(conjuncts.len());
 	for conjunct in &conjuncts {

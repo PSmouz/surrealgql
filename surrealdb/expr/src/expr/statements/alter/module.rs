@@ -6,6 +6,7 @@ use crate::expr::module::ModuleName;
 use crate::expr::permission::Permission;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterModuleStatement {
 	pub name: ModuleName,
 	pub if_exists: bool,

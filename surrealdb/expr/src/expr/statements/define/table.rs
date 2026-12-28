@@ -9,6 +9,7 @@ use crate::expr::table_type::TableType;
 use crate::expr::{CoverStmts, Expr, Literal, View};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DefineTableStatement {
 	pub kind: DefineKind,
 	pub id: Option<u32>,

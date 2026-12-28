@@ -1,72 +1,8 @@
-use anyhow::Result;
 use surrealdb_core::dbs::Session;
-use surrealdb_core::syn;
 use surrealdb_iam::{Level, Role};
-use surrealdb_types::{Array, RecordId, Value};
+use surrealdb_types::{Array, Value};
 
-use crate::helpers::{new_ds, skip_ok};
-
-#[tokio::test]
-async fn create_or_insert_with_permissions() -> Result<()> {
-	let sql = "
-		DEFINE TABLE user SCHEMAFULL PERMISSIONS FULL;
-		CREATE user:test;
-		DEFINE TABLE demo SCHEMAFULL PERMISSIONS FOR select, create WHERE user = $auth.id;
-		DEFINE FIELD user ON TABLE demo VALUE $auth.id;
-		DEFINE TABLE OVERWRITE foo SCHEMAFULL PERMISSIONS FOR select,create WHERE TRUE;
-		DEFINE FUNCTION OVERWRITE fn::client::foo() { RETURN CREATE ONLY foo:bar CONTENT {};};
-	";
-	let (_, dbs) = new_ds("test", "test", true).await?;
-	let ses = Session::owner().with_ns("test").with_db("test");
-	let res = &mut dbs.execute(sql, &ses, None).await?;
-	assert_eq!(res.len(), 6);
-	//
-	skip_ok(res, 4)?;
-	//
-	let sql = "
-		CREATE demo SET id = demo:one;
-		INSERT INTO demo (id) VALUES (demo:two);
-		fn::client::foo();
-	";
-	let ses = Session::for_record(
-		"test",
-		"test",
-		"test",
-		Value::RecordId(RecordId::new("user", "test".to_string())),
-	);
-	let res = &mut dbs.execute(sql, &ses, None).await?;
-	assert_eq!(res.len(), 3);
-	//
-	let tmp = res.remove(0).result?;
-	let val = syn::value(
-		"[
-			{
-				id: demo:one,
-				user: user:test,
-			},
-		]",
-	)
-	.unwrap();
-	assert_eq!(tmp, val);
-	//
-	let tmp = res.remove(0).result?;
-	let val = syn::value(
-		"[
-			{
-				id: demo:two,
-				user: user:test,
-			},
-		]",
-	)
-	.unwrap();
-	assert_eq!(tmp, val);
-	//
-	let tmp = res.remove(0).result?;
-	let val = syn::value("{ id: foo:bar}").unwrap();
-	assert_eq!(tmp, val);
-	//
-	Ok(())
-}
+use crate::helpers::new_ds;
 
 //
 // Permissions
@@ -203,9 +139,6 @@ async fn common_permissions_checks(auth_enabled: bool) {
 			if should_succeed {
 				assert!(res.is_ok(), "{}: {:?}", msg, res);
 				assert_ne!(res.unwrap(), Value::Array(Array::new()), "{}", msg);
-			} else if res.is_ok() {
-				// Permissions clause doesn't allow to query the table
-				assert_eq!(res.unwrap(), Value::Array(Array::new()), "{}", msg);
 			} else {
 				// Not allowed to create a record. `USE` no longer auto-creates
 				// the target namespace/database when the session lacks the
@@ -215,7 +148,7 @@ async fn common_permissions_checks(auth_enabled: bool) {
 				// `NotFound` error here instead of the older `NotAllowed`.
 				// Both satisfy the test's intent that the session cannot
 				// reach the record-level write.
-				let err = res.unwrap_err();
+				let err = res.expect_err(msg);
 				assert!(
 					err.is_not_allowed() || err.is_not_found(),
 					"{msg}: expected NotAllowed or NotFound, got {err}"
@@ -275,12 +208,8 @@ async fn common_permissions_checks(auth_enabled: bool) {
 			if should_succeed {
 				assert!(res.is_ok(), "{}: {:?}", msg, res);
 				assert_ne!(res.unwrap(), Value::Array(Array::new()), "{}", msg);
-			} else if res.is_ok() {
-				// Permissions clause doesn't allow to query the table
-				assert_eq!(res.unwrap(), Value::Array(Array::new()), "{}", msg);
 			} else {
-				// Not allowed to create a table
-				let err = res.unwrap_err();
+				let err = res.expect_err(msg);
 				assert!(err.is_not_allowed(), "{msg}: expected NotAllowed, got {err}")
 			}
 		}

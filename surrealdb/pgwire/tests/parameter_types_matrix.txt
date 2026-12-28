@@ -1,0 +1,1776 @@
+1007,0	$1 @> $2	ok 1007,1007
+0,1007	$1 @> $2	ok 1007,1007
+1007,0	$2 @> $1	ok 1007,1007
+1007	$1 @> $2	ok 1007,1007
+1009,0	$1 @> $2	ok 1009,1009
+0,1009	$1 @> $2	ok 1009,1009
+1009,0	$2 @> $1	ok 1009,1009
+1009	$1 @> $2	ok 1009,1009
+3802,0	$1 @> $2	ok 3802,3802
+0,3802	$1 @> $2	ok 3802,3802
+3802,0	$2 @> $1	ok 3802,3802
+3802	$1 @> $2	ok 3802,3802
+3904,0	$1 @> $2	ok 3904,3904
+0,3904	$1 @> $2	ok 3904,3904
+3904,0	$2 @> $1	ok 3904,3904
+3904	$1 @> $2	ok 3904,3904
+23,0	$1 @> $2	err 42883 operator does not exist: integer @> unknown
+0,23	$1 @> $2	err 42725 operator is not unique: unknown @> integer
+23,0	$2 @> $1	err 42725 operator is not unique: unknown @> integer
+23	$1 @> $2	err 42883 operator does not exist: integer @> unknown
+25,0	$1 @> $2	err 42883 operator does not exist: text @> unknown
+0,25	$1 @> $2	err 42725 operator is not unique: unknown @> text
+25,0	$2 @> $1	err 42725 operator is not unique: unknown @> text
+25	$1 @> $2	err 42883 operator does not exist: text @> unknown
+20,0	$1 @> $2	err 42883 operator does not exist: bigint @> unknown
+0,20	$1 @> $2	err 42725 operator is not unique: unknown @> bigint
+20,0	$2 @> $1	err 42725 operator is not unique: unknown @> bigint
+20	$1 @> $2	err 42883 operator does not exist: bigint @> unknown
+16,0	$1 @> $2	err 42883 operator does not exist: boolean @> unknown
+0,16	$1 @> $2	err 42725 operator is not unique: unknown @> boolean
+16,0	$2 @> $1	err 42725 operator is not unique: unknown @> boolean
+16	$1 @> $2	err 42883 operator does not exist: boolean @> unknown
+1184,0	$1 @> $2	err 42883 operator does not exist: timestamp with time zone @> unknown
+0,1184	$1 @> $2	err 42725 operator is not unique: unknown @> timestamp with time zone
+1184,0	$2 @> $1	err 42725 operator is not unique: unknown @> timestamp with time zone
+1184	$1 @> $2	err 42883 operator does not exist: timestamp with time zone @> unknown
+2950,0	$1 @> $2	err 42883 operator does not exist: uuid @> unknown
+0,2950	$1 @> $2	err 42725 operator is not unique: unknown @> uuid
+2950,0	$2 @> $1	err 42725 operator is not unique: unknown @> uuid
+2950	$1 @> $2	err 42883 operator does not exist: uuid @> unknown
+1700,0	$1 @> $2	err 42883 operator does not exist: numeric @> unknown
+0,1700	$1 @> $2	err 42725 operator is not unique: unknown @> numeric
+1700,0	$2 @> $1	err 42725 operator is not unique: unknown @> numeric
+1700	$1 @> $2	err 42883 operator does not exist: numeric @> unknown
+701,0	$1 @> $2	err 42883 operator does not exist: double precision @> unknown
+0,701	$1 @> $2	err 42725 operator is not unique: unknown @> double precision
+701,0	$2 @> $1	err 42725 operator is not unique: unknown @> double precision
+701	$1 @> $2	err 42883 operator does not exist: double precision @> unknown
+-	ints @> $1	ok 1007
+0	ints @> $1	ok 1007
+1007	ints @> $1	ok 1007
+1009	ints @> $1	err 42883 operator does not exist: integer[] @> text[]
+-	$1 @> ints	ok 1007
+0	$1 @> ints	ok 1007
+1007	$1 @> ints	ok 1007
+1009	$1 @> ints	err 42883 operator does not exist: text[] @> integer[]
+-	names @> $1	ok 1009
+0	names @> $1	ok 1009
+1009	names @> $1	ok 1009
+1007	names @> $1	err 42883 operator does not exist: text[] @> integer[]
+-	$1 @> names	ok 1009
+0	$1 @> names	ok 1009
+1009	$1 @> names	ok 1009
+1007	$1 @> names	err 42883 operator does not exist: integer[] @> text[]
+-	j @> $1	ok 3802
+0	j @> $1	ok 3802
+3802	j @> $1	ok 3802
+25	j @> $1	err 42883 operator does not exist: jsonb @> text
+-	$1 @> j	ok 3802
+0	$1 @> j	ok 3802
+3802	$1 @> j	ok 3802
+25	$1 @> j	err 42883 operator does not exist: text @> jsonb
+-	r @> $1	ok 3904
+0	r @> $1	ok 3904
+3904	r @> $1	ok 3904
+25	r @> $1	err 42883 operator does not exist: int4range @> text
+-	$1 @> r	ok 3904
+0	$1 @> r	ok 3904
+3904	$1 @> r	ok 3904
+25	$1 @> r	err 42883 operator does not exist: text @> int4range
+-	n @> $1	err 42883 operator does not exist: integer @> unknown
+0	n @> $1	err 42883 operator does not exist: integer @> unknown
+23	n @> $1	err 42883 operator does not exist: integer @> integer
+25	n @> $1	err 42883 operator does not exist: integer @> text
+-	$1 @> n	err 42725 operator is not unique: unknown @> integer
+0	$1 @> n	err 42725 operator is not unique: unknown @> integer
+23	$1 @> n	err 42883 operator does not exist: integer @> integer
+25	$1 @> n	err 42883 operator does not exist: text @> integer
+-	nm @> $1	err 42883 operator does not exist: text @> unknown
+0	nm @> $1	err 42883 operator does not exist: text @> unknown
+25	nm @> $1	err 42883 operator does not exist: text @> text
+23	nm @> $1	err 42883 operator does not exist: text @> integer
+-	$1 @> nm	err 42725 operator is not unique: unknown @> text
+0	$1 @> nm	err 42725 operator is not unique: unknown @> text
+25	$1 @> nm	err 42883 operator does not exist: text @> text
+23	$1 @> nm	err 42883 operator does not exist: integer @> text
+-	ts @> $1	err 42883 operator does not exist: timestamp with time zone @> unknown
+0	ts @> $1	err 42883 operator does not exist: timestamp with time zone @> unknown
+1184	ts @> $1	err 42883 operator does not exist: timestamp with time zone @> timestamp with time zone
+25	ts @> $1	err 42883 operator does not exist: timestamp with time zone @> text
+-	$1 @> ts	err 42725 operator is not unique: unknown @> timestamp with time zone
+0	$1 @> ts	err 42725 operator is not unique: unknown @> timestamp with time zone
+1184	$1 @> ts	err 42883 operator does not exist: timestamp with time zone @> timestamp with time zone
+25	$1 @> ts	err 42883 operator does not exist: text @> timestamp with time zone
+-	u @> $1	err 42883 operator does not exist: uuid @> unknown
+0	u @> $1	err 42883 operator does not exist: uuid @> unknown
+2950	u @> $1	err 42883 operator does not exist: uuid @> uuid
+25	u @> $1	err 42883 operator does not exist: uuid @> text
+-	$1 @> u	err 42725 operator is not unique: unknown @> uuid
+0	$1 @> u	err 42725 operator is not unique: unknown @> uuid
+2950	$1 @> u	err 42883 operator does not exist: uuid @> uuid
+25	$1 @> u	err 42883 operator does not exist: text @> uuid
+-	flag @> $1	err 42883 operator does not exist: boolean @> unknown
+0	flag @> $1	err 42883 operator does not exist: boolean @> unknown
+16	flag @> $1	err 42883 operator does not exist: boolean @> boolean
+25	flag @> $1	err 42883 operator does not exist: boolean @> text
+-	$1 @> flag	err 42725 operator is not unique: unknown @> boolean
+0	$1 @> flag	err 42725 operator is not unique: unknown @> boolean
+16	$1 @> flag	err 42883 operator does not exist: boolean @> boolean
+25	$1 @> flag	err 42883 operator does not exist: text @> boolean
+-	amount @> $1	err 42883 operator does not exist: numeric @> unknown
+0	amount @> $1	err 42883 operator does not exist: numeric @> unknown
+1700	amount @> $1	err 42883 operator does not exist: numeric @> numeric
+25	amount @> $1	err 42883 operator does not exist: numeric @> text
+-	$1 @> amount	err 42725 operator is not unique: unknown @> numeric
+0	$1 @> amount	err 42725 operator is not unique: unknown @> numeric
+1700	$1 @> amount	err 42883 operator does not exist: numeric @> numeric
+25	$1 @> amount	err 42883 operator does not exist: text @> numeric
+1007,0	$1 <@ $2	ok 1007,1007
+0,1007	$1 <@ $2	ok 1007,1007
+1007,0	$2 <@ $1	ok 1007,1007
+1007	$1 <@ $2	ok 1007,1007
+1009,0	$1 <@ $2	ok 1009,1009
+0,1009	$1 <@ $2	ok 1009,1009
+1009,0	$2 <@ $1	ok 1009,1009
+1009	$1 <@ $2	ok 1009,1009
+3802,0	$1 <@ $2	ok 3802,3802
+0,3802	$1 <@ $2	ok 3802,3802
+3802,0	$2 <@ $1	ok 3802,3802
+3802	$1 <@ $2	ok 3802,3802
+3904,0	$1 <@ $2	ok 3904,3904
+0,3904	$1 <@ $2	ok 3904,3904
+3904,0	$2 <@ $1	ok 3904,3904
+3904	$1 <@ $2	ok 3904,3904
+23,0	$1 <@ $2	err 42725 operator is not unique: integer <@ unknown
+0,23	$1 <@ $2	err 42883 operator does not exist: unknown <@ integer
+23,0	$2 <@ $1	err 42883 operator does not exist: unknown <@ integer
+23	$1 <@ $2	err 42725 operator is not unique: integer <@ unknown
+25,0	$1 <@ $2	err 42725 operator is not unique: text <@ unknown
+0,25	$1 <@ $2	err 42883 operator does not exist: unknown <@ text
+25,0	$2 <@ $1	err 42883 operator does not exist: unknown <@ text
+25	$1 <@ $2	err 42725 operator is not unique: text <@ unknown
+20,0	$1 <@ $2	err 42725 operator is not unique: bigint <@ unknown
+0,20	$1 <@ $2	err 42883 operator does not exist: unknown <@ bigint
+20,0	$2 <@ $1	err 42883 operator does not exist: unknown <@ bigint
+20	$1 <@ $2	err 42725 operator is not unique: bigint <@ unknown
+16,0	$1 <@ $2	err 42725 operator is not unique: boolean <@ unknown
+0,16	$1 <@ $2	err 42883 operator does not exist: unknown <@ boolean
+16,0	$2 <@ $1	err 42883 operator does not exist: unknown <@ boolean
+16	$1 <@ $2	err 42725 operator is not unique: boolean <@ unknown
+1184,0	$1 <@ $2	err 42725 operator is not unique: timestamp with time zone <@ unknown
+0,1184	$1 <@ $2	err 42883 operator does not exist: unknown <@ timestamp with time zone
+1184,0	$2 <@ $1	err 42883 operator does not exist: unknown <@ timestamp with time zone
+1184	$1 <@ $2	err 42725 operator is not unique: timestamp with time zone <@ unknown
+2950,0	$1 <@ $2	err 42725 operator is not unique: uuid <@ unknown
+0,2950	$1 <@ $2	err 42883 operator does not exist: unknown <@ uuid
+2950,0	$2 <@ $1	err 42883 operator does not exist: unknown <@ uuid
+2950	$1 <@ $2	err 42725 operator is not unique: uuid <@ unknown
+1700,0	$1 <@ $2	err 42725 operator is not unique: numeric <@ unknown
+0,1700	$1 <@ $2	err 42883 operator does not exist: unknown <@ numeric
+1700,0	$2 <@ $1	err 42883 operator does not exist: unknown <@ numeric
+1700	$1 <@ $2	err 42725 operator is not unique: numeric <@ unknown
+701,0	$1 <@ $2	err 42725 operator is not unique: double precision <@ unknown
+0,701	$1 <@ $2	err 42883 operator does not exist: unknown <@ double precision
+701,0	$2 <@ $1	err 42883 operator does not exist: unknown <@ double precision
+701	$1 <@ $2	err 42725 operator is not unique: double precision <@ unknown
+-	ints <@ $1	ok 1007
+0	ints <@ $1	ok 1007
+1007	ints <@ $1	ok 1007
+1009	ints <@ $1	err 42883 operator does not exist: integer[] <@ text[]
+-	$1 <@ ints	ok 1007
+0	$1 <@ ints	ok 1007
+1007	$1 <@ ints	ok 1007
+1009	$1 <@ ints	err 42883 operator does not exist: text[] <@ integer[]
+-	names <@ $1	ok 1009
+0	names <@ $1	ok 1009
+1009	names <@ $1	ok 1009
+1007	names <@ $1	err 42883 operator does not exist: text[] <@ integer[]
+-	$1 <@ names	ok 1009
+0	$1 <@ names	ok 1009
+1009	$1 <@ names	ok 1009
+1007	$1 <@ names	err 42883 operator does not exist: integer[] <@ text[]
+-	j <@ $1	ok 3802
+0	j <@ $1	ok 3802
+3802	j <@ $1	ok 3802
+25	j <@ $1	err 42883 operator does not exist: jsonb <@ text
+-	$1 <@ j	ok 3802
+0	$1 <@ j	ok 3802
+3802	$1 <@ j	ok 3802
+25	$1 <@ j	err 42883 operator does not exist: text <@ jsonb
+-	r <@ $1	ok 3904
+0	r <@ $1	ok 3904
+3904	r <@ $1	ok 3904
+25	r <@ $1	err 42883 operator does not exist: int4range <@ text
+-	$1 <@ r	ok 3904
+0	$1 <@ r	ok 3904
+3904	$1 <@ r	ok 3904
+25	$1 <@ r	err 42883 operator does not exist: text <@ int4range
+-	n <@ $1	err 42725 operator is not unique: integer <@ unknown
+0	n <@ $1	err 42725 operator is not unique: integer <@ unknown
+23	n <@ $1	err 42883 operator does not exist: integer <@ integer
+25	n <@ $1	err 42883 operator does not exist: integer <@ text
+-	$1 <@ n	err 42883 operator does not exist: unknown <@ integer
+0	$1 <@ n	err 42883 operator does not exist: unknown <@ integer
+23	$1 <@ n	err 42883 operator does not exist: integer <@ integer
+25	$1 <@ n	err 42883 operator does not exist: text <@ integer
+-	nm <@ $1	err 42725 operator is not unique: text <@ unknown
+0	nm <@ $1	err 42725 operator is not unique: text <@ unknown
+25	nm <@ $1	err 42883 operator does not exist: text <@ text
+23	nm <@ $1	err 42883 operator does not exist: text <@ integer
+-	$1 <@ nm	err 42883 operator does not exist: unknown <@ text
+0	$1 <@ nm	err 42883 operator does not exist: unknown <@ text
+25	$1 <@ nm	err 42883 operator does not exist: text <@ text
+23	$1 <@ nm	err 42883 operator does not exist: integer <@ text
+-	ts <@ $1	err 42725 operator is not unique: timestamp with time zone <@ unknown
+0	ts <@ $1	err 42725 operator is not unique: timestamp with time zone <@ unknown
+1184	ts <@ $1	err 42883 operator does not exist: timestamp with time zone <@ timestamp with time zone
+25	ts <@ $1	err 42883 operator does not exist: timestamp with time zone <@ text
+-	$1 <@ ts	err 42883 operator does not exist: unknown <@ timestamp with time zone
+0	$1 <@ ts	err 42883 operator does not exist: unknown <@ timestamp with time zone
+1184	$1 <@ ts	err 42883 operator does not exist: timestamp with time zone <@ timestamp with time zone
+25	$1 <@ ts	err 42883 operator does not exist: text <@ timestamp with time zone
+-	u <@ $1	err 42725 operator is not unique: uuid <@ unknown
+0	u <@ $1	err 42725 operator is not unique: uuid <@ unknown
+2950	u <@ $1	err 42883 operator does not exist: uuid <@ uuid
+25	u <@ $1	err 42883 operator does not exist: uuid <@ text
+-	$1 <@ u	err 42883 operator does not exist: unknown <@ uuid
+0	$1 <@ u	err 42883 operator does not exist: unknown <@ uuid
+2950	$1 <@ u	err 42883 operator does not exist: uuid <@ uuid
+25	$1 <@ u	err 42883 operator does not exist: text <@ uuid
+-	flag <@ $1	err 42725 operator is not unique: boolean <@ unknown
+0	flag <@ $1	err 42725 operator is not unique: boolean <@ unknown
+16	flag <@ $1	err 42883 operator does not exist: boolean <@ boolean
+25	flag <@ $1	err 42883 operator does not exist: boolean <@ text
+-	$1 <@ flag	err 42883 operator does not exist: unknown <@ boolean
+0	$1 <@ flag	err 42883 operator does not exist: unknown <@ boolean
+16	$1 <@ flag	err 42883 operator does not exist: boolean <@ boolean
+25	$1 <@ flag	err 42883 operator does not exist: text <@ boolean
+-	amount <@ $1	err 42725 operator is not unique: numeric <@ unknown
+0	amount <@ $1	err 42725 operator is not unique: numeric <@ unknown
+1700	amount <@ $1	err 42883 operator does not exist: numeric <@ numeric
+25	amount <@ $1	err 42883 operator does not exist: numeric <@ text
+-	$1 <@ amount	err 42883 operator does not exist: unknown <@ numeric
+0	$1 <@ amount	err 42883 operator does not exist: unknown <@ numeric
+1700	$1 <@ amount	err 42883 operator does not exist: numeric <@ numeric
+25	$1 <@ amount	err 42883 operator does not exist: text <@ numeric
+1007,0	$1 && $2	ok 1007,1007
+0,1007	$1 && $2	ok 1007,1007
+1007,0	$2 && $1	ok 1007,1007
+1007	$1 && $2	ok 1007,1007
+1009,0	$1 && $2	ok 1009,1009
+0,1009	$1 && $2	ok 1009,1009
+1009,0	$2 && $1	ok 1009,1009
+1009	$1 && $2	ok 1009,1009
+3802,0	$1 && $2	err 42883 operator does not exist: jsonb && unknown
+0,3802	$1 && $2	err 42883 operator does not exist: unknown && jsonb
+3802,0	$2 && $1	err 42883 operator does not exist: unknown && jsonb
+3802	$1 && $2	err 42883 operator does not exist: jsonb && unknown
+3904,0	$1 && $2	ok 3904,3904
+0,3904	$1 && $2	ok 3904,3904
+3904,0	$2 && $1	ok 3904,3904
+3904	$1 && $2	ok 3904,3904
+23,0	$1 && $2	err 42883 operator does not exist: integer && unknown
+0,23	$1 && $2	err 42883 operator does not exist: unknown && integer
+23,0	$2 && $1	err 42883 operator does not exist: unknown && integer
+23	$1 && $2	err 42883 operator does not exist: integer && unknown
+25,0	$1 && $2	err 42883 operator does not exist: text && unknown
+0,25	$1 && $2	err 42883 operator does not exist: unknown && text
+25,0	$2 && $1	err 42883 operator does not exist: unknown && text
+25	$1 && $2	err 42883 operator does not exist: text && unknown
+20,0	$1 && $2	err 42883 operator does not exist: bigint && unknown
+0,20	$1 && $2	err 42883 operator does not exist: unknown && bigint
+20,0	$2 && $1	err 42883 operator does not exist: unknown && bigint
+20	$1 && $2	err 42883 operator does not exist: bigint && unknown
+16,0	$1 && $2	err 42883 operator does not exist: boolean && unknown
+0,16	$1 && $2	err 42883 operator does not exist: unknown && boolean
+16,0	$2 && $1	err 42883 operator does not exist: unknown && boolean
+16	$1 && $2	err 42883 operator does not exist: boolean && unknown
+1184,0	$1 && $2	err 42883 operator does not exist: timestamp with time zone && unknown
+0,1184	$1 && $2	err 42883 operator does not exist: unknown && timestamp with time zone
+1184,0	$2 && $1	err 42883 operator does not exist: unknown && timestamp with time zone
+1184	$1 && $2	err 42883 operator does not exist: timestamp with time zone && unknown
+2950,0	$1 && $2	err 42883 operator does not exist: uuid && unknown
+0,2950	$1 && $2	err 42883 operator does not exist: unknown && uuid
+2950,0	$2 && $1	err 42883 operator does not exist: unknown && uuid
+2950	$1 && $2	err 42883 operator does not exist: uuid && unknown
+1700,0	$1 && $2	err 42883 operator does not exist: numeric && unknown
+0,1700	$1 && $2	err 42883 operator does not exist: unknown && numeric
+1700,0	$2 && $1	err 42883 operator does not exist: unknown && numeric
+1700	$1 && $2	err 42883 operator does not exist: numeric && unknown
+701,0	$1 && $2	err 42883 operator does not exist: double precision && unknown
+0,701	$1 && $2	err 42883 operator does not exist: unknown && double precision
+701,0	$2 && $1	err 42883 operator does not exist: unknown && double precision
+701	$1 && $2	err 42883 operator does not exist: double precision && unknown
+-	ints && $1	ok 1007
+0	ints && $1	ok 1007
+1007	ints && $1	ok 1007
+1009	ints && $1	err 42883 operator does not exist: integer[] && text[]
+-	$1 && ints	ok 1007
+0	$1 && ints	ok 1007
+1007	$1 && ints	ok 1007
+1009	$1 && ints	err 42883 operator does not exist: text[] && integer[]
+-	names && $1	ok 1009
+0	names && $1	ok 1009
+1009	names && $1	ok 1009
+1007	names && $1	err 42883 operator does not exist: text[] && integer[]
+-	$1 && names	ok 1009
+0	$1 && names	ok 1009
+1009	$1 && names	ok 1009
+1007	$1 && names	err 42883 operator does not exist: integer[] && text[]
+-	j && $1	err 42883 operator does not exist: jsonb && unknown
+0	j && $1	err 42883 operator does not exist: jsonb && unknown
+3802	j && $1	err 42883 operator does not exist: jsonb && jsonb
+25	j && $1	err 42883 operator does not exist: jsonb && text
+-	$1 && j	err 42883 operator does not exist: unknown && jsonb
+0	$1 && j	err 42883 operator does not exist: unknown && jsonb
+3802	$1 && j	err 42883 operator does not exist: jsonb && jsonb
+25	$1 && j	err 42883 operator does not exist: text && jsonb
+-	r && $1	ok 3904
+0	r && $1	ok 3904
+3904	r && $1	ok 3904
+25	r && $1	err 42883 operator does not exist: int4range && text
+-	$1 && r	ok 3904
+0	$1 && r	ok 3904
+3904	$1 && r	ok 3904
+25	$1 && r	err 42883 operator does not exist: text && int4range
+-	n && $1	err 42883 operator does not exist: integer && unknown
+0	n && $1	err 42883 operator does not exist: integer && unknown
+23	n && $1	err 42883 operator does not exist: integer && integer
+25	n && $1	err 42883 operator does not exist: integer && text
+-	$1 && n	err 42883 operator does not exist: unknown && integer
+0	$1 && n	err 42883 operator does not exist: unknown && integer
+23	$1 && n	err 42883 operator does not exist: integer && integer
+25	$1 && n	err 42883 operator does not exist: text && integer
+-	nm && $1	err 42883 operator does not exist: text && unknown
+0	nm && $1	err 42883 operator does not exist: text && unknown
+25	nm && $1	err 42883 operator does not exist: text && text
+23	nm && $1	err 42883 operator does not exist: text && integer
+-	$1 && nm	err 42883 operator does not exist: unknown && text
+0	$1 && nm	err 42883 operator does not exist: unknown && text
+25	$1 && nm	err 42883 operator does not exist: text && text
+23	$1 && nm	err 42883 operator does not exist: integer && text
+-	ts && $1	err 42883 operator does not exist: timestamp with time zone && unknown
+0	ts && $1	err 42883 operator does not exist: timestamp with time zone && unknown
+1184	ts && $1	err 42883 operator does not exist: timestamp with time zone && timestamp with time zone
+25	ts && $1	err 42883 operator does not exist: timestamp with time zone && text
+-	$1 && ts	err 42883 operator does not exist: unknown && timestamp with time zone
+0	$1 && ts	err 42883 operator does not exist: unknown && timestamp with time zone
+1184	$1 && ts	err 42883 operator does not exist: timestamp with time zone && timestamp with time zone
+25	$1 && ts	err 42883 operator does not exist: text && timestamp with time zone
+-	u && $1	err 42883 operator does not exist: uuid && unknown
+0	u && $1	err 42883 operator does not exist: uuid && unknown
+2950	u && $1	err 42883 operator does not exist: uuid && uuid
+25	u && $1	err 42883 operator does not exist: uuid && text
+-	$1 && u	err 42883 operator does not exist: unknown && uuid
+0	$1 && u	err 42883 operator does not exist: unknown && uuid
+2950	$1 && u	err 42883 operator does not exist: uuid && uuid
+25	$1 && u	err 42883 operator does not exist: text && uuid
+-	flag && $1	err 42883 operator does not exist: boolean && unknown
+0	flag && $1	err 42883 operator does not exist: boolean && unknown
+16	flag && $1	err 42883 operator does not exist: boolean && boolean
+25	flag && $1	err 42883 operator does not exist: boolean && text
+-	$1 && flag	err 42883 operator does not exist: unknown && boolean
+0	$1 && flag	err 42883 operator does not exist: unknown && boolean
+16	$1 && flag	err 42883 operator does not exist: boolean && boolean
+25	$1 && flag	err 42883 operator does not exist: text && boolean
+-	amount && $1	err 42883 operator does not exist: numeric && unknown
+0	amount && $1	err 42883 operator does not exist: numeric && unknown
+1700	amount && $1	err 42883 operator does not exist: numeric && numeric
+25	amount && $1	err 42883 operator does not exist: numeric && text
+-	$1 && amount	err 42883 operator does not exist: unknown && numeric
+0	$1 && amount	err 42883 operator does not exist: unknown && numeric
+1700	$1 && amount	err 42883 operator does not exist: numeric && numeric
+25	$1 && amount	err 42883 operator does not exist: text && numeric
+1007,0	$1 = $2	ok 1007,1007
+0,1007	$1 = $2	ok 1007,1007
+1007,0	$2 = $1	ok 1007,1007
+1007	$1 = $2	ok 1007,1007
+1009,0	$1 = $2	ok 1009,1009
+0,1009	$1 = $2	ok 1009,1009
+1009,0	$2 = $1	ok 1009,1009
+1009	$1 = $2	ok 1009,1009
+3802,0	$1 = $2	ok 3802,3802
+0,3802	$1 = $2	ok 3802,3802
+3802,0	$2 = $1	ok 3802,3802
+3802	$1 = $2	ok 3802,3802
+3904,0	$1 = $2	ok 3904,3904
+0,3904	$1 = $2	ok 3904,3904
+3904,0	$2 = $1	ok 3904,3904
+3904	$1 = $2	ok 3904,3904
+23,0	$1 = $2	ok 23,23
+0,23	$1 = $2	ok 23,23
+23,0	$2 = $1	ok 23,23
+23	$1 = $2	ok 23,23
+25,0	$1 = $2	ok 25,25
+0,25	$1 = $2	ok 25,25
+25,0	$2 = $1	ok 25,25
+25	$1 = $2	ok 25,25
+20,0	$1 = $2	ok 20,20
+0,20	$1 = $2	ok 20,20
+20,0	$2 = $1	ok 20,20
+20	$1 = $2	ok 20,20
+16,0	$1 = $2	ok 16,16
+0,16	$1 = $2	ok 16,16
+16,0	$2 = $1	ok 16,16
+16	$1 = $2	ok 16,16
+1184,0	$1 = $2	ok 1184,1184
+0,1184	$1 = $2	ok 1184,1184
+1184,0	$2 = $1	ok 1184,1184
+1184	$1 = $2	ok 1184,1184
+2950,0	$1 = $2	ok 2950,2950
+0,2950	$1 = $2	ok 2950,2950
+2950,0	$2 = $1	ok 2950,2950
+2950	$1 = $2	ok 2950,2950
+1700,0	$1 = $2	ok 1700,1700
+0,1700	$1 = $2	ok 1700,1700
+1700,0	$2 = $1	ok 1700,1700
+1700	$1 = $2	ok 1700,1700
+701,0	$1 = $2	ok 701,701
+0,701	$1 = $2	ok 701,701
+701,0	$2 = $1	ok 701,701
+701	$1 = $2	ok 701,701
+-	ints = $1	ok 1007
+0	ints = $1	ok 1007
+1007	ints = $1	ok 1007
+1009	ints = $1	err 42883 operator does not exist: integer[] = text[]
+-	$1 = ints	ok 1007
+0	$1 = ints	ok 1007
+1007	$1 = ints	ok 1007
+1009	$1 = ints	err 42883 operator does not exist: text[] = integer[]
+-	names = $1	ok 1009
+0	names = $1	ok 1009
+1009	names = $1	ok 1009
+1007	names = $1	err 42883 operator does not exist: text[] = integer[]
+-	$1 = names	ok 1009
+0	$1 = names	ok 1009
+1009	$1 = names	ok 1009
+1007	$1 = names	err 42883 operator does not exist: integer[] = text[]
+-	j = $1	ok 3802
+0	j = $1	ok 3802
+3802	j = $1	ok 3802
+25	j = $1	err 42883 operator does not exist: jsonb = text
+-	$1 = j	ok 3802
+0	$1 = j	ok 3802
+3802	$1 = j	ok 3802
+25	$1 = j	err 42883 operator does not exist: text = jsonb
+-	r = $1	ok 3904
+0	r = $1	ok 3904
+3904	r = $1	ok 3904
+25	r = $1	err 42883 operator does not exist: int4range = text
+-	$1 = r	ok 3904
+0	$1 = r	ok 3904
+3904	$1 = r	ok 3904
+25	$1 = r	err 42883 operator does not exist: text = int4range
+-	n = $1	ok 23
+0	n = $1	ok 23
+23	n = $1	ok 23
+25	n = $1	err 42883 operator does not exist: integer = text
+-	$1 = n	ok 23
+0	$1 = n	ok 23
+23	$1 = n	ok 23
+25	$1 = n	err 42883 operator does not exist: text = integer
+-	nm = $1	ok 25
+0	nm = $1	ok 25
+25	nm = $1	ok 25
+23	nm = $1	err 42883 operator does not exist: text = integer
+-	$1 = nm	ok 25
+0	$1 = nm	ok 25
+25	$1 = nm	ok 25
+23	$1 = nm	err 42883 operator does not exist: integer = text
+-	ts = $1	ok 1184
+0	ts = $1	ok 1184
+1184	ts = $1	ok 1184
+25	ts = $1	err 42883 operator does not exist: timestamp with time zone = text
+-	$1 = ts	ok 1184
+0	$1 = ts	ok 1184
+1184	$1 = ts	ok 1184
+25	$1 = ts	err 42883 operator does not exist: text = timestamp with time zone
+-	u = $1	ok 2950
+0	u = $1	ok 2950
+2950	u = $1	ok 2950
+25	u = $1	err 42883 operator does not exist: uuid = text
+-	$1 = u	ok 2950
+0	$1 = u	ok 2950
+2950	$1 = u	ok 2950
+25	$1 = u	err 42883 operator does not exist: text = uuid
+-	flag = $1	ok 16
+0	flag = $1	ok 16
+16	flag = $1	ok 16
+25	flag = $1	err 42883 operator does not exist: boolean = text
+-	$1 = flag	ok 16
+0	$1 = flag	ok 16
+16	$1 = flag	ok 16
+25	$1 = flag	err 42883 operator does not exist: text = boolean
+-	amount = $1	ok 1700
+0	amount = $1	ok 1700
+1700	amount = $1	ok 1700
+25	amount = $1	err 42883 operator does not exist: numeric = text
+-	$1 = amount	ok 1700
+0	$1 = amount	ok 1700
+1700	$1 = amount	ok 1700
+25	$1 = amount	err 42883 operator does not exist: text = numeric
+1007,0	$1 <> $2	ok 1007,1007
+0,1007	$1 <> $2	ok 1007,1007
+1007,0	$2 <> $1	ok 1007,1007
+1007	$1 <> $2	ok 1007,1007
+1009,0	$1 <> $2	ok 1009,1009
+0,1009	$1 <> $2	ok 1009,1009
+1009,0	$2 <> $1	ok 1009,1009
+1009	$1 <> $2	ok 1009,1009
+3802,0	$1 <> $2	ok 3802,3802
+0,3802	$1 <> $2	ok 3802,3802
+3802,0	$2 <> $1	ok 3802,3802
+3802	$1 <> $2	ok 3802,3802
+3904,0	$1 <> $2	ok 3904,3904
+0,3904	$1 <> $2	ok 3904,3904
+3904,0	$2 <> $1	ok 3904,3904
+3904	$1 <> $2	ok 3904,3904
+23,0	$1 <> $2	ok 23,23
+0,23	$1 <> $2	ok 23,23
+23,0	$2 <> $1	ok 23,23
+23	$1 <> $2	ok 23,23
+25,0	$1 <> $2	ok 25,25
+0,25	$1 <> $2	ok 25,25
+25,0	$2 <> $1	ok 25,25
+25	$1 <> $2	ok 25,25
+20,0	$1 <> $2	ok 20,20
+0,20	$1 <> $2	ok 20,20
+20,0	$2 <> $1	ok 20,20
+20	$1 <> $2	ok 20,20
+16,0	$1 <> $2	ok 16,16
+0,16	$1 <> $2	ok 16,16
+16,0	$2 <> $1	ok 16,16
+16	$1 <> $2	ok 16,16
+1184,0	$1 <> $2	ok 1184,1184
+0,1184	$1 <> $2	ok 1184,1184
+1184,0	$2 <> $1	ok 1184,1184
+1184	$1 <> $2	ok 1184,1184
+2950,0	$1 <> $2	ok 2950,2950
+0,2950	$1 <> $2	ok 2950,2950
+2950,0	$2 <> $1	ok 2950,2950
+2950	$1 <> $2	ok 2950,2950
+1700,0	$1 <> $2	ok 1700,1700
+0,1700	$1 <> $2	ok 1700,1700
+1700,0	$2 <> $1	ok 1700,1700
+1700	$1 <> $2	ok 1700,1700
+701,0	$1 <> $2	ok 701,701
+0,701	$1 <> $2	ok 701,701
+701,0	$2 <> $1	ok 701,701
+701	$1 <> $2	ok 701,701
+-	ints <> $1	ok 1007
+0	ints <> $1	ok 1007
+1007	ints <> $1	ok 1007
+1009	ints <> $1	err 42883 operator does not exist: integer[] <> text[]
+-	$1 <> ints	ok 1007
+0	$1 <> ints	ok 1007
+1007	$1 <> ints	ok 1007
+1009	$1 <> ints	err 42883 operator does not exist: text[] <> integer[]
+-	names <> $1	ok 1009
+0	names <> $1	ok 1009
+1009	names <> $1	ok 1009
+1007	names <> $1	err 42883 operator does not exist: text[] <> integer[]
+-	$1 <> names	ok 1009
+0	$1 <> names	ok 1009
+1009	$1 <> names	ok 1009
+1007	$1 <> names	err 42883 operator does not exist: integer[] <> text[]
+-	j <> $1	ok 3802
+0	j <> $1	ok 3802
+3802	j <> $1	ok 3802
+25	j <> $1	err 42883 operator does not exist: jsonb <> text
+-	$1 <> j	ok 3802
+0	$1 <> j	ok 3802
+3802	$1 <> j	ok 3802
+25	$1 <> j	err 42883 operator does not exist: text <> jsonb
+-	r <> $1	ok 3904
+0	r <> $1	ok 3904
+3904	r <> $1	ok 3904
+25	r <> $1	err 42883 operator does not exist: int4range <> text
+-	$1 <> r	ok 3904
+0	$1 <> r	ok 3904
+3904	$1 <> r	ok 3904
+25	$1 <> r	err 42883 operator does not exist: text <> int4range
+-	n <> $1	ok 23
+0	n <> $1	ok 23
+23	n <> $1	ok 23
+25	n <> $1	err 42883 operator does not exist: integer <> text
+-	$1 <> n	ok 23
+0	$1 <> n	ok 23
+23	$1 <> n	ok 23
+25	$1 <> n	err 42883 operator does not exist: text <> integer
+-	nm <> $1	ok 25
+0	nm <> $1	ok 25
+25	nm <> $1	ok 25
+23	nm <> $1	err 42883 operator does not exist: text <> integer
+-	$1 <> nm	ok 25
+0	$1 <> nm	ok 25
+25	$1 <> nm	ok 25
+23	$1 <> nm	err 42883 operator does not exist: integer <> text
+-	ts <> $1	ok 1184
+0	ts <> $1	ok 1184
+1184	ts <> $1	ok 1184
+25	ts <> $1	err 42883 operator does not exist: timestamp with time zone <> text
+-	$1 <> ts	ok 1184
+0	$1 <> ts	ok 1184
+1184	$1 <> ts	ok 1184
+25	$1 <> ts	err 42883 operator does not exist: text <> timestamp with time zone
+-	u <> $1	ok 2950
+0	u <> $1	ok 2950
+2950	u <> $1	ok 2950
+25	u <> $1	err 42883 operator does not exist: uuid <> text
+-	$1 <> u	ok 2950
+0	$1 <> u	ok 2950
+2950	$1 <> u	ok 2950
+25	$1 <> u	err 42883 operator does not exist: text <> uuid
+-	flag <> $1	ok 16
+0	flag <> $1	ok 16
+16	flag <> $1	ok 16
+25	flag <> $1	err 42883 operator does not exist: boolean <> text
+-	$1 <> flag	ok 16
+0	$1 <> flag	ok 16
+16	$1 <> flag	ok 16
+25	$1 <> flag	err 42883 operator does not exist: text <> boolean
+-	amount <> $1	ok 1700
+0	amount <> $1	ok 1700
+1700	amount <> $1	ok 1700
+25	amount <> $1	err 42883 operator does not exist: numeric <> text
+-	$1 <> amount	ok 1700
+0	$1 <> amount	ok 1700
+1700	$1 <> amount	ok 1700
+25	$1 <> amount	err 42883 operator does not exist: text <> numeric
+1007,0	$1 < $2	ok 1007,1007
+0,1007	$1 < $2	ok 1007,1007
+1007,0	$2 < $1	ok 1007,1007
+1007	$1 < $2	ok 1007,1007
+1009,0	$1 < $2	ok 1009,1009
+0,1009	$1 < $2	ok 1009,1009
+1009,0	$2 < $1	ok 1009,1009
+1009	$1 < $2	ok 1009,1009
+3802,0	$1 < $2	ok 3802,3802
+0,3802	$1 < $2	ok 3802,3802
+3802,0	$2 < $1	ok 3802,3802
+3802	$1 < $2	ok 3802,3802
+3904,0	$1 < $2	ok 3904,3904
+0,3904	$1 < $2	ok 3904,3904
+3904,0	$2 < $1	ok 3904,3904
+3904	$1 < $2	ok 3904,3904
+23,0	$1 < $2	ok 23,23
+0,23	$1 < $2	ok 23,23
+23,0	$2 < $1	ok 23,23
+23	$1 < $2	ok 23,23
+25,0	$1 < $2	ok 25,25
+0,25	$1 < $2	ok 25,25
+25,0	$2 < $1	ok 25,25
+25	$1 < $2	ok 25,25
+20,0	$1 < $2	ok 20,20
+0,20	$1 < $2	ok 20,20
+20,0	$2 < $1	ok 20,20
+20	$1 < $2	ok 20,20
+16,0	$1 < $2	ok 16,16
+0,16	$1 < $2	ok 16,16
+16,0	$2 < $1	ok 16,16
+16	$1 < $2	ok 16,16
+1184,0	$1 < $2	ok 1184,1184
+0,1184	$1 < $2	ok 1184,1184
+1184,0	$2 < $1	ok 1184,1184
+1184	$1 < $2	ok 1184,1184
+2950,0	$1 < $2	ok 2950,2950
+0,2950	$1 < $2	ok 2950,2950
+2950,0	$2 < $1	ok 2950,2950
+2950	$1 < $2	ok 2950,2950
+1700,0	$1 < $2	ok 1700,1700
+0,1700	$1 < $2	ok 1700,1700
+1700,0	$2 < $1	ok 1700,1700
+1700	$1 < $2	ok 1700,1700
+701,0	$1 < $2	ok 701,701
+0,701	$1 < $2	ok 701,701
+701,0	$2 < $1	ok 701,701
+701	$1 < $2	ok 701,701
+-	ints < $1	ok 1007
+0	ints < $1	ok 1007
+1007	ints < $1	ok 1007
+1009	ints < $1	err 42883 operator does not exist: integer[] < text[]
+-	$1 < ints	ok 1007
+0	$1 < ints	ok 1007
+1007	$1 < ints	ok 1007
+1009	$1 < ints	err 42883 operator does not exist: text[] < integer[]
+-	names < $1	ok 1009
+0	names < $1	ok 1009
+1009	names < $1	ok 1009
+1007	names < $1	err 42883 operator does not exist: text[] < integer[]
+-	$1 < names	ok 1009
+0	$1 < names	ok 1009
+1009	$1 < names	ok 1009
+1007	$1 < names	err 42883 operator does not exist: integer[] < text[]
+-	j < $1	ok 3802
+0	j < $1	ok 3802
+3802	j < $1	ok 3802
+25	j < $1	err 42883 operator does not exist: jsonb < text
+-	$1 < j	ok 3802
+0	$1 < j	ok 3802
+3802	$1 < j	ok 3802
+25	$1 < j	err 42883 operator does not exist: text < jsonb
+-	r < $1	ok 3904
+0	r < $1	ok 3904
+3904	r < $1	ok 3904
+25	r < $1	err 42883 operator does not exist: int4range < text
+-	$1 < r	ok 3904
+0	$1 < r	ok 3904
+3904	$1 < r	ok 3904
+25	$1 < r	err 42883 operator does not exist: text < int4range
+-	n < $1	ok 23
+0	n < $1	ok 23
+23	n < $1	ok 23
+25	n < $1	err 42883 operator does not exist: integer < text
+-	$1 < n	ok 23
+0	$1 < n	ok 23
+23	$1 < n	ok 23
+25	$1 < n	err 42883 operator does not exist: text < integer
+-	nm < $1	ok 25
+0	nm < $1	ok 25
+25	nm < $1	ok 25
+23	nm < $1	err 42883 operator does not exist: text < integer
+-	$1 < nm	ok 25
+0	$1 < nm	ok 25
+25	$1 < nm	ok 25
+23	$1 < nm	err 42883 operator does not exist: integer < text
+-	ts < $1	ok 1184
+0	ts < $1	ok 1184
+1184	ts < $1	ok 1184
+25	ts < $1	err 42883 operator does not exist: timestamp with time zone < text
+-	$1 < ts	ok 1184
+0	$1 < ts	ok 1184
+1184	$1 < ts	ok 1184
+25	$1 < ts	err 42883 operator does not exist: text < timestamp with time zone
+-	u < $1	ok 2950
+0	u < $1	ok 2950
+2950	u < $1	ok 2950
+25	u < $1	err 42883 operator does not exist: uuid < text
+-	$1 < u	ok 2950
+0	$1 < u	ok 2950
+2950	$1 < u	ok 2950
+25	$1 < u	err 42883 operator does not exist: text < uuid
+-	flag < $1	ok 16
+0	flag < $1	ok 16
+16	flag < $1	ok 16
+25	flag < $1	err 42883 operator does not exist: boolean < text
+-	$1 < flag	ok 16
+0	$1 < flag	ok 16
+16	$1 < flag	ok 16
+25	$1 < flag	err 42883 operator does not exist: text < boolean
+-	amount < $1	ok 1700
+0	amount < $1	ok 1700
+1700	amount < $1	ok 1700
+25	amount < $1	err 42883 operator does not exist: numeric < text
+-	$1 < amount	ok 1700
+0	$1 < amount	ok 1700
+1700	$1 < amount	ok 1700
+25	$1 < amount	err 42883 operator does not exist: text < numeric
+1007,0	$1 >= $2	ok 1007,1007
+0,1007	$1 >= $2	ok 1007,1007
+1007,0	$2 >= $1	ok 1007,1007
+1007	$1 >= $2	ok 1007,1007
+1009,0	$1 >= $2	ok 1009,1009
+0,1009	$1 >= $2	ok 1009,1009
+1009,0	$2 >= $1	ok 1009,1009
+1009	$1 >= $2	ok 1009,1009
+3802,0	$1 >= $2	ok 3802,3802
+0,3802	$1 >= $2	ok 3802,3802
+3802,0	$2 >= $1	ok 3802,3802
+3802	$1 >= $2	ok 3802,3802
+3904,0	$1 >= $2	ok 3904,3904
+0,3904	$1 >= $2	ok 3904,3904
+3904,0	$2 >= $1	ok 3904,3904
+3904	$1 >= $2	ok 3904,3904
+23,0	$1 >= $2	ok 23,23
+0,23	$1 >= $2	ok 23,23
+23,0	$2 >= $1	ok 23,23
+23	$1 >= $2	ok 23,23
+25,0	$1 >= $2	ok 25,25
+0,25	$1 >= $2	ok 25,25
+25,0	$2 >= $1	ok 25,25
+25	$1 >= $2	ok 25,25
+20,0	$1 >= $2	ok 20,20
+0,20	$1 >= $2	ok 20,20
+20,0	$2 >= $1	ok 20,20
+20	$1 >= $2	ok 20,20
+16,0	$1 >= $2	ok 16,16
+0,16	$1 >= $2	ok 16,16
+16,0	$2 >= $1	ok 16,16
+16	$1 >= $2	ok 16,16
+1184,0	$1 >= $2	ok 1184,1184
+0,1184	$1 >= $2	ok 1184,1184
+1184,0	$2 >= $1	ok 1184,1184
+1184	$1 >= $2	ok 1184,1184
+2950,0	$1 >= $2	ok 2950,2950
+0,2950	$1 >= $2	ok 2950,2950
+2950,0	$2 >= $1	ok 2950,2950
+2950	$1 >= $2	ok 2950,2950
+1700,0	$1 >= $2	ok 1700,1700
+0,1700	$1 >= $2	ok 1700,1700
+1700,0	$2 >= $1	ok 1700,1700
+1700	$1 >= $2	ok 1700,1700
+701,0	$1 >= $2	ok 701,701
+0,701	$1 >= $2	ok 701,701
+701,0	$2 >= $1	ok 701,701
+701	$1 >= $2	ok 701,701
+-	ints >= $1	ok 1007
+0	ints >= $1	ok 1007
+1007	ints >= $1	ok 1007
+1009	ints >= $1	err 42883 operator does not exist: integer[] >= text[]
+-	$1 >= ints	ok 1007
+0	$1 >= ints	ok 1007
+1007	$1 >= ints	ok 1007
+1009	$1 >= ints	err 42883 operator does not exist: text[] >= integer[]
+-	names >= $1	ok 1009
+0	names >= $1	ok 1009
+1009	names >= $1	ok 1009
+1007	names >= $1	err 42883 operator does not exist: text[] >= integer[]
+-	$1 >= names	ok 1009
+0	$1 >= names	ok 1009
+1009	$1 >= names	ok 1009
+1007	$1 >= names	err 42883 operator does not exist: integer[] >= text[]
+-	j >= $1	ok 3802
+0	j >= $1	ok 3802
+3802	j >= $1	ok 3802
+25	j >= $1	err 42883 operator does not exist: jsonb >= text
+-	$1 >= j	ok 3802
+0	$1 >= j	ok 3802
+3802	$1 >= j	ok 3802
+25	$1 >= j	err 42883 operator does not exist: text >= jsonb
+-	r >= $1	ok 3904
+0	r >= $1	ok 3904
+3904	r >= $1	ok 3904
+25	r >= $1	err 42883 operator does not exist: int4range >= text
+-	$1 >= r	ok 3904
+0	$1 >= r	ok 3904
+3904	$1 >= r	ok 3904
+25	$1 >= r	err 42883 operator does not exist: text >= int4range
+-	n >= $1	ok 23
+0	n >= $1	ok 23
+23	n >= $1	ok 23
+25	n >= $1	err 42883 operator does not exist: integer >= text
+-	$1 >= n	ok 23
+0	$1 >= n	ok 23
+23	$1 >= n	ok 23
+25	$1 >= n	err 42883 operator does not exist: text >= integer
+-	nm >= $1	ok 25
+0	nm >= $1	ok 25
+25	nm >= $1	ok 25
+23	nm >= $1	err 42883 operator does not exist: text >= integer
+-	$1 >= nm	ok 25
+0	$1 >= nm	ok 25
+25	$1 >= nm	ok 25
+23	$1 >= nm	err 42883 operator does not exist: integer >= text
+-	ts >= $1	ok 1184
+0	ts >= $1	ok 1184
+1184	ts >= $1	ok 1184
+25	ts >= $1	err 42883 operator does not exist: timestamp with time zone >= text
+-	$1 >= ts	ok 1184
+0	$1 >= ts	ok 1184
+1184	$1 >= ts	ok 1184
+25	$1 >= ts	err 42883 operator does not exist: text >= timestamp with time zone
+-	u >= $1	ok 2950
+0	u >= $1	ok 2950
+2950	u >= $1	ok 2950
+25	u >= $1	err 42883 operator does not exist: uuid >= text
+-	$1 >= u	ok 2950
+0	$1 >= u	ok 2950
+2950	$1 >= u	ok 2950
+25	$1 >= u	err 42883 operator does not exist: text >= uuid
+-	flag >= $1	ok 16
+0	flag >= $1	ok 16
+16	flag >= $1	ok 16
+25	flag >= $1	err 42883 operator does not exist: boolean >= text
+-	$1 >= flag	ok 16
+0	$1 >= flag	ok 16
+16	$1 >= flag	ok 16
+25	$1 >= flag	err 42883 operator does not exist: text >= boolean
+-	amount >= $1	ok 1700
+0	amount >= $1	ok 1700
+1700	amount >= $1	ok 1700
+25	amount >= $1	err 42883 operator does not exist: numeric >= text
+-	$1 >= amount	ok 1700
+0	$1 >= amount	ok 1700
+1700	$1 >= amount	ok 1700
+25	$1 >= amount	err 42883 operator does not exist: text >= numeric
+1007,0,0	$1 BETWEEN $2 AND $3	ok 1007,1007,1007
+0,1007,0	$1 BETWEEN $2 AND $3	ok 1007,1007,1007
+0,0,1007	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= integer[]
+1009,0,0	$1 BETWEEN $2 AND $3	ok 1009,1009,1009
+0,1009,0	$1 BETWEEN $2 AND $3	ok 1009,1009,1009
+0,0,1009	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= text[]
+3802,0,0	$1 BETWEEN $2 AND $3	ok 3802,3802,3802
+0,3802,0	$1 BETWEEN $2 AND $3	ok 3802,3802,3802
+0,0,3802	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= jsonb
+3904,0,0	$1 BETWEEN $2 AND $3	ok 3904,3904,3904
+0,3904,0	$1 BETWEEN $2 AND $3	ok 3904,3904,3904
+0,0,3904	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= int4range
+23,0,0	$1 BETWEEN $2 AND $3	ok 23,23,23
+0,23,0	$1 BETWEEN $2 AND $3	ok 23,23,23
+0,0,23	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= integer
+25,0,0	$1 BETWEEN $2 AND $3	ok 25,25,25
+0,25,0	$1 BETWEEN $2 AND $3	ok 25,25,25
+0,0,25	$1 BETWEEN $2 AND $3	ok 25,25,25
+20,0,0	$1 BETWEEN $2 AND $3	ok 20,20,20
+0,20,0	$1 BETWEEN $2 AND $3	ok 20,20,20
+0,0,20	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= bigint
+16,0,0	$1 BETWEEN $2 AND $3	ok 16,16,16
+0,16,0	$1 BETWEEN $2 AND $3	ok 16,16,16
+0,0,16	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= boolean
+1184,0,0	$1 BETWEEN $2 AND $3	ok 1184,1184,1184
+0,1184,0	$1 BETWEEN $2 AND $3	ok 1184,1184,1184
+0,0,1184	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= timestamp with time zone
+2950,0,0	$1 BETWEEN $2 AND $3	ok 2950,2950,2950
+0,2950,0	$1 BETWEEN $2 AND $3	ok 2950,2950,2950
+0,0,2950	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= uuid
+1700,0,0	$1 BETWEEN $2 AND $3	ok 1700,1700,1700
+0,1700,0	$1 BETWEEN $2 AND $3	ok 1700,1700,1700
+0,0,1700	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= numeric
+701,0,0	$1 BETWEEN $2 AND $3	ok 701,701,701
+0,701,0	$1 BETWEEN $2 AND $3	ok 701,701,701
+0,0,701	$1 BETWEEN $2 AND $3	err 42883 operator does not exist: text <= double precision
+1007,0,0	$1 IN ($2, $3)	ok 1007,1007,1007
+0,1007,0	$1 IN ($2, $3)	err 42P08 inconsistent types deduced for parameter $1
+0,0,1007	$1 IN ($2, $3)	err 42P08 inconsistent types deduced for parameter $1
+1009,0,0	$1 IN ($2, $3)	ok 1009,1009,1009
+0,1009,0	$1 IN ($2, $3)	err 42P08 inconsistent types deduced for parameter $1
+0,0,1009	$1 IN ($2, $3)	err 42P08 inconsistent types deduced for parameter $1
+3802,0,0	$1 IN ($2, $3)	ok 3802,3802,3802
+0,3802,0	$1 IN ($2, $3)	ok 3802,3802,3802
+0,0,3802	$1 IN ($2, $3)	ok 3802,3802,3802
+3904,0,0	$1 IN ($2, $3)	ok 3904,3904,3904
+0,3904,0	$1 IN ($2, $3)	ok 3904,3904,3904
+0,0,3904	$1 IN ($2, $3)	ok 3904,3904,3904
+23,0,0	$1 IN ($2, $3)	ok 23,23,23
+0,23,0	$1 IN ($2, $3)	ok 23,23,23
+0,0,23	$1 IN ($2, $3)	ok 23,23,23
+25,0,0	$1 IN ($2, $3)	ok 25,25,25
+0,25,0	$1 IN ($2, $3)	ok 25,25,25
+0,0,25	$1 IN ($2, $3)	ok 25,25,25
+20,0,0	$1 IN ($2, $3)	ok 20,20,20
+0,20,0	$1 IN ($2, $3)	ok 20,20,20
+0,0,20	$1 IN ($2, $3)	ok 20,20,20
+16,0,0	$1 IN ($2, $3)	ok 16,16,16
+0,16,0	$1 IN ($2, $3)	ok 16,16,16
+0,0,16	$1 IN ($2, $3)	ok 16,16,16
+1184,0,0	$1 IN ($2, $3)	ok 1184,1184,1184
+0,1184,0	$1 IN ($2, $3)	ok 1184,1184,1184
+0,0,1184	$1 IN ($2, $3)	ok 1184,1184,1184
+2950,0,0	$1 IN ($2, $3)	ok 2950,2950,2950
+0,2950,0	$1 IN ($2, $3)	ok 2950,2950,2950
+0,0,2950	$1 IN ($2, $3)	ok 2950,2950,2950
+1700,0,0	$1 IN ($2, $3)	ok 1700,1700,1700
+0,1700,0	$1 IN ($2, $3)	ok 1700,1700,1700
+0,0,1700	$1 IN ($2, $3)	ok 1700,1700,1700
+701,0,0	$1 IN ($2, $3)	ok 701,701,701
+0,701,0	$1 IN ($2, $3)	ok 701,701,701
+0,0,701	$1 IN ($2, $3)	ok 701,701,701
+1007,0	$1 = ANY($2)	err 42704 could not find array type for data type integer[]
+0,1007	$1 = ANY($2)	ok 23,1007
+1009,0	$1 = ANY($2)	err 42704 could not find array type for data type text[]
+0,1009	$1 = ANY($2)	ok 25,1009
+3802,0	$1 = ANY($2)	ok 3802,3807
+0,3802	$1 = ANY($2)	err 42809 op ANY/ALL (array) requires array on right side
+3904,0	$1 = ANY($2)	ok 3904,3905
+0,3904	$1 = ANY($2)	err 42809 op ANY/ALL (array) requires array on right side
+23,0	$1 = ANY($2)	ok 23,1007
+0,23	$1 = ANY($2)	err 42809 op ANY/ALL (array) requires array on right side
+25,0	$1 = ANY($2)	ok 25,1009
+0,25	$1 = ANY($2)	err 42809 op ANY/ALL (array) requires array on right side
+20,0	$1 = ANY($2)	ok 20,1016
+0,20	$1 = ANY($2)	err 42809 op ANY/ALL (array) requires array on right side
+16,0	$1 = ANY($2)	ok 16,1000
+0,16	$1 = ANY($2)	err 42809 op ANY/ALL (array) requires array on right side
+1184,0	$1 = ANY($2)	ok 1184,1185
+0,1184	$1 = ANY($2)	err 42809 op ANY/ALL (array) requires array on right side
+2950,0	$1 = ANY($2)	ok 2950,2951
+0,2950	$1 = ANY($2)	err 42809 op ANY/ALL (array) requires array on right side
+1700,0	$1 = ANY($2)	ok 1700,1231
+0,1700	$1 = ANY($2)	err 42809 op ANY/ALL (array) requires array on right side
+701,0	$1 = ANY($2)	ok 701,1022
+0,701	$1 = ANY($2)	err 42809 op ANY/ALL (array) requires array on right side
+1007,0	$1 LIKE $2	err 42883 operator does not exist: integer[] ~~ unknown
+0,1007	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ integer[]
+1009,0	$1 LIKE $2	err 42883 operator does not exist: text[] ~~ unknown
+0,1009	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ text[]
+3802,0	$1 LIKE $2	err 42883 operator does not exist: jsonb ~~ unknown
+0,3802	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ jsonb
+3904,0	$1 LIKE $2	err 42883 operator does not exist: int4range ~~ unknown
+0,3904	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ int4range
+23,0	$1 LIKE $2	err 42883 operator does not exist: integer ~~ unknown
+0,23	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ integer
+25,0	$1 LIKE $2	ok 25,25
+0,25	$1 LIKE $2	ok 25,25
+20,0	$1 LIKE $2	err 42883 operator does not exist: bigint ~~ unknown
+0,20	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ bigint
+16,0	$1 LIKE $2	err 42883 operator does not exist: boolean ~~ unknown
+0,16	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ boolean
+1184,0	$1 LIKE $2	err 42883 operator does not exist: timestamp with time zone ~~ unknown
+0,1184	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ timestamp with time zone
+2950,0	$1 LIKE $2	err 42883 operator does not exist: uuid ~~ unknown
+0,2950	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ uuid
+1700,0	$1 LIKE $2	err 42883 operator does not exist: numeric ~~ unknown
+0,1700	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ numeric
+701,0	$1 LIKE $2	err 42883 operator does not exist: double precision ~~ unknown
+0,701	$1 LIKE $2	err 42883 operator does not exist: unknown ~~ double precision
+1007,0	($1 || $2) IS NULL	ok 1007,1007
+0,1007	($1 || $2) IS NULL	ok 1007,1007
+1009,0	($1 || $2) IS NULL	ok 1009,1009
+0,1009	($1 || $2) IS NULL	ok 1009,1009
+3802,0	($1 || $2) IS NULL	ok 3802,3802
+0,3802	($1 || $2) IS NULL	ok 3802,3802
+3904,0	($1 || $2) IS NULL	ok 3904,25
+0,3904	($1 || $2) IS NULL	ok 25,3904
+23,0	($1 || $2) IS NULL	ok 23,25
+0,23	($1 || $2) IS NULL	ok 25,23
+25,0	($1 || $2) IS NULL	ok 25,25
+0,25	($1 || $2) IS NULL	ok 25,25
+20,0	($1 || $2) IS NULL	ok 20,25
+0,20	($1 || $2) IS NULL	ok 25,20
+16,0	($1 || $2) IS NULL	ok 16,25
+0,16	($1 || $2) IS NULL	ok 25,16
+1184,0	($1 || $2) IS NULL	ok 1184,25
+0,1184	($1 || $2) IS NULL	ok 25,1184
+2950,0	($1 || $2) IS NULL	ok 2950,25
+0,2950	($1 || $2) IS NULL	ok 25,2950
+1700,0	($1 || $2) IS NULL	ok 1700,25
+0,1700	($1 || $2) IS NULL	ok 25,1700
+701,0	($1 || $2) IS NULL	ok 701,25
+0,701	($1 || $2) IS NULL	ok 25,701
+1007,0	($1 + $2) IS NULL	err 42883 operator does not exist: integer[] + unknown
+0,1007	($1 + $2) IS NULL	err 42883 operator does not exist: unknown + integer[]
+1009,0	($1 + $2) IS NULL	err 42883 operator does not exist: text[] + unknown
+0,1009	($1 + $2) IS NULL	err 42883 operator does not exist: unknown + text[]
+3802,0	($1 + $2) IS NULL	err 42883 operator does not exist: jsonb + unknown
+0,3802	($1 + $2) IS NULL	err 42883 operator does not exist: unknown + jsonb
+3904,0	($1 + $2) IS NULL	ok 3904,3904
+0,3904	($1 + $2) IS NULL	ok 3904,3904
+23,0	($1 + $2) IS NULL	ok 23,23
+0,23	($1 + $2) IS NULL	ok 23,23
+25,0	($1 + $2) IS NULL	err 42883 operator does not exist: text + unknown
+0,25	($1 + $2) IS NULL	err 42883 operator does not exist: unknown + text
+20,0	($1 + $2) IS NULL	ok 20,20
+0,20	($1 + $2) IS NULL	ok 20,20
+16,0	($1 + $2) IS NULL	err 42883 operator does not exist: boolean + unknown
+0,16	($1 + $2) IS NULL	err 42883 operator does not exist: unknown + boolean
+1184,0	($1 + $2) IS NULL	ok 1184,1186
+0,1184	($1 + $2) IS NULL	ok 1186,1184
+2950,0	($1 + $2) IS NULL	err 42883 operator does not exist: uuid + unknown
+0,2950	($1 + $2) IS NULL	err 42883 operator does not exist: unknown + uuid
+1700,0	($1 + $2) IS NULL	ok 1700,1700
+0,1700	($1 + $2) IS NULL	ok 1700,1700
+701,0	($1 + $2) IS NULL	ok 701,701
+0,701	($1 + $2) IS NULL	ok 701,701
+1007,0	$1 IS DISTINCT FROM $2	ok 1007,1007
+0,1007	$1 IS DISTINCT FROM $2	ok 1007,1007
+1009,0	$1 IS DISTINCT FROM $2	ok 1009,1009
+0,1009	$1 IS DISTINCT FROM $2	ok 1009,1009
+3802,0	$1 IS DISTINCT FROM $2	ok 3802,3802
+0,3802	$1 IS DISTINCT FROM $2	ok 3802,3802
+3904,0	$1 IS DISTINCT FROM $2	ok 3904,3904
+0,3904	$1 IS DISTINCT FROM $2	ok 3904,3904
+23,0	$1 IS DISTINCT FROM $2	ok 23,23
+0,23	$1 IS DISTINCT FROM $2	ok 23,23
+25,0	$1 IS DISTINCT FROM $2	ok 25,25
+0,25	$1 IS DISTINCT FROM $2	ok 25,25
+20,0	$1 IS DISTINCT FROM $2	ok 20,20
+0,20	$1 IS DISTINCT FROM $2	ok 20,20
+16,0	$1 IS DISTINCT FROM $2	ok 16,16
+0,16	$1 IS DISTINCT FROM $2	ok 16,16
+1184,0	$1 IS DISTINCT FROM $2	ok 1184,1184
+0,1184	$1 IS DISTINCT FROM $2	ok 1184,1184
+2950,0	$1 IS DISTINCT FROM $2	ok 2950,2950
+0,2950	$1 IS DISTINCT FROM $2	ok 2950,2950
+1700,0	$1 IS DISTINCT FROM $2	ok 1700,1700
+0,1700	$1 IS DISTINCT FROM $2	ok 1700,1700
+701,0	$1 IS DISTINCT FROM $2	ok 701,701
+0,701	$1 IS DISTINCT FROM $2	ok 701,701
+1007,0	coalesce($1, $2) IS NULL	ok 1007,1007
+0,1007	coalesce($1, $2) IS NULL	ok 1007,1007
+1009,0	coalesce($1, $2) IS NULL	ok 1009,1009
+0,1009	coalesce($1, $2) IS NULL	ok 1009,1009
+3802,0	coalesce($1, $2) IS NULL	ok 3802,3802
+0,3802	coalesce($1, $2) IS NULL	ok 3802,3802
+3904,0	coalesce($1, $2) IS NULL	ok 3904,3904
+0,3904	coalesce($1, $2) IS NULL	ok 3904,3904
+23,0	coalesce($1, $2) IS NULL	ok 23,23
+0,23	coalesce($1, $2) IS NULL	ok 23,23
+25,0	coalesce($1, $2) IS NULL	ok 25,25
+0,25	coalesce($1, $2) IS NULL	ok 25,25
+20,0	coalesce($1, $2) IS NULL	ok 20,20
+0,20	coalesce($1, $2) IS NULL	ok 20,20
+16,0	coalesce($1, $2) IS NULL	ok 16,16
+0,16	coalesce($1, $2) IS NULL	ok 16,16
+1184,0	coalesce($1, $2) IS NULL	ok 1184,1184
+0,1184	coalesce($1, $2) IS NULL	ok 1184,1184
+2950,0	coalesce($1, $2) IS NULL	ok 2950,2950
+0,2950	coalesce($1, $2) IS NULL	ok 2950,2950
+1700,0	coalesce($1, $2) IS NULL	ok 1700,1700
+0,1700	coalesce($1, $2) IS NULL	ok 1700,1700
+701,0	coalesce($1, $2) IS NULL	ok 701,701
+0,701	coalesce($1, $2) IS NULL	ok 701,701
+1007,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 1007,1007
+0,1007	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 1007,1007
+1009,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 1009,1009
+0,1009	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 1009,1009
+3802,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 3802,3802
+0,3802	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 3802,3802
+3904,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 3904,3904
+0,3904	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 3904,3904
+23,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 23,23
+0,23	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 23,23
+25,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 25,25
+0,25	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 25,25
+20,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 20,20
+0,20	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 20,20
+16,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 16,16
+0,16	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 16,16
+1184,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 1184,1184
+0,1184	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 1184,1184
+2950,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 2950,2950
+0,2950	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 2950,2950
+1700,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 1700,1700
+0,1700	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 1700,1700
+701,0	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 701,701
+0,701	(CASE WHEN true THEN $1 ELSE $2 END) IS NULL	ok 701,701
+-	ints BETWEEN $1 AND $2	ok 1007,1007
+0,0	ints BETWEEN $1 AND $2	ok 1007,1007
+1007,0	ints BETWEEN $1 AND $2	ok 1007,1007
+1009,0	ints BETWEEN $1 AND $2	err 42883 operator does not exist: integer[] >= text[]
+0,1007	ints BETWEEN $1 AND $2	ok 1007,1007
+-	names BETWEEN $1 AND $2	ok 1009,1009
+0,0	names BETWEEN $1 AND $2	ok 1009,1009
+1009,0	names BETWEEN $1 AND $2	ok 1009,1009
+1007,0	names BETWEEN $1 AND $2	err 42883 operator does not exist: text[] >= integer[]
+0,1009	names BETWEEN $1 AND $2	ok 1009,1009
+-	j BETWEEN $1 AND $2	ok 3802,3802
+0,0	j BETWEEN $1 AND $2	ok 3802,3802
+3802,0	j BETWEEN $1 AND $2	ok 3802,3802
+25,0	j BETWEEN $1 AND $2	err 42883 operator does not exist: jsonb >= text
+0,3802	j BETWEEN $1 AND $2	ok 3802,3802
+-	r BETWEEN $1 AND $2	ok 3904,3904
+0,0	r BETWEEN $1 AND $2	ok 3904,3904
+3904,0	r BETWEEN $1 AND $2	ok 3904,3904
+25,0	r BETWEEN $1 AND $2	err 42883 operator does not exist: int4range >= text
+0,3904	r BETWEEN $1 AND $2	ok 3904,3904
+-	n BETWEEN $1 AND $2	ok 23,23
+0,0	n BETWEEN $1 AND $2	ok 23,23
+23,0	n BETWEEN $1 AND $2	ok 23,23
+25,0	n BETWEEN $1 AND $2	err 42883 operator does not exist: integer >= text
+0,23	n BETWEEN $1 AND $2	ok 23,23
+-	nm BETWEEN $1 AND $2	ok 25,25
+0,0	nm BETWEEN $1 AND $2	ok 25,25
+25,0	nm BETWEEN $1 AND $2	ok 25,25
+23,0	nm BETWEEN $1 AND $2	err 42883 operator does not exist: text >= integer
+0,25	nm BETWEEN $1 AND $2	ok 25,25
+-	ts BETWEEN $1 AND $2	ok 1184,1184
+0,0	ts BETWEEN $1 AND $2	ok 1184,1184
+1184,0	ts BETWEEN $1 AND $2	ok 1184,1184
+25,0	ts BETWEEN $1 AND $2	err 42883 operator does not exist: timestamp with time zone >= text
+0,1184	ts BETWEEN $1 AND $2	ok 1184,1184
+-	u BETWEEN $1 AND $2	ok 2950,2950
+0,0	u BETWEEN $1 AND $2	ok 2950,2950
+2950,0	u BETWEEN $1 AND $2	ok 2950,2950
+25,0	u BETWEEN $1 AND $2	err 42883 operator does not exist: uuid >= text
+0,2950	u BETWEEN $1 AND $2	ok 2950,2950
+-	flag BETWEEN $1 AND $2	ok 16,16
+0,0	flag BETWEEN $1 AND $2	ok 16,16
+16,0	flag BETWEEN $1 AND $2	ok 16,16
+25,0	flag BETWEEN $1 AND $2	err 42883 operator does not exist: boolean >= text
+0,16	flag BETWEEN $1 AND $2	ok 16,16
+-	amount BETWEEN $1 AND $2	ok 1700,1700
+0,0	amount BETWEEN $1 AND $2	ok 1700,1700
+1700,0	amount BETWEEN $1 AND $2	ok 1700,1700
+25,0	amount BETWEEN $1 AND $2	err 42883 operator does not exist: numeric >= text
+0,1700	amount BETWEEN $1 AND $2	ok 1700,1700
+-	$1 BETWEEN ints AND $2	ok 1007,1007
+0,0	$1 BETWEEN ints AND $2	ok 1007,1007
+1007,0	$1 BETWEEN ints AND $2	ok 1007,1007
+1009,0	$1 BETWEEN ints AND $2	err 42883 operator does not exist: text[] >= integer[]
+0,1007	$1 BETWEEN ints AND $2	ok 1007,1007
+-	$1 BETWEEN names AND $2	ok 1009,1009
+0,0	$1 BETWEEN names AND $2	ok 1009,1009
+1009,0	$1 BETWEEN names AND $2	ok 1009,1009
+1007,0	$1 BETWEEN names AND $2	err 42883 operator does not exist: integer[] >= text[]
+0,1009	$1 BETWEEN names AND $2	ok 1009,1009
+-	$1 BETWEEN j AND $2	ok 3802,3802
+0,0	$1 BETWEEN j AND $2	ok 3802,3802
+3802,0	$1 BETWEEN j AND $2	ok 3802,3802
+25,0	$1 BETWEEN j AND $2	err 42883 operator does not exist: text >= jsonb
+0,3802	$1 BETWEEN j AND $2	ok 3802,3802
+-	$1 BETWEEN r AND $2	ok 3904,3904
+0,0	$1 BETWEEN r AND $2	ok 3904,3904
+3904,0	$1 BETWEEN r AND $2	ok 3904,3904
+25,0	$1 BETWEEN r AND $2	err 42883 operator does not exist: text >= int4range
+0,3904	$1 BETWEEN r AND $2	ok 3904,3904
+-	$1 BETWEEN n AND $2	ok 23,23
+0,0	$1 BETWEEN n AND $2	ok 23,23
+23,0	$1 BETWEEN n AND $2	ok 23,23
+25,0	$1 BETWEEN n AND $2	err 42883 operator does not exist: text >= integer
+0,23	$1 BETWEEN n AND $2	ok 23,23
+-	$1 BETWEEN nm AND $2	ok 25,25
+0,0	$1 BETWEEN nm AND $2	ok 25,25
+25,0	$1 BETWEEN nm AND $2	ok 25,25
+23,0	$1 BETWEEN nm AND $2	err 42883 operator does not exist: integer >= text
+0,25	$1 BETWEEN nm AND $2	ok 25,25
+-	$1 BETWEEN ts AND $2	ok 1184,1184
+0,0	$1 BETWEEN ts AND $2	ok 1184,1184
+1184,0	$1 BETWEEN ts AND $2	ok 1184,1184
+25,0	$1 BETWEEN ts AND $2	err 42883 operator does not exist: text >= timestamp with time zone
+0,1184	$1 BETWEEN ts AND $2	ok 1184,1184
+-	$1 BETWEEN u AND $2	ok 2950,2950
+0,0	$1 BETWEEN u AND $2	ok 2950,2950
+2950,0	$1 BETWEEN u AND $2	ok 2950,2950
+25,0	$1 BETWEEN u AND $2	err 42883 operator does not exist: text >= uuid
+0,2950	$1 BETWEEN u AND $2	ok 2950,2950
+-	$1 BETWEEN flag AND $2	ok 16,16
+0,0	$1 BETWEEN flag AND $2	ok 16,16
+16,0	$1 BETWEEN flag AND $2	ok 16,16
+25,0	$1 BETWEEN flag AND $2	err 42883 operator does not exist: text >= boolean
+0,16	$1 BETWEEN flag AND $2	ok 16,16
+-	$1 BETWEEN amount AND $2	ok 1700,1700
+0,0	$1 BETWEEN amount AND $2	ok 1700,1700
+1700,0	$1 BETWEEN amount AND $2	ok 1700,1700
+25,0	$1 BETWEEN amount AND $2	err 42883 operator does not exist: text >= numeric
+0,1700	$1 BETWEEN amount AND $2	ok 1700,1700
+-	ints IN ($1, $2)	ok 1007,1007
+0,0	ints IN ($1, $2)	ok 1007,1007
+1007,0	ints IN ($1, $2)	ok 1007,1007
+1009,0	ints IN ($1, $2)	err 42883 operator does not exist: integer[] = text[]
+0,1007	ints IN ($1, $2)	ok 1007,1007
+-	names IN ($1, $2)	ok 1009,1009
+0,0	names IN ($1, $2)	ok 1009,1009
+1009,0	names IN ($1, $2)	ok 1009,1009
+1007,0	names IN ($1, $2)	err 42883 operator does not exist: text[] = integer[]
+0,1009	names IN ($1, $2)	ok 1009,1009
+-	j IN ($1, $2)	ok 3802,3802
+0,0	j IN ($1, $2)	ok 3802,3802
+3802,0	j IN ($1, $2)	ok 3802,3802
+25,0	j IN ($1, $2)	err 42883 operator does not exist: jsonb = text
+0,3802	j IN ($1, $2)	ok 3802,3802
+-	r IN ($1, $2)	ok 3904,3904
+0,0	r IN ($1, $2)	ok 3904,3904
+3904,0	r IN ($1, $2)	ok 3904,3904
+25,0	r IN ($1, $2)	err 42883 operator does not exist: int4range = text
+0,3904	r IN ($1, $2)	ok 3904,3904
+-	n IN ($1, $2)	ok 23,23
+0,0	n IN ($1, $2)	ok 23,23
+23,0	n IN ($1, $2)	ok 23,23
+25,0	n IN ($1, $2)	err 42883 operator does not exist: integer = text
+0,23	n IN ($1, $2)	ok 23,23
+-	nm IN ($1, $2)	ok 25,25
+0,0	nm IN ($1, $2)	ok 25,25
+25,0	nm IN ($1, $2)	ok 25,25
+23,0	nm IN ($1, $2)	err 42883 operator does not exist: text = integer
+0,25	nm IN ($1, $2)	ok 25,25
+-	ts IN ($1, $2)	ok 1184,1184
+0,0	ts IN ($1, $2)	ok 1184,1184
+1184,0	ts IN ($1, $2)	ok 1184,1184
+25,0	ts IN ($1, $2)	err 42883 operator does not exist: timestamp with time zone = text
+0,1184	ts IN ($1, $2)	ok 1184,1184
+-	u IN ($1, $2)	ok 2950,2950
+0,0	u IN ($1, $2)	ok 2950,2950
+2950,0	u IN ($1, $2)	ok 2950,2950
+25,0	u IN ($1, $2)	err 42883 operator does not exist: uuid = text
+0,2950	u IN ($1, $2)	ok 2950,2950
+-	flag IN ($1, $2)	ok 16,16
+0,0	flag IN ($1, $2)	ok 16,16
+16,0	flag IN ($1, $2)	ok 16,16
+25,0	flag IN ($1, $2)	err 42883 operator does not exist: boolean = text
+0,16	flag IN ($1, $2)	ok 16,16
+-	amount IN ($1, $2)	ok 1700,1700
+0,0	amount IN ($1, $2)	ok 1700,1700
+1700,0	amount IN ($1, $2)	ok 1700,1700
+25,0	amount IN ($1, $2)	err 42883 operator does not exist: numeric = text
+0,1700	amount IN ($1, $2)	ok 1700,1700
+-	$1 IN (ints, $2)	err 42P08 inconsistent types deduced for parameter $1
+0,0	$1 IN (ints, $2)	err 42P08 inconsistent types deduced for parameter $1
+1007,0	$1 IN (ints, $2)	ok 1007,1007
+1009,0	$1 IN (ints, $2)	err 42883 operator does not exist: text[] = integer[]
+0,1007	$1 IN (ints, $2)	ok 1007,1007
+-	$1 IN (names, $2)	err 42P08 inconsistent types deduced for parameter $1
+0,0	$1 IN (names, $2)	err 42P08 inconsistent types deduced for parameter $1
+1009,0	$1 IN (names, $2)	ok 1009,1009
+1007,0	$1 IN (names, $2)	err 42883 operator does not exist: integer[] = text[]
+0,1009	$1 IN (names, $2)	ok 1009,1009
+-	$1 IN (j, $2)	err 42P08 inconsistent types deduced for parameter $1
+0,0	$1 IN (j, $2)	err 42P08 inconsistent types deduced for parameter $1
+3802,0	$1 IN (j, $2)	ok 3802,3802
+25,0	$1 IN (j, $2)	err 42883 operator does not exist: text = jsonb
+0,3802	$1 IN (j, $2)	ok 3802,3802
+-	$1 IN (r, $2)	err 42P08 inconsistent types deduced for parameter $1
+0,0	$1 IN (r, $2)	err 42P08 inconsistent types deduced for parameter $1
+3904,0	$1 IN (r, $2)	ok 3904,3904
+25,0	$1 IN (r, $2)	err 42883 operator does not exist: text = int4range
+0,3904	$1 IN (r, $2)	ok 3904,3904
+-	$1 IN (n, $2)	err 42P08 inconsistent types deduced for parameter $1
+0,0	$1 IN (n, $2)	err 42P08 inconsistent types deduced for parameter $1
+23,0	$1 IN (n, $2)	ok 23,23
+25,0	$1 IN (n, $2)	err 42883 operator does not exist: text = integer
+0,23	$1 IN (n, $2)	ok 23,23
+-	$1 IN (nm, $2)	ok 25,25
+0,0	$1 IN (nm, $2)	ok 25,25
+25,0	$1 IN (nm, $2)	ok 25,25
+23,0	$1 IN (nm, $2)	err 42883 operator does not exist: integer = text
+0,25	$1 IN (nm, $2)	ok 25,25
+-	$1 IN (ts, $2)	err 42P08 inconsistent types deduced for parameter $1
+0,0	$1 IN (ts, $2)	err 42P08 inconsistent types deduced for parameter $1
+1184,0	$1 IN (ts, $2)	ok 1184,1184
+25,0	$1 IN (ts, $2)	err 42883 operator does not exist: text = timestamp with time zone
+0,1184	$1 IN (ts, $2)	ok 1184,1184
+-	$1 IN (u, $2)	err 42P08 inconsistent types deduced for parameter $1
+0,0	$1 IN (u, $2)	err 42P08 inconsistent types deduced for parameter $1
+2950,0	$1 IN (u, $2)	ok 2950,2950
+25,0	$1 IN (u, $2)	err 42883 operator does not exist: text = uuid
+0,2950	$1 IN (u, $2)	ok 2950,2950
+-	$1 IN (flag, $2)	err 42P08 inconsistent types deduced for parameter $1
+0,0	$1 IN (flag, $2)	err 42P08 inconsistent types deduced for parameter $1
+16,0	$1 IN (flag, $2)	ok 16,16
+25,0	$1 IN (flag, $2)	err 42883 operator does not exist: text = boolean
+0,16	$1 IN (flag, $2)	ok 16,16
+-	$1 IN (amount, $2)	err 42P08 inconsistent types deduced for parameter $1
+0,0	$1 IN (amount, $2)	err 42P08 inconsistent types deduced for parameter $1
+1700,0	$1 IN (amount, $2)	ok 1700,1700
+25,0	$1 IN (amount, $2)	err 42883 operator does not exist: text = numeric
+0,1700	$1 IN (amount, $2)	ok 1700,1700
+-	ints = ANY($1)	err 42704 could not find array type for data type integer[]
+0	ints = ANY($1)	err 42704 could not find array type for data type integer[]
+1007	ints = ANY($1)	err 42883 operator does not exist: integer[] = integer
+1009	ints = ANY($1)	err 42883 operator does not exist: integer[] = text
+-	names = ANY($1)	err 42704 could not find array type for data type text[]
+0	names = ANY($1)	err 42704 could not find array type for data type text[]
+1009	names = ANY($1)	err 42883 operator does not exist: text[] = text
+1007	names = ANY($1)	err 42883 operator does not exist: text[] = integer
+-	j = ANY($1)	ok 3807
+0	j = ANY($1)	ok 3807
+3802	j = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+25	j = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+-	r = ANY($1)	ok 3905
+0	r = ANY($1)	ok 3905
+3904	r = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+25	r = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+-	n = ANY($1)	ok 1007
+0	n = ANY($1)	ok 1007
+23	n = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+25	n = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+-	nm = ANY($1)	ok 1009
+0	nm = ANY($1)	ok 1009
+25	nm = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+23	nm = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+-	ts = ANY($1)	ok 1185
+0	ts = ANY($1)	ok 1185
+1184	ts = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+25	ts = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+-	u = ANY($1)	ok 2951
+0	u = ANY($1)	ok 2951
+2950	u = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+25	u = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+-	flag = ANY($1)	ok 1000
+0	flag = ANY($1)	ok 1000
+16	flag = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+25	flag = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+-	amount = ANY($1)	ok 1231
+0	amount = ANY($1)	ok 1231
+1700	amount = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+25	amount = ANY($1)	err 42809 op ANY/ALL (array) requires array on right side
+-	ints LIKE $1	err 42883 operator does not exist: integer[] ~~ unknown
+0	ints LIKE $1	err 42883 operator does not exist: integer[] ~~ unknown
+1007	ints LIKE $1	err 42883 operator does not exist: integer[] ~~ integer[]
+1009	ints LIKE $1	err 42883 operator does not exist: integer[] ~~ text[]
+-	names LIKE $1	err 42883 operator does not exist: text[] ~~ unknown
+0	names LIKE $1	err 42883 operator does not exist: text[] ~~ unknown
+1009	names LIKE $1	err 42883 operator does not exist: text[] ~~ text[]
+1007	names LIKE $1	err 42883 operator does not exist: text[] ~~ integer[]
+-	j LIKE $1	err 42883 operator does not exist: jsonb ~~ unknown
+0	j LIKE $1	err 42883 operator does not exist: jsonb ~~ unknown
+3802	j LIKE $1	err 42883 operator does not exist: jsonb ~~ jsonb
+25	j LIKE $1	err 42883 operator does not exist: jsonb ~~ text
+-	r LIKE $1	err 42883 operator does not exist: int4range ~~ unknown
+0	r LIKE $1	err 42883 operator does not exist: int4range ~~ unknown
+3904	r LIKE $1	err 42883 operator does not exist: int4range ~~ int4range
+25	r LIKE $1	err 42883 operator does not exist: int4range ~~ text
+-	n LIKE $1	err 42883 operator does not exist: integer ~~ unknown
+0	n LIKE $1	err 42883 operator does not exist: integer ~~ unknown
+23	n LIKE $1	err 42883 operator does not exist: integer ~~ integer
+25	n LIKE $1	err 42883 operator does not exist: integer ~~ text
+-	nm LIKE $1	ok 25
+0	nm LIKE $1	ok 25
+25	nm LIKE $1	ok 25
+23	nm LIKE $1	err 42883 operator does not exist: text ~~ integer
+-	ts LIKE $1	err 42883 operator does not exist: timestamp with time zone ~~ unknown
+0	ts LIKE $1	err 42883 operator does not exist: timestamp with time zone ~~ unknown
+1184	ts LIKE $1	err 42883 operator does not exist: timestamp with time zone ~~ timestamp with time zone
+25	ts LIKE $1	err 42883 operator does not exist: timestamp with time zone ~~ text
+-	u LIKE $1	err 42883 operator does not exist: uuid ~~ unknown
+0	u LIKE $1	err 42883 operator does not exist: uuid ~~ unknown
+2950	u LIKE $1	err 42883 operator does not exist: uuid ~~ uuid
+25	u LIKE $1	err 42883 operator does not exist: uuid ~~ text
+-	flag LIKE $1	err 42883 operator does not exist: boolean ~~ unknown
+0	flag LIKE $1	err 42883 operator does not exist: boolean ~~ unknown
+16	flag LIKE $1	err 42883 operator does not exist: boolean ~~ boolean
+25	flag LIKE $1	err 42883 operator does not exist: boolean ~~ text
+-	amount LIKE $1	err 42883 operator does not exist: numeric ~~ unknown
+0	amount LIKE $1	err 42883 operator does not exist: numeric ~~ unknown
+1700	amount LIKE $1	err 42883 operator does not exist: numeric ~~ numeric
+25	amount LIKE $1	err 42883 operator does not exist: numeric ~~ text
+-	(ints || $1) IS NULL	ok 1007
+0	(ints || $1) IS NULL	ok 1007
+1007	(ints || $1) IS NULL	ok 1007
+1009	(ints || $1) IS NULL	err 42883 operator does not exist: integer[] || text[]
+-	(names || $1) IS NULL	ok 1009
+0	(names || $1) IS NULL	ok 1009
+1009	(names || $1) IS NULL	ok 1009
+1007	(names || $1) IS NULL	err 42883 operator does not exist: text[] || integer[]
+-	(j || $1) IS NULL	ok 3802
+0	(j || $1) IS NULL	ok 3802
+3802	(j || $1) IS NULL	ok 3802
+25	(j || $1) IS NULL	ok 25
+-	(r || $1) IS NULL	ok 25
+0	(r || $1) IS NULL	ok 25
+3904	(r || $1) IS NULL	err 42883 operator does not exist: int4range || int4range
+25	(r || $1) IS NULL	ok 25
+-	(n || $1) IS NULL	ok 25
+0	(n || $1) IS NULL	ok 25
+23	(n || $1) IS NULL	err 42883 operator does not exist: integer || integer
+25	(n || $1) IS NULL	ok 25
+-	(nm || $1) IS NULL	ok 25
+0	(nm || $1) IS NULL	ok 25
+25	(nm || $1) IS NULL	ok 25
+23	(nm || $1) IS NULL	ok 23
+-	(ts || $1) IS NULL	ok 25
+0	(ts || $1) IS NULL	ok 25
+1184	(ts || $1) IS NULL	err 42883 operator does not exist: timestamp with time zone || timestamp with time zone
+25	(ts || $1) IS NULL	ok 25
+-	(u || $1) IS NULL	ok 25
+0	(u || $1) IS NULL	ok 25
+2950	(u || $1) IS NULL	err 42883 operator does not exist: uuid || uuid
+25	(u || $1) IS NULL	ok 25
+-	(flag || $1) IS NULL	ok 25
+0	(flag || $1) IS NULL	ok 25
+16	(flag || $1) IS NULL	err 42883 operator does not exist: boolean || boolean
+25	(flag || $1) IS NULL	ok 25
+-	(amount || $1) IS NULL	ok 25
+0	(amount || $1) IS NULL	ok 25
+1700	(amount || $1) IS NULL	err 42883 operator does not exist: numeric || numeric
+25	(amount || $1) IS NULL	ok 25
+-	($1 || ints) IS NULL	ok 1007
+0	($1 || ints) IS NULL	ok 1007
+1007	($1 || ints) IS NULL	ok 1007
+1009	($1 || ints) IS NULL	err 42883 operator does not exist: text[] || integer[]
+-	($1 || names) IS NULL	ok 1009
+0	($1 || names) IS NULL	ok 1009
+1009	($1 || names) IS NULL	ok 1009
+1007	($1 || names) IS NULL	err 42883 operator does not exist: integer[] || text[]
+-	($1 || j) IS NULL	ok 3802
+0	($1 || j) IS NULL	ok 3802
+3802	($1 || j) IS NULL	ok 3802
+25	($1 || j) IS NULL	ok 25
+-	($1 || r) IS NULL	ok 25
+0	($1 || r) IS NULL	ok 25
+3904	($1 || r) IS NULL	err 42883 operator does not exist: int4range || int4range
+25	($1 || r) IS NULL	ok 25
+-	($1 || n) IS NULL	ok 25
+0	($1 || n) IS NULL	ok 25
+23	($1 || n) IS NULL	err 42883 operator does not exist: integer || integer
+25	($1 || n) IS NULL	ok 25
+-	($1 || nm) IS NULL	ok 25
+0	($1 || nm) IS NULL	ok 25
+25	($1 || nm) IS NULL	ok 25
+23	($1 || nm) IS NULL	ok 23
+-	($1 || ts) IS NULL	ok 25
+0	($1 || ts) IS NULL	ok 25
+1184	($1 || ts) IS NULL	err 42883 operator does not exist: timestamp with time zone || timestamp with time zone
+25	($1 || ts) IS NULL	ok 25
+-	($1 || u) IS NULL	ok 25
+0	($1 || u) IS NULL	ok 25
+2950	($1 || u) IS NULL	err 42883 operator does not exist: uuid || uuid
+25	($1 || u) IS NULL	ok 25
+-	($1 || flag) IS NULL	ok 25
+0	($1 || flag) IS NULL	ok 25
+16	($1 || flag) IS NULL	err 42883 operator does not exist: boolean || boolean
+25	($1 || flag) IS NULL	ok 25
+-	($1 || amount) IS NULL	ok 25
+0	($1 || amount) IS NULL	ok 25
+1700	($1 || amount) IS NULL	err 42883 operator does not exist: numeric || numeric
+25	($1 || amount) IS NULL	ok 25
+-	(ints + $1) IS NULL	err 42883 operator does not exist: integer[] + unknown
+0	(ints + $1) IS NULL	err 42883 operator does not exist: integer[] + unknown
+1007	(ints + $1) IS NULL	err 42883 operator does not exist: integer[] + integer[]
+1009	(ints + $1) IS NULL	err 42883 operator does not exist: integer[] + text[]
+-	(names + $1) IS NULL	err 42883 operator does not exist: text[] + unknown
+0	(names + $1) IS NULL	err 42883 operator does not exist: text[] + unknown
+1009	(names + $1) IS NULL	err 42883 operator does not exist: text[] + text[]
+1007	(names + $1) IS NULL	err 42883 operator does not exist: text[] + integer[]
+-	(j + $1) IS NULL	err 42883 operator does not exist: jsonb + unknown
+0	(j + $1) IS NULL	err 42883 operator does not exist: jsonb + unknown
+3802	(j + $1) IS NULL	err 42883 operator does not exist: jsonb + jsonb
+25	(j + $1) IS NULL	err 42883 operator does not exist: jsonb + text
+-	(r + $1) IS NULL	ok 3904
+0	(r + $1) IS NULL	ok 3904
+3904	(r + $1) IS NULL	ok 3904
+25	(r + $1) IS NULL	err 42883 operator does not exist: int4range + text
+-	(n + $1) IS NULL	ok 23
+0	(n + $1) IS NULL	ok 23
+23	(n + $1) IS NULL	ok 23
+25	(n + $1) IS NULL	err 42883 operator does not exist: integer + text
+-	(nm + $1) IS NULL	err 42883 operator does not exist: text + unknown
+0	(nm + $1) IS NULL	err 42883 operator does not exist: text + unknown
+25	(nm + $1) IS NULL	err 42883 operator does not exist: text + text
+23	(nm + $1) IS NULL	err 42883 operator does not exist: text + integer
+-	(ts + $1) IS NULL	ok 1186
+0	(ts + $1) IS NULL	ok 1186
+1184	(ts + $1) IS NULL	err 42883 operator does not exist: timestamp with time zone + timestamp with time zone
+25	(ts + $1) IS NULL	err 42883 operator does not exist: timestamp with time zone + text
+-	(u + $1) IS NULL	err 42883 operator does not exist: uuid + unknown
+0	(u + $1) IS NULL	err 42883 operator does not exist: uuid + unknown
+2950	(u + $1) IS NULL	err 42883 operator does not exist: uuid + uuid
+25	(u + $1) IS NULL	err 42883 operator does not exist: uuid + text
+-	(flag + $1) IS NULL	err 42883 operator does not exist: boolean + unknown
+0	(flag + $1) IS NULL	err 42883 operator does not exist: boolean + unknown
+16	(flag + $1) IS NULL	err 42883 operator does not exist: boolean + boolean
+25	(flag + $1) IS NULL	err 42883 operator does not exist: boolean + text
+-	(amount + $1) IS NULL	ok 1700
+0	(amount + $1) IS NULL	ok 1700
+1700	(amount + $1) IS NULL	ok 1700
+25	(amount + $1) IS NULL	err 42883 operator does not exist: numeric + text
+-	($1 + ints) IS NULL	err 42883 operator does not exist: unknown + integer[]
+0	($1 + ints) IS NULL	err 42883 operator does not exist: unknown + integer[]
+1007	($1 + ints) IS NULL	err 42883 operator does not exist: integer[] + integer[]
+1009	($1 + ints) IS NULL	err 42883 operator does not exist: text[] + integer[]
+-	($1 + names) IS NULL	err 42883 operator does not exist: unknown + text[]
+0	($1 + names) IS NULL	err 42883 operator does not exist: unknown + text[]
+1009	($1 + names) IS NULL	err 42883 operator does not exist: text[] + text[]
+1007	($1 + names) IS NULL	err 42883 operator does not exist: integer[] + text[]
+-	($1 + j) IS NULL	err 42883 operator does not exist: unknown + jsonb
+0	($1 + j) IS NULL	err 42883 operator does not exist: unknown + jsonb
+3802	($1 + j) IS NULL	err 42883 operator does not exist: jsonb + jsonb
+25	($1 + j) IS NULL	err 42883 operator does not exist: text + jsonb
+-	($1 + r) IS NULL	ok 3904
+0	($1 + r) IS NULL	ok 3904
+3904	($1 + r) IS NULL	ok 3904
+25	($1 + r) IS NULL	err 42883 operator does not exist: text + int4range
+-	($1 + n) IS NULL	ok 23
+0	($1 + n) IS NULL	ok 23
+23	($1 + n) IS NULL	ok 23
+25	($1 + n) IS NULL	err 42883 operator does not exist: text + integer
+-	($1 + nm) IS NULL	err 42883 operator does not exist: unknown + text
+0	($1 + nm) IS NULL	err 42883 operator does not exist: unknown + text
+25	($1 + nm) IS NULL	err 42883 operator does not exist: text + text
+23	($1 + nm) IS NULL	err 42883 operator does not exist: integer + text
+-	($1 + ts) IS NULL	ok 1186
+0	($1 + ts) IS NULL	ok 1186
+1184	($1 + ts) IS NULL	err 42883 operator does not exist: timestamp with time zone + timestamp with time zone
+25	($1 + ts) IS NULL	err 42883 operator does not exist: text + timestamp with time zone
+-	($1 + u) IS NULL	err 42883 operator does not exist: unknown + uuid
+0	($1 + u) IS NULL	err 42883 operator does not exist: unknown + uuid
+2950	($1 + u) IS NULL	err 42883 operator does not exist: uuid + uuid
+25	($1 + u) IS NULL	err 42883 operator does not exist: text + uuid
+-	($1 + flag) IS NULL	err 42883 operator does not exist: unknown + boolean
+0	($1 + flag) IS NULL	err 42883 operator does not exist: unknown + boolean
+16	($1 + flag) IS NULL	err 42883 operator does not exist: boolean + boolean
+25	($1 + flag) IS NULL	err 42883 operator does not exist: text + boolean
+-	($1 + amount) IS NULL	ok 1700
+0	($1 + amount) IS NULL	ok 1700
+1700	($1 + amount) IS NULL	ok 1700
+25	($1 + amount) IS NULL	err 42883 operator does not exist: text + numeric
+-	ints IS DISTINCT FROM $1	ok 1007
+0	ints IS DISTINCT FROM $1	ok 1007
+1007	ints IS DISTINCT FROM $1	ok 1007
+1009	ints IS DISTINCT FROM $1	err 42883 operator does not exist: integer[] = text[]
+-	names IS DISTINCT FROM $1	ok 1009
+0	names IS DISTINCT FROM $1	ok 1009
+1009	names IS DISTINCT FROM $1	ok 1009
+1007	names IS DISTINCT FROM $1	err 42883 operator does not exist: text[] = integer[]
+-	j IS DISTINCT FROM $1	ok 3802
+0	j IS DISTINCT FROM $1	ok 3802
+3802	j IS DISTINCT FROM $1	ok 3802
+25	j IS DISTINCT FROM $1	err 42883 operator does not exist: jsonb = text
+-	r IS DISTINCT FROM $1	ok 3904
+0	r IS DISTINCT FROM $1	ok 3904
+3904	r IS DISTINCT FROM $1	ok 3904
+25	r IS DISTINCT FROM $1	err 42883 operator does not exist: int4range = text
+-	n IS DISTINCT FROM $1	ok 23
+0	n IS DISTINCT FROM $1	ok 23
+23	n IS DISTINCT FROM $1	ok 23
+25	n IS DISTINCT FROM $1	err 42883 operator does not exist: integer = text
+-	nm IS DISTINCT FROM $1	ok 25
+0	nm IS DISTINCT FROM $1	ok 25
+25	nm IS DISTINCT FROM $1	ok 25
+23	nm IS DISTINCT FROM $1	err 42883 operator does not exist: text = integer
+-	ts IS DISTINCT FROM $1	ok 1184
+0	ts IS DISTINCT FROM $1	ok 1184
+1184	ts IS DISTINCT FROM $1	ok 1184
+25	ts IS DISTINCT FROM $1	err 42883 operator does not exist: timestamp with time zone = text
+-	u IS DISTINCT FROM $1	ok 2950
+0	u IS DISTINCT FROM $1	ok 2950
+2950	u IS DISTINCT FROM $1	ok 2950
+25	u IS DISTINCT FROM $1	err 42883 operator does not exist: uuid = text
+-	flag IS DISTINCT FROM $1	ok 16
+0	flag IS DISTINCT FROM $1	ok 16
+16	flag IS DISTINCT FROM $1	ok 16
+25	flag IS DISTINCT FROM $1	err 42883 operator does not exist: boolean = text
+-	amount IS DISTINCT FROM $1	ok 1700
+0	amount IS DISTINCT FROM $1	ok 1700
+1700	amount IS DISTINCT FROM $1	ok 1700
+25	amount IS DISTINCT FROM $1	err 42883 operator does not exist: numeric = text
+-	coalesce(ints, $1) IS NULL	ok 1007
+0	coalesce(ints, $1) IS NULL	ok 1007
+1007	coalesce(ints, $1) IS NULL	ok 1007
+1009	coalesce(ints, $1) IS NULL	err 42846 COALESCE could not convert type text[] to integer[]
+-	coalesce(names, $1) IS NULL	ok 1009
+0	coalesce(names, $1) IS NULL	ok 1009
+1009	coalesce(names, $1) IS NULL	ok 1009
+1007	coalesce(names, $1) IS NULL	err 42846 COALESCE could not convert type integer[] to text[]
+-	coalesce(j, $1) IS NULL	ok 3802
+0	coalesce(j, $1) IS NULL	ok 3802
+3802	coalesce(j, $1) IS NULL	ok 3802
+25	coalesce(j, $1) IS NULL	err 42804 COALESCE types jsonb and text cannot be matched
+-	coalesce(r, $1) IS NULL	ok 3904
+0	coalesce(r, $1) IS NULL	ok 3904
+3904	coalesce(r, $1) IS NULL	ok 3904
+25	coalesce(r, $1) IS NULL	err 42804 COALESCE types int4range and text cannot be matched
+-	coalesce(n, $1) IS NULL	ok 23
+0	coalesce(n, $1) IS NULL	ok 23
+23	coalesce(n, $1) IS NULL	ok 23
+25	coalesce(n, $1) IS NULL	err 42804 COALESCE types integer and text cannot be matched
+-	coalesce(nm, $1) IS NULL	ok 25
+0	coalesce(nm, $1) IS NULL	ok 25
+25	coalesce(nm, $1) IS NULL	ok 25
+23	coalesce(nm, $1) IS NULL	err 42804 COALESCE types text and integer cannot be matched
+-	coalesce(ts, $1) IS NULL	ok 1184
+0	coalesce(ts, $1) IS NULL	ok 1184
+1184	coalesce(ts, $1) IS NULL	ok 1184
+25	coalesce(ts, $1) IS NULL	err 42804 COALESCE types timestamp with time zone and text cannot be matched
+-	coalesce(u, $1) IS NULL	ok 2950
+0	coalesce(u, $1) IS NULL	ok 2950
+2950	coalesce(u, $1) IS NULL	ok 2950
+25	coalesce(u, $1) IS NULL	err 42804 COALESCE types uuid and text cannot be matched
+-	coalesce(flag, $1) IS NULL	ok 16
+0	coalesce(flag, $1) IS NULL	ok 16
+16	coalesce(flag, $1) IS NULL	ok 16
+25	coalesce(flag, $1) IS NULL	err 42804 COALESCE types boolean and text cannot be matched
+-	coalesce(amount, $1) IS NULL	ok 1700
+0	coalesce(amount, $1) IS NULL	ok 1700
+1700	coalesce(amount, $1) IS NULL	ok 1700
+25	coalesce(amount, $1) IS NULL	err 42804 COALESCE types numeric and text cannot be matched
+-	coalesce($1, ints) IS NULL	ok 1007
+0	coalesce($1, ints) IS NULL	ok 1007
+1007	coalesce($1, ints) IS NULL	ok 1007
+1009	coalesce($1, ints) IS NULL	err 42846 COALESCE could not convert type integer[] to text[]
+-	coalesce($1, names) IS NULL	ok 1009
+0	coalesce($1, names) IS NULL	ok 1009
+1009	coalesce($1, names) IS NULL	ok 1009
+1007	coalesce($1, names) IS NULL	err 42846 COALESCE could not convert type text[] to integer[]
+-	coalesce($1, j) IS NULL	ok 3802
+0	coalesce($1, j) IS NULL	ok 3802
+3802	coalesce($1, j) IS NULL	ok 3802
+25	coalesce($1, j) IS NULL	err 42804 COALESCE types text and jsonb cannot be matched
+-	coalesce($1, r) IS NULL	ok 3904
+0	coalesce($1, r) IS NULL	ok 3904
+3904	coalesce($1, r) IS NULL	ok 3904
+25	coalesce($1, r) IS NULL	err 42804 COALESCE types text and int4range cannot be matched
+-	coalesce($1, n) IS NULL	ok 23
+0	coalesce($1, n) IS NULL	ok 23
+23	coalesce($1, n) IS NULL	ok 23
+25	coalesce($1, n) IS NULL	err 42804 COALESCE types text and integer cannot be matched
+-	coalesce($1, nm) IS NULL	ok 25
+0	coalesce($1, nm) IS NULL	ok 25
+25	coalesce($1, nm) IS NULL	ok 25
+23	coalesce($1, nm) IS NULL	err 42804 COALESCE types integer and text cannot be matched
+-	coalesce($1, ts) IS NULL	ok 1184
+0	coalesce($1, ts) IS NULL	ok 1184
+1184	coalesce($1, ts) IS NULL	ok 1184
+25	coalesce($1, ts) IS NULL	err 42804 COALESCE types text and timestamp with time zone cannot be matched
+-	coalesce($1, u) IS NULL	ok 2950
+0	coalesce($1, u) IS NULL	ok 2950
+2950	coalesce($1, u) IS NULL	ok 2950
+25	coalesce($1, u) IS NULL	err 42804 COALESCE types text and uuid cannot be matched
+-	coalesce($1, flag) IS NULL	ok 16
+0	coalesce($1, flag) IS NULL	ok 16
+16	coalesce($1, flag) IS NULL	ok 16
+25	coalesce($1, flag) IS NULL	err 42804 COALESCE types text and boolean cannot be matched
+-	coalesce($1, amount) IS NULL	ok 1700
+0	coalesce($1, amount) IS NULL	ok 1700
+1700	coalesce($1, amount) IS NULL	ok 1700
+25	coalesce($1, amount) IS NULL	err 42804 COALESCE types text and numeric cannot be matched
+-	(CASE WHEN true THEN ints ELSE $1 END) IS NULL	ok 1007
+0	(CASE WHEN true THEN ints ELSE $1 END) IS NULL	ok 1007
+1007	(CASE WHEN true THEN ints ELSE $1 END) IS NULL	ok 1007
+1009	(CASE WHEN true THEN ints ELSE $1 END) IS NULL	err 42846 CASE/WHEN could not convert type integer[] to text[]
+-	(CASE WHEN true THEN names ELSE $1 END) IS NULL	ok 1009
+0	(CASE WHEN true THEN names ELSE $1 END) IS NULL	ok 1009
+1009	(CASE WHEN true THEN names ELSE $1 END) IS NULL	ok 1009
+1007	(CASE WHEN true THEN names ELSE $1 END) IS NULL	err 42846 CASE/WHEN could not convert type text[] to integer[]
+-	(CASE WHEN true THEN j ELSE $1 END) IS NULL	ok 3802
+0	(CASE WHEN true THEN j ELSE $1 END) IS NULL	ok 3802
+3802	(CASE WHEN true THEN j ELSE $1 END) IS NULL	ok 3802
+25	(CASE WHEN true THEN j ELSE $1 END) IS NULL	err 42804 CASE types text and jsonb cannot be matched
+-	(CASE WHEN true THEN r ELSE $1 END) IS NULL	ok 3904
+0	(CASE WHEN true THEN r ELSE $1 END) IS NULL	ok 3904
+3904	(CASE WHEN true THEN r ELSE $1 END) IS NULL	ok 3904
+25	(CASE WHEN true THEN r ELSE $1 END) IS NULL	err 42804 CASE types text and int4range cannot be matched
+-	(CASE WHEN true THEN n ELSE $1 END) IS NULL	ok 23
+0	(CASE WHEN true THEN n ELSE $1 END) IS NULL	ok 23
+23	(CASE WHEN true THEN n ELSE $1 END) IS NULL	ok 23
+25	(CASE WHEN true THEN n ELSE $1 END) IS NULL	err 42804 CASE types text and integer cannot be matched
+-	(CASE WHEN true THEN nm ELSE $1 END) IS NULL	ok 25
+0	(CASE WHEN true THEN nm ELSE $1 END) IS NULL	ok 25
+25	(CASE WHEN true THEN nm ELSE $1 END) IS NULL	ok 25
+23	(CASE WHEN true THEN nm ELSE $1 END) IS NULL	err 42804 CASE types integer and text cannot be matched
+-	(CASE WHEN true THEN ts ELSE $1 END) IS NULL	ok 1184
+0	(CASE WHEN true THEN ts ELSE $1 END) IS NULL	ok 1184
+1184	(CASE WHEN true THEN ts ELSE $1 END) IS NULL	ok 1184
+25	(CASE WHEN true THEN ts ELSE $1 END) IS NULL	err 42804 CASE types text and timestamp with time zone cannot be matched
+-	(CASE WHEN true THEN u ELSE $1 END) IS NULL	ok 2950
+0	(CASE WHEN true THEN u ELSE $1 END) IS NULL	ok 2950
+2950	(CASE WHEN true THEN u ELSE $1 END) IS NULL	ok 2950
+25	(CASE WHEN true THEN u ELSE $1 END) IS NULL	err 42804 CASE types text and uuid cannot be matched
+-	(CASE WHEN true THEN flag ELSE $1 END) IS NULL	ok 16
+0	(CASE WHEN true THEN flag ELSE $1 END) IS NULL	ok 16
+16	(CASE WHEN true THEN flag ELSE $1 END) IS NULL	ok 16
+25	(CASE WHEN true THEN flag ELSE $1 END) IS NULL	err 42804 CASE types text and boolean cannot be matched
+-	(CASE WHEN true THEN amount ELSE $1 END) IS NULL	ok 1700
+0	(CASE WHEN true THEN amount ELSE $1 END) IS NULL	ok 1700
+1700	(CASE WHEN true THEN amount ELSE $1 END) IS NULL	ok 1700
+25	(CASE WHEN true THEN amount ELSE $1 END) IS NULL	err 42804 CASE types text and numeric cannot be matched
+-	(CASE WHEN true THEN $1 ELSE ints END) IS NULL	ok 1007
+0	(CASE WHEN true THEN $1 ELSE ints END) IS NULL	ok 1007
+1007	(CASE WHEN true THEN $1 ELSE ints END) IS NULL	ok 1007
+1009	(CASE WHEN true THEN $1 ELSE ints END) IS NULL	err 42846 CASE/WHEN could not convert type text[] to integer[]
+-	(CASE WHEN true THEN $1 ELSE names END) IS NULL	ok 1009
+0	(CASE WHEN true THEN $1 ELSE names END) IS NULL	ok 1009
+1009	(CASE WHEN true THEN $1 ELSE names END) IS NULL	ok 1009
+1007	(CASE WHEN true THEN $1 ELSE names END) IS NULL	err 42846 CASE/WHEN could not convert type integer[] to text[]
+-	(CASE WHEN true THEN $1 ELSE j END) IS NULL	ok 3802
+0	(CASE WHEN true THEN $1 ELSE j END) IS NULL	ok 3802
+3802	(CASE WHEN true THEN $1 ELSE j END) IS NULL	ok 3802
+25	(CASE WHEN true THEN $1 ELSE j END) IS NULL	err 42804 CASE types jsonb and text cannot be matched
+-	(CASE WHEN true THEN $1 ELSE r END) IS NULL	ok 3904
+0	(CASE WHEN true THEN $1 ELSE r END) IS NULL	ok 3904
+3904	(CASE WHEN true THEN $1 ELSE r END) IS NULL	ok 3904
+25	(CASE WHEN true THEN $1 ELSE r END) IS NULL	err 42804 CASE types int4range and text cannot be matched
+-	(CASE WHEN true THEN $1 ELSE n END) IS NULL	ok 23
+0	(CASE WHEN true THEN $1 ELSE n END) IS NULL	ok 23
+23	(CASE WHEN true THEN $1 ELSE n END) IS NULL	ok 23
+25	(CASE WHEN true THEN $1 ELSE n END) IS NULL	err 42804 CASE types integer and text cannot be matched
+-	(CASE WHEN true THEN $1 ELSE nm END) IS NULL	ok 25
+0	(CASE WHEN true THEN $1 ELSE nm END) IS NULL	ok 25
+25	(CASE WHEN true THEN $1 ELSE nm END) IS NULL	ok 25
+23	(CASE WHEN true THEN $1 ELSE nm END) IS NULL	err 42804 CASE types text and integer cannot be matched
+-	(CASE WHEN true THEN $1 ELSE ts END) IS NULL	ok 1184
+0	(CASE WHEN true THEN $1 ELSE ts END) IS NULL	ok 1184
+1184	(CASE WHEN true THEN $1 ELSE ts END) IS NULL	ok 1184
+25	(CASE WHEN true THEN $1 ELSE ts END) IS NULL	err 42804 CASE types timestamp with time zone and text cannot be matched
+-	(CASE WHEN true THEN $1 ELSE u END) IS NULL	ok 2950
+0	(CASE WHEN true THEN $1 ELSE u END) IS NULL	ok 2950
+2950	(CASE WHEN true THEN $1 ELSE u END) IS NULL	ok 2950
+25	(CASE WHEN true THEN $1 ELSE u END) IS NULL	err 42804 CASE types uuid and text cannot be matched
+-	(CASE WHEN true THEN $1 ELSE flag END) IS NULL	ok 16
+0	(CASE WHEN true THEN $1 ELSE flag END) IS NULL	ok 16
+16	(CASE WHEN true THEN $1 ELSE flag END) IS NULL	ok 16
+25	(CASE WHEN true THEN $1 ELSE flag END) IS NULL	err 42804 CASE types boolean and text cannot be matched
+-	(CASE WHEN true THEN $1 ELSE amount END) IS NULL	ok 1700
+0	(CASE WHEN true THEN $1 ELSE amount END) IS NULL	ok 1700
+1700	(CASE WHEN true THEN $1 ELSE amount END) IS NULL	ok 1700
+25	(CASE WHEN true THEN $1 ELSE amount END) IS NULL	err 42804 CASE types numeric and text cannot be matched

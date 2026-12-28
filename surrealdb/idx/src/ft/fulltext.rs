@@ -38,7 +38,7 @@ use crate::ft::analyzer::tokenizer::Tokens;
 use crate::ft::analyzer::{Analyzer, AnalyzerFunction};
 use crate::ft::highlighter::HighlightParams;
 use crate::ft::{DocLength, MatchesHitsIterator, Position, Score, TermFrequency};
-use crate::kernels::postings::{BlockWindow, TermPostings};
+use crate::kernels::postings::{BlockWindow, LoneBounds, PostingCursor, TermPostings, WeighingKey};
 use crate::key::schema::{
 	DocStatsBatchKey, DocStatsDeltaKey, DocStatsKey, TermChangeBatchKey, TermChangeKey,
 	TermDocsResidualKey,
@@ -47,7 +47,8 @@ use crate::key::{KVKey, KVKeyDecode, KVValue, Resumable};
 use crate::trees::store::IndexStores;
 use crate::val::{RecordId, Value};
 use crate::{
-	CompactionApply, IndexKeyBase, bump_compaction_generation, kernels, read_compaction_generation,
+	CompactionApply, IndexKeyBase, bump_compaction_generation, kernels, next_compaction_generation,
+	read_compaction_generation,
 };
 
 /// One document's frequency of each term a compaction round folds that it
@@ -75,6 +76,62 @@ struct ScoredTerm {
 	/// The term's compacted postings, where the index keeps them in blocks: a
 	/// document no term holds uncompacted state for is scored from them.
 	postings: Option<Arc<TermPostings>>,
+	/// The term's uncompacted changes, kept to give [`Self::added`] where the
+	/// term holds no residual and its compacted documents are not a bitmap;
+	/// `None` otherwise, and for terms read to judge documents.
+	changes: Option<TermChangeSet>,
+	/// [`Self::added`], found on the first score that asks for it.
+	added: std::sync::OnceLock<ahash::HashMap<DocId, Posting>>,
+}
+
+/// A term's changes as the terms were read: its uncompacted changes and the
+/// documents the reading transaction buffered a change to.
+struct TermChangeSet {
+	change_keys: Vec<Vec<u8>>,
+	batches: Vec<(Vec<u8>, ChangeBatch)>,
+	pending_added: RoaringTreemap,
+	pending_removed: RoaringTreemap,
+}
+
+impl ScoredTerm {
+	/// The current posting of each document the term holds uncompacted state
+	/// for whose changes alone give it ([`kernels::fulltext::lone_additions`]),
+	/// but for a document the reading transaction buffered a change to; empty
+	/// where the term keeps no [`Self::changes`]. Found once, by the first score
+	/// that asks, so a query that scores nothing does not pay for it.
+	fn added(&self) -> &ahash::HashMap<DocId, Posting> {
+		self.added.get_or_init(|| {
+			let Some(set) = &self.changes else {
+				return ahash::HashMap::default();
+			};
+			let changes = kernels::fulltext::TermChanges {
+				change_keys: &set.change_keys,
+				batches: &set.batches,
+			};
+			match kernels::fulltext::lone_additions(&changes) {
+				Ok(mut added) => {
+					if !set.pending_added.is_empty() || !set.pending_removed.is_empty() {
+						added.retain(|doc_id, _| {
+							!set.pending_added.contains(*doc_id)
+								&& !set.pending_removed.contains(*doc_id)
+						});
+					}
+					added
+				}
+				// The keys decoded once already, when the term's set was resolved; a document
+				// none of the postings answer for is read from what it stores.
+				Err(error) => {
+					tracing::warn!(
+						target: "surrealdb::idx::fulltext",
+						"Full-text term {} holds changes that do not decode: {error}; scoring its \
+						 documents from what they store",
+						self.term,
+					);
+					ahash::HashMap::default()
+				}
+			}
+		})
+	}
 }
 
 /// Where a [`ScoredTerm`]'s document set is held.
@@ -84,7 +141,7 @@ enum TermDocs {
 	Word(usize),
 	/// The set of a term only in words of several terms, which no word's set
 	/// holds.
-	Own(Option<RoaringTreemap>),
+	Own(Option<Arc<RoaringTreemap>>),
 }
 
 /// Represents the terms in a search query and their associated document sets
@@ -102,7 +159,7 @@ pub struct QueryTerms {
 	/// Document sets for each word (RoaringTreemap of document IDs), in the
 	/// order of `groups`: the documents that carry every term of the word, or
 	/// `None` when the word has no document set.
-	docs: Vec<Option<RoaringTreemap>>,
+	docs: Vec<Option<Arc<RoaringTreemap>>>,
 	/// Indicates if any words in the query have no document set in the index
 	#[allow(dead_code)]
 	has_unknown_terms: bool,
@@ -258,7 +315,7 @@ pub enum Compacted {
 	#[default]
 	Absent,
 	/// The value at a [`kernels::fulltext::CompactedReads::Bitmap`] key.
-	Bitmap(RoaringTreemap),
+	Bitmap(Arc<RoaringTreemap>),
 	/// The blocks a [`kernels::fulltext::CompactedReads::Blocks`] range holds.
 	Postings(Arc<TermPostings>),
 }
@@ -267,7 +324,7 @@ impl Compacted {
 	/// The documents a term's compacted bitmap holds, absent for a term with
 	/// none.
 	pub fn from_bitmap(bitmap: Option<RoaringTreemap>) -> Self {
-		bitmap.map_or(Self::Absent, Self::Bitmap)
+		bitmap.map_or(Self::Absent, |bitmap| Self::Bitmap(Arc::new(bitmap)))
 	}
 
 	/// The postings `blocks` hold, given in order of start. Fails on a block
@@ -280,11 +337,11 @@ impl Compacted {
 	}
 
 	/// The compacted document set.
-	fn docs(&self) -> Option<RoaringTreemap> {
+	fn docs(&self) -> Option<Arc<RoaringTreemap>> {
 		match self {
 			Self::Absent => None,
-			Self::Bitmap(bitmap) => Some(bitmap.clone()),
-			Self::Postings(postings) => Some(postings.docs().clone()),
+			Self::Bitmap(bitmap) => Some(Arc::clone(bitmap)),
+			Self::Postings(postings) => Some(postings.shared_docs()),
 		}
 	}
 
@@ -328,6 +385,7 @@ impl QueryPlan {
 		);
 		let mut term_docs = Vec::with_capacity(states.len());
 		let mut term_postings = Vec::with_capacity(states.len());
+		let mut term_changes = Vec::with_capacity(states.len());
 		let mut bases = Vec::with_capacity(if judging {
 			states.len()
 		} else {
@@ -340,6 +398,10 @@ impl QueryPlan {
 				change_keys: &state.change_keys,
 				batches: &state.batches,
 			})?;
+			// Where a term holds a residual, an addition need not be a document's newest change.
+			let keeps_changes = !judging
+				&& state.residual.is_none()
+				&& !matches!(state.compacted, Compacted::Bitmap(_));
 			if let Some(residual) = &state.residual {
 				kernels::fulltext::add_residual(&mut committed, residual);
 			}
@@ -362,40 +424,78 @@ impl QueryPlan {
 					state.pending_added,
 					state.pending_removed,
 					committed,
-					compacted.as_ref(),
+					compacted.as_deref(),
 					&totals,
 				));
+				term_changes.push(None);
+			} else {
+				term_changes.push(keeps_changes.then_some(TermChangeSet {
+					change_keys: state.change_keys,
+					batches: state.batches,
+					pending_added: state.pending_added,
+					pending_removed: state.pending_removed,
+				}));
 			}
 			term_docs.push(kernels::fulltext::term_docs(compacted, None, totals));
+		}
+		// How many times each term's set is still read: once by each word made of it,
+		// and once more as its own set where no word is that term alone. A word made
+		// of one term takes the term's set at its last read rather than copying it.
+		let mut reads = vec![0usize; term_docs.len()];
+		for members in &self.groups {
+			for &i in members {
+				reads[i] += 1;
+			}
+		}
+		for (i, reads) in reads.iter_mut().enumerate() {
+			if !self.groups.iter().any(|members| members.as_slice() == [i]) {
+				*reads += 1;
+			}
 		}
 		let mut docs = Vec::with_capacity(self.groups.len());
 		let mut groups = Vec::with_capacity(self.groups.len());
 		for members in &self.groups {
+			for &i in members {
+				reads[i] -= 1;
+			}
+			if let [i] = members.as_slice()
+				&& reads[*i] == 0
+			{
+				docs.push(term_docs[*i].take());
+				groups.push(vec![self.terms[*i].clone()]);
+				continue;
+			}
 			let sets = members.iter().map(|&i| term_docs[i].as_ref()).collect::<Option<Vec<_>>>();
 			docs.push(sets.and_then(|sets| {
 				let mut sets = sets;
+				// A word of one term still read elsewhere shares its set.
+				if let [set] = sets.as_slice() {
+					return (!set.is_empty()).then(|| Arc::clone(set));
+				}
 				sets.sort_by_key(|set| set.len());
 				let mut sets = sets.into_iter();
-				let mut result = sets.next()?.clone();
+				let mut result = RoaringTreemap::clone(sets.next()?);
 				for set in sets {
-					result &= set;
+					result &= &**set;
 				}
-				(!result.is_empty()).then_some(result)
+				(!result.is_empty()).then(|| Arc::new(result))
 			}));
 			groups.push(members.iter().map(|&i| self.terms[i].clone()).collect());
 		}
 		let scored = self
 			.terms
 			.into_iter()
-			.zip(term_docs.iter_mut().zip(term_postings))
+			.zip(term_docs.iter_mut().zip(term_postings).zip(term_changes))
 			.enumerate()
-			.map(|(i, (term, (own, postings)))| ScoredTerm {
+			.map(|(i, (term, ((own, postings), changes)))| ScoredTerm {
 				term,
 				docs: match self.groups.iter().position(|members| members.as_slice() == [i]) {
 					Some(word) => TermDocs::Word(word),
 					None => TermDocs::Own(own.take()),
 				},
 				postings,
+				changes,
+				added: std::sync::OnceLock::new(),
 			})
 			.collect();
 		let has_unknown_terms = docs.iter().any(Option::is_none);
@@ -425,9 +525,13 @@ impl QueryTerms {
 
 	/// These terms, scoring every document from its stored postings and
 	/// bounding no score: for a statement that may rewrite a document after
-	/// reading them, whose blocks then no longer describe it.
+	/// reading them, whose blocks and changes then no longer describe it.
 	pub fn scored_as_stored(mut self) -> Self {
-		self.scored.iter_mut().for_each(|term| term.postings = None);
+		self.scored.iter_mut().for_each(|term| {
+			term.postings = None;
+			term.changes = None;
+			term.added = std::sync::OnceLock::new();
+		});
 		self.bitmaps = true;
 		self
 	}
@@ -435,8 +539,8 @@ impl QueryTerms {
 	/// The documents that carry `term`, `None` when none does.
 	fn docs_of<'a>(&'a self, term: &'a ScoredTerm) -> Option<&'a RoaringTreemap> {
 		match &term.docs {
-			TermDocs::Word(word) => self.docs[*word].as_ref(),
-			TermDocs::Own(docs) => docs.as_ref(),
+			TermDocs::Word(word) => self.docs[*word].as_deref(),
+			TermDocs::Own(docs) => docs.as_deref(),
 		}
 	}
 
@@ -477,6 +581,13 @@ impl QueryTerms {
 	/// beside the ranges: a document carrying only some of the terms scores no
 	/// more than the sum of their ceilings ([`BlockBounds::passed_terms`]).
 	pub fn block_bounds(&self, scorer: &Scorer) -> Option<BlockBounds> {
+		self.block_bounds_from(scorer, true)
+	}
+
+	/// [`Self::block_bounds`], taking a lone term's ranges straight from its
+	/// blocks where `lone`, and merging every term's blocks otherwise: the two
+	/// give the same bounds.
+	fn block_bounds_from(&self, scorer: &Scorer, lone: bool) -> Option<BlockBounds> {
 		if self.bitmaps || !scorer.bm25.bounded_by_extremes() {
 			return None;
 		}
@@ -490,19 +601,57 @@ impl QueryTerms {
 				terms.push((at, postings, docs.len() as f64));
 			}
 		}
+		// The best score among a block's impacts. A term's idf depends on the term
+		// alone, so it is worked out once rather than for each impact.
+		let best_of = |idf: f64, impacts: &[(TermFrequency, DocLength)]| {
+			impacts.iter().fold(0.0f64, |best, (frequency, length)| {
+				best.max(scorer.bm25.score_with_idf(idf, *frequency, *length as f64))
+			})
+		};
+		// A lone term's ranges are its blocks, each bounded by its own best score.
+		if let [(at, postings, n)] = terms.as_slice()
+			&& lone
+		{
+			// The postings keep them for the queries weighing the term alike: the same
+			// idf and the same parameters.
+			let idf = scorer.bm25.idf(*n);
+			let weigh = scorer.bm25.weigh_key();
+			let key = [idf.to_bits(), weigh[0], weigh[1], weigh[2], weigh[3]];
+			let derive = |base_key: &WeighingKey, base: &LoneBounds| {
+				scaled_lone_bounds(base_key, base, &key)
+			};
+			let lone = postings.lone_bounds(key, derive, || {
+				let (mut starts, mut bounds) = (Vec::new(), Vec::new());
+				let mut best_of_all = 0.0f64;
+				for (first, impacts) in postings.block_impacts() {
+					let best = best_of(idf, impacts);
+					best_of_all = best_of_all.max(best);
+					starts.push(first);
+					bounds.push(round_up(best));
+				}
+				let built = BlockBounds::new(starts, bounds, Vec::new());
+				LoneBounds {
+					order: Arc::new(crate::kernels::postings::HeadOrder::new(Arc::clone(
+						&built.bounds,
+					))),
+					starts: built.starts,
+					bounds: built.bounds,
+					best: best_of_all,
+					ceiling: built.ceiling,
+					floor: built.floor,
+				}
+			});
+			return Some(BlockBounds::of_lone(*at, lone));
+		}
 		// Each term's blocks, scored once: a block's first document and the best score
 		// among its impacts.
 		let scored: Vec<Vec<(DocId, f64)>> = terms
 			.iter()
 			.map(|(_, postings, n)| {
+				let idf = scorer.bm25.idf(*n);
 				postings
 					.block_impacts()
-					.map(|(first, impacts)| {
-						let best = impacts.iter().fold(0.0f64, |best, (frequency, length)| {
-							best.max(scorer.bm25.score(*frequency as f64, *n, *length as f64))
-						});
-						(first, best)
-					})
+					.map(|(first, impacts)| (first, best_of(idf, impacts)))
 					.collect()
 			})
 			.collect();
@@ -537,11 +686,7 @@ impl QueryTerms {
 				(*at, blocks.iter().fold(0.0f64, |best, (_, b)| best.max(*b)))
 			})
 			.collect();
-		Some(BlockBounds {
-			starts,
-			bounds,
-			terms,
-		})
+		Some(BlockBounds::new(starts, bounds, terms))
 	}
 
 	/// Whether the document matches the query under `op`: it carries every
@@ -557,14 +702,27 @@ impl QueryTerms {
 		}
 	}
 
+	/// How many documents the most widely carried of the query's words is carried by: the
+	/// most a document set of the query can hold, as one weighs what scoring it costs.
+	pub fn widest_word(&self) -> u64 {
+		self.docs.iter().flatten().map(|docs| docs.len()).max().unwrap_or(0)
+	}
+
 	/// Whether document `doc_id` carries any of the query's words.
 	pub fn carries_any(&self, doc_id: DocId) -> bool {
 		self.docs.iter().flatten().any(|d| d.contains(doc_id))
 	}
 
+	/// The documents matching the query's words under `op`: those carrying
+	/// every word for `AND`, any word for `OR`. A lone word's set is shared,
+	/// not copied.
+	pub fn matching(&self, op: BooleanOperator) -> Arc<RoaringTreemap> {
+		kernels::fulltext::combine(&self.docs, op).unwrap_or_default()
+	}
+
 	/// The documents carrying any of the query's words
 	/// ([`Self::carries_any`]).
-	pub fn carriers(&self) -> RoaringTreemap {
+	pub fn carriers(&self) -> Arc<RoaringTreemap> {
 		kernels::fulltext::combine(&self.docs, BooleanOperator::Or).unwrap_or_default()
 	}
 
@@ -969,9 +1127,23 @@ impl FullTextCompactionPlan {
 		self.doc_lengths.has_logs() || self.term_docs.has_logs()
 	}
 
-	/// Returns true when at least one full-text delta range has more entries.
+	/// Returns true when at least one full-text delta range has more entries,
+	/// or the term scans started past the head of their ranges, so only a round
+	/// that starts at the head can tell that nothing is left.
 	pub fn has_more(&self) -> bool {
-		self.doc_lengths.has_more() || self.term_docs.has_more()
+		self.doc_lengths.has_more() || self.term_docs.has_more() || self.resumed()
+	}
+
+	/// Whether the term scans started at a [`FullTextCompactionResume`] rather
+	/// than at the head of their ranges.
+	pub fn resumed(&self) -> bool {
+		self.term_docs.resumed()
+	}
+
+	/// Where the next round's term scans may start once this plan is applied.
+	/// `None` where the next round should start at the head.
+	pub fn resume_after_apply(&self) -> Option<FullTextCompactionResume> {
+		self.term_docs.resume_after_apply()
 	}
 
 	/// Returns the number of delta and residual keys captured in this plan.
@@ -981,6 +1153,37 @@ impl FullTextCompactionPlan {
 			+ self.term_docs.tt_keys.len()
 			+ self.term_docs.tx_keys.len()
 			+ self.term_docs.standalone_residuals.len()
+	}
+}
+
+/// Where a compaction round's term scans start, in place of the head of the
+/// `!tt` and `!tx` ranges.
+///
+/// Compaction deletes the deltas it folds, and a store that keeps deleted keys
+/// until it compacts them itself makes a scan from the head step over every
+/// delta earlier rounds removed. Starting at the first term a previous round
+/// did not capture whole keeps that cost to one round's removals.
+///
+/// A resume is only a starting point, never a claim about what is left: a round
+/// that starts at one folds terms from it onwards, captures whole only terms it
+/// scanned from their first entry, and reports more work, so the drain ends
+/// only after a round that started at the head found nothing. It holds for the
+/// term-postings generation it names; a plan read at another generation starts
+/// at the head, since another compactor may have folded past the term.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FullTextCompactionResume {
+	generation: u64,
+	term: String,
+}
+
+impl FullTextCompactionResume {
+	/// A resume at `term` that holds while the term-postings compaction
+	/// generation is `generation`.
+	pub fn new(generation: u64, term: String) -> Self {
+		Self {
+			generation,
+			term,
+		}
 	}
 }
 
@@ -1070,6 +1273,9 @@ struct TermDocsCompactionPlan {
 	/// for a term it folds deltas for.
 	standalone_residuals: Vec<String>,
 	has_more: bool,
+	/// The term every scan started at, where the round resumed rather than
+	/// starting at the head. Every term this plan names sorts from it.
+	resumed_from: Option<String>,
 }
 
 impl TermDocsCompactionPlan {
@@ -1086,6 +1292,28 @@ impl TermDocsCompactionPlan {
 	/// on the entry that spent its budget with more of the range behind it.
 	fn has_more(&self) -> bool {
 		self.has_more
+	}
+
+	/// Whether the scans started at a [`FullTextCompactionResume`] rather than
+	/// at the head of their ranges.
+	fn resumed(&self) -> bool {
+		self.resumed_from.is_some()
+	}
+
+	/// Where the next round's term scans may start once this plan is applied:
+	/// the first term this plan did not capture whole, at the generation
+	/// applying it commits. `None` where the scans reached the end of their
+	/// ranges, or stopped before capturing any term whole, so the next round
+	/// starts at the head.
+	fn resume_after_apply(&self) -> Option<FullTextCompactionResume> {
+		if !self.has_more || !self.has_logs() {
+			return None;
+		}
+		let term = self.captured_below.as_deref().filter(|term| !term.is_empty())?;
+		Some(FullTextCompactionResume {
+			generation: next_compaction_generation(self.generation),
+			term: term.to_string(),
+		})
 	}
 
 	/// Whether every delta this term had was captured, so the totals folded for
@@ -1147,6 +1375,30 @@ impl FullTextIndex {
 			blocks: surrealdb_catalog::keeps_posting_blocks(format_version),
 			cache: Arc::clone(ixs.fulltext_cache()),
 		})
+	}
+
+	/// The number of distinct indexed terms `content` analyses to under this
+	/// index's analyzer.
+	///
+	/// Indexing a document writes its postings in one `!dt` key and its length
+	/// in one `!dl` key, and reserves one `!tx` delta-log slot per distinct
+	/// term it contributes to the transaction. Counting distinct terms from the
+	/// analyzed token stream prices a document's delta-log ceiling with no KV
+	/// reads and without allocating per-term strings or highlight offsets.
+	pub async fn distinct_terms(
+		&self,
+		az_fn: &dyn AnalyzerFunction,
+		content: Vec<Value>,
+	) -> Result<usize> {
+		let tokens =
+			self.analyzer.analyze_content(az_fn, content, FilteringStage::Indexing).await?;
+		let mut terms = HashSet::new();
+		for tks in &tokens {
+			for t in tks.list() {
+				terms.insert(tks.get_token_string(t)?);
+			}
+		}
+		Ok(terms.len())
 	}
 
 	/// Removes a document's postings, length and term memberships from the
@@ -1295,6 +1547,7 @@ impl FullTextIndex {
 		// keeps its entries sorted, so N inserts would memmove N times where a
 		// single sort does not.
 		let mut postings = Vec::with_capacity(offsets.len());
+		let mut changes = Vec::with_capacity(offsets.len());
 		for (t, o) in offsets {
 			let f = o.len() as TermFrequency;
 			postings.push((
@@ -1304,8 +1557,10 @@ impl FullTextIndex {
 					o,
 				},
 			));
-			self.ikb.buffer_tt(tx, t, id, *nid, true, self.blocks.then_some((f, dl)))?;
+			changes.push((t, f));
 		}
+		// The document's terms are buffered together.
+		self.ikb.buffer_tts(tx, id, *nid, changes, self.blocks, dl)?;
 		let doc = DocumentTerms {
 			terms: postings.into_iter().collect(),
 		};
@@ -1322,6 +1577,7 @@ impl FullTextIndex {
 	) -> Result<DocLength> {
 		let (dl, tf) = Analyzer::extract_frequencies(&tokens)?;
 		let mut postings = Vec::with_capacity(tf.len());
+		let mut changes = Vec::with_capacity(tf.len());
 		for (t, f) in tf {
 			postings.push((
 				t.into(),
@@ -1330,8 +1586,10 @@ impl FullTextIndex {
 					o: Vec::new(),
 				},
 			));
-			self.ikb.buffer_tt(tx, t, id, *nid, true, self.blocks.then_some((f, dl)))?;
+			changes.push((t, f));
 		}
+		// The document's terms are buffered together.
+		self.ikb.buffer_tts(tx, id, *nid, changes, self.blocks, dl)?;
 		let doc = DocumentTerms {
 			terms: postings.into_iter().collect(),
 		};
@@ -1579,6 +1837,31 @@ impl FullTextIndex {
 	) -> Result<QueryTerms> {
 		let judging = judging && env.tx().writeable();
 		self.read_terms(env, az_fn, query_string, judging, true).await
+	}
+
+	/// The terms of `query_string` for a reader that judges in-memory values
+	/// alone ([`Self::matches_value`]), reading no document sets from storage.
+	#[cfg_attr(
+		feature = "observability",
+		tracing::instrument(level = "trace", target = "surrealdb::idx::fulltext", skip_all)
+	)]
+	pub async fn extract_value_terms(
+		&self,
+		az_fn: &dyn AnalyzerFunction,
+		query_string: String,
+	) -> Result<QueryTerms> {
+		let plan = self.plan_query(az_fn, query_string).await?;
+		let states = (0..plan.terms.len())
+			.map(|_| TermState {
+				change_keys: Vec::new(),
+				batches: Vec::new(),
+				pending_added: RoaringTreemap::new(),
+				pending_removed: RoaringTreemap::new(),
+				residual: None,
+				compacted: Compacted::Absent,
+			})
+			.collect();
+		plan.resolve(states)
 	}
 
 	/// The terms of `query_string`, read through `env`'s transaction and
@@ -1899,19 +2182,27 @@ impl FullTextIndex {
 
 	/// Read phase for `!tt`: capture the generation, fold visible deltas by
 	/// term/doc, and remember the exact delta keys seen in this snapshot.
+	#[cfg(test)]
 	async fn prepare_term_docs_compaction(
 		&self,
 		tx: &Transaction,
 	) -> Result<TermDocsCompactionPlan> {
-		self.prepare_term_docs_compaction_with_limit(tx, COUNT_BATCH_SIZE).await
+		self.prepare_term_docs_compaction_with_limit(tx, COUNT_BATCH_SIZE, None).await
 	}
 
 	async fn prepare_term_docs_compaction_with_limit(
 		&self,
 		tx: &Transaction,
 		limit: u32,
+		resume: Option<&FullTextCompactionResume>,
 	) -> Result<TermDocsCompactionPlan> {
 		let generation = read_compaction_generation(tx, &self.ikb.new_tv_key()).await?;
+		// A resume names the generation the round that set it committed; at any
+		// other, another round has folded since, so the scans start at the head.
+		let resumed_from = resume
+			.filter(|resume| generation == Some(resume.generation))
+			.map(|resume| resume.term.clone());
+		let from = resumed_from.as_deref();
 		let limit = limit.max(1);
 		let mut tt_keys = Vec::new();
 		let mut tx_keys = Vec::new();
@@ -1928,7 +2219,7 @@ impl FullTextIndex {
 		// a whole bitmap, so the same key bound would leave the round scaling with
 		// how wide the transaction that wrote it was. The `!tx` pass therefore
 		// spends `limit` as a document budget.
-		let batch = tx.batch_keys(self.ikb.new_tt_terms_range()?, limit, None).await?;
+		let batch = tx.batch_keys(self.ikb.new_tt_terms_range_from(from)?, limit, None).await?;
 		let tt_cut_short = batch.next.is_some();
 		for k in batch.result {
 			let tt = TermChangeKey::decode_key(&k)?;
@@ -1967,7 +2258,7 @@ impl FullTextIndex {
 		// inside the budget, where sizing on width alone would jump straight to the
 		// cap on the strength of one narrow entry. Neither bounds the read in terms
 		// of documents — no row-limited scan can — so the cap is the last ceiling.
-		let mut range = self.ikb.new_tx_terms_range()?;
+		let mut range = self.ikb.new_tx_terms_range_from(from)?;
 		let mut batched_has_more = false;
 		let mut folded_docs = 0u64;
 		let mut widest = 0u64;
@@ -1999,16 +2290,9 @@ impl FullTextIndex {
 				// entry whose every document it folded.
 				//
 				// Folding it rather than deferring it is what stops a wide entry behind
-				// narrow ones from waiting on them: a round restarts at the head of the
-				// range, so a deferred entry is only reached once everything sorting before
-				// it is gone.
-				//
-				// It does not make the order fair. Writes arriving at the head of the range
-				// as fast as a round drains it hold every round's attention, and a term
-				// sorting behind them stays uncompacted for as long as that lasts — its own
-				// backlog static, but its queries folding deltas that never get folded for
-				// them. Ordering that fairly needs a round to resume where the last one
-				// stopped rather than at the head, which needs the position to be durable.
+				// narrow ones from waiting on them: the next round starts at the first term
+				// this one did not capture whole, so a deferred entry would be read again
+				// by every round until everything sorting before it is gone.
 				let folded_entries = tx_keys.len() as u64;
 				let last =
 					folded_entries + 1 >= limit as u64 || folded_docs + docs.len() >= tx_budget;
@@ -2084,8 +2368,13 @@ impl FullTextIndex {
 		let spent = (tt_keys.len() as u64).saturating_add(folded_docs.max(tx_keys.len() as u64));
 		let residual_budget = (limit as u64).saturating_sub(spent) as usize;
 		let mut standalone_residuals = Vec::new();
-		if residual_budget > 0 || !has_more {
-			let mut range = self.ikb.new_tr_terms_range(captured_below.as_deref())?;
+		// A resumed round looks only from the term its delta scans started at: a
+		// residual before it may sit beside deltas those scans never read, so it
+		// is not known to be captured whole.
+		let below = captured_below.as_deref();
+		let empty = from.zip(below).is_some_and(|(from, below)| below <= from);
+		if !empty && (residual_budget > 0 || !has_more) {
+			let mut range = self.ikb.new_tr_terms_range(from, below)?;
 			loop {
 				let wanted = residual_budget + 1 - standalone_residuals.len();
 				let rows = (wanted as u64).clamp(1, TERM_DELTA_SCAN_PAGE as u64) as u32;
@@ -2121,6 +2410,7 @@ impl FullTextIndex {
 			captured_below,
 			standalone_residuals,
 			has_more,
+			resumed_from,
 		})
 	}
 
@@ -2457,7 +2747,20 @@ impl FullTextIndex {
 	/// over the table's shared doc-ID space and defers BM25 scoring to the
 	/// surviving documents. Returns `None` when no document matches.
 	pub fn merged_postings(qt: &QueryTerms, bo: BooleanOperator) -> Option<RoaringTreemap> {
-		kernels::fulltext::combine(&qt.docs, bo)
+		kernels::fulltext::combine(&qt.docs, bo).map(Arc::unwrap_or_clone)
+	}
+
+	/// Whether the index's doc ids are the table's shared record ↔ doc-ID
+	/// mapping, which every index of the table on that mapping reads alike,
+	/// rather than ids private to the index.
+	pub fn uses_shared_doc_ids(&self) -> bool {
+		self.doc_ids.uses_shared()
+	}
+
+	/// How many documents the index holds, as its committed statistics count them.
+	pub async fn doc_count(&self, tx: &Transaction) -> Result<u64> {
+		let (dlc, _) = collect_committed_doc_length_and_count_for(tx, &self.ikb).await?;
+		Ok(u64::try_from(dlc.doc_count).unwrap_or(0))
 	}
 
 	pub async fn get_doc_id(&self, tx: &Transaction, rid: &RecordId) -> Result<Option<DocId>> {
@@ -2647,13 +2950,19 @@ impl FullTextIndex {
 	}
 
 	/// Builds the full-text compaction plan in a read-only transaction.
+	///
+	/// The term scans start at `resume` where it holds for the generation this
+	/// snapshot reads, and at the head of their ranges otherwise.
 	pub(crate) async fn prepare_compaction(
 		&self,
 		tx: &Transaction,
+		resume: Option<&FullTextCompactionResume>,
 	) -> Result<FullTextCompactionPlan> {
 		Ok(FullTextCompactionPlan {
 			doc_lengths: self.prepare_doc_length_and_count_compaction(tx).await?,
-			term_docs: self.prepare_term_docs_compaction(tx).await?,
+			term_docs: self
+				.prepare_term_docs_compaction_with_limit(tx, COUNT_BATCH_SIZE, resume)
+				.await?,
 		})
 	}
 
@@ -2831,8 +3140,9 @@ pub struct FullTextHitsIterator {
 	ikb: IndexKeyBase,
 	/// The doc-ID mapping this index was created with
 	doc_ids: FullTextDocIds,
-	/// The document IDs in the search results.
-	hits: RoaringTreemap,
+	/// The document IDs in the search results, shared with the query's term
+	/// sets until a check of the hits narrows them.
+	hits: Arc<RoaringTreemap>,
 	/// The lowest doc id not yet taken or passed over; `None` once the hits
 	/// have run out.
 	next: Option<DocId>,
@@ -2847,6 +3157,351 @@ pub struct FullTextHitsIterator {
 	/// How many of the terms the hits are no longer listed for alone
 	/// ([`BlockBounds::passed_terms`]).
 	passed_terms: usize,
+	/// The score below which [`Self::take_scored_within`] passes hits over,
+	/// and the hit it was set at ([`Self::set_floor`]).
+	floor: Option<(f32, DocId)>,
+	/// The hits a lifted or lowered floor passed over, still to be taken, first
+	/// first ([`Self::lift_floor`], [`Self::lower_floor`]). The hits after them
+	/// resume at `next`.
+	replays: Vec<Replay>,
+	/// Whether a floor was lifted, after which none is set again.
+	lifted: bool,
+	/// Whether a floor was set or settled to be none ([`Self::settle_floor`]).
+	settled: bool,
+	/// The blocks [`Self::kth_score`] decoded, with every entry of each scoring
+	/// at or above the floor it found, read in their place while that floor
+	/// holds.
+	seen: Option<SeenBlocks>,
+	/// The hits the terms hold uncompacted state for that
+	/// [`Self::take_scored_within`] has still to hand on unscored, last first;
+	/// `None` until it is first asked.
+	unscored: Option<Vec<DocId>>,
+	/// The documents whose entries in the lone term's postings are stale, as
+	/// [`Self::lone_postings`] found them: neither the hits nor the terms
+	/// change over a scan, so they are walked for once. `None` until first
+	/// asked, then `Some(None)` where the hits are not the lone term's.
+	lone_stale: Option<Option<Option<Arc<RoaringTreemap>>>>,
+}
+
+/// How many of a lone term's best-bound blocks its postings keep in order for
+/// [`FullTextHitsIterator::kth_score`] ([`LoneBounds::order`]); tests keep few,
+/// so that their searches read past them.
+const HEAD_BLOCKS: usize = if cfg!(test) {
+	2
+} else {
+	crate::kernels::postings::ORDERED_HEAD_BLOCKS
+};
+
+/// How many blocks a term holds, at least, for [`FullTextHitsIterator::kth_score`]
+/// to list those reaching the score it finds ([`SeenBlocks`]).
+const LISTED_FROM_BLOCKS: usize = 4_096;
+
+/// How many entries [`FullTextHitsIterator::kth_score`] holds for each of the
+/// `k` best scores it seeks, at most ([`SeenBlocks`]).
+/// Tests hold few, so that their takes read held and decoded blocks alike.
+const HELD_PER_KEPT: usize = if cfg!(test) {
+	4
+} else {
+	32
+};
+
+/// The blocks of a lone term's postings [`FullTextHitsIterator::kth_score`]
+/// decoded: of each, in doc-id order, its entries scoring at least the worst
+/// of the best scores held when the entry was read, and so every entry
+/// scoring at or above the `k`-th best score found.
+#[derive(Default)]
+struct SeenBlocks {
+	/// Each block decoded and the range of `scored` holding its entries, by
+	/// block.
+	blocks: Vec<(u32, u32, u32)>,
+	/// The entries held, with their scores.
+	scored: Vec<(DocId, f32)>,
+	/// Every block whose bound reaches the score found, by block: no entry of
+	/// any other scores it.
+	reaching: Option<Vec<u32>>,
+}
+
+impl SeenBlocks {
+	/// The entries held of block `at`, `None` where it was not decoded.
+	fn block(&self, at: usize) -> Option<&[(DocId, f32)]> {
+		let at = u32::try_from(at).ok()?;
+		let found = self.blocks.binary_search_by_key(&at, |(block, _, _)| *block).ok()?;
+		let (_, from, to) = self.blocks[found];
+		self.scored.get(from as usize..to as usize)
+	}
+}
+
+/// Hits a floor passed over, to be taken again: from `at` up to `end` (`None`
+/// for the end of the hits), those scoring below `below` and at least `above`.
+#[derive(Clone, Copy)]
+struct Replay {
+	at: DocId,
+	end: Option<DocId>,
+	below: f32,
+	above: f32,
+}
+
+/// The hits of a lone term's `postings` from `next` up to `end`, `limit` at
+/// most, a block at a time ([`FullTextHitsIterator::take_scored_within`]):
+/// those in blocks whose bound `beats` accepts and is at least `floor`,
+/// scoring at least `floor` and accepted by `keeps`, with their scores, how
+/// many were passed over, and where the hits resume (`None` once they or the
+/// range run out).
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn take_scored_range(
+	postings: &crate::kernels::postings::TermPostings,
+	bounds: &BlockBounds,
+	mut next: DocId,
+	end: Option<DocId>,
+	limit: usize,
+	beats: &impl Fn(f32) -> bool,
+	floor: f32,
+	keeps: impl Fn(f32) -> bool,
+	score: &impl Fn(TermFrequency, DocLength) -> f32,
+	entries: &mut Vec<(DocId, TermFrequency, DocLength)>,
+	seen: Option<&SeenBlocks>,
+	stale: Option<&RoaringTreemap>,
+) -> Option<(Vec<DocId>, Vec<f32>, u64, Option<DocId>)> {
+	// Over the whole of the hits, the blocks the k-th score search listed as reaching the floor
+	// are the only ones visited.
+	if end.is_none()
+		&& let Some(seen) = seen
+		&& let Some(listed) = seen.reaching.as_deref()
+	{
+		return take_scored_listed(
+			postings, bounds, next, limit, beats, floor, score, entries, seen, listed, stale,
+		);
+	}
+	// The entries in `range` that are hits, the stale ones left out.
+	let hits_in = |range: std::ops::RangeInclusive<DocId>, entries: u64| match stale {
+		None => entries,
+		Some(stale) => entries - stale.range_cardinality(range),
+	};
+	let mut taken = Vec::with_capacity(limit.min(1024));
+	let mut scores = Vec::with_capacity(limit.min(1024));
+	let mut passed = 0u64;
+	let mut at = bounds.starts.partition_point(|start| *start <= next).saturating_sub(1);
+	// Where the hits resume once `limit` are taken; `None` once they run out.
+	let mut resume = None;
+	'blocks: while let Some((first, last)) = postings.block_span(at) {
+		if end.is_some_and(|end| first >= end) {
+			break;
+		}
+		if last < next {
+			at += 1;
+			continue;
+		}
+		if bounds.bounds[at] < floor || !beats(bounds.bounds[at]) {
+			let upto = end.map_or(last, |end| last.min(end.saturating_sub(1)));
+			passed += hits_in(
+				next..=upto,
+				if next <= first && upto == last {
+					postings.block_len(at)
+				} else {
+					postings.docs().range_cardinality(next..=upto)
+				},
+			);
+		} else if let Some(held) = seen.and_then(|seen| seen.block(at)) {
+			// The block's entries scoring at or above `floor` are all held: those in range are
+			// taken, and every other entry in range is passed over.
+			let from = next.max(first);
+			let upto = end.map_or(last, |end| last.min(end.saturating_sub(1)));
+			let within = |to: DocId| {
+				hits_in(
+					from..=to,
+					if from == first && to == last {
+						postings.block_len(at)
+					} else {
+						postings.docs().range_cardinality(from..=to)
+					},
+				)
+			};
+			let mut here = 0u64;
+			for (doc_id, scored) in held.iter() {
+				if *doc_id < from {
+					continue;
+				}
+				if *doc_id > upto {
+					break;
+				}
+				if *scored < floor || !keeps(*scored) {
+					continue;
+				}
+				if taken.len() == limit {
+					resume = Some(*doc_id);
+					if let Some(before) = doc_id.checked_sub(1)
+						&& from <= before
+					{
+						passed += hits_in(
+							from..=before,
+							postings.docs().range_cardinality(from..=before),
+						) - here;
+					}
+					break 'blocks;
+				}
+				taken.push(*doc_id);
+				scores.push(*scored);
+				here += 1;
+			}
+			passed += within(upto) - here;
+			if end.is_some_and(|end| last >= end) {
+				break;
+			}
+		} else {
+			postings.decode_block(at, entries);
+			for (doc_id, frequency, length) in entries.iter() {
+				if *doc_id < next {
+					continue;
+				}
+				if end.is_some_and(|end| *doc_id >= end) {
+					break 'blocks;
+				}
+				if stale.is_some_and(|stale| stale.contains(*doc_id)) {
+					continue;
+				}
+				if taken.len() == limit {
+					resume = Some(*doc_id);
+					break 'blocks;
+				}
+				if *frequency == 0 {
+					return None;
+				}
+				let scored = score(*frequency, *length);
+				if scored < floor || !keeps(scored) {
+					passed += 1;
+					continue;
+				}
+				taken.push(*doc_id);
+				scores.push(scored);
+			}
+		}
+		at += 1;
+		let Some(after) = last.checked_add(1) else {
+			break;
+		};
+		next = after;
+		if taken.len() == limit {
+			resume = postings
+				.block_span(at)
+				.map(|_| next)
+				.filter(|next| end.is_none_or(|end| *next < end));
+			break;
+		}
+	}
+	Some((taken, scores, passed, resume))
+}
+
+/// [`take_scored_range`] over the whole of the hits from `next`, under a
+/// floor whose blocks reaching it are `listed`, by block: only those are
+/// visited, and every hit not taken is passed over.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn take_scored_listed(
+	postings: &crate::kernels::postings::TermPostings,
+	bounds: &BlockBounds,
+	mut next: DocId,
+	limit: usize,
+	beats: &impl Fn(f32) -> bool,
+	floor: f32,
+	score: &impl Fn(TermFrequency, DocLength) -> f32,
+	entries: &mut Vec<(DocId, TermFrequency, DocLength)>,
+	seen: &SeenBlocks,
+	listed: &[u32],
+	stale: Option<&RoaringTreemap>,
+) -> Option<(Vec<DocId>, Vec<f32>, u64, Option<DocId>)> {
+	let mut taken = Vec::with_capacity(limit.min(1024));
+	let mut scores = Vec::with_capacity(limit.min(1024));
+	let from = next;
+	let first_at = bounds.starts.partition_point(|start| *start <= next).saturating_sub(1);
+	// Where the hits resume once `limit` are taken; `None` once they run out.
+	let mut resume = None;
+	let mut place = listed.partition_point(|block| (*block as usize) < first_at);
+	'blocks: while let Some(at) = listed.get(place).map(|block| *block as usize) {
+		place += 1;
+		let Some((_, last)) = postings.block_span(at) else {
+			break;
+		};
+		if last < next || !beats(bounds.bounds[at]) {
+			continue;
+		}
+		if let Some(held) = seen.block(at) {
+			// The block's entries scoring at or above `floor` are all held.
+			for (doc_id, scored) in held.iter() {
+				if *doc_id < next {
+					continue;
+				}
+				if *scored < floor {
+					continue;
+				}
+				if taken.len() == limit {
+					resume = Some(*doc_id);
+					break 'blocks;
+				}
+				taken.push(*doc_id);
+				scores.push(*scored);
+			}
+		} else {
+			postings.decode_block(at, entries);
+			for (doc_id, frequency, length) in entries.iter() {
+				if *doc_id < next {
+					continue;
+				}
+				if stale.is_some_and(|stale| stale.contains(*doc_id)) {
+					continue;
+				}
+				if taken.len() == limit {
+					resume = Some(*doc_id);
+					break 'blocks;
+				}
+				if *frequency == 0 {
+					return None;
+				}
+				let scored = score(*frequency, *length);
+				if scored < floor {
+					continue;
+				}
+				taken.push(*doc_id);
+				scores.push(scored);
+			}
+		}
+		let Some(after) = last.checked_add(1) else {
+			break;
+		};
+		next = after;
+		if taken.len() == limit {
+			resume = listed.get(place).map(|_| next);
+			break;
+		}
+	}
+	let within = match resume {
+		Some(resume) => {
+			postings.docs().range_cardinality(from..resume)
+				- stale.map_or(0, |stale| stale.range_cardinality(from..resume))
+		}
+		None => {
+			postings.docs().range_cardinality(from..)
+				- stale.map_or(0, |stale| stale.range_cardinality(from..))
+		}
+	};
+	let passed = within - taken.len() as u64;
+	Some((taken, scores, passed, resume))
+}
+
+/// A score ordered by [`f32::total_cmp`].
+#[derive(Clone, Copy, PartialEq)]
+struct Ordered(f32);
+
+impl Eq for Ordered {}
+
+impl PartialOrd for Ordered {
+	fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+		Some(self.cmp(other))
+	}
+}
+
+impl Ord for Ordered {
+	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+		self.0.total_cmp(&other.0)
+	}
 }
 
 /// A position in a [`BlockBounds`]'s ranges, moved forward by hits taken in
@@ -2866,7 +3521,12 @@ impl FullTextHitsIterator {
 	///
 	/// This method initializes an iterator with the index key base and a bitmap
 	/// of matching document IDs.
-	fn new(ikb: IndexKeyBase, doc_ids: FullTextDocIds, hits: RoaringTreemap, or: bool) -> Self {
+	fn new(
+		ikb: IndexKeyBase,
+		doc_ids: FullTextDocIds,
+		hits: Arc<RoaringTreemap>,
+		or: bool,
+	) -> Self {
 		Self {
 			ikb,
 			doc_ids,
@@ -2875,6 +3535,13 @@ impl FullTextHitsIterator {
 			ranges: BoundsCursor::default(),
 			or,
 			passed_terms: 0,
+			floor: None,
+			replays: Vec::new(),
+			lifted: false,
+			settled: false,
+			seen: None,
+			unscored: None,
+			lone_stale: None,
 		}
 	}
 
@@ -3009,6 +3676,447 @@ impl FullTextHitsIterator {
 		(taken, passed)
 	}
 
+	/// [`Self::take_doc_ids_within`] of the hits of a lone term, with the score
+	/// `score` gives each hit from its entry: each block whose bound `beats`
+	/// accepts is decoded once, and its entries taken with their scores, rather
+	/// than each hit looked up again to be scored. `None`, with nothing taken,
+	/// where the hits are not exactly the documents of one term whose postings
+	/// bound them block by block, or an entry is scored from what its document
+	/// stores.
+	///
+	/// The hits the terms hold uncompacted state for, whose entries in the
+	/// postings are stale, are handed on first, with no score, for the caller
+	/// to score from what their documents store; their entries are not read.
+	///
+	/// A hit whose score `keeps` refuses is passed over too.
+	///
+	/// Under a floor ([`Self::set_floor`]) a hit scoring below it is passed
+	/// over too, and so is every block whose bound is below it. Once the floor
+	/// is lifted ([`Self::lift_floor`]), the hits it passed over are taken
+	/// first, then the hits after them.
+	#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+	pub fn take_scored_within(
+		&mut self,
+		limit: usize,
+		terms: &QueryTerms,
+		bounds: &BlockBounds,
+		beats: impl Fn(f32) -> bool,
+		keeps: impl Fn(f32) -> bool,
+		score: impl Fn(TermFrequency, DocLength) -> f32,
+		entries: &mut Vec<(DocId, TermFrequency, DocLength)>,
+	) -> Option<(Vec<DocId>, Vec<Option<f32>>, u64)> {
+		if limit == 0 {
+			return None;
+		}
+		let (postings, stale) = self.lone_postings(terms, bounds)?;
+		let postings = Arc::clone(postings);
+		let stale = stale.as_deref();
+		// The hits the terms hold uncompacted state for, from where the hits stand: those before
+		// it were taken already, by an unscored take ([`Self::take_doc_ids`]) the scan began with.
+		let from = self.next;
+		let unscored = self.unscored.get_or_insert_with(|| {
+			let Some(from) = from else {
+				return Vec::new();
+			};
+			let mut held: Vec<DocId> = terms
+				.uncompacted
+				.iter()
+				.filter(|doc_id| *doc_id >= from && self.hits.contains(*doc_id))
+				.collect();
+			held.reverse();
+			held
+		});
+		if !unscored.is_empty() {
+			let count = limit.min(unscored.len());
+			let taken: Vec<DocId> = unscored.drain(unscored.len() - count..).rev().collect();
+			return Some((taken, vec![None; count], 0));
+		}
+		let scored = |(taken, scores, passed): (Vec<DocId>, Vec<f32>, u64)| {
+			(taken, scores.into_iter().map(Some).collect(), passed)
+		};
+		// The hits passed over by replays that took none, counted with the scan after them.
+		let mut replayed = 0;
+		while let Some(replay) = self.replays.first().copied() {
+			// Hits a floor passed over, between where it was set and where the hits stood when
+			// it was lifted or lowered, scoring below it and at least what replaces it.
+			let below = |scored: f32| scored < replay.below && keeps(scored);
+			let (taken, scores, passed, resume) = take_scored_range(
+				&postings,
+				bounds,
+				replay.at,
+				replay.end,
+				limit,
+				&beats,
+				replay.above,
+				below,
+				&score,
+				entries,
+				None,
+				stale,
+			)?;
+			match resume {
+				Some(resume) => self.replays[0].at = resume,
+				None => {
+					self.replays.remove(0);
+				}
+			}
+			if !taken.is_empty() || resume.is_some() {
+				return Some(scored((taken, scores, replayed + passed)));
+			}
+			replayed += passed;
+		}
+		let Some(next) = self.next else {
+			return Some((Vec::new(), Vec::new(), replayed));
+		};
+		let floor = self.floor.map_or(f32::NEG_INFINITY, |(floor, _)| floor);
+		let (taken, scores, passed, resume) = take_scored_range(
+			&postings,
+			bounds,
+			next,
+			None,
+			limit,
+			&beats,
+			floor,
+			&keeps,
+			&score,
+			entries,
+			self.floor.and(self.seen.as_ref()),
+			stale,
+		)?;
+		self.next = resume;
+		Some(scored((taken, scores, replayed + passed)))
+	}
+
+	/// Takes the hits from [`Self::take_scored_within`] scoring at or above
+	/// `floor` alone, every hit from here on the hits stand at: a sort keeping
+	/// the best scores, with at least that many hits scoring `floor` or above
+	/// ([`Self::kth_score`]), never keeps one scoring below it. A floor is set
+	/// once; it is not set again once lifted.
+	pub fn set_floor(&mut self, floor: f32) {
+		if !self.floor_settled()
+			&& let Some(next) = self.next
+		{
+			self.floor = Some((floor, next));
+		}
+		self.settled = true;
+	}
+
+	/// Settles that no floor is set ([`Self::set_floor`]): there is none to be found.
+	pub fn settle_floor(&mut self) {
+		self.settled = true;
+	}
+
+	/// Whether a floor was set, settled to be none, or lifted, after which none is set.
+	pub fn floor_settled(&self) -> bool {
+		self.settled || self.floor.is_some() || self.lifted
+	}
+
+	/// Lifts the floor [`Self::set_floor`] set, where a hit scoring at or
+	/// above it did not reach the sort: the hits it passed over are taken
+	/// again, before those after where the hits stand now.
+	///
+	/// A replay under way when the floor is lifted is split where it stands:
+	/// before that point it passed over the hits below the floor, and after it
+	/// every hit below the floor it replays for.
+	pub fn lift_floor(&mut self) {
+		self.seen = None;
+		if let Some((below, from)) = self.floor.take() {
+			self.lifted = true;
+			match self.replays.first_mut() {
+				Some(replay) => {
+					let at = replay.at;
+					replay.above = f32::NEG_INFINITY;
+					self.replays.insert(
+						0,
+						Replay {
+							at: from,
+							end: Some(at),
+							below,
+							above: f32::NEG_INFINITY,
+						},
+					);
+				}
+				None => self.replays.push(Replay {
+					at: from,
+					end: self.next,
+					below,
+					above: f32::NEG_INFINITY,
+				}),
+			}
+		}
+	}
+
+	/// Lowers the floor [`Self::set_floor`] set to `lower`, where fewer hits
+	/// scoring at or above it reached the sort than it keeps: the hits it passed
+	/// over scoring `lower` or above are taken again, before those after where
+	/// the hits stand now, which are taken under `lower`. Nothing is lowered
+	/// while a replay is under way, or to a floor no lower than the one held;
+	/// answers whether the floor was lowered.
+	pub fn lower_floor(&mut self, lower: f32) -> bool {
+		let Some((below, from)) = self.floor else {
+			return false;
+		};
+		if !self.replays.is_empty() || lower >= below {
+			return false;
+		}
+		self.seen = None;
+		self.replays.push(Replay {
+			at: from,
+			end: self.next,
+			below,
+			above: lower,
+		});
+		self.floor = Some((lower, from));
+		true
+	}
+
+	/// Whether a floor passes hits over ([`Self::set_floor`]).
+	pub fn floored(&self) -> bool {
+		self.floor.is_some()
+	}
+
+	/// The postings of the lone term whose documents the hits are exactly,
+	/// where its blocks bound its score block by block and it holds no
+	/// uncompacted state: what [`Self::take_scored_within`] and
+	/// [`Self::kth_score`] read.
+	///
+	/// Beside them, the documents whose entries in the postings are stale: those
+	/// the terms hold uncompacted state for. The hits are the postings'
+	/// documents but for those, together with the hits the terms hold
+	/// uncompacted state for ([`Self::take_scored_within`] hands those on
+	/// unscored).
+	fn lone_postings<'a>(
+		&mut self,
+		terms: &'a QueryTerms,
+		bounds: &BlockBounds,
+	) -> Option<(&'a Arc<crate::kernels::postings::TermPostings>, Option<Arc<RoaringTreemap>>)> {
+		if self.or || terms.bitmaps || terms.judging() {
+			return None;
+		}
+		let [term] = terms.scored.as_slice() else {
+			return None;
+		};
+		let postings = term.postings.as_ref()?;
+		if bounds.starts.len() != postings.block_count() {
+			return None;
+		}
+		if let Some(stale) = &self.lone_stale {
+			return stale.clone().map(|stale| (postings, stale));
+		}
+		let mut stale = RoaringTreemap::new();
+		let mut unscored = 0u64;
+		for doc_id in terms.uncompacted.iter() {
+			if postings.docs().contains(doc_id) {
+				stale.insert(doc_id);
+			}
+			if self.hits.contains(doc_id) {
+				unscored += 1;
+			}
+		}
+		// Tested once: an empty treemap still walks its map to say so.
+		let stale = (self.hits.len() + stale.len() == postings.docs().len() + unscored)
+			.then(|| (!stale.is_empty()).then(|| Arc::new(stale)));
+		self.lone_stale = Some(stale.clone());
+		stale.map(|stale| (postings, stale))
+	}
+
+	/// The `k`-th best score, as `score` gives it, among all the hits of a
+	/// lone term ([`Self::take_scored_within`]): at least `k` of them score
+	/// it or above, so no hit scoring below it is among the best `k`. Blocks
+	/// are decoded best bound first, none whose best impact scores no better
+	/// than the worst of the `k` best scores found, and no further once the
+	/// next one's bound is at or below it. `None` where the hits are fewer
+	/// than `k`, `k` is zero, or [`Self::take_scored_within`] answers `None`,
+	/// and once more than `budget` entries are decoded: the work is bounded
+	/// rather than metered, so a floor costing more than that is not sought.
+	///
+	/// The entries of the blocks it decodes scoring at or above what it
+	/// answers are held, and taken from there under a floor it set
+	/// ([`Self::set_floor`]) rather than decoded again.
+	pub fn kth_score(
+		&mut self,
+		k: usize,
+		terms: &QueryTerms,
+		bounds: &BlockBounds,
+		score: impl Fn(TermFrequency, DocLength) -> f32,
+		entries: &mut Vec<(DocId, TermFrequency, DocLength)>,
+		budget: usize,
+	) -> Option<f32> {
+		self.seen = None;
+		let (postings, stale) = self.lone_postings(terms, bounds)?;
+		let postings = Arc::clone(postings);
+		let mut decoded = 0usize;
+		let mut seen = SeenBlocks::default();
+		// The entries held are bounded by a small multiple of `k`, as the scores a sort keeping
+		// `k` rows holds are: once a block would take them past it, that block and every later
+		// one are decoded again when taken.
+		let most_held = k.saturating_mul(HELD_PER_KEPT);
+		let mut holding = true;
+		if k == 0 || self.hits.len() < k as u64 {
+			return None;
+		}
+		// The blocks best bound first. For a small `k`, which reads few blocks, the best few are
+		// selected and sorted first, and the rest sorted only if they are read; a larger `k` reads
+		// enough blocks that one sort of them all costs less.
+		let by_bound =
+			|a: &u32, b: &u32| bounds.bounds[*b as usize].total_cmp(&bounds.bounds[*a as usize]);
+		let Ok(count) = u32::try_from(bounds.bounds.len()) else {
+			return None;
+		};
+		// A lone term's postings keep its best-bound blocks in order, chosen once for every query
+		// weighing it alike ([`LoneBounds::order`]); the blocks past them, and those of any other
+		// bounds, are ordered here a chunk at a time, should they be read.
+		// A `k` reading more blocks than the head holds orders them all here instead; tests read
+		// past the head whatever `k`.
+		let kept = bounds.order.as_ref().filter(|_| cfg!(test) || k <= HEAD_BLOCKS);
+		// The head is chosen by the bounds the postings worked out, which any bounds derived from
+		// them keep in order ([`crate::kernels::postings::HeadOrder`]).
+		let head: &[u32] =
+			kept.filter(|order| order.by.len() == count as usize).map_or(&[], |order| {
+				order.blocks.get_or_init(|| {
+					let by =
+						|a: &u32, b: &u32| order.by[*b as usize].total_cmp(&order.by[*a as usize]);
+					let mut head: Vec<u32> = (0..count).collect();
+					if head.len() > HEAD_BLOCKS {
+						head.select_nth_unstable_by(HEAD_BLOCKS - 1, by);
+						head.truncate(HEAD_BLOCKS);
+					}
+					head.sort_unstable_by(by);
+					head.into_boxed_slice()
+				})
+			});
+		// The blocks past the head, built only once the head is read through.
+		let mut rest: Option<Vec<u32>> = None;
+		let mut in_head = !head.is_empty();
+		let mut from = 0;
+		// Tests read terms of few blocks, so their first chunk is smaller.
+		let first = if cfg!(test) {
+			2
+		} else {
+			64
+		};
+		let mut chunk = if k <= 256 {
+			first
+		} else {
+			usize::MAX
+		};
+		// Grown as it fills rather than reserved whole: a term may hold fewer high scores than `k`
+		// blocks' worth.
+		let mut best = std::collections::BinaryHeap::with_capacity(k.min(1024));
+		'chunks: loop {
+			let blocks: &[u32] = if in_head {
+				in_head = false;
+				head
+			} else {
+				let rest = rest.get_or_insert_with(|| {
+					if head.is_empty() {
+						return (0..count).collect();
+					}
+					let mut kept = vec![false; count as usize];
+					for at in head {
+						kept[*at as usize] = true;
+					}
+					(0..count).filter(|at| !kept[*at as usize]).collect()
+				});
+				if from >= rest.len() {
+					break;
+				}
+				let take = chunk.min(rest.len() - from);
+				let unread = &mut rest[from..];
+				if take < unread.len() {
+					unread.select_nth_unstable_by(take - 1, by_bound);
+				}
+				unread[..take].sort_unstable_by(by_bound);
+				from += take;
+				chunk = usize::MAX;
+				&rest[from - take..from]
+			};
+			for at in blocks.iter().map(|at| *at as usize) {
+				if best.len() == k
+					&& let Some(std::cmp::Reverse(Ordered(worst))) = best.peek()
+				{
+					if bounds.bounds[at] <= *worst {
+						break 'chunks;
+					}
+					// A bound is rounded up: the block's best score, that of one of its
+					// impacts, may still score no better than the worst kept, and then so
+					// does every entry.
+					let most = postings
+						.impacts_of(at)
+						.iter()
+						.map(|(frequency, length)| score(*frequency, *length))
+						.fold(f32::NEG_INFINITY, f32::max);
+					if most <= *worst {
+						continue;
+					}
+				}
+				postings.decode_block(at, entries);
+				decoded += entries.len();
+				if decoded > budget {
+					return None;
+				}
+				let held = u32::try_from(seen.scored.len()).ok()?;
+				for (doc_id, frequency, length) in entries.iter() {
+					// A stale entry's score is not the document's: the hits the terms hold
+					// uncompacted state for are scored apart, and a score found here bounds the
+					// rest alone.
+					if stale.as_ref().is_some_and(|stale| stale.contains(*doc_id)) {
+						continue;
+					}
+					if *frequency == 0 {
+						return None;
+					}
+					let scored = Ordered(score(*frequency, *length));
+					// The worst kept only rises, so an entry scoring below it now scores below
+					// what is answered.
+					if holding
+						&& (best.len() < k
+							|| best.peek().is_none_or(|std::cmp::Reverse(worst)| scored >= *worst))
+					{
+						seen.scored.push((*doc_id, scored.0));
+					}
+					if best.len() < k {
+						best.push(std::cmp::Reverse(scored));
+					} else if let Some(mut worst) = best.peek_mut()
+						&& scored > worst.0
+					{
+						// A score better than the worst kept takes its place.
+						*worst = std::cmp::Reverse(scored);
+					}
+				}
+				if holding && seen.scored.len() > most_held {
+					seen.scored.truncate(held as usize);
+					holding = false;
+				}
+				if holding {
+					let to = u32::try_from(seen.scored.len()).ok()?;
+					seen.blocks.push((u32::try_from(at).ok()?, held, to));
+				}
+			}
+		}
+		let kth = (best.len() == k)
+			.then(|| best.peek().map(|std::cmp::Reverse(Ordered(worst))| *worst))??;
+		seen.blocks.sort_unstable_by_key(|(block, _, _)| *block);
+		// Listed only for a term of many blocks, where it leaves out most of them, so
+		// that visiting the listed ones alone saves more than counting the hits passed over
+		// costs. Tests list them always, so that their takes read the listed blocks.
+		let listing = cfg!(test)
+			|| (bounds.bounds.len() >= LISTED_FROM_BLOCKS
+				&& bounds.bounds.iter().filter(|bound| **bound >= kth).count().saturating_mul(4)
+					<= bounds.bounds.len());
+		if listing {
+			seen.reaching = bounds
+				.bounds
+				.iter()
+				.enumerate()
+				.filter(|(_, bound)| **bound >= kth)
+				.map(|(at, _)| u32::try_from(at).ok())
+				.collect();
+		}
+		self.seen = Some(seen);
+		Some(kth)
+	}
+
 	/// Keeps of the hits not yet taken only those `kept` holds, and answers
 	/// how many were dropped.
 	pub fn retain(&mut self, kept: &RoaringTreemap) -> u64 {
@@ -3016,12 +4124,45 @@ impl FullTextHitsIterator {
 			return 0;
 		};
 		let before = self.hits.range_cardinality(next..);
-		self.hits &= kept;
+		*Arc::make_mut(&mut self.hits) &= kept;
 		let after = self.hits.range_cardinality(next..);
 		if after == 0 {
 			self.next = None;
 		}
+		if after != before {
+			// The hits are no longer the documents of the term's postings, which a scored take
+			// walks: whether they are is judged again.
+			self.lone_stale = None;
+		}
 		before - after
+	}
+
+	/// How many hits there are in all, taken or not.
+	pub fn hit_count(&self) -> u64 {
+		self.hits.len()
+	}
+
+	/// Whether document `doc_id` is one of the hits.
+	pub fn holds(&self, doc_id: DocId) -> bool {
+		self.hits.contains(doc_id)
+	}
+
+	/// The doc id each of `rids` maps to, in order; `None` for a record the
+	/// index holds no mapping for, or of another table.
+	pub async fn doc_ids_of(
+		&self,
+		tx: &Transaction,
+		rids: &[RecordId],
+	) -> Result<Vec<Option<DocId>>> {
+		let mut doc_ids = Vec::with_capacity(rids.len());
+		for rid in rids {
+			doc_ids.push(if rid.table == *self.ikb.table() {
+				self.doc_ids.get_doc_id(&self.ikb, tx, &rid.key).await?
+			} else {
+				None
+			});
+		}
+		Ok(doc_ids)
 	}
 
 	/// The record each of `doc_ids` maps to, in order, in one batched read;
@@ -3077,22 +4218,83 @@ impl MatchesHitsIterator for FullTextHitsIterator {
 /// ([`QueryTerms::block_bounds`]).
 pub struct BlockBounds {
 	/// Where each range starts, in order.
-	starts: Vec<DocId>,
+	starts: Arc<[DocId]>,
 	/// Each range's bound.
-	bounds: Vec<f32>,
+	bounds: Arc<[f32]>,
 	/// Each distinct term whose blocks bound its score, in the order a score
 	/// sums them: its index in [`QueryTerms::scored`], and its ceiling, the
 	/// best score among the impacts of all of its blocks.
 	terms: Vec<(usize, f64)>,
+	/// The highest of `bounds` ([`Self::ceiling`]), taken once: a reader asks
+	/// for it once per batch it lists, and a common term has a range for each
+	/// of tens of thousands of blocks.
+	ceiling: Option<f32>,
+	/// The lowest of `bounds` ([`Self::floor`]), taken once.
+	floor: Option<f32>,
+	/// A lone term's blocks best bound first, as its postings keep them
+	/// ([`LoneBounds::order`]); `None` for the ranges of several terms.
+	order: Option<Arc<crate::kernels::postings::HeadOrder>>,
 }
 
 impl BlockBounds {
+	/// The bounds of the ranges starting at `starts`, and the terms' ceilings.
+	fn new(starts: Vec<DocId>, bounds: Vec<f32>, terms: Vec<(usize, f64)>) -> Self {
+		let ceiling = bounds.iter().copied().reduce(f32::max);
+		let floor = bounds.iter().copied().reduce(f32::min);
+		Self {
+			starts: starts.into(),
+			bounds: bounds.into(),
+			terms,
+			ceiling,
+			floor,
+			order: None,
+		}
+	}
+
+	/// The bounds of term `at` of a query, alone, as its postings keep them
+	/// ([`TermPostings::lone_bounds`]).
+	fn of_lone(at: usize, lone: LoneBounds) -> Self {
+		Self {
+			starts: lone.starts,
+			bounds: lone.bounds,
+			terms: vec![(at, lone.best)],
+			ceiling: lone.ceiling,
+			floor: lone.floor,
+			order: Some(lone.order),
+		}
+	}
+
 	/// The bound on the score of a document at `doc_id` the terms hold no
 	/// uncompacted state for; `None` before every range, where no such
 	/// document carries a term.
 	pub fn bound(&self, doc_id: DocId) -> Option<f32> {
 		let at = self.starts.partition_point(|start| *start <= doc_id);
 		at.checked_sub(1).map(|at| self.bounds[at])
+	}
+
+	/// [`Self::bound`], found from `cursor`, a range a caller asking in ascending doc-id order
+	/// moves forward: the search gallops from the cursor's range, and leaves the cursor on the
+	/// range `doc_id` falls in. A doc id before the cursor's range is searched for from the start.
+	pub fn bound_at(&self, cursor: &mut usize, doc_id: DocId) -> Option<f32> {
+		let from = match self.starts.get(*cursor) {
+			Some(start) if *start <= doc_id => *cursor,
+			Some(_) | None => {
+				let at = self.starts.partition_point(|start| *start <= doc_id).checked_sub(1)?;
+				*cursor = at;
+				return Some(self.bounds[at]);
+			}
+		};
+		// The first window past `from`, doubling, whose last start is past `doc_id` holds the range
+		// after the one `doc_id` falls in.
+		let mut end = from + 1;
+		let mut step = 1;
+		while end < self.starts.len() && self.starts[end] <= doc_id {
+			step *= 2;
+			end = (end + step).min(self.starts.len());
+		}
+		let at = from + self.starts[from..end].partition_point(|start| *start <= doc_id) - 1;
+		*cursor = at;
+		Some(self.bounds[at])
 	}
 
 	/// The range `doc_id` falls in, found from `cursor`, which it leaves on
@@ -3118,7 +4320,12 @@ impl BlockBounds {
 	/// document the terms hold no uncompacted state for; `None` where no range
 	/// is bounded, as no such document carries a term.
 	pub fn ceiling(&self) -> Option<f32> {
-		self.bounds.iter().copied().reduce(f32::max)
+		self.ceiling
+	}
+
+	/// The lowest bound of any range; `None` where no range is bounded.
+	pub fn floor(&self) -> Option<f32> {
+		self.floor
 	}
 
 	/// Which of [`Self::terms`] a document may carry alone, in their order, and
@@ -3179,6 +4386,62 @@ impl BlockBounds {
 /// document's score above it. A document whose own frequency and length set
 /// the bound computes the same `f64` and so mostly narrows to the same `f32`,
 /// which a single-key order's tie then passes over.
+/// How far the lengths a term's documents are weighed against may move from
+/// those its lone bounds were worked out under, as the ratio of the two `b /
+/// avgdl`, before the bounds are worked out afresh rather than scaled.
+const LONE_BOUNDS_DRIFT: f64 = 1.01;
+
+/// A lone term's bounds under the weighing `key`, from `base`, those worked
+/// out from its impacts under `base_key`; `None` where they are to be worked
+/// out afresh: another `k1` or `b`, or document lengths moved by more than
+/// [`LONE_BOUNDS_DRIFT`].
+///
+/// A BM25 term score is its idf times a part that depends on the frequency
+/// and on the document length over `b / avgdl`. Every score is linear in the
+/// idf, and a lower `b / avgdl` raises the length part by at most the ratio of
+/// the two, a higher one only lowers it. So each base bound, times the idf
+/// ratio and that length ratio where above 1, bounds the block's scores under
+/// `key`. A bound rounded to `f32` may sit half a unit below the score it was
+/// rounded from, so each scaled bound is raised one unit further. Scaling by
+/// one positive factor keeps the blocks' order, so the order the base keeps
+/// is shared.
+fn scaled_lone_bounds(
+	base_key: &WeighingKey,
+	base: &LoneBounds,
+	key: &WeighingKey,
+) -> Option<LoneBounds> {
+	if base_key[1..4] != key[1..4] {
+		return None;
+	}
+	let (was, now) = (f64::from_bits(base_key[4]), f64::from_bits(key[4]));
+	let lengths = if now >= was {
+		1.0
+	} else if now > 0.0 {
+		was / now
+	} else {
+		return None;
+	};
+	// A NaN ratio fails the comparison too.
+	if lengths.is_nan() || lengths > LONE_BOUNDS_DRIFT {
+		return None;
+	}
+	let (idf_was, idf_now) = (f64::from_bits(base_key[0]), f64::from_bits(key[0]));
+	if !idf_was.is_finite() || idf_was <= 0.0 || !idf_now.is_finite() || idf_now < 0.0 {
+		return None;
+	}
+	let factor = idf_now / idf_was * lengths;
+	let scale = |bound: f32| round_up(f64::from(bound) * factor).next_up();
+	let bounds: Arc<[f32]> = base.bounds.iter().map(|bound| scale(*bound)).collect();
+	Some(LoneBounds {
+		starts: Arc::clone(&base.starts),
+		bounds,
+		best: (base.best * factor).next_up(),
+		ceiling: base.ceiling.map(scale),
+		floor: base.floor.map(scale),
+		order: Arc::clone(&base.order),
+	})
+}
+
 fn round_up(bound: f64) -> f32 {
 	(bound * (1.0 + 8.0 * f64::EPSILON)) as f32
 }
@@ -3262,20 +4525,38 @@ impl Scorer {
 		if qt.judging() {
 			return self.score_now(fti, tx, qt, doc_id).await;
 		}
+		self.score_with_idfs(fti, tx, qt, &self.idfs(qt), doc_id).await
+	}
+
+	/// [`Self::score`], where `idfs` is [`Self::idfs`] of `qt`, which a caller scoring many
+	/// documents against the same terms works out once.
+	pub async fn score_with_idfs(
+		&self,
+		fti: &FullTextIndex,
+		tx: &Transaction,
+		qt: &QueryTerms,
+		idfs: &[f64],
+		doc_id: DocId,
+	) -> Result<Score> {
+		if qt.judging() {
+			return self.score_now(fti, tx, qt, doc_id).await;
+		}
 		if !qt.carries_any(doc_id) {
 			return Ok(0.0);
 		}
-		let idfs = self.idfs(qt);
-		let mut cursors = vec![0; qt.scored.len()];
-		if let Some(score) = self.score_from_postings(qt, &idfs, &mut cursors, doc_id) {
+		let mut cursors: Vec<PostingCursor> =
+			qt.scored.iter().map(|_| PostingCursor::default()).collect();
+		if let Some(score) = self
+			.score_from_postings(qt, idfs, &mut cursors, doc_id)
+			.or_else(|| self.score_from_additions(qt, idfs, doc_id))
+		{
 			return Ok(score);
 		}
 		let documents = Self::stored_documents(fti, tx, qt, &[doc_id]).await?;
 		let document = documents
 			.first()
 			.ok_or_else(|| anyhow::anyhow!("a document the read did not answer"))?;
-		self.score_loaded(fti, tx, qt, &idfs, doc_id, document.length, document.terms.as_ref())
-			.await
+		self.score_loaded(fti, tx, qt, idfs, doc_id, document.length, document.terms.as_ref()).await
 	}
 
 	/// [`Self::score`] of document `doc_id` against terms read to judge
@@ -3325,7 +4606,7 @@ impl Scorer {
 	/// The inverse document frequency of each distinct term of the query, in
 	/// the order of [`QueryTerms::scored`]; zero for a term no document
 	/// carries, which no score takes.
-	fn idfs(&self, qt: &QueryTerms) -> Vec<f64> {
+	pub fn idfs(&self, qt: &QueryTerms) -> Vec<f64> {
 		qt.scored
 			.iter()
 			.map(|term| qt.docs_of(term).map_or(0.0, |docs| self.bm25.idf(docs.len() as f64)))
@@ -3347,6 +4628,31 @@ impl Scorer {
 		qt: &QueryTerms,
 		doc_ids: &[DocId],
 	) -> Result<Vec<Score>> {
+		self.score_documents(fti, tx, qt, doc_ids, false).await
+	}
+
+	/// [`Self::score_batch`] of documents every one of which is a hit of `qt`'s query: listed by a
+	/// hits iterator built from `qt` ([`FullTextIndex::new_hits_iterator`]), whose hits all carry a
+	/// word of the query, so none is first checked for carrying one.
+	pub async fn score_hits(
+		&self,
+		fti: &FullTextIndex,
+		tx: &Transaction,
+		qt: &QueryTerms,
+		doc_ids: &[DocId],
+	) -> Result<Vec<Score>> {
+		self.score_documents(fti, tx, qt, doc_ids, true).await
+	}
+
+	/// [`Self::score_batch`], where `hits` says every one of `doc_ids` carries a word of the query.
+	async fn score_documents(
+		&self,
+		fti: &FullTextIndex,
+		tx: &Transaction,
+		qt: &QueryTerms,
+		doc_ids: &[DocId],
+		hits: bool,
+	) -> Result<Vec<Score>> {
 		// Terms read to judge documents score each as `tx` holds it now, one at
 		// a time.
 		if qt.judging() {
@@ -3359,14 +4665,19 @@ impl Scorer {
 		let idfs = self.idfs(qt);
 		// A cursor per term into its postings, moved forward by doc ids that
 		// ascend, as a scan lists them.
-		let mut cursors = vec![0; qt.scored.len()];
+		let mut cursors: Vec<PostingCursor> =
+			qt.scored.iter().map(|_| PostingCursor::default()).collect();
 		let mut scores = vec![0.0; doc_ids.len()];
 		// The positions in `doc_ids` of the documents scored from what they store.
 		let mut stored = Vec::new();
 		// A document carrying none of the query's words scores zero, as
 		// [`Self::score`] answers it, whatever terms of a word it carries alone.
-		for (at, doc_id) in doc_ids.iter().enumerate().filter(|(_, d)| qt.carries_any(**d)) {
-			match self.score_from_postings(qt, &idfs, &mut cursors, *doc_id) {
+		for (at, doc_id) in doc_ids.iter().enumerate().filter(|(_, d)| hits || qt.carries_any(**d))
+		{
+			match self
+				.score_from_postings(qt, &idfs, &mut cursors, *doc_id)
+				.or_else(|| self.score_from_additions(qt, &idfs, *doc_id))
+			{
 				Some(score) => scores[at] = score,
 				None => stored.push(at),
 			}
@@ -3407,10 +4718,27 @@ impl Scorer {
 			let lengths: Vec<Option<DocLength>> = tx
 				.get_many_key(missing.iter().map(|at| fti.ikb.new_dl(doc_ids[*at])).collect(), None)
 				.await?;
-			let postings: Vec<Option<DocumentTerms>> = tx
-				.get_many_key(missing.iter().map(|at| fti.ikb.new_dt(doc_ids[*at])).collect(), None)
-				.await?;
+			// A document the cache may serve is decoded whole, for any query to read; one it may
+			// not, which only this query reads, for the terms it scores alone.
+			let keys = missing
+				.iter()
+				.map(|at| fti.ikb.new_dt(doc_ids[*at]).encode_key())
+				.collect::<Result<Vec<_>>>()?;
+			let scored: Vec<&str> = qt.scored.iter().map(|term| term.term.as_str()).collect();
+			let mut postings: Vec<Result<Option<DocumentTerms>>> =
+				(0..missing.len()).map(|_| Ok(None)).collect();
+			tx.getm_encoded_with(&keys, None, &mut |at, value| {
+				if let Some(value) = value {
+					postings[at] = if qt.document_scope(doc_ids[missing[at]]).is_some() {
+						DocumentTerms::kv_decode_value(&value, ()).map(Some)
+					} else {
+						DocumentTerms::decode_terms(&value, &scored).map(Some)
+					};
+				}
+			})
+			.await?;
 			for ((at, length), terms) in missing.into_iter().zip(lengths).zip(postings) {
+				let terms = terms?;
 				let document = Arc::new(crate::ft::cache::StoredDocument {
 					length,
 					terms,
@@ -3422,6 +4750,34 @@ impl Scorer {
 			}
 		}
 		Ok(documents.into_iter().flatten().collect())
+	}
+
+	/// The score of uncompacted document `doc_id` from the postings its terms'
+	/// changes carry ([`ScoredTerm::added`]), or `None` where a term carrying
+	/// it has none for it. It is [`Self::score_loaded`]'s, term for term and in
+	/// the same order: a change's posting holds the frequency and length the
+	/// document stores (`!dt`, `!dl`), and a document carries a term exactly
+	/// where the term's set holds it.
+	fn score_from_additions(&self, qt: &QueryTerms, idfs: &[f64], doc_id: DocId) -> Option<Score> {
+		if qt.bitmaps || !qt.uncompacted.contains(doc_id) {
+			return None;
+		}
+		let mut sc = 0.0;
+		for (term, idf) in qt.scored.iter().zip(idfs) {
+			if !qt.docs_of(term).is_some_and(|docs| docs.contains(doc_id)) {
+				continue;
+			}
+			let (frequency, length) = term.added().get(&doc_id)?;
+			sc += self.bm25.score_with_idf(*idf, *frequency, *length as f64);
+		}
+		Some(sc as f32)
+	}
+
+	/// The score of a document a lone term of inverse document frequency `idf`
+	/// occurs `frequency` times in, of `length` tokens: what
+	/// [`Self::score_from_postings`] gives it from the term's entry.
+	pub fn lone_term_score(&self, idf: f64, frequency: TermFrequency, length: DocLength) -> Score {
+		self.bm25.score_with_idf(idf, frequency, length as f64) as f32
 	}
 
 	/// The score of document `doc_id` from the posting blocks of the terms
@@ -3446,7 +4802,7 @@ impl Scorer {
 		&self,
 		qt: &QueryTerms,
 		idfs: &[f64],
-		cursors: &mut [usize],
+		cursors: &mut [PostingCursor],
 		doc_id: DocId,
 	) -> Option<Score> {
 		if qt.bitmaps || qt.uncompacted.contains(doc_id) {
@@ -3465,6 +4821,151 @@ impl Scorer {
 			sc += self.bm25.score_with_idf(*idf, frequency, length as f64);
 		}
 		Some(sc as f32)
+	}
+
+	/// The doc ids of `doc_ids` whose score may still beat a threshold, those
+	/// whose bound `beats` accepts, in order: a sharper bound than their blocks
+	/// give ([`QueryTerms::block_bounds`]), for a sort keeping the best scores.
+	///
+	/// A hit's bound sums the exact score of the term the fewest documents carry
+	/// and, for every other term, the best score of its block's impacts, read
+	/// without decoding the block. The other terms are then read in turn, from
+	/// the rarest, each one's exact score taking its block's place, and the hit
+	/// is passed over as soon as its bound cannot beat the threshold: the most
+	/// common terms, whose blocks a scan would otherwise decode most, are read
+	/// last and for the fewest hits. A bound is at least the score, term by
+	/// term, and raised past its rounding, so a hit passed over cannot beat the
+	/// threshold. Every hit is kept where the terms keep no blocks, fewer than
+	/// two terms do, or the terms are read to judge documents; and so is a hit
+	/// the terms hold uncompacted state for, or that a term's entry gives a
+	/// frequency of zero, which is scored from what it stores.
+	pub fn within_term_bounds(
+		&self,
+		qt: &QueryTerms,
+		idfs: &[f64],
+		doc_ids: Vec<DocId>,
+		beats: impl Fn(f32) -> bool,
+	) -> Vec<DocId> {
+		self.scored_within_term_bounds(qt, idfs, doc_ids, beats).0
+	}
+
+	/// [`Self::within_term_bounds`], with the score of each hit kept, in order, where its
+	/// postings give it: every term's exact score, each read once, added in the order
+	/// [`Self::score_hits`] adds them, so the same score bit for bit: `None` for a hit scored
+	/// from what it stores, and in place of every score where no hit is passed over.
+	pub fn scored_within_term_bounds(
+		&self,
+		qt: &QueryTerms,
+		idfs: &[f64],
+		doc_ids: Vec<DocId>,
+		beats: impl Fn(f32) -> bool,
+	) -> (Vec<DocId>, Option<Vec<Option<Score>>>) {
+		let unscored = |doc_ids: Vec<DocId>| (doc_ids, None);
+		// An idf missing for a term would leave the term out of every bound.
+		if qt.bitmaps || qt.judging() || idfs.len() != qt.scored.len() {
+			return unscored(doc_ids);
+		}
+		// The terms keeping blocks, the one the fewest documents carry first: it is read
+		// exactly, and the others in turn, each only while the hit may still beat the
+		// threshold with every term not yet read at its block's best impact.
+		let mut order: Vec<usize> =
+			(0..qt.scored.len()).filter(|at| qt.scored[*at].postings.is_some()).collect();
+		if order.len() < 2 {
+			return unscored(doc_ids);
+		}
+		order.sort_by_key(|at| qt.docs_of(&qt.scored[*at]).map_or(0, RoaringTreemap::len));
+		let mut cursors: Vec<PostingCursor> =
+			qt.scored.iter().map(|_| PostingCursor::default()).collect();
+		// Each term's block the last hit fell in, and the best score of its impacts.
+		let mut hints = vec![0usize; qt.scored.len()];
+		let mut best: Vec<Option<(usize, f64)>> = vec![None; qt.scored.len()];
+		// Each term's part of the hit at hand's bound, and whether it is the term's score.
+		let mut part = vec![0.0f64; qt.scored.len()];
+		let mut read = vec![false; qt.scored.len()];
+		let mut kept = Vec::with_capacity(doc_ids.len());
+		let mut scores = Vec::with_capacity(doc_ids.len());
+		'hits: for doc_id in doc_ids {
+			if qt.uncompacted.contains(doc_id) {
+				kept.push(doc_id);
+				scores.push(None);
+				continue;
+			}
+			for (step, &at) in order.iter().enumerate() {
+				let (Some(postings), idf) = (qt.scored[at].postings.as_ref(), idfs[at]) else {
+					continue;
+				};
+				part[at] = 0.0;
+				read[at] = true;
+				if step == 0 {
+					// The first term is read: a frequency of zero sends the hit to be scored
+					// from what it stores.
+					match postings.entry_at(&mut cursors[at], doc_id) {
+						None => {}
+						Some((0, _)) => {
+							kept.push(doc_id);
+							scores.push(None);
+							continue 'hits;
+						}
+						Some((frequency, length)) => {
+							part[at] = self.bm25.score_with_idf(idf, frequency, length as f64);
+						}
+					}
+				} else {
+					// Every term after the first starts at its block's best impact.
+					let Some((block, impacts)) = postings.impacts_at(&mut hints[at], doc_id) else {
+						continue;
+					};
+					read[at] = false;
+					part[at] = match best[at] {
+						Some((held, score)) if held == block => score,
+						_ => {
+							let score = impacts.iter().fold(0.0f64, |best, (frequency, length)| {
+								best.max(self.bm25.score_with_idf(idf, *frequency, *length as f64))
+							});
+							best[at] = Some((block, score));
+							score
+						}
+					};
+				}
+			}
+			for &at in &order {
+				if read[at] {
+					continue;
+				}
+				// The terms not yet read at their blocks' best, the hit may beat the threshold
+				// only where their sum, raised past its rounding, does.
+				if !beats(round_up(part.iter().sum())) {
+					continue 'hits;
+				}
+				let Some(postings) = qt.scored[at].postings.as_ref() else {
+					continue;
+				};
+				part[at] = 0.0;
+				read[at] = true;
+				match postings.entry_at(&mut cursors[at], doc_id) {
+					None => {}
+					Some((0, _)) => {
+						kept.push(doc_id);
+						scores.push(None);
+						continue 'hits;
+					}
+					Some((frequency, length)) => {
+						part[at] = self.bm25.score_with_idf(idfs[at], frequency, length as f64);
+					}
+				}
+			}
+			if !beats(round_up(part.iter().sum())) {
+				continue;
+			}
+			// Every term read, the terms' scores are added in their order, as a score from the
+			// postings adds them.
+			let score = (0..qt.scored.len())
+				.filter(|at| qt.scored[*at].postings.is_some())
+				.fold(0.0f64, |score, at| score + part[at]);
+			kept.push(doc_id);
+			scores.push(Some(score as f32));
+		}
+		(kept, Some(scores))
 	}
 
 	/// The score of document `doc_id`, of length `doc_length`, from its
@@ -3608,6 +5109,7 @@ impl Scorer {
 ///
 /// Cost tracks the uncompacted delta count, not the index size, so it is bounded
 /// by how far compaction has fallen behind.
+#[cfg(test)]
 async fn collect_doc_length_and_count_for(
 	tx: &Transaction,
 	ikb: &IndexKeyBase,
@@ -3658,25 +5160,6 @@ async fn collect_committed_doc_length_and_count_for(
 	Ok((dlc, deltas))
 }
 
-/// The mean number of indexed tokens per document in a full-text index, or
-/// `None` when the index holds no documents.
-///
-/// Derived from the same `total_docs_length` / `doc_count` pair BM25 scoring
-/// uses, so it needs no analyzer and costs one read of the index's `!dc` region.
-/// Callers sizing work by how much a document costs to index want this rather
-/// than a fixed guess: a document's postings travel in one key, but the delta log
-/// it contributes to spends one key per distinct term in the transaction, so in
-/// the worst case — documents sharing no vocabulary — the per-record key count
-/// still scales with document length.
-pub async fn mean_tokens_per_document(tx: &Transaction, ikb: &IndexKeyBase) -> Result<Option<u64>> {
-	let (dlc, _) = collect_doc_length_and_count_for(tx, ikb).await?;
-	if dlc.doc_count <= 0 || dlc.total_docs_length <= 0 {
-		return Ok(None);
-	}
-	let mean = dlc.total_docs_length / dlc.doc_count as i128;
-	Ok(Some(mean.clamp(1, u64::MAX as i128) as u64))
-}
-
 #[cfg(test)]
 mod tests {
 	use std::borrow::Cow;
@@ -3707,6 +5190,44 @@ mod tests {
 	use crate::test_env::{TestIndexEnv, TestIndexStore};
 	use crate::val::{Array, RecordId, Value};
 	use crate::{CompactionApply, IndexKeyBase};
+
+	/// A cursor finds the bound a search finds, whether the doc ids it is asked for ascend, repeat,
+	/// skip ahead or go back, before every range included.
+	#[test]
+	fn a_cursor_finds_the_bound_a_search_finds() {
+		use crate::docids::DocId;
+		let starts: Vec<DocId> = (0..500u64).map(|at| 10 + at * 7 + at % 3).collect();
+		let bounds: Vec<f32> = (0..500).map(|at| (at % 17) as f32 + 0.5).collect();
+		let block_bounds = super::BlockBounds::new(starts, bounds, Vec::new());
+		let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+		let mut next = |bound: u64| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed % bound
+		};
+		for _ in 0..50 {
+			let mut cursor = 0;
+			let mut doc_id = 0;
+			for _ in 0..400 {
+				doc_id = match next(10) {
+					0 => next(4000),
+					1 => doc_id,
+					2 => doc_id + next(1500),
+					_ => doc_id + next(9),
+				};
+				assert_eq!(
+					block_bounds.bound_at(&mut cursor, doc_id),
+					block_bounds.bound(doc_id),
+					"{doc_id}"
+				);
+			}
+		}
+		let empty = super::BlockBounds::new(Vec::new(), Vec::new(), Vec::new());
+		assert_eq!(empty.bound_at(&mut 0, 5), None);
+		assert_eq!(empty.ceiling(), None);
+		assert_eq!(block_bounds.ceiling(), Some(16.5));
+	}
 
 	/// Stands in for the evaluator behind an analyzer's `FUNCTION` clause. The
 	/// analyzer below declares none, so the seam is never reached.
@@ -3839,7 +5360,7 @@ mod tests {
 		}
 
 		async fn new_tx(&self, tt: TransactionType) -> Arc<Transaction> {
-			Arc::new(self.ds.transaction(tt).await.unwrap())
+			self.ds.transaction(tt).await.unwrap()
 		}
 
 		/// A read environment plus the transaction it runs on, for the
@@ -4055,12 +5576,49 @@ mod tests {
 			let mut rounds = 0;
 			loop {
 				let tx = self.new_tx(TransactionType::Write).await;
-				let plan =
-					self.fti.prepare_term_docs_compaction_with_limit(&tx, limit).await.unwrap();
+				let plan = self
+					.fti
+					.prepare_term_docs_compaction_with_limit(&tx, limit, None)
+					.await
+					.unwrap();
 				let has_more = plan.has_more();
 				let applied = self.fti.apply_term_docs_compaction(&tx, plan).await.unwrap();
 				tx.commit().await.unwrap();
 				if !applied {
+					return rounds;
+				}
+				rounds += 1;
+				assert!(rounds < 64, "compaction is not draining the delta ranges");
+				if !has_more {
+					return rounds;
+				}
+			}
+		}
+
+		/// As [`Self::drain_term_docs`], but each round starts where the last one
+		/// left off, as the datastore's compaction passes do: a round that started
+		/// past the head and finds nothing, or reaches the end, hands over to one
+		/// that starts at the head, which alone ends the drain.
+		async fn drain_term_docs_resuming(&self, limit: u32) -> usize {
+			let mut rounds = 0;
+			let mut resume = None;
+			loop {
+				let tx = self.new_tx(TransactionType::Write).await;
+				let plan = self
+					.fti
+					.prepare_term_docs_compaction_with_limit(&tx, limit, resume.as_ref())
+					.await
+					.unwrap();
+				let resumed = plan.resumed();
+				let has_more = plan.has_more() || resumed;
+				let next = plan.resume_after_apply();
+				let applied = self.fti.apply_term_docs_compaction(&tx, plan).await.unwrap();
+				tx.commit().await.unwrap();
+				resume = next;
+				if !applied {
+					if resumed {
+						continue;
+					}
 					return rounds;
 				}
 				rounds += 1;
@@ -4079,7 +5637,7 @@ mod tests {
 			let qt = self.fti.extract_querying_terms(&ctx, &az_fn, term.to_owned()).await.unwrap();
 			tx.cancel().await.unwrap();
 			qt.docs.into_iter().flatten().fold(RoaringTreemap::new(), |mut all, docs| {
-				all |= docs;
+				all |= &*docs;
 				all
 			})
 		}
@@ -4192,8 +5750,11 @@ mod tests {
 			if step % 3 != 2 {
 				for test in [&bitmaps, &blocks] {
 					let tx = test.new_tx(TransactionType::Write).await;
-					let plan =
-						test.fti.prepare_term_docs_compaction_with_limit(&tx, 7).await.unwrap();
+					let plan = test
+						.fti
+						.prepare_term_docs_compaction_with_limit(&tx, 7, None)
+						.await
+						.unwrap();
 					test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap();
 					tx.commit().await.unwrap();
 				}
@@ -4309,6 +5870,7 @@ mod tests {
 			let rids: Vec<RecordId> =
 				(0..300).map(|i| RecordId::new("t".into(), format!("d{i}"))).collect();
 			let mut held: Vec<Option<String>> = vec![None; rids.len()];
+			let mut added = 0;
 			for step in 0..6 {
 				for _ in 0..if step == 0 {
 					600
@@ -4329,15 +5891,22 @@ mod tests {
 					test.drain_term_docs(1024).await;
 				} else {
 					let tx = test.new_tx(TransactionType::Write).await;
-					let plan =
-						test.fti.prepare_term_docs_compaction_with_limit(&tx, 7).await.unwrap();
+					let plan = test
+						.fti
+						.prepare_term_docs_compaction_with_limit(&tx, 7, None)
+						.await
+						.unwrap();
 					test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap();
 					tx.commit().await.unwrap();
 				}
 				for query in queries {
-					test.check_reference_scores(query, &rids, format, step).await;
+					added += test.check_reference_scores(query, &rids, format, step).await;
 				}
 			}
+			// Documents rewritten since a round stopped are scored from their changes' postings
+			// where the index keeps posting blocks, and only there.
+			let blocks = format == crate::catalog::FULLTEXT_POSTING_BLOCKS_FORMAT_VERSION;
+			assert_eq!(added > 0, blocks, "format {format}: {added} scored from their changes");
 		}
 	}
 
@@ -4351,7 +5920,7 @@ mod tests {
 			rids: &[RecordId],
 			format: u16,
 			step: usize,
-		) {
+		) -> usize {
 			let ctx = self.ds.env(TransactionType::Write).await;
 			let tx = ctx.tx();
 			let mut doc_ids = Vec::new();
@@ -4362,10 +5931,17 @@ mod tests {
 			}
 			doc_ids.sort_unstable();
 			doc_ids.dedup();
-			for doc_id in doc_ids.iter().step_by(11) {
+			let az_fn = NoAnalyzerFunction;
+			// A document whose changes carry its postings for every term is scored from them,
+			// never from what it stores ([`Scorer::score_from_additions`]), so it keeps its entry.
+			let qt = self.fti.extract_querying_terms(&ctx, &az_fn, query.to_owned()).await.unwrap();
+			let added =
+				|doc_id: DocId| qt.scored.iter().any(|term| term.added().contains_key(&doc_id));
+			for doc_id in doc_ids.iter().step_by(11).filter(|doc_id| !added(**doc_id)) {
 				tx.del_key(&self.ikb.new_dt(*doc_id)).await.unwrap();
 			}
-			let az_fn = NoAnalyzerFunction;
+			let added = doc_ids.iter().filter(|doc_id| added(**doc_id)).count();
+			drop(qt);
 			let scorer = self.fti.new_scorer(&ctx).await.unwrap().expect("a BM25 index");
 			for mode in 0..3 {
 				let mut qt =
@@ -4430,8 +6006,23 @@ mod tests {
 					expected_shuffled,
 					"format {format}, step {step}, `{query}`, mode {mode}: shuffled batch"
 				);
+				// Documents carrying a word of the query, as a hits iterator lists them, score
+				// alike when scored as hits.
+				let carriers: Vec<DocId> =
+					doc_ids.iter().copied().filter(|doc_id| qt.carries_any(*doc_id)).collect();
+				let hits = scorer.score_hits(&self.fti, &tx, &qt, &carriers).await.unwrap();
+				let expected_hits: Vec<u32> = carriers
+					.iter()
+					.map(|doc_id| expected[doc_ids.binary_search(doc_id).unwrap()])
+					.collect();
+				assert_eq!(
+					hits.iter().map(|score| score.to_bits()).collect::<Vec<_>>(),
+					expected_hits,
+					"format {format}, step {step}, `{query}`, mode {mode}: hits"
+				);
 			}
 			tx.cancel().await.unwrap();
+			added
 		}
 	}
 
@@ -4556,7 +6147,8 @@ mod tests {
 		// A round of two entries folds node 1's changes; the next folds node 2's.
 		for limit in [2, 1024] {
 			let tx = test.new_tx(TransactionType::Write).await;
-			let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, limit).await.unwrap();
+			let plan =
+				test.fti.prepare_term_docs_compaction_with_limit(&tx, limit, None).await.unwrap();
 			assert!(test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap());
 			tx.commit().await.unwrap();
 		}
@@ -4612,6 +6204,90 @@ mod tests {
 			tx.get_key(&test.ikb.new_tp("hello", start), None).await.unwrap().expect("the block");
 		tx.cancel().await.unwrap();
 		assert_eq!(block.entries(), Some(vec![(doc_id, 3, 30)]));
+	}
+
+	/// A query scores an uncompacted document from its change's posting only
+	/// where its changes alone give it, as compaction places an entry: one
+	/// addition and at most a removal by the same transaction. Otherwise it
+	/// reads the document, whose stored posting here differs from the change's.
+	#[test(tokio::test)]
+	async fn a_query_scores_a_document_from_its_change_only_where_compaction_would() {
+		let test =
+			TestContext::at_format(crate::catalog::FULLTEXT_POSTING_BLOCKS_FORMAT_VERSION).await;
+		let az_fn = NoAnalyzerFunction;
+		let stored = |f| DocumentTerms {
+			terms: [(
+				"hello".into(),
+				TermDocument {
+					f,
+					o: Vec::new(),
+				},
+			)]
+			.into_iter()
+			.collect(),
+		};
+		// Documents 1 to 4 placed in the term's blocks; 9 carries the term as well,
+		// so the term's idf is the same in every case.
+		let placed = RoaringTreemap::from_iter([1, 2, 3, 4, 9]);
+		let tx = test.new_tx(TransactionType::Write).await;
+		test.write_tx_addition(&tx, "hello", 3, &placed, placed.iter().map(|_| (1, 10))).await;
+		tx.commit().await.unwrap();
+		test.drain_term_docs(1024).await;
+		let tx = test.new_tx(TransactionType::Write).await;
+		for doc_id in 1..=4 {
+			tx.set_key(&test.ikb.new_dt(doc_id), &stored(3)).await.unwrap();
+			tx.set_key(&test.ikb.new_dl(doc_id), &30).await.unwrap();
+		}
+		// 1: a removal and an addition by the same transaction (node 2).
+		test.write_tx_delta(&tx, "hello", 2, false, &RoaringTreemap::from_iter([1])).await;
+		// 2: a removal on node 1 and an addition on node 2.
+		test.write_tx_delta(&tx, "hello", 1, false, &RoaringTreemap::from_iter([2])).await;
+		// 3: two additions, on nodes 2 and 4, and a removal on node 4.
+		test.write_tx_delta(&tx, "hello", 4, false, &RoaringTreemap::from_iter([3])).await;
+		test.write_tx_addition(&tx, "hello", 4, &RoaringTreemap::from_iter([3]), [(2, 20)]).await;
+		// 4: a per-document change beside its addition and removal.
+		test.write_tx_delta(&tx, "hello", 5, false, &RoaringTreemap::from_iter([4])).await;
+		test.write_tx_addition(&tx, "hello", 5, &RoaringTreemap::from_iter([4]), [(2, 20)]).await;
+		test.write_tt_delta(&tx, "hello", 4, 6, false).await;
+		test.write_tt_delta(&tx, "hello", 4, 6, true).await;
+		test.write_tx_addition(
+			&tx,
+			"hello",
+			2,
+			&RoaringTreemap::from_iter([1, 2, 3]),
+			[(2, 20), (2, 20), (2, 20)],
+		)
+		.await;
+		tx.commit().await.unwrap();
+		let ctx = test.ds.env(TransactionType::Read).await;
+		let tx = ctx.tx();
+		let scorer = test.fti.new_scorer(&ctx).await.unwrap().expect("a BM25 index");
+		let qt = test.fti.extract_querying_terms(&ctx, &az_fn, "hello".to_owned()).await.unwrap();
+		let added: Vec<DocId> = {
+			let mut added: Vec<DocId> = qt.scored[0].added().keys().copied().collect();
+			added.sort_unstable();
+			added
+		};
+		assert_eq!(added, vec![1], "the documents scored from their changes");
+		let stored_qt = test
+			.fti
+			.extract_querying_terms(&ctx, &az_fn, "hello".to_owned())
+			.await
+			.unwrap()
+			.scored_as_stored();
+		assert!(stored_qt.scored[0].added().is_empty());
+		// The change's posting (2, 20) scores 1; the stored one (3, 30) scores 2 to 4.
+		let idf = scorer.idfs(&qt)[0];
+		let from = |f, length: u64| scorer.bm25.score_with_idf(idf, f, length as f64) as f32;
+		for (doc_id, expected) in
+			[(1, from(2, 20)), (2, from(3, 30)), (3, from(3, 30)), (4, from(3, 30))]
+		{
+			let score = scorer.score(&test.fti, &tx, &qt, doc_id).await.unwrap();
+			assert_eq!(score.to_bits(), expected.to_bits(), "doc {doc_id}");
+		}
+		let batch = scorer.score_batch(&test.fti, &tx, &qt, &[1, 2, 3, 4]).await.unwrap();
+		assert_eq!(batch, vec![from(2, 20), from(3, 30), from(3, 30), from(3, 30)]);
+		tx.cancel().await.unwrap();
 	}
 
 	/// An addition whose postings hold a frequency of zero for a document, the
@@ -4684,7 +6360,8 @@ mod tests {
 		// round to read the document again for.
 		for limit in [1, 1024] {
 			let tx = test.new_tx(TransactionType::Write).await;
-			let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, limit).await.unwrap();
+			let plan =
+				test.fti.prepare_term_docs_compaction_with_limit(&tx, limit, None).await.unwrap();
 			assert!(test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap());
 			tx.commit().await.unwrap();
 		}
@@ -5176,7 +6853,8 @@ mod tests {
 
 		let plan = {
 			let tx = test.new_tx(TransactionType::Read).await;
-			let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2).await.unwrap();
+			let plan =
+				test.fti.prepare_term_docs_compaction_with_limit(&tx, 2, None).await.unwrap();
 			tx.cancel().await.unwrap();
 			plan
 		};
@@ -5204,7 +6882,8 @@ mod tests {
 
 		loop {
 			let tx = test.new_tx(TransactionType::Write).await;
-			let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2).await.unwrap();
+			let plan =
+				test.fti.prepare_term_docs_compaction_with_limit(&tx, 2, None).await.unwrap();
 			let has_more = plan.has_more();
 			let applied = test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap();
 			tx.commit().await.unwrap();
@@ -5249,7 +6928,7 @@ mod tests {
 		tx.cancel().await.unwrap();
 
 		let tx = test.new_tx(TransactionType::Read).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2, None).await.unwrap();
 		tx.cancel().await.unwrap();
 		assert_eq!(
 			plan.tx_keys.len(),
@@ -5262,7 +6941,8 @@ mod tests {
 		// reaches zero, however wide the entries are.
 		loop {
 			let tx = test.new_tx(TransactionType::Write).await;
-			let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2).await.unwrap();
+			let plan =
+				test.fti.prepare_term_docs_compaction_with_limit(&tx, 2, None).await.unwrap();
 			let has_more = plan.has_more();
 			let applied = test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap();
 			tx.commit().await.unwrap();
@@ -5312,7 +6992,7 @@ mod tests {
 		test.index_batch_in_one_tx(&docs, &content).await;
 
 		let tx = test.new_tx(TransactionType::Read).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 3).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 3, None).await.unwrap();
 		tx.cancel().await.unwrap();
 
 		assert_eq!(plan.tt_keys.len(), 3, "the legacy entries spend the whole budget");
@@ -5350,7 +7030,7 @@ mod tests {
 		test.index_batch_in_one_tx(&behind, &one_term).await;
 
 		let tx = test.new_tx(TransactionType::Read).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 3).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 3, None).await.unwrap();
 		tx.cancel().await.unwrap();
 
 		let folded: Vec<String> = plan.tx_keys.iter().map(|k| k.term.to_string()).collect();
@@ -5379,7 +7059,7 @@ mod tests {
 		test.index_batch_in_one_tx(&wide, &second).await;
 
 		let tx = test.new_tx(TransactionType::Read).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 3).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 3, None).await.unwrap();
 		tx.cancel().await.unwrap();
 
 		let folded: Vec<String> = plan.tx_keys.iter().map(|k| k.term.to_string()).collect();
@@ -5420,7 +7100,7 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let tx = test.new_tx(TransactionType::Write).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 1).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 1, None).await.unwrap();
 		assert_eq!(plan.tx_keys.len(), 1, "a round is bounded by its budget, not by the term");
 		assert!(test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap());
 		tx.commit().await.unwrap();
@@ -5477,7 +7157,7 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let tx = test.new_tx(TransactionType::Write).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 1).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 1, None).await.unwrap();
 		assert_eq!(plan.tx_keys.len(), 1, "a round is bounded by its budget, not by the term");
 		assert!(test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap());
 		tx.commit().await.unwrap();
@@ -5523,7 +7203,7 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let tx = test.new_tx(TransactionType::Write).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 1).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 1, None).await.unwrap();
 		assert_eq!(plan.tt_keys.len(), 1, "a round is bounded by its budget, not by the term");
 		assert!(test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap());
 		tx.commit().await.unwrap();
@@ -5568,7 +7248,7 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let tx = test.new_tx(TransactionType::Write).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 1).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 1, None).await.unwrap();
 		assert_eq!(
 			plan.tx_keys.iter().map(|k| k.term.as_ref()).collect::<Vec<_>>(),
 			vec!["aaa"],
@@ -5749,7 +7429,7 @@ mod tests {
 		let before = test.query_docs("omega").await;
 
 		let tx = test.new_tx(TransactionType::Write).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 1).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 1, None).await.unwrap();
 		assert!(plan.has_more());
 		assert!(plan.standalone_residuals.is_empty(), "omega's deltas were not captured");
 		assert!(test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap());
@@ -5776,7 +7456,7 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let tx = test.new_tx(TransactionType::Write).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2, None).await.unwrap();
 		assert_eq!(plan.standalone_residuals.len(), 2);
 		assert!(plan.has_more(), "the third residual is the next round's");
 		tx.cancel().await.unwrap();
@@ -5785,6 +7465,130 @@ mod tests {
 		for (doc, term) in ["a", "b", "c"].into_iter().enumerate() {
 			assert_eq!(test.term_residual(term).await, None);
 			assert_eq!(test.term_docs(term).await, Some(RoaringTreemap::from_iter([doc as DocId])));
+		}
+	}
+
+	/// A round that resumes at a term reads nothing sorting before it: a delta
+	/// written there since, and a residual there, wait for a round that starts
+	/// at the head rather than being folded as terms captured whole. The drain
+	/// still folds every one of them.
+	#[test(tokio::test)]
+	async fn a_resumed_round_folds_nothing_before_its_start() {
+		let test = TestContext::new().await;
+		let tx = test.new_tx(TransactionType::Write).await;
+		for term in ["a", "b", "c", "d", "e"] {
+			test.write_tx_delta(&tx, term, 1, true, &RoaringTreemap::from_iter([1, 2, 3])).await;
+		}
+		tx.commit().await.unwrap();
+
+		// A budget of four documents folds `a` and `b` and stops there.
+		let tx = test.new_tx(TransactionType::Write).await;
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 4, None).await.unwrap();
+		let resume = plan.resume_after_apply().expect("the round stopped short of the end");
+		assert_eq!(resume.term, "b");
+		assert!(test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap());
+		tx.commit().await.unwrap();
+
+		let tx = test.new_tx(TransactionType::Write).await;
+		test.write_tx_delta(&tx, "a", 2, true, &RoaringTreemap::from_iter([7])).await;
+		tx.set_key(&test.ikb.new_tr_root("aa"), &TermDocsResidual::new([(5, 1)])).await.unwrap();
+		test.write_tx_delta(&tx, "b", 0, false, &RoaringTreemap::from_iter([1])).await;
+		tx.commit().await.unwrap();
+
+		let tx = test.new_tx(TransactionType::Write).await;
+		let plan =
+			test.fti.prepare_term_docs_compaction_with_limit(&tx, 4, Some(&resume)).await.unwrap();
+		assert!(plan.resumed());
+		assert!(!plan.deltas_by_term.contains_key("a"), "a resumed round read a term before it");
+		assert!(plan.standalone_residuals.is_empty(), "a residual before the start was captured");
+		assert!(plan.deltas_by_term.contains_key("b"), "the start term's own deltas are read");
+		tx.cancel().await.unwrap();
+
+		test.drain_term_docs_resuming(4).await;
+		let expected: [(&str, &[DocId]); 6] = [
+			("a", &[1, 2, 3, 7]),
+			("aa", &[5]),
+			("b", &[2, 3]),
+			("c", &[1, 2, 3]),
+			("d", &[1, 2, 3]),
+			("e", &[1, 2, 3]),
+		];
+		for (term, docs) in expected {
+			assert_eq!(
+				test.query_docs(term).await,
+				RoaringTreemap::from_iter(docs.iter().copied())
+			);
+			assert_eq!(test.term_residual(term).await, None, "{term} kept a residual");
+		}
+	}
+
+	/// A resume holds only at the generation the round that set it committed:
+	/// once another round has folded, a plan starts at the head.
+	#[test(tokio::test)]
+	async fn a_resume_from_another_generation_starts_at_the_head() {
+		let test = TestContext::new().await;
+		let tx = test.new_tx(TransactionType::Write).await;
+		for term in ["a", "b", "c"] {
+			test.write_tx_delta(&tx, term, 1, true, &RoaringTreemap::from_iter([1, 2])).await;
+		}
+		tx.commit().await.unwrap();
+
+		let tx = test.new_tx(TransactionType::Write).await;
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2, None).await.unwrap();
+		let mut resume = plan.resume_after_apply().expect("the round stopped short of the end");
+		tx.cancel().await.unwrap();
+
+		resume.generation += 1;
+		let tx = test.new_tx(TransactionType::Write).await;
+		let plan =
+			test.fti.prepare_term_docs_compaction_with_limit(&tx, 2, Some(&resume)).await.unwrap();
+		assert!(!plan.resumed());
+		assert!(plan.deltas_by_term.contains_key("a"));
+		tx.cancel().await.unwrap();
+	}
+
+	/// Draining with rounds that resume leaves every term's postings and
+	/// residuals as draining with rounds that each start at the head does.
+	#[test(tokio::test)]
+	async fn a_resuming_drain_compacts_to_what_a_head_drain_does() {
+		let head = TestContext::new().await;
+		let resuming = TestContext::new().await;
+		let terms: Vec<String> = (0..12).map(|i| format!("t{i:02}")).collect();
+		for test in [&head, &resuming] {
+			let tx = test.new_tx(TransactionType::Write).await;
+			for (i, term) in terms.iter().enumerate() {
+				let i = i as DocId;
+				test.write_tx_delta(&tx, term, 1, true, &RoaringTreemap::from_iter(i..i + 4)).await;
+				test.write_tx_delta(&tx, term, 2, false, &RoaringTreemap::from_iter([i + 1])).await;
+				if i.is_multiple_of(3) {
+					test.write_tx_delta(
+						&tx,
+						term,
+						3,
+						true,
+						&RoaringTreemap::from_iter([i + 1, 40]),
+					)
+					.await;
+				}
+			}
+			tx.set_key(&test.ikb.new_tr_root("t05"), &TermDocsResidual::new([(50, 1)]))
+				.await
+				.unwrap();
+			tx.set_key(&test.ikb.new_tr_root("zz"), &TermDocsResidual::new([(60, 1)]))
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		head.drain_term_docs(3).await;
+		resuming.drain_term_docs_resuming(3).await;
+		for term in terms.iter().map(String::as_str).chain(["zz"]) {
+			assert_eq!(head.term_docs(term).await, resuming.term_docs(term).await, "{term}");
+			assert_eq!(
+				head.term_residual(term).await,
+				resuming.term_residual(term).await,
+				"{term}"
+			);
+			assert_eq!(head.query_docs(term).await, resuming.query_docs(term).await, "{term}");
 		}
 	}
 
@@ -5802,7 +7606,7 @@ mod tests {
 
 		// One `!tx` entry of one document leaves one entry of a budget of two.
 		let tx = test.new_tx(TransactionType::Write).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2, None).await.unwrap();
 		assert_eq!(plan.standalone_residuals, vec!["b".to_string()]);
 		assert!(!plan.has_more(), "nothing is left beyond the residual captured");
 		assert!(test.fti.apply_term_docs_compaction(&tx, plan).await.unwrap());
@@ -5826,7 +7630,7 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let tx = test.new_tx(TransactionType::Write).await;
-		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2).await.unwrap();
+		let plan = test.fti.prepare_term_docs_compaction_with_limit(&tx, 2, None).await.unwrap();
 		tx.cancel().await.unwrap();
 		assert_eq!(plan.standalone_residuals.len(), 2);
 		assert!(!plan.has_more(), "no residual is left behind the ones captured");
@@ -6221,7 +8025,7 @@ mod tests {
 		test.remove_insert_task(&doc1).await;
 
 		let read_tx = test.new_tx(TransactionType::Read).await;
-		let plan = test.fti.prepare_compaction(&read_tx).await.unwrap();
+		let plan = test.fti.prepare_compaction(&read_tx, None).await.unwrap();
 		read_tx.cancel().await.unwrap();
 
 		test.remove_insert_task(&doc2).await;
@@ -6300,6 +8104,692 @@ mod tests {
 		assert!(doc_ids.windows(2).all(|w| w[0] < w[1]), "in doc-id order: {doc_ids:?}");
 	}
 
+	/// Lone bounds scaled to a nearby weighing bound every block's scores under
+	/// it, as tightly as within the drift allowed, and are refused past it or
+	/// under another `k1` or `b`.
+	#[test]
+	fn scaled_lone_bounds_bound_the_scores_of_a_nearby_weighing() {
+		use super::{LONE_BOUNDS_DRIFT, PostingBlock, round_up, scaled_lone_bounds};
+		use crate::kernels::fulltext::Bm25;
+		use crate::kernels::postings::{LoneBounds, WeighingKey};
+		let mut seed = 0x51_7cc1_b727_220au64;
+		let mut next = move |bound: u64| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed % bound
+		};
+		let blocks: Vec<_> = (0..64u64)
+			.map(|block| {
+				PostingBlock::from_entries(
+					(0..64u64).map(|at| (block * 64 + at, 1 + next(6), 3 + next(200))),
+				)
+			})
+			.collect();
+		let postings = crate::kernels::postings::TermPostings::from_blocks(&blocks).unwrap();
+		let exact = |bm25: &Bm25, idf: f64| -> (WeighingKey, LoneBounds) {
+			let weigh = bm25.weigh_key();
+			let key = [idf.to_bits(), weigh[0], weigh[1], weigh[2], weigh[3]];
+			let mut bounds = Vec::new();
+			let mut best_of_all = 0.0f64;
+			for (_, impacts) in postings.block_impacts() {
+				let best = impacts.iter().fold(0.0f64, |best, (frequency, length)| {
+					best.max(bm25.score_with_idf(idf, *frequency, *length as f64))
+				});
+				best_of_all = best_of_all.max(best);
+				bounds.push(round_up(best));
+			}
+			let bounds: Arc<[f32]> = bounds.into();
+			let lone = LoneBounds {
+				starts: postings.block_impacts().map(|(first, _)| first).collect(),
+				ceiling: bounds.iter().copied().reduce(f32::max),
+				floor: bounds.iter().copied().reduce(f32::min),
+				order: Arc::new(crate::kernels::postings::HeadOrder::new(Arc::clone(&bounds))),
+				bounds,
+				best: best_of_all,
+			};
+			(key, lone)
+		};
+		let base_bm25 = Bm25::new(1.2, 0.75, 100_000, 10_000_000);
+		let (base_key, base) = exact(&base_bm25, base_bm25.idf(4096.0));
+		// Documents written since: more of them, a little longer or shorter on average, and the
+		// term carried by more or fewer.
+		for (docs, length, carrying) in [
+			(100_010, 10_002_000i128, 4100.0),
+			(100_010, 9_999_000, 4090.0),
+			(100_500, 10_090_000, 4300.0),
+			(99_000, 9_850_000, 4000.0),
+		] {
+			let bm25 = Bm25::new(1.2, 0.75, docs, length);
+			let (key, now) = exact(&bm25, bm25.idf(carrying));
+			let scaled = scaled_lone_bounds(&base_key, &base, &key).expect("a nearby weighing");
+			for (at, (scaled, exact)) in scaled.bounds.iter().zip(now.bounds.iter()).enumerate() {
+				assert!(scaled >= exact, "block {at}: {scaled} < {exact}");
+				assert!(*scaled <= exact * (LONE_BOUNDS_DRIFT as f32) * 1.0001, "block {at}");
+			}
+			assert!(scaled.best >= now.best);
+			assert!(scaled.ceiling >= now.ceiling && scaled.floor >= now.floor);
+			assert!(Arc::ptr_eq(&scaled.order, &base.order), "the order is shared");
+			// The order is chosen by the bounds worked out, and is an order of the derived ones.
+			assert!(Arc::ptr_eq(&scaled.order.by, &base.bounds), "the order is chosen by the base");
+			let mut by_base: Vec<usize> = (0..base.bounds.len()).collect();
+			by_base.sort_by(|a, b| base.bounds[*b].total_cmp(&base.bounds[*a]));
+			assert!(
+				by_base.windows(2).all(|pair| scaled.bounds[pair[0]] >= scaled.bounds[pair[1]]),
+				"the base's order ranks no derived bound above a higher one"
+			);
+		}
+		// Lengths moved further than the drift allowed, or another `b`, are worked out afresh.
+		let far = Bm25::new(1.2, 0.75, 100_000, 10_500_000);
+		let (key, _) = exact(&far, far.idf(4096.0));
+		assert!(scaled_lone_bounds(&base_key, &base, &key).is_none());
+		let other = Bm25::new(1.2, 0.5, 100_000, 10_000_000);
+		let (key, _) = exact(&other, other.idf(4096.0));
+		assert!(scaled_lone_bounds(&base_key, &base, &key).is_none());
+	}
+
+	/// A lone term whose postings are stale for some documents is still taken
+	/// scored: those documents' hits are handed on unscored, for the caller to
+	/// score from what they store, and every other hit is scored from its entry.
+	/// The k-th best score is that of the k-th best hit the postings answer, so
+	/// a stale entry scoring better than its document now never raises it, and
+	/// a floor at it keeps every hit that can be among the best.
+	#[test(tokio::test)]
+	async fn a_lone_term_with_uncompacted_documents_is_taken_scored_around_them() {
+		let test =
+			TestContext::at_format(crate::catalog::FULLTEXT_POSTING_BLOCKS_FORMAT_VERSION).await;
+		let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+		let mut next = move |bound: u64| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed % bound
+		};
+		let rids: Vec<RecordId> =
+			(0..3000).map(|i| RecordId::new("t".into(), format!("d{i:05}"))).collect();
+		// The documents rewritten later start as the best scoring of all: short, carrying the
+		// term often. Their compacted entries stay so once they are rewritten to score little.
+		let rewritten = |at: usize| at.is_multiple_of(89);
+		for (at, rid) in rids.iter().enumerate() {
+			let body = if rewritten(at) {
+				"apple apple apple apple apple apple".to_string()
+			} else {
+				let mut words = vec!["apple"; (1 + next(3)) as usize];
+				words.extend(std::iter::repeat_n("filler", (4 + next(40)) as usize));
+				words.join(" ")
+			};
+			test.rewrite(rid, None, Some(&body)).await;
+		}
+		test.drain_term_docs(100_000).await;
+		for (at, rid) in rids.iter().enumerate().filter(|(at, _)| rewritten(*at)) {
+			// Every other rewritten document drops the term, the rest keep it once, at length.
+			let body = if at.is_multiple_of(2) {
+				format!("apple {}", ["filler"; 60].join(" "))
+			} else {
+				["filler"; 10].join(" ")
+			};
+			test.rewrite(rid, None, Some(&body)).await;
+		}
+		// A document new since the compaction carries the term too.
+		let new = RecordId::new("t".into(), "new".to_string());
+		test.rewrite(&new, None, Some("apple filler")).await;
+		let (ctx, tx) = test.new_read_env().await;
+		let scorer = test.fti.new_scorer(&ctx).await.unwrap().expect("a BM25 index");
+		let qt = test
+			.fti
+			.extract_querying_terms(&ctx, &NoAnalyzerFunction, "apple".to_owned())
+			.await
+			.unwrap();
+		let bounds = qt.block_bounds(&scorer).expect("posting blocks bound the score");
+		let idfs = scorer.idfs(&qt);
+		let score = |frequency, length| {
+			scorer.bm25.score_with_idf(idfs[0], frequency, length as f64) as f32
+		};
+		let and = crate::expr::operator::BooleanOperator::And;
+		let all = test.fti.new_hits_iterator(&qt, and).unwrap().take_doc_ids(usize::MAX);
+		let unscored: Vec<DocId> =
+			all.iter().copied().filter(|doc_id| qt.is_uncompacted(*doc_id)).collect();
+		assert!(unscored.len() > 2, "some hits are uncompacted: {unscored:?}");
+		let all_scores = scorer.score_batch(&test.fti, &tx, &qt, &all).await.unwrap();
+		let mut entries = Vec::new();
+		// Every hit is taken once: those the postings answer with their scores, the
+		// uncompacted ones unscored.
+		for limit in [1, 7, 100] {
+			let mut hits = test.fti.new_hits_iterator(&qt, and).unwrap();
+			let mut taken = Vec::new();
+			loop {
+				let (batch, scores, _) = hits
+					.take_scored_within(
+						limit,
+						&qt,
+						&bounds,
+						|_| true,
+						|_| true,
+						score,
+						&mut entries,
+					)
+					.expect("a lone term with uncompacted documents is taken scored");
+				if batch.is_empty() {
+					break;
+				}
+				taken.extend(batch.into_iter().zip(scores));
+			}
+			let mut docs: Vec<DocId> = taken.iter().map(|(doc_id, _)| *doc_id).collect();
+			docs.sort_unstable();
+			assert_eq!(docs, all, "by {limit}");
+			for (doc_id, score) in &taken {
+				match score {
+					Some(score) => {
+						assert!(!qt.is_uncompacted(*doc_id), "by {limit}: {doc_id} is stale");
+						let at = all.binary_search(doc_id).expect("a hit");
+						assert_eq!(score.to_bits(), all_scores[at].to_bits(), "{doc_id}");
+					}
+					None => assert!(qt.is_uncompacted(*doc_id), "by {limit}: {doc_id}"),
+				}
+			}
+		}
+		// A scan that took some hits unscored before taking the rest scored takes every hit once.
+		for first in [1, 50, 1500] {
+			let mut hits = test.fti.new_hits_iterator(&qt, and).unwrap();
+			let mut docs = hits.take_doc_ids(first);
+			loop {
+				let (batch, _, _) = hits
+					.take_scored_within(7, &qt, &bounds, |_| true, |_| true, score, &mut entries)
+					.expect("taken scored");
+				if batch.is_empty() {
+					break;
+				}
+				docs.extend(batch);
+			}
+			docs.sort_unstable();
+			assert_eq!(docs, all, "after {first} taken unscored");
+		}
+		// The k-th best is that of the hits the postings answer, the stale entries left out.
+		let mut answered: Vec<f32> = all
+			.iter()
+			.zip(&all_scores)
+			.filter(|(doc_id, _)| !qt.is_uncompacted(**doc_id))
+			.map(|(_, score)| *score)
+			.collect();
+		answered.sort_by(|a, b| b.total_cmp(a));
+		for k in [1, 2, 7, 100] {
+			let mut hits = test.fti.new_hits_iterator(&qt, and).unwrap();
+			let kth = hits
+				.kth_score(k, &qt, &bounds, score, &mut entries, usize::MAX)
+				.expect("enough hits");
+			assert_eq!(kth.to_bits(), answered[k - 1].to_bits(), "k {k}");
+			// Under that floor, every uncompacted hit and every hit scoring it or above is taken.
+			hits.set_floor(kth);
+			let mut taken = Vec::new();
+			loop {
+				let (batch, scores, _) = hits
+					.take_scored_within(7, &qt, &bounds, |_| true, |_| true, score, &mut entries)
+					.expect("taken scored");
+				if batch.is_empty() {
+					break;
+				}
+				taken.extend(batch.into_iter().zip(scores));
+			}
+			let mut expected: Vec<DocId> = all
+				.iter()
+				.zip(&all_scores)
+				.filter(|(doc_id, score)| qt.is_uncompacted(**doc_id) || **score >= kth)
+				.map(|(doc_id, _)| *doc_id)
+				.collect();
+			expected.sort_unstable();
+			let mut docs: Vec<DocId> = taken.iter().map(|(doc_id, _)| *doc_id).collect();
+			docs.sort_unstable();
+			assert_eq!(docs, expected, "k {k}");
+		}
+	}
+
+	/// Hits bounded by every term's exact score but the most common term's, which
+	/// takes its block's best, keep every hit whose score beats the threshold, the
+	/// uncompacted ones among them, in order, and pass some over.
+	#[test(tokio::test)]
+	async fn bounding_the_common_term_by_its_blocks_keeps_every_hit_that_beats() {
+		let test =
+			TestContext::at_format(crate::catalog::FULLTEXT_POSTING_BLOCKS_FORMAT_VERSION).await;
+		let mut seed = 0x2545_f491_4f6c_dd1du64;
+		let mut next = move |bound: u64| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed % bound
+		};
+		let rids: Vec<RecordId> =
+			(0..3000).map(|i| RecordId::new("t".into(), format!("d{i:05}"))).collect();
+		let body = |next: &mut dyn FnMut(u64) -> u64| {
+			let mut words = vec!["common"; (1 + next(4)) as usize];
+			if next(5) == 0 {
+				words.extend(std::iter::repeat_n("rare", (1 + next(3)) as usize));
+			}
+			words.extend(std::iter::repeat_n("filler", next(40) as usize));
+			words.join(" ")
+		};
+		for rid in &rids {
+			test.rewrite(rid, None, Some(&body(&mut next))).await;
+		}
+		test.drain_term_docs(100_000).await;
+		for at in (0..rids.len()).step_by(89) {
+			test.rewrite(&rids[at], None, Some(&body(&mut next))).await;
+		}
+		let (ctx, tx) = test.new_read_env().await;
+		let scorer = test.fti.new_scorer(&ctx).await.unwrap().expect("a BM25 index");
+		let mut passed_over = 0;
+		let mut scored = 0;
+		for query in ["common rare", "rare common", "common rare filler", "filler rare common"] {
+			let qt = test
+				.fti
+				.extract_querying_terms(&ctx, &NoAnalyzerFunction, query.to_owned())
+				.await
+				.unwrap();
+			let idfs = scorer.idfs(&qt);
+			let all = test
+				.fti
+				.new_hits_iterator(&qt, crate::expr::operator::BooleanOperator::And)
+				.unwrap()
+				.take_doc_ids(usize::MAX);
+			assert!(all.iter().any(|doc_id| qt.is_uncompacted(*doc_id)));
+			let scores = scorer.score_batch(&test.fti, &tx, &qt, &all).await.unwrap();
+			let mut levels = scores.clone();
+			levels.sort_by(f32::total_cmp);
+			levels.dedup();
+			for threshold in levels.iter().copied().chain([-1.0]) {
+				let (kept, kept_scores) =
+					scorer.scored_within_term_bounds(&qt, &idfs, all.clone(), |b| b > threshold);
+				let kept_scores = kept_scores.expect("the hits are bounded");
+				for (doc_id, score) in kept.iter().zip(&kept_scores) {
+					if let Some(score) = score {
+						let at = all.binary_search(doc_id).expect("a hit");
+						assert_eq!(
+							score.to_bits(),
+							scores[at].to_bits(),
+							"`{query}`: hit {doc_id} scored as its postings score it"
+						);
+						scored += 1;
+					}
+				}
+				assert!(kept.windows(2).all(|w| w[0] < w[1]), "`{query}` above {threshold}");
+				assert!(kept.iter().all(|doc_id| all.contains(doc_id)));
+				for (doc_id, score) in all.iter().zip(&scores) {
+					if *score > threshold || qt.is_uncompacted(*doc_id) {
+						assert!(
+							kept.contains(doc_id),
+							"`{query}` above {threshold}: hit {doc_id} scoring {score} passed over"
+						);
+					}
+				}
+				passed_over += all.len() - kept.len();
+			}
+		}
+		assert!(passed_over > 0, "some hit is passed over");
+		assert!(scored > 0, "some hit is scored as it is bounded");
+	}
+
+	/// The hits of a lone term taken with their scores, a block at a time, are the
+	/// hits a bounded take takes, in order, scored as their postings score them,
+	/// with as many passed over, for thresholds from none passed over to all, and
+	/// batch sizes from one hit up.
+	#[test(tokio::test)]
+	async fn a_lone_term_is_taken_scored_as_it_is_taken_and_scored() {
+		let test =
+			TestContext::at_format(crate::catalog::FULLTEXT_POSTING_BLOCKS_FORMAT_VERSION).await;
+		let mut seed = 0x2545_f491_4f6c_dd1du64;
+		let mut next = move |bound: u64| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed % bound
+		};
+		let rids: Vec<RecordId> =
+			(0..3000).map(|i| RecordId::new("t".into(), format!("d{i:05}"))).collect();
+		for rid in &rids {
+			let mut words = Vec::new();
+			if next(3) != 0 {
+				words.extend(std::iter::repeat_n("apple", (1 + next(4)) as usize));
+			}
+			words.extend(std::iter::repeat_n("filler", (1 + next(40)) as usize));
+			test.rewrite(rid, None, Some(&words.join(" "))).await;
+		}
+		test.drain_term_docs(100_000).await;
+		let (ctx, tx) = test.new_read_env().await;
+		let scorer = test.fti.new_scorer(&ctx).await.unwrap().expect("a BM25 index");
+		let qt = test
+			.fti
+			.extract_querying_terms(&ctx, &NoAnalyzerFunction, "apple".to_owned())
+			.await
+			.unwrap();
+		let bounds = qt.block_bounds(&scorer).expect("posting blocks bound the score");
+		let idfs = scorer.idfs(&qt);
+		let and = crate::expr::operator::BooleanOperator::And;
+		let all = test.fti.new_hits_iterator(&qt, and).unwrap().take_doc_ids(usize::MAX);
+		let all_scores = scorer.score_batch(&test.fti, &tx, &qt, &all).await.unwrap();
+		let mut levels: Vec<f32> = bounds.bounds.to_vec();
+		levels.sort_by(f32::total_cmp);
+		levels.dedup();
+		let mut entries = Vec::new();
+		for threshold in levels.iter().copied().chain([-1.0, f32::MAX]) {
+			for limit in [1, 7, 100, usize::MAX] {
+				let (mut by_take, mut by_scored) = (Vec::new(), Vec::new());
+				let (mut passed_take, mut passed_scored) = (0, 0);
+				let mut hits = test.fti.new_hits_iterator(&qt, and).unwrap();
+				loop {
+					let (batch, passed) =
+						hits.take_doc_ids_within(limit, &qt, &bounds, |b| b > threshold);
+					passed_take += passed;
+					if batch.is_empty() {
+						break;
+					}
+					by_take.extend(batch);
+				}
+				let mut hits = test.fti.new_hits_iterator(&qt, and).unwrap();
+				loop {
+					let (batch, scores, passed) = hits
+						.take_scored_within(
+							limit,
+							&qt,
+							&bounds,
+							|b| b > threshold,
+							|_| true,
+							|frequency, length| {
+								scorer.bm25.score_with_idf(idfs[0], frequency, length as f64) as f32
+							},
+							&mut entries,
+						)
+						.expect("a lone term's hits are taken scored");
+					passed_scored += passed;
+					if batch.is_empty() {
+						break;
+					}
+					by_scored.extend(
+						batch
+							.into_iter()
+							.zip(scores.into_iter().map(|s| s.expect("a compacted hit is scored"))),
+					);
+				}
+				let doc_ids: Vec<DocId> = by_scored.iter().map(|(doc_id, _)| *doc_id).collect();
+				assert_eq!(doc_ids, by_take, "above {threshold}, by {limit}");
+				assert_eq!(passed_scored, passed_take, "above {threshold}, by {limit}");
+				for (doc_id, score) in &by_scored {
+					let at = all.binary_search(doc_id).expect("a hit");
+					assert_eq!(score.to_bits(), all_scores[at].to_bits(), "{doc_id}");
+				}
+			}
+		}
+		// The k-th best score is that of the k-th hit by score, and a take above
+		// it as a floor keeps every hit scoring it or above, ties included.
+		let score = |frequency, length| {
+			scorer.bm25.score_with_idf(idfs[0], frequency, length as f64) as f32
+		};
+		let mut ranked = all_scores.clone();
+		ranked.sort_by(|a, b| b.total_cmp(a));
+		let mut hits = test.fti.new_hits_iterator(&qt, and).unwrap();
+		for k in [1, 2, 7, 100, all.len() - 1, all.len()] {
+			let kth = hits
+				.kth_score(k, &qt, &bounds, score, &mut entries, usize::MAX)
+				.expect("enough hits");
+			assert_eq!(kth.to_bits(), ranked[k - 1].to_bits(), "k {k}");
+			let mut taken = Vec::new();
+			let mut passed = 0;
+			let mut floored = test.fti.new_hits_iterator(&qt, and).unwrap();
+			floored.set_floor(kth);
+			loop {
+				let (batch, scores, skipped) = floored
+					.take_scored_within(100, &qt, &bounds, |_| true, |_| true, score, &mut entries)
+					.expect("a lone term's hits are taken scored");
+				passed += skipped;
+				if batch.is_empty() {
+					break;
+				}
+				taken.extend(
+					batch
+						.into_iter()
+						.zip(scores.into_iter().map(|s| s.expect("a compacted hit is scored"))),
+				);
+			}
+			let expected: Vec<DocId> = all
+				.iter()
+				.zip(&all_scores)
+				.filter(|(_, score)| **score >= kth)
+				.map(|(doc_id, _)| *doc_id)
+				.collect();
+			assert!(expected.len() >= k, "k {k}");
+			assert_eq!(taken.iter().map(|(d, _)| *d).collect::<Vec<_>>(), expected, "k {k}");
+			assert_eq!(passed as usize, all.len() - expected.len(), "k {k}");
+
+			// Under the floor the iterator found itself, the blocks it decoded are taken from
+			// the entries it held, with the same hits, scores and passes.
+			// Through the blocks listed as reaching the floor, and through every block.
+			for (limit, listing) in [1, 7, 100].into_iter().flat_map(|by| [(by, true), (by, false)])
+			{
+				let mut own = test.fti.new_hits_iterator(&qt, and).unwrap();
+				let found = own
+					.kth_score(k, &qt, &bounds, score, &mut entries, usize::MAX)
+					.expect("enough hits");
+				if let Some(seen) = own.seen.as_mut() {
+					assert!(seen.reaching.is_some(), "k {k}");
+					if !listing {
+						seen.reaching = None;
+					}
+				}
+				let held = own.seen.as_ref().map_or(0, |seen| seen.blocks.len());
+				assert!(k < 100 || held > 0, "k {k}");
+				assert!(
+					own.seen
+						.as_ref()
+						.is_none_or(|seen| seen.scored.len() <= k * super::HELD_PER_KEPT),
+					"k {k}"
+				);
+				own.set_floor(found);
+				let mut again = Vec::new();
+				let mut skipped = 0;
+				loop {
+					let (batch, scores, passed) = own
+						.take_scored_within(
+							limit,
+							&qt,
+							&bounds,
+							|_| true,
+							|_| true,
+							score,
+							&mut entries,
+						)
+						.expect("a lone term's hits are taken scored");
+					skipped += passed;
+					if batch.is_empty() {
+						break;
+					}
+					again.extend(
+						batch
+							.into_iter()
+							.zip(scores.into_iter().map(|s| s.expect("a compacted hit is scored"))),
+					);
+				}
+				let again_bits: Vec<_> = again.iter().map(|(d, s)| (*d, s.to_bits())).collect();
+				let taken_bits: Vec<_> = taken.iter().map(|(d, s)| (*d, s.to_bits())).collect();
+				assert_eq!(again_bits, taken_bits, "k {k}, by {limit}, listing {listing}");
+				assert_eq!(skipped, passed, "k {k}, by {limit}, listing {listing}");
+			}
+		}
+		// A floor lifted after any number of takes, the hits all exhausted
+		// included, still yields every hit exactly once, with its score.
+		let kth =
+			hits.kth_score(7, &qt, &bounds, score, &mut entries, usize::MAX).expect("enough hits");
+		for (lift_after, limit) in [(0, 3), (1, 3), (2, 50), (5, 1), (usize::MAX, 100)] {
+			let mut floored = test.fti.new_hits_iterator(&qt, and).unwrap();
+			floored.set_floor(kth);
+			let mut taken = Vec::new();
+			let mut takes = 0;
+			loop {
+				if takes == lift_after {
+					floored.lift_floor();
+				}
+				let (batch, scores, _) = floored
+					.take_scored_within(
+						limit,
+						&qt,
+						&bounds,
+						|_| true,
+						|_| true,
+						score,
+						&mut entries,
+					)
+					.expect("a lone term's hits are taken scored");
+				takes += 1;
+				if batch.is_empty() {
+					if floored.floored() {
+						floored.lift_floor();
+						continue;
+					}
+					break;
+				}
+				taken.extend(
+					batch
+						.into_iter()
+						.zip(scores.into_iter().map(|s| s.expect("a compacted hit is scored"))),
+				);
+			}
+			taken.sort_by_key(|(doc_id, _)| *doc_id);
+			let doc_ids: Vec<DocId> = taken.iter().map(|(doc_id, _)| *doc_id).collect();
+			assert_eq!(doc_ids, all, "lifted after {lift_after} takes of {limit}");
+			for ((_, taken), expected) in taken.iter().zip(&all_scores) {
+				assert_eq!(taken.to_bits(), expected.to_bits());
+			}
+		}
+		// A floor lowered once the hits above it run out, as many times as a ladder of k-th
+		// scores allows, and lifted after any number of takes past a lowering, a replay of the
+		// hits between two floors under way included, still yields every hit exactly once.
+		let mut ladder: Vec<f32> = [2, 6, 12, 20]
+			.into_iter()
+			.filter_map(|k| hits.kth_score(k, &qt, &bounds, score, &mut entries, usize::MAX))
+			.collect();
+		ladder.dedup();
+		assert!(ladder.len() >= 2, "a ladder of floors: {ladder:?}");
+		let mut lowerings = 0;
+		for (lift_after, limit) in
+			[(0, 2), (1, 2), (2, 1), (3, 5), (usize::MAX, 4), (usize::MAX, 100)]
+		{
+			let mut floored = test.fti.new_hits_iterator(&qt, and).unwrap();
+			floored.set_floor(ladder[0]);
+			let mut rungs = ladder[1..].iter();
+			let mut taken = Vec::new();
+			let mut since = None;
+			loop {
+				if since == Some(lift_after) {
+					floored.lift_floor();
+				}
+				let (batch, scores, _) = floored
+					.take_scored_within(
+						limit,
+						&qt,
+						&bounds,
+						|_| true,
+						|_| true,
+						score,
+						&mut entries,
+					)
+					.expect("a lone term's hits are taken scored");
+				since = since.map(|since: usize| since + 1);
+				if batch.is_empty() {
+					if floored.floored() {
+						match rungs.next() {
+							Some(lower) => {
+								// A lowering refused while a replay is under way is a lift.
+								if floored.lower_floor(*lower) {
+									lowerings += 1;
+									since.get_or_insert(0);
+								} else {
+									floored.lift_floor();
+								}
+							}
+							None => floored.lift_floor(),
+						}
+						continue;
+					}
+					break;
+				}
+				taken.extend(
+					batch
+						.into_iter()
+						.zip(scores.into_iter().map(|s| s.expect("a compacted hit is scored"))),
+				);
+			}
+			taken.sort_by_key(|(doc_id, _)| *doc_id);
+			let doc_ids: Vec<DocId> = taken.iter().map(|(doc_id, _)| *doc_id).collect();
+			assert_eq!(doc_ids, all, "lowered, lifted after {lift_after} takes of {limit}");
+			for ((_, taken), expected) in taken.iter().zip(&all_scores) {
+				assert_eq!(taken.to_bits(), expected.to_bits());
+			}
+		}
+		assert!(lowerings >= 6, "{lowerings} floors lowered");
+		assert_eq!(
+			hits.kth_score(all.len() + 1, &qt, &bounds, score, &mut entries, usize::MAX),
+			None
+		);
+		assert_eq!(hits.kth_score(0, &qt, &bounds, score, &mut entries, usize::MAX), None);
+		// A floor costing more entries than the budget allows is not sought.
+		assert_eq!(hits.kth_score(all.len(), &qt, &bounds, score, &mut entries, 1), None);
+	}
+
+	/// A lone term's hits narrowed after a scored take are taken from what is kept alone: a later
+	/// take, scored or not, hands on no hit the narrowing dropped.
+	#[test(tokio::test)]
+	async fn a_lone_term_narrowed_after_a_scored_take_takes_the_kept_hits_alone() {
+		let test =
+			TestContext::at_format(crate::catalog::FULLTEXT_POSTING_BLOCKS_FORMAT_VERSION).await;
+		for i in 0..600 {
+			let rid = RecordId::new("t".into(), format!("d{i:05}"));
+			let body = format!("apple{}", " filler".repeat(1 + i % 30));
+			test.rewrite(&rid, None, Some(&body)).await;
+		}
+		test.drain_term_docs(100_000).await;
+		let (ctx, _tx) = test.new_read_env().await;
+		let scorer = test.fti.new_scorer(&ctx).await.unwrap().expect("a BM25 index");
+		let qt = test
+			.fti
+			.extract_querying_terms(&ctx, &NoAnalyzerFunction, "apple".to_owned())
+			.await
+			.unwrap();
+		let bounds = qt.block_bounds(&scorer).expect("posting blocks bound the score");
+		let idfs = scorer.idfs(&qt);
+		let score = |frequency, length| {
+			scorer.bm25.score_with_idf(idfs[0], frequency, length as f64) as f32
+		};
+		let and = crate::expr::operator::BooleanOperator::And;
+		let all = test.fti.new_hits_iterator(&qt, and).unwrap().take_doc_ids(usize::MAX);
+		let mut entries = Vec::new();
+		let mut hits = test.fti.new_hits_iterator(&qt, and).unwrap();
+		let (first, _, _) = hits
+			.take_scored_within(7, &qt, &bounds, |_| true, |_| true, score, &mut entries)
+			.expect("a lone term's hits are taken scored");
+		let last = *first.last().expect("hits taken");
+		let kept: RoaringTreemap = all.iter().copied().filter(|doc_id| doc_id % 2 == 0).collect();
+		assert!(hits.retain(&kept) > 0, "the narrowing drops hits");
+		let mut rest = Vec::new();
+		loop {
+			let batch = match hits.take_scored_within(
+				7,
+				&qt,
+				&bounds,
+				|_| true,
+				|_| true,
+				score,
+				&mut entries,
+			) {
+				Some((batch, _, _)) => batch,
+				None => hits.take_doc_ids(7),
+			};
+			if batch.is_empty() {
+				break;
+			}
+			rest.extend(batch);
+		}
+		let expected: Vec<DocId> =
+			all.iter().copied().filter(|doc_id| *doc_id > last && kept.contains(*doc_id)).collect();
+		assert_eq!(rest, expected);
+	}
+
 	/// A take passing hits over by their block bounds takes exactly the hits a
 	/// check of each hit's bound keeps, and of an `OR`, that carry a term
 	/// whose ceiling is not passed over, in order, with the others counted as
@@ -6360,10 +8850,15 @@ mod tests {
 				.unwrap();
 			let bounds = qt.block_bounds(&scorer).expect("posting blocks bound the score");
 			assert!(bounds.starts.len() > 3, "`{query}` spans several blocks");
+			let merged =
+				qt.block_bounds_from(&scorer, false).expect("posting blocks bound the score");
+			assert_eq!(bounds.starts, merged.starts, "`{query}`");
+			assert_eq!(bounds.bounds, merged.bounds, "`{query}`");
+			assert_eq!(bounds.terms, merged.terms, "`{query}`");
 			let all = test.fti.new_hits_iterator(&qt, op).unwrap().take_doc_ids(usize::MAX);
 			assert!(all.iter().any(|doc_id| qt.is_uncompacted(*doc_id)));
 			let scores = scorer.score_batch(&test.fti, &tx, &qt, &all).await.unwrap();
-			let mut levels: Vec<f32> = bounds.bounds.clone();
+			let mut levels: Vec<f32> = bounds.bounds.to_vec();
 			levels.extend(bounds.terms.iter().map(|(_, ceiling)| super::round_up(*ceiling)));
 			levels.sort_by(f32::total_cmp);
 			levels.dedup();
@@ -6585,7 +9080,7 @@ mod tests {
 				let tx = test.new_tx(TransactionType::Write).await;
 				let plan = test
 					.fti
-					.prepare_term_docs_compaction_with_limit(&tx, super::COUNT_BATCH_SIZE)
+					.prepare_term_docs_compaction_with_limit(&tx, super::COUNT_BATCH_SIZE, None)
 					.await
 					.unwrap();
 				let has_more = plan.has_more();
@@ -6601,5 +9096,70 @@ mod tests {
 				start.elapsed()
 			);
 		}
+	}
+
+	/// Each word of a query keeps the documents carrying it, a word the query
+	/// repeats at every occurrence, compacted or not.
+	#[test(tokio::test)]
+	async fn a_repeated_word_keeps_its_documents_at_each_occurrence() {
+		let test = TestContext::new().await;
+		let rids: Vec<RecordId> =
+			(0..3).map(|i| RecordId::new("t".into(), format!("d{i}"))).collect();
+		for (rid, body) in rids.iter().zip(["he hello", "he me", "he hello there"]) {
+			test.rewrite(rid, None, Some(body)).await;
+		}
+		for compacted in [false, true] {
+			if compacted {
+				test.drain_term_docs(100_000).await;
+			}
+			let (ctx, _) = test.new_read_env().await;
+			for (query, expected) in [
+				("he hello", vec![3, 2]),
+				("he hello he", vec![3, 2, 3]),
+				("hello he hello he", vec![2, 3, 2, 3]),
+			] {
+				let qt = test
+					.fti
+					.extract_querying_terms(&ctx, &NoAnalyzerFunction, query.to_owned())
+					.await
+					.unwrap();
+				let words: Vec<u64> =
+					qt.docs.iter().map(|docs| docs.as_ref().map_or(0, |d| d.len())).collect();
+				assert_eq!(words, expected, "`{query}`, compacted: {compacted}");
+			}
+		}
+	}
+
+	/// `distinct_terms` counts unique post-filter tokens across multi-value and
+	/// array inputs without duplicating terms that repeat within or across values.
+	#[test(tokio::test)]
+	async fn distinct_terms_counts_unique_filtered_tokens() {
+		let test = TestContext::build_filtered(
+			false,
+			vec![Tokenizer::Blank],
+			Some(vec![crate::expr::Filter::Lowercase]),
+			crate::catalog::FULLTEXT_POSTING_BLOCKS_FORMAT_VERSION,
+		)
+		.await;
+		let az_fn = NoAnalyzerFunction;
+
+		assert_eq!(test.fti.distinct_terms(&az_fn, vec![Value::None]).await.unwrap(), 0);
+		assert_eq!(
+			test.fti.distinct_terms(&az_fn, vec![Value::from("Alpha beta ALPHA")]).await.unwrap(),
+			2
+		);
+		assert_eq!(
+			test.fti
+				.distinct_terms(
+					&az_fn,
+					vec![
+						Value::from("Alpha beta"),
+						Value::from(Array::from(vec!["BETA gamma", "delta"])),
+					],
+				)
+				.await
+				.unwrap(),
+			4
+		);
 	}
 }

@@ -923,9 +923,9 @@ pub(crate) fn lower_guard_unit(cx: &mut LowerCx<'_>, ir: &Ir) -> Result<Lowered,
 /// row. The timestamp is read by no instruction.
 ///
 /// The head names the template's literal, digest, captures, row captures and slots, the frame
-/// the context lowers for and the effects of the body's ops. The unit always runs in a frame of
-/// its own (`frameless` is false), and it names no catalog reads beyond the stamps the template
-/// states.
+/// the context lowers for, whether the body can run in the caller's frame
+/// ([`closure_is_frameless`]), and the effects of the body's ops, and it names no catalog reads
+/// beyond the stamps the template states.
 pub(crate) fn lower_closure_unit(
 	cx: &mut LowerCx<'_>,
 	ir: &Ir,
@@ -992,6 +992,7 @@ pub(crate) fn lower_closure_unit(
 	if let Some(pipeline) = program.pipelines.first() {
 		check_claims(ir, &claims, &pipeline.code, &program, cx.registry())?;
 	}
+	let frameless = closure_is_frameless(&program, cx.registry());
 	program.unit = Some(UnitHead {
 		sig: template.sig(),
 		frame: cx.frame().clone(),
@@ -1003,7 +1004,7 @@ pub(crate) fn lower_closure_unit(
 			captured: template.captured(),
 			rows: template.rows(),
 			slots,
-			frameless: false,
+			frameless,
 			effects: region_effects(ir, cx.registry(), top),
 			stamps: template.stamps,
 			reads: None,
@@ -1015,6 +1016,368 @@ pub(crate) fn lower_closure_unit(
 		provenance: Provenance::default(),
 		needs: cx.take_needed(),
 	})
+}
+
+/// Whether `program`, a lowered closure body unit, can run in the caller's frame without
+/// building an isolated child [`ExecutionContext`](crate::exec::ExecutionContext): it is a small
+/// leaf holding no parameters, methods, verdicts or reservations, its calls invoke only
+/// non-closure-taking builtins that do not read the isolated lexical scope or re-enter, and every
+/// instruction of its pipeline reads its bindings from slots and registers alone.
+fn closure_is_frameless(program: &Program, registry: &FunctionRegistry) -> bool {
+	program.small_leaf()
+		&& program.params.is_empty()
+		&& program.methods.is_empty()
+		&& program.verdicts.is_empty()
+		&& program.reservations.is_empty()
+		&& program.calls.iter().all(|call| {
+			call.index.is_none()
+				&& call.closure_args.is_empty()
+				&& !crate::expr::method::is_writer_builtin(&call.name)
+				&& registry.get_projection(&call.name).is_none()
+				&& registry
+					.get(&call.name)
+					.is_some_and(|f| f.closure_args().is_empty() && (f.is_pure() || !f.is_async()))
+		}) && program.pipelines[0].code.iter().all(instr_is_frameless)
+}
+
+/// Whether `instr` can execute in a frameless closure body without reading an isolated frame or
+/// spending the caller's dive budget.
+fn instr_is_frameless(instr: &Instr) -> bool {
+	match instr {
+		Instr::Load {
+			..
+		}
+		| Instr::LoadRow {
+			..
+		}
+		| Instr::LoadPath {
+			..
+		}
+		| Instr::LoadSlot {
+			..
+		}
+		| Instr::DocumentRoot {
+			..
+		}
+		| Instr::Unary {
+			..
+		}
+		| Instr::Arith {
+			..
+		}
+		| Instr::Compare {
+			..
+		}
+		| Instr::JumpIfCompare {
+			..
+		}
+		| Instr::CompareFieldInt {
+			..
+		}
+		| Instr::JumpIfFieldInt {
+			..
+		}
+		| Instr::Filter {
+			..
+		}
+		| Instr::FilterCompare {
+			..
+		}
+		| Instr::FilterFieldInt {
+			..
+		}
+		| Instr::Jump {
+			..
+		}
+		| Instr::JumpIf {
+			..
+		}
+		| Instr::JumpIfNone {
+			..
+		}
+		| Instr::JumpIfNullish {
+			..
+		}
+		| Instr::JumpIfNotObject {
+			..
+		}
+		| Instr::JumpIfOpaque {
+			..
+		}
+		| Instr::JumpIfNotRecordId {
+			..
+		}
+		| Instr::JumpIfPermissionsBypassed {
+			..
+		}
+		| Instr::NewArray {
+			..
+		}
+		| Instr::ArrayPush {
+			..
+		}
+		| Instr::NewSet {
+			..
+		}
+		| Instr::CollectPush {
+			..
+		}
+		| Instr::NewObject {
+			..
+		}
+		| Instr::SeedObject {
+			..
+		}
+		| Instr::BuildObject {
+			..
+		}
+		| Instr::BuildObjectEmit {
+			..
+		}
+		| Instr::SetField {
+			..
+		}
+		| Instr::RemoveField {
+			..
+		}
+		| Instr::RemovePath {
+			..
+		}
+		| Instr::Extract {
+			..
+		}
+		| Instr::Nav {
+			..
+		}
+		| Instr::Mock {
+			..
+		}
+		| Instr::RecordId {
+			..
+		}
+		| Instr::ArrayArg {
+			..
+		}
+		| Instr::FilterBegin {
+			..
+		}
+		| Instr::MapBegin {
+			..
+		}
+		| Instr::ElemNext {
+			..
+		}
+		| Instr::Next {
+			..
+		}
+		| Instr::Emit {
+			..
+		}
+		| Instr::EmitEnd {
+			..
+		}
+		| Instr::EndRow
+		| Instr::StopPipeline
+		| Instr::LandRow {
+			..
+		}
+		| Instr::BindRow {
+			..
+		}
+		| Instr::Throw {
+			..
+		}
+		| Instr::Signal {
+			..
+		}
+		| Instr::InvalidControlFlow
+		| Instr::TryNone {
+			..
+		}
+		| Instr::TryEnd
+		| Instr::CallAllowed {
+			frame: None,
+			..
+		}
+		| Instr::Call {
+			frame: None,
+			..
+		} => true,
+		Instr::CallAllowed {
+			frame: Some(_),
+			..
+		}
+		| Instr::Call {
+			frame: Some(_),
+			..
+		}
+		| Instr::CoerceField {
+			..
+		}
+		| Instr::BeginComputing {
+			..
+		}
+		| Instr::SortKey {
+			..
+		}
+		| Instr::ClosureBind {
+			..
+		}
+		| Instr::ClosureReturn {
+			..
+		}
+		| Instr::ClosureField {
+			..
+		}
+		| Instr::RequireClosure {
+			..
+		}
+		| Instr::MethodResolve {
+			..
+		}
+		| Instr::Skip {
+			..
+		}
+		| Instr::Take {
+			..
+		}
+		| Instr::JumpIfLimitReached {
+			..
+		}
+		| Instr::SplitPush {
+			..
+		}
+		| Instr::SortPush {
+			..
+		}
+		| Instr::Distinct {
+			..
+		}
+		| Instr::JoinProbe {
+			..
+		}
+		| Instr::JoinPair {
+			..
+		}
+		| Instr::VerdictJump {
+			..
+		}
+		| Instr::VerdictSet {
+			..
+		}
+		| Instr::GroupKey {
+			..
+		}
+		| Instr::GroupSelect {
+			..
+		}
+		| Instr::AccUpdate {
+			..
+		}
+		| Instr::MethodRegion {
+			..
+		}
+		| Instr::PermissionRegion {
+			..
+		}
+		| Instr::GroupFirstNeeded {
+			..
+		}
+		| Instr::GroupFirstSet {
+			..
+		}
+		| Instr::WriteProjection {
+			..
+		}
+		| Instr::LoadParam {
+			..
+		}
+		| Instr::Fetch {
+			..
+		}
+		| Instr::FetchRow {
+			..
+		}
+		| Instr::Access {
+			..
+		}
+		| Instr::Each {
+			..
+		}
+		| Instr::Method {
+			..
+		}
+		| Instr::MethodClosure {
+			..
+		}
+		| Instr::MakeClosure {
+			..
+		}
+		| Instr::Invoke {
+			..
+		}
+		| Instr::FunctionEnter {
+			..
+		}
+		| Instr::FunctionBind {
+			..
+		}
+		| Instr::FunctionReturn {
+			..
+		}
+		| Instr::FunctionCall {
+			..
+		}
+		| Instr::Dive {
+			..
+		}
+		| Instr::Subquery {
+			..
+		}
+		| Instr::Lookup {
+			..
+		}
+		| Instr::Recurse {
+			..
+		}
+		| Instr::RepeatRecurse {
+			..
+		}
+		| Instr::Destructure {
+			..
+		}
+		| Instr::JudgeCopy {
+			..
+		}
+		| Instr::Ir(_)
+		| Instr::Omit {
+			..
+		}
+		| Instr::CallIndexFn {
+			..
+		}
+		| Instr::Matches {
+			..
+		}
+		| Instr::Degree {
+			..
+		}
+		| Instr::KnnRank {
+			..
+		}
+		| Instr::Measure {
+			..
+		}
+		| Instr::ExternalEnter {
+			..
+		}
+		| Instr::ExternalCall {
+			..
+		}
+		| Instr::Block(_)
+		| Instr::Store(_)
+		| Instr::Write(_) => false,
+	}
 }
 
 /// What running the ops of `region` may do beyond computing values: the union of their effects,
@@ -1101,7 +1464,8 @@ fn lower_write_statement(cx: &mut LowerCx<'_>, ir: &Ir, write: OpId) -> Result<L
 
 /// The `phys.timeout` the region `region` holds around a write, and that write: the timeout's
 /// `Deadline` region holds the write, and `region` holds nothing else but the values the timeout's
-/// duration is made of and the yield of its value.
+/// duration is made of and the yield of its value: expressions, value loops and `{ ... }` blocks,
+/// and the `EXPLAIN ANALYZE` that renders the timeout's result.
 pub(super) fn timed_write_in(ir: &Ir, region: RegionId) -> Result<Option<(OpId, OpId)>, IrError> {
 	let mut found = None;
 	for op in ops_in(ir, region) {
@@ -1120,6 +1484,32 @@ pub(super) fn timed_write_in(ir: &Ir, region: RegionId) -> Result<Option<(OpId, 
 				}
 			}
 			OpKind::Phys(PhysOp::Yield) | OpKind::Expr(_) => {}
+			// A value loop, wrapped in a pipeline by the physical phase or not, and a `{ ... }`
+			// block in value position are the expression of the duration too, as in
+			// `CREATE t TIMEOUT [1s][WHERE true][0]` or `CREATE t TIMEOUT { 1s }`: the duration's
+			// read lowers each in place or, for a block, runs its region as a unit of its own.
+			OpKind::Phys(PhysOp::Block)
+			| OpKind::Phys(PhysOp::Loop {
+				kind:
+					LoopKind::ElementFilter
+					| LoopKind::Broadcast
+					| LoopKind::Closure
+					| LoopKind::Recurse
+					| LoopKind::GraphStep,
+				..
+			}) => {}
+			OpKind::Phys(PhysOp::Pipeline(_)) if pipe::is_value_pipeline(ir, op) => {}
+			// The `EXPLAIN ANALYZE` (or postfix `EXPLAIN FULL`) that renders what the run of the
+			// timed write measured: it reads the timeout's result, so the ops are in order and
+			// the timeout is found first.
+			OpKind::Phys(PhysOp::Explain {
+				analyze: true,
+				..
+			}) if found.is_some_and(|(timeout, _)| {
+				data.operands.first().is_some_and(|read| {
+					ir.op(timeout).is_some_and(|timed| timed.results.first() == Some(read))
+				})
+			}) => {}
 			OpKind::Phys(_) | OpKind::Logical(_) => return Ok(None),
 		}
 	}
@@ -2107,5 +2497,85 @@ mod tests {
 			Emitter::new().finish_program(Vec::new(), AccessMode::ReadWrite).expect("a program");
 		apply_needs(&mut program, &Needs::none());
 		assert_eq!(program.access_mode, AccessMode::ReadWrite);
+	}
+
+	/// A `{ ... }` block read as the duration of a write's `TIMEOUT` is evaluated as the duration's
+	/// expression, both where the write is the program's top statement and where it is one
+	/// statement of a block: an empty block is `NONE`, which bounds nothing, and a block that
+	/// yields a duration bounds the write by it.
+	#[tokio::test]
+	async fn a_block_is_the_duration_of_a_timed_write() {
+		use surrealdb_types::ToSql;
+
+		use crate::exec::operators::test_util::TestDb;
+		let db = TestDb::new("").await;
+		db.run(
+			"CREATE t:1 TIMEOUT {;};
+			CREATE t:2 TIMEOUT { LET $d = 1s; $d };
+			UPDATE t:1 SET a = 1 TIMEOUT {;};
+			{ CREATE t:3 TIMEOUT {;} };
+			IF true { CREATE t:4 TIMEOUT { 1s } };",
+		)
+		.await;
+		let mut responses = db
+			.datastore()
+			.execute("SELECT * FROM t", &TestDb::owner(), None)
+			.await
+			.expect("the query runs");
+		assert_eq!(
+			responses.remove(0).result.expect("the statement answers").to_sql(),
+			"[{ a: 1, id: t:1 }, { id: t:2 }, { id: t:3 }, { id: t:4 }]"
+		);
+		let mut responses = db
+			.datastore()
+			.execute("CREATE t:5 TIMEOUT { 0s }", &TestDb::owner(), None)
+			.await
+			.expect("the query runs");
+		let error = responses.remove(0).result.expect_err("a zero timeout expires");
+		assert!(error.to_string().contains("exceeded the timeout"), "{error}");
+	}
+
+	/// `EXPLAIN ANALYZE` of a write with a `TIMEOUT`, and a postfix `EXPLAIN FULL` on one, run
+	/// the write as a statement of its own or of a block, whatever the duration is made of.
+	#[tokio::test]
+	async fn an_analysed_timed_write_runs_the_write() {
+		use surrealdb_types::ToSql;
+
+		use crate::exec::operators::test_util::TestDb;
+		let db = TestDb::new("CREATE person:1 SET n = 1;").await;
+		let responses = db
+			.datastore()
+			.execute(
+				"EXPLAIN ANALYZE CREATE t:1 TIMEOUT 1s;
+				EXPLAIN ANALYZE CREATE t:2 TIMEOUT { 1s };
+				EXPLAIN ANALYZE CREATE t:3 TIMEOUT [1s, 2s][WHERE $this > 1s][0];
+				UPDATE person:1 SET n = 2 TIMEOUT { 1s } EXPLAIN FULL;
+				UPSERT t:4 TIMEOUT 1s EXPLAIN FULL;
+				{ EXPLAIN ANALYZE CREATE t:5 TIMEOUT { 1s } };
+				{ UPDATE person:1 SET n = 3 TIMEOUT 1s EXPLAIN FULL };
+				DELETE t:4 TIMEOUT { 1s } EXPLAIN FULL;",
+				&TestDb::owner(),
+				None,
+			)
+			.await
+			.expect("the query runs");
+		for (index, response) in responses.into_iter().enumerate() {
+			if let Err(error) = response.result {
+				panic!("statement {index} fails: {error}");
+			}
+		}
+		let mut responses = db
+			.datastore()
+			.execute("SELECT * FROM t; SELECT * FROM person", &TestDb::owner(), None)
+			.await
+			.expect("the query runs");
+		assert_eq!(
+			responses.remove(0).result.expect("the statement answers").to_sql(),
+			"[{ id: t:1 }, { id: t:2 }, { id: t:3 }, { id: t:5 }]"
+		);
+		assert_eq!(
+			responses.remove(0).result.expect("the statement answers").to_sql(),
+			"[{ id: person:1, n: 3 }]"
+		);
 	}
 }

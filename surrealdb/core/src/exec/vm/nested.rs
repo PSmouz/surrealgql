@@ -39,8 +39,8 @@ use std::sync::Arc;
 use futures::StreamExt;
 
 use super::host::{
-	Ended, Out, execute_program_reading, flush, host_scalar, limits_spent, run_group, run_rows,
-	run_value_row,
+	Ended, Out, execute_program_reading, flush, host_scalar, limits_spent, run_group,
+	run_group_shaped, run_rows, run_value_row,
 };
 use super::interp::{Kept, State};
 use super::ledger::Site;
@@ -117,40 +117,31 @@ pub(super) async fn run_source(
 			// ([`run_group`]), so a write state here is the one this
 			// pipeline's rows are written through.
 			let subjects = state.write.is_some();
-			// The records an array names are read in windows where the plan gave the pipeline
-			// them ([`Pipeline::deref_windows`]).
-			let links = pipeline.deref_windows.then_some(&state.link_pool);
-			match values(program, value, *read, zeroed, reads, subjects, links, ctx).await? {
-				// The records a value names are named by the statement; those a
-				// range it evaluates holds are read from the table, a read the
-				// write begins here.
-				Values::Rows(rows, range) => {
-					let rows = rows.into_iter().map(|row| (Vec::new(), row)).collect();
-					let named = match state.write.as_deref_mut() {
-						Some(write) => {
-							if let Some(table) = &range {
-								write.read_table(table)?;
-							}
-							Some(write.row_named(range.is_none()))
-						}
-						None => None,
-					};
-					let ran =
-						run_rows(program, pipeline, rows, state, ctx, yielder, flush_at).await;
-					if let (Some(named), Some(write)) = (named, state.write.as_deref_mut()) {
-						write.row_named(named);
-					}
-					ran
+			// A record a value found when the statement runs names, read for rows that leave
+			// encoded by a body that hands the host no step, is read on its stored bytes where its
+			// table's unit answers it as stored. The records an array names are read in windows
+			// where the plan gave the pipeline them ([`Pipeline::deref_windows`]).
+			let read_values = if *read == ValuesRead::Dynamic
+				&& !subjects && !zeroed
+				&& pipeline.stored_rows
+				&& state.row_frame.is_some()
+				&& !super::host::hands_host(pipeline, state)
+			{
+				let value = host_scalar(program, value, ctx, None).await?;
+				if let Value::RecordId(rid) = &value
+					&& !rid.key.is_range()
+					&& let Some(stop) =
+						stored_record(program, pipeline, rid, state, ctx, yielder, flush_at).await?
+				{
+					return Ok(stop);
 				}
-				// A write reading the records of a table a value names begins
-				// that read as the stream opens.
-				Values::Stream(rows, table) => {
-					if let Some(write) = state.write.as_deref_mut() {
-						write.read_table(&table)?;
-					}
-					stream_rows(program, pipeline, rows, state, ctx, yielder, flush_at).await
-				}
-			}
+				let links = pipeline.deref_windows.then_some(&state.link_pool);
+				found(value, zeroed, reads, links, ctx).await?
+			} else {
+				let links = pipeline.deref_windows.then_some(&state.link_pool);
+				values(program, value, *read, zeroed, reads, subjects, links, ctx).await?
+			};
+			run_values(program, pipeline, read_values, state, ctx, yielder, flush_at).await
 		}
 		Source::Nested {
 			group,
@@ -267,6 +258,71 @@ pub(super) async fn run_source(
 			..
 		} => Err(ControlFlow::Err(anyhow::anyhow!("a source that is not a value or a statement"))),
 	}
+}
+
+/// Run `pipeline` over `read_values`, the rows a value in `FROM` yields.
+/// Answers whether the pipeline stopped: once a part stops or spends a limit
+/// of the pipeline, no later part is read.
+#[allow(clippy::too_many_arguments)]
+async fn run_values(
+	program: &Arc<Program>,
+	pipeline: &Pipeline,
+	read_values: Values,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<bool> {
+	let mut stack = vec![read_values];
+	while let Some(part) = stack.pop() {
+		let stopped = match part {
+			// The records a value names are named by the statement; those a
+			// range it evaluates holds are read from the table, a read the
+			// write begins here.
+			Values::Rows(rows, range) => {
+				let rows = rows.into_iter().map(|row| (Vec::new(), row)).collect();
+				let named = match state.write.as_deref_mut() {
+					Some(write) => {
+						if let Some(table) = &range {
+							write.read_table(table)?;
+						}
+						Some(write.row_named(range.is_none()))
+					}
+					None => None,
+				};
+				let ran = run_rows(program, pipeline, rows, state, ctx, yielder, flush_at).await;
+				if let (Some(named), Some(write)) = (named, state.write.as_deref_mut()) {
+					write.row_named(named);
+				}
+				ran?
+			}
+			Values::StoredSubjects(subjects, version) => {
+				let rows = stored_rows(ctx, subjects, version).await?;
+				if !rows.is_empty() {
+					stack.push(Values::Rows(rows, None));
+				}
+				false
+			}
+			// A write reading the records of a table a value names begins
+			// that read as the stream opens.
+			Values::Stream(rows, table) => {
+				if let Some(write) = state.write.as_deref_mut() {
+					write.read_table(&table)?;
+				}
+				stream_rows(program, pipeline, rows, state, ctx, yielder, flush_at).await?
+			}
+			Values::Parts(parts) => {
+				for part in parts.into_iter().rev() {
+					stack.push(part);
+				}
+				false
+			}
+		};
+		if stopped || limits_spent(pipeline, state) {
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 /// Run `pipeline` over the rows of `rows`, a table's as they are read.
@@ -410,22 +466,28 @@ impl Iterator for Candidates<'_> {
 	}
 }
 
-/// What a value in `FROM` yields: its rows, or, for a table it names, the
-/// table's rows as they are read.
+/// What a value in `FROM` yields: its rows, for a table or range it names the
+/// rows as they are read, or, for an array naming tables or ranges among its
+/// elements, the parts its elements yield in order.
 enum Values {
 	/// Rows read whole before any runs: the records a range of table `1`
 	/// holds, read from storage, or, where `1` is `None`, the records and
 	/// values the value names.
 	Rows(Vec<Value>, Option<TableName>),
+	/// Subjects of a write's array, to be read from storage by [`stored_rows`]
+	/// at `1` once the parts before them have written.
+	StoredSubjects(Vec<Value>, Option<u64>),
 	/// The rows of `1`, a table: those its unit reads, or every record of a
 	/// table no unit reads ([`undispatched_table`]).
 	Stream(ValueBatchStream, TableName),
+	/// The parts an array's elements yield, in element order.
+	Parts(Vec<Values>),
 }
 
 /// How many rows `pipeline` takes before a limit of it is spent, as `state`
 /// pages it: the rows its `START` skips and its `LIMIT` admits, the fewest
 /// of its limits and at least one; `None` where none bounds it.
-fn paged_reads(pipeline: &Pipeline, state: &State) -> Option<u32> {
+pub(in crate::exec::vm) fn paged_reads(pipeline: &Pipeline, state: &State) -> Option<u32> {
 	pipeline
 		.limits
 		.iter()
@@ -501,15 +563,15 @@ async fn values(
 							| Value::Closure(_)) => rows.push(other),
 						}
 					}
-					records_of(ctx, rows, links).await?
+					return array_values(rows, zeroed, reads, links, ctx).await;
 				}
 				Value::None | Value::Null => Vec::new(),
 				// A record range or a table is a set of records, read as a
 				// dynamic read reads it.
 				Value::RecordId(rid) if rid.key.is_range() => {
-					return found(Value::RecordId(rid), zeroed, reads, links, ctx).await;
+					return one_found(Value::RecordId(rid), zeroed, reads, ctx).await;
 				}
-				table @ Value::Table(_) => return found(table, zeroed, reads, links, ctx).await,
+				table @ Value::Table(_) => return one_found(table, zeroed, reads, ctx).await,
 				Value::RecordId(rid) => {
 					let record = crate::exec::operators::fetch::fetch_record(ctx, &rid).await?;
 					if record.is_none() {
@@ -587,12 +649,10 @@ async fn values(
 /// them. Its table is required to be defined, and an undefined one answers as
 /// the same target written out answers it: no row to a caller whose reads are
 /// permission-checked ([`absent_and_hidden`]), and the error of an undefined
-/// table to any other. An array's
-/// elements are the rows, an element that is an array contributing its
-/// elements, one level deep, where `written`; each record id or object among
-/// them is read as one is, and a range among them names no row, as a read of
-/// the array reads none. `NONE` and `NULL` are no row, and any other value is
-/// one row.
+/// table to any other. An array's elements are the rows, an element that is an
+/// array contributing its elements, one level deep, where `written`; each
+/// record id, object, record range or table among them is read as one is.
+/// `NONE` and `NULL` are no row, and any other value is one row.
 async fn stored_records(value: Value, written: bool, ctx: &ExecutionContext) -> FlowResult<Values> {
 	let version = ctx.version_stamp();
 	let subjects = match value {
@@ -600,31 +660,16 @@ async fn stored_records(value: Value, written: bool, ctx: &ExecutionContext) -> 
 			table,
 			key: RecordIdKey::Range(range),
 		}) => {
-			if absent_and_hidden(ctx, &table, version).await? {
-				return Ok(Values::Rows(Vec::new(), None));
-			}
-			require_defined(ctx, &table, version).await?;
-			let scan =
-				crate::exec::operators::write::scan_subjects(ctx, &table, Some(&range)).await?;
-			let rows = replayed(scan, &table, version, ctx).await?;
-			return Ok(Values::Stream(rows, table));
+			return stored_set(table, Some(&range), version, ctx).await;
 		}
 		Value::Table(table) => {
-			if absent_and_hidden(ctx, &table, version).await? {
-				return Ok(Values::Rows(Vec::new(), None));
-			}
-			require_defined(ctx, &table, version).await?;
-			let scan = crate::exec::operators::write::scan_subjects(ctx, &table, None).await?;
-			let rows = replayed(scan, &table, version, ctx).await?;
-			return Ok(Values::Stream(rows, table));
+			return stored_set(table, None, version, ctx).await;
 		}
 		Value::Array(array) => {
-			let mut subjects = Vec::with_capacity(array.len());
+			let mut elements = Vec::with_capacity(array.len());
 			for value in array {
 				match value {
-					Value::Array(inner) if written => {
-						subjects.extend(inner.into_iter().filter_map(stored_subject))
-					}
+					Value::Array(inner) if written => elements.extend(inner),
 					other @ (Value::None
 					| Value::Null
 					| Value::Bool(_)
@@ -647,10 +692,70 @@ async fn stored_records(value: Value, written: bool, ctx: &ExecutionContext) -> 
 					| Value::File(_)
 					| Value::Regex(_)
 					| Value::Range(_)
-					| Value::Closure(_)) => subjects.extend(stored_subject(other)),
+					| Value::Closure(_)) => elements.push(other),
 				}
 			}
-			subjects
+			if !elements.iter().any(is_set_of_records) {
+				elements.into_iter().filter_map(stored_subject).collect()
+			} else {
+				let mut parts = Vec::new();
+				let mut subjects = Vec::new();
+				for value in elements {
+					match value {
+						Value::RecordId(RecordId {
+							table,
+							key: RecordIdKey::Range(range),
+						}) => {
+							if !subjects.is_empty() {
+								parts.push(Values::StoredSubjects(
+									std::mem::take(&mut subjects),
+									version,
+								));
+							}
+							parts.push(stored_set(table, Some(&range), version, ctx).await?);
+						}
+						Value::Table(table) => {
+							if !subjects.is_empty() {
+								parts.push(Values::StoredSubjects(
+									std::mem::take(&mut subjects),
+									version,
+								));
+							}
+							parts.push(stored_set(table, None, version, ctx).await?);
+						}
+						other @ (Value::None
+						| Value::Null
+						| Value::Bool(_)
+						| Value::Number(_)
+						| Value::String(_)
+						| Value::Duration(_)
+						| Value::Datetime(_)
+						| Value::Date(_)
+						| Value::Time(_)
+						| Value::Timestamp(_)
+						| Value::Interval(_)
+						| Value::Uuid(_)
+						| Value::Array(_)
+						| Value::Set(_)
+						| Value::Object(_)
+						| Value::Geometry(_)
+						| Value::Bytes(_)
+						| Value::RecordId(_)
+						| Value::File(_)
+						| Value::Regex(_)
+						| Value::Range(_)
+						| Value::Closure(_)) => subjects.extend(stored_subject(other)),
+					}
+				}
+				if !subjects.is_empty() {
+					parts.push(Values::StoredSubjects(subjects, version));
+				}
+				return Ok(if parts.len() <= 1 {
+					parts.pop().unwrap_or(Values::Rows(Vec::new(), None))
+				} else {
+					Values::Parts(parts)
+				});
+			}
 		}
 		other @ (Value::None
 		| Value::Null
@@ -675,6 +780,23 @@ async fn stored_records(value: Value, written: bool, ctx: &ExecutionContext) -> 
 		| Value::Closure(_)) => stored_subject(other).into_iter().collect(),
 	};
 	Ok(Values::Rows(stored_rows(ctx, subjects, version).await?, None))
+}
+
+/// The stored records of `table`, or of `range` within it, as [`stored_records`]
+/// reads a table or a record range.
+async fn stored_set(
+	table: TableName,
+	range: Option<&crate::val::RecordIdKeyRange>,
+	version: Option<u64>,
+	ctx: &ExecutionContext,
+) -> FlowResult<Values> {
+	if absent_and_hidden(ctx, &table, version).await? {
+		return Ok(Values::Rows(Vec::new(), None));
+	}
+	require_defined(ctx, &table, version).await?;
+	let scan = crate::exec::operators::write::scan_subjects(ctx, &table, range).await?;
+	let rows = replayed(scan, &table, version, ctx).await?;
+	Ok(Values::Stream(rows, table))
 }
 
 /// `scan`, the stored records of `table` as
@@ -770,15 +892,163 @@ async fn stored_rows(
 	Ok(subjects)
 }
 
+/// The record `rid` names, read for `pipeline` on its stored bytes
+/// ([`super::host::stored_record_in_place`]) where it reads as a value found when the statement
+/// runs reads it ([`found`]) and the unit that reads its table answers it as stored: it is not the
+/// record a computed field of its own is being derived for, its table is defined, the caller may
+/// read the namespace and database, and the table has no permission, computed field or field
+/// permission for the frame to apply. Answers whether the pipeline takes no more rows, or `None`
+/// where it is read as [`found`] reads it.
+#[allow(clippy::too_many_arguments)]
+async fn stored_record(
+	program: &Program,
+	pipeline: &Pipeline,
+	rid: &crate::val::RecordId,
+	state: &mut State,
+	ctx: &ExecutionContext,
+	yielder: &mut Out<'_, '_>,
+	flush_at: usize,
+) -> FlowResult<Option<bool>> {
+	let Some(deref) = ctx.vm_deref().cloned() else {
+		return Ok(None);
+	};
+	if ctx.root().computing_record.as_ref().is_some_and(|computing| computing.rid == *rid) {
+		return Ok(None);
+	}
+	let version = resolve_version_stamp(ctx, None).await?;
+	if !deref.hands_records_on(ctx, &rid.table, ctx.root().skip_fetch_perms).await? {
+		return Ok(None);
+	}
+	require_defined(ctx, &rid.table, version).await?;
+	crate::exec::permission::validate_record_user_access(ctx.database()?)?;
+	super::host::stored_record_in_place(
+		program, pipeline, rid, version, state, ctx, yielder, flush_at,
+	)
+	.await
+}
+
+/// The record `program`'s `value` names, encoded in `format` on its stored bytes, for a point read
+/// ([`super::host::point_read`]) run in `ctx`: read as [`stored_record`] reads it, where the
+/// statement reads under no `VERSION` stamp, its value is a record id that is not a range read
+/// from a constant or a parameter its frame binds ([`super::host::point_read_value`]), and
+/// storage holds the record current. The checks a scan makes come first, in the order the run
+/// makes them, so a failing one fails as the run fails. `None` where the program is run instead.
+pub(super) async fn point_read(
+	program: &Program,
+	pipeline: &Pipeline,
+	value: &HostScalar,
+	ctx: &ExecutionContext,
+	format: surrealdb_rpc::RowFormat,
+) -> FlowResult<Option<surrealdb_rpc::EncodedRows>> {
+	let Some(dispatch) = &program.dispatch else {
+		return Ok(None);
+	};
+	if ctx.version_stamp().is_some() || !pipeline.stored_rows {
+		return Ok(None);
+	}
+	crate::exec::permission::validate_record_user_access(ctx.database()?)?;
+	let Some(Value::RecordId(rid)) = super::host::point_read_value(program, value, ctx)? else {
+		return Ok(None);
+	};
+	if rid.key.is_range()
+		|| ctx.root().computing_record.as_ref().is_some_and(|computing| computing.rid == rid)
+	{
+		return Ok(None);
+	}
+	let deref = super::dispatch::Deref::new(Arc::clone(dispatch), ctx);
+	if !deref.hands_records_on(ctx, &rid.table, ctx.root().skip_fetch_perms).await? {
+		return Ok(None);
+	}
+	require_defined(ctx, &rid.table, None).await?;
+	super::host::point_read_stored(program, &rid, ctx, format).await
+}
+
+/// Whether `value` is a table or a record-id range, which in an array of
+/// sources names the records of that table or range rather than one value.
+fn is_set_of_records(value: &Value) -> bool {
+	match value {
+		Value::Table(_) => true,
+		Value::RecordId(rid) => rid.key.is_range(),
+		Value::None
+		| Value::Null
+		| Value::Bool(_)
+		| Value::Number(_)
+		| Value::String(_)
+		| Value::Duration(_)
+		| Value::Datetime(_)
+		| Value::Date(_)
+		| Value::Time(_)
+		| Value::Timestamp(_)
+		| Value::Interval(_)
+		| Value::Uuid(_)
+		| Value::Array(_)
+		| Value::Set(_)
+		| Value::Object(_)
+		| Value::Geometry(_)
+		| Value::Bytes(_)
+		| Value::File(_)
+		| Value::Regex(_)
+		| Value::Range(_)
+		| Value::Closure(_) => false,
+	}
+}
+
+/// The rows an array in `FROM` yields, after any nested array written in
+/// `FROM` has contributed its elements: each table or record-id range among
+/// `values` is read as [`one_found`] reads it, and each run of other elements
+/// is read by [`records_of`] before the first row runs.
+async fn array_values(
+	mut values: Vec<Value>,
+	zeroed: bool,
+	reads: Option<u32>,
+	links: Option<&LinkPool>,
+	ctx: &ExecutionContext,
+) -> FlowResult<Values> {
+	if !values.iter().any(is_set_of_records) {
+		return Ok(Values::Rows(records_of(ctx, values, links).await?, None));
+	}
+	if values.len() == 1
+		&& let Some(only) = values.pop()
+	{
+		return one_found(only, zeroed, reads, ctx).await;
+	}
+	let mut parts = Vec::new();
+	let mut run = Vec::new();
+	for value in values {
+		if is_set_of_records(&value) {
+			if !run.is_empty() {
+				let rows = records_of(ctx, std::mem::take(&mut run), links).await?;
+				if !rows.is_empty() {
+					parts.push(Values::Rows(rows, None));
+				}
+			}
+			parts.push(one_found(value, zeroed, reads, ctx).await?);
+		} else {
+			run.push(value);
+		}
+	}
+	if !run.is_empty() {
+		let rows = records_of(ctx, run, links).await?;
+		if !rows.is_empty() {
+			parts.push(Values::Rows(rows, None));
+		}
+	}
+	Ok(if parts.len() <= 1 {
+		parts.pop().unwrap_or(Values::Rows(Vec::new(), None))
+	} else {
+		Values::Parts(parts)
+	})
+}
+
 /// The rows a read of `value`, a value found when the statement runs, yields:
 /// a record id or range read under the caller's table and field permissions,
 /// checking only its table and permission under `zeroed`, a range read in key
 /// order as the pipeline takes its rows, as a table is; a table read whole
 /// under them, in key order, `reads` records at a time first where the
 /// pipeline takes no more, and not at all under `zeroed` once its existence is
-/// checked; an array's elements as the rows, its records read with the
-/// caller's permissions and computed fields; `NONE` and `NULL` as no row; and
-/// any other value as one row.
+/// checked; an array's elements as the rows, its records, ranges and tables
+/// read with the caller's permissions and computed fields; `NONE` and `NULL`
+/// as no row; and any other value as one row.
 async fn found(
 	value: Value,
 	zeroed: bool,
@@ -786,10 +1056,24 @@ async fn found(
 	links: Option<&LinkPool>,
 	ctx: &ExecutionContext,
 ) -> FlowResult<Values> {
+	if let Value::Array(array) = value {
+		return array_values(array.0, zeroed, reads, links, ctx).await;
+	}
+	one_found(value, zeroed, reads, ctx).await
+}
+
+/// The rows a read of `value`, a value other than an array found when the
+/// statement runs or an element of such an array, yields.
+async fn one_found(
+	value: Value,
+	zeroed: bool,
+	reads: Option<u32>,
+	ctx: &ExecutionContext,
+) -> FlowResult<Values> {
 	if let Some(deref) = ctx.vm_deref().cloned()
 		&& reads_through(&deref, &value, ctx).await?
 	{
-		return dispatched(&deref, value, zeroed, reads, links, ctx).await;
+		return dispatched(&deref, value, zeroed, reads, ctx).await;
 	}
 	match value {
 		Value::RecordId(rid)
@@ -831,7 +1115,6 @@ async fn found(
 			let range = rid.key.is_range().then(|| rid.table.clone());
 			Ok(Values::Rows(rows, range))
 		}
-		Value::Array(array) => Ok(Values::Rows(records_of(ctx, array.0, links).await?, None)),
 		Value::Table(table) => {
 			let version = resolve_version_stamp(ctx, None).await?;
 			if absent_and_hidden(ctx, &table, version).await? {
@@ -855,6 +1138,7 @@ async fn found(
 		| Value::Timestamp(_)
 		| Value::Interval(_)
 		| Value::Uuid(_)
+		| Value::Array(_)
 		| Value::Set(_)
 		| Value::Object(_)
 		| Value::Geometry(_)
@@ -925,7 +1209,6 @@ async fn own_record(
 
 /// The rows a dynamic read of `value` yields, read by the units of `deref`.
 /// A record id or range is read by the unit of its table, as a table is.
-/// An array's elements are read by [`records_of`].
 /// Under `zeroed`, a record id or table reads no record once its table is
 /// known to exist. A table is read by its unit with the same paging as a
 /// table named in the text: the unit asks storage for no more than `reads`
@@ -937,7 +1220,6 @@ async fn dispatched(
 	value: Value,
 	zeroed: bool,
 	reads: Option<u32>,
-	links: Option<&LinkPool>,
 	ctx: &ExecutionContext,
 ) -> FlowResult<Values> {
 	let version = resolve_version_stamp(ctx, None).await?;
@@ -1037,7 +1319,6 @@ async fn dispatched(
 			let range = rid.key.is_range().then(|| rid.table.clone());
 			Ok(Values::Rows(rows, range))
 		}
-		Value::Array(array) => Ok(Values::Rows(records_of(ctx, array.0, links).await?, None)),
 		Value::Table(table) => {
 			if absent_and_hidden(ctx, &table, version).await? {
 				return Ok(Values::Rows(Vec::new(), None));
@@ -1067,6 +1348,7 @@ async fn dispatched(
 		| Value::Timestamp(_)
 		| Value::Interval(_)
 		| Value::Uuid(_)
+		| Value::Array(_)
 		| Value::Set(_)
 		| Value::Object(_)
 		| Value::Geometry(_)
@@ -1262,14 +1544,15 @@ fn internal(why: String) -> ControlFlow {
 
 /// The value of the statement [`BlockInstr::Nested`] names, evaluated for
 /// `row` — `None` for a pipeline with no row — in permission frame `frame`
-/// when set; see the module.
+/// when set, and whether that value is an array-of-rows envelope; see the
+/// module.
 pub(super) async fn statement(
 	program: &Program,
 	instr: &BlockInstr,
 	row: Option<&Value>,
 	state: &mut State,
 	ctx: &ExecutionContext,
-) -> FlowResult<Value> {
+) -> FlowResult<(Value, bool)> {
 	let BlockInstr::Nested {
 		nested,
 		frame,
@@ -1280,24 +1563,26 @@ pub(super) async fn statement(
 	};
 	let spec = &program.nested[*nested as usize];
 	if spec.once
-		&& let Some(Kept::Value(value)) = &state.once[*nested as usize]
+		&& let Some(Kept::Value(value, is_rows)) = &state.once[*nested as usize]
 	{
-		return Ok(value.clone());
+		return Ok((value.clone(), *is_rows));
 	}
 	#[cfg(test)]
 	note_statement_run(ctx);
-	let mut rows = run_statement(program, *nested, *frame, row, state, ctx).await?;
-	let value = if program.groups[spec.group as usize].scalar {
-		rows.pop().unwrap_or(Value::None)
+	let (mut rows, group_rows) =
+		run_statement_shaped(program, *nested, *frame, row, state, ctx).await?;
+	let (value, is_rows) = if program.groups[spec.group as usize].scalar {
+		let is_rows = !rows.is_empty() && group_rows;
+		(rows.pop().unwrap_or(Value::None), is_rows)
 	} else {
-		Value::Array(crate::val::Array(rows))
+		(Value::Array(crate::val::Array(rows)), true)
 	};
 	if spec.once {
-		state.once[*nested as usize] = Some(Kept::Value(value.clone()));
+		state.once[*nested as usize] = Some(Kept::Value(value.clone(), is_rows));
 		let kept = crate::exec::memory::size::kept_bytes(&value);
 		state.keep(Site::Once(*nested as usize), kept, ctx).await?;
 	}
-	Ok(value)
+	Ok((value, is_rows))
 }
 
 /// Whether `probe` is a member of the rows of the statement
@@ -1325,7 +1610,7 @@ pub(super) async fn member(
 	if let Some(Kept::Members(members)) = &state.once[*nested as usize] {
 		return Ok(members.contains(probe) != *negate);
 	}
-	let rows = run_statement(program, *nested, *frame, row, state, ctx).await?;
+	let (rows, _) = run_statement_shaped(program, *nested, *frame, row, state, ctx).await?;
 	let members = Members::keep(rows, ctx).await?;
 	let found = members.contains(probe);
 	state.once[*nested as usize] = Some(Kept::Members(Box::new(members)));
@@ -1333,15 +1618,16 @@ pub(super) async fn member(
 }
 
 /// The rows of nested statement `nested`'s group, evaluated for `row` in
-/// permission frame `frame` when set; see the module.
-async fn run_statement(
+/// permission frame `frame` when set, and whether a scalar group's emitted
+/// row is itself an array-of-rows envelope; see the module.
+async fn run_statement_shaped(
 	program: &Program,
 	nested: u32,
 	frame: Option<u16>,
 	row: Option<&Value>,
 	state: &mut State,
 	ctx: &ExecutionContext,
-) -> FlowResult<Vec<Value>> {
+) -> FlowResult<(Vec<Value>, bool)> {
 	let spec = &program.nested[nested as usize];
 	let running = state
 		.program
@@ -1390,16 +1676,17 @@ async fn run_statement(
 		zeroed: std::mem::replace(&mut state.zeroed, false),
 	};
 	let running_state = std::mem::replace(state, State::vacant());
-	let (running_state, rows, ran) = crate::exec::trampoline::nest(async move {
+	let (running_state, rows, ran, group_rows) = crate::exec::trampoline::nest(async move {
 		let mut running_state = running_state;
-		let (rows, ran) = run_group(&running, group, &mut running_state, &frame).await;
-		(running_state, rows, ran)
+		let (rows, ran, group_rows) =
+			run_group_shaped(&running, group, &mut running_state, &frame).await;
+		(running_state, rows, ran, group_rows)
 	})
 	.await;
 	*state = running_state;
 	aside.restore(state);
 	ran?;
-	Ok(rows)
+	Ok((rows, group_rows))
 }
 
 /// The row-level state of the pipeline evaluating a nested statement, set

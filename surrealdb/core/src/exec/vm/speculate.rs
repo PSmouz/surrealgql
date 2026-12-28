@@ -1072,6 +1072,14 @@ impl StoredReach<'_> {
 			crate::expr::Expr::Literal(crate::expr::Literal::RecordId(rid)) => {
 				self.0.written.insert(rid.table.clone());
 			}
+			crate::expr::Expr::FunctionCall(call) if matches!(&call.receiver, crate::expr::Function::Normal(name) if name == "type::record") => {
+				match call.arguments.as_slice() {
+					[crate::expr::Expr::Literal(crate::expr::Literal::String(table)), _] => {
+						self.0.written.insert(surrealdb_strand::TableName::from(table.as_str()));
+					}
+					_ => self.0.every_table = true,
+				}
+			}
 			crate::expr::Expr::Literal(_)
 			| crate::expr::Expr::Param(_)
 			| crate::expr::Expr::Idiom(_)

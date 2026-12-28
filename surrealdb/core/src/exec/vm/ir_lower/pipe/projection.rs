@@ -446,6 +446,7 @@ fn write_projection(
 		plan_depth: 0,
 		index: None,
 		closure_args: Vec::new(),
+		inline: false,
 	})?;
 	let (args, returned) = site.call_operands(region, args)?;
 	let em = site.emitter();

@@ -56,9 +56,10 @@ impl SessionState {
 	async fn cloned(&self, id: Uuid) -> Self {
 		let mut session = self.session.read().await.clone();
 		session.id = Some(id);
+		let vars = self.vars.read().await.clone();
 		Self {
 			session: RwLock::new(session),
-			vars: RwLock::new(self.vars.read().await.clone()),
+			vars: RwLock::new(vars),
 			transactions: HashMap::new(),
 			abandoned: HashMap::new(),
 			live_queries: HashMap::new(),
@@ -144,34 +145,47 @@ pub(crate) async fn pump(
 }
 
 async fn deliver(kvs: &Arc<Datastore>, sessions: &SessionRegistry, notification: Notification) {
-	let Some(session_id) = notification.session.map(|x| x.into_inner()) else {
-		return;
-	};
 	let live_query_id = notification.id.into_inner();
-
-	let state = match sessions.established(session_id) {
-		Some(Ok(state)) => state,
-		Some(Err(error)) => {
-			warn!(
-				"Failed to find session '{session_id:?}' for live query '{live_query_id}'; {error:?}"
-			);
-			return;
-		}
-		None => {
-			let error = session_error_to_error(SessionError::NotFound(session_id));
-			warn!(
-				"Failed to find session '{session_id:?}' for live query '{live_query_id}'; {error}"
-			);
-			return;
-		}
-	};
-
+	let session_id = notification.session.map(|x| x.into_inner());
 	// A `Killed` notification is the subscription's own end: the datastore
 	// removed it, and this notification is what that removal queued. The
 	// session's registration leaves with the notification rather than
 	// outliving the subscription it names -- the WebSocket transport drops
 	// its registration on the same frame, for the same reason.
 	let ended = matches!(notification.action, Action::Killed);
+
+	let state = match session_id {
+		Some(session_id) => match sessions.established(session_id) {
+			Some(Ok(state)) => state,
+			Some(Err(error)) => {
+				warn!(
+					"Failed to find session '{session_id:?}' for live query '{live_query_id}'; {error:?}"
+				);
+				return;
+			}
+			None => {
+				let error = session_error_to_error(SessionError::NotFound(session_id));
+				warn!(
+					"Failed to find session '{session_id:?}' for live query '{live_query_id}'; {error}"
+				);
+				return;
+			}
+		},
+		// `KILL` (and schema teardown) queues its `Killed` notification without
+		// a session, so the session that holds the subscription has to be found
+		// by the live query id itself. Finding none is the ordinary outcome of
+		// the session ending the subscription itself: `kill` drops the
+		// registration before the statement it runs queues this notification.
+		None => {
+			let Some(state) =
+				sessions.find_established(|state| state.live_queries.contains_key(&live_query_id))
+			else {
+				return;
+			};
+			state
+		}
+	};
+
 	let registration = match ended {
 		true => state.live_queries.take(&live_query_id),
 		false => state.live_queries.get(&live_query_id),
@@ -189,7 +203,7 @@ async fn deliver(kvs: &Arc<Datastore>, sessions: &SessionRegistry, notification:
 		// notification. Anything else names a subscription the session never
 		// had, which is worth saying.
 		None => {
-			if !ended {
+			if !ended && let Some(session_id) = session_id {
 				warn!("Failed to find live query '{live_query_id}' for session '{session_id:?}'");
 			}
 			return;
@@ -360,8 +374,10 @@ mod tests {
 	///
 	/// The `Killed` notification is what the removal of a subscription queues,
 	/// so delivering one is the moment the session learns its subscription is
-	/// gone. A registration left behind holds the subscriber's channel for as
-	/// long as the session lives, and nothing later arrives to clear it.
+	/// gone. `KILL` queues it without a session, so the registration has to be
+	/// found by the live query id itself. A registration left behind holds the
+	/// subscriber's channel for as long as the session lives, and nothing
+	/// later arrives to clear it.
 	#[cfg(feature = "kv-mem")]
 	#[test_log::test(tokio::test)]
 	async fn a_killed_notification_takes_the_registration_with_it() {
@@ -378,13 +394,7 @@ mod tests {
 		deliver(
 			&kvs,
 			&sessions,
-			Notification::new(
-				live.into(),
-				Some(session.into()),
-				Action::Killed,
-				Value::None,
-				Value::None,
-			),
+			Notification::new(live.into(), None, Action::Killed, Value::None, Value::None),
 		)
 		.await;
 

@@ -97,6 +97,13 @@ pub async fn r#use(session: &McpSession, params: UseParams) -> Result<CallToolRe
 			}
 			Err(err) => return Ok(tool_error_for(&err, "namespace", ns)),
 		}
+		match session.namespace_exists(ns).await {
+			Ok(true) => {}
+			Ok(false) => {
+				return Ok(tool_error("NotFound", format!("The namespace '{ns}' does not exist")));
+			}
+			Err(err) => return Ok(tool_error_for(&err, "namespace", ns)),
+		}
 	}
 
 	if let Some(db) = &params.database {

@@ -128,7 +128,6 @@ impl LogOp {
 			| LogOp::Limit {
 				..
 			}
-			| LogOp::Project(..)
 			| LogOp::Timeout
 			| LogOp::VersionScope
 			| LogOp::Only
@@ -146,6 +145,13 @@ impl LogOp {
 			| LogOp::Yield
 			| LogOp::Next
 			| LogOp::Break => (EffectSet::PURE, Rollback::NoEffects),
+			LogOp::Project(attrs) => {
+				if attrs.key_positions.is_some() {
+					(EffectSet::READS_ROW, Rollback::NoEffects)
+				} else {
+					(EffectSet::PURE, Rollback::NoEffects)
+				}
+			}
 			LogOp::Let(attrs) => match attrs.binding {
 				LetBinding::Local => (EffectSet::PURE, Rollback::NoEffects),
 				LetBinding::Session => (EffectSet::WRITES_SESSION, Rollback::Undone),
@@ -639,8 +645,15 @@ impl LogOp {
 				| LoopKind::Recurse
 				| LoopKind::Broadcast => {
 					let mut kinds: RegionKinds = smallvec![RegionKind::Loop];
-					if let Some(StepAttrs::Lookup(lookup)) = step.as_deref() {
-						lookup_clause_kinds(lookup, &mut kinds);
+					match step.as_deref() {
+						Some(StepAttrs::Lookup(lookup)) => lookup_clause_kinds(lookup, &mut kinds),
+						Some(StepAttrs::Recurse(recurse)) => {
+							kinds.extend(std::iter::repeat_n(
+								RegionKind::Loop,
+								recurse.hop_regions(),
+							));
+						}
+						_ => {}
 					}
 					kinds
 				}
@@ -679,6 +692,9 @@ impl LogOp {
 				kinds
 			}
 			LogOp::Project(attrs) => {
+				if attrs.key_positions.is_some() {
+					return SmallVec::new();
+				}
 				let fields = field_regions(&attrs.fields);
 				let mut kinds: RegionKinds = SmallVec::new();
 				kinds.extend(std::iter::repeat_n(
@@ -1495,12 +1511,15 @@ fn define_slots(object: &DefineObject, slots: &mut Slots) {
 		DefineObject::Index {
 			columns,
 			index,
+			where_cond,
 			..
 		} => {
 			for column in columns.iter() {
 				match column {
 					IndexColumn::Path(_) => {}
-					IndexColumn::Stored(slot) => stored(slots, *slot, StoredRole::IndexColumn),
+					IndexColumn::Expression(slot) | IndexColumn::Stored(slot) => {
+						stored(slots, *slot, StoredRole::IndexColumn)
+					}
 				}
 			}
 			match index {
@@ -1512,6 +1531,9 @@ fn define_slots(object: &DefineObject, slots: &mut Slots) {
 				| IndexSpec::FullText(_)
 				| IndexSpec::DiskAnn(_)
 				| IndexSpec::Spatial => {}
+			}
+			if let Some(slot) = where_cond {
+				stored(slots, *slot, StoredRole::IndexColumn);
 			}
 		}
 		DefineObject::Access(access) => {

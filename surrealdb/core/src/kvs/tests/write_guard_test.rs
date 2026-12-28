@@ -226,7 +226,7 @@ async fn write_guard_applies_to_record_access_clauses() {
 async fn write_guard_applies_to_external_transactions() {
 	let (ds, ses) = guarded_ds(200).await;
 	setup_cascade(&ds, &ses, 10, 50).await;
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await.unwrap());
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
 	let results = ds
 		.run(QueryRequest::new("DELETE document:doc1;", &ses).with_transaction(Arc::clone(&tx)))
 		.await
@@ -248,7 +248,7 @@ async fn write_guard_applies_to_external_transactions() {
 async fn write_guard_poisons_external_transactions_on_trip() {
 	let (ds, ses) = guarded_ds(200).await;
 	setup_cascade(&ds, &ses, 10, 50).await;
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await.unwrap());
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
 	let results = ds
 		.run(QueryRequest::new("DELETE document:doc1;", &ses).with_transaction(Arc::clone(&tx)))
 		.await
@@ -383,7 +383,7 @@ async fn write_guard_ignores_internal_transactions() {
 async fn write_guard_poison_refuses_a_bare_commit() {
 	let (ds, ses) = guarded_ds(200).await;
 	setup_cascade(&ds, &ses, 10, 50).await;
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await.unwrap());
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
 	let results = ds
 		.run(QueryRequest::new("DELETE document:doc1;", &ses).with_transaction(Arc::clone(&tx)))
 		.await

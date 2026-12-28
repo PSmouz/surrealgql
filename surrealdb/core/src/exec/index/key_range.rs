@@ -56,9 +56,9 @@ use crate::val::{Datetime, Number, RecordIdKey, Value};
 
 /// The largest number of key ranges an `IN` run expands to: the product of
 /// the sizes of the `IN` lists the equality run takes. An `IN` that would
-/// take the product past it ends the run and stays in the residual. The same
-/// cap bounds an index `IN` expansion.
-pub(crate) const MAX_KEY_RANGES: usize = 32;
+/// take the product past it ends the run and stays in the residual. Matches
+/// [`super::analysis::IndexAnalyzer::MAX_IN_EXPANSION_SIZE`].
+pub(crate) const MAX_KEY_RANGES: usize = 256;
 
 /// A value a key range is built from.
 #[derive(Clone, Debug, PartialEq)]
@@ -203,13 +203,13 @@ pub(crate) fn plan_key_range(
 		permissioned,
 		registry,
 	};
-	let mut constraints = Vec::new();
+	let mut constraints = Vec::with_capacity(conjuncts.len());
 	for conjunct in conjuncts {
 		classifier.classify(conjunct, &mut constraints);
 	}
 
 	// Step 2: the equality run.
-	let mut eq: Vec<KeyEq> = Vec::new();
+	let mut eq: Vec<KeyEq> = Vec::with_capacity(key.arity());
 	let mut ranges = 1usize;
 	for position in 0..key.arity() as u32 {
 		let mut ones = constraints.iter().filter_map(|c| {
@@ -453,9 +453,10 @@ fn delivered_order(
 }
 
 /// The component position `expr` reads: `id[i]` for an `i` within the arity,
-/// `id` with a first-element step for position 0, or a path that is an alias
-/// of a component ([`KeyStructure::aliases`]). `None` for anything else,
-/// including a path beneath a component (`city.x`, `id[0].x`).
+/// `id` with a first-element step for position 0, `id.<name>` for a named
+/// component of an `id` field, or a path that is an alias of a component
+/// ([`KeyStructure::aliases`]). `None` for anything else, including a path
+/// beneath a component (`city.x`, `id[0].x`, `id.city.x`).
 pub(crate) fn component_position(key: &KeyStructure, expr: &LogicalExpr) -> Option<u32> {
 	let is_id = |e: &LogicalExpr| matches!(e, LogicalExpr::Field(name) if name.as_str() == "id");
 	let position = if let LogicalExpr::Index {
@@ -478,11 +479,34 @@ pub(crate) fn component_position(key: &KeyStructure, expr: &LogicalExpr) -> Opti
 		} else {
 			None
 		}
+	} else if let LogicalExpr::Access {
+		base,
+		field,
+	} = expr
+	{
+		if key.origin == KeyOrigin::IdField && is_id(base) {
+			key.components
+				.iter()
+				.find_map(|c| (c.name.as_deref() == Some(field.as_str())).then_some(c.position))
+		} else {
+			None
+		}
 	} else {
 		None
 	};
 	if let Some(position) = position {
 		return ((position as usize) < key.arity()).then_some(position);
+	}
+	if let LogicalExpr::Field(name) = expr {
+		return key.aliases.iter().find_map(|(alias, position)| {
+			if let [crate::expr::Part::Field(col)] = alias.0.as_slice()
+				&& col.as_str() == name.as_str()
+			{
+				Some(*position)
+			} else {
+				None
+			}
+		});
 	}
 	if !expr.is_path() {
 		return None;
@@ -961,5 +985,174 @@ fn flatten_or<'a>(expr: &'a LogicalExpr, out: &mut Vec<&'a LogicalExpr>) {
 		flatten_or(right, out);
 	} else {
 		out.push(expr);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use surrealdb_strand::{Strand, TableName};
+
+	use super::{component_position, plan_key_range};
+	use crate::catalog::KeyStructure;
+	use crate::catalog::view::view_to_definition;
+	use crate::exec::function::FunctionRegistry;
+	use crate::expr::logical::{LogicalExpr, LogicalOrder, LogicalOrdering, lower_expr};
+	use crate::expr::{Groups, Idiom, KeyNames, Kind, KindLiteral, View};
+
+	fn expr(sql: &str) -> LogicalExpr {
+		let ast = crate::syn::parse(&format!("RETURN {sql}")).expect("expression should parse");
+		let surrealdb_expr::parser::TopLevelExpr::Expr(crate::expr::Expr::Return(out)) =
+			ast.expressions.into_iter().next().expect("one statement")
+		else {
+			panic!("expected a RETURN");
+		};
+		lower_expr(out.what).expect("expression should lower")
+	}
+
+	fn reading_key() -> Arc<KeyStructure> {
+		let names =
+			KeyNames::new(vec![Strand::new("city"), Strand::new("time")], 2).expect("key names");
+		let kind = Kind::Literal(KindLiteral::Array(vec![Kind::String, Kind::Datetime]));
+		Arc::new(KeyStructure::from_id_field(&kind, &names).expect("reading key structure"))
+	}
+
+	fn aggregate_view_key(fields_sql: &str) -> Arc<KeyStructure> {
+		let view = View {
+			expr: crate::syn::runtime::fields_for_definition(fields_sql)
+				.expect("view fields parse"),
+			what: vec![TableName::from("src")],
+			cond: None,
+			group: Some(Groups(vec![crate::expr::Group(Idiom::field(Strand::new("city")))])),
+		};
+		let def = view_to_definition(&view).expect("view definition");
+		Arc::new(KeyStructure::from_view(&def).expect("aggregate view key structure"))
+	}
+
+	#[test]
+	fn component_position_matches_id_dot_name_only_on_id_field() {
+		let key = reading_key();
+		assert_eq!(component_position(&key, &expr("city")), Some(0));
+		assert_eq!(component_position(&key, &expr("id[0]")), Some(0));
+		assert_eq!(component_position(&key, &expr("id.city")), Some(0));
+		assert_eq!(component_position(&key, &expr("time")), Some(1));
+		assert_eq!(component_position(&key, &expr("id[1]")), Some(1));
+		assert_eq!(component_position(&key, &expr("id.time")), Some(1));
+
+		assert_eq!(component_position(&key, &expr("id.unknown")), None);
+		assert_eq!(component_position(&key, &expr("id.city.sub")), None);
+		assert_eq!(component_position(&key, &expr("id[0].sub")), None);
+		assert_eq!(component_position(&key, &expr("city.sub")), None);
+		assert_eq!(component_position(&key, &expr("other.city")), None);
+		assert_eq!(component_position(&key, &expr("id[2]")), None);
+		assert_eq!(component_position(&key, &expr("id[-1]")), None);
+
+		let view_key = aggregate_view_key("city, count() AS n");
+		assert_eq!(component_position(&view_key, &expr("city")), Some(0));
+		assert_eq!(component_position(&view_key, &expr("id[0]")), Some(0));
+		assert_eq!(component_position(&view_key, &expr("id.city")), None);
+
+		let view_under_id = aggregate_view_key("city AS id.city, count() AS n");
+		assert_eq!(component_position(&view_under_id, &expr("id.city")), None);
+	}
+
+	#[test]
+	fn plan_key_range_treats_id_dot_name_like_component_field() {
+		let key = reading_key();
+		let registry = FunctionRegistry::new();
+
+		let c_bare_eq = expr("city = 'London'");
+		let c_bare_range = expr("time >= d'2024-01-01T00:00:00Z'");
+		let order_bare = LogicalOrdering::Order(vec![LogicalOrder {
+			value: expr("time"),
+			collate: false,
+			numeric: false,
+			direction: false,
+		}]);
+
+		let c_dot_eq = expr("id.city = 'London'");
+		let c_dot_range = expr("id.time >= d'2024-01-01T00:00:00Z'");
+		let order_dot = LogicalOrdering::Order(vec![LogicalOrder {
+			value: expr("id.time"),
+			collate: false,
+			numeric: false,
+			direction: false,
+		}]);
+
+		let bare =
+			plan_key_range(&key, &[&c_bare_eq, &c_bare_range], Some(&order_bare), false, &registry)
+				.expect("bare component plan");
+		let dotted =
+			plan_key_range(&key, &[&c_dot_eq, &c_dot_range], Some(&order_dot), false, &registry)
+				.expect("id.<component> plan");
+		assert_eq!(dotted, bare);
+	}
+
+	fn parse_cond(where_clause: &str) -> LogicalExpr {
+		use crate::expr::logical::{LogicalFilter, LogicalOp, lower};
+		let src = format!("SELECT * FROM t WHERE {where_clause}");
+		let mut exprs = crate::syn::parse(&src).expect("parse").expressions;
+		let first = exprs.remove(0);
+		let surrealdb_expr::parser::TopLevelExpr::Expr(select @ crate::expr::Expr::Select(_)) =
+			first
+		else {
+			panic!("expected SELECT");
+		};
+		let plan = lower(select).expect("lower");
+		let mut stack = vec![&plan];
+		while let Some(op) = stack.pop() {
+			if let LogicalOp::Filter(LogicalFilter {
+				predicate,
+				..
+			}) = op
+			{
+				return predicate.clone();
+			}
+			stack.extend(op.children());
+		}
+		panic!("missing filter");
+	}
+
+	#[test]
+	fn key_range_in_expands_up_to_256_and_deduplicates_before_cap() {
+		use super::{KeyEq, KeyStructure};
+		use crate::expr::{KeyNames, Kind, KindLiteral};
+		let key = Arc::new(
+			KeyStructure::from_id_field(
+				&Kind::Literal(KindLiteral::Array(vec![Kind::Int])),
+				&KeyNames::new(vec![Strand::new("ev")], 1).expect("valid names"),
+			)
+			.expect("keyed structure"),
+		);
+		let registry = FunctionRegistry::with_builtins();
+
+		// 100 distinct IN values plan a KeyRange.
+		let cond_100 = parse_cond(&format!(
+			"ev IN [{}]",
+			(1..=100).map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
+		));
+		let kr_100 =
+			plan_key_range(&key, &[&cond_100], None, false, &registry).expect("100-element IN");
+		assert!(matches!(&*kr_100.eq, [KeyEq::In(vals)] if vals.len() == 100));
+
+		// 300 elements with 10 distinct values deduplicate to 10 before MAX_KEY_RANGES check.
+		let cond_dup = parse_cond(&format!(
+			"ev IN [{}]",
+			(0..300).map(|n| ((n % 10) + 1).to_string()).collect::<Vec<_>>().join(", ")
+		));
+		let kr_dup = plan_key_range(&key, &[&cond_dup], None, false, &registry)
+			.expect("deduplicated IN should fit under MAX_KEY_RANGES");
+		assert!(matches!(&*kr_dup.eq, [KeyEq::In(vals)] if vals.len() == 10));
+
+		// 257 distinct values exceed MAX_KEY_RANGES (256) and decline KeyRange.
+		let cond_257 = parse_cond(&format!(
+			"ev IN [{}]",
+			(1..=257).map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
+		));
+		assert!(
+			plan_key_range(&key, &[&cond_257], None, false, &registry).is_none(),
+			"257 distinct values should exceed MAX_KEY_RANGES"
+		);
 	}
 }

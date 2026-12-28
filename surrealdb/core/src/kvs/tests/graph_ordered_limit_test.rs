@@ -50,7 +50,7 @@ async fn run_err(ds: &Datastore, ses: &Session, sql: &str) -> String {
 async fn fold_vertex(ds: &Datastore, rid: &RecordId) {
 	for dir in [Dir::In, Dir::Out] {
 		loop {
-			let txn = Arc::new(ds.transaction(Write).await.unwrap());
+			let txn = ds.transaction(Write).await.unwrap();
 			let db = txn.get_db_by_name("test", "test", None).await.unwrap().unwrap();
 			let mut env = ds.setup_ctx().unwrap();
 			env.set_transaction(Arc::clone(&txn));

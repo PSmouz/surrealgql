@@ -5,8 +5,8 @@
 #![allow(clippy::absolute_paths)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
-#[cfg(feature = "cbor")]
 pub mod cbor;
+mod decode;
 mod error;
 mod flatbuffers;
 mod hashmap;
@@ -14,6 +14,7 @@ mod kind;
 mod notification;
 #[cfg(feature = "proto")]
 mod proto;
+mod reader;
 pub mod regex_engine;
 pub mod shaped;
 #[macro_use]
@@ -31,6 +32,7 @@ mod variables;
 /// `Cargo.toml` (for example, the projects `surreal ext init` scaffolds).
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub use decode::{RecordIdKeyRef, RecordIdRef, SurrealDecode, ValueRef};
 pub use error::*;
 pub use flatbuffers::*;
 pub use half::f16;
@@ -47,11 +49,12 @@ pub use notification::*;
 pub use prost;
 #[cfg(feature = "proto")]
 pub use proto::{decode as decode_proto, encode as encode_proto};
+pub use reader::{CborReader, Checkpoint, RecordIdParser};
 pub use sql::{SqlFormat, ToSql, fmt_non_finite_f64, write_sql};
-// Re-export the derive macro
-pub use surrealdb_types_derive::SurrealValue;
 #[doc(hidden)]
 pub use surrealdb_types_derive::kind_in as __kind_in;
+// Re-export the derive macro
+pub use surrealdb_types_derive::{SurrealDecode, SurrealValue};
 pub use traits::*;
 pub use utils::either::*;
 pub use value::*;

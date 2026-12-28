@@ -186,3 +186,118 @@ async fn the_dump_replays_into_the_same_tables() {
 		}
 	}
 }
+
+/// When a table's field band holds an element definition under a key that sorts
+/// ahead of or beside its storage name, the dump still emits each parent before
+/// its element definition, emits one statement per path in favour of the
+/// addressable row, and round-trips byte-for-byte.
+#[tokio::test]
+async fn the_dump_orders_and_deduplicates_field_keys_by_storage_name() {
+	use std::borrow::Cow;
+	use std::str::FromStr;
+
+	use crate::catalog::FieldDefinition;
+	use crate::catalog::providers::DatabaseProvider;
+	use crate::expr::{Idiom, Kind};
+	use crate::key::schema::FieldKey;
+	use crate::key::{KVKey, KVValue};
+	use crate::kvs::TransactionType;
+	use crate::val::TableName;
+
+	let ds = self::ds().await;
+	let ses = session();
+	for result in ds
+		.execute(
+			"DEFINE NAMESPACE test;
+			DEFINE DATABASE test;
+			DEFINE TABLE drifted_only SCHEMAFULL;
+			DEFINE FIELD value ON drifted_only TYPE array<float, 3>;
+			REMOVE FIELD `value`.* ON drifted_only;
+			DEFINE TABLE dup_lower SCHEMAFULL;
+			DEFINE FIELD value ON dup_lower TYPE array;
+			DEFINE FIELD OVERWRITE `value`.* ON dup_lower TYPE float ASSERT $value > 0;
+			DEFINE TABLE dup_upper SCHEMAFULL;
+			DEFINE FIELD VALUE ON dup_upper TYPE array;
+			DEFINE FIELD OVERWRITE `VALUE`.* ON dup_upper TYPE float ASSERT $value > 0;",
+			&ses,
+			None,
+		)
+		.await
+		.unwrap()
+	{
+		result.result.unwrap();
+	}
+
+	let txn = ds.transaction(TransactionType::Read).await.unwrap();
+	let db = txn.expect_db_by_name("test", "test").await.unwrap();
+	let (ns_id, db_id) = (db.namespace_id, db.database_id);
+	txn.cancel().await.unwrap();
+
+	let write_raw_field = |tb: &'static str, key_name: &'static str, path: &str, kind: Kind| {
+		let ds = Arc::clone(&ds);
+		let path = path.to_owned();
+		async move {
+			let key = FieldKey::new(
+				ns_id,
+				db_id,
+				Cow::Owned(TableName::from(tb)),
+				Cow::Borrowed(key_name),
+			)
+			.encode_key()
+			.unwrap();
+			let val = FieldDefinition {
+				name: Idiom::from_str(&path).unwrap(),
+				table: TableName::from(tb),
+				field_kind: Some(kind),
+				..Default::default()
+			}
+			.to_stored()
+			.kv_encode_value()
+			.unwrap();
+			let txn = ds.transaction(TransactionType::Write).await.unwrap();
+			txn.set(key, val).await.unwrap();
+			txn.commit().await.unwrap();
+		}
+	};
+
+	// Key `` `value`.* `` sorts before `value` (`0x60 < 0x76`), while for uppercase
+	// `VALUE` (`0x56 < 0x60`) `VALUE.*` sorts before `` `VALUE`.* ``.
+	write_raw_field("drifted_only", "`value`.*", "value.*", Kind::Float).await;
+	write_raw_field("dup_lower", "`value`.*", "value.*", Kind::Any).await;
+	write_raw_field("dup_upper", "`VALUE`.*", "VALUE.*", Kind::Any).await;
+
+	let dump1 = export_text(&ds, &ses).await;
+
+	for (parent, child) in [
+		(
+			"DEFINE FIELD OVERWRITE `value` ON drifted_only TYPE array<float, 3> ",
+			"DEFINE FIELD OVERWRITE `value`.* ON drifted_only TYPE float ",
+		),
+		(
+			"DEFINE FIELD OVERWRITE `value` ON dup_lower TYPE array ",
+			"DEFINE FIELD OVERWRITE `value`.* ON dup_lower TYPE float ASSERT $value > 0 ",
+		),
+		(
+			"DEFINE FIELD OVERWRITE `VALUE` ON dup_upper TYPE array ",
+			"DEFINE FIELD OVERWRITE `VALUE`.* ON dup_upper TYPE float ASSERT $value > 0 ",
+		),
+	] {
+		let p = dump1.find(parent).unwrap_or_else(|| panic!("missing `{parent}`:\n{dump1}"));
+		let c = dump1.find(child).unwrap_or_else(|| panic!("missing `{child}`:\n{dump1}"));
+		assert!(p < c, "expected `{parent}` before `{child}`:\n{dump1}");
+	}
+	assert_eq!(dump1.matches("DEFINE FIELD OVERWRITE `value`.* ON dup_lower ").count(), 1);
+	assert_eq!(dump1.matches("DEFINE FIELD OVERWRITE `VALUE`.* ON dup_upper ").count(), 1);
+
+	let restored = self::ds().await;
+	for result in
+		restored.execute("DEFINE NAMESPACE test; DEFINE DATABASE test;", &ses, None).await.unwrap()
+	{
+		result.result.unwrap();
+	}
+	for response in restored.import(&dump1, &ses).await.unwrap() {
+		response.result.unwrap();
+	}
+	let dump2 = export_text(&restored, &ses).await;
+	assert_eq!(dump1, dump2, "export -> import -> export must be byte-identical");
+}

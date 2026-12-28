@@ -83,12 +83,11 @@
 //! the datastore's bucket store provider, so a `file://` destination must sit under
 //! `SURREAL_BUCKET_FOLDER_ALLOWLIST` and a build without the `files` feature opens none.
 //! A `file://` destination names its folder in its path: the folder backend applies no
-//! `prefix`, so a `file://` destination that names one is refused. More generally, each
-//! backend reads only some of the settings the status shows (`lowercase_paths` for
-//! `file://`; `prefix`, `region` and `anonymous` for S3; `prefix` and `anonymous` for Cloud
-//! Storage; `prefix`, `anonymous` and `use_emulator` for Azure), and a destination that
-//! names one its backend does not read is refused. `anonymous` sends unsigned requests, and
-//! a destination that gives credentials as well is refused.
+//! `prefix`, so a `file://` destination that names one is refused. Each backend reads only
+//! some of the settings the status shows: a folder `lowercase_paths`; S3 `prefix`, `region` and
+//! `anonymous`; Cloud Storage `prefix` and `anonymous`; Azure `prefix`, `anonymous` and
+//! `use_emulator`. A destination that names one its backend does not read is refused, since
+//! the backend would ignore it while the status showed it.
 //! A `global://` destination is refused: every `global://` bucket a database defines is
 //! served by the one global store, so an export there could be read by any principal
 //! allowed to define a bucket, and the frames carry what it takes to become the root owner.
@@ -109,8 +108,16 @@
 //! backend error.
 //!
 //! The remaining settings are `SURREAL_KVEXPORT_CHUNK_BYTES` (the default chunk size,
-//! 64 MiB, held between [`MIN_CHUNK_BYTES`] and [`MAX_CHUNK_BYTES`]) and
-//! `SURREAL_KVEXPORT_MAX_DURATION` (the lease, 6 hours by default).
+//! 64 MiB, held between [`MIN_CHUNK_BYTES`] and [`MAX_CHUNK_BYTES`]),
+//! `SURREAL_KVEXPORT_MAX_DURATION` (the lease, 6 hours by default) and
+//! `SURREAL_KVEXPORT_COMPRESSION`, which is `zstd` (the default, also when it is empty) or
+//! `none` and is read with surrounding whitespace removed and in any case. `zstd` writes
+//! format 3, which compresses every chunk object (see Compression below), and `none`
+//! writes format 1. An importer that reads only format 1 refuses format 3 as an unknown
+//! format rather than misread it, so `none` serves such an importer, and an importer must
+//! read format 3 before a source that writes the default exports to it. Any other value, including
+//! one that is not UTF-8, stops a server whose export routes are enabled before it serves; a
+//! server whose routes are off logs a warning and starts.
 //!
 //! ## Routes
 //!
@@ -129,7 +136,8 @@
 //!   probing the datastore or opening the destination does not end within the lease. Starts probe
 //!   and open one at a time, so a start that arrives while another does waits for it, within its
 //!   own lease, and then answers as it would once that one has started. An id whose manifest the
-//!   destination already holds ends the export `failed`, as described below.
+//!   destination already holds, or whose lock another export holds there, ends the export `failed`,
+//!   as described below.
 //! - `GET /kvexport/exports/{id}` answers `200` with the status, or `404` for an id this process
 //!   does not hold.
 //! - `DELETE /kvexport/exports/{id}` cancels a running export and answers `200` with its final
@@ -146,7 +154,8 @@
 //! - `export_id`, `chunk_bytes` and `latest_only`: the request, with the chunk size resolved.
 //! - `state`: `running`, `finished`, `failed` or `cancelled`.
 //! - `keys`, `chunks` and `bytes`: the data keys, the chunk objects and the chunk object bytes
-//!   written so far. They count completed chunks, so they advance one chunk at a time.
+//!   written so far, the bytes counted before compression, as the manifest's `bytes` are. They
+//!   count completed chunks, so they advance one chunk at a time.
 //! - `destination`: the configured URL with everything that is not known to be harmless hidden: the
 //!   scheme, the host and port, the path and the `region`, `prefix`, `anonymous`, `use_emulator`
 //!   and `lowercase_paths` parameters are shown, the userinfo is `[REDACTED]`, every other
@@ -166,14 +175,32 @@
 //! them are kept. After a restart every id is unknown: the caller starts a new export
 //! under a new id.
 //!
-//! An id is held by the process that started the export, not at the destination. Two
-//! processes that write to one destination, such as the nodes of a cluster, or an old and
-//! a new process that overlap while one replaces the other, can each run an export under
-//! the same id. Their objects then overwrite one another, and one that ends without
-//! finishing can remove objects of the other, including those of an export that has
-//! finished. The digests of each chunk and of the whole make an importer refuse such an
-//! export, but they do not restore it. So a destination is given to one process at a time,
-//! and a caller that retries a start on another process, or after a restart, uses a new id.
+//! An export also holds its id at the destination, so processes that write to one
+//! destination, such as the nodes of a cluster, or an old and a new process that overlap
+//! while one replaces the other, never run two exports under one id. Before it writes
+//! anything else, an export creates `E/lock` with a write that succeeds only where no
+//! object is, and writes a token of its own into it: a write whose response is lost is
+//! tried again, and a lock that then holds its token is its own. An export that finds the
+//! lock another's ends `failed` and writes and removes nothing. Holding the lock, it checks
+//! for a manifest again, which catches an export that finished between the first check and
+//! the lock, and then writes as described below. The create of the lock is a write, so a
+//! stopped export waits for its answer like any other write; the read of a lock it could
+//! not create writes nothing, and a stop abandons it. A finished export releases the lock
+//! once its manifest is written, so the objects it leaves are its chunks and its manifest.
+//! An export that ends any other way removes the lock last, and only once everything else
+//! it wrote is gone: a lock it knows it created directly, and a lock its claim may have
+//! created without an answer only when it holds its token. An export whose objects could
+//! not all be removed, whose create was still in flight when it was abandoned past its
+//! bounded wait (described below), or whose process stopped before it removed them, leaves the
+//! lock, and its id stays taken at the destination.
+//!
+//! The lock is removed with a plain delete: the object stores offer no delete conditional on
+//! what the object holds, so the token is checked before the delete, not with it. A delete
+//! that took effect but was answered with an error the object client retries can therefore
+//! remove a lock another export created during the client's backoff, and two exports may
+//! then write under one id. That takes a retried delete racing a new claim within the
+//! backoff, and the importer's digests reject an export mixed that way, as they do one left
+//! by a create still in flight past the bounded wait.
 //!
 //! An export reads one transaction for the whole of its run, as the stream route does,
 //! and the source's storage keeps the versions that snapshot can read until it ends. The
@@ -199,7 +226,9 @@
 //! still complete after the export has ended and leave an object the removal did not see,
 //! and a multipart upload abandoned this way is aborted in the background without being
 //! waited for. That is the one case the export cannot clean up after, and a lifecycle rule
-//! on the destination covers it. A stopped export ends `cancelled`, or `failed` when the
+//! on the destination covers it. An export that abandoned a chunk or manifest write this
+//! way keeps its `E/lock`, so the id stays fenced and no later export under it can be mixed
+//! with a write that lands late. A stopped export ends `cancelled`, or `failed` when the
 //! lease stopped it, even if its last write completed the manifest.
 //!
 //! Cancelling, failing and running out of lease all release the transaction and remove the
@@ -232,7 +261,9 @@
 //! E/manifest.json
 //! ```
 //!
-//! The manifest is written last, after every chunk is complete, so its existence means
+//! While the export runs, `E/lock` is beside them, as described under Lifecycle; an
+//! importer reads only the manifest and the chunks it names, and does not list `E`. The
+//! manifest is written last, after every chunk is complete, so its existence means
 //! the export is whole. A start whose id already has a manifest at the destination ends
 //! `failed` without writing, because chunks written beside a manifest would not be the
 //! ones it describes.
@@ -255,11 +286,28 @@
 //! size unless it is one such frame, and the keyspace is cut into about `size / chunk_bytes`
 //! chunks.
 //!
+//! ## Compression
+//!
+//! Format 3 is format 1 with every chunk object stored compressed: the object at
+//! `E/chunks/n` is exactly one zstd frame, at level 1, whose content is the chunk object
+//! format 1 would store, byte for byte, frames, end byte and digest included. The frame
+//! is written as it streams, so it need not declare its content size, and an importer
+//! verifies its content by the chunk's digest rather than by any checksum of the frame's
+//! own. The manifest is not compressed. Everything above describes a chunk object
+//! after decompression, and every size and digest the manifest holds is of the
+//! decompressed object, except `stored_bytes`.
+//!
+//! The frame is never flushed before it is closed. A flush ends a block early and
+//! adds a block header, so a frame flushed often can grow past the bound an importer
+//! holds `stored_bytes` to, `bytes + bytes / 256 + 1024`, which an unflushed frame of
+//! the chunk stays within. A writer of format 3 must not flush inside a frame.
+//!
 //! ## Manifest
 //!
-//! `manifest.json` is a JSON object (format 1):
+//! `manifest.json` is a JSON object (format 1, or format 3 with compression):
 //!
-//! - `format`: `1`.
+//! - `format`: `1`, or `3` when the chunk objects are compressed.
+//! - `compression`: in format 3 only, `"zstd"`. Format 1 has no such field.
 //! - `export_id`: `E`.
 //! - `keyspace_version`: the source's [`KeyspaceVersion`], read in the snapshot the chunks come
 //!   from.
@@ -269,7 +317,8 @@
 //!   snapshot holds none. It carries the one key no chunk holds, which an importer writes last.
 //! - `chunks`: for each chunk, in order, `name` (`chunks/` and the 8-digit index), `first_key` and
 //!   `last_key` (hex), `frames` (the count), `bytes` (the size of the chunk object, trailer
-//!   included) and `blake3` (the hex of the digest in the chunk's trailer).
+//!   included, before compression), in format 3 only `stored_bytes` (the size of the zstd frame
+//!   stored at `E/chunks/n`), and `blake3` (the hex of the digest in the chunk's trailer).
 //! - `total_frames`: the sum of the chunks' `frames`.
 //! - `total_bytes`: the sum of the chunks' `bytes`.
 //! - `total_digest`: the hex of the digest `POST /kvexport` closes with for this snapshot. It is
@@ -285,10 +334,13 @@
 //! the following hold. It writes nothing to its target until they do, and writes the
 //! version key last.
 //!
-//! 1. The manifest parses, has `format` 1 and the `export_id` it was asked for, and
-//!    `keyspace_version` passes [`KeyspaceVersion::check`].
+//! 1. The manifest parses, has `format` 1 with no `compression`, or `format` 3 with `compression`
+//!    `"zstd"`, has the `export_id` it was asked for, and `keyspace_version` passes
+//!    [`KeyspaceVersion::check`].
 //! 2. Each chunk, read whole, has the size in `bytes`, ends with the byte `0` and a digest, and the
-//!    digest is the BLAKE3 of the bytes before the `0`; that digest, in hex, is `blake3`.
+//!    digest is the BLAKE3 of the bytes before the `0`; that digest, in hex, is `blake3`. In format
+//!    3 the object read has the size in `stored_bytes` and is one zstd frame, and these checks
+//!    apply to what it decompresses to.
 //! 3. The frames of each chunk are whole, number `frames`, run in strictly ascending key order from
 //!    `first_key` to `last_key`, and no key is at or above `0xff` or is the version key or the
 //!    bootstrap sentinel. Every key of a chunk is greater than the last key of the one before it.
@@ -306,6 +358,15 @@
 //! 8 MiB, at most four in flight and one filling), and the frame being encoded. The
 //! largest value in the keyspace is held a few times over while its frame is in
 //! flight, so it bounds the rest.
+//!
+//! A compressed chunk streams the same way: each piece of [`SEND_BYTES`] is compressed
+//! on a blocking thread as it is flushed, off the async runtime, so the export adds
+//! the output of the piece being compressed and the compressor's own state (a window
+//! of under a MiB at level 1) to the above. That output is reserved at zstd's bound
+//! for the piece and the block the compressor may hold back, a little over the piece,
+//! and is handed on trimmed to its compressed size, so the channel holds the
+//! compressed pieces at their size: no more than the uncompressed ones, give or take
+//! zstd's few bytes of overhead on incompressible data.
 //!
 //! What grows with the keyspace is the list of chunks. The export keeps one record per
 //! chunk for the manifest, about 300 bytes with short keys and more with wide ones, since
@@ -449,6 +510,33 @@ struct ExportRequest {
 	after: Option<String>,
 	#[serde(default)]
 	latest_only: bool,
+}
+
+/// Fails with the problem of an export setting that refuses the start of a
+/// server whose export routes `datastore` enables: a `SURREAL_KVEXPORT_COMPRESSION`
+/// that names no compression. The server calls it before it serves, so an
+/// operator never gets exports in a format they did not choose. On a server whose
+/// routes are off, the problem is a warning: the routes refuse every request
+/// there, and a setting shared with servers that export does not stop one that
+/// does not.
+pub fn check_settings(datastore: &Datastore) -> Result<()> {
+	settings_verdict(&crate::cnf::KVEXPORT_COMPRESSION, enabled(datastore))
+}
+
+/// What [`check_settings`] decides for the compression setting as read, on a
+/// server whose export routes are `enabled` or not.
+fn settings_verdict(
+	compression: &Result<crate::cnf::KvexportCompression, String>,
+	enabled: bool,
+) -> Result<()> {
+	match compression {
+		Ok(_) => Ok(()),
+		Err(problem) if enabled => Err(anyhow!("{problem}")),
+		Err(problem) => {
+			warn!("{problem}; the kvexport routes are not enabled, so this server starts");
+			Ok(())
+		}
+	}
 }
 
 /// The routes. The exports they start are held by the [`Shutdown`] the router
@@ -1431,6 +1519,28 @@ mod tests {
 		Ok(())
 	}
 
+	/// A compression setting that names no compression stops a server whose export
+	/// routes are on, and only warns on one whose routes are off, so a setting
+	/// shared with exporting servers does not stop one that never exports.
+	#[tokio::test]
+	async fn an_unreadable_compression_stops_only_a_server_that_exports() -> Result<()> {
+		let unreadable =
+			Err("SURREAL_KVEXPORT_COMPRESSION=\"gzip\" is not a compression".to_owned());
+		let err = settings_verdict(&unreadable, true).unwrap_err();
+		assert!(err.to_string().contains("SURREAL_KVEXPORT_COMPRESSION"), "{err}");
+		settings_verdict(&unreadable, false)?;
+		for compression in
+			[crate::cnf::KvexportCompression::None, crate::cnf::KvexportCompression::Zstd]
+		{
+			settings_verdict(&Ok(compression), true)?;
+			settings_verdict(&Ok(compression), false)?;
+		}
+		// The server decides by what its datastore enables
+		assert!(enabled_with(kvexport_allowed()).await?);
+		assert!(!enabled_with(Capabilities::default()).await?);
+		Ok(())
+	}
+
 	/// Answers a request as the route does once the layers that authenticate it
 	/// have named its session.
 	async fn respond(ds: &Arc<Datastore>, session: &Session, body: Body) -> Response {
@@ -1438,6 +1548,7 @@ mod tests {
 			client_ip: ClientIp::None,
 			datastore: Arc::clone(ds),
 			metrics_observer: None,
+			websocket_limiter: Arc::new(crate::rpc::WebsocketLimiter::from_env(None)),
 			readiness: Readiness {
 				ready: Arc::new(AtomicBool::new(true)),
 				max_heartbeat_age: None,

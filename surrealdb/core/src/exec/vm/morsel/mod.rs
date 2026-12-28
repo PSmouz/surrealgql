@@ -556,8 +556,12 @@ impl<'p> Rows<'p> {
 				state.frontier_rows.clear();
 				Ok(false)
 			}
-			Rows::Morsels(set) => set.finish(state, ctx, yielder, flush_at).await,
-			Rows::Writes(set) => set.finish(state, ctx, yielder, flush_at).await,
+			Rows::Morsels(set) => {
+				super::host::out_of_line(|| set.finish(state, ctx, yielder, flush_at)).await
+			}
+			Rows::Writes(set) => {
+				super::host::out_of_line(|| set.finish(state, ctx, yielder, flush_at)).await
+			}
 			Rows::Unplaced => Err(unplaced()),
 		}
 	}
@@ -575,8 +579,12 @@ impl<'p> Rows<'p> {
 		flush_at: usize,
 	) -> FlowResult<bool> {
 		match self {
-			Rows::Morsels(set) => set.fail(failure, state, ctx, yielder, flush_at).await,
-			Rows::Writes(set) => set.fail(failure, state, ctx, yielder, flush_at).await,
+			Rows::Morsels(set) => {
+				super::host::out_of_line(|| set.fail(failure, state, ctx, yielder, flush_at)).await
+			}
+			Rows::Writes(set) => {
+				super::host::out_of_line(|| set.fail(failure, state, ctx, yielder, flush_at)).await
+			}
 			Rows::Serial => Err(failure),
 			Rows::Unplaced => Err(unplaced()),
 		}

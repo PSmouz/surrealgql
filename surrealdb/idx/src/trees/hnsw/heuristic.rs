@@ -103,7 +103,7 @@ impl Heuristic {
 		tx: &Transaction,
 		elements: &HnswElements,
 		m_max: usize,
-		mut c: DoublePriorityQueue,
+		c: DoublePriorityQueue,
 		res: &mut S,
 	) -> Result<()>
 	where
@@ -112,8 +112,9 @@ impl Heuristic {
 		if c.len() <= m_max {
 			c.to_dynamic_set(res);
 		} else {
-			while let Some((e_dist, e_id)) = c.pop_first() {
-				if Self::is_closer(tx, elements, e_dist, e_id, res).await? && res.len() == m_max {
+			let mut selection = Selection::open(tx, elements, c, res).await?;
+			while let Some((e_dist, e_id, e_vec)) = selection.next_candidate() {
+				if selection.is_closer(elements, e_dist, e_id, e_vec, res) && res.len() == m_max {
 					break;
 				}
 			}
@@ -125,7 +126,7 @@ impl Heuristic {
 		tx: &Transaction,
 		elements: &HnswElements,
 		m_max: usize,
-		mut c: DoublePriorityQueue,
+		c: DoublePriorityQueue,
 		res: &mut S,
 	) -> Result<()>
 	where
@@ -136,8 +137,9 @@ impl Heuristic {
 			return Ok(());
 		}
 		let mut pruned = Vec::new();
-		while let Some((e_dist, e_id)) = c.pop_first() {
-			if Self::is_closer(tx, elements, e_dist, e_id, res).await? {
+		let mut selection = Selection::open(tx, elements, c, res).await?;
+		while let Some((e_dist, e_id, e_vec)) = selection.next_candidate() {
+			if selection.is_closer(elements, e_dist, e_id, e_vec, res) {
 				if res.len() == m_max {
 					break;
 				}
@@ -228,29 +230,70 @@ impl Heuristic {
 		Self::extend_candidates(tx, elements, layer, q_id, q_pt, &mut c, ignore).await?;
 		Self::heuristic_keep(tx, elements, layer.m_max(), c, res).await
 	}
+}
 
-	async fn is_closer<S>(
+/// The candidates of one neighbour selection, nearest first, with their vectors resolved once, and
+/// the vectors of the neighbours selected so far.
+///
+/// A candidate is selected when it is no farther from the query than from every neighbour already
+/// selected. Holding the vectors here makes each such comparison a distance between two vectors in
+/// hand, rather than a cache lookup of the selected neighbour's vector per comparison.
+struct Selection {
+	candidates: std::iter::Zip<
+		std::vec::IntoIter<(f64, ElementId)>,
+		std::vec::IntoIter<Option<SharedVector>>,
+	>,
+	selected: Vec<SharedVector>,
+}
+
+impl Selection {
+	/// Resolves the vectors of `c`'s candidates in one batch, and of the neighbours `res` holds.
+	async fn open<S>(
 		tx: &Transaction,
 		elements: &HnswElements,
-		e_dist: f64,
-		e_id: ElementId,
-		r: &mut S,
-	) -> Result<bool>
+		c: DoublePriorityQueue,
+		res: &S,
+	) -> Result<Self>
 	where
 		S: DynamicSet,
 	{
-		if let Some(current_vec) = elements.get_vector(tx, &e_id).await? {
-			for r_id in r.iter() {
-				if let Some(r_dist) = elements.get_distance(tx, &current_vec, r_id).await?
-					&& e_dist > r_dist
-				{
-					return Ok(false);
-				}
-			}
-			r.insert(e_id);
-			Ok(true)
-		} else {
-			Ok(false)
+		let sorted = c.into_sorted_vec();
+		let ids: Vec<ElementId> = sorted.iter().map(|(_, id)| *id).collect();
+		let vectors = elements.get_vectors(tx, &ids).await?;
+		let held: Vec<ElementId> = res.iter().copied().collect();
+		let selected = elements.get_vectors(tx, &held).await?.into_iter().flatten().collect();
+		Ok(Self {
+			candidates: sorted.into_iter().zip(vectors),
+			selected,
+		})
+	}
+
+	/// The next-nearest candidate, with its distance to the query and its vector, if it has one.
+	fn next_candidate(&mut self) -> Option<(f64, ElementId, Option<SharedVector>)> {
+		self.candidates.next().map(|((dist, id), vector)| (dist, id, vector))
+	}
+
+	/// Selects the candidate `e_id` into `res` when it is nearer the query than every neighbour
+	/// selected so far, and returns whether it did. A candidate without a vector is never selected.
+	fn is_closer<S>(
+		&mut self,
+		elements: &HnswElements,
+		e_dist: f64,
+		e_id: ElementId,
+		e_vec: Option<SharedVector>,
+		res: &mut S,
+	) -> bool
+	where
+		S: DynamicSet,
+	{
+		let Some(e_vec) = e_vec else {
+			return false;
+		};
+		if self.selected.iter().any(|r| e_dist > elements.distance(&e_vec, r)) {
+			return false;
 		}
+		res.insert(e_id);
+		self.selected.push(e_vec);
+		true
 	}
 }

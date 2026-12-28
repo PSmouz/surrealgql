@@ -10,6 +10,7 @@ use crate::IndexKeyBase;
 use crate::env::IndexEnv;
 use crate::key::KVKeyDecode;
 use crate::key::schema::HnswNodeKey;
+use crate::quant::BinaryCode;
 use crate::trees::dynamicset::DynamicSet;
 use crate::trees::graph::UndirectedGraph;
 use crate::trees::hnsw::docs::VecDocs;
@@ -17,10 +18,41 @@ use crate::trees::hnsw::filter::HnswTruthyDocumentFilter;
 use crate::trees::hnsw::heuristic::Heuristic;
 use crate::trees::hnsw::index::HnswContext;
 use crate::trees::hnsw::{ElementId, HnswElements, HnswSearch, VectorId};
-use crate::trees::knn::{DoublePriorityQueue, Ids64};
+use crate::trees::knn::{DoublePriorityQueue, Ids64, nearer};
 use crate::trees::vector::{SharedVector, Vector};
 
 /// How many neighbours ahead of the one being scored a search prefetches.
+/// The largest element-id bound for which a walk's visited set may be a bitmap.
+const DENSE_VISITED_MAX_IDS: ElementId = 1 << 26;
+
+/// How many hash-set visits are weighed against zeroing one word of a bitmap when choosing the
+/// visited set's form.
+const DENSE_VISITS_PER_WORD: usize = 64;
+
+/// The elements a walk has seen: a bitmap by element id, or a hash set.
+pub(super) enum Visited {
+	Dense(Vec<u64>),
+	Sparse(HashSet<ElementId>),
+}
+
+impl Visited {
+	/// Marks `id` seen, and returns whether it was not seen before.
+	fn insert(&mut self, id: ElementId) -> bool {
+		match self {
+			Self::Dense(bits) => {
+				let (word, bit) = ((id >> 6) as usize, 1u64 << (id & 63));
+				if word >= bits.len() {
+					bits.resize(word + 1, 0);
+				}
+				let unseen = bits[word] & bit == 0;
+				bits[word] |= bit;
+				unseen
+			}
+			Self::Sparse(set) => set.insert(id),
+		}
+	}
+}
+
 const PREFETCH_AHEAD: usize = 2;
 
 /// What [`HnswLayer::load`] re-read from the store.
@@ -111,16 +143,26 @@ where
 		self.m_max
 	}
 
-	/// A visited set holding `first`, sized for a search of list size `ef` on this layer.
+	/// A visited set holding `first`, sized for a search of list size `ef` on this layer, over
+	/// elements whose ids are all below `id_bound`.
 	///
 	/// A walk visits up to about `ef` expansions of at most `m_max + 1` neighbours each, and never
-	/// more nodes than the layer holds, so the set is reserved at the smaller of the two (capped)
-	/// rather than grown through repeated rehashes.
-	fn visited_set(&self, ef: usize, first: ElementId) -> HashSet<ElementId> {
+	/// more nodes than the layer holds. When that many visits cost more to hash than zeroing one
+	/// bit per possible id does, the set is a bitmap by element id; otherwise it is a hash set
+	/// reserved at the number of visits (capped) rather than grown through repeated rehashes.
+	fn visited_set(&self, ef: usize, first: ElementId, id_bound: ElementId) -> Visited {
 		const MAX_RESERVED: usize = 1 << 16;
-		let capacity =
-			ef.saturating_mul(self.m_max + 1).min(self.graph.len().max(1)).min(MAX_RESERVED);
-		let mut visited = HashSet::with_capacity_and_hasher(capacity, Default::default());
+		let visits = ef.saturating_mul(self.m_max + 1).min(self.graph.len().max(1));
+		let mut visited = if id_bound < DENSE_VISITED_MAX_IDS
+			&& visits >= (id_bound / 64 + 1) as usize / DENSE_VISITS_PER_WORD
+		{
+			Visited::Dense(vec![0; (id_bound / 64 + 1) as usize])
+		} else {
+			Visited::Sparse(HashSet::with_capacity_and_hasher(
+				visits.min(MAX_RESERVED),
+				Default::default(),
+			))
+		};
 		visited.insert(first);
 		visited
 	}
@@ -194,7 +236,7 @@ where
 			vec_docs: ctx.vec_docs,
 			docs: pending_docs,
 		};
-		let visited = self.visited_set(ef, ep_id);
+		let visited = self.visited_set(ef, ep_id, elements.next_element_id());
 		let candidates = DoublePriorityQueue::from(ep_dist, ep_id);
 		let mut w = DoublePriorityQueue::default();
 		if let Some(ep_pt) = elements.get_vector(&ctx.tx, &ep_id).await?
@@ -219,7 +261,7 @@ where
 		if !self.graph.has_node(ep_id) {
 			return Ok(DoublePriorityQueue::default());
 		}
-		let visited = self.visited_set(ef, ep_id);
+		let visited = self.visited_set(ef, ep_id, elements.next_element_id());
 		let candidates = DoublePriorityQueue::from(ep_dist, ep_id);
 		let w = candidates.clone();
 		self.search(tx, elements, pt, candidates, visited, w, ef, None).await
@@ -233,7 +275,7 @@ where
 		ignore_id: ElementId,
 		ef: usize,
 	) -> Result<Option<ElementId>> {
-		let visited = self.visited_set(ef, ignore_id);
+		let visited = self.visited_set(ef, ignore_id, elements.next_element_id());
 		let mut candidates = DoublePriorityQueue::default();
 		if let Some(dist) = elements.get_distance(&ctx.tx, pt, &ignore_id).await? {
 			candidates.push(dist, ignore_id);
@@ -256,7 +298,7 @@ where
 		pending_docs: Option<&RoaringTreemap>,
 		allow_list: Option<&RoaringTreemap>,
 	) -> Result<DoublePriorityQueue> {
-		let visited = self.visited_set(search.ef, ep_id);
+		let visited = self.visited_set(search.ef, ep_id, elements.next_element_id());
 		let candidates = DoublePriorityQueue::from(ep_dist, ep_id);
 		let mut w = DoublePriorityQueue::default();
 		// The entry point's admission must use ITS vector, not the query's:
@@ -305,7 +347,7 @@ where
 			}
 		}
 		let w = live.clone();
-		let visited = w.to_set();
+		let visited = Visited::Sparse(w.to_set());
 		self.search(tx, elements, pt, live, visited, w, ef, None).await
 	}
 
@@ -329,7 +371,7 @@ where
 	) -> Result<DoublePriorityQueue> {
 		let mut candidates = DoublePriorityQueue::default();
 		let mut w = DoublePriorityQueue::default();
-		let mut visited = HashSet::from_iter([q_id, removed]);
+		let mut visited = Visited::Sparse(HashSet::from_iter([q_id, removed]));
 		// Expanded first under every metric: `q_id` is never in `w`, and an
 		// inner-product distance can rank a neighbour ahead of `q_id` itself, so
 		// `q_id` popped at its own distance could end the search unexpanded.
@@ -356,7 +398,7 @@ where
 		elements: &HnswElements,
 		q: &SharedVector,
 		mut candidates: DoublePriorityQueue, // set of candidates
-		mut visited: HashSet<ElementId>,     // set of visited elements
+		mut visited: Visited,                // set of visited elements
 		mut w: DoublePriorityQueue,
 		ef: usize,
 		pending: Option<PendingDocs<'_>>,
@@ -375,7 +417,7 @@ where
 			// results than the graph holds. Without pending documents every
 			// visited element is admitted, and no candidate is farther than
 			// the last result until `w` is full.
-			if w.len() >= ef && cq_dist > fq_dist {
+			if w.len() >= ef && nearer(fq_dist, cq_dist) {
 				break;
 			}
 			if let Some(neighbourhood) = self.graph.live_edges(doc) {
@@ -406,7 +448,7 @@ where
 					}
 					let (e_id, e_pt) = (unvisited[i].0, &unvisited[i].1);
 					let e_dist = elements.distance(e_pt, q);
-					if e_dist < fq_dist || w.len() < ef {
+					if nearer(e_dist, fq_dist) || w.len() < ef {
 						// An element whose documents are all pending is still
 						// expanded, only never admitted: the search scores
 						// pending documents on their own, and dropping their
@@ -428,6 +470,65 @@ where
 		Ok(w)
 	}
 
+	/// The `ef` elements nearest a query, ranked by Hamming distance between binary codes, found
+	/// by a walk from one entry point.
+	///
+	/// The distances in the result are bit counts, a ranking of the codes and nothing more: the
+	/// caller re-ranks what it keeps against full vectors. Every visited element is admitted, so
+	/// the walk serves a search with no pending documents, filter or allow-list.
+	pub(super) async fn search_coded(
+		&self,
+		tx: &Transaction,
+		elements: &HnswElements,
+		q: &BinaryCode,
+		ep_id: ElementId,
+		ef: usize,
+	) -> Result<DoublePriorityQueue> {
+		if !self.graph.has_node(ep_id) {
+			return Ok(DoublePriorityQueue::default());
+		}
+		let Some(ep_code) =
+			elements.get_codes(tx, &[ep_id], q.words().len()).await?.pop().flatten()
+		else {
+			return Ok(DoublePriorityQueue::default());
+		};
+		let ep_dist = f64::from(q.hamming(&ep_code));
+		let mut visited = self.visited_set(ef, ep_id, elements.next_element_id());
+		let mut candidates = DoublePriorityQueue::from(ep_dist, ep_id);
+		let mut w = candidates.clone();
+		let mut fq_dist = ep_dist;
+		let mut to_fetch: Vec<ElementId> = Vec::new();
+		while let Some((cq_dist, doc)) = candidates.pop_first() {
+			if w.len() >= ef && cq_dist > fq_dist {
+				break;
+			}
+			let Some(neighbourhood) = self.graph.live_edges(doc) else {
+				continue;
+			};
+			to_fetch.clear();
+			to_fetch.extend(neighbourhood.filter(|e_id| visited.insert(*e_id)));
+			if to_fetch.is_empty() {
+				continue;
+			}
+			let codes = elements.get_codes(tx, &to_fetch, q.words().len()).await?;
+			for (&e_id, code) in to_fetch.iter().zip(&codes) {
+				let Some(code) = code else {
+					continue;
+				};
+				let e_dist = f64::from(q.hamming(code));
+				if e_dist < fq_dist || w.len() < ef {
+					candidates.push(e_dist, e_id);
+					w.push(e_dist, e_id);
+					if w.len() > ef {
+						w.pop_last();
+					}
+					fq_dist = w.peek_last_dist().unwrap_or(f64::MAX);
+				}
+			}
+		}
+		Ok(w)
+	}
+
 	#[expect(clippy::too_many_arguments)]
 	pub(super) async fn search_with_filter(
 		&self,
@@ -435,7 +536,7 @@ where
 		elements: &HnswElements,
 		search: &HnswSearch,
 		mut candidates: DoublePriorityQueue,
-		mut visited: HashSet<ElementId>,
+		mut visited: Visited,
 		mut w: DoublePriorityQueue,
 		filter: &mut Option<HnswTruthyDocumentFilter<'_>>,
 		pending_docs: Option<&RoaringTreemap>,
@@ -450,7 +551,7 @@ where
 			// `f_dist` bounds the walk only once `w` holds `ef` admitted rows. Before
 			// then it is the furthest of the rows admitted so far, and a candidate the
 			// filter rejected can lie beyond it while still leading to rows it admits.
-			if w.len() >= search.ef && dist > f_dist {
+			if w.len() >= search.ef && nearer(f_dist, dist) {
 				break;
 			}
 			if let Some(neighbourhood) = self.graph.live_edges(doc) {
@@ -486,7 +587,7 @@ where
 					.await?;
 				for (pos, (e_id, _, e_dist)) in scored.iter().enumerate() {
 					let (e_id, e_dist) = (*e_id, *e_dist);
-					if e_dist < f_dist || w.len() < search.ef {
+					if nearer(e_dist, f_dist) || w.len() < search.ef {
 						candidates.push(e_dist, e_id);
 						if Self::admit_docs(
 							ctx,
@@ -542,7 +643,7 @@ where
 		let mut positions = Vec::with_capacity(scored.len());
 		let mut eligible: Vec<(ElementId, Option<&Vector>)> = Vec::with_capacity(scored.len());
 		for (pos, (e_id, e_pt, e_dist)) in scored.iter().enumerate() {
-			if *e_dist < f_dist || w_len < search.ef {
+			if nearer(*e_dist, f_dist) || w_len < search.ef {
 				positions.push(pos);
 				eligible.push((*e_id, Some(&**e_pt)));
 			}
@@ -1067,6 +1168,21 @@ where
 }
 
 #[cfg(test)]
+mod visited_tests {
+	use super::Visited;
+
+	/// Both forms answer alike, and a bitmap grows to take an id past its bound.
+	#[test]
+	fn visited_forms_agree() {
+		let mut dense = Visited::Dense(vec![0; 2]);
+		let mut sparse = Visited::Sparse(Default::default());
+		for id in [0u64, 63, 64, 127, 5, 63, 0, 128, 10_000, 10_000, 64] {
+			assert_eq!(dense.insert(id), sparse.insert(id), "id {id}");
+		}
+	}
+}
+
+#[cfg(test)]
 mod tests {
 	use std::ops::Deref;
 
@@ -1108,6 +1224,7 @@ mod tests {
 			extend_candidates: true,
 			keep_pruned_connections: true,
 			use_hashed_vector: true,
+			quantizer: Default::default(),
 		}
 	}
 
@@ -1740,6 +1857,220 @@ mod tests {
 			}
 			env.tx().cancel().await?;
 		}
+		Ok(())
+	}
+
+	/// An index under a binary quantizer keeps a code of every element, writes none for a
+	/// removed one, and answers kNN by walking layer 0 on those codes and ranking the nearest
+	/// exactly: it finds almost the exact nearest neighbours, reporting the metric's distances.
+	#[tokio::test]
+	async fn hnsw_binary_quantizer_keeps_codes_and_finds_the_nearest() -> Result<()> {
+		use crate::catalog::Quantizer;
+
+		const DIM: usize = 256;
+		const ROWS: i64 = 300;
+		const K: usize = 10;
+		let mut rng = SmallRng::seed_from_u64(7);
+		let vector = |rng: &mut SmallRng| -> Vec<f32> {
+			(0..DIM).map(|_| rng.random_range(-1.0f32..1.0)).collect()
+		};
+		let rows: Vec<Vec<f32>> = (0..ROWS).map(|_| vector(&mut rng)).collect();
+		let queries: Vec<Vec<f32>> = (0..20).map(|_| vector(&mut rng)).collect();
+		let cosine = |a: &[f32], b: &[f32]| -> f64 {
+			let dot: f64 = a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum();
+			let na: f64 = a.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+			let nb: f64 = b.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+			1.0 - dot / (na * nb)
+		};
+		let m: u8 = 12;
+		let p = HnswParams {
+			dimension: DIM as u16,
+			distance: Distance::Cosine,
+			vector_type: VectorType::F32,
+			m,
+			m0: m * 2,
+			ml: (1.0 / (m as f64).ln()).into(),
+			ef_construction: 80,
+			extend_candidates: false,
+			keep_pruned_connections: false,
+			use_hashed_vector: false,
+			quantizer: Quantizer::Binary {
+				oversample: 8,
+			},
+		};
+		let ds = TestIndexStore::new().await;
+		let ikb = IndexKeyBase::new(NS, DB, "tb".into(), IX);
+		let h = {
+			let env = ds.env(TransactionType::Read).await;
+			let h = HnswIndex::new(
+				ds.index_stores().vector_cache().clone(),
+				&env.tx(),
+				ikb.clone(),
+				TB,
+				&p,
+				DOC_IDS_FORMAT_VERSION,
+			)
+			.await?;
+			env.tx().cancel().await?;
+			h
+		};
+		{
+			let env = ds.env(TransactionType::Write).await;
+			for (n, row) in rows.iter().enumerate() {
+				let content = vec![Value::from(
+					row.iter().map(|v| Value::from(f64::from(*v))).collect::<Vec<_>>(),
+				)];
+				h.index(&env, &RecordIdKey::Number(n as i64), None, Some(content)).await?;
+			}
+			env.tx().commit().await?;
+		}
+		loop {
+			let env = ds.env(TransactionType::Write).await;
+			let compacted = h.index_pendings(&env).await?;
+			env.tx().commit().await?;
+			if compacted == 0 {
+				break;
+			}
+		}
+
+		// Every element has a code that is its vector's sign bits.
+		let tx = ds.transaction(TransactionType::Read).await?;
+		let mut coded = 0;
+		for element in 0..=(ROWS as ElementId + 1) {
+			let vec: Option<SerializedVector> = tx.get_key(&ikb.new_he_key(element), None).await?;
+			let code = tx.get_key(&ikb.new_hq_key(element), None).await?;
+			assert_eq!(vec.is_some(), code.is_some(), "element {element}");
+			if let (Some(SerializedVector::F32(v)), Some(code)) = (vec, code) {
+				let want = crate::quant::BinaryCode::from_f32(&v);
+				assert_eq!(code.0, want.words(), "element {element}");
+				coded += 1;
+			}
+		}
+		tx.cancel().await?;
+		assert_eq!(coded, ROWS as usize);
+
+		let mut hits = 0;
+		for query in &queries {
+			let mut truth: Vec<(f64, usize)> =
+				rows.iter().enumerate().map(|(n, r)| (cosine(query, r), n)).collect();
+			truth.sort_by(|a, b| a.0.total_cmp(&b.0));
+			let truth: Vec<usize> = truth.iter().take(K).map(|(_, n)| *n).collect();
+			let env = ds.env(TransactionType::Read).await;
+			let pt: Vec<Number> = query.iter().map(|v| Number::from(f64::from(*v))).collect();
+			let found = h.knn_search(&env, &pt, K, 40, None, None).await?;
+			env.tx().cancel().await?;
+			assert_eq!(found.len(), K);
+			let mut last = f64::MIN;
+			for (rid, d, _) in found {
+				let RecordIdKey::Number(n) = rid.key else {
+					panic!("unexpected key");
+				};
+				let n = n as usize;
+				assert!((d - cosine(query, &rows[n])).abs() < 1e-4, "{d}");
+				assert!(d >= last, "results out of order");
+				last = d;
+				if truth.contains(&n) {
+					hits += 1;
+				}
+			}
+		}
+		let recall = hits as f64 / (queries.len() * K) as f64;
+		assert!(recall >= 0.8, "recall {recall}");
+
+		// An `ef` wider than the `k * oversample` candidates ranked exactly still returns the
+		// nearest in order, at the metric's distances.
+		{
+			let env = ds.env(TransactionType::Read).await;
+			let pt: Vec<Number> = queries[0].iter().map(|v| Number::from(f64::from(*v))).collect();
+			let found = h.knn_search(&env, &pt, 3, 200, None, None).await?;
+			env.tx().cancel().await?;
+			assert_eq!(found.len(), 3);
+			let mut last = f64::MIN;
+			for (rid, d, _) in found {
+				let RecordIdKey::Number(n) = rid.key else {
+					panic!("unexpected key");
+				};
+				assert!((d - cosine(&queries[0], &rows[n as usize])).abs() < 1e-4, "{d}");
+				assert!(d >= last, "results out of order");
+				last = d;
+			}
+		}
+		let mut wide_hits = 0;
+		for query in &queries {
+			let mut truth: Vec<(f64, usize)> =
+				rows.iter().enumerate().map(|(n, r)| (cosine(query, r), n)).collect();
+			truth.sort_by(|a, b| a.0.total_cmp(&b.0));
+			let env = ds.env(TransactionType::Read).await;
+			let pt: Vec<Number> = query.iter().map(|v| Number::from(f64::from(*v))).collect();
+			let found = h.knn_search(&env, &pt, K, 200, None, None).await?;
+			env.tx().cancel().await?;
+			for (rid, _, _) in found {
+				let RecordIdKey::Number(n) = rid.key else {
+					panic!("unexpected key");
+				};
+				if truth.iter().take(K).any(|(_, t)| *t == n as usize) {
+					wide_hits += 1;
+				}
+			}
+		}
+		let wide_recall = wide_hits as f64 / (queries.len() * K) as f64;
+		assert!(wide_recall >= 0.8, "wide recall {wide_recall}");
+
+		// A record written after the last compaction is found while it is still pending.
+		let fresh = queries[0].clone();
+		{
+			let env = ds.env(TransactionType::Write).await;
+			let content = vec![Value::from(
+				fresh.iter().map(|v| Value::from(f64::from(*v))).collect::<Vec<_>>(),
+			)];
+			h.index(&env, &RecordIdKey::Number(ROWS), None, Some(content)).await?;
+			env.tx().commit().await?;
+			let env = ds.env(TransactionType::Read).await;
+			let pt: Vec<Number> = fresh.iter().map(|v| Number::from(f64::from(*v))).collect();
+			let found = h.knn_search(&env, &pt, K, 40, None, None).await?;
+			env.tx().cancel().await?;
+			let (rid, d, _) = &found[0];
+			assert_eq!(rid.key, RecordIdKey::Number(ROWS));
+			assert!(d.abs() < 1e-4, "{d}");
+		}
+		loop {
+			let env = ds.env(TransactionType::Write).await;
+			let compacted = h.index_pendings(&env).await?;
+			env.tx().commit().await?;
+			if compacted == 0 {
+				break;
+			}
+		}
+
+		// Removing a record removes its code with its vector.
+		{
+			let env = ds.env(TransactionType::Write).await;
+			let content = vec![Value::from(
+				rows[0].iter().map(|v| Value::from(f64::from(*v))).collect::<Vec<_>>(),
+			)];
+			h.index(&env, &RecordIdKey::Number(0), Some(content), None).await?;
+			env.tx().commit().await?;
+		}
+		loop {
+			let env = ds.env(TransactionType::Write).await;
+			let compacted = h.index_pendings(&env).await?;
+			env.tx().commit().await?;
+			if compacted == 0 {
+				break;
+			}
+		}
+		let tx = ds.transaction(TransactionType::Read).await?;
+		let (mut vectors, mut codes) = (0, 0);
+		for element in 0..=(ROWS as ElementId + 3) {
+			let vec: Option<SerializedVector> = tx.get_key(&ikb.new_he_key(element), None).await?;
+			let code = tx.get_key(&ikb.new_hq_key(element), None).await?;
+			assert_eq!(vec.is_some(), code.is_some(), "element {element}");
+			vectors += usize::from(vec.is_some());
+			codes += usize::from(code.is_some());
+		}
+		tx.cancel().await?;
+		assert_eq!(vectors, ROWS as usize);
+		assert_eq!(codes, ROWS as usize);
 		Ok(())
 	}
 }

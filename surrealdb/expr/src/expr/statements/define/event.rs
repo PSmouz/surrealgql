@@ -5,11 +5,13 @@ use super::DefineKind;
 use crate::expr::{CoverStmts, EventKind, Expr, Literal};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DefineEventStatement {
 	pub kind: DefineKind,
 	pub name: Expr,
 	pub target_table: Expr,
 	pub when: Expr,
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
 	pub then: Vec<Expr>,
 	pub comment: Expr,
 	pub event_kind: EventKind,

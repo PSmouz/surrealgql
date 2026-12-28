@@ -64,14 +64,15 @@ pub async fn offsets(
 /// - `Vec<Object>`: Collection of original objects from different search results that will be
 ///   merged
 ///
-/// The struct implements comparison traits (`Eq`, `Ord`, `PartialEq`,
-/// `PartialOrd`) based solely on the score (first field). The ordering is
-/// reversed so a `BinaryHeap` behaves as a min-heap during top-k selection.
-struct ScoredDoc(f64, Value, Vec<Object>);
+/// Comparison traits (`Eq`, `Ord`, `PartialEq`, `PartialOrd`) delegate to
+/// reversed [`f64::total_cmp`] on the score field so `Ord` forms a valid total
+/// order across all `f64` bit patterns and `BinaryHeap` behaves as a min-heap
+/// during top-k selection.
+pub(crate) struct ScoredDoc(pub(crate) f64, pub(crate) Value, pub(crate) Vec<Object>);
 
 impl PartialEq for ScoredDoc {
 	fn eq(&self, other: &Self) -> bool {
-		self.0 == other.0
+		self.cmp(other).is_eq()
 	}
 }
 
@@ -85,7 +86,7 @@ impl PartialOrd for ScoredDoc {
 
 impl Ord for ScoredDoc {
 	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-		other.0.partial_cmp(&self.0).unwrap_or(std::cmp::Ordering::Equal)
+		other.0.total_cmp(&self.0)
 	}
 }
 
@@ -152,6 +153,7 @@ pub async fn rrf(
 		60.0
 	};
 	if results.is_empty() {
+		ctx.expect_not_done(Some(0)).await?;
 		return Ok(Value::Array(Array::new()));
 	}
 
@@ -166,6 +168,11 @@ pub async fn rrf(
 	let mut count = 0;
 	for result_list in results {
 		if let Value::Array(array) = result_list {
+			if array.is_empty() {
+				ctx.expect_not_done(Some(count)).await?;
+				count += 1;
+				continue;
+			}
 			// Process each document in this result list, using enumerate to get 0-based
 			// rank
 			for (rank, doc) in array.into_iter().enumerate() {
@@ -195,11 +202,12 @@ pub async fn rrf(
 						}
 					}
 				}
-				if ctx.is_done(Some(count)).await? {
-					return Ok(Value::None);
-				}
+				ctx.expect_not_done(Some(count)).await?;
 				count += 1;
 			}
+		} else {
+			ctx.expect_not_done(Some(count)).await?;
+			count += 1;
 		}
 	}
 
@@ -208,19 +216,19 @@ pub async fn rrf(
 	// top-k results.
 	let mut scored_docs = BinaryHeap::with_capacity(limit.min(documents.len()));
 	for (id, (score, objects)) in documents {
-		if scored_docs.len() < limit {
-			// Heap not full yet - add document directly
-			scored_docs.push(ScoredDoc(score, id, objects));
-		} else if let Some(ScoredDoc(heap_min_score, _, _)) = scored_docs.peek() {
-			// Heap is full - only add if this document has a higher score than the heap minimum
-			if score > *heap_min_score {
+		if score.is_finite() {
+			if scored_docs.len() < limit {
+				// Heap not full yet - add document directly
+				scored_docs.push(ScoredDoc(score, id, objects));
+			} else if let Some(ScoredDoc(heap_min_score, _, _)) = scored_docs.peek()
+				&& score > *heap_min_score
+			{
+				// Heap is full - only add if this document has a higher score than the heap minimum
 				scored_docs.pop(); // Remove the lowest scoring document from top-k
 				scored_docs.push(ScoredDoc(score, id, objects)); // Add the new higher scoring document
 			}
 		}
-		if ctx.is_done(Some(count)).await? {
-			return Ok(Value::None);
-		}
+		ctx.expect_not_done(Some(count)).await?;
 		count += 1;
 	}
 
@@ -242,17 +250,214 @@ pub async fn rrf(
 		obj.insert("id", doc.1);
 		obj.insert("rrf_score", Value::Number(Number::Float(doc.0)));
 		result_array.push(Value::Object(obj));
-		if ctx.is_done(Some(count)).await? {
-			return Ok(Value::None);
-		}
+		ctx.expect_not_done(Some(count)).await?;
 		count += 1;
 	}
 	Ok(Value::Array(result_array))
 }
 
-enum LinearNorm {
+#[derive(Clone, Copy)]
+pub(crate) enum LinearNorm {
 	MinMax,
 	ZScore,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NormParams {
+	MinMax {
+		min: f64,
+		range: f64,
+	},
+	MinMaxHalf {
+		half_min: f64,
+		half_range: f64,
+	},
+	ZScore {
+		mean: f64,
+		std_dev: f64,
+	},
+	ZScoreScaled {
+		scale: f64,
+		scaled_mean: f64,
+		scaled_std_dev: f64,
+	},
+}
+
+impl NormParams {
+	pub(crate) fn from_scores(norm: LinearNorm, list_scores: &[f64]) -> Self {
+		if list_scores.is_empty() {
+			return match norm {
+				LinearNorm::MinMax => Self::MinMax {
+					min: 0.0,
+					range: 1.0,
+				},
+				LinearNorm::ZScore => Self::ZScore {
+					mean: 0.0,
+					std_dev: 1.0,
+				},
+			};
+		}
+
+		match norm {
+			LinearNorm::MinMax => {
+				let min_score = list_scores.iter().fold(f64::INFINITY, |a, &b| a.min(b));
+				let max_score = list_scores.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+				let range = max_score - min_score;
+				if !range.is_finite() {
+					let half_min = min_score * 0.5;
+					let half_range = max_score * 0.5 - half_min;
+					Self::MinMaxHalf {
+						half_min,
+						half_range: if half_range > 0.0 {
+							half_range
+						} else {
+							1.0
+						},
+					}
+				} else if range > 0.0 {
+					Self::MinMax {
+						min: min_score,
+						range,
+					}
+				} else {
+					Self::MinMax {
+						min: min_score,
+						range: 1.0,
+					}
+				}
+			}
+			LinearNorm::ZScore => {
+				let len = list_scores.len() as f64;
+				let mean = list_scores.iter().sum::<f64>() / len;
+				let variance = list_scores.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / len;
+				let std_dev = variance.sqrt();
+				if mean.is_finite() && std_dev.is_finite() {
+					Self::ZScore {
+						mean,
+						std_dev: if std_dev > 0.0 {
+							std_dev
+						} else {
+							1.0
+						},
+					}
+				} else {
+					let scale = list_scores.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+					let scale = if scale > 0.0 {
+						scale
+					} else {
+						1.0
+					};
+					let scaled_mean = list_scores.iter().map(|&x| x / scale).sum::<f64>() / len;
+					let scaled_variance =
+						list_scores.iter().map(|&x| (x / scale - scaled_mean).powi(2)).sum::<f64>()
+							/ len;
+					let scaled_std_dev = scaled_variance.sqrt();
+					Self::ZScoreScaled {
+						scale,
+						scaled_mean,
+						scaled_std_dev: if scaled_std_dev > 0.0 {
+							scaled_std_dev
+						} else {
+							1.0
+						},
+					}
+				}
+			}
+		}
+	}
+
+	pub(crate) fn normalize(self, score: f64) -> f64 {
+		match self {
+			Self::MinMax {
+				min,
+				range,
+			} => (score - min) / range,
+			Self::MinMaxHalf {
+				half_min,
+				half_range,
+			} => (score * 0.5 - half_min) / half_range,
+			Self::ZScore {
+				mean,
+				std_dev,
+			} => (score - mean) / std_dev,
+			Self::ZScoreScaled {
+				scale,
+				scaled_mean,
+				scaled_std_dev,
+			} => (score / scale - scaled_mean) / scaled_std_dev,
+		}
+	}
+}
+
+pub(crate) fn validate_linear_weights(weights: &Array) -> Result<Vec<f64>> {
+	let mut weight_values = Vec::with_capacity(weights.len());
+	for (i, weight) in weights.iter().enumerate() {
+		let Value::Number(w) = weight else {
+			anyhow::bail!(Error::InvalidFunctionArguments {
+				name: "search::linear".to_string(),
+				message: format!("Weight at index {} must be a number", i),
+			});
+		};
+		let w = w.as_float();
+		if !w.is_finite() {
+			anyhow::bail!(Error::InvalidFunctionArguments {
+				name: "search::linear".to_string(),
+				message: format!("Weight at index {} must be a finite number", i),
+			});
+		}
+		weight_values.push(w);
+	}
+	Ok(weight_values)
+}
+
+pub(crate) fn extract_linear_doc_score(obj: &Object, list_idx: usize, rank: usize) -> Result<f64> {
+	if let Some(Value::Number(n)) = obj.get("distance") {
+		let d = n.as_float();
+		if !d.is_finite() {
+			anyhow::bail!(Error::InvalidFunctionArguments {
+				name: "search::linear".to_string(),
+				message: format!(
+					"Document 'distance' at index {rank} in result list {list_idx} must be a finite number"
+				),
+			});
+		}
+		// For distance metrics, lower is better, so we invert it.
+		let raw_score = 1.0 / (1.0 + d);
+		if !raw_score.is_finite() {
+			anyhow::bail!(Error::InvalidFunctionArguments {
+				name: "search::linear".to_string(),
+				message: format!(
+					"Document 'distance' at index {rank} in result list {list_idx} produces a non-finite score"
+				),
+			});
+		}
+		Ok(raw_score)
+	} else if let Some(Value::Number(n)) = obj.get("ft_score") {
+		let s = n.as_float();
+		if !s.is_finite() {
+			anyhow::bail!(Error::InvalidFunctionArguments {
+				name: "search::linear".to_string(),
+				message: format!(
+					"Document 'ft_score' at index {rank} in result list {list_idx} must be a finite number"
+				),
+			});
+		}
+		Ok(s)
+	} else if let Some(Value::Number(n)) = obj.get("score") {
+		let s = n.as_float();
+		if !s.is_finite() {
+			anyhow::bail!(Error::InvalidFunctionArguments {
+				name: "search::linear".to_string(),
+				message: format!(
+					"Document 'score' at index {rank} in result list {list_idx} must be a finite number"
+				),
+			});
+		}
+		Ok(s)
+	} else {
+		// If no score field found, use rank-based scoring (higher rank = lower score).
+		Ok(1.0 / (1.0 + rank as f64))
+	}
 }
 
 /// Implements weighted linear combination to fuse multiple ranked result lists.
@@ -268,16 +473,16 @@ enum LinearNorm {
 ///
 /// * `ctx` - The execution context for cancellation checking and transaction management
 /// * `results` - An array of result lists, where each list contains documents with an "id" field
-/// * `weights` - An array of numeric weights corresponding to each result list (must have same
-///   length as results)
+/// * `weights` - An array of finite numeric weights corresponding to each result list (must have
+///   same length as results)
 /// * `limit` - Maximum number of documents to return (must be ≥ 1)
 /// * `norm` - Normalization method: "minmax" for MinMax normalization or "zscore" for Z-score
 ///   normalization
 ///
 /// # Returns
 ///
-/// Returns a `Value::Array` containing the top `limit` documents sorted by
-/// linear score in descending order. Each document includes:
+/// Returns a `Value::Array` containing the top `limit` documents with finite
+/// linear scores sorted in descending order. Each document includes:
 /// - All original fields from the input documents (merged if the same document appears in multiple
 ///   lists)
 /// - `id`: The document identifier
@@ -288,7 +493,9 @@ enum LinearNorm {
 /// * `Error::InvalidFunctionArguments` - If:
 ///   - `limit` < 1
 ///   - `results` and `weights` arrays have different lengths
-///   - Any weight is not a numeric value
+///   - Any weight is not a finite numeric value
+///   - Any document's numeric `distance`, `ft_score`, or `score` (or `1.0 / (1.0 + distance)`) is
+///     not finite
 ///   - `norm` is not "minmax" or "zscore"
 /// * Context cancellation errors if the operation is cancelled during processing
 ///
@@ -337,15 +544,7 @@ pub async fn linear(
 			message: "The results and the weights array should have the same length".to_string(),
 		});
 	}
-	// Validate that all weights are numeric
-	for (i, weight) in weights.iter().enumerate() {
-		if !matches!(weight, Value::Number(_)) {
-			anyhow::bail!(Error::InvalidFunctionArguments {
-				name: "search::linear".to_string(),
-				message: format!("Weight at index {} must be a number", i),
-			});
-		}
-	}
+	let weight_values = validate_linear_weights(&weights)?;
 	let norm = match norm.as_str() {
 		"minmax" => LinearNorm::MinMax,
 		"zscore" => LinearNorm::ZScore,
@@ -355,6 +554,7 @@ pub async fn linear(
 		}),
 	};
 	if results.is_empty() {
+		ctx.expect_not_done(Some(0)).await?;
 		return Ok(Value::Array(Array::new()));
 	}
 
@@ -364,50 +564,44 @@ pub async fn linear(
 	// original objects. Key: document ID, Value: (scores_per_list,
 	// vector_of_original_objects)
 	#[expect(clippy::mutable_key_type)]
-	let mut documents: HashMap<Value, (Vec<f64>, Vec<Object>)> = HashMap::new();
+	let mut documents: HashMap<Value, (Vec<Option<f64>>, Vec<Object>)> = HashMap::new();
 
 	// First pass: collect all documents and their raw scores from each result list
 	let mut count = 0;
 	for (list_idx, result_list) in results.into_iter().enumerate() {
 		if let Value::Array(array) = result_list {
+			if array.is_empty() {
+				ctx.expect_not_done(Some(count)).await?;
+				count += 1;
+				continue;
+			}
 			for (rank, doc) in array.into_iter().enumerate() {
 				if let Value::Object(mut obj) = doc {
 					// Extract the document ID
 					if let Some(id_value) = obj.remove("id") {
-						// Extract score from the document - look for common score fields
-						let score = if let Some(Value::Number(n)) = obj.get("distance") {
-							// For distance metrics, lower is better, so we invert it
-							1.0 / (1.0 + n.as_float())
-						} else if let Some(Value::Number(n)) = obj.get("ft_score") {
-							n.as_float()
-						} else if let Some(Value::Number(n)) = obj.get("score") {
-							n.as_float()
-						} else {
-							// If no score field found, use rank-based scoring (higher rank = lower
-							// score)
-							1.0 / (1.0 + rank as f64)
-						};
+						let score = extract_linear_doc_score(&obj, list_idx, rank)?;
 
 						// Store or merge the document
 						match documents.entry(id_value) {
 							Entry::Vacant(entry) => {
-								let mut scores = vec![0.0; results_len];
-								scores[list_idx] = score;
+								let mut scores = vec![None; results_len];
+								scores[list_idx] = Some(score);
 								entry.insert((scores, vec![obj]));
 							}
 							Entry::Occupied(e) => {
 								let (scores, objects) = e.into_mut();
-								scores[list_idx] = score;
+								scores[list_idx] = Some(score);
 								objects.push(obj);
 							}
 						}
 					}
 				}
-				if ctx.is_done(Some(count)).await? {
-					return Ok(Value::None);
-				}
+				ctx.expect_not_done(Some(count)).await?;
 				count += 1;
 			}
+		} else {
+			ctx.expect_not_done(Some(count)).await?;
+			count += 1;
 		}
 	}
 
@@ -417,88 +611,45 @@ pub async fn linear(
 	// Collect all scores for normalization
 	for (scores, _) in documents.values() {
 		for (list_idx, &score) in scores.iter().enumerate() {
-			if score > 0.0 {
+			if let Some(score) = score {
 				all_scores_by_list[list_idx].push(score);
 			}
 		}
+		ctx.expect_not_done(Some(count)).await?;
+		count += 1;
 	}
 
-	// Compute normalization parameters for each result list.
-	// For MinMax: (min_score, range)  where range = max - min
-	// For ZScore: (mean, std_dev)
-	let mut normalized_params: Vec<(f64, f64)> = Vec::new();
-	for list_scores in &all_scores_by_list {
-		if list_scores.is_empty() {
-			normalized_params.push((0.0, 1.0));
-			continue;
-		}
-
-		match norm {
-			LinearNorm::MinMax => {
-				let min_score = list_scores.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-				let max_score = list_scores.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-				let range = max_score - min_score;
-				if range > 0.0 {
-					normalized_params.push((min_score, range));
-				} else {
-					normalized_params.push((min_score, 1.0));
-				}
-			}
-			LinearNorm::ZScore => {
-				let mean = list_scores.iter().sum::<f64>() / list_scores.len() as f64;
-				let variance = list_scores.iter().map(|&x| (x - mean).powi(2)).sum::<f64>()
-					/ list_scores.len() as f64;
-				let std_dev = variance.sqrt();
-				if std_dev > 0.0 {
-					normalized_params.push((mean, std_dev));
-				} else {
-					normalized_params.push((mean, 1.0));
-				}
-			}
-		}
-	}
+	let normalized_params: Vec<NormParams> = all_scores_by_list
+		.iter()
+		.map(|list_scores| NormParams::from_scores(norm, list_scores))
+		.collect();
 
 	// Use a min-heap (via reversed Ord) to efficiently maintain only the top
-	// `limit` documents.
+	// `limit` documents with finite combined scores.
 	let mut scored_docs = BinaryHeap::with_capacity(limit.min(documents.len()));
 
 	for (id, (scores, objects)) in documents {
 		// Compute weighted linear combination of normalized scores
 		let mut combined_score = 0.0;
 		for (list_idx, &score) in scores.iter().enumerate() {
-			if score > 0.0 {
-				let weight = if let Some(Value::Number(w)) = weights.get(list_idx) {
-					w.as_float()
-				} else {
-					1.0
-				};
-
-				let normalized_score = match norm {
-					LinearNorm::MinMax => {
-						let (min_val, range) = normalized_params[list_idx];
-						(score - min_val) / range
-					}
-					LinearNorm::ZScore => {
-						let (mean, std_dev) = normalized_params[list_idx];
-						(score - mean) / std_dev
-					}
-				};
-
+			if let Some(score) = score {
+				let weight = weight_values[list_idx];
+				let normalized_score = normalized_params[list_idx].normalize(score);
 				combined_score += weight * normalized_score;
 			}
 		}
 
-		if scored_docs.len() < limit {
-			scored_docs.push(ScoredDoc(combined_score, id, objects));
-		} else if let Some(ScoredDoc(heap_min_score, _, _)) = scored_docs.peek()
-			&& combined_score > *heap_min_score
-		{
-			scored_docs.pop();
-			scored_docs.push(ScoredDoc(combined_score, id, objects));
+		if combined_score.is_finite() {
+			if scored_docs.len() < limit {
+				scored_docs.push(ScoredDoc(combined_score, id, objects));
+			} else if let Some(ScoredDoc(heap_min_score, _, _)) = scored_docs.peek()
+				&& combined_score > *heap_min_score
+			{
+				scored_docs.pop();
+				scored_docs.push(ScoredDoc(combined_score, id, objects));
+			}
 		}
-		if ctx.is_done(Some(count)).await? {
-			return Ok(Value::None);
-		}
+		ctx.expect_not_done(Some(count)).await?;
 		count += 1;
 	}
 
@@ -517,9 +668,7 @@ pub async fn linear(
 		obj.insert("id", doc.1);
 		obj.insert("linear_score", Value::Number(Number::Float(doc.0)));
 		result_array.push(Value::Object(obj));
-		if ctx.is_done(Some(count)).await? {
-			return Ok(Value::None);
-		}
+		ctx.expect_not_done(Some(count)).await?;
 		count += 1;
 	}
 	Ok(Value::Array(result_array))

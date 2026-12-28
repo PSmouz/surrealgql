@@ -4,6 +4,8 @@ pub mod keyword;
 pub mod span;
 pub mod token;
 
+use std::borrow::Cow;
+
 use self::keyword::Keyword;
 use self::span::Span;
 pub use self::token::{Token, TokenKind};
@@ -75,6 +77,35 @@ pub fn tokenize_with_settings(src: &str, settings: ParserSettings) -> Result<Vec
 	Ok(tokens)
 }
 
+/// `src` with each executable comment that the server's version runs read as the text it holds:
+/// the `/*!` that opens it, the version digits after that and the `*/` that closes it are
+/// replaced by spaces, so every other byte keeps its offset and the statement is the text the
+/// server reads. Every other comment stays as written, an executable comment for a version past
+/// the server's among them, since it is an ordinary comment.
+///
+/// The lexer decides which comments are executable, so a `/*!` inside an ordinary comment, a line
+/// comment or a string is not one. An error is the lexer's refusal of the text, which the parser
+/// refuses as well.
+pub fn expand_executable_comments(src: &str) -> Result<Cow<'_, str>, LexError> {
+	if !src.contains("/*!") {
+		return Ok(Cow::Borrowed(src));
+	}
+	let mut lexer = Lexer::new(src);
+	while lexer.next_token()?.kind != TokenKind::Eof {}
+	if lexer.executable_markers.is_empty() {
+		return Ok(Cow::Borrowed(src));
+	}
+	let mut expanded = String::with_capacity(src.len());
+	let mut at = 0;
+	for &(from, to) in &lexer.executable_markers {
+		expanded.push_str(&src[at..from]);
+		expanded.extend(std::iter::repeat_n(' ', to - from));
+		at = to;
+	}
+	expanded.push_str(&src[at..]);
+	Ok(Cow::Owned(expanded))
+}
+
 /// Lexical scanner for MySQL SQL.
 pub struct Lexer<'a> {
 	src: &'a str,
@@ -83,6 +114,9 @@ pub struct Lexer<'a> {
 	param_counter: usize,
 	settings: ParserSettings,
 	executable_comment_depth: usize,
+	/// The byte ranges of the markers (`/*!`, the version digits after it, and the closing `*/`)
+	/// of the executable comments scanned so far.
+	executable_markers: Vec<(usize, usize)>,
 }
 
 impl<'a> Lexer<'a> {
@@ -102,6 +136,7 @@ impl<'a> Lexer<'a> {
 			param_counter: 0,
 			settings,
 			executable_comment_depth: 0,
+			executable_markers: Vec::new(),
 		}
 	}
 
@@ -130,11 +165,12 @@ impl<'a> Lexer<'a> {
 					self.bump();
 				}
 				// Closing */ of an executable comment
-				Some((_, '*')) if self.executable_comment_depth > 0 => {
+				Some((close, '*')) if self.executable_comment_depth > 0 => {
 					let mut clone = self.chars.clone();
 					if let Some((_, '/')) = clone.next() {
 						self.bump(); // '*'
 						self.bump(); // '/'
+						self.executable_markers.push((close, close + 2));
 						self.executable_comment_depth =
 							self.executable_comment_depth.saturating_sub(1);
 						continue;
@@ -203,6 +239,7 @@ impl<'a> Lexer<'a> {
 								for _ in 0..version_digits.len() {
 									self.bump();
 								}
+								self.executable_markers.push((start, self.offset()));
 								self.executable_comment_depth += 1;
 								continue;
 							} else {

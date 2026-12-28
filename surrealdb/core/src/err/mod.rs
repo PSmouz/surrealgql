@@ -12,6 +12,7 @@ use crate::kvs::Error as KvsError;
 
 #[cfg(test)]
 mod behaviour_pins;
+mod classify;
 mod to_types;
 #[cfg(test)]
 mod wire_snapshot_test;
@@ -47,6 +48,7 @@ pub(crate) use to_types::into_types_error;
 macro_rules! error_registry {
 	($( $ty:ty {
 		map: $map:expr,
+		classify: $classify:expr,
 		probe: $probe:expr,
 		expect: $expect:ident,
 	} )*) => {
@@ -67,6 +69,33 @@ macro_rules! error_registry {
 				};
 			)*
 			surrealdb_types::Error::from_anyhow_with_chain(error)
+		}
+
+		/// Classify an [`anyhow::Error`] into one of the bounded `error_class`
+		/// constants without consuming the error.
+		pub(crate) fn classify_registered_anyhow_error(error: &anyhow::Error) -> &'static str {
+			use crate::observe::error_class::{
+				INTERNAL, STORAGE, TXN_CONFLICT, classify_types_error,
+			};
+			// Both shapes reach here. A bare `kvs::Error` comes straight from the
+			// store; the `err::Error::Kvs`-wrapped one comes from every `Transaction`
+			// write, which goes through `map_err(Error::from)`. Both are matched, so a
+			// write conflict is classified the same whichever shape arrives.
+			if let Some(kvs_err) = crate::kvs::storage_error(error) {
+				if kvs_err.is_retryable() {
+					return TXN_CONFLICT;
+				}
+				return STORAGE;
+			}
+			if let Some(types_err) = error.downcast_ref::<surrealdb_types::Error>() {
+				return classify_types_error(types_err);
+			}
+			$(
+				if let Some(e) = error.downcast_ref::<$ty>() {
+					return ($classify)(e);
+				}
+			)*
+			INTERNAL
 		}
 
 		/// The types listed in [`error_registry!`], for the completeness test below.
@@ -93,6 +122,16 @@ macro_rules! error_registry {
 						mapped.$expect(),
 						concat!(stringify!($ty), " lost its classification at the boundary: {}"),
 						mapped.kind_str(),
+					);
+					let borrowed_class =
+						classify_registered_anyhow_error(&anyhow::Error::new($probe));
+					assert_eq!(
+						borrowed_class,
+						crate::observe::error_class::classify_types_error(&mapped),
+						concat!(
+							stringify!($ty),
+							" classified differently across `&anyhow::Error` vs `TypesError`"
+						),
 					);
 
 					// A probe has to be able to tell a registered type from an
@@ -245,11 +284,13 @@ macro_rules! error_registry {
 error_registry! {
 	Error {
 		map: into_types_error,
+		classify: classify::classify_core_error,
 		probe: Error::Http("sample".to_string()),
 		expect: is_connection,
 	}
 	ApiError {
 		map: LeafError::to_types_error,
+		classify: classify::classify_api_error,
 		probe: ApiError::NotFound,
 		expect: is_not_found,
 	}
@@ -260,11 +301,13 @@ error_registry! {
 	// the same way, which is why these are registered as well as wrapped.
 	KvsError {
 		map: |e| into_types_error(Error::Kvs(e)),
+		classify: classify::classify_kvs_error,
 		probe: KvsError::TransactionConflict("busy".to_string()),
 		expect: is_query,
 	}
 	PolicyError {
 		map: |e| into_types_error(Error::IamError(e)),
+		classify: classify::classify_policy_error,
 		probe: PolicyError::NotAllowed {
 			actor: "a".to_string(),
 			action: "b".to_string(),
@@ -274,26 +317,31 @@ error_registry! {
 	}
 	EngineError {
 		map: LeafError::to_types_error,
+		classify: classify::classify_engine_error,
 		probe: EngineError::QueryCancelled,
 		expect: is_query,
 	}
 	crate::key::Error {
 		map: LeafError::to_types_error,
+		classify: classify::classify_key_error,
 		probe: crate::key::Error::Unencodable,
 		expect: is_serialization,
 	}
 	crate::expr::Error {
 		map: LeafError::to_types_error,
+		classify: classify::classify_expr_error,
 		probe: crate::expr::Error::TryAdd("a".to_string(), "b".to_string()),
 		expect: is_validation,
 	}
 	crate::exec::Error {
 		map: LeafError::to_types_error,
+		classify: classify::classify_exec_error,
 		probe: crate::exec::Error::NsEmpty,
 		expect: is_validation,
 	}
 	crate::catalog::Error {
 		map: LeafError::to_types_error,
+		classify: classify::classify_catalog_error,
 		probe: crate::catalog::Error::NsNotFound {
 			name: "n".to_string(),
 		},
@@ -304,6 +352,7 @@ error_registry! {
 	// produces, so only a variant carrying a source distinguishes the two.
 	crate::buc::Error {
 		map: LeafError::to_types_error,
+		classify: classify::classify_buc_error,
 		probe: crate::buc::Error::ObsError(object_store::Error::NotSupported {
 			source: "sample".into(),
 		}),
@@ -311,6 +360,7 @@ error_registry! {
 	}
 	crate::idx::Error {
 		map: LeafError::to_types_error,
+		classify: classify::classify_idx_error,
 		probe: crate::idx::Error::DuplicatedMatchRef {
 			mr: 1,
 		},
@@ -318,6 +368,7 @@ error_registry! {
 	}
 	crate::doc::Error {
 		map: LeafError::to_types_error,
+		classify: classify::classify_doc_error,
 		probe: crate::doc::Error::IdNotFound {
 			rid: "r".to_string(),
 		},
@@ -325,16 +376,19 @@ error_registry! {
 	}
 	crate::kvs::DatastoreError {
 		map: LeafError::to_types_error,
+		classify: classify::classify_datastore_error,
 		probe: crate::kvs::DatastoreError::ExpiredSession,
 		expect: is_not_allowed,
 	}
 	crate::iam::Error {
 		map: LeafError::to_types_error,
+		classify: classify::classify_iam_error,
 		probe: crate::iam::Error::ExpiredToken,
 		expect: is_not_allowed,
 	}
 	crate::dbs::capabilities::Error {
 		map: LeafError::to_types_error,
+		classify: classify::classify_capabilities_error,
 		probe: crate::dbs::capabilities::Error::ScriptingNotAllowed,
 		expect: is_not_allowed,
 	}
@@ -342,6 +396,7 @@ error_registry! {
 	// `internal`, which is also what the unregistered fall-through produces.
 	crate::dbs::SortError {
 		map: LeafError::to_types_error,
+		classify: classify::classify_sort_error,
 		probe: crate::dbs::SortError::Revision(revision::Error::Serialize("sample".to_string())),
 		expect: is_serialization,
 	}
@@ -349,6 +404,7 @@ error_registry! {
 	// failure exactly as the parser reported it.
 	crate::syn::ParseError {
 		map: LeafError::to_types_error,
+		classify: classify::classify_parse_error,
 		probe: crate::syn::ParseError::InvalidQuery(parse_common::error::RenderedError {
 			errors: vec!["sample".to_string()],
 			snippets: Vec::new(),

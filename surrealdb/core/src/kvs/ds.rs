@@ -27,6 +27,7 @@ use surrealdb_cnf::ConfigMap;
 use surrealdb_cnf::dynamic::DynamicConfiguration;
 use surrealdb_datastore::index_state::index_has_unmaterialised_updates;
 use surrealdb_datastore::out_of_line::OutOfLine;
+use surrealdb_datastore::row_locks::RowLockSpec;
 use surrealdb_datastore::triggers::CommitTriggers;
 use surrealdb_datastore::values::event_queue::AsyncEventRecord;
 use surrealdb_datastore::values::graph::GraphFoldScope;
@@ -160,14 +161,29 @@ mod doc_ids_reclaim;
 mod edge;
 #[cfg(all(test, feature = "kv-mem"))]
 mod edge_tests;
+#[cfg(all(test, feature = "kv-mem", feature = "mysql"))]
+mod mysql_keyless_tests;
+#[cfg(all(test, feature = "kv-mem", feature = "mysql"))]
+mod mysql_lateral_tests;
+#[cfg(all(test, feature = "kv-mem", feature = "mysql"))]
+mod mysql_other_database_tests;
+#[cfg(all(test, feature = "kv-mem", feature = "mysql"))]
+mod mysql_typed_write_tests;
+mod named_lease;
+#[cfg(all(test, feature = "kv-mem", any(feature = "postgres", feature = "mysql")))]
+mod sql_declared_auth_tests;
 #[cfg(all(test, feature = "kv-mem", any(feature = "postgres", feature = "mysql")))]
 mod sql_declared_tests;
 #[cfg(all(test, feature = "kv-mem", any(feature = "postgres", feature = "mysql")))]
 mod sql_function_cases;
 #[cfg(all(test, feature = "kv-mem", any(feature = "postgres", feature = "mysql")))]
 mod sql_function_tests;
+#[cfg(all(test, feature = "kv-mem", feature = "postgres", feature = "mysql"))]
+mod sql_internal_function_tests;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod sql_links;
+#[cfg(all(test, feature = "kv-mem", any(feature = "postgres", feature = "mysql")))]
+mod sql_metadata_schema_tests;
 #[cfg(all(test, feature = "kv-mem", any(feature = "postgres", feature = "mysql")))]
 mod sql_window_tests;
 mod table_migration;
@@ -177,6 +193,19 @@ pub use config::LiveQueryEngine;
 pub(crate) use doc_ids_reclaim::{DocIdsReclaimPending, DocIdsReclaimStep};
 
 const TARGET: &str = "surrealdb::core::kvs::ds";
+
+/// Error returned when the configured initial root username or password is empty
+/// or whitespace-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidInitialCredentialsError;
+
+impl Display for InvalidInitialCredentialsError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("Initial root username and password must not be empty")
+	}
+}
+
+impl std::error::Error for InvalidInitialCredentialsError {}
 
 /// How long a node commits nothing under its writer leases on an index
 /// before it releases them ([`Datastore::release_idle_writer_leases`]).
@@ -295,6 +324,27 @@ enum FoldOutcome {
 	/// where its last committed pass stopped. The entries stay queued, and the
 	/// drain leaves its batch to the holder.
 	LeaseLost,
+	/// Active write transactions on this datastore did not quiesce within the
+	/// slice's wait bound, or concurrent writes kept conflicting with this
+	/// scope's fold pass: the entries stay queued and the background slice
+	/// yields without counting a failure.
+	Deferred,
+}
+
+/// Bounds and writer-yield policy for [`Datastore::graph_fold_drain`].
+#[derive(Clone, Copy)]
+struct FoldDrainOpts {
+	max_batches: Option<usize>,
+	passes_per_scope: Option<usize>,
+	max_passes: Option<usize>,
+	defer_to_writers: bool,
+}
+
+/// Pass bound and writer-yield policy for [`Datastore::fold_queued_scope`].
+#[derive(Clone, Copy)]
+struct ScopeFoldOpts {
+	passes: Option<usize>,
+	defer_to_writers: bool,
 }
 
 /// What one drain of the graph fold queue did; see [`Datastore::graph_fold_drain`].
@@ -426,7 +476,7 @@ where
 }
 
 async fn await_node_tx_step<T, Fut>(
-	txn: &Transaction,
+	txn: &Arc<Transaction>,
 	deadline: Instant,
 	timeout_duration: Duration,
 	canceller: Option<&CancellationToken>,
@@ -810,7 +860,7 @@ enum ConditionalWrite {
 /// error. On last-writer-wins backends (TiKV) the guard is validated at commit,
 /// so an unmet guard can surface from either the write or the commit.
 async fn commit_conditional_write(
-	txn: &Transaction,
+	txn: &Arc<Transaction>,
 	write: Result<()>,
 ) -> Result<ConditionalWrite> {
 	let result = match write {
@@ -844,24 +894,103 @@ pub struct StatementCacheStats {
 	pub invalidations: u64,
 }
 
-/// The SQL dialects whose text is lowered with the links of the tables it names.
-#[derive(Clone, Copy)]
-enum LinkedSql {
-	PgSql,
-	MySql,
+/// What a MySQL client bound to a parameter of a prepared statement, as the lowering reads it.
+#[cfg(feature = "mysql")]
+type MysqlParameterValue = Option<surrealdb_sqlplan::ParameterValue>;
+/// A build without the MySQL front end reads no parameter.
+#[cfg(not(feature = "mysql"))]
+type MysqlParameterValue = ();
+
+/// The values a MySQL client bound to the parameters of a prepared statement, by position, as the
+/// lowering reads those that are a search string: the text of a string (a binary string that is
+/// UTF-8 is its text), `NULL` for `NULL`, and nothing for a value of any other type. The parameters
+/// are counted from one and end at the first that is not bound.
+#[cfg(feature = "mysql")]
+fn mysql_parameter_values(variables: &PublicVariables) -> Vec<MysqlParameterValue> {
+	use surrealdb_sqlplan::ParameterValue;
+	let mut values = Vec::new();
+	while let Some(value) = variables.get(&surrealdb_types::positional_param_name(values.len() + 1))
+	{
+		values.push(if matches!(value, PublicValue::None | PublicValue::Null) {
+			Some(ParameterValue::Null)
+		} else if let PublicValue::String(text) = value {
+			Some(ParameterValue::Text(text.clone()))
+		} else if let PublicValue::Bytes(bytes) = value {
+			std::str::from_utf8(&bytes[..]).ok().map(|text| ParameterValue::Text(text.to_owned()))
+		} else {
+			None
+		});
+	}
+	values
 }
 
-/// The text and dialect of `source` when it is SQL text that is lowered with links.
-fn linked_sql_text<'a>(source: &QuerySource<'a>) -> Option<(&'a str, LinkedSql)> {
+#[cfg(not(feature = "mysql"))]
+fn mysql_parameter_values(_variables: &PublicVariables) -> Vec<MysqlParameterValue> {
+	Vec::new()
+}
+
+/// SQL query source routed through catalog-aware lowering.
+enum LinkedSqlSource<'a> {
+	PgSqlText(&'a str),
+	MySqlText(&'a str),
+	#[cfg(feature = "postgres")]
+	PgSqlAst(Arc<[surrealdb_pgsql::ast::stmt::Statement]>),
+	#[cfg(feature = "mysql")]
+	MySqlAst(Arc<[surrealdb_mysql::ast::stmt::Statement]>),
+}
+
+/// The first builtin path `ast` calls that only the SQL front ends emit
+/// ([`builtin_paths::is_internal`](crate::expr::builtin_paths::is_internal)), compared ASCII case
+/// insensitively, or `None`.
+fn internal_builtin_call(ast: &Ast) -> Option<String> {
+	use surrealdb_expr::parser::TopLevelExpr;
+
+	use crate::expr::visit::Visitor;
+
+	struct Internal;
+	impl Visitor for Internal {
+		type Error = String;
+		fn visit_function(&mut self, f: &crate::expr::Function) -> Result<(), String> {
+			if let crate::expr::Function::Normal(name) = f {
+				let name = name.to_ascii_lowercase();
+				if crate::expr::builtin_paths::is_internal(&name) {
+					return Err(name);
+				}
+			}
+			Ok(())
+		}
+	}
+	let mut visitor = Internal;
+	ast.expressions
+		.iter()
+		.try_for_each(|expr| match expr {
+			TopLevelExpr::Expr(x) => visitor.visit_expr(x),
+			TopLevelExpr::Access(x) => visitor.visit_access(x),
+			TopLevelExpr::Kill(x) => visitor.visit_kill(x),
+			TopLevelExpr::Live(x) => visitor.visit_live(x),
+			TopLevelExpr::Option(x) => visitor.visit_option(x),
+			TopLevelExpr::Use(x) => visitor.visit_use(x),
+			TopLevelExpr::Show(x) => visitor.visit_show(x),
+			TopLevelExpr::Begin(_) | TopLevelExpr::Cancel | TopLevelExpr::Commit => Ok(()),
+		})
+		.err()
+}
+
+/// Extract a SQL text or pre-parsed AST source that needs catalog-aware lowering.
+fn linked_sql_source<'a>(source: &QuerySource<'a>) -> Option<LinkedSqlSource<'a>> {
 	match source {
 		QuerySource::Text {
 			text,
 			dialect: Dialect::PgSql,
-		} => Some((text, LinkedSql::PgSql)),
+		} => Some(LinkedSqlSource::PgSqlText(text)),
 		QuerySource::Text {
 			text,
 			dialect: Dialect::MySql,
-		} => Some((text, LinkedSql::MySql)),
+		} => Some(LinkedSqlSource::MySqlText(text)),
+		#[cfg(feature = "postgres")]
+		QuerySource::PgSqlAst(stmts) => Some(LinkedSqlSource::PgSqlAst(Arc::clone(stmts))),
+		#[cfg(feature = "mysql")]
+		QuerySource::MySqlAst(stmts) => Some(LinkedSqlSource::MySqlAst(Arc::clone(stmts))),
 		QuerySource::Text {
 			dialect: Dialect::SurrealQl | Dialect::Gql,
 			..
@@ -869,6 +998,18 @@ fn linked_sql_text<'a>(source: &QuerySource<'a>) -> Option<(&'a str, LinkedSql)>
 		| QuerySource::Ast(_)
 		| QuerySource::Plan(_) => None,
 	}
+}
+
+/// The security and feature capabilities of a [`Datastore`] paired with the
+/// outbound [`HttpClient`] built from their network rules.
+///
+/// Held behind a single [`ArcSwap`] so [`Datastore::set_capabilities`] swaps
+/// both atomically and [`Datastore::setup_ctx_with`] never pairs `capabilities`
+/// from one swap with an `http_client` baked from another.
+struct CapabilitiesState {
+	capabilities: Arc<Capabilities>,
+	#[cfg(feature = "http")]
+	http_client: Arc<HttpClient>,
 }
 
 /// The underlying datastore instance which stores the dataset.
@@ -889,11 +1030,29 @@ pub struct Datastore {
 	/// is undriven until [`Self::start_maintenance_tasks`] or
 	/// [`Self::run_maintenance_slice`] is called on it.
 	maintenance: parking_lot::Mutex<MaintenanceDriver>,
+	/// The contention gate for this datastore's bare `LIVE` and `KILL`
+	/// statements, shared by every statement run against it and by no other
+	/// datastore. See `Executor::execute_live_or_kill`.
+	pub(crate) live_kill_gate: Arc<tokio::sync::RwLock<()>>,
 	/// Whether this datastore answers write barriers and keeps its write fence armed
 	/// ([`Self::begin_answering_write_barriers`]), and so records that it does
 	/// ([`Self::advertises_write_barrier`]). Only the datastore's own tasks answer them: a
 	/// datastore a host drives answers none.
 	pub(super) answers_write_barriers: std::sync::atomic::AtomicBool,
+	/// The definitions other nodes build inside their defining transactions whose holds this
+	/// datastore took as it answered their write barriers, until it learns how each ended
+	/// ([`Self::watch_definition_holds`]).
+	pub(super) remote_holds: crate::kvs::write_barrier::RemoteHolds,
+	/// The newest write barrier as this run first registered its node, or [`u64::MAX`] until it
+	/// has: every barrier this run raises is newer, so an entry of this node's id no newer than it
+	/// was left by an earlier run. Recorded once the first registration of this run has read the
+	/// entries ([`Self::hold_back_for_open_definitions_once_registered`]).
+	pub(super) registered_at_barrier: std::sync::atomic::AtomicU64,
+	/// Whether a registration of this run has committed, so a later one, or one attempted again
+	/// after its commit, may come while this run's write transactions are open, and leaves the
+	/// answer it finds rather than answering every barrier asked so far
+	/// ([`Self::register_write_barrier_answer`]).
+	pub(super) registration_answered: std::sync::atomic::AtomicBool,
 	/// The schedule a host drives through [`Self::run_maintenance_slice`].
 	/// Built on the first slice; `None` until then, for every datastore whose
 	/// tasks run themselves, and again after [`Self::shutdown`], which drops
@@ -945,11 +1104,12 @@ pub struct Datastore {
 	/// [`ReclaimKind::is_doc_id`].
 	reclaim_sightings: parking_lot::Mutex<BTreeMap<Vec<u8>, u64>>,
 	/// Since when, in unix milliseconds, [`Self::reclaim_sightings`] has been
-	/// kept without a break: set by the first walk that holds the lease, and
-	/// reset to `0` (unset) when a pass finds the lease elsewhere and the
-	/// sightings are forgotten. An entry queued after it that holds no sighting
-	/// has not been seen yet, rather than seen and forgotten, so the backstop
-	/// that stamps a forgotten one leaves it to be sighted.
+	/// kept without a break: set by the first walk that holds the lease or by a
+	/// pre-lease pass that observes an empty queue, and reset to `0` (unset)
+	/// when a pass finds the lease elsewhere and the sightings are forgotten. An
+	/// entry queued after it that holds no sighting has not been seen yet,
+	/// rather than seen and forgotten, so the backstop that stamps a forgotten
+	/// one leaves it to be sighted.
 	reclaim_sightings_since: std::sync::atomic::AtomicU64,
 	/// The changefeed-collection sweep in progress, or one not begun between
 	/// sweeps. This node's alone: the sweep runs under a lease, and a node the
@@ -1007,6 +1167,9 @@ pub struct Datastore {
 	/// [`crate::doc::process_next_events_batch`]. A restart or a fork starts
 	/// with none marked, so the claims of the process before are void to it.
 	running_events: RunningEvents,
+	/// The handles root contexts are built from, rebuilt when the
+	/// capabilities, the HTTP client or the compiled units they name are swapped.
+	ctx_handles: arc_swap::ArcSwapOption<crate::ctx::DatastoreHandles>,
 	/// Whether this process created the datastore's storage.
 	///
 	/// Latched by [`Self::check_version`], because the underlying signal is
@@ -1041,8 +1204,9 @@ pub struct Datastore {
 	/// The maximum duration timeout for running multiple statements in a
 	/// transaction.
 	transaction_timeout: Option<Duration>,
-	/// The security and feature capabilities for this datastore.
-	capabilities: ArcSwap<Capabilities>,
+	/// The security and feature capabilities for this datastore, paired with
+	/// the outbound HTTP client derived from their network rules.
+	capabilities: ArcSwap<CapabilitiesState>,
 	/// Broker used to deliver live-query notifications after their write commits.
 	///
 	/// `Some` iff live-query subscribers exist for this datastore (the broker owns the sender
@@ -1109,6 +1273,8 @@ pub struct Datastore {
 	live_units: Arc<crate::exec::vm::live::LiveUnits>,
 	/// The function-body units this node has compiled for the VM.
 	compiled_units: Arc<crate::exec::vm::units::CompiledUnits>,
+	/// The parsed statements of the SurrealQL texts this datastore has run.
+	prepared_texts: Arc<crate::kvs::prepared::PreparedTexts>,
 	/// The function-body units compiled for the edge entry. A unit compiled
 	/// under one surface is never served to a context of another, so the edge
 	/// entry has a cache of its own.
@@ -1150,9 +1316,6 @@ pub struct Datastore {
 	/// datastore. Shared with the transports, which decode request bodies
 	/// against the same limits.
 	parser_config: Arc<ParserConfig>,
-	// Http client used to make requests.
-	#[cfg(feature = "http")]
-	http_client: ArcSwap<HttpClient>,
 	/// Observer invoked on significant events. Defaults to [`NoopObserver`].
 	observer: Arc<dyn ExecutionObserver>,
 }
@@ -1211,6 +1374,23 @@ pub trait TransactionBuilderFactory: Send + Sync + 'static {
 		canceller: CancellationToken,
 		config: ConfigMap,
 	) -> impl Future<Output = Result<TransactionBuilderParts<Self::RouterState>>> + Send;
+
+	/// Create a new transaction builder from an already-separated scheme-prefixed
+	/// `raw_path` (whose `?` characters, if any, are literal filesystem characters)
+	/// and an optional `query` parameter string (`key=value&...`).
+	fn new_transaction_builder_from_parts(
+		&self,
+		raw_path: &str,
+		query: Option<&str>,
+		canceller: CancellationToken,
+		config: ConfigMap,
+	) -> impl Future<Output = Result<TransactionBuilderParts<Self::RouterState>>> + Send {
+		let combined = match query {
+			Some(q) if !q.is_empty() => Cow::Owned(format!("{raw_path}?{q}")),
+			Some(_) | None => Cow::Borrowed(raw_path),
+		};
+		async move { self.new_transaction_builder(&combined, canceller, config).await }
+	}
 
 	/// Validate a datastore path string.
 	fn path_valid(&self, v: &str) -> Result<String>;
@@ -1314,6 +1494,19 @@ impl TransactionBuilderFactory for CommunityComposer {
 	) -> Result<TransactionBuilderParts<Self::RouterState>> {
 		let builder = surrealdb_kvs_any::Backends::community()
 			.new_transaction_builder(path, canceller, config)
+			.await?;
+		Ok(TransactionBuilderParts::without_router_state(builder))
+	}
+
+	async fn new_transaction_builder_from_parts(
+		&self,
+		raw_path: &str,
+		query: Option<&str>,
+		canceller: CancellationToken,
+		config: ConfigMap,
+	) -> Result<TransactionBuilderParts<Self::RouterState>> {
+		let builder = surrealdb_kvs_any::Backends::community()
+			.new_transaction_builder_from_parts(raw_path, query, canceller, config)
 			.await?;
 		Ok(TransactionBuilderParts::without_router_state(builder))
 	}
@@ -1612,6 +1805,11 @@ impl CompactionDrain {
 	fn passes(&self, key: &[u8], ikb: Option<&IndexKeyBase>) -> bool {
 		ikb.is_some_and(|ikb| !self.kept.contains(key) && !self.retained.contains(ikb))
 	}
+
+	/// Whether this drain holds no carried queue state from earlier batches.
+	fn has_no_queue_state(&self) -> bool {
+		self.kept.is_empty() && self.retained.is_empty() && self.passed.is_empty()
+	}
 }
 
 /// Where the index-compaction drain stands between the calls that run it.
@@ -1619,10 +1817,10 @@ impl CompactionDrain {
 /// A drain is one run of the queue's rotation until it ends: on a lap that
 /// acted on nothing, or once a sole writer's pass has covered the whole queue,
 /// in either case with a sweep of the defined indexes that queued nothing.
-/// A call that stops before then — at its batch budget, at a cleanup that did
-/// not commit, or at a lease another node took — leaves the drain here for the
-/// next call to continue; the call that ends it resets this, so the next call
-/// begins a drain of its own from the head of the queue.
+/// A call that stops before then (at its batch budget or at a cleanup that did
+/// not commit) leaves the drain here for the next call to continue; the call
+/// that ends it, or that loses the lease to another node, resets this so the
+/// next call begins a fresh drain from the head of the queue.
 #[derive(Clone, Default)]
 struct CompactionCursor {
 	/// The queue position the last batch covered, or `None` at the head.
@@ -1864,6 +2062,19 @@ fn compaction_panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 	}
 }
 
+/// How a run of MySQL statements is lowered; see [`Datastore::lower_mysql_run`].
+#[cfg(feature = "mysql")]
+#[derive(Clone, Copy)]
+struct MysqlRun<'a> {
+	/// The values the client bound to the parameters of the statements, by position.
+	parameter_values: &'a [MysqlParameterValue],
+	/// The run holds DDL, which keeps the shapes of the columns it describes.
+	columns_stay: bool,
+	/// The run is in a database other than the connection's, and names every table with it
+	/// ([`surrealdb_sqlplan::BinderCatalog::requires_database_qualifier`]).
+	qualified_only: bool,
+}
+
 impl Datastore {
 	pub fn builder() -> Builder {
 		Builder::new()
@@ -1889,7 +2100,7 @@ impl Datastore {
 	}
 
 	async fn cancel_and_retry_index_operation_conflict(
-		txn: &Transaction,
+		txn: &Arc<Transaction>,
 		err: &anyhow::Error,
 		operation: impl Into<String>,
 	) -> bool {
@@ -1984,16 +2195,28 @@ impl Datastore {
 	/// The restarted datastore carries **no** maintenance tasks: it is returned
 	/// unshared, so there is nothing for a task to hold a `Weak` to. Callers
 	/// that need them call [`Self::start_maintenance_tasks`] once they have
-	/// shared it.
+	/// shared it. The holds it keeps for definitions built inside their
+	/// transactions carry over, and a task of their own ends them, as for any
+	/// datastore that answers no write barrier.
+	///
+	/// Must be called inside an async runtime when such a hold is kept.
 	pub fn restart(self) -> Self {
 		self.buckets.clear();
 		// One registry per datastore, shared by the executor and by the index
 		// builder, so a build resolves the same names a query does.
 		let function_registry = Arc::new(FunctionRegistry::with_builtins());
-		Self {
+		let restarted = Self {
 			shutdown: CancellationToken::new(),
 			maintenance: parking_lot::Mutex::new(MaintenanceDriver::Undriven),
+			live_kill_gate: Default::default(),
 			answers_write_barriers: std::sync::atomic::AtomicBool::new(false),
+			// The transaction factory, and the live-write registry these holds are held in, carry
+			// over, so the holds tracked against it, and the registration they were taken over
+			// at, carry over with it: a hold left untracked would hold its table's writes back
+			// with nothing to end it.
+			remote_holds: self.remote_holds,
+			registered_at_barrier: self.registered_at_barrier,
+			registration_answered: self.registration_answered,
 			host_maintenance: tokio::sync::Mutex::new(None),
 			resume_walk: parking_lot::Mutex::new(None),
 			build_walk: parking_lot::Mutex::new(None),
@@ -2014,11 +2237,12 @@ impl Datastore {
 			shutdown_lock: tokio::sync::Mutex::new(()),
 			id: self.id,
 			running_events: RunningEvents::default(),
+			ctx_handles: arc_swap::ArcSwapOption::empty(),
 			auth_enabled: self.auth_enabled,
 			dynamic_configuration: DynamicConfiguration::default(),
 			slow_log: self.slow_log,
 			transaction_timeout: self.transaction_timeout,
-			capabilities: ArcSwap::new(self.capabilities.load_full()),
+			capabilities: self.capabilities,
 			live_query_broker: self.live_query_broker,
 			changefeed_source: self.changefeed_source,
 			// Fresh router cursor: a restarted node re-establishes its baseline.
@@ -2056,6 +2280,7 @@ impl Datastore {
 			graphql_schema_cache: crate::graphql::cache::GraphQLSchemaCache::default(),
 			function_registry,
 			live_units: Arc::default(),
+			prepared_texts: Arc::default(),
 			compiled_units: Arc::new(crate::exec::vm::units::CompiledUnits::for_config(
 				&self.config.exec,
 			)),
@@ -2078,12 +2303,14 @@ impl Datastore {
 			)),
 			#[cfg(feature = "surrealism")]
 			lazy_extensions: self.lazy_extensions,
-			#[cfg(feature = "http")]
-			http_client: self.http_client,
 			observer: self.observer,
 			config: self.config,
 			parser_config: self.parser_config,
-		}
+		};
+		// It answers no write barrier until told to, so a task of its own ends the holds that
+		// carried over, which an answer loop of the datastore it replaces may have been ending.
+		restarted.watch_holds_without_answers();
+		restarted
 	}
 
 	/// Create a test-only datastore facade that shares the same durable KV engine
@@ -2104,7 +2331,11 @@ impl Datastore {
 			// A fork is unshared, so it carries no maintenance tasks.
 			shutdown: CancellationToken::new(),
 			maintenance: parking_lot::Mutex::new(MaintenanceDriver::Undriven),
+			live_kill_gate: Default::default(),
 			answers_write_barriers: std::sync::atomic::AtomicBool::new(false),
+			remote_holds: Default::default(),
+			registered_at_barrier: std::sync::atomic::AtomicU64::new(u64::MAX),
+			registration_answered: std::sync::atomic::AtomicBool::new(false),
 			host_maintenance: tokio::sync::Mutex::new(None),
 			resume_walk: parking_lot::Mutex::new(None),
 			build_walk: parking_lot::Mutex::new(None),
@@ -2125,6 +2356,7 @@ impl Datastore {
 			shutdown_lock: tokio::sync::Mutex::new(()),
 			id,
 			running_events: RunningEvents::default(),
+			ctx_handles: arc_swap::ArcSwapOption::empty(),
 			auth_enabled: self.auth_enabled,
 			dynamic_configuration: self.dynamic_configuration.clone(),
 			slow_log: self.slow_log.clone(),
@@ -2167,6 +2399,7 @@ impl Datastore {
 			graphql_schema_cache: crate::graphql::cache::GraphQLSchemaCache::default(),
 			function_registry,
 			live_units: Arc::default(),
+			prepared_texts: Arc::default(),
 			compiled_units: Arc::new(crate::exec::vm::units::CompiledUnits::for_config(
 				&self.config.exec,
 			)),
@@ -2189,8 +2422,6 @@ impl Datastore {
 			)),
 			#[cfg(feature = "surrealism")]
 			lazy_extensions: self.lazy_extensions,
-			#[cfg(feature = "http")]
-			http_client: ArcSwap::new(self.http_client.load_full()),
 			observer: Arc::clone(&self.observer),
 			config: Arc::clone(&self.config),
 			parser_config: Arc::clone(&self.parser_config),
@@ -2341,7 +2572,7 @@ impl Datastore {
 		use crate::exec::context::RootContext;
 		let txn = self.transaction(TransactionType::Read).await?;
 		let mut ctx = self.setup_ctx_with(&crate::exec::surface::LEAF, &self.compiled_units)?;
-		ctx.set_transaction(Arc::new(txn));
+		ctx.set_transaction(txn);
 		Ok(crate::exec::ExecutionContext::Root(RootContext {
 			ctx: ctx.freeze(),
 			options: None,
@@ -2359,11 +2590,13 @@ impl Datastore {
 			caller_view_checked: false,
 			computing_record: None,
 			no_write: None,
+			index_predicate: false,
 			version_stamp: None,
 			guard_verdicts: Default::default(),
 			writing: false,
 			nested_runs: Default::default(),
 			session_effects: None,
+			returned_rows: Default::default(),
 		}))
 	}
 
@@ -2394,34 +2627,36 @@ impl Datastore {
 	/// its queries to `memory_limit` bytes; a datastore with no store to spill
 	/// to bounds nothing, since a breaker that cannot spill gains nothing from a
 	/// limit but waits and overcommits.
-	pub(crate) fn memory_host(&self) -> crate::exec::memory::MemoryHost {
+	///
+	/// It is borrowed rather than cloned: every query's context draws its
+	/// memory from it, and a clone counts a reference on each of the governor
+	/// and the store that every core would contend for.
+	pub(crate) fn memory_host(&self) -> &crate::exec::memory::MemoryHost {
 		use crate::exec::memory::{FairGovernor, MemoryHost, MemorySettings, Unlimited};
-		self.memory_host
-			.get_or_init(|| {
-				let exec = &self.config.exec;
-				let settings = MemorySettings {
-					floor: exec.query_memory_minimum,
-					fan_in: exec.spill_merge_fan_in,
-					chunk: exec.memory_reserve_chunk,
-					wait: std::time::Duration::from_millis(exec.memory_wait),
-					max: exec.query_memory_max(),
+		self.memory_host.get_or_init(|| {
+			let exec = &self.config.exec;
+			let settings = MemorySettings {
+				floor: exec.query_memory_minimum,
+				fan_in: exec.spill_merge_fan_in,
+				chunk: exec.memory_reserve_chunk,
+				wait: std::time::Duration::from_millis(exec.memory_wait),
+				max: exec.query_memory_max(),
+			};
+			let store = self.temp_store.clone().or_else(|| self.default_temp_store());
+			#[cfg(test)]
+			let store = store.filter(|_| !self.no_temp_store);
+			let governor: Arc<dyn crate::exec::memory::MemoryGovernor> =
+				match (&self.memory_governor, &store) {
+					(Some(governor), _) => Arc::clone(governor),
+					(None, Some(_)) => Arc::new(FairGovernor::new(exec.memory_limit())),
+					(None, None) => Arc::new(Unlimited),
 				};
-				let store = self.temp_store.clone().or_else(|| self.default_temp_store());
-				#[cfg(test)]
-				let store = store.filter(|_| !self.no_temp_store);
-				let governor: Arc<dyn crate::exec::memory::MemoryGovernor> =
-					match (&self.memory_governor, &store) {
-						(Some(governor), _) => Arc::clone(governor),
-						(None, Some(_)) => Arc::new(FairGovernor::new(exec.memory_limit())),
-						(None, None) => Arc::new(Unlimited),
-					};
-				MemoryHost {
-					governor,
-					store,
-					settings,
-				}
-			})
-			.clone()
+			MemoryHost {
+				governor,
+				store,
+				settings,
+			}
+		})
 	}
 
 	/// The node memory limit the datastore holds its queries to, or `None`
@@ -2445,6 +2680,7 @@ impl Datastore {
 			("morsel_split_rows", exec.morsel_split_rows.to_string()),
 			("morsel_needs_view", exec.morsel_needs_view.to_string()),
 			("morsel_split_pass_ppm", exec.morsel_split_pass_ppm.to_string()),
+			("morsel_split_rows_per_group", exec.morsel_split_rows_per_group.to_string()),
 			("morsel_target_bytes", exec.morsel_target_bytes.to_string()),
 			("morsel_places", exec.morsel_places.to_string()),
 			("morsel_loopback_places", exec.morsel_loopback_places.to_string()),
@@ -2533,13 +2769,13 @@ impl Datastore {
 	/// gRPC service advertises the methods an operator has denied, so a client
 	/// can avoid calls it already knows will be refused.
 	pub fn allows_rpc_method(&self, method_target: &MethodTarget) -> bool {
-		self.capabilities.load().allows_rpc_method(method_target)
+		self.capabilities.load().capabilities.allows_rpc_method(method_target)
 	}
 
 	/// Does the datastore allow requesting an HTTP route?
 	/// This function needs to be public to allow access from the CLI crate.
 	pub fn allows_http_route(&self, route_target: &RouteTarget) -> bool {
-		self.capabilities.load().allows_http_route(route_target)
+		self.capabilities.load().capabilities.allows_http_route(route_target)
 	}
 
 	/// Connects the object-storage backend `url` names, in the grammar of
@@ -2571,23 +2807,23 @@ impl Datastore {
 
 	/// Is the user allowed to query?
 	pub fn allows_query_by_subject(&self, subject: impl Into<ArbitraryQueryTarget>) -> bool {
-		self.capabilities.load().allows_query(&subject.into())
+		self.capabilities.load().capabilities.allows_query(&subject.into())
 	}
 
 	/// Is the user allowed to invoke the `eval::*` functions?
 	pub fn allows_eval_query_by_subject(&self, subject: impl Into<EvalQueryTarget>) -> bool {
-		self.capabilities.load().allows_eval_query(&subject.into())
+		self.capabilities.load().capabilities.allows_eval_query(&subject.into())
 	}
 
 	/// Does the datastore allow connections to a network target?
 	#[cfg(feature = "jwks")]
 	pub(crate) fn allows_network_target(&self, net_target: &NetTarget) -> bool {
-		self.capabilities.load().allows_network_target(net_target)
+		self.capabilities.load().capabilities.allows_network_target(net_target)
 	}
 
 	/// The datastore's current capabilities snapshot.
 	pub fn get_capabilities(&self) -> Arc<Capabilities> {
-		self.capabilities.load_full()
+		Arc::clone(&self.capabilities.load().capabilities)
 	}
 
 	/// Replace the datastore's capabilities at runtime.
@@ -2601,21 +2837,25 @@ impl Datastore {
 	///
 	/// When the `http` feature is enabled this also rebuilds the outbound HTTP
 	/// client so its redirect and DNS net filter track the new `allow_net` /
-	/// `deny_net`. Without that, a runtime net *tightening* would be enforced on
-	/// a request's initial URL (checked against the live snapshot) but not on
-	/// redirect hops, whose filter is baked in at client construction. Building
-	/// the client can fail, hence the `Result`; on failure the capabilities are
-	/// left unchanged.
+	/// `deny_net`. Both handles live in one [`CapabilitiesState`] behind a
+	/// single [`ArcSwap`], so queries never pair new capabilities with a stale
+	/// client or vice versa. Without rebuilding the client, a runtime net
+	/// *tightening* would be enforced on a request's initial URL (checked
+	/// against the live snapshot) but not on redirect hops, whose filter is
+	/// baked in at client construction. Building the client can fail, hence the
+	/// `Result`; on failure the capabilities are left unchanged.
 	pub fn set_capabilities(&self, capabilities: Capabilities) -> anyhow::Result<()> {
 		#[cfg(feature = "http")]
-		let http_client = HttpClient::new(
+		let http_client = Arc::new(HttpClient::new(
 			capabilities.allow_net.clone(),
 			capabilities.deny_net.clone(),
 			&self.config.http,
-		)?;
-		self.capabilities.store(Arc::new(capabilities));
-		#[cfg(feature = "http")]
-		self.http_client.store(Arc::new(http_client));
+		)?);
+		self.capabilities.store(Arc::new(CapabilitiesState {
+			capabilities: Arc::new(capabilities),
+			#[cfg(feature = "http")]
+			http_client,
+		}));
 		Ok(())
 	}
 
@@ -2721,7 +2961,13 @@ impl Datastore {
 			self.raise_sole_writer_store().await?;
 		}
 		// Every maintenance job but the heartbeat waits for this.
+		let was_migrated = self.is_migrated();
 		self.mark_migrated();
+		// The open leaves the builds an earlier process left unfinished to this
+		// call when it found migrations pending.
+		if !was_migrated && !is_new {
+			self.resume_builds_left_by_an_earlier_process().await;
+		}
 		// Everything ok
 		Ok((version, is_new))
 	}
@@ -3033,7 +3279,7 @@ impl Datastore {
 			}
 		}
 		// Start a new writeable transaction
-		let txn = self.transaction(Write).await?.enclose();
+		let txn = self.transaction(Write).await?;
 		// Create the key where the version is stored
 		let key = VersionKey {};
 		// Check if a version is already set in storage
@@ -3145,7 +3391,7 @@ impl Datastore {
 		version: MajorVersion,
 	) -> Result<(MajorVersion, bool)> {
 		let key = VersionKey {};
-		let txn = self.transaction(Write).await?.enclose();
+		let txn = self.transaction(Write).await?;
 		if let Some(existing) = catch!(txn, txn.get_key(&key, None).await) {
 			catch!(txn, txn.cancel().await);
 			return Ok((existing, false));
@@ -3279,7 +3525,7 @@ impl Datastore {
 	}
 
 	async fn raise_feature_level_attempt(&self, target: Release, nodes: NodeCheck) -> Result<()> {
-		let txn = self.transaction(Write).await?.enclose();
+		let txn = self.transaction(Write).await?;
 		// A locked read, so a concurrent raise or lower conflicts with this one.
 		let raw = catch!(txn, txn.getu_key_raw(&FeatureLevelKey {}).await);
 		let prior = catch!(
@@ -3350,7 +3596,7 @@ impl Datastore {
 	}
 
 	async fn lower_feature_level_attempt(&self, target: Release) -> Result<()> {
-		let txn = self.transaction(Write).await?.enclose();
+		let txn = self.transaction(Write).await?;
 		let raw = catch!(txn, txn.getu_key_raw(&FeatureLevelKey {}).await);
 		let Some(raw) = raw else {
 			let _ = txn.cancel().await;
@@ -3440,7 +3686,7 @@ impl Datastore {
 	}
 
 	async fn settle_feature_level_attempt(&self) -> Result<()> {
-		let txn = self.transaction(Write).await?.enclose();
+		let txn = self.transaction(Write).await?;
 		if let Some(record) = catch!(txn, txn.get_key(&FeatureLevelKey {}, None).await) {
 			catch!(txn, txn.cancel().await);
 			self.feature_cell().observe(Some(&record));
@@ -3551,6 +3797,89 @@ impl Datastore {
 		Ok(())
 	}
 
+	/// Takes up a store whose engine admits no other writer as this process's
+	/// alone, from now on.
+	///
+	/// Every index build owner and every task lease such a store records was
+	/// written by a process that has since released it. The index builder reads
+	/// a build lease renewed before now as lapsed ([`IndexBuilder::hold_store_alone`]),
+	/// and the stalled build recovery lease of another node is removed, so the
+	/// recovery scan adopts a build stranded by that process at its first pass
+	/// rather than once both leases have run out. Until such a build is adopted,
+	/// every write that changes its index's fields waits in admission if it was
+	/// `Closing`.
+	///
+	/// Does nothing when the engine may have other writers, and must run before
+	/// this datastore starts any build or maintenance task.
+	#[cfg_attr(
+		feature = "observability",
+		tracing::instrument(err, level = "trace", target = "surrealdb::core::kvs::ds", skip_all)
+	)]
+	pub(crate) async fn hold_sole_writer_store(&self) -> Result<()> {
+		let txn = self.transaction(Read).await?;
+		let sole_writer = txn.sole_writer();
+		txn.cancel().await?;
+		if !sole_writer {
+			return Ok(());
+		}
+		self.index_builder.hold_store_alone(chrono::Utc::now());
+		if self.is_read_only() {
+			return Ok(());
+		}
+		let key = crate::key::schema::TaskLeaseKey {
+			task_id: TaskLeaseType::IndexBuildResume,
+		};
+		let txn = self.transaction(Write).await?;
+		let lease = catch!(txn, txn.get_key(&key, None).await);
+		if lease.is_some_and(|lease| lease.owner != self.id) {
+			catch!(txn, txn.del_key(&key).await);
+			txn.commit().await
+		} else {
+			txn.cancel().await
+		}
+	}
+
+	/// Adopts the index builds an earlier process left unfinished on a store
+	/// this datastore holds alone ([`Self::hold_sole_writer_store`]), before
+	/// the datastore is handed to anyone.
+	///
+	/// Runs recovery passes ([`Self::resume_stalled_index_builds`]) until the
+	/// walk has covered the catalog, so every build left `Closing` is adopted,
+	/// and the first build left scanning with it; the rest are left to the
+	/// recovery task. Until a `Closing` build is adopted, every write that
+	/// changes its index's fields waits in admission. Run inside the open, the
+	/// passes contend with no transaction of the datastore's callers.
+	///
+	/// Run by the open where it finds the store migrated, and otherwise by the
+	/// [`Self::check_version`] that migrates it. Does nothing on a store held
+	/// with other writers, while migrations are pending, or when recovery is
+	/// disabled (a zero [`EngineOptions::index_build_resume_interval`]). A pass
+	/// that fails is logged and leaves the build to the recovery task.
+	#[cfg_attr(
+		feature = "observability",
+		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::ds", skip_all)
+	)]
+	pub(crate) async fn resume_builds_left_by_an_earlier_process(&self) {
+		let interval = self.engine_options.index_build_resume_interval;
+		if !self.index_builder.holds_store_alone() || !self.is_migrated() || interval.is_zero() {
+			return;
+		}
+		loop {
+			match self.resume_stalled_index_builds(interval, self.shutdown.clone()).await {
+				Ok(pass)
+					if pass.progress == Progress::More && pass.lease == TaskLeaseState::Held => {}
+				Ok(_) => return,
+				Err(err) => {
+					warn!(
+						target: TARGET,
+						"Failed to resume the index builds an earlier process left unfinished: {err}"
+					);
+					return;
+				}
+			}
+		}
+	}
+
 	/// Brings the shared cell up to the store's record, which another node may
 	/// have raised or lowered since this datastore last read it.
 	pub(crate) async fn refresh_feature_level(&self) -> Result<()> {
@@ -3565,16 +3894,24 @@ impl Datastore {
 	// Initialisation functions
 	// --------------------------------------------------
 
+	/// Validate the initial root username and password without opening a transaction.
+	pub fn validate_initial_credentials(
+		user: &str,
+		pass: &str,
+	) -> std::result::Result<(), InvalidInitialCredentialsError> {
+		if user.trim().is_empty() || pass.trim().is_empty() {
+			return Err(InvalidInitialCredentialsError);
+		}
+		Ok(())
+	}
+
 	/// Setup the initial cluster access credentials
 	#[cfg_attr(
 		feature = "observability",
 		tracing::instrument(err, level = "trace", target = "surrealdb::core::kvs::ds", skip_all)
 	)]
 	pub async fn initialise_credentials(&self, user: &str, pass: &str) -> Result<()> {
-		ensure!(
-			!user.trim().is_empty() && !pass.trim().is_empty(),
-			"Initial root username and password must not be empty"
-		);
+		Self::validate_initial_credentials(user, pass)?;
 		// Retry because concurrent instances may conflict when creating the root user
 		Self::retry("Initialise credentials", || self.initialise_credentials_attempt(user, pass))
 			.await
@@ -3584,7 +3921,7 @@ impl Datastore {
 	/// Separated from `initialise_credentials` so it can be wrapped in the retry loop.
 	async fn initialise_credentials_attempt(&self, user: &str, pass: &str) -> Result<()> {
 		// Start a new writeable transaction
-		let txn = self.transaction(Write).await?.enclose();
+		let txn = self.transaction(Write).await?;
 		// Whether any root user exists. Only the keys are probed: a user this
 		// build cannot read (a newer release wrote it) is still a root user, so
 		// no second one is created and startup proceeds.
@@ -3927,11 +4264,29 @@ impl Datastore {
 		// next pass rather than once the lease runs out: until then a write to
 		// a table whose build stopped in `Closing` would wait for it.
 		self.index_builder.lapse_local_build_leases().await;
+		// The commits and cancels whose callers stopped waiting, those kept for want of a task
+		// and those a task is running, are finished while writes are still admitted, as their
+		// commit and rollback actions may write. Bounded, as those actions may run user-defined
+		// work.
+		if timeout(MAINTENANCE_SHUTDOWN_TIMEOUT, self.transaction_factory.finish_parked_closes())
+			.await
+			.is_err()
+		{
+			warn!(
+				target: TARGET,
+				"Commits and cancels their callers stopped waiting for were not finished within {MAINTENANCE_SHUTDOWN_TIMEOUT:?}; \
+				 continuing shutdown without them"
+			);
+		}
 		// Once this node is archived, no build elsewhere waits for its writes (see
 		// `crate::kvs::write_barrier`), so no write commits after that: they are refused from
 		// here on, and those already committing are waited for, within the archive's own bound.
 		// On a store this datastore writes alone the fence takes no part, and no other node builds.
 		self.transaction_factory.write_fence().close();
+		// The writes held back for another node's definition can no longer commit either, so they
+		// are refused now rather than once their wait runs out, which the wait below would
+		// otherwise wait for: no task of this datastore learns how those definitions end any more.
+		self.end_definition_holds_for_shutdown();
 		let shared = match self.transaction(TransactionType::Read).await {
 			Ok(txn) => {
 				let shared = !txn.sole_writer();
@@ -4084,7 +4439,7 @@ impl Datastore {
 		use crate::surrealism::cache::SurrealismCacheLookup;
 
 		let txn = match self.transaction(Read).await {
-			Ok(txn) => Arc::new(txn),
+			Ok(txn) => txn,
 			Err(e) => {
 				warn!(target: TARGET, error = %e, "Surrealism eager load: failed to open transaction");
 				return;
@@ -4564,6 +4919,15 @@ impl Datastore {
 				)
 				.await?;
 			}
+			// And as one from a node that holds back its writes for a definition another node
+			// builds inside its transaction (`crate::kvs::write_barrier`).
+			txn.set_key(
+				&crate::key::schema::DefinitionHoldHeartbeatKey {
+					nd: key.nd,
+				},
+				&node.heartbeat.value,
+			)
+			.await?;
 		}
 		txn.set_key(
 			&NodeReleaseKey {
@@ -4609,7 +4973,15 @@ impl Datastore {
 		if self.advertises_write_barrier() {
 			catch!(txn, self.register_write_barrier_answer(&txn).await);
 		}
-		run!(txn, self.stamp_drain_heartbeat(&txn, now).await)
+		#[cfg(test)]
+		crate::kvs::write_barrier::test_wait::registration_committing(self.id).await;
+		run!(txn, self.stamp_drain_heartbeat(&txn, now).await)?;
+		self.registration_answered.store(true, std::sync::atomic::Ordering::SeqCst);
+		// Whether or not it answers barriers: an answer an earlier process of this node recorded
+		// may cover another node's definition, and a build may have relied on it, and an earlier
+		// run of it may have left a definition whose commit can still land. Read once the
+		// registration has committed, so a barrier raised while it was open is seen too.
+		self.hold_back_for_open_definitions_once_registered().await
 	}
 
 	/// Updates an already existing node in the cluster.
@@ -5183,6 +5555,16 @@ impl Datastore {
 						})
 						.await
 					);
+					catch!(
+						txn,
+						txn.clr_key(&crate::key::schema::DefinitionHoldHeartbeatKey {
+							nd: *id,
+						})
+						.await
+					);
+					// And the entries of the definitions it built inside their transactions,
+					// which no commit of it can land after its heartbeat is this old.
+					catch!(txn, self.clear_hold_records_of(&txn, *id).await);
 					// Commit the changes
 					catch!(txn, txn.commit().await);
 					// The row is a key of the budget too, so a pass over archived nodes
@@ -5750,6 +6132,20 @@ impl Datastore {
 		let lh = if self.is_read_only() {
 			None
 		} else {
+			if self.rpc_session_cursor.lock().is_none() {
+				let empty = async {
+					let full = SessionPrefix {}.range()?;
+					let txn = self.transaction(Read).await?;
+					let keys = catch!(txn, txn.keys(full, 1, 0, None).await);
+					txn.cancel().await?;
+					Ok::<_, anyhow::Error>(keys.is_empty())
+				}
+				.await
+				.map_err(Pass::pre_lease_failed)?;
+				if empty {
+					return Ok(Pass::done(TaskLeaseState::NotLeased));
+				}
+			}
 			// Create a new lease handler
 			let lh = self.lease_handler(TaskLeaseType::RpcSessionCleanup, *interval * 2, None)?;
 			// If we don't get the lease, another node is handling this task
@@ -6804,6 +7200,7 @@ impl Datastore {
 			Some(after) => queue.clone().resume_after(after, Direction::Forward),
 			None => queue.clone(),
 		};
+		let mut peeked = false;
 		// We continue without interruptions while there are keys and the lease
 		'compaction: loop {
 			Self::ensure_not_cancelled(&canceller)?;
@@ -6817,7 +7214,96 @@ impl Datastore {
 			// Attempt to acquire a lease for the IndexCompaction task
 			// If we don't get the lease, another node is handling this task
 			if let Some(lh) = lh {
+				let mut probe_found_owed = false;
+				// Avoid acquiring or renewing the cluster-wide lease when no
+				// drain state is carried, the queue is empty, and either no
+				// periodic sweep is due or the read-only catalog probe finds no
+				// stranded updates. Multi-page catalogs advance `cursor.drain.sweep`
+				// across slices within the `max_batches` budget without writing `/!tl`.
+				if !peeked
+					&& cursor.resume_at.is_none()
+					&& !cursor.lap_passed
+					&& cursor.drain.has_no_queue_state()
+					&& matches!(cursor.drain.sweep, DrainSweep::Unbegun | DrainSweep::Walking(_))
+				{
+					peeked = true;
+					let empty = async {
+						let txn = dbs.transaction(Read).await?;
+						let keys = catch!(txn, txn.keys(queue.clone(), 1, 0, None).await);
+						txn.cancel().await?;
+						Ok::<_, anyhow::Error>(keys.is_empty())
+					}
+					.await
+					.map_err(Pass::pre_lease_failed)?;
+					if empty {
+						Self::ensure_not_cancelled(&canceller).map_err(Pass::pre_lease_failed)?;
+						if matches!(cursor.drain.sweep, DrainSweep::Unbegun) {
+							let sweep_due = !dbs
+								.compaction_swept_at
+								.lock()
+								.is_some_and(|at| at.elapsed() < sweep_period);
+							if !sweep_due {
+								cursor = CompactionCursor::default();
+								pass = Pass::done(TaskLeaseState::NotLeased);
+								break 'compaction;
+							}
+							cursor.drain.sweep = DrainSweep::Walking(Box::default());
+						}
+						if let DrainSweep::Walking(walk) = &mut cursor.drain.sweep {
+							let no_passed = HashSet::new();
+							loop {
+								if max_batches.is_some_and(|max| read >= max) {
+									pass = Pass {
+										progress: Progress::More,
+										..Pass::done(TaskLeaseState::NotLeased)
+									};
+									break 'compaction;
+								}
+								Self::ensure_not_cancelled(&canceller)
+									.map_err(Pass::pre_lease_failed)?;
+								let walk_before = walk.clone();
+								match dbs.sweep_probe_page(walk, &canceller, &no_passed).await {
+									Ok(owed) if owed.is_empty() => {
+										read += 1;
+										if !walk.has_more() {
+											*dbs.compaction_swept_at.lock() = Some(Instant::now());
+											cursor = CompactionCursor::default();
+											pass = Pass::done(TaskLeaseState::NotLeased);
+											break 'compaction;
+										}
+									}
+									Ok(_) => {
+										// Stranded updates found on this page: rewind the
+										// walk to this page and acquire the lease so one
+										// node requeues and compacts them.
+										*walk = walk_before;
+										probe_found_owed = true;
+										break;
+									}
+									Err(e) => {
+										Self::ensure_not_cancelled(&canceller)
+											.map_err(Pass::pre_lease_failed)?;
+										warn!(
+											target: TARGET,
+											"Failed to sweep indexes for unmaterialised updates: {e}"
+										);
+										cursor = CompactionCursor::default();
+										pass = Pass::done(TaskLeaseState::NotLeased);
+										break 'compaction;
+									}
+								}
+							}
+						}
+					}
+				}
 				if !lh.has_lease().await? {
+					if probe_found_owed {
+						// Another node holds the compaction lease and is responsible
+						// for sweeping; back off for one sweep period rather than
+						// re-scanning the catalog on every tick.
+						*dbs.compaction_swept_at.lock() = Some(Instant::now());
+					}
+					cursor = CompactionCursor::default();
 					pass.lease = TaskLeaseState::Elsewhere;
 					break 'compaction;
 				}
@@ -6895,9 +7381,10 @@ impl Datastore {
 							cursor = CompactionCursor::default();
 							break 'compaction;
 						}
-						// The holder sweeps for itself; this node's drain stays
-						// where it stopped.
+						// Another node took the lease: drop this node's drain state
+						// so stale `passed` entries are not carried into a later drain.
 						Swept::LeaseLost => {
+							cursor = CompactionCursor::default();
 							pass.lease = TaskLeaseState::Elsewhere;
 							break 'compaction;
 						}
@@ -6936,9 +7423,10 @@ impl Datastore {
 				)
 				.await?
 				else {
-					// Another node holds the lease now. The batch's requests are
-					// its to act on, and this node's rotation stays where the
-					// batch began.
+					// Another node holds the lease now. Leave the batch's requests
+					// queued for it and clear this node's drain state so stale
+					// `passed` entries are not carried across a lease handoff.
+					cursor = CompactionCursor::default();
 					pass.lease = TaskLeaseState::Elsewhere;
 					break 'compaction;
 				};
@@ -7034,6 +7522,7 @@ impl Datastore {
 						break;
 					}
 					Swept::LeaseLost => {
+						cursor = CompactionCursor::default();
 						pass.lease = TaskLeaseState::Elsewhere;
 						break;
 					}
@@ -7586,6 +8075,34 @@ impl Datastore {
 		// The scan this pass continues, or `None` to begin one over the entries
 		// there are now, once the lease is confirmed held.
 		let mut scan = dbs.reclaim_cursor.lock().take();
+		if matches!(mode, ReclaimMode::Leased(_)) && scan.is_none() {
+			Self::ensure_not_cancelled(canceller).map_err(Pass::pre_lease_failed)?;
+			let empty = async {
+				let txn = dbs.transaction(Read).await?;
+				let keys = catch!(txn, txn.keys(queue.clone(), 1, 0, None).await);
+				txn.cancel().await?;
+				Ok::<_, anyhow::Error>(keys.is_empty())
+			}
+			.await
+			.map_err(Pass::pre_lease_failed)?;
+			if empty {
+				// Seeing an empty queue establishes that this node's sightings
+				// cover everything from this instant onward (there is nothing
+				// queued to have forgotten).
+				if dbs.reclaim_sightings_since.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+					let now_ms = dbs.wall_clock_ms().max(1);
+					dbs.reclaim_sightings_since.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+				}
+				dbs.reclaim_sightings.lock().clear();
+				return Ok(ReclaimPass {
+					iterations: 0,
+					errors: 0,
+					pass: Pass::done(TaskLeaseState::NotLeased),
+					next_due_ms: None,
+					incomplete: false,
+				});
+			}
+		}
 		// Batches this pass may still walk. Spent with entries still to walk,
 		// the pass keeps the scan for the next one and reports `More`.
 		let mut walk = RECLAIM_PASS_WALK_BATCHES;
@@ -8511,12 +9028,13 @@ impl Datastore {
 		interval: Duration,
 		canceller: CancellationToken,
 	) -> Result<Pass> {
-		let (_, _, pass) = Self::graph_fold_bounded(
+		let (_, _, pass) = Self::graph_fold_bounded_with_defer(
 			dbs,
 			interval,
 			canceller,
 			Some(GRAPH_FOLD_SLICE_BATCHES),
 			Some(GRAPH_FOLD_SLICE_PASSES_PER_SCOPE),
+			true,
 		)
 		.await?;
 		Ok(pass)
@@ -8548,11 +9066,39 @@ impl Datastore {
 		max_batches: Option<usize>,
 		passes_per_scope: Option<usize>,
 	) -> Result<(usize, usize, Pass)> {
+		Self::graph_fold_bounded_with_defer(
+			dbs,
+			interval,
+			canceller,
+			max_batches,
+			passes_per_scope,
+			false,
+		)
+		.await
+	}
+
+	async fn graph_fold_bounded_with_defer(
+		dbs: Arc<Datastore>,
+		interval: Duration,
+		canceller: CancellationToken,
+		max_batches: Option<usize>,
+		passes_per_scope: Option<usize>,
+		defer_to_writers: bool,
+	) -> Result<(usize, usize, Pass)> {
 		trace!(target: TARGET, "Attempting graph fold process");
 		let lh = dbs.lease_handler(TaskLeaseType::GraphFold, interval * 2, Some(&canceller))?;
-		let drain =
-			Self::graph_fold_drain(dbs, Some(&lh), canceller, max_batches, passes_per_scope, None)
-				.await?;
+		let drain = Self::graph_fold_drain(
+			dbs,
+			Some(&lh),
+			canceller,
+			FoldDrainOpts {
+				max_batches,
+				passes_per_scope,
+				max_passes: None,
+				defer_to_writers,
+			},
+		)
+		.await?;
 		Ok((drain.batches, drain.failed, drain.pass))
 	}
 
@@ -8567,10 +9113,14 @@ impl Datastore {
 		dbs: Arc<Datastore>,
 		lh: Option<&LeaseHandler>,
 		canceller: CancellationToken,
-		max_batches: Option<usize>,
-		passes_per_scope: Option<usize>,
-		max_passes: Option<usize>,
+		opts: FoldDrainOpts,
 	) -> Result<FoldDrain> {
+		let FoldDrainOpts {
+			max_batches,
+			passes_per_scope,
+			max_passes,
+			defer_to_writers,
+		} = opts;
 		dbs.flush_graph_fold_observations().await?;
 		let mut count_iteration = 0;
 		let mut count_error = 0;
@@ -8607,6 +9157,23 @@ impl Datastore {
 			}
 			// Without the lease, another node is draining the queue.
 			if let Some(lh) = lh {
+				if count_iteration == 0 {
+					let empty = async {
+						let txn = dbs.transaction(Read).await?;
+						let keys = catch!(txn, txn.keys(queue.clone(), 1, 0, None).await);
+						txn.cancel().await?;
+						Ok::<_, anyhow::Error>(keys.is_empty())
+					}
+					.await
+					.map_err(Pass::pre_lease_failed)?;
+					if empty {
+						resume_at = None;
+						progressed = false;
+						dbs.fold_cursor.lock().scans.clear();
+						pass = Pass::done(TaskLeaseState::NotLeased);
+						break 'fold;
+					}
+				}
 				if !lh.has_lease().await? {
 					pass.lease = TaskLeaseState::Elsewhere;
 					break 'fold;
@@ -8694,6 +9261,7 @@ impl Datastore {
 			// scopes ends at the range like one left with failed ones.
 			let mut folded: HashSet<GraphFoldScope> = HashSet::with_capacity(scopes.len());
 			let mut unfinished = false;
+			let mut deferred = false;
 			for (scope, entries) in scopes {
 				let passes = match max_passes {
 					Some(max) => {
@@ -8711,7 +9279,16 @@ impl Datastore {
 					hook().await;
 				}
 				match Self::fold_queued_scope(
-					&dbs, lh, &scope, &entries, passes, &mut spent, &canceller,
+					&dbs,
+					lh,
+					&scope,
+					&entries,
+					ScopeFoldOpts {
+						passes,
+						defer_to_writers,
+					},
+					&mut spent,
+					&canceller,
 				)
 				.await
 				{
@@ -8720,6 +9297,10 @@ impl Datastore {
 					}
 					Ok(FoldOutcome::Unfinished) => unfinished = true,
 					Ok(FoldOutcome::Refused) => {}
+					Ok(FoldOutcome::Deferred) => {
+						deferred = true;
+						break;
+					}
 					Ok(FoldOutcome::LeaseLost) => {
 						trace!(target: TARGET, "Graph fold lease lost, leaving the batch to its holder");
 						pass.lease = TaskLeaseState::Elsewhere;
@@ -8737,8 +9318,11 @@ impl Datastore {
 				}
 			}
 			// Seek the next batch past the last scope's run of queue entries,
-			// so a scope that keeps re-enqueueing cannot pin the window.
-			if let Some(last_key) = keys.last() {
+			// so a scope that keeps re-enqueueing cannot pin the window. When
+			// a scope deferred to active writers, keep the cursor before this
+			// batch so the remaining scopes are reached first once writers
+			// quiesce.
+			if !deferred && let Some(last_key) = keys.last() {
 				let after = match GraphFoldKey::decode_key(last_key) {
 					Ok(last) => GraphFoldDirPrefix {
 						ns: last.ns,
@@ -8817,6 +9401,9 @@ impl Datastore {
 				}
 			}
 			count_folded += folded.len();
+			if deferred {
+				break 'fold;
+			}
 			// A scope whose fold outlasted its passes is progress the rotation
 			// made, and the slice ends at its batch: the entries it kept are
 			// its backlog, and the next slice reaches them after the scopes
@@ -8911,10 +9498,14 @@ impl Datastore {
 		lh: Option<&LeaseHandler>,
 		scope: &GraphFoldScope,
 		entries: &[&[u8]],
-		passes: Option<usize>,
+		opts: ScopeFoldOpts,
 		spent: &mut usize,
 		canceller: &CancellationToken,
 	) -> Result<FoldOutcome> {
+		let ScopeFoldOpts {
+			passes,
+			defer_to_writers,
+		} = opts;
 		if let Some(lh) = lh
 			&& !lh.try_maintain_lease().await?
 		{
@@ -8989,6 +9580,7 @@ impl Datastore {
 				None => None,
 			}
 		};
+		const WRITER_WAIT: Duration = Duration::from_millis(25);
 		loop {
 			Self::ensure_not_cancelled(canceller)?;
 			if let Some(lh) = lh
@@ -8996,11 +9588,29 @@ impl Datastore {
 			{
 				return Ok(FoldOutcome::LeaseLost);
 			}
-			let txn = Arc::new(dbs.transaction(Write).await?);
+			let fold_pass = tokio::select! {
+				biased;
+				_ = canceller.cancelled() => return Err(EngineError::QueryCancelled.into()),
+				guard = dbs.triggers.acquire_graph_fold_pass(WRITER_WAIT, defer_to_writers) => guard,
+			};
+			if defer_to_writers && fold_pass.is_none() {
+				trace!(
+					target: TARGET,
+					"Deferring background graph fold pass while write transactions are active"
+				);
+				return Ok(FoldOutcome::Deferred);
+			}
+			// The fold holds the gate, so the windows its doc-ID draws claim
+			// open uncounted transactions: a counted one would wait for the
+			// pass while the pass waits for it.
+			let fold_sequences = dbs.sequences.with_factory(dbs.transaction_factory.uncounted());
+			let txn =
+				dbs.transaction_factory.fold_write_transaction(fold_sequences.clone()).await?;
 			// The environment the fold's doc-ID assignment reads: the
 			// production `IndexEnv` is the query context, built the same way
 			// the index-compaction processors build theirs.
 			let mut env = dbs.setup_ctx()?;
+			env.set_sequences(fold_sequences);
 			env.set_transaction(Arc::clone(&txn));
 			let env = env.freeze();
 			let outcome = match crate::idx::adjacency::fold_scope_from(
@@ -9017,10 +9627,36 @@ impl Datastore {
 				Ok(outcome) => outcome,
 				Err(e) => {
 					let _ = txn.cancel().await;
+					drop(env);
+					drop(txn);
+					drop(fold_pass);
+					if surrealdb_datastore::is_retryable_transaction_conflict(&e)
+						|| surrealdb_datastore::is_condition_not_met(&e)
+					{
+						if retries < 5 {
+							retries += 1;
+							continue;
+						}
+						if defer_to_writers {
+							dbs.triggers.graph_fold.notify_one();
+							debug!(
+								target: TARGET,
+								"Graph fold kept conflicting on a queued scope, leaving it queued: {e}"
+							);
+							return Ok(FoldOutcome::Deferred);
+						}
+					}
 					return Err(e);
 				}
 			};
-			match txn.commit().await {
+			let committed = txn.commit().await;
+			if committed.is_err() {
+				let _ = txn.cancel().await;
+			}
+			drop(env);
+			drop(txn);
+			drop(fold_pass);
+			match committed {
 				Ok(()) => {
 					retries = 0;
 					*spent += 1;
@@ -9064,9 +9700,21 @@ impl Datastore {
 					// A concurrent RELATE or DELETE on the scope beat this
 					// pass; take a fresh snapshot and try again, bounded so a
 					// write-hot vertex cannot spin the task.
-					if surrealdb_datastore::is_retryable_transaction_conflict(&e) && retries < 5 {
-						retries += 1;
-						continue;
+					if surrealdb_datastore::is_retryable_transaction_conflict(&e)
+						|| surrealdb_datastore::is_condition_not_met(&e)
+					{
+						if retries < 5 {
+							retries += 1;
+							continue;
+						}
+						if defer_to_writers {
+							dbs.triggers.graph_fold.notify_one();
+							debug!(
+								target: TARGET,
+								"Graph fold commit kept conflicting on a queued scope, leaving it queued: {e}"
+							);
+							return Ok(FoldOutcome::Deferred);
+						}
 					}
 					return Err(e);
 				}
@@ -9454,7 +10102,7 @@ impl Datastore {
 	/// compaction ticket of its own, as [`Self::run_index_compaction_pass`]
 	/// does.
 	#[cfg(test)]
-	async fn process_index_compaction(
+	pub(crate) async fn process_index_compaction(
 		&self,
 		ikb: &IndexKeyBase,
 		canceller: CancellationToken,
@@ -9594,58 +10242,74 @@ impl Datastore {
 		canceller: &CancellationToken,
 		passed: &HashSet<IndexKeyBase>,
 	) -> Result<usize> {
-		let mut owed = Vec::new();
-		{
-			let txn = self.transaction(Read).await?;
-			let res: Result<()> = async {
-				for _ in 0..INDEX_COMPACTION_SWEEP_STEPS {
-					Self::ensure_not_cancelled(canceller)?;
-					let WalkedIndex {
-						ns,
-						db,
-						index: ix,
-						..
-					} = match walk.next(&txn).await? {
-						Some(Step::Reached(index)) => index,
-						Some(Step::Passed) => continue,
-						None => break,
-					};
-					if !ix.index.queues_compaction() {
-						continue;
-					}
-					let ikb = IndexKeyBase::new(ns, db, ix.table_name.clone(), ix.index_id);
-					if passed.contains(&ikb) {
-						continue;
-					}
-					// An index with a request queued — one a write queued, a
-					// pass requeued or a drain kept — is the queue's already.
-					let requested = IndexCompactionIxPrefix {
-						ns,
-						db,
-						tb: Cow::Borrowed(&ix.table_name),
-						ix: ix.index_id,
-					}
-					.range()?;
-					if !txn.keys(requested, 1, 0, None).await?.is_empty() {
-						continue;
-					}
-					if index_has_unmaterialised_updates(&txn, ns, db, &ix).await? {
-						owed.push(ikb);
-					}
-				}
-				Ok(())
-			}
-			.await;
-			let _ = txn.cancel().await;
-			res?;
-		}
-		walk.take_refused();
+		let owed = self.sweep_probe_page(walk, canceller, passed).await?;
 		let materialiser = self.materialiser()?;
 		for ikb in &owed {
 			Self::ensure_not_cancelled(canceller)?;
 			materialiser.requeue_index_compaction(ikb).await?;
 		}
 		Ok(owed.len())
+	}
+
+	/// Read-only probe behind [`Self::sweep_page`] and the pre-lease idle check in
+	/// [`Self::index_compaction_drain`]: advances `walk` by at most
+	/// [`INDEX_COMPACTION_SWEEP_STEPS`] steps and returns the queued-kind indexes
+	/// that hold unmaterialised updates with no compaction request queued.
+	async fn sweep_probe_page(
+		&self,
+		walk: &mut IndexWalk,
+		canceller: &CancellationToken,
+		passed: &HashSet<IndexKeyBase>,
+	) -> Result<Vec<IndexKeyBase>> {
+		let mut owed = Vec::new();
+		{
+			let txn = self.transaction(Read).await?;
+			catch!(
+				txn,
+				async {
+					for _ in 0..INDEX_COMPACTION_SWEEP_STEPS {
+						Self::ensure_not_cancelled(canceller)?;
+						let WalkedIndex {
+							ns,
+							db,
+							index: ix,
+							..
+						} = match walk.next(&txn).await? {
+							Some(Step::Reached(index)) => index,
+							Some(Step::Passed) => continue,
+							None => break,
+						};
+						if !ix.index.queues_compaction() {
+							continue;
+						}
+						let ikb = IndexKeyBase::new(ns, db, ix.table_name.clone(), ix.index_id);
+						if passed.contains(&ikb) {
+							continue;
+						}
+						// An index with a request queued (from a write, a requeuing
+						// pass, or a kept drain entry) is already in the queue.
+						let requested = IndexCompactionIxPrefix {
+							ns,
+							db,
+							tb: Cow::Borrowed(&ix.table_name),
+							ix: ix.index_id,
+						}
+						.range()?;
+						if !txn.keys(requested, 1, 0, None).await?.is_empty() {
+							continue;
+						}
+						if index_has_unmaterialised_updates(&txn, ns, db, &ix).await? {
+							owed.push(ikb);
+						}
+					}
+					Ok::<_, anyhow::Error>(())
+				}
+				.await
+			);
+			txn.cancel().await?;
+		}
+		walk.take_refused();
+		Ok(owed)
 	}
 
 	/// Forgets when the defined indexes were last swept, so the next empty
@@ -9970,9 +10634,12 @@ impl Datastore {
 			Arc::clone(self),
 			None,
 			CancellationToken::new(),
-			Some(budget),
-			Some(GRAPH_FOLD_SLICE_PASSES_PER_SCOPE),
-			Some(budget),
+			FoldDrainOpts {
+				max_batches: Some(budget),
+				passes_per_scope: Some(GRAPH_FOLD_SLICE_PASSES_PER_SCOPE),
+				max_passes: Some(budget),
+				defer_to_writers: false,
+			},
 		)
 		.await?;
 		Ok(GraphFoldRun {
@@ -10117,6 +10784,18 @@ impl Datastore {
 		canceller: &CancellationToken,
 	) -> Result<Pass> {
 		trace!(target: TARGET, "Attempting event adoption");
+		Self::ensure_not_cancelled(canceller).map_err(Pass::pre_lease_failed)?;
+		if self.adoption_rotation.lock().is_none()
+			&& !self
+				.has_pending_event_adoption_work(canceller)
+				.await
+				.map_err(Pass::pre_lease_failed)?
+		{
+			self.event_laps
+				.lock()
+				.retain(|queue, _| *queue == EventQueue::Node(self.event_queue_node()));
+			return Ok(Pass::done(TaskLeaseState::NotLeased));
+		}
 		let lh =
 			self.lease_handler(TaskLeaseType::EventProcessing, interval * 2, Some(canceller))?;
 		if !lh.has_lease().await? {
@@ -10227,6 +10906,45 @@ impl Datastore {
 		Ok(sweep.pass)
 	}
 
+	/// Read-only pre-lease check for [`Self::event_processing_adopt`]: returns
+	/// `true` if the root event queue is non-empty, if any non-local node holds an
+	/// unowned per-node event queue within one [`EVENT_ADOPTION_PAGE_SIZE`] page of
+	/// [`NodeStatePrefix`], or if the scan hits that page bound.
+	async fn has_pending_event_adoption_work(&self, canceller: &CancellationToken) -> Result<bool> {
+		Self::ensure_not_cancelled(canceller)?;
+		let local = self.event_queue_node();
+		let root = EventQueuePrefix {}.range()?;
+		let mut window = NodeStatePrefix {}.raw_range()?;
+		let txn = self.transaction(Read).await?;
+		let has_work = catch!(
+			txn,
+			async {
+				if !txn.keys(root, 1, 0, None).await?.is_empty() {
+					return Ok::<_, anyhow::Error>(true);
+				}
+				let mut steps = EVENT_ADOPTION_PAGE_SIZE;
+				while steps > 0 {
+					Self::ensure_not_cancelled(canceller)?;
+					let Some(state) = self.next_node_state(&txn, &mut window).await? else {
+						return Ok(false);
+					};
+					if state.nd != local && state.queued {
+						if state.owned {
+							self.event_laps.lock().remove(&EventQueue::Node(state.nd));
+						} else {
+							return Ok(true);
+						}
+					}
+					steps -= 1;
+				}
+				Ok(true)
+			}
+			.await
+		);
+		txn.cancel().await?;
+		Ok(has_work)
+	}
+
 	/// Drains `queue` for the sweep. Returns why the sweep stops in it: the
 	/// lease found passed to another node, or the sweep's budget spent on it.
 	async fn adopt_queue(
@@ -10278,7 +10996,7 @@ impl Datastore {
 		until: Option<Uuid>,
 		sweep: &mut AdoptionSweep<'_>,
 	) -> Result<Option<SweepStop>> {
-		let mut txn: Option<Transaction> = None;
+		let mut txn: Option<Arc<Transaction>> = None;
 		loop {
 			if sweep.canceller.is_cancelled() {
 				break;
@@ -10728,12 +11446,12 @@ impl Datastore {
 	/// #[tokio::main]
 	/// async fn main() -> Result<(),Error> {
 	///     let ds = Datastore::new("surrealkv://database.db").await?;
-	///     let mut tx = ds.transaction(Write).await?;
+	///     let tx = ds.transaction(Write).await?;
 	///     tx.cancel().await?;
 	///     Ok(())
 	/// }
 	/// ```
-	pub async fn transaction(&self, write: TransactionType) -> Result<Transaction> {
+	pub async fn transaction(&self, write: TransactionType) -> Result<Arc<Transaction>> {
 		self.transaction_factory.transaction(write, self.sequences.clone()).await
 	}
 
@@ -10751,7 +11469,7 @@ impl Datastore {
 		&self,
 		isolation: Option<Isolation>,
 		read_only: Option<ReadOnlyOptions>,
-	) -> Result<(Transaction, Option<SnapshotInfo>)> {
+	) -> Result<(Arc<Transaction>, Option<SnapshotInfo>)> {
 		let isolation = isolation.unwrap_or(Isolation::Snapshot);
 		let Some(read_only) = read_only else {
 			return Ok((self.transaction_at(TransactionType::Write, isolation).await?, None));
@@ -10778,7 +11496,7 @@ impl Datastore {
 		&self,
 		write: TransactionType,
 		isolation: Isolation,
-	) -> Result<Transaction> {
+	) -> Result<Arc<Transaction>> {
 		self.transaction_factory.transaction_at(write, isolation, self.sequences.clone()).await
 	}
 
@@ -10791,20 +11509,21 @@ impl Datastore {
 	pub async fn read_transaction(
 		&self,
 		request: ReadRequest,
-	) -> Result<(Transaction, SnapshotInfo)> {
+	) -> Result<(Arc<Transaction>, SnapshotInfo)> {
 		self.transaction_factory.read_transaction(request, self.sequences.clone()).await
 	}
 
 	/// A write transaction that a read-only store still opens.
 	///
-	/// For this node's own membership rows and for the durable copies of attached RPC
-	/// sessions (written, and purged once expired), which must be written whatever the
-	/// ledger says: they are a connection's state, not data the ledger's features govern,
-	/// and a store open read-only still serves its data over HTTP, which keeps every
-	/// attached session only in storage.
+	/// For this node's own membership rows, for the entries this node left of the definitions
+	/// it built inside their transactions (`!wd`, removed), which other nodes' writes wait on,
+	/// and for the durable copies of attached RPC sessions (written, and purged once expired),
+	/// which must be written whatever the ledger says: they are a connection's state, not data
+	/// the ledger's features govern, and a store open read-only still serves its data over
+	/// HTTP, which keeps every attached session only in storage.
 	/// Every other writer opens its transaction through [`Self::transaction`], which a
 	/// read-only store refuses.
-	pub(crate) async fn bookkeeping_transaction(&self) -> Result<Transaction> {
+	pub(crate) async fn bookkeeping_transaction(&self) -> Result<Arc<Transaction>> {
 		self.transaction_factory.bookkeeping(self.sequences.clone()).await
 	}
 
@@ -11025,20 +11744,153 @@ impl Datastore {
 			read_only,
 			held_transactions: _,
 			collected: _,
+			internal_paths,
+			parameter_types,
+			bound_parameter_types,
 		} = req;
-		let statements = match linked_sql_text(&source) {
-			Some((text, LinkedSql::PgSql)) => {
-				let statements = self.pgsql_statements(text, session, transaction.as_ref()).await?;
+		#[cfg(not(feature = "postgres"))]
+		let _ = &bound_parameter_types;
+		let mut run_in: Option<String> = None;
+		#[cfg(any(feature = "postgres", feature = "mysql"))]
+		let mut row_lock_spec: Option<Arc<RowLockSpec>> = None;
+		#[cfg(not(any(feature = "postgres", feature = "mysql")))]
+		let row_lock_spec: Option<Arc<RowLockSpec>> = None;
+		#[cfg(feature = "mysql")]
+		let mut foreign_reads: Vec<crate::mysql::cross_db::ForeignTableRead> = Vec::new();
+		#[cfg(feature = "postgres")]
+		let mut pg_temp_effects = crate::pgsql::temp_tables::TempTableEffects::default();
+		#[cfg(feature = "mysql")]
+		let mut my_temp_effects = crate::mysql::temp_tables::MyTempTableEffects::default();
+		let linked_sql = linked_sql_source(&source);
+		let is_sql = linked_sql.is_some();
+		let statements = match linked_sql {
+			// The dialect requests are boxed: held inline, the lowering of either would make
+			// this future, which every request's caller awaits, its size.
+			Some(LinkedSqlSource::PgSqlText(text)) => {
+				#[cfg(feature = "postgres")]
+				let statements = {
+					let (statements, effects, lock_spec) =
+						Box::pin(self.pgsql_statements_with_effects(
+							text,
+							session,
+							transaction.as_ref(),
+							parameter_types.as_deref(),
+							bound_parameter_types.as_deref(),
+						))
+						.await?;
+					pg_temp_effects = effects;
+					row_lock_spec = lock_spec;
+					statements
+				};
+				#[cfg(not(feature = "postgres"))]
+				let statements = Box::pin(self.pgsql_statements(
+					text,
+					session,
+					transaction.as_ref(),
+					parameter_types.as_deref(),
+				))
+				.await?;
 				Self::read_only_block(statements, read_only, transaction.is_some())?
 			}
-			Some((text, LinkedSql::MySql)) => {
-				let statements = self.mysql_statements(text, session, transaction.as_ref()).await?;
+			#[cfg(feature = "postgres")]
+			Some(LinkedSqlSource::PgSqlAst(stmts)) => {
+				let (statements, effects, lock_spec) =
+					Box::pin(self.pgsql_statements_parsed_with_effects(
+						&stmts,
+						session,
+						transaction.as_ref(),
+						parameter_types.as_deref(),
+						bound_parameter_types.as_deref(),
+					))
+					.await?;
+				pg_temp_effects = effects;
+				row_lock_spec = lock_spec;
 				Self::read_only_block(statements, read_only, transaction.is_some())?
 			}
-			None => self.request_statements(source, read_only, transaction.is_some())?,
+			Some(LinkedSqlSource::MySqlText(text)) => {
+				let values = variables.as_ref().map(mysql_parameter_values).unwrap_or_default();
+				#[cfg(feature = "mysql")]
+				let (statements, database, xdb_reads, effects, lock_spec) = Box::pin(self.mysql_request(
+					text,
+					session,
+					transaction.as_ref(),
+					true,
+					&values,
+				))
+				.await?;
+				#[cfg(not(feature = "mysql"))]
+				let (statements, database) = Box::pin(self.mysql_request(
+					text,
+					session,
+					transaction.as_ref(),
+					true,
+					&values,
+				))
+				.await?;
+				#[cfg(feature = "mysql")]
+				{
+					foreign_reads = xdb_reads;
+					my_temp_effects = effects;
+					row_lock_spec = lock_spec;
+				}
+				run_in = database;
+				Self::read_only_block(statements, read_only, transaction.is_some())?
+			}
+			#[cfg(feature = "mysql")]
+			Some(LinkedSqlSource::MySqlAst(stmts)) => {
+				let values = variables.as_ref().map(mysql_parameter_values).unwrap_or_default();
+				let (statements, database, xdb_reads, effects, lock_spec) = self
+					.mysql_request_parsed(&stmts, session, transaction.as_ref(), true, &values)
+					.await?;
+				run_in = database;
+				foreign_reads = xdb_reads;
+				my_temp_effects = effects;
+				row_lock_spec = lock_spec;
+				Self::read_only_block(statements, read_only, transaction.is_some())?
+			}
+			None => {
+				self.request_statements(source, internal_paths, read_only, transaction.is_some())?
+			}
 		};
-		let (opt, ctx) = self.setup_query(session, variables, transaction.as_ref(), cancel)?;
-		match transaction {
+		// A request that holds DDL or a write in another database of the namespace runs as a
+		// session of that database, which only this request sees: the connection's own session
+		// keeps the database it selected.
+		let in_database;
+		let exec_session = match run_in {
+			Some(database) => {
+				in_database = Session {
+					db: Some(database),
+					..session.clone()
+				};
+				&in_database
+			}
+			None => session,
+		};
+		#[cfg(feature = "mysql")]
+		if !foreign_reads.is_empty() {
+			let results = Box::pin(self.execute_mysql_cross_db(
+				session,
+				exec_session,
+				variables,
+				transaction,
+				cancel,
+				is_sql,
+				statements,
+				foreign_reads,
+			))
+			.await?;
+			if !my_temp_effects.is_empty() {
+				let succeeded = results.iter().take_while(|r| r.result.is_ok()).count();
+				my_temp_effects.apply(session, succeeded);
+			}
+			return Ok(results);
+		}
+		let (mut opt, ctx) =
+			self.setup_query(exec_session, variables, transaction.as_ref(), cancel)?;
+		opt.defer_sql_index_builds = is_sql;
+		opt.sql_request = is_sql;
+		opt.row_lock = row_lock_spec;
+		let results = match transaction {
 			// Boxed: held inline, the run inside a caller's transaction would make this
 			// future, which every request's caller awaits, its size.
 			Some(_) => {
@@ -11052,7 +11904,18 @@ impl Datastore {
 		// (`ExecError::DbEmpty` from `Options::ns_db()`, say) misses and
 		// reaches the client as `internal` rather than as a validation
 		// failure. The helper walks the whole registry.
-		.map_err(crate::err::anyhow_to_types_error)
+		.map_err(crate::err::anyhow_to_types_error)?;
+		#[cfg(feature = "postgres")]
+		if !pg_temp_effects.is_empty() {
+			let succeeded = results.iter().take_while(|r| r.result.is_ok()).count();
+			pg_temp_effects.apply(session, succeeded);
+		}
+		#[cfg(feature = "mysql")]
+		if !my_temp_effects.is_empty() {
+			let succeeded = results.iter().take_while(|r| r.result.is_ok()).count();
+			my_temp_effects.apply(session, succeeded);
+		}
+		Ok(results)
 	}
 
 	/// Run a query as the fragments of one stream: each statement is compiled
@@ -11086,6 +11949,9 @@ impl Datastore {
 			read_only: _,
 			held_transactions: _,
 			collected: _,
+			internal_paths,
+			parameter_types: _,
+			bound_parameter_types: _,
 		} = req;
 		if transaction.is_some() {
 			return Err(TypesError::internal(
@@ -11093,7 +11959,7 @@ impl Datastore {
 					.to_string(),
 			));
 		}
-		let statements = self.statements_for(source)?;
+		let statements = self.statements_for(source, internal_paths)?;
 		let (opt, ctx) = self.setup_query(session, variables, None, cancel)?;
 		Executor::execute_fragments(self, ctx, opt, statements)
 			.await
@@ -11109,19 +11975,7 @@ impl Datastore {
 		self: &Arc<Self>,
 		req: QueryRequest<'_>,
 	) -> std::result::Result<Vec<(QueryResult, Option<surrealdb_rpc::Trace>)>, TypesError> {
-		let (items, received) = async_channel::bounded(surrealdb_rpc::QUERY_STREAM_BUFFER);
-		let job = self.run_streaming(req.with_collected_answer(), items)?;
-		// The execution and the gathering run together: the channel is bounded.
-		let gather = async {
-			let mut collected = surrealdb_rpc::Collected::default();
-			while let Ok(item) = received.recv().await {
-				collected.absorb(item);
-			}
-			collected
-		};
-		let (ran, collected) = futures::future::join(job.run, gather).await;
-		ran?;
-		Ok(collected.finish())
+		crate::rpc::format::encoded::collect_results(self, req).await
 	}
 
 	/// Prepare a query to stream its results.
@@ -11161,15 +12015,56 @@ impl Datastore {
 			read_only,
 			held_transactions,
 			collected,
+			internal_paths,
+			parameter_types,
+			bound_parameter_types,
 		} = req;
+		#[cfg(not(feature = "postgres"))]
+		let _ = &bound_parameter_types;
 		// SQL text is lowered here without links, which reports what it refuses and
 		// fixes the statement count, and again when the job starts, once the
 		// catalog can be read (see [`Self::lower_linked`]).
-		let relowered = linked_sql_text(&source).map(|(text, dialect)| {
-			(text.to_string(), dialect, session.clone(), transaction.clone())
+		enum OwnedLinkedSql {
+			PgSqlText(String),
+			MySqlText(String),
+			#[cfg(feature = "postgres")]
+			PgSqlAst(Arc<[surrealdb_pgsql::ast::stmt::Statement]>),
+			#[cfg(feature = "mysql")]
+			MySqlAst(Arc<[surrealdb_mysql::ast::stmt::Statement]>),
+		}
+		let linked = linked_sql_source(&source);
+		let is_sql = linked.is_some();
+		let parameter_values = match &linked {
+			Some(LinkedSqlSource::MySqlText(_)) => {
+				variables.as_ref().map(mysql_parameter_values).unwrap_or_default()
+			}
+			#[cfg(feature = "mysql")]
+			Some(LinkedSqlSource::MySqlAst(_)) => {
+				variables.as_ref().map(mysql_parameter_values).unwrap_or_default()
+			}
+			Some(LinkedSqlSource::PgSqlText(_)) | None => Vec::new(),
+			#[cfg(feature = "postgres")]
+			Some(LinkedSqlSource::PgSqlAst(_)) => Vec::new(),
+		};
+		// Boxed, so that the job of a request with no SQL text to lower holds one pointer for it.
+		let relowered = linked.map(|src| {
+			let owned = match src {
+				LinkedSqlSource::PgSqlText(text) => OwnedLinkedSql::PgSqlText(text.to_string()),
+				LinkedSqlSource::MySqlText(text) => OwnedLinkedSql::MySqlText(text.to_string()),
+				#[cfg(feature = "postgres")]
+				LinkedSqlSource::PgSqlAst(stmts) => OwnedLinkedSql::PgSqlAst(stmts),
+				#[cfg(feature = "mysql")]
+				LinkedSqlSource::MySqlAst(stmts) => OwnedLinkedSql::MySqlAst(stmts),
+			};
+			Box::new((owned, session.clone(), transaction.clone()))
 		});
-		let statements = self.request_statements(source, read_only, transaction.is_some())?;
-		let (opt, ctx) = self.setup_query(session, variables, transaction.as_ref(), cancel)?;
+		let statements =
+			self.request_statements(source, internal_paths, read_only, transaction.is_some())?;
+		let (mut opt, ctx) = self.setup_query(session, variables, transaction.as_ref(), cancel)?;
+		opt.defer_sql_index_builds = is_sql;
+		opt.sql_request = is_sql;
+		let query_deadline =
+			ctx.query_deadline().map(Arc::clone).unwrap_or_else(crate::ctx::QueryDeadline::unarmed);
 		let in_transaction = transaction.is_some();
 		// The count is known now because parsing is done, which is what lets a
 		// transport announce it before the first result exists.
@@ -11177,25 +12072,97 @@ impl Datastore {
 		let kvs = Arc::clone(self);
 		Ok(QueryStreamJob {
 			statement_count,
+			query_deadline,
+			// The SQL lowering and the run in a caller's transaction are boxed: held
+			// inline, either would set the size of every request's job.
 			run: Box::pin(async move {
 				let statements = match relowered {
-					Some((text, dialect, session, transaction)) => {
-						let lowered = match dialect {
-							LinkedSql::MySql => {
-								kvs.mysql_statements(&text, &session, transaction.as_ref()).await
+					Some(relowered) => {
+						let (owned, session, transaction) = *relowered;
+						let lowered = match owned {
+							OwnedLinkedSql::MySqlText(text) => {
+								#[cfg(feature = "mysql")]
+								let res = Box::pin(kvs.mysql_request(
+									&text,
+									&session,
+									transaction.as_ref(),
+									false,
+									&parameter_values,
+								))
+								.await
+								.map(|(stmts, _, _, _, lock_spec)| {
+									opt.row_lock = lock_spec;
+									stmts
+								});
+								#[cfg(not(feature = "mysql"))]
+								let res = Box::pin(kvs.mysql_statements(
+									&text,
+									&session,
+									transaction.as_ref(),
+									&parameter_values,
+								))
+								.await;
+								res
 							}
-							LinkedSql::PgSql => {
-								kvs.pgsql_statements(&text, &session, transaction.as_ref()).await
+							#[cfg(feature = "mysql")]
+							OwnedLinkedSql::MySqlAst(stmts) => Box::pin(kvs.mysql_request_parsed(
+								&stmts,
+								&session,
+								transaction.as_ref(),
+								false,
+								&parameter_values,
+							))
+							.await
+							.map(|(stmts, _, _, _, lock_spec)| {
+								opt.row_lock = lock_spec;
+								stmts
+							}),
+							OwnedLinkedSql::PgSqlText(text) => {
+								#[cfg(feature = "postgres")]
+								let res = Box::pin(kvs.pgsql_statements_with_effects(
+									&text,
+									&session,
+									transaction.as_ref(),
+									parameter_types.as_deref(),
+									bound_parameter_types.as_deref(),
+								))
+								.await
+								.map(|(stmts, _, lock_spec)| {
+									opt.row_lock = lock_spec;
+									stmts
+								});
+								#[cfg(not(feature = "postgres"))]
+								let res = Box::pin(kvs.pgsql_statements(
+									&text,
+									&session,
+									transaction.as_ref(),
+									parameter_types.as_deref(),
+								))
+								.await;
+								res
 							}
+							#[cfg(feature = "postgres")]
+							OwnedLinkedSql::PgSqlAst(stmts) => Box::pin(kvs.pgsql_statements_parsed_with_effects(
+								&stmts,
+								&session,
+								transaction.as_ref(),
+								parameter_types.as_deref(),
+								bound_parameter_types.as_deref(),
+							))
+							.await
+							.map(|(stmts, _, lock_spec)| {
+								opt.row_lock = lock_spec;
+								stmts
+							}),
 						}?;
 						Self::read_only_block(lowered, read_only, in_transaction)?
 					}
 					None => statements,
 				};
 				let executed = if in_transaction {
-					Executor::execute_statements_streaming_with_transaction(
+					Box::pin(Executor::execute_statements_streaming_with_transaction(
 						&kvs, ctx, opt, statements, items, row_format, trace, collected,
-					)
+					))
 					.await
 				} else {
 					Executor::execute_statements_streaming(
@@ -11221,10 +12188,11 @@ impl Datastore {
 	fn request_statements(
 		&self,
 		source: QuerySource<'_>,
+		internal_paths: bool,
 		read_only: Option<ReadOnlyOptions>,
 		in_caller_transaction: bool,
 	) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
-		let statements = self.statements_for(source)?;
+		let statements = self.statements_for(source, internal_paths)?;
 		Self::read_only_block(statements, read_only, in_caller_transaction)
 	}
 
@@ -11276,9 +12244,18 @@ impl Datastore {
 	/// before the first one does. GQL has no SurrealQL surface form — it lowers
 	/// straight to a plan — so it arrives at the executor as the plan it runs
 	/// as, as does a plan a caller submits directly.
+	///
+	/// An [`Ast`](QuerySource::Ast) was not read by the SurrealQL parser, which refuses the
+	/// builtin paths only the SQL front ends emit ([`builtin_paths::is_internal`]), so it is
+	/// refused here if it calls one, as the parser refuses the path in query text: those builtins
+	/// act below the permission layer and have no SurrealQL meaning. `internal_paths` admits them
+	/// for the AST of an import, which reads back the definitions the front ends lowered.
+	///
+	/// [`builtin_paths::is_internal`]: crate::expr::builtin_paths::is_internal
 	fn statements_for(
 		&self,
 		source: QuerySource<'_>,
+		internal_paths: bool,
 	) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
 		fn planned(plans: Vec<LogicalOp>) -> Vec<TopLevelStatement> {
 			plans.into_iter().map(|op| TopLevelStatement::Plan(Box::new(op))).collect()
@@ -11307,8 +12284,42 @@ impl Datastore {
 				self.check_sql_dialect(Dialect::MySql)?;
 				return self.parse_mysql(text);
 			}
-			QuerySource::Ast(ast) => ast,
+			QuerySource::Ast(ast) => {
+				if !internal_paths && let Some(path) = internal_builtin_call(&ast) {
+					return Err(TypesError::validation(
+						format!("Invalid function/constant path `{path}`"),
+						None,
+					));
+				}
+				ast
+			}
 			QuerySource::Plan(plans) => return Ok(planned(plans)),
+			#[cfg(feature = "postgres")]
+			QuerySource::PgSqlAst(stmts) => {
+				self.check_sql_dialect(Dialect::PgSql)?;
+				return crate::pgsql::lower_statements(
+					&stmts,
+					&surrealdb_sqlplan::EmptyCatalog,
+					&self.capabilities.load().capabilities,
+					&self.parser_config,
+				)
+				.map_err(|e| TypesError::validation(e.to_string(), None));
+			}
+			#[cfg(feature = "mysql")]
+			QuerySource::MySqlAst(stmts) => {
+				self.check_sql_dialect(Dialect::MySql)?;
+				return crate::mysql::lower_statements(
+					&stmts,
+					&surrealdb_sqlplan::EmptyCatalog,
+					&self.capabilities.load().capabilities,
+					&self.parser_config,
+					true,
+					None,
+					None,
+					false,
+				)
+				.map_err(|e| TypesError::validation(e.to_string(), None));
+			}
 		};
 		Ok(ast.expressions.into_iter().map(TopLevelStatement::Ast).collect())
 	}
@@ -11319,24 +12330,29 @@ impl Datastore {
 		&self,
 		text: &str,
 	) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
-		let settings =
-			syn::settings_from_capabilities_config(&self.capabilities.load(), &self.parser_config);
+		let capabilities = self.get_capabilities();
+		if let Some(statements) = self.prepared_texts.get(text, &capabilities) {
+			return Ok(statements);
+		}
+		let settings = syn::settings_from_capabilities_config(&capabilities, &self.parser_config);
 		let statements = compile_phase!(
 			"parse",
 			surrealdb_expr::parser::execution_query_with_settings(text, settings)
 		)
 		.map_err(|e| TypesError::validation(e.to_string(), None))?;
-		Ok(statements
+		let statements: Vec<_> = statements
 			.into_iter()
 			.map(|statement| match statement {
 				surrealdb_expr::parser::ExecutionStatement::Surface(stmt) => {
 					TopLevelStatement::Ast(stmt)
 				}
 				surrealdb_expr::parser::ExecutionStatement::Logical(stmt) => {
-					TopLevelStatement::Surreal(stmt)
+					TopLevelStatement::Surreal(Arc::from(stmt))
 				}
 			})
-			.collect())
+			.collect();
+		self.prepared_texts.keep(text, capabilities, &statements);
+		Ok(statements)
 	}
 
 	/// Parse and lower GQL query text to the plans the executor runs.
@@ -11346,9 +12362,13 @@ impl Datastore {
 	/// leave the signature unbuildable on a build without the feature.
 	#[cfg(feature = "gql")]
 	fn parse_gql(&self, text: &str) -> std::result::Result<Vec<LogicalOp>, TypesError> {
-		crate::gql::parse_with_capabilities(text, &self.capabilities.load(), &self.parser_config)
-			.map(|prepared| vec![prepared.0])
-			.map_err(|e| TypesError::validation(e.to_string(), None))
+		crate::gql::parse_with_capabilities(
+			text,
+			&self.capabilities.load().capabilities,
+			&self.parser_config,
+		)
+		.map(|prepared| vec![prepared.0])
+		.map_err(|e| TypesError::validation(e.to_string(), None))
 	}
 
 	/// The dialect exists on every build because it is chosen from what a
@@ -11363,23 +12383,168 @@ impl Datastore {
 
 	/// Parse and lower PostgreSQL query text to the statements the executor
 	/// runs, telling the lowering which columns of the tables it names hold
-	/// record links. See [`Self::lower_linked`].
+	/// record links. See [`Self::lower_linked`]. `parameter_types` are the OIDs a client
+	/// declared for the parameters of the statement it prepared, when it did.
 	#[cfg(feature = "postgres")]
-	async fn pgsql_statements(
+	async fn pgsql_statements_with_effects(
 		&self,
 		text: &str,
 		session: &Session,
 		transaction: Option<&Arc<Transaction>>,
-	) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
+		parameter_types: Option<&[i32]>,
+		bound_parameter_types: Option<&[i32]>,
+	) -> std::result::Result<
+		(
+			Vec<TopLevelStatement>,
+			crate::pgsql::temp_tables::TempTableEffects,
+			Option<Arc<RowLockSpec>>,
+		),
+		TypesError,
+	> {
 		self.check_sql_dialect(Dialect::PgSql)?;
 		let stmts =
 			crate::pgsql::parse(text).map_err(|e| TypesError::validation(e.to_string(), None))?;
-		let capabilities = self.capabilities.load();
-		let columns_stay = sql_links::pgsql_keeps_columns(&stmts);
-		self.lower_linked(session, None, transaction, columns_stay, |catalog| {
-			crate::pgsql::lower_statements(&stmts, catalog, &capabilities, &self.parser_config)
-		})
+		self.pgsql_statements_parsed_with_effects(
+			&stmts,
+			session,
+			transaction,
+			parameter_types,
+			bound_parameter_types,
+		)
 		.await
+	}
+
+	/// Lower already-parsed PostgreSQL statements with catalog links and session temp-table
+	/// rewriting.
+	#[cfg(feature = "postgres")]
+	async fn pgsql_statements_parsed_with_effects(
+		&self,
+		stmts: &[surrealdb_pgsql::ast::stmt::Statement],
+		session: &Session,
+		transaction: Option<&Arc<Transaction>>,
+		parameter_types: Option<&[i32]>,
+		bound_parameter_types: Option<&[i32]>,
+	) -> std::result::Result<
+		(
+			Vec<TopLevelStatement>,
+			crate::pgsql::temp_tables::TempTableEffects,
+			Option<Arc<RowLockSpec>>,
+		),
+		TypesError,
+	> {
+		self.check_sql_dialect(Dialect::PgSql)?;
+		let mut rewritten = stmts.to_vec();
+		let (effects, _temp_prefix) =
+			crate::pgsql::temp_tables::rewrite_pgsql_statements(&mut rewritten, session)?;
+		let row_lock = extract_pgsql_row_lock(&rewritten, session);
+		let principal = self.principal_for_pgsql(session);
+		let session_valid = self.check_session(session).is_ok();
+		let security_map = if session_valid {
+			self.load_security_map(session, None, transaction).await?
+		} else {
+			HashMap::new()
+		};
+		let target_columns = if session_valid {
+			let joined_targets = crate::pgsql::security::acl_joined_write_targets(
+				&rewritten,
+				&principal,
+				&security_map,
+				session.db.as_deref(),
+			);
+			let mut cols_map = HashMap::new();
+			if !joined_targets.is_empty()
+				&& let Some(described) = self
+					.read_tables(
+						session,
+						None,
+						transaction,
+						&joined_targets,
+						sql_links::Purpose::Lowering,
+						true,
+					)
+					.await?
+			{
+				use surrealdb_sqlplan::BinderCatalog as _;
+				for tbl in &joined_targets {
+					let known =
+						described.catalog.get_table(None, tbl).filter(|schema| schema.closed).map(
+							|schema| {
+								schema
+									.columns
+									.iter()
+									.map(|col| col.name.clone())
+									.collect::<std::collections::HashSet<String>>()
+							},
+						);
+					cols_map.insert(tbl.clone(), known);
+				}
+			}
+			cols_map
+		} else {
+			HashMap::new()
+		};
+		let rls_checks = if session_valid {
+			crate::pgsql::security::enforce_pgsql_security(
+				&mut rewritten,
+				&principal,
+				&security_map,
+				session.db.as_deref(),
+				&target_columns,
+			)?
+		} else {
+			Vec::new()
+		};
+		let stmts = rewritten.as_slice();
+		let capabilities = self.get_capabilities();
+		let columns_stay = sql_links::pgsql_keeps_columns(stmts);
+		let mode = sql_links::LoweringMode {
+			columns_stay,
+			purpose: sql_links::Purpose::Lowering,
+		};
+		let parameters = sql_links::Parameters {
+			types: parameter_types,
+			bound_types: bound_parameter_types,
+			values: &[],
+		};
+		let prescan = (session_valid && columns_stay)
+			.then(|| sql_links::prescan_pgsql_tables(stmts, session.db.as_deref()))
+			.flatten();
+		let lower = |catalog: &dyn surrealdb_sqlplan::BinderCatalog| {
+			crate::pgsql::lower_statements_with_rls(
+				stmts,
+				&rls_checks,
+				catalog,
+				&capabilities,
+				&self.parser_config,
+			)
+		};
+		let lowered = if let Some(tables) = prescan {
+			self.lower_linked_single_pass(
+				session,
+				None,
+				transaction,
+				mode,
+				parameters,
+				tables,
+				Some(&principal),
+				Some(&security_map),
+				lower,
+			)
+			.await?
+		} else {
+			self.lower_linked(
+				session,
+				None,
+				transaction,
+				mode,
+				parameters,
+				Some(&principal),
+				Some(&security_map),
+				lower,
+			)
+			.await?
+		};
+		Ok((lowered, effects, row_lock))
 	}
 
 	#[cfg(not(feature = "postgres"))]
@@ -11388,27 +12553,573 @@ impl Datastore {
 		text: &str,
 		_session: &Session,
 		_transaction: Option<&Arc<Transaction>>,
+		_parameter_types: Option<&[i32]>,
 	) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
 		self.parse_pgsql(text)
 	}
 
-	/// Parse and lower MySQL query text to the statements the executor runs,
-	/// telling the lowering which columns of the tables it names hold record
-	/// links. See [`Self::lower_linked`].
+	/// The statements [`Self::mysql_request_parsed`] lowers `text` to, the database they execute in
+	/// when it is not the session's own, any foreign-database table reads to pre-populate into
+	/// query variables inside the same KV transaction, any session temporary-table effects, and
+	/// the active pessimistic row-lock policy.
 	#[cfg(feature = "mysql")]
-	async fn mysql_statements(
+	async fn mysql_request(
 		&self,
 		text: &str,
 		session: &Session,
 		transaction: Option<&Arc<Transaction>>,
-	) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
+		may_change_database: bool,
+		parameter_values: &[MysqlParameterValue],
+	) -> std::result::Result<
+		(
+			Vec<TopLevelStatement>,
+			Option<String>,
+			Vec<crate::mysql::cross_db::ForeignTableRead>,
+			crate::mysql::temp_tables::MyTempTableEffects,
+			Option<Arc<RowLockSpec>>,
+		),
+		TypesError,
+	> {
+		self.check_sql_dialect(Dialect::MySql)?;
+		let sql_mode = match session.variables.get(crate::mysql::SQL_MODE_VAR) {
+			Some(PublicValue::String(mode)) => surrealdb_mysql::SqlMode::from_mode_str(mode),
+			_ => surrealdb_mysql::SqlMode::default_mysql_8(),
+		};
+		let stmts = crate::mysql::parse_with_mode(text, sql_mode)
+			.map_err(|e| TypesError::validation(e.to_string(), None))?;
+		self.mysql_request_parsed(
+			&stmts,
+			session,
+			transaction,
+			may_change_database,
+			parameter_values,
+		)
+		.await
+	}
+
+	/// Execute a single cross-database MySQL statement by reading each foreign-database table
+	/// inside the same KV transaction (enforcing that database's own table permissions and
+	/// transaction visibility) and running the main statement with the pre-read row arrays bound
+	/// as internal parameters.
+	#[cfg(feature = "mysql")]
+	#[expect(clippy::too_many_arguments, reason = "cross-database execution context")]
+	async fn execute_mysql_cross_db(
+		&self,
+		base_session: &Session,
+		exec_session: &Session,
+		variables: Option<PublicVariables>,
+		transaction: Option<Arc<Transaction>>,
+		cancel: Option<CancelHandle>,
+		is_sql: bool,
+		statements: Vec<TopLevelStatement>,
+		foreign_reads: Vec<crate::mysql::cross_db::ForeignTableRead>,
+	) -> std::result::Result<Vec<QueryResult>, TypesError> {
+		let is_write = !statements.iter().all(TopLevelStatement::read_only);
+		let (active_txn, owned_txn) = match transaction {
+			Some(txn) => (txn, false),
+			None => {
+				let txn = self
+					.transaction(if is_write {
+						Write
+					} else {
+						Read
+					})
+					.await
+					.map_err(crate::err::anyhow_to_types_error)?;
+				(txn, true)
+			}
+		};
+
+		let mut vars = variables.unwrap_or_default();
+		for read in foreign_reads {
+			let foreign_session = Session {
+				db: Some(read.database),
+				..base_session.clone()
+			};
+			let select = crate::expr::statements::SelectStatement {
+				fields: crate::expr::Fields::all(),
+				omit: Vec::new(),
+				only: false,
+				what: vec![crate::expr::Expr::Table(surrealdb_strand::TableName::from(
+					read.table.as_str(),
+				))],
+				with: None,
+				cond: None,
+				split: None,
+				group: None,
+				order: None,
+				limit: None,
+				start: None,
+				fetch: None,
+				version: crate::expr::Expr::Literal(crate::expr::Literal::None),
+				timeout: crate::expr::Expr::Literal(crate::expr::Literal::None),
+				explain: None,
+				tempfiles: false,
+				for_update: false,
+			};
+			let stmt = TopLevelStatement::Ast(surrealdb_expr::parser::TopLevelExpr::Expr(
+				crate::expr::Expr::Select(Box::new(select)),
+			));
+			let (f_opt, f_ctx) =
+				match self.setup_query(&foreign_session, None, Some(&active_txn), cancel.clone()) {
+					Ok(pair) => pair,
+					Err(err) => {
+						if owned_txn {
+							let _ = active_txn.cancel().await;
+						}
+						return Err(err);
+					}
+				};
+			let executed = Box::pin(Executor::execute_statements_with_transaction(
+				self,
+				f_ctx,
+				f_opt,
+				vec![stmt],
+			))
+			.await
+			.map_err(crate::err::anyhow_to_types_error);
+			let mut results = match executed {
+				Ok(res) => res,
+				Err(err) => {
+					if owned_txn {
+						let _ = active_txn.cancel().await;
+					}
+					return Err(err);
+				}
+			};
+			let rows = match results.pop() {
+				Some(qr) => match qr.result {
+					Ok(val) => val,
+					Err(err) => {
+						if owned_txn {
+							let _ = active_txn.cancel().await;
+						}
+						return Err(err);
+					}
+				},
+				None => PublicValue::Array(surrealdb_types::Array::new()),
+			};
+			vars.insert(read.param, rows);
+		}
+
+		let (mut opt, ctx) =
+			match self.setup_query(exec_session, Some(vars), Some(&active_txn), cancel) {
+				Ok(pair) => pair,
+				Err(err) => {
+					if owned_txn {
+						let _ = active_txn.cancel().await;
+					}
+					return Err(err);
+				}
+			};
+		opt.defer_sql_index_builds = is_sql;
+		opt.sql_request = is_sql;
+		let executed =
+			Box::pin(Executor::execute_statements_with_transaction(self, ctx, opt, statements))
+				.await
+				.map_err(crate::err::anyhow_to_types_error);
+		let results = match executed {
+			Ok(res) => res,
+			Err(err) => {
+				if owned_txn {
+					let _ = active_txn.cancel().await;
+				}
+				return Err(err);
+			}
+		};
+		if owned_txn {
+			if is_write && results.iter().all(|r| r.result.is_ok()) {
+				active_txn.commit().await.map_err(crate::err::anyhow_to_types_error)?;
+			} else {
+				let _ = active_txn.cancel().await;
+			}
+		}
+		Ok(results)
+	}
+
+	/// Lower already-parsed MySQL statements with catalog links and cross-database routing.
+	#[cfg(feature = "mysql")]
+	async fn mysql_request_parsed(
+		&self,
+		stmts: &[surrealdb_mysql::ast::stmt::Statement],
+		session: &Session,
+		transaction: Option<&Arc<Transaction>>,
+		may_change_database: bool,
+		parameter_values: &[MysqlParameterValue],
+	) -> std::result::Result<
+		(
+			Vec<TopLevelStatement>,
+			Option<String>,
+			Vec<crate::mysql::cross_db::ForeignTableRead>,
+			crate::mysql::temp_tables::MyTempTableEffects,
+			Option<Arc<RowLockSpec>>,
+		),
+		TypesError,
+	> {
 		use surrealdb_mysql::ast::stmt::Statement;
 
 		self.check_sql_dialect(Dialect::MySql)?;
-		let stmts =
-			crate::mysql::parse(text).map_err(|e| TypesError::validation(e.to_string(), None))?;
-		let capabilities = self.capabilities.load();
-		let columns_stay = sql_links::mysql_keeps_columns(&stmts);
+		let mut rewritten = stmts.to_vec();
+		let (temp_effects, _temp_prefix) =
+			crate::mysql::temp_tables::rewrite_mysql_statements(&mut rewritten, session)?;
+		let row_lock = extract_mysql_row_lock(&rewritten, session);
+		let stmts = rewritten.as_slice();
+		let capabilities = self.get_capabilities();
+		let columns_stay = sql_links::mysql_keeps_columns(stmts);
+		let principal = self.principal_for_mysql(session);
+		let cross_db = crate::mysql::cross_db::analyze_cross_db(stmts, session.db.as_deref())
+			.map_err(|e| TypesError::validation(e.to_string(), None))?;
+		if let Some(plan) = cross_db {
+			if !may_change_database {
+				return Err(TypesError::validation(
+					"MySQL DDL lowering error: unsupported statement: a table of another \
+					 database in a request that cannot run in it"
+						.to_owned(),
+					None,
+				));
+			}
+			self.check_session(session)?;
+			let Some(ns) = session.ns.as_deref() else {
+				return Err(TypesError::validation(
+					"MySQL DDL lowering error: unsupported statement: a table of another \
+					 database with no namespace selected"
+						.to_owned(),
+					None,
+				));
+			};
+			// SECURITY: enforce namespace/database access for every referenced database BEFORE
+			// checking existence so a database-scoped principal cannot probe foreign databases or
+			// tables.
+			for db_name in &plan.databases {
+				if !session.au.can_access_ns_db(ns, db_name) {
+					let err = ExecError::DbNotAllowed {
+						db: db_name.clone(),
+					};
+					return Err(TypesError::not_allowed(err.to_string(), None));
+				}
+			}
+			// Verify every referenced database and required table exists without creating them.
+			let (check_txn, owned_check_txn) = match transaction {
+				Some(txn) => (Arc::clone(txn), false),
+				None => {
+					(self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?, true)
+				}
+			};
+			let mut db_ids: HashMap<String, (NamespaceId, DatabaseId)> = HashMap::new();
+			for db_name in &plan.databases {
+				let found = check_txn.get_db_by_name(ns, db_name, None).await;
+				match found {
+					Ok(Some(db)) => {
+						db_ids.insert(
+							db_name.to_ascii_lowercase(),
+							(db.namespace_id, db.database_id),
+						);
+					}
+					Ok(None) => {
+						if owned_check_txn {
+							let _ = check_txn.cancel().await;
+						}
+						return Err(TypesError::not_found(
+							format!("Unknown database '{db_name}'"),
+							surrealdb_types::NotFoundError::Database {
+								name: db_name.clone(),
+							},
+						));
+					}
+					Err(err) => {
+						if owned_check_txn {
+							let _ = check_txn.cancel().await;
+						}
+						return Err(crate::err::anyhow_to_types_error(err));
+					}
+				}
+			}
+			for (db_name, table) in &plan.required_tables {
+				if let Some(&(ns_id, db_id)) = db_ids.get(&db_name.to_ascii_lowercase()) {
+					let name = surrealdb_strand::TableName::from(table.as_str());
+					match check_txn.get_tb(ns_id, db_id, &name, None).await {
+						Ok(Some(_)) => {}
+						Ok(None) => {
+							if owned_check_txn {
+								let _ = check_txn.cancel().await;
+							}
+							let full = format!("{db_name}.{table}");
+							return Err(TypesError::not_found(
+								format!("Table '{full}' doesn't exist"),
+								surrealdb_types::NotFoundError::Table {
+									name: full,
+								},
+							));
+						}
+						Err(err) => {
+							if owned_check_txn {
+								let _ = check_txn.cancel().await;
+							}
+							return Err(crate::err::anyhow_to_types_error(err));
+						}
+					}
+				}
+			}
+			if owned_check_txn {
+				let _ = check_txn.cancel().await;
+			}
+
+			// Enforce SQL table/column ACLs across every database referenced by the cross-DB plan.
+			let mut security_by_db = HashMap::new();
+			let mut db_original_names = HashMap::new();
+			for db_name in &plan.databases {
+				let sec = self.load_security_map(session, Some(db_name), transaction).await?;
+				let key = db_name.to_ascii_lowercase();
+				security_by_db.insert(key.clone(), sec);
+				db_original_names.insert(key, db_name.clone());
+			}
+			let target_columns = self
+				.load_mysql_acl_target_columns(
+					session,
+					transaction,
+					stmts,
+					&principal,
+					&security_by_db,
+					Some(&plan.exec_db),
+					&db_original_names,
+				)
+				.await?;
+			crate::mysql::security::enforce_mysql_security(
+				stmts,
+				&principal,
+				&security_by_db,
+				Some(&plan.exec_db),
+				&target_columns,
+			)?;
+
+			let run_in = session
+				.db
+				.as_deref()
+				.is_none_or(|cur| !cur.eq_ignore_ascii_case(&plan.exec_db))
+				.then(|| plan.exec_db.clone());
+
+			if plan.single_foreign_db {
+				let run = MysqlRun {
+					parameter_values,
+					columns_stay,
+					qualified_only: false,
+				};
+				let statements = self
+					.lower_mysql_run(
+						session,
+						Some(&plan.exec_db),
+						transaction,
+						run,
+						stmts,
+						&capabilities,
+					)
+					.await?;
+				return Ok((statements, run_in, Vec::new(), temp_effects, row_lock));
+			}
+
+			// Multi-database statement: load `exec_db` catalog + each foreign database's catalog
+			// and bind every foreign read table to its internal `$__surreal_xdb_N` parameter.
+			let foreign_key_checks = !matches!(
+				session.variables.get(crate::mysql::FOREIGN_KEY_CHECKS_VAR),
+				Some(PublicValue::Bool(false))
+			);
+			let sql_mode = match session.variables.get(crate::mysql::SQL_MODE_VAR) {
+				Some(PublicValue::String(mode)) => Some(mode.as_str()),
+				_ => None,
+			};
+			let lock_wait_timeout = mysql_lock_wait_timeout(session);
+			let exec_tables = plan.tables_in(&plan.exec_db);
+			let mut catalog = if !exec_tables.is_empty() {
+				self.read_tables(
+					session,
+					Some(&plan.exec_db),
+					transaction,
+					&exec_tables,
+					sql_links::Purpose::LoweringMySql,
+					columns_stay,
+				)
+				.await?
+				.map(|d| d.catalog)
+				.unwrap_or_default()
+			} else {
+				surrealdb_sqlplan::MemoryCatalog::new()
+			};
+			if plan.uses_connection_catalog {
+				if let Some(listed) =
+					self.listed_tables(session, Some(&plan.exec_db), transaction).await?
+				{
+					catalog = catalog.with_listed_tables(listed);
+				}
+				let other_dbs = self
+					.other_databases_of(session, Some(&plan.exec_db), transaction, true)
+					.await?;
+				if !other_dbs.is_empty() {
+					catalog = catalog.with_other_databases(other_dbs);
+				}
+			}
+			let mut foreign_dbs: Vec<String> = Vec::new();
+			for read in &plan.foreign_reads {
+				if !foreign_dbs.iter().any(|d| d.eq_ignore_ascii_case(&read.database)) {
+					foreign_dbs.push(read.database.clone());
+				}
+			}
+			for fdb in &foreign_dbs {
+				let ftables = plan.tables_in(fdb);
+				let fcat = if !ftables.is_empty() {
+					self.read_tables(
+						session,
+						Some(fdb),
+						transaction,
+						&ftables,
+						sql_links::Purpose::LoweringMySql,
+						true,
+					)
+					.await?
+					.map(|d| d.catalog)
+					.unwrap_or_default()
+				} else {
+					surrealdb_sqlplan::MemoryCatalog::new()
+				};
+				catalog.add_foreign_database(fdb, fcat);
+			}
+			for read in &plan.foreign_reads {
+				catalog.add_foreign_rows_param(&read.database, &read.table, &read.param);
+			}
+			catalog.set_database(Some(plan.exec_db.clone()));
+			catalog.set_connection_database(plan.connection_db.clone());
+			let exec_sec = security_by_db.get(&plan.exec_db.to_ascii_lowercase());
+			let catalog = Self::declaring(
+				catalog,
+				sql_links::Parameters {
+					types: None,
+					bound_types: None,
+					values: parameter_values,
+				},
+				session,
+				Some(&principal),
+				exec_sec,
+			);
+			let statements = crate::mysql::lower_statements(
+				stmts,
+				&catalog,
+				&capabilities,
+				&self.parser_config,
+				foreign_key_checks,
+				sql_mode,
+				lock_wait_timeout,
+				false,
+			)
+			.map_err(|e| TypesError::validation(e.to_string(), None))?;
+			return Ok((statements, run_in, plan.foreign_reads, temp_effects, row_lock));
+		}
+
+		let other = crate::mysql::other_database_of(stmts, session.db.as_deref())
+			.map_err(|e| TypesError::validation(e.to_string(), None))?;
+		if let Some(other) = other {
+			if !may_change_database || transaction.is_some() {
+				return Err(TypesError::validation(
+					"MySQL DDL lowering error: unsupported statement: a table of another \
+					 database in a request that cannot run in it"
+						.to_owned(),
+					None,
+				));
+			}
+			self.check_session(session)?;
+			let Some(ns) = session.ns.as_deref() else {
+				return Err(TypesError::validation(
+					"MySQL DDL lowering error: unsupported statement: a table of another \
+					 database with no namespace selected"
+						.to_owned(),
+					None,
+				));
+			};
+			// SECURITY: the gate `USE` applies. A principal of one database must not reach
+			// another, or learn whether it exists.
+			if !session.au.can_access_ns_db(ns, &other.name) {
+				let err = ExecError::DbNotAllowed {
+					db: other.name.clone(),
+				};
+				return Err(TypesError::not_allowed(err.to_string(), None));
+			}
+			let txn = self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?;
+			let found = txn.get_db_by_name(ns, &other.name, None).await;
+			// The tables of a statement over rows must be there: a write to one that is not
+			// would create it, which MySQL refuses.
+			let mut missing = None;
+			if let Ok(Some(db)) = &found {
+				for table in &other.tables {
+					let name = surrealdb_strand::TableName::from(table.as_str());
+					match txn.get_tb(db.namespace_id, db.database_id, &name, None).await {
+						Ok(Some(_)) => {}
+						Ok(None) => {
+							missing = Some(table.clone());
+							break;
+						}
+						Err(err) => {
+							let _ = txn.cancel().await;
+							return Err(crate::err::anyhow_to_types_error(err));
+						}
+					}
+				}
+			}
+			let _ = txn.cancel().await;
+			if let Some(table) = missing {
+				let table = format!("{}.{table}", other.name);
+				return Err(TypesError::not_found(
+					format!("Table '{table}' doesn't exist"),
+					surrealdb_types::NotFoundError::Table {
+						name: table,
+					},
+				));
+			}
+			if found.map_err(crate::err::anyhow_to_types_error)?.is_none() {
+				if other.drop_if_exists {
+					return Ok((Vec::new(), None, Vec::new(), temp_effects, row_lock));
+				}
+				// MySQL reports the tables of a `DROP TABLE` as unknown, the database of a
+				// statement over rows as unknown (the table of a `TRUNCATE TABLE` as missing),
+				// and the database of a `CREATE TABLE`.
+				if let Some(table) = other.rows_of {
+					if !other.truncates {
+						return Err(TypesError::not_found(
+							format!("Unknown database '{}'", other.name),
+							surrealdb_types::NotFoundError::Database {
+								name: other.name,
+							},
+						));
+					}
+					return Err(TypesError::not_found(
+						format!("Table '{table}' doesn't exist"),
+						surrealdb_types::NotFoundError::Table {
+							name: table,
+						},
+					));
+				}
+				if let Some(tables) = other.dropped {
+					return Err(TypesError::not_found(
+						format!("Unknown table '{tables}'"),
+						surrealdb_types::NotFoundError::Table {
+							name: tables,
+						},
+					));
+				}
+				return Err(TypesError::not_found(
+					format!("The database '{}' does not exist", other.name),
+					surrealdb_types::NotFoundError::Database {
+						name: other.name,
+					},
+				));
+			}
+			let run = MysqlRun {
+				parameter_values,
+				columns_stay,
+				qualified_only: other.rows_of.is_some(),
+			};
+			let statements = self
+				.lower_mysql_run(session, Some(&other.name), None, run, stmts, &capabilities)
+				.await?;
+			return Ok((statements, Some(other.name), Vec::new(), temp_effects, row_lock));
+		}
 		// A `USE` changes the database the statements after it run in, so the
 		// links of their tables are those of that database: each run of statements
 		// up to and including a `USE` is lowered against the database in force
@@ -11425,7 +13136,11 @@ impl Datastore {
 					session,
 					database,
 					transaction,
-					columns_stay,
+					MysqlRun {
+						parameter_values,
+						columns_stay,
+						qualified_only: false,
+					},
 					&stmts[start..=end],
 					&capabilities,
 				)
@@ -11440,14 +13155,78 @@ impl Datastore {
 					session,
 					database,
 					transaction,
-					columns_stay,
+					MysqlRun {
+						parameter_values,
+						columns_stay,
+						qualified_only: false,
+					},
 					&stmts[start..],
 					&capabilities,
 				)
 				.await?,
 			);
 		}
-		Ok(statements)
+		Ok((statements, None, Vec::new(), temp_effects, row_lock))
+	}
+
+	/// Load closed declared column sets for MySQL `SELECT` tables lacking table-level `SELECT`
+	/// under active SQL ACLs, so joined `SELECT`s can honor per-relation column grants and
+	/// `GROUP BY`/`HAVING`/`ORDER BY` can safely disambiguate non-input output aliases.
+	#[cfg(feature = "mysql")]
+	#[expect(clippy::too_many_arguments, reason = "MySQL ACL column preloading context")]
+	async fn load_mysql_acl_target_columns(
+		&self,
+		session: &Session,
+		transaction: Option<&Arc<Transaction>>,
+		stmts: &[surrealdb_mysql::ast::stmt::Statement],
+		principal: &surrealdb_sqlplan::SqlPrincipal,
+		security_by_db: &HashMap<String, HashMap<String, surrealdb_sqlplan::TableSecurityInfo>>,
+		default_db: Option<&str>,
+		db_original_names: &HashMap<String, String>,
+	) -> std::result::Result<
+		HashMap<(String, String), Option<std::collections::HashSet<String>>>,
+		TypesError,
+	> {
+		let targets =
+			crate::mysql::security::acl_select_tables(stmts, principal, security_by_db, default_db);
+		if targets.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let mut by_db: HashMap<String, Vec<String>> = HashMap::new();
+		for (db_lc, table) in targets {
+			by_db.entry(db_lc).or_default().push(table);
+		}
+		let mut cols_map = HashMap::new();
+		for (db_lc, tables) in by_db {
+			let db_arg = db_original_names.get(&db_lc).map(String::as_str).unwrap_or(&db_lc);
+			if let Some(described) = self
+				.read_tables(
+					session,
+					Some(db_arg),
+					transaction,
+					&tables,
+					sql_links::Purpose::LoweringMySql,
+					true,
+				)
+				.await?
+			{
+				use surrealdb_sqlplan::BinderCatalog as _;
+				for tbl in &tables {
+					let known =
+						described.catalog.get_table(None, tbl).filter(|schema| schema.closed).map(
+							|schema| {
+								schema
+									.columns
+									.iter()
+									.map(|col| col.name.to_ascii_lowercase())
+									.collect::<std::collections::HashSet<String>>()
+							},
+						);
+					cols_map.insert((db_lc.clone(), tbl.to_ascii_lowercase()), known);
+				}
+			}
+		}
+		Ok(cols_map)
 	}
 
 	/// Lower the MySQL statements `stmts`, which all run in `database` (the
@@ -11458,14 +13237,327 @@ impl Datastore {
 		session: &Session,
 		database: Option<&str>,
 		transaction: Option<&Arc<Transaction>>,
-		columns_stay: bool,
+		run: MysqlRun<'_>,
 		stmts: &[surrealdb_mysql::ast::stmt::Statement],
 		capabilities: &Capabilities,
 	) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
-		self.lower_linked(session, database, transaction, columns_stay, |catalog| {
-			crate::mysql::lower_statements(stmts, catalog, capabilities, &self.parser_config)
-		})
+		let MysqlRun {
+			parameter_values,
+			columns_stay,
+			qualified_only,
+		} = run;
+		// The session's own settings, which the connection keeps as session variables.
+		let foreign_key_checks = !matches!(
+			session.variables.get(crate::mysql::FOREIGN_KEY_CHECKS_VAR),
+			Some(PublicValue::Bool(false))
+		);
+		let sql_mode = match session.variables.get(crate::mysql::SQL_MODE_VAR) {
+			Some(PublicValue::String(mode)) => Some(mode.as_str()),
+			_ => None,
+		};
+		let lock_wait_timeout = mysql_lock_wait_timeout(session);
+		let mode = sql_links::LoweringMode {
+			columns_stay,
+			purpose: sql_links::Purpose::LoweringMySql,
+		};
+		let parameters = sql_links::Parameters {
+			types: None,
+			bound_types: None,
+			values: parameter_values,
+		};
+		let active_db = database.or(session.db.as_deref());
+		let principal = self.principal_for_mysql(session);
+		let session_valid = self.check_session(session).is_ok();
+		let security_map = if session_valid {
+			self.load_security_map(session, database, transaction).await?
+		} else {
+			HashMap::new()
+		};
+		if session_valid {
+			let mut by_db = HashMap::new();
+			let mut db_original_names = HashMap::new();
+			if let Some(db_name) = active_db {
+				let key = db_name.to_ascii_lowercase();
+				by_db.insert(key.clone(), security_map.clone());
+				db_original_names.insert(key, db_name.to_owned());
+			}
+			// Load security metadata for any foreign database named by DDL statements (e.g.
+			// `DROP DATABASE protected_db` or `DROP TABLE protected_db.t`) so ACL-protected
+			// databases cannot be bypassed from another session database.
+			let mut extra_dbs = Vec::new();
+			for stmt in stmts {
+				match stmt {
+					surrealdb_mysql::ast::stmt::Statement::DropDatabase(d) => {
+						extra_dbs.push(d.name.as_str());
+					}
+					surrealdb_mysql::ast::stmt::Statement::DropTable(d) => {
+						for q in &d.names {
+							if q.parts.len() == 2 {
+								extra_dbs.push(q.parts[0].as_str());
+							}
+						}
+					}
+					surrealdb_mysql::ast::stmt::Statement::AlterTable(a) => {
+						if a.table.parts.len() == 2 {
+							extra_dbs.push(a.table.parts[0].as_str());
+						}
+					}
+					surrealdb_mysql::ast::stmt::Statement::RenameTable {
+						pairs,
+						..
+					} => {
+						for (old, new) in pairs {
+							if old.parts.len() == 2 {
+								extra_dbs.push(old.parts[0].as_str());
+							}
+							if new.parts.len() == 2 {
+								extra_dbs.push(new.parts[0].as_str());
+							}
+						}
+					}
+					surrealdb_mysql::ast::stmt::Statement::DropView(d) => {
+						for q in &d.names {
+							if q.parts.len() == 2 {
+								extra_dbs.push(q.parts[0].as_str());
+							}
+						}
+					}
+					surrealdb_mysql::ast::stmt::Statement::CreateIndex(i) => {
+						if i.table.parts.len() == 2 {
+							extra_dbs.push(i.table.parts[0].as_str());
+						}
+					}
+					surrealdb_mysql::ast::stmt::Statement::DropIndex(i) => {
+						if i.table.parts.len() == 2 {
+							extra_dbs.push(i.table.parts[0].as_str());
+						}
+					}
+					surrealdb_mysql::ast::stmt::Statement::CreateTable(c) => {
+						if c.name.parts.len() == 2 {
+							extra_dbs.push(c.name.parts[0].as_str());
+						}
+					}
+					surrealdb_mysql::ast::stmt::Statement::CreateView(c) => {
+						if c.name.parts.len() == 2 {
+							extra_dbs.push(c.name.parts[0].as_str());
+						}
+					}
+					surrealdb_mysql::ast::stmt::Statement::Truncate(t) => {
+						if t.table.parts.len() == 2 {
+							extra_dbs.push(t.table.parts[0].as_str());
+						}
+					}
+					surrealdb_mysql::ast::stmt::Statement::Select(_)
+					| surrealdb_mysql::ast::stmt::Statement::Insert(_)
+					| surrealdb_mysql::ast::stmt::Statement::Update(_)
+					| surrealdb_mysql::ast::stmt::Statement::Delete(_)
+					| surrealdb_mysql::ast::stmt::Statement::Replace(_)
+					| surrealdb_mysql::ast::stmt::Statement::CreateDatabase(_)
+					| surrealdb_mysql::ast::stmt::Statement::CreateUser(_)
+					| surrealdb_mysql::ast::stmt::Statement::DropUser(_)
+					| surrealdb_mysql::ast::stmt::Statement::Grant(_)
+					| surrealdb_mysql::ast::stmt::Statement::Revoke(_)
+					| surrealdb_mysql::ast::stmt::Statement::LockTables(_)
+					| surrealdb_mysql::ast::stmt::Statement::UnlockTables(_)
+					| surrealdb_mysql::ast::stmt::Statement::Prepare(_)
+					| surrealdb_mysql::ast::stmt::Statement::Execute(_)
+					| surrealdb_mysql::ast::stmt::Statement::Deallocate(_)
+					| surrealdb_mysql::ast::stmt::Statement::Use(_)
+					| surrealdb_mysql::ast::stmt::Statement::Set(_)
+					| surrealdb_mysql::ast::stmt::Statement::Show(_)
+					| surrealdb_mysql::ast::stmt::Statement::Describe(_)
+					| surrealdb_mysql::ast::stmt::Statement::Explain(_)
+					| surrealdb_mysql::ast::stmt::Statement::Transaction(_) => {}
+				}
+			}
+			for db_name in extra_dbs {
+				let key = db_name.to_ascii_lowercase();
+				if let std::collections::hash_map::Entry::Vacant(e) = by_db.entry(key.clone()) {
+					let sec = self.load_security_map(session, Some(db_name), transaction).await?;
+					e.insert(sec);
+					db_original_names.insert(key, db_name.to_owned());
+				}
+			}
+			let target_columns = self
+				.load_mysql_acl_target_columns(
+					session,
+					transaction,
+					stmts,
+					&principal,
+					&by_db,
+					active_db,
+					&db_original_names,
+				)
+				.await?;
+			crate::mysql::security::enforce_mysql_security(
+				stmts,
+				&principal,
+				&by_db,
+				active_db,
+				&target_columns,
+			)?;
+		}
+		let prescan = (session_valid && columns_stay)
+			.then(|| sql_links::prescan_mysql_tables(stmts, active_db))
+			.flatten();
+		let lower = |catalog: &dyn surrealdb_sqlplan::BinderCatalog| {
+			crate::mysql::lower_statements(
+				stmts,
+				catalog,
+				capabilities,
+				&self.parser_config,
+				foreign_key_checks,
+				sql_mode,
+				lock_wait_timeout,
+				qualified_only,
+			)
+		};
+		if let Some(tables) = prescan {
+			return self
+				.lower_linked_single_pass(
+					session,
+					database,
+					transaction,
+					mode,
+					parameters,
+					tables,
+					Some(&principal),
+					Some(&security_map),
+					lower,
+				)
+				.await;
+		}
+		self.lower_linked(
+			session,
+			database,
+			transaction,
+			mode,
+			parameters,
+			Some(&principal),
+			Some(&security_map),
+			lower,
+		)
 		.await
+	}
+
+	/// Single-pass catalog-aware lowering for pre-scanned `SELECT`/`INSERT`/`UPDATE`/`DELETE`
+	/// requests (`columns_stay == true`). Preloads the table schemas found by the AST pre-scanner
+	/// and runs `lower` once through [`sql_links::TrackingCatalog`]; only if lowering touches an
+	/// unpreloaded table, system listing, user type, fulltext index, or metadata flag does it load
+	/// the missing catalog entries and re-lower once.
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	#[allow(clippy::too_many_arguments)]
+	async fn lower_linked_single_pass(
+		&self,
+		session: &Session,
+		database: Option<&str>,
+		transaction: Option<&Arc<Transaction>>,
+		mode: sql_links::LoweringMode,
+		parameters: sql_links::Parameters<'_>,
+		tables: Vec<String>,
+		principal: Option<&surrealdb_sqlplan::SqlPrincipal>,
+		security: Option<&HashMap<String, surrealdb_sqlplan::TableSecurityInfo>>,
+		lower: impl Fn(&dyn surrealdb_sqlplan::BinderCatalog) -> anyhow::Result<Vec<TopLevelStatement>>,
+	) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
+		let invalid = |e: anyhow::Error| TypesError::validation(e.to_string(), None);
+		let active_db = database.or(session.db.as_deref());
+		let mut catalog = if !tables.is_empty() {
+			self.read_tables(session, database, transaction, &tables, mode.purpose, true)
+				.await?
+				.map(|described| described.catalog)
+				.unwrap_or_default()
+		} else {
+			surrealdb_sqlplan::MemoryCatalog::new()
+		};
+		catalog.set_database(active_db.map(str::to_owned));
+		let catalog = Self::declaring(catalog, parameters, session, principal, security);
+		let tracker = sql_links::TrackingCatalog::new(&catalog, &tables);
+		let first = lower(&tracker);
+		let missed_listing = tracker.missed_listing();
+		let missed_user_types = tracker.missed_user_types();
+		let missed_fulltext = tracker.missed_fulltext();
+		let missed_metadata = tracker.missed_metadata();
+		let missed_schemas = tracker.missed_schemas();
+		let missed_tables = tracker.into_missed_tables();
+		if missed_tables.is_empty()
+			&& !missed_listing
+			&& !missed_user_types
+			&& !missed_fulltext
+			&& !missed_metadata
+			&& !missed_schemas
+		{
+			return first.map_err(invalid);
+		}
+		// Load any catalog entries missed by the pre-scan and re-lower once.
+		let mut all_tables = tables;
+		all_tables.extend(missed_tables);
+		all_tables.sort();
+		all_tables.dedup();
+		let mut full_catalog = if !all_tables.is_empty() {
+			self.read_tables(session, database, transaction, &all_tables, mode.purpose, true)
+				.await?
+				.map(|described| described.catalog)
+				.unwrap_or_default()
+		} else {
+			surrealdb_sqlplan::MemoryCatalog::new()
+		};
+		full_catalog.set_database(active_db.map(str::to_owned));
+		if missed_fulltext && !all_tables.is_empty() {
+			let indexes =
+				self.read_fulltext_indexes(session, database, transaction, &all_tables).await?;
+			for (table, index) in indexes {
+				full_catalog.add_fulltext_index(&table, index);
+			}
+		}
+		if missed_listing
+			&& let Some(listed) = self.listed_tables(session, database, transaction).await?
+		{
+			full_catalog = full_catalog.with_listed_tables(listed);
+			full_catalog.set_database(active_db.map(str::to_owned));
+		}
+		if missed_schemas || missed_listing {
+			let schemas = self.user_schemas_of(session, database, transaction).await?;
+			if !schemas.is_empty() {
+				full_catalog = full_catalog.with_schemas(schemas);
+				full_catalog.set_database(active_db.map(str::to_owned));
+			}
+			let roles = self.user_roles_of(session, database, transaction).await?;
+			if !roles.is_empty() {
+				full_catalog = full_catalog.with_roles(roles);
+				full_catalog.set_database(active_db.map(str::to_owned));
+			}
+			let seqs = self.user_sequences_of(session, database, transaction).await?;
+			if !seqs.is_empty() {
+				full_catalog = full_catalog.with_user_sequences(seqs);
+				full_catalog.set_database(active_db.map(str::to_owned));
+			}
+			let include_tables = matches!(mode.purpose, sql_links::Purpose::LoweringMySql);
+			let other_dbs =
+				self.other_databases_of(session, database, transaction, include_tables).await?;
+			if !other_dbs.is_empty() {
+				full_catalog = full_catalog.with_other_databases(other_dbs);
+				full_catalog.set_database(active_db.map(str::to_owned));
+			}
+		}
+		if missed_metadata
+			&& let Some(present) = self.holds_metadata_table(session, database, transaction).await?
+		{
+			full_catalog = full_catalog.with_metadata_table(present);
+			full_catalog.set_database(active_db.map(str::to_owned));
+		}
+		if missed_user_types {
+			let types = self.user_types_of(session, database, transaction).await?;
+			if !types.enums.is_empty() || !types.domains.is_empty() || !types.composites.is_empty()
+			{
+				full_catalog = full_catalog
+					.with_enums(types.enums)
+					.with_domains(types.domains)
+					.with_composites(types.composites);
+				full_catalog.set_database(active_db.map(str::to_owned));
+			}
+		}
+		lower(&Self::declaring(full_catalog, parameters, session, principal, security))
+			.map_err(invalid)
 	}
 
 	#[cfg(not(feature = "mysql"))]
@@ -11474,8 +13566,21 @@ impl Datastore {
 		text: &str,
 		_session: &Session,
 		_transaction: Option<&Arc<Transaction>>,
+		_parameter_values: &[MysqlParameterValue],
 	) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
 		self.parse_mysql(text)
+	}
+
+	#[cfg(not(feature = "mysql"))]
+	async fn mysql_request(
+		&self,
+		text: &str,
+		_session: &Session,
+		_transaction: Option<&Arc<Transaction>>,
+		_may_change_database: bool,
+		_parameter_values: &[MysqlParameterValue],
+	) -> std::result::Result<(Vec<TopLevelStatement>, Option<String>), TypesError> {
+		self.parse_mysql(text).map(|statements| (statements, None))
 	}
 
 	/// Lower with a catalog that names the link columns of the tables the
@@ -11501,47 +13606,78 @@ impl Datastore {
 	///
 	/// A statement over a system view that lists the user's tables is lowered against a catalog
 	/// that also lists them, as [`Self::listed_tables`] allows.
+	///
+	/// `parameter_types` are the OIDs a client declared for the parameters of the statement it
+	/// prepared. Every catalog the statements are lowered against answers for the parameters with
+	/// them, so that each lowering of a statement resolves an operator that depends on the type of
+	/// a parameter as the analysis the client's `Describe` rested on did. When there are none the
+	/// catalogs say nothing of the parameters.
 	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	#[allow(clippy::too_many_arguments)]
 	async fn lower_linked(
 		&self,
 		session: &Session,
 		database: Option<&str>,
 		transaction: Option<&Arc<Transaction>>,
-		columns_stay: bool,
+		mode: sql_links::LoweringMode,
+		parameters: sql_links::Parameters<'_>,
+		principal: Option<&surrealdb_sqlplan::SqlPrincipal>,
+		security: Option<&HashMap<String, surrealdb_sqlplan::TableSecurityInfo>>,
 		lower: impl Fn(&dyn surrealdb_sqlplan::BinderCatalog) -> anyhow::Result<Vec<TopLevelStatement>>,
 	) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
+		let parameter_types = parameters.types;
+		let sql_links::LoweringMode {
+			columns_stay,
+			purpose,
+		} = mode;
 		let invalid = |e: anyhow::Error| TypesError::validation(e.to_string(), None);
 		let active_db = database.or(session.db.as_deref());
-		let recorder = sql_links::RecordingCatalog::with_database(active_db);
+		let recorder = sql_links::RecordingCatalog::with_database(active_db)
+			.with_parameters(parameter_types)
+			.with_bound_parameters(parameters.bound_types)
+			.with_temp_table_prefix(session.temp_tables.prefix_if_initialized())
+			.with_principal(principal.cloned());
 		// A statement may be refused for what only the catalog tells (the dimensions of a column
 		// an index covers), so a refusal is settled once the tables it names have been read.
 		let first = lower(&recorder);
 		let listing = recorder.asked_table_listing();
 		let deferred = recorder.deferred_schema_checks();
+		let shapes_asked = recorder.asked_column_shapes();
 		let enums_asked = recorder.asked_user_types();
+		let fulltext_asked = recorder.asked_fulltext();
+		let metadata_asked = recorder.asked_metadata_table();
+		let schemas_asked = recorder.asked_schemas();
 		let tables = recorder.into_tables();
-		if tables.is_empty() && !listing && !deferred && !enums_asked {
+		if tables.is_empty()
+			&& !listing
+			&& !deferred
+			&& !shapes_asked
+			&& !enums_asked
+			&& !metadata_asked
+			&& !schemas_asked
+		{
 			return first.map_err(invalid);
 		}
 		let mut catalog = None;
 		if !tables.is_empty() {
 			if columns_stay {
-				let purpose = sql_links::Purpose::Lowering;
 				let described = self
 					.read_tables(session, database, transaction, &tables, purpose, true)
 					.await?;
 				catalog = described
-					.filter(|described| described.shapes_lowering || listing || deferred)
+					.filter(|described| {
+						described.shapes_lowering || listing || deferred || shapes_asked
+					})
 					.map(|described| described.catalog);
 			} else {
-				// The column shapes are read only for a lowering that asked for them, which is
-				// one that deferred a refusal to the schema.
-				let declared =
-					self.link_columns(session, database, transaction, &tables, deferred).await?;
+				// The column shapes are read when a lowering asked for them or deferred a refusal
+				// to the schema.
+				let declared = self
+					.link_columns(session, database, transaction, &tables, deferred || shapes_asked)
+					.await?;
 				catalog = sql_links::link_catalog(&declared, active_db);
 				// The vector columns do not change in a request that holds DDL, but an index
 				// may, so none is described.
-				let purpose = sql_links::Purpose::Lowering;
 				let described = self
 					.read_tables(session, database, transaction, &tables, purpose, false)
 					.await?;
@@ -11552,14 +13688,73 @@ impl Datastore {
 				}
 			}
 		}
-		if listing {
-			let listed = self.listed_tables(session, database, transaction).await?;
-			if !listed.is_empty() {
-				let mut listing_catalog =
-					catalog.take().unwrap_or_default().with_listed_tables(listed);
-				listing_catalog.set_database(active_db.map(str::to_owned));
-				catalog = Some(listing_catalog);
+		// The `FULLTEXT` indexes of the tables are read for a lowering that asked for them, and
+		// the lowering is then final even when none is found: it refuses a search no index
+		// covers, which the first lowering did not know to refuse for that reason.
+		if fulltext_asked && !tables.is_empty() {
+			let indexes =
+				self.read_fulltext_indexes(session, database, transaction, &tables).await?;
+			let mut with_indexes = catalog.take().unwrap_or_default();
+			with_indexes.set_database(active_db.map(str::to_owned));
+			for (table, index) in indexes {
+				with_indexes.add_fulltext_index(&table, index);
 			}
+			catalog = Some(with_indexes);
+		}
+		if listing && let Some(listed) = self.listed_tables(session, database, transaction).await? {
+			let listed_names: Vec<String> = if (enums_asked || shapes_asked) && tables.is_empty() {
+				listed.iter().map(|t| t.name.clone()).collect()
+			} else {
+				Vec::new()
+			};
+			let mut listing_catalog = catalog.take().unwrap_or_default().with_listed_tables(listed);
+			if !listed_names.is_empty() {
+				let declared =
+					self.link_columns(session, database, transaction, &listed_names, true).await?;
+				for (tbl, col, shape) in declared.shapes {
+					listing_catalog.add_column_shape(&tbl, &col, shape);
+				}
+			}
+			listing_catalog.set_database(active_db.map(str::to_owned));
+			catalog = Some(listing_catalog);
+		}
+		if schemas_asked || listing || deferred {
+			let schemas = self.user_schemas_of(session, database, transaction).await?;
+			if !schemas.is_empty() {
+				let mut schemas_catalog = catalog.take().unwrap_or_default().with_schemas(schemas);
+				schemas_catalog.set_database(active_db.map(str::to_owned));
+				catalog = Some(schemas_catalog);
+			}
+			let roles = self.user_roles_of(session, database, transaction).await?;
+			if !roles.is_empty() {
+				let mut roles_catalog = catalog.take().unwrap_or_default().with_roles(roles);
+				roles_catalog.set_database(active_db.map(str::to_owned));
+				catalog = Some(roles_catalog);
+			}
+			let seqs = self.user_sequences_of(session, database, transaction).await?;
+			if !seqs.is_empty() {
+				let mut seqs_catalog = catalog.take().unwrap_or_default().with_user_sequences(seqs);
+				seqs_catalog.set_database(active_db.map(str::to_owned));
+				catalog = Some(seqs_catalog);
+			}
+			if schemas_asked || listing {
+				let include_tables = matches!(purpose, sql_links::Purpose::LoweringMySql);
+				let other_dbs =
+					self.other_databases_of(session, database, transaction, include_tables).await?;
+				if !other_dbs.is_empty() {
+					let mut other_catalog =
+						catalog.take().unwrap_or_default().with_other_databases(other_dbs);
+					other_catalog.set_database(active_db.map(str::to_owned));
+					catalog = Some(other_catalog);
+				}
+			}
+		}
+		if metadata_asked
+			&& let Some(present) = self.holds_metadata_table(session, database, transaction).await?
+		{
+			let mut known = catalog.take().unwrap_or_default().with_metadata_table(present);
+			known.set_database(active_db.map(str::to_owned));
+			catalog = Some(known);
 		}
 		if enums_asked {
 			let types = self.user_types_of(session, database, transaction).await?;
@@ -11576,12 +13771,271 @@ impl Datastore {
 			}
 		}
 		match catalog {
-			Some(catalog) => lower(&catalog).map_err(invalid),
+			Some(catalog) => {
+				lower(&Self::declaring(catalog, parameters, session, principal, security))
+					.map_err(invalid)
+			}
 			// The schema names no link and lists no table, which is an answer to a lowering that
 			// left its refusals to the schema.
-			None if deferred => lower(&surrealdb_sqlplan::MemoryCatalog::new()).map_err(invalid),
+			None if deferred => lower(&Self::declaring(
+				surrealdb_sqlplan::MemoryCatalog::new(),
+				parameters,
+				session,
+				principal,
+				security,
+			))
+			.map_err(invalid),
 			None => first.map_err(invalid),
 		}
+	}
+
+	/// `catalog` answering for the parameters of the statement with the types the client declared
+	/// for them, when it did; see [`Self::lower_linked`].
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	fn declaring(
+		mut catalog: surrealdb_sqlplan::MemoryCatalog,
+		parameters: sql_links::Parameters<'_>,
+		session: &Session,
+		principal: Option<&surrealdb_sqlplan::SqlPrincipal>,
+		security: Option<&HashMap<String, surrealdb_sqlplan::TableSecurityInfo>>,
+	) -> surrealdb_sqlplan::MemoryCatalog {
+		if let Some(oids) = parameters.types {
+			catalog.set_parameter_types(oids);
+		}
+		if let Some(oids) = parameters.bound_types {
+			catalog.set_bound_parameter_types(oids);
+		}
+		if !parameters.values.is_empty() {
+			catalog.set_parameter_values(parameters.values);
+		}
+		catalog.set_temp_table_prefix(session.temp_tables.prefix_if_initialized());
+		if let Some(p) = principal {
+			catalog.set_principal(Some(p.clone()));
+		}
+		if let Some(sec_map) = security {
+			for (table, sec) in sec_map {
+				catalog.set_table_security(table, sec.clone());
+			}
+		}
+		catalog
+	}
+
+	/// Effective PostgreSQL principal derived from `session.au`, datastore auth mode, and any
+	/// active `SET ROLE` (`PG_CURRENT_USER` vs `PG_SESSION_USER`).
+	#[cfg(feature = "postgres")]
+	fn principal_for_pgsql(&self, session: &Session) -> surrealdb_sqlplan::SqlPrincipal {
+		use surrealdb_sqlplan::session_vars;
+
+		let auth_enabled = self.is_auth_enabled();
+		let anon_unauth = !auth_enabled && session.au.is_anon();
+		let base_owner = anon_unauth || session.au.has_owner_role();
+		let session_user = match session.variables.get(session_vars::PG_SESSION_USER) {
+			Some(PublicValue::String(s)) if !s.is_empty() => s.clone(),
+			_ => {
+				if !session.au.id().is_empty() {
+					session.au.id().to_owned()
+				} else if base_owner {
+					"root".to_owned()
+				} else {
+					"anon".to_owned()
+				}
+			}
+		};
+		let current_user = match session.variables.get(session_vars::PG_CURRENT_USER) {
+			Some(PublicValue::String(s)) if !s.is_empty() => s.clone(),
+			_ => session_user.clone(),
+		};
+		let lowered_via_set_role = !current_user.eq_ignore_ascii_case(&session_user)
+			&& !current_user.eq_ignore_ascii_case("root")
+			&& !current_user.eq_ignore_ascii_case("owner");
+		let is_owner = base_owner && !lowered_via_set_role;
+		let is_editor = is_owner || session.au.has_editor_role();
+		let is_viewer = is_editor || session.au.has_viewer_role();
+		surrealdb_sqlplan::SqlPrincipal {
+			user: current_user,
+			is_owner,
+			is_editor,
+			is_viewer,
+			auth_enabled,
+		}
+	}
+
+	/// Effective MySQL principal derived from `session.au` and datastore auth mode.
+	#[cfg(feature = "mysql")]
+	fn principal_for_mysql(&self, session: &Session) -> surrealdb_sqlplan::SqlPrincipal {
+		let auth_enabled = self.is_auth_enabled();
+		let anon_unauth = !auth_enabled && session.au.is_anon();
+		let is_owner = anon_unauth || session.au.has_owner_role();
+		let is_editor = is_owner || session.au.has_editor_role();
+		let is_viewer = is_editor || session.au.has_viewer_role();
+		let user = if !session.au.id().is_empty() {
+			session.au.id().to_owned()
+		} else if is_owner {
+			"root".to_owned()
+		} else {
+			"anonymous".to_owned()
+		};
+		surrealdb_sqlplan::SqlPrincipal {
+			user,
+			is_owner,
+			is_editor,
+			is_viewer,
+			auth_enabled,
+		}
+	}
+
+	/// Load persisted SQL ACL & RLS metadata for `(session.ns, database.or(session.db))` with
+	/// datastore authority.
+	///
+	/// SECURITY: Runs even for non-owner / record-auth sessions so ACL and RLS enforcement can
+	/// never be skipped, and fails closed if any security row in `__sql_metadata` is corrupt.
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	async fn load_security_map(
+		&self,
+		session: &Session,
+		database: Option<&str>,
+		transaction: Option<&Arc<Transaction>>,
+	) -> std::result::Result<HashMap<String, surrealdb_sqlplan::TableSecurityInfo>, TypesError> {
+		self.check_session(session)?;
+		let (Some(ns), Some(db)) = (session.ns.as_deref(), database.or(session.db.as_deref()))
+		else {
+			return Ok(HashMap::new());
+		};
+		let loaded = match transaction {
+			Some(txn) => sql_links::load_table_security(txn, ns, db).await,
+			None => {
+				let txn =
+					self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?;
+				let res = sql_links::load_table_security(&txn, ns, db).await;
+				let _ = txn.cancel().await;
+				res
+			}
+		};
+		loaded.map_err(crate::err::anyhow_to_types_error)
+	}
+
+	/// Enforce PostgreSQL `INSERT` ACL and RLS policy checks before `COPY ... FROM STDIN` writes
+	/// batches to `table`.
+	///
+	/// SECURITY: Prevents `COPY FROM STDIN` from bypassing table/column `INSERT` ACLs or active
+	/// RLS `WITH CHECK` policies.
+	#[cfg(feature = "postgres")]
+	pub async fn check_pgsql_copy_in_security(
+		&self,
+		session: &Session,
+		transaction: Option<&Arc<Transaction>>,
+		table: &str,
+		columns: &[String],
+	) -> std::result::Result<(), TypesError> {
+		if surrealdb_sqlplan::catalog::metadata::is_temp_backing_table(table) {
+			return Ok(());
+		}
+		let principal = self.principal_for_pgsql(session);
+		let security_map = self.load_security_map(session, None, transaction).await?;
+		let Some(sec) = security_map.get(table) else {
+			return Ok(());
+		};
+		if sec.acl_enforced && !principal.is_owner {
+			let allowed = if columns.is_empty() {
+				sec.user_has_table_privilege(
+					&principal.user,
+					false,
+					principal.is_editor,
+					principal.is_viewer,
+					"INSERT",
+				)
+			} else {
+				columns.iter().all(|c| {
+					sec.user_has_column_privilege(
+						&principal.user,
+						false,
+						principal.is_editor,
+						principal.is_viewer,
+						c,
+						"INSERT",
+					)
+				})
+			};
+			if !allowed {
+				return Err(TypesError::not_allowed(
+					format!("permission denied for table \"{table}\""),
+					None::<surrealdb_types::NotAllowedError>,
+				));
+			}
+		}
+		if sec.rls_enabled && (!principal.is_owner || sec.rls_forced) {
+			return Err(TypesError::not_allowed(
+				format!(
+					"new row violates row-level security policy for table \"{table}\": \
+					 COPY FROM is not allowed while row-level security is active"
+				),
+				None::<surrealdb_types::NotAllowedError>,
+			));
+		}
+		Ok(())
+	}
+
+	/// Enforce the MySQL object ACLs that writing `columns` of `table` takes, before `LOAD DATA
+	/// LOCAL INFILE` asks the client for its file: `INSERT` on the table, or else on each of
+	/// `columns`, and for a `REPLACE` load `DELETE` on the table too, as the statement's
+	/// `INSERT` or `REPLACE` batches are judged when they run. `table` is in `database`, or in
+	/// the session's database when `None`; a table that names one of the session's temporary
+	/// tables is not checked, as no grant applies to it.
+	///
+	/// SECURITY: Lets the listener refuse a load the grants forbid before the client sends, and
+	/// the server buffers, any of the file. It is a pre-check only: each batch is still enforced
+	/// in full when it runs.
+	#[cfg(feature = "mysql")]
+	pub async fn check_mysql_load_data_security(
+		&self,
+		session: &Session,
+		transaction: Option<&Arc<Transaction>>,
+		database: Option<&str>,
+		table: &str,
+		columns: &[String],
+		replace: bool,
+	) -> std::result::Result<(), TypesError> {
+		use surrealdb_mysql::ast::stmt::{InsertStmt, QualifiedName, ReplaceStmt, Statement};
+
+		let parts = match database {
+			Some(db) => vec![db.to_owned(), table.to_owned()],
+			None => vec![table.to_owned()],
+		};
+		let name = QualifiedName::new(parts, Default::default());
+		let stmt = if replace {
+			Statement::Replace(Box::new(ReplaceStmt {
+				table: name,
+				columns: columns.to_vec(),
+				values: Vec::new(),
+				query: None,
+				span: Default::default(),
+			}))
+		} else {
+			Statement::Insert(Box::new(InsertStmt {
+				ignore: false,
+				table: name,
+				columns: columns.to_vec(),
+				values: Vec::new(),
+				query: None,
+				on_duplicate_key_update: Vec::new(),
+				span: Default::default(),
+			}))
+		};
+		let mut stmts = vec![stmt];
+		crate::mysql::temp_tables::rewrite_mysql_statements(&mut stmts, session)?;
+		let Some(target_db) = database.or(session.db.as_deref()) else {
+			return Ok(());
+		};
+		let principal = self.principal_for_mysql(session);
+		let security = self.load_security_map(session, Some(target_db), transaction).await?;
+		let security_by_db = HashMap::from([(target_db.to_ascii_lowercase(), security)]);
+		crate::mysql::security::enforce_mysql_security(
+			&stmts,
+			&principal,
+			&security_by_db,
+			session.db.as_deref(),
+			&HashMap::new(),
+		)
 	}
 
 	/// The types of the selected database, as the enum, domain and composite types PostgreSQL
@@ -11616,6 +14070,206 @@ impl Datastore {
 		types.map_err(crate::err::anyhow_to_types_error)
 	}
 
+	/// User-defined PostgreSQL schema names registered for the selected database, read as
+	/// [`Self::user_types_of`] reads user types and under the same access checks.
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	async fn user_schemas_of(
+		&self,
+		session: &Session,
+		database: Option<&str>,
+		transaction: Option<&Arc<Transaction>>,
+	) -> std::result::Result<Vec<String>, TypesError> {
+		self.check_session(session)?;
+		let (Some(ns), Some(db)) = (session.ns.as_deref(), database.or(session.db.as_deref()))
+		else {
+			return Ok(Vec::new());
+		};
+		if !session.au.can_access_ns_db(ns, db)
+			|| self.check(session, Action::View, ResourceKind::Any.on_db(ns, db)).is_err()
+		{
+			return Ok(Vec::new());
+		}
+		let schemas = match transaction {
+			Some(txn) => sql_links::user_schemas(txn, ns, db).await,
+			None => {
+				let txn =
+					self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?;
+				let schemas = sql_links::user_schemas(&txn, ns, db).await;
+				let _ = txn.cancel().await;
+				schemas
+			}
+		};
+		schemas.map_err(crate::err::anyhow_to_types_error)
+	}
+
+	/// User-defined PostgreSQL roles registered in `__sql_metadata` for the selected database.
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	async fn user_roles_of(
+		&self,
+		session: &Session,
+		database: Option<&str>,
+		transaction: Option<&Arc<Transaction>>,
+	) -> std::result::Result<Vec<surrealdb_sqlplan::RoleInfo>, TypesError> {
+		self.check_session(session)?;
+		let (Some(ns), Some(db)) = (session.ns.as_deref(), database.or(session.db.as_deref()))
+		else {
+			return Ok(Vec::new());
+		};
+		if !session.au.can_access_ns_db(ns, db)
+			|| self.check(session, Action::View, ResourceKind::Any.on_db(ns, db)).is_err()
+		{
+			return Ok(Vec::new());
+		}
+		let roles = match transaction {
+			Some(txn) => sql_links::user_roles(txn, ns, db).await,
+			None => {
+				let txn =
+					self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?;
+				let roles = sql_links::user_roles(&txn, ns, db).await;
+				let _ = txn.cancel().await;
+				roles
+			}
+		};
+		roles.map_err(crate::err::anyhow_to_types_error)
+	}
+
+	/// Standalone user-defined PostgreSQL sequences registered in `__sql_metadata` for the
+	/// selected database.
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	async fn user_sequences_of(
+		&self,
+		session: &Session,
+		database: Option<&str>,
+		transaction: Option<&Arc<Transaction>>,
+	) -> std::result::Result<Vec<surrealdb_sqlplan::SequenceInfo>, TypesError> {
+		self.check_session(session)?;
+		let (Some(ns), Some(db)) = (session.ns.as_deref(), database.or(session.db.as_deref()))
+		else {
+			return Ok(Vec::new());
+		};
+		if !session.au.can_access_ns_db(ns, db)
+			|| self.check(session, Action::View, ResourceKind::Any.on_db(ns, db)).is_err()
+		{
+			return Ok(Vec::new());
+		}
+		let seqs = match transaction {
+			Some(txn) => sql_links::user_sequences(txn, ns, db).await,
+			None => {
+				let txn =
+					self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?;
+				let seqs = sql_links::user_sequences(&txn, ns, db).await;
+				let _ = txn.cancel().await;
+				seqs
+			}
+		};
+		seqs.map_err(crate::err::anyhow_to_types_error)
+	}
+
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	async fn read_other_databases(
+		&self,
+		txn: &Transaction,
+		session: &Session,
+		ns: &str,
+		cur_db: &str,
+		include_tables: bool,
+	) -> anyhow::Result<Vec<(String, Vec<surrealdb_sqlplan::TableSchema>)>> {
+		use crate::catalog::providers::{DatabaseProvider, NamespaceProvider};
+
+		let Some(ns_def) = txn.get_ns_by_name(ns, None).await? else {
+			return Ok(Vec::new());
+		};
+		let mut out = Vec::new();
+		for db_def in txn.all_db(ns_def.namespace_id, None).await?.iter() {
+			let db_name = db_def.name.as_str();
+			let is_current = if include_tables {
+				db_name.eq_ignore_ascii_case(cur_db)
+			} else {
+				db_name == cur_db
+			};
+			if is_current {
+				continue;
+			}
+			if !session.au.can_access_ns_db(ns, db_name)
+				|| self.check(session, Action::View, ResourceKind::Any.on_db(ns, db_name)).is_err()
+			{
+				continue;
+			}
+			let tables = if include_tables {
+				sql_links::database_tables(txn, ns, db_name).await?
+			} else {
+				Vec::new()
+			};
+			out.push((db_name.to_owned(), tables));
+		}
+		out.sort_by(|a, b| a.0.cmp(&b.0));
+		Ok(out)
+	}
+
+	/// Other accessible databases in the session's namespace, along with their tables when
+	/// `include_tables` is set (for MySQL `information_schema` views). Each sibling database is
+	/// filtered by `can_access_ns_db` and `Action::View` just like [`Self::listed_tables`].
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	async fn other_databases_of(
+		&self,
+		session: &Session,
+		database: Option<&str>,
+		transaction: Option<&Arc<Transaction>>,
+		include_tables: bool,
+	) -> std::result::Result<Vec<(String, Vec<surrealdb_sqlplan::TableSchema>)>, TypesError> {
+		self.check_session(session)?;
+		let (Some(ns), Some(cur_db)) = (session.ns.as_deref(), database.or(session.db.as_deref()))
+		else {
+			return Ok(Vec::new());
+		};
+		let res = match transaction {
+			Some(txn) => self.read_other_databases(txn, session, ns, cur_db, include_tables).await,
+			None => {
+				let txn =
+					self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?;
+				let out =
+					self.read_other_databases(&txn, session, ns, cur_db, include_tables).await;
+				let _ = txn.cancel().await;
+				out
+			}
+		};
+		res.map_err(crate::err::anyhow_to_types_error)
+	}
+
+	/// Whether the selected database holds the table of the metadata rows, read through
+	/// `transaction` when there is one and otherwise through a read transaction of its own, for a
+	/// session that may view the database; `None` for any other, whose statements are refused
+	/// before the answer could matter.
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	async fn holds_metadata_table(
+		&self,
+		session: &Session,
+		database: Option<&str>,
+		transaction: Option<&Arc<Transaction>>,
+	) -> std::result::Result<Option<bool>, TypesError> {
+		self.check_session(session)?;
+		let (Some(ns), Some(db)) = (session.ns.as_deref(), database.or(session.db.as_deref()))
+		else {
+			return Ok(None);
+		};
+		if !session.au.can_access_ns_db(ns, db)
+			|| self.check(session, Action::View, ResourceKind::Any.on_db(ns, db)).is_err()
+		{
+			return Ok(None);
+		}
+		let present = match transaction {
+			Some(txn) => sql_links::holds_metadata_table(txn, ns, db).await,
+			None => {
+				let txn =
+					self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?;
+				let present = sql_links::holds_metadata_table(&txn, ns, db).await;
+				let _ = txn.cancel().await;
+				present
+			}
+		};
+		present.map(Some).map_err(crate::err::anyhow_to_types_error)
+	}
+
 	/// Every table of the selected database with its columns, for the system views that list them
 	/// (`information_schema.tables`, `pg_class`, ...), read through `transaction` when there is
 	/// one and otherwise through a read transaction of its own that ends before the statements
@@ -11624,14 +14278,15 @@ impl Datastore {
 	/// Table and column definitions are listed only to a session that could read them with
 	/// `INFO FOR DB`: `Action::View` on `ResourceKind::Any` at the selected database, checked as
 	/// [`Self::check`] does through the session's [`Auth`], so a record-access session, or a
-	/// session whose roles do not reach the database, gets no tables and nothing is read. As for
-	/// [`Self::link_columns`]:
+	/// session whose roles do not reach the database, gets no listing (`None`) and nothing is
+	/// read. A session that is entitled to the listing gets it, which is empty for a database that
+	/// holds no table. As for [`Self::link_columns`]:
 	///
 	/// - A session [`Self::check_session`] refuses gets that refusal, with nothing read.
 	/// - A session with no namespace selected, or with no database selected and none given as
-	///   `database`, has no tables.
+	///   `database`, gets no listing.
 	/// - A session whose authenticated level cannot reach the selected namespace and database
-	///   ([`Auth::can_access_ns_db`]) has no tables.
+	///   ([`Auth::can_access_ns_db`]) gets no listing.
 	///
 	/// The definitions are read with the datastore's own authority; the check above is what
 	/// entitles the session to them, and table and field `PERMISSIONS` do not narrow the list, as
@@ -11642,16 +14297,16 @@ impl Datastore {
 		session: &Session,
 		database: Option<&str>,
 		transaction: Option<&Arc<Transaction>>,
-	) -> std::result::Result<Vec<surrealdb_sqlplan::TableSchema>, TypesError> {
+	) -> std::result::Result<Option<Vec<surrealdb_sqlplan::TableSchema>>, TypesError> {
 		self.check_session(session)?;
 		let (Some(ns), Some(db)) = (session.ns.as_deref(), database.or(session.db.as_deref()))
 		else {
-			return Ok(Vec::new());
+			return Ok(None);
 		};
 		if !session.au.can_access_ns_db(ns, db)
 			|| self.check(session, Action::View, ResourceKind::Any.on_db(ns, db)).is_err()
 		{
-			return Ok(Vec::new());
+			return Ok(None);
 		}
 		let tables = match transaction {
 			Some(txn) => sql_links::database_tables(txn, ns, db).await,
@@ -11663,7 +14318,7 @@ impl Datastore {
 				tables
 			}
 		};
-		tables.map_err(crate::err::anyhow_to_types_error)
+		tables.map(Some).map_err(crate::err::anyhow_to_types_error)
 	}
 
 	/// The columns of `tables` that hold record links, as `(table, column,
@@ -11738,9 +14393,11 @@ impl Datastore {
 	///
 	/// Besides the links, the columns the tables declare are described when `declared_columns`, but
 	/// only to a session that may view the definitions of tables (`Action::View` on the database's
-	/// tables, which `INFO FOR DB` requires). A statement over a table that declares its columns
-	/// then fails on a name outside them and expands `*` to them, which a session that may not see
-	/// them could use to learn their names; it binds as it does against a schemaless table.
+	/// tables, which `INFO FOR DB` requires), judged by [`Self::check`] as for
+	/// [`Self::listed_tables`]: with authentication disabled an anonymous session may. A statement
+	/// over a table that declares its columns then fails on a name outside them and expands `*` to
+	/// them, which a session that may not see them could use to learn their names; it binds as it
+	/// does against a schemaless table.
 	#[cfg(any(feature = "postgres", feature = "mysql"))]
 	async fn read_tables(
 		&self,
@@ -11755,15 +14412,19 @@ impl Datastore {
 			return Ok(None);
 		};
 		let columns = declared_columns
-			&& session.au.is_allowed(Action::View, &ResourceKind::Table.on_db(ns, db)).is_ok();
+			&& self.check(session, Action::View, ResourceKind::Table.on_db(ns, db)).is_ok();
 		let types = purpose.column_types();
+		let mysql_writes = matches!(purpose, sql_links::Purpose::LoweringMySql);
 		let described = match transaction {
-			Some(txn) => sql_links::describe_tables(txn, ns, db, tables, columns, types).await,
+			Some(txn) => {
+				sql_links::describe_tables(txn, ns, db, tables, columns, types, mysql_writes).await
+			}
 			None => {
 				let txn =
 					self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?;
 				let described =
-					sql_links::describe_tables(&txn, ns, db, tables, columns, types).await;
+					sql_links::describe_tables(&txn, ns, db, tables, columns, types, mysql_writes)
+						.await;
 				// The transaction wrote nothing, so one that cannot be ended costs the request
 				// nothing and is only noted.
 				if let Err(error) = txn.cancel().await {
@@ -11773,6 +14434,34 @@ impl Datastore {
 			}
 		};
 		described.map(Some).map_err(crate::err::anyhow_to_types_error)
+	}
+
+	/// The `FULLTEXT` indexes MySQL defined over `tables`, read as [`Self::read_tables`] reads
+	/// them and for the same sessions: as `(table, index)`.
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	async fn read_fulltext_indexes(
+		&self,
+		session: &Session,
+		database: Option<&str>,
+		transaction: Option<&Arc<Transaction>>,
+		tables: &[String],
+	) -> std::result::Result<Vec<(String, surrealdb_sqlplan::FulltextIndexInfo)>, TypesError> {
+		let Some((ns, db)) = self.catalog_scope(session, database, tables)? else {
+			return Ok(Vec::new());
+		};
+		let found = match transaction {
+			Some(txn) => sql_links::describe_fulltext(txn, ns, db, tables).await,
+			None => {
+				let txn =
+					self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?;
+				let found = sql_links::describe_fulltext(&txn, ns, db, tables).await;
+				if let Err(error) = txn.cancel().await {
+					debug!(target: TARGET, "A catalog read transaction was not cancelled: {error}");
+				}
+				found
+			}
+		};
+		found.map_err(crate::err::anyhow_to_types_error)
 	}
 
 	/// The columns of `table` declared as a link to one table, as `(column,
@@ -11799,6 +14488,47 @@ impl Datastore {
 			.collect())
 	}
 
+	/// Declared SQL types of top-level columns of `table`, for typed bulk ingest (`COPY FROM
+	/// STDIN`). Follows the same session and tenant checks as [`Self::record_link_columns`].
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	pub async fn table_column_types(
+		&self,
+		session: &Session,
+		transaction: Option<&Arc<Transaction>>,
+		table: &str,
+	) -> std::result::Result<(Vec<(String, surrealdb_sqlplan::SqlType)>, Option<String>), TypesError>
+	{
+		self.table_column_types_in(session, None, transaction, table).await
+	}
+
+	/// Declared SQL types of top-level columns of `table` in `database`, or in the session's
+	/// database when `None`, under the checks of [`Self::table_column_types`]: a database the
+	/// session may not access describes no columns.
+	#[cfg(any(feature = "postgres", feature = "mysql"))]
+	pub async fn table_column_types_in(
+		&self,
+		session: &Session,
+		database: Option<&str>,
+		transaction: Option<&Arc<Transaction>>,
+		table: &str,
+	) -> std::result::Result<(Vec<(String, surrealdb_sqlplan::SqlType)>, Option<String>), TypesError>
+	{
+		let Some((ns, db)) = self.catalog_scope(session, database, &[table.to_owned()])? else {
+			return Ok((Vec::new(), None));
+		};
+		let types = match transaction {
+			Some(txn) => sql_links::table_column_types(txn, ns, db, table).await,
+			None => {
+				let txn =
+					self.transaction(Read).await.map_err(crate::err::anyhow_to_types_error)?;
+				let types = sql_links::table_column_types(&txn, ns, db, table).await;
+				let _ = txn.cancel().await;
+				types
+			}
+		};
+		types.map_err(crate::err::anyhow_to_types_error)
+	}
+
 	/// The catalog a PostgreSQL SELECT is bound against to describe its result, read through the
 	/// caller's transaction when present: the types of the columns it reads and, for a session
 	/// that may view table definitions, the columns each table declares. It is the catalog the
@@ -11813,16 +14543,31 @@ impl Datastore {
 		transaction: Option<&Arc<Transaction>>,
 		select: &surrealdb_pgsql::ast::stmt::SelectStmt,
 	) -> std::result::Result<surrealdb_sqlplan::MemoryCatalog, TypesError> {
-		let recorder = sql_links::RecordingCatalog::default();
-		let tables = surrealdb_sqlplan::binder::pgsql::bind_select(
-			select,
-			&recorder,
-			&surrealdb_sqlplan::DialectPolicy::postgres(),
-			None,
-		)
-		.is_ok()
-		.then(|| recorder.into_tables());
-		self.wire_catalog(session, transaction, tables).await
+		self.pgsql_catalog_for(session, transaction, &[select]).await
+	}
+
+	/// The catalog a PostgreSQL write is described against: the one [`Self::pgsql_catalog`] reads
+	/// for the tables that each of `selects` names, where the statement reads more than one query
+	/// (the analysis of its own clauses and the query an `INSERT ... SELECT` takes its rows from).
+	#[cfg(feature = "postgres")]
+	#[tracing::instrument(level = "trace", skip_all)]
+	pub async fn pgsql_catalog_for(
+		&self,
+		session: &Session,
+		transaction: Option<&Arc<Transaction>>,
+		selects: &[&surrealdb_pgsql::ast::stmt::SelectStmt],
+	) -> std::result::Result<surrealdb_sqlplan::MemoryCatalog, TypesError> {
+		let recorder = sql_links::RecordingCatalog::default()
+			.with_temp_table_prefix(session.temp_tables.prefix_if_initialized());
+		let policy = surrealdb_sqlplan::DialectPolicy::postgres();
+		let tables = selects
+			.iter()
+			.all(|select| {
+				surrealdb_sqlplan::binder::pgsql::bind_top_select(select, &recorder, &policy)
+					.is_ok()
+			})
+			.then(|| recorder.into_tables());
+		self.wire_catalog(session, transaction, tables, false).await
 	}
 
 	/// The catalog a MySQL SELECT is bound against to describe its result; see
@@ -11835,16 +14580,142 @@ impl Datastore {
 		transaction: Option<&Arc<Transaction>>,
 		select: &surrealdb_mysql::ast::stmt::SelectStmt,
 	) -> std::result::Result<surrealdb_sqlplan::MemoryCatalog, TypesError> {
-		let recorder = sql_links::RecordingCatalog::default();
-		let tables = surrealdb_sqlplan::binder::mysql::bind_select(
+		if let Some(plan) =
+			crate::mysql::cross_db::analyze_select_cross_db(select, session.db.as_deref())
+		{
+			let Some(ns) = session.ns.as_deref() else {
+				return Ok(surrealdb_sqlplan::MemoryCatalog::new());
+			};
+			// SECURITY: enforce namespace/database access before reading any foreign schema.
+			for db_name in &plan.databases {
+				if !session.au.can_access_ns_db(ns, db_name) {
+					return Err(TypesError::not_allowed(
+						ExecError::DbNotAllowed {
+							db: db_name.clone(),
+						}
+						.to_string(),
+						None,
+					));
+				}
+			}
+			let exec_tables = plan.tables_in(&plan.exec_db);
+			let mut catalog = if !exec_tables.is_empty() {
+				self.read_tables(
+					session,
+					Some(&plan.exec_db),
+					transaction,
+					&exec_tables,
+					sql_links::Purpose::Describing,
+					true,
+				)
+				.await?
+				.map(|d| d.catalog)
+				.unwrap_or_default()
+			} else {
+				surrealdb_sqlplan::MemoryCatalog::new()
+			};
+			let mut foreign_dbs: Vec<String> = Vec::new();
+			for read in &plan.foreign_reads {
+				if !foreign_dbs.iter().any(|d| d.eq_ignore_ascii_case(&read.database)) {
+					foreign_dbs.push(read.database.clone());
+				}
+			}
+			for fdb in &foreign_dbs {
+				let ftables = plan.tables_in(fdb);
+				let fcat = if !ftables.is_empty() {
+					self.read_tables(
+						session,
+						Some(fdb),
+						transaction,
+						&ftables,
+						sql_links::Purpose::Describing,
+						true,
+					)
+					.await?
+					.map(|d| d.catalog)
+					.unwrap_or_default()
+				} else {
+					surrealdb_sqlplan::MemoryCatalog::new()
+				};
+				catalog.add_foreign_database(fdb, fcat);
+			}
+			catalog.set_database(Some(plan.exec_db));
+			catalog.set_connection_database(plan.connection_db);
+			return Ok(catalog);
+		}
+		let recorder = sql_links::RecordingCatalog::default()
+			.with_temp_table_prefix(session.temp_tables.prefix_if_initialized());
+		let bound = surrealdb_sqlplan::binder::mysql::bind_select(
 			select,
 			&recorder,
 			&surrealdb_sqlplan::DialectPolicy::mysql(),
 			None,
 		)
-		.is_ok()
-		.then(|| recorder.into_tables());
-		self.wire_catalog(session, transaction, tables).await
+		.is_ok();
+		let fulltext = recorder.asked_fulltext();
+		let tables = bound.then(|| recorder.into_tables());
+		self.wire_catalog(session, transaction, tables, fulltext).await
+	}
+
+	/// The catalog a MySQL SELECT over the tables of the database `database`, which is not the
+	/// session's own, is described by: the tables of that database, which the statement names
+	/// with it ([`surrealdb_sqlplan::BinderCatalog::requires_database_qualifier`]).
+	///
+	/// A session that may not enter `database` is refused as the statement is when it runs, and
+	/// is told nothing about its tables.
+	#[cfg(feature = "mysql")]
+	#[tracing::instrument(level = "trace", skip_all)]
+	pub async fn mysql_catalog_in(
+		&self,
+		session: &Session,
+		transaction: Option<&Arc<Transaction>>,
+		select: &surrealdb_mysql::ast::stmt::SelectStmt,
+		database: &str,
+	) -> std::result::Result<surrealdb_sqlplan::MemoryCatalog, TypesError> {
+		let Some(ns) = session.ns.as_deref() else {
+			return Ok(surrealdb_sqlplan::MemoryCatalog::new());
+		};
+		// SECURITY: the gate `USE` applies, before the schema of `database` is read.
+		if !session.au.can_access_ns_db(ns, database) {
+			return Err(TypesError::not_allowed(
+				ExecError::DbNotAllowed {
+					db: database.to_owned(),
+				}
+				.to_string(),
+				None,
+			));
+		}
+		let recorder = sql_links::RecordingCatalog::default();
+		let bound = surrealdb_sqlplan::binder::mysql::bind_select(
+			select,
+			&recorder,
+			&surrealdb_sqlplan::DialectPolicy::mysql(),
+			None,
+		)
+		.is_ok();
+		let fulltext = recorder.asked_fulltext();
+		let tables = bound.then(|| recorder.into_tables());
+		let described = match &tables {
+			Some(tables) => {
+				let purpose = sql_links::Purpose::Describing;
+				self.read_tables(session, Some(database), transaction, tables, purpose, true)
+					.await?
+			}
+			None => None,
+		};
+		let mut catalog = match described {
+			Some(described) => described.catalog,
+			None => surrealdb_sqlplan::MemoryCatalog::new(),
+		};
+		catalog.set_database(Some(database.to_owned()));
+		if let (true, Some(tables)) = (fulltext, &tables) {
+			let indexes =
+				self.read_fulltext_indexes(session, Some(database), transaction, tables).await?;
+			for (table, index) in indexes {
+				catalog.add_fulltext_index(&table, index);
+			}
+		}
+		Ok(catalog.requiring_database_qualifier())
 	}
 
 	/// The catalog a wire front end describes a SELECT by, given the `tables` it names, or `None`
@@ -11856,11 +14727,12 @@ impl Datastore {
 		session: &Session,
 		transaction: Option<&Arc<Transaction>>,
 		tables: Option<Vec<String>>,
+		fulltext: bool,
 	) -> std::result::Result<surrealdb_sqlplan::MemoryCatalog, TypesError> {
-		let described = match tables {
+		let described = match &tables {
 			Some(tables) => {
 				let purpose = sql_links::Purpose::Describing;
-				self.read_tables(session, None, transaction, &tables, purpose, true).await?
+				self.read_tables(session, None, transaction, tables, purpose, true).await?
 			}
 			None => None,
 		};
@@ -11869,14 +14741,26 @@ impl Datastore {
 			None => surrealdb_sqlplan::MemoryCatalog::new(),
 		};
 		catalog.set_database(session.db.clone());
+		catalog.set_temp_table_prefix(session.temp_tables.prefix_if_initialized());
+		if let (true, Some(tables)) = (fulltext, &tables) {
+			for (table, index) in
+				self.read_fulltext_indexes(session, None, transaction, tables).await?
+			{
+				catalog.add_fulltext_index(&table, index);
+			}
+		}
 		Ok(catalog)
 	}
 
 	/// Parse and lower PostgreSQL SQL query text to statements and plans.
 	#[cfg(feature = "postgres")]
 	fn parse_pgsql(&self, text: &str) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
-		crate::pgsql::parse_to_statements(text, &self.capabilities.load(), &self.parser_config)
-			.map_err(|e| TypesError::validation(e.to_string(), None))
+		crate::pgsql::parse_to_statements(
+			text,
+			&self.capabilities.load().capabilities,
+			&self.parser_config,
+		)
+		.map_err(|e| TypesError::validation(e.to_string(), None))
 	}
 
 	#[cfg(not(feature = "postgres"))]
@@ -11899,7 +14783,7 @@ impl Datastore {
 			Dialect::MySql => (RouteTarget::MySql, "MySQL", "mysql"),
 			Dialect::SurrealQl | Dialect::Gql => return Ok(()),
 		};
-		if self.capabilities.load().allows_http_route(&target) {
+		if self.capabilities.load().capabilities.allows_http_route(&target) {
 			return Ok(());
 		}
 		Err(TypesError::not_allowed(
@@ -11913,8 +14797,12 @@ impl Datastore {
 	/// Parse and lower MySQL SQL query text to statements and plans.
 	#[cfg(feature = "mysql")]
 	fn parse_mysql(&self, text: &str) -> std::result::Result<Vec<TopLevelStatement>, TypesError> {
-		crate::mysql::parse_to_statements(text, &self.capabilities.load(), &self.parser_config)
-			.map_err(|e| TypesError::validation(e.to_string(), None))
+		crate::mysql::parse_to_statements(
+			text,
+			&self.capabilities.load().capabilities,
+			&self.parser_config,
+		)
+		.map_err(|e| TypesError::validation(e.to_string(), None))
 	}
 
 	#[cfg(not(feature = "mysql"))]
@@ -12108,10 +14996,13 @@ impl Datastore {
 	/// a 3.x dump writes (an unnamed silo extension, `AS` for `FROM`, a
 	/// definition without `UNSIGNED`) are read back; an ordinary query refuses
 	/// the first two, and the executor refuses the third outside an import.
+	/// The internal builtin paths parse too, because an export renders the
+	/// definitions the SQL front ends lowered, which call them.
 	fn import_parser_settings(capabilities: &Capabilities) -> ParserSettings {
 		ParserSettings {
 			surrealism_enabled: capabilities.allows_experimental(&ExperimentalTarget::Surrealism),
 			import: true,
+			internal_paths: true,
 			..ParserSettings::for_value_depth(MAX_VALUE_DEPTH)
 		}
 	}
@@ -12283,12 +15174,8 @@ impl Datastore {
 		ensure!(!sess.expired(), DatastoreError::ExpiredSession);
 		// Create a new query options
 		let opt = self.setup_options(sess);
-		// Create a default context
+		// Create a default context (carries the active request's query timeout)
 		let mut ctx = self.setup_ctx()?;
-		// Set the global query timeout
-		if let Some(timeout) = self.dynamic_configuration.get_query_timeout() {
-			ctx.add_timeout(timeout)?;
-		}
 
 		let txn_type = if val.read_only() {
 			TransactionType::Read
@@ -12306,8 +15193,7 @@ impl Datastore {
 			.transaction(txn_type)
 			.await?
 			.with_tenant_identity(Some(Arc::new(crate::observe::TenantIdentity::from(sess))))
-			.with_write_keys_limit(self.transaction_max_write_keys())
-			.enclose();
+			.with_write_keys_limit(self.transaction_max_write_keys());
 		// Store the transaction
 		ctx.set_transaction(Arc::clone(&txn));
 
@@ -12359,11 +15245,14 @@ impl Datastore {
 		// internal fault, which reads as a server problem worth retrying.
 		let ast = surrealdb_expr::parser::query_with_settings(
 			sql,
-			Self::import_parser_settings(&self.capabilities.load()),
+			Self::import_parser_settings(&self.capabilities.load().capabilities),
 		)
 		.map_err(|e| TypesError::validation(e.to_string(), None))?;
-		// Execute the SQL import
-		self.process(ast, sess, None).await.map_err(|e| anyhow::anyhow!(e))
+		// Execute the SQL import. Its parser admits the internal builtin paths, which the
+		// definitions an export renders call.
+		let mut request = QueryRequest::new(ast, sess);
+		request.internal_paths = true;
+		self.run(request).await.map_err(|e| anyhow::anyhow!(e))
 	}
 
 	/// Performs a database import from SQL
@@ -12455,7 +15344,7 @@ impl Datastore {
 			.into());
 		}
 		// Create a new readonly transaction
-		let txn = Arc::new(self.transaction(Read).await?);
+		let txn = self.transaction(Read).await?;
 		let batch_size = self.config.datastore.export_batch_size;
 		// The frame the rows are read in: the export's own transaction, with
 		// the authority of root, because a dump is the rows as stored and
@@ -12480,6 +15369,7 @@ impl Datastore {
 				.with_db(Some(db.as_str().into()))
 				.with_auth(Arc::new(crate::iam::Auth::for_root(crate::iam::Role::Owner))),
 			include_user_secrets,
+			max_write_keys: self.transaction_max_write_keys(),
 		};
 		// Return an async export job
 		Ok(async move {
@@ -12530,29 +15420,63 @@ impl Datastore {
 		surface: &'static Surface,
 		compiled_units: &Arc<crate::exec::vm::units::CompiledUnits>,
 	) -> Result<Context> {
-		let mut ctx = Context::from_ds(
-			self.id,
-			self.auth_enabled,
-			self.dynamic_configuration.clone(),
-			self.dynamic_configuration.get_query_timeout(),
-			self.slow_log.clone(),
-			self.capabilities.load_full(),
-			self.index_stores.clone(),
-			self.index_builder.clone(),
-			self.sequences.clone(),
-			Arc::clone(&self.cache),
-			#[cfg(feature = "http")]
-			self.http_client.load_full(),
-			Arc::clone(&self.function_registry),
+		// The cached handles are borrowed for the build rather than counted: every request
+		// builds from them, and a reference count on them would be contended by every core.
+		let state = self.capabilities.load();
+		let cached = self.ctx_handles.load();
+		let built;
+		let handles: &crate::ctx::DatastoreHandles = {
+			match cached.as_ref() {
+				Some(handles)
+					if Arc::ptr_eq(&handles.capabilities, &state.capabilities)
+						&& Arc::ptr_eq(&handles.compiled_units, compiled_units)
+						&& handles.auth_enabled == self.auth_enabled
+						&& {
+							#[cfg(feature = "http")]
+							let same = Arc::ptr_eq(&handles.http_client, &state.http_client);
+							#[cfg(not(feature = "http"))]
+							let same = true;
+							same
+						} =>
+				{
+					handles
+				}
+				_ => {
+					let handles = Arc::new(crate::ctx::DatastoreHandles::new(
+						self.id,
+						self.auth_enabled,
+						self.dynamic_configuration.clone(),
+						self.slow_log.clone(),
+						&state.capabilities,
+						self.index_stores.clone(),
+						self.index_builder.clone(),
+						self.sequences.clone(),
+						Arc::clone(&self.cache),
+						#[cfg(feature = "http")]
+						Arc::clone(&state.http_client),
+						Arc::clone(&self.function_registry),
+						Arc::clone(&self.live_units),
+						Arc::clone(compiled_units),
+						#[cfg(storage)]
+						self.temporary_directory.clone(),
+						self.buckets.clone(),
+						&self.config,
+						#[cfg(feature = "surrealism")]
+						Arc::clone(&self.surrealism_cache),
+					));
+					if Arc::ptr_eq(&*self.capabilities.load(), &*state) {
+						let _ =
+							self.ctx_handles.compare_and_swap(&cached, Some(Arc::clone(&handles)));
+					}
+					built = handles;
+					&built
+				}
+			}
+		};
+		let mut ctx = Context::from_handles(
+			handles,
 			surface,
-			Arc::clone(&self.live_units),
-			Arc::clone(compiled_units),
-			#[cfg(storage)]
-			self.temporary_directory.clone(),
-			self.buckets.clone(),
-			Arc::clone(&self.config),
-			#[cfg(feature = "surrealism")]
-			Arc::clone(&self.surrealism_cache),
+			self.dynamic_configuration.get_query_timeout(),
 		)?;
 		ctx.set_scheduler(self.scheduler.clone());
 		ctx.set_morsel_places(self.morsel_places.clone());
@@ -12564,7 +15488,9 @@ impl Datastore {
 
 	/// check for disallowed anonymous users
 	pub fn check_anon(&self, sess: &Session) -> Result<(), PolicyError> {
-		if self.auth_enabled && sess.au.is_anon() && !self.capabilities.load().allows_guest_access()
+		if self.auth_enabled
+			&& sess.au.is_anon()
+			&& !self.capabilities.load().capabilities.allows_guest_access()
 		{
 			Err(PolicyError::NotAllowed {
 				actor: "anonymous".to_string(),
@@ -12647,7 +15573,7 @@ impl Datastore {
 		let new_tx = || async {
 			self.transaction(Write).await.map_err(|err| TypesError::internal(err.to_string()))
 		};
-		let commit_tx = |txn: Transaction| async move {
+		let commit_tx = |txn: Arc<Transaction>| async move {
 			txn.commit().await.map_err(|err| TypesError::internal(err.to_string()))
 		};
 
@@ -12832,6 +15758,15 @@ impl Datastore {
 		Ok(query_result.finish_with_result(Ok(value)))
 	}
 
+	/// Check whether the namespace `ns` exists in the catalog without mutating state.
+	pub async fn namespace_exists(&self, ns: &str) -> std::result::Result<bool, TypesError> {
+		let map_internal = |err: anyhow::Error| TypesError::internal(err.to_string());
+		let tx = self.transaction(Read).await.map_err(map_internal)?;
+		let exists = tx.get_ns_by_name(ns, None).await;
+		let _ = tx.cancel().await;
+		exists.map(|ns| ns.is_some()).map_err(map_internal)
+	}
+
 	/// Get a db model by name.
 	///
 	/// TODO: This should not be public, but it is used by callers outside the
@@ -12880,7 +15815,7 @@ impl Datastore {
 			return Ok(ApiResponse::from_error(ApiError::PermissionDenied, req.request_id.clone()));
 		}
 
-		let tx = Arc::new(self.transaction(TransactionType::Write).await?);
+		let tx = self.transaction(TransactionType::Write).await?;
 		// Custom API handlers evaluate owner-defined expressions on behalf of
 		// external callers — statement execution in everything but name — so
 		// the write-cardinality guard applies exactly as it does to executor
@@ -12982,7 +15917,7 @@ impl Datastore {
 
 	#[cfg(feature = "http")]
 	pub fn http_client(&self) -> Arc<HttpClient> {
-		self.http_client.load_full()
+		Arc::clone(&self.capabilities.load().http_client)
 	}
 
 	/// Builds a [`NodeEndpointResolver`] backed by this datastore's catalog. Used by the
@@ -13059,6 +15994,208 @@ pub(crate) fn define_user_statement_new_with_password(
 		comment: Expr::Literal(Literal::None),
 		scram: surrealdb_expr::scram::derive(pass),
 	}
+}
+
+#[cfg(feature = "postgres")]
+fn parse_pg_lock_timeout(session: &Session) -> Option<Duration> {
+	use surrealdb_sqlplan::session_vars;
+
+	let PublicValue::Object(gucs) = session.variables.get(session_vars::PG_GUCS)? else {
+		return None;
+	};
+	let PublicValue::String(raw) = gucs.get("lock_timeout")? else {
+		return None;
+	};
+	let trimmed = raw.trim();
+	if trimmed.is_empty() || trimmed == "0" {
+		return None;
+	}
+	let (num_str, unit_mult_us): (&str, u64) = if let Some(n) = trimmed.strip_suffix("ms") {
+		(n, 1_000)
+	} else if let Some(n) = trimmed.strip_suffix("us") {
+		(n, 1)
+	} else if let Some(n) = trimmed.strip_suffix("min") {
+		(n, 60_000_000)
+	} else if let Some(n) = trimmed.strip_suffix('s') {
+		(n, 1_000_000)
+	} else if let Some(n) = trimmed.strip_suffix('h') {
+		(n, 3_600_000_000)
+	} else if let Some(n) = trimmed.strip_suffix('d') {
+		(n, 86_400_000_000)
+	} else {
+		(trimmed, 1_000)
+	};
+	let val: u64 = num_str.trim().parse().ok()?;
+	if val == 0 {
+		return None;
+	}
+	Some(Duration::from_micros(val.saturating_mul(unit_mult_us)))
+}
+
+#[cfg(feature = "postgres")]
+fn extract_pgsql_row_lock(
+	stmts: &[surrealdb_pgsql::ast::stmt::Statement],
+	session: &Session,
+) -> Option<Arc<RowLockSpec>> {
+	use surrealdb_datastore::row_locks::{RowLockMode, RowLockWait};
+	use surrealdb_pgsql::ast::stmt::{LockingStrength, LockingWaitPolicy, SelectStmt, Statement};
+
+	/// The query block of `sel` that carries its locking clauses.
+	fn locking_select(sel: &SelectStmt) -> Option<&SelectStmt> {
+		if !sel.locking.is_empty() {
+			Some(sel)
+		} else {
+			sel.group.as_deref().and_then(locking_select)
+		}
+	}
+
+	let write_timeout = parse_pg_lock_timeout(session);
+	let select = stmts.iter().find_map(|stmt| {
+		if let Statement::Select(sel) = stmt {
+			locking_select(sel)
+		} else {
+			None
+		}
+	});
+	if let Some(select) = select {
+		let clauses = &select.locking;
+		let strength = |strength: &LockingStrength| match strength {
+			LockingStrength::Update | LockingStrength::NoKeyUpdate => RowLockMode::Exclusive,
+			LockingStrength::Share | LockingStrength::KeyShare => RowLockMode::Shared,
+		};
+		// A clause without an `OF` list affects every table, and a table affected by several
+		// clauses is locked with the strongest of them.
+		let mode =
+			clauses.iter().filter(|c| c.tables.is_empty()).map(|c| strength(&c.strength)).max();
+		let wait = if clauses.iter().any(|c| matches!(c.wait_policy, LockingWaitPolicy::NoWait)) {
+			RowLockWait::NoWait
+		} else if clauses.iter().any(|c| matches!(c.wait_policy, LockingWaitPolicy::SkipLocked)) {
+			RowLockWait::SkipLocked
+		} else {
+			RowLockWait::Wait(write_timeout)
+		};
+		// An `OF` list names `FROM` items by the name the query exposes them under, their alias
+		// or their unqualified table name, while a row lock is taken on the stored table a row is
+		// read from: each name stands for the stored tables of the items it names, at the
+		// strength of its own clause.
+		let tables = if clauses.iter().any(|c| !c.tables.is_empty()) {
+			let targets = crate::pgsql::security::locking_targets(select, session.db.as_deref());
+			clauses
+				.iter()
+				.flat_map(|c| {
+					let mode = strength(&c.strength);
+					c.tables.iter().filter_map(|qn| qn.parts.last()).map(move |name| (name, mode))
+				})
+				.flat_map(|(name, mode)| {
+					targets
+						.iter()
+						.filter(move |(exposed, _)| exposed == name)
+						.map(move |(_, table)| (table.clone(), mode))
+				})
+				.collect()
+		} else {
+			Vec::new()
+		};
+		return Some(Arc::new(RowLockSpec {
+			mode,
+			wait,
+			tables,
+			write_timeout,
+		}));
+	}
+	write_timeout.map(|timeout| {
+		Arc::new(RowLockSpec {
+			mode: Some(RowLockMode::Exclusive),
+			wait: RowLockWait::Wait(Some(timeout)),
+			tables: Vec::new(),
+			write_timeout: Some(timeout),
+		})
+	})
+}
+
+/// The `innodb_lock_wait_timeout` a MySQL session has set, in seconds, or `None` when it has set
+/// none.
+#[cfg(feature = "mysql")]
+fn mysql_lock_wait_timeout(session: &Session) -> Option<i64> {
+	match session.variables.get(surrealdb_sqlplan::session_vars::MYSQL_LOCK_WAIT_TIMEOUT) {
+		Some(PublicValue::Number(surrealdb_types::Number::Int(seconds))) if *seconds > 0 => {
+			Some(*seconds)
+		}
+		_ => None,
+	}
+}
+
+/// MySQL's default `innodb_lock_wait_timeout`: how long a MySQL session's row-lock wait lasts
+/// when the session has not set one.
+#[cfg(feature = "mysql")]
+const MYSQL_DEFAULT_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// The row-locking policy of a MySQL statement: the lock clause of its locking read, if any, and
+/// the session's `innodb_lock_wait_timeout` ([`MYSQL_DEFAULT_LOCK_WAIT_TIMEOUT`] unless set),
+/// which bounds every row-lock wait the statement makes.
+#[cfg(feature = "mysql")]
+fn extract_mysql_row_lock(
+	stmts: &[surrealdb_mysql::ast::stmt::Statement],
+	session: &Session,
+) -> Option<Arc<RowLockSpec>> {
+	use std::sync::LazyLock;
+
+	use surrealdb_datastore::row_locks::{RowLockMode, RowLockWait};
+	use surrealdb_mysql::ast::stmt::{LockClause, LockType, SelectStmt, Statement};
+
+	/// The policy of a statement without a lock clause in a session that has not set
+	/// `innodb_lock_wait_timeout`, shared by every such statement.
+	static DEFAULT_SPEC: LazyLock<Arc<RowLockSpec>> = LazyLock::new(|| {
+		Arc::new(RowLockSpec {
+			mode: Some(RowLockMode::Exclusive),
+			wait: RowLockWait::Wait(Some(MYSQL_DEFAULT_LOCK_WAIT_TIMEOUT)),
+			tables: Vec::new(),
+			write_timeout: Some(MYSQL_DEFAULT_LOCK_WAIT_TIMEOUT),
+		})
+	});
+
+	fn first_lock(sel: &SelectStmt) -> Option<&LockClause> {
+		sel.lock.as_ref().or_else(|| sel.group.as_deref().and_then(first_lock))
+	}
+
+	let session_timeout =
+		mysql_lock_wait_timeout(session).map(|secs| Duration::from_secs(secs.unsigned_abs()));
+	let write_timeout = Some(session_timeout.unwrap_or(MYSQL_DEFAULT_LOCK_WAIT_TIMEOUT));
+	let lock = stmts.iter().find_map(|stmt| {
+		if let Statement::Select(sel) = stmt {
+			first_lock(sel)
+		} else {
+			None
+		}
+	});
+	if let Some(lock) = lock {
+		let mode = match lock.lock_type {
+			LockType::ForUpdate => RowLockMode::Exclusive,
+			LockType::ForShare | LockType::LockInShareMode => RowLockMode::Shared,
+		};
+		let wait = if lock.nowait {
+			RowLockWait::NoWait
+		} else if lock.skip_locked {
+			RowLockWait::SkipLocked
+		} else {
+			RowLockWait::Wait(write_timeout)
+		};
+		return Some(Arc::new(RowLockSpec {
+			mode: Some(mode),
+			wait,
+			tables: Vec::new(),
+			write_timeout,
+		}));
+	}
+	Some(match session_timeout {
+		None => Arc::clone(&DEFAULT_SPEC),
+		Some(timeout) => Arc::new(RowLockSpec {
+			mode: Some(RowLockMode::Exclusive),
+			wait: RowLockWait::Wait(Some(timeout)),
+			tables: Vec::new(),
+			write_timeout: Some(timeout),
+		}),
+	})
 }
 
 #[cfg(test)]
@@ -13692,7 +16829,7 @@ pub(crate) mod test {
 			let opened = observer.take();
 			assert!(opened.is_empty(), "{label}: a refused request opened {opened:?}");
 
-			let txn = Arc::new(ds.transaction(Read).await?);
+			let txn = ds.transaction(Read).await?;
 			let recording = txn.record_catalog_reads();
 			let err = sql_error(ds, session, source(text), Some(&txn)).await;
 			let reads = recording.finish();
@@ -13731,7 +16868,7 @@ pub(crate) mod test {
 		let session = Session::owner().with_ns("test").with_db("test");
 		for (label, source) in sql_dialects() {
 			let text = "SELECT * FROM emp, dept WHERE emp.dept = 1";
-			let txn = Arc::new(ds.transaction(Read).await?);
+			let txn = ds.transaction(Read).await?;
 			let recording = txn.record_catalog_reads();
 			let req = QueryRequest::new(source(text), &session).with_transaction(Arc::clone(&txn));
 			let results = ds.run(req).await?;
@@ -14041,7 +17178,7 @@ pub(crate) mod test {
 			std::result::Result<Vec<(String, String, bool)>, TypesError>,
 			crate::kvs::catalog_reads::CatalogReads,
 		) {
-			let txn = Arc::new(ds.transaction(Read).await.expect("a read transaction opens"));
+			let txn = ds.transaction(Read).await.expect("a read transaction opens");
 			let recording = txn.record_catalog_reads();
 			let links = ds.record_link_columns(session, Some(&txn), "emp").await;
 			let reads = recording.finish();
@@ -14107,6 +17244,228 @@ pub(crate) mod test {
 		assert!(
 			after.remove(0).result.is_ok(),
 			"scripting should be allowed after the capability swap"
+		);
+		Ok(())
+	}
+
+	/// `set_capabilities` and `setup_ctx_with` must publish and read
+	/// `(Capabilities, HttpClient)` as a single atomic snapshot: concurrent
+	/// readers hitting and missing `ctx_handles` must never observe a context
+	/// whose `Capabilities` come from one swap while its `HttpClient` comes
+	/// from another.
+	#[cfg(all(feature = "http", feature = "kv-mem", not(target_family = "wasm")))]
+	#[tokio::test]
+	async fn set_capabilities_swaps_capabilities_and_http_client_atomically() -> Result<()> {
+		use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+		use crate::dbs::capabilities::{NetTarget, Targets};
+		use crate::exec::surface::DML;
+
+		let initial_allow = Targets::from(NetTarget::Host(
+			url::Host::Domain("init-allow.example.test".into()),
+			Some(80),
+		));
+		let initial_deny = Targets::from(NetTarget::Host(
+			url::Host::Domain("init-deny.example.test".into()),
+			Some(443),
+		));
+		let ds = Datastore::builder()
+			.with_capabilities(
+				Capabilities::default()
+					.with_network_targets(initial_allow)
+					.without_network_targets(initial_deny),
+			)
+			.build_with_path("memory")
+			.await?;
+
+		let writers_remaining = AtomicUsize::new(2);
+		let failed = AtomicBool::new(false);
+		let total_checks = AtomicUsize::new(0);
+
+		std::thread::scope(|scope| {
+			for writer_id in 0..2_usize {
+				let ds = &ds;
+				let writers_remaining = &writers_remaining;
+				let failed = &failed;
+				scope.spawn(move || {
+					for step in 0..80_usize {
+						if failed.load(Ordering::Relaxed) {
+							break;
+						}
+						let allow = Targets::from(NetTarget::Host(
+							url::Host::Domain(format!("allow-{writer_id}-{step}.example.test")),
+							Some(80),
+						));
+						let deny = Targets::from(NetTarget::Host(
+							url::Host::Domain(format!("deny-{writer_id}-{step}.example.test")),
+							Some(443),
+						));
+						let caps = Capabilities::default()
+							.with_network_targets(allow)
+							.without_network_targets(deny);
+						ds.set_capabilities(caps).expect("set_capabilities must succeed");
+					}
+					writers_remaining.fetch_sub(1, Ordering::Release);
+				});
+			}
+
+			for reader_id in 0..4_usize {
+				let ds = &ds;
+				let writers_remaining = &writers_remaining;
+				let failed = &failed;
+				let total_checks = &total_checks;
+				scope.spawn(move || {
+					let mut iter = 0_usize;
+					while writers_remaining.load(Ordering::Acquire) > 0 || iter < 64 {
+						// Alternate between `compiled_units` and `edge_compiled_units` so
+						// concurrent readers exercise both cache hits and cache misses in
+						// `ctx_handles` while `set_capabilities` swaps the live snapshot.
+						let ctx = if (reader_id + iter).is_multiple_of(2) {
+							ds.setup_ctx_with(&FULL, &ds.compiled_units)
+						} else {
+							ds.setup_ctx_with(&DML, &ds.edge_compiled_units)
+						}
+						.expect("setup_ctx_with must succeed");
+
+						let caps = ctx.get_capabilities();
+						let client = ctx.http_client();
+						let filter = client.net_filter();
+						if caps.allow_net != filter.allow || caps.deny_net != filter.deny {
+							failed.store(true, Ordering::Relaxed);
+							panic!(
+								"mismatched (Capabilities, HttpClient) pair observed: \
+								 caps.allow={:?}, filter.allow={:?}, caps.deny={:?}, filter.deny={:?}",
+								caps.allow_net, filter.allow, caps.deny_net, filter.deny,
+							);
+						}
+						iter += 1;
+					}
+					total_checks.fetch_add(iter, Ordering::Relaxed);
+				});
+			}
+		});
+
+		assert!(total_checks.load(Ordering::Relaxed) >= 256);
+
+		let final_allow = Targets::from(NetTarget::Host(
+			url::Host::Domain("final-allow.example.test".into()),
+			Some(80),
+		));
+		let final_deny = Targets::from(NetTarget::Host(
+			url::Host::Domain("final-deny.example.test".into()),
+			Some(443),
+		));
+		ds.set_capabilities(
+			Capabilities::default()
+				.with_network_targets(final_allow.clone())
+				.without_network_targets(final_deny.clone()),
+		)?;
+
+		let ctx = ds.setup_ctx()?;
+		assert_eq!(ctx.get_capabilities().allow_net, final_allow);
+		assert_eq!(ctx.get_capabilities().deny_net, final_deny);
+		assert_eq!(ctx.http_client().net_filter().allow, final_allow);
+		assert_eq!(ctx.http_client().net_filter().deny, final_deny);
+
+		let cached = ds.ctx_handles.load();
+		let cached = cached.as_ref().expect("ctx_handles should cache current handles");
+		assert_eq!(cached.capabilities.allow_net, final_allow);
+		assert_eq!(cached.http_client.net_filter().allow, final_allow);
+		Ok(())
+	}
+
+	/// Every context built on any thread holds the datastore's own capabilities
+	/// allocation: the caches of parsed and compiled statements key on its
+	/// identity, so a context holding a copy would miss them.
+	#[cfg(feature = "kv-mem")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn contexts_share_the_datastore_capabilities_allocation() -> Result<()> {
+		let ds = Arc::new(Datastore::new("memory").await?);
+		let expected = Arc::clone(&ds.capabilities.load().capabilities);
+		let mut builds = Vec::new();
+		for _ in 0..16 {
+			let ds = Arc::clone(&ds);
+			builds.push(std::thread::spawn(move || {
+				ds.setup_ctx().map(|ctx| Arc::as_ptr(&ctx.get_capabilities()) as usize)
+			}));
+		}
+		for build in builds {
+			let held = build.join().expect("the build thread")?;
+			assert_eq!(held, Arc::as_ptr(&expected) as usize);
+		}
+		Ok(())
+	}
+
+	/// After `set_capabilities` tightens `deny_net`, a newly built context must
+	/// enforce the tightened redirect filter on outbound HTTP redirects rather
+	/// than reusing a cached `HttpClient` from the previous snapshot.
+	#[cfg(all(feature = "http", feature = "kv-mem", not(target_family = "wasm")))]
+	#[tokio::test]
+	async fn set_capabilities_tightens_http_redirect_filter_immediately() -> Result<()> {
+		use std::net::Ipv4Addr;
+
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use tokio::net::TcpListener;
+
+		use crate::dbs::capabilities::{NetTarget, Targets};
+
+		let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+		let target_port = target_listener.local_addr()?.port();
+		let origin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+		let origin_port = origin_listener.local_addr()?.port();
+
+		let _target_srv = tokio::spawn(async move {
+			while let Ok((mut socket, _)) = target_listener.accept().await {
+				let mut buf = [0_u8; 512];
+				let _ = socket.read(&mut buf).await;
+				let _ = socket
+					.write_all(
+						b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+					)
+					.await;
+			}
+		});
+		let _origin_srv = tokio::spawn(async move {
+			let resp = format!(
+				"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+			);
+			while let Ok((mut socket, _)) = origin_listener.accept().await {
+				let mut buf = [0_u8; 512];
+				let _ = socket.read(&mut buf).await;
+				let _ = socket.write_all(resp.as_bytes()).await;
+			}
+		});
+
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.build_with_path("memory")
+			.await?;
+		let origin_url = url::Url::parse(&format!("http://127.0.0.1:{origin_port}/"))?;
+
+		// Warm `ctx_handles` and confirm redirects to `target_port` succeed initially.
+		let ctx_before = ds.setup_ctx()?;
+		let resp_before =
+			ctx_before.http_client().request(http::Method::GET, origin_url.clone())?.send().await?;
+		assert_eq!(resp_before.status(), http::StatusCode::OK);
+
+		// Tighten network capabilities to deny `127.0.0.1:target_port` while keeping
+		// `127.0.0.1:origin_port` allowed.
+		let denied_hop = NetTarget::Host(url::Host::Ipv4(Ipv4Addr::LOCALHOST), Some(target_port));
+		ds.set_capabilities(
+			Capabilities::all().without_network_targets(Targets::from(denied_hop)),
+		)?;
+
+		let ctx_after = ds.setup_ctx()?;
+		ctx_after.check_allowed_net(&origin_url).await?;
+		let err = ctx_after
+			.http_client()
+			.request(http::Method::GET, origin_url)?
+			.send()
+			.await
+			.expect_err("redirect hop to newly denied port must be blocked");
+		assert!(
+			err.is_redirect() || err.to_string().contains(&target_port.to_string()),
+			"unexpected error: {err:?}"
 		);
 		Ok(())
 	}
@@ -14259,238 +17618,6 @@ pub(crate) mod test {
 
 	#[cfg(feature = "gql")]
 	#[tokio::test]
-	async fn gql_label_mutation_rejected() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(&ds, &ses, "CREATE person:1 SET name = 'A';").await?;
-		let err = run_gql_err(&ds, &ses, "MATCH (n:person) SET n:Archived").await;
-		assert!(err.contains("Label mutation is not supported"), "{err}");
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_set_all_properties_replaces_and_multi_item() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(&ds, &ses, "CREATE person:1 SET name = 'A', age = 30, city = 'L';").await?;
-		// `SET n = {…}` replaces ALL user properties (age is dropped).
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (n:person) SET n = {name: 'A2', city: 'X'} RETURN n.name AS name, n.city AS city",
-		)
-		.await?;
-		assert_eq!(
-			val,
-			PublicValue::Array(surrealdb_types::array![object! { name: "A2", city: "X" }])
-		);
-		// The dropped `age` does not match.
-		let val =
-			run_gql(&ds, &ses, "MATCH (n:person) WHERE n.age = 30 RETURN n.name AS name").await?;
-		assert_eq!(val, PublicValue::Array(surrealdb_types::array![]));
-		// Multi-item SET on distinct properties.
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (n:person) SET n.age = 5, n.city = 'Z' RETURN n.age AS age, n.city AS city",
-		)
-		.await?;
-		assert_eq!(val, PublicValue::Array(surrealdb_types::array![object! { age: 5, city: "Z" }]));
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_multi_statement_set_last_wins() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(&ds, &ses, "CREATE person:1 SET name = 'A', age = 1;").await?;
-		// Two SET statements in one query: the second sees the first's write.
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (n:person) SET n.age = 5 SET n.age = n.age + 1 RETURN n.age AS age",
-		)
-		.await?;
-		assert_eq!(val, PublicValue::Array(surrealdb_types::array![object! { age: 6 }]));
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_edge_set_remove_delete() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(
-			&ds,
-			&ses,
-			"CREATE person:1 SET name = 'A'; CREATE person:2 SET name = 'B'; \
-			RELATE person:1->knows->person:2 SET since = 2020;",
-		)
-		.await?;
-		// SET a property on a bound edge.
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (a:person)-[k:knows]->(b:person) SET k.since = 2099 RETURN k.since AS since",
-		)
-		.await?;
-		assert_eq!(val, PublicValue::Array(surrealdb_types::array![object! { since: 2099 }]));
-		// DELETE a bound edge (NODETACH default is fine: an edge has no sub-edges).
-		let val = run_gql(&ds, &ses, "MATCH (a:person)-[k:knows]->(b:person) DELETE k").await?;
-		assert_eq!(val, PublicValue::Array(surrealdb_types::array![]));
-		let val =
-			run_gql(&ds, &ses, "MATCH (a:person)-[:knows]->(b:person) RETURN a.name AS a").await?;
-		assert_eq!(val, PublicValue::Array(surrealdb_types::array![]));
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_fanout_set_is_consistent_per_row() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(
-			&ds,
-			&ses,
-			"CREATE person:1 SET name = 'A', age = 30; CREATE person:2 SET name = 'B'; \
-			CREATE person:3 SET name = 'C'; RELATE person:1->knows->person:2; \
-			RELATE person:1->knows->person:3;",
-		)
-		.await?;
-		// `a` fans out to two rows; SET a.age = 7 must show a consistent AFTER image
-		// on both rows (no stale pre-mutation binding is read on a duplicate).
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (a:person)-[:knows]->(b:person) WHERE a.name = 'A' SET a.age = 7 \
-			RETURN a.age AS age, b.name AS b ORDER BY b",
-		)
-		.await?;
-		assert_eq!(
-			val,
-			PublicValue::Array(surrealdb_types::array![
-				object! { age: 7, b: "B" },
-				object! { age: 7, b: "C" }
-			])
-		);
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_detach_delete_nulls_cascaded_edge_binding() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(
-			&ds,
-			&ses,
-			"CREATE person:1 SET name = 'A'; CREATE person:2 SET name = 'B'; \
-			RELATE person:1->knows->person:2 SET since = 2020;",
-		)
-		.await?;
-		// DETACH DELETE on `a` cascades the `k` edge; `k` is nulled in the
-		// RETURN rather than surfacing the stale (deleted) edge.
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (a:person)-[k:knows]->(b:person) WHERE a.name = 'A' DETACH DELETE a \
-			RETURN a AS a, k AS k, b.name AS b",
-		)
-		.await?;
-		assert_eq!(
-			val,
-			PublicValue::Array(surrealdb_types::array![object! {
-				a: PublicValue::Null,
-				k: PublicValue::Null,
-				b: "B"
-			}])
-		);
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_insert_left_edge_chain_and_repeated_anon() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(&ds, &ses, "CREATE person:1 SET name = 'A'; CREATE person:2 SET name = 'B';")
-			.await?;
-		// A left-pointing INSERT edge relates b -> a.
-		run_gql(
-			&ds,
-			&ses,
-			"MATCH (a:person WHERE a.name = 'A') MATCH (b:person WHERE b.name = 'B') \
-			INSERT (a)<-[:knows]-(b)",
-		)
-		.await?;
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (x:person)-[:knows]->(y:person) RETURN x.name AS x, y.name AS y",
-		)
-		.await?;
-		assert_eq!(val, PublicValue::Array(surrealdb_types::array![object! { x: "B", y: "A" }]));
-		// A chained INSERT creates three new nodes and two edges.
-		run_gql(
-			&ds,
-			&ses,
-			"INSERT (x:item {n: 1})-[:link]->(y:item {n: 2})-[:link]->(z:item {n: 3})",
-		)
-		.await?;
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (a:item)-[:link]->(b:item) RETURN a.n AS a, b.n AS b ORDER BY a",
-		)
-		.await?;
-		assert_eq!(
-			val,
-			PublicValue::Array(surrealdb_types::array![
-				object! { a: 1, b: 2 },
-				object! { a: 2, b: 3 }
-			])
-		);
-		// Repeated anonymous nodes in one INSERT create distinct records.
-		run_gql(&ds, &ses, "INSERT (:tag {v: 1}), (:tag {v: 1})").await?;
-		let val = run_gql(&ds, &ses, "MATCH (t:tag) RETURN t.v AS v ORDER BY v").await?;
-		assert_eq!(
-			val,
-			PublicValue::Array(surrealdb_types::array![object! { v: 1 }, object! { v: 1 }])
-		);
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_mutation_rejection_ledger() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		// Each lowers (or parses) to a precise rejection. No data needed — these
-		// fail before execution.
-		let cases: &[(&str, &str)] = &[
-			// Mutating a variable not bound by the read body.
-			("MATCH (n:person) SET x.age = 1", "Unknown variable"),
-			// Mutating a path variable (a composite, not a record).
-			("MATCH p = (a:person)-[:knows]->(b:person) SET p.x = 1", "group or path variable"),
-			// `SET a = {…}` setting a reserved key.
-			("MATCH (n:person) SET n = {id: 1}", "reserved `id` key"),
-			// Per-property SET of a reserved edge endpoint (the native write path
-			// would otherwise silently re-stamp `out`, so it is rejected up front).
-			("MATCH (a:person)-[k:knows]->(b:person) SET k.out = 1", "reserved `out` key"),
-			// Label mutation via REMOVE.
-			("MATCH (n:person) REMOVE n:Foo", "Label mutation is not supported"),
-			// INSERT re-declaring a MATCH-bound variable as a new (labelled) node.
-			("MATCH (a:person) INSERT (a:thing)", "already bound"),
-			// INSERT node that is neither labelled nor a bound-variable reference.
-			("INSERT (x)", "must declare a label"),
-			// Undirected INSERT edge.
-			("INSERT (a:person)~[:knows]~(b:person)", "Undirected INSERT edges"),
-			// DELETE of a non-variable expression.
-			("MATCH (n:person) DELETE n.age", "bound variable"),
-		];
-		for (query, expected) in cases {
-			let err = run_gql_err(&ds, &ses, query).await;
-			assert!(err.contains(expected), "query {query:?}: expected {expected:?}, got: {err}");
-		}
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
 	async fn gql_mutation_respects_record_permissions() -> Result<()> {
 		let (ds, ses) = gql_test_ds().await?;
 		// Owner: a table that denies create/update (but allows select), seeded
@@ -14571,122 +17698,6 @@ pub(crate) mod test {
 				object! { name: "B" }
 			])
 		);
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_match_after_set_rereads_live_state() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(
-			&ds,
-			&ses,
-			"CREATE person:1 SET name = 'A', tier = 'bronze'; \
-			CREATE person:2 SET name = 'B', tier = 'gold';",
-		)
-		.await?;
-		// A read step after a write re-scans the live (post-write) state in the same
-		// transaction: promoting A to gold and then MATCHing on `tier = 'gold'` finds
-		// both A (just written) and B.
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (n:person WHERE n.name = 'A') SET n.tier = 'gold' \
-			MATCH (m:person WHERE m.tier = 'gold') RETURN m.name AS name ORDER BY name",
-		)
-		.await?;
-		assert_eq!(
-			val,
-			PublicValue::Array(surrealdb_types::array![
-				object! { name: "A" },
-				object! { name: "B" }
-			])
-		);
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_match_after_delete_rereads_live_state() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(&ds, &ses, "CREATE person:1 SET name = 'A'; CREATE person:2 SET name = 'B';")
-			.await?;
-		// The trailing MATCH does not observe the row the DELETE removed.
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (n:person WHERE n.name = 'A') DETACH DELETE n \
-			MATCH (m:person) RETURN m.name AS name ORDER BY name",
-		)
-		.await?;
-		assert_eq!(val, PublicValue::Array(surrealdb_types::array![object! { name: "B" }]));
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_match_after_insert_sees_new_node_and_anchors_on_binding() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(&ds, &ses, "CREATE person:1 SET name = 'A', age = 20;").await?;
-		// A trailing MATCH re-scans and observes the just-inserted node, and can join
-		// on the binding the INSERT created (`a.age` anchors the predicate on `b`).
-		let val = run_gql(
-			&ds,
-			&ses,
-			"INSERT (a:person {name: 'New', age: 20}) \
-			MATCH (b:person WHERE b.age = a.age) RETURN b.name AS name ORDER BY name",
-		)
-		.await?;
-		assert_eq!(
-			val,
-			PublicValue::Array(surrealdb_types::array![
-				object! { name: "A" },
-				object! { name: "New" }
-			])
-		);
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_optional_match_after_set_rereads_live_state() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(&ds, &ses, "CREATE person:1 SET name = 'A'; CREATE person:2 SET name = 'B';")
-			.await?;
-		// An OPTIONAL block after a write takes the general left-join path (the
-		// mutating accumulator is the join's probe side, the OPTIONAL read is its
-		// build side). The OPTIONAL must still observe the write: after promoting A
-		// to gold, `OPTIONAL MATCH (m:person WHERE m.tier = 'gold')` matches A (just
-		// written), so `m` is bound, NOT null-filled.
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (n:person WHERE n.name = 'A') SET n.tier = 'gold' \
-					OPTIONAL MATCH (m:person WHERE m.tier = 'gold') \
-					RETURN n.name AS n, m.name AS m",
-		)
-		.await?;
-		assert_eq!(val, PublicValue::Array(surrealdb_types::array![object! { n: "A", m: "A" }]));
-		Ok(())
-	}
-
-	#[cfg(feature = "gql")]
-	#[tokio::test]
-	async fn gql_optional_match_after_insert_sees_new_node() -> Result<()> {
-		let (ds, ses) = gql_test_ds().await?;
-		execute_all(&ds, &ses, "CREATE person:1 SET name = 'A';").await?;
-		// An OPTIONAL block after an INSERT must see the just-created node. The
-		// INSERT runs once per matched `person`; the trailing OPTIONAL re-scans
-		// `tag` and binds `m` to the new node rather than null-filling it.
-		let val = run_gql(
-			&ds,
-			&ses,
-			"MATCH (a:person WHERE a.name = 'A') INSERT (t:tag {name: 'X'}) \
-			OPTIONAL MATCH (m:tag) \
-			RETURN m.name AS m",
-		)
-		.await?;
-		assert_eq!(val, PublicValue::Array(surrealdb_types::array![object! { m: "X" }]));
 		Ok(())
 	}
 
@@ -16235,6 +19246,7 @@ pub(crate) mod test {
 				p,
 				allow_list,
 				ix.format_version,
+				None,
 			)
 			.await;
 			let second = IndexOperation::prepare_fulltext_compaction(
@@ -16244,6 +19256,7 @@ pub(crate) mod test {
 				p,
 				allow_list,
 				ix.format_version,
+				None,
 			)
 			.await;
 			txn.cancel().await?;
@@ -16294,7 +19307,7 @@ pub(crate) mod test {
 			panic!("hnsw_idx is not an HNSW index");
 		};
 		let (first, second) = {
-			let txn = Arc::new(ds.transaction(Read).await?);
+			let txn = ds.transaction(Read).await?;
 			let ctx = compaction_ctx(&ds, &txn)?;
 			let first =
 				IndexOperation::prepare_hnsw_compaction(&ctx, &ikb, ix.format_version).await;
@@ -16307,7 +19320,7 @@ pub(crate) mod test {
 		// apply has committed.
 		let step = first.guard_step(&ikb);
 
-		let txn = Arc::new(ds.transaction(Write).await?);
+		let txn = ds.transaction(Write).await?;
 		let ctx = compaction_ctx(&ds, &txn)?;
 		let applied = IndexOperation::apply_hnsw_compaction(
 			&ctx,
@@ -16322,7 +19335,7 @@ pub(crate) mod test {
 		assert!(applied.applied(), "the first plan must apply: {applied:?}");
 		txn.commit().await?;
 		assert!(step.run(&txn).await?, "the first plan drained its shards");
-		let txn = Arc::new(ds.transaction(Write).await?);
+		let txn = ds.transaction(Write).await?;
 		let ctx = compaction_ctx(&ds, &txn)?;
 		let applied = IndexOperation::apply_hnsw_compaction(
 			&ctx,
@@ -16359,7 +19372,7 @@ pub(crate) mod test {
 			panic!("diskann_idx is not a DiskANN index");
 		};
 		let (first, second) = {
-			let txn = Arc::new(ds.transaction(Read).await?);
+			let txn = ds.transaction(Read).await?;
 			let ctx = compaction_ctx(&ds, &txn)?;
 			let first = IndexOperation::prepare_diskann_compaction(&ctx, &ikb).await;
 			let second = IndexOperation::prepare_diskann_compaction(&ctx, &ikb).await;
@@ -16370,7 +19383,7 @@ pub(crate) mod test {
 		for (plan, expected) in
 			[(first, CompactionApply::Applied), (second, CompactionApply::LostRace)]
 		{
-			let txn = Arc::new(ds.transaction(Write).await?);
+			let txn = ds.transaction(Write).await?;
 			let ctx = compaction_ctx(&ds, &txn)?;
 			let applied = IndexOperation::apply_diskann_compaction(
 				&ctx,
@@ -16596,7 +19609,7 @@ pub(crate) mod test {
 		index: &str,
 	) -> Result<crate::idx::trees::store::hnsw::SharedHnswIndex> {
 		let table = TableName::from(table);
-		let txn = Arc::new(ds.transaction(Read).await?);
+		let txn = ds.transaction(Read).await?;
 		let ns = txn.get_ns_by_name("test", None).await?.unwrap();
 		let db = txn.get_db_by_name("test", "test", None).await?.unwrap();
 		let tb = txn.get_tb(ns.namespace_id, db.database_id, &table, None).await?.unwrap();
@@ -16979,6 +19992,496 @@ pub(crate) mod test {
 		assert!(
 			Arc::ptr_eq(&before, &after),
 			"a staged apply error leaves the resident graph untouched and must not evict the wrapper"
+		);
+		Ok(())
+	}
+
+	async fn knn_record_ids(ds: &Datastore, session: &Session, sql: &str) -> Result<Vec<String>> {
+		use surrealdb_types::ToSql as _;
+
+		let mut response = ds.execute(sql, session, None).await?;
+		let rows = response.remove(0).result?.into_array().expect("expected array result");
+		Ok(rows
+			.into_iter()
+			.map(|row| {
+				let obj = row.into_object().expect("expected row object");
+				obj.get("id").expect("expected id field").to_sql()
+			})
+			.collect())
+	}
+
+	async fn run_in_transaction(
+		ds: &Datastore,
+		session: &Session,
+		txn: &Arc<Transaction>,
+		sql: &str,
+	) -> Result<()> {
+		let request = QueryRequest::new(sql, session).with_transaction(Arc::clone(txn));
+		for response in ds.run(request).await? {
+			response.result?;
+		}
+		Ok(())
+	}
+
+	/// Retiring an index evicts its process-local wrapper and caches only when
+	/// the retirement commits, so a rolled-back `REMOVE INDEX`, `DEFINE INDEX …
+	/// OVERWRITE`, `REMOVE TABLE`, or cancelled caller-owned transaction keeps
+	/// the loaded HNSW graph and vector cache intact and answering.
+	#[tokio::test]
+	async fn hnsw_rolled_back_retirement_keeps_the_loaded_index_and_caches() -> Result<()> {
+		let (ds, session) = new_index_compaction_test_ds().await?;
+		execute_all(&ds, &session, HNSW_COMPACTION_SQL).await?;
+		let ikb = index_key_base(&ds, "vec", "hnsw_idx").await?;
+		ds.process_index_compaction(&ikb, CancellationToken::new()).await?;
+
+		let (table_id, format_version) = {
+			let txn = ds.transaction(Read).await?;
+			let tb = txn.expect_tb(ikb.ns(), ikb.db(), ikb.table()).await?;
+			let ix = txn
+				.get_tb_index(ikb.ns(), ikb.db(), ikb.table(), "hnsw_idx", None)
+				.await?
+				.expect("index must exist");
+			txn.cancel().await?;
+			(tb.table_id, ix.format_version)
+		};
+
+		// Warm both the wrapper and the vector/doc-id caches through a kNN query.
+		assert_eq!(
+			knn_record_ids(&ds, &session, "SELECT id FROM vec WHERE vector <|2,40|> [1, 2];")
+				.await?,
+			vec!["vec:1", "vec:2"]
+		);
+		let before = ds
+			.index_store()
+			.peek_index_hnsw(table_id, &ikb)
+			.await
+			.expect("kNN query must load the HNSW wrapper");
+		let cached_before =
+			ds.index_store().hnsw_cached_entry_count(table_id, &ikb, format_version);
+		assert!(cached_before > 0, "kNN query must populate the HNSW cache");
+
+		for cancelled_sql in [
+			"BEGIN; REMOVE INDEX hnsw_idx ON vec; CANCEL;",
+			"BEGIN; DEFINE INDEX OVERWRITE hnsw_idx ON vec FIELDS vector HNSW DIMENSION 2 DIST MANHATTAN TYPE F32 EFC 16 M 4; CANCEL;",
+			"DEFINE INDEX OVERWRITE hnsw_idx ON vec FIELDS vector HNSW DIMENSION 4 DIST EUCLIDEAN TYPE F32 EFC 16 M 4;",
+			"BEGIN; REMOVE TABLE vec; CANCEL;",
+		] {
+			let responses = ds.execute(cancelled_sql, &session, None).await?;
+			assert!(
+				responses.iter().any(|r| r.result.is_err()),
+				"`{cancelled_sql}` must report the cancellation"
+			);
+			let after = ds
+				.index_store()
+				.peek_index_hnsw(table_id, &ikb)
+				.await
+				.expect("rolled-back retirement must keep the HNSW wrapper resident");
+			assert!(
+				Arc::ptr_eq(&before, &after),
+				"`{cancelled_sql}` must not replace or evict the loaded HNSW wrapper"
+			);
+			assert_eq!(
+				ds.index_store().hnsw_cached_entry_count(table_id, &ikb, format_version),
+				cached_before,
+				"`{cancelled_sql}` must keep the HNSW cache entries intact"
+			);
+		}
+
+		// Also verify the staged window itself in an explicit caller-owned transaction.
+		let txn = ds.transaction(Write).await?;
+		run_in_transaction(&ds, &session, &txn, "REMOVE INDEX hnsw_idx ON vec;").await?;
+		let during = ds
+			.index_store()
+			.peek_index_hnsw(table_id, &ikb)
+			.await
+			.expect("staged uncommitted REMOVE INDEX must not evict the HNSW wrapper early");
+		assert!(Arc::ptr_eq(&before, &during));
+		assert_eq!(
+			ds.index_store().hnsw_cached_entry_count(table_id, &ikb, format_version),
+			cached_before
+		);
+		txn.cancel().await?;
+
+		let after_cancel = ds
+			.index_store()
+			.peek_index_hnsw(table_id, &ikb)
+			.await
+			.expect("cancelling the caller-owned transaction must keep the wrapper");
+		assert!(Arc::ptr_eq(&before, &after_cancel));
+
+		// The index keeps answering and accepting new writes with no stale or missing state.
+		execute_all(&ds, &session, "CREATE vec:3 SET vector = [8, 9] RETURN NONE;").await?;
+		ds.process_index_compaction(&ikb, CancellationToken::new()).await?;
+		assert_eq!(
+			knn_record_ids(&ds, &session, "SELECT id FROM vec WHERE vector <|3,40|> [1, 2];")
+				.await?,
+			vec!["vec:1", "vec:2", "vec:3"]
+		);
+		Ok(())
+	}
+
+	/// DiskANN counterpart to [`hnsw_rolled_back_retirement_keeps_the_loaded_index_and_caches`].
+	#[cfg(diskann)]
+	#[tokio::test]
+	async fn diskann_rolled_back_retirement_keeps_the_loaded_index_and_caches() -> Result<()> {
+		let (ds, session) = new_index_compaction_test_ds().await?;
+		execute_all(&ds, &session, DISKANN_COMPACTION_SQL).await?;
+		let ikb = index_key_base(&ds, "dvec", "diskann_idx").await?;
+		ds.process_index_compaction(&ikb, CancellationToken::new()).await?;
+
+		let (table_id, format_version) = {
+			let txn = ds.transaction(Read).await?;
+			let tb = txn.expect_tb(ikb.ns(), ikb.db(), ikb.table()).await?;
+			let ix = txn
+				.get_tb_index(ikb.ns(), ikb.db(), ikb.table(), "diskann_idx", None)
+				.await?
+				.expect("index must exist");
+			txn.cancel().await?;
+			(tb.table_id, ix.format_version)
+		};
+
+		assert_eq!(
+			knn_record_ids(&ds, &session, "SELECT id FROM dvec WHERE vector <|2,40|> [1, 2];")
+				.await?,
+			vec!["dvec:1", "dvec:2"]
+		);
+		let before = ds
+			.index_store()
+			.peek_index_diskann(table_id, &ikb)
+			.await
+			.expect("kNN query must load the DiskANN wrapper");
+		let cached_before =
+			ds.index_store().diskann_cached_entry_count(table_id, &ikb, format_version);
+		assert!(cached_before > 0, "kNN query must populate the DiskANN cache");
+
+		let txn = ds.transaction(Write).await?;
+		run_in_transaction(&ds, &session, &txn, "REMOVE INDEX diskann_idx ON dvec;").await?;
+		let during = ds
+			.index_store()
+			.peek_index_diskann(table_id, &ikb)
+			.await
+			.expect("staged uncommitted REMOVE INDEX must not evict DiskANN early");
+		assert!(Arc::ptr_eq(&before, &during));
+		txn.cancel().await?;
+
+		let responses =
+			ds.execute("BEGIN; REMOVE INDEX diskann_idx ON dvec; CANCEL;", &session, None).await?;
+		assert!(responses.iter().any(|r| r.result.is_err()));
+
+		let after = ds
+			.index_store()
+			.peek_index_diskann(table_id, &ikb)
+			.await
+			.expect("cancelled REMOVE INDEX must keep the DiskANN wrapper");
+		assert!(Arc::ptr_eq(&before, &after));
+		assert_eq!(
+			ds.index_store().diskann_cached_entry_count(table_id, &ikb, format_version),
+			cached_before
+		);
+		assert_eq!(
+			knn_record_ids(&ds, &session, "SELECT id FROM dvec WHERE vector <|2,40|> [1, 2];")
+				.await?,
+			vec!["dvec:1", "dvec:2"]
+		);
+		Ok(())
+	}
+
+	/// When another session loads and queries an index while a retiring
+	/// transaction has staged `REMOVE INDEX` (before `COMMIT`), committing the
+	/// retirement evicts both the wrapper and its cached vectors, so nothing
+	/// serves the retired index's state afterwards — even to a new index on the
+	/// same table that reuses the same `(TableId, IndexId, format_version)`.
+	#[tokio::test]
+	async fn hnsw_concurrent_load_during_staged_retirement_is_evicted_on_commit() -> Result<()> {
+		let (ds, session) = new_index_compaction_test_ds().await?;
+		execute_all(&ds, &session, "DEFINE TABLE vec SCHEMALESS;").await?;
+
+		// Seed a pre-sequence index definition at IndexId(0) without advancing
+		// `Sequences::next_index_id` yet: once this index is removed and
+		// reclaimed, the first `DEFINE INDEX` on `vec` seeds from the empty
+		// catalog at IndexId(0) on the exact same `TableId`, exercising key
+		// reuse directly alongside commit-time eviction.
+		let (table_id, format_version, ikb) = {
+			let txn = ds.transaction(Write).await?;
+			let ns = txn.get_ns_by_name("test", None).await?.expect("ns must exist");
+			let db = txn.get_db_by_name("test", "test", None).await?.expect("db must exist");
+			let table = TableName::from("vec");
+			let tb = txn.expect_tb(ns.namespace_id, db.database_id, &table).await?;
+			let format_version = crate::catalog::admitted_index_format_version(
+				crate::catalog::INDEX_FORMAT_VERSION,
+				false,
+			);
+			let ix = crate::catalog::IndexDefinition {
+				index_id: crate::catalog::IndexId(0),
+				name: "hnsw_idx".into(),
+				table_name: table.clone(),
+				cols: vec![crate::expr::Idiom::field("vector".to_owned())],
+				index: Index::Hnsw(crate::catalog::HnswParams {
+					dimension: 2,
+					distance: crate::catalog::Distance::Euclidean,
+					vector_type: crate::catalog::VectorType::F32,
+					m: 4,
+					m0: 8,
+					ef_construction: 16,
+					ml: (1.0 / 4.0_f64.ln()).into(),
+					extend_candidates: false,
+					keep_pruned_connections: false,
+					use_hashed_vector: false,
+					quantizer: Default::default(),
+				}),
+				comment: None,
+				prepare_remove: false,
+				nulls_not_distinct: false,
+				count_cond: None,
+				format_version,
+				where_cond: None,
+				key_exprs: None,
+			};
+			txn.put_tb_index(ns.namespace_id, db.database_id, &table, &ix).await?;
+			txn.replace_tb(
+				"test",
+				"test",
+				&crate::catalog::TableDefinition {
+					cache_indexes_ts: uuid::Uuid::now_v7(),
+					..(*tb).clone()
+				},
+			)
+			.await?;
+			txn.commit().await?;
+			(
+				tb.table_id,
+				format_version,
+				IndexKeyBase::new(ns.namespace_id, db.database_id, table, ix.index_id),
+			)
+		};
+
+		execute_all(
+			&ds,
+			&session,
+			"CREATE vec:1 SET vector = [10, 0] RETURN NONE;
+			 CREATE vec:2 SET vector = [0, 10] RETURN NONE;",
+		)
+		.await?;
+		ds.process_index_compaction(&ikb, CancellationToken::new()).await?;
+
+		// Start with IndexStores empty so the concurrent reader during the
+		// staged retirement is guaranteed to populate both the wrapper and cache.
+		ds.index_store().remove_hnsw_index(table_id, ikb.clone(), format_version).await?;
+		assert!(ds.index_store().peek_index_hnsw(table_id, &ikb).await.is_none());
+		assert_eq!(ds.index_store().hnsw_cached_entry_count(table_id, &ikb, format_version), 0);
+
+		let retiring_txn = ds.transaction(Write).await?;
+		run_in_transaction(&ds, &session, &retiring_txn, "REMOVE INDEX hnsw_idx ON vec;").await?;
+
+		// Concurrent session loads and queries the index before `retiring_txn` commits.
+		let other_session = Session::owner().with_ns("test").with_db("test");
+		assert_eq!(
+			knn_record_ids(
+				&ds,
+				&other_session,
+				"SELECT id FROM vec WHERE vector <|1,40|> [10, 0];"
+			)
+			.await?,
+			vec!["vec:1"]
+		);
+		let concurrently_loaded = ds
+			.index_store()
+			.peek_index_hnsw(table_id, &ikb)
+			.await
+			.expect("concurrent query before commit must load the HNSW wrapper");
+		assert!(
+			ds.index_store().hnsw_cached_entry_count(table_id, &ikb, format_version) > 0,
+			"concurrent query before commit must populate the HNSW cache"
+		);
+
+		// Committing the staged retirement must evict the concurrently loaded state.
+		retiring_txn.commit().await?;
+		assert!(
+			ds.index_store().peek_index_hnsw(table_id, &ikb).await.is_none(),
+			"commit must evict the retired HNSW wrapper loaded by the concurrent session"
+		);
+		assert_eq!(
+			ds.index_store().hnsw_cached_entry_count(table_id, &ikb, format_version),
+			0,
+			"commit must evict all cached HNSW entries for the retired index"
+		);
+
+		// Reclaim the retired index's persisted prefix, flip the records' vectors,
+		// and define a new index on the same table (which seeds at IndexId(0) on
+		// the same TableId). Nothing may serve the retired index's graph or vectors.
+		for _ in 0..2 {
+			Datastore::reclaim_tombstones(
+				Arc::clone(&ds),
+				Duration::from_secs(60),
+				Duration::ZERO,
+				CancellationToken::new(),
+			)
+			.await?;
+		}
+		execute_all(
+			&ds,
+			&session,
+			"UPDATE vec:1 SET vector = [0, 10] RETURN NONE;
+			 UPDATE vec:2 SET vector = [10, 0] RETURN NONE;
+			 DEFINE INDEX new_hnsw ON vec FIELDS vector HNSW DIMENSION 2 DIST EUCLIDEAN TYPE F32 EFC 16 M 4;",
+		)
+		.await?;
+		let new_ikb = index_key_base(&ds, "vec", "new_hnsw").await?;
+		assert_eq!(
+			new_ikb.index(),
+			ikb.index(),
+			"the new index on the same TableId must reuse IndexId(0) in this pre-sequence fixture"
+		);
+		ds.process_index_compaction(&new_ikb, CancellationToken::new()).await?;
+
+		let rebuilt = loaded_hnsw_index(&ds, "vec", "new_hnsw").await?;
+		assert!(
+			!Arc::ptr_eq(&concurrently_loaded, &rebuilt),
+			"the new index must not inherit the retired index's wrapper"
+		);
+		assert_eq!(
+			knn_record_ids(&ds, &session, "SELECT id FROM vec WHERE vector <|1,40|> [10, 0];")
+				.await?,
+			vec!["vec:2"],
+			"kNN must answer from the new index's vectors, never the retired index's"
+		);
+		Ok(())
+	}
+
+	/// `DEFINE INDEX … OVERWRITE` evicts the retired index's state on commit —
+	/// even when a concurrent session reloads the old index before commit —
+	/// while keeping the replacement index's state intact.
+	#[tokio::test]
+	async fn hnsw_overwrite_evicts_retired_index_on_commit_without_evicting_replacement()
+	-> Result<()> {
+		let (ds, session) = new_index_compaction_test_ds().await?;
+		execute_all(&ds, &session, HNSW_COMPACTION_SQL).await?;
+		let old_ikb = index_key_base(&ds, "vec", "hnsw_idx").await?;
+		ds.process_index_compaction(&old_ikb, CancellationToken::new()).await?;
+
+		let (table_id, old_format_version) = {
+			let txn = ds.transaction(Read).await?;
+			let tb = txn.expect_tb(old_ikb.ns(), old_ikb.db(), old_ikb.table()).await?;
+			let ix = txn
+				.get_tb_index(old_ikb.ns(), old_ikb.db(), old_ikb.table(), "hnsw_idx", None)
+				.await?
+				.expect("index must exist");
+			txn.cancel().await?;
+			(tb.table_id, ix.format_version)
+		};
+		ds.index_store().remove_hnsw_index(table_id, old_ikb.clone(), old_format_version).await?;
+
+		let overwrite_txn = ds.transaction(Write).await?;
+		run_in_transaction(
+			&ds,
+			&session,
+			&overwrite_txn,
+			"DEFINE INDEX OVERWRITE hnsw_idx ON vec FIELDS vector HNSW DIMENSION 2 DIST MANHATTAN TYPE F32 EFC 16 M 4;",
+		)
+		.await?;
+
+		// A concurrent reader still sees the committed EUCLIDEAN index before commit and loads it.
+		let other_session = Session::owner().with_ns("test").with_db("test");
+		assert_eq!(
+			knn_record_ids(&ds, &other_session, "SELECT id FROM vec WHERE vector <|2,40|> [1, 2];")
+				.await?,
+			vec!["vec:1", "vec:2"]
+		);
+		assert!(ds.index_store().peek_index_hnsw(table_id, &old_ikb).await.is_some());
+		assert!(
+			ds.index_store().hnsw_cached_entry_count(table_id, &old_ikb, old_format_version) > 0
+		);
+
+		overwrite_txn.commit().await?;
+
+		// After commit, the retired IndexId's wrapper and caches are gone, and the replacement
+		// answers.
+		assert!(
+			ds.index_store().peek_index_hnsw(table_id, &old_ikb).await.is_none(),
+			"commit of OVERWRITE must evict the retired index's wrapper"
+		);
+		assert_eq!(
+			ds.index_store().hnsw_cached_entry_count(table_id, &old_ikb, old_format_version),
+			0,
+			"commit of OVERWRITE must evict the retired index's cached vectors"
+		);
+		let new_ikb = index_key_base(&ds, "vec", "hnsw_idx").await?;
+		assert_ne!(new_ikb.index(), old_ikb.index(), "OVERWRITE must allocate a fresh IndexId");
+		ds.process_index_compaction(&new_ikb, CancellationToken::new()).await?;
+		assert_eq!(
+			knn_record_ids(&ds, &session, "SELECT id FROM vec WHERE vector <|2,40|> [1, 2];")
+				.await?,
+			vec!["vec:1", "vec:2"]
+		);
+		Ok(())
+	}
+
+	/// DiskANN counterpart to
+	/// [`hnsw_concurrent_load_during_staged_retirement_is_evicted_on_commit`].
+	#[cfg(diskann)]
+	#[tokio::test]
+	async fn diskann_concurrent_load_during_staged_retirement_is_evicted_on_commit() -> Result<()> {
+		let (ds, session) = new_index_compaction_test_ds().await?;
+		execute_all(&ds, &session, DISKANN_COMPACTION_SQL).await?;
+		let ikb = index_key_base(&ds, "dvec", "diskann_idx").await?;
+		ds.process_index_compaction(&ikb, CancellationToken::new()).await?;
+
+		let (tb, ix) = {
+			let txn = ds.transaction(Read).await?;
+			let tb = txn.expect_tb(ikb.ns(), ikb.db(), ikb.table()).await?;
+			let ix = txn
+				.get_tb_index(ikb.ns(), ikb.db(), ikb.table(), "diskann_idx", None)
+				.await?
+				.expect("index must exist");
+			txn.cancel().await?;
+			(tb, ix)
+		};
+		let (table_id, format_version) = (tb.table_id, ix.format_version);
+		ds.index_store().index_removed(ikb.ns(), ikb.db(), &tb, &ix).await?;
+		assert!(ds.index_store().peek_index_diskann(table_id, &ikb).await.is_none());
+		assert_eq!(ds.index_store().diskann_cached_entry_count(table_id, &ikb, format_version), 0);
+
+		let retiring_txn = ds.transaction(Write).await?;
+		run_in_transaction(&ds, &session, &retiring_txn, "REMOVE INDEX diskann_idx ON dvec;")
+			.await?;
+
+		let other_session = Session::owner().with_ns("test").with_db("test");
+		assert_eq!(
+			knn_record_ids(
+				&ds,
+				&other_session,
+				"SELECT id FROM dvec WHERE vector <|2,40|> [1, 2];",
+			)
+			.await?,
+			vec!["dvec:1", "dvec:2"]
+		);
+		assert!(ds.index_store().peek_index_diskann(table_id, &ikb).await.is_some());
+		assert!(ds.index_store().diskann_cached_entry_count(table_id, &ikb, format_version) > 0);
+
+		retiring_txn.commit().await?;
+		assert!(
+			ds.index_store().peek_index_diskann(table_id, &ikb).await.is_none(),
+			"commit must evict the concurrently loaded DiskANN wrapper"
+		);
+		assert_eq!(
+			ds.index_store().diskann_cached_entry_count(table_id, &ikb, format_version),
+			0,
+			"commit must evict all cached DiskANN entries for the retired index"
+		);
+
+		execute_all(
+			&ds,
+			&session,
+			"UPDATE dvec:1 SET vector = [20, 30] RETURN NONE;
+			 DEFINE INDEX diskann_idx ON dvec FIELDS vector DISKANN DIMENSION 2 DIST EUCLIDEAN TYPE F32;",
+		)
+		.await?;
+		let new_ikb = index_key_base(&ds, "dvec", "diskann_idx").await?;
+		ds.process_index_compaction(&new_ikb, CancellationToken::new()).await?;
+		assert_eq!(
+			knn_record_ids(&ds, &session, "SELECT id FROM dvec WHERE vector <|1,40|> [2, 3];")
+				.await?,
+			vec!["dvec:2"]
 		);
 		Ok(())
 	}
@@ -19340,7 +22843,11 @@ pub(crate) mod test {
 		other.insert_node().await?;
 		let pass =
 			other.event_processing_adopt(Duration::from_secs(1), &CancellationToken::new()).await?;
-		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(
+			pass.lease,
+			TaskLeaseState::NotLeased,
+			"a live peer's owned queue needs no adoption lease"
+		);
 		assert_eq!(pass.items, 0, "a live node's queue is not adopted");
 		assert_eq!(logged_count(&ds, &session).await?, 0);
 		// The owner drains it.
@@ -20329,7 +23836,11 @@ pub(crate) mod test {
 		ds.update_node().await?;
 		let pass =
 			other.event_processing_adopt(Duration::from_secs(1), &CancellationToken::new()).await?;
-		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(
+			pass.lease,
+			TaskLeaseState::NotLeased,
+			"a live peer's owned queue needs no adoption lease"
+		);
 		assert_eq!(pass.items, 0, "a queue its live owner drains is not adopted");
 
 		// Heartbeating on the older release, it is nobody's.
@@ -21822,6 +25333,122 @@ pub(crate) mod test {
 		txn.cancel().await.unwrap();
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn initialise_credentials_does_not_retry_non_transient_errors() -> Result<()> {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		use common::future::BoxFut;
+		use surrealdb_kvs::Metrics;
+		use surrealdb_kvs::api::Transactable;
+		use surrealdb_kvs::err::{Error as KvsError, Result as KvsResult};
+
+		use crate::kvs::TransactionBuilderParts;
+
+		struct CountingBuilder {
+			inner: Box<dyn TransactionBuilder>,
+			attempts: Arc<AtomicUsize>,
+			fail_non_transient: bool,
+		}
+
+		impl TransactionBuilder for CountingBuilder {
+			fn name(&self) -> &'static str {
+				self.inner.name()
+			}
+
+			fn new_transaction(
+				&self,
+				write: TransactionType,
+			) -> BoxFut<'_, KvsResult<(Box<dyn Transactable>, bool)>> {
+				let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+				if self.fail_non_transient {
+					return Box::pin(async move {
+						Err(KvsError::Datastore(format!("non-transient on attempt {attempt}")))
+					});
+				}
+				self.inner.new_transaction(write)
+			}
+
+			fn shutdown(&self) -> BoxFut<'_, KvsResult<()>> {
+				self.inner.shutdown()
+			}
+
+			fn register_metrics(&self) -> Option<Metrics> {
+				self.inner.register_metrics()
+			}
+
+			fn collect_u64_metric(&self, metric: &str) -> Option<u64> {
+				self.inner.collect_u64_metric(metric)
+			}
+		}
+
+		struct CountingComposer {
+			attempts: Arc<AtomicUsize>,
+			fail_non_transient: bool,
+		}
+
+		impl TransactionBuilderFactory for CountingComposer {
+			type RouterState = ();
+
+			async fn new_transaction_builder(
+				&self,
+				path: &str,
+				canceller: CancellationToken,
+				config: ConfigMap,
+			) -> Result<TransactionBuilderParts<Self::RouterState>> {
+				let parts =
+					CommunityComposer().new_transaction_builder(path, canceller, config).await?;
+				Ok(TransactionBuilderParts::without_router_state(Box::new(CountingBuilder {
+					inner: parts.builder,
+					attempts: Arc::clone(&self.attempts),
+					fail_non_transient: self.fail_non_transient,
+				})))
+			}
+
+			fn path_valid(&self, v: &str) -> Result<String> {
+				CommunityComposer().path_valid(v)
+			}
+		}
+
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let ds = Datastore::builder()
+			.without_maintenance_tasks()
+			.without_startup_transactions()
+			.build_with_factory_path(
+				"memory",
+				CountingComposer {
+					attempts: Arc::clone(&attempts),
+					fail_non_transient: true,
+				},
+			)
+			.await?;
+
+		for (user, pass) in [("", "root"), ("root", ""), ("   ", "root"), ("root", " \t\n")] {
+			let Err(err) = ds.initialise_credentials(user, pass).await else {
+				anyhow::bail!("credentials {user:?} / {pass:?} should be refused");
+			};
+			assert!(
+				err.is::<InvalidInitialCredentialsError>(),
+				"expected InvalidInitialCredentialsError, got: {err:?}"
+			);
+			assert_eq!(
+				attempts.load(Ordering::SeqCst),
+				0,
+				"invalid credentials {user:?} / {pass:?} must fail before opening a transaction"
+			);
+		}
+
+		// A non-conflict datastore error inside initialise_credentials_attempt must
+		// also return immediately without retrying.
+		let Err(err) = ds.initialise_credentials("root", "secret").await else {
+			anyhow::bail!("expected non-transient datastore error to fail");
+		};
+		assert!(err.to_string().contains("non-transient on attempt 0"), "{err}");
+		assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+		ds.shutdown().await?;
+		Ok(())
+	}
+
 	#[tokio::test]
 	async fn cross_transaction_caching_uuids_updated() -> Result<()> {
 		let (send, _recv) = crate::channel::bounded(surrealdb_cnf::NOTIFICATIONS_CHANNEL_SIZE);
@@ -22935,5 +26562,774 @@ pub(crate) mod test {
 		assert!(waiter.waiting(), "the waiter still waits");
 		assert_eq!(pool.free(), 1, "the place is free for the waiter");
 		Ok(())
+	}
+
+	/// Counts completed write transactions observed on a datastore.
+	#[derive(Default)]
+	struct WriteTxCounter(std::sync::atomic::AtomicU64);
+
+	impl WriteTxCounter {
+		fn reset(&self) {
+			self.0.store(0, std::sync::atomic::Ordering::SeqCst);
+		}
+
+		fn count(&self) -> u64 {
+			self.0.load(std::sync::atomic::Ordering::SeqCst)
+		}
+	}
+
+	impl ExecutionObserver for WriteTxCounter {
+		fn on_transaction_complete(&self, event: &crate::observe::TransactionEvent) {
+			if event.safe.write {
+				self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			}
+		}
+	}
+
+	async fn task_lease_exists(ds: &Datastore, task_id: TaskLeaseType) -> Result<bool> {
+		let txn = ds.transaction(Read).await?;
+		let lease = catch!(
+			txn,
+			txn.get_key(
+				&TaskLeaseKey {
+					task_id,
+				},
+				None,
+			)
+			.await
+		);
+		txn.cancel().await?;
+		Ok(lease.is_some())
+	}
+
+	/// On an idle datastore with empty work queues (including settled indexes
+	/// and active live queries), queue-driven leased background jobs perform
+	/// zero write transactions and leave no `/!tl` lease keys written.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn idle_queue_driven_jobs_commit_no_writes_and_take_no_leases() -> Result<()> {
+		let writes = Arc::new(WriteTxCounter::default());
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.without_maintenance_tasks()
+			.with_observer(Arc::clone(&writes) as Arc<dyn ExecutionObserver>)
+			.build_with_path("memory")
+			.await?;
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(
+			&ds,
+			&session,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test;
+			 DEFINE TABLE t SCHEMALESS;
+			 DEFINE INDEX cx ON t COUNT;",
+		)
+		.await?;
+		// Settle the compaction request queued by DEFINE INDEX without taking a lease.
+		ds.run_index_compaction(INDEX_COMPACTION_SLICE_BATCHES, Duration::from_secs(60)).await?;
+		// Register a live query under a peer node so NodeStatePrefix is non-empty
+		// with no event queue, confirming EventAdoption still stays write-free.
+		let peer_id = Uuid::from_u128(42);
+		let lq_id = Uuid::now_v7();
+		{
+			let txn = ds.transaction(Write).await?;
+			txn.set_key(
+				&NodeLiveQueryKey {
+					nd: peer_id,
+					lq: lq_id,
+				},
+				&crate::catalog::NodeLiveQuery {
+					ns: NamespaceId(1),
+					db: DatabaseId(1),
+					tb: TableName::from("t"),
+				},
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		writes.reset();
+
+		let interval = Duration::from_secs(5);
+		let canceller = CancellationToken::new();
+
+		// IndexCompaction: cover both a due periodic sweep and a subsequent throttled tick.
+		ds.expire_compaction_sweep();
+		for _ in 0..2 {
+			let pass =
+				Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone())
+					.await?;
+			assert_eq!(pass.progress, Progress::Done);
+			assert_eq!(pass.items, 0);
+			assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+		}
+
+		// GraphFold
+		let pass =
+			Datastore::graph_fold_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(pass.progress, Progress::Done);
+		assert_eq!(pass.items, 0);
+		assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+
+		// EventAdoption
+		let pass = ds.event_processing_adopt(interval, &canceller).await?;
+		assert_eq!(pass.progress, Progress::Done);
+		assert_eq!(pass.items, 0);
+		assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+
+		// TableMigration
+		let pass =
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(pass.progress, Progress::Done);
+		assert_eq!(pass.items, 0);
+		assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+
+		// ReclaimTombstones
+		let pass = Datastore::reclaim_tombstones_slice(
+			Arc::clone(&ds),
+			interval,
+			Duration::ZERO,
+			canceller.clone(),
+		)
+		.await?;
+		assert_eq!(pass.progress, Progress::Done);
+		assert_eq!(pass.items, 0);
+		assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+
+		// RpcSessionGc
+		let pass = ds.purge_expired_rpc_sessions(&interval).await?;
+		assert_eq!(pass.progress, Progress::Done);
+		assert_eq!(pass.items, 0);
+		assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+
+		assert_eq!(writes.count(), 0, "idle queue-driven jobs must commit zero write transactions");
+		for task_id in [
+			TaskLeaseType::IndexCompaction,
+			TaskLeaseType::GraphFold,
+			TaskLeaseType::EventProcessing,
+			TaskLeaseType::TableMigration,
+			TaskLeaseType::ReclaimTombstones,
+			TaskLeaseType::RpcSessionCleanup,
+		] {
+			assert!(
+				!task_lease_exists(&ds, task_id).await?,
+				"idle pass must not write lease key for {task_id:?}"
+			);
+		}
+		Ok(())
+	}
+
+	/// As soon as work is queued for any optimized job, the next pass acquires
+	/// the lease and processes the work, then returns to zero-write idle passes
+	/// once the queue drains.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn queue_driven_jobs_acquire_lease_when_work_arrives_and_return_to_idle() -> Result<()> {
+		use crate::dbs::durable_session;
+		use crate::key::schema::SessionKey;
+		use crate::val::RecordIdKey;
+
+		let writes = Arc::new(WriteTxCounter::default());
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.without_maintenance_tasks()
+			.with_observer(Arc::clone(&writes) as Arc<dyn ExecutionObserver>)
+			.build_with_path("memory")
+			.await?;
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(
+			&ds,
+			&session,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test;
+			 DEFINE TABLE t SCHEMAFULL;
+			 DEFINE FIELD f ON t TYPE int;
+			 DEFINE INDEX cx ON t COUNT;
+			 DEFINE TABLE person SCHEMALESS;
+			 DEFINE TABLE logged SCHEMALESS;
+			 DEFINE EVENT log ON person ASYNC THEN (CREATE logged SET who = $after.id);",
+		)
+		.await?;
+		let interval = Duration::from_secs(30);
+		let canceller = CancellationToken::new();
+
+		// 1. IndexCompaction: write queues a compaction request, pass acquires lease and drains.
+		execute_all(&ds, &session, "CREATE t:1 SET f = 1 RETURN NONE;").await?;
+		let pass =
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert!(pass.items > 0);
+		assert!(task_lease_exists(&ds, TaskLeaseType::IndexCompaction).await?);
+
+		// 2. GraphFold: queue an entry, pass acquires lease and drains.
+		{
+			let txn = ds.transaction(Write).await?;
+			let ns = txn.get_ns_by_name("test", None).await?.unwrap().namespace_id;
+			let db = txn.get_db_by_name("test", "test", None).await?.unwrap().database_id;
+			txn.set_key(
+				&GraphFoldKey {
+					ns,
+					db,
+					tb: Cow::Borrowed(&TableName::from("person")),
+					id: Cow::Owned(RecordIdKey::String("p1".into())),
+					dir: crate::expr::Dir::Out,
+					nid: ds.id(),
+					uid: Uuid::now_v7(),
+				},
+				&(),
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		let pass =
+			Datastore::graph_fold_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(pass.items, 1);
+		assert!(task_lease_exists(&ds, TaskLeaseType::GraphFold).await?);
+
+		// 3. EventAdoption: queue an event on an archived peer, pass acquires lease and adopts.
+		let departed = ds.fork_for_test_with_node_id(Uuid::from_u128(99));
+		departed.insert_node().await?;
+		execute_all(&departed, &session, "CREATE person:1 RETURN NONE;").await?;
+		archive_node(&departed, departed.id()).await?;
+		let pass = ds.event_processing_adopt(interval, &canceller).await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(pass.items, 1);
+		assert_eq!(logged_count(&ds, &session).await?, 1);
+		assert!(task_lease_exists(&ds, TaskLeaseType::EventProcessing).await?);
+
+		// 4. TableMigration: queue a migration, pass acquires lease and finishes.
+		execute_all(
+			&ds,
+			&session,
+			"ALTER FIELD f ON t MIGRATE EXISTING ROWS AS dbl USING $value * 2 FALLBACK 0;",
+		)
+		.await?;
+		let pass =
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(pass.items, 1);
+		assert!(task_lease_exists(&ds, TaskLeaseType::TableMigration).await?);
+
+		// 5. ReclaimTombstones: drop an extra database, pass acquires lease and retires it.
+		execute_all(&ds, &session, "DEFINE DATABASE doomed; REMOVE DATABASE doomed;").await?;
+		let pass = Datastore::reclaim_tombstones_slice(
+			Arc::clone(&ds),
+			interval,
+			Duration::ZERO,
+			canceller.clone(),
+		)
+		.await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert!(task_lease_exists(&ds, TaskLeaseType::ReclaimTombstones).await?);
+
+		// 6. RpcSessionGc: insert an expired session, pass acquires lease and purges it.
+		let sid = Uuid::now_v7();
+		let mut rpc_session = Session::owner().with_ns("test").with_db("test");
+		rpc_session.id = Some(sid);
+		{
+			let txn = ds.transaction(Write).await?;
+			txn.set_key(
+				&SessionKey {
+					id: sid,
+				},
+				&durable_session(&rpc_session, 1),
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		let pass = ds.purge_expired_rpc_sessions(&interval).await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(pass.items, 1);
+		assert!(task_lease_exists(&ds, TaskLeaseType::RpcSessionCleanup).await?);
+
+		// Once all queues are drained, another tick of every job commits zero writes.
+		writes.reset();
+		assert_eq!(
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone())
+				.await?
+				.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(
+			Datastore::graph_fold_slice(Arc::clone(&ds), interval, canceller.clone()).await?.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(
+			ds.event_processing_adopt(interval, &canceller).await?.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone())
+				.await?
+				.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(
+			Datastore::reclaim_tombstones_slice(
+				Arc::clone(&ds),
+				interval,
+				Duration::ZERO,
+				canceller.clone(),
+			)
+			.await?
+			.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(
+			ds.purge_expired_rpc_sessions(&interval).await?.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(writes.count(), 0, "drained jobs must return to zero-write idle passes");
+		Ok(())
+	}
+
+	/// When work is queued and another node holds the job's lease, each
+	/// optimized job still reports `TaskLeaseState::Elsewhere` and leaves the
+	/// work untouched for the lease holder.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn queue_driven_jobs_respect_lease_contention_when_work_is_present() -> Result<()> {
+		use crate::dbs::durable_session;
+		use crate::key::schema::SessionKey;
+		use crate::val::RecordIdKey;
+
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.without_maintenance_tasks()
+			.build_with_path("memory")
+			.await?;
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(
+			&ds,
+			&session,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test;
+			 DEFINE TABLE t SCHEMAFULL;
+			 DEFINE FIELD f ON t TYPE int;
+			 DEFINE INDEX cx ON t COUNT;
+			 DEFINE TABLE person SCHEMALESS;
+			 DEFINE TABLE logged SCHEMALESS;
+			 DEFINE EVENT log ON person ASYNC THEN (CREATE logged SET who = $after.id);
+			 CREATE t:1 SET f = 1 RETURN NONE;
+			 ALTER FIELD f ON t MIGRATE EXISTING ROWS AS dbl USING $value * 2 FALLBACK 0;
+			 DEFINE DATABASE doomed; REMOVE DATABASE doomed;",
+		)
+		.await?;
+		// Queue graph fold, departed-node event, and expired RPC session.
+		let sid = Uuid::now_v7();
+		let mut rpc_session = Session::owner().with_ns("test").with_db("test");
+		rpc_session.id = Some(sid);
+		{
+			let txn = ds.transaction(Write).await?;
+			let ns = txn.get_ns_by_name("test", None).await?.unwrap().namespace_id;
+			let db = txn.get_db_by_name("test", "test", None).await?.unwrap().database_id;
+			txn.set_key(
+				&GraphFoldKey {
+					ns,
+					db,
+					tb: Cow::Borrowed(&TableName::from("person")),
+					id: Cow::Owned(RecordIdKey::String("p1".into())),
+					dir: crate::expr::Dir::Out,
+					nid: ds.id(),
+					uid: Uuid::now_v7(),
+				},
+				&(),
+			)
+			.await?;
+			txn.set_key(
+				&SessionKey {
+					id: sid,
+				},
+				&durable_session(&rpc_session, 1),
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		let departed = ds.fork_for_test_with_node_id(Uuid::from_u128(99));
+		departed.insert_node().await?;
+		execute_all(&departed, &session, "CREATE person:1 RETURN NONE;").await?;
+		archive_node(&departed, departed.id()).await?;
+
+		// Another node holds every job's lease.
+		let other = ds.fork_for_test_with_node_id(Uuid::from_u128(77));
+		let interval = Duration::from_secs(30);
+		for task_id in [
+			TaskLeaseType::IndexCompaction,
+			TaskLeaseType::GraphFold,
+			TaskLeaseType::EventProcessing,
+			TaskLeaseType::TableMigration,
+			TaskLeaseType::ReclaimTombstones,
+			TaskLeaseType::RpcSessionCleanup,
+		] {
+			let lh = other.lease_handler(task_id, interval * 2, None)?;
+			assert!(lh.has_lease().await?, "other node acquires {task_id:?}");
+		}
+
+		let canceller = CancellationToken::new();
+		assert_eq!(
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone())
+				.await?
+				.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(
+			Datastore::graph_fold_slice(Arc::clone(&ds), interval, canceller.clone()).await?.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(
+			ds.event_processing_adopt(interval, &canceller).await?.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone())
+				.await?
+				.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(
+			Datastore::reclaim_tombstones_slice(
+				Arc::clone(&ds),
+				interval,
+				Duration::ZERO,
+				canceller.clone(),
+			)
+			.await?
+			.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(
+			ds.purge_expired_rpc_sessions(&interval).await?.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(logged_count(&ds, &session).await?, 0, "work must be left to the lease holder");
+		Ok(())
+	}
+
+	/// A node that compacts an index and then loses its lease mid-drain must
+	/// not carry that index in `cursor.drain.passed` into a later empty-queue
+	/// sweep: stranded updates on that index must still be detected, requeued,
+	/// and compacted.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn index_compaction_after_lease_loss_does_not_skip_previously_passed_index() -> Result<()>
+	{
+		let (ds, session) = new_index_compaction_test_ds().await?;
+		// Shared-store mode keeps the drain looping after batch 1 instead of
+		// ending on `whole_queue`.
+		ds.triggers.assume_shared_store();
+		execute_all(&ds, &session, FULLTEXT_COMPACTION_SQL).await?;
+		let ft = index_key_base(&ds, "doc", "ft_idx").await?;
+		let node_id = ds.id();
+
+		// Once batch 1 compacts `ft_idx` and clears its `/!ic` entries, a peer
+		// takes the compaction lease before the next loop iteration.
+		let hook_ds = Arc::clone(&ds);
+		COMPACTION_BATCH_HOOKS.lock().unwrap().insert(
+			(node_id, BatchStage::Cleared),
+			Box::new(move || {
+				Box::pin(async move {
+					let lease = crate::catalog::TaskLease {
+						owner: Uuid::from_u128(2),
+						expiration: chrono::Utc::now() + chrono::Duration::seconds(120),
+					};
+					let key = TaskLeaseKey {
+						task_id: TaskLeaseType::IndexCompaction,
+					};
+					let txn = hook_ds.transaction(Write).await.expect("a write transaction");
+					txn.set_key(&key, &lease).await.expect("planting the lease");
+					txn.commit().await.expect("committing the lease");
+				})
+			}),
+		);
+
+		let (batches, errors, first) = Datastore::index_compaction_bounded(
+			Arc::clone(&ds),
+			Duration::from_secs(60),
+			CancellationToken::new(),
+			Some(INDEX_COMPACTION_SLICE_BATCHES),
+		)
+		.await?;
+		assert!(take_compaction_batch_hook(node_id, BatchStage::Cleared).is_none());
+		assert_eq!((batches, errors), (1, 0));
+		assert_eq!(first.lease, TaskLeaseState::Elsewhere);
+		assert!(
+			ds.compaction_cursor.lock().drain.passed.is_empty(),
+			"losing the lease must clear carried passed state"
+		);
+
+		// Clear the peer's lease, strand a residual on `ft_idx` with empty `/!ic`,
+		// and expire the sweep throttle.
+		let residual = crate::key::schema::TermDocsResidualKey {
+			ns: ft.ns(),
+			db: ft.db(),
+			tb: Cow::Borrowed(ft.table()),
+			ix: ft.index(),
+			term: Cow::Borrowed("omega"),
+		};
+		{
+			let txn = ds.transaction(Write).await?;
+			txn.del_key(&TaskLeaseKey {
+				task_id: TaskLeaseType::IndexCompaction,
+			})
+			.await?;
+			txn.set_key(
+				&residual,
+				&surrealdb_datastore::values::fulltext::TermDocsResidual::new([(9, 1)]),
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		assert_eq!(index_compaction_queue_len(&ds, &ft).await?, 0);
+		ds.expire_compaction_sweep();
+
+		// The next pass must detect the stranded residual on `ft_idx`, acquire
+		// the lease, requeue it, and fold it.
+		let second = Datastore::index_compaction_slice(
+			Arc::clone(&ds),
+			Duration::from_secs(60),
+			CancellationToken::new(),
+		)
+		.await?;
+		assert_eq!(second.lease, TaskLeaseState::Held);
+		let txn = ds.transaction(Read).await?;
+		let left = catch!(txn, txn.get_key(&residual, None).await);
+		txn.cancel().await?;
+		assert!(left.is_none(), "the stranded residual on ft_idx must be detected and folded");
+		Ok(())
+	}
+
+	/// A multi-page catalog (> `INDEX_COMPACTION_SWEEP_STEPS` steps) with an
+	/// empty compaction queue completes its read-only sweep across slices with
+	/// zero write transactions and no `/!tl` lease, throttles subsequent ticks,
+	/// and backs off on non-holders when another node holds the lease.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn index_compaction_multi_page_catalog_sweeps_without_writes_and_backs_off_on_contention()
+	-> Result<()> {
+		#[derive(Default)]
+		struct MultiPageObserver {
+			writes: std::sync::atomic::AtomicU64,
+			scans: std::sync::atomic::AtomicU32,
+		}
+
+		impl ExecutionObserver for MultiPageObserver {
+			fn on_transaction_complete(&self, event: &crate::observe::TransactionEvent) {
+				if event.safe.write {
+					self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				}
+				self.scans
+					.fetch_add(event.safe.metrics.ops_scan, std::sync::atomic::Ordering::SeqCst);
+			}
+		}
+
+		let observer = Arc::new(MultiPageObserver::default());
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.without_maintenance_tasks()
+			.with_observer(Arc::clone(&observer) as Arc<dyn ExecutionObserver>)
+			.build_with_path("memory")
+			.await?;
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(&ds, &session, "DEFINE NAMESPACE test; DEFINE DATABASE test;").await?;
+		execute_all(&ds, &session, FULLTEXT_COMPACTION_SQL).await?;
+		let mut sql = String::new();
+		for n in 0..(INDEX_COMPACTION_SWEEP_STEPS + 10) {
+			sql.push_str(&format!("DEFINE TABLE t{n:04}; "));
+		}
+		execute_all(&ds, &session, &sql).await?;
+		let ft = index_key_base(&ds, "doc", "ft_idx").await?;
+		// Settle the initial index build unleased so `/!ic` is empty and `/!tl` is unwritten.
+		ds.run_index_compaction(INDEX_COMPACTION_SLICE_BATCHES, Duration::from_secs(60)).await?;
+		assert_eq!(compaction_queue_len(&ds).await?, 0);
+		assert!(!task_lease_exists(&ds, TaskLeaseType::IndexCompaction).await?);
+
+		let interval = Duration::from_secs(60);
+		let canceller = CancellationToken::new();
+		ds.expire_compaction_sweep();
+		observer.writes.store(0, std::sync::atomic::Ordering::SeqCst);
+
+		// Slice 1: budget of 1 page stops mid-catalog with Progress::More and NotLeased.
+		let (_, _, first) = Datastore::index_compaction_bounded(
+			Arc::clone(&ds),
+			interval,
+			canceller.clone(),
+			Some(1),
+		)
+		.await?;
+		assert_eq!(first.progress, Progress::More);
+		assert_eq!(first.lease, TaskLeaseState::NotLeased);
+		assert_eq!(observer.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+		assert!(!task_lease_exists(&ds, TaskLeaseType::IndexCompaction).await?);
+
+		// Slice 2: resumes and completes the multi-page sweep with zero writes.
+		let (_, _, second) = Datastore::index_compaction_bounded(
+			Arc::clone(&ds),
+			interval,
+			canceller.clone(),
+			Some(INDEX_COMPACTION_SLICE_BATCHES),
+		)
+		.await?;
+		assert_eq!(second.progress, Progress::Done);
+		assert_eq!(second.lease, TaskLeaseState::NotLeased);
+		assert_eq!(observer.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+		assert!(!task_lease_exists(&ds, TaskLeaseType::IndexCompaction).await?);
+		assert!(ds.compaction_swept_at.lock().is_some(), "completed sweep must be throttled");
+
+		// Slice 3: subsequent tick within sweep_period performs only the `/!ic` peek (no catalog
+		// sweep).
+		observer.scans.store(0, std::sync::atomic::Ordering::SeqCst);
+		let third =
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(third.progress, Progress::Done);
+		assert_eq!(third.lease, TaskLeaseState::NotLeased);
+		assert_eq!(observer.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+		assert_eq!(
+			observer.scans.load(std::sync::atomic::Ordering::SeqCst),
+			1,
+			"throttled idle tick must only peek /!ic"
+		);
+
+		// Part B: when stranded work exists and another node holds the lease,
+		// the non-holder reports Elsewhere and backs off for sweep_period.
+		let residual = crate::key::schema::TermDocsResidualKey {
+			ns: ft.ns(),
+			db: ft.db(),
+			tb: Cow::Borrowed(ft.table()),
+			ix: ft.index(),
+			term: Cow::Borrowed("phi"),
+		};
+		{
+			let txn = ds.transaction(Write).await?;
+			txn.set_key(
+				&residual,
+				&surrealdb_datastore::values::fulltext::TermDocsResidual::new([(11, 1)]),
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		let peer = ds.fork_for_test_with_node_id(Uuid::from_u128(88));
+		assert!(
+			peer.lease_handler(TaskLeaseType::IndexCompaction, interval * 2, None)?
+				.has_lease()
+				.await?
+		);
+		ds.expire_compaction_sweep();
+
+		let contended =
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(contended.lease, TaskLeaseState::Elsewhere);
+		assert!(
+			ds.compaction_swept_at.lock().is_some(),
+			"non-holder must back off for sweep_period after seeing lease held elsewhere"
+		);
+
+		observer.scans.store(0, std::sync::atomic::Ordering::SeqCst);
+		let backed_off =
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(backed_off.lease, TaskLeaseState::NotLeased);
+		assert_eq!(
+			observer.scans.load(std::sync::atomic::Ordering::SeqCst),
+			1,
+			"backed-off non-holder must not rescan the catalog on the next tick"
+		);
+		Ok(())
+	}
+
+	/// On a multi-writer store, finished verification states stay in `/!tm` for
+	/// `INFO FOR TABLE`. `table_migration_pass` must still skip taking `/!tl`
+	/// when every stored `/!tm` entry has `!has_work() && !held()`, and must
+	/// acquire the lease as soon as a table gains pending work or a hold.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn table_migration_skips_lease_when_only_finished_states_remain_in_tm() -> Result<()> {
+		use crate::key::schema::TableMigrationPrefix;
+
+		let writes = Arc::new(WriteTxCounter::default());
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.without_maintenance_tasks()
+			.with_observer(Arc::clone(&writes) as Arc<dyn ExecutionObserver>)
+			.build_with_path("memory")
+			.await?;
+		// Multi-writer mode retains finished verification entries in `/!tm`.
+		ds.triggers.assume_shared_store();
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(
+			&ds,
+			&session,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test;
+			 DEFINE TABLE t SCHEMALESS;
+			 DEFINE FIELD f ON t TYPE int;
+			 CREATE t:1 SET f = 1 RETURN NONE;
+			 ALTER TABLE t SCHEMAFULL;",
+		)
+		.await?;
+		let interval = Duration::from_secs(30);
+		let canceller = CancellationToken::new();
+
+		// Drain the verification lap so `/!tm` holds a finished entry with no pending work.
+		loop {
+			let pass =
+				Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone())
+					.await?;
+			if pass.progress == Progress::Done {
+				break;
+			}
+		}
+		{
+			let txn = ds.transaction(Read).await?;
+			let stored =
+				catch!(txn, txn.scan(TableMigrationPrefix {}.range()?, 100, 0, None).await);
+			txn.cancel().await?;
+			assert!(!stored.is_empty(), "multi-writer store must retain finished /!tm state");
+			for (_, state) in &stored {
+				assert!(!state.has_work() && !state.held(), "state must be finished: {state:?}");
+			}
+		}
+		// Remove the old lease and confirm subsequent ticks commit zero writes.
+		{
+			let txn = ds.transaction(Write).await?;
+			txn.del_key(&TaskLeaseKey {
+				task_id: TaskLeaseType::TableMigration,
+			})
+			.await?;
+			txn.commit().await?;
+		}
+		writes.reset();
+
+		let idle =
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(idle.progress, Progress::Done);
+		assert_eq!(idle.items, 0);
+		assert_eq!(idle.lease, TaskLeaseState::NotLeased);
+		assert_eq!(
+			writes.count(),
+			0,
+			"retained finished /!tm entries must not trigger lease writes"
+		);
+		assert!(!task_lease_exists(&ds, TaskLeaseType::TableMigration).await?);
+
+		// Once new work is queued, the very next pass acquires the lease and runs.
+		execute_all(
+			&ds,
+			&session,
+			"ALTER FIELD f ON t MIGRATE EXISTING ROWS AS inc USING $value + 1 FALLBACK 0;",
+		)
+		.await?;
+		let active =
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(active.lease, TaskLeaseState::Held);
+		assert_eq!(active.items, 1);
+		assert!(task_lease_exists(&ds, TaskLeaseType::TableMigration).await?);
+		Ok(())
+	}
+
+	/// An error raised during a pre-lease peek is wrapped under
+	/// `TaskLeaseState::Unknown` so task metrics do not attribute it to the
+	/// lease holder.
+	#[test]
+	fn pre_lease_peek_failure_is_attributed_to_unknown_lease_standing() {
+		let err = Pass::pre_lease_failed(anyhow::anyhow!("transient storage error"));
+		let PassFailure(pass) = err.downcast_ref::<PassFailure>().expect("pass context attached");
+		assert_eq!(pass.lease, TaskLeaseState::Unknown);
+		assert_eq!(pass.progress, Progress::More);
+		assert_eq!(pass.items, 0);
 	}
 }

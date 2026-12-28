@@ -104,6 +104,14 @@ impl FunctionSnapshot {
 		name: &str,
 		version: Option<u64>,
 	) -> Result<Option<Arc<Self>>> {
+		if version.is_none()
+			&& let Some((epoch, shared)) = txn.epoch_catalog()
+			&& let Some(held) = shared
+				.get::<Self>(&crate::cache::epoch::Lookup::FunctionSnapshot(epoch, ns, db, name))
+		{
+			txn.record_function_read(ns, db, name);
+			return Ok(Some(held));
+		}
 		let definition = match txn.get_db_function(ns, db, name, version).await {
 			Ok(definition) => definition,
 			Err(e) => {
@@ -119,10 +127,22 @@ impl FunctionSnapshot {
 		if let Some(cache) = cache {
 			let lookup = Lookup::Function(ns, db, name, hash);
 			if let Some(entry) = cache.get(&lookup).map(Entry::try_into_function).transpose()? {
+				if version.is_none() {
+					txn.keep_for_epoch(
+						|epoch| crate::cache::epoch::Lookup::FunctionSnapshot(epoch, ns, db, name),
+						&entry,
+					);
+				}
 				return Ok(Some(entry));
 			}
 		}
 		let snapshot = Arc::new(Self::compile(definition, hash));
+		if version.is_none() {
+			txn.keep_for_epoch(
+				|epoch| crate::cache::epoch::Lookup::FunctionSnapshot(epoch, ns, db, name),
+				&snapshot,
+			);
+		}
 		if let Some(cache) = cache {
 			cache.insert(
 				Lookup::Function(ns, db, name, hash),
@@ -183,7 +203,7 @@ impl FunctionSnapshot {
 }
 
 /// The hash of `definition` as stored: its name, arguments, body text,
-/// return kind, permissions and `AUTH LIMIT`. Identity is the text, so a
+/// return kind, permissions, `AUTH LIMIT` and `SECURITY` mode. Identity is the text, so a
 /// definition hashes the same whether or not its body has been compiled.
 fn content_hash(definition: &FunctionDefinition) -> u64 {
 	let mut hasher = DefaultHasher::new();

@@ -20,7 +20,7 @@ pub enum Fields {
 }
 
 impl Fields {
-	pub fn parse(fields: &syn::Fields, attrs: &[Attribute]) -> Self {
+	pub fn parse(fields: &syn::Fields, attrs: &[Attribute], crate_path: &CratePath) -> Self {
 		match fields {
 			syn::Fields::Named(named_fields) => {
 				let container_attrs = NamedFieldsAttributes::parse(attrs);
@@ -81,7 +81,7 @@ impl Fields {
 					unnamed_field_attrs.rename,
 				))
 			}
-			syn::Fields::Unit => Fields::Unit(UnitAttributes::parse(attrs)),
+			syn::Fields::Unit => Fields::Unit(UnitAttributes::parse(attrs, crate_path)),
 		}
 	}
 
@@ -178,7 +178,9 @@ impl Fields {
 						skip_content,
 					} => match skip_content {
 						Some(SkipContent::Always) => {
+							let unused_fields = fields.fields.iter().map(|f| &f.ident);
 							quote! {{
+								#(let _ = #unused_fields;)*
 								let mut map = #object_ty::new();
 								map.insert(#tag.to_string(), #value_ty::String(#variant.to_string()));
 								#value_ty::Object(map)
@@ -262,7 +264,9 @@ impl Fields {
 						skip_content,
 					} => match skip_content {
 						Some(SkipContent::Always) => {
+							let unused_fields = &x.field_names;
 							quote! {{
+								#(let _ = #unused_fields;)*
 								let mut map = #object_ty::new();
 								map.insert(#tag.to_string(), #value_ty::String(#variant.to_string()));
 								#value_ty::Object(map)
@@ -375,6 +379,7 @@ impl Fields {
 		ok: TokenStream2,
 		crate_path: &CratePath,
 	) -> With {
+		let surreal_value_ty = crate_path.surreal_value();
 		let value_ty = crate_path.value();
 		let kind_ty = crate_path.kind();
 		let conversion_error_ty = crate_path.conversion_error();
@@ -493,12 +498,12 @@ impl Fields {
 					let retrieve = if fields.wrap[0] {
 						let wrapper = crate_path.wrapper();
 						quote! {{
-							let field_0 = <#wrapper::<#ty> as SurrealValue>::from_value(value)?.0;
+							let field_0 = <#wrapper::<#ty> as #surreal_value_ty>::from_value(value)?.0;
 							#ok
 						}}
 					} else {
 						quote! {{
-							let field_0 = <#ty as SurrealValue>::from_value(value)?;
+							let field_0 = <#ty as #surreal_value_ty>::from_value(value)?;
 							#ok
 						}}
 					};
@@ -552,7 +557,7 @@ impl Fields {
 						Strategy::Value {
 							variant: Some(_),
 						} => With::Value(quote! {{
-							if <#ty as SurrealValue>::is_value(&value) {
+							if <#ty as #surreal_value_ty>::is_value(&value) {
 								#retrieve
 							}
 						}}),
@@ -562,8 +567,25 @@ impl Fields {
 						} => With::Value(retrieve),
 					}
 				} else {
+					let expected_len = fields.fields.len();
+					let length_mismatch_error_ty = crate_path.length_mismatch_error();
+					let len_check = if expected_len > 0 {
+						quote! {
+							if arr.len() < #expected_len {
+								let err = #length_mismatch_error_ty::new(
+									#expected_len,
+									arr.len(),
+									std::any::type_name::<Self>(),
+								);
+								return Err(err.into());
+							}
+						}
+					} else {
+						quote!()
+					};
 					let arr_retrievals = fields.arr_retrievals(crate_path);
 					let retrieve_arr = quote! {{
+						#len_check
 						#(#arr_retrievals)*
 						#ok
 					}};
@@ -757,6 +779,7 @@ impl Fields {
 	/// Generates value checking code. Only returns once it has committed that no other variant can
 	/// match.
 	pub fn is_value(&self, strategy: &Strategy, crate_path: &CratePath) -> With {
+		let surreal_value_ty = crate_path.surreal_value();
 		let value_ty = crate_path.value();
 		match self {
 			Fields::Named(fields) => {
@@ -795,13 +818,17 @@ impl Fields {
 						};
 						With::Map(quote! {{
 							if map.get(#tag).is_some_and(|v| v.is_string_and(|s| s == #variant)) {
-								if let Some(#value_ty::Object(map)) = map.get(#content) {
-									let mut valid = true;
-									#(#field_checks)*
-									return valid;
+								match map.get(#content) {
+									Some(#value_ty::Object(map)) => {
+										let mut valid = true;
+										#(#field_checks)*
+										return valid;
+									}
+									Some(_) => return false,
+									None => {
+										#on_missing
+									}
 								}
-
-								#on_missing
 							}
 						}})
 					}
@@ -822,9 +849,9 @@ impl Fields {
 					let ty = &fields.fields[0];
 					let check = if fields.wrap[0] {
 						let wrapper = crate_path.wrapper();
-						quote!( <#wrapper::<#ty> as SurrealValue>::is_value(value) )
+						quote!( <#wrapper::<#ty> as #surreal_value_ty>::is_value(value) )
 					} else {
-						quote!( <#ty as SurrealValue>::is_value(value) )
+						quote!( <#ty as #surreal_value_ty>::is_value(value) )
 					};
 
 					match strategy {
@@ -846,24 +873,19 @@ impl Fields {
 							content,
 							skip_content,
 						} => {
-							if skip_content.is_some() {
-								With::Map(quote! {{
-									if map.get(#tag).is_some_and(|v| v.is_string_and(|s| s == #variant)) {
-										if let Some(value) = map.get(#content) {
-											return #check;
-										}
-										return true;
-									}
-								}})
+							let on_missing = if skip_content.is_some() {
+								quote!(return true;)
 							} else {
-								With::Map(quote! {{
-									if map.get(#tag).is_some_and(|v| v.is_string_and(|s| s == #variant)) {
-										if let Some(value) = map.get(#content) {
-											return #check;
-										}
+								quote!(return false;)
+							};
+							With::Map(quote! {{
+								if map.get(#tag).is_some_and(|v| v.is_string_and(|s| s == #variant)) {
+									if let Some(value) = map.get(#content) {
+										return #check;
 									}
-								}})
-							}
+									#on_missing
+								}
+							}})
 						}
 						Strategy::Value {
 							..
@@ -908,7 +930,7 @@ impl Fields {
 							let on_missing = if skip_content.is_some() {
 								quote!(return true;)
 							} else {
-								quote!()
+								quote!(return false;)
 							};
 							With::Map(quote! {{
 								if map.get(#tag).is_some_and(|v| v.is_string_and(|s| s == #variant)) {
@@ -1011,6 +1033,7 @@ impl Fields {
 		strategy: &Strategy,
 		crate_path: &CratePath,
 	) -> TokenStream2 {
+		let surreal_value_ty = crate_path.surreal_value();
 		let kind_ty = crate_path.kind();
 		let kind_literal_ty = crate_path.kind_literal();
 		match self {
@@ -1077,9 +1100,9 @@ impl Fields {
 						quote!( #kind_ty::Any )
 					} else if fields.wrap[0] {
 						let wrapper = crate_path.wrapper();
-						quote!( <#wrapper::<#ty> as SurrealValue>::kind_of() )
+						quote!( <#wrapper::<#ty> as #surreal_value_ty>::kind_of() )
 					} else {
-						quote!( <#ty as SurrealValue>::kind_of() )
+						quote!( <#ty as #surreal_value_ty>::kind_of() )
 					}
 				} else {
 					let arr_types = fields.arr_types(type_name, crate_path);

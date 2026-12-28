@@ -162,11 +162,16 @@ pub async fn next_unissued_value(
 		sq: Cow::Borrowed(sq),
 	}
 	.range()?;
-	let mut next = start;
-	for (_, st) in tx.getr(range, version).await? {
-		next = next.max(st.next);
+	let mut base = start;
+	let mut max_node: Option<i64> = None;
+	for (k, st) in tx.getr(range, version).await? {
+		if SeqStateKey::decode_key(&k).is_ok_and(|sk| sk.nid.is_nil()) {
+			base = st.next;
+		} else {
+			max_node = Some(max_node.map_or(st.next, |m| m.max(st.next)));
+		}
 	}
-	Ok(next)
+	Ok(max_node.map_or(base, |m| base.max(m)))
 }
 
 /// What a claim is checked against before it is committed.
@@ -215,17 +220,12 @@ struct BatchAllocation {
 ///
 /// [`Self::commit`] and [`Self::cancel`] do nothing in the first case, so each
 /// step spells its own outcome once and the distinction lives here.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a single short-lived local per allocator step, never collected or passed by \
-	          value in bulk; boxing it would put a heap allocation in the path of every draw"
-)]
 enum AllocatorTx<'a> {
 	/// The transaction that defined the sequence. Ending it belongs to
 	/// whoever opened it, not to the allocator.
 	Caller(&'a Transaction),
 	/// Opened for this step alone, and ended by it.
-	Own(Transaction),
+	Own(Arc<Transaction>),
 }
 
 impl<'a> AllocatorTx<'a> {
@@ -265,6 +265,16 @@ impl<'a> AllocatorTx<'a> {
 		}
 		Ok(())
 	}
+}
+
+/// The width of a window of `batch` values `step` apart: at least one value,
+/// whatever `batch` says, and at most `i64::MAX`, past which no window reaches.
+///
+/// Every window of a sequence is this wide under the step it was claimed with,
+/// so a window that starts where another ends starts on the values the other
+/// would have issued next.
+fn window_width(batch: u32, step: i64) -> i64 {
+	i64::from(batch.max(1)).saturating_mul(step.max(1))
 }
 
 /// Delete the batch rows this node retires: each through its decoded key,
@@ -375,12 +385,27 @@ fn is_sequence_reset(err: &anyhow::Error) -> bool {
 /// The Sequences struct coordinates ID generation across different domains
 /// (namespaces, databases, tables, indexes, and user sequences) and manages
 /// the lifecycle of sequence allocations.
+///
+/// Every transaction holds the sequences of its store, so a clone is one
+/// reference to state the clones share rather than a count on each handle
+/// it holds, which every core opening a transaction would contend for.
 #[derive(Clone)]
-pub struct Sequences {
+pub struct Sequences(Arc<SequencesState>);
+
+/// What every clone of a [`Sequences`] shares.
+pub struct SequencesState {
 	tf: TransactionFactory,
 	nid: Uuid,
 	sequences: SequencesMap,
 	held: Arc<std::sync::Mutex<HeldCatalogIds>>,
+}
+
+impl std::ops::Deref for Sequences {
+	type Target = SequencesState;
+
+	fn deref(&self) -> &SequencesState {
+		&self.0
+	}
 }
 
 /// A sequence of catalog identifiers: the domains an id can be held from
@@ -798,12 +823,24 @@ impl SequenceState {
 
 impl Sequences {
 	pub fn new(tf: TransactionFactory, nid: Uuid) -> Self {
-		Self {
+		Self(Arc::new(SequencesState {
 			tf,
 			sequences: Arc::new(Default::default()),
 			nid,
 			held: Arc::new(Default::default()),
-		}
+		}))
+	}
+
+	/// These sequences over `tf`: the same allocators, node and held ids, with the windows they
+	/// claim opened from `tf`. Draws through the result and through `self` share one allocator
+	/// per domain, so no two hand out the same window.
+	pub fn with_factory(&self, tf: TransactionFactory) -> Self {
+		Self(Arc::new(SequencesState {
+			tf,
+			nid: self.nid,
+			sequences: Arc::clone(&self.sequences),
+			held: Arc::clone(&self.held),
+		}))
 	}
 
 	/// The id of the node these allocators run on: the one every record this node writes to the
@@ -836,14 +873,17 @@ impl Sequences {
 		ctx: Option<&dyn CancellationProbe>,
 		sequence: &CatalogSequence,
 	) -> Result<u32> {
+		// Each arm's future is boxed: an unoptimised build reserves every
+		// arm's future in this frame, once per arm, on the native stack of
+		// every schema statement that draws an id.
 		Ok(match sequence {
-			CatalogSequence::Namespaces => self.next_namespace_id(ctx).await?.0,
-			CatalogSequence::Databases(ns) => self.next_database_id(ctx, *ns).await?.0,
-			CatalogSequence::Tables(ns, db) => self.next_table_id(ctx, *ns, *db).await?.0,
+			CatalogSequence::Namespaces => Box::pin(self.next_namespace_id(ctx)).await?.0,
+			CatalogSequence::Databases(ns) => Box::pin(self.next_database_id(ctx, *ns)).await?.0,
+			CatalogSequence::Tables(ns, db) => Box::pin(self.next_table_id(ctx, *ns, *db)).await?.0,
 			CatalogSequence::Indexes(ns, db, tb) => {
-				self.next_index_id(ctx, *ns, *db, tb.clone()).await?.0
+				Box::pin(self.next_index_id(ctx, *ns, *db, tb.clone())).await?.0
 			}
-			CatalogSequence::Enums(ns, db) => self.next_enum_id(ctx, *ns, *db).await?.0,
+			CatalogSequence::Enums(ns, db) => Box::pin(self.next_enum_id(ctx, *ns, *db)).await?.0,
 		})
 	}
 
@@ -1192,6 +1232,23 @@ impl Sequences {
 		db: DatabaseId,
 		sq: &str,
 	) -> Result<i64> {
+		self.next_user_sequence_id_fenced(ctx, tx, ns, db, sq, &|| Ok(None)).await
+	}
+
+	/// [`Self::next_user_sequence_id`], calling `fence` before a draw from a sequence `tx`
+	/// defined, which writes the sequence's window and state into `tx`, and drawing nothing where
+	/// it fails. It is called from the same lookup that decides the draw is served through `tx`,
+	/// so no definition made between a separate check and the draw escapes it. The arm it returns
+	/// is held until the draw ends.
+	pub async fn next_user_sequence_id_fenced(
+		&self,
+		ctx: Option<&dyn CancellationProbe>,
+		tx: &Transaction,
+		ns: NamespaceId,
+		db: DatabaseId,
+		sq: &str,
+		fence: &(dyn Fn() -> Result<Option<crate::tx::WriterArm>> + Send + Sync),
+	) -> Result<i64> {
 		// Read so a missing sequence is reported before any allocator is built;
 		// `Sequence::load` reads it again, and that read is the authoritative
 		// one, because this one can be overtaken by a `DEFINE SEQUENCE` before
@@ -1205,6 +1262,7 @@ impl Sequences {
 		// definition nobody else can see — and nothing has to unwind it either,
 		// because it goes when this transaction goes.
 		if let Some(slot) = tx.provisional_sequence(ns, db, sq).await {
+			let _arm = fence()?;
 			let domain = SequenceDomain::new_user(ns, db, sq);
 			let value = self.next_provisional_val(ctx, tx, &slot, &domain, &seq_def).await?;
 			tx.note_provisional_draw(ns, db, sq, value);
@@ -1219,6 +1277,256 @@ impl Sequences {
 			seq_def.timeout.map(Duration::from),
 		)
 		.await
+	}
+
+	/// Reposition a user-defined sequence so that the next `nextval` yields `value + INCREMENT`
+	/// (when `is_called` is `true`) or `value` (when `is_called` is `false`), returning `value`.
+	///
+	/// For a sequence defined inside `tx` (uncommitted), the update is written through `tx` and its
+	/// provisional allocator is reset so subsequent draws inside `tx` start at the new position.
+	/// For a committed sequence, the update commits in its own short write transaction and evicts
+	/// the local cached allocator; clearing the sequence's batch and cursor rows causes peers to
+	/// detect the reset on their next draw and reload from the new position.
+	pub async fn set_user_sequence_value(
+		&self,
+		tx: &Transaction,
+		ns: NamespaceId,
+		db: DatabaseId,
+		sq: &str,
+		value: i64,
+		is_called: bool,
+	) -> Result<i64> {
+		let new_start = if is_called {
+			let step = tx.get_db_sequence(ns, db, sq, None).await?.step();
+			value.checked_add(step).ok_or_else(|| {
+				anyhow::Error::new(crate::error::DatastoreError::SequenceExhausted)
+			})?
+		} else {
+			value
+		};
+		let reposition_key = SeqStateKey {
+			ns,
+			db,
+			sq: Cow::Borrowed(sq),
+			nid: Uuid::nil(),
+		};
+		let batch_range = SeqBatchPrefix {
+			ns,
+			db,
+			sq: Cow::Borrowed(sq),
+		}
+		.range()?;
+		let state_range = SeqStatePrefix {
+			ns,
+			db,
+			sq: Cow::Borrowed(sq),
+		}
+		.range()?;
+
+		if let Some(slot) = tx.provisional_sequence(ns, db, sq).await {
+			let _ = tx.get_db_sequence(ns, db, sq, None).await?;
+			tx.delr(batch_range).await?;
+			tx.delr(state_range).await?;
+			tx.set_key(
+				&reposition_key,
+				&SequenceState {
+					next: new_start,
+				},
+			)
+			.await?;
+			*slot.lock().await = None;
+			return Ok(value);
+		}
+
+		// Verify visibility in the caller's transaction first so a missing sequence surfaces
+		// `SeqNotFound` consistently.
+		let _ = tx.get_db_sequence(ns, db, sq, None).await?;
+
+		let wtx = self.tf.transaction(TransactionType::Write, self.clone()).await?;
+		let res: Result<()> = async {
+			let _ = wtx.get_db_sequence(ns, db, sq, None).await?;
+			wtx.delr(batch_range).await?;
+			wtx.delr(state_range).await?;
+			wtx.set_key(
+				&reposition_key,
+				&SequenceState {
+					next: new_start,
+				},
+			)
+			.await?;
+			wtx.commit().await
+		}
+		.await;
+		if let Err(err) = res {
+			if !wtx.closed() {
+				let _ = wtx.cancel().await;
+			}
+			return Err(err);
+		}
+		self.sequence_removed(ns, db, sq).await;
+		Ok(value)
+	}
+
+	/// Restart a user-defined sequence at its configured `START` value, clearing any previously
+	/// allocated windows and cursors. Returns the sequence's `START` value.
+	pub async fn restart_user_sequence(
+		&self,
+		tx: &Transaction,
+		ns: NamespaceId,
+		db: DatabaseId,
+		sq: &str,
+	) -> Result<i64> {
+		let batch_range = SeqBatchPrefix {
+			ns,
+			db,
+			sq: Cow::Borrowed(sq),
+		}
+		.range()?;
+		let state_range = SeqStatePrefix {
+			ns,
+			db,
+			sq: Cow::Borrowed(sq),
+		}
+		.range()?;
+
+		if let Some(slot) = tx.provisional_sequence(ns, db, sq).await {
+			let def = tx.get_db_sequence(ns, db, sq, None).await?;
+			tx.delr(batch_range).await?;
+			tx.delr(state_range).await?;
+			*slot.lock().await = None;
+			return Ok(def.start);
+		}
+
+		let _ = tx.get_db_sequence(ns, db, sq, None).await?;
+		let wtx = self.tf.transaction(TransactionType::Write, self.clone()).await?;
+		let res: Result<i64> = async {
+			let def = wtx.get_db_sequence(ns, db, sq, None).await?;
+			let start = def.start;
+			wtx.delr(batch_range).await?;
+			wtx.delr(state_range).await?;
+			wtx.commit().await?;
+			Ok(start)
+		}
+		.await;
+		match res {
+			Ok(start) => {
+				self.sequence_removed(ns, db, sq).await;
+				Ok(start)
+			}
+			Err(err) => {
+				if !wtx.closed() {
+					let _ = wtx.cancel().await;
+				}
+				Err(err)
+			}
+		}
+	}
+
+	/// Ensure the next value issued by user-defined sequence `sq` is at least `min_next`, leaving
+	/// the sequence untouched if its current unissued position is already `>= min_next`.
+	///
+	/// Returns the resulting next-unissued value.
+	pub async fn advance_user_sequence_at_least(
+		&self,
+		tx: &Transaction,
+		ns: NamespaceId,
+		db: DatabaseId,
+		sq: &str,
+		min_next: i64,
+	) -> Result<i64> {
+		let reposition_key = SeqStateKey {
+			ns,
+			db,
+			sq: Cow::Borrowed(sq),
+			nid: Uuid::nil(),
+		};
+		if let Some(slot) = tx.provisional_sequence(ns, db, sq).await {
+			let def = tx.get_db_sequence(ns, db, sq, None).await?;
+			let current = next_unissued_value(tx, ns, db, sq, def.start, None).await?;
+			if current >= min_next {
+				return Ok(current);
+			}
+			tx.delr(
+				SeqBatchPrefix {
+					ns,
+					db,
+					sq: Cow::Borrowed(sq),
+				}
+				.range()?,
+			)
+			.await?;
+			tx.delr(
+				SeqStatePrefix {
+					ns,
+					db,
+					sq: Cow::Borrowed(sq),
+				}
+				.range()?,
+			)
+			.await?;
+			tx.set_key(
+				&reposition_key,
+				&SequenceState {
+					next: min_next,
+				},
+			)
+			.await?;
+			*slot.lock().await = None;
+			return Ok(min_next);
+		}
+
+		let _ = tx.get_db_sequence(ns, db, sq, None).await?;
+		let wtx = self.tf.transaction(TransactionType::Write, self.clone()).await?;
+		let res: Result<(i64, bool)> = async {
+			let def = wtx.get_db_sequence(ns, db, sq, None).await?;
+			let current = next_unissued_value(&wtx, ns, db, sq, def.start, None).await?;
+			if current >= min_next {
+				wtx.cancel().await?;
+				return Ok((current, false));
+			}
+			wtx.delr(
+				SeqBatchPrefix {
+					ns,
+					db,
+					sq: Cow::Borrowed(sq),
+				}
+				.range()?,
+			)
+			.await?;
+			wtx.delr(
+				SeqStatePrefix {
+					ns,
+					db,
+					sq: Cow::Borrowed(sq),
+				}
+				.range()?,
+			)
+			.await?;
+			wtx.set_key(
+				&reposition_key,
+				&SequenceState {
+					next: min_next,
+				},
+			)
+			.await?;
+			wtx.commit().await?;
+			Ok((min_next, true))
+		}
+		.await;
+		match res {
+			Ok((next, moved)) => {
+				if moved {
+					self.sequence_removed(ns, db, sq).await;
+				}
+				Ok(next)
+			}
+			Err(err) => {
+				if !wtx.closed() {
+					let _ = wtx.cancel().await;
+				}
+				Err(err)
+			}
+		}
 	}
 
 	/// Serves a draw from a sequence `tx` has defined and not committed, from
@@ -1310,8 +1618,8 @@ impl Sequences {
 				// In i128: the distance can exceed i64 for a sequence spanning
 				// zero. The window start lies between `base` and the value, so
 				// it fits back in i64.
-				let batch = i128::from(seq_def.batch.max(1));
-				let offset = (i128::from(draw.value) - i128::from(base)) / batch * batch;
+				let width = i128::from(window_width(seq_def.batch, seq_def.step()));
+				let offset = (i128::from(draw.value) - i128::from(base)) / width * width;
 				allocator.st.next = i64::try_from(i128::from(base) + offset).unwrap_or(draw.value);
 				allocator
 					.next(self, ctx, &domain, seq_def.batch, Some(tx), None)
@@ -1439,8 +1747,6 @@ impl Sequences {
 /// the distributed batch allocation system when the current batch is exhausted.
 #[derive(Clone)]
 pub(crate) struct Sequence {
-	/// Transaction factory for creating transactions to persist state
-	tf: TransactionFactory,
 	/// The current state tracking the next ID to allocate
 	st: SequenceState,
 	/// Optional timeout for batch allocation operations
@@ -1483,6 +1789,10 @@ pub(crate) struct Sequence {
 	/// and nothing outside the transaction that wrote its definition can reset
 	/// it.
 	definition: Option<SequenceDefinition>,
+	/// The step between two values this allocator issues: the definition's
+	/// `INCREMENT` for a user-defined sequence, 1 for every other domain. Every
+	/// value a window yields lies on `from + k * step` below its end.
+	step: i64,
 	/// The start the claim row of this allocator's window is keyed by.
 	///
 	/// Its existence is what says the window is still the sequence's. Every
@@ -1517,7 +1827,7 @@ impl Sequence {
 		batch: u32,
 		timeout: Option<Duration>,
 	) -> SequenceResult<Self> {
-		Self::build(ctx, sqs, seq, start, batch, timeout, None).await
+		Self::build(ctx, sqs, seq, start, (batch, 1), timeout, None).await
 	}
 
 	/// Builds an allocator for a sequence the caller's transaction has defined
@@ -1541,7 +1851,7 @@ impl Sequence {
 			sqs,
 			seq,
 			def.start,
-			def.batch,
+			(def.batch, def.step()),
 			def.timeout.map(Duration::from),
 			Some(caller),
 		)
@@ -1553,7 +1863,7 @@ impl Sequence {
 		sqs: &Sequences,
 		seq: &SequenceDomain,
 		start: i64,
-		batch: u32,
+		(batch, step): (u32, i64),
 		timeout: Option<Duration>,
 		caller: Option<&Transaction>,
 	) -> SequenceResult<Self> {
@@ -1579,9 +1889,9 @@ impl Sequence {
 		// [`Sequence::next`] covers the allocator once it is cached; this
 		// covers the moment it is built. A removed sequence has no definition,
 		// and failing here is the right answer to give the caller.
-		let (start, batch, timeout, definition) = match seq {
+		let (start, batch, step, timeout, definition) = match seq {
 			// See [`Sequence::load_provisional`].
-			SequenceDomain::UserName(..) if caller.is_some() => (start, batch, timeout, None),
+			SequenceDomain::UserName(..) if caller.is_some() => (start, batch, step, timeout, None),
 			SequenceDomain::UserName(ns, db, sq) => {
 				match tx
 					.get_key(
@@ -1596,7 +1906,13 @@ impl Sequence {
 				{
 					Some(def) => {
 						let def: SequenceDefinition = def;
-						(def.start, def.batch, def.timeout.map(Duration::from), Some(def))
+						(
+							def.start,
+							def.batch,
+							def.step(),
+							def.timeout.map(Duration::from),
+							Some(def),
+						)
 					}
 					// The caller read a definition, this transaction did not
 					// write it, and nothing is committed under the name: it was
@@ -1620,17 +1936,38 @@ impl Sequence {
 			| SequenceDomain::TablesIds(..)
 			| SequenceDomain::EnumIds(..)
 			| SequenceDomain::IndexIds(..)
-			| SequenceDomain::LegacyFullTextDocIds(..) => (start, batch, timeout, None),
+			| SequenceDomain::LegacyFullTextDocIds(..) => (start, batch, 1, timeout, None),
 		};
 		let mut st: SequenceState = if let Some(st) = durable.clone() {
 			st
 		} else {
-			// First boot for this sequence: bump the configured start past any IDs
-			// already issued via the catalog so we never reuse live namespace,
-			// database, table, or index identifiers.
-			let start = Self::seed_start_from_catalog(tx, seq, start).await?;
-			SequenceState {
-				next: start,
+			// A `setval` / `advance_at_least` repositions a user sequence by storing a sentinel
+			// state entry under the nil node ID while preserving `SequenceDefinition::start` for
+			// subsequent `ALTER SEQUENCE ... RESTART`.
+			let repositioned = if let SequenceDomain::UserName(ns, db, sq) = seq {
+				tx.get_key(
+					&SeqStateKey {
+						ns: *ns,
+						db: *db,
+						sq: Cow::Borrowed(sq),
+						nid: Uuid::nil(),
+					},
+					None,
+				)
+				.await?
+			} else {
+				None
+			};
+			if let Some(st) = repositioned {
+				st
+			} else {
+				// First boot for this sequence: bump the configured start past any IDs
+				// already issued via the catalog so we never reuse live namespace,
+				// database, table, or index identifiers.
+				let start = Self::seed_start_from_catalog(tx, seq, start).await?;
+				SequenceState {
+					next: start,
+				}
 			}
 		};
 		own.cancel().await?;
@@ -1643,7 +1980,7 @@ impl Sequence {
 			ctx,
 			seq,
 			st.next,
-			batch,
+			window_width(batch, step),
 			timeout,
 			ClaimGuard {
 				definition: definition.as_ref(),
@@ -1654,13 +1991,13 @@ impl Sequence {
 		.await?;
 		st.next = from;
 		Ok(Self {
-			tf: sqs.tf.clone(),
 			state_key,
 			to,
 			st,
 			timeout,
 			durable,
 			definition,
+			step,
 			window,
 		})
 	}
@@ -1767,7 +2104,7 @@ impl Sequence {
 				ctx,
 				seq,
 				self.st.next,
-				batch,
+				window_width(batch, self.step),
 				self.timeout,
 				ClaimGuard {
 					definition: self.definition.as_ref(),
@@ -1778,9 +2115,10 @@ impl Sequence {
 			.await?;
 		}
 		let v = self.st.next;
-		// Cannot overflow: `v` lies below the window's end, which is at most
-		// `i64::MAX`.
-		self.st.next += 1;
+		// `v` lies below the window's end, which is at most `i64::MAX`. A step
+		// that would carry the cursor past it leaves the cursor there instead,
+		// where the next draw finds the sequence exhausted.
+		self.st.next = v.saturating_add(self.step);
 		if !seq.requires_dense_ids() {
 			// The claim that reserved this window already committed its end, so
 			// there is nothing left to make durable per id.
@@ -1799,7 +2137,7 @@ impl Sequence {
 		// alone reset it. A save point rollback inside that transaction restores
 		// the allocator along with the rows it wrote, so the two stay in step —
 		// see `SavePointMarks::provisional` in `tx.rs`.
-		let own = AllocatorTx::open(caller, &self.tf, TransactionType::Write, sqs).await?;
+		let own = AllocatorTx::open(caller, &sqs.tf, TransactionType::Write, sqs).await?;
 		let tx = own.tx();
 
 		// The cursor comparison alone cannot carry the very first write after a
@@ -1925,7 +2263,7 @@ impl Sequence {
 	/// * `ctx` - Optional mutable context for timeout checking
 	/// * `seq` - The sequence domain
 	/// * `next` - The next ID that needs to be allocated
-	/// * `batch` - The batch size to allocate
+	/// * `width` - The width of the window to allocate (see [`window_width`])
 	/// * `to` - Optional timeout duration for the entire operation
 	///
 	/// # Returns
@@ -1936,11 +2274,11 @@ impl Sequence {
 		ctx: Option<&dyn CancellationProbe>,
 		seq: &SequenceDomain,
 		next: i64,
-		batch: u32,
+		width: i64,
 		to: Option<Duration>,
 		guard: ClaimGuard<'_>,
 	) -> OutOfLine<impl Future<Output = SequenceResult<BatchAllocation>>> {
-		OutOfLine::new(Self::find_batch_allocation_body(sqs, ctx, seq, next, batch, to, guard))
+		OutOfLine::new(Self::find_batch_allocation_body(sqs, ctx, seq, next, width, to, guard))
 	}
 
 	async fn find_batch_allocation_body(
@@ -1948,7 +2286,7 @@ impl Sequence {
 		ctx: Option<&dyn CancellationProbe>,
 		seq: &SequenceDomain,
 		next: i64,
-		batch: u32,
+		width: i64,
 		to: Option<Duration>,
 		guard: ClaimGuard<'_>,
 	) -> SequenceResult<BatchAllocation> {
@@ -1975,7 +2313,7 @@ impl Sequence {
 					return Err(anyhow::Error::new(EngineError::QueryTimedout(timeout)).into());
 				}
 			}
-			match Self::check_batch_allocation(sqs, seq, next, batch, guard).await {
+			match Self::check_batch_allocation(sqs, seq, next, width, guard).await {
 				Ok(r) => return Ok(r),
 				// Not transient: the sequence this allocator belongs to is gone,
 				// and retrying would claim a window under a definition that has
@@ -2012,7 +2350,8 @@ impl Sequence {
 	/// * `sqs` - The sequences manager
 	/// * `seq` - The sequence domain
 	/// * `next` - The next ID that needs to be allocated
-	/// * `batch` - The batch size to allocate
+	/// * `width` - The width of the window to claim: its batch size times its step (see
+	///   [`window_width`])
 	///
 	/// # Returns
 	/// The window claimed. See [`BatchAllocation`].
@@ -2020,7 +2359,7 @@ impl Sequence {
 		sqs: &Sequences,
 		seq: &SequenceDomain,
 		next: i64,
-		batch: u32,
+		width: i64,
 		guard: ClaimGuard<'_>,
 	) -> SequenceResult<BatchAllocation> {
 		// A provisional allocator claims inside the transaction that defined
@@ -2049,10 +2388,19 @@ impl Sequence {
 			// reset computed its window from the new `START`, and the two
 			// overlap.
 			//
-			// Writing the definition back unchanged is what makes the two
-			// contend. Both transactions then write that key, so one of them
-			// loses on any backend, whatever it does with reads. One small
-			// write per window claimed, not per id.
+			// Stamping the sequence's object-version key (`!ov`) is what makes the claim
+			// contend with a concurrent `DEFINE SEQUENCE` / `REMOVE SEQUENCE`. Every single-key
+			// write or delete of `SequenceKey` stamps that same `!ov` key (via
+			// `Transaction::restamp_defined`), so both transactions write `!ov` and one of them
+			// loses on any backend, whatever it does with reads. One small write per window
+			// claimed, not per id.
+			//
+			// Crucially, this avoids writing `SequenceKey` (`!sd`) itself: a caller running at
+			// `Isolation::Serializable` reads `SequenceKey` (via `get_db_sequence`) before
+			// drawing, so rewriting `SequenceKey` inside this autonomous transaction would cause
+			// every `SERIALIZABLE` writer triggering a cold load or batch refill to self-conflict
+			// with `KeyReadConflict` on commit. Stamping `!ov` instead leaves `SequenceKey`
+			// untouched for SSI readers while still contending write-write against real DDL.
 			//
 			// Only where the allocator has a committed definition to hold on
 			// to. A provisional allocator has none: the sequence it serves
@@ -2070,7 +2418,12 @@ impl Sequence {
 				if current.as_ref() != Some(expected) {
 					return Err(SequenceError::Reset);
 				}
-				tx.set_key(&key, expected).await?;
+				tx.bump_catalog_object_version(
+					*ns,
+					*db,
+					crate::values::catalog_version::CatalogObject::Sequence(sq),
+				)
+				.await?;
 			}
 			// And that the cursor this allocator last made durable is still
 			// there. A reset deletes it, and an `OVERWRITE` that rewrote the
@@ -2160,7 +2513,7 @@ impl Sequence {
 				return Err(SequenceError::Exhausted);
 			}
 			retire_batches(tx, retired).await?;
-			let next_to = next_start.saturating_add(i64::from(batch.max(1)));
+			let next_to = next_start.saturating_add(width.max(1));
 			// And store it in the KV store
 			let bv = BatchValue {
 				to: next_to,
@@ -2422,6 +2775,231 @@ mod tests {
 		}
 	}
 
+	/// Writes a sequence definition stepping by `increment` the way `DEFINE SEQUENCE` leaves it,
+	/// and clears the allocator rows the statement clears.
+	async fn define_stepping_sequence(
+		tf: &TransactionFactory,
+		name: &str,
+		start: i64,
+		(batch, increment): (u32, i64),
+	) -> Result<()> {
+		// A step other than 1 is a feature of the current release, which the store must be at.
+		let current = surrealdb_kvs::release::Release::CURRENT;
+		let level = surrealdb_catalog::StoredFeatureLevel::try_new(current, current)?;
+		tf.feature_level().observe(Some(&level));
+		let tx = tf.transaction(TransactionType::Write, tf_sequences(tf)).await?;
+		tx.set_key(&crate::key::schema::FeatureLevelKey {}, &level).await?;
+		let defined = define_stepping_sequence_in(
+			&tx,
+			NamespaceId(1),
+			DatabaseId(2),
+			name,
+			start,
+			(batch, increment),
+		)
+		.await;
+		match defined {
+			Ok(()) => tx.commit().await,
+			Err(e) => {
+				tx.cancel().await?;
+				Err(e)
+			}
+		}
+	}
+
+	/// Rewrites the definition of `name` with the step `increment`, keeping its windows and
+	/// cursors, as `ALTER SEQUENCE ... INCREMENT` does.
+	async fn alter_increment(tf: &TransactionFactory, name: &str, increment: i64) -> Result<()> {
+		use std::borrow::Cow;
+
+		use crate::key::schema::SequenceKey;
+
+		let tx = tf.transaction(TransactionType::Write, tf_sequences(tf)).await?;
+		let res = async {
+			let key = SequenceKey {
+				ns: NamespaceId(1),
+				db: DatabaseId(2),
+				sq: Cow::Borrowed(name),
+			};
+			let mut def: surrealdb_catalog::SequenceDefinition =
+				tx.get_key(&key, None).await?.expect("the sequence is defined");
+			def.increment = increment;
+			tx.set_key(&key, &def).await
+		}
+		.await;
+		match res {
+			Ok(()) => tx.commit().await,
+			Err(e) => {
+				tx.cancel().await?;
+				Err(e)
+			}
+		}
+	}
+
+	/// One draw of `name` through `seqs`.
+	async fn draw(tf: &TransactionFactory, seqs: &Sequences, name: &str) -> Result<i64> {
+		let tx = tf.transaction(TransactionType::Read, seqs.clone()).await.unwrap();
+		let res = seqs.next_user_sequence_id(None, &tx, NamespaceId(1), DatabaseId(2), name).await;
+		tx.cancel().await.unwrap();
+		res
+	}
+
+	/// A sequence with an `INCREMENT` issues values a step apart from its `START`, from every
+	/// node at once, each value once: every window is a whole number of steps wide, so a window
+	/// that starts where another ends starts on the values the other would have issued next.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_stepping_sequence_issues_each_value_of_its_step_once_across_nodes() {
+		use std::collections::HashSet;
+
+		let (tf, _) = factory().await;
+		const START: i64 = 5;
+		const STEP: i64 = 7;
+		define_stepping_sequence(&tf, "stepped", START, (4, STEP)).await.unwrap();
+		let mut workers = Vec::new();
+		for node in 0..3u128 {
+			let seqs = Sequences::new(tf.clone(), Uuid::from_u128(node + 100));
+			for _ in 0..3 {
+				let (tf, seqs) = (tf.clone(), seqs.clone());
+				workers.push(tokio::spawn(async move {
+					let mut got = Vec::new();
+					for _ in 0..30 {
+						match draw(&tf, &seqs, "stepped").await {
+							Ok(v) => got.push(v),
+							Err(e) if crate::is_retryable_transaction_conflict(&e) => {}
+							Err(e) => panic!("allocation failed: {e}"),
+						}
+					}
+					got
+				}));
+			}
+		}
+		let mut issued = Vec::new();
+		for w in workers {
+			issued.extend(
+				tokio::time::timeout(Duration::from_secs(60), w)
+					.await
+					.expect("allocation stalled")
+					.expect("a worker panicked"),
+			);
+		}
+		assert!(!issued.is_empty());
+		let unique: HashSet<i64> = issued.iter().copied().collect();
+		assert_eq!(unique.len(), issued.len(), "a value was issued twice: {issued:?}");
+		for v in &issued {
+			assert!(*v >= START && (v - START) % STEP == 0, "{v} is not a step from {START}");
+		}
+
+		// `setval` takes the step: the next value is the one set plus the increment, or the one
+		// set itself when it is not marked called.
+		let seqs = tf_sequences(&tf);
+		let tx = tf.transaction(TransactionType::Read, seqs.clone()).await.unwrap();
+		seqs.set_user_sequence_value(&tx, NamespaceId(1), DatabaseId(2), "stepped", 1000, true)
+			.await
+			.unwrap();
+		tx.cancel().await.unwrap();
+		assert_eq!(draw(&tf, &seqs, "stepped").await.unwrap(), 1000 + STEP);
+		assert_eq!(draw(&tf, &seqs, "stepped").await.unwrap(), 1000 + 2 * STEP);
+		let tx = tf.transaction(TransactionType::Read, seqs.clone()).await.unwrap();
+		seqs.set_user_sequence_value(&tx, NamespaceId(1), DatabaseId(2), "stepped", 2000, false)
+			.await
+			.unwrap();
+		tx.cancel().await.unwrap();
+		assert_eq!(draw(&tf, &seqs, "stepped").await.unwrap(), 2000);
+		assert_eq!(draw(&tf, &seqs, "stepped").await.unwrap(), 2000 + STEP);
+	}
+
+	/// A stepping sequence near the top of the range issues the values below `i64::MAX` a step
+	/// apart and then is exhausted, rather than overflowing its cursor.
+	#[tokio::test]
+	async fn a_stepping_sequence_at_the_top_of_the_range_is_exhausted() {
+		let (tf, seqs) = factory().await;
+		for (name, batch) in [("one", 1), ("many", 100)] {
+			define_stepping_sequence(&tf, name, i64::MAX - 10, (batch, 4)).await.unwrap();
+			let draws = async {
+				let mut draws = Vec::new();
+				for _ in 0..5 {
+					draws.push(draw(&tf, &seqs, name).await);
+				}
+				draws
+			};
+			let draws = tokio::time::timeout(Duration::from_secs(10), draws)
+				.await
+				.expect("an exhausted sequence stalled instead of failing");
+			let issued: Vec<i64> = draws.iter().filter_map(|d| d.as_ref().ok().copied()).collect();
+			assert_eq!(issued, [i64::MAX - 10, i64::MAX - 6, i64::MAX - 2], "batch {batch}");
+			assert!(draws[3..].iter().all(is_exhausted), "batch {batch}: {draws:?}");
+		}
+	}
+
+	/// Changing the step of a sequence while nodes draw from it keeps its position and issues no
+	/// value twice: a node serves out the window it claimed under the old step, and its next claim,
+	/// refused by the new definition, resumes from its cursor under the new step.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn concurrent_allocation_never_reissues_across_increment_changes() {
+		use std::collections::HashSet;
+
+		let (tf, _) = factory().await;
+		define_stepping_sequence(&tf, "altered", 1, (5, 1)).await.unwrap();
+		let mut workers = Vec::new();
+		for node in 0..3u128 {
+			let seqs = Sequences::new(tf.clone(), Uuid::from_u128(node + 200));
+			for _ in 0..3 {
+				let (tf, seqs) = (tf.clone(), seqs.clone());
+				workers.push(tokio::spawn(async move {
+					let mut got = Vec::new();
+					for _ in 0..40 {
+						match draw(&tf, &seqs, "altered").await {
+							Ok(v) => got.push(v),
+							Err(e)
+								if is_sequence_reset(&e)
+									|| crate::is_retryable_transaction_conflict(&e) => {}
+							Err(e) => panic!("allocation failed: {e}"),
+						}
+					}
+					got
+				}));
+			}
+		}
+		let alterer = {
+			let tf = tf.clone();
+			tokio::spawn(async move {
+				for increment in [3, 10, 1, 7] {
+					tokio::time::sleep(Duration::from_millis(5)).await;
+					loop {
+						match alter_increment(&tf, "altered", increment).await {
+							Ok(()) => break,
+							Err(e) if crate::is_retryable_transaction_conflict(&e) => continue,
+							Err(e) => panic!("alter failed: {e}"),
+						}
+					}
+				}
+			})
+		};
+		let mut issued = Vec::new();
+		for w in workers {
+			issued.extend(
+				tokio::time::timeout(Duration::from_secs(60), w)
+					.await
+					.expect("allocation stalled")
+					.expect("a worker panicked"),
+			);
+		}
+		tokio::time::timeout(Duration::from_secs(60), alterer)
+			.await
+			.expect("altering stalled")
+			.expect("the alterer panicked");
+		assert!(!issued.is_empty());
+		let unique: HashSet<i64> = issued.iter().copied().collect();
+		assert_eq!(unique.len(), issued.len(), "a value was issued twice: {issued:?}");
+
+		// Settled on the last step: a fresh node draws values 7 apart, above everything issued.
+		let seqs = Sequences::new(tf.clone(), Uuid::from_u128(299));
+		let first = draw(&tf, &seqs, "altered").await.unwrap();
+		let second = draw(&tf, &seqs, "altered").await.unwrap();
+		assert!(first > *issued.iter().max().unwrap(), "{first} reissued below the position");
+		assert_eq!(second - first, 7);
+	}
+
 	/// Whether `draw` failed because its sequence is exhausted.
 	fn is_exhausted(draw: &Result<i64>) -> bool {
 		draw.as_ref().is_err_and(|err| {
@@ -2650,6 +3228,8 @@ mod tests {
 				table_name: tb_name.clone(),
 				cols: vec![],
 				index: Index::Idx,
+				key_exprs: None,
+				where_cond: None,
 				count_cond: None,
 				comment: None,
 				prepare_remove: false,
@@ -2757,6 +3337,18 @@ mod tests {
 		start: i64,
 		batch: u32,
 	) -> Result<()> {
+		define_stepping_sequence_in(tx, ns, db, name, start, (batch, 1)).await
+	}
+
+	/// [`define_sequence_in`] of a sequence stepping by `increment`.
+	async fn define_stepping_sequence_in(
+		tx: &crate::Transaction,
+		ns: NamespaceId,
+		db: DatabaseId,
+		name: &str,
+		start: i64,
+		(batch, increment): (u32, i64),
+	) -> Result<()> {
 		use std::borrow::Cow;
 
 		use crate::key::schema::{SeqBatchPrefix, SeqStatePrefix, SequenceKey};
@@ -2771,6 +3363,7 @@ mod tests {
 				name: name.into(),
 				batch,
 				start,
+				increment,
 				timeout: None,
 			},
 		)
@@ -4456,5 +5049,37 @@ mod tests {
 			.await
 			.expect("a draw waited on a build that had failed")
 			.unwrap();
+	}
+
+	/// A `SERIALIZABLE` write transaction that draws from a cold user sequence (or crosses a
+	/// batch boundary) must commit without self-conflicting with the autonomous batch claim.
+	#[tokio::test]
+	async fn a_serializable_writer_drawing_from_a_cold_sequence_commits_without_self_conflict() {
+		let (tf, seqs) = factory().await;
+		let ns = NamespaceId(1);
+		let db = DatabaseId(2);
+		let name = "sq";
+		// Batch size 2 so we cover both the initial cold load and a batch refill inside SSI.
+		define_sequence(&tf, &seqs, ns, db, name, 1, 2).await.unwrap();
+
+		for expected in [1, 2, 3] {
+			let tx = tf
+				.transaction_at(
+					TransactionType::Write,
+					surrealdb_kvs::Isolation::Serializable,
+					seqs.clone(),
+				)
+				.await
+				.unwrap();
+			let id = seqs.next_user_sequence_id(None, &tx, ns, db, name).await.unwrap();
+			assert_eq!(id, expected);
+			// Publish a real write so SSI validates the transaction's readset on commit.
+			tx.set(surrealdb_kvs::Key::from(format!("row:{id}").into_bytes()), vec![1])
+				.await
+				.unwrap();
+			tx.commit()
+				.await
+				.expect("SERIALIZABLE writer must not self-conflict with sequence batch claim");
+		}
 	}
 }

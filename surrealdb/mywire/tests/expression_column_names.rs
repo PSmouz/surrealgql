@@ -714,3 +714,153 @@ async fn a_prepared_select_names_its_columns_when_prepared_and_when_executed() {
 	assert_eq!(at_execute, at_prepare);
 	shutdown.cancel();
 }
+
+/// The names MySQL 8.4 gives the columns of each statement, read from the result sets it sent
+/// for them, in the letter case it sent them.
+async fn assert_named(stream: &mut TcpStream, cases: &[(&str, &[&str])]) {
+	for (sql, expected) in cases {
+		let rows = query(stream, sql).await.unwrap_or_else(|error| panic!("{sql}: {error}"));
+		assert_eq!(names(&rows), *expected, "{sql}");
+	}
+}
+
+async fn seed_pair(stream: &mut TcpStream) {
+	for sql in [
+		"CREATE TABLE ta (id INT PRIMARY KEY, x INT)",
+		"CREATE TABLE tb (id2 INT PRIMARY KEY, y INT)",
+		"INSERT INTO ta (id, x) VALUES (1, 2)",
+		"INSERT INTO tb (id2, y) VALUES (3, 4)",
+	] {
+		run(stream, sql).await;
+	}
+}
+
+#[tokio::test]
+async fn an_item_beside_a_wildcard_is_named_as_it_was_written() {
+	let (addr, shutdown) = start_server().await;
+	let mut stream = connect(addr).await;
+	seed_pair(&mut stream).await;
+	assert_named(
+		&mut stream,
+		&[
+			// An alias keeps its letter case beside the columns a wildcard stands for.
+			("SELECT *, 1 AS MixedAlias FROM ta", &["id", "x", "MixedAlias"]),
+			("SELECT ta.*, 1 AS MixedAlias FROM ta", &["id", "x", "MixedAlias"]),
+			("SELECT t.*, 2 AS Foo, x AS Bar FROM ta t", &["id", "x", "Foo", "Bar"]),
+			("SELECT x AS Bar, ta.* FROM ta", &["Bar", "id", "x"]),
+			("SELECT *, 1 AS Foo, 2 AS foo FROM ta", &["id", "x", "Foo", "foo"]),
+			("SELECT *, id AS Id FROM ta", &["id", "x", "Id"]),
+			(
+				"SELECT *, CASE WHEN x > 0 THEN 'p' ELSE 'n' END AS Sign FROM ta",
+				&["id", "x", "Sign"],
+			),
+			("SELECT *, (SELECT 1) AS Sub FROM ta", &["id", "x", "Sub"]),
+			// An item without an alias is named by the text it was written as.
+			(
+				"SELECT *, 1+1, 'abc', x+1, ID, X FROM ta",
+				&["id", "x", "1+1", "abc", "x+1", "ID", "X"],
+			),
+			(
+				"SELECT *, (SELECT 1) AS Sub, (SELECT MAX(y) FROM tb) FROM ta",
+				&["id", "x", "Sub", "(SELECT MAX(y) FROM tb)"],
+			),
+			("SELECT *, CONCAT('a', 'b') FROM ta", &["id", "x", "CONCAT('a', 'b')"]),
+			// The names of a set operation are those of its first query.
+			("SELECT * , 1 AS Foo FROM ta UNION SELECT *, 2 AS Bar FROM ta", &["id", "x", "Foo"]),
+		],
+	)
+	.await;
+
+	// Each column reads its own field, however its name is written, and two columns that are
+	// named alike but for letter case do not share a value.
+	let sql = "SELECT *, 1 AS MixedAlias, x+1, id AS Id, 2 AS mixedalias FROM ta";
+	let rows = query(&mut stream, sql).await.expect("a wildcard beside items");
+	assert_eq!(names(&rows), ["id", "x", "MixedAlias", "x+1", "Id", "mixedalias"]);
+	assert_eq!(
+		rows.rows,
+		cells(&[&[Some("1"), Some("2"), Some("1"), Some("3"), Some("1"), Some("2")]])
+	);
+	let sql = "SELECT *, 1 AS Foo FROM (SELECT x AS Bar FROM ta) d";
+	let rows = query(&mut stream, sql).await.expect("a wildcard of a derived table");
+	assert_eq!(names(&rows), ["Bar", "Foo"]);
+	assert_eq!(rows.rows, cells(&[&[Some("2"), Some("1")]]));
+
+	// A prepared statement names its columns as the statement run directly does.
+	let (at_prepare, at_execute) =
+		prepared_names(&mut stream, "SELECT *, 1 AS MixedAlias, x+1 FROM ta", &[]).await;
+	assert_eq!(at_prepare, ["id", "x", "MixedAlias", "x+1"]);
+	assert_eq!(at_execute, at_prepare);
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_derived_table_over_ordinary_tables_passes_on_the_names_its_query_gave() {
+	let (addr, shutdown) = start_server().await;
+	let mut stream = connect(addr).await;
+	seed_pair(&mut stream).await;
+	assert_named(
+		&mut stream,
+		&[
+			// A column of a derived table is named as its query named it, however it is read.
+			("SELECT * FROM (SELECT 1 AS Foo, x FROM ta) d", &["Foo", "x"]),
+			("SELECT d.foo, d.FOO, d.Foo FROM (SELECT 1 AS Foo FROM ta) d", &["Foo", "Foo", "Foo"]),
+			("SELECT d.Bar FROM (SELECT x AS Bar FROM ta) d", &["Bar"]),
+			("SELECT d.bar FROM (SELECT x AS Bar FROM ta) d", &["Bar"]),
+			("SELECT bar FROM (SELECT x AS Bar FROM ta) d", &["Bar"]),
+			("SELECT BAR AS Z, d.bar FROM (SELECT x AS Bar FROM ta) d", &["Z", "Bar"]),
+			("SELECT *, 1 AS Foo FROM (SELECT x AS Bar FROM ta) d", &["Bar", "Foo"]),
+			("SELECT d.x, d.X, d.q, d.Q FROM (SELECT X, id AS Q FROM ta) d", &["X", "X", "Q", "Q"]),
+			// A column the query read from an ordinary table is named as it was written there,
+			// and a wildcard of the query names the columns of the table.
+			("SELECT * FROM (SELECT X, id AS Q FROM ta) d", &["X", "Q"]),
+			("SELECT * FROM (SELECT * FROM ta) d", &["id", "x"]),
+		],
+	)
+	.await;
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_common_table_expression_passes_on_the_names_its_query_gave_its_columns() {
+	let (addr, shutdown) = start_server().await;
+	let mut stream = connect(addr).await;
+	seed_pair(&mut stream).await;
+	assert_named(
+		&mut stream,
+		&[
+			// A column of a common table expression is named as its query named it.
+			("WITH c AS (SELECT x AS Bar FROM ta) SELECT * FROM c", &["Bar"]),
+			(
+				"WITH c AS (SELECT x AS Bar FROM ta) SELECT c.bar, bar, BAR FROM c",
+				&["Bar", "Bar", "Bar"],
+			),
+			("WITH c AS (SELECT * FROM ta) SELECT * FROM c", &["id", "x"]),
+			// A list of column names names the columns as it was written.
+			("WITH c (A1, B1) AS (SELECT x, id FROM ta) SELECT * FROM c", &["A1", "B1"]),
+			("WITH c (A1, B1) AS (SELECT x, id FROM ta) SELECT a1, c.B1 FROM c", &["A1", "B1"]),
+			// A common table expression is read through another, and more than once.
+			(
+				"WITH c AS (SELECT x AS Bar FROM ta), e AS (SELECT Bar AS Baz FROM c) SELECT * FROM e",
+				&["Baz"],
+			),
+			(
+				"WITH c AS (SELECT x AS Bar FROM ta) SELECT c1.bar, c2.Bar FROM c c1 JOIN c c2 ON 1 = 1",
+				&["Bar", "Bar"],
+			),
+			// A common table expression hides the table of its name.
+			("WITH ta AS (SELECT 9 AS Shadow) SELECT * FROM ta", &["Shadow"]),
+			("WITH tables AS (SELECT 1 AS Shadow) SELECT * FROM tables", &["Shadow"]),
+		],
+	)
+	.await;
+
+	// Each column reads its own field, however its name is written.
+	let sql = "WITH c AS (SELECT x AS Bar FROM ta) SELECT *, 7 AS Q, bar FROM c";
+	let rows = query(&mut stream, sql).await.expect("a wildcard of a common table expression");
+	assert_eq!(names(&rows), ["Bar", "Q", "Bar"]);
+	assert_eq!(rows.rows, cells(&[&[Some("2"), Some("7"), Some("2")]]));
+	let (at_prepare, at_execute) = prepared_names(&mut stream, sql, &[]).await;
+	assert_eq!(at_prepare, ["Bar", "Q", "Bar"]);
+	assert_eq!(at_execute, at_prepare);
+	shutdown.cancel();
+}

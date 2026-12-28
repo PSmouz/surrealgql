@@ -27,6 +27,9 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::collections::HashSet;
+use std::hash::Hash;
+
 use smallvec::{SmallVec, smallvec};
 
 #[cfg(test)]
@@ -74,8 +77,13 @@ pub(crate) fn of_with(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, op: OpI
 	let mut invoked: SmallVec<[OpId; 2]> = SmallVec::new();
 	collect_invoked(ir, op, &mut invoked);
 	let has_invoked = !invoked.is_empty();
-	for creator in invoked {
-		out = join(&out, &closure_body(ir, facts, cx, creator));
+	if has_invoked {
+		let mut acc = EffectJoiner::new();
+		acc.join(&out);
+		for creator in invoked {
+			acc.join(&closure_body(ir, facts, cx, creator));
+		}
+		out = acc.finish();
 	}
 	let hides_stage = hides_stage_code(ir, op);
 	if hides_stage {
@@ -149,14 +157,14 @@ fn regional_summary(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, op: OpId)
 	let generation = ir.generation(op);
 	let key = cx.memo_key();
 	if let Some(held) = facts.summary(op, generation, &key)
-		&& !reads_outside_subtree(ir, op)
+		&& !reads_outside_subtree(ir, facts, op)
 	{
 		return held;
 	}
-	if let Some(held) = facts.get(op, generation, &key)
-		&& !reads_outside_subtree(ir, op)
+	let held = facts.get(op, generation, &key).map(|held| EffectSummary::of(&held.effects));
+	if let Some(summary) = held
+		&& !reads_outside_subtree(ir, facts, op)
 	{
-		let summary = EffectSummary::of(&held.effects);
 		facts.insert_summary(op, generation, key, summary);
 		return summary;
 	}
@@ -328,26 +336,122 @@ fn rollback_rank(r: Rollback) -> u8 {
 	}
 }
 
-fn join_deps(a: &[ContextDep], b: &[ContextDep]) -> SmallVec<[ContextDep; 1]> {
-	let mut out: SmallVec<[ContextDep; 1]> = SmallVec::new();
-	for dep in a.iter().chain(b) {
-		if !out.contains(dep) {
-			out.push(dep.clone());
+/// Upper bound on combined elements before deduplication switches from a linear scan to a hash
+/// set. Keeps small lists allocation-free while preventing quadratic growth across large
+/// expressions with many parameters or resources.
+const LINEAR_DEDUP_LIMIT: usize = 8;
+
+/// Incremental least upper bound over a sequence of [`OpEffects`] answers.
+///
+/// Matches repeated [`join`] calls in exact element order, switching deduplication to a hash set
+/// once a list grows past [`LINEAR_DEDUP_LIMIT`] so folding many ops stays linear rather than
+/// quadratic or cubic.
+pub(crate) struct EffectJoiner {
+	acc: OpEffects,
+	seen_deps: Option<HashSet<ContextDep>>,
+	seen_reads: Option<HashSet<IrResource>>,
+	seen_writes: Option<HashSet<IrResource>>,
+}
+
+impl EffectJoiner {
+	/// An accumulator starting at [`bottom`].
+	pub(crate) fn new() -> Self {
+		Self {
+			acc: bottom(),
+			seen_deps: None,
+			seen_reads: None,
+			seen_writes: None,
 		}
 	}
+
+	/// Fold `other` into the accumulated answer.
+	pub(crate) fn join(&mut self, other: &OpEffects) {
+		self.acc.set = self.acc.set.union(other.set);
+		self.acc.fallibility = self.acc.fallibility.union(other.fallibility);
+		self.acc.rollback = join_rollback(self.acc.rollback, other.rollback);
+		self.acc.determinism = join_determinism(self.acc.determinism, other.determinism);
+		extend_unique(&mut self.acc.context_deps, &mut self.seen_deps, &other.context_deps);
+		extend_resources(
+			&mut self.acc.footprint.reads,
+			&mut self.seen_reads,
+			&other.footprint.reads,
+		);
+		extend_resources(
+			&mut self.acc.footprint.writes,
+			&mut self.seen_writes,
+			&other.footprint.writes,
+		);
+	}
+
+	/// Return the joined [`OpEffects`].
+	pub(crate) fn finish(self) -> OpEffects {
+		self.acc
+	}
+}
+
+fn extend_unique<T: Eq + Hash + Clone>(
+	out: &mut SmallVec<[T; 1]>,
+	seen: &mut Option<HashSet<T>>,
+	incoming: &[T],
+) {
+	if incoming.is_empty() {
+		return;
+	}
+	if seen.is_none() && out.len().saturating_add(incoming.len()) > LINEAR_DEDUP_LIMIT {
+		let mut set = HashSet::with_capacity(out.len().saturating_add(incoming.len()));
+		for item in out.iter() {
+			set.insert(item.clone());
+		}
+		*seen = Some(set);
+	}
+	if let Some(set) = seen.as_mut() {
+		for item in incoming {
+			if set.insert(item.clone()) {
+				out.push(item.clone());
+			}
+		}
+	} else {
+		for item in incoming {
+			if !out.contains(item) {
+				out.push(item.clone());
+			}
+		}
+	}
+}
+
+fn extend_resources(
+	out: &mut SmallVec<[IrResource; 1]>,
+	seen: &mut Option<HashSet<IrResource>>,
+	incoming: &[IrResource],
+) {
+	if matches!(out.as_slice(), [IrResource::Unknown]) {
+		return;
+	}
+	if incoming.contains(&IrResource::Unknown) || out.contains(&IrResource::Unknown) {
+		out.clear();
+		out.push(IrResource::Unknown);
+		*seen = None;
+		return;
+	}
+	extend_unique(out, seen, incoming);
+}
+
+fn join_deps(a: &[ContextDep], b: &[ContextDep]) -> SmallVec<[ContextDep; 1]> {
+	let mut out: SmallVec<[ContextDep; 1]> = SmallVec::new();
+	let mut seen = None;
+	extend_unique(&mut out, &mut seen, a);
+	extend_unique(&mut out, &mut seen, b);
 	out
 }
 
-fn join_resources(a: &[IrResource], b: &[IrResource]) -> SmallVec<[IrResource; 2]> {
+fn join_resources(a: &[IrResource], b: &[IrResource]) -> SmallVec<[IrResource; 1]> {
 	if a.contains(&IrResource::Unknown) || b.contains(&IrResource::Unknown) {
 		return smallvec![IrResource::Unknown];
 	}
-	let mut out: SmallVec<[IrResource; 2]> = SmallVec::new();
-	for resource in a.iter().chain(b) {
-		if !out.contains(resource) {
-			out.push(resource.clone());
-		}
-	}
+	let mut out: SmallVec<[IrResource; 1]> = SmallVec::new();
+	let mut seen = None;
+	extend_unique(&mut out, &mut seen, a);
+	extend_unique(&mut out, &mut seen, b);
 	out
 }
 
@@ -415,36 +519,39 @@ fn ensure_regional(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, op: OpId) 
 	};
 	let generation = ir.generation(op);
 	let key = cx.memo_key();
-	if facts.get(op, generation, &key).is_some() && !reads_outside_subtree(ir, op) {
+	if facts.get(op, generation, &key).is_some() && !reads_outside_subtree(ir, facts, op) {
 		return true;
 	}
-	let mut out = local(ir, facts, cx, op);
+	let mut out = EffectJoiner::new();
+	out.join(&local(ir, facts, cx, op));
 	let loop_owner = is_loop(&data.kind);
 	for region in data.regions.iter().copied() {
 		let Some(info) = ir.region(region) else {
-			out = join(&out, &OpEffects::top());
+			out.join(&OpEffects::top());
 			continue;
 		};
 		if !runs(&data.kind, info.kind) {
 			continue;
 		}
-		let mut folded = bottom();
+		let mut folded = EffectJoiner::new();
 		for child in ops_in(ir, region) {
 			let held = if ensure_regional(ir, facts, cx, child) {
 				facts.get(child, ir.generation(child), &key).map(|held| &held.effects)
 			} else {
 				None
 			};
-			folded = match held {
-				Some(effects) => join(&folded, effects),
-				None => join(&folded, &OpEffects::top()),
-			};
+			match held {
+				Some(effects) => folded.join(effects),
+				None => folded.join(&OpEffects::top()),
+			}
 		}
+		let mut folded = folded.finish();
 		if loop_owner && is_loop_body(info.kind) {
 			folded = widen_keys(folded);
 		}
-		out = join(&out, &folded);
+		out.join(&folded);
 	}
+	let mut out = out.finish();
 	if is_write(&data.kind) && !is_logical_write(&data.kind) && !holds_write_stage(ir, op) {
 		out.footprint.reads = smallvec![IrResource::Unknown];
 		out.footprint.writes = smallvec![IrResource::Unknown];
@@ -463,25 +570,60 @@ fn ensure_regional(ir: &Ir, facts: &mut FactCache, cx: &EffectCx<'_>, op: OpId) 
 /// Whether the answer of `root` reads ops outside `root`'s running subtree: an op that takes a
 /// closure (whose target may resolve through outer bindings to an `expr.closure_create`) or a
 /// logical write (whose stage ops may stand in an outer subject loop).
-fn reads_outside_subtree(ir: &Ir, root: OpId) -> bool {
+///
+/// Depends only on the kinds of the ops and regions of the subtree, so the answer is memoised at
+/// the generation of `root`, which every mutation of a descendant bumps.
+pub(super) fn reads_outside_subtree(ir: &Ir, facts: &mut FactCache, root: OpId) -> bool {
 	let Some(data) = ir.op(root) else {
 		return false;
 	};
-	if takes_closures(&data.kind) || is_logical_write(&data.kind) {
-		return true;
+	let generation = ir.generation(root);
+	if let Some(held) = facts.reads_outside(root, generation) {
+		#[cfg(debug_assertions)]
+		debug_assert_eq!(
+			held,
+			reads_outside_subtree_uncached(ir, root),
+			"the memoised reads-outside answer of {root:?} is stale"
+		);
+		return held;
 	}
-	for region in data.regions.iter().copied() {
-		let Some(info) = ir.region(region) else {
-			continue;
-		};
-		if !runs(&data.kind, info.kind) {
-			continue;
-		}
-		if ops_in(ir, region).any(|child| reads_outside_subtree(ir, child)) {
-			return true;
+	let mut reads = takes_closures(&data.kind) || is_logical_write(&data.kind);
+	if !reads {
+		'regions: for region in data.regions.iter().copied() {
+			let Some(info) = ir.region(region) else {
+				continue;
+			};
+			if !runs(&data.kind, info.kind) {
+				continue;
+			}
+			for child in ops_in(ir, region) {
+				if reads_outside_subtree(ir, facts, child) {
+					reads = true;
+					break 'regions;
+				}
+			}
 		}
 	}
-	false
+	facts.set_reads_outside(root, generation, reads);
+	reads
+}
+
+/// [`reads_outside_subtree`] computed afresh, without the memo: the answer the memo must hold at
+/// the generation of `root`.
+#[cfg(debug_assertions)]
+fn reads_outside_subtree_uncached(ir: &Ir, root: OpId) -> bool {
+	let Some(data) = ir.op(root) else {
+		return false;
+	};
+	takes_closures(&data.kind)
+		|| is_logical_write(&data.kind)
+		|| data.regions.iter().copied().any(|region| {
+			let Some(info) = ir.region(region) else {
+				return false;
+			};
+			runs(&data.kind, info.kind)
+				&& ops_in(ir, region).any(|child| reads_outside_subtree_uncached(ir, child))
+		})
 }
 
 /// The effects of the body of the closure `creator` creates: the transitive answers of the ops of
@@ -499,20 +641,20 @@ pub(super) fn closure_body(
 	let Some(data) = ir.op(creator) else {
 		return OpEffects::top();
 	};
-	let mut out = bottom();
+	let mut out = EffectJoiner::new();
 	for region in data.regions.iter().copied() {
 		let Some(info) = ir.region(region) else {
-			out = join(&out, &OpEffects::top());
+			out.join(&OpEffects::top());
 			continue;
 		};
 		if info.kind != RegionKind::ClosureBody {
 			continue;
 		}
 		for child in ops_in(ir, region) {
-			out = join(&out, &of_with(ir, facts, cx, child));
+			out.join(&of_with(ir, facts, cx, child));
 		}
 	}
-	settle(widen_keys(out))
+	settle(widen_keys(out.finish()))
 }
 
 /// Every closure creation whose body belongs to an op of the subtree of `root`, once each, in the
@@ -703,8 +845,9 @@ fn widen_keys(mut effects: OpEffects) -> OpEffects {
 	effects
 }
 
-fn widen_list(list: &[IrResource]) -> SmallVec<[IrResource; 2]> {
-	let mut out: SmallVec<[IrResource; 2]> = SmallVec::new();
+fn widen_list(list: &[IrResource]) -> SmallVec<[IrResource; 1]> {
+	let mut out: SmallVec<[IrResource; 1]> = SmallVec::new();
+	let mut seen: Option<HashSet<IrResource>> = None;
 	for resource in list {
 		let widened = match resource {
 			IrResource::Data {
@@ -738,9 +881,7 @@ fn widen_list(list: &[IrResource]) -> SmallVec<[IrResource; 2]> {
 			}
 			| IrResource::Unknown => resource.clone(),
 		};
-		if !out.contains(&widened) {
-			out.push(widened);
-		}
+		extend_unique(&mut out, &mut seen, std::slice::from_ref(&widened));
 	}
 	out
 }
@@ -824,6 +965,32 @@ mod tests {
 		let mut unknown = bottom();
 		unknown.footprint.reads = smallvec![IrResource::Unknown];
 		assert_eq!(join(&a, &unknown).footprint.reads.as_slice(), &[IrResource::Unknown]);
+	}
+
+	#[test]
+	fn effect_joiner_preserves_order_and_deduplicates_across_hash_threshold() {
+		let mut joiner = EffectJoiner::new();
+		let mut expected: Vec<ContextDep> = Vec::new();
+		for i in 0..2_000 {
+			let dep = ContextDep::ParamPermission {
+				name: Strand::from(format!("_{i}")),
+			};
+			let mut entry = bottom();
+			entry.context_deps = smallvec![dep.clone()];
+			joiner.join(&entry);
+			// Re-join an already seen entry to verify deduplication.
+			joiner.join(&entry);
+			expected.push(dep);
+		}
+		let mut unknown = bottom();
+		unknown.footprint.reads = smallvec![IrResource::Unknown];
+		joiner.join(&unknown);
+		let mut read_a = bottom();
+		read_a.footprint.reads = smallvec![data("a", KeyOf::Any)];
+		joiner.join(&read_a);
+		let out = joiner.finish();
+		assert_eq!(out.context_deps.as_slice(), expected.as_slice());
+		assert_eq!(out.footprint.reads.as_slice(), &[IrResource::Unknown]);
 	}
 
 	#[test]

@@ -277,6 +277,7 @@ fn every_expr_variant() -> Vec<(&'static str, ExprError)> {
 		),
 		("ArithmeticOverflow", ExprError::ArithmeticOverflow("sample".to_string())),
 		("ArithmeticNegativeOverflow", ExprError::ArithmeticNegativeOverflow("sample".to_string())),
+		("DivisionByZero", ExprError::DivisionByZero("sample".to_string())),
 		("InvalidBytesize", ExprError::InvalidBytesize),
 		(
 			"FeatureDisabled",
@@ -378,6 +379,9 @@ fn every_datastore_variant() -> Vec<(&'static str, DatastoreError)> {
 			"TransactionTimedout",
 			DatastoreError::TransactionTimedout(Duration(std::time::Duration::from_secs(1))),
 		),
+		("LockNotAvailable", DatastoreError::LockNotAvailable),
+		("LockWaitTimeout", DatastoreError::LockWaitTimeout),
+		("DeadlockDetected", DatastoreError::DeadlockDetected),
 		(
 			"IndexBuildOutlastedTimeout",
 			DatastoreError::IndexBuildOutlastedTimeout(Duration(std::time::Duration::from_secs(1))),
@@ -403,6 +407,7 @@ fn every_datastore_variant() -> Vec<(&'static str, DatastoreError)> {
 				message: "sample".to_string(),
 			},
 		),
+		("CommitWithStatementRunning", DatastoreError::CommitWithStatementRunning),
 		("SequenceReset", DatastoreError::SequenceReset),
 		("SequenceExhausted", DatastoreError::SequenceExhausted),
 		("CorruptedIndex", DatastoreError::CorruptedIndex("sample")),
@@ -790,6 +795,12 @@ fn every_auth_variant() -> Vec<(&'static str, AuthError)> {
 		("AccessRecordNoSignin", AuthError::AccessRecordNoSignin),
 		("AccessBearerMissingKey", AuthError::AccessBearerMissingKey),
 		("AccessGrantBearerInvalid", AuthError::AccessGrantBearerInvalid),
+		(
+			"StorageUnavailable",
+			AuthError::StorageUnavailable {
+				retryable: true,
+			},
+		),
 	]
 }
 
@@ -1408,6 +1419,21 @@ fn every_exec_variant() -> Vec<(&'static str, ExecError)> {
 				value: "sample".to_string(),
 			},
 		),
+		(
+			"RecursionCycleWithoutResult",
+			ExecError::RecursionCycleWithoutResult {
+				period: 2,
+				depth: 1,
+			},
+		),
+		(
+			"InvalidRecursionModifier",
+			ExecError::InvalidRecursionModifier {
+				modifier: "weight",
+				expected: "a number of zero or more",
+				value: "sample".to_string(),
+			},
+		),
 		("ReferenceTypeConflict", ExecError::ReferenceTypeConflict("sample".to_string())),
 		("ReferenceNestedField", ExecError::ReferenceNestedField("sample".to_string())),
 		(
@@ -1864,7 +1890,9 @@ fn snapshot_covers_every_variant() {
 // carries `BuNotFound` and `BuAlreadyExists` for buckets, mapped as those are: the public
 // `NotFoundError` and `AlreadyExistsError` name no type, and a new public detail variant would
 // widen the wire for a condition a client reads from the message.
-const UNTYPED_INTERNAL_BUDGET: usize = 170;
+// 167: idx::Error::IndexExists maps to AlreadyExists with AlreadyExistsError::Index details, so it
+// is not counted among the Internal variants.
+const UNTYPED_INTERNAL_BUDGET: usize = 167;
 
 /// Counts variants whose OWN kind is `Internal`.
 ///
@@ -1920,4 +1948,48 @@ fn untyped_internal_errors_never_increase() {
 		untyped, UNTYPED_INTERNAL_BUDGET,
 		"{untyped} variants reach clients untyped; lower UNTYPED_INTERNAL_BUDGET to match.",
 	);
+}
+
+/// The engine failures reach clients as `Internal` errors whose messages start
+/// with these words. `fuzz/fuzz_targets/fuzz_ast_executor.rs` tells them from
+/// user errors of the same kind by those starts alone (its `ENGINE_FAILURES`),
+/// so a start changed here must be changed there too.
+#[test]
+fn engine_failure_messages_keep_their_starts() {
+	let cases = [
+		(EngineError::Internal("sample".to_string()).to_types_error(), "Internal database error: "),
+		(
+			EngineError::Unreachable("sample".to_string()).to_types_error(),
+			"The database encountered unreachable logic: ",
+		),
+		(
+			ExecError::PlannerUnsupported {
+				reason: "sample".to_string(),
+			}
+			.to_types_error(),
+			"The engine cannot run this statement: ",
+		),
+		(
+			ExecError::Unimplemented("sample".to_string()).to_types_error(),
+			"Unimplemented functionality: ",
+		),
+	];
+	for (error, start) in cases {
+		assert!(error.is_internal(), "{} is not an internal error", error.message());
+		assert!(
+			error.message().starts_with(start),
+			"`{}` no longer starts with `{start}`; update ENGINE_FAILURES in fuzz_ast_executor.rs",
+			error.message(),
+		);
+	}
+}
+
+#[test]
+fn non_retryable_auth_storage_unavailable_maps_to_internal() {
+	let mapped = AuthError::StorageUnavailable {
+		retryable: false,
+	}
+	.to_types_error();
+	assert!(mapped.is_internal(), "{mapped:?}");
+	assert_eq!(mapped.message(), "The storage engine is temporarily unavailable");
 }

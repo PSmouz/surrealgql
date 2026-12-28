@@ -72,7 +72,9 @@
 //! reached the stamp are the evidence: the lowest `to` among them is the floor, every recheck with
 //! `floor < since <= current` runs, and a run at the stamp's own release then appends an upward
 //! entry from that floor to itself, which is what retires the notes. A run that advances the stamp
-//! appends the entry that retires them.
+//! appends the entry that retires them. A node that applies migrations under the lease at or below
+//! the stamp also appends an entry once its pass finishes, before releasing the lease, so a later
+//! starter can tell that the lease holder is done.
 //!
 //! # Selection
 //!
@@ -94,6 +96,7 @@ mod module_keys;
 mod sequence_defs;
 mod store_defaults;
 mod stored_records;
+mod unique_nullish;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -235,6 +238,13 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
 		run: |ds| Box::pin(doc_lookup_erased::retire_the_type_erased_forward_doc_ids(ds)),
 		on_demand: false,
 	},
+	Migration {
+		id: unique_nullish::LEDGER_ID.raw(),
+		name: "repair nullish entries in pre-3.3 UNIQUE B-tree indexes",
+		version: (4, 1, 0),
+		run: |ds| Box::pin(unique_nullish::repair_nullish_entries_in_unique_indexes(ds)),
+		on_demand: false,
+	},
 ];
 
 /// The ledger facts of one migration, readable without the work.
@@ -355,6 +365,12 @@ pub(crate) static LEDGER: &[LedgerRow] = &[
 		version: (3, 4, 0),
 		on_demand: false,
 	},
+	LedgerRow {
+		id: unique_nullish::LEDGER_ID.raw(),
+		name: "repair nullish entries in pre-3.3 UNIQUE B-tree indexes",
+		version: (4, 1, 0),
+		on_demand: false,
+	},
 ];
 
 /// Checks that a store an edge build attaches needs nothing that [`Datastore::check_version`]
@@ -368,7 +384,7 @@ pub(crate) async fn attach(ds: &Datastore, is_new: bool) -> Result<()> {
 	let stored = ds.storage_version().await?;
 	if (is_new || !ds.feature_cell().level().is_legacy()) && stored.is_none() {
 		record_baseline(ds, LEDGER).await?;
-		return advance_stamp(ds, None, &current).await;
+		return advance_stamp(ds, None, &current, false).await;
 	}
 
 	let pending = unapplied(ds, &candidate_ids(LEDGER, &current)).await?;
@@ -445,6 +461,28 @@ async fn run_with(
 	current: &StorageVersion,
 	is_new: bool,
 ) -> Result<()> {
+	let (migrated, result) = run_pass(ds, registry, rechecks, current, is_new).await?;
+	// Released only after `run_pass` has recorded this node's version history
+	// entry, so a crash before the delete still leaves the evidence that lets
+	// [`clear_lease_of_finished_holder`] clear the lease. A failed release only
+	// delays a node whose own migrations are pending until expiry or until it
+	// clears the lease itself from that entry, so it does not fail startup.
+	if migrated && let Err(e) = release_lease(ds).await {
+		warn!(target: TARGET, error = %e, "Failed to release the data migration lease");
+	}
+	result
+}
+
+/// Runs [`run_with`] up to — and excluding — releasing the migration lease,
+/// returning whether this node acquired the lease alongside the outcome of
+/// stamping and history recording once [`apply`] has finished.
+async fn run_pass(
+	ds: &Datastore,
+	registry: &[Migration],
+	rechecks: &[Recheck],
+	current: &StorageVersion,
+	is_new: bool,
+) -> Result<(bool, Result<()>)> {
 	let stored = ds.storage_version().await?;
 
 	// A datastore created at a stored feature level has nothing from before the
@@ -459,45 +497,83 @@ async fn run_with(
 	}
 
 	if let Opening::ReadOnly = check_downgrade(ds, registry, stored.as_ref(), current).await? {
-		return Ok(());
+		return Ok((false, Ok(())));
 	}
 
 	let pending = unapplied(ds, &candidate_ids(registry, current)).await?;
-	if !pending.is_empty() {
-		apply(ds, registry, &pending).await?;
-	}
+	let migrated = if pending.is_empty() {
+		false
+	} else {
+		apply(ds, registry, &pending).await?
+	};
 
+	let result = finish_pass(ds, rechecks, stored, current, migrated).await;
+	Ok((migrated, result))
+}
+
+/// Runs rechecks, advances the stamp when `current` is ahead of `stored`, and
+/// records the version history entry for this pass.
+///
+/// Whenever `migrated` is true, an entry naming this node is recorded even when
+/// `stored` is already at or above `current`, so [`clear_lease_of_finished_holder`]
+/// can prove this holder completed [`apply`] if it crashes or fails before
+/// [`release_lease`] deletes the lease.
+async fn finish_pass(
+	ds: &Datastore,
+	rechecks: &[Recheck],
+	stored: Option<StorageVersion>,
+	current: &StorageVersion,
+	migrated: bool,
+) -> Result<()> {
 	// A stamp above this release means an earlier release is writing to a store a later one
 	// advanced: the stamp stays, and the note tells the later release what to recheck. A stamp at
 	// or below this release may owe rechecks of what such notes record.
 	let owed = match stored.as_ref() {
 		Some(from) if from.triple() > current.triple() => {
-			return note_earlier_writer(ds, from, current).await;
+			return note_earlier_writer(ds, from, current, migrated).await;
 		}
 		Some(from) => recheck_after_earlier_writer(ds, rechecks, from, current).await?,
 		None => None,
 	};
 
-	advance_stamp(ds, stored.clone(), current).await?;
+	advance_stamp(ds, stored.clone(), current, migrated).await?;
 
 	// A run that advanced the stamp has an entry of its own to retire the notes; a run at the
-	// stamp's own release appends one. It sorts after the notes it retires even when the nodes
-	// that wrote them read a clock ahead of this one.
-	match (owed, stored) {
-		(Some(owed), Some(from)) if from.triple() == current.triple() => {
-			record_history(
-				ds,
-				&VersionHistoryEntry {
-					from: Some(owed.floor),
-					to: current.clone(),
-					node: ds.id(),
-					timestamp: ds.clock_now().value.max(owed.latest.saturating_add(1)),
-				},
-			)
-			.await
+	// stamp's own release appends one when it retired notes or applied migrations under the lease.
+	// An entry that retires notes sorts after them even when the nodes that wrote them read a clock
+	// ahead of this one.
+	if let Some(from) = stored
+		&& from.triple() == current.triple()
+	{
+		match owed {
+			Some(owed) => {
+				record_history(
+					ds,
+					&VersionHistoryEntry {
+						from: Some(owed.floor),
+						to: current.clone(),
+						node: ds.id(),
+						timestamp: ds.clock_now().value.max(owed.latest.saturating_add(1)),
+					},
+				)
+				.await?;
+			}
+			None if migrated => {
+				record_history(
+					ds,
+					&VersionHistoryEntry {
+						from: Some(from),
+						to: current.clone(),
+						node: ds.id(),
+						timestamp: ds.clock_now().value,
+					},
+				)
+				.await?;
+			}
+			None => {}
 		}
-		_ => Ok(()),
 	}
+	Ok(())
 }
 
 /// Records every migration in the registry as applied in a single transaction,
@@ -710,7 +786,7 @@ async fn unapplied(ds: &Datastore, ids: &[u32]) -> Result<Vec<u32>> {
 }
 
 /// Applies the pending migrations, or waits for whichever node is applying
-/// them.
+/// them, returning whether this node acquired the lease and ran migrations.
 ///
 /// One node holds the lease and does the work; the others poll the ledger. A
 /// waiter re-attempts the lease on every pass, so if the holder dies mid-run
@@ -719,18 +795,18 @@ async fn unapplied(ds: &Datastore, ids: &[u32]) -> Result<Vec<u32>> {
 /// guarantee: it can expire under a migration that outruns it, which is why
 /// migrations must tolerate a second node repeating them.
 ///
-/// A waiter only waits on a holder that may still be migrating. A holder that
-/// has finished its pass releases the lease, and a lease left behind by a
-/// holder that did not release it is cleared once that holder's version
-/// history entry proves its pass is over.
-async fn apply(ds: &Datastore, registry: &[Migration], pending: &[u32]) -> Result<()> {
+/// A waiter only waits on a holder that may still be migrating. [`run_with`]
+/// releases the lease after recording the holder's version history entry, and
+/// a lease left behind by a holder that did not release it is cleared once
+/// that entry proves its pass is over.
+async fn apply(ds: &Datastore, registry: &[Migration], pending: &[u32]) -> Result<bool> {
 	let lease = lease(ds)?;
 	let deadline = web_time::Instant::now() + WAIT_FOR_HOLDER;
 
 	loop {
 		let outstanding = unapplied(ds, pending).await?;
 		if outstanding.is_empty() {
-			return Ok(());
+			return Ok(false);
 		}
 
 		clear_lease_of_finished_holder(ds).await?;
@@ -752,13 +828,7 @@ async fn apply(ds: &Datastore, registry: &[Migration], pending: &[u32]) -> Resul
 				// renewal is not fatal, so the result is deliberately ignored.
 				let _ = lease.try_maintain_lease().await;
 			}
-			// A lease left in place would hold off a node with migrations this
-			// build does not know about until it expired. A failed release only
-			// delays that node until expiry, so it does not fail startup.
-			if let Err(e) = release_lease(ds).await {
-				warn!(target: TARGET, error = %e, "Failed to release the data migration lease");
-			}
-			return Ok(());
+			return Ok(true);
 		}
 
 		if web_time::Instant::now() >= deadline {
@@ -836,13 +906,16 @@ async fn release_lease(ds: &Datastore) -> Result<()> {
 /// Clears a migration lease whose holder has finished its migration pass but
 /// did not release the lease.
 ///
-/// A version history entry is appended only after [`apply`] returns (a stamp
-/// advance, a downward note or an entry that retires notes), so one naming the
-/// holder, recorded no earlier than the holder last wrote the lease, proves
-/// the holder is past its migrations and will never renew the lease again. Both readings come from
-/// the holder's own clock, so the comparison is unaffected by skew between nodes. The tenure start
-/// is the lease's expiry less [`LEASE_DURATION`]. Without such an entry the holder may
-/// still be migrating, and the lease is left for it to finish or let expire.
+/// [`finish_pass`] appends a version history entry naming this node whenever
+/// [`apply`] acquired the lease (a stamp advance, a same-triple migration
+/// entry, an entry retiring downward notes, or a downward note), and only
+/// after [`apply`] returns. One naming the holder, recorded no earlier than
+/// the holder last wrote the lease, therefore proves the holder is past its
+/// migrations and will never renew the lease again. Both readings come from
+/// the holder's own clock, so the comparison is unaffected by skew between
+/// nodes. The tenure start is the lease's expiry less [`LEASE_DURATION`].
+/// Without such an entry the holder may still be migrating, and the lease is
+/// left for it to finish or let expire.
 async fn clear_lease_of_finished_holder(ds: &Datastore) -> Result<()> {
 	let Some(held) = read_lease(ds).await? else {
 		return Ok(());
@@ -893,15 +966,17 @@ async fn record_applied<M: LedgerFacts>(ds: &Datastore, migration: &M) -> Result
 /// history entry.
 ///
 /// The stamp only ever advances, and it tracks the release triple: a rebuild
-/// that changes nothing but the pre-release tag is not a transition and records
-/// no history. The conditional write keeps a node that read a stale stamp from
-/// overwriting a newer one on backends where a blind write would simply win; a
-/// lost race means another node already recorded at least this version, so
-/// there is nothing left to do.
+/// that changes nothing but the pre-release tag is not a transition and leaves
+/// the stamp alone. The conditional write keeps a node that read a stale stamp
+/// from overwriting a newer one on backends where a blind write would simply
+/// win; a lost race means another node already recorded at least this version,
+/// though a node that held the migration lease still records its own history
+/// entry so its lease can be cleared if release fails.
 async fn advance_stamp(
 	ds: &Datastore,
 	stored: Option<StorageVersion>,
 	current: &StorageVersion,
+	migrated: bool,
 ) -> Result<()> {
 	if stored.as_ref().is_some_and(|s| s.triple() >= current.triple()) {
 		return Ok(());
@@ -939,8 +1014,24 @@ async fn advance_stamp(
 		}
 		Err(e) if lost_the_race(&e) => {
 			// Another node stamped the datastore between our read and this
-			// write. It recorded at least this version, so we are done.
+			// write. It recorded at least this version, so the stamp is done;
+			// if this node held the migration lease, still record its own
+			// history entry against the latest stamp so a failed lease release
+			// does not hold up the next starter.
 			let _ = txn.cancel().await;
+			if migrated {
+				let from = ds.storage_version().await?.or(stored);
+				record_history(
+					ds,
+					&VersionHistoryEntry {
+						from,
+						to: current.clone(),
+						node: ds.id(),
+						timestamp: ds.clock_now().value,
+					},
+				)
+				.await?;
+			}
 			Ok(())
 		}
 		Err(e) => {
@@ -960,21 +1051,26 @@ pub(crate) fn is_downward_note(entry: &VersionHistoryEntry) -> bool {
 
 /// Records that `current`, a release below the stamp `stored`, opened the datastore.
 ///
-/// Deduplicated against the latest history entry, so a release that restarts adds one note, not one
-/// per start. Two nodes of that release starting together may each append one; notes are
-/// idempotent evidence, so that is harmless. The stamp is not touched.
+/// Deduplicated against the latest history entry when no migrations ran, so a release that restarts
+/// adds one note rather than one per start. A node that applied migrations under the lease always
+/// records its note so [`clear_lease_of_finished_holder`] sees an entry from its tenure. Two nodes
+/// of that release starting together may each append one; notes are idempotent evidence, so that is
+/// harmless. The stamp is not touched.
 async fn note_earlier_writer(
 	ds: &Datastore,
 	stored: &StorageVersion,
 	current: &StorageVersion,
+	migrated: bool,
 ) -> Result<()> {
-	let history = ds.version_history().await?;
-	let already_noted = history.last().is_some_and(|last| {
-		last.from.as_ref().map(StorageVersion::triple) == Some(stored.triple())
-			&& last.to.triple() == current.triple()
-	});
-	if already_noted {
-		return Ok(());
+	if !migrated {
+		let history = ds.version_history().await?;
+		let already_noted = history.last().is_some_and(|last| {
+			last.from.as_ref().map(StorageVersion::triple) == Some(stored.triple())
+				&& last.to.triple() == current.triple()
+		});
+		if already_noted {
+			return Ok(());
+		}
 	}
 	record_history(
 		ds,

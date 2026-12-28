@@ -26,21 +26,20 @@
 //!   including one whose value this server cannot encode for the negotiated format — has its rows
 //!   retracted by a `Finished` carrying the error, and nothing further is framed for it.
 //!
-//! # A stream on a client-managed transaction must not be interleaved with `commit`
+//! # A stream on a client-managed transaction holds its commit back
 //!
 //! A `query_stream` given a `txn` runs on the transaction that `begin` handed
-//! the client, and requests on one connection are served concurrently. Nothing
-//! stops a `commit` for that transaction arriving while the stream is still
-//! executing on it: the commit succeeds, and the stream's next operation fails
-//! with the transaction already finished. Frames make that reachable
-//! deliberately rather than by accident, because the client can see exactly how
-//! far the query has got and choose when to commit — so what it commits is a
-//! prefix of its own multi-statement query, not the whole of it.
-//!
-//! A client that streams inside its own transaction must therefore wait for the
-//! terminal frame before committing. Bounding this properly needs the
-//! transaction map to know an entry is in use, which is not something this
-//! transport can decide alone.
+//! the client, and requests on one connection are served concurrently. Once a
+//! statement of the stream may have written, the transaction refuses a `commit`
+//! that arrives before the stream's last statement has returned, and a stream
+//! stopped before then (cancelled, torn down with the connection, or past its
+//! deadline) leaves the transaction uncommittable: the client cannot tell which
+//! of its statements ran, so it never commits a prefix of its own query. The
+//! fence ends with the last statement, not with the last frame: the items
+//! channel buffers ahead, so a stream whose statements have all returned may
+//! still be delivering their frames, and one stopped then leaves the
+//! transaction committable with every statement of the query in it. A client
+//! that streams inside its own transaction commits after the terminal frame.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -50,7 +49,7 @@ use std::time::Duration;
 
 use axum::extract::ws::Message;
 use surrealdb_core::channel::{Receiver, bounded};
-use surrealdb_core::ctx::CancelHandle;
+use surrealdb_core::ctx::{CancelHandle, QueryDeadline};
 use surrealdb_core::dbs::AuthPrincipalSnapshot;
 use surrealdb_core::rpc::format::Format;
 use surrealdb_core::rpc::format::encoded::shaped_outgoing;
@@ -70,6 +69,7 @@ use uuid::Uuid;
 
 use crate::cnf::{WEBSOCKET_MAX_CONCURRENT_STREAMS, WEBSOCKET_STREAM_SEND_TIMEOUT_SECS};
 use crate::rpc::format::WsFormat;
+use crate::rpc::response;
 use crate::rpc::websocket::Websocket;
 
 /// How long the terminal `End` frame may wait for the outbound channel before
@@ -165,24 +165,32 @@ impl Drop for StreamRegistration<'_> {
 pub(crate) async fn process_query_stream(
 	rpc: &Arc<Websocket>,
 	id: Option<Value>,
-	session_id: Uuid,
 	client_session: Option<Uuid>,
 	txn: Option<Uuid>,
 	params: Array,
 	chn: Sender<Message>,
+	request_permit: Option<crate::rpc::websocket::InflightRequest>,
 ) {
-	let fmt = rpc.format;
+	let session_id = client_session.unwrap_or(rpc.id);
 	// Frames are correlated by the request id, so a request without one has
 	// nothing for the client to route them to.
 	let Some(id) = id else {
 		let error = invalid_params("The query_stream method requires a request id");
-		crate::rpc::response::send(DbResponse::failure(None, client_session, error), fmt, chn)
-			.await;
+		crate::rpc::response::send_bounded(
+			rpc,
+			DbResponse::failure(None, client_session, error),
+			chn,
+		)
+		.await;
 		return;
 	};
 	if let Err(error) = preflight(rpc) {
-		crate::rpc::response::send(DbResponse::failure(Some(id), client_session, error), fmt, chn)
-			.await;
+		crate::rpc::response::send_bounded(
+			rpc,
+			DbResponse::failure(Some(id), client_session, error),
+			chn,
+		)
+		.await;
 		return;
 	}
 	// Reserve the registry slot before anything can run, so a concurrent
@@ -229,9 +237,9 @@ pub(crate) async fn process_query_stream(
 	let slot = match reserved {
 		Ok(slot) => slot,
 		Err(error) => {
-			crate::rpc::response::send(
+			crate::rpc::response::send_bounded(
+				rpc,
 				DbResponse::failure(Some(id), client_session, error),
-				fmt,
 				chn,
 			)
 			.await;
@@ -243,11 +251,6 @@ pub(crate) async fn process_query_stream(
 		key,
 		_slot: slot,
 	};
-	// The deadline for the whole exchange, when the operator configured one.
-	// `query_stream` applies the same timeout to the execution, but that guard
-	// only fires while the execution is being polled, and a stalled client is
-	// exactly what stops it being polled — so the sends are bounded here too.
-	let deadline = rpc.kvs().query_timeout().map(|timeout| Instant::now() + timeout);
 	let (job, principal) = match RpcProtocol::query_stream(
 		rpc.as_ref(),
 		txn,
@@ -264,15 +267,24 @@ pub(crate) async fn process_query_stream(
 			// reservation above: a rejected request holds nothing while it
 			// parks.
 			drop(registration);
-			crate::rpc::response::send(
+			crate::rpc::response::send_bounded(
+				rpc,
 				DbResponse::failure(Some(id), client_session, error),
-				fmt,
 				chn,
 			)
 			.await;
 			return;
 		}
 	};
+	// `job.query_deadline` is shared with the execution's context, so `ALTER
+	// SYSTEM QUERY_TIMEOUT` and `ALTER SYSTEM DROP QUERY_TIMEOUT` update these
+	// frame sends too. `query_stream` applies the same deadline to the
+	// execution, but that guard only fires while the execution is being polled,
+	// and a stalled client is exactly what stops it being polled.
+	// Once the stream is admitted under its `StreamSlot`, release the ordinary
+	// request slot so an active stream does not prevent `query_cancel` or
+	// ordinary requests from being read on the same connection.
+	drop(request_permit);
 	let mut driver = StreamDriver {
 		rpc,
 		id,
@@ -282,7 +294,7 @@ pub(crate) async fn process_query_stream(
 		cancel,
 		items: items_rx,
 		principal,
-		deadline,
+		query_deadline: job.query_deadline,
 		muted: false,
 		failure: None,
 		answered: false,
@@ -321,7 +333,7 @@ struct StreamDriver<'a> {
 	/// belong to. The session may be acting as someone else by the time they
 	/// are registered.
 	principal: AuthPrincipalSnapshot,
-	deadline: Option<Instant>,
+	query_deadline: Arc<QueryDeadline>,
 	/// Set once frames can no longer reach the client — the connection is
 	/// closing, the deadline passed while a send was blocked, or the channel
 	/// errored. The execution is still driven to completion; its remaining
@@ -460,22 +472,7 @@ impl StreamDriver<'_> {
 		}
 		let is_end = matches!(&frame, OutgoingFrame::Frame(QueryStreamFrame::End { .. }));
 		let is_begin = matches!(&frame, OutgoingFrame::Frame(QueryStreamFrame::Begin { .. }));
-		if is_end {
-			// The terminal frame is what tells a client its stream is over, and
-			// losing it is unrecoverable -- so it gets at least this grace,
-			// however little of the exchange's deadline is left. It has to be a
-			// floor rather than a replacement: the exchange deadline is armed
-			// before the execution starts, while the guard that ends the
-			// execution only arms once it is first polled, so a timed-out
-			// stream reaches here past that deadline and would get no window at
-			// all; but a healthy stream must not be given *less* room for its
-			// terminal frame than it had for the rows before it.
-			let floor = Instant::now() + TERMINAL_FRAME_GRACE;
-			self.deadline = Some(match self.deadline {
-				Some(deadline) => deadline.max(floor),
-				None => floor,
-			});
-		} else if self.muted {
+		if !is_end && self.muted {
 			return;
 		}
 		// The statement a payload frame belongs to, which is what an encode
@@ -521,9 +518,70 @@ impl StreamDriver<'_> {
 				..
 			} => None,
 		};
-		let message = match self.encode(frame) {
-			Ok((_len, message)) => message,
+		let conn = self.rpc.cancel.token();
+		// This stream's own canceller is raced alongside the connection's: a
+		// driver parked on a full outbound queue is exactly the state a
+		// `query_cancel` has to be able to break, and closing the items
+		// channel cannot do it. Without this, a stopped stream would stay
+		// parked -- pinning its execution and read snapshot -- until the
+		// connection itself went away, and with no configured query timeout
+		// there is no deadline to fall back on.
+		//
+		// The frames that bracket the stream are exempt. A cancelled stream is
+		// precisely one that still has to tell its client it ended, and a
+		// client that is told a stream ended without ever being told it began
+		// cannot reconcile the two -- so `Begin` and `End` are raced only
+		// against the connection going away, under the terminal grace above.
+		let stream = self.cancel.token();
+		let brackets = is_end || is_begin;
+		// Whichever comes first: the exchange's own deadline, or the per-frame
+		// send timeout. The latter is what always applies -- the wall-clock
+		// query timeout is off by default, and without a bound here a client
+		// that stops reading its socket without closing it parks this send
+		// forever, holding an unpolled execution and its transaction open. The
+		// ping that would otherwise notice cannot help: it sends on this same
+		// full channel, so it never reaches its own failure path.
+		let send_timeout = Duration::from_secs(*WEBSOCKET_STREAM_SEND_TIMEOUT_SECS);
+		let now = Instant::now();
+		// Saturating, so no configured value can turn a deadline into a panic.
+		let send_deadline = now.checked_add(send_timeout).unwrap_or(now);
+		// The terminal frame's floor wins where it is later, so the frame whose
+		// loss cannot be recovered from is never given the smaller window.
+		let exchange_deadline = self.query_deadline.get().map(|(at, _)| {
+			let remaining = at.saturating_duration_since(web_time::Instant::now());
+			now.checked_add(remaining).unwrap_or(now)
+		});
+		let deadline = if is_end {
+			let floor = now.checked_add(TERMINAL_FRAME_GRACE).unwrap_or(now);
+			exchange_deadline.map_or(floor, |d| d.max(floor)).max(send_deadline)
+		} else {
+			match exchange_deadline {
+				Some(d) => d.min(send_deadline),
+				None => send_deadline,
+			}
+		};
+		// The frame's outbound budget and channel slot are reserved before it
+		// is encoded, under the connection's outbound byte budget like every
+		// other reply, so a parked driver holds no encoded frame.
+		let bound =
+			response::frame_bound(&frame, self.rpc.format, self.rpc.flow_control.max_queued_bytes);
+		let reserve = async {
+			tokio::select! {
+				biased;
+				_ = conn.cancelled() => None,
+				_ = stream.cancelled(), if !brackets => None,
+				reserved = response::reserve_outbound(self.rpc, &self.chn, bound) => reserved,
+			}
+		};
+		// A reservation that outlives its deadline counts as a failed send.
+		let Some(reserved) = tokio::time::timeout_at(deadline, reserve).await.ok().flatten() else {
+			self.stop_sending();
+			return;
+		};
+		let (len, message) = match self.encode(frame) {
+			Ok(encoded) => encoded,
 			Err(error) => {
+				drop(reserved);
 				// A value the wire cannot carry fails the statement that
 				// produced it, exactly as its own error would -- provided that
 				// statement can still be failed. Once its terminal frame has
@@ -544,81 +602,40 @@ impl StreamDriver<'_> {
 				// That failure *is* the request's answer, so the stream sends
 				// nothing further for it: a client whose call has already been
 				// settled by an error must not then be sent a success. It also
-				// goes out through this same bounded send rather than the
-				// buffered path's unbounded one, which would park the driver
-				// here with the execution unpolled -- the state the per-frame
-				// timeout exists to prevent.
+				// goes out under the per-frame grace rather than the buffered
+				// path's unbounded wait, which would park the driver here with
+				// the execution unpolled -- the state the per-frame timeout
+				// exists to prevent.
 				self.fail_stream(error.clone());
 				self.answered = true;
 				let failure =
 					DbResponse::failure(Some(self.id.clone()), self.client_session, error);
-				if let Ok((_len, message)) = self.rpc.format.res_ws(failure) {
-					let conn = self.rpc.cancel.token();
-					let send = async {
-						tokio::select! {
-							biased;
-							_ = conn.cancelled() => false,
-							sent = self.chn.send(message) => sent.is_ok(),
-						}
-					};
-					let deadline = Instant::now() + TERMINAL_FRAME_GRACE;
-					let _ = tokio::time::timeout_at(deadline, send).await;
+				let bound = response::response_bound(
+					&failure,
+					self.rpc.format,
+					self.rpc.flow_control.max_queued_bytes,
+				);
+				let reserve = async {
+					tokio::select! {
+						biased;
+						_ = conn.cancelled() => None,
+						reserved = response::reserve_outbound(self.rpc, &self.chn, bound) => reserved,
+					}
+				};
+				let grace = Instant::now() + TERMINAL_FRAME_GRACE;
+				if let Ok(Some(reserved)) = tokio::time::timeout_at(grace, reserve).await
+					&& let Ok((len, message)) = self.rpc.format.res_ws(failure)
+				{
+					response::queue_outbound(self.rpc, reserved, len, message);
 				}
 				return;
 			}
 		};
-		let conn = self.rpc.cancel.token();
-		// This stream's own canceller is raced alongside the connection's: a
-		// driver parked on a full outbound channel is exactly the state a
-		// `query_cancel` has to be able to break, and closing the items
-		// channel cannot do it. Without this, a stopped stream would stay
-		// parked -- pinning its execution and read snapshot -- until the
-		// connection itself went away, and with no configured query timeout
-		// there is no deadline to fall back on.
-		//
-		// The frames that bracket the stream are exempt. A cancelled stream is
-		// precisely one that still has to tell its client it ended, and a
-		// client that is told a stream ended without ever being told it began
-		// cannot reconcile the two -- so `Begin` and `End` are raced only
-		// against the connection going away, under the terminal grace above.
-		let stream = self.cancel.token();
-		let brackets = is_end || is_begin;
-		let send = async {
-			tokio::select! {
-				biased;
-				_ = conn.cancelled() => false,
-				_ = stream.cancelled(), if !brackets => false,
-				sent = self.chn.send(message) => sent.is_ok(),
-			}
-		};
-		// Whichever comes first: the exchange's own deadline, or the per-frame
-		// send timeout. The latter is what always applies -- the wall-clock
-		// query timeout is off by default, and without a bound here a client
-		// that stops reading its socket without closing it parks this send
-		// forever, holding an unpolled execution and its transaction open. The
-		// ping that would otherwise notice cannot help: it sends on this same
-		// full channel, so it never reaches its own failure path.
-		let send_timeout = Duration::from_secs(*WEBSOCKET_STREAM_SEND_TIMEOUT_SECS);
-		let now = Instant::now();
-		// Saturating, so no configured value can turn a deadline into a panic.
-		let send_deadline = now.checked_add(send_timeout).unwrap_or(now);
-		// The terminal frame's floor wins where it is later, so the frame whose
-		// loss cannot be recovered from is never given the smaller window.
-		let deadline = match self.deadline {
-			Some(deadline) if is_end => deadline.max(send_deadline),
-			Some(deadline) => deadline.min(send_deadline),
-			None => send_deadline,
-		};
-		// A send that outlives its deadline counts as failed.
-		let sent = tokio::time::timeout_at(deadline, send).await.unwrap_or_default();
-		if sent {
-			// A delivered terminal frame is an answer the client holds: from
-			// here the statement can no longer be retracted.
-			if let Some(index) = terminal {
-				frames.mark_delivered(index);
-			}
-		} else {
-			self.stop_sending();
+		response::queue_outbound(self.rpc, reserved, len, message);
+		// A delivered terminal frame is an answer the client holds: from here
+		// the statement can no longer be retracted.
+		if let Some(index) = terminal {
+			frames.mark_delivered(index);
 		}
 	}
 
@@ -749,14 +766,24 @@ impl StreamDriver<'_> {
 		// holding it safe.
 		let session =
 			live_query_owner(self.rpc.session_map(), self.session_id, &self.principal).await;
+		let (namespace, database) = session
+			.as_ref()
+			.map(|owner| {
+				if owner.au.is_anon() {
+					(None, None)
+				} else {
+					(owner.ns.clone(), owner.db.clone())
+				}
+			})
+			.unwrap_or((None, None));
 		let mut orphans = Vec::new();
 		let mut disowned = Vec::new();
 		for (index, id) in &live {
 			let told = frames.was_delivered(*index);
 			match &session {
-				Some(owner) if told => {
+				Some(_owner) if told => {
 					self.rpc
-						.handle_live(id, self.session_id, owner.ns.clone(), owner.db.clone())
+						.handle_live(id, self.session_id, namespace.clone(), database.clone())
 						.await;
 				}
 				_ => {

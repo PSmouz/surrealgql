@@ -19,7 +19,8 @@
 //!
 //! ## Traversal: depth-first, edge-unique within a path
 //!
-//! Per source row the traversal runs an explicit-stack DFS over partial paths
+//! Per source row the traversal runs a DFS (the shared traversal loop with a
+//! [`Lifo`] frontier, see [`super::walk`]) over partial paths
 //! `{ tip, edges, nodes }`. Extension enumerates the adjacency of `tip` via the
 //! shared [`graph_keys`](super::super::scan::graph_keys) machinery (identical
 //! ranges/decode to the graph scan and [`expand`](super::expand)), and:
@@ -77,8 +78,11 @@ use futures::future::BoxFuture;
 use tracing::debug;
 
 use super::expand::ExpandDir;
-use crate::exec::operators::scan::fetch::{FetchFieldStateCache, resolve_with_field_state};
-use crate::exec::operators::scan::graph_keys::{EdgeTableSpec, collect_adjacency};
+use super::shortest_path_expand::TerminalSelector;
+use super::walk::{AdjacencyExpander, BatchSink, GqlWalk};
+use crate::exec::operators::scan::fetch::FetchFieldStateCache;
+use crate::exec::operators::scan::graph_keys::EdgeTableSpec;
+use crate::exec::operators::traverse::{Frontier, Lifo, Outcome, traverse};
 use crate::exec::{ExecutionContext, FlowResult};
 use crate::expr::{ControlFlow, Dir};
 use crate::idx::adjacency::VertexAdjacency;
@@ -194,11 +198,6 @@ pub(crate) struct PartialPath {
 }
 
 impl PartialPath {
-	/// Depth = number of edges traversed.
-	pub(crate) fn depth(&self) -> u32 {
-		self.edges.len() as u32
-	}
-
 	/// `true` if `id` is already an edge of this path (DIFFERENT-EDGES).
 	pub(crate) fn contains_edge(&self, id: &RecordId) -> bool {
 		self.edges.iter().any(|(eid, _)| eid == id)
@@ -306,22 +305,6 @@ pub(crate) trait PathFlush: Send {
 	fn flush<'a>(&'a mut self, rows: Vec<Value>) -> BoxFuture<'a, FlowResult<bool>>;
 }
 
-/// Push `row` onto `out`, handing `out` on once it holds a batch. `false`
-/// once the batch was refused.
-pub(crate) async fn push_row(
-	params: &PathParams,
-	out: &mut Vec<Value>,
-	row: Value,
-	flush: &mut dyn PathFlush,
-) -> FlowResult<bool> {
-	out.push(row);
-	if out.len() >= params.scan_batch_size {
-		let full = std::mem::replace(out, Vec::with_capacity(params.scan_batch_size));
-		return flush.flush(full).await;
-	}
-	Ok(true)
-}
-
 /// Every path from the node bound at `params.source` in `row` that the pattern
 /// admits, as the rows of `out`: depth-first, in decoded (KV) order, with a
 /// full batch handed to `flush` as it forms. A path counts against the
@@ -336,17 +319,27 @@ pub(crate) async fn expand_paths(
 	out: &mut Vec<Value>,
 	flush: &mut dyn PathFlush,
 ) -> FlowResult<bool> {
-	let db_ctx = ctx.database()?;
-	let txn = ctx.txn();
-	let ns_id = db_ctx.ns_ctx.ns.namespace_id;
-	let db_id = db_ctx.db.database_id;
-	let version = ctx.version_stamp();
-	let dir = scan_dir(params.direction);
-	let tgt_field = target_field(params.direction);
-	let path_row_limit = params.path_row_limit;
+	walk::<Lifo<_>>(ctx, params, None, caches, row, out, flush).await
+}
+
+/// The paths from the node bound at `params.source` in `row` that `selector` (all of them,
+/// when `None`) keeps, in the order of frontier `F`, as the rows of `out`.
+///
+/// `false` once `flush` refused a batch, which ends the walk.
+pub(crate) async fn walk<F: Frontier<PartialPath>>(
+	ctx: &ExecutionContext,
+	params: &PathParams,
+	selector: Option<TerminalSelector>,
+	caches: &mut PathCaches,
+	row: &Value,
+	out: &mut Vec<Value>,
+	flush: &mut dyn PathFlush,
+) -> FlowResult<bool> {
+	// Fail on a context without a database before reading the row.
+	ctx.database()?;
 
 	// Drop rows whose source is absent / not a record id.
-	let Some(source_rid) = source_record_id(row, &params.source) else {
+	let Some(source) = source_record_id(row, &params.source) else {
 		debug!(
 			target: "surrealdb::exec::path_expand",
 			"PathExpand source binding {} is not a bound node; dropping row",
@@ -363,196 +356,27 @@ pub(crate) async fn expand_paths(
 		Value::Null
 	};
 
-	// Per-source path budget: counts every path pushed on the DFS stack plus
-	// every emitted path for this source row.
-	let mut path_count: usize = 0;
-
-	// --- Zero-length path: target == source, [] group, [source] path.
-	// Emitted iff min == 0 and the source node itself passes the target-label
-	// filter.
-	if params.min == 0 && node_passes_label(&source_obj, params.target_label.as_ref()) {
-		path_count += 1;
-		if path_count > path_row_limit {
-			return Err(path_rows_exceeded(path_row_limit));
-		}
-		let assembled = assemble_row(
-			row,
-			&params.target_binding,
-			source_obj.clone(),
-			params.group_binding.as_deref(),
-			&[],
-			params.path_binding.as_deref(),
-			std::slice::from_ref(&source_obj),
-		);
-		if !push_row(params, out, assembled, flush).await? {
-			return Ok(false);
-		}
-	}
-
-	// --- DFS over partial paths. The stack holds paths whose tip is yet to be
-	// expanded; a path is only pushed when the branch may still extend
-	// (depth < max).
-	let mut stack: Vec<PartialPath> = Vec::new();
-	if params.extends_past(0) {
-		path_count += 1;
-		if path_count > path_row_limit {
-			return Err(path_rows_exceeded(path_row_limit));
-		}
-		stack.push(PartialPath {
-			tip: source_rid.clone(),
-			edges: Vec::new(),
-			nodes: vec![source_obj.clone()],
-		});
-	}
-
-	while let Some(path) = stack.pop() {
-		// The DFS can run very long (up to the per-source path budget) emitting
-		// nothing: each step is a unit of fuel, and the walk yields once a
-		// quantum is spent.
-		crate::exec::vm::fuel::tick(ctx, 1).await?;
-		let depth = path.depth();
-
-		// Enumerate the tip's adjacency for this direction, retaining only the
-		// (edge id, decoded target) pairs not already used on this path
-		// (DIFFERENT-EDGES) — the filter runs per streamed item, so the whole
-		// unfiltered fan-out is never buffered. The cursor is dropped before
-		// the FieldState fetch can borrow `txn` again.
-		let mut edge_ids: Vec<RecordId> = Vec::new();
-		let mut decoded_targets: Vec<Option<RecordId>> = Vec::new();
-		collect_adjacency(
-			&txn,
-			ns_id,
-			db_id,
-			&path.tip,
-			dir,
-			&params.edge_specs,
-			ctx,
-			version,
-			&mut caches.adjacency,
-			|item| {
-				if !path.contains_edge(&item.edge) {
-					edge_ids.push(item.edge);
-					decoded_targets.push(item.target);
-				}
-				Ok(())
-			},
-		)
-		.await?;
-
-		if edge_ids.is_empty() {
-			continue;
-		}
-
-		// Batch FieldState-fetch every candidate edge (always — the edge is
-		// part of the group/path value). A None (missing / permission-denied)
-		// prunes that branch.
-		let edge_objs = resolve_with_field_state(ctx, &mut caches.edges, &edge_ids).await?;
-
-		// Pair each surviving edge with its far-endpoint node id (decoded
-		// target => fetched edge `out`/`in`), then batch-fetch those nodes.
-		let mut step_edges: Vec<(RecordId, Value)> = Vec::new();
-		let mut node_ids: Vec<RecordId> = Vec::new();
-		for ((edge_id, decoded_target), edge_obj) in
-			edge_ids.into_iter().zip(decoded_targets).zip(edge_objs)
-		{
-			let Some(edge_obj) = edge_obj else {
-				continue;
-			};
-			let next_id = decoded_target.or_else(|| edge_target(&edge_obj, tgt_field));
-			let Some(next_id) = next_id else {
-				// No usable endpoint => this edge can't extend the path; prune
-				// the branch.
-				continue;
-			};
-			step_edges.push((edge_id, edge_obj));
-			node_ids.push(next_id);
-		}
-
-		if node_ids.is_empty() {
-			continue;
-		}
-
-		let node_objs = resolve_with_field_state(ctx, &mut caches.nodes, &node_ids).await?;
-
-		// Build successors. Push them in reverse so the DFS pops them in
-		// decoded (KV) order — deterministic pre-order emission given a fixed
-		// adjacency order.
-		let new_depth = depth + 1;
-		let mut successors: Vec<PartialPath> = Vec::new();
-		for ((edge_id, edge_obj), node_obj) in step_edges.into_iter().zip(node_objs) {
-			let Some(node_obj) = node_obj else {
-				// Permission-denied / missing next node prunes the branch
-				// (permission-prune semantics).
-				continue;
-			};
-			let target_id = node_id(&node_obj);
-
-			// Path-mode admissibility (edge-uniqueness is already enforced by
-			// the adjacency scan): drop a disallowed node repeat, or allow a
-			// SIMPLE close that may emit but not extend. A node without an id
-			// cannot be deduplicated or extended from, so it is a leaf
-			// candidate (emit only).
-			let kind = match target_id.as_ref() {
-				Some(tid) => step_kind(params.mode, &path.nodes, tid),
-				None => StepKind::EmitOnly,
-			};
-			if matches!(kind, StepKind::Reject) {
-				continue;
-			}
-
-			// Extend the path by this hop.
-			let mut edges = path.edges.clone();
-			edges.push((edge_id, edge_obj));
-			let mut nodes = path.nodes.clone();
-			nodes.push(node_obj.clone());
-
-			// Emit at this depth when in window and the terminal node passes
-			// the label filter.
-			if params.emits_at(new_depth)
-				&& node_passes_label(&node_obj, params.target_label.as_ref())
-			{
-				path_count += 1;
-				if path_count > path_row_limit {
-					return Err(path_rows_exceeded(path_row_limit));
-				}
-				let (group, path_arr) = build_group_and_path(&nodes, &edges, params.reversed);
-				let assembled = assemble_row(
-					row,
-					&params.target_binding,
-					node_obj.clone(),
-					params.group_binding.as_deref(),
-					&group,
-					params.path_binding.as_deref(),
-					&path_arr,
-				);
-				if !push_row(params, out, assembled, flush).await? {
-					return Ok(false);
-				}
-			}
-
-			// Keep extending only when the mode permits it (a SIMPLE close does
-			// not) and another hop is allowed.
-			if matches!(kind, StepKind::EmitAndExtend)
-				&& params.extends_past(new_depth)
-				&& let Some(tip) = target_id
-			{
-				path_count += 1;
-				if path_count > path_row_limit {
-					return Err(path_rows_exceeded(path_row_limit));
-				}
-				successors.push(PartialPath {
-					tip,
-					edges,
-					nodes,
-				});
-			}
-		}
-
-		for succ in successors.into_iter().rev() {
-			stack.push(succ);
-		}
-	}
-	Ok(true)
+	let policy = GqlWalk {
+		params,
+		row,
+		source,
+		selector,
+		path_count: 0,
+	};
+	let mut expander = AdjacencyExpander {
+		ctx,
+		params,
+		caches,
+	};
+	let mut sink = BatchSink {
+		params,
+		out,
+		flush,
+	};
+	// The pattern's own bounds stop each branch (`PathParams::extends_past`), so the walk has
+	// no depth cap of its own.
+	let outcome = traverse::<_, F>(&source_obj, &mut expander, policy, u32::MAX, &mut sink).await?;
+	Ok(!matches!(outcome, Outcome::Stopped))
 }
 
 /// The `SURREAL_GQL_MAX_PATH_ROWS` guard error, naming the knob.
@@ -802,7 +626,6 @@ mod tests {
 			edges: vec![(edge_id("knows", "1"), edge("knows", "1", "person:a", "person:b"))],
 			nodes: vec![node("person", "a"), node("person", "b")],
 		};
-		assert_eq!(path.depth(), 1);
 		assert!(path.contains_edge(&edge_id("knows", "1")));
 		assert!(!path.contains_edge(&edge_id("knows", "2")));
 	}

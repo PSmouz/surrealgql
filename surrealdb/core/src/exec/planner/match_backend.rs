@@ -68,6 +68,9 @@ pub(crate) struct PathSpec {
 	pub mode: PathMode,
 	/// `None` enumerates every path.
 	pub selector: Option<ShortestSelector>,
+	/// The hop cost of a search that ranks by total cost (`CHEAPEST`), scoped to a row binding
+	/// `group_binding` to one hop's edge; the selector then compares costs, not hop counts.
+	pub cost: Option<LogicalExpr>,
 	pub reversed: bool,
 }
 

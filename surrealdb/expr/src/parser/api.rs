@@ -116,7 +116,9 @@ fn run<T>(input: &str, parse: impl FnOnce() -> Result<T, entry::Error>) -> Resul
 	if input.len() > u32::MAX as usize {
 		return Err(ParseError::QueryTooLarge);
 	}
-	parse().map_err(|e| ParseError::InvalidQuery(render(input, &e)))
+	super::lit::with_parse_regex_scope(|| {
+		parse().map_err(|e| ParseError::InvalidQuery(render(input, &e)))
+	})
 }
 
 /// Parses a SurrealQL query with every optional grammar enabled.
@@ -220,9 +222,6 @@ pub fn expr(input: &str) -> Result<Expr, ParseError> {
 #[instrument(level = "trace", target = "surrealdb::core::syn", skip(input), fields(length = input.len()))]
 pub fn expr_legacy_strand(input: &str) -> Result<Expr, ParseError> {
 	let settings = ParserSettings {
-		object_recursion_limit: usize::MAX,
-		query_recursion_limit: usize::MAX,
-		expr_recursion_limit: usize::MAX,
 		legacy_strands: true,
 		..Default::default()
 	};
@@ -387,10 +386,8 @@ pub fn id_kind_for_definition(input: &str) -> Result<(Kind, Option<KeyNames>), P
 #[instrument(level = "trace", target = "surrealdb::core::syn", skip(input), fields(length = input.len()))]
 pub fn value_legacy_strand(input: &str, config: &ParserConfig) -> Result<PublicValue, ParseError> {
 	let settings = ParserSettings {
-		object_recursion_limit: config.max_object_parsing_depth as usize,
-		query_recursion_limit: config.max_query_parsing_depth as usize,
 		legacy_strands: true,
-		..Default::default()
+		..ParserSettings::from_config(config)
 	};
 	value_with_settings(input, settings)
 }

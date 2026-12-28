@@ -24,6 +24,7 @@
 //! keeps state across batches beyond what its range says, except the COUNT merge, whose progress
 //! the builder carries. A scan later split by key range can call them range by range.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(diskann)]
 use std::sync::atomic::Ordering;
@@ -479,7 +480,7 @@ impl SinkFrame<'_> {
 	}
 
 	/// Ends the frame when the build transaction will not commit, then cancels `tx`.
-	pub(super) async fn abort(self, tx: &Transaction) {
+	pub(super) async fn abort(self, tx: &Arc<Transaction>) {
 		#[cfg(diskann)]
 		{
 			self.frame.abort().await;

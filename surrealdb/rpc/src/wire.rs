@@ -12,9 +12,8 @@
 //! A server writes record ids as tag 8 around an array, never as text, so a decode here takes no
 //! SurrealQL parser and refuses a record id written as text.
 
-use std::ops::Bound;
-
-use surrealdb_types::{RecordIdKey, Value};
+use surrealdb_cbor::Encoder;
+use surrealdb_types::Value;
 
 use crate::format;
 
@@ -32,11 +31,67 @@ pub const ACCEPT: &str = format::CBOR2;
 pub const CONTENT_TYPE: &str = format::CBOR;
 
 /// How deeply a decoded value may nest.
-const RECURSION_LIMIT: usize = 512;
+pub(crate) const RECURSION_LIMIT: usize = 512;
 
 /// `value` as a request body, in plain `cbor` unless it holds a value only `cbor.2` carries.
-pub fn encode(value: Value) -> anyhow::Result<Vec<u8>> {
+pub fn encode(value: &Value) -> anyhow::Result<Vec<u8>> {
 	encode_body(value).map(|body| body.bytes)
+}
+
+/// A `query` request in plain `cbor`: the object `{ id, method: "query", params: [query,
+/// variables], session, txn }` as [`encode`] writes it, an absent `id`, `session` or `txn` as
+/// `NONE`, written without the object being built. `None` where a variable holds a value plain
+/// `cbor` has no form for (a regex), which [`encode_body`] writes in `cbor.2` instead.
+pub fn encode_query(
+	id: Option<i64>,
+	session: Option<uuid::Uuid>,
+	txn: Option<uuid::Uuid>,
+	query: &str,
+	variables: &surrealdb_types::Variables,
+) -> Option<Vec<u8>> {
+	/// The tag of a UUID.
+	const TAG_UUID: u64 = 37;
+	/// The tag `NONE` is written under, around `null`.
+	const TAG_NONE: u64 = 6;
+	fn uuid_or_none(out: &mut Encoder<'_>, uuid: Option<uuid::Uuid>) {
+		match uuid {
+			Some(uuid) => {
+				out.tag(TAG_UUID);
+				out.bytes(uuid.as_bytes());
+			}
+			None => {
+				out.tag(TAG_NONE);
+				out.null();
+			}
+		}
+	}
+	let mut bytes = Vec::with_capacity(96 + query.len());
+	let mut out = Encoder::new(&mut bytes);
+	// The keys in the order the object holds them.
+	out.map(5);
+	out.text("id");
+	match id {
+		Some(id) => out.int(id),
+		None => {
+			out.tag(TAG_NONE);
+			out.null();
+		}
+	}
+	out.text("method");
+	out.text("query");
+	out.text("params");
+	out.array(2);
+	out.text(query);
+	out.map(variables.len());
+	for (name, value) in variables.iter() {
+		out.text(name);
+		surrealdb_types::cbor::write_cbor(value, out.out()).ok()?;
+	}
+	out.text(crate::request::SESSION_ID);
+	uuid_or_none(&mut out, session);
+	out.text("txn");
+	uuid_or_none(&mut out, txn);
+	Some(bytes)
 }
 
 /// A request body and the format it is written in.
@@ -48,60 +103,16 @@ pub struct RequestBody {
 
 /// `value` as a request body: plain `cbor`, or `cbor.2` when it holds a value plain `cbor` has
 /// no form for.
-pub fn encode_body(value: Value) -> anyhow::Result<RequestBody> {
-	if needs_v2(&value) {
-		Ok(RequestBody {
-			bytes: surrealdb_types::cbor::encode_v2(value)?,
-			content_type: format::CBOR2,
-		})
-	} else {
-		Ok(RequestBody {
-			bytes: surrealdb_types::cbor::encode(value)?,
-			content_type: CONTENT_TYPE,
-		})
-	}
-}
-
-/// Whether `value` holds a regex, which plain `cbor` cannot encode.
-fn needs_v2(value: &Value) -> bool {
-	fn in_key(key: &RecordIdKey) -> bool {
-		match key {
-			RecordIdKey::Number(_) | RecordIdKey::String(_) | RecordIdKey::Uuid(_) => false,
-			RecordIdKey::Array(v) => v.iter().any(needs_v2),
-			RecordIdKey::Object(v) => v.values().any(needs_v2),
-			RecordIdKey::Range(r) => bound(r.start(), in_key) || bound(r.end(), in_key),
-		}
-	}
-	fn bound<T>(b: Bound<&T>, f: impl Fn(&T) -> bool) -> bool {
-		match b {
-			Bound::Included(v) | Bound::Excluded(v) => f(v),
-			Bound::Unbounded => false,
-		}
-	}
-	match value {
-		Value::Regex(_) => true,
-		Value::Array(v) => v.iter().any(needs_v2),
-		Value::Object(v) => v.values().any(needs_v2),
-		Value::Set(v) => v.iter().any(needs_v2),
-		Value::Range(r) => bound(r.start(), needs_v2) || bound(r.end(), needs_v2),
-		Value::RecordId(r) => in_key(&r.key),
-		Value::None
-		| Value::Null
-		| Value::Bool(_)
-		| Value::Number(_)
-		| Value::String(_)
-		| Value::Bytes(_)
-		| Value::Duration(_)
-		| Value::Datetime(_)
-		| Value::Uuid(_)
-		| Value::Geometry(_)
-		| Value::Table(_)
-		| Value::File(_)
-		| Value::Date(_)
-		| Value::Time(_)
-		| Value::Timestamp(_)
-		| Value::Interval(_) => false,
-	}
+pub fn encode_body(value: &Value) -> anyhow::Result<RequestBody> {
+	let (bytes, v2) = surrealdb_types::cbor::encode_plain_or_v2(value);
+	Ok(RequestBody {
+		bytes,
+		content_type: if v2 {
+			format::CBOR2
+		} else {
+			CONTENT_TYPE
+		},
+	})
 }
 
 /// The value a response carries, in `cbor.2` or plain `cbor`.
@@ -154,7 +165,7 @@ mod tests {
 		] {
 			let result = DbResult::Other(Value::from_t("a value"));
 			let bytes =
-				encode(DbResponse::success(id.clone(), session_id, result).into_value()).unwrap();
+				encode(&DbResponse::success(id.clone(), session_id, result).into_value()).unwrap();
 			let decoded = crate::db_response_from_bytes(&bytes).unwrap();
 			let route = response_route(&bytes).expect("an envelope");
 			assert_eq!(route.id, decoded.id);
@@ -167,7 +178,7 @@ mod tests {
 				}
 			);
 		}
-		assert_eq!(response_route(&encode(Value::from_t(1i64)).unwrap()), None);
+		assert_eq!(response_route(&encode(&Value::from_t(1i64)).unwrap()), None);
 	}
 
 	/// A request plain `cbor` can carry is written in it, byte for byte; one holding a regex
@@ -175,9 +186,11 @@ mod tests {
 	#[test]
 	fn a_request_is_plain_cbor_unless_it_holds_a_regex() {
 		use std::collections::{BTreeMap, BTreeSet};
+		use std::ops::Bound;
 
 		use surrealdb_types::{
-			Array, Number, Object, Range, RecordId, RecordIdKeyRange, Regex, Set, Table,
+			Array, Number, Object, Range, RecordId, RecordIdKey, RecordIdKeyRange, Regex, Set,
+			Table,
 		};
 
 		let plain = Value::Array(Array::from(vec![
@@ -188,7 +201,7 @@ mod tests {
 				Value::String("/abc/".into()),
 			)]))),
 		]));
-		let body = encode_body(plain.clone()).unwrap();
+		let body = encode_body(&plain).unwrap();
 		assert_eq!(body.content_type, CONTENT_TYPE);
 		assert_eq!(body.bytes, surrealdb_types::cbor::encode(plain).unwrap());
 
@@ -212,9 +225,9 @@ mod tests {
 				end: Bound::Unbounded,
 			}))),
 		] {
-			let body = encode_body(value.clone()).unwrap();
+			let body = encode_body(&value).unwrap();
 			assert_eq!(body.content_type, format::CBOR2, "{value:?}");
-			assert_eq!(encode(value.clone()).unwrap(), body.bytes);
+			assert_eq!(encode(&value).unwrap(), body.bytes);
 			let back = surrealdb_types::cbor::decode_v2(&body.bytes, RECURSION_LIMIT, None);
 			assert_eq!(back.unwrap(), value);
 		}

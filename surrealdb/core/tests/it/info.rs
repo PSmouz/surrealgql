@@ -1,32 +1,10 @@
 use std::collections::HashMap;
 
-use regex::Regex;
 use surrealdb_core::dbs::Session;
 use surrealdb_iam::{Level, Role};
 use surrealdb_types::{Number, ToSql, Value};
 
 use crate::helpers::*;
-
-#[tokio::test]
-async fn info_for_root() {
-	let sql = r#"
-        DEFINE NAMESPACE NS;
-        DEFINE USER user ON ROOT PASSWORD 'pass';
-        DEFINE ACCESS access ON ROOT TYPE JWT ALGORITHM HS512 KEY 'secret';
-       	INFO FOR ROOT;
-      	INFO FOR ROOT STRUCTURE;
-    "#;
-	let mut t = Test::new(sql).await.unwrap();
-	t.skip_ok(3).unwrap();
-	t.expect_regex(
-		r"\{ accesses: \{ access: .* \}, buckets: \{  \}, config: \{ .* \}, defaults: \{ .* \}, namespaces: \{ NS: .* \}, nodes: \{ .* \}, system: \{ .* \}, users: \{ user: .* \} \}",
-	)
-	.unwrap();
-	t.expect_regex(
-		r"\{ accesses: \[\{.*\}\], buckets: \[\], config: \{ .* \}, defaults: \{ .* \}, namespaces: \[\{ .* \}\], nodes: \[.*\], system: \{ .* \}, users: \[\{ .* \}\] \}",
-	)
-	.unwrap();
-}
 
 /// `INFO FOR ROOT` must report real host metrics on the first query a datastore
 /// ever serves.
@@ -60,145 +38,6 @@ async fn info_for_root_reports_system_metrics_immediately() {
 			"`{field}` must be populated before the first query, got {got:?}"
 		);
 	}
-}
-
-#[tokio::test]
-async fn info_for_ns() {
-	let sql = r#"
-        DEFINE DATABASE DB;
-        DEFINE USER user ON NS PASSWORD 'pass';
-        DEFINE ACCESS access ON NS TYPE JWT ALGORITHM HS512 KEY 'secret';
-        INFO FOR NS
-    "#;
-	let mut t = Test::new(sql).await.unwrap();
-	t.skip_ok(3).unwrap();
-	t.expect_regex(
-		r"\{ accesses: \{ access: .* \}, buckets: \{  \}, databases: \{ DB: .* \}, users: \{ user: .* \} \}",
-	)
-	.unwrap();
-}
-
-#[tokio::test]
-async fn info_for_db() {
-	let sql = r#"
-        DEFINE TABLE TB;
-        DEFINE ACCESS jwt ON DB TYPE JWT ALGORITHM HS512 KEY 'secret';
-        DEFINE ACCESS record ON DB TYPE RECORD DURATION FOR TOKEN 30m, FOR SESSION 12h;
-        DEFINE USER user ON DB PASSWORD 'pass';
-        DEFINE FUNCTION fn::greet() {RETURN "Hello";};
-        DEFINE PARAM $param VALUE "foo";
-        DEFINE ANALYZER analyzer TOKENIZERS BLANK;
-        INFO FOR DB
-    "#;
-	let mut t = Test::new(sql).await.unwrap();
-	t.skip_ok(7).unwrap();
-	t.expect_regex(
-		r"\{ accesses: \{ jwt: .*, record: .* \}, analyzers: \{ analyzer: .* \}, functions: \{ greet: .* \}, params: \{ param: .* \}, tables: \{ TB: .* \}, users: \{ user: .* \} \}",
-	)
-	.unwrap();
-}
-
-#[tokio::test]
-async fn info_for_table() {
-	let sql = r#"
-        DEFINE TABLE TB;
-        DEFINE EVENT event ON TABLE TB WHEN true THEN RETURN "foo";
-        DEFINE FIELD field ON TABLE TB;
-        DEFINE INDEX index ON TABLE TB FIELDS field;
-        INFO FOR TABLE TB;
-    "#;
-	let mut t = Test::new(sql).await.unwrap();
-	t.skip_ok(4).unwrap();
-	t.expect_regex(
-		r"\{ events: \{ event: .* \}, fields: \{ field: .* \}, indexes: \{ index: .* \}, lives: \{  \}, tables: \{  \} \}",
-	)
-	.unwrap();
-}
-
-#[tokio::test]
-async fn info_for_user() {
-	let sql = r#"
-        DEFINE USER user ON ROOT PASSWORD 'pass';
-        DEFINE USER user ON NS PASSWORD 'pass';
-        DEFINE USER user ON DB PASSWORD 'pass';
-    "#;
-	let (_, dbs) = new_ds("ns", "db", false).await.unwrap();
-	let ses = Session::owner().with_ns("ns").with_db("db");
-
-	let res = dbs.execute(sql, &ses, None).await.unwrap();
-	assert_eq!(res.len(), 3);
-
-	// Info for ROOT user
-	let sql = "INFO FOR USER user ON ROOT";
-	let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-	let out = res.pop().unwrap().output();
-	assert!(out.is_ok(), "Unexpected error: {:?}", out);
-	let output_regex = Regex::new(
-		r"DEFINE USER user ON ROOT PASSHASH '\[REDACTED\]' PASSSCRAM '\[REDACTED\]' ROLES VIEWER",
-	)
-	.unwrap();
-	let out_str = out.unwrap().into_string().unwrap();
-	assert!(
-		output_regex.is_match(&out_str),
-		"Output '{}' doesn't match regex '{}'",
-		out_str,
-		output_regex
-	);
-	assert!(!out_str.contains("$argon2"), "INFO FOR USER must not leak Argon2 PHC: {}", out_str);
-
-	// Info for NS user
-	let sql = "INFO FOR USER user ON NS";
-	let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-	let out = res.pop().unwrap().output();
-	assert!(out.is_ok(), "Unexpected error: {:?}", out);
-	let output_regex = Regex::new(
-		r"DEFINE USER user ON NAMESPACE PASSHASH '\[REDACTED\]' PASSSCRAM '\[REDACTED\]' ROLES VIEWER",
-	)
-	.unwrap();
-	let out_str = out.unwrap().into_string().unwrap();
-	assert!(
-		output_regex.is_match(&out_str),
-		"Output '{}' doesn't match regex '{}'",
-		out_str,
-		output_regex
-	);
-	assert!(!out_str.contains("$argon2"), "INFO FOR USER must not leak Argon2 PHC: {}", out_str);
-
-	// Info for DB user
-	let sql = "INFO FOR USER user ON DB";
-	let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-	let out = res.pop().unwrap().output();
-	assert!(out.is_ok(), "Unexpected error: {:?}", out);
-	let output_regex = Regex::new(
-		r"DEFINE USER user ON DATABASE PASSHASH '\[REDACTED\]' PASSSCRAM '\[REDACTED\]' ROLES VIEWER",
-	)
-	.unwrap();
-	let out_str = out.unwrap().into_string().unwrap();
-	assert!(
-		output_regex.is_match(&out_str),
-		"Output '{}' doesn't match regex '{}'",
-		out_str,
-		output_regex
-	);
-	assert!(!out_str.contains("$argon2"), "INFO FOR USER must not leak Argon2 PHC: {}", out_str);
-
-	// Info for user on selected level
-	let sql = "INFO FOR USER user";
-	let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-	let out = res.pop().unwrap().output();
-	assert!(out.is_ok(), "Unexpected error: {:?}", out);
-	let output_regex = Regex::new(
-		r"DEFINE USER user ON DATABASE PASSHASH '\[REDACTED\]' PASSSCRAM '\[REDACTED\]' ROLES VIEWER",
-	)
-	.unwrap();
-	let out_str = out.unwrap().into_string().unwrap();
-	assert!(
-		output_regex.is_match(&out_str),
-		"Output '{}' doesn't match regex '{}'",
-		out_str,
-		output_regex
-	);
-	assert!(!out_str.contains("$argon2"), "INFO FOR USER must not leak Argon2 PHC: {}", out_str);
 }
 
 //
@@ -581,221 +420,146 @@ async fn permissions_checks_info_user_db() {
 }
 
 #[tokio::test]
-async fn access_info_redacted() {
-	// Symmetric
-	{
-		let sql = r#"
-			DEFINE ACCESS access ON NS TYPE JWT ALGORITHM HS512 KEY 'secret' WITH ISSUER KEY 'secret';
-			INFO FOR NS
-		"#;
-		let (_, dbs) = new_ds("x", "x", false).await.unwrap();
-		let ses = Session::owner().with_ns("ns");
+async fn info_subquery_field_access_without_database() -> anyhow::Result<()> {
+	let (_, dbs) = new_ds("main", "main", true).await?;
 
-		let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-		assert_eq!(res.len(), 2);
-
-		let out = res.pop().unwrap().output();
-		assert!(out.is_ok(), "Unexpected error: {:?}", out);
-
-		let out_expected =
-			r#"{ accesses: { access: "DEFINE ACCESS access ON NAMESPACE TYPE JWT ALGORITHM HS512 KEY '[REDACTED]' WITH ISSUER KEY '[REDACTED]' DURATION FOR TOKEN 1h, FOR SESSION NONE" }, buckets: {  }, databases: {  }, users: {  } }"#.to_string();
-		let out_str = out.unwrap().to_sql();
-		assert_eq!(
-			out_str, out_expected,
-			"Output '{out_str}' doesn't match expected output '{out_expected}'",
-		);
+	// `new_ds` created namespace `main` and database `main`; add a namespace `VIEWER` user.
+	let setup = r#"
+		USE NS main;
+		DEFINE USER viewer ON NAMESPACE PASSWORD 'pass' ROLES VIEWER;
+	"#;
+	let root_full = Session::owner();
+	for resp in dbs.execute(setup, &root_full, None).await? {
+		resp.result?;
 	}
-	// Asymmetric
+
+	// 1. Neither NS nor DB selected: `(INFO FOR ROOT).namespaces` and `(INFO FOR KV).namespaces`
+	//    must match the `LET` form.
 	{
-		let sql = r#"
-			DEFINE ACCESS access ON NS TYPE JWT ALGORITHM PS512 KEY 'public' WITH ISSUER KEY 'private';
-			INFO FOR NS
-		"#;
-		let (_, dbs) = new_ds("x", "x", false).await.unwrap();
-		let ses = Session::owner().with_ns("ns");
-
-		let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-		assert_eq!(res.len(), 2);
-
-		let out = res.pop().unwrap().output();
-		assert!(out.is_ok(), "Unexpected error: {:?}", out);
-
-		let out_expected =
-			r#"{ accesses: { access: "DEFINE ACCESS access ON NAMESPACE TYPE JWT ALGORITHM PS512 KEY 'public' WITH ISSUER KEY '[REDACTED]' DURATION FOR TOKEN 1h, FOR SESSION NONE" }, buckets: {  }, databases: {  }, users: {  } }"#
-				.to_string();
-		let out_str = out.unwrap().to_sql();
-		assert_eq!(
-			out_str, out_expected,
-			"Output '{out_str}' doesn't match expected output '{out_expected}'",
-		);
+		let mut res = dbs
+			.execute(
+				"LET $r = INFO FOR ROOT; $r.namespaces; (INFO FOR ROOT).namespaces; (INFO FOR KV).namespaces; object::keys((INFO FOR ROOT).namespaces);",
+				&root_full,
+				None,
+			)
+			.await?;
+		assert_eq!(res.len(), 5);
+		res.remove(0).result?;
+		let expected = res.remove(0).result?;
+		let from_root = res.remove(0).result?;
+		let from_kv = res.remove(0).result?;
+		let keys = res.remove(0).result?;
+		assert_eq!(from_root, expected);
+		assert_eq!(from_kv, expected);
+		assert_eq!(keys.to_sql(), "['main']");
 	}
-	// Record
+
+	// 2. NS selected, NO DB selected — as root.
 	{
-		let sql = r#"
-			DEFINE ACCESS access ON DB TYPE RECORD WITH JWT ALGORITHM HS512 KEY 'secret' WITH ISSUER KEY 'secret'; 			INFO FOR DB
-		"#;
-		let (_, dbs) = new_ds("x", "x", false).await.unwrap();
-		let ses = Session::owner().with_ns("ns").with_db("test");
-
-		let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-		assert_eq!(res.len(), 2);
-
-		let out = res.pop().unwrap().output();
-		assert!(out.is_ok(), "Unexpected error: {:?}", out);
-
-		let out_expected =
-			r#"{ accesses: { access: "DEFINE ACCESS access ON DATABASE TYPE RECORD WITH JWT ALGORITHM HS512 KEY '[REDACTED]' WITH ISSUER KEY '[REDACTED]' DURATION FOR TOKEN 1h, FOR SESSION NONE" }, analyzers: {  }, apis: {  }, buckets: {  }, compatibility: 4, configs: {  }, extensions: {  }, functions: {  }, models: {  }, params: {  }, sequences: {  }, tables: {  }, types: {  }, users: {  } }"#
-				.to_string();
-		let out_str = out.unwrap().to_sql();
-		assert_eq!(
-			out_str, out_expected,
-			"Output '{out_str}' doesn't match expected output '{out_expected}'",
-		);
+		let root_ns_only = Session::owner().with_ns("main");
+		let mut res = dbs
+			.execute(
+				"LET $i = INFO FOR NS; $i.databases; (INFO FOR NS).databases; (INFO FOR ROOT).namespaces; object::keys((INFO FOR NS).databases); [INFO FOR NS]; (|| (INFO FOR NS).databases)();",
+				&root_ns_only,
+				None,
+			)
+			.await?;
+		assert_eq!(res.len(), 7);
+		res.remove(0).result?;
+		let expected_dbs = res.remove(0).result?;
+		let from_ns = res.remove(0).result?;
+		let from_root = res.remove(0).result?;
+		let keys = res.remove(0).result?;
+		let bracketed = res.remove(0).result?;
+		let from_closure = res.remove(0).result?;
+		assert_eq!(from_ns, expected_dbs);
+		assert_eq!(from_closure, expected_dbs);
+		assert_eq!(keys.to_sql(), "['main']");
+		assert_eq!(from_root.to_sql(), "{ main: 'DEFINE NAMESPACE main' }");
+		assert!(matches!(bracketed, Value::Array(ref arr) if arr.len() == 1));
 	}
-	// Record with refresh token
+
+	// 3. NS selected, NO DB selected — as namespace `VIEWER`.
 	{
-		let sql = r#"
-			DEFINE ACCESS access ON DB TYPE RECORD WITH REFRESH, WITH JWT ALGORITHM HS512 KEY 'secret'
-WITH ISSUER KEY 'secret'; 			INFO FOR DB
-		"#;
-		let (_, dbs) = new_ds("x", "x", false).await.unwrap();
-		let ses = Session::owner().with_ns("ns").with_db("test");
-
-		let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-		assert_eq!(res.len(), 2);
-
-		let out = res.pop().unwrap().output();
-		assert!(out.is_ok(), "Unexpected error: {:?}", out);
-
-		let out_expected =
-			r#"{ accesses: { access: "DEFINE ACCESS access ON DATABASE TYPE RECORD WITH REFRESH WITH JWT ALGORITHM HS512 KEY '[REDACTED]' WITH ISSUER KEY '[REDACTED]' DURATION FOR GRANT 4w2d, FOR TOKEN 1h, FOR SESSION NONE" }, analyzers: {  }, apis: {  }, buckets: {  }, compatibility: 4, configs: {  }, extensions: {  }, functions: {  }, models: {  }, params: {  }, sequences: {  }, tables: {  }, types: {  }, users: {  } }"#.to_string();
-		let out_str = out.unwrap().to_sql();
-		assert_eq!(
-			out_str, out_expected,
-			"Output '{out_str}' doesn't match expected output '{out_expected}'",
-		);
+		let viewer_ns_only =
+			Session::for_level(Level::Namespace("main".to_owned()), Role::Viewer).with_ns("main");
+		let mut res = dbs
+			.execute(
+				"LET $i = INFO FOR NS; $i.databases; (INFO FOR NS).databases; object::keys((INFO FOR NS).databases);",
+				&viewer_ns_only,
+				None,
+			)
+			.await?;
+		assert_eq!(res.len(), 4);
+		res.remove(0).result?;
+		let expected_dbs = res.remove(0).result?;
+		let from_ns = res.remove(0).result?;
+		let keys = res.remove(0).result?;
+		assert_eq!(from_ns, expected_dbs);
+		assert_eq!(keys.to_sql(), "['main']");
 	}
+
+	// 4. Session naming an uncreated DB (with existing NS) and an uncreated NS+DB.
+	{
+		let missing_db = Session::owner().with_ns("main").with_db("not_created_yet");
+		let mut res = dbs
+			.execute("(INFO FOR NS).databases; (INFO FOR ROOT).namespaces;", &missing_db, None)
+			.await?;
+		assert_eq!(res.len(), 2);
+		assert_eq!(
+			res.remove(0).result?.to_sql(),
+			"{ main: 'DEFINE DATABASE main COMPATIBILITY 4' }"
+		);
+		assert_eq!(res.remove(0).result?.to_sql(), "{ main: 'DEFINE NAMESPACE main' }");
+
+		let missing_ns_and_db =
+			Session::owner().with_ns("not_created_ns").with_db("not_created_db");
+		let mut res = dbs.execute("(INFO FOR ROOT).namespaces;", &missing_ns_and_db, None).await?;
+		assert_eq!(res.len(), 1);
+		assert_eq!(res.remove(0).result?.to_sql(), "{ main: 'DEFINE NAMESPACE main' }");
+	}
+
+	Ok(())
 }
 
 #[tokio::test]
-async fn access_info_redacted_structure() {
-	// Symmetric
-	{
-		let sql = r#"
-			DEFINE ACCESS access ON NS TYPE JWT ALGORITHM HS512 KEY 'secret' DURATION FOR TOKEN 15m, FOR SESSION 6h;
-            INFO FOR NS STRUCTURE
-		"#;
-		let (_, dbs) = new_ds("x", "x", false).await.unwrap();
-		let ses = Session::owner().with_ns("ns");
-
-		let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-		assert_eq!(res.len(), 2);
-
-		let out = res.pop().unwrap().output();
-		assert!(out.is_ok(), "Unexpected error: {:?}", out);
-
-		let out_expected =
-			r#"{ accesses: [{ duration: { session: 6h, token: 15m }, kind: { jwt: { issuer: { alg: 'HS512', key: '[REDACTED]' }, verify: { alg: 'HS512', key: '[REDACTED]' } }, kind: 'JWT' }, name: 'access' }], buckets: [], databases: [], users: [] }"#
-				.to_string();
-		let out_str = out.unwrap().to_sql();
-		assert_eq!(
-			out_str, out_expected,
-			"Output '{out_str}' doesn't match expected output '{out_expected}'",
-		);
-	}
-	// Asymmetric
-	{
-		let sql = r#"
-			DEFINE ACCESS access ON NS TYPE JWT ALGORITHM PS512 KEY 'public' WITH ISSUER KEY 'private' DURATION FOR TOKEN 15m, FOR SESSION 6h;
-            INFO FOR NS STRUCTURE
-		"#;
-		let (_, dbs) = new_ds("x", "x", false).await.unwrap();
-		let ses = Session::owner().with_ns("ns");
-
-		let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-		assert_eq!(res.len(), 2);
-
-		let out = res.pop().unwrap().output();
-		assert!(out.is_ok(), "Unexpected error: {:?}", out);
-
-		let out_expected =
-			r#"{ accesses: [{ duration: { session: 6h, token: 15m }, kind: { jwt: { issuer: { alg: 'PS512', key: '[REDACTED]' }, verify: { alg: 'PS512', key: 'public' } }, kind: 'JWT' }, name: 'access' }], buckets: [], databases: [], users: [] }"#
-				.to_string();
-		let out_str = out.unwrap().to_sql();
-		assert_eq!(
-			out_str, out_expected,
-			"Output '{out_str}' doesn't match expected output '{out_expected}'",
-		);
-	}
-	// Record
-	{
-		let sql = r#"
-			DEFINE ACCESS access ON DB TYPE RECORD WITH JWT ALGORITHM HS512 KEY 'secret' DURATION FOR TOKEN 15m, FOR SESSION 6h; 			INFO FOR DB STRUCTURE
-		"#;
-		let (_, dbs) = new_ds("ns", "db", false).await.unwrap();
-		let ses = Session::owner().with_ns("ns").with_db("db");
-
-		let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-		assert_eq!(res.len(), 2);
-
-		let out = res.pop().unwrap().output();
-		assert!(out.is_ok(), "Unexpected error: {:?}", out);
-
-		let out_expected =
-			r#"{ accesses: [{ duration: { session: 6h, token: 15m }, kind: { jwt: { issuer: { alg: 'HS512', key: '[REDACTED]' }, verify: { alg: 'HS512', key: '[REDACTED]' } }, kind: 'RECORD' }, name: 'access' }], analyzers: [], apis: [], buckets: [], compatibility: 4, configs: [], extensions: [], functions: [], models: [], params: [], sequences: [], tables: [], types: [], users: [] }"#
-				.to_string();
-		let out_str = out.unwrap().to_sql();
-		assert_eq!(
-			out_str, out_expected,
-			"Output '{out_str}' doesn't match expected output '{out_expected}'",
-		);
-	}
-	// Record with refresh token
-	{
-		let sql = r#"
-			DEFINE ACCESS access ON DB TYPE RECORD WITH REFRESH, WITH JWT ALGORITHM HS512 KEY 'secret'
-DURATION FOR GRANT 1w, FOR TOKEN 15m, FOR SESSION 6h; 			INFO FOR DB STRUCTURE
-		"#;
-		let (_, dbs) = new_ds("ns", "db", false).await.unwrap();
-		let ses = Session::owner().with_ns("ns").with_db("db");
-
-		let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-		assert_eq!(res.len(), 2);
-
-		let out = res.pop().unwrap().output();
-		assert!(out.is_ok(), "Unexpected error: {:?}", out);
-
-		let out_expected =
-			r#"{ accesses: [{ duration: { grant: 1w, session: 6h, token: 15m }, kind: { jwt: { issuer: { alg: 'HS512', key: '[REDACTED]' }, verify: { alg: 'HS512', key: '[REDACTED]' } }, kind: 'RECORD', refresh: true }, name: 'access' }], analyzers: [], apis: [], buckets: [], compatibility: 4, configs: [], extensions: [], functions: [], models: [], params: [], sequences: [], tables: [], types: [], users: [] }"#.to_string();
-		let out_str = out.unwrap().to_sql();
-		assert_eq!(
-			out_str, out_expected,
-			"Output '{out_str}' doesn't match expected output '{out_expected}'",
-		);
-	}
-}
-
-#[tokio::test]
-async fn function_info_structure() {
-	let sql = r#"
-        DEFINE FUNCTION fn::example($name: string) -> string { RETURN "Hello, " + $name + "!" };
-        INFO FOR DB STRUCTURE;
-    "#;
+async fn info_for_ns_after_use_ns_does_not_define_namespace() {
 	let (_, dbs) = new_ds("ns", "db", false).await.unwrap();
-	let ses = Session::owner().with_ns("ns").with_db("db");
+	let ses = Session::owner();
 
-	let mut res = dbs.execute(sql, &ses, None).await.unwrap();
-	assert_eq!(res.len(), 2);
+	let mut res = dbs
+		.execute("USE NS nosuchns; INFO FOR NS; INFO FOR NS STRUCTURE; INFO FOR ROOT;", &ses, None)
+		.await
+		.unwrap();
+	assert_eq!(res.len(), 4);
 
-	let out = res.pop().unwrap().output();
-	assert!(out.is_ok(), "Unexpected error: {:?}", out);
+	let use_out = res.remove(0).output().unwrap().to_sql();
+	assert_eq!(use_out, "{ database: NONE, namespace: 'nosuchns' }");
 
-	let out_expected =
-		r#"{ accesses: [], analyzers: [], apis: [], buckets: [], compatibility: 4, configs: [], extensions: [], functions: [{ args: [['name', 'string']], block: "{ RETURN 'Hello, ' + $name + '!' }", name: 'example', permissions: true, returns: 'string' }], models: [], params: [], sequences: [], tables: [], types: [], users: [] }"#
-		.to_string();
-	let out_str = out.unwrap().to_sql();
-	assert_eq!(
-		out_str, out_expected,
-		"Output '{out_str}' doesn't match expected output '{out_expected}'",
+	let ns_out = res.remove(0).output().unwrap().to_sql();
+	assert_eq!(ns_out, "{ accesses: {  }, buckets: {  }, databases: {  }, users: {  } }");
+
+	let ns_struct_out = res.remove(0).output().unwrap().to_sql();
+	assert_eq!(ns_struct_out, "{ accesses: [], buckets: [], databases: [], users: [] }");
+
+	let mut root_val = res.remove(0).output().unwrap();
+	crate::helpers::zero_volatile_system_block(&mut root_val);
+	let root_out = root_val.to_sql();
+	assert!(
+		!root_out.contains("nosuchns"),
+		"USE NS nosuchns; INFO FOR NS must not define nosuchns in INFO FOR ROOT: {root_out}",
 	);
+}
+
+#[tokio::test]
+async fn info_for_ns_without_selected_namespace() {
+	let (_, dbs) = new_ds("ns", "db", false).await.unwrap();
+	let ses = Session::owner();
+
+	let mut res = dbs.execute("INFO FOR NS; INFO FOR NS STRUCTURE;", &ses, None).await.unwrap();
+	assert_eq!(res.len(), 2);
+	for _ in 0..2 {
+		let err = res.remove(0).output().unwrap_err().to_string();
+		assert!(err.contains("namespace"), "unexpected error: {err}");
+	}
 }

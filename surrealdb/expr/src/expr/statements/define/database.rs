@@ -7,6 +7,7 @@ use crate::expr::{CoverStmts, Expr, Literal};
 use crate::val::Value;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DefineDatabaseStatement {
 	pub kind: DefineKind,
 	pub id: Option<u32>,
@@ -15,6 +16,7 @@ pub struct DefineDatabaseStatement {
 	/// `COMPATIBILITY <level>`: the database's compatibility level. Without
 	/// it, a new database takes the store's default and a redefined one keeps
 	/// its level.
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_compatibility))]
 	pub compatibility: Option<u8>,
 	pub comment: Expr,
 	pub changefeed: Option<ChangeFeed>,

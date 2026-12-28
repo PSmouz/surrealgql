@@ -1012,6 +1012,19 @@ fn normalize_covering(mut cells: Vec<SpatialCellId>) -> Vec<SpatialCellId> {
 	cells
 }
 
+/// A lower bound, in meters, on `geo::distance(point, center)` for every in-domain point whose
+/// leaf cell lies in `cell`, for an in-domain `center`.
+///
+/// It is the minimum Haversine distance from `center` to the cell's rectangle expanded by
+/// [`BOUNDARY_EPS`], less the same margin [`cover_cap`] pads its radius with: a cell
+/// [`cover_cap`] keeps for a cap of radius `r` has a bound of at most `r`. The root cell's bound
+/// is `0`, and the bound of a cell never exceeds the distance of a point stored in it, so a
+/// best-first walk over the cells by this bound meets the points in order of distance.
+pub fn nearest_distance_lower_bound(center: Point<f64>, cell: SpatialCellId) -> f64 {
+	let d = min_haversine_distance_to_rect(center, cell.expanded_rect(BOUNDARY_EPS));
+	((d - 0.05) / (1.0 + 1e-6)).max(0.0)
+}
+
 /// Minimum Haversine distance (in meters) from `center` `(lon0, lat0)` to any point in `rect`.
 fn min_haversine_distance_to_rect(center: Point<f64>, rect: Rect<f64>) -> f64 {
 	let lon0 = center.x();
@@ -1747,6 +1760,44 @@ mod tests {
 				} => leaf.0 >= *min && leaf.0 <= *max,
 			});
 			assert!(matched, "point {pt:?} within 5km was missed by cap scan");
+		}
+	}
+
+	/// The bound of every ancestor of a point's leaf cell is at most the point's distance, from
+	/// centres in the open, on the antimeridian and at the poles, and the root cell's is `0`.
+	#[test]
+	fn test_nearest_distance_lower_bound_never_exceeds_a_stored_point() {
+		use rand::{Rng as _, SeedableRng as _};
+		let mut rng = rand::rngs::StdRng::seed_from_u64(219);
+		let mut centers = vec![
+			Point::new(0.0, 0.0),
+			Point::new(180.0, 0.0),
+			Point::new(-180.0, 12.5),
+			Point::new(179.999, -45.0),
+			Point::new(0.0, 90.0),
+			Point::new(-77.0, -90.0),
+			Point::new(42.0, 89.9999),
+		];
+		for _ in 0..20 {
+			centers
+				.push(Point::new(rng.random_range(-180.0..=180.0), rng.random_range(-90.0..=90.0)));
+		}
+		for center in centers {
+			assert_eq!(nearest_distance_lower_bound(center, SpatialCellId::root()), 0.0);
+			for _ in 0..200 {
+				let point =
+					Point::new(rng.random_range(-180.0..=180.0), rng.random_range(-90.0..=90.0));
+				let distance = Haversine.distance(point, center);
+				let leaf = SpatialCellId::from_point(point.x(), point.y());
+				for level in 0..=MAX_LEVEL {
+					let cell = leaf.parent(level);
+					let bound = nearest_distance_lower_bound(center, cell);
+					assert!(
+						bound <= distance,
+						"cell {cell:?} at level {level} bounds {bound} past the distance {distance} of {point:?} from {center:?}"
+					);
+				}
+			}
 		}
 	}
 

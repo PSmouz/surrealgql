@@ -30,6 +30,7 @@ mod insert_relation;
 mod invalidate;
 mod merge;
 mod patch;
+mod raw_result;
 mod run;
 mod select;
 mod set;
@@ -65,6 +66,7 @@ pub use live::Stream;
 pub use merge::Merge;
 pub use patch::Patch;
 pub use query::{IntoVariables, ItemStream, Query, QueryStream, StreamItem};
+pub use raw_result::RawResult;
 pub use run::{IntoFn, Run};
 pub use select::Select;
 pub use set::Set;
@@ -80,7 +82,7 @@ pub use use_defaults::UseDefaults;
 pub use use_ns::UseNs;
 pub use version::Version;
 
-use super::opt::{CreateResource, IntoResource};
+use super::opt::{CreateResource, IntoResource, Resource};
 
 /// An alias for an often used type of future returned by async methods in this
 /// library.
@@ -749,6 +751,50 @@ where
 			txn: None,
 			client: Cow::Borrowed(self),
 			resource: resource.into_resource(),
+			response_type: PhantomData,
+			query_type: PhantomData,
+		}
+	}
+
+	/// Selects all records in a table, or a specific record, answering with the result as it
+	/// arrived, to be read into types that borrow from it.
+	///
+	/// The resource is selected as [`Surreal::select`] selects it, and the [`RawResult`]
+	/// answers what the typed `select` answers through [`RawResult::opt`], [`RawResult::vec`]
+	/// and [`RawResult::get`], read into any [`SurrealDecode`](crate::types::SurrealDecode)
+	/// type, whose `&str`, `&[u8]` and [`ValueRef`](crate::types::ValueRef) fields borrow from
+	/// the result rather than copying it.
+	///
+	/// # Examples
+	///
+	/// ```no_run
+	/// # use surrealdb::types::{RecordIdRef, SurrealDecode};
+	/// #[derive(SurrealDecode)]
+	/// struct Person<'a> {
+	///     id: RecordIdRef<'a>,
+	///     name: &'a str,
+	/// }
+	///
+	/// # #[tokio::main]
+	/// # async fn main() -> surrealdb::Result<()> {
+	/// # let db = surrealdb::engine::any::connect("mem://").await?;
+	/// let raw = db.select_raw(("person", "tobie")).await?;
+	/// if let Some(person) = raw.opt::<Person<'_>>()? {
+	///     println!("{}", person.name);
+	/// }
+	///
+	/// let raw = db.select_raw("person").await?;
+	/// for person in raw.vec::<Person<'_>>()? {
+	///     println!("{}", person.name);
+	/// }
+	/// # Ok(())
+	/// # }
+	/// ```
+	pub fn select_raw(&'_ self, resource: impl Into<Resource>) -> Select<'_, C, RawResult> {
+		Select {
+			txn: None,
+			client: Cow::Borrowed(self),
+			resource: Ok(resource.into()),
 			response_type: PhantomData,
 			query_type: PhantomData,
 		}

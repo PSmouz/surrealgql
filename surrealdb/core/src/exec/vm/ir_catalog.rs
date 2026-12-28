@@ -48,7 +48,6 @@ use crate::exec::ir::phys::access_expr::{Reconstructed, predicate_of_region};
 use crate::exec::ir::phys::seed_host::AnswerLoader;
 use crate::exec::ir::unit::UnitKind;
 use crate::exec::planner::Planner;
-use crate::exec::vm::NotCovered;
 use crate::exec::vm::payload::CountSelect;
 use crate::exec::vm::program::FieldRefusal;
 use crate::expr::logical::EffectSet;
@@ -90,6 +89,7 @@ pub(crate) async fn fill(
 	let mut keys: Vec<SourceKey> = Vec::new();
 	let mut seen: HashSet<SourceKey> = HashSet::new();
 	let mut schema_before_read = false;
+	let mut has_writes = false;
 	let mut schema_ops: Vec<OpId> = Vec::new();
 	let mut failure: Option<IrError> = None;
 	let mut functions: Vec<String> = Vec::new();
@@ -108,6 +108,7 @@ pub(crate) async fn fill(
 		};
 		match kind {
 			LogOp::Define(..) | LogOp::Remove(..) | LogOp::Alter(..) | LogOp::Rebuild(..) => {
+				has_writes = true;
 				schema_ops.push(op);
 			}
 			LogOp::Source(..) => {
@@ -148,6 +149,7 @@ pub(crate) async fn fill(
 				}
 			}
 			LogOp::Write(..) => {
+				has_writes = true;
 				if after_schema(ir, op, &schema_ops) {
 					schema_before_read = true;
 				} else {
@@ -158,6 +160,14 @@ pub(crate) async fn fill(
 						}
 					}
 				}
+			}
+			LogOp::MatchUpdate(_)
+			| LogOp::MatchDelete {
+				..
+			}
+			| LogOp::MatchInsert(_)
+			| LogOp::Events(_) => {
+				has_writes = true;
 			}
 			LogOp::Request {
 				..
@@ -180,11 +190,6 @@ pub(crate) async fn fill(
 			| LogOp::MatchRead {
 				..
 			}
-			| LogOp::MatchUpdate(_)
-			| LogOp::MatchDelete {
-				..
-			}
-			| LogOp::MatchInsert(_)
 			| LogOp::MatchOutput(_)
 			| LogOp::BindStep(_)
 			| LogOp::Subquery
@@ -251,7 +256,6 @@ pub(crate) async fn fill(
 			| LogOp::WriteStage {
 				..
 			}
-			| LogOp::Events(_)
 			| LogOp::Yield
 			| LogOp::Next
 			| LogOp::Break => {}
@@ -264,10 +268,9 @@ pub(crate) async fn fill(
 	if schema_before_read {
 		memo.mark_catalog_change();
 	}
-	for key in keys {
-		let answers = read_answers(planner, &key).await?;
-		memo.insert_answers(key.clone(), Arc::new(answers));
-		// The table and the definitions it reaches are loaded with the answers.
+	// Load every table and function the container reaches into the memo first so `read_answers`
+	// can reuse the cached `TableSnapshot` (including its pre-parsed `KeyStructure`) directly.
+	for key in &keys {
 		let _ = memo.table(&key.0);
 	}
 	// The functions the container calls, whose definitions the physical phase states on each
@@ -275,7 +278,11 @@ pub(crate) async fn fill(
 	for name in &functions {
 		let _ = memo.function(name);
 	}
-	while memo.load_pending().await.map_err(|e| unreadable(&e))? {}
+	while memo.load_pending_with(has_writes).await.map_err(|e| unreadable(&e))? {}
+	for key in keys {
+		let answers = read_answers_with(planner, &key, Some(memo)).await?;
+		memo.insert_answers(key, Arc::new(answers));
+	}
 	Ok(())
 }
 
@@ -328,15 +335,16 @@ pub(crate) async fn top_up(
 	if let Some(error) = failure {
 		return Err(error);
 	}
-	for key in memo.take_pending_sources() {
-		if memo.holds_answers(&key) {
-			continue;
-		}
-		let answers = read_answers(planner, &key).await?;
-		memo.insert_answers(key.clone(), Arc::new(answers));
+	let pending: Vec<SourceKey> =
+		memo.take_pending_sources().into_iter().filter(|key| !memo.holds_answers(key)).collect();
+	for key in &pending {
 		let _ = memo.table(&key.0);
 	}
-	while memo.load_pending().await.map_err(|e| unreadable(&e))? {}
+	while memo.load_pending_with(false).await.map_err(|e| unreadable(&e))? {}
+	for key in pending {
+		let answers = read_answers_with(planner, &key, Some(memo)).await?;
+		memo.insert_answers(key, Arc::new(answers));
+	}
 	Ok(())
 }
 
@@ -373,6 +381,8 @@ pub(crate) async fn fill_record_folds(
 		}
 	}
 	let mut unfoldable = false;
+	let mut has_record_id = false;
+	let mut has_access = false;
 	let mut regions = Vec::new();
 	ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
 		let Some(data) = ir.op(op) else {
@@ -387,6 +397,19 @@ pub(crate) async fn fill_record_folds(
 				unfoldable = true;
 				return Walk::Stop;
 			}
+			OpKind::Expr(ExprOp::RecordId(_)) => {
+				has_record_id = true;
+			}
+			OpKind::Expr(ExprOp::Literal(value))
+				if matches!(value.as_ref(), crate::val::Value::RecordId(_)) =>
+			{
+				has_record_id = true;
+			}
+			OpKind::Expr(ExprOp::Access {
+				..
+			}) => {
+				has_access = true;
+			}
 			OpKind::Logical(LogOp::Filter) if !in_stored_clause(ir, op) => {
 				regions.extend(data.regions.iter().copied().filter(|region| {
 					ir.region(*region).is_some_and(|held| {
@@ -398,7 +421,8 @@ pub(crate) async fn fill_record_folds(
 		}
 		Walk::Continue
 	});
-	if unfoldable {
+	// `fold_constant_record_paths` only folds `Access` chains rooted at a constant `RecordId`.
+	if unfoldable || !has_record_id || !has_access {
 		return Ok(());
 	}
 	for region in regions {
@@ -441,7 +465,7 @@ impl AnswerLoader for PlannerLoader<'_> {
 				if self.memo.holds_answers(key) {
 					continue;
 				}
-				let answers = read_answers(self.planner, key).await?;
+				let answers = read_answers_with(self.planner, key, Some(self.memo)).await?;
 				self.memo.insert_answers(key.clone(), Arc::new(answers));
 			}
 			Ok(())
@@ -636,9 +660,18 @@ fn inline_of(
 /// it exists: a table dropped after the stamp is scanned, not taken for absent. `enforces` says
 /// the table declares something a read enforces; whether a node above the read already does is
 /// the conversion's to see.
+#[cfg(test)]
 pub(super) async fn read_answers(
 	planner: &Planner<'_>,
 	key: &SourceKey,
+) -> Result<TableAnswers, IrError> {
+	read_answers_with(planner, key, None).await
+}
+
+async fn read_answers_with(
+	planner: &Planner<'_>,
+	key: &SourceKey,
+	memo: Option<&PlanningCatalog>,
 ) -> Result<TableAnswers, IrError> {
 	let (table, with, version) = key;
 	let plain = TableAnswers::plain(table.clone(), true);
@@ -659,8 +692,14 @@ pub(super) async fn read_answers(
 		// read owes before it reads anything, and nothing is enforced.
 		return Ok(plain);
 	};
+	let snapshot = (!planner.is_late_bound())
+		.then(|| memo.and_then(|memo| memo.table_snapshot(table)))
+		.flatten();
 	let reads_versioned = *version != ReadVersion::Current;
-	let current = txn.get_tb(ns, db, table, None).await.map_err(|e| unreadable(&e))?;
+	let current = match &snapshot {
+		Some(snap) => snap.definition.clone(),
+		None => txn.get_tb(ns, db, table, None).await.map_err(|e| unreadable(&e))?,
+	};
 	let (stamped, stamped_unreadable) = match version {
 		ReadVersion::Stamped(stamp) => match txn.get_tb(ns, db, table, Some(*stamp)).await {
 			Ok(def) => (def, false),
@@ -687,8 +726,9 @@ pub(super) async fn read_answers(
 		ReadVersion::Stamped(_) => current.is_some() || stamped.is_some() || stamped_unreadable,
 		ReadVersion::Deferred => true,
 	};
-	let lightweight =
-		is_lightweight(planner, table).await.map_err(|e| unreadable(&anyhow::anyhow!(e.reason)))?;
+	let lightweight = current.as_deref().is_some_and(|def| {
+		crate::kvs::lightweight::lightweight_relation(&def.table_type).is_some()
+	});
 	// A late-bound statement or a deferred version stamp meets the table's permission as it
 	// stands when it runs, so a count judges each record rather than trusting the definition
 	// read here. A literal version stamp reads the table definition at that stamp when the
@@ -704,20 +744,25 @@ pub(super) async fn read_answers(
 		ReadVersion::Stamped(stamp) => Some(*stamp),
 		ReadVersion::Current | ReadVersion::Deferred => None,
 	};
-	let fields = match txn.all_tb_fields(ns, db, table, field_version).await {
-		Ok(fields) => fields,
-		Err(_) => {
-			return Ok(declined(
-				table,
-				TableAnswers {
-					defined,
-					lightweight,
-					enforces: defined,
-					permissioned: planner.reads_are_checked(),
-					select,
-					..plain
-				},
-			));
+	let fields = match (&snapshot, field_version) {
+		(Some(snap), None) => Arc::clone(&snap.fields),
+		(None, _) | (Some(_), Some(_)) => {
+			match txn.all_tb_fields(ns, db, table, field_version).await {
+				Ok(fields) => fields,
+				Err(_) => {
+					return Ok(declined(
+						table,
+						TableAnswers {
+							defined,
+							lightweight,
+							enforces: defined,
+							permissioned: planner.reads_are_checked(),
+							select,
+							..plain
+						},
+					));
+				}
+			}
 		}
 	};
 	let declares = fields.iter().any(|field| {
@@ -730,8 +775,10 @@ pub(super) async fn read_answers(
 	let enforces = planner.is_late_bound()
 		|| matches!(version, ReadVersion::Deferred)
 		|| (defined && declares);
-	let restricted: RestrictedSelect =
-		planner.resolve_restricted_select_prefixes(table).await.into();
+	let restricted: RestrictedSelect = match field_version {
+		None => planner.restricted_select_prefixes_of(&fields).into(),
+		Some(_) => planner.resolve_restricted_select_prefixes(table).await.into(),
+	};
 	let permissioned = planner.reads_are_checked()
 		&& (matches!(version, ReadVersion::Deferred)
 			|| !effective.is_some_and(|def| matches!(def.permissions.select, Permission::Full)));
@@ -753,7 +800,13 @@ pub(super) async fn read_answers(
 	if matches!(base.restricted, RestrictedSelect::Unresolved) {
 		return Ok(declined(table, base));
 	}
-	let key_structure = planner.record_key_structure(txn, ns, db, table).await;
+	let key_structure = match (&snapshot, field_version) {
+		(Some(snap), None) => snap.key.clone(),
+		(None, None) => {
+			current.as_deref().and_then(|def| crate::catalog::table_key(def, &base.fields))
+		}
+		(_, Some(_)) => planner.record_key_structure(txn, ns, db, table).await,
+	};
 	let id_order =
 		!reads_versioned && key_structure.as_ref().is_none_or(|key| key.all_exactly_ordered());
 	let base = TableAnswers {
@@ -771,9 +824,13 @@ pub(super) async fn read_answers(
 			declined(table, base)
 		}
 	};
-	let indexes = match txn.all_tb_indexes(ns, db, table, None).await {
-		Ok(indexes) => indexes,
-		Err(_) => return Ok(failed(base)),
+	let indexes = match &snapshot {
+		Some(snap) if snap.indexes_refused => return Ok(failed(base)),
+		Some(snap) => Arc::clone(&snap.indexes),
+		None => match txn.all_tb_indexes(ns, db, table, None).await {
+			Ok(indexes) => indexes,
+			Err(_) => return Ok(failed(base)),
+		},
 	};
 	let indexes = match version {
 		ReadVersion::Stamped(stamp) => {
@@ -790,16 +847,27 @@ pub(super) async fn read_answers(
 		}
 		ReadVersion::Current | ReadVersion::Deferred => indexes,
 	};
-	let indexes = match filter_online_indexes(txn, ns, db, indexes).await {
-		Ok(indexes) => indexes,
-		Err(_) => return Ok(failed(base)),
+	let indexes = if indexes.is_empty() {
+		indexes
+	} else {
+		match filter_online_indexes(txn, ns, db, indexes).await {
+			Ok(indexes) => indexes,
+			Err(_) => return Ok(failed(base)),
+		}
 	};
 	let admissible =
 		admissible_indexes(Arc::clone(&indexes), &base.restricted.prefixes(), reads_versioned);
 	let columns = if admissible.is_empty() {
 		Some(ElementColumns::unchanged(admissible))
 	} else {
-		planner.with_array_columns_as_elements(txn, ns, db, table, admissible).await
+		match field_version {
+			None => {
+				planner
+					.with_array_columns_as_elements_of(txn, ns, db, table, admissible, &base.fields)
+					.await
+			}
+			Some(_) => planner.with_array_columns_as_elements(txn, ns, db, table, admissible).await,
+		}
 	};
 	if no_index {
 		return Ok(TableAnswers {
@@ -1210,23 +1278,6 @@ pub(crate) async fn fill_field_checks(
 		})?;
 	}
 	Ok(())
-}
-
-/// Whether `table` is a lightweight relation in the catalog the statement is planned against, which
-/// stores no record range to scan. Without a transaction, or in a namespace or database that is not
-/// there, no table is. A catalog read that fails is an error: the answer picks the scan's storage
-/// source, and a guess would read a key range the relation never stores.
-async fn is_lightweight(planner: &Planner<'_>, table: &TableName) -> Result<bool, NotCovered> {
-	let (Some(txn), Some((ns, db))) = (planner.txn(), planner.ns_db_ids().await) else {
-		return Ok(false);
-	};
-	let def = txn
-		.get_tb(ns, db, table, None)
-		.await
-		.map_err(|_| NotCovered::internal("the table catalog could not be read"))?;
-	Ok(def.is_some_and(|def| {
-		crate::kvs::lightweight::lightweight_relation(&def.table_type).is_some()
-	}))
 }
 
 #[cfg(test)]

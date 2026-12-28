@@ -3,14 +3,18 @@ use std::sync::Arc;
 use ahash::HashMap;
 use anyhow::{Result, ensure};
 use surrealdb_datastore::Transaction;
+use surrealdb_datastore::values::hnsw::HnswElementCode;
 
 use crate::IndexKeyBase;
 use crate::catalog::{Distance, IndexId, TableId};
 use crate::key::{KVKey, KVValue};
 use crate::parallel::ReadView;
+use crate::quant::BinaryCode;
 use crate::trees::hnsw::ElementId;
-use crate::trees::hnsw::cache::VectorCache;
-use crate::trees::vector::{DistanceExt as _, SerializedVector, SharedVector, Vector};
+use crate::trees::hnsw::cache::{VectorCache, VectorSlab};
+use crate::trees::vector::{
+	DistanceExt as _, SerializedVector, SharedVector, Vector, WeakSharedVector,
+};
 
 /// The vectors of the elements a staged batch is adding: a contiguous run of
 /// element ids, none of them yet in the store's committed state or in any
@@ -59,6 +63,8 @@ pub(super) struct HnswElements {
 	ikb: IndexKeyBase,
 	/// In-memory LRU cache for element vectors.
 	vector_cache: VectorCache,
+	/// The cache's vectors of this index by element id, consulted ahead of the cache.
+	slab: Arc<VectorSlab>,
 	/// Stored index format used to scope cache entries.
 	format_version: u16,
 	/// The next element ID to assign.
@@ -70,6 +76,8 @@ pub(super) struct HnswElements {
 	/// The read view stored vectors are read through in place of the caller's
 	/// transaction.
 	reads: Option<Arc<ReadView>>,
+	/// Whether the index keeps a binary code of every element beside its vector.
+	binary: bool,
 }
 
 impl HnswElements {
@@ -81,17 +89,27 @@ impl HnswElements {
 		vector_cache: VectorCache,
 		format_version: u16,
 	) -> Self {
+		let slab = vector_cache.slab((ikb.ns(), ikb.db(), table_id, ikb.index(), format_version));
 		Self {
 			table_id,
 			index_id: ikb.index(),
 			ikb,
 			vector_cache,
+			slab,
 			format_version,
 			next_element_id: 0,
 			dist,
 			overlay: None,
 			reads: None,
+			binary: false,
 		}
+	}
+
+	/// These elements, keeping a binary code of every vector they write when
+	/// `binary` holds.
+	pub(super) fn with_binary_codes(mut self, binary: bool) -> Self {
+		self.binary = binary;
+		self
 	}
 
 	/// A view of the same elements, for reads outside the graph. With an
@@ -104,11 +122,13 @@ impl HnswElements {
 			index_id: self.index_id,
 			ikb: self.ikb.clone(),
 			vector_cache: self.vector_cache.clone(),
+			slab: Arc::clone(&self.slab),
 			format_version: self.format_version,
 			next_element_id: self.next_element_id,
 			dist: self.dist.clone(),
 			overlay,
 			reads: None,
+			binary: self.binary,
 		}
 	}
 
@@ -264,6 +284,10 @@ impl HnswElements {
 		let key = self.ikb.new_he_key(id);
 		tx.set_key(&key, ser_vec).await?;
 		let pt: SharedVector = vec.into();
+		if self.binary {
+			tx.set_key(&self.ikb.new_hq_key(id), &HnswElementCode(Self::code_of(&pt).into_words()))
+				.await?;
+		}
 		self.vector_cache
 			.insert(
 				self.ikb.ns(),
@@ -278,6 +302,26 @@ impl HnswElements {
 		Ok(pt)
 	}
 
+	/// The cached vector of `e_id`: the slab's, or else the cache's, which the slab then holds.
+	async fn cached(&self, e_id: ElementId) -> Option<SharedVector> {
+		if let Some(v) = self.slab.read(e_id, WeakSharedVector::upgrade) {
+			return Some(v);
+		}
+		let v = self
+			.vector_cache
+			.get(
+				self.ikb.ns(),
+				self.ikb.db(),
+				self.table_id,
+				self.index_id,
+				self.format_version,
+				e_id,
+			)
+			.await?;
+		self.slab.set(e_id, v.downgrade());
+		Some(v)
+	}
+
 	/// Retrieves a vector by element ID, checking a staged batch's own elements
 	/// first, then the cache, then the key-value store.
 	pub(super) async fn get_vector(
@@ -290,18 +334,7 @@ impl HnswElements {
 		{
 			return Ok(Some(v.clone()));
 		}
-		if let Some(v) = self
-			.vector_cache
-			.get(
-				self.ikb.ns(),
-				self.ikb.db(),
-				self.table_id,
-				self.index_id,
-				self.format_version,
-				*e_id,
-			)
-			.await
-		{
+		if let Some(v) = self.cached(*e_id).await {
 			return Ok(Some(v));
 		}
 		let stored = if self.reads.is_some() {
@@ -350,6 +383,22 @@ impl HnswElements {
 		// worth remembering.
 		let mut repeats: Vec<(usize, usize)> = Vec::new();
 		let mut miss_slot: HashMap<ElementId, usize> = HashMap::default();
+		// The slots are scattered over the slab, so each is asked for before any is read: their
+		// loads overlap rather than each read waiting on the one before it. The entries the slots
+		// point at are then asked for the same way, before any is upgraded below. The slot pass
+		// runs only on `x86_64` and the entry pass on `x86_64` and `aarch64`, the targets that act
+		// on each hint.
+		#[cfg(target_arch = "x86_64")]
+		for e_id in e_ids {
+			self.slab.prefetch(*e_id);
+		}
+		#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+		for e_id in e_ids {
+			self.slab.read(*e_id, |held| {
+				held.prefetch();
+				None::<()>
+			});
+		}
 		for (pos, e_id) in e_ids.iter().enumerate() {
 			// With no miss yet, as on a warm graph search, nothing is hashed.
 			if !miss_slot.is_empty()
@@ -361,18 +410,7 @@ impl HnswElements {
 			}
 			let hit = match self.overlay.as_ref().and_then(|o| o.get(*e_id)) {
 				Some(v) => Some(v.clone()),
-				None => {
-					self.vector_cache
-						.get(
-							self.ikb.ns(),
-							self.ikb.db(),
-							self.table_id,
-							self.index_id,
-							self.format_version,
-							*e_id,
-						)
-						.await
-				}
+				None => self.cached(*e_id).await,
 			};
 			if hit.is_none() {
 				miss_slot.insert(*e_id, misses.len());
@@ -467,7 +505,55 @@ impl HnswElements {
 			.await;
 		let key = self.ikb.new_he_key(e_id);
 		tx.del_key(&key).await?;
+		if self.binary {
+			tx.del_key(&self.ikb.new_hq_key(e_id)).await?;
+		}
 		Ok(())
+	}
+
+	/// The sign-bit code of a vector, whatever its element type.
+	pub(super) fn code_of(vector: &Vector) -> BinaryCode {
+		vector.binary_code()
+	}
+
+	/// The binary codes of `e_ids`, one per id in input order, or `None` for an element that no
+	/// longer exists.
+	///
+	/// The codes are read in one multi-get. An element whose code is absent is coded from its
+	/// stored vector. A stored code that is not `words` words wide is an error: scoring it would
+	/// compare codes of different dimensions.
+	pub(super) async fn get_codes(
+		&self,
+		tx: &Transaction,
+		e_ids: &[ElementId],
+		words: usize,
+	) -> Result<Vec<Option<BinaryCode>>> {
+		let keys: Vec<_> = e_ids.iter().map(|&id| self.ikb.new_hq_key(id)).collect();
+		let values: Vec<Option<HnswElementCode>> = tx.get_many_key(keys, None).await?;
+		let mut codes: Vec<Option<BinaryCode>> = vec![None; e_ids.len()];
+		let mut uncoded: Vec<usize> = Vec::new();
+		for (i, value) in values.into_iter().enumerate() {
+			match value {
+				Some(code) => {
+					ensure!(
+						code.0.len() == words,
+						"element {} has a binary code of {} words, expected {}",
+						e_ids[i],
+						code.0.len(),
+						words
+					);
+					codes[i] = Some(BinaryCode::from_words(code.0));
+				}
+				None => uncoded.push(i),
+			}
+		}
+		if !uncoded.is_empty() {
+			let ids: Vec<ElementId> = uncoded.iter().map(|&i| e_ids[i]).collect();
+			for (i, vector) in uncoded.into_iter().zip(self.get_vectors(tx, &ids).await?) {
+				codes[i] = vector.map(|v| Self::code_of(&v));
+			}
+		}
+		Ok(codes)
 	}
 }
 

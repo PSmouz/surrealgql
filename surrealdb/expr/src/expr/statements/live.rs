@@ -50,12 +50,14 @@ pub fn is_document_dependent(expr: &Expr) -> bool {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum LiveFields {
 	Diff,
 	Select(Fields),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct LiveStatement {
 	pub id: Uuid,
 	pub node: Uuid,

@@ -342,7 +342,7 @@ fn data_resource(table: &str, fields: FieldSet) -> IrResource {
 }
 
 fn some_fields(names: &[&str]) -> FieldSet {
-	FieldSet::Some(names.iter().map(|name| Strand::from(*name)).collect())
+	FieldSet::of(&names.iter().map(|name| Strand::from(*name)).collect::<Vec<_>>())
 }
 
 #[test]
@@ -2549,11 +2549,11 @@ fn phys_extraction_refuses_an_order_over_a_withheld_field() {
 		);
 		extract_phys(&eg, &[island_root(seed)], &ExtractWeights).is_ok()
 	};
-	let secret = || FieldSet::Some(smallvec![Strand::new("secret")]);
+	let secret = || FieldSet::of(&[Strand::new("secret")]);
 	assert!(!plan(secret(), "by_secret"), "an order under a withheld field");
 	assert!(plan(secret(), "by_open"), "an order over an observable field");
 	assert!(!plan(FieldSet::All, "by_open"), "every field withheld");
-	assert!(plan(FieldSet::Some(SmallVec::new()), "by_secret"), "nothing withheld");
+	assert!(plan(FieldSet::none(), "by_secret"), "nothing withheld");
 }
 
 /// A seed joined to a row producer's class does not clear the licence to reorder the producer: the

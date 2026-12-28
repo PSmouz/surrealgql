@@ -99,7 +99,9 @@ pub async fn signup(
 			let ac = ac.into_string()?;
 			// Attempt to signup using specified access method
 			// Currently, signup is only supported at the database level
-			super::signup::db_access(kvs, session, ns, db, ac, vars).await
+			super::signup::db_access(kvs, session, ns, db, ac, vars)
+				.await
+				.map_err(|e| crate::iam::sanitize_storage_error(kvs, e))
 		}
 		_ => Err(anyhow::Error::new(AuthError::InvalidSignup)),
 	}
@@ -254,7 +256,13 @@ pub async fn db_access(
 					)
 					.expect("claims conversion should succeed"),
 				);
-				rid = authenticate_record(kvs, &sess, au).await?;
+				rid = authenticate_record(kvs, &sess, au).await.map_err(|e| {
+					if crate::iam::is_storage_unavailable(&e) {
+						e.context(crate::iam::PostSignupStorageUnavailable)
+					} else {
+						e
+					}
+				})?;
 			}
 			// CONTEXT clause. Evaluated once, after the identity has settled,
 			// so `$auth` is the final record. Independent of AUTHENTICATE.
@@ -267,7 +275,14 @@ pub async fn db_access(
 				&claims,
 				session,
 			)
-			.await?;
+			.await
+			.map_err(|e| {
+				if crate::iam::is_storage_unavailable(&e) {
+					e.context(crate::iam::PostSignupStorageUnavailable)
+				} else {
+					e
+				}
+			})?;
 			// Create refresh token if defined for the record access method
 			let refresh = match &at.bearer {
 				Some(_) => Some(
@@ -278,7 +293,14 @@ pub async fn db_access(
 						&db,
 						rid.clone().into(),
 					)
-					.await?,
+					.await
+					.map_err(|e| {
+						if crate::iam::is_storage_unavailable(&e) {
+							e.context(crate::iam::PostSignupStorageUnavailable)
+						} else {
+							e
+						}
+					})?,
 				),
 				None => None,
 			};
@@ -330,6 +352,9 @@ pub async fn db_access(
 			if is_retryable_transaction_conflict(&e) {
 				debug!("Unexpected error found while executing a SIGNUP clause: {e}");
 				Err(anyhow::Error::new(AuthError::UnexpectedAuth))
+			} else if crate::iam::is_storage_unavailable(&e) {
+				debug!("Storage unavailable while executing a SIGNUP clause: {e}");
+				Err(e)
 			} else {
 				// Otherwise, return a generic error unless it should be forwarded
 				if kvs.config().iam.insecure_forward_access_errors {

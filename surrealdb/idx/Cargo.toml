@@ -110,6 +110,7 @@ tokio = { workspace = true, default-features = false, features = ["rt", "sync"] 
 # The mapper reads its term file asynchronously off-wasm; on wasm it falls back
 # to `std::fs`, so `fs`/`io-util` are only named here.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+common = { workspace = true, features = ["sys"] }
 tokio = { workspace = true, default-features = false, features = [
     "fs",
     "io-util",

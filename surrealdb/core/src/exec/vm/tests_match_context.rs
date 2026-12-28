@@ -22,6 +22,7 @@ fn call(name: &str, field: &str, query: &str) -> CallSpec {
 			extra: Vec::new(),
 		}),
 		closure_args: Vec::new(),
+		inline: false,
 	}
 }
 
@@ -100,4 +101,21 @@ fn a_run_keeps_only_the_contexts_of_the_queries_its_calls_read() {
 		drop((first, second));
 		assert_eq!(state.match_contexts.len(), 1, "once no call reads it, the old one is let go");
 	}
+}
+
+/// A run whose program scores no clause reads its contexts' terms as their
+/// documents alone; a run that may score reads their postings, as does a
+/// state no program has started.
+#[test]
+fn a_run_that_scores_nothing_reads_its_clauses_documents_alone() {
+	let mut state = State::vacant();
+	state.read_only = true;
+	let unstarted = context(&mut state, 0, &call("search::highlight", "body", "hello"));
+	assert!(unstarted.reads_postings(), "a state no program started may score");
+
+	let mut state = State::vacant();
+	state.read_only = true;
+	state.scores = false;
+	let highlight = context(&mut state, 0, &call("search::highlight", "body", "hello"));
+	assert!(!highlight.reads_postings(), "nothing scores the clause");
 }

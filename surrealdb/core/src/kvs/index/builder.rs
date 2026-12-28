@@ -22,11 +22,10 @@ use super::count::CountPrimaryProgress;
 use super::kind::{BaselinePolicy, BatchContext, BatchRange, Kind};
 use super::replay::{InitialBatch, ReplayUntil};
 use super::state::{
-	BuildOwner, analyzers_analyse_alike, build_basis_is_stale, build_claimable, build_owner,
-	build_owner_expired, clear_lapsed_online_owner, delete_durable_build_artifacts,
-	delete_stale_build_queues, durable_index_error_reason, durable_report_count,
-	is_condition_not_met, online_owner_lapsed, report_status_from_phase,
-	withdraw_stale_lapsed_build,
+	BuildOwner, SoleHold, analyzers_analyse_alike, build_basis_is_stale, build_owner,
+	clear_lapsed_online_owner, delete_durable_build_artifacts, delete_stale_build_queues,
+	durable_index_error_reason, durable_report_count, is_condition_not_met, online_owner_lapsed,
+	report_status_from_phase, withdraw_stale_lapsed_build,
 };
 use super::{
 	AcquiredBuild, BUILD_CLOSING_SLEEP, BUILD_OWNER_LEASE_SECS, BUILD_WAITING_HEARTBEAT,
@@ -36,7 +35,7 @@ use super::{
 use crate::catalog::providers::{DatabaseProvider, NamespaceProvider, TableProvider};
 use crate::catalog::{
 	AnalyzerDefinition, DatabaseId, Error as CatalogError, IndexDefinition, IndexId, NamespaceId,
-	TableId,
+	TableDefinition, TableId,
 };
 use crate::ctx::reason::Reason;
 use crate::ctx::{Context, FrozenContext};
@@ -47,8 +46,10 @@ use crate::exec::memory::MemoryHost;
 use crate::exec::permission::{PhysicalIndexEntry, index_entry_physical};
 use crate::exec::planner::Planner;
 use crate::exec::vm::closure::ClosureUnits;
+use crate::exec::vm::out_of_line;
 use crate::exec::{DatabaseContext, ExecutionContext};
 use crate::idx::IndexKeyBase;
+use crate::idx::ft::fulltext::FullTextCompactionResume;
 use crate::key::schema::{IdxRoot, RecordKey, RecordPrefix};
 use crate::key::{KVKey, KVKeyDecode, Resumable};
 use crate::kvs::sequences::Sequences;
@@ -234,6 +235,29 @@ pub(super) mod committed_catalog_reads {
 	}
 }
 
+/// How many ownership heartbeats builds on each node took while waiting for
+/// their statement to close ([`Building::await_statement_closed`]), for the
+/// tests that count a statement's storage transactions and must tell those
+/// heartbeats, which a slow runner adds, from the build's own.
+#[cfg(test)]
+pub(crate) mod waiting_heartbeats {
+	use std::collections::HashMap;
+	use std::sync::{LazyLock, Mutex};
+
+	use uuid::Uuid;
+
+	static TAKEN: LazyLock<Mutex<HashMap<Uuid, u64>>> = LazyLock::new(Default::default);
+
+	pub(super) fn note(node: Uuid) {
+		*TAKEN.lock().expect("heartbeats lock").entry(node).or_default() += 1;
+	}
+
+	/// How many waiting heartbeats `node` has taken.
+	pub(crate) fn count(node: Uuid) -> u64 {
+		TAKEN.lock().expect("heartbeats lock").get(&node).copied().unwrap_or_default()
+	}
+}
+
 /// Whether an error reports that the build crossed the process memory
 /// threshold (see [`Building::is_beyond_threshold`]).
 ///
@@ -329,26 +353,37 @@ impl IndexKey {
 	}
 }
 
-/// How many pending entries an HNSW index's compaction must have deleted since
-/// its pending range was last compacted in storage before a pass that drains
-/// the range compacts it again.
+/// How many pending entries an HNSW or full-text index's compaction must have
+/// deleted since its pending ranges were last compacted in storage before a
+/// pass that drains them compacts them again.
 ///
 /// A deleted pending entry stays in the storage engine as a tombstone until the
 /// engine compacts it away, and on RocksDB a tombstone still in the memtable is
 /// invisible to the deletion-triggered compaction it configures. Whenever a kNN
-/// query or guard probe scans a pending range before the engine compacts those
-/// tombstones, it steps over them: about 8 ns apiece, so 50 000 add about
-/// 0.4 ms per scan. Below this many the cost is small, and compacting would
-/// cost more I/O than it saves.
+/// query, a guard probe or a full-text backlog probe scans a pending range
+/// before the engine compacts those tombstones, it steps over them: about 8 ns
+/// apiece, so 50 000 add about 0.4 ms per scan. Below this many the cost is
+/// small, and compacting would cost more I/O than it saves.
 pub(crate) const PENDING_RANGE_COMPACTION_MIN_DELETES: usize = 10_000;
 
-/// The least time between two compactions of one HNSW index's pending range,
+/// The most full-text indexes whose compaction resume this process keeps
+/// ([`IndexBuilder::set_fulltext_resume`]).
+///
+/// A resume can be recorded for an index just after another node's
+/// `REMOVE INDEX` has forgotten it here, since a pass records it once its own
+/// commit lands, and nothing orders that against the removal. A resume is only
+/// a starting point a round may take, so past this many one held resume is
+/// dropped for each new one rather than held for indexes that may no longer
+/// exist: the drain it served restarts its next round at the head.
+pub(crate) const MAX_FULLTEXT_RESUMES: usize = 1024;
+
+/// The least time between two compactions of one index's pending ranges,
 /// so that ingest which the compactor keeps draining compacts once a minute at
 /// most rather than after every pass.
 pub(crate) const PENDING_RANGE_COMPACTION_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Pending deletions an HNSW index's compaction has made since its pending
-/// range was last compacted in storage.
+/// Pending deletions an HNSW or full-text index's compaction has made since
+/// its pending ranges were last compacted in storage.
 #[derive(Default)]
 struct PendingDeletes {
 	deleted: usize,
@@ -423,15 +458,23 @@ pub(crate) struct IndexBuilder {
 	/// ([`Self::enter_pass`]). An index is present only while at least one
 	/// runs.
 	active_passes: Arc<parking_lot::Mutex<HashMap<IndexKeyBase, usize>>>,
-	/// Per HNSW index, the pending entries this process's compaction passes
-	/// have deleted since its pending range was last compacted in storage
-	/// ([`Self::take_pending_range_compaction`]).
+	/// Per HNSW or full-text index, the pending entries this process's
+	/// compaction passes have deleted since its pending ranges were last
+	/// compacted in storage ([`Self::take_pending_range_compaction`]).
 	pending_deletes: Arc<parking_lot::Mutex<HashMap<IndexKeyBase, PendingDeletes>>>,
+	/// Per full-text index, where this process's next compaction round may
+	/// start its term scans ([`FullTextCompactionResume`]). Held only while a
+	/// drain has rounds left, and never needed for correctness: a missing or
+	/// stale entry starts the round at the head.
+	fulltext_resumes: Arc<parking_lot::Mutex<HashMap<IndexKeyBase, FullTextCompactionResume>>>,
 	/// Signalled whenever a build in this process commits a transition out of
 	/// `Closing`, so writers that admission holds while a build is `Closing`
 	/// re-read its state at once rather than at their next poll. A build owned
 	/// by another node signals nothing here; its waiters rely on the poll.
 	pub(super) closing_settled: Arc<Notify>,
+	/// Since when this datastore has held its store alone, which lets the
+	/// builds it makes read a lease renewed before then as lapsed.
+	sole_hold: SoleHold,
 	/// Overrides [`BUILD_CLOSING_SLEEP`] for this process's admissions, so a
 	/// test can tell a wait the signal ended from one the poll ended.
 	#[cfg(test)]
@@ -485,7 +528,9 @@ pub(crate) enum BuildPass {
 }
 
 /// Why the query a blocking statement waits for its build in has ended, if it
-/// has: cancelled, or past its own deadline.
+/// has: cancelled, or past its own deadline. The reason is whatever the
+/// context itself reports (cancelled, or timed out when a deadline tripped it),
+/// so a timeout is never reported as a cancellation.
 ///
 /// Memory pressure is not a reason. A statement waiting for a build holds
 /// none of the memory the build uses, and the build carries on whatever the
@@ -496,9 +541,10 @@ pub(crate) enum BuildPass {
 /// from its parent and only ever tightens, rather than the deep check that
 /// also measures memory.
 pub(super) fn query_ended(ctx: &Context) -> Option<Reason> {
-	if ctx.cancel_token().is_some_and(|token| token.is_cancelled())
-		|| matches!(ctx.done(false), Ok(Some(Reason::Canceled)))
-	{
+	if let Ok(Some(reason)) = ctx.done(false) {
+		return Some(reason);
+	}
+	if ctx.cancel_token().is_some_and(|token| token.is_cancelled()) {
 		return Some(Reason::Canceled);
 	}
 	match (ctx.timeout(), ctx.deadline_timeout()) {
@@ -724,7 +770,9 @@ impl IndexBuilder {
 			materialising: Default::default(),
 			active_passes: Default::default(),
 			pending_deletes: Default::default(),
+			fulltext_resumes: Default::default(),
 			closing_settled: Default::default(),
+			sole_hold: Default::default(),
 			#[cfg(test)]
 			closing_poll: Default::default(),
 			#[cfg(test)]
@@ -737,6 +785,19 @@ impl IndexBuilder {
 	/// How this builder spawns a build: `None` where it defers builds.
 	pub(crate) fn spawner(&self) -> Option<BuildTasks> {
 		self.spawn
+	}
+
+	/// Record that this datastore has been its store's only writer since `at`,
+	/// so the builds it makes read every lease renewed before `at` as lapsed
+	/// ([`SoleHold`]). Called once, as the datastore opens a store whose engine
+	/// admits no other writer, before it starts any build.
+	pub(crate) fn hold_store_alone(&self, at: chrono::DateTime<Utc>) {
+		self.sole_hold.begin(at);
+	}
+
+	/// Whether this datastore holds its store alone ([`Self::hold_store_alone`]).
+	pub(crate) fn holds_store_alone(&self) -> bool {
+		self.sole_hold.is_held()
 	}
 
 	/// How long admission waits between reads of a `Closing` build's state
@@ -792,8 +853,8 @@ impl IndexBuilder {
 		self.active_passes.lock().contains_key(ikb)
 	}
 
-	/// Records that a committed HNSW compaction batch deleted `deleted` pending
-	/// entries of `ikb`'s index.
+	/// Records that a committed HNSW or full-text compaction batch deleted
+	/// `deleted` pending entries of `ikb`'s index.
 	pub(crate) fn note_pending_deleted(&self, ikb: &IndexKeyBase, deleted: usize) {
 		if deleted > 0 {
 			let now = Instant::now();
@@ -807,10 +868,54 @@ impl IndexBuilder {
 	}
 
 	/// Forgets what `ikb`'s passes counted: its index is gone, being removed,
-	/// or no longer HNSW, so an index later created under the same key starts
-	/// from nothing.
+	/// or no longer of a kind that counts, so an index later created under the
+	/// same key starts from nothing.
 	pub(crate) fn forget_pending_deletes(&self, ikb: &IndexKeyBase) {
 		self.pending_deletes.lock().remove(ikb);
+	}
+
+	/// Forgets everything this process keeps for `ikb`'s compaction passes —
+	/// the deletions they counted and where a full-text drain would resume —
+	/// because its index is gone, being removed, or retired, so an index later
+	/// created under the same key starts from nothing.
+	pub(crate) fn forget_index(&self, ikb: &IndexKeyBase) {
+		self.forget_pending_deletes(ikb);
+		self.fulltext_resumes.lock().remove(ikb);
+	}
+
+	/// Where `ikb`'s next full-text compaction round may start its term scans.
+	pub(crate) fn fulltext_resume(&self, ikb: &IndexKeyBase) -> Option<FullTextCompactionResume> {
+		self.fulltext_resumes.lock().get(ikb).cloned()
+	}
+
+	/// How many indexes this process keeps a full-text compaction resume for.
+	#[cfg(test)]
+	pub(crate) fn fulltext_resume_count(&self) -> usize {
+		self.fulltext_resumes.lock().len()
+	}
+
+	/// Records where `ikb`'s next full-text compaction round may start, or
+	/// forgets it so the round starts at the head.
+	pub(crate) fn set_fulltext_resume(
+		&self,
+		ikb: &IndexKeyBase,
+		resume: Option<FullTextCompactionResume>,
+	) {
+		let mut resumes = self.fulltext_resumes.lock();
+		match resume {
+			Some(resume) => {
+				if resumes.len() >= MAX_FULLTEXT_RESUMES
+					&& !resumes.contains_key(ikb)
+					&& let Some(evicted) = resumes.keys().next().cloned()
+				{
+					resumes.remove(&evicted);
+				}
+				resumes.insert(ikb.clone(), resume);
+			}
+			None => {
+				resumes.remove(ikb);
+			}
+		}
 	}
 
 	/// Whether `ikb`'s pending range, which a pass has just drained, is due a
@@ -888,7 +993,8 @@ impl IndexBuilder {
 		lent_places::note(ctx.node_id(), &ix.name, carried.is_some());
 		let mut building =
 			Building::with_places(ctx, self.tf.clone(), opt, tb, ix, ix_key, carried)?
-				.signalling(&self.closing_settled);
+				.signalling(&self.closing_settled)
+				.holding(&self.sole_hold);
 		// A sender is what a blocking statement waits on.
 		building.awaited = sdr.is_some();
 		if sdr.is_some() {
@@ -1174,7 +1280,7 @@ impl IndexBuilder {
 					.into());
 				}
 				IndexBuildPhase::Building | IndexBuildPhase::Closing => {
-					if build_owner_expired(&state, Utc::now())
+					if building.sole_hold.owner_expired(&state, Utc::now())
 						&& let Some(acquired) = building
 							.takeover_expired_build_state(Some(joined), false, false)
 							.await?
@@ -1461,7 +1567,8 @@ impl IndexBuilder {
 		#[cfg(test)]
 		lent_places::note(ctx.node_id(), &ix.name, carried.is_some());
 		let mut building = Building::with_places(ctx, self.tf.clone(), opt, tb, ix, key, carried)?
-			.signalling(&self.closing_settled);
+			.signalling(&self.closing_settled)
+			.holding(&self.sole_hold);
 		building.awaited = blocking;
 		// Where no task runs a build, the statement runs it, and one it leaves
 		// unfinished goes back to passes.
@@ -1623,7 +1730,8 @@ impl IndexBuilder {
 		}
 		let building = Arc::new(
 			Building::new(ctx, self.tf.clone(), opt, tb, ix, key)?
-				.signalling(&self.closing_settled),
+				.signalling(&self.closing_settled)
+				.holding(&self.sole_hold),
 		);
 		// Cheap read-only pre-check: only an unfinished build whose owner lease
 		// has expired is eligible. Healthy indexes and live builds bail out here
@@ -1634,7 +1742,7 @@ impl IndexBuilder {
 		if !matches!(
 			state.phase,
 			IndexBuildPhase::Building | IndexBuildPhase::Closing | IndexBuildPhase::Online
-		) || !build_owner_expired(&state, Utc::now())
+		) || !self.sole_hold.owner_expired(&state, Utc::now())
 		{
 			return Ok(false);
 		}
@@ -1698,7 +1806,8 @@ impl IndexBuilder {
 		{
 			return Ok(BuildPass::Held(None));
 		}
-		let mut building = Building::new(ctx, self.tf.clone(), opt, tb, ix, key)?;
+		let mut building =
+			Building::new(ctx, self.tf.clone(), opt, tb, ix, key)?.holding(&self.sole_hold);
 		building.budget = Some(BatchBudget::new(budget));
 		let building = Arc::new(building);
 		let Some(state) = building.read_durable_build_state().await? else {
@@ -1715,7 +1824,7 @@ impl IndexBuilder {
 			}
 			IndexBuildPhase::Error => return Ok(BuildPass::Idle),
 		}
-		if !build_claimable(&state, now) {
+		if !self.sole_hold.claimable(&state, now) {
 			let lapses = state.owner_heartbeat_at.unwrap_or(state.updated_at)
 				+ chrono::Duration::seconds(BUILD_OWNER_LEASE_SECS);
 			return Ok(BuildPass::Held(Some((lapses - now).to_std().unwrap_or_default())));
@@ -2075,6 +2184,9 @@ pub(super) struct Building {
 	memory: Option<MemoryHost>,
 	/// Signalled whenever this build commits a transition out of `Closing`.
 	closing_settled: Arc<Notify>,
+	/// Since when its datastore has held the store alone, which decides
+	/// whether a lease is lapsed ([`SoleHold::owner_expired`]).
+	sole_hold: SoleHold,
 	/// Whether this build is left to bounded passes ([`IndexBuilder::run_pass`]) rather than
 	/// run by a task of its own: its ownership is handed back, not kept, when it is released
 	/// ([`Self::release_owned`]).
@@ -2106,6 +2218,55 @@ pub(super) struct Building {
 	/// Set once a run of this build stopped for its statement handed it back
 	/// rather than ending it ([`IndexBuilder::run_claimed`]).
 	stopped_for_statement: AtomicBool,
+	/// The report fields of the last `!bs` this builder committed through
+	/// [`Self::transition_owned_build_state`], and when that commit stamped
+	/// the owner heartbeat ([`Self::mark_durable_report`]).
+	last_report: parking_lot::Mutex<ReportCache>,
+}
+
+/// What [`Building::mark_durable_report`] knows of the report fields `!bs`
+/// holds.
+///
+/// `last` is `None` once this builder may have written them other than through
+/// the committed transition it records, once a transition of its own failed or
+/// found the generation gone or owned by another, or once that transition no
+/// longer named this builder the owner. Writes by anyone else are not tracked
+/// here: they either leave the report fields as they were or take the
+/// generation from this builder, which its next fenced write finds. `epoch` advances at every
+/// record and every forgetting, so a transition records its commit only when nothing was
+/// recorded or forgotten since the attempt began: of two commits racing to
+/// record, the later-begun one cannot leave an older report behind the
+/// earlier one's.
+#[derive(Default)]
+struct ReportCache {
+	epoch: u64,
+	last: Option<(CommittedReport, Instant)>,
+}
+
+/// The `INFO FOR INDEX` report fields of a committed `!bs`, for the
+/// generation it belongs to ([`Building::mark_durable_report`]).
+#[derive(Clone, Copy, PartialEq)]
+struct CommittedReport {
+	generation: BuildGeneration,
+	status: Option<IndexBuildReportStatus>,
+	initial: Option<u64>,
+	pending: Option<u64>,
+	updated: Option<u64>,
+	/// Whether the state carried no error.
+	error_free: bool,
+}
+
+impl CommittedReport {
+	fn of(state: &IndexBuildState) -> Self {
+		Self {
+			generation: state.generation,
+			status: state.report_status,
+			initial: state.initial,
+			pending: state.pending,
+			updated: state.updated,
+			error_free: state.error.is_none(),
+		}
+	}
 }
 
 /// The batches a bounded pass lets one build start ([`Building::spend_batch`]).
@@ -2247,6 +2408,7 @@ impl Building {
 			places: parking_lot::Mutex::new(places),
 			memory: ctx.memory().map(|memory| memory.host().clone()),
 			closing_settled: Default::default(),
+			sole_hold: Default::default(),
 			to_passes: false,
 			inline_run: false,
 			reads_after_its_stamp: AtomicBool::new(false),
@@ -2254,7 +2416,36 @@ impl Building {
 			statement: None,
 			stop_requested: AtomicBool::new(false),
 			stopped_for_statement: AtomicBool::new(false),
+			last_report: parking_lot::Mutex::new(ReportCache::default()),
 		})
+	}
+
+	/// Forget the report this builder last committed, once `!bs` may hold
+	/// report fields written other than through a committed
+	/// [`Self::transition_owned_build_state`]: an acquisition or takeover, a
+	/// write staged in a batch transaction, a transition whose commit failed,
+	/// or one that found the generation gone or owned by another
+	/// ([`Self::mark_durable_report`]).
+	fn forget_committed_report(&self) {
+		let mut cache = self.last_report.lock();
+		cache.epoch = cache.epoch.wrapping_add(1);
+		cache.last = None;
+	}
+
+	/// The [`ReportCache`] epoch a transition attempt starts from.
+	fn report_epoch(&self) -> u64 {
+		self.last_report.lock().epoch
+	}
+
+	/// Record the report fields of `state`, committed by an attempt that began
+	/// at `epoch` and stamped its owner heartbeat at `stamped`: kept only while
+	/// this builder still owns `state` and nothing was recorded or forgotten
+	/// since the attempt began.
+	fn record_committed_report(&self, epoch: u64, stamped: Instant, state: &IndexBuildState) {
+		let mut cache = self.last_report.lock();
+		cache.last = (cache.epoch == epoch && state.owner == Some(self.owner))
+			.then(|| (CommittedReport::of(state), stamped));
+		cache.epoch = cache.epoch.wrapping_add(1);
 	}
 
 	/// Wake the writers waiting on a `Closing` build once a committed
@@ -2353,6 +2544,13 @@ impl Building {
 		}
 	}
 
+	/// This build, judging leases against `hold` (see
+	/// [`IndexBuilder::hold_store_alone`]).
+	pub(super) fn holding(mut self, hold: &SoleHold) -> Self {
+		self.sole_hold = hold.clone();
+		self
+	}
+
 	/// Spend one batch of a bounded pass's budget, before a batch that writes,
 	/// failing with [`BuildYielded`] once the budget is spent.
 	///
@@ -2390,7 +2588,7 @@ impl Building {
 	}
 
 	/// Hand the build of `generation` back: clear its owner, so that any
-	/// builder may claim the generation at once ([`build_claimable`]) and
+	/// builder may claim the generation at once ([`SoleHold::claimable`]) and
 	/// continue it from its last committed batch. Answers whether it did.
 	///
 	/// Nothing is handed back where this builder no longer owns the
@@ -2654,12 +2852,14 @@ impl Building {
 			caller_perms_suppressed: !self.opt.caller_perms,
 			computing_record: None,
 			no_write: None,
+			index_predicate: false,
 			version_stamp: None,
 			guard_verdicts: Default::default(),
 			writing: false,
 			caller_view_checked: false,
 			nested_runs: Default::default(),
 			session_effects: None,
+			returned_rows: Default::default(),
 		};
 		Ok(ExecutionContext::Database(DatabaseContext {
 			ns_ctx: NamespaceContext {
@@ -2667,10 +2867,8 @@ impl Building {
 				ns,
 			},
 			db,
-			field_state_cache: Arc::new(RwLock::new(HashMap::new())),
 			table_def_cache: Arc::new(RwLock::new(HashMap::new())),
 			index_def_cache: Arc::new(RwLock::new(HashMap::new())),
-			select_permission_cache: Arc::new(RwLock::new(HashMap::new())),
 		})
 		.with_vm_closures(Arc::new(ClosureUnits::default())))
 	}
@@ -2772,7 +2970,7 @@ impl Building {
 			if let Some(current) = existing.as_ref()
 				&& matches!(current.phase, IndexBuildPhase::Building | IndexBuildPhase::Closing)
 			{
-				if !build_owner_expired(current, Utc::now()) {
+				if !self.sole_hold.owner_expired(current, Utc::now()) {
 					tx.cancel().await?;
 					self.remote_generation.store(current.generation, Ordering::Release);
 					return Ok(None);
@@ -2822,6 +3020,7 @@ impl Building {
 							continue;
 						}
 						self.build_generation.store(current.generation, Ordering::Release);
+						self.forget_committed_report();
 						self.note_closing_left(current.phase, next.phase);
 						return Ok(Some(AcquiredBuild {
 							generation: current.generation,
@@ -2897,6 +3096,7 @@ impl Building {
 				}
 			};
 			self.build_generation.store(generation, Ordering::Release);
+			self.forget_committed_report();
 			// Old-generation writers holding tickets either commit their
 			// queue entries (their rows become visible before the initial
 			// scan starts) or fail their admission fence on the generation
@@ -3082,6 +3282,7 @@ impl Building {
 						continue;
 					}
 					self.build_generation.store(generation, Ordering::Release);
+					self.forget_committed_report();
 					return Ok(Some(AcquiredBuild {
 						generation,
 						phase: next.phase,
@@ -3140,9 +3341,9 @@ impl Building {
 			};
 			if !matches!(current.phase, IndexBuildPhase::Building | IndexBuildPhase::Closing)
 				|| !if ownerless {
-					build_claimable(&current, Utc::now())
+					self.sole_hold.claimable(&current, Utc::now())
 				} else {
-					build_owner_expired(&current, Utc::now())
+					self.sole_hold.owner_expired(&current, Utc::now())
 				} || only.is_some_and(|only| current.generation != only)
 			{
 				tx.cancel().await?;
@@ -3208,6 +3409,7 @@ impl Building {
 						continue;
 					}
 					self.build_generation.store(current.generation, Ordering::Release);
+					self.forget_committed_report();
 					self.note_closing_left(current.phase, next.phase);
 					return Ok(Some(AcquiredBuild {
 						generation: current.generation,
@@ -3314,6 +3516,7 @@ impl Building {
 		let state_key = self.ikb.new_bs_key();
 		let mut retries = 0;
 		loop {
+			let epoch = self.report_epoch();
 			let ctx = self.new_write_tx_ctx().await?;
 			let tx = ctx.tx();
 			// One attempt. Every error it returns is classified below, whichever
@@ -3327,6 +3530,7 @@ impl Building {
 				)?;
 				let Some(current) = tx.get_key(&state_key, None).await? else {
 					self.end_decided_attempt(&tx).await;
+					self.forget_committed_report();
 					return match mode {
 						TransitionMode::Required => Err(DatastoreError::CorruptedIndex(
 							"Index build state is missing during state update",
@@ -3337,6 +3541,7 @@ impl Building {
 				};
 				if current.generation != generation || current.owner != Some(self.owner) {
 					self.end_decided_attempt(&tx).await;
+					self.forget_committed_report();
 					return match mode {
 						TransitionMode::Required => {
 							Err(DatastoreError::IndexingBuildingCancelled {
@@ -3356,6 +3561,7 @@ impl Building {
 					return Ok(None);
 				}
 				let now = Utc::now();
+				let stamped = Instant::now();
 				next.updated_at = now;
 				next.owner_heartbeat_at = if next.owner == Some(self.owner) {
 					Some(now)
@@ -3387,6 +3593,9 @@ impl Building {
 				}
 				tx.commit().await?;
 				self.note_closing_left(current.phase, next.phase);
+				// Only a state this builder still owns may vouch for a later report:
+				// one that hands the generation on must leave the next mark to find so.
+				self.record_committed_report(epoch, stamped, &next);
 				Ok(Some(next))
 			}
 			.await;
@@ -3394,6 +3603,9 @@ impl Building {
 				Ok(outcome) => return Ok(outcome),
 				Err(err) => err,
 			};
+			// A commit whose outcome is unknown may have applied, so the last
+			// committed report no longer says what `!bs` holds.
+			self.forget_committed_report();
 			// The attempt's error decides the retry and is what is returned. The
 			// attempt did not commit, so a cancel that fails discards nothing
 			// that could apply, and its own error would only mask that one.
@@ -3432,7 +3644,7 @@ impl Building {
 	/// The attempt wrote nothing, so a cancel that fails discards nothing that
 	/// could commit. Its error is logged rather than returned, so it can neither
 	/// replace the decided outcome nor be classified as a conflict and retried.
-	async fn end_decided_attempt(&self, tx: &Transaction) {
+	async fn end_decided_attempt(&self, tx: &Arc<Transaction>) {
 		let res = tx.cancel().await;
 		#[cfg(test)]
 		let res = res.and(maybe_inject_non_retryable_error(
@@ -3468,6 +3680,27 @@ impl Building {
 	}
 
 	/// Persist a progress update without changing the durable lifecycle phase.
+	///
+	/// Writes nothing when the update would store the report this builder last
+	/// committed for `generation` through [`Self::transition_owned_build_state`],
+	/// still owning it, with an owner heartbeat stamped less than
+	/// [`Self::report_fresh_for`] ago, and its lease has not been lapsed
+	/// ([`Self::lapse_lease`]): `!bs` already says it, and the owner heartbeat
+	/// that commit stamped is still fresh. Every
+	/// other write of the report fields by this builder, and every transition
+	/// that fails, forgets that commit, and a write by anyone else either leaves
+	/// the fields as they were or takes the generation from this builder, which
+	/// its next fenced transition then finds.
+	///
+	/// # Errors
+	///
+	/// Returns an error when the update writes and this builder no longer owns
+	/// `generation`, or the transition fails, as
+	/// [`Self::update_owned_build_state`] does. An update that writes nothing
+	/// returns `Ok` even where `generation` was taken from this builder since
+	/// the commit it relies on; the loss is then found by the build's next
+	/// fenced write, which every step after a report makes before it writes
+	/// index data or publishes.
 	pub(super) async fn mark_durable_report(
 		&self,
 		generation: BuildGeneration,
@@ -3476,6 +3709,23 @@ impl Building {
 		pending: Option<usize>,
 		updated: Option<usize>,
 	) -> Result<()> {
+		if status != IndexBuildReportStatus::Error {
+			let report = CommittedReport {
+				generation,
+				status: Some(status),
+				initial: initial.map(|v| v as u64),
+				pending: pending.map(|v| v as u64),
+				updated: updated.map(|v| v as u64),
+				error_free: true,
+			};
+			if !self.shutting_down.load(Ordering::Acquire)
+				&& let Some((last, at)) = self.last_report.lock().last
+				&& last == report
+				&& at.elapsed() < self.report_fresh_for()
+			{
+				return Ok(());
+			}
+		}
 		self.update_owned_build_state(generation, |state| {
 			Self::set_report(state, status, initial, pending, updated);
 		})
@@ -3532,6 +3782,9 @@ impl Building {
 		}
 		let mut next = current.clone();
 		update(&mut next);
+		// The write commits, if at all, with a transaction this builder does
+		// not close here.
+		self.forget_committed_report();
 		tx.put_compare_key(&state_key, &next, Some(&current)).await?;
 		Ok(())
 	}
@@ -3862,6 +4115,8 @@ impl Building {
 			|| current.cols != built.cols
 			|| current.index != built.index
 			|| current.count_cond != built.count_cond
+			|| current.where_cond != built.where_cond
+			|| current.key_exprs != built.key_exprs
 			|| current.format_version != built.format_version
 		{
 			return Ok(false);
@@ -4192,6 +4447,8 @@ impl Building {
 				return Ok(StatementWait::Dropped);
 			}
 			if heartbeat_at.elapsed() >= heartbeat_every {
+				#[cfg(test)]
+				waiting_heartbeats::note(self.ctx.node_id());
 				self.heartbeat_ownership(generation, phase).await?;
 				heartbeat_at = Instant::now();
 			}
@@ -4202,6 +4459,16 @@ impl Building {
 				() = sleep(BUILD_CLOSING_SLEEP) => {}
 			}
 		}
+	}
+
+	/// How long after a committed transition stamped the owner heartbeat an
+	/// identical report may go unwritten ([`Self::mark_durable_report`]): the
+	/// heartbeat interval, and never more than a quarter of the lease, so a
+	/// skipped report never leaves the durable heartbeat older than a renewal
+	/// would.
+	fn report_fresh_for(&self) -> Duration {
+		self.ownership_heartbeat_every()
+			.min(Duration::from_secs((BUILD_OWNER_LEASE_SECS / 4) as u64))
 	}
 
 	/// How often a build heartbeats ownership it holds while it waits: a
@@ -4248,28 +4515,65 @@ impl Building {
 	/// Answers `false` when the build was aborted while it waited, and fails with
 	/// [`StatementEnded`] when the statement running the build on its own task stops it
 	/// ([`Building::stop_for_statement`]).
+	/// [`Self::wait_for_older_writes`], for the tests of what it counts.
+	#[cfg(test)]
+	pub(super) async fn wait_for_older_writes_for_test(
+		&self,
+		generation: BuildGeneration,
+	) -> Result<bool> {
+		self.wait_for_older_writes(generation).await
+	}
+
 	async fn wait_for_older_writes(&self, generation: BuildGeneration) -> Result<bool> {
 		let sequences = self.ctx.try_get_sequences()?.clone();
-		// Counted as this build's own before the wait begins, for a statement that set its
-		// transaction aside for this build.
-		self.write_barrier_waits_begun.fetch_add(1, Ordering::SeqCst);
 		// A definition built inside its own transaction holds back the writes that open after this
-		// wait begins, until that transaction ends: they cannot see the index, and this build
-		// reads before it commits. The build's own context carries no transaction, so the
-		// statement's is the one found through [`Self::statement_tx`].
-		let hold =
-			self.statement_tx.get().and_then(std::sync::Weak::upgrade).and_then(|txn| {
-				txn.definition_hold(self.ix_key.ns, self.ix_key.db, &self.ix_key.tb)
-			});
+		// wait begins, until that transaction ends, on every node that answers the barrier: they
+		// cannot see the index, and this build reads before it commits. The build's own context
+		// carries no transaction, so the statement's is the one found through
+		// [`Self::statement_tx`].
+		let statement = self.statement_tx.get().and_then(std::sync::Weak::upgrade);
+		// A hold that has already ended, with a rollback of the save point it was taken in, covers
+		// a definition that can no longer land, and is not carried.
+		let hold = statement
+			.as_ref()
+			.and_then(|txn| txn.definition_hold(self.ix_key.ns, self.ix_key.db, &self.ix_key.tb))
+			.filter(|hold| !hold.has_ended());
+		// A build that has already been aborted, or whose statement has already stopped it,
+		// raises no barrier, and leaves no entry behind.
+		if self.is_aborted().await {
+			return Ok(false);
+		}
+		self.stop_for_statement()?;
+		// Counted as this build's own once nothing stops it short of the wait, and before the wait
+		// begins, for a statement that set its transaction aside for this build: a wait counted
+		// that never begins would cancel another build's wait that passed that transaction.
+		self.write_barrier_waits_begun.fetch_add(1, Ordering::SeqCst);
 		let mut barrier = crate::kvs::write_barrier::WriteBarrier::start(
 			&self.tf,
 			&sequences,
 			self.ctx.node_id(),
 			(self.ix_key.ns, self.ix_key.db, self.ix_key.tb.clone()),
-			hold.as_deref(),
+			hold.as_deref().map(|hold| crate::kvs::write_barrier::HeldDefinition {
+				hold,
+				ix: self.ix.index_id,
+			}),
 			self.reads_after_its_stamp.load(Ordering::Acquire),
 		)
 		.await?;
+		// The entry the barrier carries goes as the defining transaction ends. Taken in the same
+		// poll as the removal is set up, so no drop of this future falls between the two.
+		if let Some(statement) = statement.as_ref()
+			&& let Some(record) = barrier.take_hold_record()
+		{
+			crate::kvs::write_barrier::ForgetHoldRecord::register(
+				self.tf.clone(),
+				sequences.clone(),
+				statement,
+				hold.clone(),
+				record,
+			)
+			.await;
+		}
 		let every = self.ownership_heartbeat_every();
 		let mut beat = Instant::now();
 		loop {
@@ -4590,8 +4894,9 @@ impl Building {
 	/// failure.
 	async fn release_owned(&self, generation: BuildGeneration) {
 		// A build left to passes that has not published is handed back for them to claim, and
-		// wakes what drives them; one that has published is released as any other.
-		if self.to_passes {
+		// wakes what drives them; one that has published is released as any other. A
+		// generation this builder published is `Online`, which a hand back leaves as it is.
+		if self.to_passes && !self.is_online() {
 			match self.hand_back(generation).await {
 				Ok(true) => {
 					self.tf.triggers().index_build.notify_one();
@@ -4935,7 +5240,7 @@ impl Building {
 
 	/// Commit `tx`, a transaction of this build's, ending its run of conflicts
 	/// when the commit succeeds ([`Self::conflict_pause`]).
-	pub(super) async fn commit_build_tx(&self, tx: &Transaction) -> Result<()> {
+	pub(super) async fn commit_build_tx(&self, tx: &Arc<Transaction>) -> Result<()> {
 		let res = tx.commit().await;
 		if res.is_ok() {
 			self.note_committed();
@@ -4975,7 +5280,7 @@ impl Building {
 
 	pub(super) async fn cancel_and_retryable_conflict(
 		&self,
-		tx: &Transaction,
+		tx: &Arc<Transaction>,
 		err: &anyhow::Error,
 		action: &str,
 	) -> bool {
@@ -4985,7 +5290,7 @@ impl Building {
 
 	pub(super) async fn commit_and_retryable_conflict(
 		&self,
-		tx: &Transaction,
+		tx: &Arc<Transaction>,
 		action: &str,
 	) -> Result<bool> {
 		match tx.commit().await {
@@ -5003,7 +5308,7 @@ impl Building {
 		}
 	}
 
-	pub(super) async fn new_read_tx(&self) -> Result<Transaction> {
+	pub(super) async fn new_read_tx(&self) -> Result<Arc<Transaction>> {
 		self.tf.transaction(TransactionType::Read, self.ctx.try_get_sequences()?.clone()).await
 	}
 
@@ -5012,7 +5317,7 @@ impl Building {
 	/// Refused with the storage engine's shutdown error once the datastore has
 	/// begun to shut down ([`Self::shutting_down`]), which the build reports as
 	/// an interruption that leaves it to its lease.
-	pub(super) async fn new_write_tx(&self) -> Result<Transaction> {
+	pub(super) async fn new_write_tx(&self) -> Result<Arc<Transaction>> {
 		self.refuse_writes_after_shutdown()?;
 		self.tf.transaction(TransactionType::Write, self.ctx.try_get_sequences()?.clone()).await
 	}
@@ -5033,8 +5338,7 @@ impl Building {
 		let tx = self
 			.tf
 			.transaction(TransactionType::Read, self.ctx.try_get_sequences()?.clone())
-			.await?
-			.into();
+			.await?;
 		let mut ctx = Context::new_child(&self.ctx);
 		ctx.set_transaction(tx);
 		ctx.set_index_places(self.places());
@@ -5051,8 +5355,7 @@ impl Building {
 		let tx = self
 			.tf
 			.transaction(TransactionType::Write, self.ctx.try_get_sequences()?.clone())
-			.await?
-			.into();
+			.await?;
 		let mut ctx = Context::new_child(&self.ctx);
 		ctx.set_transaction(tx);
 		ctx.set_index_places(self.places());
@@ -5189,16 +5492,6 @@ impl Building {
 		Ok(())
 	}
 
-	pub(super) async fn check_prepare_remove(
-		&self,
-		last_prepare_remove_check: &mut Instant,
-	) -> Result<()> {
-		let tx = self.new_read_tx().await?;
-		catch!(tx, self.check_prepare_remove_with_tx(last_prepare_remove_check, &tx).await);
-		tx.cancel().await?;
-		Ok(())
-	}
-
 	#[cfg(test)]
 	#[cfg_attr(not(feature = "kv-mem"), allow(dead_code))]
 	pub(super) async fn run(self: &Arc<Self>) -> Result<()> {
@@ -5274,74 +5567,143 @@ impl Building {
 			return Ok(());
 		}
 
-		if restarting_initial_scan {
-			self.mark_durable_report(
+		if restarting_initial_scan
+			&& !out_of_line(|| self.restart_initial_scan_cleanup(generation)).await?
+		{
+			return Ok(());
+		}
+		if scanning_initial {
+			let Some(scanned) = out_of_line(|| {
+				self.run_initial_scan(
+					generation,
+					resume_cursor,
+					initial_count,
+					&mut last_prepare_remove_check,
+				)
+			})
+			.await?
+			else {
+				return Ok(());
+			};
+			initial_count = scanned;
+		}
+		let was_building = acquired.phase == IndexBuildPhase::Building;
+		out_of_line(|| {
+			self.run_replay_passes(
 				generation,
-				IndexBuildReportStatus::Cleaning,
-				None,
-				None,
-				None,
+				was_building,
+				initial_count,
+				&mut updates_count,
+				&mut last_prepare_remove_check,
 			)
+		})
+		.await?;
+		out_of_line(|| self.publish_online(generation, initial_count, updates_count)).await
+	}
+
+	/// Rebuild phase of a restarted initial scan: wipes what the previous attempt left, the
+	/// stale queues and the index's pages and data, once no older write can still land. `false`
+	/// when the build was aborted, or an older write barrier did not clear, before the wipe
+	/// finished.
+	async fn restart_initial_scan_cleanup(
+		self: &Arc<Self>,
+		generation: BuildGeneration,
+	) -> Result<bool> {
+		self.mark_durable_report(generation, IndexBuildReportStatus::Cleaning, None, None, None)
 			.await?;
-			// A restarted scan can follow a crash between the generation flip
-			// and the stale-queue wipe in `acquire_build_state`. Prior
-			// generations' writers may then still hold live reservations
-			// whose main-table writes must become visible before this scan
-			// starts; re-run the drain and the wipe — both are cheap no-ops
-			// when the previous owner already completed them.
+		// A restarted scan can follow a crash between the generation flip
+		// and the stale-queue wipe in `acquire_build_state`. Prior
+		// generations' writers may then still hold live reservations
+		// whose main-table writes must become visible before this scan
+		// starts; re-run the drain and the wipe — both are no-ops when the
+		// previous owner already completed them. Generation 1 has no prior
+		// generation, so there is nothing to drain or wipe, as
+		// `acquire_build_state` also assumes.
+		if generation > 1 {
 			self.wait_for_prior_generation_reservations(generation).await?;
 			self.wipe_stale_build_queues(generation).await?;
-			// The wipe and the scan read only once every write transaction whose snapshot
-			// predates the commit this generation builds against — the index's definition, or the
-			// flip that installed the generation — has ended, on every live node: each has then
-			// committed before the wipe's snapshot, or not at all, and every later one sees the
-			// generation and queues for it (`crate::kvs::write_barrier`).
-			if !self.wait_for_older_writes(generation).await? {
-				return Ok(());
+		}
+		// The wipe and the scan read only once every write transaction whose snapshot
+		// predates the commit this generation builds against — the index's definition, or the
+		// flip that installed the generation — has ended, on every live node: each has then
+		// committed before the wipe's snapshot, or not at all, and every later one sees the
+		// generation and queues for it (`crate::kvs::write_barrier`).
+		if !self.wait_for_older_writes(generation).await? {
+			return Ok(false);
+		}
+		if !self.wipe_index_pages(generation).await? {
+			return Ok(false);
+		}
+		loop {
+			if self.is_aborted().await {
+				return Ok(false);
 			}
-			if !self.wipe_index_pages(generation).await? {
-				return Ok(());
-			}
-			loop {
-				if self.is_aborted().await {
-					return Ok(());
-				}
-				let ctx = self.new_write_tx_ctx().await?;
-				let tx = ctx.tx();
-				if let Err(err) = self
-					.maintain_build_ownership(&tx, generation, &[IndexBuildPhase::Building])
+			let ctx = self.new_write_tx_ctx().await?;
+			let tx = ctx.tx();
+			if let Err(err) =
+				self.maintain_build_ownership(&tx, generation, &[IndexBuildPhase::Building]).await
+			{
+				if self
+					.cancel_and_retryable_conflict(
+						&tx,
+						&err,
+						"transient conflict maintaining build ownership, retrying",
+					)
 					.await
 				{
-					if self
-						.cancel_and_retryable_conflict(
-							&tx,
-							&err,
-							"transient conflict maintaining build ownership, retrying",
-						)
-						.await
-					{
-						continue;
-					}
-					return Err(err);
+					continue;
 				}
-				// A cleared B-tree, spatial or vector index records its value shapes from here on:
-				// the scan and every write it admits go through the writer that
-				// records them, or, for a batch a kind's sink takes, record them beside it.
-				let cleaned =
-					match crate::idx::wipe_index_data(&tx, &self.ikb, &self.ix.index).await {
-						Ok(()) if self.kind().tracks_value_shapes() => {
-							tx.track_index_shapes(
-								self.ikb.ns(),
-								self.ikb.db(),
-								self.ikb.table(),
-								self.ix.index_id,
-								&crate::idx::index::expected_shapes(&self.ix),
-							)
-							.await
-						}
-						cleaned => cleaned,
-					};
-				if let Err(err) = cleaned {
+				return Err(err);
+			}
+			// A cleared B-tree, spatial or vector index records its value shapes from here on:
+			// the scan and every write it admits go through the writer that
+			// records them, or, for a batch a kind's sink takes, record them beside it.
+			let cleaned = match crate::idx::wipe_index_data(&tx, &self.ikb, &self.ix.index).await {
+				Ok(()) if self.kind().tracks_value_shapes() => {
+					tx.track_index_shapes(
+						self.ikb.ns(),
+						self.ikb.db(),
+						self.ikb.table(),
+						self.ix.index_id,
+						&crate::idx::index::expected_shapes(&self.ix),
+					)
+					.await
+				}
+				cleaned => cleaned,
+			};
+			if let Err(err) = cleaned {
+				if self
+					.cancel_and_retryable_conflict(
+						&tx,
+						&err,
+						"transient conflict while cleaning existing index data, retrying",
+					)
+					.await
+				{
+					continue;
+				}
+				return Err(err);
+			}
+			#[cfg(test)]
+			if let Err(err) = maybe_inject_retryable_conflict(
+				RetryableConflictSite::ConcurrentIndexInitialCleanup,
+				self.ctx.node_id(),
+			) {
+				if self
+					.cancel_and_retryable_conflict(
+						&tx,
+						&err,
+						"transient conflict while cleaning existing index data, retrying",
+					)
+					.await
+				{
+					continue;
+				}
+				return Err(err);
+			}
+			match self.commit_build_tx(&tx).await {
+				Ok(()) => break,
+				Err(err) => {
 					if self
 						.cancel_and_retryable_conflict(
 							&tx,
@@ -5353,344 +5715,164 @@ impl Building {
 						continue;
 					}
 					return Err(err);
-				}
-				#[cfg(test)]
-				if let Err(err) = maybe_inject_retryable_conflict(
-					RetryableConflictSite::ConcurrentIndexInitialCleanup,
-					self.ctx.node_id(),
-				) {
-					if self
-						.cancel_and_retryable_conflict(
-							&tx,
-							&err,
-							"transient conflict while cleaning existing index data, retrying",
-						)
-						.await
-					{
-						continue;
-					}
-					return Err(err);
-				}
-				match self.commit_build_tx(&tx).await {
-					Ok(()) => break,
-					Err(err) => {
-						if self
-							.cancel_and_retryable_conflict(
-								&tx,
-								&err,
-								"transient conflict while cleaning existing index data, retrying",
-							)
-							.await
-						{
-							continue;
-						}
-						return Err(err);
-					}
 				}
 			}
 		}
-		if scanning_initial {
-			// The scan looks a record's `!bp` marker up by the key it builds for
-			// the record, so every marker has to sit at that key before the scan
-			// starts. A build taken over from an owner on a previous release keeps
-			// that owner's generation and the markers it spelled differently;
-			// they are rebuilt from the queued mutations, which carry the ids
-			// losslessly.
-			if !self.markers_need_no_rebuild(generation).await? {
-				self.rebuild_primary_appendings().await?;
-			}
-			// First pass: index every record, resuming immediately after the
-			// checkpointed record when the previous owner committed batches.
-			let mut range = RecordPrefix {
+		Ok(true)
+	}
+
+	/// The initial scan of the table, from `resume_cursor` when the previous owner checkpointed
+	/// one, through the post-scan pass or the COUNT tail, ending with the scan marked complete.
+	/// Answers the record count after the scan, or `None` when the build was aborted before it
+	/// completed.
+	async fn run_initial_scan(
+		self: &Arc<Self>,
+		generation: BuildGeneration,
+		resume_cursor: Option<RecordIdKey>,
+		mut initial_count: usize,
+		last_prepare_remove_check: &mut Instant,
+	) -> Result<Option<usize>> {
+		// The scan looks a record's `!bp` marker up by the key it builds for
+		// the record, so every marker has to sit at that key before the scan
+		// starts. A build taken over from an owner on a previous release keeps
+		// that owner's generation and the markers it spelled differently;
+		// they are rebuilt from the queued mutations, which carry the ids
+		// losslessly.
+		if !self.markers_need_no_rebuild(generation).await? {
+			self.rebuild_primary_appendings().await?;
+		}
+		// First pass: index every record, resuming immediately after the
+		// checkpointed record when the previous owner committed batches.
+		let mut range = RecordPrefix {
+			ns: self.ix_key.ns,
+			db: self.ix_key.db,
+			tb: Cow::Borrowed(self.ikb.table()),
+		}
+		.range()?;
+		if let Some(cursor) = &resume_cursor {
+			// Resume at the smallest key strictly greater than the cursor
+			// record's own key, so the checkpointed record is not re-indexed.
+			let checkpoint = RecordKey {
 				ns: self.ix_key.ns,
 				db: self.ix_key.db,
 				tb: Cow::Borrowed(self.ikb.table()),
+				id: Cow::Borrowed(cursor),
 			}
-			.range()?;
-			if let Some(cursor) = &resume_cursor {
-				// Resume at the smallest key strictly greater than the cursor
-				// record's own key, so the checkpointed record is not re-indexed.
-				let checkpoint = RecordKey {
-					ns: self.ix_key.ns,
-					db: self.ix_key.db,
-					tb: Cow::Borrowed(self.ikb.table()),
-					id: Cow::Borrowed(cursor),
-				}
-				.encode_key()?;
-				range = range.resume_after(&checkpoint, Direction::Forward);
-			}
-			let mut next = Some(range);
-			let mut v1_appending_sentinel = false;
-			// On resume the COUNT primary-appending catch-up also continues from
-			// the checkpoint: records at or before the cursor were baselined
-			// atomically with the batch that covered them, the rebuild above left
-			// every marker at its record's own key, and a build whose checkpoint
-			// left an older node's marker unmet was rescanned instead. A
-			// checkpoint an owner on a previous release wrote covered its markers
-			// in the index format's order, so a gone record whose two spellings
-			// sort on opposite sides of the cursor can be counted twice or not at
-			// all.
-			let mut count_progress = (self.kind().baseline() == BaselinePolicy::MergeQueuedSpans)
-				.then(|| CountPrimaryProgress::resuming_at(resume_cursor.clone()));
-			// Batches are fetched by record count, so their memory footprint is
-			// unbounded for large documents. The scan starts with a small probe
-			// batch and then sizes each batch from the record sizes observed so
-			// far, keeping a batch's raw record data around
-			// `INDEXING_BATCH_MAX_BYTES` (small records keep using full
-			// `INDEXING_SCAN_BATCH_SIZE` batches). The checkpoint protocol is
-			// per-batch and does not depend on a fixed batch size.
-			let mut scan_batch_size = INDEXING_PROBE_BATCH_SIZE;
-			#[cfg(test)]
-			let scan_batch_override = super::kind::test_sink::scan_batch(self.ctx.node_id());
-			#[cfg(test)]
-			if let Some(n) = scan_batch_override {
-				scan_batch_size = n;
-			}
-			// Set the initial status.
-			self.mark_durable_report(
-				generation,
-				IndexBuildReportStatus::Indexing,
-				Some(initial_count),
-				Some(0),
-				None,
-			)
-			.await?;
+			.encode_key()?;
+			range = range.resume_after(&checkpoint, Direction::Forward);
+		}
+		let mut next = Some(range);
+		let mut v1_appending_sentinel = false;
+		// On resume the COUNT primary-appending catch-up also continues from
+		// the checkpoint: records at or before the cursor were baselined
+		// atomically with the batch that covered them, the rebuild above left
+		// every marker at its record's own key, and a build whose checkpoint
+		// left an older node's marker unmet was rescanned instead. A
+		// checkpoint an owner on a previous release wrote covered its markers
+		// in the index format's order, so a gone record whose two spellings
+		// sort on opposite sides of the cursor can be counted twice or not at
+		// all.
+		let mut count_progress = (self.kind().baseline() == BaselinePolicy::MergeQueuedSpans)
+			.then(|| CountPrimaryProgress::resuming_at(resume_cursor.clone()));
+		// Batches are fetched by record count, so their memory footprint is
+		// unbounded for large documents. The scan starts with a small probe
+		// batch and then sizes each batch from the record sizes observed so
+		// far, keeping a batch's raw record data around
+		// `INDEXING_BATCH_MAX_BYTES` (small records keep using full
+		// `INDEXING_SCAN_BATCH_SIZE` batches). The checkpoint protocol is
+		// per-batch and does not depend on a fixed batch size.
+		let mut scan_batch_size = INDEXING_PROBE_BATCH_SIZE;
+		#[cfg(test)]
+		let scan_batch_override = super::kind::test_sink::scan_batch(self.ctx.node_id());
+		#[cfg(test)]
+		if let Some(n) = scan_batch_override {
+			scan_batch_size = n;
+		}
+		// Set the initial status.
+		self.mark_durable_report(
+			generation,
+			IndexBuildReportStatus::Indexing,
+			Some(initial_count),
+			Some(0),
+			None,
+		)
+		.await?;
 
-			// A kind whose batches commit in any order indexes them on several
-			// tasks; the serial loop below then finds nothing left to scan.
-			#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-			if count_progress.is_none() {
-				let tasks = self.initial_scan_tasks();
-				if tasks > 1
-					&& let Some(range) = next.take()
-					&& !self
-						.scan_in_parallel(
-							generation,
-							range,
-							&mut initial_count,
-							&mut last_prepare_remove_check,
-							tasks,
-							scan_batch_size,
-						)
-						.await?
-				{
-					return Ok(());
+		// A kind whose batches commit in any order indexes them on several
+		// tasks; the serial loop below then finds nothing left to scan.
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+		if count_progress.is_none() {
+			let tasks = self.initial_scan_tasks();
+			if tasks > 1
+				&& let Some(range) = next.take()
+				&& !self
+					.scan_in_parallel(
+						generation,
+						range,
+						&mut initial_count,
+						last_prepare_remove_check,
+						tasks,
+						scan_batch_size,
+					)
+					.await?
+			{
+				return Ok(None);
+			}
+		}
+		while let Some(rng) = next {
+			if self.is_aborted().await {
+				return Ok(None);
+			}
+			self.is_beyond_threshold(None)?;
+			let batch = {
+				let tx = self.new_read_tx().await?;
+				// Check if the index has been marked for removal
+				catch!(tx, self.check_prepare_remove_with_tx(last_prepare_remove_check, &tx).await);
+				// Get the next batch of records.
+				let res =
+					catch!(tx, tx.batch_keys_vals_raw(rng.clone(), scan_batch_size, None).await);
+				tx.cancel().await?;
+				res
+			};
+			// Set the next scan range: a full page resumes just after the last
+			// key it returned, while a short page ends the scan.
+			next = batch
+				.next
+				.and(batch.result.last())
+				.map(|(last, _)| rng.clone().resume_after(last, Direction::Forward));
+			// Check whether any records remain.
+			if batch.result.is_empty() {
+				// If not, initial indexing is complete.
+				break;
+			}
+			self.spend_batch()?;
+			// Size the next batch from the average record size seen in this
+			// one, so the scan converges on the byte budget within one batch.
+			{
+				let bytes: usize = batch.result.iter().map(|(k, v)| k.len() + v.len()).sum();
+				let avg = (bytes / batch.result.len()).max(1);
+				scan_batch_size = (INDEXING_BATCH_MAX_BYTES / avg)
+					.clamp(1, INDEXING_SCAN_BATCH_SIZE as usize) as u32;
+				#[cfg(test)]
+				if let Some(n) = scan_batch_override {
+					scan_batch_size = n;
 				}
 			}
-			while let Some(rng) = next {
-				if self.is_aborted().await {
-					return Ok(());
-				}
-				self.is_beyond_threshold(None)?;
-				let batch = {
-					let tx = self.new_read_tx().await?;
-					// Check if the index has been marked for removal
-					catch!(
-						tx,
-						self.check_prepare_remove_with_tx(&mut last_prepare_remove_check, &tx)
-							.await
-					);
-					// Get the next batch of records.
-					let res = catch!(
-						tx,
-						tx.batch_keys_vals_raw(rng.clone(), scan_batch_size, None).await
-					);
-					tx.cancel().await?;
-					res
-				};
-				// Set the next scan range: a full page resumes just after the last
-				// key it returned, while a short page ends the scan.
-				next = batch
-					.next
-					.and(batch.result.last())
-					.map(|(last, _)| rng.clone().resume_after(last, Direction::Forward));
-				// Check whether any records remain.
-				if batch.result.is_empty() {
-					// If not, initial indexing is complete.
+			// Create a new context with a write transaction.
+			{
+				let values = batch.result;
+				if values.is_empty() {
+					// Unreachable: emptiness was checked above.
 					break;
 				}
-				self.spend_batch()?;
-				// Size the next batch from the average record size seen in this
-				// one, so the scan converges on the byte budget within one batch.
-				{
-					let bytes: usize = batch.result.iter().map(|(k, v)| k.len() + v.len()).sum();
-					let avg = (bytes / batch.result.len()).max(1);
-					scan_batch_size = (INDEXING_BATCH_MAX_BYTES / avg)
-						.clamp(1, INDEXING_SCAN_BATCH_SIZE as usize) as u32;
-					#[cfg(test)]
-					if let Some(n) = scan_batch_override {
-						scan_batch_size = n;
-					}
-				}
-				// Create a new context with a write transaction.
-				{
-					let values = batch.result;
-					if values.is_empty() {
-						// Unreachable: emptiness was checked above.
-						break;
-					}
-					let (indexed, consumed) = loop {
-						if self.is_aborted().await {
-							return Ok(());
-						}
-						let ctx = self.new_write_tx_ctx().await?;
-						let tx = ctx.tx();
-						// The merge's progress for this attempt, kept only once
-						// the batch commits.
-						let mut attempt = count_progress.clone();
-						if let Err(err) = self
-							.maintain_build_ownership(&tx, generation, &[IndexBuildPhase::Building])
-							.await
-						{
-							if self
-								.cancel_and_retryable_conflict(
-									&tx,
-									&err,
-									"transient conflict maintaining build ownership, retrying",
-								)
-								.await
-							{
-								continue;
-							}
-							return Err(err);
-						}
-						// Where this kind's initial batch goes. Resolved per attempt: a
-						// sink frame lives in, and ends with, its attempt's transaction.
-						let sink =
-							match self.kind().initial_batch_sink(&ctx, self.tb, &self.ikb).await {
-								Ok(sink) => sink,
-								Err(err) => {
-									let _ = tx.cancel().await;
-									return Err(err);
-								}
-							};
-						// Index the batch.
-						let InitialBatch {
-							indexed,
-							consumed,
-							frame,
-						} = match self
-							.index_initial_batch(
-								&ctx,
-								&tx,
-								&values,
-								initial_count,
-								&mut v1_appending_sentinel,
-								&mut attempt,
-								&sink,
-							)
-							.await
-						{
-							Ok(batch) => batch,
-							Err(err) => {
-								// A sink frame stopped by the build's abort fails its batch;
-								// the build ends as an aborted one, not a failed one.
-								if self.is_aborted().await {
-									let _ = tx.cancel().await;
-									return Ok(());
-								}
-								if self
-									.cancel_and_retryable_conflict(
-										&tx,
-										&err,
-										"transient conflict in initial index batch, retrying",
-									)
-									.await
-								{
-									continue;
-								}
-								return Err(err);
-							}
-						};
-						// An abort observed inside `index_initial_batch` truncates
-						// the batch, so its checkpoint would cover records that were
-						// never indexed. Discard the transaction instead. The abort
-						// flag is sticky, so this re-check cannot miss a mid-batch
-						// abort.
-						if self.is_aborted().await {
-							match frame {
-								Some(frame) => frame.abort(&tx).await,
-								None => tx.cancel().await?,
-							}
-							return Ok(());
-						}
-						// The continuation checkpoint, committed with the batch it
-						// covers so a takeover resumes the scan here instead of
-						// wiping and rescanning from the start: the last record the
-						// batch indexed, which a sink may have cut short of the
-						// batch's end.
-						let committed: Result<()> = async {
-							let (last_key, _) = &values[consumed - 1];
-							let batch_cursor = RecordKey::decode_key(last_key)?.id.into_owned();
-							self.checkpoint_initial_scan(
-								&tx,
-								generation,
-								&batch_cursor,
-								initial_count + indexed,
-							)
-							.await?;
-							#[cfg(test)]
-							super::kind::test_sink::maybe_hold_batch(self.ctx.node_id())?;
-							#[cfg(test)]
-							maybe_inject_initial_batch_commit_error(self.ctx.node_id())?;
-							// Without a sync of its own: the commit that completes the scan
-							// syncs, and makes every batch before it durable with it. A crash
-							// loses at most the batches after the last synced commit, whose
-							// checkpoints go with them, so the scan resumes before them.
-							tx.defer_sync();
-							tx.commit().await
-						}
-						.await;
-						match committed {
-							Ok(()) => {
-								self.note_committed();
-								if let Some(frame) = frame {
-									frame.finish().await;
-								}
-								#[cfg(test)]
-								super::kind::test_sink::record_commit(self.ctx.node_id());
-								count_progress = attempt;
-								break (indexed, consumed);
-							}
-							Err(err) => {
-								// The frame is undone, and its lock released, before the
-								// transaction is cancelled.
-								let action =
-									"transient conflict on initial index batch commit, retrying";
-								let retry = match frame {
-									Some(frame) => {
-										frame.abort(&tx).await;
-										self.retryable_conflict(&err, action).await
-									}
-									None => {
-										self.cancel_and_retryable_conflict(&tx, &err, action).await
-									}
-								};
-								if retry {
-									continue;
-								}
-								return Err(err);
-							}
-						}
-					};
-					// A sink that cut the batch leaves the rest of it to the next
-					// transaction, which starts just after the last record indexed.
-					if consumed < values.len() {
-						next = Some(rng.resume_after(&values[consumed - 1].0, Direction::Forward));
-					}
-					// The batch's checkpoint committed the `initial` progress
-					// counter with it, so no separate report is written.
-					initial_count += indexed;
-				}
-			}
-			if count_progress.is_some() {
-				let indexed = loop {
+				let (indexed, consumed) = loop {
 					if self.is_aborted().await {
-						return Ok(());
+						return Ok(None);
 					}
 					let ctx = self.new_write_tx_ctx().await?;
 					let tx = ctx.tx();
-					// Each attempt at the tail starts from the scan's progress.
+					// The merge's progress for this attempt, kept only once
+					// the batch commits.
 					let mut attempt = count_progress.clone();
 					if let Err(err) = self
 						.maintain_build_ownership(&tx, generation, &[IndexBuildPhase::Building])
@@ -5708,22 +5890,46 @@ impl Building {
 						}
 						return Err(err);
 					}
-					let indexed = match self
-						.index_remaining_count_primary_appendings(
+					// Where this kind's initial batch goes. Resolved per attempt: a
+					// sink frame lives in, and ends with, its attempt's transaction.
+					let sink = match self.kind().initial_batch_sink(&ctx, self.tb, &self.ikb).await
+					{
+						Ok(sink) => sink,
+						Err(err) => {
+							let _ = tx.cancel().await;
+							return Err(err);
+						}
+					};
+					// Index the batch.
+					let InitialBatch {
+						indexed,
+						consumed,
+						frame,
+					} = match self
+						.index_initial_batch(
 							&ctx,
 							&tx,
-							&mut attempt,
+							&values,
 							initial_count,
+							&mut v1_appending_sentinel,
+							&mut attempt,
+							&sink,
 						)
 						.await
 					{
-						Ok(indexed) => indexed,
+						Ok(batch) => batch,
 						Err(err) => {
+							// A sink frame stopped by the build's abort fails its batch;
+							// the build ends as an aborted one, not a failed one.
+							if self.is_aborted().await {
+								let _ = tx.cancel().await;
+								return Ok(None);
+							}
 							if self
 								.cancel_and_retryable_conflict(
 									&tx,
 									&err,
-									"transient conflict in initial count appending range, retrying",
+									"transient conflict in initial index batch, retrying",
 								)
 								.await
 							{
@@ -5732,78 +5938,232 @@ impl Building {
 							return Err(err);
 						}
 					};
-					// An abort observed inside the tail pass truncates the
-					// `!bp` catch-up. Discard the transaction instead of
-					// committing a completion marker over baselines that were
-					// never written.
+					// An abort observed inside `index_initial_batch` truncates
+					// the batch, so its checkpoint would cover records that were
+					// never indexed. Discard the transaction instead. The abort
+					// flag is sticky, so this re-check cannot miss a mid-batch
+					// abort.
 					if self.is_aborted().await {
-						tx.cancel().await?;
-						return Ok(());
-					}
-					// The tail baselines are not idempotent, so the scan must
-					// be marked complete atomically with them: a takeover that
-					// still saw "incomplete, resume after cursor" would replay
-					// the same `!bp` old states and double-count them.
-					if let Err(err) =
-						self.complete_initial_scan(&tx, generation, initial_count + indexed).await
-					{
-						if self
-							.cancel_and_retryable_conflict(
-								&tx,
-								&err,
-								"transient conflict completing the initial scan, retrying",
-							)
-							.await
-						{
-							continue;
+						match frame {
+							Some(frame) => frame.abort(&tx).await,
+							None => tx.cancel().await?,
 						}
-						return Err(err);
+						return Ok(None);
 					}
-					match self.commit_build_tx(&tx).await {
+					// The continuation checkpoint, committed with the batch it
+					// covers so a takeover resumes the scan here instead of
+					// wiping and rescanning from the start: the last record the
+					// batch indexed, which a sink may have cut short of the
+					// batch's end.
+					let committed: Result<()> = async {
+						let (last_key, _) = &values[consumed - 1];
+						let batch_cursor = RecordKey::decode_key(last_key)?.id.into_owned();
+						self.checkpoint_initial_scan(
+							&tx,
+							generation,
+							&batch_cursor,
+							initial_count + indexed,
+						)
+						.await?;
+						#[cfg(test)]
+						super::kind::test_sink::maybe_hold_batch(self.ctx.node_id())?;
+						#[cfg(test)]
+						maybe_inject_initial_batch_commit_error(self.ctx.node_id())?;
+						// Without a sync of its own: the commit that completes the scan
+						// syncs, and makes every batch before it durable with it. A crash
+						// loses at most the batches after the last synced commit, whose
+						// checkpoints go with them, so the scan resumes before them.
+						tx.defer_sync();
+						tx.commit().await
+					}
+					.await;
+					match committed {
 						Ok(()) => {
+							self.note_committed();
+							if let Some(frame) = frame {
+								frame.finish().await;
+							}
 							#[cfg(test)]
-							maybe_inject_non_retryable_error(
-								NonRetryableErrorSite::ConcurrentIndexCountTailCommitted,
-								self.ctx.node_id(),
-							)?;
-							break indexed;
+							super::kind::test_sink::record_commit(self.ctx.node_id());
+							count_progress = attempt;
+							break (indexed, consumed);
 						}
 						Err(err) => {
-							if self
-								.cancel_and_retryable_conflict(
-									&tx,
-									&err,
-									"transient conflict on initial count appending commit, retrying",
-								)
-								.await
-							{
+							// The frame is undone, and its lock released, before the
+							// transaction is cancelled.
+							let action =
+								"transient conflict on initial index batch commit, retrying";
+							let retry = match frame {
+								Some(frame) => {
+									frame.abort(&tx).await;
+									self.retryable_conflict(&err, action).await
+								}
+								None => self.cancel_and_retryable_conflict(&tx, &err, action).await,
+							};
+							if retry {
 								continue;
 							}
 							return Err(err);
 						}
 					}
 				};
-				initial_count += indexed;
-			} else {
-				// The sink's pass over what the scan fed it, before the scan
-				// counts as complete: a build resumed before then scans on from
-				// its checkpoint and runs the pass again from the start.
-				if !self.run_post_scan_pass(generation).await? {
-					return Ok(());
+				// A sink that cut the batch leaves the rest of it to the next
+				// transaction, which starts just after the last record indexed.
+				if consumed < values.len() {
+					next = Some(rng.resume_after(&values[consumed - 1].0, Direction::Forward));
 				}
-				// Mark initial build as complete before entering the appending
-				// phase. COUNT builds completed above, atomically with the
-				// tail-pass transaction.
-				self.mark_durable_initial_complete(generation).await?;
+				// The batch's checkpoint committed the `initial` progress
+				// counter with it, so no separate report is written.
+				initial_count += indexed;
 			}
 		}
+		if count_progress.is_some() {
+			let Some(indexed) = out_of_line(|| {
+				self.index_count_primary_tail(generation, &count_progress, initial_count)
+			})
+			.await?
+			else {
+				return Ok(None);
+			};
+			initial_count += indexed;
+		} else {
+			// The sink's pass over what the scan fed it, before the scan
+			// counts as complete: a build resumed before then scans on from
+			// its checkpoint and runs the pass again from the start.
+			if !self.run_post_scan_pass(generation).await? {
+				return Ok(None);
+			}
+			// Mark initial build as complete before entering the appending
+			// phase. COUNT builds completed above, atomically with the
+			// tail-pass transaction.
+			self.mark_durable_initial_complete(generation).await?;
+		}
+		Ok(Some(initial_count))
+	}
+
+	/// The tail of a COUNT build's initial scan: catches up the primary appendings the scan left
+	/// and completes the scan in one transaction. Answers the number of records it indexed, or
+	/// `None` when the build was aborted before the transaction committed.
+	async fn index_count_primary_tail(
+		self: &Arc<Self>,
+		generation: BuildGeneration,
+		count_progress: &Option<CountPrimaryProgress>,
+		initial_count: usize,
+	) -> Result<Option<usize>> {
+		let indexed = loop {
+			if self.is_aborted().await {
+				return Ok(None);
+			}
+			let ctx = self.new_write_tx_ctx().await?;
+			let tx = ctx.tx();
+			// Each attempt at the tail starts from the scan's progress.
+			let mut attempt = count_progress.clone();
+			if let Err(err) =
+				self.maintain_build_ownership(&tx, generation, &[IndexBuildPhase::Building]).await
+			{
+				if self
+					.cancel_and_retryable_conflict(
+						&tx,
+						&err,
+						"transient conflict maintaining build ownership, retrying",
+					)
+					.await
+				{
+					continue;
+				}
+				return Err(err);
+			}
+			let indexed = match self
+				.index_remaining_count_primary_appendings(&ctx, &tx, &mut attempt, initial_count)
+				.await
+			{
+				Ok(indexed) => indexed,
+				Err(err) => {
+					if self
+						.cancel_and_retryable_conflict(
+							&tx,
+							&err,
+							"transient conflict in initial count appending range, retrying",
+						)
+						.await
+					{
+						continue;
+					}
+					return Err(err);
+				}
+			};
+			// An abort observed inside the tail pass truncates the
+			// `!bp` catch-up. Discard the transaction instead of
+			// committing a completion marker over baselines that were
+			// never written.
+			if self.is_aborted().await {
+				tx.cancel().await?;
+				return Ok(None);
+			}
+			// The tail baselines are not idempotent, so the scan must
+			// be marked complete atomically with them: a takeover that
+			// still saw "incomplete, resume after cursor" would replay
+			// the same `!bp` old states and double-count them.
+			if let Err(err) =
+				self.complete_initial_scan(&tx, generation, initial_count + indexed).await
+			{
+				if self
+					.cancel_and_retryable_conflict(
+						&tx,
+						&err,
+						"transient conflict completing the initial scan, retrying",
+					)
+					.await
+				{
+					continue;
+				}
+				return Err(err);
+			}
+			match self.commit_build_tx(&tx).await {
+				Ok(()) => {
+					#[cfg(test)]
+					maybe_inject_non_retryable_error(
+						NonRetryableErrorSite::ConcurrentIndexCountTailCommitted,
+						self.ctx.node_id(),
+					)?;
+					break indexed;
+				}
+				Err(err) => {
+					if self
+						.cancel_and_retryable_conflict(
+							&tx,
+							&err,
+							"transient conflict on initial count appending commit, retrying",
+						)
+						.await
+					{
+						continue;
+					}
+					return Err(err);
+				}
+			}
+		};
+		Ok(Some(indexed))
+	}
+
+	/// The replay passes of a build: catch up while still `Building` (a takeover from `Closing`
+	/// drains outright), close the build to new admissions, then drain what writers that already
+	/// reserved tickets commit, and once more after their reservations have cleared.
+	async fn run_replay_passes(
+		self: &Arc<Self>,
+		generation: BuildGeneration,
+		was_building: bool,
+		initial_count: usize,
+		updates_count: &mut usize,
+		last_prepare_remove_check: &mut Instant,
+	) -> Result<()> {
 		// First replay pass: catch up with writes that were admitted while the
 		// initial scan was running. The build is still in `Building`, so new
 		// writers may continue to reserve tickets, and the pass returns once it
 		// has caught up with them rather than once they pause; the passes after
 		// `Closing` replay whatever they committed meanwhile. A takeover from
 		// `Closing` has nothing left to admit and drains outright.
-		let first_pass = if acquired.phase == IndexBuildPhase::Building {
+		let first_pass = if was_building {
 			ReplayUntil::CaughtUp
 		} else {
 			ReplayUntil::Drained
@@ -5813,17 +6173,17 @@ impl Building {
 			IndexBuildReportStatus::Indexing,
 			Some(initial_count),
 			Some(0),
-			Some(updates_count),
+			Some(*updates_count),
 		)
 		.await?;
 		self.index_appending_loop(
 			first_pass,
 			initial_count,
-			&mut updates_count,
-			&mut last_prepare_remove_check,
+			updates_count,
+			last_prepare_remove_check,
 		)
 		.await?;
-		if acquired.phase == IndexBuildPhase::Building {
+		if was_building {
 			self.mark_durable_closing(generation).await?;
 		}
 		// Second replay pass: after `Closing`, no new admissions are created, but
@@ -5832,21 +6192,33 @@ impl Building {
 		self.index_appending_loop(
 			ReplayUntil::Drained,
 			initial_count,
-			&mut updates_count,
-			&mut last_prepare_remove_check,
+			updates_count,
+			last_prepare_remove_check,
 		)
 		.await?;
-		self.wait_for_durable_reservations(generation, &mut last_prepare_remove_check).await?;
+		self.wait_for_durable_reservations(generation, last_prepare_remove_check).await?;
 		// Final replay pass: reservations have cleared, so any remaining queued
 		// appendings are the last work that can exist before publishing `Online`.
 		self.index_appending_loop(
 			ReplayUntil::Drained,
 			initial_count,
-			&mut updates_count,
-			&mut last_prepare_remove_check,
+			updates_count,
+			last_prepare_remove_check,
 		)
 		.await?;
 		self.ensure_single_ticket_allocator(generation).await?;
+		Ok(())
+	}
+
+	/// Publishes the build `Online`, sweeps the table's deferred doc-ID reclaim markers and hands
+	/// the builder's half of the release gate in. Answers the build's outcome; an aborted build
+	/// ends quietly, and a publish whose durable state shows it applied counts as published.
+	async fn publish_online(
+		self: &Arc<Self>,
+		generation: BuildGeneration,
+		initial_count: usize,
+		updates_count: usize,
+	) -> Result<()> {
 		// Once the statement that started this build has closed, the publish
 		// releases the ownership in its own transaction. Not for an index over
 		// the table's doc-ID space: its builder runs the doc-ID reclaim sweep
@@ -6138,7 +6510,7 @@ fn expect_not_prepare_remove(ix: &IndexDefinition) -> anyhow::Result<()> {
 /// The builder map is process memory while the retirement is durable state, so
 /// aborting before the commit would stop a build that a rollback then leaves
 /// valid.
-pub(crate) struct AbortLocalBuild {
+struct AbortLocalBuild {
 	builder: IndexBuilder,
 	ns: NamespaceId,
 	db: DatabaseId,
@@ -6147,7 +6519,7 @@ pub(crate) struct AbortLocalBuild {
 }
 
 impl AbortLocalBuild {
-	pub(crate) fn boxed(
+	fn boxed(
 		builder: IndexBuilder,
 		ns: NamespaceId,
 		db: DatabaseId,
@@ -6176,6 +6548,129 @@ impl CommitAction for AbortLocalBuild {
 	fn scope(&self) -> ActionScope {
 		ActionScope::SavePoint
 	}
+}
+
+/// Attempts made to evict a retired index's process-local state.
+const EVICT_LOCAL_INDEX_ATTEMPTS: u32 = 3;
+
+/// Base delay between eviction attempts, multiplied by the attempt number.
+const EVICT_LOCAL_INDEX_RETRY_SLEEP: Duration = Duration::from_millis(50);
+
+/// Evict a retired index's process-local wrapper and caches once the schema
+/// transaction that retired it has committed.
+///
+/// [`crate::idx::trees::store::IndexStores`] is process memory shared across
+/// sessions. Evicting while the retirement is only staged drops loaded state
+/// that a rollback would have kept, and leaves nothing to evict a wrapper or
+/// cache entry that a concurrent session loads before the commit lands.
+struct EvictLocalIndex {
+	stores: crate::idx::trees::store::IndexStores,
+	ns: NamespaceId,
+	db: DatabaseId,
+	tb: TableDefinition,
+	ix: IndexDefinition,
+}
+
+impl EvictLocalIndex {
+	fn boxed(
+		stores: crate::idx::trees::store::IndexStores,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: TableDefinition,
+		ix: IndexDefinition,
+	) -> Box<dyn CommitAction> {
+		Box::new(Self {
+			stores,
+			ns,
+			db,
+			tb,
+			ix,
+		})
+	}
+}
+
+impl CommitAction for EvictLocalIndex {
+	fn run(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+		Box::pin(async move {
+			// Eviction is idempotent, so a failed attempt is retried a bounded
+			// number of times before the failure is reported.
+			let mut attempt = 1;
+			loop {
+				match self.stores.index_removed(self.ns, self.db, &self.tb, &self.ix).await {
+					Ok(()) => break,
+					Err(err) if attempt < EVICT_LOCAL_INDEX_ATTEMPTS => {
+						warn!(
+							target: "surrealdb::core::kvs::index",
+							error = %err,
+							attempt,
+							table = %self.tb.name,
+							index = %self.ix.name,
+							"retrying eviction of process-local index state"
+						);
+						sleep(EVICT_LOCAL_INDEX_RETRY_SLEEP * attempt).await;
+						attempt += 1;
+					}
+					Err(err) => {
+						// The retirement has committed and cannot be undone from a
+						// commit action, so the failure is reported with the index
+						// identity once the retries are spent.
+						error!(
+							target: "surrealdb::core::kvs::index",
+							error = %err,
+							ns = ?self.ns,
+							db = ?self.db,
+							table = %self.tb.name,
+							index = %self.ix.name,
+							index_id = ?self.ix.index_id,
+							"failed to evict process-local index state after retirement committed"
+						);
+						break;
+					}
+				}
+			}
+		})
+	}
+
+	/// Follows the removal or redefinition that queued it: a rollback that
+	/// undoes that write leaves the index's loaded state valid.
+	fn scope(&self) -> ActionScope {
+		ActionScope::SavePoint
+	}
+}
+
+/// Stage the process-local retirement of index `ix` of table `tb` on `txn`:
+/// stopping a build that `statement` itself started right away, and queuing on
+/// `txn`'s commit both the local builder abort and the eviction of the index's
+/// loaded wrapper and caches in [`crate::idx::trees::store::IndexStores`].
+///
+/// Deferring the eviction to commit — beside [`AbortLocalBuild`] — keeps the
+/// loaded wrapper and caches intact when `txn` rolls back or fails to commit,
+/// and evicts any wrapper or cache entry a concurrent session loaded between
+/// staging the retirement and committing `txn`. Both schema statements and
+/// [`RemoveFailedDefinition`] go through this one path so they share the same
+/// retirement order.
+pub(crate) async fn retire_index_locally(
+	ctx: &FrozenContext,
+	txn: &Transaction,
+	statement: Option<&Arc<Transaction>>,
+	(ns, db): (NamespaceId, DatabaseId),
+	tb: TableDefinition,
+	ix: IndexDefinition,
+) {
+	if let Some(builder) = ctx.get_index_builder() {
+		if let Some(statement) = statement {
+			builder.stop_build_of_statement(ns, db, &tb.name, ix.index_id, statement).await;
+		}
+		txn.on_commit(AbortLocalBuild::boxed(
+			builder.clone(),
+			ns,
+			db,
+			tb.name.clone(),
+			ix.index_id,
+		))
+		.await;
+	}
+	txn.on_commit(EvictLocalIndex::boxed(ctx.get_index_stores().clone(), ns, db, tb, ix)).await;
 }
 
 /// Stop a process-local builder and delete the state it committed on its own.

@@ -18,10 +18,12 @@ arbitrary = ["dep:arbitrary"]
 common = { workspace = true }
 surrealdb-cnf = { workspace = true }
 surrealdb-iam = { workspace = true }
-surrealdb-types = { workspace = true, features = ["cbor"] }
+surrealdb-types.workspace = true
 anyhow = { workspace = true }
 arbitrary = { workspace = true, features = ["derive"], optional = true }
 humantime = { workspace = true }
+bytes.workspace = true
+surrealdb-cbor.workspace = true
 ipnet = { workspace = true }
 revision = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }

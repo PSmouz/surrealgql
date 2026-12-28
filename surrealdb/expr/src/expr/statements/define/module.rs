@@ -9,8 +9,10 @@ use crate::expr::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DefineModuleStatement {
 	pub kind: DefineKind,
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_some_ident))]
 	pub name: Option<String>,
 	pub executable: ModuleExecutable,
 	/// `DIGEST`. `None` when the statement leaves it out, in which case

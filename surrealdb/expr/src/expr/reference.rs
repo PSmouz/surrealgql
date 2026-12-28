@@ -7,6 +7,7 @@ use super::{Idiom, Value};
 use crate::expr::{CoverStmts, Expr};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Reference {
 	pub on_delete: ReferenceDeleteStrategy,
 	/// The `MATERIALIZE INTO` clause, when the field keeps a stored list of the
@@ -19,10 +20,12 @@ pub struct Reference {
 /// referencing each record, and the condition a referencing record must meet to
 /// be listed.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Materialize {
 	/// The referenced table that holds the list.
 	pub table: TableName,
 	/// The top-level field of `table` that holds the list.
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_field_idiom))]
 	pub field: Idiom,
 	/// The condition, evaluated on the referencing record.
 	pub filter: Option<Expr>,
@@ -72,6 +75,7 @@ impl InfoStructure for Reference {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ReferenceDeleteStrategy {
 	Reject,
 	Ignore,

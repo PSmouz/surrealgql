@@ -98,6 +98,48 @@ pub struct DocumentTerms {
 
 impl_kv_value_revisioned!(DocumentTerms);
 
+impl DocumentTerms {
+	/// Of the encoded `DocumentTerms` in `bytes`, the postings of the terms in
+	/// `wanted` alone: what decoding the whole value and dropping every other
+	/// term gives, without decoding the others. Each other term is compared as
+	/// its encoded bytes and its posting skipped, so a document carrying many
+	/// terms costs a scan of its value rather than a key and a posting built
+	/// per term.
+	pub fn decode_terms(bytes: &[u8], wanted: &[&str]) -> anyhow::Result<Self> {
+		use revision::{DeserializeRevisioned, MapWalker};
+		let mut reader = bytes;
+		// The struct's revision, then its one field: the terms, encoded as a
+		// map of `str` keys (`Strand` encodes as `str` does).
+		let revision = u16::deserialize_revisioned(&mut reader)?;
+		if revision != 1 {
+			let mut all = Self::kv_decode_value(bytes, ())?;
+			let mut terms = VecMap::with_capacity(wanted.len().min(all.terms.len()));
+			for (term, posting) in std::mem::take(&mut all.terms) {
+				if wanted.contains(&term.as_str()) {
+					terms.push(term, posting);
+				}
+			}
+			return Ok(Self {
+				terms,
+			});
+		}
+		let mut walker = MapWalker::<String, TermDocument, _>::new(&mut reader)?;
+		// At most every wanted term, and no more than the document carries.
+		let mut terms = VecMap::with_capacity(wanted.len().min(walker.remaining()));
+		while let Some(mut entry) = walker.next_entry() {
+			let term = entry
+				.with_key_bytes(|key| wanted.iter().find(|term| term.as_bytes() == key).copied())?;
+			match term {
+				Some(term) => terms.push(Strand::from(term), entry.decode_value()?),
+				None => entry.skip_value()?,
+			}
+		}
+		Ok(Self {
+			terms,
+		})
+	}
+}
+
 /// What a term's compacted document set could not hold.
 ///
 /// Uncompacted changes to a term are signed counts — one per addition, minus one
@@ -211,6 +253,19 @@ fn take_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
 	None
 }
 
+/// [`take_varint`], answering a varint of one byte, which most of a block's
+/// gaps, frequencies and lengths are, without entering its loop.
+#[inline(always)]
+fn take_short_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+	match bytes.get(*at) {
+		Some(byte) if byte & 0x80 == 0 => {
+			*at += 1;
+			Some(u64::from(*byte))
+		}
+		_ => take_varint(bytes, at),
+	}
+}
+
 impl PostingBlock {
 	/// A block of `entries`, `(document, frequency, length)` in ascending
 	/// document order.
@@ -238,17 +293,41 @@ impl PostingBlock {
 	/// order, or `None` where the columns do not hold the block's count of
 	/// varints each, exactly.
 	pub fn entries(&self) -> Option<Vec<(DocId, TermFrequency, DocLength)>> {
-		let mut entries = Vec::with_capacity(usize::try_from(self.count).ok()?);
+		let mut entries = Vec::with_capacity(self.decodable());
+		self.extend_entries(&mut entries)?;
+		Some(entries)
+	}
+
+	/// Appends the block's entries to `entries`, as [`Self::entries`] holds
+	/// them. `None`, with `entries` holding an unspecified prefix of them,
+	/// where the block's bytes do not decode to its entries.
+	pub fn extend_entries(
+		&self,
+		entries: &mut Vec<(DocId, TermFrequency, DocLength)>,
+	) -> Option<()> {
 		let (mut g, mut f, mut l) = (0, 0, 0);
 		let mut doc_id: DocId = 0;
+		entries.reserve(self.decodable());
 		for _ in 0..self.count {
-			doc_id = doc_id.checked_add(take_varint(&self.gaps, &mut g)?)?;
-			let frequency = take_varint(&self.frequencies, &mut f)?;
-			let length = take_varint(&self.lengths, &mut l)?;
+			doc_id = doc_id.checked_add(take_short_varint(&self.gaps, &mut g)?)?;
+			let frequency = take_short_varint(&self.frequencies, &mut f)?;
+			let length = take_short_varint(&self.lengths, &mut l)?;
 			entries.push((doc_id, frequency, length));
 		}
 		let whole = g == self.gaps.len() && f == self.frequencies.len() && l == self.lengths.len();
-		whole.then_some(entries)
+		whole.then_some(())
+	}
+
+	/// How many entries the block may decode to, for reserving them: its count, but no more
+	/// than its gaps hold one byte each for, so a block whose stored count its columns cannot
+	/// hold reserves no more than they could.
+	fn decodable(&self) -> usize {
+		usize::try_from(self.count).map_or(0, |count| count.min(self.gaps.len()))
+	}
+
+	/// The bytes the block's encoded columns hold.
+	pub fn encoded_len(&self) -> usize {
+		self.gaps.len() + self.frequencies.len() + self.lengths.len()
 	}
 
 	/// How many documents the block holds.
@@ -299,11 +378,15 @@ impl ChangePostings {
 	/// The postings, in ascending document order, or `None` where the bytes do
 	/// not hold the value's count of them, exactly.
 	pub fn postings(&self) -> Option<Vec<(TermFrequency, DocLength)>> {
-		let mut postings = Vec::with_capacity(usize::try_from(self.count).ok()?);
+		// Each posting takes two bytes at least, so the bytes held bound what is reserved, whatever
+		// the stored count says.
+		let mut postings = Vec::with_capacity(
+			usize::try_from(self.count).map_or(0, |count| count.min(self.columns.len() / 2)),
+		);
 		let mut at = 0;
 		for _ in 0..self.count {
-			let frequency = take_varint(&self.columns, &mut at)?;
-			let length = take_varint(&self.columns, &mut at)?;
+			let frequency = take_short_varint(&self.columns, &mut at)?;
+			let length = take_short_varint(&self.columns, &mut at)?;
 			postings.push((frequency, length));
 		}
 		(at == self.columns.len()).then_some(postings)
@@ -451,6 +534,63 @@ impl_kv_value_revisioned!(TermBlocks);
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_block_counting_more_entries_than_its_columns_hold_decodes_to_none() {
+		let mut block = PostingBlock::from_entries(vec![(1, 1, 10), (2, 1, 20)]);
+		block.count = u64::MAX;
+		let mut entries = Vec::new();
+		assert_eq!(block.extend_entries(&mut entries), None);
+		assert!(entries.capacity() < 1024, "reserved {}", entries.capacity());
+		assert_eq!(block.entries(), None);
+		let mut postings = ChangePostings::from_postings(vec![(1, 10), (2, 20)]);
+		postings.count = u64::MAX;
+		assert_eq!(postings.postings(), None);
+	}
+
+	#[test]
+	fn a_document_decodes_the_wanted_terms_alone() {
+		let mut terms = VecMap::new();
+		for (at, term) in ["alpha", "beta", "delta", "epsilon", "gamma", "zeta"].iter().enumerate()
+		{
+			let o = (0..at as u32).map(|i| Offset::new(i, i, i, i + 1)).collect();
+			terms.insert(
+				Strand::from(*term),
+				TermDocument {
+					f: at as TermFrequency + 1,
+					o,
+				},
+			);
+		}
+		let document = DocumentTerms {
+			terms,
+		};
+		let bytes = document.kv_encode_value().unwrap();
+		for wanted in [
+			vec![],
+			vec!["alpha"],
+			vec!["zeta"],
+			vec!["delta", "beta"],
+			vec!["gamma", "missing", "alpha", "zeta"],
+			vec!["alp", "alphabet"],
+		] {
+			let decoded = DocumentTerms::decode_terms(&bytes, &wanted).unwrap();
+			let mut expected = VecMap::new();
+			for (term, posting) in document.terms.iter() {
+				if wanted.contains(&term.as_str()) {
+					expected.insert(
+						term.clone(),
+						TermDocument {
+							f: posting.f,
+							o: posting.o.clone(),
+						},
+					);
+				}
+			}
+			assert_eq!(decoded.terms, expected, "wanted {wanted:?}");
+		}
+		assert!(DocumentTerms::decode_terms(&bytes[..bytes.len() - 1], &["zeta"]).is_err());
+	}
 
 	#[test]
 	fn a_posting_block_holds_its_entries_in_varints() {

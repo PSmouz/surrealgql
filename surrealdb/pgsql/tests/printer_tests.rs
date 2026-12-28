@@ -124,6 +124,28 @@ fn test_print_complex_expressions() {
 }
 
 #[test]
+fn test_print_aggregate_order_by() {
+	assert_expr_roundtrip("json_agg(x ORDER BY y)");
+	assert_expr_roundtrip("string_agg(name, ',' ORDER BY rank DESC NULLS LAST, name)");
+	assert_expr_roundtrip("array_agg(DISTINCT x ORDER BY x DESC)");
+	assert_expr_roundtrip("json_agg(x ORDER BY y) FILTER (WHERE y > 1)");
+	assert_expr_roundtrip("coalesce(json_agg(json_build_array(a, b) ORDER BY c DESC), '[]'::json)");
+}
+
+#[test]
+fn test_an_order_by_after_a_star_or_a_special_form_is_a_syntax_error() {
+	for sql in [
+		"count(* ORDER BY x)",
+		"count(* ORDER BY x) FILTER (WHERE x > 1)",
+		"extract(year FROM now() ORDER BY 1)",
+		"substring('abc' FROM 1 ORDER BY 1)",
+	] {
+		assert!(parse_expr(sql).is_err(), "'{sql}' parsed, where PostgreSQL has a syntax error");
+	}
+	assert_expr_roundtrip("count(x ORDER BY x)");
+}
+
+#[test]
 fn test_roundtrip_select_statements() {
 	assert_stmt_roundtrip("SELECT 1");
 	assert_stmt_roundtrip(
@@ -151,6 +173,9 @@ fn test_roundtrip_update_statements() {
 	assert_stmt_roundtrip(
 		"UPDATE users SET name = 'bob', updated_at = 123 WHERE id = 1 RETURNING *",
 	);
+	assert_stmt_roundtrip(
+		"UPDATE users AS u SET name = c.name FROM cities AS c WHERE u.city_id = c.id RETURNING u.id",
+	);
 }
 
 #[test]
@@ -158,6 +183,9 @@ fn test_roundtrip_delete_statements() {
 	assert_stmt_roundtrip("DELETE FROM users WHERE id = 1 RETURNING id");
 	assert_stmt_roundtrip(
 		"DELETE FROM users USING blacklisted WHERE users.email = blacklisted.email RETURNING users.id",
+	);
+	assert_stmt_roundtrip(
+		"DELETE FROM users AS u USING blacklisted AS b WHERE u.email = b.email RETURNING u.id",
 	);
 }
 
@@ -200,4 +228,24 @@ fn scalar_function_tables_roundtrip() {
 	] {
 		assert_stmt_roundtrip(sql);
 	}
+}
+
+#[test]
+fn test_round_trip_natural_join() {
+	for sql in [
+		"SELECT * FROM a NATURAL JOIN b",
+		"SELECT * FROM a NATURAL INNER JOIN b",
+		"SELECT * FROM a NATURAL LEFT JOIN b",
+		"SELECT * FROM a NATURAL RIGHT OUTER JOIN b NATURAL JOIN c",
+		"SELECT * FROM a NATURAL FULL JOIN b",
+	] {
+		assert_stmt_roundtrip(sql);
+		let printed = parse_statement(sql).unwrap().to_pgsql_string();
+		assert!(printed.contains("NATURAL"), "{printed}");
+	}
+	// NATURAL names no condition, and no join type but a join takes it.
+	assert!(parse_statement("SELECT * FROM a NATURAL JOIN b ON a.id = b.id").is_err());
+	assert!(parse_statement("SELECT * FROM a NATURAL JOIN b USING (id)").is_err());
+	assert!(parse_statement("SELECT * FROM a NATURAL CROSS JOIN b").is_err());
+	assert!(parse_statement("SELECT * FROM a NATURAL b").is_err());
 }

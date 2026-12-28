@@ -73,8 +73,8 @@ use surrealdb_rpc::TraceKinds;
 use super::descriptor::TableMemo;
 use super::interp::State;
 use super::program::{
-	EdgeSpec, HopPermission, HopRead, HostScalar, KeyCond, KeyRange, KeyRanges, LookupHop,
-	LookupSpec, Program, ReferenceSubject,
+	EdgeSpec, HopBound, HopPermission, HopRead, KeyCond, KeyRange, KeyRanges, LookupHop,
+	LookupMarkSpec, LookupSpec, Program, ReferenceSubject,
 };
 use crate::catalog::providers::TableProvider;
 use crate::catalog::{DatabaseId, NamespaceId};
@@ -96,12 +96,14 @@ use crate::kvs::{CachePolicy, Direction, Transaction};
 use crate::val::{RecordId, RecordIdKey, TableName, Value};
 
 /// The value of lookup `spec` from `origin`, `doc` being the row it is taken
-/// over, if any.
+/// over, if any, and `bounds` the values of the key bounds its hops take
+/// ([`HopBound::Taken`]).
 pub(super) async fn lookup(
 	program: &Program,
 	spec: &LookupSpec,
 	origin: Value,
 	doc: Option<&Value>,
+	bounds: &[Value],
 	state: &mut State,
 	ctx: &ExecutionContext,
 ) -> FlowResult<Value> {
@@ -145,6 +147,7 @@ pub(super) async fn lookup(
 		conds: conds.as_ref().unwrap_or(&ctx),
 		ctx: &ctx,
 		doc,
+		bounds,
 		trace,
 		walked: Vec::new(),
 		walked_bytes: 0,
@@ -216,6 +219,8 @@ struct Run<'r> {
 	/// The row the lookup is taken over, the `$parent` of a table permission
 	/// that reads it.
 	doc: Option<&'r Value>,
+	/// The values of the key bounds the hops take ([`HopBound::Taken`]).
+	bounds: &'r [Value],
 	/// The query trace a traced lookup reports to.
 	trace: Option<std::sync::Arc<StatementTrace>>,
 	/// What the hops of a traced lookup walked, for [`StatementTrace::report`].
@@ -414,6 +419,10 @@ impl Run<'_> {
 		crate::exec::permission::validate_record_user_access(db_ctx)?;
 		let checked = ctx.should_check_perms(Action::View)?;
 		let at = at_of(ctx).await?;
+		let spec = self.spec;
+		if let Some(mark) = &spec.mark {
+			return self.marked(mark, origin, checked, &at).await.map_err(signal_error);
+		}
 		let mut values = vec![origin.clone()];
 		let last = self.spec.hops.len().saturating_sub(1);
 		for (at_hop, hop) in self.spec.hops.iter().enumerate() {
@@ -448,6 +457,98 @@ impl Run<'_> {
 			};
 		}
 		Ok(Value::Array(results.into()))
+	}
+
+	/// The value of a lookup that answers `mark` from one record id or object: each record its
+	/// last hop reaches as `[record, { name: element }]`, the element the marked hop bound on the
+	/// way. The hops after the marked one are taken from each element apart. Where the hop
+	/// expressions read the elements' fields, the elements' records are read as one batch into the
+	/// transaction's cache, which their reads then answer from.
+	async fn marked(
+		&mut self,
+		mark: &LookupMarkSpec,
+		origin: &Value,
+		checked: bool,
+		at: &At,
+	) -> FlowResult<Value> {
+		let spec = self.spec;
+		let last = spec.hops.len().saturating_sub(1);
+		let mut values = vec![origin.clone()];
+		for (at_hop, hop) in spec.hops.iter().enumerate().take(mark.hop) {
+			values = self.hop(hop, values, checked, at, None, at_hop == last).await?;
+		}
+		let Some(marked) = spec.hops.get(mark.hop) else {
+			return Ok(Value::Array(Vec::<Value>::new().into()));
+		};
+		let mut pairs = Vec::new();
+		if mark.through {
+			let mut sources: Vec<RecordId> = Vec::new();
+			for value in values {
+				extract_record_ids_into(value, &mut sources);
+			}
+			for entry in self.graph_entries(marked, &sources, at, usize::MAX).await? {
+				let Some(edge) = entry.via else {
+					continue;
+				};
+				for value in self.resolve(marked, vec![entry.id], checked, at).await? {
+					if let Some(cond) = marked.cond
+						&& !self.admits(cond, &value).await?
+					{
+						continue;
+					}
+					pairs.push((value, Value::RecordId(edge.clone())));
+				}
+			}
+		} else {
+			for value in self.hop(marked, values, checked, at, None, mark.hop == last).await? {
+				let element = record_of(&value).unwrap_or_else(|| value.clone());
+				pairs.push((value, element));
+			}
+		}
+		if mark.reads && at.version.is_none() {
+			let ids: Vec<RecordId> = pairs
+				.iter()
+				.filter_map(|(_, element)| {
+					if let Value::RecordId(id) = element {
+						Some(id.clone())
+					} else {
+						None
+					}
+				})
+				.collect();
+			if !ids.is_empty() {
+				crate::exec::migrate::get_records(
+					self.ctx,
+					&at.txn,
+					at.ns,
+					at.db,
+					&ids,
+					None,
+					CachePolicy::ReadWrite,
+				)
+				.await?;
+			}
+		}
+		let mut out = Vec::with_capacity(pairs.len());
+		for (value, element) in pairs {
+			let mut values = vec![value];
+			for (at_hop, hop) in spec.hops.iter().enumerate().skip(mark.hop + 1) {
+				values = self.hop(hop, values, checked, at, None, at_hop == last).await?;
+			}
+			for value in values {
+				let value = match spec.extract_id {
+					true => match record_of(&value) {
+						Some(id) => id,
+						None => continue,
+					},
+					false => value,
+				};
+				let mut bound = crate::val::Object::default();
+				bound.insert(mark.name.to_string(), element.clone());
+				out.push(Value::Array(vec![value, Value::Object(bound)].into()));
+			}
+		}
+		Ok(Value::Array(out.into()))
 	}
 
 	/// What `hop` reaches from `values`, `checked` being whether the caller's
@@ -514,12 +615,12 @@ impl Run<'_> {
 		let mut walks = Vec::new();
 		// References are read as [`Self::references_of`] reads them, each subject
 		// over every source in turn, so tracing keeps the order a page cuts.
-		// Each bound is evaluated once for the hop, as the untraced read does, and
-		// the sources are read in turn over it.
+		// Each bound is read as a key once for the hop, as the untraced read does,
+		// and the sources are read in turn over it.
 		if let HopRead::References(subjects) = &*hop.read {
 			for subject in subjects {
-				let start = Box::pin(self.key_bound(&subject.start)).await?;
-				let end = Box::pin(self.key_bound(&subject.end)).await?;
+				let start = self.key_bound(&subject.start)?;
+				let end = self.key_bound(&subject.end)?;
 				for source in sources {
 					if reached.len() >= cap {
 						return Ok((reached, walks));
@@ -696,7 +797,7 @@ impl Run<'_> {
 		self.entries_within(hop, &ranges, sources, at, cap).await
 	}
 
-	/// The key ranges graph hop `hop` reads, its bounds evaluated once.
+	/// The key ranges graph hop `hop` reads, its bounds read as keys once.
 	async fn hop_ranges(&mut self, hop: &LookupHop) -> FlowResult<std::sync::Arc<KeyRanges>> {
 		let HopRead::Graph {
 			specs,
@@ -709,11 +810,9 @@ impl Run<'_> {
 		};
 		Ok(match fixed {
 			Some(fixed) => std::sync::Arc::clone(fixed),
-			// Boxed: evaluating a bound runs a host pipeline, whose state
-			// the hop does not carry where its bounds are constants.
 			None => std::sync::Arc::new(KeyRanges {
-				specs: Box::pin(self.key_ranges(specs)).await?,
-				targets: Box::pin(self.key_ranges(target_specs)).await?,
+				specs: self.key_ranges(specs)?,
+				targets: self.key_ranges(target_specs)?,
 				whole: specs.iter().all(EdgeSpec::is_whole),
 			}),
 		})
@@ -795,8 +894,8 @@ impl Run<'_> {
 		let budget = frontier::budget(self.ctx);
 		let mut reached = Vec::new();
 		for subject in subjects {
-			let start = Box::pin(self.key_bound(&subject.start)).await?;
-			let end = Box::pin(self.key_bound(&subject.end)).await?;
+			let start = self.key_bound(&subject.start)?;
+			let end = self.key_bound(&subject.end)?;
 			for group in sources.chunks(SOURCES_PER_FILL) {
 				if reached.len() >= cap {
 					break;
@@ -942,29 +1041,35 @@ impl Run<'_> {
 		Ok(entries)
 	}
 
-	/// `specs` with their bounds evaluated, with no row.
-	async fn key_ranges(&mut self, specs: &[EdgeSpec]) -> FlowResult<Vec<KeyRange>> {
+	/// `specs` with their bounds read as record keys.
+	fn key_ranges(&self, specs: &[EdgeSpec]) -> FlowResult<Vec<KeyRange>> {
 		let mut ranges = Vec::with_capacity(specs.len());
 		for spec in specs {
-			let start = self.key_bound(&spec.start).await?;
-			let end = self.key_bound(&spec.end).await?;
+			let start = self.key_bound(&spec.start)?;
+			let end = self.key_bound(&spec.end)?;
 			ranges.push((spec.table.clone(), start, end));
 		}
 		Ok(ranges)
 	}
 
-	/// `bound` evaluated, with no row, its value read as a record key.
-	async fn key_bound(&mut self, bound: &Bound<HostScalar>) -> FlowResult<Bound<RecordIdKey>> {
-		let key = async |scalar| {
-			let value = super::host::host_scalar(self.program, scalar, self.ctx, None).await?;
+	/// `bound`'s value read as a record key: the constant it holds, or the
+	/// value the lookup was handed for it.
+	fn key_bound(&self, bound: &Bound<HopBound>) -> FlowResult<Bound<RecordIdKey>> {
+		let key = |bound: &HopBound| {
+			let value = match bound {
+				HopBound::Const(value) => Value::clone(value),
+				HopBound::Taken(at) => self.bounds.get(*at as usize).cloned().ok_or_else(|| {
+					ControlFlow::Err(anyhow::anyhow!("a lookup missing a key bound's value"))
+				})?,
+			};
 			Ok::<_, ControlFlow>(crate::exec::operators::scan::common::value_to_record_id_key(
 				value,
 			))
 		};
 		Ok(match bound {
 			Bound::Unbounded => Bound::Unbounded,
-			Bound::Included(scalar) => Bound::Included(key(scalar).await?),
-			Bound::Excluded(scalar) => Bound::Excluded(key(scalar).await?),
+			Bound::Included(bound) => Bound::Included(key(bound)?),
+			Bound::Excluded(bound) => Bound::Excluded(key(bound)?),
 		})
 	}
 
@@ -1368,6 +1473,40 @@ struct Entry {
 	far: Option<RecordId>,
 	dir: Dir,
 	props: Option<Vec<u8>>,
+	/// For a hop through an edge to the vertex beyond it, the edge the vertex was reached
+	/// through.
+	via: Option<RecordId>,
+}
+
+/// The record id `value` names: itself, or an object's `id`.
+fn record_of(value: &Value) -> Option<Value> {
+	match value {
+		Value::RecordId(_) => Some(value.clone()),
+		Value::Object(object) => {
+			object.get("id").filter(|id| matches!(id, Value::RecordId(_))).cloned()
+		}
+		Value::None
+		| Value::Null
+		| Value::Bool(_)
+		| Value::Number(_)
+		| Value::String(_)
+		| Value::Duration(_)
+		| Value::Datetime(_)
+		| Value::Date(_)
+		| Value::Time(_)
+		| Value::Timestamp(_)
+		| Value::Interval(_)
+		| Value::Uuid(_)
+		| Value::Array(_)
+		| Value::Set(_)
+		| Value::Geometry(_)
+		| Value::Bytes(_)
+		| Value::Table(_)
+		| Value::File(_)
+		| Value::Regex(_)
+		| Value::Range(_)
+		| Value::Closure(_) => None,
+	}
 }
 
 /// The fields `WHERE` `cond` reads for `entry` of `source`'s adjacency
@@ -1899,33 +2038,61 @@ async fn adjacency(
 					delta_hits += cursor.stats().delta_hits;
 				}
 			}
-			// The vertex beyond an edge whose key names none is the far end of
-			// the edge's own adjacency, which is never folded.
+			// The vertex beyond an edge whose key names none is the far end of the
+			// edge's own adjacency. A fused hop through a vertex table reads that
+			// adjacency from a vertex, which may have folded, so it is read merged.
+			let mut table_kinds = std::collections::HashMap::new();
 			for edge in untargeted {
+				let edge_kind = match table_kinds.get(&edge.table) {
+					Some(kind) => *kind,
+					None => {
+						let kind =
+							crate::idx::adjacency::vertex_adjacency(txn, at.ns, at.db, &edge.table)
+								.await
+								.context(
+									"Failed to classify the adjacency of a hop's intermediate record",
+								)?;
+						table_kinds.insert(edge.table.clone(), kind);
+						kind
+					}
+				};
 				let inner = graph_ranges(at.ns, at.db, &edge, dir, &ranges.targets)?;
 				for inner in inner {
-					let mut cursor = txn
-						.open_keys_cursor_raw(inner.range, Direction::Forward, 0, at.version)
+					let scope = inner.as_adjacency_scope(at.ns, at.db, &edge, dir);
+					let mut cursor = match edge_kind {
+						VertexAdjacency::Lightweight => {
+							MergedAdjacencyCursor::open_lightweight(txn, &scope)
+								.context("Failed to open graph cursor")?
+						}
+						VertexAdjacency::Normal {
+							folded,
+						} => MergedAdjacencyCursor::open(
+							txn,
+							scope,
+							folded,
+							at.version,
+							Some(ctx.root().ctx.get_index_stores().adjacency_resolve()),
+						)
 						.await
-						.context("Failed to open legacy-fallback graph cursor")?;
+						.context("Failed to open graph cursor")?,
+					};
 					loop {
-						let keys = cursor
-							.next_batch(super::fuel::batch(crate::kvs::NORMAL_BATCH_SIZE))
+						let fill = super::fuel::batch(crate::kvs::NORMAL_BATCH_SIZE);
+						let batch = cursor
+							.next_batch_scan(fill)
 							.await
-							.context("Failed to scan edge adjacency for legacy graph fallback")?;
-						if keys.is_empty() {
+							.context("Failed to scan edge adjacency for graph fallback")?;
+						if batch.is_empty() {
 							break;
 						}
-						super::fuel::tick(ctx, super::fuel::units(keys.len())).await?;
-						for key in &keys {
+						super::fuel::tick(ctx, super::fuel::units(batch.len())).await?;
+						for item in batch {
 							out.push(Entry {
-								id: inner
-									.decoder
-									.decode_edge(key)
-									.context("Failed to decode graph key")?,
+								id: item.edge,
 								far: None,
 								dir,
 								props: None,
+								via: Some(edge.clone()),
 							});
 						}
 					}
@@ -2016,6 +2183,7 @@ fn reach(
 					far: None,
 					dir,
 					props: None,
+					via: Some(edge.clone()),
 				});
 			}
 			if named > 0 {
@@ -2024,6 +2192,7 @@ fn reach(
 					far: None,
 					dir,
 					props: None,
+					via: Some(edge),
 				});
 			}
 			None
@@ -2035,6 +2204,7 @@ fn reach(
 				far,
 				dir,
 				props,
+				via: None,
 			});
 			None
 		}

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_channel::Sender;
-use parking_lot::RwLock;
-use surrealdb_datastore::close::{ActionScope, CommitAction};
+use parking_lot::{Mutex, RwLock};
+use surrealdb_datastore::close::{ActionScope, CommitAction, SavePointBuffer};
 use surrealdb_types::Notification;
 
 /// A live-query notification paired with the datastore node that owns the subscription.
@@ -249,36 +249,147 @@ impl CommitAction for SendKill {
 	}
 }
 
-/// The broker an executor installs on its context: it queues each notification
-/// on the executor's channel, and defers the routing decision to `delivery`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+enum BrokerState {
+	/// Collecting notifications while the transaction is open.
+	Buffering {
+		items: Vec<RoutedNotification>,
+		marks: Vec<usize>,
+	},
+	/// The transaction committed and flushed its buffered notifications;
+	/// anything sent afterwards (such as a [`SendKill`] queued behind
+	/// `FlushOnCommit` on a caller-owned transaction) goes straight to
+	/// `delivery` behind what was flushed.
+	Flushed,
+	/// The transaction ended without flushing; anything sent afterwards is
+	/// dropped.
+	Closed,
+}
+
+/// The broker an executor installs on its context: it buffers notifications in
+/// save-point-marked order while the transaction is open, flushes them to
+/// `delivery` once the transaction commits, and drops rolled-back or cancelled
+/// frames undelivered.
+#[derive(Debug)]
 pub(crate) struct DefaultBroker {
-	sender: Sender<RoutedNotification>,
-	delivery: Arc<dyn MessageBroker>,
+	state: Mutex<BrokerState>,
+	delivery: Arc<OrderedBroker>,
 }
 
 impl DefaultBroker {
-	pub(crate) fn new(
-		sender: Sender<RoutedNotification>,
-		delivery: Arc<dyn MessageBroker>,
-	) -> Arc<Self> {
+	pub(crate) fn new(delivery: Arc<OrderedBroker>) -> Arc<Self> {
 		Arc::new(Self {
-			sender,
+			state: Mutex::new(BrokerState::Buffering {
+				items: Vec::new(),
+				marks: Vec::new(),
+			}),
 			delivery,
 		})
 	}
+
+	/// Hand every notification buffered so far to `delivery` in the order it
+	/// was queued, and switch to forwarding any close-time notifications sent
+	/// afterwards directly behind them.
+	pub(crate) fn flush(&self) {
+		let items = match std::mem::replace(&mut *self.state.lock(), BrokerState::Flushed) {
+			BrokerState::Buffering {
+				items,
+				..
+			} => items,
+			BrokerState::Flushed | BrokerState::Closed => Vec::new(),
+		};
+		for item in items {
+			self.delivery.enqueue(item);
+		}
+	}
+
+	/// Discard any buffered notifications that were never flushed, and refuse
+	/// further buffering.
+	pub(crate) fn close(&self) {
+		let dropped = {
+			let mut state = self.state.lock();
+			match &*state {
+				BrokerState::Buffering {
+					..
+				} => Some(std::mem::replace(&mut *state, BrokerState::Closed)),
+				BrokerState::Flushed | BrokerState::Closed => None,
+			}
+		};
+		drop(dropped);
+	}
 }
+
 impl MessageBroker for DefaultBroker {
 	fn should_emit(&self, node_id: [u8; 16], target_node: [u8; 16]) -> Result<bool> {
 		self.delivery.should_emit(node_id, target_node)
 	}
 
 	fn send(&self, item: RoutedNotification) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-		Box::pin(async move {
-			// If there is an error, we can just ignore it,
-			// as it means that the channel was closed.
-			let _ = self.sender.send(item).await;
-		})
+		let forward = {
+			let mut state = self.state.lock();
+			match &mut *state {
+				BrokerState::Buffering {
+					items,
+					..
+				} => {
+					items.push(item);
+					None
+				}
+				BrokerState::Flushed => Some(item),
+				BrokerState::Closed => None,
+			}
+		};
+		if let Some(item) = forward {
+			self.delivery.enqueue(item);
+		}
+		Box::pin(std::future::ready(()))
+	}
+}
+
+impl SavePointBuffer for DefaultBroker {
+	fn push_save_point(&self) {
+		let mut state = self.state.lock();
+		match &mut *state {
+			BrokerState::Buffering {
+				items,
+				marks,
+			} => marks.push(items.len()),
+			BrokerState::Flushed | BrokerState::Closed => {}
+		}
+	}
+
+	fn release_save_point(&self) {
+		let mut state = self.state.lock();
+		match &mut *state {
+			BrokerState::Buffering {
+				marks,
+				..
+			} => {
+				marks.pop();
+			}
+			BrokerState::Flushed | BrokerState::Closed => {}
+		}
+	}
+
+	fn rollback_save_point(&self) {
+		let dropped = {
+			let mut state = self.state.lock();
+			match &mut *state {
+				BrokerState::Buffering {
+					items,
+					marks,
+				} => match marks.pop() {
+					Some(mark) => items.split_off(mark.min(items.len())),
+					None => Vec::new(),
+				},
+				BrokerState::Flushed | BrokerState::Closed => Vec::new(),
+			}
+		};
+		drop(dropped);
+	}
+
+	fn clear(&self) {
+		self.close();
 	}
 }
 
@@ -344,5 +455,68 @@ mod tests {
 		inner.gate.add_permits(2);
 		assert_eq!(next().await.result, Value::from_t(1i64));
 		assert_eq!(next().await.result, Value::from_t(3i64));
+	}
+
+	/// `DefaultBroker` drops notifications sent inside rolled-back save points,
+	/// retains notifications from released inner save points within surviving
+	/// outer scopes, preserves post-flush sends (such as `SendKill`) in order
+	/// after flushed items, and never delivers anything once closed.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn default_broker_truncates_rolled_back_save_points_and_orders_post_flush_sends() {
+		let node = [7; 16];
+		let (delivered, received) = async_channel::unbounded();
+		let ordered = OrderedBroker::new(LocalMessageBroker::new(delivered));
+		let broker = DefaultBroker::new(Arc::clone(&ordered));
+
+		// Before any save point: kept (1).
+		broker.send(routed(node, 1)).await;
+
+		// Save point rolled back directly: (2) is dropped.
+		broker.push_save_point();
+		broker.send(routed(node, 2)).await;
+		broker.rollback_save_point();
+
+		// Outer save point kept, with one inner save point rolled back (4) and
+		// another released (5), plus outer item (3).
+		broker.push_save_point();
+		broker.send(routed(node, 3)).await;
+		broker.push_save_point();
+		broker.send(routed(node, 4)).await;
+		broker.rollback_save_point();
+		broker.push_save_point();
+		broker.send(routed(node, 5)).await;
+		broker.release_save_point();
+		broker.release_save_point();
+
+		// Outer save point that absorbs a released inner save point and then
+		// rolls back: both (6) and (7) are dropped.
+		broker.push_save_point();
+		broker.send(routed(node, 6)).await;
+		broker.push_save_point();
+		broker.send(routed(node, 7)).await;
+		broker.release_save_point();
+		broker.rollback_save_point();
+
+		broker.flush();
+		// Close after flush (as `PreparedBroker::drop` does) must leave
+		// post-flush sends working for close-time commit actions.
+		broker.close();
+		broker.send(routed(node, 8)).await;
+
+		let next = || async {
+			tokio::time::timeout(Duration::from_secs(5), received.recv()).await.unwrap().unwrap()
+		};
+		assert_eq!(next().await.result, Value::from_t(1i64));
+		assert_eq!(next().await.result, Value::from_t(3i64));
+		assert_eq!(next().await.result, Value::from_t(5i64));
+		assert_eq!(next().await.result, Value::from_t(8i64));
+		assert!(received.try_recv().is_err());
+
+		// An un-flushed broker drops everything when closed/cleared.
+		let aborted = DefaultBroker::new(ordered);
+		aborted.send(routed(node, 99)).await;
+		aborted.clear();
+		aborted.send(routed(node, 100)).await;
+		assert!(received.try_recv().is_err());
 	}
 }

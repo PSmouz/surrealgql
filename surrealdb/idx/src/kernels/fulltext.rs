@@ -22,6 +22,8 @@
 //! its total comes to one or more ([`carries`]); only the sign of a change
 //! matters.
 
+use std::sync::Arc;
+
 use ahash::HashMap;
 use anyhow::Result;
 use roaring::RoaringTreemap;
@@ -111,6 +113,91 @@ pub fn term_deltas(changes: &TermChanges<'_>) -> Result<HashMap<DocId, i64>> {
 	Ok(deltas)
 }
 
+/// The posting of each document whose only changes to a term among `changes`
+/// are one addition carrying a posting (`!tx`) and, at most, a removal by the
+/// same transaction: its total is one, or zero for a
+/// transaction that kept the term (removed it and gave it back), and no
+/// per-document change (`!tt`) names it. This is the rule compaction places a
+/// block entry from a change by ([`crate::ft::fulltext::FullTextIndex`]'s
+/// `changed_postings`): every rewrite of a document changes every term it
+/// carries, so such a document's current frequency and length are that
+/// addition's.
+///
+/// The totals are those of `changes` alone ([`term_deltas`]): the term must
+/// hold no residual, as an addition is the document's newest only where it
+/// holds none.
+pub fn lone_additions(
+	changes: &TermChanges<'_>,
+) -> Result<HashMap<DocId, (TermFrequency, crate::ft::DocLength)>> {
+	type Tags = (uuid::Uuid, uuid::Uuid);
+	type Posting = (TermFrequency, crate::ft::DocLength);
+	// The posting and transaction of each document's one addition, `None` for a
+	// document more than one addition, or one without a posting, names.
+	let mut added: HashMap<DocId, Option<(Posting, Tags)>> = HashMap::default();
+	// The transaction of each document's one removal, `None` for a document
+	// more than one removal names.
+	let mut removed: HashMap<DocId, Option<Tags>> = HashMap::default();
+	// Each document's total change, as [`term_deltas`] gives it.
+	let mut deltas: HashMap<DocId, i64> = HashMap::default();
+	for (key, batch) in changes.batches {
+		let key = TermChangeBatchKey::decode_key(key)?;
+		let tags = (key.nid, key.uid);
+		if !key.add {
+			for doc_id in &batch.docs {
+				*deltas.entry(doc_id).or_default() -= 1;
+				removed.entry(doc_id).and_modify(|by| *by = None).or_insert(Some(tags));
+			}
+			continue;
+		}
+		for doc_id in &batch.docs {
+			*deltas.entry(doc_id).or_default() += 1;
+		}
+		let postings = batch
+			.postings
+			.as_ref()
+			.and_then(|carried| carried.postings())
+			.filter(|postings| postings.len() as u64 == batch.docs.len());
+		match postings {
+			Some(postings) => {
+				for (doc_id, posting) in batch.docs.iter().zip(postings) {
+					// A frequency of zero: the transaction's last change to the
+					// document carried no posting.
+					let posting = (posting.0 > 0).then_some((posting, tags));
+					added.entry(doc_id).and_modify(|one| *one = None).or_insert(posting);
+				}
+			}
+			None => {
+				for doc_id in &batch.docs {
+					added.insert(doc_id, None);
+				}
+			}
+		}
+	}
+	// A per-document change names its document, whose posting is then read; its
+	// count is in the totals as [`term_deltas`] counts it.
+	for key in changes.change_keys {
+		let key = TermChangeKey::decode_key(key)?;
+		*deltas.entry(key.doc_id).or_default() += if key.add {
+			1
+		} else {
+			-1
+		};
+		added.insert(key.doc_id, None);
+	}
+	Ok(added
+		.into_iter()
+		.filter_map(|(doc_id, one)| {
+			let (posting, tags) = one?;
+			let alone = match (deltas.get(&doc_id), removed.get(&doc_id)) {
+				(Some(1), None) => true,
+				(Some(0), Some(Some(by))) => *by == tags,
+				_ => false,
+			};
+			alone.then_some((doc_id, posting))
+		})
+		.collect())
+}
+
 /// Adds a term's `residual` to the per-document counts `deltas`.
 pub fn add_residual(deltas: &mut HashMap<DocId, i64>, residual: &TermDocsResidual) {
 	for (doc_id, count) in residual.counts.iter() {
@@ -142,12 +229,13 @@ pub fn carries(compacted: bool, change: i64) -> bool {
 }
 
 /// The documents carrying a term: its compacted `bitmap` with its `residual`
-/// and its `deltas` applied, or `None` when no document carries it.
+/// and its `deltas` applied, or `None` when no document carries it. A bitmap
+/// no residual or delta changes is handed back shared, not copied.
 pub fn term_docs(
-	bitmap: Option<RoaringTreemap>,
+	bitmap: Option<Arc<RoaringTreemap>>,
 	residual: Option<&TermDocsResidual>,
 	mut deltas: HashMap<DocId, i64>,
-) -> Option<RoaringTreemap> {
+) -> Option<Arc<RoaringTreemap>> {
 	if let Some(residual) = residual {
 		add_residual(&mut deltas, residual);
 	}
@@ -164,9 +252,12 @@ pub fn term_docs(
 	added.sort_unstable();
 	removed.sort_unstable();
 	let mut docs = bitmap.unwrap_or_default();
-	docs.extend(added);
-	for doc_id in removed {
-		docs.remove(doc_id);
+	if !added.is_empty() || !removed.is_empty() {
+		let held = Arc::make_mut(&mut docs);
+		held.extend(added);
+		for doc_id in removed {
+			held.remove(doc_id);
+		}
 	}
 	(!docs.is_empty()).then_some(docs)
 }
@@ -174,34 +265,42 @@ pub fn term_docs(
 /// The documents matching a query whose terms carry `docs`, under `op`:
 /// those carrying every term for `AND`, any term for `OR`. `None` when no
 /// document matches.
-pub fn combine(docs: &[Option<RoaringTreemap>], op: BooleanOperator) -> Option<RoaringTreemap> {
+pub fn combine(
+	docs: &[Option<Arc<RoaringTreemap>>],
+	op: BooleanOperator,
+) -> Option<Arc<RoaringTreemap>> {
 	match op {
 		BooleanOperator::And => intersection(docs),
 		BooleanOperator::Or => union(docs),
 	}
 }
 
-fn intersection(docs: &[Option<RoaringTreemap>]) -> Option<RoaringTreemap> {
+fn intersection(docs: &[Option<Arc<RoaringTreemap>>]) -> Option<Arc<RoaringTreemap>> {
 	// A term no document carries empties the intersection.
 	let mut sets = docs.iter().map(Option::as_ref).collect::<Option<Vec<_>>>()?;
+	// A lone set is the intersection itself, shared rather than copied.
+	if let [set] = sets.as_slice() {
+		return (!set.is_empty()).then(|| Arc::clone(set));
+	}
 	// Intersecting the smaller sets first keeps the running result small.
 	sets.sort_by_key(|bitmap| bitmap.len());
 	let mut sets = sets.into_iter();
-	let mut result = sets.next()?.clone();
+	let mut result = RoaringTreemap::clone(sets.next()?);
 	for set in sets {
-		result &= set;
+		result &= &**set;
 		if result.is_empty() {
 			return None;
 		}
 	}
-	(!result.is_empty()).then_some(result)
+	(!result.is_empty()).then(|| Arc::new(result))
 }
 
-fn union(docs: &[Option<RoaringTreemap>]) -> Option<RoaringTreemap> {
+fn union(docs: &[Option<Arc<RoaringTreemap>>]) -> Option<Arc<RoaringTreemap>> {
 	let mut sets = docs.iter().flatten();
-	let mut result = sets.next()?.clone();
+	let mut result = Arc::clone(sets.next()?);
+	// The first set is shared until a second one is added to it.
 	for set in sets {
-		result |= set;
+		*Arc::make_mut(&mut result) |= &**set;
 	}
 	(!result.is_empty()).then_some(result)
 }
@@ -218,6 +317,17 @@ pub struct Bm25 {
 }
 
 impl Bm25 {
+	/// The bits of every parameter [`Self::score_with_idf`] weighs a score by
+	/// beside the idf: two statistics with the same key weigh every score alike.
+	pub fn weigh_key(&self) -> [u64; 4] {
+		[
+			self.k1.to_bits(),
+			self.k1_plus_1.to_bits(),
+			self.one_minus_b.to_bits(),
+			self.b_over_avg_len.to_bits(),
+		]
+	}
+
 	pub fn new(k1: f32, b: f32, doc_count: i64, total_docs_length: i128) -> Self {
 		let doc_count = doc_count as f64;
 		let k1 = k1 as f64;
@@ -364,8 +474,8 @@ pub fn offsets(partial: bool, hits: &[TermHit]) -> Value {
 mod tests {
 	use super::*;
 
-	fn set(ids: &[u64]) -> RoaringTreemap {
-		ids.iter().copied().collect()
+	fn set(ids: &[u64]) -> Arc<RoaringTreemap> {
+		Arc::new(ids.iter().copied().collect())
 	}
 
 	fn deltas<const N: usize>(pairs: [(DocId, i64); N]) -> HashMap<DocId, i64> {
@@ -420,11 +530,29 @@ mod tests {
 		assert_eq!(combine(&[Some(set(&[1])), Some(set(&[2]))], BooleanOperator::And), None);
 		// Either operator answers `None`, never an empty set, when no document
 		// matches.
-		let empty = [Some(RoaringTreemap::new()), Some(RoaringTreemap::new())];
+		let empty = [Some(Arc::default()), Some(Arc::default())];
 		assert_eq!(combine(&empty, BooleanOperator::And), None);
 		assert_eq!(combine(&empty, BooleanOperator::Or), None);
 		assert_eq!(combine(&[None, None], BooleanOperator::Or), None);
-		assert_eq!(combine(&[Some(RoaringTreemap::new())], BooleanOperator::And), None);
+		assert_eq!(combine(&[Some(Arc::default())], BooleanOperator::And), None);
+		assert_eq!(combine(&[Some(Arc::default())], BooleanOperator::Or), None);
+	}
+
+	#[test]
+	fn a_set_nothing_changes_is_shared_and_a_changed_one_leaves_the_shared_one_be() {
+		let held = set(&[1, 2]);
+		let docs = term_docs(Some(Arc::clone(&held)), None, deltas([(4, 0)])).unwrap();
+		assert!(Arc::ptr_eq(&docs, &held), "no change copies the set");
+		let docs = term_docs(Some(Arc::clone(&held)), None, deltas([(3, 1)])).unwrap();
+		assert_eq!(docs, set(&[1, 2, 3]));
+		assert_eq!(held, set(&[1, 2]), "the shared set is left as it was");
+		for op in [BooleanOperator::And, BooleanOperator::Or] {
+			let lone = combine(&[Some(Arc::clone(&held))], op).unwrap();
+			assert!(Arc::ptr_eq(&lone, &held), "a lone set is the answer itself");
+		}
+		let both = combine(&[Some(Arc::clone(&held)), Some(set(&[5]))], BooleanOperator::Or);
+		assert_eq!(both, Some(set(&[1, 2, 5])));
+		assert_eq!(held, set(&[1, 2]), "a union leaves the sets it reads be");
 	}
 
 	#[test]

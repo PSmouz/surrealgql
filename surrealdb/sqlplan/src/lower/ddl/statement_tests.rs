@@ -2,9 +2,11 @@
 
 use surrealdb_expr::expr::Expr;
 
+use super::metadata_rows::settle;
 use super::{
 	lower_mysql_ddl, lower_mysql_ddl_definitions, lower_pgsql_ddl, lower_pgsql_ddl_definitions,
 };
+use crate::catalog::EmptyCatalog;
 
 /// The definitions in the block `exprs` holds as its only expression.
 fn block_of(exprs: &[Expr]) -> &[Expr] {
@@ -25,7 +27,7 @@ fn a_pgsql_statement_with_several_definitions_lowers_to_one_block() {
 		let definitions = lower_pgsql_ddl_definitions(&stmt).expect("lower definitions");
 		assert!(definitions.len() > 1, "{sql}: {definitions:?}");
 		let exprs = lower_pgsql_ddl(&stmt).expect("lower");
-		assert_eq!(block_of(&exprs), definitions, "{sql}");
+		assert_eq!(block_of(&exprs), settle(definitions, &EmptyCatalog), "{sql}");
 	}
 }
 
@@ -36,27 +38,36 @@ fn a_mysql_statement_with_several_definitions_lowers_to_one_block() {
 		let definitions = lower_mysql_ddl_definitions(&stmt).expect("lower definitions");
 		assert!(definitions.len() > 1, "{sql}: {definitions:?}");
 		let exprs = lower_mysql_ddl(&stmt).expect("lower");
-		assert_eq!(block_of(&exprs), definitions, "{sql}");
+		assert_eq!(block_of(&exprs), settle(definitions, &EmptyCatalog), "{sql}");
 	}
 }
 
 #[test]
 fn a_statement_with_one_definition_lowers_to_that_definition() {
-	let stmt = surrealdb_pgsql::parse_statement("DROP TABLE a").expect("parse");
+	let stmt = surrealdb_pgsql::parse_statement("DROP SEQUENCE s").expect("parse");
 	let definitions = lower_pgsql_ddl_definitions(&stmt).expect("lower definitions");
 	assert_eq!(definitions.len(), 1, "{definitions:?}");
 	assert_eq!(lower_pgsql_ddl(&stmt).expect("lower"), definitions);
 
-	let stmt = surrealdb_mysql::parse_statement("DROP TABLE a").expect("parse");
+	let stmt = surrealdb_mysql::parse_statement("CREATE DATABASE d").expect("parse");
 	let definitions = lower_mysql_ddl_definitions(&stmt).expect("lower definitions");
 	assert_eq!(definitions.len(), 1, "{definitions:?}");
 	assert_eq!(lower_mysql_ddl(&stmt).expect("lower"), definitions);
 }
 
 #[test]
+fn a_statement_that_removes_a_table_removes_its_rows_in_the_block_that_removes_it() {
+	let stmt = surrealdb_pgsql::parse_statement("DROP TABLE a").expect("parse");
+	let definitions = lower_pgsql_ddl_definitions(&stmt).expect("lower definitions");
+	assert_eq!(definitions.len(), 1, "{definitions:?}");
+	let exprs = lower_pgsql_ddl(&stmt).expect("lower");
+	assert_eq!(block_of(&exprs), settle(definitions, &EmptyCatalog));
+	assert!(block_of(&exprs).len() > 1, "{exprs:?}");
+}
+
+#[test]
 fn a_statement_with_no_definition_lowers_to_an_empty_block() {
-	let stmt =
-		surrealdb_pgsql::parse_statement("ALTER TABLE t RENAME COLUMN a TO b").expect("parse");
+	let stmt = surrealdb_pgsql::parse_statement("DROP SCHEMA IF EXISTS foo").expect("parse");
 	assert!(lower_pgsql_ddl_definitions(&stmt).expect("lower definitions").is_empty());
 	let exprs = lower_pgsql_ddl(&stmt).expect("lower");
 	assert!(block_of(&exprs).is_empty(), "{exprs:?}");

@@ -53,6 +53,10 @@ pub(crate) struct Reconstructed {
 	pub(crate) conjuncts: Vec<(usize, LogicalExpr)>,
 	/// The positions of the conjuncts the analyzer never sees.
 	pub(crate) withheld: Vec<usize>,
+	/// The positions of the conjuncts that a table permission contributes, not the statement's own
+	/// `WHERE`. They are evaluated in the permission's frame, so no bound that reads a parameter
+	/// at run time may come from one.
+	pub(crate) permission: Vec<usize>,
 	/// The values of the container that the rebuilt parameters `__operand0`, `__operand1`, ...
 	/// stand for, in that order.
 	pub(crate) operands: Vec<ValueId>,
@@ -643,6 +647,7 @@ impl Rebuild<'_> {
 			&& matches!(
 				&attrs.function,
 				crate::expr::Function::Normal(name) if name.starts_with("vector::distance::")
+					|| name.eq_ignore_ascii_case("geo::distance")
 			) && data.operands.len() >= 2
 		{
 			let ValueDef::OpResult {

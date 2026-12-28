@@ -366,15 +366,16 @@ impl TableReplay {
 	) -> Result<Replayed> {
 		// The action selects the same source image and emits the same
 		// notification action the inline engine does.
-		let images = Images {
-			initial: Arc::new(event.before.clone()),
-			current: Arc::new(event.after.clone()),
-			action: match event.action {
+		let images = Images::of(
+			&event.id,
+			event.before.clone(),
+			event.after.clone(),
+			match event.action {
 				LiveAction::Create => Action::Create,
 				LiveAction::Update => Action::Update,
 				LiveAction::Delete => Action::Delete,
 			},
-		};
+		);
 		// The subscriptions at or before the cursor were reached by an
 		// earlier pass; see [`TableReplay`] for the order.
 		let mut at = self.position(*cursor)?;
@@ -651,6 +652,51 @@ mod tests {
 			content(router),
 			"router-delivered content must equal inline-delivered content",
 		);
+	}
+
+	#[tokio::test]
+	async fn router_delivery_matches_inline_delivery_for_fulltext_matches() {
+		async fn deliver_ft(engine: &str) -> Vec<PublicNotification> {
+			let (recv, ds) = new_ds(engine).await;
+			let (ns, db) = ("test", "test");
+			let owner = Session::owner().with_ns(ns).with_db(db);
+			ds.execute(
+				"DEFINE TABLE post SCHEMALESS PERMISSIONS FOR select FULL; \
+				 DEFINE ANALYZER simple TOKENIZERS class FILTERS lowercase; \
+				 DEFINE INDEX post_title ON post FIELDS title FULLTEXT ANALYZER simple;",
+				&owner,
+				None,
+			)
+			.await
+			.unwrap();
+
+			let live = Session::owner().with_ns(ns).with_db(db).with_rt(true);
+			ds.execute("LIVE SELECT * FROM post WHERE title @@ 'physics'", &live, None)
+				.await
+				.unwrap();
+			ds.execute("LIVE SELECT DIFF FROM post WHERE $before.title @0@ 'physics'", &live, None)
+				.await
+				.unwrap();
+			while recv.try_recv().is_ok() {}
+			ds.live_query_router_process().await.unwrap();
+
+			ds.execute("CREATE post:1 SET title = 'Cooking with PHYSICS'", &owner, None)
+				.await
+				.unwrap();
+			ds.execute("CREATE post:2 SET title = 'Chemistry'", &owner, None).await.unwrap();
+			ds.execute("UPDATE post:1 SET title = 'Biology'", &owner, None).await.unwrap();
+			ds.execute("UPDATE post:2 SET title = 'Quantum physics'", &owner, None).await.unwrap();
+			ds.execute("DELETE post:2", &owner, None).await.unwrap();
+
+			ds.live_query_router_process().await.unwrap();
+			ds.live_query_router_process().await.unwrap();
+			drain(&recv).await
+		}
+
+		let inline = deliver_ft("inline").await;
+		let router = deliver_ft("router").await;
+		assert_eq!(inline.len(), 5, "expected CREATE, two UPDATEs, and two DELETEs: {inline:?}");
+		assert_eq!(content(inline), content(router));
 	}
 
 	/// Regression for the startup-window drop (review P1): the router baseline is
@@ -2203,6 +2249,90 @@ mod tests {
 				obj.get("tag"),
 				Some(&PublicValue::String("before".to_string())),
 				"every subscription of the split event sees the same catalog snapshot: {notifs:?}"
+			);
+		}
+	}
+
+	/// Under both `inline` and `router`
+	/// live-query engines: view rows (`GROUP BY`, `GROUP ALL`, and ungrouped
+	/// materialized views) carry their canonical `id` in `result` and satisfy
+	/// `WHERE id = ...`, `WHERE id IN [...]`, and `CONTAINS id` across `CREATE`,
+	/// `UPDATE`, and `DELETE`.
+	#[tokio::test]
+	async fn router_view_table_delivery_carries_id_and_matches_inline() {
+		async fn run_views(engine: &str) -> Vec<PublicNotification> {
+			use surrealdb_kvs::TransactionType::Write;
+
+			use crate::catalog::providers::CatalogProvider;
+
+			let (recv, ds) = new_ds(engine).await;
+			let (ns, db) = ("test", "test");
+			let tx = ds.transaction(Write).await.unwrap();
+			tx.ensure_ns_db(None, ns, db).await.unwrap();
+			tx.commit().await.unwrap();
+
+			let owner = Session::owner().with_ns(ns).with_db(db);
+			let live = Session::owner().with_ns(ns).with_db(db).with_rt(true);
+
+			ds.execute(
+				"DEFINE TABLE src SCHEMALESS; \
+				 DEFINE TABLE w_grp AS SELECT g, count() AS n FROM src GROUP BY g; \
+				 DEFINE TABLE w_all AS SELECT count() AS n FROM src GROUP ALL; \
+				 DEFINE TABLE w_mat AS SELECT g, v FROM src;",
+				&owner,
+				None,
+			)
+			.await
+			.unwrap();
+
+			ds.execute(
+				"LIVE SELECT * FROM w_grp; \
+				 LIVE SELECT * FROM w_grp WHERE id = w_grp:['a']; \
+				 LIVE SELECT * FROM w_grp WHERE id IN [w_grp:['a']]; \
+				 LIVE SELECT * FROM w_grp WHERE [w_grp:['a']] CONTAINS id; \
+				 LIVE SELECT * FROM w_all WHERE id = w_all:[]; \
+				 LIVE SELECT * FROM w_mat WHERE id = w_mat:1;",
+				&live,
+				None,
+			)
+			.await
+			.unwrap();
+
+			while recv.try_recv().is_ok() {}
+			ds.live_query_router_process().await.unwrap();
+
+			ds.execute("CREATE src:1 SET g = 'a', v = 10;", &owner, None).await.unwrap();
+			ds.execute("CREATE src:2 SET g = 'a', v = 20;", &owner, None).await.unwrap();
+			ds.execute("UPDATE src:1 SET v = 15;", &owner, None).await.unwrap();
+			ds.execute("DELETE src:2;", &owner, None).await.unwrap();
+			ds.execute("DELETE src:1;", &owner, None).await.unwrap();
+
+			ds.live_query_router_process().await.unwrap();
+			drain(&recv).await
+		}
+
+		let inline = run_views("inline").await;
+		let router = run_views("router").await;
+		// Per view action count:
+		// - `CREATE src:1`: w_grp CREATE (4 subs) + w_all UPDATE (1 sub) + w_mat:1 CREATE (1 sub) =
+		//   6
+		// - `CREATE src:2`: w_grp UPDATE (4 subs) + w_all UPDATE (1 sub) = 5
+		// - `UPDATE src:1`: w_mat:1 UPDATE (1 sub) = 1
+		// - `DELETE src:2`: w_grp UPDATE (4 subs) + w_all UPDATE (1 sub) = 5
+		// - `DELETE src:1`: w_grp DELETE (4 subs) + w_all UPDATE (1 sub) + w_mat:1 DELETE (1 sub) =
+		//   6
+		// Total = 23 notifications.
+		assert_eq!(inline.len(), 23, "inline notifications: {inline:?}");
+		assert_eq!(router.len(), 23, "router notifications: {router:?}");
+		assert_eq!(content(inline.clone()), content(router.clone()));
+		for notif in inline.iter().chain(router.iter()) {
+			let PublicValue::Object(obj) = &notif.result else {
+				panic!("expected object result on view notification: {notif:?}");
+			};
+			assert_eq!(
+				obj.get("id"),
+				Some(&notif.record),
+				"every view notification result must carry its canonical `id`: {notif:?}"
 			);
 		}
 	}

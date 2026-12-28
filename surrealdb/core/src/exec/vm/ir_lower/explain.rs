@@ -69,6 +69,7 @@ use crate::expr::logical::{
 	EvalMode, OutputPath, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction,
 };
 use crate::expr::match_plan::DetachMode;
+use crate::expr::operator::BindingPower;
 use crate::kvs::Direction;
 
 /// The deepest plan the tree descends through before it answers a capacity error.
@@ -112,6 +113,7 @@ pub(crate) fn explained_tree(
 		versioned: false,
 		measures: Vec::new(),
 		paging: None,
+		paged_limit: false,
 		prefilter: None,
 		topk: false,
 		depth: 0,
@@ -139,6 +141,7 @@ pub(super) fn region_root_name(ir: &Ir, region: RegionId) -> Option<String> {
 		versioned: false,
 		measures: Vec::new(),
 		paging: None,
+		paged_limit: false,
 		prefilter: None,
 		topk: false,
 		depth: 0,
@@ -263,6 +266,7 @@ const UNPROJECTED_ROWS: &[&str] = &[
 	"RecordIdScan",
 	"FullTextScan",
 	"KnnScan",
+	"SpatialNearestScan",
 	"BitmapScan",
 	"Union",
 	"Subquery",
@@ -341,6 +345,9 @@ struct TreeWalk<'a> {
 	/// The paging a scan below takes, for the scan to show as its own: set where a `Limit` stands
 	/// directly over the scan, taken by the scan.
 	paging: Option<Vec<(String, String)>>,
+	/// Whether the reading pipeline stops early at a `Limit` (no blocking sort, window, aggregate
+	/// or join intervenes above the source).
+	paged_limit: bool,
 	/// The text of the predicate a scan below judges of each record's stored bytes: set where the
 	/// filter that predicate belongs to stands directly over the scan, taken by the scan.
 	prefilter: Option<String>,
@@ -801,8 +808,10 @@ impl<'a> TreeWalk<'a> {
 	/// plan belongs to that statement alone.
 	fn nested(&mut self, region: RegionId) -> Result<PlanNode, IrError> {
 		let outer = std::mem::replace(&mut self.versioned, false);
+		let outer_paged = std::mem::replace(&mut self.paged_limit, false);
 		let node = self.region_plan(region);
 		self.versioned = outer;
+		self.paged_limit = outer_paged;
 		node
 	}
 
@@ -1066,9 +1075,138 @@ impl<'a> TreeWalk<'a> {
 			| OpKind::Expr(ExprOp::SessionParam {
 				name,
 			}) => format!("${name}"),
+			OpKind::Expr(ExprOp::Field {
+				name,
+			}) => name.to_string(),
+			OpKind::Expr(op @ ExprOp::Truthy) => match data.operands.as_slice() {
+				[inner] => self.text_of(*inner),
+				_ => op.tag().mnemonic().to_string(),
+			},
+			OpKind::Expr(
+				op @ ExprOp::ShortCircuit {
+					op: short,
+				},
+			) => match (data.operands.as_slice(), data.regions.as_slice()) {
+				([left], [lazy]) => match self.yielded(*lazy) {
+					Ok(right) => {
+						let bp = short_circuit_binding_power(*short);
+						let word = match short {
+							ShortCircuitOp::And => "AND",
+							ShortCircuitOp::Or => "OR",
+							ShortCircuitOp::NullCoalescing => "??",
+							ShortCircuitOp::TernaryCondition => "?:",
+						};
+						format!(
+							"{} {word} {}",
+							self.operand_text(*left, bp, None, false),
+							self.operand_text(right, bp, None, true),
+						)
+					}
+					Err(_) => op.tag().mnemonic().to_string(),
+				},
+				_ => op.tag().mnemonic().to_string(),
+			},
+			OpKind::Expr(
+				op @ ExprOp::Binary {
+					op: binary,
+				},
+			) => match data.operands.as_slice() {
+				[left, right] => {
+					let bp = BindingPower::for_binary_operator(binary);
+					let word = binary.to_sql();
+					let left = self.operand_text(*left, bp, Some(binary), false);
+					let right = self.operand_text(*right, bp, Some(binary), true);
+					if matches!(
+						binary,
+						BinaryOperator::Range
+							| BinaryOperator::RangeSkip
+							| BinaryOperator::RangeInclusive
+							| BinaryOperator::RangeSkipInclusive
+					) {
+						format!("{left}{word}{right}")
+					} else {
+						format!("{left} {word} {right}")
+					}
+				}
+				_ => op.tag().mnemonic().to_string(),
+			},
 			OpKind::Expr(op) => op.tag().mnemonic().to_string(),
 			OpKind::Phys(op) => op.tag().mnemonic().to_string(),
 			OpKind::Logical(op) => op.tag().mnemonic().to_string(),
+		}
+	}
+
+	/// The value of `value` without the truthiness coercions around it.
+	fn strip_truthy(&self, mut value: ValueId) -> ValueId {
+		while let Some(held) = self.ir.value(value)
+			&& let ValueDef::OpResult {
+				op,
+				..
+			} = held.def
+			&& let Some(data) = self.ir.op(op)
+			&& let (OpKind::Expr(ExprOp::Truthy), [inner]) = (&data.kind, data.operands.as_slice())
+		{
+			value = *inner;
+		}
+		value
+	}
+
+	/// The binding power of a binary or short-circuit operator that heads `value`, when one does.
+	fn binary_binding_power(&self, value: ValueId) -> Option<BindingPower> {
+		let value = self.strip_truthy(value);
+		let ValueDef::OpResult {
+			op,
+			..
+		} = self.ir.value(value)?.def
+		else {
+			return None;
+		};
+		match &self.ir.op(op)?.kind {
+			OpKind::Expr(ExprOp::ShortCircuit {
+				op,
+			}) => Some(short_circuit_binding_power(*op)),
+			OpKind::Expr(ExprOp::Binary {
+				op,
+			}) => Some(BindingPower::for_binary_operator(op)),
+			OpKind::Expr(_) | OpKind::Logical(_) | OpKind::Phys(_) => None,
+		}
+	}
+
+	/// The text of `operand` inside a binary or short-circuit expression of binding power
+	/// `parent_bp`, wrapped in parentheses when `operand` would otherwise bind differently.
+	fn operand_text(
+		&self,
+		operand: ValueId,
+		parent_bp: BindingPower,
+		parent_op: Option<&BinaryOperator>,
+		is_right: bool,
+	) -> String {
+		let text = self.text_of(operand);
+		let wrap = self.binary_binding_power(operand).is_some_and(|child_bp| {
+			child_bp < parent_bp
+				|| child_bp == parent_bp
+					&& if is_right {
+						matches!(
+							child_bp,
+							BindingPower::Nullish
+								| BindingPower::Range | BindingPower::Relation
+								| BindingPower::Equality | BindingPower::AddSub
+								| BindingPower::MulDiv
+						)
+					} else {
+						matches!(
+							child_bp,
+							BindingPower::Range
+								| BindingPower::Relation | BindingPower::Equality
+								| BindingPower::Power
+						)
+					} || matches!(parent_op, Some(BinaryOperator::Matches(_)))
+				&& child_bp == BindingPower::Relation
+		});
+		if wrap {
+			format!("({text})")
+		} else {
+			text
 		}
 	}
 
@@ -1090,6 +1228,7 @@ impl<'a> TreeWalk<'a> {
 	/// The conjuncts of the predicate a region yields, in the order the plan evaluates them: the
 	/// values the chain of lazy `AND`s joins, the first conjunct first.
 	fn conjuncts(&self, value: ValueId, out: &mut Vec<ValueId>) -> Result<(), IrError> {
+		let value = self.strip_truthy(value);
 		if let Some(held) = self.ir.value(value)
 			&& let ValueDef::OpResult {
 				op,
@@ -1115,27 +1254,12 @@ impl<'a> TreeWalk<'a> {
 	/// Whether `value` is a conjunct that an operator of lower precedence than `AND` heads: it is
 	/// written in parentheses where it stands among others.
 	fn is_loose(&self, value: ValueId) -> bool {
-		let op = self.ir.value(value).and_then(|held| match held.def {
-			ValueDef::OpResult {
-				op,
-				..
-			} => self.ir.op(op),
-			ValueDef::BlockArg {
-				..
-			} => None,
-		});
-		matches!(
-			op.map(|data| &data.kind),
-			Some(OpKind::Expr(ExprOp::ShortCircuit {
-				op: ShortCircuitOp::Or
-					| ShortCircuitOp::NullCoalescing
-					| ShortCircuitOp::TernaryCondition,
-			}))
-		)
+		self.binary_binding_power(value).is_some_and(|bp| bp < BindingPower::And)
 	}
 
 	/// The statement a conjunct tests membership in (`x INSIDE (statement)`), when it is one.
 	fn membership(&self, value: ValueId) -> Option<(ValueId, &'static str, OpId)> {
+		let value = self.strip_truthy(value);
 		let ValueDef::OpResult {
 			op,
 			..
@@ -1258,7 +1382,7 @@ impl<'a> TreeWalk<'a> {
 	fn is_true(&self, region: RegionId) -> bool {
 		self.yielded(region)
 			.ok()
-			.and_then(|value| match self.ir.value(value)?.def {
+			.and_then(|value| match self.ir.value(self.strip_truthy(value))?.def {
 				ValueDef::OpResult {
 					op,
 					..
@@ -1271,6 +1395,16 @@ impl<'a> TreeWalk<'a> {
 				matches!(&data.kind, OpKind::Expr(ExprOp::Literal(value))
 					if matches!(**value, crate::val::Value::Bool(true)))
 			})
+	}
+
+	/// The predicate and membership subqueries of a permission region: the predicate for the
+	/// definer, `<permission>` with no subquery children for a caller it is enforced on.
+	fn permission_predicate(&mut self, region: RegionId) -> Result<(String, Memberships), IrError> {
+		if self.scope.checked {
+			Ok(("<permission>".to_string(), Vec::new()))
+		} else {
+			self.predicate(region)
+		}
 	}
 
 	// -----------------------------------------------------------------------------------------
@@ -1299,7 +1433,7 @@ impl<'a> TreeWalk<'a> {
 		let repeats = access_repeats_records(&resolved, access);
 		let mut attrs = index_scan_attrs(table, index.index.as_str(), access, direction);
 		if let Some(decode) = decode {
-			if access_path::index_scan_is_id_only(repeats, access, self.versioned, Some(decode)) {
+			if access_path::index_scan_is_id_only(repeats, self.versioned, Some(decode)) {
 				attrs.push(("id_only".to_string(), "yes".to_string()));
 			} else {
 				attrs.push(("decode".to_string(), decode.describe()));
@@ -1417,13 +1551,25 @@ impl<'a> TreeWalk<'a> {
 			}
 			PhysOp::IndexLookup(attrs) => {
 				let key = self.text_of(self.operand(operands, 0)?);
-				let mut lookup = vec![
-					("table".to_string(), attrs.table.to_string()),
-					("index".to_string(), attrs.index.index.to_string()),
-					("access".to_string(), format!("{} = {key}", attrs.field)),
-				];
+				let (name, mut lookup) = match &attrs.index {
+					Some(index) => (
+						"IndexLookup",
+						vec![
+							("table".to_string(), attrs.table.to_string()),
+							("index".to_string(), index.index.to_string()),
+							("access".to_string(), format!("{} = {key}", attrs.field)),
+						],
+					),
+					None => (
+						"RecordIdLookup",
+						vec![
+							("table".to_string(), attrs.table.to_string()),
+							("access".to_string(), format!("{} = {key}", attrs.field)),
+						],
+					),
+				};
 				lookup.extend(self.paging.take().unwrap_or_default());
-				Ok(self.node("IndexLookup", ContextLevel::Database, lookup, vec![]))
+				Ok(self.node(name, ContextLevel::Database, lookup, vec![]))
 			}
 			PhysOp::IndexUnion(attrs) => {
 				let mut children = Vec::with_capacity(attrs.branches.len());
@@ -1510,11 +1656,18 @@ impl<'a> TreeWalk<'a> {
 				{
 					table.push(("decode".to_string(), decode.describe()));
 				}
+				// The read passes over a doc id whose sum of clause scores cannot enter the sort's
+				// top k.
+				if attrs.topk.as_ref().is_some_and(|(key, _)| key.rejects_entries) {
+					table.push(("topk_pushdown".to_string(), "score".to_string()));
+				}
 				if self.measure {
 					let mut node = self.node("BitmapScan", ContextLevel::Database, table, vec![]);
+					let anchored = regions.is_empty();
 					let kind = MeasureKind::Fusion {
 						// A bitmap with a region has a fallback; one with none is anchored.
-						anchored: regions.is_empty(),
+						anchored,
+						paged: anchored && self.paged_limit,
 					};
 					self.measured_beneath(&mut node, &attrs.table, plan, kind)?;
 					return Ok(node);
@@ -1822,11 +1975,13 @@ impl<'a> TreeWalk<'a> {
 				bitmap,
 				..
 			} => {
-				let condition = self.region_text(
-					*regions
-						.first()
-						.ok_or_else(|| invariant("an indexed count has no condition"))?,
-				)?;
+				let condition = self
+					.predicate(
+						*regions
+							.first()
+							.ok_or_else(|| invariant("an indexed count has no condition"))?,
+					)?
+					.0;
 				let children = match (btree, bitmap) {
 					(_, Some(shape)) => {
 						let plan = self.bitmap_plan_of(shape)?;
@@ -1868,6 +2023,28 @@ impl<'a> TreeWalk<'a> {
 		regions: &[RegionId],
 	) -> Result<PlanNode, IrError> {
 		let index = self.resolve(&attrs.index)?;
+		// A search of a `SPATIAL` index is the exact nearest search of a point: it shows the
+		// centre and the condition it judges on each candidate, and has no width or dimension.
+		if matches!(index.definition().index, crate::catalog::Index::Spatial) {
+			let center = match attrs.vector.as_ref() {
+				[x, y] => format!("({}, {})", x.as_float(), y.as_float()),
+				_ => "deferred".to_string(),
+			};
+			let mut scan = vec![
+				("index".to_string(), attrs.index.index.to_string()),
+				("k".to_string(), attrs.k.to_string()),
+				("center".to_string(), center),
+			];
+			if let Some(filter) = &attrs.filter {
+				let mut slots = regions.iter().copied().skip(filter.permission_regions());
+				let residual = filter.residual.then(|| slots.next()).flatten();
+				let matches = filter.matches_condition.then(|| slots.next()).flatten();
+				if let Some(region) = matches.or(residual) {
+					scan.push(("predicate".to_string(), self.region_text(region)?));
+				}
+			}
+			return Ok(self.node("SpatialNearestScan", ContextLevel::Database, scan, vec![]));
+		}
 		// A query vector known only when the statement runs is evaluated as the scan opens: the
 		// plan holds no dimension for it. A parameter of the request is known when the statement
 		// is reached, and has the index's dimension, as any vector the search accepts does.
@@ -1926,12 +2103,17 @@ impl<'a> TreeWalk<'a> {
 				None => residual,
 			};
 		}
+		let mut memberships: Memberships = Vec::new();
 		if let Some(region) = judged {
-			scan.push(("predicate".to_string(), self.region_text(region)?));
+			let (text, members) = self.predicate(region)?;
+			scan.push(("predicate".to_string(), text));
+			memberships = members;
 		}
+		let redacts_access_paths = self.scope.checked && judges_permission;
 		match prefilter_node {
 			Some(plan) if self.measure => {
 				let mut node = self.node("KnnScan", ContextLevel::Database, scan, vec![]);
+				node.redacts_access_paths = redacts_access_paths;
 				let kind = MeasureKind::Prefilter {
 					versioned: self.versioned,
 					index,
@@ -1940,13 +2122,17 @@ impl<'a> TreeWalk<'a> {
 					judges_permission,
 				};
 				self.measured_beneath(&mut node, &attrs.table, plan, kind)?;
+				node.children.extend(memberships);
 				Ok(node)
 			}
 			Some(plan) => {
-				let children = self.bitmap_nodes(&plan);
-				Ok(self.node("KnnScan", ContextLevel::Database, scan, children))
+				let mut children = self.bitmap_nodes(&plan);
+				children.extend(memberships);
+				let mut node = self.node("KnnScan", ContextLevel::Database, scan, children);
+				node.redacts_access_paths = redacts_access_paths;
+				Ok(node)
 			}
-			None => Ok(self.node("KnnScan", ContextLevel::Database, scan, vec![])),
+			None => Ok(self.node("KnnScan", ContextLevel::Database, scan, memberships)),
 		}
 	}
 
@@ -2003,14 +2189,21 @@ impl<'a> TreeWalk<'a> {
 			} => {
 				let paging = self.paging_of(data.operands.as_slice(), *limit, *start);
 				let takes = limit.is_some() && self.body_takes_paging(source, &ops[..at]);
+				let outer_paged = if limit.is_some() {
+					std::mem::replace(&mut self.paged_limit, true)
+				} else {
+					self.paged_limit
+				};
 				if takes {
 					self.paging = Some(paging);
 					let node = self.row_chain(source, ops, at);
 					self.paging = None;
+					self.paged_limit = outer_paged;
 					return node;
 				}
-				let child = self.row_chain(source, ops, at)?;
-				Ok(self.node("Limit", ContextLevel::Database, paging, vec![child]))
+				let child = self.row_chain(source, ops, at);
+				self.paged_limit = outer_paged;
+				Ok(self.node("Limit", ContextLevel::Database, paging, vec![child?]))
 			}
 			PhysOp::Filter if at == 0 && self.prefiltered_scan(source) => {
 				self.filter_into_scan(op, |this| this.plan_of(source))
@@ -2351,20 +2544,34 @@ impl<'a> TreeWalk<'a> {
 			} => {
 				let input = self.operand(operands, 0)?;
 				let paging = self.paging_of(operands, *limit, *start);
+				let outer_paged = if limit.is_some() {
+					std::mem::replace(&mut self.paged_limit, true)
+				} else {
+					self.paged_limit
+				};
 				if limit.is_some() && self.takes_paging(input) {
 					self.paging = Some(paging);
 					let node = self.plan_of(input);
 					self.paging = None;
+					self.paged_limit = outer_paged;
 					return node;
 				}
-				let child = self.plan_of(input)?;
-				Ok(self.node("Limit", ContextLevel::Database, paging, vec![child]))
+				let child = self.plan_of(input);
+				self.paged_limit = outer_paged;
+				Ok(self.node("Limit", ContextLevel::Database, paging, vec![child?]))
 			}
-			PhysOp::Join(attrs) => self.join(op, attrs),
+			PhysOp::Join(attrs) => {
+				let outer_paged = std::mem::replace(&mut self.paged_limit, false);
+				let res = self.join(op, attrs);
+				self.paged_limit = outer_paged;
+				res
+			}
 			PhysOp::Probe {
 				field,
 			} => {
-				let child = self.plan_of(self.operand(operands, 0)?)?;
+				let outer_paged = std::mem::replace(&mut self.paged_limit, false);
+				let child = self.plan_of(self.operand(operands, 0)?);
+				self.paged_limit = outer_paged;
 				Ok(self.node(
 					"Probe",
 					ContextLevel::Database,
@@ -2372,7 +2579,7 @@ impl<'a> TreeWalk<'a> {
 						("field".to_string(), field.to_string()),
 						("outer".to_string(), self.text_of(self.operand(operands, 1)?)),
 					],
-					vec![child],
+					vec![child?],
 				))
 			}
 			PhysOp::Filter
@@ -2401,9 +2608,19 @@ impl<'a> TreeWalk<'a> {
 			| PhysOp::Project(_) => {
 				self.topk =
 					matches!(kind, PhysOp::Sort(attrs) if attrs.pushdown && attrs.keep.is_some());
+				let resets_paged = matches!(
+					kind,
+					PhysOp::KnnTopK(_) | PhysOp::Sort(_) | PhysOp::Window(_) | PhysOp::Aggregate(_)
+				);
+				let outer_paged = if resets_paged {
+					std::mem::replace(&mut self.paged_limit, false)
+				} else {
+					self.paged_limit
+				};
 				let input = self.operand(operands, 0)?;
 				let child = self.plan_of(input);
 				self.topk = false;
+				self.paged_limit = outer_paged;
 				self.relational_over(op, kind, child?)
 			}
 			PhysOp::TableScan(_)
@@ -2588,40 +2805,43 @@ impl<'a> TreeWalk<'a> {
 				let [predicate, once @ ..] = regions else {
 					return Err(invariant("a permission filter has no predicate region"));
 				};
-				// The predicate is the definer's: a caller it is enforced on is shown a
-				// placeholder in its place.
-				let shown = |this: &Self, region: RegionId| -> Result<String, IrError> {
-					if this.scope.checked {
-						Ok("<permission>".to_string())
-					} else {
-						this.region_text(region)
-					}
-				};
+				let mut children = vec![child];
+				let (text, memberships) = self.permission_predicate(*predicate)?;
+				children.extend(memberships);
 				let mut shown_attrs = Vec::new();
 				if let Some(region) = once.first() {
-					shown_attrs.push(("once".to_string(), shown(self, *region)?));
+					let (once_text, once_memberships) = self.permission_predicate(*region)?;
+					children.extend(once_memberships);
+					shown_attrs.push(("once".to_string(), once_text));
 				}
 				if once.is_empty() || !self.is_true(*predicate) {
-					shown_attrs.push(("predicate".to_string(), shown(self, *predicate)?));
+					shown_attrs.push(("predicate".to_string(), text));
 				}
 				if self.ir.frame(data.frame).is_some_and(|frame| frame.eval.auth.is_some()) {
 					shown_attrs.push(("auth".to_string(), "limited".to_string()));
 				}
 				let mut node =
-					self.node("PermissionFilter", ContextLevel::Database, shown_attrs, vec![child]);
+					self.node("PermissionFilter", ContextLevel::Database, shown_attrs, children);
 				node.redacts_access_paths = attrs.hides_access_paths;
 				node.hides_metrics = self.scope.checked;
 				Ok(node)
 			}
 			PhysOp::Layer(attrs) => {
-				// The derivations the guards read follow the columns' regions.
-				let judged = attrs.judged.as_ref().map_or(0, ComputedReadsShape::derived_regions);
-				let regions = regions
-					.len()
-					.checked_sub(judged)
-					.map(|columns| &regions[..columns])
-					.ok_or_else(|| invariant("a layer hosts a region for each field it derives"))?;
-				let columns = self.layer_attrs(&attrs.fields, &attrs.names, regions)?;
+				let columns = if let Some(positions) = &attrs.key_positions {
+					self.key_layer_attrs(&attrs.fields, &attrs.names, positions)?
+				} else {
+					// The derivations the guards read follow the columns' regions.
+					let judged =
+						attrs.judged.as_ref().map_or(0, ComputedReadsShape::derived_regions);
+					let regions = regions
+						.len()
+						.checked_sub(judged)
+						.map(|columns| &regions[..columns])
+						.ok_or_else(|| {
+							invariant("a layer hosts a region for each field it derives")
+						})?;
+					self.layer_attrs(&attrs.fields, &attrs.names, regions)?
+				};
 				let mut node =
 					self.node("ProjectLayer", ContextLevel::Database, columns, vec![child]);
 				node.hides_metrics = self.scope.checked;
@@ -2982,7 +3202,18 @@ impl<'a> TreeWalk<'a> {
 				));
 				attrs.push(("target_binding".to_string(), path.target_binding.clone()));
 				if let Some(selector) = path.selector {
-					attrs.push(("search".to_string(), selector.attr()));
+					let search = if path.cost {
+						selector.cheapest_attr()
+					} else {
+						selector.attr()
+					};
+					attrs.push(("search".to_string(), search));
+				}
+				if path.cost {
+					let region = *regions
+						.first()
+						.ok_or_else(|| invariant("a path search lacks its cost region"))?;
+					attrs.push(("cost".to_string(), self.predicate(region)?.0));
 				}
 				if let Some(label) = &path.target_label {
 					attrs.push(("target_label".to_string(), label.as_str().to_string()));
@@ -2999,7 +3230,9 @@ impl<'a> TreeWalk<'a> {
 				if path.reversed {
 					attrs.push(("reversed".to_string(), "true".to_string()));
 				}
-				if path.selector.is_some() {
+				if path.cost {
+					"CheapestPathExpand"
+				} else if path.selector.is_some() {
 					"ShortestPathExpand"
 				} else {
 					"PathExpand"
@@ -3086,14 +3319,17 @@ impl<'a> TreeWalk<'a> {
 			};
 			keys.push(format!("{} = {}", self.region_text(*left)?, self.region_text(*right)?));
 		}
+		let mut memberships: Memberships = Vec::new();
 		let residual = match attrs.residual {
-			true => Some(
-				self.region_text(
+			true => {
+				let (text, members) = self.predicate(
 					*regions
 						.get(key_regions)
 						.ok_or_else(|| invariant("a join lacks its residual region"))?,
-				)?,
-			),
+				)?;
+				memberships = members;
+				Some(text)
+			}
 			false => None,
 		};
 		let looked_up = match attrs.lookup {
@@ -3129,26 +3365,24 @@ impl<'a> TreeWalk<'a> {
 		if attrs.build == JoinBuild::Left {
 			// The left input whose one row the join holds, then the right input it streams past
 			// that row.
-			return Ok(self.node(
-				"SingleRowJoin",
-				ContextLevel::Database,
-				join,
-				vec![probe, build],
-			));
+			let mut children = vec![probe, build];
+			children.extend(memberships);
+			return Ok(self.node("SingleRowJoin", ContextLevel::Database, join, children));
 		}
 		Ok(match looked_up {
 			// The lookup's right input, the hash join's it hands the rest of the left rows to, and
 			// the left input.
 			Some(looked_up) => {
 				join.push(("lookups".to_string(), format!("{LOOKUP_EVALUATIONS}, then hash")));
-				self.node(
-					"IndexLoopJoin",
-					ContextLevel::Database,
-					join,
-					vec![looked_up, build, probe],
-				)
+				let mut children = vec![looked_up, build, probe];
+				children.extend(memberships);
+				self.node("IndexLoopJoin", ContextLevel::Database, join, children)
 			}
-			None => self.node("HashJoin", ContextLevel::Database, join, vec![build, probe]),
+			None => {
+				let mut children = vec![build, probe];
+				children.extend(memberships);
+				self.node("HashJoin", ContextLevel::Database, join, children)
+			}
 		})
 	}
 
@@ -3319,6 +3553,55 @@ impl<'a> TreeWalk<'a> {
 					EvalMode::Computed => " @computed",
 				}
 			});
+			columns.push(text);
+		}
+		Ok(vec![("columns".to_string(), columns.join(", "))])
+	}
+
+	fn key_layer_attrs(
+		&self,
+		shape: &FieldsShape,
+		names: &[OutputPath],
+		positions: &[u32],
+	) -> Result<Vec<(String, String)>, IrError> {
+		let FieldsShape::Select(fields) = shape else {
+			return Err(invariant("a projection layer is a VALUE projection"));
+		};
+		let count =
+			fields.iter().filter(|field| matches!(field, FieldShape::Single { .. })).count();
+		if positions.len() != count {
+			return Err(invariant("a key-part layer holds a position per column"));
+		}
+		let mut columns = Vec::with_capacity(count);
+		let mut at = 0usize;
+		let mut unaliased = names.iter();
+		for field in fields.iter() {
+			let FieldShape::Single {
+				alias,
+				kind,
+			} = field
+			else {
+				continue;
+			};
+			let pos = positions[at];
+			at += 1;
+			let name = match alias {
+				Some(alias) => alias.name().clone(),
+				None => unaliased
+					.next()
+					.ok_or_else(|| invariant("a layer names each unaliased column"))?
+					.name()
+					.clone(),
+			};
+			let mut text = if self.scope.checked {
+				format!("{name} = <computed>")
+			} else {
+				format!("{name} = id[{pos}]")
+			};
+			if let Some(kind) = kind {
+				text.push_str(&format!(" : {}", kind.to_sql()));
+			}
+			text.push_str(" @key");
 			columns.push(text);
 		}
 		Ok(vec![("columns".to_string(), columns.join(", "))])
@@ -3635,4 +3918,246 @@ pub(crate) fn analysis_of(
 		format: *format,
 		redact,
 	})
+}
+
+/// The binding power of a short-circuit operator.
+fn short_circuit_binding_power(op: ShortCircuitOp) -> BindingPower {
+	match op {
+		ShortCircuitOp::NullCoalescing | ShortCircuitOp::TernaryCondition => BindingPower::Nullish,
+		ShortCircuitOp::Or => BindingPower::Or,
+		ShortCircuitOp::And => BindingPower::And,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	#[cfg(feature = "kv-mem")]
+	use surrealdb_cnf::ConfigMap;
+	use surrealdb_strand::Strand;
+	use surrealdb_types::ToSql;
+
+	use super::{ExplainScope, Purpose, explained_tree};
+	use crate::exec::ir::expr::ops::{ExprOp, NestedStrategy, ShortCircuitOp};
+	use crate::exec::ir::iface::region_kind::RegionKind;
+	use crate::exec::ir::iface::types::TypeKnowledge;
+	use crate::exec::ir::phys::ops::{PermissionFilterAttrs, PhysOp};
+	#[cfg(feature = "kv-mem")]
+	use crate::exec::operators::test_util::TestDb;
+	use crate::exec::vm::ir_lower::NoIndexes;
+	use crate::exec::vm::ir_lower::pipe::tests::scan;
+	use crate::exec::vm::ir_lower::tests::Builder;
+	use crate::expr::logical::GuardKind;
+	use crate::expr::{BinaryOperator, ExplainFormat};
+	use crate::val::Value;
+
+	#[cfg(feature = "kv-mem")]
+	async fn explain_lines(db: &TestDb, sql: &str) -> String {
+		let session = TestDb::owner();
+		let mut responses = db.datastore().execute(sql, &session, None).await.expect("query runs");
+		let last = responses.pop().expect("a statement answered");
+		let value = last.result.expect("explain succeeds");
+		format!("{value:?}")
+	}
+
+	#[cfg(feature = "kv-mem")]
+	#[tokio::test]
+	async fn explain_parenthesizes_or_under_and_in_table_scan_and_filter() {
+		let setup = "
+			DEFINE TABLE d SCHEMALESS PERMISSIONS FULL;
+			DEFINE INDEX by_k ON d FIELDS k;
+			DEFINE INDEX vec ON d FIELDS v HNSW DIMENSION 2;
+		";
+		let db = TestDb::new_with_config(setup, ConfigMap::empty()).await;
+
+		let table_scan = explain_lines(
+			&db,
+			"EXPLAIN SELECT id FROM d WITH NOINDEX WHERE k = 1 AND (m = 1 OR m = 2);",
+		)
+		.await;
+		assert!(
+			table_scan.contains("predicate: k = 1 AND (m = 1 OR m = 2), pre_decode_filter: yes"),
+			"TableScan prefilter should keep parentheses around OR under AND: {table_scan}"
+		);
+
+		let filter = explain_lines(
+			&db,
+			"EXPLAIN SELECT id FROM d WHERE k = 1 AND n = 2 AND (m = 1 OR m = 2);",
+		)
+		.await;
+		assert!(
+			filter.contains("predicate: n = 2 AND (m = 1 OR m = 2)"),
+			"Filter residual should keep parentheses around OR under AND: {filter}"
+		);
+
+		let knn = explain_lines(
+			&db,
+			"EXPLAIN SELECT id FROM d WHERE v <|2, 40|> [1.0, 0.0] AND n = 2 AND (m = 1 OR m = 2);",
+		)
+		.await;
+		assert!(
+			knn.contains("predicate: n = 2 AND (m = 1 OR m = 2)"),
+			"KnnScan residual should render AND/OR with parentheses: {knn}"
+		);
+	}
+
+	#[test]
+	fn explain_synthesized_ops_and_permission_filter_parenthesize_or_under_and() {
+		let mut b = Builder::new();
+		let rows = scan(&mut b);
+		let perm = b.add_phys_value(
+			PhysOp::PermissionFilter(Box::new(PermissionFilterAttrs {
+				guard: GuardKind::Read,
+				computed: None,
+				hides_access_paths: false,
+			})),
+			&[rows],
+		);
+		b.region_with_args(
+			perm,
+			RegionKind::PermissionFrame,
+			&[TypeKnowledge::Unknown, TypeKnowledge::Unknown],
+			|b, _| {
+				// `id INSIDE (subquery) AND ((a ?? b) OR m = 2) AND a - (b + c) = (x ** y) ** z`
+				let id = b.add(
+					ExprOp::Field {
+						name: Strand::from("id"),
+					},
+					&[],
+				);
+				let subq_op = b.add_with_regions(ExprOp::Subquery(NestedStrategy::Apply), &[]);
+				b.open_with(subq_op, RegionKind::Subquery, &[], |b, _| {
+					let inner_rows = scan(b);
+					b.yield_phys(inner_rows);
+				});
+				let subq = b.result_of(subq_op);
+				let inside = b.binary(BinaryOperator::Inside, id, subq);
+
+				let a = b.add(
+					ExprOp::Field {
+						name: Strand::from("a"),
+					},
+					&[],
+				);
+				let b_field = b.add(
+					ExprOp::Field {
+						name: Strand::from("b"),
+					},
+					&[],
+				);
+				let coalesce_op = b.add_with_regions(
+					ExprOp::ShortCircuit {
+						op: ShortCircuitOp::NullCoalescing,
+					},
+					&[a],
+				);
+				b.region_with_args(coalesce_op, RegionKind::LazyOperand, &[], |_, _| b_field);
+				let coalesce = b.result_of(coalesce_op);
+				let m2 = b.add(
+					ExprOp::Field {
+						name: Strand::from("m"),
+					},
+					&[],
+				);
+				let two_m = b.literal(Value::from(2_i64));
+				let m_eq_2 = b.binary(BinaryOperator::Equal, m2, two_m);
+				let or_op = b.add_with_regions(
+					ExprOp::ShortCircuit {
+						op: ShortCircuitOp::Or,
+					},
+					&[coalesce],
+				);
+				b.region_with_args(or_op, RegionKind::LazyOperand, &[], |_, _| m_eq_2);
+				let or_val = b.result_of(or_op);
+				let or_truthy = b.add(ExprOp::Truthy, &[or_val]);
+
+				let a2 = b.add(
+					ExprOp::Field {
+						name: Strand::from("a"),
+					},
+					&[],
+				);
+				let b2 = b.add(
+					ExprOp::Field {
+						name: Strand::from("b"),
+					},
+					&[],
+				);
+				let c2 = b.add(
+					ExprOp::Field {
+						name: Strand::from("c"),
+					},
+					&[],
+				);
+				let b_plus_c = b.binary(BinaryOperator::Add, b2, c2);
+				let a_sub_sum = b.binary(BinaryOperator::Subtract, a2, b_plus_c);
+
+				let x = b.add(
+					ExprOp::Field {
+						name: Strand::from("x"),
+					},
+					&[],
+				);
+				let y = b.add(
+					ExprOp::Field {
+						name: Strand::from("y"),
+					},
+					&[],
+				);
+				let z = b.add(
+					ExprOp::Field {
+						name: Strand::from("z"),
+					},
+					&[],
+				);
+				let x_pow_y = b.binary(BinaryOperator::Power, x, y);
+				let pow_chain = b.binary(BinaryOperator::Power, x_pow_y, z);
+				let arith_eq = b.binary(BinaryOperator::Equal, a_sub_sum, pow_chain);
+
+				let and_inner = b.add_with_regions(
+					ExprOp::ShortCircuit {
+						op: ShortCircuitOp::And,
+					},
+					&[or_truthy],
+				);
+				b.region_with_args(and_inner, RegionKind::LazyOperand, &[], |_, _| arith_eq);
+				let and_inner_val = b.result_of(and_inner);
+
+				let and_op = b.add_with_regions(
+					ExprOp::ShortCircuit {
+						op: ShortCircuitOp::And,
+					},
+					&[inside],
+				);
+				b.region_with_args(and_op, RegionKind::LazyOperand, &[], |_, _| and_inner_val);
+				let and_val = b.result_of(and_op);
+				b.add(ExprOp::Truthy, &[and_val])
+			},
+		);
+		let perm_rows = b.result_of(perm);
+		let explain = b.add_phys_value(
+			PhysOp::Explain {
+				analyze: false,
+				format: ExplainFormat::Text,
+			},
+			&[perm_rows],
+		);
+		b.yield_phys(b.result_of(explain));
+
+		let scope = ExplainScope {
+			checked: false,
+			indexes: &NoIndexes,
+		};
+		let tree = explained_tree(&b.ir, explain, &scope, Purpose::Plan).expect("tree builds");
+		let rendered = crate::exec::vm::explain::render(&tree, ExplainFormat::Text, None).to_sql();
+		assert!(
+			rendered.contains(
+				"predicate: id INSIDE (subquery) AND ((a ?? b) OR m = 2) AND a - (b + c) = (x ** y) ** z"
+			),
+			"PermissionFilter with synthesized ops should parenthesize according to BindingPower and associativity: {rendered}"
+		);
+		assert!(
+			rendered.contains("Subquery [ctx: Db] [strategy: apply]"),
+			"PermissionFilter should attach membership subquery children: {rendered}"
+		);
+	}
 }

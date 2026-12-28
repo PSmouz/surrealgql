@@ -261,6 +261,8 @@ pub(crate) enum DdlOperand {
 	Batch,
 	/// The `START` of a sequence.
 	Start,
+	/// The `INCREMENT` of a sequence.
+	Increment,
 	/// The `DURATION FOR GRANT` of an access method.
 	GrantDuration,
 	/// The `DURATION FOR TOKEN` of a user or an access method.
@@ -311,6 +313,7 @@ const VALUE: DdlStep = DdlStep::Operand(DdlOperand::Value);
 const TIMEOUT: DdlStep = DdlStep::Operand(DdlOperand::Timeout);
 const BATCH: DdlStep = DdlStep::Operand(DdlOperand::Batch);
 const START: DdlStep = DdlStep::Operand(DdlOperand::Start);
+const INCREMENT: DdlStep = DdlStep::Operand(DdlOperand::Increment);
 const GRANT: DdlStep = DdlStep::Operand(DdlOperand::GrantDuration);
 const TOKEN: DdlStep = DdlStep::Operand(DdlOperand::TokenDuration);
 const SESSION: DdlStep = DdlStep::Operand(DdlOperand::SessionDuration);
@@ -348,7 +351,7 @@ pub(crate) fn guard_order(form: DdlForm) -> &'static [DdlStep] {
 		DdlForm::DefineConfig => &[W, A, CONFIG_NS, CONFIG_DB, MIDDLEWARE, S],
 		DdlForm::DefineApi => &[W, A, PATH, MIDDLEWARE, COMMENT, S],
 		DdlForm::DefineBucket => &[W, A, NAME, BACKEND, COMMENT, S],
-		DdlForm::DefineSequence => &[W, A, NAME, TIMEOUT, BATCH, START, S],
+		DdlForm::DefineSequence => &[W, A, NAME, TIMEOUT, BATCH, START, INCREMENT, S],
 		DdlForm::RemoveNamespace
 		| DdlForm::RemoveDatabase
 		| DdlForm::RemoveAnalyzer
@@ -376,7 +379,7 @@ pub(crate) fn guard_order(form: DdlForm) -> &'static [DdlStep] {
 		DdlForm::AlterDatabase => &[W, A, NAME, S],
 		DdlForm::AlterTable => &[NAME, W, A, S],
 		DdlForm::AlterApi => &[W, A, PATH, MIDDLEWARE, S],
-		DdlForm::AlterSequence => &[W, A, NAME, TIMEOUT, S],
+		DdlForm::AlterSequence => &[W, A, NAME, TIMEOUT, INCREMENT, S],
 		DdlForm::AlterField => &[W, A, FIELD, TABLE, S],
 		DdlForm::AlterParam => &[W, A, VALUE, S],
 		DdlForm::AlterBucket | DdlForm::AlterAnalyzer | DdlForm::AlterAccess => &[W, A, NAME, S],
@@ -790,6 +793,26 @@ impl<'e> Slots<'e> {
 // Written clauses and stored encodings
 // ---------------------------------------------------------------------------------------------
 
+/// The resource a DDL statement on the objects of `table` is authorised as: `kind`, or, for the
+/// SQL front ends' metadata table (`__sql_metadata`), [`ResourceKind::Any`], which only an owner
+/// may edit. The table holds the grants and row-level security the SQL front ends enforce, so a
+/// principal below owner may not remove, redefine or hook it. A definition that only creates what
+/// is absent (`IF NOT EXISTS`, `if_absent`) is the one a SQL front end writes for its own DDL, so
+/// it keeps `kind` here. This decides only from the name as written. Every statement on that
+/// table, and every one whose table name is evaluated, is checked again once the name resolves
+/// (`StoreInstr::AllowTableSchema`), where only an owner or a SQL dialect request passes.
+pub(super) fn table_ddl_resource(
+	table: &Expr,
+	kind: ResourceKind,
+	if_absent: bool,
+) -> ResourceKind {
+	if !if_absent && written_text(table).is_some_and(|name| name == "__sql_metadata") {
+		ResourceKind::Any
+	} else {
+		kind
+	}
+}
+
 /// The name `expr` gives by being written, an identifier or a string literal, or `None` when it
 /// gives one only by being evaluated.
 pub(super) fn written_text(expr: &Expr) -> Option<String> {
@@ -916,12 +939,16 @@ pub(super) fn literal_value(expr: &Expr) -> Option<Value> {
 /// A stored definition as the VM's codec reads it.
 ///
 /// `codec` is the one of the entry the statement is bound for: a kind it leaves out is not read.
+/// The definition is encoded at this build's release, so a clause no earlier release reads plans
+/// like any other: the template is a value, not a write, and the VM encodes it again at the
+/// feature level of the store it writes, which refuses a clause the level does not admit.
 pub(super) fn stored_value<T: crate::key::KVValue>(
 	codec: &'static Codec,
 	value: &T,
 	ty: &'static str,
 ) -> Planned<Value> {
-	decode_stored(codec, value.kv_encode_value(), ty)
+	let encoded = value.kv_encode_value_at(&surrealdb_kvs::EncodeContext::CURRENT);
+	decode_stored(codec, encoded.map(|encoded| encoded.bytes), ty)
 }
 
 /// [`stored_value`] over the bytes the definition encoded to.
@@ -974,6 +1001,17 @@ pub(super) fn protected_arg_refusal<K>(args: &[(String, K)]) -> Option<Refusal> 
 	)
 }
 
+/// The refusal the body raises for a parameter that takes a protected name, if it raises one.
+///
+/// A query reads the session's value of `$auth`, `$access`, `$token` and `$session`, so a
+/// `DEFINE PARAM` of one would be stored and listed but never read. It is refused the way `LET`
+/// refuses the name.
+pub(super) fn protected_param_refusal(name: &str) -> Option<Refusal> {
+	surrealdb_cnf::PROTECTED_PARAM_NAMES.contains(&name).then(|| Refusal::ProtectedParam {
+		name: name.to_owned(),
+	})
+}
+
 /// The refusal the body raises for an alias that is no GraphQL name, if it raises one.
 pub(super) fn alias_refusal(alias: &Option<String>, kind: &str) -> Option<Refusal> {
 	let error = crate::ddl::define::validate_graphql_alias(alias, kind).err()?;
@@ -1023,6 +1061,17 @@ pub(super) fn canonical_field_name(idiom: &crate::expr::Idiom) -> Option<crate::
 	Some(crate::expr::Idiom(out))
 }
 
+/// Whether `stmt` binds its name, table and comment as written, so its plan evaluates none of
+/// them. The variable walks a statement cache admits by do not enter a schema statement, so this
+/// is what keeps a compilation from folding a binding of one request into the next.
+pub(crate) fn field_operands_are_written(
+	stmt: &crate::expr::statements::define::DefineFieldStatement,
+) -> bool {
+	matches!(&stmt.name, Expr::Idiom(idiom) if canonical_field_name(idiom).is_some())
+		&& written_text(&stmt.what).is_some()
+		&& written_comment(&stmt.comment).is_some()
+}
+
 /// The constant the operand `slot` of a statement's op holds, when a literal defines it.
 pub(crate) fn literal_operand<'a>(
 	ir: &'a Ir,
@@ -1049,7 +1098,9 @@ pub(crate) fn literal_operand<'a>(
 
 /// The path the field name operand `slot` writes, and the slots of the operands that follow it
 /// for the subscripts it leaves to be evaluated, in the order the path holds them. `None` for an
-/// operand that is no written text.
+/// operand that is no written text, and for written text that does not parse as a path: the
+/// statement reads the text as an evaluated name, whose parse error is raised when the statement
+/// runs, so a statement that is never reached raises nothing.
 pub(crate) fn written_path(
 	ir: &Ir,
 	operands: &[ValueId],
@@ -1059,9 +1110,9 @@ pub(crate) fn written_path(
 	let Some(Value::String(text)) = literal_operand(ir, operands, slot)? else {
 		return Ok(None);
 	};
-	let idiom = crate::expr::Idiom::from_str(text.as_str()).map_err(|_| {
-		IrError::Stale("ir::logical::ddl: a written field path that does not parse")
-	})?;
+	let Ok(idiom) = crate::expr::Idiom::from_str(text.as_str()) else {
+		return Ok(None);
+	};
 	let evaluated = idiom
 		.0
 		.iter()
@@ -1123,7 +1174,7 @@ pub(crate) fn field_definition_of(
 	// function and names no catalog table.
 	let bytes = crate::catalog::stored::vtable::encode_at::<crate::catalog::StoredFieldDefinition>(
 		value,
-		&surrealdb_kvs::EncodeContext::LEGACY,
+		&surrealdb_kvs::EncodeContext::CURRENT,
 	)
 	.map(|encoded| encoded.bytes)
 	.map_err(|_| IrError::Stale("ir::logical::ddl: a field template that does not encode"))?;

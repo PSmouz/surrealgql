@@ -237,9 +237,22 @@ impl DoublePriorityQueue {
 	}
 }
 
-/// Treats f64 as a sortable data type.
-/// It provides an implementation so it can be used as a key in a BTreeMap or
-/// BTreeSet.
+/// Whether a candidate at distance `a` ranks before one at distance `b` in a
+/// graph walk, in the order [`FloatKey`] ranks them: `a < b` between numbers,
+/// so `-0.0` and `0.0` stay equal, and [`f64::total_cmp`] where either is a
+/// `NaN`. The positive `NaN`, which a cosine distance answers for a vector with
+/// no direction, ranks after every number, so a walk bounded by it admits every
+/// number. A `NaN` with the sign bit set, as `0 / 0` or `∞ - ∞` gives on x86_64
+/// under another metric, ranks before every number, as the queue and the result
+/// pop it, so a walk that meets one goes on.
+#[inline]
+pub(super) fn nearer(a: f64, b: f64) -> bool {
+	// `a < b` holds only between numbers, so the `NaN` checks run only where it fails.
+	a < b || ((a.is_nan() || b.is_nan()) && a.total_cmp(&b).is_lt())
+}
+
+/// A distance as a key of a `BTreeMap` or `BTreeSet`, ordered by
+/// [`f64::total_cmp`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FloatKey(f64);
 impl From<FloatKey> for f64 {
@@ -305,13 +318,15 @@ impl KnnResultBuilder {
 		}
 	}
 
-	/// Check if we accept a new entry with the provided distance.
-	/// We accept only if the list is not full and the distance is closer
-	/// than the farest element in the list
+	/// Whether an offer at `submitted_dist` can place in the result: always
+	/// while the result has room, and once it is full only when the offer is
+	/// not farther than its farthest slot. Distances compare as [`nearer`]
+	/// ranks them, so a `NaN` offer is turned away by a result bounded by a
+	/// number, and a result bounded by a `NaN` takes every number.
 	pub(super) fn check_add(&self, submitted_dist: f64) -> bool {
 		if self.priority_list.len() >= self.knn
 			&& let Some((max_dist, _)) = self.priority_list.last()
-			&& submitted_dist > max_dist.0
+			&& nearer(max_dist.0, submitted_dist)
 		{
 			return false;
 		}
@@ -626,6 +641,24 @@ pub(super) mod tests {
 		}
 	}
 
+	/// `nearer` is `<` between numbers, zeros of either sign equal, and ranks a
+	/// `NaN` after every number, as `FloatKey` ranks the positive `NaN`.
+	#[test]
+	fn nearer_ranks_nan_after_every_number() {
+		use crate::trees::knn::nearer;
+		let numbers = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY];
+		for a in numbers {
+			for b in numbers {
+				assert_eq!(nearer(a, b), a < b, "{a} {b}");
+			}
+			assert!(nearer(a, f64::NAN), "{a}");
+			assert!(!nearer(f64::NAN, a), "{a}");
+			assert_eq!(nearer(a, f64::NAN), FloatKey::from(a) < FloatKey::from(f64::NAN), "{a}");
+		}
+		assert!(!nearer(f64::NAN, f64::NAN));
+		assert!(!nearer(-0.0, 0.0) && !nearer(0.0, -0.0));
+	}
+
 	#[test]
 	fn knn_result_builder_test() {
 		let mut b = KnnResultBuilder::new(7);
@@ -704,6 +737,64 @@ pub(super) mod tests {
 		b.add_vector_id_result(5.0, VectorId::DocId(2));
 		assert!(!b.check_add(6.0), "with k ids held, a farther offer is turned away");
 		assert!(b.check_add(4.0), "a nearer offer still places");
+	}
+
+	/// `check_add` ranks a `NaN` (the cosine distance of a vector with no
+	/// direction) after every number, as the result ranks it: a full result
+	/// bounded by a number turns a `NaN` away, a full result bounded by a `NaN`
+	/// takes any number, and an offer equal to the bound still places.
+	#[test]
+	fn knn_result_builder_check_add_ranks_nan_last() {
+		let mut finite = KnnResultBuilder::new(2);
+		assert!(finite.check_add(f64::NAN), "a result with room takes a NaN");
+		finite.add_vector_id_result(0.1, VectorId::DocId(1));
+		finite.add_vector_id_result(0.2, VectorId::DocId(2));
+		assert!(!finite.check_add(f64::NAN), "a full result bounded by a number refuses a NaN");
+		assert!(finite.check_add(0.2), "an offer equal to the bound still places");
+		assert!(finite.check_add(0.15));
+		assert!(!finite.check_add(0.3));
+		assert!(!finite.check_add(f64::INFINITY));
+
+		let mut nan = KnnResultBuilder::new(2);
+		nan.add_vector_id_result(0.1, VectorId::DocId(1));
+		nan.add_vector_id_result(f64::NAN, VectorId::DocId(2));
+		for d in [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 0.5, f64::INFINITY] {
+			assert!(nan.check_add(d), "a full result bounded by a NaN takes {d}");
+		}
+		assert!(nan.check_add(f64::NAN), "a NaN ties a NaN bound");
+
+		let mut zero = KnnResultBuilder::new(1);
+		zero.add_vector_id_result(0.0, VectorId::DocId(1));
+		assert!(zero.check_add(-0.0) && zero.check_add(0.0), "zeros of either sign tie");
+	}
+
+	/// `nearer` ranks a `NaN` of either sign as the queue and the result do: a
+	/// walk that pops a `NaN` with the sign bit set, which those rank first, goes
+	/// on rather than ending, and a full result bounded by numbers still takes
+	/// it, so a graph walk and a result agree on every distance.
+	#[test]
+	fn nearer_ranks_a_nan_of_either_sign_as_float_key_does() {
+		let negative = -f64::NAN;
+		assert!(negative.is_nan() && negative.is_sign_negative());
+		let all = [negative, f64::NEG_INFINITY, -1.0, 0.5, f64::INFINITY, f64::NAN];
+		for a in all {
+			for b in all {
+				assert_eq!(super::nearer(a, b), FloatKey(a) < FloatKey(b), "{a} against {b}");
+			}
+		}
+		assert!(!super::nearer(-0.0, 0.0) && !super::nearer(0.0, -0.0), "zeros tie");
+
+		let mut queue = DoublePriorityQueue::default();
+		queue.push(0.5, 1);
+		queue.push(negative, 2);
+		queue.push(0.2, 3);
+		let (first, _) = queue.pop_first().expect("an entry");
+		assert!(first.is_nan());
+		assert!(!super::nearer(0.5, first), "a walk bounded by 0.5 goes on past it");
+
+		let mut full = KnnResultBuilder::new(1);
+		full.add_vector_id_result(0.3, VectorId::DocId(1));
+		assert!(full.check_add(negative));
 	}
 
 	#[test]

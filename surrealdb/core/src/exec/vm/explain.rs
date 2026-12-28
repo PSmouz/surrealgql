@@ -478,8 +478,10 @@ pub(crate) enum MeasureKind {
 	/// The doc-IDs a fused plan resolves, or the overflow that made it answer
 	/// with its fallback.
 	Fusion {
-		/// Whether the plan has no fallback, so no branch may overflow.
+		/// Whether the plan has no attached union fallback.
 		anchored: bool,
+		/// Whether the reading pipeline stops early at a `LIMIT`.
+		paged: bool,
 	},
 }
 
@@ -527,9 +529,10 @@ impl Measured {
 			}
 			MeasureKind::Fusion {
 				anchored,
+				paged,
 			} => {
 				let overflowed = matches!(
-					evaluate_fusion(ctx, table, &spec.root, &tally, *anchored).await?,
+					evaluate_fusion(ctx, table, &spec.root, &tally, *anchored, *paged).await?,
 					FusedCandidates::Overflow
 				);
 				(None, overflowed)

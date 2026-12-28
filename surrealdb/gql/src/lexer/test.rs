@@ -255,9 +255,10 @@ fn keyword_classes_lex_as_keywords() {
 
 #[test]
 fn keyword_map_is_complete() {
-	// 218 reserved (incl. TRUE/FALSE/UNKNOWN) + 39 prereserved + 47
-	// non-reserved keywords, see token/keyword.rs.
-	assert_eq!(keywords::KEYWORDS.len(), 307);
+	// 218 reserved (incl. TRUE/FALSE/UNKNOWN) + 39 prereserved + 49
+	// non-reserved keywords (the ISO 47 plus the vendor CHEAPEST and COST), see
+	// token/keyword.rs.
+	assert_eq!(keywords::KEYWORDS.len(), 309);
 	// Together with the count this proves the map is a bijection over all
 	// Keyword variants.
 	for (key, keyword) in keywords::KEYWORDS.entries() {

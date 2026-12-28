@@ -29,22 +29,32 @@ impl From<surrealdb_sqlplan::PlanError> for LowerError {
 			| surrealdb_sqlplan::PlanError::UndefinedColumn(_)
 			| surrealdb_sqlplan::PlanError::AmbiguousColumn(_)
 			| surrealdb_sqlplan::PlanError::MissingFromClauseEntry(_)
+			| surrealdb_sqlplan::PlanError::MissingLockingClauseTable {
+				..
+			}
 			| surrealdb_sqlplan::PlanError::InvalidGroupByPosition(_)
 			| surrealdb_sqlplan::PlanError::InvalidOrderByPosition(_)
 			| surrealdb_sqlplan::PlanError::DistinctOrderByNotSelected
+			| surrealdb_sqlplan::PlanError::DistinctAggregateOrderByNotArgument
 			| surrealdb_sqlplan::PlanError::ColumnNotInGroupBy(_)
 			| surrealdb_sqlplan::PlanError::AggregateNotAllowed(_)
+			| surrealdb_sqlplan::PlanError::NestedAggregate
 			| surrealdb_sqlplan::PlanError::WindowNotAllowed(_)
 			| surrealdb_sqlplan::PlanError::WindowPartitionOverride(_)
 			| surrealdb_sqlplan::PlanError::WindowOrderOverride(_)
 			| surrealdb_sqlplan::PlanError::WindowFrameCopy(_)
 			| surrealdb_sqlplan::PlanError::UndefinedFunction(_)
 			| surrealdb_sqlplan::PlanError::UndefinedOperator(_)
+			| surrealdb_sqlplan::PlanError::AmbiguousOperator(_)
 			| surrealdb_sqlplan::PlanError::FunctionArgumentCountMismatch {
 				..
 			}
 			| surrealdb_sqlplan::PlanError::WindowFunctionWithoutOver(_)
+			| surrealdb_sqlplan::PlanError::OrderByOnNonAggregate(_)
 			| surrealdb_sqlplan::PlanError::SubqueryMustHaveAlias
+			| surrealdb_sqlplan::PlanError::SubqueryMustReturnOneColumn
+			| surrealdb_sqlplan::PlanError::SubqueryHasTooManyColumns
+			| surrealdb_sqlplan::PlanError::SubqueryHasTooFewColumns
 			| surrealdb_sqlplan::PlanError::ParameterOutOfRange(_)
 			| surrealdb_sqlplan::PlanError::DivisionByZero
 			| surrealdb_sqlplan::PlanError::NumericValueOutOfRange
@@ -66,7 +76,11 @@ impl From<surrealdb_sqlplan::PlanError> for LowerError {
 				..
 			}
 			| surrealdb_sqlplan::PlanError::DuplicateEnumLabel(_)
+			| surrealdb_sqlplan::PlanError::DuplicateObject(_)
+			| surrealdb_sqlplan::PlanError::DuplicateTable(_)
+			| surrealdb_sqlplan::PlanError::DuplicateSchema(_)
 			| surrealdb_sqlplan::PlanError::DuplicateColumn(_)
+			| surrealdb_sqlplan::PlanError::DuplicateWithQuery(_)
 			| surrealdb_sqlplan::PlanError::InvalidParameterValue(_)
 			| surrealdb_sqlplan::PlanError::DatatypeMismatch(_)
 			| surrealdb_sqlplan::PlanError::DataException(_)
@@ -78,6 +92,15 @@ impl From<surrealdb_sqlplan::PlanError> for LowerError {
 				..
 			}
 			| surrealdb_sqlplan::PlanError::ExtensionNotAvailable(_)
+			| surrealdb_sqlplan::PlanError::WrongObjectType(_)
+			| surrealdb_sqlplan::PlanError::InsufficientPrivilege(_)
+			| surrealdb_sqlplan::PlanError::GeneratedColumnWrite(_)
+			| surrealdb_sqlplan::PlanError::Mysql {
+				..
+			}
+			| surrealdb_sqlplan::PlanError::UnknownColumn {
+				..
+			}
 			| surrealdb_sqlplan::PlanError::Custom(_)) => LowerError::Custom(other.to_string()),
 		}
 	}
@@ -184,11 +207,8 @@ mod tests {
 	fn test_lower_aggregate_without_group_by() {
 		let stmts = surrealdb_pgsql::parse_statements("SELECT count(*) FROM users").expect("parse");
 		let op = lower_stmt(&stmts[0]).expect("lower");
-		let LogicalOp::Project(proj) = op else {
-			panic!("expected Project, got {op:?}");
-		};
-		let LogicalOp::Aggregate(agg) = proj.input.as_ref() else {
-			panic!("expected Aggregate, got {:?}", proj.input);
+		let LogicalOp::Aggregate(agg) = op else {
+			panic!("expected Aggregate, got {op:?}");
 		};
 		assert!(agg.group.is_empty(), "whole-table aggregate has empty group");
 		assert!(matches!(agg.input.as_ref(), LogicalOp::Source(_)));

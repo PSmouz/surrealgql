@@ -155,9 +155,21 @@ pub(super) async fn count(
 						if left == Some(0) {
 							break;
 						}
-						count +=
-							super::entries::count(ctx, &services, &walk.index, &walk.access, left)
-								.await?;
+						match super::entries::count_checked(
+							ctx,
+							&services,
+							&walk.index,
+							&walk.access,
+							left,
+						)
+						.await?
+						{
+							super::entries::EntryCount::Count(n) => count += n,
+							super::entries::EntryCount::Fallback => {
+								return ordinary_rows(program, units, *ordinary, version, ctx)
+									.await;
+							}
+						}
 					}
 					count
 				}

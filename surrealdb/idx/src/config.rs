@@ -73,7 +73,8 @@ pub struct IdxConfig {
 	/// larger gaps when a node is lost before exhausting its current batch.
 	/// (default: 1000)
 	pub table_doc_ids_batch_size: u32,
-	/// The maximum total size of the HNSW ANN cache (default: 256 MiB)
+	/// The maximum total size of the HNSW ANN cache (default: an eighth of the
+	/// system memory, at least 256 MiB)
 	pub hnsw_cache_size: u64,
 	/// How many tasks one HNSW compaction batch builds its graph changes on:
 	/// `auto`, `serial` or a task count. Batches that remove vectors always
@@ -83,7 +84,8 @@ pub struct IdxConfig {
 	/// once, each in a transaction of its own: `auto`, `serial` or a task
 	/// count. `auto` uses the available parallelism, up to 16. (default: auto)
 	pub index_build_parallelism: BuildParallelism,
-	/// The maximum total size of the DiskANN ANN cache (default: 256 MiB)
+	/// The maximum total size of the DiskANN ANN cache (default: an eighth of
+	/// the system memory, at least 256 MiB)
 	pub diskann_cache_size: u64,
 	/// How many search-list nodes a DiskANN kNN walk expands per hop. Each
 	/// hop reads the adjacency lists, then the neighbour vectors, of its whole
@@ -144,14 +146,36 @@ pub struct IdxConfig {
 	pub graph_inline_props_cap: usize,
 }
 
+/// The smallest default budget of an ANN cache.
+const MIN_ANN_CACHE_SIZE: u64 = 256 * 1024 * 1024;
+
+/// The default budget of the HNSW and of the DiskANN cache: an eighth of the memory available
+/// to the process, but no less than [`MIN_ANN_CACHE_SIZE`].
+///
+/// A search or an insert walk reads the full vector of every node it visits, so a cache smaller
+/// than the vectors it serves sends most of those reads to the key-value store, where each costs
+/// a lookup, a decode and an allocation. The budget is a ceiling: a cache holds only what the
+/// indexes have read, and the two caches are each allowed their share alongside the storage
+/// engine's own block cache.
+fn default_ann_cache_size() -> u64 {
+	#[cfg(not(target_family = "wasm"))]
+	{
+		(*common::sys::TOTAL_SYSTEM_MEMORY / 8).max(MIN_ANN_CACHE_SIZE)
+	}
+	#[cfg(target_family = "wasm")]
+	{
+		MIN_ANN_CACHE_SIZE
+	}
+}
+
 impl Default for IdxConfig {
 	fn default() -> Self {
 		Self {
 			table_doc_ids_batch_size: 1000,
-			hnsw_cache_size: 256 * 1024 * 1024,
+			hnsw_cache_size: default_ann_cache_size(),
 			hnsw_build_parallelism: BuildParallelism::Auto,
 			index_build_parallelism: BuildParallelism::Auto,
-			diskann_cache_size: 256 * 1024 * 1024,
+			diskann_cache_size: default_ann_cache_size(),
 			diskann_search_beam_width: 1,
 			diskann_quantized_search: true,
 			file_allowlist: Vec::new(),
@@ -187,5 +211,32 @@ impl cnf::Config for IdxConfig {
 				// datastore entirely.
 				Some(cnf::extract_allowed_paths(x, true, "file"))
 			});
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use cnf::Config as _;
+
+	use super::*;
+
+	/// The ANN caches default to a share of the memory available to the process, never below the
+	/// floor, and an explicit setting overrides the default.
+	#[test]
+	#[cfg(not(target_family = "wasm"))]
+	fn ann_cache_defaults_follow_system_memory() {
+		let expected = (*common::sys::TOTAL_SYSTEM_MEMORY / 8).max(MIN_ANN_CACHE_SIZE);
+		let config = IdxConfig::default();
+		assert_eq!(config.hnsw_cache_size, expected);
+		assert_eq!(config.diskann_cache_size, expected);
+		assert!(config.hnsw_cache_size >= MIN_ANN_CACHE_SIZE);
+		let mut config = IdxConfig::default();
+		config.parse(
+			&cnf::ConfigMap::default()
+				.with_key_value("hnsw_cache_size", "1048576")
+				.with_key_value("diskann_cache_size", "2097152"),
+		);
+		assert_eq!(config.hnsw_cache_size, 1_048_576);
+		assert_eq!(config.diskann_cache_size, 2_097_152);
 	}
 }

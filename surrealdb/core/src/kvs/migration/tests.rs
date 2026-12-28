@@ -188,6 +188,7 @@ mod datastore {
 		let ds = mem().await;
 		let current = StorageVersion::current();
 		stamp(&ds, &StorageVersion::from_triple(current.triple()).to_string()).await;
+		record_baseline(&ds, MIGRATIONS).await.expect("baseline recorded");
 
 		ds.check_version().await.unwrap();
 
@@ -802,6 +803,251 @@ mod datastore {
 		assert!(waited.is_err(), "a waiter must not take over from a holder that may be migrating");
 		assert_eq!(RUNS.load(Ordering::SeqCst), 0);
 		assert_eq!(stored_lease(&ds).await, Some(lease));
+	}
+
+	/// A holder that applies a migration against a store already stamped at the
+	/// same release triple and crashes before [`release_lease`] still leaves a
+	/// version history entry from its pass, so the next node clears the lease
+	/// immediately instead of waiting out [`LEASE_DURATION`]. Ordinary restarts
+	/// afterwards with nothing pending add no further history.
+	#[tokio::test]
+	async fn a_lease_left_at_the_same_triple_does_not_hold_up_startup() -> Result<()> {
+		static RUNS: AtomicU32 = AtomicU32::new(0);
+		fn bump(_: &Datastore) -> MigrationFuture<'_> {
+			Box::pin(async {
+				RUNS.fetch_add(1, Ordering::SeqCst);
+				Ok(())
+			})
+		}
+
+		let first = [Migration {
+			id: 9301,
+			name: "initial migration",
+			version: (3, 4, 0),
+			run: bump,
+			on_demand: false,
+		}];
+		let second = [
+			Migration {
+				id: 9301,
+				name: "initial migration",
+				version: (3, 4, 0),
+				run: bump,
+				on_demand: false,
+			},
+			Migration {
+				id: 9302,
+				name: "candidate migration at the same triple",
+				version: (3, 4, 0),
+				run: bump,
+				on_demand: false,
+			},
+		];
+		let third = [
+			Migration {
+				id: 9301,
+				name: "initial migration",
+				version: (3, 4, 0),
+				run: bump,
+				on_demand: false,
+			},
+			Migration {
+				id: 9302,
+				name: "candidate migration at the same triple",
+				version: (3, 4, 0),
+				run: bump,
+				on_demand: false,
+			},
+			Migration {
+				id: 9303,
+				name: "follow-up migration at the same triple",
+				version: (3, 4, 0),
+				run: bump,
+				on_demand: false,
+			},
+		];
+
+		let ds = mem().await;
+		stamp_nothing_but_data(&ds).await;
+		run_with(&ds, &first, &[], &StorageVersion::parse("3.4.0-nightly")?, false).await?;
+		assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+
+		// A second build of the same triple applies 9302 and stops right before
+		// `release_lease`, leaving its real lease in storage.
+		let holder = ds.fork_for_test_with_node_id(uuid::Uuid::new_v4());
+		let current = StorageVersion::parse("3.4.0")?;
+		let (migrated, outcome) = run_pass(&holder, &second, &[], &current, false).await?;
+		outcome?;
+		assert!(migrated, "holder had an unapplied migration and must take the lease");
+		assert_eq!(
+			stored_lease(&ds).await.map(|lease| lease.owner),
+			Some(holder.id()),
+			"simulating a crash before release_lease must leave the holder's lease in place"
+		);
+
+		let waiter = ds.fork_for_test_with_node_id(uuid::Uuid::new_v4());
+		tokio::time::timeout(
+			std::time::Duration::from_secs(1),
+			run_with(&waiter, &third, &[], &current, false),
+		)
+		.await
+		.expect("a lease left by a finished same-triple holder must not hold up startup")?;
+
+		assert_eq!(RUNS.load(Ordering::SeqCst), 3);
+		assert_eq!(ds.applied_migrations().await?.len(), 3);
+		assert_eq!(stored_lease(&ds).await, None);
+
+		let history_after_migrations = ds.version_history().await?.len();
+		run_with(&waiter, &third, &[], &current, false).await?;
+		assert_eq!(
+			ds.version_history().await?.len(),
+			history_after_migrations,
+			"an ordinary restart with no pending migrations must not append history"
+		);
+		Ok(())
+	}
+
+	/// A holder running below the datastore's stamp (`stored.triple() > current.triple()`)
+	/// that applies a backported migration and crashes before [`release_lease`]
+	/// still records a note from its tenure — even when an earlier start of the
+	/// same release already appended a downward note — so the next node clears
+	/// the lease immediately instead of waiting out [`LEASE_DURATION`].
+	#[tokio::test]
+	async fn a_lease_left_below_the_stamp_does_not_hold_up_startup() -> Result<()> {
+		static RUNS: AtomicU32 = AtomicU32::new(0);
+		fn bump(_: &Datastore) -> MigrationFuture<'_> {
+			Box::pin(async {
+				RUNS.fetch_add(1, Ordering::SeqCst);
+				Ok(())
+			})
+		}
+
+		let first_id = LedgerId::new(LedgerClass::Compatible, 9401).raw();
+		let second_id = LedgerId::new(LedgerClass::Compatible, 9402).raw();
+		let holder_registry = [Migration {
+			id: first_id,
+			name: "backported migration",
+			version: (3, 4, 0),
+			run: bump,
+			on_demand: false,
+		}];
+		let waiter_registry = [
+			Migration {
+				id: first_id,
+				name: "backported migration",
+				version: (3, 4, 0),
+				run: bump,
+				on_demand: false,
+			},
+			Migration {
+				id: second_id,
+				name: "second backported migration",
+				version: (3, 4, 0),
+				run: bump,
+				on_demand: false,
+			},
+		];
+
+		let ds = mem().await;
+		stamp_nothing_but_data(&ds).await;
+		run_with(&ds, &[], &[], &StorageVersion::parse("3.5.0")?, false).await?;
+
+		// An earlier 3.4.0 start already wrote the `(3.5.0 -> 3.4.0)` downward note.
+		let current = StorageVersion::parse("3.4.0")?;
+		run_with(&ds, &[], &[], &current, false).await?;
+		tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+		let holder = ds.fork_for_test_with_node_id(uuid::Uuid::new_v4());
+		let (migrated, outcome) = run_pass(&holder, &holder_registry, &[], &current, false).await?;
+		outcome?;
+		assert!(migrated, "holder had an unapplied migration and must take the lease");
+		assert_eq!(stored_lease(&ds).await.map(|lease| lease.owner), Some(holder.id()));
+
+		let waiter = ds.fork_for_test_with_node_id(uuid::Uuid::new_v4());
+		tokio::time::timeout(
+			std::time::Duration::from_secs(1),
+			run_with(&waiter, &waiter_registry, &[], &current, false),
+		)
+		.await
+		.expect("a lease left by a finished holder below the stamp must not hold up startup")?;
+
+		assert_eq!(RUNS.load(Ordering::SeqCst), 2);
+		assert_eq!(ds.applied_migrations().await?.len(), 2);
+		assert_eq!(ds.storage_version().await?, Some(StorageVersion::parse("3.5.0")?));
+		assert_eq!(stored_lease(&ds).await, None);
+
+		let history_after_migrations = ds.version_history().await?.len();
+		run_with(&waiter, &waiter_registry, &[], &current, false).await?;
+		assert_eq!(
+			ds.version_history().await?.len(),
+			history_after_migrations,
+			"restarting below the stamp with no pending migrations must not append another note"
+		);
+		Ok(())
+	}
+
+	/// [`run_with`] records the holder's version history entry before releasing
+	/// the lease, so a crash right before [`release_lease`] on a normal upgrade
+	/// (`stored.triple() < current.triple()`) also leaves the completion entry
+	/// that lets the next starter clear the lease without planted history.
+	#[tokio::test]
+	async fn a_lease_left_when_advancing_the_stamp_does_not_hold_up_startup() -> Result<()> {
+		static RUNS: AtomicU32 = AtomicU32::new(0);
+		fn bump(_: &Datastore) -> MigrationFuture<'_> {
+			Box::pin(async {
+				RUNS.fetch_add(1, Ordering::SeqCst);
+				Ok(())
+			})
+		}
+
+		let holder_registry = [Migration {
+			id: 9501,
+			name: "3.4 migration",
+			version: (3, 4, 0),
+			run: bump,
+			on_demand: false,
+		}];
+		let waiter_registry = [
+			Migration {
+				id: 9501,
+				name: "3.4 migration",
+				version: (3, 4, 0),
+				run: bump,
+				on_demand: false,
+			},
+			Migration {
+				id: 9502,
+				name: "3.5 migration",
+				version: (3, 5, 0),
+				run: bump,
+				on_demand: false,
+			},
+		];
+
+		let ds = mem().await;
+		stamp(&ds, "3.3.0").await;
+
+		let holder = ds.fork_for_test_with_node_id(uuid::Uuid::new_v4());
+		let (migrated, outcome) =
+			run_pass(&holder, &holder_registry, &[], &StorageVersion::parse("3.4.0")?, false)
+				.await?;
+		outcome?;
+		assert!(migrated);
+		assert_eq!(stored_lease(&ds).await.map(|lease| lease.owner), Some(holder.id()));
+
+		let waiter = ds.fork_for_test_with_node_id(uuid::Uuid::new_v4());
+		tokio::time::timeout(
+			std::time::Duration::from_secs(1),
+			run_with(&waiter, &waiter_registry, &[], &StorageVersion::parse("3.5.0")?, false),
+		)
+		.await
+		.expect("a lease left before release_lease on an upgrade must not hold up startup")?;
+
+		assert_eq!(RUNS.load(Ordering::SeqCst), 2);
+		assert_eq!(ds.applied_migrations().await?.len(), 2);
+		assert_eq!(ds.storage_version().await?, Some(StorageVersion::parse("3.5.0")?));
+		assert_eq!(stored_lease(&ds).await, None);
+		Ok(())
 	}
 
 	/// Stands in for an upgraded datastore: real data, a major version, no

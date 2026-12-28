@@ -575,7 +575,6 @@ async fn a_variable_mysql_has_and_the_server_does_not_model_answers_null_and_non
 		"basedir",
 		"tmpdir",
 		"plugin_dir",
-		"socket",
 		"pid_file",
 		"log_error",
 		"secure_file_priv",
@@ -600,6 +599,23 @@ async fn a_variable_mysql_has_and_the_server_does_not_model_answers_null_and_non
 	// A user variable is never set, so it is NULL.
 	let rows = client.ok("SELECT @never_set AS v").await;
 	assert_eq!(rows.row(), [None]);
+
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn the_socket_is_an_empty_text_so_a_client_that_prefers_a_socket_stays_on_tcp() {
+	let (addr, shutdown) = start_server().await;
+	let mut client = connect(addr).await;
+
+	// The query a client with a preference for Unix sockets sends once the handshake is done: it
+	// reads the first column as a text, which a NULL is not.
+	let rows = client.ok("SELECT @@socket, @@max_allowed_packet, @@wait_timeout").await;
+	assert_eq!(rows.row(), [Some(""), Some("67108864"), Some("28800")]);
+	let rows = client.ok("SELECT @@socket AS v").await;
+	assert_eq!(rows.row(), [Some("")]);
+	let rows = client.ok("SELECT @@global.socket AS v").await;
+	assert_eq!(rows.row(), [Some("")]);
 
 	shutdown.cancel();
 }

@@ -59,7 +59,9 @@ tokio-rustls = { workspace = true, features = ["ring"], optional = true }
 surrealdb-mywire = { path = ".", features = ["listener"] }
 bytes = { workspace = true }
 rcgen = { workspace = true }
-surrealdb-core = { workspace = true, features = ["kv-mem"] }
+# `fulltext` and `search`: the tests define and search `FULLTEXT` indexes and read their relevance,
+# which a build without them refuses.
+surrealdb-core = { workspace = true, features = ["kv-mem", "fulltext", "search"] }
 surrealdb-pgwire = { workspace = true, features = ["listener"] }
 tempfile = { workspace = true }
 # The TLS tests install the same process-wide provider the server does.

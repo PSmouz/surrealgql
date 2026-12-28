@@ -1,15 +1,17 @@
 //! Type mapping and text serialization for MySQL resultsets.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use anyhow::{Result, ensure};
 use surrealdb_mysql::ast::expr::Expr;
 use surrealdb_mysql::ast::literal::Literal;
 use surrealdb_mysql::ast::operator::UnaryOperator;
-use surrealdb_mysql::ast::stmt::{SelectItem, SelectStmt};
+use surrealdb_mysql::ast::stmt::{SelectItem, SelectStmt, TableRef};
 use surrealdb_mysql::lexer::span::Span;
-use surrealdb_sqlplan::ResultDescriptor;
+use surrealdb_sqlplan::catalog::mysql_info;
 use surrealdb_sqlplan::reported_type::{MySqlReportedType, mysql_reported_type};
+use surrealdb_sqlplan::{ResultColumn, ResultDescriptor};
 use surrealdb_types::{Number, ToSql, Value, Wide};
 
 use crate::codec::geometry::Wkb;
@@ -306,12 +308,112 @@ fn time_text(d: &surrealdb_types::Duration) -> String {
 	out
 }
 
-/// The JSON document of `value`: a string is a quoted JSON string and a boolean `true` or
-/// `false`, as a `JSON` column holds them.
+/// The JSON document of `value` as MySQL prints one: a string is a quoted JSON string and a boolean
+/// `true` or `false`; array elements are separated by `, ` and an object's members by `, ` with
+/// `: ` after each key; an object lists its keys shortest first, equal lengths in byte order; a
+/// date, time or datetime is a string of its text form with six fractional digits.
 fn json_text(value: &Value) -> String {
+	let mut out = String::new();
+	write_mysql_json(value, &mut out);
+	out
+}
+
+fn write_mysql_json(value: &Value, out: &mut String) {
+	if let Value::Array(array) = value {
+		return write_mysql_json_seq(array.iter(), out);
+	}
+	if let Value::Set(set) = value {
+		return write_mysql_json_seq(set.iter(), out);
+	}
+	if let Value::Object(object) = value {
+		let mut members: Vec<(&String, &Value)> = object.iter().collect();
+		members.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+		out.push('{');
+		for (i, (key, member)) in members.into_iter().enumerate() {
+			if i > 0 {
+				out.push_str(", ");
+			}
+			push_json_string(out, key);
+			out.push_str(": ");
+			write_mysql_json(member, out);
+		}
+		out.push('}');
+		return;
+	}
+	if let Some(text) = temporal_json_text(value) {
+		return push_json_string(out, &text);
+	}
 	let mut json = Vec::new();
 	value.write_sql_json(&mut json);
-	String::from_utf8_lossy(&json).into_owned()
+	out.push_str(&String::from_utf8_lossy(&json));
+}
+
+/// The text a date, time or datetime has inside a JSON document; `None` for any other value.
+fn temporal_json_text(value: &Value) -> Option<String> {
+	if let Value::Datetime(dt) = value {
+		return Some(match datetime_parts(dt) {
+			Some(parts) => json_datetime_text(&parts),
+			None => dt.to_string(),
+		});
+	}
+	if matches!(value, Value::Timestamp(_)) {
+		return temporal_parts(value).map(|parts| json_datetime_text(&parts));
+	}
+	if matches!(value, Value::Date(_)) {
+		return temporal_parts(value).map(|parts| date_text_of(&parts));
+	}
+	if matches!(value, Value::Time(_) | Value::Interval(_)) {
+		return time_value_text(value).map(with_six_fraction_digits);
+	}
+	None
+}
+
+fn write_mysql_json_seq<'a>(items: impl Iterator<Item = &'a Value>, out: &mut String) {
+	out.push('[');
+	for (i, item) in items.enumerate() {
+		if i > 0 {
+			out.push_str(", ");
+		}
+		write_mysql_json(item, out);
+	}
+	out.push(']');
+}
+
+/// `text` as a JSON string: the quote, the backslash and the control characters are escaped, every
+/// other character is written as it is.
+fn push_json_string(out: &mut String, text: &str) {
+	out.push('"');
+	for c in text.chars() {
+		match c {
+			'"' => out.push_str("\\\""),
+			'\\' => out.push_str("\\\\"),
+			'\n' => out.push_str("\\n"),
+			'\r' => out.push_str("\\r"),
+			'\t' => out.push_str("\\t"),
+			'\u{8}' => out.push_str("\\b"),
+			'\u{c}' => out.push_str("\\f"),
+			c if c < '\u{20}' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+			c => out.push(c),
+		}
+	}
+	out.push('"');
+}
+
+/// `YYYY-MM-DD HH:MM:SS.ffffff`: a datetime inside a JSON document always carries its microseconds.
+fn json_datetime_text(p: &DatetimeParts) -> String {
+	format!(
+		"{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+		p.year, p.month, p.day, p.hour, p.minute, p.second, p.micros
+	)
+}
+
+/// `text` of a time with its microseconds, `.000000` when it has none.
+fn with_six_fraction_digits(text: String) -> String {
+	if text.contains('.') {
+		text
+	} else {
+		format!("{text}.000000")
+	}
 }
 
 /// The text of `value` in a column MySQL types `col_type`: a datetime in a `DATE` column is its
@@ -405,7 +507,7 @@ pub fn value_to_text(value: &Value) -> Option<String> {
 		),
 		Value::Number(n) => {
 			if let Number::F32(f) = n {
-				Some(f.to_string())
+				Some(format_mysql_float(*f))
 			} else {
 				match n.wide() {
 					Wide::Int(i) => Some(i.to_string()),
@@ -444,41 +546,398 @@ pub struct ResultShape {
 /// The longest name, in bytes, that MySQL reports for a column that has no alias.
 const MAX_UNALIASED_COLUMN_NAME: usize = 255;
 
-/// Name each unaliased expression column of `descriptor` as MySQL names it, so that a client
-/// reading a result by name finds `COUNT(*)` and `a + b` where it wrote them.
+/// Name each column of `descriptor` as MySQL names it, so that a client reading a result by name
+/// finds `COUNT(*)` and `a + b` where it wrote them, and an alias in the letter case it wrote.
 ///
 /// `select` is the statement `descriptor` describes and `sql` the text it was parsed from.
-/// MySQL names such a column with the text of the expression as it was written, comments,
-/// spacing and letter case included, cut to 255 bytes at a character boundary. Five kinds of
-/// expression have a name of their own, which parentheses and a leading `+` leave alone: a
-/// column reference is named by its identifier as written, a number or a `?` placeholder by its
-/// own text, `NULL` by `NULL`, and a string by its value without the leading whitespace.
+/// A column with an alias is named by the alias as written: the planner folds an alias to look
+/// it up, and MySQL answers the spelling of the select list. MySQL names an unaliased expression
+/// with the text of the expression as it was written, comments, spacing and letter case
+/// included, cut to 255 bytes at a character boundary. Five kinds of expression have a name of
+/// their own, which parentheses and a leading `+` leave alone: a column reference is named by
+/// its identifier as written, a number or a `?` placeholder by its own text, `NULL` by `NULL`,
+/// and a string by its value without the leading whitespace.
 ///
 /// Only the names shown to the client are set; the field each column's values are read from
-/// (`ResultColumn::key`) is not touched. The descriptor is returned as it is when its columns
-/// do not line up with the select list, which is the case once a wildcard has been expanded.
+/// (`ResultColumn::key`) is not touched. A wildcard stands for as many columns as the relations
+/// it reads have, and the items around it are found by laying the select list over the result
+/// ([`FromSources::layout`]); the columns a wildcard stands for keep the names they have. The
+/// descriptor is returned as it is when the columns cannot be laid under the items.
 pub fn name_columns_as_written(
 	mut descriptor: ResultDescriptor,
 	select: &SelectStmt,
 	sql: &str,
 ) -> ResultDescriptor {
-	if descriptor.columns.len() != select.projection.len() {
-		return descriptor;
+	let sources = FromSources::of(select, sql, &[]);
+	name_items_as_written(&mut descriptor, select, sql, &sources);
+	descriptor
+}
+
+/// [`name_columns_as_written`], and then the columns that read a relation whose columns have a
+/// name of their own named as MySQL names them. A column of MySQL's information schema is named
+/// in upper case whatever the statement writes: `SELECT table_name FROM information_schema.tables`
+/// and `SELECT *` answer `TABLE_NAME`. A column of a derived table or of a common table
+/// expression is named by the name its query gave it: the alias as written, or the name of the
+/// column the query read. An alias is named as written all the same. A column is named by the
+/// select item it belongs to: a wildcard names the columns it stands for, an item with an alias
+/// or an expression keeps the name it has, and only an unaliased column reference takes the name
+/// of the column it reads. The column a reference reads is the one the planner bound it to, which
+/// the descriptor records, so a name that a relation of the information schema and an ordinary
+/// table have alike is not guessed: the planner refuses it.
+///
+/// # What is not named as MySQL names it
+///
+/// A column is named from the select list laid over the result, so the names are the planner's
+/// where the layout cannot be told, or where the result is not built from the descriptor:
+/// - A `*` over several relations (`SELECT * FROM a JOIN b`) and a `t.*` of a derived table are
+///   columns the planner cannot list. A result that has rows is shaped from the fields of the rows,
+///   in the order of their keys and under the names the planner keys them by, and the items beside
+///   the wildcard are named by their keys too (`d.*, 1 AS Foo` answers `bar, foo`). A result that
+///   has no rows answers one placeholder column named `*`, and the items beside it are named as
+///   written.
+/// - A select list with two or more wildcards over relations whose columns are not known (`t.*,
+///   t.*, 1 AS Foo`) has no layout, and each column keeps the name the planner gives it.
+/// - A derived table or a common table expression whose select list has a wildcard of an ordinary
+///   table has columns that are not known as a whole. A reference to one of its columns is named as
+///   written, where MySQL names it as the table names the column (`SELECT d.ID FROM (SELECT * FROM
+///   t) d` answers `ID`, MySQL `id`), and the other items of its select list keep the planner's
+///   spelling (`SELECT * FROM (SELECT *, 1 AS Foo FROM t) d` answers `foo`).
+/// - A derived table or a common table expression with an unaliased expression in its select list
+///   (`SELECT * FROM (SELECT x, 1+1 FROM t) d`) has the column keyed by the text of the expression
+///   as the planner lowers it, and its columns come in the order of those keys under those names.
+pub fn name_result_columns(
+	mut descriptor: ResultDescriptor,
+	select: &SelectStmt,
+	sql: &str,
+) -> ResultDescriptor {
+	let sources = FromSources::of(select, sql, &[]);
+	name_items_as_written(&mut descriptor, select, sql, &sources);
+	name_columns_of_sources(&mut descriptor, select, &sources);
+	descriptor
+}
+
+/// A relation that a select reads, under the name the select reads it by, and the names of the
+/// columns it has as MySQL gives them to a client that reads them.
+struct Source {
+	/// The alias of the relation, or its own name, in lower case.
+	exposed: String,
+	/// The columns in order, each named as a reference to it is: a column of the information
+	/// schema by its upper-case name, a column of a derived table or of a common table
+	/// expression by the name its query gave it. `None` for a table of the catalog, whose
+	/// columns keep the names the planner gives them, and for a query one of whose columns has no
+	/// name that is known.
+	columns: Option<Vec<String>>,
+}
+
+impl Source {
+	/// The name of the column `column` of the source, when it has the column.
+	fn name_of(&self, column: &str) -> Option<String> {
+		self.columns.as_ref()?.iter().find(|name| name.eq_ignore_ascii_case(column)).cloned()
 	}
-	for (column, item) in descriptor.columns.iter_mut().zip(&select.projection) {
+}
+
+/// A common table expression that a select can read: the name it is defined under, in lower case,
+/// and the names of its columns when they are known.
+#[derive(Clone)]
+struct Cte {
+	name: String,
+	columns: Option<Vec<String>>,
+}
+
+/// The relations that the `FROM` clause of a select reads, in the order it reads them, and the
+/// common table expressions in scope. The relations of MySQL's information schema, the derived
+/// tables and the common table expressions are read under their alias, or their own name, as the
+/// relation of the columns their own select list names. A table of the catalog is a relation
+/// whose columns are not known.
+struct FromSources {
+	sources: Vec<Source>,
+	ctes: Vec<Cte>,
+}
+
+impl FromSources {
+	/// The relations `select` reads, given the common table expressions `outer` of the queries
+	/// that hold it. A common table expression is defined before the ones after it and before the
+	/// query, so it can read the ones before it and not itself, and one that shares its name with
+	/// a table hides the table.
+	fn of(select: &SelectStmt, sql: &str, outer: &[Cte]) -> Self {
+		let mut found = Self {
+			sources: Vec::new(),
+			ctes: outer.to_vec(),
+		};
+		if let Some(with) = &select.with {
+			for cte in &with.ctes {
+				let columns = if cte.columns.is_empty() {
+					Self::of(&cte.query, sql, &found.ctes).output_names(&cte.query, sql)
+				} else {
+					Some(cte.columns.clone())
+				};
+				found.ctes.push(Cte {
+					name: cte.name.to_ascii_lowercase(),
+					columns,
+				});
+			}
+		}
+		if let Some(from) = &select.from {
+			found.collect(from, sql);
+		}
+		found
+	}
+
+	fn collect(&mut self, table: &TableRef, sql: &str) {
+		match table {
+			TableRef::Table {
+				name,
+				alias,
+				..
+			} => {
+				let parts = name.parts.as_slice();
+				let cte = match parts {
+					[name] => {
+						self.ctes.iter().rev().find(|cte| cte.name.eq_ignore_ascii_case(name))
+					}
+					_ => None,
+				};
+				let (own, columns) = if let Some(cte) = cte {
+					(cte.name.clone(), cte.columns.clone())
+				} else if let [schema, relation] = parts
+					&& schema.eq_ignore_ascii_case("information_schema")
+					&& let relation = relation.to_ascii_lowercase()
+					&& let Some(schema) = mysql_info::schema(&relation)
+				{
+					let columns =
+						schema.columns.iter().map(|column| column.name.to_ascii_uppercase());
+					(relation, Some(columns.collect()))
+				} else {
+					(parts.last().cloned().unwrap_or_default(), None)
+				};
+				self.sources.push(Source {
+					exposed: alias.clone().unwrap_or(own).to_ascii_lowercase(),
+					columns,
+				});
+			}
+			TableRef::Join {
+				left,
+				right,
+				..
+			} => {
+				self.collect(left, sql);
+				self.collect(right, sql);
+			}
+			TableRef::Subquery {
+				subquery,
+				alias,
+				..
+			} => {
+				let inner = Self::of(subquery, sql, &self.ctes);
+				self.sources.push(Source {
+					exposed: alias.to_ascii_lowercase(),
+					columns: inner.output_names(subquery, sql),
+				});
+			}
+		}
+	}
+
+	/// The names of the columns the select list of `select` gives, when each of its items has a
+	/// name that is known; `self` is what its `FROM` clause reads. A wildcard over a table of the
+	/// catalog stands for columns that are not known.
+	fn output_names(&self, select: &SelectStmt, sql: &str) -> Option<Vec<String>> {
+		if select.group.is_some() {
+			return None;
+		}
+		let mut names = Vec::new();
+		for item in &select.projection {
+			match item {
+				SelectItem::Wildcard(_) => names.extend(self.wildcard_names()?),
+				SelectItem::QualifiedWildcard(parts, _) => {
+					names.extend(self.qualified_wildcard_names(parts)?);
+				}
+				SelectItem::Expr {
+					alias: Some(alias),
+					..
+				} => names.push(alias.clone()),
+				SelectItem::Expr {
+					expr,
+					alias: None,
+					span,
+					..
+				} => {
+					let name = if let Expr::ColumnRef(reference) = expr {
+						self.column_name(&reference.fields)
+					} else {
+						None
+					};
+					names.push(name.or_else(|| written_name(expr, *span, sql))?);
+				}
+			}
+		}
+		Some(names)
+	}
+
+	/// The name of the column `fields` reads when it reads a column of one of the sources whose
+	/// columns are known. A name that more than one relation has is not a reference the planner
+	/// accepts, so the first source that has it is the one the reference reads.
+	fn column_name(&self, fields: &[String]) -> Option<String> {
+		match fields {
+			[column] => self.sources.iter().find_map(|source| source.name_of(column)),
+			[qualifier, column] | [_, qualifier, column] => self.name_of(qualifier, column),
+			_ => None,
+		}
+	}
+
+	/// The name of the column `column` of the source read as `relation`, when there is one.
+	fn name_of(&self, relation: &str, column: &str) -> Option<String> {
+		self.sources
+			.iter()
+			.find(|source| source.exposed.eq_ignore_ascii_case(relation))
+			.and_then(|source| source.name_of(column))
+	}
+
+	/// The names of the columns a `*` stands for, when the columns of every source are known.
+	fn wildcard_names(&self) -> Option<Vec<String>> {
+		let mut names = Vec::new();
+		for source in &self.sources {
+			names.extend(source.columns.as_ref()?.iter().cloned());
+		}
+		Some(names)
+	}
+
+	/// The names of the columns a `t.*` stands for, when `t` is one of the sources and its
+	/// columns are known.
+	fn qualified_wildcard_names(&self, parts: &[String]) -> Option<Vec<String>> {
+		let qualifier = match parts {
+			[qualifier] | [_, qualifier] => qualifier,
+			_ => return None,
+		};
+		self.sources
+			.iter()
+			.find(|source| source.exposed.eq_ignore_ascii_case(qualifier))
+			.and_then(|source| source.columns.clone())
+	}
+
+	/// The columns of the result that each item of `projection` stands for. An item that is not a
+	/// wildcard is one column; a wildcard is as many as the sources it stands for have, and when
+	/// the sources of one wildcard are not known it is the rest of the result. When the result
+	/// holds a column the planner could not list, each wildcard is the one placeholder it has
+	/// for it. `None` when the columns of the items cannot be told, and so neither can which
+	/// column belongs to which item.
+	fn layout(
+		&self,
+		projection: &[SelectItem],
+		columns: &[ResultColumn],
+	) -> Option<Vec<Range<usize>>> {
+		if columns.iter().any(|column| column.dynamic) {
+			return (projection.len() == columns.len())
+				.then(|| (0..columns.len()).map(|at| at..at + 1).collect());
+		}
+		let mut widths: Vec<Option<usize>> = projection
+			.iter()
+			.map(|item| match item {
+				SelectItem::Expr {
+					..
+				} => Some(1),
+				SelectItem::Wildcard(_) => self.wildcard_names().map(|names| names.len()),
+				SelectItem::QualifiedWildcard(parts, _) => {
+					self.qualified_wildcard_names(parts).map(|names| names.len())
+				}
+			})
+			.collect();
+		let known: usize = widths.iter().flatten().sum();
+		let unknown = widths.iter().filter(|width| width.is_none()).count();
+		let rest = match unknown {
+			0 => (known == columns.len()).then_some(0)?,
+			1 => columns.len().checked_sub(known)?,
+			_ => return None,
+		};
+		let mut at = 0;
+		Some(
+			widths
+				.iter_mut()
+				.map(|width| {
+					let width = *width.get_or_insert(rest);
+					at += width;
+					at - width..at
+				})
+				.collect(),
+		)
+	}
+}
+
+/// Name the column of each select item that is not a wildcard as [`name_columns_as_written`]
+/// says. A column the planner could not list, which the result takes from its rows, keeps its
+/// name.
+fn name_items_as_written(
+	descriptor: &mut ResultDescriptor,
+	select: &SelectStmt,
+	sql: &str,
+	sources: &FromSources,
+) {
+	let Some(layout) = sources.layout(&select.projection, &descriptor.columns) else {
+		return;
+	};
+	for (item, columns) in select.projection.iter().zip(layout) {
 		let SelectItem::Expr {
 			expr,
-			alias: None,
+			alias,
 			span,
+			..
 		} = item
 		else {
 			continue;
 		};
-		if let Some(name) = written_name(expr, *span, sql) {
+		let Some(column) = descriptor.columns.get_mut(columns.start).filter(|c| !c.dynamic) else {
+			continue;
+		};
+		if let Some(alias) = alias {
+			column.name.clone_from(alias);
+		} else if let Some(name) = written_name(expr, *span, sql) {
 			column.name = name;
 		}
 	}
-	descriptor
+}
+
+/// Name the columns of `descriptor` that read a relation whose columns are known, as
+/// [`name_result_columns`] says. A column the planner could not list, which the result takes
+/// from its rows, keeps its name.
+///
+/// The planner records the relation and the column that each column of the result reads, for a
+/// column reference without an alias and for a column a wildcard stands for, and for no other
+/// item, so a column that records one is named by the source it reads. The columns a wildcard
+/// stands for that are not so recorded, those of a derived table or of a common table
+/// expression, are named by laying the select list over the result by the width of each item.
+fn name_columns_of_sources(
+	descriptor: &mut ResultDescriptor,
+	select: &SelectStmt,
+	sources: &FromSources,
+) {
+	if sources.sources.is_empty() {
+		return;
+	}
+	for column in descriptor.columns.iter_mut().filter(|column| !column.dynamic) {
+		if let (Some(relation), Some(original)) = (&column.table, &column.original_column)
+			&& let Some(name) = sources.name_of(relation, original)
+		{
+			column.name = name;
+		}
+	}
+	let Some(layout) = sources.layout(&select.projection, &descriptor.columns) else {
+		return;
+	};
+	for (item, columns) in select.projection.iter().zip(layout) {
+		let names = match item {
+			SelectItem::Wildcard(_) => sources.wildcard_names(),
+			SelectItem::QualifiedWildcard(parts, _) => sources.qualified_wildcard_names(parts),
+			SelectItem::Expr {
+				..
+			} => None,
+		};
+		if let Some(names) = names.filter(|names| names.len() == columns.len()) {
+			for (column, name) in descriptor.columns[columns].iter_mut().zip(names) {
+				if !column.dynamic {
+					column.name = name;
+				}
+			}
+		}
+	}
 }
 
 /// The name MySQL gives the unaliased select item `expr`, written at `item` in `sql`, or `None`
@@ -870,7 +1329,64 @@ fn declared_text(report: &MySqlReportedType, text: String) -> String {
 			with_fraction_digits(text, usize::from(report.decimals))
 		}
 		MYSQL_TYPE_NEWDECIMAL => with_scale_digits(text, usize::from(report.decimals)),
+		MYSQL_TYPE_FLOAT => {
+			if report.decimals == 31
+				&& let Ok(f) = text.parse::<f32>()
+			{
+				format_mysql_float(f)
+			} else {
+				text
+			}
+		}
 		_ => text,
+	}
+}
+
+/// Format a 32-bit float as MySQL's `Field_float::val_str` (`my_gcvt` with `FLT_DIG = 6`
+/// significant digits), stripping trailing zeros in fixed notation (e.g. `1.048596` -> `"1.0486"`).
+fn format_mysql_float(f: f32) -> String {
+	if !f.is_finite() {
+		return f.to_string();
+	}
+	if f == 0.0 {
+		return "0".to_owned();
+	}
+	let neg = f.is_sign_negative();
+	let sci = format!("{:.5e}", f.abs());
+	let Some((mantissa, exp_str)) = sci.split_once('e') else {
+		return f.to_string();
+	};
+	let Ok(exp) = exp_str.parse::<i32>() else {
+		return f.to_string();
+	};
+	let digits_full: String = mantissa.chars().filter(|&c| c != '.').collect();
+	let digits = digits_full.trim_end_matches('0');
+	let digits = if digits.is_empty() {
+		"0"
+	} else {
+		digits
+	};
+	let body = if (-4..6).contains(&exp) {
+		if exp >= 0 {
+			let int_len = (exp + 1) as usize;
+			if digits.len() <= int_len {
+				format!("{digits}{}", "0".repeat(int_len - digits.len()))
+			} else {
+				format!("{}.{}", &digits[..int_len], &digits[int_len..])
+			}
+		} else {
+			let zeros = (-exp - 1) as usize;
+			format!("0.{}{digits}", "0".repeat(zeros))
+		}
+	} else if digits.len() == 1 {
+		format!("{digits}e{exp}")
+	} else {
+		format!("{}.{}e{exp}", &digits[..1], &digits[1..])
+	};
+	if neg {
+		format!("-{body}")
+	} else {
+		body
 	}
 }
 
@@ -1885,11 +2401,11 @@ mod tests {
 				"018f6b2e-4c3d-7a11-9a52-0123456789ab",
 			),
 			("string", string("hello"), "hello"),
-			("array", Value::Array(vec![int(1), string("a")].into()), "[1,\"a\"]"),
+			("array", Value::Array(vec![int(1), string("a")].into()), "[1, \"a\"]"),
 			(
 				"array of datetimes",
 				Value::Array(vec![at(315_532_800, 0)].into()),
-				"[\"1980-01-01T00:00:00Z\"]",
+				"[\"1980-01-01 00:00:00.000000\"]",
 			),
 		]
 	}
@@ -2081,6 +2597,45 @@ mod tests {
 	}
 
 	#[test]
+	fn a_json_document_is_printed_as_mysql_prints_one() {
+		use std::collections::BTreeMap;
+
+		use surrealdb_types::{Array, Object};
+
+		let at = surrealdb_types::Datetime::from_timestamp(1_735_725_600, 0).expect("a datetime");
+		let object = Value::Object(Object::from(BTreeMap::from([
+			("bb".to_owned(), Value::Number(Number::Int(2))),
+			(
+				"a".to_owned(),
+				Value::Array(Array::from(vec![
+					Value::Number(Number::Int(1)),
+					Value::String("x".into()),
+				])),
+			),
+			("ab".to_owned(), Value::Null),
+		])));
+		assert_eq!(
+			typed_text(MYSQL_TYPE_JSON, &object).as_deref(),
+			Some(r#"{"a": [1, "x"], "ab": null, "bb": 2}"#),
+			"separators carry a space and keys come shortest first"
+		);
+		let row = Value::Array(Array::from(vec![
+			Value::Number(Number::Int(1)),
+			Value::Datetime(at),
+			Value::String("a\n\"b".into()),
+		]));
+		assert_eq!(
+			typed_text(MYSQL_TYPE_JSON, &row).as_deref(),
+			Some(r#"[1, "2025-01-01 10:00:00.000000", "a\n\"b"]"#),
+			"a datetime keeps its six fractional digits"
+		);
+		assert_eq!(
+			typed_text(MYSQL_TYPE_JSON, &Value::Array(Array::from(Vec::<Value>::new()))).as_deref(),
+			Some("[]")
+		);
+	}
+
+	#[test]
 	fn a_binary_year_past_9999_is_refused() {
 		// 10000 is 0x2710; 9999 (0x270F) is the last year MySQL holds.
 		for ty in [MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIMESTAMP] {
@@ -2241,7 +2796,7 @@ mod tests {
 			shape_result_with_descriptor(&descriptor, "db", "t", Value::Array(vec![row].into()));
 		assert_eq!(shape.columns[0].flags & (SET_FLAG | ENUM_FLAG), 0);
 		assert_ne!(shape.columns[0].column_type, MYSQL_TYPE_SET);
-		assert_eq!(shape.rows[0][0].as_deref(), Some(r#"["large","small","large"]"#));
+		assert_eq!(shape.rows[0][0].as_deref(), Some(r#"["large", "small", "large"]"#));
 	}
 
 	#[test]

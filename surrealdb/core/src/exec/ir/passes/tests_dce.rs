@@ -275,6 +275,7 @@ async fn invisible_reads_see_none() {
 		computed: Vec::new(),
 		sort_keys: Vec::new(),
 		judged: None,
+		key_positions: None,
 	};
 	let project = OpKind::Logical(LogOp::Project(Box::new(attrs)));
 	let (owner, out) = create(&mut rw, at, project, &[row[0]], 1);

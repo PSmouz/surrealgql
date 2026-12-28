@@ -25,6 +25,11 @@ pub(crate) struct ScriptConfig {
 	/// The maximum amount of time that a JavaScript function can run (default: 5
 	/// seconds)
 	pub scripting_max_time_limit: Duration,
+	/// Test-only override for the maximum HTTP response body size accepted by
+	/// `fetch()` inside JavaScript functions (defaults to
+	/// [`crate::fnc::util::http::MAX_HTTP_RESPONSE_BYTES`]).
+	#[cfg(all(test, feature = "http"))]
+	pub max_fetch_response_bytes: u64,
 }
 
 impl Default for ScriptConfig {
@@ -33,6 +38,8 @@ impl Default for ScriptConfig {
 			scripting_max_stack_size: 256 * 1024,
 			scripting_max_memory_limit: 2 << 20,
 			scripting_max_time_limit: Duration::from_secs(5),
+			#[cfg(all(test, feature = "http"))]
+			max_fetch_response_bytes: crate::fnc::util::http::MAX_HTTP_RESPONSE_BYTES,
 		}
 	}
 }
@@ -44,5 +51,7 @@ impl cnf::Config for ScriptConfig {
 			.parse_key_with("scripting_max_time_limit", &mut self.scripting_max_time_limit, |x| {
 				x.parse().map(Duration::from_millis).ok()
 			});
+		#[cfg(all(test, feature = "http"))]
+		map.parse_key("scripting_max_fetch_response_bytes", &mut self.max_fetch_response_bytes);
 	}
 }

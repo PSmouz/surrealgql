@@ -166,13 +166,45 @@ impl Ord for Range {
 	}
 }
 
+fn fmt_range_bound(v: &Value, f: &mut String, fmt: SqlFormat) {
+	match v {
+		// Record ids (`a:1..b:2` reads `a:1..b` as a record-id key range) and nested
+		// ranges (`..` is non-associative) need parentheses around `..`.
+		Value::RecordId(_) | Value::Range(_) => {
+			f.push('(');
+			v.fmt_sql(f, fmt);
+			f.push(')');
+		}
+		Value::None
+		| Value::Null
+		| Value::Bool(_)
+		| Value::Number(_)
+		| Value::String(_)
+		| Value::Duration(_)
+		| Value::Datetime(_)
+		| Value::Date(_)
+		| Value::Time(_)
+		| Value::Timestamp(_)
+		| Value::Interval(_)
+		| Value::Uuid(_)
+		| Value::Array(_)
+		| Value::Set(_)
+		| Value::Object(_)
+		| Value::Geometry(_)
+		| Value::Bytes(_)
+		| Value::Table(_)
+		| Value::File(_)
+		| Value::Regex(_) => v.fmt_sql(f, fmt),
+	}
+}
+
 impl ToSql for Range {
 	fn fmt_sql(&self, f: &mut String, fmt: SqlFormat) {
 		match self.start {
 			Bound::Unbounded => {}
-			Bound::Included(ref x) => x.fmt_sql(f, fmt),
+			Bound::Included(ref x) => fmt_range_bound(x, f, fmt),
 			Bound::Excluded(ref x) => {
-				x.fmt_sql(f, fmt);
+				fmt_range_bound(x, f, fmt);
 				f.push('>');
 			}
 		}
@@ -181,10 +213,10 @@ impl ToSql for Range {
 			Bound::Unbounded => {}
 			Bound::Included(ref x) => {
 				f.push('=');
-				x.fmt_sql(f, fmt);
+				fmt_range_bound(x, f, fmt);
 			}
 			Bound::Excluded(ref x) => {
-				x.fmt_sql(f, fmt);
+				fmt_range_bound(x, f, fmt);
 			}
 		}
 	}

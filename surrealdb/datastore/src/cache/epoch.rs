@@ -86,8 +86,10 @@ use quick_cache::{Equivalent, UnitWeighter};
 use surrealdb_catalog::{DatabaseId, IndexId, NamespaceId};
 use surrealdb_strand::TableName;
 
+use crate::values::catalog_version::CatalogObjectKind;
+
 /// How many definitions the cache keeps, across epochs.
-const CAPACITY: usize = 4096;
+const CAPACITY: usize = 8192;
 
 #[derive(Hash, Eq, PartialEq)]
 enum Key {
@@ -105,10 +107,15 @@ enum Key {
 	IndexShapes(u64, u64, NamespaceId, DatabaseId, TableName, IndexId),
 	CatalogState(u64, NamespaceId, DatabaseId),
 	ReferenceTargets(u64, NamespaceId, DatabaseId),
+	Function(u64, NamespaceId, DatabaseId, String),
+	FunctionSnapshot(u64, NamespaceId, DatabaseId, String),
+	Param(u64, NamespaceId, DatabaseId, String),
+	ObjectVersion(u64, NamespaceId, DatabaseId, CatalogObjectKind, String, String),
+	FunctionMemo(u64, NamespaceId, DatabaseId, u64, String),
 }
 
 /// A borrowed [`Key`].
-#[derive(Hash)]
+#[derive(Clone, Copy, Hash)]
 pub(crate) enum Lookup<'a> {
 	Namespace(u64, &'a str),
 	Database(u64, &'a str, &'a str),
@@ -128,42 +135,197 @@ pub(crate) enum Lookup<'a> {
 	CatalogState(u64, NamespaceId, DatabaseId),
 	/// Which tables the `REFERENCE` fields of a database can target.
 	ReferenceTargets(u64, NamespaceId, DatabaseId),
+	/// A `DEFINE FUNCTION` read under a catalog epoch.
+	Function(u64, NamespaceId, DatabaseId, &'a str),
+	/// A compiled `FunctionSnapshot` read under a catalog epoch.
+	FunctionSnapshot(u64, NamespaceId, DatabaseId, &'a str),
+	/// A `DEFINE PARAM` read under a catalog epoch.
+	Param(u64, NamespaceId, DatabaseId, &'a str),
+	/// A `CatalogObject` version (`!ov`) proven under a catalog epoch.
+	ObjectVersion(u64, NamespaceId, DatabaseId, CatalogObjectKind, &'a str, &'a str),
+	/// A pure function-call-graph memo (mutability or effect summary) keyed by
+	/// `(epoch, ns, db, tag, name)`.
+	FunctionMemo(u64, NamespaceId, DatabaseId, u64, &'a str),
+}
+
+impl Key {
+	/// The catalog epoch this key is kept under.
+	fn epoch(&self) -> u64 {
+		match self {
+			Self::Namespace(e, ..)
+			| Self::Database(e, ..)
+			| Self::Table(e, ..)
+			| Self::Version(e, ..)
+			| Self::Layouts(e, ..)
+			| Self::TableById(e, ..)
+			| Self::Tables(e, ..)
+			| Self::Events(e, ..)
+			| Self::Fields(e, ..)
+			| Self::Views(e, ..)
+			| Self::OnlineIndex(e, ..)
+			| Self::IndexShapes(e, ..)
+			| Self::CatalogState(e, ..)
+			| Self::ReferenceTargets(e, ..)
+			| Self::Function(e, ..)
+			| Self::FunctionSnapshot(e, ..)
+			| Self::Param(e, ..)
+			| Self::ObjectVersion(e, ..)
+			| Self::FunctionMemo(e, ..) => *e,
+		}
+	}
+}
+
+impl Lookup<'_> {
+	/// The catalog epoch this lookup is answered under.
+	fn epoch(&self) -> u64 {
+		match self {
+			Self::Namespace(e, ..)
+			| Self::Database(e, ..)
+			| Self::Table(e, ..)
+			| Self::Version(e, ..)
+			| Self::Layouts(e, ..)
+			| Self::TableById(e, ..)
+			| Self::Tables(e, ..)
+			| Self::Events(e, ..)
+			| Self::Fields(e, ..)
+			| Self::Views(e, ..)
+			| Self::OnlineIndex(e, ..)
+			| Self::IndexShapes(e, ..)
+			| Self::CatalogState(e, ..)
+			| Self::ReferenceTargets(e, ..)
+			| Self::Function(e, ..)
+			| Self::FunctionSnapshot(e, ..)
+			| Self::Param(e, ..)
+			| Self::ObjectVersion(e, ..)
+			| Self::FunctionMemo(e, ..) => *e,
+		}
+	}
 }
 
 impl Equivalent<Key> for Lookup<'_> {
 	fn equivalent(&self, key: &Key) -> bool {
-		match (self, key) {
-			(Self::Namespace(e, ns), Key::Namespace(ke, kns)) => e == ke && *ns == kns,
-			(Self::Database(e, ns, db), Key::Database(ke, kns, kdb)) => {
-				e == ke && *ns == kns && *db == kdb
+		match self {
+			Self::Namespace(e, ns) => {
+				matches!(key, Key::Namespace(ke, kns) if e == ke && *ns == kns)
 			}
-			(Self::Table(e, ns, db, tb), Key::Table(ke, kns, kdb, ktb)) => {
-				e == ke && *ns == kns && *db == kdb && *tb == ktb
+			Self::Database(e, ns, db) => {
+				matches!(key, Key::Database(ke, kns, kdb) if e == ke && *ns == kns && *db == kdb)
 			}
-			(Self::Version(e, ns, db, tb), Key::Version(ke, kns, kdb, ktb))
-			| (Self::Layouts(e, ns, db, tb), Key::Layouts(ke, kns, kdb, ktb)) => {
-				e == ke && ns == kns && db == kdb && *tb == ktb
+			Self::Table(e, ns, db, tb) => {
+				matches!(
+					key,
+					Key::Table(ke, kns, kdb, ktb)
+						if e == ke && *ns == kns && *db == kdb && *tb == ktb
+				)
 			}
-			(Self::TableById(e, ns, db, tb), Key::TableById(ke, kns, kdb, ktb))
-			| (Self::Events(e, ns, db, tb), Key::Events(ke, kns, kdb, ktb))
-			| (Self::Fields(e, ns, db, tb), Key::Fields(ke, kns, kdb, ktb))
-			| (Self::Views(e, ns, db, tb), Key::Views(ke, kns, kdb, ktb)) => {
-				e == ke && ns == kns && db == kdb && *tb == ktb
+			Self::Version(e, ns, db, tb) => {
+				matches!(
+					key,
+					Key::Version(ke, kns, kdb, ktb)
+						if e == ke && ns == kns && db == kdb && *tb == ktb
+				)
 			}
-			(Self::Tables(e, ns, db), Key::Tables(ke, kns, kdb))
-			| (Self::CatalogState(e, ns, db), Key::CatalogState(ke, kns, kdb))
-			| (Self::ReferenceTargets(e, ns, db), Key::ReferenceTargets(ke, kns, kdb)) => {
-				e == ke && ns == kns && db == kdb
+			Self::Layouts(e, ns, db, tb) => {
+				matches!(
+					key,
+					Key::Layouts(ke, kns, kdb, ktb)
+						if e == ke && ns == kns && db == kdb && *tb == ktb
+				)
 			}
-			(
-				Self::OnlineIndex(e, b, ns, db, tb, ix),
-				Key::OnlineIndex(ke, kb, kns, kdb, ktb, kix),
-			)
-			| (
-				Self::IndexShapes(e, b, ns, db, tb, ix),
-				Key::IndexShapes(ke, kb, kns, kdb, ktb, kix),
-			) => e == ke && b == kb && ns == kns && db == kdb && *tb == ktb && ix == kix,
-			_ => false,
+			Self::TableById(e, ns, db, tb) => {
+				matches!(
+					key,
+					Key::TableById(ke, kns, kdb, ktb)
+						if e == ke && ns == kns && db == kdb && *tb == ktb
+				)
+			}
+			Self::Tables(e, ns, db) => {
+				matches!(key, Key::Tables(ke, kns, kdb) if e == ke && ns == kns && db == kdb)
+			}
+			Self::Events(e, ns, db, tb) => {
+				matches!(
+					key,
+					Key::Events(ke, kns, kdb, ktb)
+						if e == ke && ns == kns && db == kdb && *tb == ktb
+				)
+			}
+			Self::Fields(e, ns, db, tb) => {
+				matches!(
+					key,
+					Key::Fields(ke, kns, kdb, ktb)
+						if e == ke && ns == kns && db == kdb && *tb == ktb
+				)
+			}
+			Self::Views(e, ns, db, tb) => {
+				matches!(
+					key,
+					Key::Views(ke, kns, kdb, ktb)
+						if e == ke && ns == kns && db == kdb && *tb == ktb
+				)
+			}
+			Self::OnlineIndex(e, b, ns, db, tb, ix) => {
+				matches!(
+					key,
+					Key::OnlineIndex(ke, kb, kns, kdb, ktb, kix)
+						if e == ke && b == kb && ns == kns && db == kdb && *tb == ktb && ix == kix
+				)
+			}
+			Self::IndexShapes(e, b, ns, db, tb, ix) => {
+				matches!(
+					key,
+					Key::IndexShapes(ke, kb, kns, kdb, ktb, kix)
+						if e == ke && b == kb && ns == kns && db == kdb && *tb == ktb && ix == kix
+				)
+			}
+			Self::CatalogState(e, ns, db) => {
+				matches!(key, Key::CatalogState(ke, kns, kdb) if e == ke && ns == kns && db == kdb)
+			}
+			Self::ReferenceTargets(e, ns, db) => {
+				matches!(
+					key,
+					Key::ReferenceTargets(ke, kns, kdb) if e == ke && ns == kns && db == kdb
+				)
+			}
+			Self::Function(e, ns, db, fc) => {
+				matches!(
+					key,
+					Key::Function(ke, kns, kdb, kfc)
+						if e == ke && ns == kns && db == kdb && *fc == kfc
+				)
+			}
+			Self::FunctionSnapshot(e, ns, db, fc) => {
+				matches!(
+					key,
+					Key::FunctionSnapshot(ke, kns, kdb, kfc)
+						if e == ke && ns == kns && db == kdb && *fc == kfc
+				)
+			}
+			Self::Param(e, ns, db, pa) => {
+				matches!(
+					key,
+					Key::Param(ke, kns, kdb, kpa)
+						if e == ke && ns == kns && db == kdb && *pa == kpa
+				)
+			}
+			Self::ObjectVersion(e, ns, db, kind, name, sub) => {
+				matches!(
+					key,
+					Key::ObjectVersion(ke, kns, kdb, kkind, kname, ksub)
+						if e == ke
+							&& ns == kns
+							&& db == kdb
+							&& kind == kkind
+							&& *name == kname
+							&& *sub == ksub
+				)
+			}
+			Self::FunctionMemo(e, ns, db, tag, fc) => {
+				matches!(
+					key,
+					Key::FunctionMemo(ke, kns, kdb, ktag, kfc)
+						if e == ke && ns == kns && db == kdb && tag == ktag && *fc == kfc
+				)
+			}
 		}
 	}
 }
@@ -189,21 +351,74 @@ impl From<Lookup<'_>> for Key {
 			}
 			Lookup::CatalogState(e, ns, db) => Key::CatalogState(e, ns, db),
 			Lookup::ReferenceTargets(e, ns, db) => Key::ReferenceTargets(e, ns, db),
+			Lookup::Function(e, ns, db, fc) => Key::Function(e, ns, db, fc.to_owned()),
+			Lookup::FunctionSnapshot(e, ns, db, fc) => {
+				Key::FunctionSnapshot(e, ns, db, fc.to_owned())
+			}
+			Lookup::Param(e, ns, db, pa) => Key::Param(e, ns, db, pa.to_owned()),
+			Lookup::ObjectVersion(e, ns, db, kind, name, sub) => {
+				Key::ObjectVersion(e, ns, db, kind, name.to_owned(), sub.to_owned())
+			}
+			Lookup::FunctionMemo(e, ns, db, tag, fc) => {
+				Key::FunctionMemo(e, ns, db, tag, fc.to_owned())
+			}
 		}
 	}
 }
 
+/// How many definitions a thread keeps copies of, across catalogs and epochs.
+const LOCAL_SLOTS: usize = 64;
+
 /// The catalog definitions read under each catalog epoch, by the epoch and
 /// what names them.
+///
+/// A definition read through [`Self::get_local`] is also copied into the
+/// reading thread, which then answers the same lookup from its copy. A thread
+/// keeps a bounded number of copies, and makes at most one for each of them
+/// an epoch; a lookup with no room for a copy is answered from the shared
+/// entry. A thread that read a definition from the store and kept it through
+/// [`Self::insert_local`] holds that allocation in place of a copy. Threads
+/// reading the same definition at once then neither probe the shared cache
+/// nor count references on one allocation. A copy is answered under the same
+/// contract as the entry it was copied from: it names the catalog it was read
+/// through and the epoch, and the definition of an epoch never changes.
 pub(crate) struct EpochCatalog {
+	/// Unique among the catalogs of this process, so that a thread's copies
+	/// are answered only through the catalog they were read through.
+	id: u64,
 	entries: Cache<Key, Arc<dyn std::any::Any + Send + Sync>, UnitWeighter>,
 }
 
 impl Default for EpochCatalog {
 	fn default() -> Self {
+		static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 		Self {
+			id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
 			entries: Cache::with_weighter(CAPACITY, CAPACITY as u64, UnitWeighter),
 		}
+	}
+}
+
+/// A thread's copy of a definition, with the catalog and key it was read under.
+struct LocalCopy {
+	catalog: u64,
+	key: Key,
+	value: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+thread_local! {
+	/// This thread's copies, each in the slot its catalog and key hash to.
+	static LOCAL: std::cell::RefCell<[Option<LocalCopy>; LOCAL_SLOTS]> =
+		const { std::cell::RefCell::new([const { None }; LOCAL_SLOTS]) };
+}
+
+impl LocalCopy {
+	/// Whether this copy is kept over a copy for `lookup` of `catalog`: it is
+	/// a copy of the same catalog at the same epoch or a later one. Epochs only
+	/// move forward, so a copy is displaced at most once by each later epoch,
+	/// whatever order lookups of earlier epochs arrive in.
+	fn kept_over(&self, catalog: u64, lookup: &Lookup<'_>) -> bool {
+		self.catalog == catalog && self.key.epoch() >= lookup.epoch()
 	}
 }
 
@@ -213,8 +428,158 @@ impl EpochCatalog {
 		self.entries.get(lookup).and_then(|held| held.downcast::<T>().ok())
 	}
 
+	/// The definition kept for `lookup`, as a `T`, answered from this thread's
+	/// copy where it holds one, and otherwise copied into this thread from the
+	/// shared entry.
+	pub(crate) fn get_local<T: Clone + Send + Sync + 'static>(
+		&self,
+		lookup: &Lookup<'_>,
+	) -> Option<Arc<T>> {
+		let slot = self.slot(lookup);
+		let held = LOCAL
+			.try_with(|local| {
+				let local = local.borrow();
+				local[slot]
+					.as_ref()
+					.filter(|copy| copy.catalog == self.id && lookup.equivalent(&copy.key))
+					.and_then(|copy| Arc::clone(&copy.value).downcast::<T>().ok())
+			})
+			.ok()
+			.flatten();
+		if held.is_some() {
+			return held;
+		}
+		let shared = self.get::<T>(lookup)?;
+		let copied = LOCAL
+			.try_with(|local| {
+				let mut local = local.borrow_mut();
+				let held = &mut local[slot];
+				if held.as_ref().is_some_and(|copy| copy.kept_over(self.id, lookup)) {
+					return None;
+				}
+				let copy = Arc::new(T::clone(&shared));
+				*held = Some(LocalCopy {
+					catalog: self.id,
+					key: (*lookup).into(),
+					value: Arc::clone(&copy) as Arc<dyn std::any::Any + Send + Sync>,
+				});
+				Some(copy)
+			})
+			.ok()
+			.flatten();
+		Some(copied.unwrap_or(shared))
+	}
+
 	/// Keep `value` for `lookup`.
 	pub(crate) fn insert<T: Send + Sync + 'static>(&self, lookup: Lookup<'_>, value: Arc<T>) {
 		self.entries.insert(lookup.into(), value);
+	}
+
+	/// Keep `value` for `lookup`, and answer this thread's next
+	/// [`Self::get_local`] of it with `value` itself, as a copy would be, so a
+	/// thread that read a definition from the store is answered the same
+	/// allocation until its epoch moves.
+	pub(crate) fn insert_local<T: Send + Sync + 'static>(&self, lookup: Lookup<'_>, value: Arc<T>) {
+		let slot = self.slot(&lookup);
+		let _ = LOCAL.try_with(|local| {
+			let mut local = local.borrow_mut();
+			let held = &mut local[slot];
+			if !held.as_ref().is_some_and(|copy| copy.kept_over(self.id, &lookup)) {
+				*held = Some(LocalCopy {
+					catalog: self.id,
+					key: lookup.into(),
+					value: Arc::clone(&value) as Arc<dyn std::any::Any + Send + Sync>,
+				});
+			}
+		});
+		self.entries.insert(lookup.into(), value);
+	}
+
+	/// The slot of this thread's copies `lookup` of this catalog is kept in.
+	fn slot(&self, lookup: &Lookup<'_>) -> usize {
+		use std::hash::{Hash, Hasher};
+		let mut hasher = std::hash::DefaultHasher::new();
+		self.id.hash(&mut hasher);
+		lookup.hash(&mut hasher);
+		(hasher.finish() as usize) % LOCAL_SLOTS
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use super::{EpochCatalog, Lookup};
+
+	/// A thread answers a lookup from its own copy, which is not the shared
+	/// entry, and answers the same copy until the epoch moves.
+	#[test]
+	fn a_thread_answers_from_its_own_copy_of_the_epoch() {
+		let catalog = EpochCatalog::default();
+		catalog.insert(Lookup::Namespace(1, "ns"), Arc::new(String::from("one")));
+		let shared = catalog.get::<String>(&Lookup::Namespace(1, "ns")).expect("kept");
+		let first = catalog.get_local::<String>(&Lookup::Namespace(1, "ns")).expect("kept");
+		let again = catalog.get_local::<String>(&Lookup::Namespace(1, "ns")).expect("kept");
+		assert_eq!(*first, "one");
+		assert!(!Arc::ptr_eq(&first, &shared), "a copy of its own");
+		assert!(Arc::ptr_eq(&first, &again), "answered from the copy");
+		assert!(catalog.get_local::<String>(&Lookup::Namespace(2, "ns")).is_none());
+	}
+
+	/// A copy is answered only through the catalog it was read through.
+	#[test]
+	fn a_copy_is_answered_only_through_its_catalog() {
+		let first = EpochCatalog::default();
+		let second = EpochCatalog::default();
+		first.insert(Lookup::Namespace(1, "ns"), Arc::new(String::from("first")));
+		second.insert(Lookup::Namespace(1, "ns"), Arc::new(String::from("second")));
+		assert_eq!(*first.get_local::<String>(&Lookup::Namespace(1, "ns")).expect("kept"), "first");
+		assert_eq!(
+			*second.get_local::<String>(&Lookup::Namespace(1, "ns")).expect("kept"),
+			"second"
+		);
+		assert_eq!(*first.get_local::<String>(&Lookup::Namespace(1, "ns")).expect("kept"), "first");
+	}
+
+	/// Lookups of one epoch beyond what a thread keeps are answered from the
+	/// shared entries, without displacing the copies already made.
+	#[test]
+	fn lookups_beyond_the_copies_are_answered_from_the_shared_entries() {
+		let catalog = EpochCatalog::default();
+		let names: Vec<String> = (0..4 * super::LOCAL_SLOTS).map(|n| format!("ns{n}")).collect();
+		for name in &names {
+			catalog.insert(Lookup::Namespace(1, name), Arc::new(name.clone()));
+		}
+		for _ in 0..2 {
+			for name in &names {
+				let held = catalog.get_local::<String>(&Lookup::Namespace(1, name)).expect("kept");
+				assert_eq!(&*held, name);
+			}
+		}
+	}
+
+	/// A thread that kept what it read is answered that allocation, not a copy.
+	#[test]
+	fn a_thread_that_kept_a_definition_is_answered_it() {
+		let catalog = EpochCatalog::default();
+		let read = Arc::new(String::from("read"));
+		catalog.insert_local(Lookup::Namespace(1, "ns"), Arc::clone(&read));
+		let held = catalog.get_local::<String>(&Lookup::Namespace(1, "ns")).expect("kept");
+		assert!(Arc::ptr_eq(&held, &read));
+	}
+
+	/// A copy is kept over a lookup of the same catalog at its epoch or an
+	/// earlier one, and displaced by a later epoch or another catalog.
+	#[test]
+	fn a_copy_gives_way_only_to_a_later_epoch_or_another_catalog() {
+		let copy = super::LocalCopy {
+			catalog: 7,
+			key: Lookup::Namespace(5, "ns").into(),
+			value: Arc::new(()),
+		};
+		assert!(copy.kept_over(7, &Lookup::Namespace(5, "other")));
+		assert!(copy.kept_over(7, &Lookup::Namespace(4, "ns")));
+		assert!(!copy.kept_over(7, &Lookup::Namespace(6, "ns")));
+		assert!(!copy.kept_over(8, &Lookup::Namespace(5, "ns")));
 	}
 }

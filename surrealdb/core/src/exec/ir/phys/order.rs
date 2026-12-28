@@ -460,6 +460,7 @@ mod tests {
 			stated: None,
 			rechecked: false,
 			decode: None,
+			prefilter: None,
 			read: ReadClauses::default(),
 		}))
 	}
@@ -695,6 +696,7 @@ mod tests {
 			with: None,
 			for_update: false,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		}))
@@ -878,6 +880,7 @@ mod tests {
 			computed: Vec::new(),
 			sort_keys: Vec::new(),
 			judged: None,
+			key_positions: None,
 		};
 		assert!(keeps_id(&select(vec![FieldShape::All, alias("name")], 0)));
 		assert!(!keeps_id(&select(vec![alias("id")], 0)));
@@ -892,6 +895,7 @@ mod tests {
 			computed: Vec::new(),
 			sort_keys: Vec::new(),
 			judged: None,
+			key_positions: None,
 		}));
 	}
 

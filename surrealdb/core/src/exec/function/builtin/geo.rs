@@ -7,6 +7,7 @@ define_pure_function!(GeoArea, "geo::area", effects: EffectSet::PURE, fallibilit
 define_pure_function!(GeoBearing, "geo::bearing", effects: EffectSet::PURE, fallibility: Fallibility::VALUE, (a: Any, b: Any) -> Float, crate::fnc::geo::bearing);
 define_pure_function!(GeoCentroid, "geo::centroid", effects: EffectSet::PURE, fallibility: Fallibility::VALUE, (geometry: Any) -> Any, crate::fnc::geo::centroid);
 define_pure_function!(GeoDistance, "geo::distance", effects: EffectSet::PURE, fallibility: Fallibility::VALUE, (a: Any, b: Any) -> Float, crate::fnc::geo::distance);
+define_pure_function!(GeoHull, "geo::hull", effects: EffectSet::PURE, fallibility: Fallibility::VALUE, (points: Any, ?concavity: Number) -> Any, crate::fnc::geo::hull);
 
 // Geo hash functions
 define_pure_function!(GeoHashDecode, "geo::hash::decode", effects: EffectSet::PURE, fallibility: Fallibility::INFALLIBLE, (hash: Any) -> Any, crate::fnc::geo::hash::decode);
@@ -21,6 +22,7 @@ pub(super) const SCALARS: &[&dyn ScalarFunction] = &[
 	&GeoBearing,
 	&GeoCentroid,
 	&GeoDistance,
+	&GeoHull,
 	&GeoHashDecode,
 	&GeoHashEncode,
 	&GeoIsValid,

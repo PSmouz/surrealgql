@@ -19,7 +19,7 @@ root[0] batches in place, combine concat
 ### SELECT * FROM person WHERE age > 18 OR age < 5
 root[0] batches in place, combine concat
 ### SELECT * FROM person WHERE NOT (age > 18 AND city = 'SF')
-root[0] batches, combine concat
+root[0] range in place, combine concat
 ### SELECT * FROM person WHERE age > 1 + 2
 root[0] batches in place, combine concat
 ### SELECT * FROM person WHERE city = NONE
@@ -68,7 +68,7 @@ root[0] serial
 root/0[0] serial
 ### UPDATE person SET city = (SELECT VALUE rand::uuid() FROM company)
 root[0] serial
-root/0[0] serial
+root/0[0] serial in place
 ### CREATE |person:3|
 root[0] serial
 ### CREATE |person:1..4|
@@ -84,7 +84,7 @@ root[0] serial
 ### RETURN IF $c THEN 1 ELSE IF true THEN 2 ELSE 3 END
 root[0] serial
 ### SELECT * FROM person WHERE age > rand::int(1, 10)
-root[0] serial
+root[0] serial in place
 ### SELECT * FROM person WHERE age > time::now()
 root[0] batches in place, combine concat
 ### SELECT * FROM person #2
@@ -115,7 +115,7 @@ root[0] serial
 ### SELECT time::now() FROM person
 root[0] batches, combine concat
 ### SELECT rand() FROM person
-root[0] serial
+root[0] serial in place
 ### SELECT * FROM (SELECT * FROM person LIMIT 50) LIMIT 5
 root[0] batches, paged, combine concat, group 0
 root[1] serial
@@ -123,7 +123,7 @@ root[1] serial
 root[0] batches, combine aggregate
 root[1] serial
 ### SELECT city, math::sum(twice) AS total FROM person GROUP BY city
-root[0] serial
+root[0] batches, combine aggregate
 root[1] serial
 ### SELECT twice FROM person WHERE twice > 10 LIMIT 7
 root[0] batches, paged, combine concat

@@ -26,6 +26,7 @@ pub(crate) mod index;
 pub(crate) mod lightweight;
 pub(crate) mod migration;
 pub(crate) mod paging;
+pub(crate) mod prepared;
 pub mod request;
 mod rollback;
 pub(crate) mod slowlog;
@@ -49,9 +50,9 @@ pub(crate) use consts::{
 	RPC_SESSION_GC_SLICE_BATCHES,
 };
 pub use ds::{
-	Builder, Datastore, GraphFoldRun, IndexBuildsRun, IndexCompactionRun, LiveQueryEngine,
-	ReclaimRun, StatementCacheStats, TransactionBuilderFactory, TransactionBuilderParts,
-	WriterLeaseRelease,
+	Builder, Datastore, GraphFoldRun, IndexBuildsRun, IndexCompactionRun,
+	InvalidInitialCredentialsError, LiveQueryEngine, ReclaimRun, StatementCacheStats,
+	TransactionBuilderFactory, TransactionBuilderParts, WriterLeaseRelease,
 };
 pub(crate) use ds::{DocIdsReclaimPending, DocIdsReclaimStep};
 pub(crate) use err::Error;
@@ -78,6 +79,7 @@ pub fn is_isolation_not_supported(error: &anyhow::Error) -> bool {
 // Named for the layer rather than re-exported as `Error`: `kvs::Error` above is
 // the storage backend's, and a datastore failure is a different thing.
 pub(crate) use surrealdb_datastore::error::DatastoreError;
+pub use surrealdb_datastore::values::named_lease::{LeaseHolder, NamedLease};
 // The transaction layer and the keyspace live one crate down, in
 // `surrealdb-datastore`; these bind them to core's own `crate::kvs::…` paths.
 // Depend on that crate directly to reach them from outside core.

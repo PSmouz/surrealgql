@@ -734,6 +734,9 @@ fn depends(
 					&& !crate::expr::method::is_writer_builtin(name);
 				!free || operands_depend(seen)
 			}
+			// A body the inline pass admitted and kept as a call reads its arguments alone, as the
+			// body inlined would ([`CallAttrs::argument_only`]).
+			Function::Custom(_) if call.argument_only => operands_depend(seen),
 			Function::Custom(_)
 			| Function::Script(_)
 			| Function::Model(_)

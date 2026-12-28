@@ -87,6 +87,10 @@ pub fn impl_struct(
 		With::Value(x) => x,
 	};
 	let kind_of = fields.kind_of(name, &strategy, crate_path);
+	let from_cbor = match &fields {
+		Fields::Named(named) => named.cbor_read_method(crate_path),
+		Fields::Unnamed(_) | Fields::Unit(_) => None,
+	};
 
 	let let_fields = if fields.has_fields() {
 		quote!( let Self #match_fields = self; )
@@ -96,12 +100,13 @@ pub fn impl_struct(
 
 	let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
 
+	let surreal_value_ty = crate_path.surreal_value();
 	let value_ty = crate_path.value();
 	let kind_ty = crate_path.kind();
 	let error_result = crate_path.error_result();
 
 	quote! {
-		impl #impl_generics SurrealValue for #name #type_generics #where_clause {
+		impl #impl_generics #surreal_value_ty for #name #type_generics #where_clause {
 			fn into_value(self) -> #value_ty {
 				#let_fields
 				#into_value
@@ -110,6 +115,8 @@ pub fn impl_struct(
 			fn from_value(value: #value_ty) -> #error_result {
 				#from_value
 			}
+
+			#from_cbor
 
 			fn is_value(value: &#value_ty) -> bool {
 				#is_value;

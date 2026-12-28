@@ -1,6 +1,7 @@
 //! MySQL client connection handler.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -8,20 +9,30 @@ use std::time::Duration;
 
 use anyhow::Result;
 use common::time::timeout;
-use surrealdb_core::dbs::Session;
+use surrealdb_core::ctx::CancelHandle;
+use surrealdb_core::dbs::{Session, TempTableEntry};
 use surrealdb_core::iam::verify::basic;
 use surrealdb_core::kvs::{Datastore, Dialect, QueryRequest, QuerySource};
+use surrealdb_core::mysql::cross_db::is_cross_db_statement;
+use surrealdb_core::mysql::temp_tables::rewrite_mysql_select_for_describe;
+use surrealdb_core::mysql::{FOREIGN_KEY_CHECKS_VAR, other_database_of};
 use surrealdb_datastore::Transaction;
-use surrealdb_kvs::TransactionType;
+use surrealdb_datastore::close::AfterCommitWaits;
+use surrealdb_kvs::{Isolation, TransactionType};
 use surrealdb_mysql::ast::stmt::{
 	AlterTableAction, SelectStmt, Statement as MyStatement, TableRef, VariableTarget,
 };
+use surrealdb_mysql::lexer::keyword::Keyword;
+use surrealdb_mysql::system_vars::{SystemVariableError, mysql_integer_variable_range};
+use surrealdb_mysql::{ParserSettings, SqlMode};
 use surrealdb_rpc::capabilities::RouteTarget;
-use surrealdb_sqlplan::SqlDialect;
 use surrealdb_sqlplan::binder::mysql::bind_select;
 use surrealdb_sqlplan::catalog::MemoryCatalog;
+use surrealdb_sqlplan::catalog::metadata::is_temp_backing_table;
 use surrealdb_sqlplan::dialect::DialectPolicy;
+use surrealdb_sqlplan::lower::ddl::mysql_view_and_index_table_names;
 use surrealdb_sqlplan::observability::global_metrics;
+use surrealdb_sqlplan::{BinderCatalog, SqlDialect, session_vars};
 use tokio::io::{ReadHalf, WriteHalf, split};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::either::Either;
@@ -30,11 +41,16 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::*;
 use crate::codec::*;
 use crate::constants::*;
+use crate::load_data::{self, LoadDataMode, LoadDataSpec};
+use crate::locks::{NamedLockCall, NamedLockOp, NamedLockSession, NamedLocks};
 use crate::msg::*;
+use crate::sql_text::{expand_executable_comments, first_word, statement_head, statement_words};
 use crate::tls::{TlsAcceptor, TlsStream};
 use crate::typing::*;
 use crate::uservars::{UserState, UserValue, bind_placeholders};
-use crate::{AuthRequest, Authenticator, BoxedIo, LOG, Start};
+use crate::{
+	AuthRequest, Authenticator, BoxedIo, KillOutcome, LOG, ProcessOwner, ProcessRegistry, Start,
+};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 static NEXT_CONN_ID: AtomicU32 = AtomicU32::new(1);
@@ -50,6 +66,49 @@ pub struct PreparedStatement {
 	pub param_types: Vec<(u8, u8)>,
 	pub column_defs: Vec<ColumnDefinition41>,
 	pub long_data: HashMap<u16, Vec<u8>>,
+	/// Set when `COM_STMT_SEND_LONG_DATA` overran [`MAX_LONG_DATA_BYTES`]: the statement's long
+	/// data is dropped and its next `COM_STMT_EXECUTE` fails, until `COM_STMT_RESET` clears it.
+	long_data_overflow: bool,
+	/// Parsed MySQL AST paired with the session `sql_mode` string it was parsed under.
+	parsed: Option<(String, Arc<[MyStatement]>)>,
+	/// Encoded binary rows buffered for an open `CURSOR_TYPE_READ_ONLY` cursor (`COM_STMT_FETCH`).
+	cursor: Option<CursorRows>,
+}
+
+/// The statements of one backing table's cleanup in [`Connection::drop_all_temp_tables`].
+const TEMP_DROP_STATEMENTS: usize = 2;
+
+/// Upper memory bound on the `COM_STMT_SEND_LONG_DATA` bytes one connection holds, across every
+/// parameter of every prepared statement. One parameter alone is bounded the same way, as MySQL
+/// bounds it by `max_allowed_packet`.
+const MAX_LONG_DATA_BYTES: usize = crate::codec::MAX_ALLOWED_PACKET;
+
+/// Upper memory bound (64 MiB) on the rows the open cursors of one connection hold together.
+const MAX_CURSOR_BYTES: usize = 64 * 1024 * 1024;
+
+/// The encoded rows an open cursor has yet to send, and the memory they hold.
+#[derive(Debug, Clone, Default)]
+struct CursorRows {
+	rows: VecDeque<Vec<u8>>,
+	bytes: usize,
+}
+
+impl CursorRows {
+	/// The memory one encoded row holds in a cursor.
+	fn row_bytes(row: &[u8]) -> usize {
+		row.len() + std::mem::size_of::<Vec<u8>>()
+	}
+
+	fn push(&mut self, row: Vec<u8>) {
+		self.bytes += Self::row_bytes(&row);
+		self.rows.push_back(row);
+	}
+
+	fn pop(&mut self) -> Option<Vec<u8>> {
+		let row = self.rows.pop_front()?;
+		self.bytes -= Self::row_bytes(&row);
+		Some(row)
+	}
 }
 
 pub struct Connection {
@@ -59,28 +118,64 @@ pub struct Connection {
 	ds: Arc<Datastore>,
 	_ready: Arc<AtomicBool>,
 	shutdown: CancellationToken,
+	/// Cancelled when another session issues `KILL <connection_id>` or `COM_PROCESS_KILL`.
+	kill_conn: CancellationToken,
+	/// Shared active-connection registry supporting `KILL [CONNECTION | QUERY]`.
+	processes: Arc<ProcessRegistry>,
 	session: Session,
-	_connection_id: u32,
-	_auth_salt: [u8; 20],
+	connection_id: u32,
+	auth_salt: [u8; 20],
 	client_capabilities: u32,
 	current_ns: Option<String>,
 	current_db: Option<String>,
-	_is_tls: bool,
+	is_tls: bool,
+	authenticator: Option<Arc<dyn Authenticator>>,
 	username: String,
 	dialect: Dialect,
 	transaction: Option<Arc<Transaction>>,
+	txn_after_commit: Option<AfterCommitWaits>,
+	txn_read_only: bool,
 	savepoints: Vec<String>,
+	txn_temp_snapshot: Option<HashMap<String, TempTableEntry>>,
+	/// The backing tables of temporary tables the connection no longer names, whose cleanup did
+	/// not complete. Each reset and the connection's end run their cleanup again. They are kept
+	/// out of the session's registry, so a session that follows a reset, including another user's
+	/// after `COM_CHANGE_USER`, never reaches them.
+	orphaned_temp_tables: Vec<String>,
+	/// The isolation the connection's transactions are opened at, set by
+	/// `SET SESSION TRANSACTION ISOLATION LEVEL`.
+	session_isolation: Isolation,
+	/// Label of `session_isolation` (e.g. `"REPEATABLE READ"`, `"READ COMMITTED"`).
+	session_isolation_label: &'static str,
+	/// The isolation of the next transaction alone, set by `SET TRANSACTION ISOLATION LEVEL`.
+	next_isolation: Option<Isolation>,
+	/// Label of `next_isolation`.
+	next_isolation_label: Option<&'static str>,
 	autocommit: bool,
+	/// Active session `sql_mode`, threaded into both `mywire` and `core` MySQL parsing.
+	sql_mode: SqlMode,
+	/// Formatted string representation of `sql_mode`, mirrored to `@@sql_mode`.
+	sql_mode_str: String,
+	/// Last generated auto-increment ID on this connection (`LAST_INSERT_ID()`).
+	last_insert_id: u64,
+	/// Affected row count of the previous statement (`ROW_COUNT()`).
+	last_row_count: i64,
+	/// Row count of the previous `SELECT` (`FOUND_ROWS()`).
+	last_found_rows: u64,
+	/// Whether the statement being answered is followed by another of the same request, so that
+	/// what it answers says more results follow.
+	more_results: bool,
 	_permit: Option<OwnedSemaphorePermit>,
 	auth_cache: Arc<FastAuthCache>,
 	prepared_statements: HashMap<u32, PreparedStatement>,
 	next_statement_id: u32,
 	user: UserState,
+	named_locks: NamedLockSession,
 }
 
 /// Handle a single incoming MySQL client connection.
 #[allow(clippy::too_many_arguments)]
-pub async fn handle(
+pub(crate) async fn handle(
 	stream: BoxedIo,
 	peer: SocketAddr,
 	ds: Arc<Datastore>,
@@ -89,6 +184,8 @@ pub async fn handle(
 	permit: Option<OwnedSemaphorePermit>,
 	acceptor: Option<Arc<TlsAcceptor>>,
 	auth_cache: Arc<FastAuthCache>,
+	named_locks: Arc<NamedLocks>,
+	processes: Arc<ProcessRegistry>,
 	start: Start,
 	authenticator: Option<Arc<dyn Authenticator>>,
 ) {
@@ -124,6 +221,8 @@ pub async fn handle(
 			permit,
 			acceptor,
 			auth_cache,
+			named_locks,
+			Arc::clone(&processes),
 			start,
 			authenticator,
 		),
@@ -132,12 +231,20 @@ pub async fn handle(
 
 	match conn_res {
 		Ok(Ok(Some(mut conn))) => {
+			let conn_id = conn.connection_id;
 			if let Err(err) = conn.command_loop().await {
 				debug!(target: LOG, "MySQL connection from {peer} ended with error: {err}");
 			}
+			conn.named_locks.release_all().await;
 			if let Some(tx) = conn.transaction.take() {
 				let _ = tx.cancel().await;
 			}
+			// The cancelled transaction gives back the backing tables it dropped.
+			if let Some(snap) = conn.txn_temp_snapshot.take() {
+				conn.session.temp_tables.restore(snap);
+			}
+			conn.drop_all_temp_tables().await;
+			processes.unregister(conn_id);
 		}
 		Ok(Ok(None)) => {
 			// Handshake ended cleanly (e.g. auth failed, error packet already sent)
@@ -238,6 +345,8 @@ async fn perform_handshake(
 	permit: Option<OwnedSemaphorePermit>,
 	acceptor: Option<Arc<TlsAcceptor>>,
 	auth_cache: Arc<FastAuthCache>,
+	named_locks: Arc<NamedLocks>,
+	processes: Arc<ProcessRegistry>,
 	start: Start,
 	authenticator: Option<Arc<dyn Authenticator>>,
 ) -> Result<Option<Connection>> {
@@ -475,7 +584,6 @@ async fn perform_handshake(
 	} else if client_plugin == AUTH_PLUGIN_MYSQL_NATIVE_PASSWORD && !external {
 		let mut fast_auth_succeeded = false;
 		if response.auth_response.len() == 20
-			&& !external
 			&& let Some(cached) = auth_cache.get(&username)
 			&& verify_mysql_native_password_fast_auth(
 				&response.auth_response,
@@ -658,6 +766,14 @@ async fn perform_handshake(
 		}
 	}
 
+	let default_sql_mode = SqlMode::default_mysql_8();
+	let kill_conn = CancellationToken::new();
+	processes.register(
+		connection_id,
+		CancelHandle::new(),
+		kill_conn.clone(),
+		ProcessOwner::of(&session),
+	);
 	let mut conn = Connection {
 		reader,
 		writer,
@@ -665,13 +781,16 @@ async fn perform_handshake(
 		ds,
 		_ready: ready,
 		shutdown,
+		kill_conn,
+		processes,
 		session,
-		_connection_id: connection_id,
-		_auth_salt: auth_salt,
+		connection_id,
+		auth_salt,
 		client_capabilities: response.capabilities,
 		current_ns: None,
 		current_db: None,
-		_is_tls: is_tls,
+		is_tls,
+		authenticator,
 		username: if username.is_empty() {
 			"unauthenticated".to_string()
 		} else {
@@ -679,18 +798,46 @@ async fn perform_handshake(
 		},
 		dialect: Dialect::MySql,
 		transaction: None,
+		txn_after_commit: None,
+		txn_read_only: false,
 		savepoints: Vec::new(),
+		txn_temp_snapshot: None,
+		orphaned_temp_tables: Vec::new(),
+		session_isolation: Isolation::Snapshot,
+		session_isolation_label: "REPEATABLE READ",
+		next_isolation: None,
+		next_isolation_label: None,
 		autocommit: true,
+		sql_mode: default_sql_mode,
+		sql_mode_str: default_sql_mode.format(),
+		last_insert_id: 0,
+		last_row_count: -1,
+		last_found_rows: 0,
+		more_results: false,
 		_permit: permit,
 		auth_cache,
 		prepared_statements: HashMap::new(),
 		next_statement_id: 1,
 		user: UserState::default(),
+		named_locks: NamedLockSession::new(named_locks, connection_id),
 	};
+	conn.sync_session_vars();
 
-	// 6. Set initial database if requested, without swallowing errors
-	if let Some(ref db) = response.database {
+	// 6. Set initial database if requested, or default namespace when connecting without a database
+	if let Some(ref db) = response.database
+		&& !db.is_empty()
+	{
 		conn.set_current_db(db).await?;
+	} else {
+		let default_ns = conn.current_ns.clone().unwrap_or_else(|| "test".to_string());
+		if conn
+			.ds
+			.process_use(None, &mut conn.session, Some(default_ns.clone()), None)
+			.await
+			.is_ok()
+		{
+			conn.current_ns = Some(default_ns);
+		}
 	}
 
 	Ok(Some(conn))
@@ -733,6 +880,96 @@ impl Connection {
 		(self.client_capabilities & CLIENT_DEPRECATE_EOF) != 0
 	}
 
+	pub fn session_track_enabled(&self) -> bool {
+		(self.client_capabilities & CLIENT_SESSION_TRACK) != 0
+	}
+
+	fn arm_cancel(&self) -> CancelHandle {
+		let cancel = CancelHandle::new();
+		self.processes.update_cancel(self.connection_id, cancel.clone());
+		cancel
+	}
+
+	/// Drop all temporary tables owned by this connection (on `COM_RESET_CONNECTION` or
+	/// disconnect).
+	/// Drop every temporary table of the session, and every backing table whose cleanup an
+	/// earlier call left incomplete. Each backing table's cleanup statements run in one request,
+	/// each statement on its own; a backing table whose cleanup did not complete is kept in
+	/// `orphaned_temp_tables` for the next call, never in the session's registry.
+	async fn drop_all_temp_tables(&mut self) {
+		let mut physical: Vec<String> = std::mem::take(&mut self.orphaned_temp_tables);
+		physical.extend(
+			self.session.temp_tables.take_all().into_iter().map(|(_, entry)| entry.physical_name),
+		);
+		// SECURITY: Only ever drop verified `__sql_tmp_*` backing tables owned by this session.
+		physical.retain(|name| is_temp_backing_table(name));
+		if physical.is_empty() {
+			return;
+		}
+		let mut sql = String::new();
+		for name in &physical {
+			let escaped = name.replace('\'', "''");
+			sql.push_str(&format!(
+				"REMOVE TABLE IF EXISTS `{name}`; \
+				 IF (INFO FOR DB).tables['__sql_metadata'] != NONE {{ \
+				   DELETE __sql_metadata WHERE `table` = '{escaped}' RETURN NONE; \
+				 }}; "
+			));
+		}
+		let mut cleanup_session = Session::owner();
+		cleanup_session.ns = self.session.ns.clone();
+		cleanup_session.db = self.session.db.clone();
+		let succeeded: Vec<bool> =
+			match self.ds.run(QueryRequest::new(sql.as_str(), &cleanup_session)).await {
+				Ok(results) => results.iter().map(|r| r.result.is_ok()).collect(),
+				Err(err) => {
+					debug!(target: LOG, "temporary table cleanup failed: {err}");
+					Vec::new()
+				}
+			};
+		for (at, name) in physical.into_iter().enumerate() {
+			let statements =
+				succeeded.get(at * TEMP_DROP_STATEMENTS..(at + 1) * TEMP_DROP_STATEMENTS);
+			if !statements.is_some_and(|results| results.iter().all(|ok| *ok)) {
+				self.orphaned_temp_tables.push(name);
+			}
+		}
+	}
+
+	async fn reset_session_state(&mut self) {
+		self.prepared_statements.clear();
+		self.user.clear();
+		self.session.variables.remove(FOREIGN_KEY_CHECKS_VAR);
+		self.session.variables.remove(session_vars::MYSQL_LOCK_WAIT_TIMEOUT);
+		self.session.variables.remove(session_vars::MYSQL_TX_ISOLATION);
+		self.next_statement_id = 1;
+		self.autocommit = true;
+		self.txn_read_only = false;
+		self.session_isolation = Isolation::Snapshot;
+		self.session_isolation_label = "REPEATABLE READ";
+		self.next_isolation = None;
+		self.next_isolation_label = None;
+		let default_sql_mode = SqlMode::default_mysql_8();
+		self.sql_mode = default_sql_mode;
+		self.sql_mode_str = default_sql_mode.format();
+		self.last_insert_id = 0;
+		self.last_row_count = -1;
+		self.last_found_rows = 0;
+		self.named_locks.locks().release_all_locks(self.connection_id).await;
+		self.txn_after_commit = None;
+		// The cancelled transaction gives back the backing tables it dropped, so the registry
+		// it began with names every table the cleanup must drop.
+		if let Some(tx) = self.transaction.take() {
+			let _ = tx.cancel().await;
+		}
+		if let Some(snap) = self.txn_temp_snapshot.take() {
+			self.session.temp_tables.restore(snap);
+		}
+		self.drop_all_temp_tables().await;
+		self.savepoints.clear();
+		self.sync_session_vars();
+	}
+
 	fn status_flags(&self) -> u16 {
 		let mut flags = 0;
 		if self.autocommit {
@@ -740,6 +977,9 @@ impl Connection {
 		}
 		if self.transaction.is_some() {
 			flags |= SERVER_STATUS_IN_TRANS;
+		}
+		if self.more_results {
+			flags |= SERVER_MORE_RESULTS_EXISTS;
 		}
 		flags
 	}
@@ -771,6 +1011,29 @@ impl Connection {
 		Ok(())
 	}
 
+	/// Answer `KILL [CONNECTION | QUERY] <thread_id>` or `COM_PROCESS_KILL`: signal the connection
+	/// when this session may (see [`crate::may_kill`]), otherwise reply 1094 for an unknown id and
+	/// 1095 for a connection this session does not own.
+	async fn answer_kill(&mut self, thread_id: u32, query_only: bool, seq: u8) -> Result<()> {
+		let outcome =
+			self.processes.kill(thread_id, query_only, &self.session.au, self.ds.is_auth_enabled());
+		let packet = match outcome {
+			KillOutcome::Killed => self.ok_packet(0, 0).serialize(),
+			KillOutcome::UnknownThread => {
+				ErrPacket::general(1094, b"HY000", format!("Unknown thread id: {thread_id}"))
+					.serialize()
+			}
+			KillOutcome::NotOwner => ErrPacket::general(
+				1095,
+				b"HY000",
+				format!("You are not owner of thread {thread_id}"),
+			)
+			.serialize(),
+		};
+		self.writer.write_packet(seq.wrapping_add(1), &packet).await?;
+		Ok(())
+	}
+
 	async fn set_current_db(&mut self, db_name: &str) -> Result<()> {
 		let parts: Vec<&str> = db_name.split('/').collect();
 		let (ns, db) = if parts.len() >= 2 {
@@ -782,6 +1045,7 @@ impl Connection {
 		self.ds.process_use(None, &mut self.session, Some(ns.clone()), Some(db.clone())).await?;
 		self.current_ns = Some(ns);
 		self.current_db = Some(db);
+		self.processes.update_owner(self.connection_id, ProcessOwner::of(&self.session));
 		Ok(())
 	}
 
@@ -789,6 +1053,7 @@ impl Connection {
 		loop {
 			tokio::select! {
 				_ = self.shutdown.cancelled() => return Ok(()),
+				_ = self.kill_conn.cancelled() => return Ok(()),
 				res = self.reader.read_packet() => {
 					let (seq, payload) = match res {
 						Ok(val) => val,
@@ -830,12 +1095,32 @@ impl Connection {
 						}
 						COM_INIT_DB => {
 							let db_name = String::from_utf8_lossy(data);
-							if let Err(e) = self.set_current_db(db_name.trim()).await {
-								let err_pkt = ErrPacket::bad_db(format!("Unknown database '{}': {e}", db_name.trim()));
+							let target = db_name.trim();
+							if let Err(e) = self.set_current_db(target).await {
+								let err_pkt = ErrPacket::bad_db(format!("Unknown database '{target}': {e}"));
 								self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
 							} else {
-								let ok = self.ok_packet(0, 0);
+								let mut ok = self.ok_packet(0, 0);
+								if self.session_track_enabled()
+									&& let Some(db) = self.current_db.as_deref()
+								{
+									ok = ok.with_session_track(encode_session_track_schema(db));
+								}
 								self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
+							}
+						}
+						COM_PROCESS_KILL => {
+							if data.len() < 4 {
+								let err_pkt = ErrPacket::general(1064, b"42000", "Malformed COM_PROCESS_KILL payload");
+								self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
+							} else {
+								let thread_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+								self.answer_kill(thread_id, false, seq).await?;
+							}
+						}
+						COM_CHANGE_USER => {
+							if !self.handle_change_user(data, seq).await? {
+								return Ok(());
 							}
 						}
 						COM_QUERY => {
@@ -861,14 +1146,7 @@ impl Connection {
 							self.handle_stmt_fetch(data, seq).await?;
 						}
 						COM_RESET_CONNECTION => {
-							self.prepared_statements.clear();
-							self.user.clear();
-							self.next_statement_id = 1;
-							self.autocommit = true;
-							if let Some(tx) = self.transaction.take() {
-								let _ = tx.cancel().await;
-							}
-							self.savepoints.clear();
+							self.reset_session_state().await;
 							let ok = self.ok_packet(0, 0);
 							self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
 						}
@@ -898,7 +1176,9 @@ impl Connection {
 		{
 			return Ok(UserStatement::NotOurs);
 		}
-		let Ok(stmt) = surrealdb_mysql::parse_statement(trimmed) else {
+		let Ok(stmt) =
+			surrealdb_mysql::parse_statement_with_settings(trimmed, self.parser_settings())
+		else {
 			return Ok(UserStatement::NotOurs);
 		};
 		let outcome = if let MyStatement::Set(set) = &stmt {
@@ -1073,32 +1353,451 @@ impl Connection {
 		&mut self,
 		expr: &str,
 	) -> std::result::Result<UserValue, ErrPacket> {
+		let scalar = self.evaluate_scalar(expr).await?;
+		Ok(UserValue::from_result(&scalar.raw, scalar.text.as_deref()))
+	}
+
+	/// Evaluates `expr` as the single value of `SELECT <expr>`: the value the engine returned and
+	/// the MySQL text of it. A statement that returns no row, and a NULL, are the NULL value with
+	/// no text.
+	///
+	/// A session that has selected no database has none for the engine to evaluate in, so the
+	/// system variables of a `SELECT` are read from the table of them, as the same `SELECT` is
+	/// answered ([`crate::query::system_variable_answer`]): a dump file saves the settings of its
+	/// session before it selects a database. Any other expression has the engine's own answer.
+	async fn evaluate_scalar(&mut self, expr: &str) -> std::result::Result<Scalar, ErrPacket> {
 		let expr = self.user.substitute(expr).unwrap_or_else(|| expr.to_string());
 		let sql = format!("SELECT {expr}");
 		if let Some(err_pkt) = crate::query::system_variable_refusal(&sql) {
 			return Err(err_pkt);
 		}
-		let req = QueryRequest::new(QuerySource::mysql(&sql), &self.session)
-			.with_optional_transaction(self.transaction.clone());
-		let results = match self.ds.run(req).await {
-			Ok(results) => self.present_all(results),
-			Err(err) => return Err(ErrPacket::from(&err)),
+		let table_answer = if self.session.db.is_none() && sql.contains("@@") {
+			crate::query::system_variable_answer(
+				&sql,
+				self.current_db.as_deref().unwrap_or("test"),
+				self.foreign_key_checks_on(),
+				&self.sql_mode_str,
+				self.autocommit,
+				self.lock_wait_timeout(),
+			)
+		} else {
+			None
 		};
-		let Some(first) = results.into_iter().next() else {
-			return Ok(UserValue::null());
+		let shape = if let Some(shape) = table_answer {
+			shape
+		} else {
+			let req = QueryRequest::new(QuerySource::mysql(&sql), &self.session)
+				.with_optional_transaction(self.transaction.clone());
+			let results = match self.ds.run(req).await {
+				Ok(results) => self.present_all(results),
+				Err(err) => return Err(ErrPacket::from(&err)),
+			};
+			let Some(first) = results.into_iter().next() else {
+				return Ok(Scalar::null());
+			};
+			match first.result {
+				Ok(value) => shape_result("", "", value),
+				Err(err) => return Err(ErrPacket::from(&err)),
+			}
 		};
-		let value = match first.result {
-			Ok(value) => value,
-			Err(err) => return Err(ErrPacket::from(&err)),
-		};
-		let shape = shape_result("", "", value);
 		let (Some(raw), Some(text)) = (
 			shape.raw_rows.first().and_then(|r| r.first()),
 			shape.rows.first().and_then(|r| r.first()),
 		) else {
-			return Ok(UserValue::null());
+			return Ok(Scalar::null());
 		};
-		Ok(UserValue::from_result(raw, text.as_deref()))
+		Ok(Scalar {
+			raw: raw.clone(),
+			text: text.clone(),
+		})
+	}
+
+	/// Parser settings carrying the connection's active `SqlMode`.
+	fn parser_settings(&self) -> ParserSettings {
+		ParserSettings::default().with_sql_mode(self.sql_mode)
+	}
+
+	/// Publish connection-scoped session variables (`CONNECTION_ID()`, `LAST_INSERT_ID()`,
+	/// `ROW_COUNT()`, `FOUND_ROWS()`, `@@sql_mode`, `@@autocommit`, `USER()`) into
+	/// `self.session.variables`.
+	fn sync_session_vars(&mut self) {
+		use surrealdb_types::{Number, Value};
+
+		self.session.variables.insert(
+			session_vars::MYSQL_CONNECTION_ID.to_owned(),
+			Value::Number(Number::Int(i64::from(self.connection_id))),
+		);
+		self.session.variables.insert(
+			session_vars::MYSQL_LAST_INSERT_ID.to_owned(),
+			Value::Number(Number::Int(self.last_insert_id as i64)),
+		);
+		self.session.variables.insert(
+			session_vars::MYSQL_ROW_COUNT.to_owned(),
+			Value::Number(Number::Int(self.last_row_count)),
+		);
+		self.session.variables.insert(
+			session_vars::MYSQL_FOUND_ROWS.to_owned(),
+			Value::Number(Number::Int(self.last_found_rows as i64)),
+		);
+		self.session.variables.insert(
+			session_vars::MYSQL_SQL_MODE.to_owned(),
+			Value::String(self.sql_mode_str.clone()),
+		);
+		self.session
+			.variables
+			.insert(session_vars::MYSQL_AUTOCOMMIT.to_owned(), Value::Bool(self.autocommit));
+		self.session.variables.insert(
+			session_vars::MYSQL_CURRENT_USER.to_owned(),
+			Value::String(format!("{}@{}", self.username, self.peer.ip())),
+		);
+	}
+
+	fn record_dml_state(&mut self, is_insert: bool, affected: u64, last_id: u64) {
+		self.last_row_count = affected as i64;
+		if is_insert && last_id > 0 {
+			self.last_insert_id = last_id;
+		}
+		self.sync_session_vars();
+	}
+
+	fn record_select_state(&mut self, rows: u64) {
+		self.last_found_rows = rows;
+		self.last_row_count = -1;
+		self.sync_session_vars();
+	}
+
+	/// Look up a non-`id` `AUTO_INCREMENT` column on `table` (a field whose default invokes
+	/// `sequence::nextval`). Only called on `INSERT`/`REPLACE` when `id` is not an integer.
+	async fn auto_increment_column(&self, table: &str) -> Option<String> {
+		use surrealdb_types::{EscapeSqonIdent, ToSql, Value};
+
+		let sql = format!("INFO FOR TABLE {};", EscapeSqonIdent(table).to_sql());
+		let req = QueryRequest::new(QuerySource::text(&sql), &self.session)
+			.with_optional_transaction(self.transaction.clone());
+		let mut results = self.ds.run(req).await.ok()?;
+		let Value::Object(info) = results.pop()?.result.ok()? else {
+			return None;
+		};
+		let Value::Object(fields) = info.get("fields")? else {
+			return None;
+		};
+		fields.iter().find_map(|(name, def)| {
+			if name == "id" {
+				return None;
+			}
+			let Value::String(def_str) = def else {
+				return None;
+			};
+			def_str.contains("::nextval(").then(|| name.clone())
+		})
+	}
+
+	/// Parse and apply any `sql_mode` assignment in a `SET` statement, refusing unknown modes with
+	/// MySQL error `1231` (`ER_WRONG_VALUE_FOR_VAR`).
+	async fn keep_sql_mode(&mut self, set: &str) -> std::result::Result<(), ErrPacket> {
+		let Some(parts) = split_set_assignments(set) else {
+			return Ok(());
+		};
+		let mut updated: Option<SqlMode> = None;
+		for part in parts {
+			let Some((name, value)) = system_assignment(part) else {
+				continue;
+			};
+			if !name.eq_ignore_ascii_case("sql_mode") {
+				continue;
+			}
+			let trimmed = value.trim();
+			if trimmed.eq_ignore_ascii_case("default") {
+				updated = Some(SqlMode::default_mysql_8());
+				continue;
+			}
+			let text = if let Some(unquoted) =
+				unquote_mysql_string(trimmed, self.sql_mode.ansi_quotes)
+			{
+				unquoted
+			} else {
+				let scalar = self.evaluate_scalar(trimmed).await?;
+				match scalar.text {
+					Some(t) => t,
+					None => {
+						return Err(ErrPacket::general(
+							1231,
+							b"42000",
+							"Variable 'sql_mode' can't be set to the value of 'NULL'".to_owned(),
+						));
+					}
+				}
+			};
+			match SqlMode::parse_strict(&text) {
+				Ok(mode) => updated = Some(mode),
+				Err(bad) => {
+					return Err(ErrPacket::general(
+						1231,
+						b"42000",
+						format!("Variable 'sql_mode' can't be set to the value of '{bad}'"),
+					));
+				}
+			}
+		}
+		if let Some(mode) = updated {
+			self.sql_mode = mode;
+			self.sql_mode_str = mode.format();
+			self.sync_session_vars();
+		}
+		Ok(())
+	}
+
+	/// Whether the session enforces foreign keys: it does until a `SET` turns `foreign_key_checks`
+	/// off.
+	/// The `innodb_lock_wait_timeout` the session has set, in seconds, or `None` when it has set
+	/// none and waits by the default of the variable.
+	fn lock_wait_timeout(&self) -> Option<i64> {
+		match self.session.variables.get(session_vars::MYSQL_LOCK_WAIT_TIMEOUT) {
+			Some(surrealdb_types::Value::Number(surrealdb_types::Number::Int(seconds))) => {
+				Some(*seconds)
+			}
+			_ => None,
+		}
+	}
+
+	fn foreign_key_checks_on(&self) -> bool {
+		!matches!(
+			self.session.variables.get(FOREIGN_KEY_CHECKS_VAR),
+			Some(surrealdb_types::Value::Bool(false))
+		)
+	}
+
+	/// Keeps the value a `SET` gives `foreign_key_checks`, which the lowering of `DROP TABLE` reads
+	/// from the session, and refuses a value MySQL refuses ([`foreign_key_checks_value`]). Nothing
+	/// is kept when any value of the statement is refused. A value that is not a literal, such as
+	/// an expression or a variable, is left alone.
+	fn keep_foreign_key_checks(&mut self, set: &str) -> std::result::Result<(), ErrPacket> {
+		let Some(parts) = split_set_assignments(set) else {
+			return Ok(());
+		};
+		let mut enforced = None;
+		for part in parts {
+			let Some((name, value)) = system_assignment(part) else {
+				continue;
+			};
+			if !name.eq_ignore_ascii_case("foreign_key_checks") {
+				continue;
+			}
+			if let Some(value) = foreign_key_checks_value(value)? {
+				enforced = Some(value);
+			}
+		}
+		if let Some(enforced) = enforced {
+			self.session
+				.variables
+				.insert(FOREIGN_KEY_CHECKS_VAR.to_owned(), surrealdb_types::Value::Bool(enforced));
+		}
+		Ok(())
+	}
+
+	/// Checks the values a `SET` gives the numeric system variables the server checks
+	/// ([`mysql_integer_variable_range`]) as MySQL does: a value that is not an integer is refused
+	/// with error 1232, and an integer outside the range of the variable is taken as the nearest
+	/// end of it. `DEFAULT` is a value of every variable. The result is the number of values the
+	/// range took, which MySQL answers with that many warnings, or the refusal.
+	///
+	/// The session keeps the value a `SET` or `SET SESSION` gives `innodb_lock_wait_timeout`
+	/// ([`session_vars::MYSQL_LOCK_WAIT_TIMEOUT`]): it bounds the row-lock waits of the session's
+	/// statements and is what the session reads of the variable. `DEFAULT` returns the session to
+	/// the default of the variable. Nothing is kept when any value of the statement is refused,
+	/// and a `SET GLOBAL` leaves the session's value alone, as in MySQL. The server holds no other
+	/// of these values.
+	async fn check_integer_settings(&mut self, set: &str) -> std::result::Result<u16, ErrPacket> {
+		use surrealdb_types::{Number, Value};
+
+		let Some(parts) = split_set_assignments(set) else {
+			return Ok(0);
+		};
+		let mut clamped = 0;
+		// `Some(None)` is a return to the default, `Some(Some(seconds))` a value to keep.
+		let mut lock_wait_timeout: Option<Option<i64>> = None;
+		for part in parts {
+			let Some((name, expr)) = system_assignment(part) else {
+				continue;
+			};
+			let Some(range) = mysql_integer_variable_range(&name) else {
+				continue;
+			};
+			let keeps_lock_wait_timeout = name.eq_ignore_ascii_case("innodb_lock_wait_timeout")
+				&& !assigns_global_variable(part);
+			if expr.eq_ignore_ascii_case("default") {
+				if keeps_lock_wait_timeout {
+					lock_wait_timeout = Some(None);
+				}
+				continue;
+			}
+			// MySQL reads an unquoted word as the text it spells, which is not a number. A literal
+			// is read as it stands, so a session that has no database, where the engine has none
+			// to evaluate an expression in, sets the variable to a constant as MySQL does.
+			let value = if is_unquoted_word(expr) {
+				None
+			} else {
+				let substituted = self.user.substitute(expr);
+				match literal_integer(substituted.as_deref().unwrap_or(expr)) {
+					Some(literal) => literal,
+					None => integer_value(&self.evaluate_scalar(expr).await?.raw),
+				}
+			};
+			match value {
+				None => {
+					let error = SystemVariableError::WrongType(name.to_ascii_lowercase());
+					return Err(ErrPacket::general(
+						error.mysql_error_code(),
+						&error.sqlstate(),
+						error.to_string(),
+					));
+				}
+				Some(value) => {
+					if !range.contains(value) {
+						clamped += 1;
+					}
+					if keeps_lock_wait_timeout {
+						let value = value.clamp(i128::from(range.min), i128::from(range.max));
+						lock_wait_timeout = i64::try_from(value).ok().map(Some);
+					}
+				}
+			}
+		}
+		match lock_wait_timeout {
+			None => {}
+			Some(None) => {
+				self.session.variables.remove(session_vars::MYSQL_LOCK_WAIT_TIMEOUT);
+			}
+			Some(Some(seconds)) => {
+				self.session.variables.insert(
+					session_vars::MYSQL_LOCK_WAIT_TIMEOUT.to_owned(),
+					Value::Number(Number::Int(seconds)),
+				);
+			}
+		}
+		Ok(clamped)
+	}
+
+	/// Opens the transaction of a `START TRANSACTION`, at the isolation the next transaction was
+	/// given or else the connection's. The next-transaction level is spent by it.
+	async fn open_transaction(&mut self, txn_type: TransactionType) -> Result<Arc<Transaction>> {
+		let isolation = self.next_isolation.take().unwrap_or(self.session_isolation);
+		let label = self.next_isolation_label.take().unwrap_or(self.session_isolation_label);
+		self.session.variables.insert(
+			session_vars::MYSQL_TX_ISOLATION.to_owned(),
+			surrealdb_types::Value::String(label.to_owned()),
+		);
+		let tx = self
+			.ds
+			.transaction_at(txn_type, isolation)
+			.await
+			.map_err(|e| anyhow::anyhow!("{e}"))?;
+		if matches!(txn_type, TransactionType::Write) {
+			let waits = AfterCommitWaits::default();
+			let tx = tx.with_conditional_after_commit_waits(&waits);
+			self.txn_after_commit = Some(waits);
+			Ok(tx)
+		} else {
+			self.txn_after_commit = None;
+			Ok(tx)
+		}
+	}
+
+	/// Opens the transaction a statement starts when autocommit is off and none is open. It stays
+	/// open after the statement, until a `COMMIT`, `ROLLBACK` or implicit commit ends it.
+	async fn begin_implicit_transaction(&mut self) -> Result<()> {
+		let waits = AfterCommitWaits::default();
+		let tx = self
+			.ds
+			.transaction(TransactionType::Write)
+			.await
+			.map_err(|e| anyhow::anyhow!("{e}"))?
+			.with_conditional_after_commit_waits(&waits);
+		self.transaction = Some(tx);
+		self.txn_after_commit = Some(waits);
+		self.savepoints.clear();
+		Ok(())
+	}
+
+	/// Carries out `SET [SESSION] TRANSACTION ISOLATION LEVEL level`. `READ COMMITTED` (and
+	/// `READ UNCOMMITTED`, upgraded to `READ COMMITTED` so dirty reads are never exposed) run with
+	/// per-statement read snapshots, `REPEATABLE READ` runs as transaction-scoped snapshot
+	/// isolation, and `SERIALIZABLE` uses serializable snapshot isolation where the storage engine
+	/// offers it. A level without `SESSION` applies to the next transaction alone and cannot be
+	/// set inside an active transaction.
+	async fn set_isolation_level(&mut self, set: &IsolationSet) -> Result<(), ErrPacket> {
+		let (isolation, label) = match set.level.as_str() {
+			"READ COMMITTED" => (Isolation::ReadCommitted, "READ COMMITTED"),
+			"REPEATABLE READ" => (Isolation::Snapshot, "REPEATABLE READ"),
+			"READ UNCOMMITTED" => (Isolation::ReadCommitted, "READ UNCOMMITTED"),
+			"SERIALIZABLE" => {
+				match self.ds.transaction_at(TransactionType::Read, Isolation::Serializable).await {
+					Ok(tx) => {
+						let _ = tx.cancel().await;
+					}
+					Err(err) => {
+						return Err(ErrPacket::general(
+							1235,
+							b"42000",
+							format!("Isolation level SERIALIZABLE is not supported: {err}"),
+						));
+					}
+				}
+				(Isolation::Serializable, "SERIALIZABLE")
+			}
+			other => {
+				return Err(ErrPacket::general(
+					1064,
+					b"42000",
+					format!(
+						"You have an error in your SQL syntax; check the manual that corresponds \
+						 to your MySQL server version for the right syntax to use near '{other}'"
+					),
+				));
+			}
+		};
+		if set.session {
+			self.session_isolation = isolation;
+			self.session_isolation_label = label;
+			if self.transaction.is_none() {
+				self.session.variables.insert(
+					session_vars::MYSQL_TX_ISOLATION.to_owned(),
+					surrealdb_types::Value::String(label.to_owned()),
+				);
+			}
+		} else if self.transaction.is_some() {
+			return Err(ErrPacket::general(
+				1568,
+				b"25001",
+				"Transaction characteristics can't be changed while a transaction is in progress"
+					.to_owned(),
+			));
+		} else {
+			self.next_isolation = Some(isolation);
+			self.next_isolation_label = Some(label);
+		}
+		Ok(())
+	}
+
+	/// Roll back the open transaction as a whole, as `ROLLBACK` does: its writes are discarded,
+	/// its row locks are released, its temporary-table changes are undone, and the connection
+	/// leaves the transaction. A statement chosen as a deadlock victim ends its transaction this
+	/// way, so a client that retries from `START TRANSACTION` never commits the victim's earlier
+	/// work, and the transaction that waited on it gets its locks at once.
+	async fn rollback_open_transaction(&mut self) {
+		self.savepoints.clear();
+		self.txn_read_only = false;
+		self.txn_after_commit = None;
+		self.session.variables.insert(
+			session_vars::MYSQL_TX_ISOLATION.to_owned(),
+			surrealdb_types::Value::String(self.session_isolation_label.to_owned()),
+		);
+		if let Some(tx) = self.transaction.take() {
+			let _ = tx.cancel().await;
+		}
+		if let Some(snap) = self.txn_temp_snapshot.take() {
+			self.session.temp_tables.restore(snap);
+		}
 	}
 
 	/// Commits the open interactive transaction, as MySQL does implicitly before
@@ -1107,15 +1806,37 @@ impl Connection {
 	/// client has been sent ERR 1180 and the caller must stop without running its
 	/// statement.
 	async fn commit_open_transaction(&mut self, seq: u8) -> Result<bool> {
+		let after_commit = self.txn_after_commit.take();
 		let Some(tx) = self.transaction.take() else {
 			return Ok(true);
 		};
+		self.session.variables.insert(
+			session_vars::MYSQL_TX_ISOLATION.to_owned(),
+			surrealdb_types::Value::String(self.session_isolation_label.to_owned()),
+		);
+		self.txn_read_only = false;
 		self.savepoints.clear();
+		let temp_snap = self.txn_temp_snapshot.take();
+		let pending_waits = match after_commit {
+			Some(waits) => waits.take().await,
+			None => Vec::new(),
+		};
 		if let Err(e) = tx.commit().await {
+			if let Some(snap) = temp_snap {
+				self.session.temp_tables.restore(snap);
+			}
 			let err_pkt =
 				ErrPacket::general(1180, b"HY000", format!("Got error during COMMIT: {e}"));
 			self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
 			return Ok(false);
+		}
+		for wait in pending_waits {
+			if let Err(e) = wait.wait(None).await {
+				let err_pkt =
+					ErrPacket::general(1180, b"HY000", format!("Got error during COMMIT: {e}"));
+				self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
+				return Ok(false);
+			}
 		}
 		Ok(true)
 	}
@@ -1128,8 +1849,43 @@ impl Connection {
 		self.dialect == Dialect::MySql && is_ddl_statement(sql)
 	}
 
+	/// Runs and answers each of `statements`, the statements of one request, as the results of
+	/// one reply: every answer but the last says more results follow, and their packets are
+	/// numbered in one run. An answer that is an error is the last, and the statements after it
+	/// are not run.
+	async fn answer_statements_in_turn(&mut self, statements: &[&str], seq: u8) -> Result<()> {
+		let mut next = seq.wrapping_add(1);
+		for (index, statement) in statements.iter().enumerate() {
+			self.more_results = index + 1 < statements.len();
+			self.writer.hold();
+			let made = Box::pin(self.handle_query(statement, next.wrapping_sub(1))).await;
+			self.more_results = false;
+			let packets = self.writer.take_held();
+			made?;
+			let failed = packets.last().is_some_and(|(_, packet)| packet.first() == Some(&0xff));
+			for (_, packet) in &packets {
+				self.writer.write_packet(next, packet).await?;
+				next = next.wrapping_add(1);
+			}
+			if failed {
+				break;
+			}
+		}
+		Ok(())
+	}
+
 	async fn handle_query(&mut self, sql: &str, seq: u8) -> Result<()> {
-		let trimmed = sql.trim().trim_end_matches(';').trim();
+		// Armed before any work on the statement, so a `KILL QUERY` that arrives while the
+		// statement is still being read or planned cancels it instead of the one before it.
+		let cancel = self.arm_cancel();
+		// The gates below read the text as the server does, so an executable comment is the
+		// statement it holds.
+		let expanded = if self.dialect == Dialect::MySql {
+			expand_executable_comments(sql)
+		} else {
+			Cow::Borrowed(sql)
+		};
+		let trimmed = expanded.trim().trim_end_matches(';').trim();
 
 		// In MySQL text protocol (COM_QUERY), reject unbound '?' parameter placeholders fail-closed
 		if trimmed.contains('?')
@@ -1157,12 +1913,79 @@ impl Connection {
 				UserStatement::NotOurs => {}
 			}
 		}
+		// A client that reads several results has each statement of a request answered in turn
+		// (below). To any other client a `SET` ahead of other statements is made first and answers
+		// nothing unless it fails, so the statements after it run on what it set, in order, as
+		// they do on MySQL.
+		let reads_several_results =
+			(self.client_capabilities & (CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS)) != 0;
+		if self.dialect == Dialect::MySql
+			&& !reads_several_results
+			&& let Some((first, rest)) = split_first_statement(trimmed)
+			&& first_word(first).eq_ignore_ascii_case("set")
+		{
+			self.writer.hold();
+			let made = Box::pin(self.handle_query(first, seq)).await;
+			let answer = self.writer.take_held();
+			made?;
+			if answer.first().is_some_and(|(_, packet)| packet.first() == Some(&0xff)) {
+				for (seq, packet) in answer {
+					self.writer.write_packet(seq, &packet).await?;
+				}
+				return Ok(());
+			}
+			return Box::pin(self.handle_query(rest, seq)).await;
+		}
+		// The statements of a request answer one after another, to a client that reads several
+		// results, and the first that fails ends the request: those after it do not run, and those
+		// before it keep what they did.
+		if self.dialect == Dialect::MySql
+			&& reads_several_results
+			&& let Some(parts) = split_statements(trimmed)
+			&& parts.len() > 1
+		{
+			return self.answer_statements_in_turn(&parts, seq).await;
+		}
 		let substituted = if self.dialect == Dialect::MySql {
 			self.user.substitute(trimmed)
 		} else {
 			None
 		};
 		let trimmed = substituted.as_deref().unwrap_or(trimmed);
+		// The gates below route on how the statement begins, which a comment in front of it does
+		// not change. A statement that is not MySQL's is read as it is written.
+		let head = if self.dialect == Dialect::MySql {
+			statement_head(trimmed)
+		} else {
+			trimmed
+		};
+
+		if self.dialect == Dialect::MySql && head.is_empty() {
+			let err_pkt = ErrPacket::general(1065, b"42000", "Query was empty");
+			self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
+			return Ok(());
+		}
+
+		// Handle whole-statement named-lock functions (`GET_LOCK`, `RELEASE_LOCK`, etc.)
+		if self.dialect == Dialect::MySql
+			&& let Some(call) = crate::locks::parse_call(head)
+		{
+			return self.handle_named_lock(call, &[], false, seq).await;
+		}
+
+		// Handle `KILL [CONNECTION | QUERY] <thread_id>`.
+		if self.dialect == Dialect::MySql
+			&& let Some(kill_op) = load_data::parse_kill(head)
+		{
+			return self.answer_kill(kill_op.thread_id, kill_op.query_only, seq).await;
+		}
+
+		// Handle `LOAD DATA [LOCAL] INFILE ...`.
+		if self.dialect == Dialect::MySql
+			&& let Some(spec) = load_data::parse_load_data(head)
+		{
+			return self.handle_load_data(spec, seq).await;
+		}
 
 		// Handle transaction control statements
 		if let Some(op) = mysql_transaction_control(trimmed) {
@@ -1179,9 +2002,10 @@ impl Connection {
 					} else {
 						TransactionType::Write
 					};
-					let tx =
-						self.ds.transaction(txn_type).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-					self.transaction = Some(Arc::new(tx));
+					let tx = self.open_transaction(txn_type).await?;
+					self.transaction = Some(tx);
+					self.txn_read_only = read_only;
+					self.txn_temp_snapshot = Some(self.session.temp_tables.snapshot());
 					self.savepoints.clear();
 					let ok = self.ok_packet(0, 0);
 					self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
@@ -1196,27 +2020,19 @@ impl Connection {
 					return Ok(());
 				}
 				MyTxnOp::Rollback => {
-					self.savepoints.clear();
-					if let Some(tx) = self.transaction.take() {
-						let _ = tx.cancel().await;
-					}
+					self.rollback_open_transaction().await;
 					let ok = self.ok_packet(0, 0);
 					self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
 					return Ok(());
 				}
 				MyTxnOp::Savepoint(name) => {
+					// In autocommit mode outside an explicit transaction, MySQL accepts
+					// `SAVEPOINT` as a no-op that immediately releases without opening a
+					// transaction.
 					if let Some(tx) = &self.transaction {
-						tx.new_save_point().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-					} else {
-						let tx = self
-							.ds
-							.transaction(TransactionType::Write)
-							.await
-							.map_err(|e| anyhow::anyhow!("{e}"))?;
-						tx.new_save_point().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-						self.transaction = Some(Arc::new(tx));
+						tx.new_statement_save_point().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+						self.savepoints.push(name);
 					}
-					self.savepoints.push(name);
 					let ok = self.ok_packet(0, 0);
 					self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
 					return Ok(());
@@ -1263,7 +2079,7 @@ impl Connection {
 							self.savepoints.pop();
 						}
 						tx.rollback_to_save_point().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-						tx.new_save_point().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+						tx.new_statement_save_point().await.map_err(|e| anyhow::anyhow!("{e}"))?;
 					}
 					let ok = self.ok_packet(0, 0);
 					self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
@@ -1272,27 +2088,37 @@ impl Connection {
 			}
 		}
 
-		if let Some(val) = parse_autocommit_setting(trimmed) {
+		if let Some(val) = parse_autocommit_setting(head) {
 			if self.autocommit != val {
 				// Turning autocommit ON implicitly commits any active transaction
 				if val && !self.commit_open_transaction(seq).await? {
 					return Ok(());
 				}
 				self.autocommit = val;
+				self.sync_session_vars();
 			}
-			let ok = self.ok_packet(0, 0);
+			let mut ok = self.ok_packet(0, 0);
+			if self.session_track_enabled() {
+				let flag_str = if self.autocommit {
+					"ON"
+				} else {
+					"OFF"
+				};
+				ok = ok
+					.with_session_track(encode_session_track_sysvars(&[("autocommit", flag_str)]));
+			}
 			self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
 			return Ok(());
 		}
 
 		// Handle connection configuration / variable inspection queries
-		if trimmed.eq_ignore_ascii_case("SELECT 1") {
+		if head.eq_ignore_ascii_case("SELECT 1") {
 			let mut res_seq = seq.wrapping_add(1);
 			self.emit_scalar_result("1", "1", &mut res_seq).await?;
 			return Ok(());
 		}
 
-		if let Some(res) = parse_mywire_set_dialect(trimmed) {
+		if let Some(res) = parse_mywire_set_dialect(head) {
 			match res {
 				Ok(dialect) => {
 					if let Err(e) = self.select_dialect(dialect) {
@@ -1312,15 +2138,79 @@ impl Connection {
 			}
 		}
 
-		if trimmed.starts_with("SET ") || trimmed.starts_with("set ") {
+		if head.starts_with("SET ")
+			|| head.starts_with("set ")
+			|| (self.dialect == Dialect::MySql
+				&& first_word(head).eq_ignore_ascii_case("set")
+				&& split_statements(trimmed).is_none_or(|s| s.len() <= 1))
+		{
 			if self.dialect == Dialect::MySql
 				&& let Some(err_pkt) = crate::query::system_variable_refusal(trimmed)
 			{
 				self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
 				return Ok(());
 			}
-			if is_mysql_driver_noise_set(trimmed) {
-				let ok = self.ok_packet(0, 0);
+			if self.dialect == Dialect::MySql
+				&& let Some(set) = parse_isolation_level(head)
+			{
+				let answer = match self.set_isolation_level(&set).await {
+					Ok(()) => self.ok_packet(0, 0).serialize(),
+					Err(err_pkt) => err_pkt.serialize(),
+				};
+				self.writer.write_packet(seq.wrapping_add(1), &answer).await?;
+				return Ok(());
+			}
+			if is_mysql_driver_noise_set(head) {
+				let prev_fk = self.foreign_key_checks_on();
+				let prev_mode = self.sql_mode_str.clone();
+				if self.dialect == Dialect::MySql
+					&& let Err(err_pkt) = self.keep_foreign_key_checks(head)
+				{
+					self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
+					return Ok(());
+				}
+				if self.dialect == Dialect::MySql
+					&& let Err(err_pkt) = self.keep_sql_mode(head).await
+				{
+					self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
+					return Ok(());
+				}
+				let warnings = if self.dialect == Dialect::MySql {
+					match self.check_integer_settings(head).await {
+						Ok(warnings) => warnings,
+						Err(err_pkt) => {
+							self.writer
+								.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
+								.await?;
+							return Ok(());
+						}
+					}
+				} else {
+					0
+				};
+				let mut ok = self.ok_packet(0, 0).with_warnings(warnings);
+				if self.session_track_enabled() {
+					let mut tracked: Vec<(&str, String)> = Vec::new();
+					let new_fk = self.foreign_key_checks_on();
+					if new_fk != prev_fk {
+						tracked.push((
+							"foreign_key_checks",
+							if new_fk {
+								"ON".to_owned()
+							} else {
+								"OFF".to_owned()
+							},
+						));
+					}
+					if self.sql_mode_str != prev_mode {
+						tracked.push(("sql_mode", self.sql_mode_str.clone()));
+					}
+					if !tracked.is_empty() {
+						let refs: Vec<(&str, &str)> =
+							tracked.iter().map(|(k, v)| (*k, v.as_str())).collect();
+						ok = ok.with_session_track(encode_session_track_sysvars(&refs));
+					}
+				}
 				self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
 				return Ok(());
 			} else {
@@ -1335,7 +2225,7 @@ impl Connection {
 		}
 
 		// Handle common introspection queries from drivers
-		let lower = trimmed.to_ascii_lowercase();
+		let lower = head.to_ascii_lowercase();
 		if self.dialect == Dialect::MySql
 			&& lower.trim_end_matches(';').trim_end()
 				== "select policy_name from performance_schema.column_masking_policy"
@@ -1352,6 +2242,29 @@ impl Connection {
 			let none = surrealdb_types::Value::Array(surrealdb_types::Array::new());
 			self.emit_value_result(Some(&descriptor), none, &mut res_seq).await?;
 			return Ok(());
+		}
+		if self.dialect == Dialect::MySql
+			&& lower.starts_with("update")
+			&& lower.contains("performance_schema")
+		{
+			let host = self.peer.ip().to_string();
+			let requester = crate::performance_schema::Requester {
+				user: &self.username,
+				host: &host,
+				may_update: self.session.au.is_root() && self.session.au.has_editor_role(),
+			};
+			if let Some(answer) = crate::performance_schema::setup_update(trimmed, &requester) {
+				match answer {
+					Ok(()) => {
+						let ok = self.ok_packet(0, 0);
+						self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
+					}
+					Err(err_pkt) => {
+						self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
+					}
+				}
+				return Ok(());
+			}
 		}
 		if lower == "select database()" {
 			let db_name = self.current_db.clone().unwrap_or_else(|| "test".to_string());
@@ -1374,6 +2287,35 @@ impl Connection {
 			return Ok(());
 		}
 
+		if self.session.db.is_none() {
+			if lower == "select connection_id()" {
+				let val = self.connection_id.to_string();
+				let mut res_seq = seq.wrapping_add(1);
+				self.emit_scalar_result("CONNECTION_ID()", &val, &mut res_seq).await?;
+				return Ok(());
+			}
+			if lower == "select last_insert_id()" {
+				let val = self.last_insert_id.to_string();
+				let mut res_seq = seq.wrapping_add(1);
+				self.emit_scalar_result("LAST_INSERT_ID()", &val, &mut res_seq).await?;
+				return Ok(());
+			}
+			if lower == "select row_count()" {
+				let val = self.last_row_count.to_string();
+				let mut res_seq = seq.wrapping_add(1);
+				self.emit_scalar_result("ROW_COUNT()", &val, &mut res_seq).await?;
+				self.record_select_state(1);
+				return Ok(());
+			}
+			if lower == "select found_rows()" {
+				let val = self.last_found_rows.to_string();
+				let mut res_seq = seq.wrapping_add(1);
+				self.emit_scalar_result("FOUND_ROWS()", &val, &mut res_seq).await?;
+				self.record_select_state(1);
+				return Ok(());
+			}
+		}
+
 		// Handle USE <db>
 		if lower.starts_with("use ")
 			&& let Ok(MyStatement::Use(use_stmt)) = surrealdb_mysql::parse_statement(trimmed)
@@ -1387,7 +2329,12 @@ impl Connection {
 				self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
 				return Ok(());
 			}
-			let ok = self.ok_packet(0, 0);
+			let mut ok = self.ok_packet(0, 0);
+			if self.session_track_enabled()
+				&& let Some(db) = self.current_db.as_deref()
+			{
+				ok = ok.with_session_track(encode_session_track_schema(db));
+			}
 			self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
 			return Ok(());
 		}
@@ -1415,6 +2362,10 @@ impl Connection {
 			&& let Some(shape) = crate::query::system_variable_answer(
 				trimmed,
 				self.current_db.as_deref().unwrap_or("test"),
+				self.foreign_key_checks_on(),
+				&self.sql_mode_str,
+				self.autocommit,
+				self.lock_wait_timeout(),
 			) {
 			let mut res_seq = seq.wrapping_add(1);
 			let status = self.status_flags();
@@ -1422,12 +2373,39 @@ impl Connection {
 			return Ok(());
 		}
 
+		// Parse MySQL statements once and reuse the AST for validation, description, execution,
+		// and DML response framing.
+		let parsed_mysql: Option<Arc<[MyStatement]>> = if self.dialect == Dialect::MySql {
+			surrealdb_mysql::parse_statements_with_settings(trimmed, self.parser_settings())
+				.ok()
+				.map(Arc::from)
+		} else {
+			None
+		};
+
 		// Cross-database and namespace validation for MySQL dialect
 		if self.dialect == Dialect::MySql {
 			let cur_db = self.current_db.clone().unwrap_or_else(|| "test".to_string());
-			let mut catalog = MemoryCatalog::new().with_database(&cur_db);
-			if let Ok(stmts) = surrealdb_mysql::parse_statements(trimmed) {
-				for stmt in &stmts {
+			let mut catalog = MemoryCatalog::new().with_database(&cur_db).deferring_schema_checks();
+			if let Some(stmts) = parsed_mysql.as_deref() {
+				// Statements routed to another database or spanning multiple databases are
+				// validated and authorized by the datastore before execution.
+				let routed = other_database_of(stmts, Some(&cur_db)).ok().flatten().is_some()
+					|| is_cross_db_statement(stmts, &cur_db);
+				for stmt in stmts.iter().filter(|_| !routed) {
+					// ALTER TABLE, CREATE and DROP INDEX, and CREATE and DROP VIEW refuse a table
+					// or view that belongs to another database.
+					for parts in mysql_view_and_index_table_names(stmt) {
+						if let Err(e) =
+							surrealdb_sqlplan::resolve_mysql_table_name(parts, Some(&catalog))
+						{
+							let err_pkt = crate::error::unresolved_table(&e);
+							self.writer
+								.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
+								.await?;
+							return Ok(());
+						}
+					}
 					match stmt {
 						MyStatement::Select(select) => {
 							let policy = DialectPolicy::mysql();
@@ -1522,38 +2500,19 @@ impl Connection {
 								return Ok(());
 							}
 						}
-						MyStatement::CreateTable(create) => {
-							if let Err(e) = surrealdb_sqlplan::resolve_mysql_table_name(
-								&create.name.parts,
-								Some(&catalog),
-							) {
-								let err_pkt = ErrPacket::from(&e);
-								self.writer
-									.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
-									.await?;
-								return Ok(());
-							}
-						}
-						MyStatement::DropTable(drop) => {
-							for name in &drop.names {
-								if let Err(e) = surrealdb_sqlplan::resolve_mysql_table_name(
-									&name.parts,
-									Some(&catalog),
-								) {
-									let err_pkt = ErrPacket::from(&e);
-									self.writer
-										.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
-										.await?;
-									return Ok(());
-								}
-							}
-						}
+						// A table or view of another database is created or dropped in that
+						// database, which the datastore checks: the session must be allowed into it
+						// and it must exist.
+						MyStatement::CreateTable(_)
+						| MyStatement::DropTable(_)
+						| MyStatement::CreateView(_)
+						| MyStatement::DropView(_) => {}
 						MyStatement::CreateIndex(idx) => {
 							if let Err(e) = surrealdb_sqlplan::resolve_mysql_table_name(
 								&idx.table.parts,
 								Some(&catalog),
 							) {
-								let err_pkt = ErrPacket::general(1105, b"HY000", e.to_string());
+								let err_pkt = crate::error::unresolved_table(&e);
 								self.writer
 									.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
 									.await?;
@@ -1565,51 +2524,11 @@ impl Connection {
 								&drop.table.parts,
 								Some(&catalog),
 							) {
-								let err_pkt = ErrPacket::general(1105, b"HY000", e.to_string());
+								let err_pkt = crate::error::unresolved_table(&e);
 								self.writer
 									.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
 									.await?;
 								return Ok(());
-							}
-						}
-						MyStatement::CreateView(view) => {
-							if let Err(e) = surrealdb_sqlplan::resolve_mysql_table_name(
-								&view.name.parts,
-								Some(&catalog),
-							) {
-								let err_pkt = ErrPacket::general(1105, b"HY000", e.to_string());
-								self.writer
-									.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
-									.await?;
-								return Ok(());
-							}
-							if let Some(TableRef::Table {
-								name,
-								..
-							}) = &view.query.from && let Err(e) =
-								surrealdb_sqlplan::resolve_mysql_table_name(
-									&name.parts,
-									Some(&catalog),
-								) {
-								let err_pkt = ErrPacket::general(1105, b"HY000", e.to_string());
-								self.writer
-									.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
-									.await?;
-								return Ok(());
-							}
-						}
-						MyStatement::DropView(drop) => {
-							for name in &drop.names {
-								if let Err(e) = surrealdb_sqlplan::resolve_mysql_table_name(
-									&name.parts,
-									Some(&catalog),
-								) {
-									let err_pkt = ErrPacket::general(1105, b"HY000", e.to_string());
-									self.writer
-										.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
-										.await?;
-									return Ok(());
-								}
 							}
 						}
 						MyStatement::AlterTable(alter) => {
@@ -1617,7 +2536,7 @@ impl Connection {
 								&alter.table.parts,
 								Some(&catalog),
 							) {
-								let err_pkt = ErrPacket::general(1105, b"HY000", e.to_string());
+								let err_pkt = crate::error::unresolved_table(&e);
 								self.writer
 									.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
 									.await?;
@@ -1631,7 +2550,7 @@ impl Connection {
 										&new_name.parts,
 										Some(&catalog),
 									) {
-									let err_pkt = ErrPacket::general(1105, b"HY000", e.to_string());
+									let err_pkt = crate::error::unresolved_table(&e);
 									self.writer
 										.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
 										.await?;
@@ -1642,6 +2561,37 @@ impl Connection {
 						MyStatement::Use(use_stmt) => {
 							if !use_stmt.database.trim().is_empty() {
 								catalog.set_database(Some(use_stmt.database.clone()));
+							}
+						}
+						MyStatement::Explain(explain) => {
+							if let MyStatement::Select(select) = &*explain.statement {
+								let policy = DialectPolicy::mysql();
+								if let Err(e) = bind_select(select, &catalog, &policy, None) {
+									let err_pkt = ErrPacket::from(&e);
+									self.writer
+										.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
+										.await?;
+									return Ok(());
+								}
+							}
+						}
+						MyStatement::RenameTable {
+							pairs,
+							..
+						} => {
+							for (old_name, new_name) in pairs {
+								for parts in [&old_name.parts, &new_name.parts] {
+									if let Err(e) = surrealdb_sqlplan::resolve_mysql_table_name(
+										parts,
+										Some(&catalog),
+									) {
+										let err_pkt = crate::error::unresolved_table(&e);
+										self.writer
+											.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
+											.await?;
+										return Ok(());
+									}
+								}
 							}
 						}
 						MyStatement::CreateDatabase(_)
@@ -1658,7 +2608,6 @@ impl Connection {
 						| MyStatement::Set(_)
 						| MyStatement::Show(_)
 						| MyStatement::Describe(_)
-						| MyStatement::Explain(_)
 						| MyStatement::Transaction(_) => {}
 					}
 				}
@@ -1668,22 +2617,36 @@ impl Connection {
 		// Execute against datastore with the selected dialect.
 		// Fail-closed execution: NEVER fall back to SurrealQL on error!
 		let descriptor = if self.dialect == Dialect::MySql {
-			if let Ok(stmts) = surrealdb_mysql::parse_statements(trimmed) {
+			if let Some(stmts) = parsed_mysql.as_deref() {
 				if let Some(MyStatement::Select(select)) = stmts.first() {
-					let catalog = match self.select_catalog(select).await {
-						Ok(catalog) => catalog,
-						Err(err_pkt) => {
-							self.writer
-								.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
-								.await?;
-							return Ok(());
-						}
+					let mut rewritten_select = select.as_ref().clone();
+					let _ = rewrite_mysql_select_for_describe(&mut rewritten_select, &self.session);
+					let current = self.current_db.clone().unwrap_or_else(|| "test".to_string());
+					let cross_db = is_cross_db_statement(stmts, &current);
+					let other = if cross_db {
+						None
+					} else {
+						other_database_rows(stmts, &current)
 					};
+					let catalog =
+						match self.select_catalog(&rewritten_select, other.as_deref()).await {
+							Ok(catalog) => catalog,
+							// The request is refused as it runs, with the refusal it has.
+							Err(_) if other.is_some() || cross_db => MemoryCatalog::new(),
+							Err(err_pkt) => {
+								self.writer
+									.write_packet(seq.wrapping_add(1), &err_pkt.serialize())
+									.await?;
+								return Ok(());
+							}
+						};
 					let policy = DialectPolicy::mysql();
-					bind_select(select, &catalog, &policy, None)
+					bind_select(&rewritten_select, &catalog, &policy, None)
 						.ok()
 						.map(|bound| bound.describe(&catalog, &policy))
-						.map(|descriptor| name_columns_as_written(descriptor, select, trimmed))
+						.map(|descriptor| {
+							name_result_columns(descriptor, &rewritten_select, trimmed)
+						})
 				} else {
 					None
 				}
@@ -1710,22 +2673,52 @@ impl Connection {
 		// commits implicitly does not run in it: it commits on its own, and one whose definitions
 		// fail after some were written would leave a transaction that cannot commit.
 		if !self.autocommit && self.transaction.is_none() && !implicit_commit {
-			let tx = self
-				.ds
-				.transaction(TransactionType::Write)
-				.await
-				.map_err(|e| anyhow::anyhow!("{e}"))?;
-			self.transaction = Some(Arc::new(tx));
-			self.savepoints.clear();
+			self.begin_implicit_transaction().await?;
 		}
 
 		let req = match self.dialect {
-			Dialect::MySql => QueryRequest::new(QuerySource::mysql(trimmed), &self.session),
+			Dialect::MySql => match parsed_mysql.as_ref() {
+				Some(stmts) => {
+					QueryRequest::new(QuerySource::mysql_ast(Arc::clone(stmts)), &self.session)
+				}
+				None => QueryRequest::new(QuerySource::mysql(trimmed), &self.session),
+			},
 			Dialect::SurrealQl | Dialect::PgSql => return Err(not_over_mywire(self.dialect)),
 			Dialect::Gql => QueryRequest::new(QuerySource::gql(trimmed), &self.session),
 		}
 		.with_optional_transaction(self.transaction.clone());
+		if let Some(tx) = &self.transaction {
+			tx.refresh_read_snapshot().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+		}
+
+		// Wrap statements running inside an explicit transaction in an implicit
+		// savepoint so a failing statement (e.g. a duplicate key error mid-INSERT)
+		// rolls back only its own writes and leaves the transaction healthy and
+		// committable, matching MySQL InnoDB statement-level atomicity.
+		let implicit_sp = if !self.txn_read_only
+			&& let Some(tx) = &self.transaction
+		{
+			tx.new_statement_save_point().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+			true
+		} else {
+			false
+		};
+		let req = req.with_cancel(cancel);
 		let res = self.ds.run(req).await.map(|results| self.present_all(results));
+		if implicit_sp && let Some(tx) = &self.transaction {
+			let failed = match &res {
+				Err(_) => true,
+				Ok(results) => results.iter().any(|r| r.result.is_err()),
+			};
+			if failed {
+				let _ = tx.rollback_to_save_point().await;
+			} else {
+				let _ = tx.release_last_save_point().await;
+			}
+		}
+		if self.transaction.is_some() && chose_as_deadlock_victim(&res) {
+			self.rollback_open_transaction().await;
+		}
 		if may_mutate_credentials(trimmed) {
 			self.auth_cache.clear();
 		}
@@ -1741,7 +2734,22 @@ impl Connection {
 				// Check for errors first across all execution results
 				for r in &results {
 					if let Err(e) = &r.result {
-						let err_pkt = ErrPacket::from(e);
+						let err_pkt = if let Some([MyStatement::DropDatabase(_)]) =
+							parsed_mysql.as_deref()
+							&& let surrealdb_types::ErrorDetails::NotFound(Some(
+								surrealdb_types::NotFoundError::Database {
+									name,
+								},
+							)) = e.details()
+						{
+							ErrPacket::general(
+								1008,
+								b"HY000",
+								format!("Can't drop database '{name}'; database doesn't exist"),
+							)
+						} else {
+							ErrPacket::from(e)
+						};
 						self.writer.write_packet(res_seq, &err_pkt.serialize()).await?;
 						return Ok(());
 					}
@@ -1804,26 +2812,43 @@ impl Connection {
 				if let Some(r) = target {
 					if let Ok(val) = &r.result {
 						// Check if single statement in MySQL dialect is DML
-						let is_dml = if self.dialect == Dialect::MySql
-							&& let Ok(stmts) = surrealdb_mysql::parse_statements(trimmed)
-							&& stmts.len() == 1 && matches!(
-							&stmts[0],
-							MyStatement::Insert(_)
-								| MyStatement::Update(_) | MyStatement::Delete(_)
-								| MyStatement::Replace(_)
-						) {
-							true
+						let dml_info = if let Some([stmt]) = parsed_mysql.as_deref() {
+							if let MyStatement::Insert(ins) = stmt {
+								Some((true, false, ins.table.parts.last().cloned()))
+							} else if let MyStatement::Replace(rep) = stmt {
+								Some((true, false, rep.table.parts.last().cloned()))
+							} else if matches!(stmt, MyStatement::Update(_)) {
+								Some((false, true, None))
+							} else if matches!(stmt, MyStatement::Delete(_)) {
+								Some((false, false, None))
+							} else {
+								None
+							}
 						} else {
-							false
+							None
 						};
 
-						if is_dml {
-							let (aff, last_id) = extract_dml_counts(val);
-							let ok = self.ok_packet(aff, last_id);
+						if let Some((is_insert, is_update, insert_table)) = dml_info {
+							let (aff, mut last_id) = extract_dml_counts(val);
+							if is_insert
+								&& last_id == 0 && let Some(table) = insert_table.as_deref()
+								&& let Some(auto_col) = self.auto_increment_column(table).await
+							{
+								last_id = extract_column_u64(val, &auto_col).unwrap_or(0);
+							}
+							self.record_dml_state(is_insert, aff, last_id);
+							let mut ok = self.ok_packet(aff, last_id);
+							if is_update {
+								ok = ok.with_info(format!(
+									"Rows matched: {aff}  Changed: {aff}  Warnings: 0"
+								));
+							}
 							self.writer.write_packet(res_seq, &ok.serialize()).await?;
 						} else {
+							let row_count = value_row_count(val);
 							self.emit_value_result(descriptor.as_ref(), val.clone(), &mut res_seq)
 								.await?;
+							self.record_select_state(row_count);
 						}
 					}
 				} else {
@@ -2052,16 +3077,30 @@ impl Connection {
 	/// The catalog a SELECT is bound against to describe its result, or the packet that refuses
 	/// the request: the tables of the current database the session may see, with the columns
 	/// they declare.
+	///
+	/// A SELECT over the tables of `other`, a database that is not the connection's own, is
+	/// described by the tables of that database instead.
 	async fn select_catalog(
 		&self,
 		select: &SelectStmt,
+		other: Option<&str>,
 	) -> std::result::Result<MemoryCatalog, ErrPacket> {
+		if let Some(other) = other {
+			return self
+				.ds
+				.mysql_catalog_in(&self.session, self.transaction.as_ref(), select, other)
+				.await
+				.map_err(|err| ErrPacket::general(1064, b"42000", err.to_string()));
+		}
 		let mut catalog = self
 			.ds
 			.mysql_catalog(&self.session, self.transaction.as_ref(), select)
 			.await
 			.map_err(|err| ErrPacket::general(1064, b"42000", err.to_string()))?;
-		catalog.set_database(Some(self.current_db.clone().unwrap_or_else(|| "test".to_string())));
+		if catalog.current_database().is_none() {
+			catalog
+				.set_database(Some(self.current_db.clone().unwrap_or_else(|| "test".to_string())));
+		}
 		Ok(catalog)
 	}
 
@@ -2083,10 +3122,27 @@ impl Connection {
 			return Ok(());
 		}
 
+		let parsed_stmts: Option<Arc<[MyStatement]>> = if self.dialect == Dialect::MySql {
+			surrealdb_mysql::parse_statements_with_settings(trimmed, self.parser_settings())
+				.ok()
+				.map(Arc::from)
+		} else {
+			None
+		};
 		let descriptor = if self.dialect == Dialect::MySql {
-			if let Ok(stmts) = surrealdb_mysql::parse_statements(trimmed) {
+			if let Some(call) = crate::locks::parse_call(trimmed) {
+				Some(surrealdb_sqlplan::ResultDescriptor {
+					columns: vec![surrealdb_sqlplan::ResultColumn {
+						name: call.column,
+						ty: surrealdb_sqlplan::SqlType::Int8,
+						..surrealdb_sqlplan::ResultColumn::default()
+					}],
+				})
+			} else if let Some(stmts) = parsed_stmts.as_deref() {
 				if let Some(MyStatement::Select(select)) = stmts.first() {
-					let catalog = match self.select_catalog(select).await {
+					let mut rewritten_select = select.as_ref().clone();
+					let _ = rewrite_mysql_select_for_describe(&mut rewritten_select, &self.session);
+					let catalog = match self.select_catalog(&rewritten_select, None).await {
 						Ok(catalog) => catalog,
 						Err(err_pkt) => {
 							self.writer
@@ -2096,10 +3152,12 @@ impl Connection {
 						}
 					};
 					let policy = DialectPolicy::mysql();
-					bind_select(select, &catalog, &policy, None)
+					bind_select(&rewritten_select, &catalog, &policy, None)
 						.ok()
 						.and_then(|bound| bound.describe_static(&catalog, &policy))
-						.map(|descriptor| name_columns_as_written(descriptor, select, trimmed))
+						.map(|descriptor| {
+							name_result_columns(descriptor, &rewritten_select, trimmed)
+						})
 				} else {
 					None
 				}
@@ -2140,6 +3198,9 @@ impl Connection {
 			param_types: Vec::new(),
 			column_defs: column_defs.clone(),
 			long_data: HashMap::new(),
+			long_data_overflow: false,
+			parsed: parsed_stmts.map(|stmts| (self.sql_mode_str.clone(), stmts)),
+			cursor: None,
 		};
 		self.prepared_statements.insert(stmt_id, stmt);
 
@@ -2184,7 +3245,23 @@ impl Connection {
 		let param_id = u16::from_le_bytes([data[4], data[5]]);
 		let chunk = &data[6..];
 
+		// The command has no response, so an overrun is recorded on the statement and reported
+		// by its next execution, as MySQL does.
+		let held: usize = self
+			.prepared_statements
+			.values()
+			.flat_map(|stmt| stmt.long_data.values())
+			.map(Vec::len)
+			.sum();
 		if let Some(stmt) = self.prepared_statements.get_mut(&stmt_id) {
+			if stmt.long_data_overflow {
+				return Ok(());
+			}
+			if held.saturating_add(chunk.len()) > MAX_LONG_DATA_BYTES {
+				stmt.long_data.clear();
+				stmt.long_data_overflow = true;
+				return Ok(());
+			}
 			stmt.long_data.entry(param_id).or_default().extend_from_slice(chunk);
 		}
 		Ok(())
@@ -2199,6 +3276,8 @@ impl Connection {
 		let stmt_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
 		if let Some(stmt) = self.prepared_statements.get_mut(&stmt_id) {
 			stmt.long_data.clear();
+			stmt.long_data_overflow = false;
+			stmt.cursor = None;
 			let ok = self.ok_packet(0, 0);
 			self.writer.write_packet(seq.wrapping_add(1), &ok.serialize()).await?;
 		} else {
@@ -2222,15 +3301,62 @@ impl Connection {
 		Ok(())
 	}
 
-	async fn handle_stmt_fetch(&mut self, _data: &[u8], seq: u8) -> Result<()> {
+	async fn handle_stmt_fetch(&mut self, data: &[u8], seq: u8) -> Result<()> {
+		if data.len() < 8 {
+			let err = ErrPacket::general(1064, b"42000", "Malformed COM_STMT_FETCH payload");
+			self.writer.write_packet(seq.wrapping_add(1), &err.serialize()).await?;
+			return Ok(());
+		}
+		let stmt_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+		let num_rows = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+		let Some(stmt) = self.prepared_statements.get_mut(&stmt_id) else {
+			let err = ErrPacket::general(
+				1243,
+				b"HY000",
+				format!(
+					"Unknown prepared statement handler ({stmt_id}) given to mysqld_stmt_fetch"
+				),
+			);
+			self.writer.write_packet(seq.wrapping_add(1), &err.serialize()).await?;
+			return Ok(());
+		};
+		let Some(cursor) = stmt.cursor.as_mut() else {
+			let err = ErrPacket::general(
+				1323,
+				b"HY000",
+				format!("Cursor not open for prepared statement ({stmt_id})"),
+			);
+			self.writer.write_packet(seq.wrapping_add(1), &err.serialize()).await?;
+			return Ok(());
+		};
+		let mut batch = Vec::with_capacity(num_rows.min(cursor.rows.len()));
+		for _ in 0..num_rows {
+			let Some(row_buf) = cursor.pop() else {
+				break;
+			};
+			batch.push(row_buf);
+		}
+		let exhausted = cursor.rows.is_empty();
+		if exhausted {
+			stmt.cursor = None;
+		}
+		let mut res_seq = seq.wrapping_add(1);
+		for row_buf in batch {
+			self.writer.write_packet(res_seq, &row_buf).await?;
+			res_seq = res_seq.wrapping_add(1);
+		}
 		let mut status = self.status_flags();
-		status |= SERVER_STATUS_LAST_ROW_SENT;
+		if exhausted {
+			status |= SERVER_STATUS_LAST_ROW_SENT;
+		} else {
+			status |= SERVER_STATUS_CURSOR_EXISTS;
+		}
 		if self.deprecate_eof() {
 			let ok = OkPacket::new(0, 0).with_status_flags(status);
-			self.writer.write_packet(seq.wrapping_add(1), &ok.serialize_eof_ok()).await?;
+			self.writer.write_packet(res_seq, &ok.serialize_eof_ok()).await?;
 		} else {
 			let eof = EofPacket::default().with_status_flags(status);
-			self.writer.write_packet(seq.wrapping_add(1), &eof.serialize()).await?;
+			self.writer.write_packet(res_seq, &eof.serialize()).await?;
 		}
 		Ok(())
 	}
@@ -2243,11 +3369,29 @@ impl Connection {
 		}
 
 		let stmt_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-		let _ = data[4];
+		let flags = data[4];
+		let use_cursor = (flags & CURSOR_TYPE_READ_ONLY) != 0;
 		let _ = u32::from_le_bytes([data[5], data[6], data[7], data[8]]);
 
-		let (query, param_count) = match self.prepared_statements.get(&stmt_id) {
-			Some(stmt) => (stmt.query.clone(), stmt.param_count),
+		let (query, param_count, cached_stmts) = match self.prepared_statements.get_mut(&stmt_id) {
+			Some(stmt) if stmt.long_data_overflow => {
+				stmt.long_data.clear();
+				let err_pkt = ErrPacket::general(
+					1105,
+					b"HY000",
+					"Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes",
+				);
+				self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
+				return Ok(());
+			}
+			Some(stmt) => {
+				let cached = stmt
+					.parsed
+					.as_ref()
+					.filter(|(mode, _)| mode == &self.sql_mode_str)
+					.map(|(_, stmts)| Arc::clone(stmts));
+				(stmt.query.clone(), stmt.param_count, cached)
+			}
 			None => {
 				let err_pkt = ErrPacket::general(
 					1243,
@@ -2358,20 +3502,27 @@ impl Connection {
 		}
 
 		let mut vars = surrealdb_types::Variables::new();
-		for (idx, val) in params.into_iter().enumerate() {
+		for (idx, val) in params.iter().enumerate() {
 			let param_num = idx + 1;
 			let var_name = surrealdb_types::positional_param_name(param_num);
 			vars.insert(var_name, val.clone());
-			vars.insert(format!("param_{param_num}"), val);
+			vars.insert(format!("param_{param_num}"), val.clone());
 		}
 
-		self.execute_prepared_query(&query, vars, seq).await
+		if self.dialect == Dialect::MySql
+			&& let Some(call) = crate::locks::parse_call(&query)
+		{
+			return self.handle_named_lock(call, &params, true, seq).await;
+		}
+
+		self.execute_prepared_query(stmt_id, use_cursor, &query, cached_stmts, vars, seq).await
 	}
 
-	async fn execute_prepared_query(
+	async fn handle_named_lock(
 		&mut self,
-		trimmed: &str,
-		vars: surrealdb_types::Variables,
+		call: NamedLockCall,
+		params: &[surrealdb_types::Value],
+		binary: bool,
 		seq: u8,
 	) -> Result<()> {
 		if let Err(e) = self.check_dialect(self.dialect) {
@@ -2379,11 +3530,121 @@ impl Connection {
 			self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
 			return Ok(());
 		}
+		let conn_id = self.named_locks.connection_id();
+		let locks = self.named_locks.locks();
+		let scope = crate::locks::lock_scope(self.session.ns.as_deref());
+		let answer: std::result::Result<Option<i64>, ErrPacket> = match call.op {
+			NamedLockOp::GetLock => match call.resolve_name(params) {
+				Err(err) => Err(err),
+				Ok(None) => Ok(None),
+				Ok(Some(name)) => match call.resolve_timeout(params) {
+					Err(err) => Err(err),
+					Ok(timeout) => {
+						let shutdown = self.shutdown.clone();
+						let abort = async move {
+							shutdown.cancelled().await;
+						};
+						locks.get_lock_scoped(conn_id, &scope, &name, timeout, abort).await
+					}
+				},
+			},
+			NamedLockOp::ReleaseLock => match call.resolve_name(params) {
+				Err(err) => Err(err),
+				Ok(None) => Ok(None),
+				Ok(Some(name)) => locks.release_lock_scoped(conn_id, &scope, &name).await,
+			},
+			NamedLockOp::IsFreeLock => match call.resolve_name(params) {
+				Err(err) => Err(err),
+				Ok(None) => Ok(None),
+				Ok(Some(name)) => locks.is_free_lock_scoped(&scope, &name).await.map(Some),
+			},
+			NamedLockOp::IsUsedLock => match call.resolve_name(params) {
+				Err(err) => Err(err),
+				Ok(None) => Ok(None),
+				Ok(Some(name)) => locks.is_used_lock_scoped(&scope, &name).await,
+			},
+			NamedLockOp::ReleaseAllLocks => Ok(Some(locks.release_all_locks(conn_id).await)),
+		};
+		let result_val = match answer {
+			Ok(Some(n)) => surrealdb_types::Value::Number(surrealdb_types::Number::Int(n)),
+			Ok(None) => surrealdb_types::Value::Null,
+			Err(err_pkt) => {
+				self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
+				return Ok(());
+			}
+		};
+		let descriptor = surrealdb_sqlplan::ResultDescriptor {
+			columns: vec![surrealdb_sqlplan::ResultColumn {
+				name: call.column.clone(),
+				ty: surrealdb_sqlplan::SqlType::Int8,
+				..surrealdb_sqlplan::ResultColumn::default()
+			}],
+		};
+		let mut row = surrealdb_types::Object::new();
+		row.insert(call.column, result_val);
+		let rows = surrealdb_types::Value::Array(surrealdb_types::Array::from(vec![
+			surrealdb_types::Value::Object(row),
+		]));
+		let mut res_seq = seq.wrapping_add(1);
+		if binary {
+			self.emit_binary_value_result(Some(&descriptor), rows, &mut res_seq).await?;
+		} else {
+			self.emit_value_result(Some(&descriptor), rows, &mut res_seq).await?;
+		}
+		self.record_select_state(1);
+		Ok(())
+	}
+
+	async fn execute_prepared_query(
+		&mut self,
+		stmt_id: u32,
+		use_cursor: bool,
+		trimmed: &str,
+		cached_stmts: Option<Arc<[MyStatement]>>,
+		vars: surrealdb_types::Variables,
+		seq: u8,
+	) -> Result<()> {
+		// Armed before any work on the statement, as in `handle_query`.
+		let cancel = self.arm_cancel();
+		if let Err(e) = self.check_dialect(self.dialect) {
+			let err_pkt = ErrPacket::general(1045, b"28000", e.to_string());
+			self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
+			return Ok(());
+		}
+
+		if self.dialect == Dialect::MySql
+			&& let Some(set) = parse_isolation_level(trimmed)
+		{
+			let answer = match self.set_isolation_level(&set).await {
+				Ok(()) => self.ok_packet(0, 0).serialize(),
+				Err(err_pkt) => err_pkt.serialize(),
+			};
+			self.writer.write_packet(seq.wrapping_add(1), &answer).await?;
+			return Ok(());
+		}
+
+		// A `SET` of the session's settings with no parameter is made as a text query makes it,
+		// so the session keeps what it sets; its OK packet answers the execution as well.
+		if self.dialect == Dialect::MySql && vars.is_empty() && is_mysql_driver_noise_set(trimmed) {
+			return Box::pin(self.handle_query(trimmed, seq)).await;
+		}
+
+		let parsed_mysql: Option<Arc<[MyStatement]>> = if self.dialect == Dialect::MySql {
+			cached_stmts.or_else(|| {
+				surrealdb_mysql::parse_statements_with_settings(trimmed, self.parser_settings())
+					.ok()
+					.map(Arc::from)
+			})
+		} else {
+			None
+		};
 
 		let descriptor = if self.dialect == Dialect::MySql {
-			if let Ok(stmts) = surrealdb_mysql::parse_statements(trimmed) {
+			if let Some(stmts) = parsed_mysql.as_deref() {
 				if let Some(MyStatement::Select(select)) = stmts.first() {
-					let catalog = match self.select_catalog(select).await {
+					let mut rewritten_select = select.as_ref().clone();
+					let _ = rewrite_mysql_select_for_describe(&mut rewritten_select, &self.session);
+					let catalog = match self.select_catalog(&rewritten_select, None).await {
 						Ok(catalog) => catalog,
 						Err(err_pkt) => {
 							self.writer
@@ -2393,10 +3654,12 @@ impl Connection {
 						}
 					};
 					let policy = DialectPolicy::mysql();
-					bind_select(select, &catalog, &policy, None)
+					bind_select(&rewritten_select, &catalog, &policy, None)
 						.ok()
 						.map(|bound| bound.describe(&catalog, &policy))
-						.map(|descriptor| name_columns_as_written(descriptor, select, trimmed))
+						.map(|descriptor| {
+							name_result_columns(descriptor, &rewritten_select, trimmed)
+						})
 				} else {
 					None
 				}
@@ -2412,7 +3675,7 @@ impl Connection {
 			&& let Some(e) =
 				truncate_scope_error(trimmed, self.current_db.as_deref().unwrap_or("test"))
 		{
-			let err_pkt = ErrPacket::general(1105, b"HY000", e.to_string());
+			let err_pkt = crate::error::unresolved_table(&e);
 			self.writer.write_packet(seq.wrapping_add(1), &err_pkt.serialize()).await?;
 			return Ok(());
 		}
@@ -2428,24 +3691,54 @@ impl Connection {
 		}
 
 		if !self.autocommit && self.transaction.is_none() && !implicit_commit {
-			let tx = self
-				.ds
-				.transaction(TransactionType::Write)
-				.await
-				.map_err(|e| anyhow::anyhow!("{e}"))?;
-			self.transaction = Some(Arc::new(tx));
-			self.savepoints.clear();
+			self.begin_implicit_transaction().await?;
 		}
 
 		let req = match self.dialect {
-			Dialect::MySql => QueryRequest::new(QuerySource::mysql(trimmed), &self.session),
+			Dialect::MySql => match parsed_mysql.as_ref() {
+				Some(stmts) => {
+					QueryRequest::new(QuerySource::mysql_ast(Arc::clone(stmts)), &self.session)
+				}
+				None => QueryRequest::new(QuerySource::mysql(trimmed), &self.session),
+			},
 			Dialect::SurrealQl | Dialect::PgSql => return Err(not_over_mywire(self.dialect)),
 			Dialect::Gql => QueryRequest::new(QuerySource::gql(trimmed), &self.session),
 		}
 		.with_variables(Some(vars))
 		.with_optional_transaction(self.transaction.clone());
 
+		if let Some(tx) = &self.transaction {
+			tx.refresh_read_snapshot().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+		}
+
+		// Wrap statements running inside an explicit transaction in an implicit
+		// savepoint so a failing statement (e.g. a duplicate key error mid-INSERT)
+		// rolls back only its own writes and leaves the transaction healthy and
+		// committable, matching MySQL InnoDB statement-level atomicity.
+		let implicit_sp = if !self.txn_read_only
+			&& let Some(tx) = &self.transaction
+		{
+			tx.new_statement_save_point().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+			true
+		} else {
+			false
+		};
+		let req = req.with_cancel(cancel);
 		let res = self.ds.run(req).await.map(|results| self.present_all(results));
+		if implicit_sp && let Some(tx) = &self.transaction {
+			let failed = match &res {
+				Err(_) => true,
+				Ok(results) => results.iter().any(|r| r.result.is_err()),
+			};
+			if failed {
+				let _ = tx.rollback_to_save_point().await;
+			} else {
+				let _ = tx.release_last_save_point().await;
+			}
+		}
+		if self.transaction.is_some() && chose_as_deadlock_victim(&res) {
+			self.rollback_open_transaction().await;
+		}
 		if may_mutate_credentials(trimmed) {
 			self.auth_cache.clear();
 		}
@@ -2483,31 +3776,109 @@ impl Connection {
 				if let Some(r) = target
 					&& let Ok(val) = &r.result
 				{
-					let is_dml = if self.dialect == Dialect::MySql
-						&& let Ok(stmts) = surrealdb_mysql::parse_statements(trimmed)
-						&& stmts.len() == 1
-						&& matches!(
-							&stmts[0],
-							MyStatement::Insert(_)
-								| MyStatement::Update(_) | MyStatement::Delete(_)
-								| MyStatement::Replace(_)
-						) {
-						true
+					let dml_info = if let Some([stmt]) = parsed_mysql.as_deref() {
+						if let MyStatement::Insert(ins) = stmt {
+							Some((true, false, ins.table.parts.last().cloned()))
+						} else if let MyStatement::Replace(rep) = stmt {
+							Some((true, false, rep.table.parts.last().cloned()))
+						} else if matches!(stmt, MyStatement::Update(_)) {
+							Some((false, true, None))
+						} else if matches!(stmt, MyStatement::Delete(_)) {
+							Some((false, false, None))
+						} else {
+							None
+						}
 					} else {
-						false
+						None
 					};
 
-					if is_dml {
-						let (aff, last_id) = extract_dml_counts(val);
-						let ok = self.ok_packet(aff, last_id);
+					if let Some((is_insert, is_update, insert_table)) = dml_info {
+						let (aff, mut last_id) = extract_dml_counts(val);
+						if is_insert
+							&& last_id == 0 && let Some(table) = insert_table.as_deref()
+							&& let Some(auto_col) = self.auto_increment_column(table).await
+						{
+							last_id = extract_column_u64(val, &auto_col).unwrap_or(0);
+						}
+						self.record_dml_state(is_insert, aff, last_id);
+						let mut ok = self.ok_packet(aff, last_id);
+						if is_update {
+							ok = ok.with_info(format!(
+								"Rows matched: {aff}  Changed: {aff}  Warnings: 0"
+							));
+						}
 						self.writer.write_packet(res_seq, &ok.serialize()).await?;
+					} else if use_cursor {
+						let schema = self.current_db.as_deref().unwrap_or("test");
+						let shape = if let Some(desc) = descriptor.as_ref() {
+							shape_result_with_descriptor(desc, schema, "", val.clone())
+						} else {
+							shape_result(schema, "", val.clone())
+						};
+						let row_count = shape.raw_rows.len() as u64;
+						if shape.columns.is_empty() {
+							let ok = self.ok_packet(0, 0);
+							self.writer.write_packet(res_seq, &ok.serialize()).await?;
+						} else {
+							// The statement's earlier cursor closes; the new one may hold what the
+							// connection's other cursors leave of `MAX_CURSOR_BYTES`.
+							if let Some(stmt) = self.prepared_statements.get_mut(&stmt_id) {
+								stmt.cursor = None;
+							}
+							let held: usize = self
+								.prepared_statements
+								.values()
+								.filter_map(|stmt| stmt.cursor.as_ref().map(|c| c.bytes))
+								.sum();
+							let budget = MAX_CURSOR_BYTES.saturating_sub(held);
+							let mut encoded = CursorRows::default();
+							for raw_row in &shape.raw_rows {
+								encoded.push(serialize_binary_row(&shape.columns, raw_row));
+								if encoded.bytes > budget {
+									break;
+								}
+							}
+							if encoded.bytes > budget {
+								let err = ErrPacket::general(
+									1041,
+									b"HY000",
+									format!(
+										"Out of memory; the open cursors of this connection would hold more than {MAX_CURSOR_BYTES} bytes"
+									),
+								);
+								self.writer.write_packet(res_seq, &err.serialize()).await?;
+								return Ok(());
+							}
+							if let Some(stmt) = self.prepared_statements.get_mut(&stmt_id) {
+								stmt.cursor = Some(encoded);
+							}
+							let mut count_buf = Vec::new();
+							write_lenenc_int(&mut count_buf, shape.columns.len() as u64);
+							self.writer.write_packet(res_seq, &count_buf).await?;
+							res_seq = res_seq.wrapping_add(1);
+							for col in &shape.columns {
+								self.writer.write_packet(res_seq, &col.serialize()).await?;
+								res_seq = res_seq.wrapping_add(1);
+							}
+							let status = self.status_flags() | SERVER_STATUS_CURSOR_EXISTS;
+							if self.deprecate_eof() {
+								let ok = OkPacket::new(0, 0).with_status_flags(status);
+								self.writer.write_packet(res_seq, &ok.serialize_eof_ok()).await?;
+							} else {
+								let eof = EofPacket::default().with_status_flags(status);
+								self.writer.write_packet(res_seq, &eof.serialize()).await?;
+							}
+						}
+						self.record_select_state(row_count);
 					} else {
+						let row_count = value_row_count(val);
 						self.emit_binary_value_result(
 							descriptor.as_ref(),
 							val.clone(),
 							&mut res_seq,
 						)
 						.await?;
+						self.record_select_state(row_count);
 					}
 				}
 				Ok(())
@@ -2519,6 +3890,546 @@ impl Connection {
 			}
 		}
 	}
+
+	/// Handle `COM_CHANGE_USER` (`0x11`): re-authenticate as a new user, reset connection state,
+	/// and switch database if requested. Returns `Ok(false)` when authentication fails and the
+	/// connection must close.
+	async fn handle_change_user(&mut self, data: &[u8], seq: u8) -> Result<bool> {
+		let mut cursor = data;
+		let username =
+			read_null_terminated_str(&mut cursor).map(|s| s.to_owned()).unwrap_or_default();
+		let auth_response = if (self.client_capabilities & CLIENT_SECURE_CONNECTION) != 0 {
+			if let Some(&len) = cursor.first() {
+				cursor = &cursor[1..];
+				let len = (len as usize).min(cursor.len());
+				let bytes = cursor[..len].to_vec();
+				cursor = &cursor[len..];
+				bytes
+			} else {
+				Vec::new()
+			}
+		} else {
+			read_null_terminated_bytes(&mut cursor).unwrap_or(&[]).to_vec()
+		};
+		let database =
+			read_null_terminated_str(&mut cursor).map(|s| s.to_owned()).filter(|s| !s.is_empty());
+		if cursor.len() >= 2 {
+			cursor = &cursor[2..]; // character_set
+		}
+		let client_plugin = read_null_terminated_str(&mut cursor)
+			.map(|s| s.to_owned())
+			.unwrap_or_else(|| AUTH_PLUGIN_CACHING_SHA2_PASSWORD.to_owned());
+
+		let (ns_opt, db_opt): (Option<String>, Option<String>) = match database.as_deref() {
+			Some(db) => {
+				let parts: Vec<&str> = db.split('/').collect();
+				if parts.len() >= 2 {
+					(Some(parts[0].to_owned()), Some(parts[1].to_owned()))
+				} else {
+					(
+						Some(self.current_ns.clone().unwrap_or_else(|| "test".to_owned())),
+						Some(db.to_owned()),
+					)
+				}
+			}
+			None => (self.current_ns.clone(), self.current_db.clone()),
+		};
+
+		let mut new_session = Session {
+			ip: self.session.ip.clone(),
+			id: Some(uuid::Uuid::new_v4()),
+			..Default::default()
+		};
+		let mut cur_seq = seq.wrapping_add(1);
+		let external = self.authenticator.is_some();
+		let is_secure = self.is_tls || (!external && self.peer.ip().is_loopback());
+
+		if !self.ds.is_auth_enabled() && !external {
+			new_session.au = Arc::new(surrealdb_iam::Auth::new(surrealdb_iam::Actor::new(
+				username.clone(),
+				vec![surrealdb_iam::Role::Owner],
+				surrealdb_iam::Level::Root,
+			)));
+		} else {
+			let mut authed = false;
+			if !external {
+				if client_plugin == AUTH_PLUGIN_CACHING_SHA2_PASSWORD
+					&& auth_response.len() == 32
+					&& let Some(cached) = self.auth_cache.get(&username)
+					&& verify_caching_sha2_password_fast_auth(
+						&auth_response,
+						&self.auth_salt,
+						&cached.sha2_stage2,
+					) {
+					authed = verify_fast_auth_entry(
+						&self.ds,
+						&mut new_session,
+						&self.auth_cache,
+						&cached,
+						ns_opt.as_deref(),
+						db_opt.as_deref(),
+					)
+					.await;
+				} else if client_plugin == AUTH_PLUGIN_MYSQL_NATIVE_PASSWORD
+					&& auth_response.len() == 20
+					&& let Some(cached) = self.auth_cache.get(&username)
+					&& verify_mysql_native_password_fast_auth(
+						&auth_response,
+						&self.auth_salt,
+						&cached.native_stage2,
+					) {
+					authed = verify_fast_auth_entry(
+						&self.ds,
+						&mut new_session,
+						&self.auth_cache,
+						&cached,
+						ns_opt.as_deref(),
+						db_opt.as_deref(),
+					)
+					.await;
+				}
+			}
+			if !authed {
+				let password = if client_plugin == AUTH_PLUGIN_MYSQL_CLEAR_PASSWORD && is_secure {
+					Some(clean_password(&auth_response))
+				} else if is_secure {
+					let sw = AuthSwitchRequest::clear_password();
+					self.writer.write_packet(cur_seq, &sw.serialize()).await?;
+					let (resp_seq, pw_payload) = self.reader.read_handshake_packet().await?;
+					cur_seq = resp_seq.wrapping_add(1);
+					Some(clean_password(&pw_payload))
+				} else {
+					None
+				};
+				if let Some(ref pw) = password {
+					authed = verify_credentials(
+						&self.ds,
+						self.authenticator.as_ref(),
+						&mut new_session,
+						&username,
+						pw,
+						ns_opt.as_deref(),
+						db_opt.as_deref(),
+					)
+					.await;
+					if authed && !external {
+						self.auth_cache.insert(
+							&username,
+							pw,
+							Some(Arc::clone(&new_session.au)),
+							new_session.exp,
+						);
+					}
+				}
+			}
+			if !authed || !self.ds.allows_query_by_subject(new_session.au.as_ref()) {
+				let err = ErrPacket::access_denied(format!("Access denied for user '{username}'"));
+				self.writer.write_packet(cur_seq, &err.serialize()).await?;
+				return Ok(false);
+			}
+		}
+
+		self.reset_session_state().await;
+		self.session = new_session;
+		self.processes.update_owner(self.connection_id, ProcessOwner::of(&self.session));
+		self.username = if username.is_empty() {
+			"unauthenticated".to_owned()
+		} else {
+			username
+		};
+		self.current_ns = None;
+		self.current_db = None;
+		if let Some(ref db) = database
+			&& let Err(e) = self.set_current_db(db).await
+		{
+			let err = ErrPacket::bad_db(format!("Unknown database '{db}': {e}"));
+			self.writer.write_packet(cur_seq, &err.serialize()).await?;
+			return Ok(false);
+		}
+		self.sync_session_vars();
+
+		let mut ok = self.ok_packet(0, 0);
+		if self.session_track_enabled()
+			&& let Some(db) = self.current_db.as_deref()
+		{
+			ok = ok.with_session_track(encode_session_track_schema(db));
+		}
+		self.writer.write_packet(cur_seq, &ok.serialize()).await?;
+		Ok(true)
+	}
+
+	/// Whether this session's role lets it write records in `database`, or in its selected
+	/// database when `None`, judged as the engine judges a write by a system user (`ROOT`,
+	/// `NAMESPACE` or `DATABASE` principal): it needs `Edit` on the database's records. A record
+	/// user or an anonymous session is judged by the table's `PERMISSIONS` as each row is
+	/// written, and a session with no database selected fails at the write.
+	fn may_insert_rows(&self, database: Option<&str>) -> bool {
+		let au = &self.session.au;
+		if au.is_record() || au.is_anon() {
+			return true;
+		}
+		let (Some(ns), Some(db)) =
+			(self.session.ns.as_deref(), database.or(self.session.db.as_deref()))
+		else {
+			return true;
+		};
+		self.ds
+			.check(
+				&self.session,
+				surrealdb_iam::Action::Edit,
+				surrealdb_iam::ResourceKind::Record.on_db(ns, db),
+			)
+			.is_ok()
+	}
+
+	/// Handle `LOAD DATA LOCAL INFILE ...` via MySQL's `0xfb` LOCAL INFILE Request exchange.
+	async fn handle_load_data(&mut self, spec: LoadDataSpec, seq: u8) -> Result<()> {
+		const MAX_LOAD_DATA_BYTES: usize = 64 << 20;
+		const BATCH_SIZE: usize = 200;
+
+		// The file is read as UTF-8, so a statement declaring any other character set is refused
+		// before the file is asked for.
+		let charset_err =
+			spec.charset.as_deref().and_then(|name| match load_data::file_charset(Some(name)) {
+				load_data::FileCharset::Utf8 => None,
+				load_data::FileCharset::Unsupported => Some(ErrPacket::general(
+					1235,
+					b"42000",
+					format!(
+						"LOAD DATA from a file in character set '{name}' is not supported; use utf8mb4"
+					),
+				)),
+				load_data::FileCharset::Unknown => Some(ErrPacket::general(
+					1115,
+					b"42000",
+					format!("Unknown character set: '{name}'"),
+				)),
+			});
+		if let Some(err) = charset_err {
+			self.writer.write_packet(seq.wrapping_add(1), &err.serialize()).await?;
+			return Ok(());
+		}
+		if !spec.local {
+			let err = ErrPacket::general(
+				1290,
+				b"HY000",
+				"The MySQL server is running with the --secure-file-priv option so it cannot execute this statement",
+			);
+			self.writer.write_packet(seq.wrapping_add(1), &err.serialize()).await?;
+			return Ok(());
+		}
+		if (self.client_capabilities & CLIENT_LOCAL_FILES) == 0 {
+			let err = ErrPacket::general(
+				3948,
+				b"42000",
+				"Loading local data is disabled; this must be enabled on both the client and server sides",
+			);
+			self.writer.write_packet(seq.wrapping_add(1), &err.serialize()).await?;
+			return Ok(());
+		}
+
+		// The target and the right to write it are settled before the file is asked for, so a
+		// session that may not insert is refused without the client sending, or the server
+		// holding, any of it. A target named `db.tbl` is resolved, checked and written in `db`.
+		let target_db = spec.database.as_deref();
+		let target_name = match target_db {
+			Some(db) => format!("{db}.{}", spec.table),
+			None => spec.table.clone(),
+		};
+		let (table_cols, _) = match self
+			.ds
+			.table_column_types_in(&self.session, target_db, self.transaction.as_ref(), &spec.table)
+			.await
+		{
+			Ok(meta) => meta,
+			Err(e) => {
+				let err = ErrPacket::from(&e);
+				self.writer.write_packet(seq.wrapping_add(1), &err.serialize()).await?;
+				return Ok(());
+			}
+		};
+		let columns: Vec<String> = if spec.columns.is_empty() {
+			table_cols.iter().map(|(c, _)| c.clone()).collect()
+		} else {
+			spec.columns.clone()
+		};
+		if columns.is_empty() {
+			let err =
+				ErrPacket::general(1146, b"42S02", format!("Table '{target_name}' doesn't exist"));
+			self.writer.write_packet(seq.wrapping_add(1), &err.serialize()).await?;
+			return Ok(());
+		}
+		if !self.may_insert_rows(target_db) {
+			let err = ErrPacket::general(
+				1142,
+				b"42000",
+				format!(
+					"INSERT command denied to user '{}' for table '{}'",
+					self.username, spec.table
+				),
+			);
+			self.writer.write_packet(seq.wrapping_add(1), &err.serialize()).await?;
+			return Ok(());
+		}
+		if let Err(e) = self
+			.ds
+			.check_mysql_load_data_security(
+				&self.session,
+				self.transaction.as_ref(),
+				target_db,
+				&spec.table,
+				&columns,
+				spec.mode == LoadDataMode::Replace,
+			)
+			.await
+		{
+			let err = ErrPacket::from(&e);
+			self.writer.write_packet(seq.wrapping_add(1), &err.serialize()).await?;
+			return Ok(());
+		}
+
+		// Send LOCAL INFILE Request (`0xfb` + filename).
+		let mut req_pkt = Vec::with_capacity(1 + spec.filename.len());
+		req_pkt.push(LOCAL_INFILE_HEADER);
+		req_pkt.extend_from_slice(spec.filename.as_bytes());
+		self.writer.write_packet(seq.wrapping_add(1), &req_pkt).await?;
+
+		let mut raw = Vec::new();
+		let mut last_seq;
+		let mut too_large = false;
+		loop {
+			let (pkt_seq, payload) = self.reader.read_packet().await?;
+			last_seq = pkt_seq;
+			if payload.is_empty() {
+				break;
+			}
+			if raw.len().saturating_add(payload.len()) > MAX_LOAD_DATA_BYTES {
+				too_large = true;
+				raw = Vec::new();
+			} else if !too_large {
+				raw.extend_from_slice(&payload);
+			}
+		}
+		let res_seq = last_seq.wrapping_add(1);
+		if too_large {
+			let err = ErrPacket::general(
+				1153,
+				b"08S01",
+				"LOAD DATA LOCAL INFILE payload exceeds maximum allowed size",
+			);
+			self.writer.write_packet(res_seq, &err.serialize()).await?;
+			return Ok(());
+		}
+
+		let mut rows = load_data::LoadDataRows::new(&raw, &spec, columns.len()).peekable();
+		if rows.peek().is_none() {
+			self.record_dml_state(true, 0, 0);
+			let ok =
+				self.ok_packet(0, 0).with_info("Records: 0  Deleted: 0  Skipped: 0  Warnings: 0");
+			self.writer.write_packet(res_seq, &ok.serialize()).await?;
+			return Ok(());
+		}
+
+		let col_types: Vec<Option<surrealdb_sqlplan::SqlType>> = columns
+			.iter()
+			.map(|c| {
+				table_cols.iter().find(|(name, _)| name.eq_ignore_ascii_case(c)).map(|(_, ty)| *ty)
+			})
+			.collect();
+
+		// With autocommit off the load runs in the session's transaction, opening it as any
+		// statement does, so it is kept or undone by the `COMMIT` or `ROLLBACK` that ends it.
+		// With autocommit on and no transaction open, the load commits on its own.
+		if !self.autocommit && self.transaction.is_none() {
+			self.begin_implicit_transaction().await?;
+		}
+		let owned_txn = self.transaction.is_none();
+		let tx = if let Some(tx) = self.transaction.clone() {
+			tx
+		} else {
+			self.open_transaction(TransactionType::Write).await?
+		};
+
+		let verb = match spec.mode {
+			LoadDataMode::Default => "INSERT INTO",
+			LoadDataMode::Ignore => "INSERT IGNORE INTO",
+			LoadDataMode::Replace => "REPLACE INTO",
+		};
+		let quote = |ident: &str| format!("`{}`", ident.replace('`', "``"));
+		let tbl_quoted = match target_db {
+			Some(db) => format!("{}.{}", quote(db), quote(&spec.table)),
+			None => quote(&spec.table),
+		};
+		let cols_quoted = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+
+		// In the session's transaction the load is one statement of it, under one implicit
+		// savepoint: a failing batch undoes every batch of the load and leaves the transaction's
+		// earlier work in place, as a failing statement does, and a deadlock ends the whole
+		// transaction.
+		let statement_sp = !owned_txn && !self.txn_read_only;
+		if statement_sp {
+			tx.new_statement_save_point().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+		}
+
+		let mut total_records = 0u64;
+		let mut inserted = 0u64;
+		let mut batch: Vec<Vec<Option<String>>> = Vec::with_capacity(BATCH_SIZE);
+		loop {
+			batch.clear();
+			let mut invalid = None;
+			for row in rows.by_ref() {
+				match row {
+					Ok(row) => batch.push(row),
+					Err(bad) => {
+						invalid = Some(bad);
+						break;
+					}
+				}
+				if batch.len() == BATCH_SIZE {
+					break;
+				}
+			}
+			// A field that is not valid UTF-8 fails the load, which keeps none of its rows.
+			if let Some(bad) = invalid {
+				self.fail_load_data(&tx, owned_txn, statement_sp, false).await;
+				let column = columns.get(bad.field).map_or("", String::as_str);
+				let err_pkt = ErrPacket::general(
+					1366,
+					b"HY000",
+					format!(
+						"Incorrect string value: '{}' for column '{column}' at row {}",
+						bad.value, bad.row
+					),
+				);
+				self.writer.write_packet(res_seq, &err_pkt.serialize()).await?;
+				return Ok(());
+			}
+			if batch.is_empty() {
+				break;
+			}
+			total_records += batch.len() as u64;
+			let mut sql = format!("{verb} {tbl_quoted} ({cols_quoted}) VALUES ");
+			for (r_idx, row) in batch.iter().enumerate() {
+				if r_idx > 0 {
+					sql.push_str(", ");
+				}
+				sql.push('(');
+				for (c_idx, col_ty) in col_types.iter().enumerate() {
+					if c_idx > 0 {
+						sql.push_str(", ");
+					}
+					// A field the line does not hold takes the column's default; `\N` is NULL.
+					match row.get(c_idx) {
+						None => sql.push_str("DEFAULT"),
+						Some(cell) => {
+							sql.push_str(&format_load_data_literal(cell.as_deref(), *col_ty))
+						}
+					}
+				}
+				sql.push(')');
+			}
+			let cancel = self.arm_cancel();
+			let req = QueryRequest::new(QuerySource::mysql(&sql), &self.session)
+				.with_optional_transaction(Some(Arc::clone(&tx)))
+				.with_cancel(cancel);
+			let run_res = self.ds.run(req).await;
+			let batch_err = match run_res {
+				Err(e) => Some(e),
+				Ok(results) => results.into_iter().find_map(|r| match r.result {
+					Ok(val) => {
+						inserted += extract_dml_counts(&val).0;
+						None
+					}
+					Err(e) => Some(e),
+				}),
+			};
+			if let Some(err) = batch_err {
+				self.fail_load_data(
+					&tx,
+					owned_txn,
+					statement_sp,
+					crate::error::ends_transaction(&err),
+				)
+				.await;
+				let err_pkt = ErrPacket::from(&err);
+				self.writer.write_packet(res_seq, &err_pkt.serialize()).await?;
+				return Ok(());
+			}
+		}
+		if statement_sp {
+			let _ = tx.release_last_save_point().await;
+		}
+
+		if owned_txn && let Err(e) = tx.commit().await {
+			let err = ErrPacket::general(1180, b"HY000", format!("Commit failed: {e}"));
+			self.writer.write_packet(res_seq, &err.serialize()).await?;
+			return Ok(());
+		}
+
+		let skipped = total_records.saturating_sub(inserted);
+		self.record_dml_state(true, inserted, 0);
+		let ok = self.ok_packet(inserted, 0).with_info(format!(
+			"Records: {total_records}  Deleted: 0  Skipped: {skipped}  Warnings: 0"
+		));
+		self.writer.write_packet(res_seq, &ok.serialize()).await?;
+		Ok(())
+	}
+
+	/// Undo a `LOAD DATA` that failed part way: a transaction the load opened for itself is
+	/// cancelled; in the session's transaction the load's savepoint is rolled back to, keeping
+	/// the transaction's earlier work, and the whole transaction is rolled back when
+	/// `ends_transaction` says the failure ends it.
+	async fn fail_load_data(
+		&mut self,
+		tx: &Arc<Transaction>,
+		owned_txn: bool,
+		statement_sp: bool,
+		ends_transaction: bool,
+	) {
+		if owned_txn {
+			let _ = tx.cancel().await;
+		} else {
+			if statement_sp {
+				let _ = tx.rollback_to_save_point().await;
+			}
+			if ends_transaction {
+				self.rollback_open_transaction().await;
+			}
+		}
+	}
+}
+
+fn format_load_data_literal(cell: Option<&str>, ty: Option<surrealdb_sqlplan::SqlType>) -> String {
+	use surrealdb_sqlplan::SqlType;
+
+	let Some(s) = cell else {
+		return "NULL".to_owned();
+	};
+	match ty {
+		Some(SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::UInt8) => {
+			let t = s.trim();
+			if t.parse::<i64>().is_ok() || t.parse::<u64>().is_ok() {
+				return t.to_owned();
+			}
+		}
+		Some(SqlType::Float4 | SqlType::Float8 | SqlType::Numeric) => {
+			let t = s.trim();
+			if t.parse::<f64>().is_ok_and(f64::is_finite) {
+				return t.to_owned();
+			}
+		}
+		Some(SqlType::Bool) => {
+			let t = s.trim();
+			if t == "1" || t.eq_ignore_ascii_case("true") {
+				return "TRUE".to_owned();
+			}
+			if t == "0" || t.eq_ignore_ascii_case("false") {
+				return "FALSE".to_owned();
+			}
+		}
+		_ => {}
+	}
+	format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
 
 /// What the connection's user state made of a statement.
@@ -2533,37 +4444,66 @@ enum UserStatement {
 	Rewritten(String),
 }
 
-/// `sql` past its leading whitespace and comments.
-fn past_comments(sql: &str) -> &str {
-	let mut rest = sql;
-	loop {
-		rest = rest.trim_start();
-		if let Some(after) = rest.strip_prefix("/*") {
-			let Some(end) = after.find("*/") else {
-				return "";
-			};
-			rest = &after[end + 2..];
-		} else if rest.starts_with("--") || rest.starts_with('#') {
-			let Some(end) = rest.find('\n') else {
-				return "";
-			};
-			rest = &rest[end..];
-		} else {
-			return rest;
+/// The value of an expression the engine evaluated, with its MySQL text; the text is `None` for
+/// NULL.
+struct Scalar {
+	raw: surrealdb_types::Value,
+	text: Option<String>,
+}
+
+impl Scalar {
+	fn null() -> Self {
+		Self {
+			raw: surrealdb_types::Value::Null,
+			text: None,
 		}
 	}
 }
 
 /// The first word of `sql` past whitespace and comments, which is its keyword.
+/// The database a request's statement over rows runs in, when it is the only statement of its
+/// request and the database is not `current`; see [`other_database_of`].
+fn other_database_rows(stmts: &[MyStatement], current: &str) -> Option<String> {
+	other_database_of(stmts, Some(current))
+		.ok()
+		.flatten()
+		.filter(|other| other.rows_of.is_some())
+		.map(|other| other.name)
+}
+
 fn first_keyword(sql: &str) -> &str {
-	past_comments(sql).split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or("")
+	statement_head(sql).split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or("")
 }
 
 /// The word after the keyword of `sql`.
 fn second_keyword(sql: &str) -> &str {
-	let rest = past_comments(sql);
+	let rest = statement_head(sql);
 	let after = rest.find(|c: char| c.is_whitespace()).map_or("", |at| &rest[at..]);
 	first_keyword(after)
+}
+
+/// The first statement of `sql` and the text after its semicolon, when a statement follows; the
+/// semicolon is the one outside parentheses and strings.
+fn split_first_statement(sql: &str) -> Option<(&str, &str)> {
+	let tokens = surrealdb_mysql::tokenize(sql).ok()?;
+	let mut depth = 0usize;
+	for token in &tokens {
+		if matches!(token.kind, surrealdb_mysql::TokenKind::Eof) {
+			break;
+		}
+		if matches!(token.kind, surrealdb_mysql::TokenKind::LParen) {
+			depth += 1;
+		} else if matches!(token.kind, surrealdb_mysql::TokenKind::RParen) {
+			depth = depth.saturating_sub(1);
+		} else if depth == 0 && matches!(token.kind, surrealdb_mysql::TokenKind::Semicolon) {
+			let first = sql.get(..token.span.start)?.trim();
+			let rest = sql
+				.get(token.span.end..)?
+				.trim_start_matches(|c: char| c == ';' || c.is_whitespace());
+			return (!first.is_empty() && !rest.is_empty()).then_some((first, rest));
+		}
+	}
+	None
 }
 
 /// The statements of `sql`, split at the semicolons outside parentheses and strings, as written.
@@ -2635,24 +4575,39 @@ fn split_set_assignments(sql: &str) -> Option<Vec<&str>> {
 	let mut parts = Vec::new();
 	let mut depth = 0usize;
 	let mut start = None;
+	let mut end = sql.len();
 	for (index, token) in tokens.iter().enumerate() {
 		if matches!(token.kind, surrealdb_mysql::TokenKind::Eof) {
 			break;
 		}
 		if index == 0 {
+			if !matches!(token.kind, surrealdb_mysql::TokenKind::Keyword(Keyword::Set)) {
+				return None;
+			}
 			continue;
 		}
 		if matches!(token.kind, surrealdb_mysql::TokenKind::LParen) {
 			depth += 1;
 		} else if matches!(token.kind, surrealdb_mysql::TokenKind::RParen) {
 			depth = depth.saturating_sub(1);
+		} else if matches!(token.kind, surrealdb_mysql::TokenKind::Semicolon) {
+			if tokens[index + 1..].iter().any(|next| {
+				!matches!(
+					next.kind,
+					surrealdb_mysql::TokenKind::Semicolon | surrealdb_mysql::TokenKind::Eof
+				)
+			}) {
+				return None;
+			}
+			end = token.span.start;
+			break;
 		} else if matches!(token.kind, surrealdb_mysql::TokenKind::Comma) && depth == 0 {
 			parts.push(sql.get(start.take()?..token.span.start)?.trim());
 			continue;
 		}
 		start.get_or_insert(token.span.start);
 	}
-	parts.push(sql.get(start?..)?.trim());
+	parts.push(sql.get(start?..end)?.trim());
 	Some(parts)
 }
 
@@ -2673,6 +4628,221 @@ fn user_assignment(part: &str) -> Option<(String, &str)> {
 		return None;
 	}
 	Some((name.clone(), part.get(expr.span.start..)?.trim()))
+}
+
+/// Whether the assignment `part` of a `SET` names the global value of its variable:
+/// `GLOBAL name = ...` or `@@global.name = ...`.
+fn assigns_global_variable(part: &str) -> bool {
+	let Ok(tokens) = surrealdb_mysql::tokenize(part) else {
+		return false;
+	};
+	matches!(
+		tokens.first().map(|token| &token.kind),
+		Some(
+			surrealdb_mysql::TokenKind::Keyword(Keyword::Global)
+				| surrealdb_mysql::TokenKind::SystemVar {
+					is_global: true,
+					..
+				}
+		)
+	)
+}
+
+/// The system variable, as the lexer reads its name, and the text of the value of a
+/// `[GLOBAL | SESSION | LOCAL] name = value` or `@@[scope.]name = value` assignment, with `=` or
+/// `:=`. `None` for anything else, a user variable among it.
+fn system_assignment(part: &str) -> Option<(String, &str)> {
+	let tokens = surrealdb_mysql::tokenize(part).ok()?;
+	let name_of = |token: &surrealdb_mysql::Token| {
+		if let surrealdb_mysql::TokenKind::Ident(name) = &token.kind {
+			Some(name.clone())
+		} else if let surrealdb_mysql::TokenKind::Keyword(keyword) = &token.kind {
+			Some(keyword.as_str().to_string())
+		} else {
+			None
+		}
+	};
+	let first = tokens.first()?;
+	let (name, operator_at) = if let surrealdb_mysql::TokenKind::SystemVar {
+		name,
+		..
+	} = &first.kind
+	{
+		(name.clone(), 1)
+	} else if matches!(
+		first.kind,
+		surrealdb_mysql::TokenKind::Keyword(Keyword::Global | Keyword::Session | Keyword::Local)
+	) {
+		(name_of(tokens.get(1)?)?, 2)
+	} else {
+		(name_of(first)?, 1)
+	};
+	if !matches!(
+		tokens.get(operator_at)?.kind,
+		surrealdb_mysql::TokenKind::Equal | surrealdb_mysql::TokenKind::ColonEqual
+	) {
+		return None;
+	}
+	let value = tokens.get(operator_at + 1)?;
+	if matches!(value.kind, surrealdb_mysql::TokenKind::Eof) {
+		return None;
+	}
+	Some((name, part.get(value.span.start..)?.trim()))
+}
+
+/// What the literal `value` of a `SET foreign_key_checks` gives the variable, as MySQL reads it:
+/// `Some(true)` for `1`, `ON`, `TRUE` and `DEFAULT`, `Some(false)` for `0`, `OFF` and `FALSE`, and
+/// `None` for anything that is not a literal. A quoted text is a value only as `'on'` or `'off'`;
+/// any other literal is refused with error 1231, or 1232 for a number with a fraction. The refusal
+/// names the value as written, without quotes.
+fn foreign_key_checks_value(value: &str) -> std::result::Result<Option<bool>, ErrPacket> {
+	let refusal = |shown: &str| {
+		ErrPacket::general(
+			1231,
+			b"42000",
+			format!("Variable 'foreign_key_checks' can't be set to the value of '{shown}'"),
+		)
+	};
+	let quote = ['\'', '"'].into_iter().find(|quote| {
+		value.len() >= 2
+			&& value.starts_with(*quote)
+			&& value.ends_with(*quote)
+			&& !value[1..value.len() - 1].contains(*quote)
+	});
+	if quote.is_some() {
+		let text = &value[1..value.len() - 1];
+		return match text.to_ascii_lowercase().as_str() {
+			"on" => Ok(Some(true)),
+			"off" => Ok(Some(false)),
+			_ => Err(refusal(text)),
+		};
+	}
+	let literal = !value.is_empty()
+		&& value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'));
+	if !literal {
+		return Ok(None);
+	}
+	match value.to_ascii_lowercase().as_str() {
+		"0" | "off" | "false" => Ok(Some(false)),
+		"1" | "on" | "true" | "default" => Ok(Some(true)),
+		_ if value.contains('.') && value.chars().any(|c| c.is_ascii_digit()) => {
+			let error = SystemVariableError::WrongType("foreign_key_checks".to_owned());
+			Err(ErrPacket::general(error.mysql_error_code(), &error.sqlstate(), error.to_string()))
+		}
+		_ => Err(refusal(value)),
+	}
+}
+
+/// Whether `expr` is one word that is neither quoted nor a literal. MySQL reads such a word in a
+/// `SET` as the text it spells.
+fn is_unquoted_word(expr: &str) -> bool {
+	if expr.starts_with('`') {
+		return false;
+	}
+	let Ok(tokens) = surrealdb_mysql::tokenize(expr) else {
+		return false;
+	};
+	let [word, end] = tokens.as_slice() else {
+		return false;
+	};
+	if !matches!(end.kind, surrealdb_mysql::TokenKind::Eof) {
+		return false;
+	}
+	if let surrealdb_mysql::TokenKind::Keyword(keyword) = &word.kind {
+		!matches!(keyword, Keyword::True | Keyword::False | Keyword::Null | Keyword::Default)
+	} else {
+		matches!(word.kind, surrealdb_mysql::TokenKind::Ident(_))
+	}
+}
+
+/// What the one literal `expr` is to a numeric system variable, without the engine: `Some(Some(n))`
+/// for an integer, `Some(None)` for a literal that is not one (a text, a number with a fraction or
+/// an exponent, a hexadecimal or bit value, NULL) and `None` for anything the literal reading does
+/// not settle, such as an expression or a call, which the engine evaluates. A sign before a literal
+/// is read as MySQL reads it: `+` leaves the value, and `-` negates an integer that is not
+/// negative. MySQL negates a negative integer into a decimal, which is not an integer, so `- -1`
+/// is none; a sign before any other literal leaves it none.
+fn literal_integer(expr: &str) -> Option<Option<i128>> {
+	use surrealdb_mysql::TokenKind;
+	let tokens = surrealdb_mysql::tokenize(expr).ok()?;
+	let mut signs = Vec::new();
+	let mut rest = tokens.iter().peekable();
+	while let Some(sign) =
+		rest.next_if(|token| matches!(token.kind, TokenKind::Plus | TokenKind::Minus))
+	{
+		signs.push(matches!(sign.kind, TokenKind::Minus));
+	}
+	let literal = rest.next()?;
+	if !matches!(rest.next()?.kind, TokenKind::Eof) || rest.next().is_some() {
+		return None;
+	}
+	let kind = &literal.kind;
+	let mut value = if let TokenKind::IntLiteral(value) = kind {
+		i128::from(*value)
+	} else if let TokenKind::UnsignedIntLiteral(value) = kind {
+		i128::from(*value)
+	} else if matches!(
+		kind,
+		TokenKind::WideIntLiteral {
+			int8_minimum_magnitude: true,
+			..
+		}
+	) {
+		i128::from(i64::MAX) + 1
+	} else if matches!(kind, TokenKind::Keyword(Keyword::True)) {
+		1
+	} else if matches!(kind, TokenKind::Keyword(Keyword::False)) {
+		0
+	} else if matches!(
+		kind,
+		TokenKind::FloatLiteral(_)
+			| TokenKind::DecimalLiteral(_)
+			| TokenKind::StringLiteral(_)
+			| TokenKind::HexLiteral(_)
+			| TokenKind::BitLiteral(_)
+			| TokenKind::Keyword(Keyword::Null)
+	) {
+		return Some(None);
+	} else {
+		return None;
+	};
+	for negates in signs.into_iter().rev() {
+		if negates {
+			if value < 0 {
+				return Some(None);
+			}
+			value = -value;
+		}
+	}
+	Some(Some(value))
+}
+
+/// The integer a value is to a numeric system variable: an integer of any width, or a boolean as
+/// 0 or 1. A float, a decimal, a text, a byte string and NULL are none, as MySQL takes none of
+/// them for an integer variable.
+fn integer_value(value: &surrealdb_types::Value) -> Option<i128> {
+	use surrealdb_types::{Number, Value};
+	if let Value::Bool(flag) = value {
+		return Some(i128::from(*flag));
+	}
+	let Value::Number(number) = value else {
+		return None;
+	};
+	match number {
+		Number::Int(v) => Some(i128::from(*v)),
+		Number::I8(v) => Some(i128::from(*v)),
+		Number::U8(v) => Some(i128::from(*v)),
+		Number::I16(v) => Some(i128::from(*v)),
+		Number::U16(v) => Some(i128::from(*v)),
+		Number::I32(v) => Some(i128::from(*v)),
+		Number::U32(v) => Some(i128::from(*v)),
+		Number::U64(v) => Some(i128::from(*v)),
+		Number::Float(_)
+		| Number::Decimal(_)
+		| Number::F16(_)
+		| Number::F32(_)
+		| Number::BigDecimal(_) => None,
+	}
 }
 
 /// MySQL's refusal of a prepared statement name that was never prepared.
@@ -2709,13 +4879,12 @@ fn parse_mywire_set_dialect(trimmed: &str) -> Option<std::result::Result<Dialect
 }
 
 /// Returns true if a MySQL SET statement is setting only allowed driver-noise variables.
+///
+/// The assignments are read through the lexer, so a comma, a quote or a parenthesis in a value
+/// does not end or start one; the values themselves are not read. A variable of
+/// [`mysql_integer_variable_range`] is allowed as well, for the value to be checked
+/// ([`Connection::check_integer_settings`]).
 fn is_mysql_driver_noise_set(sql: &str) -> bool {
-	let lower = sql.to_ascii_lowercase();
-	let rest = lower.strip_prefix("set ").unwrap_or(&lower).trim();
-	let rest = rest.trim_end_matches(';').trim();
-	if rest.starts_with("names ") {
-		return true;
-	}
 	const ALLOWED_VARS: &[&str] = &[
 		"autocommit",
 		"character_set_client",
@@ -2734,64 +4903,44 @@ fn is_mysql_driver_noise_set(sql: &str) -> bool {
 		"sql_quote_show_create",
 		"unique_checks",
 		"foreign_key_checks",
+		"innodb_lock_wait_timeout",
 		"sql_notes",
 	];
 
-	for part in rest.split(',') {
-		let part = part.trim();
-		let part = part
-			.strip_prefix("session ")
-			.or_else(|| part.strip_prefix("global "))
-			.unwrap_or(part)
-			.trim();
-		let part = part
-			.strip_prefix("@@session.")
-			.or_else(|| part.strip_prefix("@@global."))
-			.or_else(|| part.strip_prefix("@@"))
-			.unwrap_or(part);
-		let var = part.split('=').next().unwrap_or("").trim();
-		let var = var.trim_matches('`').trim();
-		if var.is_empty() || !ALLOWED_VARS.contains(&var) {
-			return false;
-		}
+	let Ok(tokens) = surrealdb_mysql::tokenize(sql) else {
+		return false;
+	};
+	if !matches!(
+		tokens.first().map(|token| &token.kind),
+		Some(surrealdb_mysql::TokenKind::Keyword(Keyword::Set))
+	) {
+		return false;
 	}
-	true
-}
-
-/// Remove SQL comments (`-- …`, `# …` to EOL and `/* … */`) so lexical
-/// statement matching is not fooled by an embedded comment.
-fn strip_sql_comments(sql: &str) -> String {
-	let bytes = sql.as_bytes();
-	let mut out = String::with_capacity(sql.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		match bytes[i] {
-			b'-' if bytes.get(i + 1) == Some(&b'-') => {
-				while i < bytes.len() && bytes[i] != b'\n' {
-					i += 1;
-				}
-			}
-			b'#' => {
-				while i < bytes.len() && bytes[i] != b'\n' {
-					i += 1;
-				}
-			}
-			b'/' if bytes.get(i + 1) == Some(&b'*') => {
-				i += 2;
-				while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
-					i += 1;
-				}
-				i += 2;
-				out.push(' ');
-			}
-			_ => {
-				let ch = sql[i..].chars().next().expect("valid char boundary");
-				out.push(ch);
-				i += ch.len_utf8();
-			}
-		}
+	if let Some(semi) =
+		tokens.iter().position(|token| matches!(token.kind, surrealdb_mysql::TokenKind::Semicolon))
+		&& tokens[semi + 1..].iter().any(|token| {
+			!matches!(
+				token.kind,
+				surrealdb_mysql::TokenKind::Semicolon | surrealdb_mysql::TokenKind::Eof
+			)
+		}) {
+		return false;
 	}
-	out
+	if matches!(
+		tokens.get(1).map(|token| &token.kind),
+		Some(surrealdb_mysql::TokenKind::Ident(word)) if word.eq_ignore_ascii_case("names")
+	) {
+		return true;
+	}
+	let Some(parts) = split_set_assignments(sql) else {
+		return false;
+	};
+	parts.into_iter().all(|part| {
+		system_assignment(part).is_some_and(|(name, _)| {
+			ALLOWED_VARS.iter().any(|allowed| name.eq_ignore_ascii_case(allowed))
+				|| mysql_integer_variable_range(&name).is_some()
+		})
+	})
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2806,13 +4955,62 @@ enum MyTxnOp {
 	RollbackSavepoint(String),
 }
 
+/// The transaction statement `trimmed` is, read as the server reads it: past comments, an
+/// executable comment being the statement it holds. A request of several statements, and text the
+/// lexer refuses, is none.
 fn mysql_transaction_control(trimmed: &str) -> Option<MyTxnOp> {
-	let stripped = strip_sql_comments(trimmed);
-	let stripped = stripped.trim().trim_end_matches(';').trim();
-	if stripped.contains(';') {
+	use surrealdb_mysql::ast::stmt::TransactionStmt;
+
+	let opens = first_word(trimmed);
+	if !["BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"]
+		.iter()
+		.any(|keyword| opens.eq_ignore_ascii_case(keyword))
+	{
 		return None;
 	}
-	let mut tokens_raw = stripped.split_whitespace();
+
+	let expanded = expand_executable_comments(trimmed);
+	if let Ok(stmts) = surrealdb_mysql::parse_statements(&expanded)
+		&& let [MyStatement::Transaction(tx)] = stmts.as_slice()
+	{
+		match tx {
+			TransactionStmt::Savepoint {
+				name,
+				..
+			} if !name.is_empty() => return Some(MyTxnOp::Savepoint(name.clone())),
+			TransactionStmt::ReleaseSavepoint {
+				name,
+				..
+			} if !name.is_empty() => return Some(MyTxnOp::ReleaseSavepoint(name.clone())),
+			TransactionStmt::RollbackToSavepoint {
+				name,
+				..
+			} if !name.is_empty() => return Some(MyTxnOp::RollbackSavepoint(name.clone())),
+			TransactionStmt::Begin(_)
+			| TransactionStmt::StartTransaction {
+				..
+			}
+			| TransactionStmt::Commit(_)
+			| TransactionStmt::Rollback(_)
+			| TransactionStmt::Savepoint {
+				..
+			}
+			| TransactionStmt::ReleaseSavepoint {
+				..
+			}
+			| TransactionStmt::RollbackToSavepoint {
+				..
+			} => {}
+		}
+	}
+	let mut statements = statement_words(trimmed)?;
+	while statements.last().is_some_and(|words| words.is_empty()) {
+		statements.pop();
+	}
+	let [words] = statements.as_slice() else {
+		return None;
+	};
+	let mut tokens_raw = words.iter().copied();
 	let first = tokens_raw.next()?;
 	let first_upper = first.to_ascii_uppercase();
 
@@ -2866,7 +5064,7 @@ fn mysql_transaction_control(trimmed: &str) -> Option<MyTxnOp> {
 		}
 	}
 
-	let mut tokens = stripped.split_whitespace().map(str::to_ascii_uppercase);
+	let mut tokens = words.iter().map(|word| word.to_ascii_uppercase());
 	let first = tokens.next()?;
 	match first.as_str() {
 		"BEGIN" => {
@@ -2914,6 +5112,37 @@ fn mysql_transaction_control(trimmed: &str) -> Option<MyTxnOp> {
 	}
 }
 
+/// A `SET [SESSION] TRANSACTION ISOLATION LEVEL <level>` statement.
+struct IsolationSet {
+	/// The level is the connection's from now on rather than the next transaction's alone.
+	session: bool,
+	/// The level in capitals with single spaces.
+	level: String,
+}
+
+/// What `SET [SESSION] TRANSACTION ISOLATION LEVEL <level>` asks for, `None` for any other
+/// statement. `SET GLOBAL TRANSACTION ...` is another statement: it changes the level of
+/// connections that are not this one.
+fn parse_isolation_level(sql: &str) -> Option<IsolationSet> {
+	let lower = sql.to_ascii_lowercase();
+	let mut words = lower.trim().trim_end_matches(';').split_whitespace().peekable();
+	if words.next()? != "set" {
+		return None;
+	}
+	let session = words.peek() == Some(&"session");
+	if session {
+		words.next();
+	}
+	if [words.next()?, words.next()?, words.next()?] != ["transaction", "isolation", "level"] {
+		return None;
+	}
+	let level: Vec<&str> = words.collect();
+	(!level.is_empty()).then(|| IsolationSet {
+		session,
+		level: level.join(" ").to_ascii_uppercase(),
+	})
+}
+
 fn parse_autocommit_setting(sql: &str) -> Option<bool> {
 	let lower = sql.to_ascii_lowercase();
 	let rest = lower.strip_prefix("set ")?.trim().trim_end_matches(';').trim();
@@ -2941,49 +5170,66 @@ fn parse_autocommit_setting(sql: &str) -> Option<bool> {
 	}
 }
 
+/// Whether the first statement of `sql`, read as the server reads it (past comments, an
+/// executable comment being the statement it holds), is one that commits implicitly.
 fn is_ddl_statement(sql: &str) -> bool {
-	let stripped = strip_sql_comments(sql);
-	let stripped = stripped.trim();
-	let mut tokens = stripped.split_whitespace();
-	let Some(first) = tokens.next() else {
+	let head = statement_head(sql);
+	let mut words = head.split_whitespace();
+	let first = words.next().unwrap_or("");
+	let second = words.next().unwrap_or("");
+	// In MySQL 8.4, `CREATE TEMPORARY TABLE` and `DROP TEMPORARY TABLE` do not trigger an
+	// implicit commit of an open transaction.
+	if (first.eq_ignore_ascii_case("CREATE") || first.eq_ignore_ascii_case("DROP"))
+		&& second.eq_ignore_ascii_case("TEMPORARY")
+	{
 		return false;
-	};
-	let first_upper = first.to_ascii_uppercase();
-	matches!(first_upper.as_str(), "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME")
+	}
+	["CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME"]
+		.iter()
+		.any(|keyword| first.eq_ignore_ascii_case(keyword))
 }
 
-/// Returns `true` when `sql` contains a statement that may create, modify, or
-/// remove user credentials or access grants, requiring the fast-auth cache to
-/// be invalidated.
+/// Returns `true` when `sql` may create, modify, or remove user credentials or access grants,
+/// requiring the fast-auth cache to be invalidated.
+///
+/// The text is read as the server reads it: past comments, an executable comment being the
+/// statements it holds, and a comment mark inside a string being part of the string. A
+/// credential statement is looked for at every word of every statement, not only at the start of
+/// one, so that text this reader splits differently from the engine that runs it cannot hide one;
+/// `SET PASSWORD` is the exception, as `SET password = ...` is how an `UPDATE` names a column.
+/// Text the lexer refuses answers `true`. The cache is only ever cleared too often, which costs a
+/// verification, and never too rarely, which would leave a credential that no longer holds.
 fn may_mutate_credentials(sql: &str) -> bool {
-	let stripped = strip_sql_comments(sql);
-	for stmt in stripped.split(';') {
-		let mut tokens = stmt.split_whitespace();
-		let Some(first) = tokens.next() else {
-			continue;
+	let Some(statements) = statement_words(sql) else {
+		return true;
+	};
+	let is = |word: &str, expected: &str| word.eq_ignore_ascii_case(expected);
+	let names_credential = |rest: &[&str]| {
+		let object = match rest {
+			[or, _, object, ..] if is(or, "OR") => object,
+			[object, ..] => object,
+			[] => return false,
 		};
-		let first_upper = first.to_ascii_uppercase();
-		match first_upper.as_str() {
-			"GRANT" | "REVOKE" => return true,
-			"CREATE" | "DROP" | "ALTER" | "DEFINE" | "REMOVE" | "OVERWRITE" => {
-				let Some(mut second) = tokens.next() else {
-					continue;
-				};
-				if second.eq_ignore_ascii_case("OR") {
-					let _ = tokens.next();
-					let Some(after_replace) = tokens.next() else {
-						continue;
-					};
-					second = after_replace;
-				}
-				if second.eq_ignore_ascii_case("USER") || second.eq_ignore_ascii_case("ACCESS") {
-					return true;
-				}
+		is(object, "USER") || is(object, "ROLE") || is(object, "ACCESS")
+	};
+	statements.iter().any(|words| {
+		words.iter().enumerate().any(|(at, word)| {
+			let rest = &words[at + 1..];
+			if is(word, "GRANT") || is(word, "REVOKE") {
+				return true;
 			}
-			_ => {}
-		}
-	}
-	false
+			if ["CREATE", "DROP", "ALTER", "DEFINE", "REMOVE", "OVERWRITE"]
+				.iter()
+				.any(|verb| is(word, verb))
+			{
+				return names_credential(rest);
+			}
+			if is(word, "RENAME") {
+				return rest.first().is_some_and(|object| is(object, "USER"));
+			}
+			at == 0 && is(word, "SET") && rest.first().is_some_and(|object| is(object, "PASSWORD"))
+		})
+	})
 }
 
 fn extract_id_u64(id_val: &surrealdb_types::Value) -> Option<u64> {
@@ -3051,6 +5297,88 @@ fn extract_dml_counts(val: &surrealdb_types::Value) -> (u64, u64) {
 	}
 }
 
+fn extract_column_u64(val: &surrealdb_types::Value, column: &str) -> Option<u64> {
+	let obj = if let surrealdb_types::Value::Array(items) = val {
+		let Some(surrealdb_types::Value::Object(obj)) = items.first() else {
+			return None;
+		};
+		obj
+	} else if let surrealdb_types::Value::Object(obj) = val {
+		obj
+	} else {
+		return None;
+	};
+	obj.get(column).and_then(extract_id_u64)
+}
+
+fn value_row_count(val: &surrealdb_types::Value) -> u64 {
+	if let surrealdb_types::Value::Array(items) = val {
+		items.len() as u64
+	} else if matches!(val, surrealdb_types::Value::Object(_)) {
+		1
+	} else {
+		0
+	}
+}
+
+/// Unquote a single-quoted (or, when `!ansi_quotes`, double-quoted) MySQL string literal.
+fn unquote_mysql_string(raw: &str, ansi_quotes: bool) -> Option<String> {
+	let bytes = raw.as_bytes();
+	if bytes.len() < 2 {
+		return None;
+	}
+	let quote = bytes[0];
+	if quote != b'\'' && (ansi_quotes || quote != b'"') {
+		return None;
+	}
+	if *bytes.last()? != quote {
+		return None;
+	}
+	let inner = &raw[1..raw.len() - 1];
+	let qchar = quote as char;
+	let mut out = String::with_capacity(inner.len());
+	let mut chars = inner.chars().peekable();
+	while let Some(c) = chars.next() {
+		if c == qchar {
+			if chars.peek() == Some(&qchar) {
+				chars.next();
+				out.push(qchar);
+			} else {
+				// Unescaped closing quote before end of token -> compound expression like `'a' ||
+				// 'b'`.
+				return None;
+			}
+		} else if c == '\\' {
+			match chars.next() {
+				Some('n') => out.push('\n'),
+				Some('r') => out.push('\r'),
+				Some('t') => out.push('\t'),
+				Some('\\') => out.push('\\'),
+				Some(other) => out.push(other),
+				None => out.push('\\'),
+			}
+		} else {
+			out.push(c);
+		}
+	}
+	Some(out)
+}
+
+/// Whether a statement's answer reports `ER_LOCK_DEADLOCK` (1213): a row-lock deadlock or a
+/// transaction conflict. MySQL rolls back the whole transaction of the statement it reports this
+/// for. A lock-wait timeout (1205) is not one: like InnoDB with `innodb_rollback_on_timeout=OFF`,
+/// it rolls back only the statement.
+fn chose_as_deadlock_victim(
+	res: &std::result::Result<Vec<surrealdb_rpc::QueryResult>, surrealdb_types::Error>,
+) -> bool {
+	match res {
+		Err(e) => crate::error::ends_transaction(e),
+		Ok(results) => {
+			results.iter().any(|r| r.result.as_ref().is_err_and(crate::error::ends_transaction))
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -3076,11 +5404,46 @@ mod tests {
 	}
 
 	#[test]
+	fn the_first_statement_ends_at_the_first_semicolon_outside_parentheses_and_strings() {
+		assert_eq!(
+			split_first_statement("SET NAMES utf8mb4; SELECT 1"),
+			Some(("SET NAMES utf8mb4", "SELECT 1"))
+		);
+		assert_eq!(
+			split_first_statement("set @a = f(1;2), b = ';'; ; select 2"),
+			Some(("set @a = f(1;2), b = ';'", "select 2"))
+		);
+		assert_eq!(
+			split_first_statement("/* c; */ SET x = 1;SELECT 1").map(|(f, _)| f),
+			Some("/* c; */ SET x = 1")
+		);
+		assert_eq!(split_first_statement("SET x = 1"), None);
+		assert_eq!(split_first_statement("SET x = 1;"), None);
+		assert_eq!(split_first_statement("SET x = 1;  ;"), None);
+		assert_eq!(split_first_statement("; SELECT 1"), None);
+	}
+
+	#[test]
 	fn first_keyword_skips_comments() {
 		assert_eq!(first_keyword("  /* c */ -- x\n PREPARE s FROM 'x'"), "PREPARE");
 		assert_eq!(first_keyword("# note\nset @a = 1"), "set");
 		assert_eq!(first_keyword("execute;"), "execute");
 		assert_eq!(first_keyword("/* open"), "");
+	}
+
+	#[test]
+	fn the_words_that_classify_a_statement_are_read_past_comments() {
+		assert_eq!(second_keyword("/* c */ DROP PREPARE s"), "PREPARE");
+		assert_eq!(first_keyword("/* x /*! y */ SET @a = 1"), "SET");
+		assert_eq!(first_keyword("-- c /*! d\n SET @a = 1"), "SET");
+		assert_eq!(first_keyword("# c /*! d\n PREPARE s FROM 'x'"), "PREPARE");
+		assert_eq!(second_keyword("/* /*! */ DROP PREPARE s"), "PREPARE");
+		// An executable comment holds its statement once expanded, as `handle_query` does.
+		let expanded = expand_executable_comments("/*!80000 SET @a = 1 */");
+		assert_eq!(first_keyword(&expanded), "SET");
+		assert!(acts_on_user_state(&expanded));
+		let expanded = expand_executable_comments("/*!80000 PREPARE s FROM 'x' */");
+		assert_eq!(first_keyword(&expanded), "PREPARE");
 	}
 
 	#[test]
@@ -3143,6 +5506,166 @@ mod tests {
 		assert!(!is_mysql_driver_noise_set("SET ROLE admin"));
 		assert!(!is_mysql_driver_noise_set("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"));
 		assert!(!is_mysql_driver_noise_set("SET arbitrary_setting = 1"));
+		assert!(!is_mysql_driver_noise_set("SET autocommit = 1; CREATE pwned:1"));
+		assert!(is_mysql_driver_noise_set("/* comment */ sEt\tautocommit = 1"));
+	}
+
+	/// The assignments of a `SET` are the ones the lexer reads: a comma, a quote or a parenthesis
+	/// inside a value neither ends nor opens one.
+	#[test]
+	fn a_set_is_read_by_its_assignments_whatever_its_values_hold() {
+		for sql in [
+			"SET sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES'",
+			"SET sql_mode              = 'A,B,C'",
+			"SET SQL_MODE='A,B', time_zone='+00:00'",
+			"SET sql_mode = (SELECT CONCAT(@@sql_mode, ',PAD_CHAR_TO_FULL_LENGTH'))",
+			"SET SESSION sql_mode = CONCAT('A', ',', 'B'), autocommit = 1",
+			"SET information_schema_stats_expiry = 0",
+			"SET SESSION information_schema_stats_expiry=default",
+			"SET @@global.information_schema_stats_expiry = 5",
+			"SET @@information_schema_stats_expiry := 5",
+			"SET LOCAL INFORMATION_SCHEMA_STATS_EXPIRY = 5",
+			"SET GLOBAL information_schema_stats_expiry = 5, SESSION sql_notes = 0",
+		] {
+			assert!(is_mysql_driver_noise_set(sql), "{sql:?}");
+		}
+		for sql in [
+			"SET sql_mode = 'A,B', arbitrary_setting = 1",
+			"SET 'a,b' = 1",
+			"SET information_schema_stats_expiry",
+			"SET information_schema_stats_expiry =",
+			"SET SESSION GLOBAL information_schema_stats_expiry = 5",
+			"SET sql_mode = 'open",
+			"SET GLOBAL",
+			"SET",
+		] {
+			assert!(!is_mysql_driver_noise_set(sql), "{sql:?}");
+		}
+	}
+
+	#[test]
+	fn the_variable_and_value_of_a_system_assignment_are_read_through_the_lexer() {
+		fn read(part: &str) -> Option<(String, &str)> {
+			system_assignment(part).map(|(name, value)| (name.to_ascii_lowercase(), value))
+		}
+		assert_eq!(read("sql_mode = 'A,B'"), Some(("sql_mode".to_owned(), "'A,B'")));
+		assert_eq!(read("SESSION sql_mode := 1 + 2"), Some(("sql_mode".to_owned(), "1 + 2")));
+		assert_eq!(read("LOCAL x=1"), Some(("x".to_owned(), "1")));
+		assert_eq!(read("GLOBAL x = DEFAULT"), Some(("x".to_owned(), "DEFAULT")));
+		assert_eq!(
+			read("@@global.max_allowed_packet = 5"),
+			Some(("max_allowed_packet".to_owned(), "5"))
+		);
+		assert_eq!(read("@@x=(SELECT 1)"), Some(("x".to_owned(), "(SELECT 1)")));
+		assert_eq!(read("`x y` = 1"), Some(("x y".to_owned(), "1")));
+		assert_eq!(read("autocommit = 0"), Some(("autocommit".to_owned(), "0")));
+		for part in [
+			"@a = 1",
+			"x",
+			"x =",
+			"= 1",
+			"SESSION",
+			"SESSION x",
+			"SESSION GLOBAL x = 1",
+			"'x' = 1",
+			"x = 'open",
+			"",
+		] {
+			assert_eq!(read(part), None, "{part:?}");
+		}
+	}
+
+	#[test]
+	fn a_value_is_an_unquoted_word_when_mysql_reads_it_as_text() {
+		for expr in ["ON", "off", "foo", "Fast", "STRICT", "x_1"] {
+			assert!(is_unquoted_word(expr), "{expr:?}");
+		}
+		for expr in [
+			"`x`", "'x'", "\"x\"", "5", "1.5", "TRUE", "false", "NULL", "default", "1 + 2", "a b",
+			"@u", "@@x", "(x)", "",
+		] {
+			assert!(!is_unquoted_word(expr), "{expr:?}");
+		}
+	}
+
+	#[test]
+	fn a_literal_is_read_for_an_integer_variable_as_mysql_reads_it() {
+		for (expr, expected) in [
+			("0", Some(0)),
+			("86400", Some(86_400)),
+			(" 5 ", Some(5)),
+			("-0", Some(0)),
+			("+5", Some(5)),
+			("-1", Some(-1)),
+			("- 1", Some(-1)),
+			("+ +5", Some(5)),
+			("+-5", Some(-5)),
+			("- +1", Some(-1)),
+			("- -0", Some(0)),
+			("TRUE", Some(1)),
+			("false", Some(0)),
+			("-TRUE", Some(-1)),
+			("+TRUE", Some(1)),
+			("-FALSE", Some(0)),
+			("9223372036854775807", Some(i128::from(i64::MAX))),
+			("9223372036854775808", Some(i128::from(i64::MAX) + 1)),
+			("-9223372036854775808", Some(i128::from(i64::MIN))),
+			("18446744073709551615", Some(i128::from(u64::MAX))),
+			("-18446744073709551615", Some(-i128::from(u64::MAX))),
+		] {
+			assert_eq!(literal_integer(expr), Some(expected), "{expr}");
+		}
+		// A literal that is not an integer, and a negated negative integer, which is a decimal.
+		for expr in [
+			"1.5",
+			"1.0",
+			"-1.5",
+			"+1.5",
+			"1e3",
+			"'5'",
+			"-'5'",
+			"''",
+			"NULL",
+			"-NULL",
+			"0x10",
+			"-0x10",
+			"b'1'",
+			"99999999999999999999",
+			"- -1",
+			"- - 1",
+		] {
+			assert_eq!(literal_integer(expr), Some(None), "{expr}");
+		}
+		// Anything else is for the engine to evaluate.
+		for expr in ["1+1", "(5)", "-(1)", "LEAST(5,3)", "abc", "@x", "@@sql_mode", "DEFAULT", ""] {
+			assert_eq!(literal_integer(expr), None, "{expr}");
+		}
+	}
+
+	#[test]
+	fn a_value_is_an_integer_to_a_variable_when_it_is_a_whole_number_or_a_boolean() {
+		use surrealdb_types::{Number, Value};
+		for (value, expected) in [
+			(Value::Bool(true), 1),
+			(Value::Bool(false), 0),
+			(Value::Number(Number::Int(5)), 5),
+			(Value::Number(Number::Int(-1)), -1),
+			(Value::Number(Number::Int(i64::MIN)), i128::from(i64::MIN)),
+			(Value::Number(Number::U64(u64::MAX)), i128::from(u64::MAX)),
+			(Value::Number(Number::U8(7)), 7),
+			(Value::Number(Number::I32(-7)), -7),
+		] {
+			assert_eq!(integer_value(&value), Some(expected), "{value:?}");
+		}
+		for value in [
+			Value::Number(Number::Float(1.0)),
+			Value::Number(Number::F32(1.0)),
+			Value::String("5".to_owned()),
+			Value::Null,
+			Value::None,
+		] {
+			assert_eq!(integer_value(&value), None, "{value:?}");
+		}
 	}
 
 	#[test]
@@ -3203,9 +5726,62 @@ mod tests {
 			mysql_transaction_control("/* comment */ SAVEPOINT sp1;"),
 			Some(MyTxnOp::Savepoint("sp1".to_string()))
 		);
+		assert_eq!(
+			mysql_transaction_control("SAVEPOINT `a b`"),
+			Some(MyTxnOp::Savepoint("a b".to_string()))
+		);
+		assert_eq!(
+			mysql_transaction_control("SAVEPOINT `sp\nCREATE pwned:1;`"),
+			Some(MyTxnOp::Savepoint("sp\nCREATE pwned:1;".to_string()))
+		);
+		assert_eq!(
+			mysql_transaction_control("RELEASE SAVEPOINT `sp``2; --`"),
+			Some(MyTxnOp::ReleaseSavepoint("sp`2; --".to_string()))
+		);
+		assert_eq!(
+			mysql_transaction_control("ROLLBACK TO SAVEPOINT `sp\r\nCREATE pwned:2;`"),
+			Some(MyTxnOp::RollbackSavepoint("sp\r\nCREATE pwned:2;".to_string()))
+		);
 		// Not a transaction control statement
 		assert_eq!(mysql_transaction_control("SELECT 1"), None);
 		assert_eq!(mysql_transaction_control("COMMIT; SELECT 1"), None);
+		assert_eq!(mysql_transaction_control("SELECT 'BEGIN'"), None);
+		assert_eq!(mysql_transaction_control("SELECT '/*'; BEGIN; SELECT '*/'"), None);
+		assert_eq!(mysql_transaction_control("/* open BEGIN"), None);
+	}
+
+	#[test]
+	fn a_transaction_statement_is_read_past_whatever_comments_hold() {
+		let begin = Some(MyTxnOp::Begin {
+			read_only: false,
+		});
+		for sql in [
+			"/* /*! */ BEGIN",
+			"/* x /*! y */ /* z */ BEGIN",
+			"-- c /*! d\n BEGIN",
+			"# c /*! d\n BEGIN",
+			"BEGIN /* c */ WORK",
+			"/* a */ BEGIN;",
+			// An executable comment is the statement it holds, from either marker.
+			"/*! BEGIN */",
+			"/*!80000 BEGIN */",
+			"/* a */ /*!80000 BEGIN WORK */;",
+		] {
+			assert_eq!(mysql_transaction_control(sql), begin, "{sql:?}");
+		}
+		// A version past the server's is a comment, so nothing is left.
+		assert_eq!(mysql_transaction_control("/*!99999 BEGIN */"), None);
+		for (sql, expected) in [
+			("/* /*! */ COMMIT", MyTxnOp::Commit),
+			("/*! COMMIT */", MyTxnOp::Commit),
+			("-- c /*! d\n ROLLBACK", MyTxnOp::Rollback),
+			("/*!80000 ROLLBACK */", MyTxnOp::Rollback),
+			("/* /*! */ SAVEPOINT s", MyTxnOp::Savepoint("s".to_string())),
+			("/*! RELEASE SAVEPOINT s */", MyTxnOp::ReleaseSavepoint("s".to_string())),
+			("/*! ROLLBACK TO s */", MyTxnOp::RollbackSavepoint("s".to_string())),
+		] {
+			assert_eq!(mysql_transaction_control(sql), Some(expected), "{sql:?}");
+		}
 	}
 
 	#[test]
@@ -3230,6 +5806,30 @@ mod tests {
 	}
 
 	#[test]
+	fn a_ddl_statement_is_read_past_whatever_comments_hold() {
+		for sql in [
+			"/* /*! */ CREATE TABLE t (a int)",
+			"-- c /*! d\nDROP TABLE t",
+			"# c /*! d\nALTER TABLE t ADD COLUMN b int",
+			"/*! CREATE TABLE t (a int) */",
+			"/*!80000 TRUNCATE TABLE t */",
+		] {
+			assert!(is_ddl_statement(sql), "{sql:?}");
+		}
+		for sql in [
+			"/* CREATE TABLE t (a int) */ SELECT 1",
+			"SELECT 'CREATE'",
+			"-- CREATE\nSELECT 1",
+			"/*!99999 CREATE TABLE t (a int) */ SELECT 1",
+			"/*! SELECT 1 */",
+			"/* open CREATE TABLE t (a int)",
+			"",
+		] {
+			assert!(!is_ddl_statement(sql), "{sql:?}");
+		}
+	}
+
+	#[test]
 	fn test_may_mutate_credentials() {
 		assert!(may_mutate_credentials("CREATE USER 'alice'@'%' IDENTIFIED BY 'pw'"));
 		assert!(may_mutate_credentials("DROP USER 'alice'@'%'"));
@@ -3240,6 +5840,68 @@ mod tests {
 		assert!(may_mutate_credentials("REMOVE USER alice ON ROOT"));
 		assert!(!may_mutate_credentials("CREATE TABLE users (id int)"));
 		assert!(!may_mutate_credentials("SELECT * FROM users"));
+	}
+
+	/// A statement that can change credentials is never read as harmless because of the text
+	/// around it: what a comment, a string or an executable comment holds decides nothing but
+	/// which statements there are.
+	#[test]
+	fn a_credential_statement_is_found_whatever_the_comments_around_it() {
+		for sql in [
+			"/* x /*! y */ ALTER USER bob IDENTIFIED BY 'x'",
+			"/* /*! */ GRANT ALL ON db.* TO bob",
+			"-- c /*! d\nCREATE USER bob",
+			"# c /*! d\nDROP USER bob",
+			"/*! ALTER USER bob IDENTIFIED BY 'x' */",
+			"/*!80000 DROP USER bob */",
+			"/*!80000 GRANT ALL ON db.* TO bob */",
+			"/* a */ /*! SET PASSWORD = 'x' */",
+			"SET PASSWORD = 'x'",
+			"SET PASSWORD FOR bob = 'x'",
+			"RENAME USER bob TO alice",
+			"CREATE ROLE r",
+			"CREATE OR REPLACE USER bob",
+			"SELECT 1; /*! GRANT ALL ON db.* TO bob */",
+			"SELECT 1;\n-- c\nREVOKE ALL ON db.* FROM bob",
+			// A comment mark in a string, or a `--` that no space follows, hides nothing.
+			"SELECT '/*'; GRANT ALL ON db.* TO bob; SELECT '*/'",
+			"SELECT '--'; GRANT ALL ON db.* TO bob",
+			"SELECT 1--1; GRANT ALL ON db.* TO bob",
+			"SELECT '#'; ALTER USER bob IDENTIFIED BY 'x'",
+			// Text that is not MySQL's, which the lexer splits differently from the engine that
+			// runs it, hides nothing.
+			"--c\nDEFINE USER bob ON ROOT PASSWORD 'x'",
+			"//c\nDEFINE USER bob ON ROOT PASSWORD 'x'",
+			"IF true { DEFINE USER bob ON ROOT PASSWORD 'x' }",
+			"{ GRANT ALL ON db.* TO bob }",
+			"LET $a = 1; DEFINE ACCESS a ON DATABASE TYPE RECORD",
+			"(REMOVE USER bob ON ROOT)",
+			// Text the lexer refuses is answered as if it could.
+			"/* open",
+			"/*! GRANT ALL ON db.* TO bob",
+			"SELECT 'open",
+		] {
+			assert!(may_mutate_credentials(sql), "{sql:?}");
+		}
+		for sql in [
+			"/* GRANT ALL ON db.* TO bob */ SELECT 1",
+			"-- ALTER USER bob\nSELECT 1",
+			"# DROP USER bob\nSELECT 1",
+			"SELECT 'GRANT ALL ON db.* TO bob'",
+			"/*!99999 GRANT ALL ON db.* TO bob */ SELECT 1",
+			"SET @password = 1",
+			"SET autocommit = 0",
+			"UPDATE users SET password = 'x' WHERE id = 1",
+			"UPDATE users SET name = 'x', password = 'y'",
+			"SELECT user, role, access FROM t",
+			"SHOW GRANTS FOR bob",
+			"ALTER TABLE users ADD COLUMN user int",
+			"ALTER TABLE users ADD COLUMN age int",
+			"CREATE TABLE role (id int)",
+			"",
+		] {
+			assert!(!may_mutate_credentials(sql), "{sql:?}");
+		}
 	}
 
 	#[test]

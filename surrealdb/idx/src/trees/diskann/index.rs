@@ -30,6 +30,8 @@ use diskann::graph::glue::{HybridPredicate, Predicate, PredicateMut, SearchAcces
 use diskann::graph::search::Knn;
 use diskann::graph::search_output_buffer::IdDistance;
 use diskann::neighbor::{Neighbor, NeighborPriorityQueue};
+#[cfg(not(target_family = "wasm"))]
+use diskann::provider::ExecutionContext as _;
 use diskann::provider::{Delete, Guard, SetElement};
 use diskann::utils::VectorRepr;
 use diskann_utils::views::rowmajor;
@@ -641,7 +643,8 @@ impl DiskAnnGraph {
 		let config =
 			graph_config(p.degree as usize, p.l_build as usize, alpha, metric, true, None)?;
 		let provider =
-			DiskAnnProvider::new(ikb, tb, format_version, cache, p.dimension as usize, metric);
+			DiskAnnProvider::new(ikb, tb, format_version, cache, p.dimension as usize, metric)
+				.with_quantizer(p.quantizer);
 		Ok(Self {
 			index: RawDiskAnnIndex::new(config, provider, None),
 			continuity: None,
@@ -929,23 +932,60 @@ impl DiskAnnGraph {
 		};
 		let ids: Vec<ElementId> = live.iter().map(|(id, _)| *id).collect();
 		match &first.vector {
-			SerializedVector::F32(_) => {
-				self.index.prune_range(&DiskAnnStrategy::<f32>::default(), context, ids).await?
-			}
-			SerializedVector::F16(_) => {
-				self.index.prune_range(&DiskAnnStrategy::<Half>::default(), context, ids).await?
-			}
-			SerializedVector::I8(_) => {
-				self.index.prune_range(&DiskAnnStrategy::<i8>::default(), context, ids).await?
-			}
-			SerializedVector::U8(_) => {
-				self.index.prune_range(&DiskAnnStrategy::<u8>::default(), context, ids).await?
-			}
+			SerializedVector::F32(_) => self.prune_ids::<f32>(ctx, ids).await,
+			SerializedVector::F16(_) => self.prune_ids::<Half>(ctx, ids).await,
+			SerializedVector::I8(_) => self.prune_ids::<i8>(ctx, ids).await,
+			SerializedVector::U8(_) => self.prune_ids::<u8>(ctx, ids).await,
 			SerializedVector::F64(_)
 			| SerializedVector::I64(_)
 			| SerializedVector::I32(_)
 			| SerializedVector::I16(_) => bail!("DISKANN supports TYPE F32, F16, I8, and U8"),
 		}
+	}
+
+	/// Prunes the adjacency lists of `ids`, each past the degree, through upstream `prune_range`.
+	///
+	/// Each list is pruned on its own, from its own candidates, so the ids split into contiguous
+	/// shares that run concurrently, one task per place the frame is granted. Without a grant of
+	/// more than one place, the whole of `ids` runs on this task.
+	async fn prune_ids<T>(&self, ctx: &DiskAnnContext<'_>, ids: Vec<ElementId>) -> Result<()>
+	where
+		T: DiskAnnVectorElement,
+	{
+		let context = &ctx.provider_context;
+		#[cfg(not(target_family = "wasm"))]
+		if let Some(frame) = context.frame()
+			&& let Some(tasks) = frame.take_places(ids.len().div_ceil(DISKANN_REPRUNE_IDS_PER_TASK))
+			&& tasks.get() > 1
+		{
+			let index = self.frame_index(tasks)?;
+			let share = ids.len().div_ceil(tasks.get());
+			let handles: Vec<_> = ids
+				.chunks(share)
+				.map(|part| {
+					let index = Arc::clone(&index);
+					let task_context = context.clone();
+					let part = part.to_vec();
+					tokio::spawn(context.wrap_spawn(async move {
+						index
+							.prune_range(&DiskAnnStrategy::<T>::default(), &task_context, part)
+							.await
+					}))
+				})
+				.collect();
+			let mut outcome = Ok(());
+			for handle in handles {
+				let result = match handle.await {
+					Ok(result) => result.map_err(anyhow::Error::from),
+					Err(e) => Err(anyhow::Error::from(e)),
+				};
+				if outcome.is_ok() {
+					outcome = result;
+				}
+			}
+			return outcome;
+		}
+		self.index.prune_range(&DiskAnnStrategy::<T>::default(), context, ids).await?;
 		Ok(())
 	}
 
@@ -1229,7 +1269,7 @@ fn search_params(ctx: &DiskAnnContext<'_>, limit: usize) -> Result<Knn> {
 /// Used by [`DiskAnnIndex::apply_compaction`] on every stale-plan / apply-error path so the
 /// transaction-lifecycle policy lives in one place rather than scattered across five call
 /// sites.
-async fn cancel_silently(tx: &Transaction) {
+async fn cancel_silently(tx: &Arc<Transaction>) {
 	let _ = tx.cancel().await;
 }
 
@@ -1269,7 +1309,7 @@ async fn frame_watchdog(env: &dyn IndexEnv, frame: &DiskAnnBuildFrame) -> Result
 /// transaction's cancel, inline.
 async fn fail(
 	lock: FrameLock<'_>,
-	tx: &Transaction,
+	tx: &Arc<Transaction>,
 	tx_guard: TxGuard,
 	e: anyhow::Error,
 ) -> Result<CompactionApply> {
@@ -1463,11 +1503,17 @@ async fn close_view(frame: Option<&DiskAnnBuildFrame>, view: Option<Arc<ReadView
 }
 
 /// The most fresh vectors one initial-batch sink frame inserts: a scan batch is cut before the
-/// record that would take it past this, unless that record is the batch's first.
-pub const DISKANN_DIRECT_MAX_VECTORS: usize = DISKANN_COMPACTION_MAX_PENDING_VECTORS;
+/// record that would take it past this, unless that record is the batch's first. A frame's
+/// overlay and write batch are as large as its vectors, and a larger frame spreads the cost of
+/// opening and committing its transaction over more of them.
+pub const DISKANN_DIRECT_MAX_VECTORS: usize = 4096;
 
 /// How many element ids one re-prune frame covers.
 pub const DISKANN_REPRUNE_CHUNK: ElementId = 1024;
+
+/// The fewest lists a task of a re-prune frame is worth spawning for.
+#[cfg(not(target_family = "wasm"))]
+const DISKANN_REPRUNE_IDS_PER_TASK: usize = 16;
 
 /// What one frame does to the graph.
 enum FrameWork {
@@ -1954,6 +2000,12 @@ impl DiskAnnIndex {
 				"DISKANN TYPE I8 and U8 support DIMENSION up to {NARROW_INT_KERNEL_MAX_DIM}, got {}",
 				p.dimension
 			)
+		}
+		if let crate::catalog::Quantizer::Binary {
+			oversample,
+		} = p.quantizer
+		{
+			crate::quant::check_binary(p.vector_type, oversample)?;
 		}
 		distance_to_metric(&p.distance)?;
 		Ok(())
@@ -2759,8 +2811,9 @@ impl DiskAnnIndex {
 	}
 
 	/// Runs one frame's graph work, `pending`, under `lock`, and returns once every task the frame
-	/// spawned has exited. A failure — the batch's, one a task recorded, or the statement stopping
-	/// — is returned only after the batch has been driven to completion; the caller then undoes
+	/// spawned has exited, and the adjacency lists it recorded are written to its transaction. A
+	/// failure — the batch's, one a task recorded, or the statement stopping — is returned only
+	/// after the batch has been driven to completion; the caller then undoes
 	/// the frame and cancels its write transaction.
 	async fn run_frame(
 		&self,
@@ -2816,7 +2869,26 @@ impl DiskAnnIndex {
 		// No task the frame spawned may still be writing into its transaction when it commits.
 		// Upstream has joined them all on this path, so this returns at once.
 		frame.drain_tasks().await;
-		Ok(())
+		// The flush is the frame's last write phase and spawns no task, so the statement stopping
+		// during it abandons it; the caller then cancels the frame's transaction.
+		tokio::select! {
+			biased;
+			r = self.graph_provider_flush(lock, &diskann_ctx) => r,
+			stop = frame_watchdog(env, frame) => {
+				frame.cancel();
+				stop?;
+				Err(EngineError::QueryCancelled.into())
+			}
+		}
+	}
+
+	/// Writes the adjacency lists a frame recorded to its transaction.
+	async fn graph_provider_flush(
+		&self,
+		lock: &FrameLock<'_>,
+		ctx: &DiskAnnContext<'_>,
+	) -> Result<()> {
+		lock.graph().provider().flush_frame_nodes(&ctx.provider_context).await
 	}
 
 	/// Opens the frame of one apply under `lock`, with a read view taken alongside `tx` where the
@@ -2911,12 +2983,18 @@ impl DiskAnnIndex {
 				}
 			})
 			.collect();
+		let framing = web_time::Instant::now();
 		if let Err(e) =
 			self.run_frame(env, &lock, &frame, provider_context, FrameWork::Apply(pending)).await
 		{
 			lock.abort().await;
 			return Err(e);
 		}
+		tracing::debug!(
+			target: "surrealdb::idx::diskann",
+			frame_ms = framing.elapsed().as_millis() as u64,
+			"DiskANN frame"
+		);
 		Ok(DirectApplyGuard {
 			lock,
 			committed,
@@ -2999,6 +3077,7 @@ impl DiskAnnIndex {
 		let end = from.saturating_add(DISKANN_REPRUNE_CHUNK).min(state.next_element_id);
 		let (lock, frame, provider_context, committed) =
 			self.open_direct_frame(env, &tx, tx_guard).await?;
+		let framing = web_time::Instant::now();
 		if let Err(e) = self
 			.run_frame(env, &lock, &frame, provider_context, FrameWork::Reprune(from..end))
 			.await
@@ -3006,6 +3085,12 @@ impl DiskAnnIndex {
 			lock.abort().await;
 			return Err(e);
 		}
+		tracing::debug!(
+			target: "surrealdb::idx::diskann",
+			ids = end - from,
+			frame_ms = framing.elapsed().as_millis() as u64,
+			"DiskANN reprune frame"
+		);
 		Ok((
 			Some(DirectApplyGuard {
 				lock,
@@ -3080,8 +3165,12 @@ impl DiskAnnIndex {
 		graph: &DiskAnnGraph,
 		pending: Vec<PendingOperation>,
 	) -> Result<()> {
+		let started = web_time::Instant::now();
 		let inserts = self.apply_removals(ctx, docs, graph, pending).await?;
+		let removed = started.elapsed();
+		let staging = web_time::Instant::now();
 		let fresh: Vec<StagedVector> = self.vec_docs.stage_inserts(ctx, inserts).await?;
+		let staged = staging.elapsed();
 		if fresh.is_empty() {
 			return Ok(());
 		}
@@ -3113,6 +3202,7 @@ impl DiskAnnIndex {
 			seeding = Some((id, others));
 		}
 		let rest: Vec<StagedVector> = fresh;
+		let mut inserted = std::time::Duration::ZERO;
 		let ids: Vec<ElementId> = match rest.as_slice() {
 			[] => return Ok(()),
 			[only] => vec![graph.insert(ctx, only.vector()).await?],
@@ -3127,6 +3217,7 @@ impl DiskAnnIndex {
 				// requested places, and is held until the frame ends. No more than one task per
 				// vector of a batch is useful.
 				let granted = frame.take_places(n.min(DISKANN_INSERT_BATCH_MAX_VECTORS));
+				let inserting = web_time::Instant::now();
 				for (vectors, chunk) in rest
 					.chunks(DISKANN_INSERT_BATCH_MAX_VECTORS)
 					.zip(ids.chunks(DISKANN_INSERT_BATCH_MAX_VECTORS))
@@ -3169,6 +3260,7 @@ impl DiskAnnIndex {
 					}
 					frame.verify_nodes_written(chunk)?;
 				}
+				inserted = inserting.elapsed();
 				ids
 			}
 		};
@@ -3177,7 +3269,29 @@ impl DiskAnnIndex {
 			let start_points: Vec<ElementId> = others.iter().map(|&p| ids[p]).collect();
 			provider.set_start_points(&ctx.provider_context, start_points).await?;
 		}
+		let committing = web_time::Instant::now();
+		let vectors = rest.len();
 		self.vec_docs.commit_fresh(ctx, rest.into_iter().zip(ids)).await?;
+		let stats = ctx.frame().map(|f| {
+			use std::sync::atomic::Ordering::Relaxed;
+			(
+				f.stats.granted.load(Relaxed),
+				f.stats.peak_tasks.load(Relaxed),
+				f.stats.reads_tx.load(Relaxed),
+				f.stats.reads_view.load(Relaxed),
+				f.stats.cache_publishes.load(Relaxed),
+			)
+		});
+		tracing::debug!(
+			target: "surrealdb::idx::diskann",
+			vectors,
+			?stats,
+			removals_ms = removed.as_millis() as u64,
+			staging_ms = staged.as_millis() as u64,
+			insert_ms = inserted.as_millis() as u64,
+			commit_fresh_ms = committing.elapsed().as_millis() as u64,
+			"DiskANN batch"
+		);
 		// A no-op once the graph has an entry point, which it has by now on every path.
 		provider.ensure_entry_point(&ctx.provider_context, first_inserted).await
 	}
@@ -3558,26 +3672,32 @@ impl DiskAnnIndex {
 		// wider list that reaches a closer element of one moves it there. `admitted`
 		// only spares prefetching their records; the filter's verdict cache spares
 		// evaluating them again.
-		let mut l = state.search.l;
+		let coded = state.graph.coded_query(ctx, &state.search.query);
+		let base_depth =
+			state.search.k.saturating_mul(state.graph.index.provider().rerank_factor());
+		// The depth has one more place per pending document, whose element the graph still holds
+		// but the admission below suppresses.
+		let pending = state.pending_docs.as_ref().map_or(0, |p| p.len() as usize);
+		// A binary quantizer ranks `k * oversample` results exactly, which the search list
+		// must be wide enough to hold, pending documents included.
+		let base_l = if coded {
+			state.search.l.max(base_depth.saturating_add(pending))
+		} else {
+			state.search.l
+		};
+		let mut l = base_l;
 		let retry_ceiling = l.saturating_mul(OVERQUERY_CEILING_FACTOR);
 		let mut admitted: HashSet<u64> = HashSet::default();
 		// A coded walk ranks its list on 8-bit codes, close enough to exact that
 		// the k nearest exactly lie among the 2k nearest coded: only those are
 		// read and ranked exactly, and the depth doubles with each wider retry,
 		// so a pass that names fewer than k records ranks further next time.
-		// The depth has one more place per pending document, whose element the
-		// graph still holds but the admission below suppresses. A gated
-		// post-filter ranks the whole list, since a selective allow-list may
-		// admit nothing among the nearest, and so does the last retry, which
-		// nothing follows.
-		let coded = state.graph.coded_query(ctx, &state.search.query);
-		let base_depth = state.search.k.saturating_mul(2);
-		let pending = state.pending_docs.as_ref().map_or(0, |p| p.len() as usize);
+		// A gated post-filter ranks the whole list, since a selective allow-list may
+		// admit nothing among the nearest, and so does the last retry, which nothing
+		// follows.
 		loop {
 			let rerank = (coded && state.allow_list.is_none() && l < retry_ceiling).then(|| {
-				base_depth
-					.saturating_mul((l / state.search.l.max(1)).max(1))
-					.saturating_add(pending)
+				base_depth.saturating_mul((l / base_l.max(1)).max(1)).saturating_add(pending)
 			});
 			// A truthy filter (a SELECT permission or a residual condition) is
 			// applied inside the walk, which returns only admitted elements; the
@@ -3594,10 +3714,11 @@ impl DiskAnnIndex {
 						allow_list: state.allow_list,
 						builder: state.builder,
 						coded,
-						// Admission on coded distances keeps 2k, so jitter at the k-th
-						// place cannot turn away an element exactly within the top k.
+						// Admission on coded distances keeps this pass's re-rank depth, so
+						// jitter at the k-th place cannot turn away an element exactly within
+						// the top k, and a wider retry admits as many as it ranks.
 						admitted: KnnResultBuilder::new(if coded {
-							base_depth
+							rerank.unwrap_or(l)
 						} else {
 							state.search.k
 						}),
@@ -4220,6 +4341,7 @@ mod tests {
 			l_build: 32,
 			alpha: 1.2.into(),
 			use_hashed_vector: false,
+			quantizer: Default::default(),
 		}
 	}
 
@@ -8043,6 +8165,134 @@ mod tests {
 		Ok(())
 	}
 
+	/// Deterministic components in `[-1, 1)`, one stream per seed.
+	fn centred_rows(seed: u64, rows: usize, dimension: usize) -> Vec<Vec<f64>> {
+		let mut state = seed | 1;
+		let mut next = move || {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			(state >> 40) as f64 / (1u64 << 24) as f64 * 2.0 - 1.0
+		};
+		(0..rows).map(|_| (0..dimension).map(|_| next()).collect()).collect()
+	}
+
+	/// An index under a binary quantizer keeps a sign-bit code of every element, and its kNN
+	/// walk, scoring on those codes and ranking the nearest exactly, finds almost the exact
+	/// nearest neighbours under the index's own metric, reporting that metric's distances.
+	#[tokio::test]
+	async fn diskann_binary_quantizer_keeps_sign_codes_and_finds_the_nearest() -> Result<()> {
+		use crate::key::schema::DiskannElementCodeKey;
+		use crate::trees::diskann::DiskAnnElementCode;
+
+		const DIM: usize = 256;
+		const ROWS: usize = 400;
+		const K: usize = 10;
+		let exact = |distance: &Distance, a: &[f64], b: &[f64]| -> f64 {
+			let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+			let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+			let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+			if matches!(distance, Distance::Cosine) {
+				1.0 - dot / (na * nb)
+			} else {
+				a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>().sqrt()
+			}
+		};
+		let rows = centred_rows(0x5EED, ROWS, DIM);
+		let queries = centred_rows(0xC0DE, 20, DIM);
+		for distance in [Distance::Cosine, Distance::Euclidean] {
+			let mut p = wide_params(DIM as u16, VectorType::F32, distance.clone());
+			p.quantizer = crate::catalog::Quantizer::Binary {
+				oversample: 8,
+			};
+			let ds = TestIndexStore::new().await;
+			let index = new_summary_index(&p).await?;
+			for (n, row) in rows.iter().enumerate() {
+				let ctx = new_ctx(&ds, TransactionType::Write).await;
+				let content = vec![Value::from(
+					row.iter().map(|v| Value::from(*v as f32 as f64)).collect::<Vec<_>>(),
+				)];
+				index.index(&ctx, &RecordIdKey::Number(n as i64), None, Some(content)).await?;
+				ctx.tx().commit().await?;
+			}
+			compact_all(&index, &ds, &ikb()).await?;
+
+			// Every element has a sign-bit code of its own vector.
+			let ctx = new_ctx(&ds, TransactionType::Read).await;
+			let tx = ctx.tx();
+			let mut cursor =
+				tx.open_vals_cursor(ikb().new_da_range()?, Direction::Forward, 0, None).await?;
+			let mut coded = 0;
+			loop {
+				let batch = cursor.next_batch(1000).await?;
+				if batch.is_empty() {
+					break;
+				}
+				for (key, value) in batch.iter() {
+					let id = DiskannElementCodeKey::decode_key(key)?.element_id;
+					let code = DiskAnnElementCode::kv_decode_value(value, ())?;
+					let DiskAnnElementCode::Binary(words) = &code else {
+						panic!("element {id}: not a binary code");
+					};
+					assert_eq!(words.len(), crate::quant::words_for(DIM));
+					coded += 1;
+				}
+			}
+			assert_eq!(coded, ROWS, "{distance:?}: a code per element");
+			drop(cursor);
+			// A code of 256 dimensions is 33 bytes, a thirtieth of its 1 KiB vector.
+			async fn stored_bytes<V>(
+				tx: &Transaction,
+				range: crate::key::TypedRange<V>,
+			) -> Result<usize> {
+				let mut cursor = tx.open_vals_cursor(range, Direction::Forward, 0, None).await?;
+				let mut total = 0;
+				loop {
+					let batch = cursor.next_batch(1000).await?;
+					if batch.is_empty() {
+						return Ok(total);
+					}
+					total += batch.iter().map(|(_, v)| v.len()).sum::<usize>();
+				}
+			}
+			let code_bytes = stored_bytes(&tx, ikb().new_da_range()?).await?;
+			let vector_bytes = stored_bytes(&tx, ikb().new_de_range()?).await?;
+			assert!(code_bytes * 16 < vector_bytes, "{distance:?}: {code_bytes} vs {vector_bytes}");
+			tx.cancel().await?;
+
+			let mut hits = 0;
+			for query in &queries {
+				let mut truth: Vec<(f64, usize)> =
+					rows.iter().enumerate().map(|(n, r)| (exact(&distance, query, r), n)).collect();
+				truth.sort_by(|a, b| a.0.total_cmp(&b.0));
+				let truth: Vec<usize> = truth.iter().take(K).map(|(_, n)| *n).collect();
+				let q: Vec<Number> = query.iter().map(|v| Number::from(*v)).collect();
+				let ctx = new_ctx(&ds, TransactionType::Read).await;
+				let found = index.knn_search(&ctx, &q, K, 64, None, None).await?;
+				ctx.tx().cancel().await?;
+				assert_eq!(found.len(), K, "{distance:?}");
+				let mut last = f64::MIN;
+				for (rid, d, _) in found {
+					let RecordIdKey::Number(n) = rid.key else {
+						panic!("unexpected key");
+					};
+					let n = n as usize;
+					// The reported distance is the metric's own, from the full vector.
+					let want = exact(&distance, query, &rows[n]);
+					assert!((d - want).abs() < 1e-4, "{distance:?}: {d} vs {want}");
+					assert!(d >= last, "{distance:?}: results out of order");
+					last = d;
+					if truth.contains(&n) {
+						hits += 1;
+					}
+				}
+			}
+			let recall = hits as f64 / (queries.len() * K) as f64;
+			assert!(recall >= 0.8, "{distance:?}: recall {recall}");
+		}
+		Ok(())
+	}
+
 	/// Dual-read transition: a record left pending in the legacy unsharded `!dr` layout by an older
 	/// binary must stay visible to lookup, be drained by compaction, and not block the sharded
 	/// `!dw` layout that new writes use.
@@ -9103,6 +9353,7 @@ mod tests {
 			l_build,
 			alpha: 1.2.into(),
 			use_hashed_vector: false,
+			quantizer: Default::default(),
 		}
 	}
 
@@ -11622,7 +11873,7 @@ mod tests {
 			use diskann::provider::ExecutionContext as _;
 			let ds = TestIndexStore::new().await;
 			let index = new_index(ikb(), TableId(4), &small_params(4), cache()).await?;
-			let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+			let tx = ds.transaction(TransactionType::Write).await?;
 			let frame = DiskAnnBuildFrame::without_view(ds.places().ticket());
 			let context = index
 				.graph
@@ -11998,7 +12249,7 @@ mod tests {
 			use diskann::provider::ExecutionContext as _;
 			let ds = TestIndexStore::new().await.with_places(2);
 			let index = new_index(ikb(), TableId(4), &small_params(4), cache()).await?;
-			let tx = Arc::new(ds.transaction(TransactionType::Write).await?);
+			let tx = ds.transaction(TransactionType::Write).await?;
 			let frame = DiskAnnBuildFrame::without_view(ds.places().ticket());
 			assert_eq!(
 				frame.take_places(4).map(|n| n.get()),

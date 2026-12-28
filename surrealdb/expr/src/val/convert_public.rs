@@ -51,10 +51,10 @@ pub fn convert_public_value_to_internal(value: surrealdb_types::Value) -> crate:
 				.map(convert_public_value_to_internal)
 				.collect::<std::collections::BTreeSet<_>>(),
 		)),
-		surrealdb_types::Value::Object(o) => crate::val::Value::Object(crate::val::Object::from(
+		surrealdb_types::Value::Object(o) => crate::val::Value::Object(object_from_public(
 			o.into_iter()
 				.map(|(k, v)| (k.into(), convert_public_value_to_internal(v)))
-				.collect::<std::collections::BTreeMap<surrealdb_strand::Strand, crate::val::Value>>(),
+				.collect::<Vec<_>>(),
 		)),
 		surrealdb_types::Value::Geometry(g) => {
 			crate::val::Value::Geometry(convert_public_geometry_to_internal(g))
@@ -108,11 +108,10 @@ fn convert_public_record_id_key_to_internal(
 			crate::val::Array(a.into_iter().map(convert_public_value_to_internal).collect()),
 		),
 		surrealdb_types::RecordIdKey::Object(o) => {
-			crate::val::RecordIdKey::Object(crate::val::Object::from(
+			crate::val::RecordIdKey::Object(object_from_public(
 				o.into_iter()
 					.map(|(k, v)| (k.into(), convert_public_value_to_internal(v)))
-					.collect::<std::collections::BTreeMap<surrealdb_strand::Strand, crate::val::Value>>(
-				),
+					.collect::<Vec<_>>(),
 			))
 		}
 		surrealdb_types::RecordIdKey::Range(r) => {
@@ -138,4 +137,12 @@ fn convert_public_record_id_key_to_internal(
 			}))
 		}
 	}
+}
+
+/// The object of `entries` converted in order from a public object, whose keys are distinct
+/// and strictly ascending; `Strand` orders keys as `String` does, so the order holds.
+fn object_from_public(
+	entries: Vec<(surrealdb_strand::Strand, crate::val::Value)>,
+) -> crate::val::Object {
+	crate::val::Object(surrealdb_collections::VecMap::from_sorted_vec_unchecked(entries))
 }

@@ -815,3 +815,86 @@ async fn matching_credentials_on_existing_session_are_accepted() {
 		"matching credentials must pass verification; body: {body}"
 	);
 }
+
+#[tokio::test]
+async fn rotated_bearer_tokens_refresh_session_token_state_and_reject_revoked_custom_claims() {
+	use std::collections::BTreeMap;
+
+	use surrealdb_iam::{Actor, Auth, Level};
+	use surrealdb_types::{Object, Value as PV};
+
+	let ds = test_datastore().await;
+	let service = setup_service(ds);
+
+	let token_session = |org: Option<&str>, iat: i64, exp: i64, jti: &str| {
+		let mut claims = BTreeMap::from([
+			("sub".to_owned(), PV::String("alice".to_owned())),
+			("iat".to_owned(), PV::Number(iat.into())),
+			("nbf".to_owned(), PV::Number(iat.into())),
+			("exp".to_owned(), PV::Number(exp.into())),
+			("jti".to_owned(), PV::String(jti.to_owned())),
+		]);
+		if let Some(org) = org {
+			claims.insert("org".to_owned(), PV::String(org.to_owned()));
+		}
+		Session {
+			au: Arc::new(Auth::new(Actor::new(
+				"jwt_ac/alice".to_owned(),
+				vec![],
+				Level::Database("test".to_owned(), "test".to_owned()),
+			))),
+			ns: Some("test".to_owned()),
+			db: Some("test".to_owned()),
+			ac: Some("jwt_ac".to_owned()),
+			tk: Some(PV::Object(Object::from(claims))),
+			// Handshake token expired in the past; a valid rotated token must refresh `exp`.
+			exp: Some(exp),
+			..Session::default()
+		}
+	};
+
+	let initial = token_session(Some("acme"), 10, 1, "jti-initial");
+	let (session_id, _) = initialize(&service, Some(initial)).await;
+	complete_handshake(&service, &session_id).await;
+
+	// 1. Presenting a rotated token with identical custom claims (`org: "acme"`) and fresh
+	// `exp` / `jti` refreshes `session.tk` and `session.exp` on the bound `McpSession`.
+	let future_exp = 4_102_444_800_i64;
+	let refreshed = token_session(Some("acme"), 20, future_exp, "jti-rotated");
+	let query_req = json!({
+		"jsonrpc": "2.0",
+		"id": 31,
+		"method": "tools/call",
+		"params": {
+			"name": "query",
+			"arguments": { "query": "RETURN [$token.org, $token.jti, $session.exp]" }
+		}
+	});
+	let resp = service.handle(post_request(&query_req, Some(&session_id), Some(refreshed))).await;
+	assert_eq!(resp.status(), StatusCode::OK);
+	let body = body_to_string(resp).await;
+	let parsed = parse_sse_json(&body);
+	assert!(parsed.get("error").is_none(), "rotated same-claim token must succeed: {body}");
+	assert_ne!(
+		parsed.pointer("/result/isError"),
+		Some(&json!(true)),
+		"refreshed exp must allow query execution: {body}"
+	);
+	assert_eq!(
+		parsed.pointer("/result/structuredContent/value"),
+		Some(&json!(["acme", "jti-rotated", future_exp])),
+		"bound MCP session must see refreshed `$token` and `$session.exp`: {body}"
+	);
+
+	// 2. Presenting a rotated token whose custom `$token.org` claim was revoked or changed is
+	// rejected at protocol verification rather than running under the handshake's `$token`.
+	let revoked_claim = token_session(None, 30, future_exp, "jti-revoked");
+	let resp =
+		service.handle(post_request(&query_req, Some(&session_id), Some(revoked_claim))).await;
+	let body = body_to_string(resp).await;
+	let parsed = parse_sse_json(&body);
+	assert!(
+		parsed.get("error").is_some(),
+		"revoked custom `$token` claim must reject the MCP request: {body}"
+	);
+}

@@ -64,7 +64,7 @@ async fn test_diskann_filtered_knn_batches_record_fetches() -> Result<()> {
 		session: &Session,
 		query: &str,
 	) -> Result<(usize, crate::observe::TransactionMetricsSnapshot)> {
-		let tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+		let tx = ds.transaction(TransactionType::Read).await?;
 		let mut response =
 			ds.run(QueryRequest::new(query, session).with_transaction(Arc::clone(&tx))).await?;
 		let len = match response.remove(0).result? {
@@ -697,7 +697,7 @@ async fn diskann_versioned_filtered_knn_reads_each_candidate_once() -> Result<()
 	};
 
 	async fn run(ds: &Arc<Datastore>, session: &Session, query: &str) -> Result<(usize, u64)> {
-		let tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+		let tx = ds.transaction(TransactionType::Read).await?;
 		let mut response =
 			ds.run(QueryRequest::new(query, session).with_transaction(Arc::clone(&tx))).await?;
 		let len = match response.remove(0).result? {

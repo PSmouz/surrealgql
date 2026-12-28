@@ -1,5 +1,7 @@
 //! The `*` of a relation (`t.*`) in the select list of a query through a SQL front end.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use surrealdb_expr::expr::logical::LogicalOp;
 use surrealdb_types::ToSql;
 
@@ -102,6 +104,124 @@ fn the_star_of_a_table_whose_columns_are_not_known_is_refused_among_several_tabl
 		let err = my_plan(sql, &EmptyCatalog).expect_err(sql);
 		assert!(matches!(err, PlanError::UnsupportedExpression(_)), "{sql}: {err:?}");
 	}
+}
+
+/// A catalog that only records what it is asked, as the datastore's does before it reads the
+/// tables: it describes nothing, defers the refusals that rest on the schema, and notes that it
+/// was asked to.
+#[derive(Default)]
+struct Deferring(AtomicBool);
+
+impl Deferring {
+	fn was_asked_to_defer(&self) -> bool {
+		self.0.load(Ordering::Relaxed)
+	}
+}
+
+impl BinderCatalog for Deferring {
+	fn get_table(&self, _schema: Option<&str>, _name: &str) -> Option<TableSchema> {
+		None
+	}
+
+	fn defers_schema_checks(&self) -> bool {
+		self.0.store(true, Ordering::Relaxed);
+		true
+	}
+}
+
+#[test]
+fn the_star_of_a_relation_among_several_is_left_to_the_schema_by_a_catalog_that_defers() {
+	let select = |sql: &str| {
+		let stmts = surrealdb_pgsql::parse_statements(sql).expect("parse");
+		let surrealdb_pgsql::ast::stmt::Statement::Select(select) = &stmts[0] else {
+			panic!("expected SELECT");
+		};
+		select.clone()
+	};
+	for sql in [
+		"SELECT p.*, f.x FROM person p JOIN profile f ON p.id = f.id",
+		"SELECT f.* FROM person p JOIN profile f ON p.id = f.id",
+		"SELECT p.* FROM person p, profile f",
+		"SELECT p.* FROM person p LEFT JOIN profile f ON p.id = f.id",
+		"SELECT p.* FROM person p JOIN pg_catalog.pg_class c ON c.relname = p.name",
+	] {
+		let catalog = Deferring::default();
+		let bound = crate::binder::pgsql::bind_top_select(
+			&select(sql),
+			&catalog,
+			&DialectPolicy::postgres(),
+		);
+		assert!(bound.is_ok(), "{sql}: {:?}", bound.err());
+		assert!(catalog.was_asked_to_defer(), "{sql}");
+	}
+}
+
+#[test]
+fn the_star_of_the_one_relation_of_a_query_does_not_ask_a_catalog_to_defer() {
+	let catalog = Deferring::default();
+	pg_plan("SELECT p.* FROM person p", &catalog).expect("lowers");
+	assert!(!catalog.was_asked_to_defer());
+}
+
+#[test]
+fn the_star_of_a_derived_table_that_names_its_columns_lists_them_among_several_tables() {
+	let columns = my("SELECT d.* FROM (SELECT id AS a, name FROM person) d \
+		 JOIN (SELECT id FROM profile) f ON d.a = f.id");
+	assert_eq!(columns.len(), 2, "{columns:?}");
+	assert!(columns[0].ends_with("AS a"), "{columns:?}");
+	assert!(columns[1].ends_with("AS name"), "{columns:?}");
+
+	// A bare `*` of such a query stays the one wildcard of the query, which the rows list.
+	let columns = my("SELECT * FROM (SELECT id AS a FROM person) d JOIN profile f ON d.a = f.id");
+	assert!(columns.iter().any(|column| column == "*"), "{columns:?}");
+
+	// A derived table over several queries has the columns of the first.
+	let columns =
+		my("SELECT d.* FROM (SELECT id, name FROM person UNION SELECT id, bio FROM profile) d \
+		 JOIN profile f ON d.id = f.id");
+	assert_eq!(columns.len(), 2, "{columns:?}");
+}
+
+#[test]
+fn the_star_of_the_only_derived_table_lists_its_columns_in_the_order_the_query_selects_them() {
+	let columns = my("SELECT * FROM (SELECT name, id AS a FROM person) d");
+	assert_eq!(columns.len(), 2, "{columns:?}");
+	assert!(columns[0].ends_with("AS name"), "{columns:?}");
+	assert!(columns[1].ends_with("AS a"), "{columns:?}");
+
+	// Columns that cannot all be named leave the star to the rows.
+	for sql in
+		["SELECT * FROM (SELECT * FROM person) d", "SELECT * FROM (SELECT id, 'x' FROM person) d"]
+	{
+		let columns = my(sql);
+		assert!(columns.iter().any(|column| column == "*"), "{sql}: {columns:?}");
+	}
+
+	// Two columns of one name are not a derived table.
+	let err = my_plan("SELECT * FROM (SELECT id, id FROM person) d", &EmptyCatalog)
+		.expect_err("repeated name");
+	assert_eq!(err, PlanError::DuplicateColumn("id".into()));
+
+	// An expression without an alias is a column named by the text it was written as.
+	let columns = my("SELECT * FROM (SELECT id, count(*) FROM person GROUP BY id) d");
+	assert_eq!(columns, ["id AS id", "`count(*)` AS `count(*)`"]);
+}
+
+#[test]
+fn the_star_of_a_derived_table_whose_columns_are_not_named_is_refused_among_several_tables() {
+	for sql in [
+		// A wildcard stands for columns that are known only from the rows.
+		"SELECT d.* FROM (SELECT * FROM person) d JOIN profile f ON d.id = f.id",
+		// A string has no name to list.
+		"SELECT d.* FROM (SELECT id, 'x' FROM person) d JOIN profile f ON d.id = f.id",
+	] {
+		let err = my_plan(sql, &EmptyCatalog).expect_err(sql);
+		assert!(matches!(err, PlanError::UnsupportedExpression(_)), "{sql}: {err:?}");
+	}
+
+	// An expression named by its text is a column to list.
+	let sql = "SELECT d.* FROM (SELECT id, count(*) FROM person GROUP BY id) d JOIN profile f ON d.id = f.id";
+	assert!(my_plan(sql, &EmptyCatalog).is_ok(), "{sql}");
 }
 
 #[test]

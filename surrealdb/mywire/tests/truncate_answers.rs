@@ -38,7 +38,7 @@ async fn seed_surrealql(addr: std::net::SocketAddr, sql: &str) {
 }
 
 /// A server that enforces authorization, with an owner `root` and a `viewer`, a role whose writes
-/// are held to the permissions of the tables it writes.
+/// are refused by IAM.
 async fn start_test_mysql_server() -> (std::net::SocketAddr, CancellationToken) {
 	let ds = Builder::new()
 		.with_auth(true)
@@ -457,10 +457,10 @@ async fn test_mywire_truncate_of_a_missing_table_is_an_error() {
 }
 
 #[tokio::test]
-async fn test_mywire_truncate_removes_no_row_the_table_does_not_let_the_user_delete() {
+async fn test_mywire_truncate_by_a_viewer_is_refused_and_removes_no_row() {
 	let (addr, shutdown) = start_test_mysql_server().await;
-	// A table whose permissions let a checked principal read and write rows but not delete them,
-	// defined in SurrealQL.
+	// A table a viewer may read; the role, not the table's permissions, refuses the viewer's
+	// writes.
 	let _owner = connect(addr, "root", false).await;
 	seed_surrealql(
 		addr,
@@ -472,7 +472,7 @@ async fn test_mywire_truncate_removes_no_row_the_table_does_not_let_the_user_del
 
 	let mut viewer = connect(addr, "viewer", false).await;
 	assert_eq!(count(&mut viewer, "trunc_kept").await, "2");
-	// The statement is not answered with the rows it was not allowed to remove, and removes none.
+	// The statement is refused and removes no row.
 	let reply = query(&mut viewer, "TRUNCATE TABLE trunc_kept").await;
 	assert!(!matches!(reply, Reply::ResultSet { .. }), "got {reply:?}");
 	let prepared = prepare(&mut viewer, "TRUNCATE TABLE trunc_kept").await;
@@ -480,7 +480,7 @@ async fn test_mywire_truncate_removes_no_row_the_table_does_not_let_the_user_del
 	assert!(!matches!(reply, Reply::ResultSet { .. }), "got {reply:?}");
 	assert_eq!(count(&mut viewer, "trunc_kept").await, "2");
 
-	// What held the viewer back is the table's permission: an owner is not subject to it.
+	// An owner is permitted to truncate the table.
 	let mut owner = connect(addr, "root", false).await;
 	let sql = "TRUNCATE TABLE trunc_kept";
 	assert_truncated(&query(&mut owner, sql).await, sql);
@@ -490,7 +490,7 @@ async fn test_mywire_truncate_removes_no_row_the_table_does_not_let_the_user_del
 }
 
 #[tokio::test]
-async fn test_mywire_truncate_cannot_name_a_table_of_another_database() {
+async fn test_mywire_truncate_names_a_table_of_another_database() {
 	let (addr, shutdown) = start_test_mysql_server().await;
 	let mut stream = connect(addr, "root", false).await;
 	// The same table in two databases, so a statement that lost its qualifier would empty the
@@ -499,16 +499,21 @@ async fn test_mywire_truncate_cannot_name_a_table_of_another_database() {
 	run(&mut stream, "USE trunc_elsewhere").await;
 	table_with_two_rows(&mut stream, "trunc_scoped").await;
 
+	// A prepared statement runs in the connection's database, so it is refused.
 	let sql = "TRUNCATE TABLE test.trunc_scoped";
-	let message = refusal(query(&mut stream, sql).await, sql);
-	assert!(message.contains("test.trunc_scoped"), "{message}");
 	let prepared = prepare(&mut stream, sql).await;
 	let message = refusal(execute(&mut stream, &prepared).await, sql);
 	assert!(message.contains("test.trunc_scoped"), "{message}");
-
 	assert_eq!(count(&mut stream, "trunc_scoped").await, "2");
 	run(&mut stream, "USE test").await;
 	assert_eq!(count(&mut stream, "trunc_scoped").await, "2");
+
+	// A statement sent as text runs in the database it names, and the connection stays where it is.
+	run(&mut stream, "USE trunc_elsewhere").await;
+	assert_truncated(&query(&mut stream, sql).await, sql);
+	assert_eq!(count(&mut stream, "trunc_scoped").await, "2");
+	run(&mut stream, "USE test").await;
+	assert_eq!(count(&mut stream, "trunc_scoped").await, "0");
 
 	shutdown.cancel();
 }

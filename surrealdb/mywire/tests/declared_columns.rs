@@ -217,9 +217,9 @@ async fn prepared(stream: &mut TcpStream, sql: &str) -> Reply {
 }
 
 /// The `(name, MySQL type)` of the columns of `typed_cols` and `empty_cols`, which are declared
-/// `id INT PRIMARY KEY, name VARCHAR(50), score DOUBLE, ok BOOLEAN`: the key first, then by name.
+/// `id INT PRIMARY KEY, name VARCHAR(50), score DOUBLE, ok BOOLEAN`: declaration order.
 fn typed_columns() -> Vec<(String, u8)> {
-	[("id", 3), ("name", 253), ("ok", 1), ("score", 5)]
+	[("id", 3), ("name", 253), ("score", 5), ("ok", 1)]
 		.map(|(name, kind)| (name.to_owned(), kind))
 		.to_vec()
 }
@@ -246,7 +246,7 @@ async fn a_star_is_told_as_the_columns_the_table_declares() {
 		assert_eq!(reply.columns, typed_columns(), "{sql}");
 		assert_eq!(
 			reply.rows,
-			[["1", "a", "1", "2.5"].map(|cell| Some(cell.to_owned())).to_vec()],
+			[["1", "a", "2.5", "1"].map(|cell| Some(cell.to_owned())).to_vec()],
 			"{sql}"
 		);
 		// What a client is told when it prepares is what the rows then have.
@@ -287,8 +287,8 @@ async fn a_column_the_table_does_not_declare_is_an_error() {
 	typed_tables(&mut stream).await;
 
 	let reply = query(&mut stream, "SELECT name, nosuch FROM typed_cols").await;
-	let (_, message) = reply.error.expect("the column is refused");
-	assert!(message.contains("\"nosuch\""), "{message}");
+	let (code, message) = reply.error.expect("the column is refused");
+	assert_eq!((code, message.as_str()), (1054, "Unknown column 'nosuch' in 'field list'"));
 	assert!(reply.rows.is_empty());
 
 	// The connection goes on to serve statements that are valid.

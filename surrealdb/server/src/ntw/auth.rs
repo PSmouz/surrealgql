@@ -15,8 +15,8 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use hyper::{Request, Response};
 use surrealdb_catalog::providers::{AuthorisationProvider, DatabaseProvider};
 use surrealdb_core::dbs::Session;
-use surrealdb_core::iam::is_expired_token_error;
 use surrealdb_core::iam::verify::{basic, token};
+use surrealdb_core::iam::{is_expired_token_error, storage_unavailable_retryable};
 use surrealdb_core::kvs::Datastore;
 use surrealdb_datastore::TransactionType;
 use surrealdb_observe::HttpRequestEventCtx;
@@ -54,8 +54,9 @@ impl<S> Layer<S> for SurrealAuthLayer {
 	}
 }
 
-/// Authentication middleware running [`check_auth`] on every request and
-/// short-circuiting failures with a 401 response.
+/// Authentication middleware running [`check_auth`] on every request,
+/// short-circuiting rejected credentials with `401`, scope conflicts with
+/// `400`, and storage unavailability with `503`.
 ///
 /// On success, the authenticated [`Session`] is inserted into the request
 /// extensions for downstream handlers and the derived
@@ -113,11 +114,15 @@ where
 					// it on the response on the way out so the outer
 					// metrics layer can attribute the per-request
 					// telemetry (HttpRequestEvent + NetworkBytesEvent)
-					// without reaching back into request state.
-					let ctx = HttpRequestEventCtx::from(&sess);
+					// without reaching back into request state. Anonymous
+					// requests carry no ctx; the metrics layer falls back
+					// to `HttpRequestEventCtx::default()`.
+					let ctx = (!sess.au.is_anon()).then(|| HttpRequestEventCtx::from(&sess));
 					parts.extensions.insert(sess);
 					let mut response = inner.call(Request::from_parts(parts, body)).await?;
-					response.extensions_mut().insert(ctx);
+					if let Some(ctx) = ctx {
+						response.extensions_mut().insert(ctx);
+					}
 					// A cookie the session could not be built from is cleared,
 					// unless the handler already set one (a fresh sign-in).
 					if clear_cookie && !sets_session_cookie(response.headers()) {
@@ -131,6 +136,10 @@ where
 					if let Some(&NetError::ScopeConflict(level)) = err.downcast_ref::<NetError>() {
 						debug!("Request scope rejected: {err}");
 						return Ok(NetError::ScopeConflict(level).into_response());
+					}
+					if let Some(unavailable) = auth_storage_error(&err) {
+						debug!("Request authentication could not reach storage: {err}");
+						return Ok(unavailable.into_response());
 					}
 					debug!("Request authentication failed: {err}");
 					let unauthorized = Response::builder()
@@ -265,10 +274,12 @@ async fn check_auth(parts: &mut Parts, use_credentials: bool) -> Result<(Session
 	//   present, and the request passes the browser origin gate. A cookie the gate does not admit
 	//   is ignored, never an error: the session stays the anonymous one the `Surreal-*` headers
 	//   select.
-	// - A cookie whose token fails verification for any reason (expired, revoked access method, bad
-	//   signature) also yields the anonymous session and flags the cookie for clearing. Unlike a
-	//   bad bearer token this is not a 401: the cookie is `HttpOnly`, so scripts cannot remove it,
-	//   and refusing every request would lock the user out until it expires.
+	// - A cookie whose token fails verification because the credential itself is rejected (expired,
+	//   revoked access method, bad signature) yields the anonymous session and flags the cookie for
+	//   clearing. Unlike a bad bearer token this is not a 401: the cookie is `HttpOnly`, so scripts
+	//   cannot remove it, and refusing every request would lock the user out until it expires.
+	//   Storage unavailability during verification propagates instead so the caller receives 503
+	//   with the cookie preserved.
 	// - The credential-exchange routes and `/signout` never read the cookie, so a dead cookie
 	//   cannot block the request that replaces or clears it.
 	// It sits before the check below so that applies to cookie sessions
@@ -284,7 +295,10 @@ async fn check_auth(parts: &mut Parts, use_credentials: bool) -> Result<(Session
 	{
 		match browser_origin_allowed(&parts.headers, &policy.origins) {
 			Gate::Allowed => {
-				if token(kvs, &mut session, value).await.is_err() {
+				if let Err(err) = token(kvs, &mut session, value).await {
+					if auth_storage_error(&err).is_some() {
+						return Err(err);
+					}
 					debug!("Ignoring the session cookie: its token failed verification");
 					clear_cookie = true;
 				}
@@ -326,6 +340,15 @@ async fn check_auth(parts: &mut Parts, use_credentials: bool) -> Result<(Session
 	}
 
 	Ok((session, clear_cookie))
+}
+
+/// Maps a storage-layer authentication error to [`NetError::StorageUnavailable`],
+/// marking indeterminate commits and post-signup failures non-retryable so
+/// callers do not auto-replay writes that may have already committed.
+pub(super) fn auth_storage_error(err: &anyhow::Error) -> Option<NetError> {
+	storage_unavailable_retryable(err).map(|retryable| NetError::StorageUnavailable {
+		retryable,
+	})
 }
 
 /// Chooses the namespace or database for a request from its URL path and its
@@ -582,36 +605,63 @@ pub(super) fn clear_refresh_cookie() -> HeaderValue {
 	)
 }
 
-/// The lifetime of the refresh grants a record access issues, in seconds,
-/// read from the catalog definition.
+/// Reads the refresh-grant lifetime (in seconds) of record access `ac` in
+/// `ns`/`db`, propagating storage unavailability as [`NetError::StorageUnavailable`].
 ///
-/// This is the duration `create_refresh_token_record` gives each grant, so it
-/// is the `Max-Age` of the refresh cookie. `None` when the access method is
-/// not defined or its grants do not expire; no refresh cookie is issued then,
-/// because a refresh cookie is never issued without a bound.
-async fn refresh_grant_lifetime(kvs: &Datastore, ns: &str, db: &str, ac: &str) -> Option<u64> {
-	let tx = kvs.transaction(TransactionType::Read).await.ok()?;
-	let def = async {
-		let db_def = tx.get_db_by_name(ns, db, None).await.ok().flatten()?;
-		tx.get_db_access(db_def.namespace_id, db_def.database_id, ac, None).await.ok().flatten()
+/// Used before rotating a single-use refresh grant on `/refresh/cookie` so a
+/// storage outage aborts before rotation and no second KVS read is needed once
+/// the rotation has committed.
+pub(super) async fn refresh_grant_lifetime_checked(
+	kvs: &Datastore,
+	ns: &str,
+	db: &str,
+	ac: &str,
+) -> Result<Option<u64>, NetError> {
+	let tx = kvs
+		.transaction(TransactionType::Read)
+		.await
+		.map_err(|err| auth_storage_error(&err).unwrap_or(NetError::InvalidAuth))?;
+	let res = async {
+		let Some(db_def) = tx.get_db_by_name(ns, db, None).await? else {
+			return Ok::<_, anyhow::Error>(None);
+		};
+		tx.get_db_access(db_def.namespace_id, db_def.database_id, ac, None).await
 	}
 	.await;
 	let _ = tx.cancel().await;
-	let secs = def?.grant_duration?.as_secs();
-	(secs > 0).then_some(secs)
+	let def = res.map_err(|err| auth_storage_error(&err).unwrap_or(NetError::InvalidAuth))?;
+	let secs = match def.and_then(|d| d.grant_duration) {
+		Some(d) => d.as_secs(),
+		None => return Ok(None),
+	};
+	Ok((secs > 0).then_some(secs))
 }
 
-/// The `Set-Cookie` headers for a successful sign-in, sign-up or refresh: the
-/// access cookie, plus the refresh cookie when the token carries a refresh
-/// token and the access method's grants expire.
+/// Best-effort counterpart to [`refresh_grant_lifetime_checked`] for post-commit
+/// cookie construction on `/signin/cookie` and `/signup/cookie`: logs and omits
+/// only the optional refresh cookie on read failure so an already-committed
+/// sign-in or sign-up always delivers its access cookie.
+async fn refresh_grant_lifetime(kvs: &Datastore, ns: &str, db: &str, ac: &str) -> Option<u64> {
+	match refresh_grant_lifetime_checked(kvs, ns, db, ac).await {
+		Ok(lifetime) => lifetime,
+		Err(err) => {
+			warn!("Skipping refresh cookie after authentication: catalog lookup failed: {err}");
+			None
+		}
+	}
+}
+
+/// Builds the `Set-Cookie` headers for a successful sign-in, sign-up or refresh
+/// using a pre-resolved `grant_lifetime`: the access cookie, plus the refresh
+/// cookie when the token carries a refresh key and `grant_lifetime` is `Some`.
 ///
 /// Both are appended, never inserted, so both survive. `scope` names the
 /// record access the refresh token was issued for.
-pub(super) async fn token_cookies(
-	kvs: &Datastore,
+pub(super) fn token_cookies_with_lifetime(
 	token: &Token,
 	session: &Session,
 	scope: Option<(&str, &str, &str)>,
+	grant_lifetime: Option<u64>,
 ) -> Result<HeaderMap, NetError> {
 	let mut out = HeaderMap::new();
 	out.append(SET_COOKIE, session_cookie(token, session)?);
@@ -621,7 +671,7 @@ pub(super) async fn token_cookies(
 	} = token
 		&& let Some((ns, db, ac)) = scope
 	{
-		if let Some(max_age) = refresh_grant_lifetime(kvs, ns, db, ac).await {
+		if let Some(max_age) = grant_lifetime {
 			let cookie = RefreshCookie {
 				ns: ns.to_string(),
 				db: db.to_string(),
@@ -634,6 +684,26 @@ pub(super) async fn token_cookies(
 		}
 	}
 	Ok(out)
+}
+
+/// The `Set-Cookie` headers for a successful sign-in or sign-up, resolving the
+/// refresh-grant lifetime best-effort from the catalog when needed.
+pub(super) async fn token_cookies(
+	kvs: &Datastore,
+	token: &Token,
+	session: &Session,
+	scope: Option<(&str, &str, &str)>,
+) -> Result<HeaderMap, NetError> {
+	let grant_lifetime = match (token, scope) {
+		(
+			Token::WithRefresh {
+				..
+			},
+			Some((ns, db, ac)),
+		) => refresh_grant_lifetime(kvs, ns, db, ac).await,
+		_ => None,
+	};
+	token_cookies_with_lifetime(token, session, scope, grant_lifetime)
 }
 
 /// The `(ns, db, ac)` a session was authenticated into, when it names all three.

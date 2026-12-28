@@ -1,5 +1,6 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
@@ -15,14 +16,16 @@ use tokio_util::sync::CancellationToken;
 ///   points that bare-await on an external timer (e.g. `SLEEP`) be interrupted instead of running
 ///   to completion.
 ///
-/// Both views are tripped together by [`Self::trip`] so executor-driven
-/// code and bare-await code converge on the same cancel decision. Callers
-/// who only need *one* view can still use it independently — e.g. the
-/// engine layer holds the token on its own
+/// Both views are tripped together by [`Self::trip`] (or [`Self::trip_timeout`]
+/// when the stop was triggered by a wall-clock query timeout) so
+/// executor-driven code and bare-await code converge on the same stop decision
+/// and reason. Callers who only need *one* view can still use it independently
+/// — e.g. the engine layer holds the token on its own
 /// [`crate::exec::context::ExecutionContext`] for `select!` use.
 #[derive(Clone, Debug)]
 pub struct CancelHandle {
 	flag: Arc<AtomicBool>,
+	timed_out: Arc<OnceLock<Option<Duration>>>,
 	token: CancellationToken,
 }
 
@@ -37,6 +40,7 @@ impl CancelHandle {
 	pub fn new() -> Self {
 		Self {
 			flag: Arc::new(AtomicBool::new(false)),
+			timed_out: Arc::new(OnceLock::new()),
 			token: CancellationToken::new(),
 		}
 	}
@@ -45,6 +49,13 @@ impl CancelHandle {
 	/// [`super::Context`] via [`super::Context::set_cancellation`].
 	pub fn flag(&self) -> Arc<AtomicBool> {
 		Arc::clone(&self.flag)
+	}
+
+	/// Shared timeout cell installed alongside [`Self::flag`] by
+	/// [`super::Context::set_cancellation`] so [`super::Context::done`] can
+	/// distinguish a wall-clock timeout from a client cancellation.
+	pub(crate) fn timed_out_cell(&self) -> Arc<OnceLock<Option<Duration>>> {
+		Arc::clone(&self.timed_out)
 	}
 
 	/// The `CancellationToken` view, suitable for `select!`-based races
@@ -56,7 +67,8 @@ impl CancelHandle {
 		self.token.clone()
 	}
 
-	/// Returns `true` once [`Self::trip`] has been called.
+	/// Returns `true` once [`Self::trip`] or [`Self::trip_timeout`] has been
+	/// called.
 	///
 	/// Both views are checked: the flag covers the executor's hot path,
 	/// the token covers the (rarer) case where only the token was tripped
@@ -65,10 +77,38 @@ impl CancelHandle {
 		self.flag.load(Ordering::Relaxed) || self.token.is_cancelled()
 	}
 
-	/// Trip both views in lockstep. Idempotent.
+	/// Returns the timeout duration if this handle was first tripped via
+	/// [`Self::trip_timeout`], or `None` if untripped or tripped via
+	/// [`Self::trip`].
+	pub fn timeout(&self) -> Option<Duration> {
+		self.timed_out.get().copied().flatten()
+	}
+
+	/// Trip both views in lockstep as a client/caller cancellation. Idempotent;
+	/// the first trip (`trip` vs `trip_timeout`) fixes the recorded reason.
 	pub fn trip(&self) {
-		self.flag.store(true, Ordering::Relaxed);
+		let _ = self.timed_out.set(None);
+		self.flag.store(true, Ordering::Release);
 		self.token.cancel();
+	}
+
+	/// Trip both views in lockstep because a wall-clock query timeout of
+	/// `duration` elapsed. Idempotent; the first trip (`trip` vs
+	/// `trip_timeout`) fixes the recorded reason.
+	pub fn trip_timeout(&self, duration: Duration) {
+		let _ = self.timed_out.set(Some(duration));
+		self.flag.store(true, Ordering::Release);
+		self.token.cancel();
+	}
+
+	/// Trip `self`, preserving `other`'s timeout duration when `other` was
+	/// tripped via [`Self::trip_timeout`].
+	pub fn trip_from(&self, other: Option<&Self>) {
+		if let Some(duration) = other.and_then(Self::timeout) {
+			self.trip_timeout(duration);
+		} else {
+			self.trip();
+		}
 	}
 
 	/// Await cancellation. Convenience over `self.token().cancelled()`.

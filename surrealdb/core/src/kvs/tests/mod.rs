@@ -16,6 +16,8 @@ mod caller_owned_transaction_test;
 mod changefeed_gc_test;
 #[cfg(feature = "kv-mem")]
 mod compatibility_test;
+#[cfg(feature = "kv-mem")]
+mod define_index_roundtrips_test;
 #[cfg(any(feature = "kv-mem", feature = "kv-surrealkv"))]
 mod doc_id_claim_test;
 #[cfg(feature = "kv-mem")]
@@ -36,6 +38,8 @@ mod fulltext_nodes_test;
 mod graph_degree_test;
 #[cfg(feature = "kv-mem")]
 mod graph_fold_test;
+#[cfg(feature = "kv-mem")]
+mod graph_lookup_tosql_test;
 #[cfg(feature = "kv-mem")]
 mod graph_migration_test;
 #[cfg(feature = "kv-mem")]
@@ -73,6 +77,8 @@ mod read_only_transaction_test;
 mod reclaim_backends_test;
 #[cfg(feature = "kv-mem")]
 mod reclaim_test;
+#[cfg(feature = "kv-mem")]
+mod regex_tosql_roundtrip_test;
 #[cfg(any(feature = "kv-mem", feature = "kv-surrealkv"))]
 mod roundtrips_test;
 #[cfg(feature = "kv-mem")]

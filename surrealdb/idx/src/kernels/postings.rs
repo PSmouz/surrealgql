@@ -17,9 +17,10 @@
 //! block's start, so the first block keeps starting at zero.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use roaring::RoaringTreemap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 
 use crate::docids::DocId;
 use crate::ft::fulltext::{BlockSummary, PostingBlock, TermBlocks};
@@ -40,20 +41,110 @@ type Entry = (TermFrequency, DocLength);
 
 /// A term's compacted postings, from all of its blocks: the documents carrying
 /// it, and each one's frequency and length.
+///
+/// The blocks are held as they are stored, a few bytes an entry, and decoded
+/// one at a time where an entry or a block's impacts are asked for: the
+/// postings of a term most documents of a large index carry are millions of
+/// entries, and held decoded they would outweigh what the node's full-text
+/// cache admits, to be decoded again by every query that reads them. Every
+/// block is checked to decode when the postings are made, so a block is never
+/// found not to when it is read.
 #[derive(Debug, Default, PartialEq)]
 pub struct TermPostings {
-	docs: RoaringTreemap,
-	/// `(document, frequency, length)`, in ascending document order.
+	docs: Arc<RoaringTreemap>,
+	/// The blocks holding an entry, in ascending order of document.
+	blocks: Vec<HeldBlock>,
+	/// Every block's impacts, block after block: the `(frequency, length)`
+	/// pairs of its entries no other entry of the block has at least as high a
+	/// frequency and at most as short a length as, an entry of frequency zero
+	/// left out ([`impacts`]). Worked out as the blocks are read, so the
+	/// postings weigh what they hold from the start.
+	impacts: Vec<Entry>,
+	/// The bounds of the term's blocks alone, for the last weighing asked for
+	/// ([`Self::lone_bounds`]).
+	lone: LoneBoundsHeld,
+}
+
+/// The bounds a lone term's blocks give a score: where each block starts, the best
+/// score of its impacts raised past its rounding, the highest and the lowest of
+/// those, with the best score of all as it was summed, and the best-bound blocks
+/// in order, chosen the first time they are asked for ([`HeadOrder`]).
+#[derive(Clone, Debug)]
+pub struct LoneBounds {
+	pub starts: Arc<[DocId]>,
+	pub bounds: Arc<[f32]>,
+	pub best: f64,
+	pub ceiling: Option<f32>,
+	pub floor: Option<f32>,
+	pub order: Arc<HeadOrder>,
+}
+
+/// A lone term's best-bound blocks, best first, chosen once from the bounds the
+/// term's impacts gave under one weighing (`by`) and shared by every bounds
+/// derived from those. A derived bound scales its block's bound by a factor every
+/// block shares, rounded up, so it never ranks a block above one of a higher
+/// bound in `by`: an order of `by` is an order of each of them, ties aside. An
+/// order chosen from derived bounds is not one of `by`, where rounding tied two
+/// bounds that `by` tells apart.
+#[derive(Debug)]
+pub struct HeadOrder {
+	pub by: Arc<[f32]>,
+	pub blocks: std::sync::OnceLock<Box<[u32]>>,
+}
+
+impl HeadOrder {
+	/// An order of the blocks bounded by `by`, not yet chosen.
+	pub fn new(by: Arc<[f32]>) -> Self {
+		Self {
+			by,
+			blocks: std::sync::OnceLock::new(),
+		}
+	}
+}
+
+/// What a lone term's bounds depend on: its idf and every other parameter of the
+/// weighing, by their bits.
+pub type WeighingKey = [u64; 5];
+
+/// The bounds kept beside the postings, so the queries weighing a lone term alike
+/// work them out once between them.
+#[derive(Debug, Default)]
+struct LoneBoundsHeld(std::sync::Mutex<Option<HeldLone>>);
+
+/// The bounds worked out from a term's impacts under one weighing, and those
+/// derived from them for the weighing last asked for, where it differs.
+#[derive(Debug)]
+struct HeldLone {
+	base: (WeighingKey, LoneBounds),
+	derived: Option<(WeighingKey, LoneBounds)>,
+}
+
+/// Postings compare by what they hold; the bounds kept beside them are worked
+/// out from it.
+impl PartialEq for LoneBoundsHeld {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+/// One of a term's blocks, with the first and last documents it holds and
+/// where its impacts lie in [`TermPostings::impacts`].
+#[derive(Debug, PartialEq)]
+struct HeldBlock {
+	first: DocId,
+	last: DocId,
+	impacts: std::ops::Range<usize>,
+	block: PostingBlock,
+}
+
+/// Where a reader asking a term's [`TermPostings`] for entries in ascending
+/// doc-id order stands: the block it last read, decoded, and the entry of it
+/// the next search starts from.
+#[derive(Debug, Default)]
+pub struct PostingCursor {
+	block: Option<usize>,
 	entries: Vec<(DocId, TermFrequency, DocLength)>,
-	/// Per block, in order: its first document, and where its entries start in
-	/// `entries`.
-	blocks: Vec<(DocId, usize)>,
-	/// Each block's impacts, block after block, with where each block's start:
-	/// the `(frequency, length)` pairs of its entries no other entry of the block
-	/// has at least as high a frequency and at most as short a length as, an
-	/// entry of frequency zero left out ([`impacts`]). Worked out the first time
-	/// a query bounds the term's score, and kept with the postings after that.
-	impacts: std::sync::OnceLock<(Vec<usize>, Vec<Entry>)>,
+	at: usize,
 }
 
 impl TermPostings {
@@ -61,22 +152,58 @@ impl TermPostings {
 	/// range read of the term's blocks returns them. Fails on a block whose
 	/// bytes do not decode to its entries.
 	pub fn from_blocks<'a>(blocks: impl IntoIterator<Item = &'a PostingBlock>) -> Result<Self> {
-		let mut entries = Vec::new();
-		let mut starts = Vec::new();
+		let blocks: Vec<&PostingBlock> = blocks.into_iter().collect();
+		// Read into one vector sized for every block's documents: the count is
+		// what the blocks claim, so a reservation it cannot have is not insisted
+		// on.
+		let claimed: u64 = blocks.iter().map(|block| block.len()).sum();
+		let mut ids = Vec::new();
+		let _ = ids.try_reserve_exact(usize::try_from(claimed).unwrap_or(0));
+		let mut held = Vec::with_capacity(blocks.len());
+		let mut impacts = Vec::new();
+		let mut entries = Vec::with_capacity(POSTING_BLOCK_SIZE * 2);
 		for block in blocks {
-			let held = decoded(block)?;
-			if let Some((first, ..)) = held.first() {
-				starts.push((*first, entries.len()));
-			}
-			entries.extend(held);
+			entries.clear();
+			block
+				.extend_entries(&mut entries)
+				.context("a posting block whose columns do not hold its entries")?;
+			let (Some((first, ..)), Some((last, ..))) = (entries.first(), entries.last()) else {
+				continue;
+			};
+			ids.extend(entries.iter().map(|(doc_id, ..)| *doc_id));
+			let start = impacts.len();
+			impacts_into(entries.iter().map(|(_, f, l)| (*f, *l)), &mut impacts);
+			held.push(HeldBlock {
+				first: *first,
+				last: *last,
+				impacts: start..impacts.len(),
+				block: block.clone(),
+			});
 		}
-		let docs = entries.iter().map(|(doc_id, ..)| *doc_id).collect();
+		// The blocks of a range read follow one another in document order; a
+		// sequence out of it, which no compaction writes, is put in order so a
+		// document is still found in the one block whose span holds it.
+		if !held.windows(2).all(|pair| pair[0].first < pair[1].first) {
+			held.sort_by_key(|held| held.first);
+		}
 		Ok(Self {
-			docs,
-			entries,
-			blocks: starts,
-			impacts: std::sync::OnceLock::new(),
+			docs: Arc::new(docs_of(&ids)),
+			blocks: held,
+			impacts,
+			lone: LoneBoundsHeld::default(),
 		})
+	}
+
+	/// Every entry the postings hold, in ascending document order.
+	#[cfg(test)]
+	fn entries(&self) -> Vec<(DocId, TermFrequency, DocLength)> {
+		let mut all = Vec::new();
+		let mut entries = Vec::new();
+		for at in 0..self.blocks.len() {
+			self.decode(at, &mut entries);
+			all.extend_from_slice(&entries);
+		}
+		all
 	}
 
 	/// The documents carrying the term.
@@ -84,39 +211,83 @@ impl TermPostings {
 		&self.docs
 	}
 
+	/// The documents holding an entry, shared rather than copied.
+	pub fn shared_docs(&self) -> Arc<RoaringTreemap> {
+		Arc::clone(&self.docs)
+	}
+
+	/// The block holding `doc_id` if any does: the last whose first document is
+	/// at or below it.
+	fn block_of(&self, doc_id: DocId) -> Option<usize> {
+		let at = self.blocks.partition_point(|held| held.first <= doc_id).checked_sub(1)?;
+		(doc_id <= self.blocks[at].last).then_some(at)
+	}
+
+	/// Decodes block `at` into `entries`, replacing what they held.
+	fn decode(&self, at: usize, entries: &mut Vec<(DocId, TermFrequency, DocLength)>) {
+		entries.clear();
+		// Every block was checked to decode when the postings were made.
+		if self.blocks[at].block.extend_entries(entries).is_none() {
+			entries.clear();
+		}
+	}
+
 	/// `doc_id`'s frequency of the term and its length, when the term's blocks
 	/// hold it.
 	pub fn entry(&self, doc_id: DocId) -> Option<Entry> {
-		let at = self.entries.binary_search_by_key(&doc_id, |(id, ..)| *id).ok()?;
-		let (_, frequency, length) = self.entries[at];
+		let at = self.block_of(doc_id)?;
+		let mut entries = Vec::with_capacity(self.blocks[at].block.len() as usize);
+		self.decode(at, &mut entries);
+		let at = entries.binary_search_by_key(&doc_id, |(id, ..)| *id).ok()?;
+		let (_, frequency, length) = entries[at];
 		Some((frequency, length))
 	}
 
-	/// [`Self::entry`] of `doc_id`, found by a cursor `at` over the entries
-	/// that a caller asking in ascending doc-id order moves forward: the search
-	/// gallops from `at`, and leaves it at the first entry not below `doc_id`.
-	/// A doc id below the cursor's entry is searched for from the start.
-	pub fn entry_at(&self, at: &mut usize, doc_id: DocId) -> Option<Entry> {
-		let from = match self.entries.get(*at) {
-			Some((first, ..)) if *first <= doc_id => *at,
+	/// [`Self::entry`] of `doc_id`, found through `cursor`, which a caller
+	/// asking in ascending doc-id order moves forward: a block is decoded once
+	/// however many of its documents are asked for, and the search within it
+	/// gallops from where the last one stopped. A doc id below the cursor's
+	/// entry is searched for from the start of its block.
+	pub fn entry_at(&self, cursor: &mut PostingCursor, doc_id: DocId) -> Option<Entry> {
+		let within = cursor.block.is_some_and(|at| {
+			self.blocks[at].first <= doc_id
+				&& self.blocks.get(at + 1).is_none_or(|next| doc_id < next.first)
+		});
+		if !within {
+			let at = self.block_of(doc_id)?;
+			self.decode(at, &mut cursor.entries);
+			cursor.block = Some(at);
+			cursor.at = 0;
+		}
+		let entries = &cursor.entries;
+		// Consecutive hits of the term ask for the cursor's entry or the one after it, which
+		// answer without a search.
+		let from = match entries.get(cursor.at) {
+			Some((id, frequency, length)) if *id == doc_id => return Some((*frequency, *length)),
+			Some((id, ..)) if *id < doc_id => match entries.get(cursor.at + 1) {
+				Some((next, frequency, length)) if *next >= doc_id => {
+					cursor.at += 1;
+					return (*next == doc_id).then_some((*frequency, *length));
+				}
+				Some(_) | None => cursor.at,
+			},
 			Some(_) => 0,
-			None if self.entries.last().is_some_and(|(last, ..)| *last < doc_id) => {
-				*at = self.entries.len();
-				return None;
-			}
+			// The cursor passed the block's last entry: a doc id past it is in
+			// the gap before the next block, which holds no entry.
+			None if entries.last().is_some_and(|(last, ..)| *last < doc_id) => return None,
 			None => 0,
 		};
 		// The first window past `from`, doubling, whose last entry is not below
 		// `doc_id` holds it, if any entry does.
 		let mut end = from + 1;
 		let mut step = 1;
-		while end < self.entries.len() && self.entries[end - 1].0 < doc_id {
+		while end < entries.len() && entries[end - 1].0 < doc_id {
 			step *= 2;
-			end = (end + step).min(self.entries.len());
+			end = (end + step).min(entries.len());
 		}
-		let end = end.min(self.entries.len());
-		*at = from + self.entries[from..end].partition_point(|(id, ..)| *id < doc_id);
-		match self.entries.get(*at) {
+		let end = end.min(entries.len());
+		cursor.at = from + entries[from..end].partition_point(|(id, ..)| *id < doc_id);
+		match entries.get(cursor.at) {
 			Some((id, frequency, length)) if *id == doc_id => Some((*frequency, *length)),
 			Some(_) | None => None,
 		}
@@ -126,29 +297,157 @@ impl TermPostings {
 	/// rises with frequency and does not rise with length is highest, over a
 	/// block's documents, at one of its impacts.
 	pub fn block_impacts(&self) -> impl Iterator<Item = (DocId, &[Entry])> + '_ {
-		let (starts, held) = self.impacts.get_or_init(|| {
-			let mut starts = Vec::with_capacity(self.blocks.len());
-			let mut held = Vec::new();
-			for (at, (_, start)) in self.blocks.iter().enumerate() {
-				let end = self.blocks.get(at + 1).map_or(self.entries.len(), |(_, end)| *end);
-				starts.push(held.len());
-				held.extend(impacts(self.entries[*start..end].iter().map(|(_, f, l)| (*f, *l))));
-			}
-			(starts, held)
-		});
-		self.blocks.iter().zip(starts).enumerate().map(move |(at, ((first, _), start))| {
-			let end = starts.get(at + 1).copied().unwrap_or(held.len());
-			(*first, &held[*start..end])
-		})
+		self.blocks.iter().map(|held| (held.first, &self.impacts[held.impacts.clone()]))
 	}
 
-	/// The bytes the postings hold, as a cache weighs them: the impacts a query
-	/// works out later, a fraction of the entries, are not counted.
-	pub fn weight(&self) -> u64 {
-		(self.docs.serialized_size()
-			+ self.entries.len() * std::mem::size_of::<(DocId, TermFrequency, DocLength)>()
-			+ self.blocks.len() * std::mem::size_of::<(DocId, usize)>()) as u64
+	/// The bounds of the term's blocks alone under the weighing `key` names: those
+	/// kept for that key, else those `derive` makes from the bounds `work` last
+	/// worked out and their key, else those `work` works out afresh, which are
+	/// kept to derive from.
+	pub fn lone_bounds(
+		&self,
+		key: WeighingKey,
+		derive: impl FnOnce(&WeighingKey, &LoneBounds) -> Option<LoneBounds>,
+		work: impl FnOnce() -> LoneBounds,
+	) -> LoneBounds {
+		let Ok(mut held) = self.lone.0.lock() else {
+			return work();
+		};
+		if let Some(held) = held.as_mut() {
+			if held.base.0 == key {
+				return held.base.1.clone();
+			}
+			if let Some((derived_key, bounds)) = &held.derived
+				&& *derived_key == key
+			{
+				return bounds.clone();
+			}
+			if let Some(bounds) = derive(&held.base.0, &held.base.1) {
+				held.derived = Some((key, bounds.clone()));
+				return bounds;
+			}
+		}
+		let bounds = work();
+		*held = Some(HeldLone {
+			base: (key, bounds.clone()),
+			derived: None,
+		});
+		bounds
 	}
+
+	/// The block holding `doc_id`, by its position, and that block's impacts,
+	/// without decoding it; `None` for a doc id no block's range covers, which
+	/// carries no compacted entry of the term. `hint` is the position the last
+	/// call answered, which a caller asking in ascending doc-id order keeps: a
+	/// doc id in that block or the next is found without a search.
+	pub fn impacts_at(&self, hint: &mut usize, doc_id: DocId) -> Option<(usize, &[Entry])> {
+		let fits = |at: usize| {
+			self.blocks.get(at).is_some_and(|held| held.first <= doc_id && doc_id <= held.last)
+		};
+		let at = if fits(*hint) {
+			*hint
+		} else if fits(*hint + 1) {
+			*hint + 1
+		} else {
+			self.block_of(doc_id)?
+		};
+		*hint = at;
+		Some((at, &self.impacts[self.blocks[at].impacts.clone()]))
+	}
+
+	/// Block `at`'s impacts ([`Self::block_impacts`]), empty past the last block.
+	pub fn impacts_of(&self, at: usize) -> &[Entry] {
+		self.blocks.get(at).map_or(&[], |held| &self.impacts[held.impacts.clone()])
+	}
+
+	/// How many blocks hold the postings.
+	pub fn block_count(&self) -> usize {
+		self.blocks.len()
+	}
+
+	/// The first and last documents block `at` holds.
+	pub fn block_span(&self, at: usize) -> Option<(DocId, DocId)> {
+		self.blocks.get(at).map(|held| (held.first, held.last))
+	}
+
+	/// How many entries block `at` holds.
+	pub fn block_len(&self, at: usize) -> u64 {
+		self.blocks.get(at).map_or(0, |held| held.block.len())
+	}
+
+	/// Block `at`'s entries, decoded into `entries` in place of what they held.
+	pub fn decode_block(&self, at: usize, entries: &mut Vec<(DocId, TermFrequency, DocLength)>) {
+		self.decode(at, entries);
+	}
+
+	/// The bytes the postings hold, as a cache weighs them: the documents, the
+	/// blocks as stored, their impacts, and the bounds kept for them.
+	pub fn weight(&self) -> u64 {
+		let blocks: usize = self
+			.blocks
+			.iter()
+			.map(|held| held.block.encoded_len() + std::mem::size_of::<HeldBlock>())
+			.sum();
+		let impacts = self.impacts.len() * std::mem::size_of::<Entry>();
+		// The lone bounds: each block's start and its bound, worked out and derived, and the
+		// best-bound blocks kept in order, which the two share.
+		let lone = self.blocks.len()
+			* (std::mem::size_of::<DocId>() + 2 * std::mem::size_of::<f32>())
+			+ self.blocks.len().min(ORDERED_HEAD_BLOCKS) * std::mem::size_of::<u32>();
+		(self.docs.serialized_size() + blocks + impacts + lone) as u64
+	}
+}
+
+/// How many of a lone term's best-bound blocks [`LoneBounds::order`] holds, at
+/// most, in order.
+pub const ORDERED_HEAD_BLOCKS: usize = 256;
+
+/// The bytes a laid-out run of a word's documents is kept below: every bit of
+/// them must be countable in a `u32`, which [`RoaringBitmap::from_lsb0_bytes`]
+/// counts them in.
+const MAX_BIT_BYTES: usize = 1 << 29;
+
+/// The documents `ids` lists, in a term's block order.
+///
+/// The blocks hold their entries in ascending doc-id order and follow one
+/// another in that order, so each run of documents sharing their high 32 bits
+/// is laid out as the bits of a bitmap and handed to it whole, rather than
+/// inserted one document at a time. A run too sparse for its bits to be
+/// cheaper than its documents is appended in order instead, and a sequence out
+/// of order, which no compaction writes, is inserted one document at a time.
+fn docs_of(ids: &[DocId]) -> RoaringTreemap {
+	if !ids.windows(2).all(|pair| pair[0] < pair[1]) {
+		return ids.iter().copied().collect();
+	}
+	let high = |doc_id: DocId| (doc_id >> 32) as u32;
+	let mut bitmaps = Vec::new();
+	let mut rest = ids;
+	while let Some(first) = rest.first() {
+		let word = high(*first);
+		let run = &rest[..rest.partition_point(|doc_id| high(*doc_id) == word)];
+		rest = &rest[run.len()..];
+		let low = |doc_id: DocId| doc_id as u32;
+		let base = low(*first) & !7;
+		let span = run.last().map_or(0, |last| (low(*last) - base) as usize + 1);
+		// Eight bytes a document is what a sorted append costs at most, so the
+		// bits are laid out only where they take no more than that, and only
+		// where they number fewer than 2^32: a run spanning the whole word holds
+		// more bits than the bitmap constructor counts.
+		let bits_fit = span.div_ceil(8) < MAX_BIT_BYTES;
+		let bitmap = if bits_fit && span.div_ceil(8) <= run.len().saturating_mul(8) {
+			let mut bits = vec![0u8; span.div_ceil(8)];
+			for doc_id in run {
+				let at = (low(*doc_id) - base) as usize;
+				bits[at / 8] |= 1 << (at % 8);
+			}
+			RoaringBitmap::from_lsb0_bytes(base, &bits)
+		} else {
+			let lows = || run.iter().map(|doc_id| low(*doc_id));
+			RoaringBitmap::from_sorted_iter(lows()).unwrap_or_else(|_| lows().collect())
+		};
+		bitmaps.push((word, bitmap));
+	}
+	RoaringTreemap::from_bitmaps(bitmaps)
 }
 
 /// One block as a round edits it: its entries by document.
@@ -407,16 +706,61 @@ impl BlockWindow {
 /// least as high a frequency and at most as short a length as, by descending
 /// frequency. A pair of frequency zero is left out: it stands for a document
 /// a reader scores from its stored postings.
-fn impacts(entries: impl Iterator<Item = Entry>) -> Vec<Entry> {
-	let mut pairs: Vec<Entry> = entries.filter(|(frequency, _)| *frequency > 0).collect();
-	pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-	let mut kept: Vec<Entry> = Vec::new();
-	for pair in pairs {
-		if kept.last().is_none_or(|(_, shortest)| pair.1 < *shortest) {
+#[cfg(test)]
+fn impacts(entries: impl Iterator<Item = Entry> + Clone) -> Vec<Entry> {
+	let mut kept = Vec::new();
+	impacts_into(entries, &mut kept);
+	kept
+}
+
+/// The highest frequency whose impacts [`impacts_into`] finds from each
+/// frequency's shortest length rather than by sorting the pairs.
+const BUCKETED_FREQUENCIES: usize = 64;
+
+/// Appends [`impacts`] of `entries` to `kept`.
+///
+/// Of the pairs sharing a frequency only the shortest can be an impact, and it
+/// is one exactly when it is shorter than every impact of a higher frequency.
+/// So where no frequency exceeds [`BUCKETED_FREQUENCIES`], as in text whose
+/// terms recur a handful of times a document, the shortest length of each
+/// frequency is taken in one pass and the impacts read off from the highest
+/// frequency down; otherwise the pairs are sorted by descending frequency and
+/// ascending length and read in that order.
+fn impacts_into(entries: impl Iterator<Item = Entry> + Clone, kept: &mut Vec<Entry>) {
+	let mut shortest: Option<DocLength> = None;
+	let mut keep = |kept: &mut Vec<Entry>, pair: Entry| {
+		if shortest.is_none_or(|shortest| pair.1 < shortest) {
+			shortest = Some(pair.1);
 			kept.push(pair);
 		}
+	};
+	let mut lengths: [Option<DocLength>; BUCKETED_FREQUENCIES + 1] =
+		[None; BUCKETED_FREQUENCIES + 1];
+	let mut highest = 0;
+	for (frequency, length) in entries.clone() {
+		match usize::try_from(frequency) {
+			Ok(0) => {}
+			Ok(at) if at <= BUCKETED_FREQUENCIES => {
+				let held = &mut lengths[at];
+				*held = Some(held.map_or(length, |held| held.min(length)));
+				highest = highest.max(at);
+			}
+			_ => {
+				let mut pairs: Vec<Entry> =
+					entries.filter(|(frequency, _)| *frequency > 0).collect();
+				pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+				for pair in pairs {
+					keep(kept, pair);
+				}
+				return;
+			}
+		}
 	}
-	kept
+	for frequency in (1..=highest).rev() {
+		if let Some(length) = lengths[frequency] {
+			keep(kept, (frequency as TermFrequency, length));
+		}
+	}
 }
 
 /// The entries `block` holds, or an error naming a block whose bytes do not
@@ -448,6 +792,26 @@ fn summarise(start: DocId, block: &Block) -> BlockSummary {
 
 #[cfg(test)]
 mod tests {
+	/// The documents of a term's entries are the same set however they are laid
+	/// out: densely, sparsely, across the 32-bit word boundary and at its top,
+	/// and out of order.
+	#[test]
+	fn the_documents_of_entries_are_built_whole() {
+		let cases: Vec<Vec<DocId>> = vec![
+			vec![],
+			vec![7],
+			(0..5_000).filter(|id| id % 3 != 0).collect(),
+			(0..200).map(|id| id * 1_000_003).collect(),
+			vec![u32::MAX as DocId - 9, u32::MAX as DocId - 1, u32::MAX as DocId],
+			vec![3, (1 << 32) - 1, 1 << 32, (1 << 32) + 5, (7 << 32) + 1_000_000],
+			vec![5, 3, 9],
+		];
+		for ids in cases {
+			let expected: RoaringTreemap = ids.iter().copied().collect();
+			assert_eq!(super::docs_of(&ids), expected, "{ids:?}");
+		}
+	}
+
 	use super::*;
 
 	/// A stored term: its block list and its blocks, as a round would read them.
@@ -488,7 +852,7 @@ mod tests {
 		fn check(&self, expected: &BTreeMap<DocId, Entry>) {
 			let postings = TermPostings::from_blocks(self.data.values()).unwrap();
 			let held: BTreeMap<_, _> =
-				postings.entries.iter().map(|(doc_id, f, l)| (*doc_id, (*f, *l))).collect();
+				postings.entries().iter().map(|(doc_id, f, l)| (*doc_id, (*f, *l))).collect();
 			assert_eq!(&held, expected, "the postings the blocks hold");
 			let Some(blocks) = &self.blocks else {
 				assert!(self.data.is_empty(), "blocks without a block list");
@@ -620,6 +984,170 @@ mod tests {
 		assert_eq!(postings.entry(8), None);
 	}
 
+	/// The documents of many blocks are those the blocks hold, appended in bulk where the blocks
+	/// ascend, and the same where they do not.
+	#[test]
+	fn the_documents_are_those_the_blocks_hold() {
+		let entries: Vec<_> = (0..5000u64).map(|d| (d * 3, 1, 4)).collect();
+		let blocks: Vec<_> = entries
+			.chunks(128)
+			.map(|chunk| PostingBlock::from_entries(chunk.iter().copied()))
+			.collect();
+		let postings = TermPostings::from_blocks(&blocks).unwrap();
+		assert!(postings.docs().iter().eq(entries.iter().map(|(d, ..)| *d)));
+		let reversed: Vec<_> = blocks.iter().rev().cloned().collect();
+		let postings = TermPostings::from_blocks(&reversed).unwrap();
+		assert_eq!(postings.docs().len(), 5000);
+		assert!(postings.docs().iter().eq(entries.iter().map(|(d, ..)| *d)));
+	}
+
+	/// The postings weigh every impact their blocks hold, however many: a block
+	/// whose every entry is an impact weighs each of them.
+	/// A lone term's bounds are kept for the weighing they were worked out under,
+	/// and worked out afresh under another: the bounds kept never answer for a
+	/// weighing with another key.
+	/// The weight a cache charges for a term's postings covers the best-bound
+	/// blocks its lone bounds keep in order, up to their most.
+	#[test]
+	fn the_weight_counts_the_ordered_head_of_the_lone_bounds() {
+		let weigh = |count: u64| {
+			let blocks: Vec<_> = (0..count)
+				.map(|block| {
+					PostingBlock::from_entries((0..4u64).map(|at| (block * 4 + at, 1, 10)))
+				})
+				.collect();
+			let postings = TermPostings::from_blocks(&blocks).unwrap();
+			let bare = postings.docs().serialized_size()
+				+ postings.blocks.iter().map(|held| held.block.encoded_len()).sum::<usize>()
+				+ postings.blocks.len() * std::mem::size_of::<HeldBlock>()
+				+ postings.impacts.len() * std::mem::size_of::<Entry>()
+				+ postings.blocks.len()
+					* (std::mem::size_of::<DocId>() + 2 * std::mem::size_of::<f32>());
+			postings.weight() - bare as u64
+		};
+		assert_eq!(weigh(3), 3 * 4);
+		assert_eq!(weigh(300), ORDERED_HEAD_BLOCKS as u64 * 4);
+	}
+
+	#[test]
+	fn lone_bounds_are_kept_for_their_weighing_alone() {
+		let blocks: Vec<_> = (0..8u64)
+			.map(|block| PostingBlock::from_entries((0..16u64).map(|at| (block * 16 + at, 1, 10))))
+			.collect();
+		let postings = TermPostings::from_blocks(&blocks).unwrap();
+		let bounds = |level: f32| LoneBounds {
+			order: Arc::new(HeadOrder::new(vec![level; postings.block_impacts().count()].into())),
+			starts: postings.block_impacts().map(|(first, _)| first).collect(),
+			bounds: vec![level; postings.block_impacts().count()].into(),
+			best: f64::from(level),
+			ceiling: Some(level),
+			floor: Some(level),
+		};
+		let none = |_: &WeighingKey, _: &LoneBounds| None;
+		let a = postings.lone_bounds([1, 0, 0, 0, 0], none, || bounds(1.0));
+		assert_eq!(a.ceiling, Some(1.0));
+		let b = postings.lone_bounds([2, 0, 0, 0, 0], none, || bounds(2.0));
+		assert_eq!(b.ceiling, Some(2.0), "another key is worked out afresh");
+		let again = postings.lone_bounds([2, 0, 0, 0, 0], none, || bounds(5.0));
+		assert!(Arc::ptr_eq(&b.bounds, &again.bounds), "the same key answers the bounds kept");
+		let a = postings.lone_bounds([1, 0, 0, 0, 0], none, || bounds(3.0));
+		assert_eq!(a.ceiling, Some(3.0), "a key no longer kept is worked out afresh");
+		// Bounds derived from those worked out answer their key, and are derived from those
+		// worked out again for the next key; the worked-out ones still answer their own.
+		let derive = |key: &WeighingKey, base: &LoneBounds| {
+			assert_eq!(*key, [1, 0, 0, 0, 0], "derived from the bounds worked out");
+			Some(bounds(base.ceiling.unwrap_or(0.0) + 10.0))
+		};
+		let d = postings.lone_bounds([4, 0, 0, 0, 0], derive, || bounds(99.0));
+		assert_eq!(d.ceiling, Some(13.0));
+		let d = postings.lone_bounds([4, 0, 0, 0, 0], none, || bounds(99.0));
+		assert_eq!(d.ceiling, Some(13.0), "the derived bounds answer their key");
+		let e = postings.lone_bounds([5, 0, 0, 0, 0], derive, || bounds(99.0));
+		assert_eq!(e.ceiling, Some(13.0), "derived from the worked-out bounds, not the derived");
+		let a = postings.lone_bounds([1, 0, 0, 0, 0], none, || bounds(99.0));
+		assert_eq!(a.ceiling, Some(3.0), "the worked-out bounds still answer their key");
+	}
+
+	#[test]
+	fn the_postings_weigh_every_impact() {
+		let block = PostingBlock::from_entries((1..=SPLIT_ABOVE as u64).map(|d| (d, d, d)));
+		let postings = TermPostings::from_blocks(&[block]).unwrap();
+		let held = postings.block_impacts().map(|(_, impacts)| impacts.len()).sum::<usize>();
+		assert_eq!(held, SPLIT_ABOVE);
+		assert!(postings.weight() >= (held * std::mem::size_of::<Entry>()) as u64);
+	}
+
+	/// Postings held as their stored blocks answer as the same entries held
+	/// decoded in one vector would: the documents, each document's entry, a
+	/// cursor asked in any order, and each block's impacts, over blocks of
+	/// every size the window keeps, frequencies of zero included.
+	#[test]
+	fn held_blocks_answer_as_their_decoded_entries() {
+		let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+		let mut next = |bound: u64| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed % bound
+		};
+		for _ in 0..40 {
+			let mut flat: Vec<(DocId, TermFrequency, DocLength)> = Vec::new();
+			let mut blocks = Vec::new();
+			let mut doc_id = next(5);
+			for _ in 0..1 + next(12) {
+				let size = 1 + next(SPLIT_ABOVE as u64) as usize;
+				let mut block = Vec::with_capacity(size);
+				for _ in 0..size {
+					block.push((doc_id, next(5), 1 + next(400)));
+					let gap = if next(4) == 0 {
+						5000
+					} else {
+						3
+					};
+					doc_id += 1 + next(gap);
+				}
+				blocks.push(PostingBlock::from_entries(block.iter().copied()));
+				flat.extend(block);
+			}
+			let postings = TermPostings::from_blocks(&blocks).unwrap();
+			assert!(postings.docs().iter().eq(flat.iter().map(|(d, ..)| *d)));
+			assert_eq!(postings.entries(), flat);
+			let last = flat.last().map_or(0, |(d, ..)| *d);
+			let find = |doc_id: DocId| {
+				flat.binary_search_by_key(&doc_id, |(d, ..)| *d)
+					.ok()
+					.map(|at| (flat[at].1, flat[at].2))
+			};
+			for (doc_id, ..) in &flat {
+				for doc_id in [doc_id.saturating_sub(1), *doc_id, doc_id + 1] {
+					assert_eq!(postings.entry(doc_id), find(doc_id), "{doc_id}");
+				}
+			}
+			assert_eq!(postings.entry(last + 3), None);
+			let mut cursor = PostingCursor::default();
+			let mut doc_id = 0;
+			for _ in 0..2000 {
+				doc_id = match next(8) {
+					0 => next(last + 10),
+					1 => doc_id.saturating_sub(next(50)),
+					2 => doc_id,
+					_ => doc_id + next(40),
+				};
+				assert_eq!(postings.entry_at(&mut cursor, doc_id), find(doc_id), "{doc_id}");
+			}
+			let expected: Vec<(DocId, Vec<Entry>)> = blocks
+				.iter()
+				.map(|block| {
+					let entries = block.entries().unwrap();
+					(entries[0].0, impacts(entries.iter().map(|(_, f, l)| (*f, *l))))
+				})
+				.collect();
+			let held: Vec<(DocId, Vec<Entry>)> =
+				postings.block_impacts().map(|(first, held)| (first, held.to_vec())).collect();
+			assert_eq!(held, expected);
+		}
+	}
+
 	/// A cursor finds every entry [`TermPostings::entry`] finds, whether the doc
 	/// ids it is asked for ascend, skip ahead, repeat or go back.
 	#[test]
@@ -639,7 +1167,7 @@ mod tests {
 			seed % bound
 		};
 		for _ in 0..50 {
-			let mut at = 0;
+			let mut at = PostingCursor::default();
 			let mut doc_id = 0;
 			for _ in 0..400 {
 				doc_id = match next(10) {
@@ -652,7 +1180,45 @@ mod tests {
 			}
 		}
 		let empty = TermPostings::default();
-		assert_eq!(empty.entry_at(&mut 0, 5), None);
+		assert_eq!(empty.entry_at(&mut PostingCursor::default(), 5), None);
+	}
+
+	/// The impacts read off each frequency's shortest length are those of the
+	/// pairs sorted by descending frequency and ascending length, with every
+	/// frequency in range of the buckets and with one past it.
+	#[test]
+	fn impacts_are_the_sorted_pairs_frontier() {
+		fn sorted(pairs: &[Entry]) -> Vec<Entry> {
+			let mut pairs: Vec<Entry> = pairs.iter().copied().filter(|(f, _)| *f > 0).collect();
+			pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+			let mut kept: Vec<Entry> = Vec::new();
+			for pair in pairs {
+				if kept.last().is_none_or(|(_, shortest)| pair.1 < *shortest) {
+					kept.push(pair);
+				}
+			}
+			kept
+		}
+		let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+		let mut next = |bound: u64| {
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			x % bound
+		};
+		for round in 0..2_000 {
+			let top = match round % 4 {
+				0 => 3,
+				1 => 12,
+				2 => BUCKETED_FREQUENCIES as u64 + 1,
+				_ => 500,
+			};
+			let len = 1 + next(300) as usize;
+			let pairs: Vec<Entry> = (0..len).map(|_| (next(top + 1), next(200))).collect();
+			assert_eq!(impacts(pairs.iter().copied()), sorted(&pairs), "{pairs:?}");
+		}
+		assert_eq!(impacts([(2, DocLength::MAX)].into_iter()), [(2, DocLength::MAX)]);
+		assert_eq!(impacts([(0, 5)].into_iter()), []);
 	}
 
 	#[test]

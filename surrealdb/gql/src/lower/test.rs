@@ -2199,3 +2199,114 @@ fn rejects_cross_variable_predicate_inside_quantified_edge() {
 		"k.since > a.age",
 	);
 }
+
+// ------------------------------------------------------------------------
+// Weighted path search: `CHEAPEST … COST <expr>` (a vendor extension).
+// ------------------------------------------------------------------------
+
+/// The single pattern of the single read clause of `source`.
+fn single_lowered_pattern(source: &str) -> PatternPlan {
+	let plan = lower_plan(source);
+	let [MatchStage::Read(clause)] = plan.stages.as_slice() else {
+		panic!("expected one read clause for {source:?}");
+	};
+	let [pattern] = clause.patterns.as_slice() else {
+		panic!("expected one pattern for {source:?}");
+	};
+	pattern.clone()
+}
+
+#[test]
+fn cheapest_prefixes_lower_with_their_cost() {
+	use crate::expr::match_plan::PathSearch;
+	for (prefix, search) in [
+		("ANY CHEAPEST", PathSearch::AnyCheapest),
+		("ALL CHEAPEST", PathSearch::AllCheapest),
+		(
+			"CHEAPEST 3",
+			PathSearch::CheapestCounted {
+				count: 3,
+			},
+		),
+		(
+			"CHEAPEST GROUP",
+			PathSearch::CheapestGroups {
+				count: 1,
+			},
+		),
+		(
+			"CHEAPEST 2 GROUPS",
+			PathSearch::CheapestGroups {
+				count: 2,
+			},
+		),
+	] {
+		let source = format!("MATCH {prefix} (a:city)-[r:road]->+(b:city) COST r.km * $f RETURN b");
+		let pattern = single_lowered_pattern(&source);
+		assert_eq!(pattern.search.map(|s| s.search), Some(search), "{source}");
+		// The cost reads the hop's edge by the group's binding name.
+		let cost = pattern.cost.as_ref().expect("a weighted pattern carries its cost");
+		assert_eq!(render_expr(cost), "r.km * $f", "{source}");
+	}
+}
+
+#[test]
+fn cheapest_cost_may_be_a_constant_over_an_anonymous_edge() {
+	let pattern =
+		single_lowered_pattern("MATCH ANY CHEAPEST (a:city)-[:road]->+(b) COST 1 RETURN b");
+	assert_eq!(pattern.cost.as_ref().map(render_expr).as_deref(), Some("1"));
+}
+
+#[test]
+fn shortest_patterns_carry_no_cost() {
+	let pattern = single_lowered_pattern("MATCH ANY SHORTEST (a:city)-[r:road]->+(b) RETURN b");
+	assert!(pattern.cost.is_none());
+}
+
+#[test]
+fn rejects_cheapest_without_cost() {
+	assert_rejects(
+		"MATCH ANY CHEAPEST (a:city)-[r:road]->+(b) RETURN b",
+		"A `CHEAPEST` path search requires a `COST` expression after its pattern",
+		"ANY CHEAPEST",
+	);
+}
+
+#[test]
+fn rejects_cost_without_cheapest() {
+	assert_rejects(
+		"MATCH ANY SHORTEST (a:city)-[r:road]->+(b) COST r.km RETURN b",
+		"`COST` requires a `CHEAPEST` path search prefix",
+		"COST r.km",
+	);
+	assert_rejects(
+		"MATCH (a:city)-[r:road]->+(b) COST r.km RETURN b",
+		"`COST` requires a `CHEAPEST` path search prefix",
+		"COST r.km",
+	);
+}
+
+#[test]
+fn rejects_cheapest_without_a_quantified_edge() {
+	assert_rejects(
+		"MATCH ANY CHEAPEST (a:city)-[r:road]->(b) COST r.km RETURN b",
+		"A path search prefix requires a single variable-length segment",
+		"ANY CHEAPEST",
+	);
+}
+
+#[test]
+fn rejects_cost_reading_another_variable() {
+	assert_rejects(
+		"MATCH ANY CHEAPEST (a:city)-[r:road]->+(b) COST r.km + a.toll RETURN b",
+		"A `COST` expression may only read the variable of its quantified edge",
+		"a",
+	);
+}
+
+#[test]
+fn rejects_aggregate_in_cost() {
+	let (rendered, _) =
+		lower_err("MATCH ANY CHEAPEST (a:city)-[r:road]->+(b) COST sum(r.km) RETURN b");
+	assert!(rendered.contains("aggregate"), "{rendered}");
+}

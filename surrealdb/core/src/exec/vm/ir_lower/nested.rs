@@ -658,7 +658,7 @@ impl Lowerer<'_> {
 /// The `AUTH LIMIT` the call `data` runs under, where the frame of the call carries one the
 /// container's own frame does not: the clause of a definition that caps the principal. `None` for
 /// a call that runs in the container's principal.
-fn call_limit(ir: &Ir, data: &OpData) -> Result<Option<crate::iam::AuthLimit>, IrError> {
+pub(crate) fn call_limit(ir: &Ir, data: &OpData) -> Result<Option<crate::iam::AuthLimit>, IrError> {
 	let frame =
 		ir.frame(data.frame).ok_or(IrError::Stale("ir_lower::nested: the frame of a call"))?;
 	let base = ir
@@ -1071,7 +1071,7 @@ mod tests {
 		let lookup = b.create_kind(
 			OpKind::Phys(PhysOp::IndexLookup(Box::new(IndexLookupAttrs {
 				table: TableName::from("t"),
-				index: named("by_a"),
+				index: Some(named("by_a")),
 				field: Strand::from("a"),
 				key: LookupKeyShape::Parent,
 				read: Default::default(),
@@ -1832,6 +1832,7 @@ mod tests {
 				function: crate::expr::Function::Custom("f".to_owned()),
 				row_names: 1,
 				callee,
+				argument_only: false,
 			})),
 			&[argument, row],
 		)

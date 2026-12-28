@@ -1,11 +1,11 @@
 //! The backend registry: parses a datastore connection path and dispatches
 //! construction to the [`BackendProvider`] that claims the scheme.
 
-use surrealdb_cnf::ConfigMap;
+use surrealdb_cnf::{ConfigMap, ReadTracker};
 use surrealdb_kvs::TransactionBuilder;
 use surrealdb_kvs::err::{Error, Result};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::provider::{BackendProvider, ConnectContext};
 
@@ -56,17 +56,32 @@ impl<'a> Backends<'a> {
 		canceller: CancellationToken,
 		config: ConfigMap,
 	) -> Result<Box<dyn TransactionBuilder>> {
-		if self.providers.is_empty() {
-			return Err(Error::Datastore(
-				"No storage engine is enabled in this build of SurrealDB".to_owned(),
-			));
-		}
-
 		// Extract query parameters from the path before scheme extraction
 		let (raw_path, config_string) = match path.split_once('?') {
 			Some((p, q)) => (p, Some(q)),
 			None => (path, None),
 		};
+		self.new_transaction_builder_from_parts(raw_path, config_string, canceller, config).await
+	}
+
+	/// Construct a storage backend from an already-separated scheme-prefixed
+	/// `raw_path` and optional `query` string (`key=value&...`).
+	///
+	/// Unlike [`Self::new_transaction_builder`], any `?` characters inside
+	/// `raw_path` are preserved literally as part of the filesystem path and
+	/// are never parsed as backend configuration parameters.
+	pub async fn new_transaction_builder_from_parts(
+		&self,
+		raw_path: &str,
+		query: Option<&str>,
+		canceller: CancellationToken,
+		config: ConfigMap,
+	) -> Result<Box<dyn TransactionBuilder>> {
+		if self.providers.is_empty() {
+			return Err(Error::Datastore(
+				"No storage engine is enabled in this build of SurrealDB".to_owned(),
+			));
+		}
 
 		// Extract the scheme and path components
 		let (scheme, path) = match raw_path.split_once("://").or_else(|| raw_path.split_once(':')) {
@@ -103,9 +118,12 @@ impl<'a> Backends<'a> {
 			));
 		}
 
-		let config = match config_string {
-			Some(config_string) => config.join(path_params(scheme, config_string)),
-			None => config,
+		let (config, query_check) = match query {
+			Some(config_string) => {
+				let (params, check) = path_params(scheme, config_string);
+				(config.join(params), Some(check))
+			}
+			None => (config, None),
 		};
 
 		let path = if path.starts_with("/") {
@@ -142,14 +160,20 @@ impl<'a> Backends<'a> {
 			return Err(Error::Datastore("Unable to load the specified datastore".into()));
 		};
 
-		provider
+		let builder = provider
 			.connect(ConnectContext {
 				scheme,
 				path: &path,
 				canceller,
 				config,
 			})
-			.await
+			.await?;
+
+		if let Some(check) = &query_check {
+			check.warn_unread(scheme, provider.accepted_params(scheme));
+		}
+
+		Ok(builder)
 	}
 
 	/// Validate a datastore connection path string against the registered and
@@ -198,7 +222,49 @@ impl<'a> Backends<'a> {
 	}
 }
 
-/// The configuration a `?key=value` query on a datastore path carries.
+/// Checks after backend startup whether every parameter supplied in the
+/// connection string's `?key=value` query was read by the selected provider.
+struct PathParamsCheck {
+	keys: Vec<String>,
+	bare_keys: Vec<String>,
+	tracker: ReadTracker,
+}
+
+impl PathParamsCheck {
+	fn warn_unread(&self, scheme: &str, accepted: Option<&[&str]>) {
+		for bare in &self.bare_keys {
+			warn!(
+				target: TARGET,
+				"Datastore parameter '{bare}' for {scheme} has no '=value' and is ignored"
+			);
+		}
+		for key in &self.keys {
+			let ds_key = format!("datastore_{key}");
+			let scheme_key = format!("{scheme}_{key}");
+			if self.tracker.was_read(&ds_key) || self.tracker.was_read(&scheme_key) {
+				continue;
+			}
+			match accepted {
+				Some([]) => warn!(
+					target: TARGET,
+					"Unknown datastore parameter '{key}' for {scheme} (this backend accepts no parameters)"
+				),
+				Some(expected) => warn!(
+					target: TARGET,
+					"Unknown datastore parameter '{key}' for {scheme} (expected one of: {})",
+					expected.join(", ")
+				),
+				None => warn!(
+					target: TARGET,
+					"Unknown datastore parameter '{key}' for {scheme}"
+				),
+			}
+		}
+	}
+}
+
+/// The configuration a `?key=value` query on a datastore path carries, paired
+/// with a [`PathParamsCheck`] that records which keys the backend reads.
 ///
 /// Each parameter is entered twice: as `datastore_<key>`, the settings every
 /// backend shares (`versioned`, `retention`, `sync`), and as `<scheme>_<key>`,
@@ -211,12 +277,39 @@ impl<'a> Backends<'a> {
 /// The result reaches only the storage backend. The datastore's own runtime
 /// configuration is read from the caller's map, so a path parameter cannot
 /// change it.
-fn path_params(scheme: &str, query: &str) -> ConfigMap {
+fn path_params(scheme: &str, query: &str) -> (ConfigMap, PathParamsCheck) {
+	let mut keys = Vec::new();
+	let mut bare_keys = Vec::new();
+	for entry in query.split('&').filter(|s| !s.is_empty()) {
+		match entry.split_once('=') {
+			Some((k, _)) => {
+				let k = k.to_lowercase();
+				if !keys.contains(&k) {
+					keys.push(k);
+				}
+			}
+			None => {
+				if !bare_keys.iter().any(|x| x == entry) {
+					bare_keys.push(entry.to_owned());
+				}
+			}
+		}
+	}
+	let tracker = ReadTracker::new();
 	let params = ConfigMap::from_config_string(query);
-	params
+	let mapped = params
 		.clone()
 		.map_keys(|x| format!("datastore_{x}"))
 		.join(params.map_keys(|x| format!("{scheme}_{x}")))
+		.with_read_tracker(tracker.clone());
+	(
+		mapped,
+		PathParamsCheck {
+			keys,
+			bare_keys,
+			tracker,
+		},
+	)
 }
 
 #[cfg(test)]
@@ -396,5 +489,159 @@ mod tests {
 		assert_eq!(memtable, 7, "a key the path does not set is kept");
 		assert_eq!(shared, 2);
 		assert!(versioned);
+	}
+
+	/// `new_transaction_builder_from_parts` preserves `?` inside `raw_path`
+	/// literally without parsing query parameters out of it, while still
+	/// applying an explicit `query` string when provided.
+	#[tokio::test]
+	async fn literal_path_preserves_question_mark_without_injecting_params() {
+		use std::sync::Mutex;
+
+		use surrealdb_cnf::ConfigMap;
+		use surrealdb_kvs::err::Error;
+		use tokio_util::sync::CancellationToken;
+
+		type Recorded = (String, ConfigMap);
+		struct Recording<'a>(&'a Mutex<Option<Recorded>>);
+
+		impl BackendProvider for Recording<'_> {
+			fn schemes(&self) -> &[&'static str] {
+				&["rec"]
+			}
+
+			fn connect<'a>(
+				&'a self,
+				ctx: ConnectContext<'a>,
+			) -> BoxFut<'a, Result<Box<dyn TransactionBuilder>>> {
+				*self.0.lock().unwrap() = Some((ctx.path.to_owned(), ctx.config));
+				Box::pin(async { Err(Error::Datastore("recorded".into())) })
+			}
+		}
+
+		let seen = Mutex::new(None);
+		let mut backends = Backends::empty();
+		backends.register(Recording(&seen));
+
+		let caller = ConfigMap::empty()
+			.with_key_value("rec_block_cache_capacity", "1024")
+			.with_key_value("datastore_sync", "every");
+		let _ = backends
+			.new_transaction_builder_from_parts(
+				"rec:///tmp/tenant?sync=never&block_cache_capacity=999999.db",
+				None,
+				CancellationToken::new(),
+				caller.clone(),
+			)
+			.await;
+		let (path, config) = seen.lock().unwrap().take().expect("the provider was reached");
+		assert_eq!(path, "/tmp/tenant?sync=never&block_cache_capacity=999999.db");
+
+		let mut capacity = 0u64;
+		let mut sync = String::new();
+		config
+			.parse_key("rec_block_cache_capacity", &mut capacity)
+			.parse_key("datastore_sync", &mut sync);
+		assert_eq!(capacity, 1024, "literal `?` in path must not override caller config");
+		assert_eq!(sync, "every", "literal `?sync=never` in path must not override sync");
+
+		// Explicit query parameters still apply alongside a literal `?` path.
+		let _ = backends
+			.new_transaction_builder_from_parts(
+				"rec:///tmp/tenant?sync=never.db",
+				Some("versioned=true"),
+				CancellationToken::new(),
+				caller,
+			)
+			.await;
+		let (path, config) = seen.lock().unwrap().take().expect("the provider was reached");
+		assert_eq!(path, "/tmp/tenant?sync=never.db");
+		let mut versioned = false;
+		let mut sync = String::new();
+		config
+			.parse_key("datastore_versioned", &mut versioned)
+			.parse_key("datastore_sync", &mut sync);
+		assert!(versioned);
+		assert_eq!(sync, "every");
+	}
+
+	/// `mem://` and `memory` refuse `aol`, `snapshot`, and `sync` when no
+	/// persistence directory is given on the path, whether set via query
+	/// parameters or `SURREAL_DATASTORE_*` keys in `ConfigMap`, and accept them
+	/// when a directory path is supplied or when all three are `never`.
+	#[cfg(feature = "kv-mem")]
+	#[tokio::test]
+	async fn mem_persistence_options_require_directory_path() {
+		use surrealdb_cnf::ConfigMap;
+		use surrealdb_kvs::err::Error;
+		use temp_dir::TempDir;
+		use tokio_util::sync::CancellationToken;
+
+		let backends = Backends::community();
+
+		// Bare `mem://`, `memory`, and explicit `never` modes succeed without a directory.
+		for ok_path in ["mem://", "memory", "mem://?aol=never&snapshot=never&sync=never"] {
+			let ds = backends
+				.new_transaction_builder(ok_path, CancellationToken::new(), ConfigMap::empty())
+				.await
+				.unwrap_or_else(|e| panic!("expected `{ok_path}` to succeed, got: {e}"));
+			ds.shutdown().await.unwrap();
+		}
+
+		// Non-`never` durability query parameters without a directory path are refused.
+		for bad_path in [
+			"mem://?aol=sync",
+			"mem://?aol=async",
+			"mem://?snapshot=60s",
+			"mem://?sync=every",
+			"mem://?sync=5s",
+			"mem://?aol=sync&snapshot=60s",
+			"memory?aol=sync",
+		] {
+			let Err(Error::Datastore(msg)) = backends
+				.new_transaction_builder(bad_path, CancellationToken::new(), ConfigMap::empty())
+				.await
+			else {
+				panic!("expected Error::Datastore for `{bad_path}`");
+			};
+			assert!(msg.contains("mem://path/to/dir?"), "`{bad_path}` got: {msg}");
+		}
+
+		// `SURREAL_DATASTORE_*` entries in `ConfigMap` without a directory path are refused,
+		// while `never` (including overriding an env value on the path) succeeds.
+		for (key, val) in
+			[("datastore_aol", "sync"), ("datastore_snapshot", "60s"), ("datastore_sync", "every")]
+		{
+			let env_cfg = ConfigMap::empty().with_key_value(key, val);
+			let res =
+				backends.new_transaction_builder("memory", CancellationToken::new(), env_cfg).await;
+			assert!(
+				matches!(res, Err(Error::Datastore(_))),
+				"`{key}={val}` on `memory` should be refused"
+			);
+
+			let never_cfg = ConfigMap::empty().with_key_value(key, "never");
+			let ds = backends
+				.new_transaction_builder("memory", CancellationToken::new(), never_cfg)
+				.await
+				.unwrap();
+			ds.shutdown().await.unwrap();
+		}
+
+		let overridden = ConfigMap::empty().with_key_value("datastore_sync", "every");
+		let ds = backends
+			.new_transaction_builder("mem://?sync=never", CancellationToken::new(), overridden)
+			.await
+			.unwrap();
+		ds.shutdown().await.unwrap();
+
+		// Supplying a persistence directory path allows durability options.
+		let dir = TempDir::new().unwrap();
+		let persist_url = format!("mem://{}?aol=sync&snapshot=60s", dir.path().display());
+		let ds = backends
+			.new_transaction_builder(&persist_url, CancellationToken::new(), ConfigMap::empty())
+			.await
+			.unwrap();
+		ds.shutdown().await.unwrap();
 	}
 }

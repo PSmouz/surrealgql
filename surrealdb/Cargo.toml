@@ -94,9 +94,10 @@ targets = []
 surrealdb-engine-api = { workspace = true }
 surrealdb-engine-local = { workspace = true, default-features = false, optional = true }
 surrealdb-iam = { workspace = true }
+surrealdb-cbor = { workspace = true }
 surrealdb-rpc = { workspace = true }
 surrealdb-expr = { workspace = true, optional = true }
-surrealdb-types = { workspace = true, features = ["cbor", "convert"] }
+surrealdb-types = { workspace = true, features = ["convert"] }
 surrealdb-types-derive = { workspace = true, features = ["sdk-path"] }
 
 # Other crates (anyhow used for import stream compat with core's execute_import)
@@ -106,6 +107,7 @@ async-channel.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 futures.workspace = true
 indexmap = { workspace = true, features = ["serde"] }
+parking_lot.workspace = true
 path-clean.workspace = true
 semver = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }

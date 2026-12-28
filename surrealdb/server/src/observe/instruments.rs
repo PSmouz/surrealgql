@@ -77,6 +77,9 @@ pub mod scope {
 	/// Index compaction passes, plan execution, retries, HNSW cache discards,
 	/// and read-time pending-delta backlog.
 	pub static INDEX: &str = "surrealdb.index";
+	/// WebSocket transport lifecycle: active connections, closure reasons,
+	/// connection age at disconnect, and refused upgrades.
+	pub static WEBSOCKET: &str = "surrealdb.websocket";
 
 	/// Every scope known to the unified provider. Tests assert this list
 	/// matches what observers actually register.
@@ -101,6 +104,7 @@ pub mod scope {
 		TASK,
 		TENANT,
 		TRANSACTION,
+		WEBSOCKET,
 	];
 }
 
@@ -265,6 +269,22 @@ pub mod names {
 	/// Distribution of uncompacted pending delta keys merged per query-time
 	/// pending-delta read that merged any, labelled by index kind.
 	pub static INDEX_PENDING_KEYS_READ: &str = "surrealdb.index.pending_keys_read";
+
+	// --- WebSocket transport (scope: WEBSOCKET) ------------------------
+
+	/// Number of currently-connected WebSockets across WebSocket routes.
+	pub static WEBSOCKET_ACTIVE: &str = "surrealdb.websocket.active";
+	/// Cumulative count of closed WebSocket connections, labelled by close
+	/// reason (`normal` / `pong_timeout` / `idle_timeout` / `client_lagging` /
+	/// `overloaded` / `shutdown` / `transport_error`).
+	pub static WEBSOCKET_CLOSED: &str = "surrealdb.websocket.closed";
+	/// Cumulative count of refused WebSocket upgrade requests, labelled by
+	/// rejection reason (`max_connections`).
+	pub static WEBSOCKET_REJECTED: &str = "surrealdb.websocket.rejected";
+	/// Distribution of WebSocket connection age at disconnect, labelled by
+	/// close reason. Named `.age` rather than `.duration` so the provider's
+	/// 30s latency view does not override its 24h connection-lifetime buckets.
+	pub static WEBSOCKET_AGE: &str = "surrealdb.websocket.age";
 }
 
 /// Attribute keys recorded on labelled instruments. Centralised here so
@@ -338,6 +358,8 @@ pub mod attrs {
 	pub static COMPACTION_MODE: &str = "mode";
 	/// Index compaction retry reason (`txn_conflict` / `lost_race`).
 	pub static RETRY_REASON: &str = "reason";
+	/// WebSocket closure or upgrade-rejection reason.
+	pub static WEBSOCKET_REASON: &str = "reason";
 }
 
 /// Re-export the core's bounded error-classification constants so server-side
@@ -428,6 +450,10 @@ mod tests {
 			names::TRANSACTION_TOTAL,
 			names::TRANSACTION_VALUE_BYTES_READ,
 			names::TRANSACTION_VALUE_BYTES_WRITTEN,
+			names::WEBSOCKET_ACTIVE,
+			names::WEBSOCKET_AGE,
+			names::WEBSOCKET_CLOSED,
+			names::WEBSOCKET_REJECTED,
 		];
 		for n in NAMES {
 			assert!(

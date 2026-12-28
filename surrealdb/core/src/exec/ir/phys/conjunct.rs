@@ -80,13 +80,31 @@ pub(super) struct Judgement {
 /// The ops that compute `value`, walked once each.
 struct Judging<'a> {
 	ir: &'a Ir,
-	seen: FxHashSet<OpId>,
+	seen_inline: SmallVec<[OpId; 16]>,
+	seen_set: Option<FxHashSet<OpId>>,
 	budget: usize,
 	total: bool,
 	class: CostClass,
 }
 
 impl Judging<'_> {
+	fn mark_seen(&mut self, op: OpId) -> bool {
+		if let Some(set) = &mut self.seen_set {
+			return set.insert(op);
+		}
+		if self.seen_inline.contains(&op) {
+			return false;
+		}
+		if self.seen_inline.len() < 16 {
+			self.seen_inline.push(op);
+			return true;
+		}
+		let mut set: FxHashSet<OpId> = self.seen_inline.drain(..).collect();
+		let inserted = set.insert(op);
+		self.seen_set = Some(set);
+		inserted
+	}
+
 	fn value(&mut self, value: ValueId) {
 		if let Some(ValueDef::OpResult {
 			op,
@@ -98,7 +116,7 @@ impl Judging<'_> {
 	}
 
 	fn op(&mut self, op: OpId) {
-		if !self.seen.insert(op) {
+		if !self.mark_seen(op) {
 			return;
 		}
 		let Some(data) = self.ir.op(op) else {
@@ -308,7 +326,8 @@ fn classify(ir: &Ir, data: &OpData) -> (bool, CostClass) {
 pub(super) fn judge(ir: &Ir, value: ValueId) -> Judgement {
 	let mut judging = Judging {
 		ir,
-		seen: FxHashSet::default(),
+		seen_inline: SmallVec::new(),
+		seen_set: None,
 		budget: NODE_BUDGET,
 		total: true,
 		class: CostClass::Field,
@@ -325,6 +344,12 @@ pub(super) fn judge(ir: &Ir, value: ValueId) -> Judgement {
 /// order is the written one. `judged` holds the judgement of each conjunct of `chain`.
 pub(super) fn ordered(chain: &[ValueId], judged: &[Judgement]) -> Option<Vec<ValueId>> {
 	if chain.len() < 2 || chain.len() != judged.len() {
+		return None;
+	}
+	if !judged
+		.windows(2)
+		.any(|pair| pair[0].total && pair[1].total && pair[0].class > pair[1].class)
+	{
 		return None;
 	}
 	let mut order: Vec<usize> = (0..chain.len()).collect();

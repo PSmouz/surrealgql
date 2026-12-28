@@ -28,6 +28,7 @@ use std::time::Duration;
 use anyhow::Result;
 use common::time::sleep;
 use surrealdb_datastore::close::{AfterCommitDeadline, AfterCommitWait};
+use surrealdb_datastore::index_state::fulltext_backlog_ranges;
 use surrealdb_observe::{
 	ExecutionObserver, IndexCompactionKind, IndexCompactionPassEvent, IndexCompactionPassEventCtx,
 	IndexCompactionPassEventSafe, IndexCompactionPassOutcome, IndexCompactionPlanEvent,
@@ -49,6 +50,7 @@ use crate::catalog::{FromStored, Index, IndexDefinition};
 use crate::ctx::reason::Reason;
 use crate::ctx::{Context, FrozenContext};
 use crate::err::EngineError;
+use crate::exec::vm::out_of_line;
 use crate::idx::index::IndexOperation;
 use crate::idx::trees::hnsw::index::HnswCompactionOutcome;
 use crate::idx::{CompactionApply, IndexKeyBase};
@@ -518,7 +520,7 @@ impl Materialiser {
 		self
 	}
 
-	async fn transaction(&self, tt: TransactionType) -> Result<Transaction> {
+	async fn transaction(&self, tt: TransactionType) -> Result<Arc<Transaction>> {
 		self.builder.transaction_factory().transaction(tt, self.sequences.clone()).await
 	}
 
@@ -772,7 +774,8 @@ impl Materialiser {
 		txn.commit().await
 	}
 
-	/// Dispatches one pass over a single index to its kind's pass.
+	/// Dispatches one pass over a single index to its kind's pass. The steps that follow the
+	/// state read run out of line, so the dispatcher stays small.
 	async fn index_compaction_pass(
 		&self,
 		ikb: &IndexKeyBase,
@@ -784,36 +787,7 @@ impl Materialiser {
 		Datastore::ensure_not_cancelled(canceller)?;
 		// The catalog definition and the index's durable build state, read
 		// together so the ownership decision below costs no extra transaction.
-		let (ix, owner, lapsed, stale) = {
-			let txn = self.transaction(Read).await?;
-			let res = async {
-				let ix = txn
-					.get_tb_index_by_id(ikb.ns(), ikb.db(), ikb.table(), ikb.index(), None)
-					.await?;
-				let state = txn.get_key(&ikb.new_bs_key(), None).await?;
-				// Retirable only where the store lets a lapsed owner be cleared,
-				// so a store that does not opens no write transaction for it.
-				let lapsed = match (&ix, &state) {
-					(None, Some(state)) if uncommitted_build_lapsed(state, chrono::Utc::now()) => {
-						lapsed_online_owners_clear(&txn).await?
-					}
-					_ => false,
-				};
-				let live = build_owner_of(&txn, state).await?;
-				// A lapsed owner of a generation built against what the
-				// catalog does not describe, which this pass withdraws.
-				let stale = match &live {
-					BuildOwner::Lapsed(state) if ix.is_some() => {
-						build_basis_is_stale(&txn, ikb, state).await?
-					}
-					BuildOwner::Released | BuildOwner::Held | BuildOwner::Lapsed(_) => false,
-				};
-				Ok::<_, anyhow::Error>((ix, live, lapsed, stale))
-			}
-			.await;
-			let _ = txn.cancel().await;
-			res?
-		};
+		let (ix, owner, lapsed, stale) = out_of_line(|| self.read_pass_state(ikb)).await?;
 		Datastore::ensure_not_cancelled(canceller)?;
 		// A request is deleted only by a pass that could act on it. A pass that
 		// cannot reports an outcome that
@@ -848,22 +822,11 @@ impl Materialiser {
 			Some(ix) if !ix.prepare_remove => ix,
 			Some(_) => {
 				trace!(target: TARGET, "Index compaction: Index {ikb:?} is being removed, skipping");
-				self.builder.forget_pending_deletes(ikb);
+				self.builder.forget_index(ikb);
 				return Ok(CompactionPassOutcome::Empty);
-			}
-			None if !matches!(owner, BuildOwner::Released) => {
-				if lapsed && self.retire_uncommitted_build(ikb).await? {
-					trace!(target: TARGET, "Index compaction: Index {ikb:?} was never defined and its build lapsed, retired it");
-					self.builder.forget_pending_deletes(ikb);
-					return Ok(CompactionPassOutcome::Empty);
-				}
-				trace!(target: TARGET, "Index compaction: Index {ikb:?} is not yet defined, keeping its request");
-				return Ok(CompactionPassOutcome::NotVisible);
 			}
 			None => {
-				trace!(target: TARGET, "Index compaction: Index {ikb:?} not found, skipping");
-				self.builder.forget_pending_deletes(ikb);
-				return Ok(CompactionPassOutcome::Empty);
+				return out_of_line(|| self.settle_undefined_index(ikb, &owner, lapsed)).await;
 			}
 		};
 		*kind_out = compaction_kind(&ix.index);
@@ -873,15 +836,10 @@ impl Materialiser {
 		// generation, and the next build of the index starts over. One the
 		// withdrawal could not settle keeps its request for the next pass.
 		if stale {
-			return if self.withdraw_stale_build(ikb).await? {
-				trace!(target: TARGET, "Index compaction: Index {ikb:?} had a lapsed build its catalog does not describe, withdrew it");
-				Ok(CompactionPassOutcome::Empty)
-			} else {
-				Ok(CompactionPassOutcome::Fenced)
-			};
+			return out_of_line(|| self.withdraw_stale_pass(ikb)).await;
 		}
 		let Some(kind) = *kind_out else {
-			self.builder.forget_pending_deletes(ikb);
+			self.builder.forget_index(ikb);
 			trace!(target: TARGET, "Index compaction: Index {:?} does not support compaction, skipping", ikb);
 			return Ok(CompactionPassOutcome::Empty);
 		};
@@ -919,26 +877,112 @@ impl Materialiser {
 			trace!(target: TARGET, "Index compaction: Index {ikb:?} is being built, leaving it to its builder");
 			return Ok(CompactionPassOutcome::Fenced);
 		}
-		if !matches!(&ix.index, Index::Hnsw(_)) {
+		if !matches!(&ix.index, Index::Hnsw(_) | Index::FullText(_)) {
 			self.builder.forget_pending_deletes(ikb);
 		}
+		if !matches!(&ix.index, Index::FullText(_)) {
+			self.builder.set_fulltext_resume(ikb, None);
+		}
+		// Each kind's pass runs out of line, so this dispatcher holds none of their futures and a
+		// pass compiles only the kind it reaches.
 		match &ix.index {
 			Index::FullText(_) => {
-				self.process_fulltext_compaction(ikb, canceller, lease, &mut progress).await
+				out_of_line(|| {
+					self.process_fulltext_compaction(ikb, canceller, lease, &mut progress)
+				})
+				.await
 			}
 			Index::Count(_) => {
-				self.process_count_compaction(ikb, canceller, lease, &mut progress).await
+				out_of_line(|| self.process_count_compaction(ikb, canceller, lease, &mut progress))
+					.await
 			}
 			// HNSW compaction owns its pending-key allocation and pending-range
 			// semantics separately from full-text/count compaction.
 			Index::Hnsw(_) => {
-				self.process_hnsw_compaction(ikb, canceller, lease, places, &mut progress).await
+				out_of_line(|| {
+					self.process_hnsw_compaction(ikb, canceller, lease, places, &mut progress)
+				})
+				.await
 			}
 			#[cfg(diskann)]
 			Index::DiskAnn(_) => {
-				self.process_diskann_compaction(ikb, canceller, lease, places, &mut progress).await
+				out_of_line(|| {
+					self.process_diskann_compaction(ikb, canceller, lease, places, &mut progress)
+				})
+				.await
 			}
 			_ => Ok(CompactionPassOutcome::Empty),
+		}
+	}
+
+	/// The catalog definition of an index and the durable build state that decides who may act on
+	/// it, read in one transaction: the definition, the live build owner, whether an uncommitted
+	/// build of an undefined index has lapsed, and whether a lapsed owner's generation was built
+	/// against what the catalog does not describe.
+	async fn read_pass_state(
+		&self,
+		ikb: &IndexKeyBase,
+	) -> Result<(Option<Arc<IndexDefinition>>, BuildOwner, bool, bool)> {
+		let txn = self.transaction(Read).await?;
+		let res = async {
+			let ix =
+				txn.get_tb_index_by_id(ikb.ns(), ikb.db(), ikb.table(), ikb.index(), None).await?;
+			let state = txn.get_key(&ikb.new_bs_key(), None).await?;
+			// Retirable only where the store lets a lapsed owner be cleared,
+			// so a store that does not opens no write transaction for it.
+			let lapsed = match (&ix, &state) {
+				(None, Some(state)) if uncommitted_build_lapsed(state, chrono::Utc::now()) => {
+					lapsed_online_owners_clear(&txn).await?
+				}
+				_ => false,
+			};
+			let live = build_owner_of(&txn, state).await?;
+			// A lapsed owner of a generation built against what the
+			// catalog does not describe, which this pass withdraws.
+			let stale = match &live {
+				BuildOwner::Lapsed(state) if ix.is_some() => {
+					build_basis_is_stale(&txn, ikb, state).await?
+				}
+				BuildOwner::Released | BuildOwner::Held | BuildOwner::Lapsed(_) => false,
+			};
+			Ok::<_, anyhow::Error>((ix, live, lapsed, stale))
+		}
+		.await;
+		let _ = txn.cancel().await;
+		res
+	}
+
+	/// The outcome of a pass over an index with no readable definition: retired when its
+	/// uncommitted build lapsed, kept as not yet visible while a live owner may still define it,
+	/// and otherwise dropped as removed.
+	async fn settle_undefined_index(
+		&self,
+		ikb: &IndexKeyBase,
+		owner: &BuildOwner,
+		lapsed: bool,
+	) -> Result<CompactionPassOutcome> {
+		if matches!(owner, BuildOwner::Released) {
+			trace!(target: TARGET, "Index compaction: Index {ikb:?} not found, skipping");
+			self.builder.forget_index(ikb);
+			return Ok(CompactionPassOutcome::Empty);
+		}
+		if lapsed && self.retire_uncommitted_build(ikb).await? {
+			trace!(target: TARGET, "Index compaction: Index {ikb:?} was never defined and its build lapsed, retired it");
+			self.builder.forget_index(ikb);
+			return Ok(CompactionPassOutcome::Empty);
+		}
+		trace!(target: TARGET, "Index compaction: Index {ikb:?} is not yet defined, keeping its request");
+		Ok(CompactionPassOutcome::NotVisible)
+	}
+
+	/// The outcome of a pass over an index whose lapsed build the catalog does not describe:
+	/// `Empty` once the build is withdrawn, `Fenced` when the withdrawal could not settle.
+	async fn withdraw_stale_pass(&self, ikb: &IndexKeyBase) -> Result<CompactionPassOutcome> {
+		if self.withdraw_stale_build(ikb).await? {
+			trace!(target: TARGET, "Index compaction: Index {ikb:?} had a lapsed build its catalog does not describe, withdrew it");
+			Ok(CompactionPassOutcome::Empty)
+		} else {
+			Ok(CompactionPassOutcome::Fenced)
 		}
 	}
 
@@ -1068,6 +1112,62 @@ impl Materialiser {
 		let _ = txn.cancel().await;
 	}
 
+	/// Runs once a pass has found a full-text index's backlog drained and the
+	/// pass's cancellation and lease still hold, as [`Self::after_hnsw_drain`]
+	/// does for an HNSW index's pending ranges.
+	async fn after_fulltext_drain(
+		&self,
+		ikb: &IndexKeyBase,
+		canceller: &CancellationToken,
+		lease: Option<&dyn PassLease>,
+	) {
+		if !canceller.is_cancelled()
+			&& !lease.is_some_and(|lease| lease.is_lost())
+			&& self.builder.take_pending_range_compaction(ikb)
+		{
+			self.compact_fulltext_backlog(ikb).await;
+		}
+	}
+
+	/// Runs a storage-layer compaction over a full-text index's backlog ranges
+	/// ([`fulltext_backlog_ranges`]).
+	///
+	/// Compaction deletes every delta and residual it folds, so a drained
+	/// backlog is logically empty while the storage engine may still hold the
+	/// deletions as tombstones. A scan from the head of those ranges — the
+	/// backlog probe the idle sweep and `INFO FOR INDEX` run, and the first
+	/// round of the next drain — walks past every one of them to learn there
+	/// is nothing there. Compacting the ranges drops the tombstones.
+	///
+	/// Best-effort, as [`Self::compact_pending_range`] is: an engine without
+	/// range compaction treats it as a no-op, and an error is logged and
+	/// ignored because correctness does not depend on tombstone cleanup.
+	async fn compact_fulltext_backlog(&self, ikb: &IndexKeyBase) {
+		let ranges = match fulltext_backlog_ranges(ikb.ns(), ikb.db(), ikb.table(), ikb.index()) {
+			Ok(ranges) => ranges,
+			Err(e) => {
+				warn!(target: TARGET, "Failed to build full-text backlog ranges for {ikb}: {e}");
+				return;
+			}
+		};
+		let txn = match self.transaction(Read).await {
+			Ok(txn) => txn,
+			Err(e) => {
+				warn!(
+					target: TARGET,
+					"Failed to open transaction to compact full-text backlog for {ikb}: {e}"
+				);
+				return;
+			}
+		};
+		for range in ranges {
+			if let Err(e) = txn.compact_raw(range).await {
+				warn!(target: TARGET, "Failed to compact full-text backlog range for {ikb}: {e}");
+			}
+		}
+		let _ = txn.cancel().await;
+	}
+
 	/// Runs HNSW compaction as bounded read-plan/write-apply batches.
 	///
 	/// Pending entries are captured in a read transaction and conditionally
@@ -1101,7 +1201,7 @@ impl Materialiser {
 				return Ok(CompactionPassOutcome::Budget);
 			}
 			let prepared = {
-				let txn = Arc::new(self.transaction(Read).await?);
+				let txn = self.transaction(Read).await?;
 				let res: Result<
 					Option<(
 						crate::catalog::TableId,
@@ -1136,7 +1236,7 @@ impl Materialiser {
 				res?
 			};
 			let Some((tb, plan, format_version)) = prepared else {
-				self.builder.forget_pending_deletes(ikb);
+				self.builder.forget_index(ikb);
 				return Ok(progress.nothing_to_apply());
 			};
 			if !plan.requires_apply() {
@@ -1151,12 +1251,12 @@ impl Materialiser {
 			let guard_step = plan.guard_step(ikb);
 			Datastore::ensure_not_cancelled(canceller)?;
 
-			let txn = Arc::new(self.transaction(Write).await?);
+			let txn = self.transaction(Write).await?;
 			let ix = match compaction_write_guard(&txn, ikb).await {
 				Ok(CompactionWriteGuard::Live(ix)) => ix,
 				Ok(CompactionWriteGuard::Retired) => {
 					let _ = txn.cancel().await;
-					self.builder.forget_pending_deletes(ikb);
+					self.builder.forget_index(ikb);
 					return Ok(progress.nothing_to_apply());
 				}
 				Ok(CompactionWriteGuard::Fenced) => {
@@ -1181,7 +1281,7 @@ impl Materialiser {
 			};
 			let Index::Hnsw(p) = &ix.index else {
 				let _ = txn.cancel().await;
-				self.builder.forget_pending_deletes(ikb);
+				self.builder.forget_index(ikb);
 				return Ok(progress.nothing_to_apply());
 			};
 			// The apply mutates the wrapper and cache of the format the guard
@@ -1516,7 +1616,7 @@ impl Materialiser {
 	) -> std::result::Result<DiskAnnFrameStep, DiskAnnFrameError> {
 		let frame_started = Instant::now();
 		let plan = {
-			let txn = Arc::new(self.transaction(Read).await.map_err(DiskAnnFrameError::Plan)?);
+			let txn = self.transaction(Read).await.map_err(DiskAnnFrameError::Plan)?;
 			let res: Result<Option<crate::idx::trees::diskann::index::DiskAnnCompactionPlan>> =
 				async {
 					if txn.get_tb(ikb.ns(), ikb.db(), ikb.table(), None).await?.is_none() {
@@ -1553,7 +1653,7 @@ impl Materialiser {
 		let captured = plan.captured_len();
 		Datastore::ensure_not_cancelled(canceller).map_err(DiskAnnFrameError::Plan)?;
 
-		let txn = Arc::new(self.transaction(Write).await.map_err(DiskAnnFrameError::Plan)?);
+		let txn = self.transaction(Write).await.map_err(DiskAnnFrameError::Plan)?;
 		let ix = match compaction_write_guard(&txn, ikb).await {
 			Ok(CompactionWriteGuard::Live(ix)) => ix,
 			Ok(CompactionWriteGuard::Retired) => {
@@ -1660,6 +1760,11 @@ impl Materialiser {
 			if lease.is_some_and(|lease| lease.is_lost()) {
 				return Ok(CompactionPassOutcome::Budget);
 			}
+			// Rounds start their term scans where this process's last round over
+			// the index left off, which keeps a long drain from scanning past the
+			// deltas every earlier round removed. Only a round that started at the
+			// head can report that nothing is left.
+			let resume = self.builder.fulltext_resume(ikb);
 			let plan = {
 				let txn = self.transaction(Read).await?;
 				// The plan is read under the definition this snapshot holds, as
@@ -1683,6 +1788,7 @@ impl Materialiser {
 						p,
 						&self.ctx.config.idx.file_allowlist,
 						ix.format_version,
+						resume.as_ref(),
 					)
 					.await
 					.map(Some)
@@ -1692,13 +1798,20 @@ impl Materialiser {
 				res?
 			};
 			let Some(plan) = plan else {
+				self.builder.set_fulltext_resume(ikb, None);
 				return Ok(progress.nothing_to_apply());
 			};
 			if !plan.has_work() {
+				self.builder.set_fulltext_resume(ikb, None);
+				if plan.resumed() {
+					continue;
+				}
+				self.after_fulltext_drain(ikb, canceller, lease).await;
 				return Ok(progress.nothing_to_apply());
 			}
 			let has_more = plan.has_more();
 			let captured = plan.captured_len();
+			let next_resume = plan.resume_after_apply();
 			Datastore::ensure_not_cancelled(canceller)?;
 
 			let txn = self.transaction(Write).await?;
@@ -1706,6 +1819,7 @@ impl Materialiser {
 				Ok(CompactionWriteGuard::Live(ix)) => ix,
 				Ok(CompactionWriteGuard::Retired) => {
 					let _ = txn.cancel().await;
+					self.builder.forget_index(ikb);
 					return Ok(progress.nothing_to_apply());
 				}
 				Ok(CompactionWriteGuard::Fenced) => {
@@ -1730,6 +1844,7 @@ impl Materialiser {
 			};
 			let Index::FullText(p) = &ix.index else {
 				let _ = txn.cancel().await;
+				self.builder.set_fulltext_resume(ikb, None);
 				return Ok(progress.nothing_to_apply());
 			};
 			let res = IndexOperation::apply_fulltext_compaction(
@@ -1818,6 +1933,8 @@ impl Materialiser {
 					return Err(e);
 				}
 			}
+			self.builder.set_fulltext_resume(ikb, next_resume);
+			self.builder.note_pending_deleted(ikb, captured);
 			let outcome = progress.record_applied(
 				IndexCompactionPlanMode::Folded,
 				captured,
@@ -1826,6 +1943,9 @@ impl Materialiser {
 			);
 			Datastore::ensure_not_cancelled(canceller)?;
 			if let Some(outcome) = outcome {
+				if !has_more {
+					self.after_fulltext_drain(ikb, canceller, lease).await;
+				}
 				return Ok(outcome);
 			}
 		}

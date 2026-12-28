@@ -45,6 +45,10 @@ impl BackendProvider for MemProvider {
 		true
 	}
 
+	fn accepted_params(&self, _scheme: &str) -> Option<&'static [&'static str]> {
+		Some(&["aol", "snapshot", "sync"])
+	}
+
 	fn connect<'a>(
 		&'a self,
 		ctx: ConnectContext<'a>,
@@ -79,6 +83,23 @@ struct SurrealKvProvider;
 impl BackendProvider for SurrealKvProvider {
 	fn schemes(&self) -> &[&'static str] {
 		&["surrealkv", "rocksdb", "indxdb"]
+	}
+
+	fn accepted_params(&self, scheme: &str) -> Option<&'static [&'static str]> {
+		match scheme {
+			"surrealkv" => Some(&[
+				"versioned",
+				"retention",
+				"sync",
+				"enable_vlog",
+				"block_size",
+				"vlog_max_file_size",
+				"vlog_threshold",
+				"block_cache_capacity",
+				"max_memtable_size",
+			]),
+			_ => Some(&["versioned", "retention", "sync"]),
+		}
 	}
 
 	fn connect<'a>(

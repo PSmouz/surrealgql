@@ -19,6 +19,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 use surrealdb_cnf::ConfigMap;
+use surrealdb_core::buc::store::{ObjectKey, ObjectStore};
 use surrealdb_core::dbs::Session;
 use surrealdb_core::kvs::Datastore;
 use surrealdb_core::kvs::copy::{self, KeyRole, KeyspaceVersion};
@@ -29,8 +30,9 @@ use tower::ServiceExt;
 
 use super::jobs::{Jobs, Plan, Shutdown, Spec, Start, State};
 use super::object::{
-	Export, Failure, MANIFEST_FORMAT, Manifest, Retry, Secrets, Sink, Written, chunk_key,
-	manifest_key, shown_destination,
+	CompressHook, Compression, Export, Failure, MANIFEST_FORMAT, Manifest, READ_LIMIT, Retry,
+	Secrets, Sink, StoreSink, Written, ZSTD_MANIFEST_FORMAT, chunk_key, lock_key, manifest_key,
+	shown_destination,
 };
 use super::tests::{copied, kvexport_allowed, request, seeded, whole_keyspace, write};
 use super::{
@@ -87,6 +89,29 @@ struct MemSink {
 	/// How many removals are under way, and the most there have been at once.
 	deleting: AtomicUsize,
 	most_deleting: AtomicUsize,
+	/// Stores the next object created and then fails the write, as a store does
+	/// whose response is lost after it committed.
+	create_then_fail: AtomicBool,
+	/// Stores every object created and then never answers, as a store does
+	/// whose response is still in flight when the export is cut off.
+	create_then_hang: AtomicBool,
+	/// Objects another export writes, at their keys, as the next object is
+	/// created: what lands between two requests of this one.
+	on_create: Mutex<Vec<(String, Vec<u8>)>>,
+	/// How long a create takes to commit, in milliseconds. The commit runs in a
+	/// task of its own, so it lands whether or not the create is still awaited,
+	/// as a request already sent does.
+	create_millis: AtomicU64,
+	/// How many creates have begun to commit after `create_millis`.
+	creating: AtomicUsize,
+	/// How many reads were asked for.
+	reads: AtomicUsize,
+	/// The next read never answers, as a store does whose response is still in
+	/// flight when the export is cut off.
+	hang_next_read: AtomicBool,
+	/// The next read finds the object it reads removed, as it is when its
+	/// holder releases it between another export's create and read.
+	remove_on_next_read: AtomicBool,
 }
 
 impl MemSink {
@@ -182,6 +207,55 @@ impl Sink for MemSink {
 		Ok(())
 	}
 
+	async fn create(&self, key: &str, body: Bytes) -> Result<bool, String> {
+		let millis = self.create_millis.load(Ordering::SeqCst);
+		if millis > 0 {
+			self.creating.fetch_add(1, Ordering::SeqCst);
+			let objects = Arc::clone(&self.objects);
+			let (stored, data) = (key.to_owned(), body.to_vec());
+			let commit = tokio::spawn(async move {
+				tokio::time::sleep(Duration::from_millis(millis)).await;
+				let mut objects = objects.lock().unwrap_or_else(PoisonError::into_inner);
+				if objects.contains_key(&stored) {
+					return false;
+				}
+				objects.insert(stored, data);
+				true
+			});
+			return commit.await.map_err(|err| err.to_string());
+		}
+		{
+			let mut objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+			if objects.contains_key(key) {
+				return Ok(false);
+			}
+			objects.insert(key.to_owned(), body.to_vec());
+			let others: Vec<_> =
+				self.on_create.lock().unwrap_or_else(PoisonError::into_inner).drain(..).collect();
+			objects.extend(others);
+		}
+		if self.create_then_hang.load(Ordering::SeqCst) {
+			std::future::pending::<()>().await;
+		}
+		if self.create_then_fail.swap(false, Ordering::SeqCst) {
+			return Err("injected: the response was lost after the object was created".to_owned());
+		}
+		Ok(true)
+	}
+
+	async fn read(&self, key: &str) -> Result<Option<Bytes>, String> {
+		self.reads.fetch_add(1, Ordering::SeqCst);
+		if self.hang_next_read.swap(false, Ordering::SeqCst) {
+			std::future::pending::<()>().await;
+		}
+		let mut objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+		if self.remove_on_next_read.swap(false, Ordering::SeqCst) {
+			objects.remove(key);
+		}
+		// At most the bound the trait sets, as a store answers a ranged read
+		Ok(objects.get(key).map(|data| Bytes::copy_from_slice(&data[..data.len().min(READ_LIMIT)])))
+	}
+
 	async fn exists(&self, key: &str) -> Result<bool, String> {
 		Ok(self.objects.lock().unwrap_or_else(PoisonError::into_inner).contains_key(key))
 	}
@@ -255,20 +329,53 @@ async fn export_bounded(
 	max_chunks: usize,
 	max_manifest_bytes: usize,
 ) -> (Result<String, Failure>, Vec<String>) {
+	export_with(tx, sink, id, chunk_bytes, max_chunks, max_manifest_bytes, Compression::None).await
+}
+
+/// As [`export_in`], for an export whose chunk objects are compressed as
+/// `compression` says.
+async fn export_packed(
+	tx: &surrealdb_datastore::Transaction,
+	sink: &dyn Sink,
+	id: &str,
+	chunk_bytes: usize,
+	compression: Compression,
+) -> (Result<String, Failure>, Vec<String>) {
+	export_with(tx, sink, id, chunk_bytes, MAX_CHUNKS, MAX_MANIFEST_BYTES, compression).await
+}
+
+/// As [`export_bounded`], with the chunk objects compressed as `compression`
+/// says.
+async fn export_with(
+	tx: &surrealdb_datastore::Transaction,
+	sink: &dyn Sink,
+	id: &str,
+	chunk_bytes: usize,
+	max_chunks: usize,
+	max_manifest_bytes: usize,
+	compression: Compression,
+) -> (Result<String, Failure>, Vec<String>) {
 	let written = Written::default();
 	let stop = CancellationToken::new();
 	let export = Export {
 		id,
 		chunk_bytes,
 		sink,
+		compression,
 		retry: quick_retry(),
 		max_chunks,
 		max_manifest_bytes,
 		stop: &stop,
 		fail_read_after_pieces: None,
+		compress_hook: None,
 	};
 	let result = export.run(tx, &written, &|_| {}).await;
-	(result, written.keys(id))
+	let keys = written.keys(id);
+	// A finished export releases its lock, as the job does
+	if result.is_ok() {
+		sink.delete(&lock_key(id)).await.unwrap();
+	}
+	(result, keys)
 }
 
 // --------------------------------------------------
@@ -290,6 +397,33 @@ fn read_len(input: &[u8]) -> Result<(&[u8], &[u8])> {
 	Ok(rest.split_at(len))
 }
 
+tokio::task_local! {
+	/// The compression the exports a test plans or serves ask for, while
+	/// [`under_both`] sets it.
+	static COMPRESSION: Compression;
+}
+
+/// The compression the exports a test plans or serves ask for: the one
+/// [`under_both`] is running the test with, or else the default, as a server
+/// whose setting is unset has.
+fn compression() -> Compression {
+	COMPRESSION.try_with(|compression| *compression).unwrap_or_else(|_| Compression::default())
+}
+
+/// Runs `test` once with each compression, so a path through an export's end
+/// (a lease, a cancel, an abandoned chunk, a removal) is taken both by chunks
+/// written as they are and by chunks written as zstd frames.
+async fn under_both<F, Fut>(test: F) -> Result<()>
+where
+	F: Fn() -> Fut,
+	Fut: std::future::Future<Output = Result<()>>,
+{
+	for each in [Compression::None, Compression::Zstd] {
+		COMPRESSION.scope(each, test()).await.with_context(|| format!("with {each:?}"))?;
+	}
+	Ok(())
+}
+
 /// Accepts an export only if every rule of the documented verification holds.
 fn verify(objects: &BTreeMap<String, Vec<u8>>, id: &str) -> Result<Verified> {
 	verify_as(objects, id, true)
@@ -303,7 +437,12 @@ fn verify_as(
 ) -> Result<Verified> {
 	let manifest = objects.get(&manifest_key(id)).context("the export has no manifest")?;
 	let manifest: Manifest = serde_json::from_slice(manifest)?;
-	ensure!(manifest.format == 1, "unknown manifest format");
+	// Format 1 stores each chunk object as it is; format 3 as one zstd frame of it
+	let compressed = match (manifest.format, manifest.compression.as_deref()) {
+		(1, None) => false,
+		(3, Some("zstd")) => true,
+		(format, compression) => bail!("unknown manifest format {format} ({compression:?})"),
+	};
 	ensure!(manifest.export_id == id, "the manifest is for another export");
 	if require_version {
 		manifest.keyspace_version.check()?;
@@ -325,9 +464,32 @@ fn verify_as(
 	let (mut total_frames, mut total_bytes) = (0u64, 0u64);
 	for (index, chunk) in manifest.chunks.iter().enumerate() {
 		ensure!(chunk.name == format!("chunks/{index:08}"), "chunk {index} is misnamed");
-		let object = objects
+		let stored = objects
 			.get(&format!("/{id}/{}", chunk.name))
 			.with_context(|| format!("chunk {index} is missing"))?;
+		let unpacked;
+		let object = if compressed {
+			let stored_bytes =
+				chunk.stored_bytes.context("a compressed chunk has no stored_bytes")?;
+			ensure!(stored.len() as u64 == stored_bytes, "chunk {index} has the wrong stored size");
+			// One frame of a chunk never outgrows the chunk by more than this, so an
+			// importer bounds what it fetches before it decompresses anything
+			ensure!(
+				stored_bytes <= chunk.bytes + chunk.bytes / 256 + 1024,
+				"chunk {index} is stored larger than one frame of it can be"
+			);
+			// Exactly one frame, with nothing after it
+			ensure!(
+				zstd::zstd_safe::find_frame_compressed_size(stored) == Ok(stored.len()),
+				"chunk {index} is not one zstd frame"
+			);
+			unpacked = zstd::stream::decode_all(stored.as_slice())
+				.with_context(|| format!("chunk {index} does not decompress"))?;
+			&unpacked
+		} else {
+			ensure!(chunk.stored_bytes.is_none(), "an uncompressed chunk has stored_bytes");
+			stored
+		};
 		ensure!(object.len() as u64 == chunk.bytes, "chunk {index} has the wrong size");
 		ensure!(object.len() > DIGEST_LEN, "chunk {index} is shorter than its trailer");
 		let (body, trailer) = object.split_at(object.len() - DIGEST_LEN - 1);
@@ -578,6 +740,215 @@ async fn an_export_carries_the_keyspace_and_ends_with_the_streams_digest() -> Re
 	Ok(())
 }
 
+/// An export with no compression, which `none` asks for, writes the manifest
+/// format 1 lays out, field for field and in order, with nothing added.
+#[tokio::test]
+async fn an_uncompressed_export_writes_format_1_field_for_field() -> Result<()> {
+	// zstd is the default, so format 1 is written only when `none` is asked for,
+	// which the export below does
+	assert_eq!(Compression::default(), Compression::Zstd);
+	let ds = rows_of(&[10_000; 20]).await?;
+	let sink = MemSink::default();
+	let (result, _) = export_to(&ds, &sink, "e", 64 * 1024).await;
+	result.map_err(|f| anyhow::anyhow!(f.message()))?;
+	let objects = sink.objects();
+	let written = std::str::from_utf8(&objects[&manifest_key("e")])?;
+	let manifest: Manifest = serde_json::from_str(written)?;
+	assert!(manifest.chunks.len() > 1);
+	let records: Vec<String> = manifest
+		.chunks
+		.iter()
+		.map(|chunk| {
+			format!(
+				r#"{{"name":"{}","first_key":"{}","last_key":"{}","frames":{},"bytes":{},"blake3":"{}"}}"#,
+				chunk.name,
+				chunk.first_key,
+				chunk.last_key,
+				chunk.frames,
+				chunk.bytes,
+				chunk.blake3
+			)
+		})
+		.collect();
+	let expected = format!(
+		r#"{{"format":1,"export_id":"e","keyspace_version":{},"stream_header":"{}","version_key_value":{},"chunks":[{}],"total_frames":{},"total_bytes":{},"total_digest":"{}"}}"#,
+		serde_json::to_string(&manifest.keyspace_version)?,
+		manifest.stream_header,
+		serde_json::to_string(&manifest.version_key_value)?,
+		records.join(","),
+		manifest.total_frames,
+		manifest.total_bytes,
+		manifest.total_digest,
+	);
+	assert_eq!(written, expected);
+	// The chunk objects are stored as they are encoded
+	for (index, chunk) in manifest.chunks.iter().enumerate() {
+		let object = &objects[&chunk_key("e", u32::try_from(index)?)];
+		assert_eq!(object.len() as u64, chunk.bytes);
+		let digest =
+			object.last_chunk::<DIGEST_LEN>().context("a chunk is shorter than a digest")?;
+		assert_eq!(encode_hex(digest), chunk.blake3);
+	}
+	verify(&objects, "e")?;
+	Ok(())
+}
+
+/// A compressed export carries what an uncompressed one of the same snapshot
+/// does: each chunk object is one zstd frame of exactly the uncompressed object,
+/// and the manifest is format 1's with format 3, `compression` and each chunk's
+/// `stored_bytes`.
+#[tokio::test]
+async fn a_compressed_export_is_the_uncompressed_one_with_each_chunk_in_one_zstd_frame()
+-> Result<()> {
+	let ds = rows_of(&[10_000; 60]).await?;
+	let tx = ds.transaction(TransactionType::Read).await?;
+	let sink = MemSink::default();
+	let (plain, _) = export_packed(&tx, &sink, "plain", 64 * 1024, Compression::None).await;
+	let (packed, written) = export_packed(&tx, &sink, "packed", 64 * 1024, Compression::Zstd).await;
+	tx.cancel().await?;
+	plain.map_err(|f| anyhow::anyhow!(f.message()))?;
+	assert_eq!(packed.map_err(|f| anyhow::anyhow!(f.message()))?, manifest_key("packed"));
+	let objects = sink.objects();
+
+	// Both verify, and carry the same keyspace under the stream's digest
+	let plain_verified = verify(&objects, "plain")?;
+	let packed_verified = verify(&objects, "packed")?;
+	assert!(plain_verified.chunks > 3, "the export came in {} chunks", plain_verified.chunks);
+	assert_eq!(packed_verified.chunks, plain_verified.chunks);
+	assert_eq!(packed_verified.frames, plain_verified.frames);
+	assert_eq!(packed_verified.total_digest, stream_digest(&ds).await?.0);
+	assert_eq!(packed_verified.total_digest, plain_verified.total_digest);
+
+	// Each compressed chunk object decompresses to exactly the uncompressed one,
+	// and is stored smaller
+	for index in 0..u32::try_from(plain_verified.chunks)? {
+		let stored = &objects[&chunk_key("packed", index)];
+		let unpacked = zstd::stream::decode_all(stored.as_slice())?;
+		assert_eq!(unpacked, objects[&chunk_key("plain", index)], "chunk {index}");
+		assert!(stored.len() < unpacked.len(), "chunk {index} did not shrink");
+	}
+	// The chunks were written, then the manifest, and nothing else
+	let in_order: Vec<String> = (0..u32::try_from(packed_verified.chunks)?)
+		.map(|n| chunk_key("packed", n))
+		.chain([manifest_key("packed")])
+		.collect();
+	assert_eq!(written, in_order);
+
+	// Sizes, digests and totals are of the uncompressed objects; `stored_bytes` is
+	// the size of the object as stored, and is all that differs with the format
+	let plain: Value = serde_json::from_slice(&objects[&manifest_key("plain")])?;
+	let mut packed: Value = serde_json::from_slice(&objects[&manifest_key("packed")])?;
+	assert_eq!(packed["format"], ZSTD_MANIFEST_FORMAT);
+	assert_eq!(packed["compression"], "zstd");
+	let records = packed["chunks"].as_array_mut().context("no chunks")?;
+	for (index, record) in records.iter_mut().enumerate() {
+		let record = record.as_object_mut().context("a chunk record is not an object")?;
+		let stored = record.remove("stored_bytes").context("a chunk has no stored_bytes")?;
+		let object = &objects[&chunk_key("packed", u32::try_from(index)?)];
+		assert_eq!(stored, object.len() as u64, "chunk {index}");
+	}
+	let packed = packed.as_object_mut().context("the manifest is not an object")?;
+	packed.remove("compression");
+	packed.insert("format".to_owned(), json!(MANIFEST_FORMAT));
+	packed.insert("export_id".to_owned(), json!("plain"));
+	assert_eq!(Value::Object(packed.clone()), plain);
+	Ok(())
+}
+
+/// A chunk that does not compress, and that spans several pieces of the stream,
+/// is still stored as exactly one zstd frame, no larger than the bound an
+/// importer holds a format 3 chunk to.
+#[tokio::test]
+async fn an_incompressible_chunk_of_many_pieces_is_one_frame_within_its_bound() -> Result<()> {
+	// Values of BLAKE3 output, which zstd cannot shrink
+	let ds = seeded().await?;
+	let tx = ds.transaction(TransactionType::Write).await?;
+	for n in 0u32..48 {
+		let mut value = vec![0u8; 100_000];
+		blake3::Hasher::new().update(&n.to_le_bytes()).finalize_xof().fill(&mut value);
+		tx.set(Key::from(format!("/zz-noise-{n:05}").into_bytes()), value).await?;
+	}
+	tx.commit().await?;
+	let tx = ds.transaction(TransactionType::Read).await?;
+	let sink = MemSink::default();
+	let chunk_bytes = 3 * CHUNK_BYTES;
+	let (result, _) = export_packed(&tx, &sink, "e", chunk_bytes, Compression::Zstd).await;
+	tx.cancel().await?;
+	result.map_err(|f| anyhow::anyhow!(f.message()))?;
+	let objects = sink.objects();
+	// The reference reader holds every chunk to one frame and to the bound
+	let verified = verify(&objects, "e")?;
+	assert!(verified.chunks > 1, "the export came in {} chunks", verified.chunks);
+	let manifest: Manifest = serde_json::from_slice(&objects[&manifest_key("e")])?;
+	for (index, chunk) in manifest.chunks.iter().enumerate() {
+		let stored = &objects[&chunk_key("e", u32::try_from(index)?)];
+		// Several pieces of the stream went into the one frame
+		assert!(chunk.bytes > 2 * CHUNK_BYTES as u64 || index + 1 == manifest.chunks.len());
+		assert_eq!(zstd::zstd_safe::find_frame_compressed_size(stored), Ok(stored.len()));
+		assert!(stored.len() as u64 <= chunk.bytes + chunk.bytes / 256 + 1024, "chunk {index}");
+	}
+	Ok(())
+}
+
+/// An export stopped while a piece is being compressed returns only once that
+/// compression has ended, so no blocking task, nor the copy of the piece it
+/// holds, outlives the attempt that started it.
+#[tokio::test]
+async fn a_stop_during_a_compression_waits_for_it_to_end() -> Result<()> {
+	let ds = rows_of(&[10_000; 60]).await?;
+	let tx = ds.transaction(TransactionType::Read).await?;
+	let sink = MemSink::default();
+	let stop = CancellationToken::new();
+	let hook = CompressHook {
+		delay: Duration::from_millis(500),
+		..CompressHook::default()
+	};
+	let running = Arc::clone(&hook.running);
+	let export = Export {
+		id: "e",
+		chunk_bytes: 64 * 1024,
+		sink: &sink,
+		compression: Compression::Zstd,
+		retry: quick_retry(),
+		max_chunks: MAX_CHUNKS,
+		max_manifest_bytes: MAX_MANIFEST_BYTES,
+		stop: &stop,
+		fail_read_after_pieces: None,
+		compress_hook: Some(hook),
+	};
+	let written = Written::default();
+	let (result, stopped) = tokio::join!(export.run(&tx, &written, &|_| {}), async {
+		until("a compression", &|| running.load(Ordering::SeqCst) > 0).await?;
+		stop.cancel();
+		anyhow::Ok(())
+	});
+	tx.cancel().await?;
+	stopped?;
+	assert!(matches!(result, Err(Failure::Stopped)), "{result:?}");
+	assert_eq!(running.load(Ordering::SeqCst), 0, "a compression outlived the export");
+	Ok(())
+}
+
+/// A compressed chunk whose upload fails is compressed again from its first
+/// frame on the retry, so the object stored is one whole zstd frame.
+#[tokio::test]
+async fn a_retried_compressed_chunk_is_compressed_afresh() -> Result<()> {
+	let ds = rows_of(&[10_000; 60]).await?;
+	let (digest, _) = stream_digest(&ds).await?;
+	let sink = MemSink::default();
+	sink.fail_first_attempts.store(true, Ordering::SeqCst);
+	let tx = ds.transaction(TransactionType::Read).await?;
+	let (result, _) = export_packed(&tx, &sink, "e", 64 * 1024, Compression::Zstd).await;
+	tx.cancel().await?;
+	result.map_err(|f| anyhow::anyhow!(f.message()))?;
+	let verified = verify(&sink.objects(), "e")?;
+	assert_eq!(verified.total_digest, digest);
+	let chunks = verified.chunks;
+	let puts = sink.puts.load(Ordering::SeqCst);
+	assert_eq!(puts, 2 * chunks + 1, "{puts} puts for {chunks} chunks");
+	Ok(())
+}
+
 #[tokio::test]
 async fn a_last_chunk_that_closes_on_the_last_key_is_followed_by_no_attempt() -> Result<()> {
 	// Every row is one frame of at least the chunk size, so every chunk closes, the
@@ -691,76 +1062,93 @@ async fn an_upload_that_fails_without_reading_does_not_stall_the_export() -> Res
 	);
 	assert_eq!(sink.puts.load(Ordering::SeqCst), 3);
 	assert_eq!(written, [chunk_key("e", 0)]);
-	assert!(sink.objects().is_empty());
+	// The export leaves only its lock, which the job removes with what it wrote
+	assert_eq!(sink.objects().into_keys().collect::<Vec<_>>(), [lock_key("e")]);
 	Ok(())
 }
 
 #[tokio::test]
 async fn a_source_that_fails_behind_a_stalled_upload_ends_the_export_at_once() -> Result<()> {
-	// One chunk of many pieces, an upload that never reads its body, so the channel
-	// fills, and a read that fails once it has: nothing waits on the upload to fail
-	let ds = rows_of(&[100_000; 100]).await?;
-	let sink = MemSink::default();
-	sink.hang.store(true, Ordering::SeqCst);
-	let tx = ds.transaction(TransactionType::Read).await?;
-	let stop = CancellationToken::new();
-	let export = Export {
-		id: "e",
-		chunk_bytes: 64 << 20,
-		sink: &sink,
-		retry: quick_retry(),
-		max_chunks: MAX_CHUNKS,
-		max_manifest_bytes: MAX_MANIFEST_BYTES,
-		stop: &stop,
-		fail_read_after_pieces: Some(CHANNEL_DEPTH as u64),
-	};
-	let written = Written::default();
-	let result = tokio::time::timeout(Duration::from_secs(20), export.run(&tx, &written, &|_| {}))
-		.await
-		.context("the export waited on a stalled upload after its source failed")?;
-	tx.cancel().await?;
-	let failure = result.unwrap_err();
-	assert!(
-		matches!(&failure, Failure::Source(err) if err.to_string().contains("injected")),
-		"unexpected failure {failure:?}"
-	);
-	// One attempt: a source that fails is not retried
-	assert_eq!(sink.puts.load(Ordering::SeqCst), 1);
-	assert!(sink.objects().is_empty());
-	Ok(())
+	under_both(|| async {
+		// One chunk of many pieces, an upload that never reads its body, so the channel
+		// fills, and a read that fails once it has: nothing waits on the upload to fail
+		let ds = rows_of(&[100_000; 100]).await?;
+		let sink = MemSink::default();
+		sink.hang.store(true, Ordering::SeqCst);
+		let tx = ds.transaction(TransactionType::Read).await?;
+		let stop = CancellationToken::new();
+		let export = Export {
+			id: "e",
+			chunk_bytes: 64 << 20,
+			sink: &sink,
+			compression: compression(),
+			retry: quick_retry(),
+			max_chunks: MAX_CHUNKS,
+			max_manifest_bytes: MAX_MANIFEST_BYTES,
+			stop: &stop,
+			fail_read_after_pieces: Some(CHANNEL_DEPTH as u64),
+			compress_hook: None,
+		};
+		let written = Written::default();
+		let result =
+			tokio::time::timeout(Duration::from_secs(20), export.run(&tx, &written, &|_| {}))
+				.await
+				.context("the export waited on a stalled upload after its source failed")?;
+		tx.cancel().await?;
+		let failure = result.unwrap_err();
+		assert!(
+			matches!(&failure, Failure::Source(err) if err.to_string().contains("injected")),
+			"unexpected failure {failure:?}"
+		);
+		// One attempt: a source that fails is not retried
+		assert_eq!(sink.puts.load(Ordering::SeqCst), 1);
+		assert_eq!(sink.objects().into_keys().collect::<Vec<_>>(), [lock_key("e")]);
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
 async fn a_source_that_fails_mid_chunk_ends_the_upload_before_the_export_fails() -> Result<()> {
-	// One chunk of many pieces, an upload that reads its body, and a read that fails
-	// part way: the upload sees its body end with an error, and so abandons the
-	// object, before the export reports the failure
-	let ds = rows_of(&[100_000; 100]).await?;
-	let sink = MemSink::default();
-	let tx = ds.transaction(TransactionType::Read).await?;
-	let stop = CancellationToken::new();
-	let export = Export {
-		id: "e",
-		chunk_bytes: 64 << 20,
-		sink: &sink,
-		retry: quick_retry(),
-		max_chunks: MAX_CHUNKS,
-		max_manifest_bytes: MAX_MANIFEST_BYTES,
-		stop: &stop,
-		fail_read_after_pieces: Some(2),
-	};
-	let written = Written::default();
-	let result = export.run(&tx, &written, &|_| {}).await;
-	tx.cancel().await?;
-	let failure = result.unwrap_err();
-	assert!(
-		matches!(&failure, Failure::Source(err) if err.to_string().contains("injected")),
-		"unexpected failure {failure:?}"
-	);
-	assert_eq!(sink.abandoned(), [chunk_key("e", 0)], "the upload did not see the body's error");
-	assert_eq!(sink.puts.load(Ordering::SeqCst), 1);
-	assert!(sink.objects().is_empty());
-	Ok(())
+	under_both(|| async {
+		// One chunk of many pieces, an upload that reads its body, and a read that fails
+		// part way: the upload sees its body end with an error, and so abandons the
+		// object, before the export reports the failure
+		let ds = rows_of(&[100_000; 100]).await?;
+		let sink = MemSink::default();
+		let tx = ds.transaction(TransactionType::Read).await?;
+		let stop = CancellationToken::new();
+		let export = Export {
+			id: "e",
+			chunk_bytes: 64 << 20,
+			sink: &sink,
+			compression: compression(),
+			retry: quick_retry(),
+			max_chunks: MAX_CHUNKS,
+			max_manifest_bytes: MAX_MANIFEST_BYTES,
+			stop: &stop,
+			fail_read_after_pieces: Some(2),
+			compress_hook: None,
+		};
+		let written = Written::default();
+		let result = export.run(&tx, &written, &|_| {}).await;
+		tx.cancel().await?;
+		let failure = result.unwrap_err();
+		assert!(
+			matches!(&failure, Failure::Source(err) if err.to_string().contains("injected")),
+			"unexpected failure {failure:?}"
+		);
+		assert_eq!(
+			sink.abandoned(),
+			[chunk_key("e", 0)],
+			"the upload did not see the body's error"
+		);
+		assert_eq!(sink.puts.load(Ordering::SeqCst), 1);
+		// No chunk was stored; the lock stays for the caller, which removes it last
+		assert_eq!(sink.objects().keys().collect::<Vec<_>>(), [&lock_key("e")]);
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
@@ -1195,9 +1583,15 @@ fn spec(id: &str) -> Spec {
 /// an export stopped behind a write that never ends gives up on it within a
 /// second.
 fn plan(ds: &Arc<Datastore>, sink: &Arc<MemSink>, lease: Duration) -> Plan {
+	plan_to(ds, Arc::clone(sink) as Arc<dyn Sink>, lease)
+}
+
+/// As [`plan`], for an export to any destination.
+fn plan_to(ds: &Arc<Datastore>, sink: Arc<dyn Sink>, lease: Duration) -> Plan {
 	Plan {
 		datastore: Arc::clone(ds),
-		sink: Arc::clone(sink) as Arc<dyn Sink>,
+		sink,
+		compression: compression(),
 		destination: "memory".to_owned(),
 		secrets: Secrets::default(),
 		began: common::time::Instant::now(),
@@ -1273,104 +1667,122 @@ async fn a_start_is_idempotent_by_id_and_one_export_runs_at_a_time() -> Result<(
 
 #[tokio::test]
 async fn cancelling_winds_the_export_down_and_frees_its_place() -> Result<()> {
-	let ds = seeded().await?;
-	let sink = Arc::new(MemSink::default());
-	sink.hang.store(true, Ordering::SeqCst);
-	let jobs = Arc::new(Jobs::default());
-	let first = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
+	under_both(|| async {
+		let ds = seeded().await?;
+		let sink = Arc::new(MemSink::default());
+		sink.hang.store(true, Ordering::SeqCst);
+		let jobs = Arc::new(Jobs::default());
+		let first =
+			created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
 
-	assert!(first.cancel().await, "the export did not wind down");
-	let report = first.report();
-	assert_eq!(report.state, State::Cancelled);
-	assert!(
-		report.finished_at.is_some() && report.error.is_none() && report.manifest_key.is_none()
-	);
-	assert!(sink.objects().is_empty(), "a cancelled export left objects behind");
-	// Cancelling an export that has ended changes nothing
-	assert!(first.cancel().await);
-	assert_eq!(first.report().state, State::Cancelled);
+		assert!(first.cancel().await, "the export did not wind down");
+		let report = first.report();
+		assert_eq!(report.state, State::Cancelled);
+		assert!(
+			report.finished_at.is_some() && report.error.is_none() && report.manifest_key.is_none()
+		);
+		assert!(sink.objects().is_empty(), "a cancelled export left objects behind");
+		// Cancelling an export that has ended changes nothing
+		assert!(first.cancel().await);
+		assert_eq!(first.report().state, State::Cancelled);
 
-	// The place is free: another export starts, and runs to the end
-	sink.hang.store(false, Ordering::SeqCst);
-	let second = created(jobs.start(spec("two"), plan(&ds, &sink, Duration::from_secs(60)), None));
-	settled(&second).await?;
-	let report = second.report();
-	assert_eq!(report.state, State::Finished, "{report:?}");
-	assert_eq!(report.manifest_key.as_deref(), Some("/two/manifest.json"));
-	assert!(report.keys > 40 && report.chunks > 1 && report.bytes > 0);
-	verify(&sink.objects(), "two")?;
-	// The ended exports are still held
-	assert_eq!(jobs.get("one").unwrap().report().state, State::Cancelled);
-	Ok(())
+		// The place is free: another export starts, and runs to the end
+		sink.hang.store(false, Ordering::SeqCst);
+		let second =
+			created(jobs.start(spec("two"), plan(&ds, &sink, Duration::from_secs(60)), None));
+		settled(&second).await?;
+		let report = second.report();
+		assert_eq!(report.state, State::Finished, "{report:?}");
+		assert_eq!(report.manifest_key.as_deref(), Some("/two/manifest.json"));
+		assert!(report.keys > 40 && report.chunks > 1 && report.bytes > 0);
+		verify(&sink.objects(), "two")?;
+		// The ended exports are still held
+		assert_eq!(jobs.get("one").unwrap().report().state, State::Cancelled);
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
 async fn a_removal_that_stalls_is_cut_off_and_the_cancel_sees_the_export_wound_down() -> Result<()>
 {
-	let ds = seeded().await?;
-	let sink = Arc::new(MemSink::default());
-	// The first chunk's upload never completes, and every removal takes far longer
-	// than the wind-down window
-	sink.hang.store(true, Ordering::SeqCst);
-	sink.delete_millis.store(30_000, Ordering::SeqCst);
-	let jobs = Arc::new(Jobs::default());
-	let stalling = Plan {
-		wind_down: Duration::from_millis(300),
-		cancel_wait: Duration::from_millis(300) + WIND_DOWN_GRACE,
-		..plan(&ds, &sink, Duration::from_secs(60))
-	};
-	let job = created(jobs.start(spec("one"), stalling, None));
-	// Let the export record its first chunk before it is cancelled
-	while sink.puts.load(Ordering::SeqCst) == 0 {
-		tokio::time::sleep(Duration::from_millis(5)).await;
-	}
+	under_both(|| async {
+		let ds = seeded().await?;
+		let sink = Arc::new(MemSink::default());
+		// The first chunk's upload never completes, and every removal takes far longer
+		// than the wind-down window
+		sink.hang.store(true, Ordering::SeqCst);
+		sink.delete_millis.store(30_000, Ordering::SeqCst);
+		let jobs = Arc::new(Jobs::default());
+		let stalling = Plan {
+			wind_down: Duration::from_millis(300),
+			cancel_wait: Duration::from_millis(300) + WIND_DOWN_GRACE,
+			..plan(&ds, &sink, Duration::from_secs(60))
+		};
+		let job = created(jobs.start(spec("one"), stalling, None));
+		// Let the export record its first chunk before it is cancelled
+		while sink.puts.load(Ordering::SeqCst) == 0 {
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
 
-	let asked = tokio::time::Instant::now();
-	assert!(job.cancel().await, "the cancel answered before the export wound down");
-	assert!(asked.elapsed() < Duration::from_secs(5), "the wind-down took {:?}", asked.elapsed());
-	assert_eq!(job.report().state, State::Cancelled);
-	assert_eq!(sink.removals(), [chunk_key("one", 0)]);
+		let asked = tokio::time::Instant::now();
+		assert!(job.cancel().await, "the cancel answered before the export wound down");
+		assert!(
+			asked.elapsed() < Duration::from_secs(5),
+			"the wind-down took {:?}",
+			asked.elapsed()
+		);
+		assert_eq!(job.report().state, State::Cancelled);
+		assert_eq!(sink.removals(), [chunk_key("one", 0)]);
 
-	// The place is free, though the removal never finished
-	sink.hang.store(false, Ordering::SeqCst);
-	sink.delete_millis.store(0, Ordering::SeqCst);
-	let next = created(jobs.start(spec("two"), plan(&ds, &sink, Duration::from_secs(60)), None));
-	settled(&next).await?;
-	assert_eq!(next.report().state, State::Finished);
-	Ok(())
+		// The place is free, though the removal never finished
+		sink.hang.store(false, Ordering::SeqCst);
+		sink.delete_millis.store(0, Ordering::SeqCst);
+		let next =
+			created(jobs.start(spec("two"), plan(&ds, &sink, Duration::from_secs(60)), None));
+		settled(&next).await?;
+		assert_eq!(next.report().state, State::Finished);
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
 async fn a_server_that_stops_winds_down_the_exports_it_started() -> Result<()> {
-	let ds = seeded().await?;
-	let sink = Arc::new(MemSink::default());
-	sink.hang.store(true, Ordering::SeqCst);
-	let jobs = Arc::new(Jobs::default());
-	let server = tokio_util::sync::CancellationToken::new();
-	let shutdown = Shutdown::new(&server);
-	let job = created(jobs.start(
-		spec("one"),
-		plan(&ds, &sink, Duration::from_secs(60)),
-		Some(&shutdown),
-	));
-	while sink.puts.load(Ordering::SeqCst) == 0 {
-		tokio::time::sleep(Duration::from_millis(5)).await;
-	}
+	under_both(|| async {
+		let ds = seeded().await?;
+		let sink = Arc::new(MemSink::default());
+		sink.hang.store(true, Ordering::SeqCst);
+		let jobs = Arc::new(Jobs::default());
+		let server = tokio_util::sync::CancellationToken::new();
+		let shutdown = Shutdown::new(&server);
+		let job = created(jobs.start(
+			spec("one"),
+			plan(&ds, &sink, Duration::from_secs(60)),
+			Some(&shutdown),
+		));
+		while sink.puts.load(Ordering::SeqCst) == 0 {
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
 
-	// The server stops: its token alone ends the export, which releases its snapshot
-	// and removes what it wrote
-	server.cancel();
-	settled(&job).await?;
-	// And the hold, which the server waits on before it closes the datastore, has
-	// nothing left to wait for
-	tokio::time::timeout(Duration::from_secs(5), shutdown.wind_down())
-		.await
-		.context("the hold waited on an export that had ended")?;
-	let report = job.report();
-	assert_eq!(report.state, State::Cancelled, "{report:?}");
-	assert_eq!(sink.removals(), [chunk_key("one", 0)]);
-	assert!(jobs.find(&spec("two")).is_none(), "the export still holds its place");
-	Ok(())
+		// The server stops: its token alone ends the export, which releases its snapshot
+		// and removes what it wrote
+		server.cancel();
+		settled(&job).await?;
+		// And the hold, which the server waits on before it closes the datastore, has
+		// nothing left to wait for
+		tokio::time::timeout(Duration::from_secs(5), shutdown.wind_down())
+			.await
+			.context("the hold waited on an export that had ended")?;
+		let report = job.report();
+		assert_eq!(report.state, State::Cancelled, "{report:?}");
+		// The write it gave up on may still complete, so the lock keeps the id fenced
+		assert_eq!(sink.removals(), [chunk_key("one", 0)]);
+		assert!(sink.objects().contains_key(&lock_key("one")), "{:?}", sink.objects().keys());
+		assert!(jobs.find(&spec("two")).is_none(), "the export still holds its place");
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
@@ -1451,22 +1863,27 @@ async fn a_cancel_that_outlasts_its_wait_reports_the_export_still_running() -> R
 
 #[tokio::test]
 async fn a_forgotten_export_ends_when_its_lease_does() -> Result<()> {
-	let ds = seeded().await?;
-	let sink = Arc::new(MemSink::default());
-	sink.hang.store(true, Ordering::SeqCst);
-	let jobs = Arc::new(Jobs::default());
-	let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_millis(200)), None));
-	settled(&job).await?;
-	let report = job.report();
-	assert_eq!(report.state, State::Failed);
-	assert!(report.error.as_deref().is_some_and(|e| e.contains("lease")), "{report:?}");
-	assert!(report.manifest_key.is_none());
-	// The place is free again
-	sink.hang.store(false, Ordering::SeqCst);
-	let next = created(jobs.start(spec("two"), plan(&ds, &sink, Duration::from_secs(60)), None));
-	settled(&next).await?;
-	assert_eq!(next.report().state, State::Finished);
-	Ok(())
+	under_both(|| async {
+		let ds = seeded().await?;
+		let sink = Arc::new(MemSink::default());
+		sink.hang.store(true, Ordering::SeqCst);
+		let jobs = Arc::new(Jobs::default());
+		let job =
+			created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_millis(200)), None));
+		settled(&job).await?;
+		let report = job.report();
+		assert_eq!(report.state, State::Failed);
+		assert!(report.error.as_deref().is_some_and(|e| e.contains("lease")), "{report:?}");
+		assert!(report.manifest_key.is_none());
+		// The place is free again
+		sink.hang.store(false, Ordering::SeqCst);
+		let next =
+			created(jobs.start(spec("two"), plan(&ds, &sink, Duration::from_secs(60)), None));
+		settled(&next).await?;
+		assert_eq!(next.report().state, State::Finished);
+		Ok(())
+	})
+	.await
 }
 
 /// The plan of an export whose wind-down window outlasts the slow writes of a
@@ -1492,105 +1909,134 @@ async fn until(what: &str, ready: &dyn Fn() -> bool) -> Result<()> {
 
 #[tokio::test]
 async fn a_cancel_waits_for_the_write_in_flight_before_it_removes_what_was_written() -> Result<()> {
-	let ds = seeded().await?;
-	let sink = Arc::new(MemSink::default());
-	// A write commits a while after its body is read whole, and commits whether or
-	// not it is still awaited, as a request already sent does
-	sink.commit_millis.store(500, Ordering::SeqCst);
-	let jobs = Arc::new(Jobs::default());
-	let job =
-		created(jobs.start(spec("one"), patient_plan(&ds, &sink, Duration::from_secs(60)), None));
-	until("the first chunk's commit", &|| sink.committing.load(Ordering::SeqCst) > 0).await?;
+	under_both(|| async {
+		let ds = seeded().await?;
+		let sink = Arc::new(MemSink::default());
+		// A write commits a while after its body is read whole, and commits whether or
+		// not it is still awaited, as a request already sent does
+		sink.commit_millis.store(500, Ordering::SeqCst);
+		let jobs = Arc::new(Jobs::default());
+		let job = created(jobs.start(
+			spec("one"),
+			patient_plan(&ds, &sink, Duration::from_secs(60)),
+			None,
+		));
+		until("the first chunk's commit", &|| sink.committing.load(Ordering::SeqCst) > 0).await?;
 
-	assert!(job.cancel().await, "the export did not wind down");
-	let report = job.report();
-	assert_eq!(report.state, State::Cancelled, "{report:?}");
-	// The commit in flight landed before the removal, which took it away: an export
-	// that dropped the write would have removed nothing and seen the chunk land
-	// after it had wound down
-	tokio::time::sleep(Duration::from_millis(1_000)).await;
-	assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
-	assert_eq!(sink.removals(), [chunk_key("one", 0)]);
-	assert_eq!(sink.committing.load(Ordering::SeqCst), 1, "a chunk was written after the cancel");
-	Ok(())
+		assert!(job.cancel().await, "the export did not wind down");
+		let report = job.report();
+		assert_eq!(report.state, State::Cancelled, "{report:?}");
+		// The commit in flight landed before the removal, which took it away: an export
+		// that dropped the write would have removed nothing and seen the chunk land
+		// after it had wound down
+		tokio::time::sleep(Duration::from_millis(1_000)).await;
+		assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
+		assert_eq!(sink.removals(), [chunk_key("one", 0), lock_key("one")]);
+		assert_eq!(
+			sink.committing.load(Ordering::SeqCst),
+			1,
+			"a chunk was written after the cancel"
+		);
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
 async fn a_lease_that_ends_during_a_write_waits_for_it_before_it_removes_what_was_written()
 -> Result<()> {
-	let ds = seeded().await?;
-	let sink = Arc::new(MemSink::default());
-	// The first chunk's commit outlasts the lease
-	sink.commit_millis.store(2_000, Ordering::SeqCst);
-	let jobs = Arc::new(Jobs::default());
-	let job =
-		created(jobs.start(spec("one"), patient_plan(&ds, &sink, Duration::from_secs(1)), None));
-	until("the first chunk's commit", &|| sink.committing.load(Ordering::SeqCst) > 0).await?;
-	settled(&job).await?;
-	let report = job.report();
-	assert_eq!(report.state, State::Failed, "{report:?}");
-	assert!(report.error.as_deref().is_some_and(|e| e.contains("lease")), "{report:?}");
-	assert!(report.manifest_key.is_none());
-	// Nothing lands after the export has wound down
-	tokio::time::sleep(Duration::from_millis(1_500)).await;
-	assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
-	assert_eq!(sink.removals(), [chunk_key("one", 0)]);
-	assert_eq!(sink.committing.load(Ordering::SeqCst), 1, "a chunk was written after the lease");
-	Ok(())
+	under_both(|| async {
+		let ds = seeded().await?;
+		let sink = Arc::new(MemSink::default());
+		// The first chunk's commit outlasts the lease
+		sink.commit_millis.store(2_000, Ordering::SeqCst);
+		let jobs = Arc::new(Jobs::default());
+		let job = created(jobs.start(
+			spec("one"),
+			patient_plan(&ds, &sink, Duration::from_secs(1)),
+			None,
+		));
+		until("the first chunk's commit", &|| sink.committing.load(Ordering::SeqCst) > 0).await?;
+		settled(&job).await?;
+		let report = job.report();
+		assert_eq!(report.state, State::Failed, "{report:?}");
+		assert!(report.error.as_deref().is_some_and(|e| e.contains("lease")), "{report:?}");
+		assert!(report.manifest_key.is_none());
+		// Nothing lands after the export has wound down
+		tokio::time::sleep(Duration::from_millis(1_500)).await;
+		assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
+		assert_eq!(sink.removals(), [chunk_key("one", 0), lock_key("one")]);
+		assert_eq!(
+			sink.committing.load(Ordering::SeqCst),
+			1,
+			"a chunk was written after the lease"
+		);
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
 async fn a_cancel_ends_the_body_of_the_chunk_being_written_with_an_error() -> Result<()> {
-	// One chunk of many pieces, which the destination takes slowly
-	let ds = rows_of(&[100_000; 100]).await?;
-	let sink = Arc::new(MemSink::default());
-	sink.read_millis.store(200, Ordering::SeqCst);
-	let jobs = Arc::new(Jobs::default());
-	let request = Spec {
-		chunk_bytes: 64 << 20,
-		..spec("one")
-	};
-	let job = created(jobs.start(request, patient_plan(&ds, &sink, Duration::from_secs(60)), None));
-	until("the first piece's read", &|| sink.pieces_read.load(Ordering::SeqCst) > 0).await?;
+	under_both(|| async {
+		// One chunk of many pieces, which the destination takes slowly
+		let ds = rows_of(&[100_000; 100]).await?;
+		let sink = Arc::new(MemSink::default());
+		sink.read_millis.store(200, Ordering::SeqCst);
+		let jobs = Arc::new(Jobs::default());
+		let request = Spec {
+			chunk_bytes: 64 << 20,
+			..spec("one")
+		};
+		let job =
+			created(jobs.start(request, patient_plan(&ds, &sink, Duration::from_secs(60)), None));
+		until("the first piece's read", &|| sink.pieces_read.load(Ordering::SeqCst) > 0).await?;
 
-	assert!(job.cancel().await, "the export did not wind down");
-	assert_eq!(job.report().state, State::Cancelled);
-	// The write saw its body end with an error, so it abandoned the object, and it
-	// had ended by the time the export wound down. It was not tried again.
-	assert_eq!(sink.abandoned(), [chunk_key("one", 0)]);
-	assert_eq!(sink.puts.load(Ordering::SeqCst), 1);
-	assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
-	assert_eq!(sink.removals(), [chunk_key("one", 0)]);
-	Ok(())
+		assert!(job.cancel().await, "the export did not wind down");
+		assert_eq!(job.report().state, State::Cancelled);
+		// The write saw its body end with an error, so it abandoned the object, and it
+		// had ended by the time the export wound down. It was not tried again.
+		assert_eq!(sink.abandoned(), [chunk_key("one", 0)]);
+		assert_eq!(sink.puts.load(Ordering::SeqCst), 1);
+		assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
+		assert_eq!(sink.removals(), [chunk_key("one", 0), lock_key("one")]);
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
 async fn a_write_that_stalls_past_its_bound_is_dropped_and_the_export_still_winds_down()
 -> Result<()> {
-	let ds = seeded().await?;
-	let sink = Arc::new(MemSink::default());
-	// The first chunk's write never ends, and never reads the error its body ends with
-	sink.hang.store(true, Ordering::SeqCst);
-	let jobs = Arc::new(Jobs::default());
-	let window = Duration::from_secs(1);
-	let stalled = Plan {
-		wind_down: window,
-		cancel_wait: window + WIND_DOWN_GRACE,
-		..plan(&ds, &sink, Duration::from_secs(60))
-	};
-	let job = created(jobs.start(spec("one"), stalled, None));
-	until("the first chunk's write", &|| sink.puts.load(Ordering::SeqCst) > 0).await?;
+	under_both(|| async {
+		let ds = seeded().await?;
+		let sink = Arc::new(MemSink::default());
+		// The first chunk's write never ends, and never reads the error its body ends with
+		sink.hang.store(true, Ordering::SeqCst);
+		let jobs = Arc::new(Jobs::default());
+		let window = Duration::from_secs(1);
+		let stalled = Plan {
+			wind_down: window,
+			cancel_wait: window + WIND_DOWN_GRACE,
+			..plan(&ds, &sink, Duration::from_secs(60))
+		};
+		let job = created(jobs.start(spec("one"), stalled, None));
+		until("the first chunk's write", &|| sink.puts.load(Ordering::SeqCst) > 0).await?;
 
-	let asked = tokio::time::Instant::now();
-	assert!(job.cancel().await, "the export did not wind down within its window");
-	let took = asked.elapsed();
-	// It waited half the window for the write, then gave up on it
-	assert!(took >= window / 2, "the export did not wait for its write: {took:?}");
-	assert!(took < Duration::from_secs(5), "the wind-down took {took:?}");
-	assert_eq!(job.report().state, State::Cancelled);
-	assert_eq!(sink.removals(), [chunk_key("one", 0)]);
-	assert!(jobs.find(&spec("two")).is_none(), "the export still holds its place");
-	Ok(())
+		let asked = tokio::time::Instant::now();
+		assert!(job.cancel().await, "the export did not wind down within its window");
+		let took = asked.elapsed();
+		// It waited half the window for the write, then gave up on it
+		assert!(took >= window / 2, "the export did not wait for its write: {took:?}");
+		assert!(took < Duration::from_secs(5), "the wind-down took {took:?}");
+		assert_eq!(job.report().state, State::Cancelled);
+		// The write it gave up on may still complete, so the lock keeps the id fenced
+		assert_eq!(sink.removals(), [chunk_key("one", 0)]);
+		assert!(sink.objects().contains_key(&lock_key("one")), "{:?}", sink.objects().keys());
+		assert!(jobs.find(&spec("two")).is_none(), "the export still holds its place");
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
@@ -1630,73 +2076,84 @@ async fn a_message_of_ours_is_not_scrubbed_of_a_parameter_that_matches_it() -> R
 
 #[tokio::test]
 async fn a_manifest_that_may_have_been_written_is_removed_before_the_chunks() -> Result<()> {
-	let ds = seeded().await?;
-	let sink = Arc::new(MemSink::default());
-	// Every write of the manifest commits and then reports a failure
-	sink.store_then_fail.lock().unwrap().push("/one/manifest".to_owned());
-	let jobs = Arc::new(Jobs::default());
-	let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
-	settled(&job).await?;
-	let report = job.report();
-	assert_eq!(report.state, State::Failed);
-	assert!(report.error.as_deref().is_some_and(|e| e.contains("the manifest")), "{report:?}");
-	assert!(report.manifest_key.is_none());
-	assert_eq!(*sink.stored_then_failed.lock().unwrap(), vec![manifest_key("one"); 3]);
+	under_both(|| async {
+		let ds = seeded().await?;
+		let sink = Arc::new(MemSink::default());
+		// Every write of the manifest commits and then reports a failure
+		sink.store_then_fail.lock().unwrap().push("/one/manifest".to_owned());
+		let jobs = Arc::new(Jobs::default());
+		let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
+		settled(&job).await?;
+		let report = job.report();
+		assert_eq!(report.state, State::Failed);
+		assert!(report.error.as_deref().is_some_and(|e| e.contains("the manifest")), "{report:?}");
+		assert!(report.manifest_key.is_none());
+		assert_eq!(*sink.stored_then_failed.lock().unwrap(), vec![manifest_key("one"); 3]);
 
-	// Neither the manifest nor a chunk remains, and the removals went in the reverse
-	// of the order of writing: the manifest, then the chunks from the last
-	assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
-	let removals = sink.removals();
-	assert!(removals.len() > 2, "{removals:?}");
-	let chunks = u32::try_from(removals.len() - 1)?;
-	let expected: Vec<String> = [manifest_key("one")]
-		.into_iter()
-		.chain((0..chunks).rev().map(|n| chunk_key("one", n)))
-		.collect();
-	assert_eq!(removals, expected);
-	Ok(())
+		// Neither the manifest nor a chunk remains, and the removals went in the reverse
+		// of the order of writing: the manifest, then the chunks from the last, then the
+		// lock
+		assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
+		let removals = sink.removals();
+		assert!(removals.len() > 3, "{removals:?}");
+		let chunks = u32::try_from(removals.len() - 2)?;
+		let expected: Vec<String> = [manifest_key("one")]
+			.into_iter()
+			.chain((0..chunks).rev().map(|n| chunk_key("one", n)))
+			.chain([lock_key("one")])
+			.collect();
+		assert_eq!(removals, expected);
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
 async fn a_manifest_that_cannot_be_removed_keeps_its_chunks() -> Result<()> {
-	let ds = seeded().await?;
-	let sink = Arc::new(MemSink::default());
-	sink.store_then_fail.lock().unwrap().push("/one/manifest".to_owned());
-	sink.fail_delete.lock().unwrap().push("/one/manifest".to_owned());
-	let jobs = Arc::new(Jobs::default());
-	let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
-	settled(&job).await?;
-	assert_eq!(job.report().state, State::Failed);
+	under_both(|| async {
+		let ds = seeded().await?;
+		let sink = Arc::new(MemSink::default());
+		sink.store_then_fail.lock().unwrap().push("/one/manifest".to_owned());
+		sink.fail_delete.lock().unwrap().push("/one/manifest".to_owned());
+		let jobs = Arc::new(Jobs::default());
+		let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
+		settled(&job).await?;
+		assert_eq!(job.report().state, State::Failed);
 
-	// Only the manifest's removal was tried, and what stays is a whole export
-	assert_eq!(sink.removals(), [manifest_key("one")]);
-	let kept = verify(&sink.objects(), "one")?;
-	assert!(kept.chunks > 1);
-	Ok(())
+		// Only the manifest's removal was tried, and what stays is a whole export
+		assert_eq!(sink.removals(), [manifest_key("one")]);
+		let kept = verify(&sink.objects(), "one")?;
+		assert!(kept.chunks > 1);
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
 async fn removal_of_written_chunks_runs_concurrently() -> Result<()> {
-	let ds = rows_of(&[10_000; 120]).await?;
-	let sink = Arc::new(MemSink::default());
-	sink.delete_millis.store(20, Ordering::SeqCst);
-	// The manifest is refused, so every chunk was written and all are removed
-	sink.fail_always.lock().unwrap().push("/one/manifest".to_owned());
-	let jobs = Arc::new(Jobs::default());
-	let request = Spec {
-		chunk_bytes: 16 * 1024,
-		..spec("one")
-	};
-	let job = created(jobs.start(request, plan(&ds, &sink, Duration::from_secs(60)), None));
-	settled(&job).await?;
-	assert_eq!(job.report().state, State::Failed);
+	under_both(|| async {
+		let ds = rows_of(&[10_000; 120]).await?;
+		let sink = Arc::new(MemSink::default());
+		sink.delete_millis.store(20, Ordering::SeqCst);
+		// The manifest is refused, so every chunk was written and all are removed
+		sink.fail_always.lock().unwrap().push("/one/manifest".to_owned());
+		let jobs = Arc::new(Jobs::default());
+		let request = Spec {
+			chunk_bytes: 16 * 1024,
+			..spec("one")
+		};
+		let job = created(jobs.start(request, plan(&ds, &sink, Duration::from_secs(60)), None));
+		settled(&job).await?;
+		assert_eq!(job.report().state, State::Failed);
 
-	let removals = sink.removals();
-	assert!(removals.len() > 40, "only {} removals", removals.len());
-	assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
-	let most = sink.most_deleting.load(Ordering::SeqCst);
-	assert!((2..=16).contains(&most), "{most} removals were under way at once");
-	Ok(())
+		let removals = sink.removals();
+		assert!(removals.len() > 40, "only {} removals", removals.len());
+		assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
+		let most = sink.most_deleting.load(Ordering::SeqCst);
+		assert!((2..=16).contains(&most), "{most} removals were under way at once");
+		Ok(())
+	})
+	.await
 }
 
 #[tokio::test]
@@ -1758,6 +2215,7 @@ struct Server {
 fn settings(destination: Option<String>) -> exports::Settings {
 	exports::Settings {
 		destination,
+		compression: Ok(compression()),
 		chunk_bytes: 64 * 1024,
 		lease: Duration::from_secs(60),
 		retry: quick_retry(),
@@ -1779,6 +2237,16 @@ async fn serve_configured(
 	caps: Capabilities,
 	destination: impl Fn(&Path) -> Option<String>,
 	configure: impl FnOnce(ConfigMap, &Path) -> ConfigMap,
+) -> Result<Server> {
+	serve_amended(caps, destination, configure, |settings| settings).await
+}
+
+/// As [`serve_configured`], with the export settings amended by `amend`.
+async fn serve_amended(
+	caps: Capabilities,
+	destination: impl Fn(&Path) -> Option<String>,
+	configure: impl FnOnce(ConfigMap, &Path) -> ConfigMap,
+	amend: impl FnOnce(exports::Settings) -> exports::Settings,
 ) -> Result<Server> {
 	let dir = tempfile::tempdir()?;
 	// The folder allowlist is compared with the path as the host resolves it
@@ -1804,6 +2272,7 @@ async fn serve_configured(
 		client_ip: ClientIp::None,
 		datastore: Arc::clone(&ds),
 		metrics_observer: None,
+		websocket_limiter: Arc::new(crate::rpc::WebsocketLimiter::from_env(None)),
 		readiness: Readiness {
 			ready: Arc::new(AtomicBool::new(true)),
 			max_heartbeat_age: None,
@@ -1811,7 +2280,8 @@ async fn serve_configured(
 	};
 	let hold = Shutdown::default();
 	let preparing = Arc::<exports::Preparing>::default();
-	let router = router_gated::<Shutdown>(settings(destination(&folder)), Arc::clone(&preparing))
+	let settings = amend(settings(destination(&folder)));
+	let router = router_gated::<Shutdown>(settings, Arc::clone(&preparing))
 		.layer(Extension(state))
 		.with_state(hold.clone());
 	Ok(Server {
@@ -1927,10 +2397,16 @@ async fn an_export_goes_through_the_routes_to_a_file_destination() -> Result<()>
 	assert_eq!(verified.frames.len() as u64, status["keys"].as_u64().unwrap());
 	assert_eq!(reconstructed(&verified), copied(whole_keyspace(&server.ds).await?));
 	assert_eq!(verified.total_digest, stream_digest(&server.ds).await?.0);
+	// The status counts the chunks' bytes before compression, as the manifest's
+	// total does; what is stored is what the manifest says was
+	let manifest: Value = serde_json::from_slice(&objects[&manifest_key("nightly-1")])?;
+	assert_eq!(manifest["format"], ZSTD_MANIFEST_FORMAT, "the routes export with the default");
+	assert_eq!(manifest["total_bytes"], status["bytes"]);
+	let chunks = manifest["chunks"].as_array().context("the manifest has no chunks")?;
 	assert_eq!(
 		objects.values().map(|bytes| bytes.len() as u64).sum::<u64>()
 			- objects[&manifest_key("nightly-1")].len() as u64,
-		status["bytes"].as_u64().unwrap()
+		chunks.iter().map(|chunk| chunk["stored_bytes"].as_u64().unwrap()).sum::<u64>()
 	);
 
 	// A repeated start returns the export, and so does cancelling it
@@ -2219,6 +2695,7 @@ async fn a_store_that_keeps_history_is_refused_unless_latest_only() -> Result<()
 		client_ip: ClientIp::None,
 		datastore: Arc::clone(&ds),
 		metrics_observer: None,
+		websocket_limiter: Arc::new(crate::rpc::WebsocketLimiter::from_env(None)),
 		readiness: Readiness {
 			ready: Arc::new(AtomicBool::new(true)),
 			max_heartbeat_age: None,
@@ -2313,10 +2790,12 @@ async fn a_first_signal_winds_the_exports_down_before_the_server_stops() -> Resu
 		.await
 		.context("the graceful stop did not end")??;
 	// By the time the server has stopped, the export has released its snapshot and
-	// removed what it wrote
+	// removed what it wrote. The write it gave up on may still complete, so the
+	// lock keeps the id fenced
 	let report = job.report();
 	assert_eq!(report.state, State::Cancelled, "{report:?}");
 	assert_eq!(sink.removals(), [chunk_key("one", 0)]);
+	assert!(sink.objects().contains_key(&lock_key("one")), "{:?}", sink.objects().keys());
 	assert!(canceller.is_cancelled());
 	Ok(())
 }
@@ -2417,5 +2896,361 @@ async fn a_destination_that_startup_warns_of_is_refused_before_anything_is_writt
 	assert!(reply["error"].as_str().unwrap().contains("names a host"), "{reply}");
 	assert!(!server.dir.path().join("out").exists(), "the export wrote to its folder");
 	assert_eq!(server.status("a").await.0, StatusCode::NOT_FOUND);
+	Ok(())
+}
+
+/// With `zstd` configured, the routes write format 3 to a folder: each chunk
+/// file is one zstd frame of the chunk object, and the export verifies.
+#[tokio::test]
+async fn a_compressed_export_goes_through_the_routes_to_a_file_destination() -> Result<()> {
+	let server = serve_amended(
+		kvexport_allowed(),
+		|dir| Some(format!("file://{}/out", dir.display())),
+		|config, _| config,
+		|settings| exports::Settings {
+			compression: Ok(Compression::Zstd),
+			..settings
+		},
+	)
+	.await?;
+	let (code, started) = server.start("packed", json!({})).await;
+	assert_eq!(code, StatusCode::ACCEPTED, "{started}");
+	let status = server.finished("packed").await?;
+	assert_eq!(status["state"], "finished", "{status}");
+
+	let objects = server.objects();
+	let manifest: Value = serde_json::from_slice(&objects[&manifest_key("packed")])?;
+	assert_eq!(manifest["format"], ZSTD_MANIFEST_FORMAT);
+	assert_eq!(manifest["compression"], "zstd");
+	let verified = verify(&objects, "packed")?;
+	assert_eq!(verified.chunks as u64, status["chunks"].as_u64().unwrap());
+	assert_eq!(reconstructed(&verified), copied(whole_keyspace(&server.ds).await?));
+	assert_eq!(verified.total_digest, stream_digest(&server.ds).await?.0);
+	// The status counts the bytes of the chunk objects before compression, as the
+	// manifest's totals do
+	assert_eq!(status["bytes"], manifest["total_bytes"]);
+	Ok(())
+}
+
+/// A compression setting that names no compression refuses every start before
+/// anything is opened or written.
+#[tokio::test]
+async fn an_unreadable_compression_setting_refuses_every_start() -> Result<()> {
+	let server = serve_amended(
+		kvexport_allowed(),
+		|dir| Some(format!("file://{}/out", dir.display())),
+		|config, _| config,
+		|settings| exports::Settings {
+			compression: Err(
+				"SURREAL_KVEXPORT_COMPRESSION=\"gzip\" is not a compression".to_owned()
+			),
+			..settings
+		},
+	)
+	.await?;
+	let (code, reply) = server.start("a", json!({})).await;
+	assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+	assert!(reply["error"].as_str().unwrap().contains("SURREAL_KVEXPORT_COMPRESSION"), "{reply}");
+	assert!(!server.dir.path().join("out").exists(), "the export wrote to its folder");
+	assert_eq!(server.status("a").await.0, StatusCode::NOT_FOUND);
+	Ok(())
+}
+
+// --------------------------------------------------
+// The lock that reserves an export id at the destination
+// --------------------------------------------------
+
+#[tokio::test]
+async fn an_export_whose_id_another_holds_writes_and_removes_nothing() -> Result<()> {
+	let ds = seeded().await?;
+	let sink = Arc::new(MemSink::default());
+	// Another process is writing an export under the same id
+	sink.objects.lock().unwrap().insert(lock_key("one"), b"another export".to_vec());
+	sink.objects.lock().unwrap().insert(chunk_key("one", 0), b"its chunk".to_vec());
+	let before = sink.objects();
+	let jobs = Arc::new(Jobs::default());
+	let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
+	settled(&job).await?;
+	let report = job.report();
+	assert_eq!(report.state, State::Failed, "{report:?}");
+	assert!(report.error.as_deref().is_some_and(|error| error.contains("another export")));
+	// Nothing of the other export was written over or removed
+	assert_eq!(sink.puts.load(Ordering::SeqCst), 0);
+	assert_eq!(sink.removals(), Vec::<String>::new());
+	assert_eq!(sink.objects(), before);
+	// The lock was read once, to find it another's, and not again to clean up
+	assert_eq!(sink.reads.load(Ordering::SeqCst), 1);
+	Ok(())
+}
+
+#[tokio::test]
+async fn a_lock_whose_acknowledgement_was_lost_is_known_as_the_exports_own() -> Result<()> {
+	let ds = seeded().await?;
+	let sink = Arc::new(MemSink::default());
+	sink.create_then_fail.store(true, Ordering::SeqCst);
+	let jobs = Arc::new(Jobs::default());
+	let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
+	settled(&job).await?;
+	let report = job.report();
+	assert_eq!(report.state, State::Finished, "{report:?}");
+	// The finished export released its lock, and has the layout of one without it
+	let objects = sink.objects();
+	assert!(!objects.contains_key(&lock_key("one")), "{:?}", objects.keys());
+	assert!(objects.contains_key(&manifest_key("one")));
+	assert!(objects.keys().all(|key| key == &manifest_key("one") || key.contains("/chunks/")));
+	Ok(())
+}
+
+#[tokio::test]
+async fn a_manifest_finished_before_the_lock_was_taken_is_left_whole() -> Result<()> {
+	let ds = seeded().await?;
+	let sink = Arc::new(MemSink::default());
+	// Another export finishes, and releases its lock, between this one's check for a
+	// manifest and its lock
+	*sink.on_create.lock().unwrap() = vec![
+		(chunk_key("one", 0), b"its chunk".to_vec()),
+		(manifest_key("one"), b"its manifest".to_vec()),
+	];
+	let jobs = Arc::new(Jobs::default());
+	let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
+	settled(&job).await?;
+	let report = job.report();
+	assert_eq!(report.state, State::Failed, "{report:?}");
+	assert!(
+		report.error.as_deref().is_some_and(|error| error.contains("already holds a manifest"))
+	);
+	// It wrote nothing over the finished export, and removed only its own lock
+	assert_eq!(sink.puts.load(Ordering::SeqCst), 0);
+	assert_eq!(sink.removals(), [lock_key("one")]);
+	let objects = sink.objects();
+	assert_eq!(objects.keys().collect::<Vec<_>>(), [&chunk_key("one", 0), &manifest_key("one")]);
+	assert_eq!(objects[&chunk_key("one", 0)], b"its chunk");
+	Ok(())
+}
+
+#[tokio::test]
+async fn an_abandoned_export_removes_its_lock_last_and_only_once_all_else_is_gone() -> Result<()> {
+	let ds = seeded().await?;
+	let jobs = Arc::new(Jobs::default());
+
+	// Every object it wrote is removed, then the lock
+	let sink = Arc::new(MemSink::default());
+	sink.fail_always.lock().unwrap().push("/one/chunks/".to_owned());
+	let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
+	settled(&job).await?;
+	assert_eq!(job.report().state, State::Failed);
+	assert_eq!(sink.removals(), [chunk_key("one", 0), lock_key("one")]);
+	assert!(sink.objects().is_empty(), "{:?}", sink.objects().keys());
+
+	// A chunk that cannot be removed keeps the lock, so no other export takes the id
+	let sink = Arc::new(MemSink::default());
+	sink.store_then_fail.lock().unwrap().push("/two/chunks/".to_owned());
+	sink.fail_delete.lock().unwrap().push("/two/chunks/".to_owned());
+	let job = created(jobs.start(spec("two"), plan(&ds, &sink, Duration::from_secs(60)), None));
+	settled(&job).await?;
+	assert_eq!(job.report().state, State::Failed);
+	assert_eq!(sink.removals(), [chunk_key("two", 0)]);
+	assert!(sink.objects().contains_key(&lock_key("two")));
+	Ok(())
+}
+
+#[tokio::test]
+async fn an_export_cut_off_while_it_claims_its_lock_removes_the_lock_it_created() -> Result<()> {
+	let ds = seeded().await?;
+	let sink = Arc::new(MemSink::default());
+	// The lock is created, but the answer never comes
+	sink.create_then_hang.store(true, Ordering::SeqCst);
+	let jobs = Arc::new(Jobs::default());
+	let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
+	while !sink.objects().contains_key(&lock_key("one")) {
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	assert!(job.cancel().await, "the export did not wind down");
+	assert_eq!(job.report().state, State::Cancelled);
+	// The lock holds its token, so it was its own to remove, and the id is free
+	assert_eq!(sink.removals(), [lock_key("one")]);
+	assert!(sink.objects().is_empty(), "{:?}", sink.objects().keys());
+	Ok(())
+}
+
+#[tokio::test]
+async fn an_export_cut_off_while_it_claims_a_lock_another_holds_leaves_that_lock() -> Result<()> {
+	let ds = seeded().await?;
+	let sink = Arc::new(MemSink::default());
+	// Another export holds the id, with a token of its own
+	sink.objects.lock().unwrap().insert(lock_key("one"), b"0123456789abcdef".to_vec());
+	let before = sink.objects();
+	// The read of the lock it could not create never answers
+	sink.hang_next_read.store(true, Ordering::SeqCst);
+	let jobs = Arc::new(Jobs::default());
+	let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
+	while sink.reads.load(Ordering::SeqCst) == 0 {
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	assert!(job.cancel().await, "the export did not wind down");
+	assert_eq!(job.report().state, State::Cancelled);
+	// It read the lock again, found the other's token there, and removed nothing
+	assert_eq!(sink.reads.load(Ordering::SeqCst), 2);
+	assert_eq!(sink.removals(), Vec::<String>::new());
+	assert_eq!(sink.objects(), before);
+	Ok(())
+}
+
+#[tokio::test]
+async fn a_lock_released_between_its_create_and_its_read_is_claimed_on_the_next_attempt()
+-> Result<()> {
+	let ds = seeded().await?;
+	let sink = Arc::new(MemSink::default());
+	// Another export holds the id, and releases it once this one has failed to
+	// create the lock and before it reads it
+	sink.objects.lock().unwrap().insert(lock_key("one"), b"0123456789abcdef".to_vec());
+	sink.remove_on_next_read.store(true, Ordering::SeqCst);
+	let jobs = Arc::new(Jobs::default());
+	let job = created(jobs.start(spec("one"), plan(&ds, &sink, Duration::from_secs(60)), None));
+	settled(&job).await?;
+	let report = job.report();
+	assert_eq!(report.state, State::Finished, "{report:?}");
+	assert_eq!(sink.reads.load(Ordering::SeqCst), 1);
+	// The export took the freed id, finished, and released it
+	let objects = sink.objects();
+	assert!(!objects.contains_key(&lock_key("one")), "{:?}", objects.keys());
+	verify(&objects, "one")?;
+	Ok(())
+}
+
+/// A destination that stores through a [`StoreSink`] but never finishes writing
+/// a chunk or a manifest, so the export writing to it holds its lock, and keeps
+/// it once cut off, since the write it gave up on may still complete.
+struct Stalled(StoreSink);
+
+#[async_trait]
+impl Sink for Stalled {
+	async fn put(
+		&self,
+		_key: &str,
+		_body: BoxStream<'static, Result<Bytes, String>>,
+	) -> Result<(), String> {
+		std::future::pending().await
+	}
+
+	async fn create(&self, key: &str, body: Bytes) -> Result<bool, String> {
+		self.0.create(key, body).await
+	}
+
+	async fn read(&self, key: &str) -> Result<Option<Bytes>, String> {
+		self.0.read(key).await
+	}
+
+	async fn exists(&self, key: &str) -> Result<bool, String> {
+		self.0.exists(key).await
+	}
+
+	async fn delete(&self, key: &str) -> Result<(), String> {
+		self.0.delete(key).await
+	}
+}
+
+/// The store over the folder the server's destination names, opened as the
+/// start route opens it.
+async fn folder_store(server: &Server) -> Result<Arc<dyn ObjectStore>> {
+	let folder = std::fs::canonicalize(server.dir.path())?;
+	let url = format!("file://{}/out", folder.display());
+	server.ds.connect_bucket_backend(&url).await
+}
+
+/// A [`StoreSink`] over [`folder_store`].
+async fn folder_sink(server: &Server) -> Result<StoreSink> {
+	Ok(StoreSink::new(folder_store(server).await?))
+}
+
+#[tokio::test]
+async fn an_export_whose_id_another_holds_in_a_folder_is_refused_and_leaves_it_whole() -> Result<()>
+{
+	let server = serve().await?;
+	let lease = Duration::from_secs(60);
+	// One export holds the id in the folder, and stalls on its first chunk
+	let holder = Arc::new(Jobs::default());
+	let first = Arc::new(Stalled(folder_sink(&server).await?));
+	let first = created(holder.start(spec("one"), plan_to(&server.ds, first, lease), None));
+	for _ in 0..1000 {
+		if server.objects().keys().eq([&lock_key("one")]) {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	let before = server.objects();
+	ensure!(before.keys().eq([&lock_key("one")]), "the lock was not taken: {:?}", before.keys());
+
+	// Another, through its own store over the same folder, is refused
+	let other = Arc::new(Jobs::default());
+	let second = Arc::new(folder_sink(&server).await?);
+	let second = created(other.start(spec("one"), plan_to(&server.ds, second, lease), None));
+	settled(&second).await?;
+	let report = second.report();
+	assert_eq!(report.state, State::Failed, "{report:?}");
+	assert!(report.error.as_deref().is_some_and(|error| error.contains("another export")));
+	assert_eq!(server.objects(), before);
+
+	// The first still holds the id, and keeps its lock once it is cut off: the chunk
+	// write it gave up on may still complete
+	assert_eq!(first.report().state, State::Running);
+	assert!(first.cancel().await, "the export did not wind down");
+	assert!(server.objects().keys().eq([&lock_key("one")]), "{:?}", server.objects().keys());
+	Ok(())
+}
+
+#[tokio::test]
+async fn a_read_through_a_store_yields_at_most_its_bound() -> Result<()> {
+	let server = serve().await?;
+	let store = folder_store(&server).await?;
+	let token = b"0123456789abcdef";
+	store
+		.put(&ObjectKey::new("/long"), Bytes::from(vec![7u8; 1 << 20]))
+		.await
+		.map_err(anyhow::Error::msg)?;
+	store
+		.put(&ObjectKey::new("/token"), Bytes::from_static(token))
+		.await
+		.map_err(anyhow::Error::msg)?;
+	store.put(&ObjectKey::new("/empty"), Bytes::new()).await.map_err(anyhow::Error::msg)?;
+	let sink = StoreSink::new(store);
+
+	let long = sink.read("/long").await.map_err(anyhow::Error::msg)?;
+	assert_eq!(long, Some(Bytes::from(vec![7u8; READ_LIMIT])));
+	let whole = sink.read("/token").await.map_err(anyhow::Error::msg)?;
+	assert_eq!(whole, Some(Bytes::from_static(token)));
+	// An empty object is there, and reads as no bytes rather than as no object
+	let empty = sink.read("/empty").await.map_err(anyhow::Error::msg)?;
+	assert_eq!(empty, Some(Bytes::new()));
+	let missing = sink.read("/missing").await.map_err(anyhow::Error::msg)?;
+	assert_eq!(missing, None);
+	Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_while_the_lock_is_created_waits_for_the_create_and_removes_the_lock() -> Result<()>
+{
+	let ds = seeded().await?;
+	let sink = Arc::new(MemSink::default());
+	// The lock's create commits a while after it is sent, and commits whether or
+	// not it is still awaited, as a request already sent does
+	sink.create_millis.store(500, Ordering::SeqCst);
+	let jobs = Arc::new(Jobs::default());
+	let job =
+		created(jobs.start(spec("one"), patient_plan(&ds, &sink, Duration::from_secs(60)), None));
+	until("the lock's create", &|| sink.creating.load(Ordering::SeqCst) > 0).await?;
+
+	assert!(job.cancel().await, "the export did not wind down");
+	let report = job.report();
+	assert_eq!(report.state, State::Cancelled, "{report:?}");
+	// The create landed before the removal, which took the lock away: an export
+	// that dropped the create would have found no lock, and seen it land after it
+	// had wound down, fencing the id
+	tokio::time::sleep(Duration::from_millis(1_000)).await;
+	assert!(sink.objects().is_empty(), "left behind: {:?}", sink.objects().keys());
+	assert_eq!(sink.removals(), [lock_key("one")]);
+	// The create answered, so the lock was known to be held and was not read
+	assert_eq!(sink.reads.load(Ordering::SeqCst), 0);
+	assert_eq!(sink.puts.load(Ordering::SeqCst), 0);
 	Ok(())
 }

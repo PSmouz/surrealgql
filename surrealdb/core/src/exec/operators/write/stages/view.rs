@@ -73,9 +73,10 @@ pub(crate) struct ViewSources<'a> {
 // One row per group
 // ===========================================================================
 
-/// The extremes `analysis`'s stats keep, each as the aggregate function that recomputes it and
-/// the aggregate argument it reads, once each, in the order of the aggregations that first keep
-/// it: the columns of a recalculation before its count.
+/// The aggregates `analysis`'s stats may ask to recompute over a group's remaining rows, each as
+/// the aggregate function that recomputes it and the aggregate argument it reads, once each, in
+/// the order of the aggregations that first keep it: the columns of a recalculation before its
+/// count.
 pub(crate) fn extremes_of(analysis: &AggregationAnalysis) -> Vec<(String, usize)> {
 	let mut extremes: Vec<(String, usize)> = Vec::new();
 	for aggregation in &analysis.aggregations {
@@ -88,6 +89,10 @@ pub(crate) fn extremes_of(analysis: &AggregationAnalysis) -> Vec<(String, usize)
 				arg,
 				..
 			} => ("math::min", arg),
+			AggregationStat::Sum {
+				arg,
+				..
+			} => ("math::sum", arg),
 			AggregationStat::TimeMax {
 				arg,
 				..
@@ -108,9 +113,6 @@ pub(crate) fn extremes_of(analysis: &AggregationAnalysis) -> Vec<(String, usize)
 				..
 			}
 			| AggregationStat::CountValue {
-				..
-			}
-			| AggregationStat::Sum {
 				..
 			}
 			| AggregationStat::Mean {

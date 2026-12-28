@@ -11,8 +11,6 @@
 //! walk order, and answers the violation of the rule declared first in [`VerifyRule`], so the
 //! answer does not depend on which check the walk reaches first.
 
-use std::collections::HashMap;
-
 use ::core::fmt;
 use slotmap::{Key, SecondaryMap};
 use smallvec::SmallVec;
@@ -25,7 +23,7 @@ use super::value::{TOKEN_SLOT_BASE, Use, ValueDef};
 use super::walk::{ControlTarget, control_target};
 use crate::exec::ir::analysis::cx::structural_cx;
 use crate::exec::ir::analysis::{effects, fallibility, tokens};
-use crate::exec::ir::core::fxhash::{FxHashSet, set_with_capacity};
+use crate::exec::ir::core::fxhash::FxHashSet;
 use crate::exec::ir::iface::catalog::EffectCx;
 use crate::exec::ir::iface::choose::{
 	ArmBody, ChooseOrigin, ChooseSpec, GenericArm, Guard, MAX_CHOOSE_ARMS,
@@ -288,48 +286,62 @@ fn has_duplicate_use(uses: &[Use], scratch: &mut FxHashSet<(OpId, u16)>) -> bool
 	duplicate
 }
 
-/// The values visible at the walk's position: a set with an undo log, so that leaving a block
-/// restores the set it had on entry.
+/// The values visible at the walk's position: a stamp map with an undo log and an isolation
+/// watermark, so that entering or leaving a block — isolated or not — never allocates.
 #[derive(Default)]
 struct Scope {
-	visible: FxHashSet<ValueId>,
-	/// The values added, in order. Each frame owns the entries from its recorded length on.
-	log: Vec<ValueId>,
-	/// Per open block: the log length at entry, and the set that was visible outside when the
-	/// block's region is isolated from above.
-	frames: Vec<(usize, Option<FxHashSet<ValueId>>)>,
+	/// For each value defined on the current path, `1 + log_idx` of its innermost active
+	/// definition (`> 0`).
+	defined_at: SecondaryMap<ValueId, u32>,
+	/// Undo log of `(value, previous_stamp)`, where `0` means no prior active definition.
+	log: Vec<(ValueId, u32)>,
+	/// Per open block: `(log_len_at_entry, previous_visible_from)`.
+	frames: Vec<(usize, u32)>,
+	/// Exclusive lower bound on `defined_at`: `value` is visible iff `defined_at[value] >
+	/// visible_from`.
+	visible_from: u32,
 }
 
 impl Scope {
-	/// Opens a block. An isolated block starts with nothing visible.
+	/// Opens a block. An isolated block hides every value defined outside it by advancing
+	/// `visible_from` to the current log length.
 	fn enter(&mut self, isolated: bool) {
-		let outer = isolated.then(|| ::core::mem::take(&mut self.visible));
-		self.frames.push((self.log.len(), outer));
+		let prev = self.visible_from;
+		if isolated {
+			self.visible_from = u32::try_from(self.log.len()).unwrap_or(u32::MAX);
+		}
+		self.frames.push((self.log.len(), prev));
 	}
 
 	/// Closes the innermost block.
 	fn exit(&mut self) {
-		let Some((len, outer)) = self.frames.pop() else {
+		let Some((len, prev)) = self.frames.pop() else {
 			return;
 		};
 		while self.log.len() > len {
-			if let Some(value) = self.log.pop() {
-				self.visible.remove(&value);
+			if let Some((value, old_stamp)) = self.log.pop() {
+				if old_stamp == 0 {
+					self.defined_at.remove(value);
+				} else {
+					self.defined_at.insert(value, old_stamp);
+				}
 			}
 		}
-		if let Some(outer) = outer {
-			self.visible = outer;
-		}
+		self.visible_from = prev;
 	}
 
 	fn insert(&mut self, value: ValueId) {
-		if self.visible.insert(value) {
-			self.log.push(value);
+		let current = self.defined_at.get(value).copied().unwrap_or(0);
+		if current > self.visible_from {
+			return;
 		}
+		let stamp = u32::try_from(self.log.len()).unwrap_or(u32::MAX - 1).saturating_add(1);
+		self.log.push((value, current));
+		self.defined_at.insert(value, stamp);
 	}
 
 	fn contains(&self, value: ValueId) -> bool {
-		self.visible.contains(&value)
+		self.defined_at.get(value).is_some_and(|&at| at > self.visible_from)
 	}
 }
 
@@ -368,7 +380,7 @@ struct Walk<'a> {
 	first: [Option<VerifyError>; RULE_COUNT],
 	scope: Scope,
 	regions: Vec<RegionCx>,
-	tally: HashMap<ValueId, Tally>,
+	tally: SecondaryMap<ValueId, Tally>,
 	/// Working space for the duplicate-use check; empty between values.
 	scratch: FxHashSet<(OpId, u16)>,
 	/// The ops the walk has reached. An op met a second time means an op or region is reachable
@@ -395,16 +407,47 @@ impl<'a> Walk<'a> {
 			physical_boundary: matches!(at, VerifyAt::PhaseBoundary(Phase::Physical)),
 			first: ::core::array::from_fn(|_| None),
 			scope: Scope {
-				visible: set_with_capacity(ir.values.len()),
+				defined_at: SecondaryMap::with_capacity(ir.values.capacity()),
 				log: Vec::with_capacity(ir.values.len()),
 				frames: Vec::with_capacity(ir.blocks.len()),
+				visible_from: 0,
 			},
 			regions: Vec::with_capacity(ir.regions.len()),
-			tally: HashMap::with_capacity(ir.values.len()),
+			tally: SecondaryMap::with_capacity(ir.values.capacity()),
 			scratch: FxHashSet::default(),
-			seen: SecondaryMap::with_capacity(ir.ops.len()),
+			seen: SecondaryMap::with_capacity(ir.ops.capacity()),
 			stopped: false,
 			closure_free: effects::closure_free(ir),
+		}
+	}
+
+	fn mark_checked(&mut self, value: ValueId) {
+		match self.tally.get_mut(value) {
+			Some(tally) => tally.checked = true,
+			None => {
+				self.tally.insert(
+					value,
+					Tally {
+						checked: true,
+						read: 0,
+					},
+				);
+			}
+		}
+	}
+
+	fn add_read(&mut self, value: ValueId) {
+		match self.tally.get_mut(value) {
+			Some(tally) => tally.read += 1,
+			None => {
+				self.tally.insert(
+					value,
+					Tally {
+						checked: false,
+						read: 1,
+					},
+				);
+			}
 		}
 	}
 
@@ -438,7 +481,7 @@ impl<'a> Walk<'a> {
 				format!("{value:?} is defined as {:?}, held as {def:?}", data.def)
 			});
 		}
-		self.tally.entry(value).or_default().checked = true;
+		self.mark_checked(value);
 		for held in &data.uses {
 			let reads = match held.token_slot() {
 				Some(slot) => ir.token_operands(held.user).get(slot),
@@ -465,9 +508,9 @@ impl<'a> Walk<'a> {
 	fn finish_uses(&mut self) {
 		let ir = self.ir;
 		let mismatch = self.tally.iter().find_map(|(value, tally)| {
-			let held = ir.uses(*value).len();
+			let held = ir.uses(value).len();
 			(tally.checked && held != usize::try_from(tally.read).unwrap_or(usize::MAX))
-				.then_some((*value, held, tally.read))
+				.then_some((value, held, tally.read))
 		});
 		if let Some((value, held, read)) = mismatch {
 			self.fail(VerifyRule::UseList, None, || {
@@ -690,7 +733,7 @@ impl<'a> Walk<'a> {
 				});
 				continue;
 			}
-			self.tally.entry(*value).or_default().read += 1;
+			self.add_read(*value);
 			if !self.scope.contains(*value) {
 				self.fail(VerifyRule::Dominance, Some(id), || {
 					format!("operand {index}, {value:?}, is not defined before the op")
@@ -705,7 +748,7 @@ impl<'a> Walk<'a> {
 				});
 				continue;
 			}
-			self.tally.entry(*value).or_default().read += 1;
+			self.add_read(*value);
 			if !self.scope.contains(*value) {
 				self.fail(VerifyRule::Dominance, Some(id), || {
 					format!("token operand {slot}, {value:?}, is not defined before the op")
@@ -1029,9 +1072,15 @@ impl<'a> Walk<'a> {
 			return;
 		}
 		let ir = self.ir;
-		let eliminated: FxHashSet<OpId> = ir.eliminated().iter().map(|(id, _)| *id).collect();
+		let elim_slice = ir.eliminated();
+		let eliminated: Option<FxHashSet<OpId>> =
+			(elim_slice.len() > 16).then(|| elim_slice.iter().map(|(id, _)| *id).collect());
 		let covered = |id: OpId| {
-			ir.holders.get(&id).is_some_and(|held| *held > 0) || eliminated.contains(&id)
+			ir.holders.get(&id).is_some_and(|held| *held > 0)
+				|| match &eliminated {
+					Some(set) => set.contains(&id),
+					None => elim_slice.iter().any(|(elim, _)| *elim == id),
+				}
 		};
 		if let Some(id) = ir.logical_ids.iter().copied().find(|id| !covered(*id)) {
 			self.fail(VerifyRule::Provenance, Some(id), || {
@@ -1224,7 +1273,7 @@ fn opens_frame(ir: &Ir, data: &OpData, inherited: FrameId) -> bool {
 
 /// The violation of `rule` that a verification of `ir` records first, whatever rules rank lower.
 #[cfg(test)]
-pub(super) fn violation_of(
+pub(crate) fn violation_of(
 	ir: &Ir,
 	facts: &mut FactCache,
 	at: VerifyAt,

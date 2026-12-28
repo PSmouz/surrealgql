@@ -57,7 +57,7 @@ use crate::exec::operators::write::ctx::WriteCtx;
 use crate::expr::ControlFlow;
 use crate::expr::paths::{AC, ID, RD, TK};
 use crate::types::{PublicAction, PublicNotification};
-use crate::val::{RecordId, Value, convert_value_to_public_value};
+use crate::val::{RecordId, Value, convert_value_to_public_value, same_record_id};
 
 /// Send `notification` to `subscription`'s node, when this node emits for it.
 ///
@@ -101,7 +101,32 @@ pub(crate) struct Images {
 	pub(crate) action: Action,
 }
 
+/// `image` with its top-level `id` set to `rid` when it is an object, matching
+/// what [`crate::catalog::Record::decode_admitted`] sets on a record decoded
+/// from storage.
+///
+/// View rows store no `id` in their record data — their identity is their key —
+/// so their write-row images arrive without one.
+pub(crate) fn with_record_id(mut image: Value, rid: &RecordId) -> Value {
+	if let Value::Object(object) = &mut image
+		&& !matches!(object.get("id"), Some(Value::RecordId(existing)) if same_record_id(existing, rid))
+	{
+		object.insert("id", Value::RecordId(rid.clone()));
+	}
+	image
+}
+
 impl Images {
+	/// The before and after images of record `rid` for `action`, each carrying
+	/// `rid` as its `id` when it is an object.
+	pub(crate) fn of(rid: &RecordId, initial: Value, current: Value, action: Action) -> Self {
+		Self {
+			initial: Arc::new(with_record_id(initial, rid)),
+			current: Arc::new(with_record_id(current, rid)),
+			action,
+		}
+	}
+
 	/// The image the notification is about: what was there for a delete, what
 	/// is there otherwise.
 	pub(crate) fn subject(&self) -> &Arc<Value> {

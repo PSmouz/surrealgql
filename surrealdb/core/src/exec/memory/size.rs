@@ -5,7 +5,7 @@
 //! counted by length beyond it. It is close enough to drive a breaker's spill
 //! and cheap enough to take once per row a breaker holds.
 
-use crate::val::{Closure, RecordIdKey, Value};
+use crate::val::{Closure, Number, RecordIdKey, Value};
 
 /// How deep the walk goes before nested collections are counted by length.
 const DEPTH: usize = 4;
@@ -22,7 +22,20 @@ pub(crate) fn kept_bytes(value: &Value) -> usize {
 		Value::None
 		| Value::Null
 		| Value::Bool(_)
-		| Value::Number(_)
+		| Value::Number(
+			Number::Int(_)
+			| Number::Float(_)
+			| Number::Decimal(_)
+			| Number::I8(_)
+			| Number::U8(_)
+			| Number::I16(_)
+			| Number::U16(_)
+			| Number::I32(_)
+			| Number::U32(_)
+			| Number::U64(_)
+			| Number::F16(_)
+			| Number::F32(_),
+		)
 		| Value::Duration(_)
 		| Value::Datetime(_)
 		| Value::Date(_)
@@ -30,7 +43,8 @@ pub(crate) fn kept_bytes(value: &Value) -> usize {
 		| Value::Timestamp(_)
 		| Value::Interval(_)
 		| Value::Uuid(_) => 0,
-		Value::String(_)
+		Value::Number(Number::BigDecimal(_))
+		| Value::String(_)
 		| Value::Array(_)
 		| Value::Set(_)
 		| Value::Object(_)
@@ -120,7 +134,7 @@ fn heap_bytes(value: &Value, depth: usize) -> usize {
 		Value::Geometry(geometry) => geometry.heap_bytes(),
 		Value::Table(t) => t.as_str().len(),
 		Value::File(f) => f.bucket.capacity() + f.key.capacity(),
-		Value::Regex(r) => r.0.as_str().len(),
+		Value::Regex(r) => r.heap_bytes(),
 		Value::Range(r) => {
 			std::mem::size_of::<crate::val::Range>()
 				+ bound_heap_bytes(&r.start, depth)
@@ -148,10 +162,24 @@ fn heap_bytes(value: &Value, depth: usize) -> usize {
 						.sum(),
 				}
 		}
+		Value::Number(Number::BigDecimal(b)) => std::mem::size_of_val(b.as_ref()) + b.heap_bytes(),
 		Value::None
 		| Value::Null
 		| Value::Bool(_)
-		| Value::Number(_)
+		| Value::Number(
+			Number::Int(_)
+			| Number::Float(_)
+			| Number::Decimal(_)
+			| Number::I8(_)
+			| Number::U8(_)
+			| Number::I16(_)
+			| Number::U16(_)
+			| Number::I32(_)
+			| Number::U32(_)
+			| Number::U64(_)
+			| Number::F16(_)
+			| Number::F32(_),
+		)
 		| Value::Duration(_)
 		| Value::Datetime(_)
 		| Value::Date(_)
@@ -173,6 +201,19 @@ mod tests {
 			assert_eq!(kept_bytes(&value), 0);
 		}
 		assert!(kept_bytes(&Value::from("a string")) > 0);
+	}
+
+	/// A `BigDecimal` is boxed and owns a heap-allocated coefficient of up to
+	/// `MAX_DIGITS` digits (~61 KB), so both `kept_bytes` and `heap_bytes`
+	/// charge for the boxed struct and its coefficient.
+	#[test]
+	fn a_bigdecimal_counts_its_coefficient_heap_bytes() {
+		let big: surrealdb_types::BigDecimal = "1e147000".parse().unwrap();
+		let expected_heap = std::mem::size_of_val(&big) + big.heap_bytes();
+		assert!(expected_heap > 60_000);
+		let value = Value::Number(Number::BigDecimal(Box::new(big)));
+		assert_eq!(heap_bytes(&value, DEPTH), expected_heap);
+		assert_eq!(kept_bytes(&value), std::mem::size_of::<Value>() + expected_heap);
 	}
 
 	/// A closure weighs what it captured, so one that captures a large array
@@ -214,5 +255,8 @@ mod tests {
 
 		let file_val = Value::File(crate::val::File::new("bucket_name".into(), "a".repeat(1024)));
 		assert!(value_bytes(&file_val) > 1024);
+
+		let regex_val = Value::Regex("a+".parse().unwrap());
+		assert!(value_bytes(&regex_val) > 1024);
 	}
 }

@@ -1346,7 +1346,11 @@ pub(crate) async fn define(
 	for index in indexes.iter() {
 		let column = |col: &crate::expr::Idiom| paths_meet(&col.0, &field.name.0);
 		let guard = |guard: &crate::expr::Cond| reads_field(&guard.0, &name);
-		if index.cols.iter().any(column) || index.count_cond.as_ref().is_some_and(guard) {
+		let key_expr = |expr: &crate::expr::Expr| reads_field(expr, &name);
+		if index.cols.iter().any(column)
+			|| index.guard_cond().is_some_and(guard)
+			|| index.key_exprs.iter().flatten().flatten().any(key_expr)
+		{
 			return Err(refuse(format!(
 				"the index `{}` reads it: remove the index, migrate, then define it again",
 				index.name
@@ -1863,12 +1867,13 @@ pub(crate) async fn verification_test(
 /// array or set. The definitions of keys become a literal object shape in
 /// place of `object` or an `object` arm of a union, and narrow the slots of a
 /// literal object type. A shape refuses keys it does not declare, so keys fold
-/// into `object` only where the stored value may hold no other key: on a
-/// `SCHEMAFULL` table, beneath a field that is not `FLEXIBLE`. An `object`
-/// there with no definition beneath it folds to the empty shape, which admits
-/// no key. No type carries keys beneath an object that may hold others, the
-/// elements of an object, keys spread over the elements of an array or set, a
-/// definition beneath `any`, or a part other than a key or `*`.
+/// into `object` — including `object` inside an array or literal shape — only
+/// where the stored value may hold no other key: on a `SCHEMAFULL` table,
+/// beneath a field that is not `FLEXIBLE`. An `object` there with no definition
+/// beneath it folds to the empty shape, which admits no key. No type carries
+/// keys beneath an object that may hold others, the elements of an object,
+/// keys spread over the elements of an array or set, a definition beneath
+/// `any`, or a part other than a key or `*`.
 fn fold_children(
 	kind: &Kind,
 	path: &[Part],
@@ -1904,6 +1909,11 @@ fn fold_children(
 			}
 			let inner = match &elements {
 				Some((_, element)) => Box::new(element.clone()),
+				None if !open && matches!(arm, Kind::Array(..)) => {
+					let mut element_path = path.to_vec();
+					element_path.push(Part::All);
+					Box::new(fold_children(inner, &element_path, fields, schemafull, flexible)?)
+				}
 				None => inner.clone(),
 			};
 			Ok(if let Kind::Set(..) = arm {
@@ -1920,9 +1930,53 @@ fn fold_children(
 		Kind::Literal(KindLiteral::Object(shape)) => match element_name {
 			Some(name) => Err(name.clone()),
 			None => {
-				let mut shape = shape.clone();
-				shape.extend(keys.clone());
-				Ok(Kind::Literal(KindLiteral::Object(shape)))
+				let mut folded_shape = std::collections::BTreeMap::new();
+				for (k, v) in shape {
+					let mut child_path = path.to_vec();
+					child_path.push(Part::Field(k.clone()));
+					let child_flexible = fields
+						.iter()
+						.find(|fd| {
+							fd.computed.is_none() && fd.name.0.as_slice() == child_path.as_slice()
+						})
+						.is_some_and(|fd| fd.flexible);
+					let folded_v = fold_children(
+						v,
+						&child_path,
+						fields,
+						schemafull,
+						flexible || child_flexible,
+					)?;
+					folded_shape.insert(k.clone(), folded_v);
+				}
+				for (k, v) in &keys {
+					let keep_literal_shape =
+						matches!(folded_shape.get(k), Some(Kind::Literal(KindLiteral::Object(_))))
+							&& fields.iter().any(|fd| {
+								fd.computed.is_none()
+									&& fd.name.0.len() == path.len() + 1
+									&& fd.name.0.starts_with(path)
+									&& fd.name.0.last() == Some(&Part::Field(k.clone()))
+									&& matches!(fd.field_kind, Some(Kind::Object))
+							});
+					if !keep_literal_shape {
+						folded_shape.insert(k.clone(), v.clone());
+					}
+				}
+				Ok(Kind::Literal(KindLiteral::Object(folded_shape)))
+			}
+		},
+		Kind::Literal(KindLiteral::Array(items)) => match element_name.or(key_name.as_ref()) {
+			Some(name) => Err(name.clone()),
+			None if open => Ok(arm.clone()),
+			None => {
+				let mut element_path = path.to_vec();
+				element_path.push(Part::All);
+				let items = items
+					.iter()
+					.map(|item| fold_children(item, &element_path, fields, schemafull, flexible))
+					.collect::<Result<Vec<_>, _>>()?;
+				Ok(Kind::Literal(KindLiteral::Array(items)))
 			}
 		},
 		Kind::Any | Kind::Named(_) | Kind::Literal(_) => match element_name.or(key_name.as_ref()) {
@@ -2032,7 +2086,13 @@ pub(crate) async fn remove_undeclared(
 		let clears =
 			index.cols.iter().any(
 				|col| matches!(col.0.first(), Some(Part::Field(root)) if cleared(root.as_str())),
-			) || index.count_cond.as_ref().is_some_and(|guard| reads_any_field(&guard.0, cleared));
+			) || index.guard_cond().is_some_and(|guard| reads_any_field(&guard.0, cleared))
+				|| index
+					.key_exprs
+					.iter()
+					.flatten()
+					.flatten()
+					.any(|expr| reads_any_field(expr, cleared));
 		if clears {
 			return Err(refuse(format!(
 				"the index `{}` reads a field no definition declares: remove the index first",
@@ -2147,6 +2207,38 @@ pub(crate) async fn check_index_columns(
 	Ok(())
 }
 
+/// Returns the name of an uncommitted migration on `table` when `table` already holds committed
+/// rows, or `None` if no uncommitted migration would be missed by an inline index build.
+pub(crate) async fn uncommitted_migration_on_populated_table(
+	txn: &crate::kvs::Transaction,
+	committed: &crate::kvs::TransactionFactory,
+	ns: NamespaceId,
+	db: DatabaseId,
+	table: &TableName,
+) -> anyhow::Result<Option<String>> {
+	let runs = txn.tb_migration_runs(ns, db, table).await?;
+	if runs.is_empty() {
+		return Ok(None);
+	}
+	let read = committed.transaction(crate::kvs::TransactionType::Read, txn.sequences()).await?;
+	let seen = read.tb_migration_runs(ns, db, table).await;
+	let has_committed_rows = {
+		let range = crate::key::schema::RecordPrefix {
+			ns,
+			db,
+			tb: std::borrow::Cow::Borrowed(table),
+		}
+		.range()?;
+		read.scan_raw(range, 1, 0, None).await.map(|rows| !rows.is_empty())
+	};
+	read.cancel().await?;
+	if !has_committed_rows? {
+		return Ok(None);
+	}
+	let seen: HashSet<String> = seen?.into_iter().map(|(name, _)| name).collect();
+	Ok(runs.into_iter().find(|(name, _)| !seen.contains(name)).map(|(name, _)| name))
+}
+
 /// Refuse an index on `table` defined in a transaction that has run a
 /// migration of the table it has not committed.
 ///
@@ -2164,15 +2256,9 @@ pub(crate) async fn check_index_build_sees_migrations(
 	db: DatabaseId,
 	table: &TableName,
 ) -> anyhow::Result<()> {
-	let runs = txn.tb_migration_runs(ns, db, table).await?;
-	if runs.is_empty() {
-		return Ok(());
-	}
-	let read = committed.transaction(crate::kvs::TransactionType::Read, txn.sequences()).await?;
-	let seen = read.tb_migration_runs(ns, db, table).await;
-	read.cancel().await?;
-	let seen: HashSet<String> = seen?.into_iter().map(|(name, _)| name).collect();
-	if let Some((name, _)) = runs.into_iter().find(|(name, _)| !seen.contains(name)) {
+	if let Some(name) =
+		uncommitted_migration_on_populated_table(txn, committed, ns, db, table).await?
+	{
 		return Err(anyhow::Error::new(MigrationError::RefusedBuild {
 			table: table.as_str().to_owned(),
 			name,
@@ -2526,16 +2612,153 @@ fn shape_changed(field: &FieldDefinition, previous: Option<&FieldDefinition>) ->
 	})
 }
 
-/// Whether every value `previous` accepts, `field` accepts unchanged: its
-/// type is one `previous`'s widens to, and it does not stop being
-/// `FLEXIBLE`.
-fn widens(previous: &FieldDefinition, field: &FieldDefinition) -> bool {
-	(field.flexible || !previous.flexible)
-		&& match (&previous.field_kind, &field.field_kind) {
-			(_, None) => true,
-			(None, Some(new)) => matches!(new, Kind::Any),
-			(Some(old), Some(new)) => old.widens_to(new),
+/// Whether every value `previous` accepts on the `SCHEMAFULL` table whose
+/// definitions are `fields`, `field` accepts unchanged: its type is one
+/// `previous`'s widens to, it does not stop being `FLEXIBLE`, and where `field`
+/// is not `FLEXIBLE` no `object` in its type closes keys a literal object in
+/// `previous` declared.
+///
+/// Openness is judged from `previous.flexible` and `field.flexible` directly
+/// rather than [`flexible_at`]: in
+/// [`crate::exec::operators::write::stages::schema::refuse_undefined_fields`], an explicit child
+/// `FieldDefinition` overrides any `FLEXIBLE` ancestor, so `parent.child TYPE object` without
+/// `FLEXIBLE` closes `parent.child` and rejects existing undeclared subkeys on write and import.
+fn widens(previous: &FieldDefinition, field: &FieldDefinition, fields: &[FieldDefinition]) -> bool {
+	if !field.flexible && previous.flexible {
+		return false;
+	}
+	match (&previous.field_kind, &field.field_kind) {
+		(_, None) => true,
+		(None, Some(new)) => matches!(new, Kind::Any),
+		(Some(old), Some(new)) => {
+			if !old.widens_to(new) {
+				return false;
+			}
+			if field.flexible || !contains_bare_object(new) {
+				return true;
+			}
+			let after = crate::exec::field_rules::fields_once_defined(fields, field);
+			match (
+				fold_children(old, &previous.name.0, fields, true, previous.flexible),
+				fold_children(new, &field.name.0, &after, true, field.flexible),
+			) {
+				(Ok(folded_old), Ok(folded_new)) => folded_old.widens_to(&folded_new),
+				_ => !contains_literal_object(old),
+			}
 		}
+	}
+}
+
+/// Whether `kind` contains `Kind::Object` at any depth.
+fn contains_bare_object(kind: &Kind) -> bool {
+	match kind {
+		Kind::Object => true,
+		Kind::Either(arms) | Kind::Literal(KindLiteral::Array(arms)) => {
+			arms.iter().any(contains_bare_object)
+		}
+		Kind::Array(inner, _) | Kind::Set(inner, _) => contains_bare_object(inner),
+		Kind::Literal(KindLiteral::Object(shape)) => shape.values().any(contains_bare_object),
+		Kind::Any
+		| Kind::Named(_)
+		| Kind::None
+		| Kind::Null
+		| Kind::Bool
+		| Kind::Bytes
+		| Kind::Datetime
+		| Kind::Date
+		| Kind::Time
+		| Kind::Timestamp
+		| Kind::Interval
+		| Kind::Decimal
+		| Kind::BigDecimal
+		| Kind::Duration
+		| Kind::Float
+		| Kind::Int
+		| Kind::I8
+		| Kind::U8
+		| Kind::I16
+		| Kind::U16
+		| Kind::I32
+		| Kind::U32
+		| Kind::U64
+		| Kind::F16
+		| Kind::F32
+		| Kind::Number
+		| Kind::String
+		| Kind::Uuid
+		| Kind::Regex
+		| Kind::Table(_)
+		| Kind::Record(_)
+		| Kind::Geometry(_)
+		| Kind::Function(..)
+		| Kind::Range
+		| Kind::Literal(
+			KindLiteral::String(_)
+			| KindLiteral::Integer(_)
+			| KindLiteral::Float(_)
+			| KindLiteral::Decimal(_)
+			| KindLiteral::Duration(_)
+			| KindLiteral::Bool(_),
+		)
+		| Kind::File(_)
+		| Kind::Enum(_) => false,
+	}
+}
+
+/// Whether `kind` contains `KindLiteral::Object` at any depth.
+fn contains_literal_object(kind: &Kind) -> bool {
+	match kind {
+		Kind::Literal(KindLiteral::Object(_)) => true,
+		Kind::Either(arms) | Kind::Literal(KindLiteral::Array(arms)) => {
+			arms.iter().any(contains_literal_object)
+		}
+		Kind::Array(inner, _) | Kind::Set(inner, _) => contains_literal_object(inner),
+		Kind::Any
+		| Kind::Named(_)
+		| Kind::None
+		| Kind::Null
+		| Kind::Bool
+		| Kind::Bytes
+		| Kind::Datetime
+		| Kind::Date
+		| Kind::Time
+		| Kind::Timestamp
+		| Kind::Interval
+		| Kind::Decimal
+		| Kind::BigDecimal
+		| Kind::Duration
+		| Kind::Float
+		| Kind::Int
+		| Kind::I8
+		| Kind::U8
+		| Kind::I16
+		| Kind::U16
+		| Kind::I32
+		| Kind::U32
+		| Kind::U64
+		| Kind::F16
+		| Kind::F32
+		| Kind::Number
+		| Kind::Object
+		| Kind::String
+		| Kind::Uuid
+		| Kind::Regex
+		| Kind::Table(_)
+		| Kind::Record(_)
+		| Kind::Geometry(_)
+		| Kind::Function(..)
+		| Kind::Range
+		| Kind::Literal(
+			KindLiteral::String(_)
+			| KindLiteral::Integer(_)
+			| KindLiteral::Float(_)
+			| KindLiteral::Decimal(_)
+			| KindLiteral::Duration(_)
+			| KindLiteral::Bool(_),
+		)
+		| Kind::File(_)
+		| Kind::Enum(_) => false,
+	}
 }
 
 /// Whether the paths `a` and `b` can reach a common value of a row: one is a
@@ -2836,7 +3059,11 @@ async fn mint_removal(
 		let column = |col: &crate::expr::Idiom| paths_meet(&col.0, &path.0);
 		let guard =
 			|guard: &crate::expr::Cond| root.is_some_and(|root| reads_field(&guard.0, root));
-		if index.cols.iter().any(column) || index.count_cond.as_ref().is_some_and(guard) {
+		let key_expr = |expr: &crate::expr::Expr| root.is_some_and(|root| reads_field(expr, root));
+		if index.cols.iter().any(column)
+			|| index.guard_cond().is_some_and(guard)
+			|| index.key_exprs.iter().flatten().flatten().any(key_expr)
+		{
 			return Err(ControlFlow::Err(anyhow::Error::new(MigrationError::Required {
 				field: path.to_raw_string(),
 				table: table.as_str().to_owned(),
@@ -2942,9 +3169,10 @@ pub(crate) async fn check_field_change(
 		}
 		return Ok(());
 	}
+	let fields = txn.all_tb_fields(ns, db, table, None).await.map_err(ControlFlow::Err)?;
 	let accepted = match previous {
 		None => field.field_kind.as_ref().is_none_or(Kind::can_be_none),
-		Some(previous) => widens(previous, field),
+		Some(previous) => widens(previous, field, &fields),
 	};
 	if !accepted && txn.tb_has_records(ns, db, table).await.map_err(ControlFlow::Err)? {
 		return Err(refuse(match previous {
@@ -2958,7 +3186,6 @@ pub(crate) async fn check_field_change(
 				.to_owned(),
 		}));
 	}
-	let fields = txn.all_tb_fields(ns, db, table, None).await.map_err(ControlFlow::Err)?;
 	check_nesting(field, &fields).map_err(refuse)?;
 	if computed_before {
 		mint_removal(ctx, ns, db, table, &field.name).await?;
@@ -3646,5 +3873,29 @@ mod coercion_tests {
 		assert!(!same("{ a: 1 }", "{ a: 1f }"));
 		assert!(same("{'a', 'b'}", "{'a', 'b'}"));
 		assert!(!same("{1,}", "{1, 2}"));
+	}
+
+	#[test]
+	fn explicit_child_overrides_flexible_ancestor_in_widens() {
+		fn field(name: &str, kind_text: &str, flexible: bool) -> FieldDefinition {
+			let idiom = syn::idiom(name).unwrap_or_else(|e| panic!("idiom `{name}`: {e}"));
+			FieldDefinition {
+				name: idiom,
+				table: TableName::from("t"),
+				field_kind: Some(kind(kind_text)),
+				flexible,
+				..Default::default()
+			}
+		}
+
+		let flex_parent = field("parent", "object", true);
+		let old_child = field("parent.child", "{ a: int }", false);
+		let strict_child = field("parent.child", "object", false);
+		let flex_child = field("parent.child", "object", true);
+		assert!(!widens(&old_child, &strict_child, &[flex_parent.clone(), old_child.clone()]));
+		assert!(widens(&old_child, &flex_child, &[flex_parent.clone(), old_child.clone()]));
+
+		let child_key = field("parent.child.a", "int", false);
+		assert!(widens(&old_child, &strict_child, &[flex_parent, old_child.clone(), child_key]));
 	}
 }

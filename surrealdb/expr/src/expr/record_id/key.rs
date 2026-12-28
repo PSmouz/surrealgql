@@ -11,6 +11,7 @@ use crate::expr::{CoverStmts, Expr, Kind, KindLiteral, RecordIdKeyRangeLit};
 use crate::val::{RecordIdKey, Uuid};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum RecordIdKeyGen {
 	Rand,
 	Ulid,
@@ -28,6 +29,7 @@ impl RecordIdKeyGen {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum RecordIdKeyLit {
 	Number(i64),
 	String(Strand),

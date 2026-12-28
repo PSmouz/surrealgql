@@ -407,6 +407,18 @@ fn pattern_alternations_rejected() {
 #[case::shortest_k_trail_paths("SHORTEST 3 TRAIL PATHS", PathSearchKind::ShortestCounted { count: 3 }, Some(PathMode::Trail))]
 #[case::shortest_group("SHORTEST GROUP", PathSearchKind::ShortestGroups { count: None }, None)]
 #[case::shortest_k_groups("SHORTEST 2 GROUPS", PathSearchKind::ShortestGroups { count: Some(2) }, None)]
+// The weighted vendor forms, which mirror the shortest family.
+#[case::all_cheapest("ALL CHEAPEST", PathSearchKind::AllCheapest, None)]
+#[case::any_cheapest("ANY CHEAPEST", PathSearchKind::AnyCheapest, None)]
+#[case::any_cheapest_acyclic(
+	"ANY CHEAPEST ACYCLIC PATH",
+	PathSearchKind::AnyCheapest,
+	Some(PathMode::Acyclic)
+)]
+#[case::cheapest_k("CHEAPEST 3", PathSearchKind::CheapestCounted { count: 3 }, None)]
+#[case::cheapest_k_trail_paths("CHEAPEST 3 TRAIL PATHS", PathSearchKind::CheapestCounted { count: 3 }, Some(PathMode::Trail))]
+#[case::cheapest_group("CHEAPEST GROUP", PathSearchKind::CheapestGroups { count: None }, None)]
+#[case::cheapest_k_groups("CHEAPEST 2 GROUPS", PathSearchKind::CheapestGroups { count: Some(2) }, None)]
 fn path_pattern_prefix_parses(
 	#[case] prefix_src: &str,
 	#[case] kind: PathSearchKind,
@@ -425,9 +437,46 @@ fn path_pattern_prefix_parses(
 #[case::bare_shortest("MATCH SHORTEST (a)->(b) RETURN 1", "requires a path count")]
 #[case::shortest_zero("MATCH SHORTEST 0 (a)->(b) RETURN 1", "must be a positive integer")]
 #[case::any_zero("MATCH ANY 0 (a)->(b) RETURN 1", "must be a positive integer")]
+#[case::bare_cheapest("MATCH CHEAPEST (a)->(b) RETURN 1", "`CHEAPEST` requires a path count")]
+#[case::cheapest_zero("MATCH CHEAPEST 0 GROUPS (a)->(b) RETURN 1", "must be a positive integer")]
+#[case::cost_without_expr(
+	"MATCH ANY CHEAPEST (a)-[r]->+(b) COST RETURN 1",
+	"`RETURN` is a reserved word"
+)]
 fn path_pattern_prefix_parse_errors(#[case] source: &str, #[case] needle: &str) {
 	let error = parse_err(source);
 	assert!(error.contains(needle), "{error}");
+}
+
+#[test]
+fn cost_follows_the_pattern() {
+	// `COST <expr>` closes the pattern; the next pattern, the `WHERE` and the
+	// `RETURN` still follow it.
+	let query =
+		parse("MATCH ANY CHEAPEST (a)-[r:road]->+(b) COST r.km * 2, (c) WHERE a.x = 1 RETURN 1");
+	let clauses = match_clauses(&query);
+	let [clause] = clauses.as_slice() else {
+		panic!("expected one match clause");
+	};
+	assert_eq!(clause.patterns.len(), 2);
+	assert!(clause.where_clause.is_some());
+	let cost = clause.patterns[0].cost.as_ref().expect("the first pattern carries a cost");
+	assert!(matches!(cost.expr, GqlExpr::Binary { .. }), "{:?}", cost.expr);
+	assert!(clause.patterns[1].cost.is_none());
+
+	// `COST` parses without a prefix too; the lowering rejects it.
+	let pattern = single_pattern("MATCH (a)-[r]->+(b) COST r.km RETURN 1");
+	assert!(pattern.prefix.is_none());
+	assert!(pattern.cost.is_some());
+}
+
+#[test]
+fn cheapest_and_cost_stay_identifiers() {
+	// Both are non-reserved: a variable or a path variable may still use them.
+	let pattern = single_pattern("MATCH cheapest = (cost)-[r]->(b) RETURN 1");
+	assert_eq!(pattern.path_var.as_ref().map(|v| v.name.as_str()), Some("cheapest"));
+	assert!(pattern.prefix.is_none());
+	assert_eq!(pattern.start.var.as_ref().map(|v| v.name.as_str()), Some("cost"));
 }
 
 #[test]

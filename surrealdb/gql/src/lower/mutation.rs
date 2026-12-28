@@ -83,6 +83,7 @@ fn lower_set(
 	let scope = Scope {
 		registry,
 		allow_aggregates: false,
+		hop_edge: None,
 	};
 	let mut i = 0;
 	while i < set.items.len() {
@@ -254,6 +255,7 @@ fn lower_insert(
 	let scope = Scope {
 		registry,
 		allow_aggregates: false,
+		hop_edge: None,
 	};
 	let mut nodes = Vec::with_capacity(new_nodes.len());
 	for (binding, label, props) in &new_nodes {

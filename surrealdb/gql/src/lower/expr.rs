@@ -46,6 +46,11 @@ pub(super) struct Scope<'a> {
 	/// `GROUP BY` keys, and an aggregate's own arguments — so nested aggregates
 	/// are rejected).
 	pub(super) allow_aggregates: bool,
+	/// The quantified edge binding a `COST` expression is lowered for, or `None`
+	/// outside one. A cost is evaluated once per hop against a row binding only
+	/// that edge's name, to the hop's single edge record: the edge reads as an
+	/// edge (its properties are addressable) and every other binding is rejected.
+	pub(super) hop_edge: Option<BindingId>,
 }
 
 impl<'a> Scope<'a> {
@@ -55,6 +60,7 @@ impl<'a> Scope<'a> {
 		Scope {
 			registry: self.registry,
 			allow_aggregates: false,
+			hop_edge: self.hop_edge,
 		}
 	}
 }
@@ -74,7 +80,15 @@ impl Scope<'_> {
 	/// property chain, to the binding-row path `binding(.prop)*`.
 	fn binding_expr(&self, ident: &Ident, props: &[&Ident]) -> Result<LogicalExpr, SyntaxError> {
 		let id = self.registry.resolve(ident)?;
-		let kind = self.registry.kind(id);
+		let kind = match self.hop_edge {
+			None => self.registry.kind(id),
+			// Within a `COST` the quantified edge's variable names one hop's edge.
+			Some(hop_edge) if hop_edge == id => BindingKind::Edge,
+			Some(_) => bail!(
+				"A `COST` expression may only read the variable of its quantified edge",
+				@ident.span => "the cost of a hop reads that hop's edge, constants and parameters"
+			),
+		};
 		let prop_span = props.first().map(|p| p.span);
 		self.binding_idiom(&ident.name, kind, props, prop_span)
 	}

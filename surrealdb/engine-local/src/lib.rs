@@ -22,6 +22,7 @@
 #[macro_use]
 extern crate tracing;
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,12 +52,21 @@ pub use crate::engine::LocalEngine;
 use crate::session::SessionRegistry;
 
 /// The root credentials to initialise the datastore with on first start.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Root {
 	/// The username of the root user.
 	pub username: String,
 	/// The password of the root user.
 	pub password: String,
+}
+
+impl std::fmt::Debug for Root {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Root")
+			.field("username", &self.username)
+			.field("password", &"[REDACTED]")
+			.finish()
+	}
 }
 
 /// Everything the engine needs to open a datastore and start serving routes.
@@ -68,6 +78,12 @@ pub struct LocalConfig {
 	/// The datastore to open, as a scheme-prefixed path (`mem://`,
 	/// `surrealkv://path`).
 	pub path: String,
+	/// Whether `path` is a literal scheme-prefixed filesystem path whose `?`
+	/// characters must not be parsed as query parameters.
+	pub literal_path: bool,
+	/// Explicit backend query parameters (`key=value&...`), applied when
+	/// opening the datastore without parsing `?` out of `path`.
+	pub query: Option<String>,
 	/// The root user to create when the datastore has no credentials yet.
 	/// `None` starts the datastore with authentication disabled.
 	pub root: Option<Root>,
@@ -95,9 +111,30 @@ pub struct LocalConfig {
 	/// Datastore configuration keys and values, as the server reads them
 	/// from `SURREAL_<KEY>`: storage backend settings such as
 	/// `surrealkv_block_cache_capacity` and runtime settings such as
-	/// `memory_limit`. A parameter on `path` wins over a backend setting here.
+	/// `memory_limit`. A query parameter on a connection string `path` (when
+	/// `literal_path` is `false`) or in `query` wins over a backend setting
+	/// here; when `literal_path` is `true`, `?` in `path` is treated as part of
+	/// the filesystem path.
 	/// `bucket_folder_allowlist` is refused: it is set by its own field.
 	pub datastore_options: Vec<(String, String)>,
+}
+
+/// Split or preserve `path` and merge any explicit `query`.
+fn resolve_path_and_query<'a>(
+	path: &'a str,
+	literal_path: bool,
+	query: Option<&'a str>,
+) -> (&'a str, Option<Cow<'a, str>>) {
+	if literal_path {
+		(path, query.map(Cow::Borrowed))
+	} else {
+		match (path.split_once('?'), query) {
+			(Some((p, pq)), Some(eq)) => (p, Some(Cow::Owned(format!("{pq}&{eq}")))),
+			(Some((p, pq)), None) => (p, Some(Cow::Borrowed(pq))),
+			(None, Some(eq)) => (path, Some(Cow::Borrowed(eq))),
+			(None, None) => (path, None),
+		}
+	}
 }
 
 impl LocalConfig {
@@ -216,9 +253,11 @@ pub async fn connect(
 	// version key does makes a datastore this process just created look like one
 	// written before that key existed — which `check_version` is obliged to
 	// refuse, permanently, on this and every later open.
+	let (raw_path, query) =
+		resolve_path_and_query(&config.path, config.literal_path, config.query.as_deref());
 	let kvs = builder
 		.without_maintenance_tasks()
-		.build_with_path(&config.path)
+		.build_with_path_and_query(raw_path, query.as_deref())
 		.await
 		.map_err(std_error_to_types_error)?;
 	// A failure past this point must close the datastore: the caller never
@@ -308,7 +347,7 @@ fn serve(
 mod tests {
 	use surrealdb_kvs_surrealkv::SurrealKvConfig;
 
-	use super::LocalConfig;
+	use super::{LocalConfig, resolve_path_and_query};
 
 	fn options(pairs: &[(&str, &str)]) -> LocalConfig {
 		LocalConfig {
@@ -345,5 +384,47 @@ mod tests {
 		for key in ["bucket_folder_allowlist", "BUCKET_FOLDER_ALLOWLIST"] {
 			assert!(options(&[(key, "/")]).datastore_config().is_err(), "{key}");
 		}
+	}
+
+	/// `literal_path: true` keeps `?` inside `path` intact and never extracts a
+	/// query string from it, while still forwarding an explicit `query`.
+	#[test]
+	fn resolve_path_and_query_respects_literal_path() {
+		let literal = LocalConfig {
+			path: "surrealkv:///tmp/tenant?sync=never&block_cache_capacity=999.db".to_owned(),
+			literal_path: true,
+			query: None,
+			..LocalConfig::default()
+		};
+		let (raw, query) =
+			resolve_path_and_query(&literal.path, literal.literal_path, literal.query.as_deref());
+		assert_eq!(raw, "surrealkv:///tmp/tenant?sync=never&block_cache_capacity=999.db");
+		assert!(query.is_none());
+
+		let literal_with_query = LocalConfig {
+			query: Some("versioned=true&sync=every".to_owned()),
+			..literal
+		};
+		let (raw, query) = resolve_path_and_query(
+			&literal_with_query.path,
+			literal_with_query.literal_path,
+			literal_with_query.query.as_deref(),
+		);
+		assert_eq!(raw, "surrealkv:///tmp/tenant?sync=never&block_cache_capacity=999.db");
+		assert_eq!(query.as_deref(), Some("versioned=true&sync=every"));
+
+		let non_literal = LocalConfig {
+			path: "surrealkv:///tmp/db?sync=never".to_owned(),
+			literal_path: false,
+			query: Some("sync=every".to_owned()),
+			..LocalConfig::default()
+		};
+		let (raw, query) = resolve_path_and_query(
+			&non_literal.path,
+			non_literal.literal_path,
+			non_literal.query.as_deref(),
+		);
+		assert_eq!(raw, "surrealkv:///tmp/db");
+		assert_eq!(query.as_deref(), Some("sync=never&sync=every"));
 	}
 }

@@ -114,6 +114,36 @@ pub(crate) async fn table_select_permission_physical(
 	})
 }
 
+/// The `UPDATE` permission of a table as a locked read judges it, compiled through `planner`: the
+/// guard a record must pass before a caller whose writes the table's `PERMISSIONS` gate may hold
+/// a row lock on it.
+///
+/// Compiled as [`table_select_permission_physical`] compiles the `SELECT` guard, and judged as a
+/// read guard is: in a frame that refuses a write. A table with no definition denies.
+pub(crate) async fn table_update_permission_physical(
+	table_def: Option<&TableDefinition>,
+	planner: &Planner<'_>,
+) -> Result<PhysicalPermission, Error> {
+	let Some(def) = table_def else {
+		return Ok(PhysicalPermission::Deny);
+	};
+	let permission = read_permission_to_physical(
+		&def.permissions.update,
+		def.permission_logical(crate::catalog::PermissionKind::Update),
+		GuardKind::Read,
+		planner,
+	)
+	.await?;
+	Ok(match (permission, &def.permissions.update) {
+		(PhysicalPermission::Conditional(guard), Permission::Specific(clause)) => {
+			PhysicalPermission::Conditional(ComputedFieldGuard::for_clause(
+				guard, &def.name, clause,
+			))
+		}
+		(permission, _) => permission,
+	})
+}
+
 /// A table's `SELECT` guard, judged against the row with the computed fields
 /// the guard reads derived onto it.
 ///
@@ -405,11 +435,25 @@ pub(crate) fn field_default_frame(
 	ctx: &ExecutionContext,
 	field: &FieldDefinition,
 ) -> anyhow::Result<ExecutionContext> {
-	let frame = ctx.clone().privileged_frame();
-	Ok(match narrowing_auth_limit(&field.auth_limit)? {
-		Some(limit) => frame.with_limited_auth(&limit),
-		None => frame,
+	Ok(match field_narrowed_frame(ctx, field)? {
+		Some(frame) => frame,
+		None => ctx.clone().privileged_frame(),
 	})
+}
+
+/// The frame of [`field_default_frame`] where the field's `AUTH LIMIT` narrows
+/// the caller's authority, or `None` where it narrows none.
+///
+/// Under `None` the field's clauses run with the caller's own authority, so
+/// whatever is decided from the authority alone, such as whether the field's
+/// `PERMISSIONS` are enforced, is answered from `ctx`, and the privileged frame
+/// need only be built for a clause that runs.
+pub(crate) fn field_narrowed_frame(
+	ctx: &ExecutionContext,
+	field: &FieldDefinition,
+) -> anyhow::Result<Option<ExecutionContext>> {
+	Ok(narrowing_auth_limit(&field.auth_limit)?
+		.map(|limit| ctx.clone().privileged_frame().with_limited_auth(&limit)))
 }
 
 /// The record images an event body reads, as the write that fired it holds
@@ -503,6 +547,9 @@ pub(crate) fn event_frame(
 ///   [`PhysicalIndexEntry::values`] and [`PhysicalIndexEntry::guard_matches`]. A `BREAK` or
 ///   `CONTINUE` has no loop to leave and is an error.
 /// - **Writes**: not refused. The frame is the caller's own.
+/// - **Other records**: a partial index's `WHERE` clause and an `EXPRESSION` key may not read a
+///   record by its id ([`ExecutionContext::evaluating_index_predicate`]); a column that is a path
+///   of the record, and a `COUNT` index's guard, may.
 pub(crate) struct PhysicalIndexEntry {
 	/// One expression per column of `IndexDefinition::cols`, in the order the
 	/// definition holds them, because the values they produce are the index
@@ -512,9 +559,16 @@ pub(crate) struct PhysicalIndexEntry {
 	/// names, so the column is read off the image without running its clause
 	/// ([`field_path_value`]).
 	paths: Vec<Option<Vec<Strand>>>,
-	/// A `COUNT` index's `WHERE` guard; `None` for every other index kind and
-	/// for an unguarded count index.
+	/// For each column of `cols`, whether it is an `EXPRESSION` key, evaluated
+	/// where a read of another record is refused.
+	isolated: Vec<bool>,
+	/// The index's guard ([`IndexDefinition::guard_cond`]): a `COUNT` index's
+	/// `WHERE` guard, or a partial index's `WHERE` clause; `None` for an
+	/// unguarded index.
 	guard: Option<Clause>,
+	/// Whether `guard` is a partial index's `WHERE` clause, evaluated where a
+	/// read of another record is refused.
+	guard_isolated: bool,
 	/// Whether a column or the guard may read a component of the record id, as
 	/// the element of the id, so the image it is evaluated over must carry its
 	/// `id`: a column that addresses a component by its name or as `id[i]`, or
@@ -563,11 +617,28 @@ pub(crate) async fn index_entry_physical(
 	let mut reads_record_id =
 		key.is_some_and(|key| ix.cols.iter().any(|col| key.component_of(col).is_some()));
 	let mut cols = Vec::with_capacity(columns.len());
-	for col in columns.iter() {
-		cols.push(index_column_physical(col, planner).await?);
+	let mut paths = Vec::with_capacity(columns.len());
+	let mut isolated = Vec::with_capacity(columns.len());
+	for (i, col) in columns.iter().enumerate() {
+		if let Some(key_expr) = ix.key_expr(i) {
+			let logical = crate::expr::logical::lower_expr(key_expr.clone());
+			let canonical = logical.as_ref().ok().and_then(|expr| canonical_guard(key, expr));
+			reads_record_id |= key.is_some();
+			let body = match (&canonical, &logical) {
+				(Some(canonical), _) => Ok(canonical),
+				(None, Ok(expr)) => Ok(expr),
+				(None, Err(err)) => Err(anyhow::Error::new(err.clone())),
+			};
+			cols.push(clause_to_physical(body, planner).await?);
+			paths.push(None);
+			isolated.push(true);
+		} else {
+			cols.push(index_column_physical(col, planner).await?);
+			paths.push(field_path(col));
+			isolated.push(false);
+		}
 	}
-	let paths = columns.iter().map(field_path).collect();
-	let guard = match &ix.count_cond {
+	let guard = match ix.guard_cond() {
 		Some(cond) => {
 			let logical = crate::expr::logical::lower_expr(cond.0.clone());
 			let canonical = logical.as_ref().ok().and_then(|guard| canonical_guard(key, guard));
@@ -586,7 +657,9 @@ pub(crate) async fn index_entry_physical(
 	Ok(PhysicalIndexEntry {
 		cols,
 		paths,
+		isolated,
 		guard,
+		guard_isolated: ix.count_cond.is_none() && ix.where_cond.is_some(),
 		reads_record_id,
 	})
 }
@@ -653,14 +726,22 @@ impl PhysicalIndexEntry {
 		if image.is_nullish() {
 			return Ok(None);
 		}
+		let predicate_exec =
+			self.isolated.contains(&true).then(|| exec.clone().evaluating_index_predicate());
 		let mut base = None;
+		let mut predicate_base = None;
 		let mut out = Vec::with_capacity(self.cols.len());
-		for (col, path) in self.cols.iter().zip(&self.paths) {
+		for (i, (col, path)) in self.cols.iter().zip(&self.paths).enumerate() {
 			if let Some(value) = path.as_deref().and_then(|path| field_path_value(image, path)) {
 				out.push(value);
 				continue;
 			}
-			let base = base.get_or_insert_with(|| index_entry_eval(exec, image));
+			let base = match &predicate_exec {
+				Some(predicate_exec) if self.isolated[i] => {
+					predicate_base.get_or_insert_with(|| index_entry_eval(predicate_exec, image))
+				}
+				_ => base.get_or_insert_with(|| index_entry_eval(exec, image)),
+			};
 			out.push(col.evaluate(base.with_value_and_doc(image)).await.catch_return()?);
 		}
 		Ok(Some(out))
@@ -679,6 +760,13 @@ impl PhysicalIndexEntry {
 	) -> anyhow::Result<Option<bool>> {
 		let Some(guard) = &self.guard else {
 			return Ok(None);
+		};
+		let predicate_exec;
+		let exec = if self.guard_isolated {
+			predicate_exec = exec.clone().evaluating_index_predicate();
+			&predicate_exec
+		} else {
+			exec
 		};
 		let base = index_entry_eval(exec, image);
 		let v = guard.evaluate(base.with_value_and_doc(image)).await.catch_return()?;
@@ -971,7 +1059,9 @@ async fn check_guard_for_value(
 			// an error. The error is passed through unchanged: a write conflict stays
 			// downcastable for the transactor to retry, and a cancelled query still
 			// reports as cancelled.
-			match clause.evaluate(eval_ctx).await {
+			let ran = clause.evaluate(eval_ctx).await;
+			exec_ctx.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+			match ran {
 				Ok(value) | Err(ControlFlow::Return(value)) => Ok(value.is_truthy()),
 				Err(ControlFlow::Break | ControlFlow::Continue) => {
 					Err(anyhow::Error::new(ExecError::InvalidControlFlow))
@@ -2483,6 +2573,8 @@ mod tests {
 				prepare_remove: false,
 				format_version: 1,
 				nulls_not_distinct: false,
+				where_cond: None,
+				key_exprs: None,
 			}
 		}
 

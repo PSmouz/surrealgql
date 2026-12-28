@@ -207,16 +207,24 @@ pub(crate) async fn live_register(
 			)
 		);
 	}
+	// Validate full-text MATCHES, KNN operators, and index functions in the
+	// subscription's own clauses before recording the subscription in storage.
+	validate_live_subscription(ctx, opt, &txn, (ns, db), &tb, &subscription_definition).await?;
 	// If the WHERE clause is document-independent (no field references or
 	// document-event params), evaluate it now while we still have a full
 	// execution context. This catches obviously broken expressions such as
 	// `WHERE string::len(NONE)` at registration time instead of silently
-	// suppressing every future notification.
+	// suppressing every future notification. Run in the same no-write frame
+	// notification evaluation uses (`NoWriteFrame::LiveClause`) so a write or
+	// external side effect in `WHERE` cannot execute in the registration
+	// transaction either.
 	if let Some(cond) =
 		subscription_definition.query.compiled().and_then(|query| query.cond.as_ref())
 		&& !is_document_dependent(cond)
 	{
-		let exec = crate::exec::entry::frame(ctx, opt, None).await;
+		let exec = crate::exec::entry::frame(ctx, opt, None)
+			.await
+			.refusing_writes(crate::dbs::NoWriteFrame::LiveClause);
 		if let Err(e) = crate::exec::entry::scalar(&exec, cond).await {
 			bail!("LIVE query WHERE clause is invalid and will never match: {e}");
 		}
@@ -283,6 +291,630 @@ pub(crate) async fn live_register(
 	vm_live::registered(ctx, (ns, db), &tb, &subscription_definition, arrived).await?;
 	// Return the query id
 	Ok(crate::val::Uuid(live_query_id).into())
+}
+
+/// Validates index-dependent operators (`@@` / `@N@`, `<|...|>`, and index functions) in a
+/// `LIVE SELECT`'s own `WHERE` and projection clauses before the subscription is persisted.
+async fn validate_live_subscription(
+	ctx: &FrozenContext,
+	opt: &Options,
+	txn: &crate::kvs::Transaction,
+	(ns, db): (crate::catalog::NamespaceId, crate::catalog::DatabaseId),
+	tb: &crate::val::TableName,
+	subscription_definition: &SubscriptionDefinition,
+) -> Result<()> {
+	use crate::expr::logical::{
+		FieldPath, LogicalExpr, LogicalField, LogicalFields, lower_expr, lower_fields,
+	};
+	use crate::expr::{BinaryOperator, Function};
+
+	let Some(compiled) = subscription_definition.query.compiled() else {
+		return Ok(());
+	};
+	let (ns_name, db_name) = opt.ns_db()?;
+	let checked = crate::exec::permission::action_is_checked(
+		ctx.auth_enabled(),
+		&opt.auth,
+		crate::iam::Action::View,
+		Some(ns_name),
+		Some(db_name),
+	);
+
+	let cond = compiled.cond.as_ref().map(|c| lower_expr(c.clone())).transpose()?;
+	let projected: Vec<LogicalExpr> = match &compiled.fields {
+		SubscriptionFields::Diff => Vec::new(),
+		SubscriptionFields::Select(fields) => match lower_fields(fields.clone())? {
+			LogicalFields::Value {
+				expr,
+				..
+			} => vec![expr],
+			LogicalFields::Select(items) => items
+				.into_iter()
+				.filter_map(|item| match item {
+					LogicalField::All => None,
+					LogicalField::Single {
+						expr,
+						..
+					} => Some(expr),
+				})
+				.collect(),
+		},
+	};
+
+	let mut registered = Vec::new();
+	if let Some(cond_expr) = &cond {
+		collect_registered_matches(cond_expr, &mut registered);
+	}
+
+	let mut clauses = Vec::new();
+	if let Some(cond_expr) = &cond {
+		collect_subscriber_exprs(cond_expr, &mut clauses);
+	}
+	for expr in &projected {
+		collect_subscriber_exprs(expr, &mut clauses);
+	}
+
+	for expr in clauses {
+		match expr {
+			LogicalExpr::Binary {
+				op: BinaryOperator::NearestNeighbor(_),
+				..
+			} => {
+				bail!(ExecError::Query {
+					message: "A KNN operator is not supported in a LIVE SELECT query".to_owned(),
+				});
+			}
+			LogicalExpr::Call(call) => {
+				if let Function::Normal(name) = &call.receiver
+					&& ctx.function_registry().is_index_function(name)
+				{
+					bail!(ExecError::Query {
+						message: format!(
+							"Index function '{name}' is not supported in a LIVE SELECT query"
+						),
+					});
+				}
+			}
+			LogicalExpr::Binary {
+				left,
+				op: BinaryOperator::Matches(_),
+				right,
+			} => {
+				let is_registered = registered.contains(&expr);
+				let path: Option<FieldPath> =
+					left.field_path().or_else(|| subscriber_image_field_path(left));
+				let query_ok =
+					subscriber_query_valid(right, &subscription_definition.vars, checked);
+				let Some(path) = path.filter(|_| is_registered && query_ok) else {
+					bail!(crate::idx::Error::NoIndexFoundForMatch {
+						exp: expr.to_sql(),
+					});
+				};
+				if !crate::exec::vm::matches::has_subscriber_match_index(
+					txn, ns, db, tb, &path, checked,
+				)
+				.await?
+				{
+					bail!(crate::idx::Error::NoIndexFoundForMatch {
+						exp: expr.to_sql(),
+					});
+				}
+			}
+			LogicalExpr::Literal(_)
+			| LogicalExpr::Array(_)
+			| LogicalExpr::Set(_)
+			| LogicalExpr::Object(_)
+			| LogicalExpr::RecordId(_)
+			| LogicalExpr::Param(_)
+			| LogicalExpr::Table(_)
+			| LogicalExpr::Mock(_)
+			| LogicalExpr::Constant(_)
+			| LogicalExpr::Field(_)
+			| LogicalExpr::Doc
+			| LogicalExpr::Current
+			| LogicalExpr::Access {
+				..
+			}
+			| LogicalExpr::Index {
+				..
+			}
+			| LogicalExpr::First(_)
+			| LogicalExpr::Last(_)
+			| LogicalExpr::Each(_)
+			| LogicalExpr::Flatten {
+				..
+			}
+			| LogicalExpr::Filter {
+				..
+			}
+			| LogicalExpr::Method {
+				..
+			}
+			| LogicalExpr::Destructure {
+				..
+			}
+			| LogicalExpr::Optional {
+				..
+			}
+			| LogicalExpr::Lookup {
+				..
+			}
+			| LogicalExpr::Recurse(_)
+			| LogicalExpr::RepeatRecurse(_)
+			| LogicalExpr::Broadcast {
+				..
+			}
+			| LogicalExpr::SetField {
+				..
+			}
+			| LogicalExpr::Prefix {
+				..
+			}
+			| LogicalExpr::Postfix {
+				..
+			}
+			| LogicalExpr::Invoke {
+				..
+			}
+			| LogicalExpr::Binary {
+				..
+			}
+			| LogicalExpr::Closure(_)
+			| LogicalExpr::If(_)
+			| LogicalExpr::Throw(_)
+			| LogicalExpr::Break
+			| LogicalExpr::Continue
+			| LogicalExpr::Subquery(_) => {}
+		}
+	}
+
+	Ok(())
+}
+
+/// Collects `MATCHES` expressions reachable from `WHERE` through binary operators and negations,
+/// matching [`crate::exec::ir::phys::matches`].
+fn collect_registered_matches<'a>(
+	expr: &'a crate::expr::logical::LogicalExpr,
+	out: &mut Vec<&'a crate::expr::logical::LogicalExpr>,
+) {
+	use crate::expr::logical::LogicalExpr;
+	use crate::expr::{BinaryOperator, PrefixOperator};
+
+	let mut stack = vec![(expr, 0usize)];
+	while let Some((node, depth)) = stack.pop() {
+		if depth > crate::exec::ir::phys::matches::SAME_DEPTH {
+			continue;
+		}
+		match node {
+			LogicalExpr::Binary {
+				left,
+				op,
+				right,
+			} => {
+				if matches!(op, BinaryOperator::Matches(_)) {
+					out.push(node);
+				}
+				stack.push((right, depth + 1));
+				stack.push((left, depth + 1));
+			}
+			LogicalExpr::Prefix {
+				op: PrefixOperator::Not,
+				expr: inner,
+			} => {
+				stack.push((inner, depth + 1));
+			}
+			LogicalExpr::Literal(_)
+			| LogicalExpr::Array(_)
+			| LogicalExpr::Set(_)
+			| LogicalExpr::Object(_)
+			| LogicalExpr::RecordId(_)
+			| LogicalExpr::Param(_)
+			| LogicalExpr::Table(_)
+			| LogicalExpr::Mock(_)
+			| LogicalExpr::Constant(_)
+			| LogicalExpr::Field(_)
+			| LogicalExpr::Doc
+			| LogicalExpr::Current
+			| LogicalExpr::Access {
+				..
+			}
+			| LogicalExpr::Index {
+				..
+			}
+			| LogicalExpr::First(_)
+			| LogicalExpr::Last(_)
+			| LogicalExpr::Each(_)
+			| LogicalExpr::Flatten {
+				..
+			}
+			| LogicalExpr::Filter {
+				..
+			}
+			| LogicalExpr::Method {
+				..
+			}
+			| LogicalExpr::Destructure {
+				..
+			}
+			| LogicalExpr::Optional {
+				..
+			}
+			| LogicalExpr::Lookup {
+				..
+			}
+			| LogicalExpr::Recurse(_)
+			| LogicalExpr::RepeatRecurse(_)
+			| LogicalExpr::Broadcast {
+				..
+			}
+			| LogicalExpr::SetField {
+				..
+			}
+			| LogicalExpr::Prefix {
+				..
+			}
+			| LogicalExpr::Postfix {
+				..
+			}
+			| LogicalExpr::Invoke {
+				..
+			}
+			| LogicalExpr::Call(_)
+			| LogicalExpr::Closure(_)
+			| LogicalExpr::If(_)
+			| LogicalExpr::Throw(_)
+			| LogicalExpr::Break
+			| LogicalExpr::Continue
+			| LogicalExpr::Subquery(_) => {}
+		}
+	}
+}
+
+/// Collects every expression node in `expr`, stopping at nested statements (`Subquery`, already a
+/// leaf of `for_each_child`) and closures (`Closure`).
+fn collect_subscriber_exprs<'a>(
+	expr: &'a crate::expr::logical::LogicalExpr,
+	out: &mut Vec<&'a crate::expr::logical::LogicalExpr>,
+) {
+	use crate::expr::logical::LogicalExpr;
+
+	let mut stack = vec![expr];
+	let mut children = Vec::new();
+	while let Some(node) = stack.pop() {
+		if matches!(node, LogicalExpr::Closure(_) | LogicalExpr::Subquery(_)) {
+			continue;
+		}
+		out.push(node);
+		children.clear();
+		node.for_each_child(&mut |child| children.push(child));
+		stack.extend(children.iter().rev().copied());
+	}
+}
+
+/// Extracts `<path>` from `$before.<path>` or `$after.<path>`.
+fn subscriber_image_field_path(
+	expr: &crate::expr::logical::LogicalExpr,
+) -> Option<crate::expr::logical::FieldPath> {
+	use crate::expr::logical::{FieldPath, FieldSegment, LogicalExpr};
+
+	let mut segments = Vec::new();
+	let mut cur = expr;
+	loop {
+		match cur {
+			LogicalExpr::Access {
+				base,
+				field,
+			} => {
+				segments.push(FieldSegment::Field(field.clone()));
+				if let LogicalExpr::Param(param) = base.as_ref()
+					&& matches!(param.as_str(), "before" | "after")
+				{
+					segments.reverse();
+					return Some(FieldPath::new(segments));
+				}
+				cur = base;
+			}
+			LogicalExpr::Each(base) => {
+				segments.push(FieldSegment::All);
+				cur = base;
+			}
+			LogicalExpr::Literal(_)
+			| LogicalExpr::Array(_)
+			| LogicalExpr::Set(_)
+			| LogicalExpr::Object(_)
+			| LogicalExpr::RecordId(_)
+			| LogicalExpr::Param(_)
+			| LogicalExpr::Table(_)
+			| LogicalExpr::Mock(_)
+			| LogicalExpr::Constant(_)
+			| LogicalExpr::Field(_)
+			| LogicalExpr::Doc
+			| LogicalExpr::Current
+			| LogicalExpr::Index {
+				..
+			}
+			| LogicalExpr::First(_)
+			| LogicalExpr::Last(_)
+			| LogicalExpr::Flatten {
+				..
+			}
+			| LogicalExpr::Filter {
+				..
+			}
+			| LogicalExpr::Method {
+				..
+			}
+			| LogicalExpr::Destructure {
+				..
+			}
+			| LogicalExpr::Optional {
+				..
+			}
+			| LogicalExpr::Lookup {
+				..
+			}
+			| LogicalExpr::Recurse(_)
+			| LogicalExpr::RepeatRecurse(_)
+			| LogicalExpr::Broadcast {
+				..
+			}
+			| LogicalExpr::SetField {
+				..
+			}
+			| LogicalExpr::Prefix {
+				..
+			}
+			| LogicalExpr::Postfix {
+				..
+			}
+			| LogicalExpr::Invoke {
+				..
+			}
+			| LogicalExpr::Binary {
+				..
+			}
+			| LogicalExpr::Call(_)
+			| LogicalExpr::Closure(_)
+			| LogicalExpr::If(_)
+			| LogicalExpr::Throw(_)
+			| LogicalExpr::Break
+			| LogicalExpr::Continue
+			| LogicalExpr::Subquery(_) => return None,
+		}
+	}
+}
+
+/// Whether `right` is a valid row-independent query operand for `MATCHES` in a `LIVE SELECT`.
+fn subscriber_query_valid(
+	right: &crate::expr::logical::LogicalExpr,
+	vars: &std::collections::BTreeMap<String, Value>,
+	checked: bool,
+) -> bool {
+	use crate::expr::logical::LogicalExpr;
+	use crate::expr::{BinaryOperator, Function};
+
+	match right {
+		LogicalExpr::Literal(_) => return true,
+		LogicalExpr::Param(param) => {
+			return !matches!(param.as_str(), "before" | "after" | "event" | "value" | "this");
+		}
+		LogicalExpr::Array(_)
+		| LogicalExpr::Set(_)
+		| LogicalExpr::Object(_)
+		| LogicalExpr::RecordId(_)
+		| LogicalExpr::Table(_)
+		| LogicalExpr::Mock(_)
+		| LogicalExpr::Constant(_)
+		| LogicalExpr::Field(_)
+		| LogicalExpr::Doc
+		| LogicalExpr::Current
+		| LogicalExpr::Access {
+			..
+		}
+		| LogicalExpr::Index {
+			..
+		}
+		| LogicalExpr::First(_)
+		| LogicalExpr::Last(_)
+		| LogicalExpr::Each(_)
+		| LogicalExpr::Flatten {
+			..
+		}
+		| LogicalExpr::Filter {
+			..
+		}
+		| LogicalExpr::Method {
+			..
+		}
+		| LogicalExpr::Destructure {
+			..
+		}
+		| LogicalExpr::Optional {
+			..
+		}
+		| LogicalExpr::Lookup {
+			..
+		}
+		| LogicalExpr::Recurse(_)
+		| LogicalExpr::RepeatRecurse(_)
+		| LogicalExpr::Broadcast {
+			..
+		}
+		| LogicalExpr::SetField {
+			..
+		}
+		| LogicalExpr::Prefix {
+			..
+		}
+		| LogicalExpr::Postfix {
+			..
+		}
+		| LogicalExpr::Invoke {
+			..
+		}
+		| LogicalExpr::Binary {
+			..
+		}
+		| LogicalExpr::Call(_)
+		| LogicalExpr::Closure(_)
+		| LogicalExpr::If(_)
+		| LogicalExpr::Throw(_)
+		| LogicalExpr::Break
+		| LogicalExpr::Continue
+		| LogicalExpr::Subquery(_) => {}
+	}
+
+	let mut pending = vec![right];
+	let mut budget = 64usize;
+	while let Some(node) = pending.pop() {
+		let Some(budget_left) = budget.checked_sub(1) else {
+			return false;
+		};
+		budget = budget_left;
+		match node {
+			LogicalExpr::Literal(_)
+			| LogicalExpr::Table(_)
+			| LogicalExpr::Mock(_)
+			| LogicalExpr::Constant(_) => {}
+			LogicalExpr::Param(param) => {
+				if matches!(
+					param.as_str(),
+					"before" | "after" | "event" | "value" | "this" | "session"
+				) {
+					return false;
+				}
+				if checked
+					&& (param.as_str() == "auth"
+						|| vars.get(param.as_str()).is_some_and(value_holds_record_id))
+				{
+					return false;
+				}
+			}
+			LogicalExpr::RecordId(_) if checked => return false,
+			LogicalExpr::RecordId(_)
+			| LogicalExpr::Array(_)
+			| LogicalExpr::Set(_)
+			| LogicalExpr::Object(_)
+			| LogicalExpr::Access {
+				..
+			}
+			| LogicalExpr::Index {
+				..
+			}
+			| LogicalExpr::First(_)
+			| LogicalExpr::Last(_)
+			| LogicalExpr::Each(_)
+			| LogicalExpr::Flatten {
+				..
+			}
+			| LogicalExpr::Method {
+				..
+			}
+			| LogicalExpr::SetField {
+				..
+			}
+			| LogicalExpr::Prefix {
+				..
+			}
+			| LogicalExpr::Postfix {
+				..
+			} => {
+				node.for_each_child(&mut |child| pending.push(child));
+			}
+			LogicalExpr::Binary {
+				op,
+				..
+			} => {
+				if matches!(
+					op,
+					BinaryOperator::And
+						| BinaryOperator::Or
+						| BinaryOperator::TenaryCondition
+						| BinaryOperator::NullCoalescing
+				) {
+					return false;
+				}
+				node.for_each_child(&mut |child| pending.push(child));
+			}
+			LogicalExpr::Call(call) => {
+				if matches!(&call.receiver, Function::Script(..)) {
+					return false;
+				}
+				node.for_each_child(&mut |child| pending.push(child));
+			}
+			LogicalExpr::Field(_)
+			| LogicalExpr::Doc
+			| LogicalExpr::Current
+			| LogicalExpr::Filter {
+				..
+			}
+			| LogicalExpr::Destructure {
+				..
+			}
+			| LogicalExpr::Optional {
+				..
+			}
+			| LogicalExpr::Lookup {
+				..
+			}
+			| LogicalExpr::Recurse(_)
+			| LogicalExpr::RepeatRecurse(_)
+			| LogicalExpr::Broadcast {
+				..
+			}
+			| LogicalExpr::Invoke {
+				..
+			}
+			| LogicalExpr::Closure(_)
+			| LogicalExpr::If(_)
+			| LogicalExpr::Throw(_)
+			| LogicalExpr::Break
+			| LogicalExpr::Continue
+			| LogicalExpr::Subquery(_) => return false,
+		}
+	}
+	true
+}
+
+fn value_holds_record_id(value: &Value) -> bool {
+	let mut stack = vec![value];
+	while let Some(cur) = stack.pop() {
+		match cur {
+			Value::RecordId(_) => return true,
+			Value::Array(arr) => stack.extend(arr.iter()),
+			Value::Set(set) => stack.extend(set.iter()),
+			Value::Object(obj) => stack.extend(obj.values()),
+			Value::Range(range) => {
+				for bound in [&range.start, &range.end] {
+					match bound {
+						std::ops::Bound::Included(v) | std::ops::Bound::Excluded(v) => {
+							stack.push(v);
+						}
+						std::ops::Bound::Unbounded => {}
+					}
+				}
+			}
+			Value::None
+			| Value::Null
+			| Value::Bool(_)
+			| Value::Number(_)
+			| Value::String(_)
+			| Value::Duration(_)
+			| Value::Datetime(_)
+			| Value::Date(_)
+			| Value::Time(_)
+			| Value::Timestamp(_)
+			| Value::Interval(_)
+			| Value::Uuid(_)
+			| Value::Geometry(_)
+			| Value::Bytes(_)
+			| Value::Table(_)
+			| Value::File(_)
+			| Value::Regex(_)
+			| Value::Closure(_) => {}
+		}
+	}
+	false
 }
 
 #[cfg(test)]

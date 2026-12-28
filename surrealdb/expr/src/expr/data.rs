@@ -29,7 +29,9 @@ pub enum Data {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Assignment {
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::plain_idiom))]
 	pub place: Idiom,
 	pub operator: AssignOperator,
 	pub value: Expr,

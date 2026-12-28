@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use crate::opt::websocket::WebsocketConfig;
 
 /// Configuration for a connection: credentials, capabilities, TLS, timeouts,
 /// and the background-task intervals the local engines run on.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Config {
 	pub(crate) ast_payload: bool,
 	pub(crate) query_timeout: Option<Duration>,
@@ -33,6 +34,56 @@ pub struct Config {
 	pub(crate) node_membership_cleanup_interval: Option<Duration>,
 	pub(crate) changefeed_gc_interval: Option<Duration>,
 	pub(crate) datastore_options: Vec<(String, String)>,
+}
+
+impl fmt::Debug for Config {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let Self {
+			ast_payload,
+			query_timeout,
+			transaction_timeout,
+			#[cfg(any(feature = "native-tls", feature = "rustls"))]
+			tls_config,
+			auth,
+			username,
+			password,
+			capabilities,
+			bucket_folder_allowlist,
+			websocket,
+			grpc,
+			#[cfg(storage)]
+			temporary_directory,
+			node_membership_refresh_interval,
+			node_membership_check_interval,
+			node_membership_cleanup_interval,
+			changefeed_gc_interval,
+			datastore_options,
+		} = self;
+		let mut debug = f.debug_struct("Config");
+		debug
+			.field("ast_payload", ast_payload)
+			.field("query_timeout", query_timeout)
+			.field("transaction_timeout", transaction_timeout);
+		#[cfg(any(feature = "native-tls", feature = "rustls"))]
+		debug.field("tls_config", tls_config);
+		debug
+			.field("auth", auth)
+			.field("username", username)
+			.field("password", &(!password.is_empty()).then_some("[REDACTED]"))
+			.field("capabilities", capabilities)
+			.field("bucket_folder_allowlist", bucket_folder_allowlist)
+			.field("websocket", websocket)
+			.field("grpc", grpc);
+		#[cfg(storage)]
+		debug.field("temporary_directory", temporary_directory);
+		debug
+			.field("node_membership_refresh_interval", node_membership_refresh_interval)
+			.field("node_membership_check_interval", node_membership_check_interval)
+			.field("node_membership_cleanup_interval", node_membership_cleanup_interval)
+			.field("changefeed_gc_interval", changefeed_gc_interval)
+			.field("datastore_options", datastore_options)
+			.finish()
+	}
 }
 
 impl Config {
@@ -215,10 +266,12 @@ impl Config {
 	/// settings, such as `surrealkv_block_cache_capacity`,
 	/// `surrealkv_max_memtable_size` or `tikv_request_timeout`, and the
 	/// datastore's runtime settings, such as `memory_limit`. Keys are not
-	/// case-sensitive, and a later call for the same key wins. A parameter on
-	/// the connection path, as in
+	/// case-sensitive, and a later call for the same key wins. A query
+	/// parameter on a string connection path, as in
 	/// `surrealkv://data?block_cache_capacity=268435456`, wins over a backend
-	/// setting made here.
+	/// setting made here; passing a [`std::path::Path`] or [`std::path::PathBuf`]
+	/// treats `?` as part of the literal filesystem path rather than as a query
+	/// string.
 	///
 	/// `bucket_folder_allowlist` is set with
 	/// [`bucket_folder_allowlist`](Self::bucket_folder_allowlist); connecting

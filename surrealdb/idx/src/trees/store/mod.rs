@@ -131,6 +131,25 @@ impl IndexStores {
 		self.0.hnsw_indexes.get(env, tb, ikb, p, format_version).await
 	}
 
+	/// Returns the resident HNSW wrapper for an index without loading one.
+	pub async fn peek_index_hnsw(
+		&self,
+		tb: TableId,
+		ikb: &IndexKeyBase,
+	) -> Option<SharedHnswIndex> {
+		self.0.hnsw_indexes.peek(tb, ikb).await
+	}
+
+	/// Returns the number of cached HNSW entries tracked for one index at one format version.
+	pub fn hnsw_cached_entry_count(
+		&self,
+		tb: TableId,
+		ikb: &IndexKeyBase,
+		format_version: u16,
+	) -> u64 {
+		self.0.vector_cache.entry_count(ikb.ns(), ikb.db(), tb, ikb.index(), format_version)
+	}
+
 	/// Returns the process-local DiskANN wrapper for an index, creating it and sharing the cache.
 	#[cfg(diskann)]
 	pub async fn get_index_diskann(
@@ -143,11 +162,33 @@ impl IndexStores {
 		self.0.diskann_indexes.get(tb, ikb, p, format_version, self.0.diskann_cache.clone()).await
 	}
 
+	/// Returns the resident DiskANN wrapper for an index without loading one.
+	#[cfg(diskann)]
+	pub async fn peek_index_diskann(
+		&self,
+		tb: TableId,
+		ikb: &IndexKeyBase,
+	) -> Option<SharedDiskAnnIndex> {
+		self.0.diskann_indexes.peek(tb, ikb).await
+	}
+
+	/// Returns the number of cached DiskANN entries resident for one index at one format version.
+	#[cfg(diskann)]
+	pub fn diskann_cached_entry_count(
+		&self,
+		tb: TableId,
+		ikb: &IndexKeyBase,
+		format_version: u16,
+	) -> usize {
+		self.0.diskann_cache.entry_count(ikb.ns(), ikb.db(), tb, ikb.index(), format_version)
+	}
+
 	/// Evict process-local index wrappers and caches for a retired index.
 	///
-	/// This deliberately does not abort durable index builders. Schema statements
-	/// register those aborts on the surrounding transaction so rollback/cancel
-	/// keeps still-valid builders alive.
+	/// Schema retirements run this once their surrounding transaction commits,
+	/// beside aborting any local builder task: a rollback leaves still-valid
+	/// wrappers and caches in place, and a concurrent reader loading the index
+	/// before commit cannot leave a stale wrapper behind afterwards.
 	pub async fn index_removed(
 		&self,
 		ns: NamespaceId,
@@ -193,9 +234,9 @@ impl IndexStores {
 		ikb: IndexKeyBase,
 		format_version: u16,
 	) -> Result<()> {
-		self.0.hnsw_indexes.remove(tb, &ikb).await?;
+		let removed = self.0.hnsw_indexes.remove(tb, &ikb).await;
 		self.0.vector_cache.remove_index(ikb.ns(), ikb.db(), tb, ikb.index(), format_version).await;
-		Ok(())
+		removed
 	}
 
 	/// Drops the process-local element caches for one table index at one format
@@ -224,12 +265,12 @@ impl IndexStores {
 		ikb: IndexKeyBase,
 		format_version: u16,
 	) -> Result<()> {
-		self.0.diskann_indexes.remove(tb, &ikb).await?;
+		let removed = self.0.diskann_indexes.remove(tb, &ikb).await;
 		self.0
 			.diskann_cache
 			.remove_index(ikb.ns(), ikb.db(), tb, ikb.index(), format_version)
 			.await;
-		Ok(())
+		removed
 	}
 
 	pub fn segmenters(&self) -> &Segmenters {

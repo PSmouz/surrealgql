@@ -245,6 +245,15 @@ impl BuiltinClosureObj for ApiContinuation {
 	fn as_any(&self) -> &dyn std::any::Any {
 		self
 	}
+
+	fn captured_values(&self) -> Vec<&Value> {
+		let capacity = self.chain.stages.iter().map(|stage| stage.args.len()).sum();
+		let mut values = Vec::with_capacity(capacity);
+		for stage in &self.chain.stages {
+			values.extend(&stage.args);
+		}
+		values
+	}
 }
 
 impl ApiContinuation {
@@ -521,4 +530,49 @@ fn flow_error(signal: ControlFlow) -> anyhow::Error {
 			"unexpected control flow from an API handler: {other}"
 		)))
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use super::{ApiChain, ApiContinuation};
+	use crate::catalog::MiddlewareDefinition;
+	use crate::expr::Expr;
+	use crate::val::{Array, Closure, MAX_VALUE_DEPTH, Value, check_value_depth};
+
+	fn nested_array(depth: usize) -> Value {
+		let mut value = Value::from(1i64);
+		for _ in 1..depth {
+			value = Value::Array(Array::from(vec![value]));
+		}
+		value
+	}
+
+	fn continuation_with_middleware_arg(inner_depth: usize) -> Value {
+		let chain = Arc::new(ApiChain {
+			request_id: "req-1".to_owned(),
+			stages: vec![MiddlewareDefinition {
+				name: "fn::mw".into(),
+				args: vec![nested_array(inner_depth)],
+			}],
+			handler: Expr::Break,
+		});
+		Value::Closure(Box::new(Closure::Builtin(Arc::new(ApiContinuation {
+			chain,
+			stage: 1,
+		}))))
+	}
+
+	/// `ApiContinuation` owns `Arc<ApiChain>` and its middleware arguments, so
+	/// `check_value_depth` must walk those `Value`s via `captured_values` even
+	/// after the chain has advanced past the stage that declared them.
+	#[test]
+	fn api_continuation_captured_values_are_depth_checked() {
+		check_value_depth(&continuation_with_middleware_arg(MAX_VALUE_DEPTH - 1))
+			.expect("middleware argument at the depth cap must be accepted");
+		let err = check_value_depth(&continuation_with_middleware_arg(MAX_VALUE_DEPTH))
+			.expect_err("middleware argument past the depth cap must be rejected");
+		assert!(err.to_string().contains("nested too deeply"), "unexpected error: {err}");
+	}
 }

@@ -16,8 +16,8 @@ use crate::dbs::{Capabilities, Session};
 use crate::kvs::Datastore;
 
 /// Helper to create a Datastore and write transaction with namespace and database set up
-async fn setup_tx_with_ns_db() -> (Arc<Datastore>, crate::kvs::Transaction, NamespaceId, DatabaseId)
-{
+async fn setup_tx_with_ns_db()
+-> (Arc<Datastore>, Arc<crate::kvs::Transaction>, NamespaceId, DatabaseId) {
 	let ds = Datastore::builder()
 		.with_capabilities(Capabilities::all())
 		.build_with_path("memory")
@@ -102,6 +102,8 @@ async fn test_single_tx_cache_invalidation_on_index_put() {
 		prepare_remove: false,
 		format_version: 1,
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	};
 	tx.put_tb_index(ns, db, &tb, &ix_def).await.unwrap();
 
@@ -138,6 +140,8 @@ async fn test_single_tx_cache_invalidation_on_index_delete() {
 		prepare_remove: false,
 		format_version: 1,
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	};
 	tx.put_tb_index(ns, db, &tb, &ix_def).await.unwrap();
 

@@ -13,6 +13,7 @@ use surrealdb_datastore::LevelledMode;
 use super::codec;
 use super::codec::TypeId;
 use super::codec::key::RouteId;
+use super::host::out_of_line;
 use super::interp::State;
 use super::program::{
 	AccessCheck, ClauseConversion, ClauseObject, ColumnSource, FieldCheck, GrantSubject,
@@ -156,6 +157,7 @@ fn note_refusal(instr: &StoreInstr, ctx: &ExecutionContext, failed: bool) {
 				| StoreInstr::CheckTableChange { .. }
 				| StoreInstr::FieldCheck { .. }
 				| StoreInstr::Allow { .. }
+				| StoreInstr::AllowTableSchema { .. }
 				| StoreInstr::RefuseNoWrite
 		) && let Some(txn) = ctx.try_txn()
 		&& txn.speculating()
@@ -242,6 +244,9 @@ async fn dml_inner(
 			});
 		}
 		StoreInstr::Allow {
+			..
+		}
+		| StoreInstr::AllowTableSchema {
 			..
 		}
 		| StoreInstr::Get {
@@ -619,6 +624,10 @@ async fn schema_step(
 	stepped
 }
 
+/// [`schema_step`] without its refusal note: the dispatch of `instr`.
+///
+/// An arm of more than a few lines, or that awaits, is a function of its own, so a statement's
+/// frame and future hold only the instructions it runs.
 async fn step_inner(
 	program: &Program,
 	instr: &StoreInstr,
@@ -638,6 +647,403 @@ async fn step_inner(
 		txn.note_speculative_skip();
 		return Ok(None);
 	}
+	match chunk_of(instr) {
+		0 => out_of_line(|| step_group_0(program, instr, regs, reserved_taken, ctx, lent)).await,
+		1 => out_of_line(|| step_group_1(program, instr, regs, reserved_taken, ctx, lent)).await,
+		2 => out_of_line(|| step_group_2(program, instr, regs, reserved_taken, ctx, lent)).await,
+		3 => out_of_line(|| step_group_3(program, instr, regs, reserved_taken, ctx, lent)).await,
+		4 => out_of_line(|| step_group_4(program, instr, regs, reserved_taken, ctx, lent)).await,
+		5 => out_of_line(|| step_group_5(program, instr, regs, reserved_taken, ctx, lent)).await,
+		6 => out_of_line(|| step_group_6(program, instr, regs, reserved_taken, ctx, lent)).await,
+		7 => out_of_line(|| step_group_7(program, instr, regs, reserved_taken, ctx, lent)).await,
+		8 => out_of_line(|| step_group_8(program, instr, regs, reserved_taken, ctx, lent)).await,
+		_ => unreachable!("a store instruction group out of range"),
+	}
+}
+
+/// The group of [`step_inner`] that takes `instr`.
+///
+/// The groups are separate functions so that an unoptimised build, which
+/// reserves every arm's locals in one frame, reserves only the frame of the
+/// group taken: the whole match in one function takes a frame of hundreds of
+/// kilobytes on the native stack of every schema statement.
+fn chunk_of(instr: &StoreInstr) -> usize {
+	match instr {
+		StoreInstr::RealRunOnly
+		| StoreInstr::ShowGrants {
+			..
+		}
+		| StoreInstr::IssueGrant {
+			..
+		}
+		| StoreInstr::RevokeGrants {
+			..
+		}
+		| StoreInstr::PurgeGrants {
+			..
+		}
+		| StoreInstr::Allow {
+			..
+		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
+		| StoreInstr::Get {
+			..
+		}
+		| StoreInstr::StampCatalog {
+			..
+		}
+		| StoreInstr::Put {
+			..
+		}
+		| StoreInstr::Replace {
+			..
+		}
+		| StoreInstr::GetField {
+			..
+		}
+		| StoreInstr::NextId {
+			..
+		}
+		| StoreInstr::SessionNs {
+			..
+		}
+		| StoreInstr::BumpChangefeedFence {
+			..
+		}
+		| StoreInstr::SessionDb {
+			..
+		}
+		| StoreInstr::NewUuid {
+			..
+		}
+		| StoreInstr::SessionAuthLimit {
+			..
+		}
+		| StoreInstr::Lock {
+			..
+		}
+		| StoreInstr::Delete {
+			..
+		}
+		| StoreInstr::DeleteModelArtifact {
+			..
+		}
+		| StoreInstr::DeleteRange {
+			..
+		}
+		| StoreInstr::HoldTableForRemoval {
+			..
+		}
+		| StoreInstr::DiscardTableMigration {
+			..
+		}
+		| StoreInstr::BufferTableChange {
+			..
+		}
+		| StoreInstr::ClearDatastoreCache
+		| StoreInstr::JumpIfImport {
+			..
+		}
+		| StoreInstr::RefuseRedefiningTable {
+			..
+		}
+		| StoreInstr::CheckTableChange {
+			..
+		}
+		| StoreInstr::RefuseNamedIdConversion {
+			..
+		}
+		| StoreInstr::ValidateRecordKeys {
+			..
+		}
+		| StoreInstr::RefuseRemovingViewed {
+			..
+		}
+		| StoreInstr::RefuseRemovingLightweight {
+			..
+		}
+		| StoreInstr::RefuseClauseEffects {
+			..
+		} => 0,
+		StoreInstr::PurgeEdgePointers {
+			..
+		}
+		| StoreInstr::ClearViewTable {
+			..
+		}
+		| StoreInstr::RefuseViewCycle {
+			..
+		}
+		| StoreInstr::ViewSources {
+			..
+		} => 1,
+		StoreInstr::Raise {
+			..
+		} => 2,
+		StoreInstr::ClearCache
+		| StoreInstr::Scan {
+			..
+		}
+		| StoreInstr::ScanAt {
+			..
+		}
+		| StoreInstr::VersionStamp {
+			..
+		}
+		| StoreInstr::Clear {
+			..
+		}
+		| StoreInstr::ClearRange {
+			..
+		}
+		| StoreInstr::Compact {
+			..
+		}
+		| StoreInstr::CompactAll
+		| StoreInstr::SetQueryTimeout {
+			..
+		}
+		| StoreInstr::NewDatabaseCompatibility {
+			..
+		}
+		| StoreInstr::SetDefaultCompatibility {
+			..
+		}
+		| StoreInstr::VerifyCompatibility {
+			..
+		}
+		| StoreInstr::DropMethods {
+			..
+		}
+		| StoreInstr::Push {
+			..
+		}
+		| StoreInstr::Render {
+			..
+		}
+		| StoreInstr::RenderOne {
+			..
+		}
+		| StoreInstr::CoerceString {
+			..
+		}
+		| StoreInstr::CoerceName {
+			..
+		}
+		| StoreInstr::Convert {
+			..
+		}
+		| StoreInstr::AccessCheck {
+			..
+		}
+		| StoreInstr::ParseApiPath {
+			..
+		}
+		| StoreInstr::CastComment {
+			..
+		}
+		| StoreInstr::ProcessInfo {
+			..
+		}
+		| StoreInstr::InfoIndex {
+			..
+		}
+		| StoreInstr::JumpIfNoService {
+			..
+		}
+		| StoreInstr::RetireIndexLocally {
+			..
+		} => 3,
+		StoreInstr::RealtimeChecks
+		| StoreInstr::Live {
+			..
+		}
+		| StoreInstr::Kill {
+			..
+		}
+		| StoreInstr::SessionOption {
+			..
+		}
+		| StoreInstr::SessionUseName {
+			..
+		}
+		| StoreInstr::SessionUse {
+			..
+		}
+		| StoreInstr::KillOnCommit {
+			..
+		}
+		| StoreInstr::RefuseField {
+			..
+		}
+		| StoreInstr::FieldCheck {
+			..
+		}
+		| StoreInstr::PurgeDroppedReferences {
+			..
+		}
+		| StoreInstr::RefuseLightweight {
+			..
+		}
+		| StoreInstr::ClaimDocIdsReclaim {
+			..
+		} => 4,
+		StoreInstr::AdmitIndexFormat {
+			..
+		}
+		| StoreInstr::NextIndexId {
+			..
+		}
+		| StoreInstr::IndexReplayReuses {
+			..
+		}
+		| StoreInstr::FieldAdmitsSubFields {
+			..
+		}
+		| StoreInstr::RefuseBlockingBuild {
+			..
+		} => 5,
+		StoreInstr::BuildIndex {
+			..
+		} => 6,
+		StoreInstr::SharesDocIds {
+			..
+		}
+		| StoreInstr::LoadAnalyzer {
+			..
+		}
+		| StoreInstr::CleanupMappers {
+			..
+		}
+		| StoreInstr::EvictModule {
+			..
+		}
+		| StoreInstr::VerifyModule {
+			..
+		}
+		| StoreInstr::LoadModule {
+			..
+		}
+		| StoreInstr::ConnectBucket {
+			..
+		}
+		| StoreInstr::CheckDepth {
+			..
+		}
+		| StoreInstr::SequenceDefinedHere {
+			..
+		}
+		| StoreInstr::EvictSequence {
+			..
+		}
+		| StoreInstr::JumpIfSpeculating {
+			..
+		}
+		| StoreInstr::Refuse {
+			..
+		}
+		| StoreInstr::RefuseNoWrite
+		| StoreInstr::SessionLetChecks {
+			..
+		}
+		| StoreInstr::SessionLet {
+			..
+		}
+		| StoreInstr::EvaluateOver {
+			..
+		}
+		| StoreInstr::BackfillRow {
+			..
+		}
+		| StoreInstr::BackfillGroup {
+			..
+		}
+		| StoreInstr::BackfillGroupRow {
+			..
+		}
+		| StoreInstr::RetireViewRows {
+			..
+		}
+		| StoreInstr::ResolvePath {
+			..
+		}
+		| StoreInstr::ResolveColumns {
+			..
+		}
+		| StoreInstr::DefineField {
+			..
+		} => 7,
+		StoreInstr::InfoMigrations {
+			..
+		}
+		| StoreInstr::QueueVerification {
+			..
+		}
+		| StoreInstr::Migrate {
+			..
+		}
+		| StoreInstr::CheckFieldChange {
+			..
+		}
+		| StoreInstr::RemoveFieldStep {
+			..
+		}
+		| StoreInstr::MigrateTable {
+			..
+		}
+		| StoreInstr::CheckIndexMigrations {
+			..
+		}
+		| StoreInstr::RemoveFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldClauses {
+			..
+		}
+		| StoreInstr::CheckIndexColumns {
+			..
+		}
+		| StoreInstr::AlterType {
+			..
+		}
+		| StoreInstr::RewriteEnumLabels {
+			..
+		}
+		| StoreInstr::CheckTypesDefined {
+			..
+		}
+		| StoreInstr::CheckTypeObject {
+			..
+		}
+		| StoreInstr::CheckTypeUnreferenced {
+			..
+		}
+		| StoreInstr::CheckTypeDefinition {
+			..
+		}
+		| StoreInstr::CheckTableAlter {
+			..
+		}
+		| StoreInstr::JumpIfSessionBase {
+			..
+		} => 8,
+	}
+}
+
+#[allow(unused_variables)]
+async fn step_group_0(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+	lent: Option<super::morsel::places::Statement>,
+) -> FlowResult<Option<usize>> {
 	match instr {
 		StoreInstr::RealRunOnly => {
 			if ctx.try_txn().is_some_and(|txn| txn.speculating()) {
@@ -645,125 +1051,42 @@ async fn step_inner(
 			}
 		}
 		StoreInstr::ShowGrants {
-			ac,
-			base,
-			gr,
-			filter,
-			dst,
-		} => {
-			let shown = show_grants(program, ctx, ac, *base, gr.as_deref(), *filter).await?;
-			write(regs, *dst, shown);
-		}
+			..
+		} => out_of_line(|| show_grants_step(program, instr, regs, ctx)).await?,
 		StoreInstr::IssueGrant {
-			ac,
-			base,
-			subject,
-			dst,
-		} => {
-			let subject = match subject {
-				GrantSubject::User(name) => crate::catalog::Subject::User(name.clone()),
-				GrantSubject::Record(reg) => {
-					grant::record_subject(read(regs, *reg)).map_err(ControlFlow::Err)?
-				}
-			};
-			let issued =
-				grant::create_grant(ac.clone(), *base, subject, ctx.ctx(), session_options(ctx)?)
-					.await
-					.map_err(ControlFlow::Err)?;
-			write(regs, *dst, Value::Object(grant::access_object_from_grant(&issued)));
-		}
+			..
+		} => out_of_line(|| issue_grant_step(instr, regs, ctx)).await?,
 		StoreInstr::RevokeGrants {
-			ac,
-			base,
-			gr,
-			filter,
-			dst,
-		} => {
-			let revoked = revoke_grants(program, ctx, ac, *base, gr.as_deref(), *filter).await?;
-			write(regs, *dst, revoked);
-		}
+			..
+		} => out_of_line(|| revoke_grants_step(program, instr, regs, ctx)).await?,
 		StoreInstr::PurgeGrants {
-			ac,
-			base,
-			kind,
-			grace,
-			dst,
-		} => {
-			let purged =
-				grant::purge_grants(*base, ac, kind, *grace, ctx.ctx(), session_options(ctx)?)
-					.await
-					.map_err(ControlFlow::Err)?;
-			write(regs, *dst, purged);
-		}
+			..
+		} => out_of_line(|| purge_grants_step(instr, regs, ctx)).await?,
 		StoreInstr::Allow {
 			action,
 			resource,
 			base,
 		} => ctx.is_allowed(*action, resource.clone(), *base).map_err(ControlFlow::Err)?,
-		StoreInstr::Get {
-			route,
-			key,
-			ty,
-			dst,
-		} => {
-			let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
-			let value = match ctx.txn().get(key.into(), None).await.map_err(ControlFlow::Err)? {
-				Some(bytes) => codec::decode_id(ctx.ctx().surface().codec, *ty, &bytes)
-					.map_err(ControlFlow::Err)?,
-				None => Value::None,
-			};
-			write(regs, *dst, value);
-		}
-		StoreInstr::StampCatalog {
-			ns,
-			db,
+		StoreInstr::AllowTableSchema {
 			tb,
-			draw,
-			reserved,
 		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb_val = read(regs, *tb);
-			let tb = if let Value::String(name) = &tb_val {
-				crate::val::TableName::from(name.as_str())
-			} else if let Value::Table(name) = &tb_val {
-				name.clone()
-			} else {
-				return Err(ControlFlow::Err(anyhow!(
-					"stamping the catalog version of {tb_val:?}, which names no table"
-				)));
-			};
-			let version =
-				take_reserved(program, *reserved, reserved_taken).map(uuid::Uuid::from_u128);
-			let version = ctx
-				.txn()
-				.stamp_catalog_version(ns, db, &tb, version)
-				.await
-				.map_err(ControlFlow::Err)?;
-			super::speculate::drawn(ctx, *draw, version.as_u128());
+			let table = table_name_of(&read(regs, *tb))?;
+			crate::exec::operators::write::ctx::require_authority_to_write_sql_metadata(
+				ctx, &table,
+			)?;
 		}
+		StoreInstr::Get {
+			..
+		} => out_of_line(|| get_step(instr, regs, ctx)).await?,
+		StoreInstr::StampCatalog {
+			..
+		} => out_of_line(|| stamp_catalog_step(program, instr, regs, reserved_taken, ctx)).await?,
 		StoreInstr::Put {
-			route,
-			key,
-			ty,
-			value,
-		} => {
-			let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
-			put_value(ctx, key, *ty, &read(regs, *value), LevelledMode::Set).await?;
-			// A queued reclaim entry wakes the reclaim pass once the statement's commit lands.
-			if route.name() == "ReclaimKey" {
-				ctx.txn().trigger_reclaim();
-			}
-		}
+			..
+		} => out_of_line(|| put_step(instr, regs, ctx)).await?,
 		StoreInstr::Replace {
-			route,
-			key,
-			ty,
-			value,
-		} => {
-			let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
-			put_value(ctx, key, *ty, &read(regs, *value), LevelledMode::Replace).await?;
-		}
+			..
+		} => out_of_line(|| replace_step(instr, regs, ctx)).await?,
 		StoreInstr::GetField {
 			src,
 			name,
@@ -780,39 +1103,8 @@ async fn step_inner(
 			write(regs, *dst, value);
 		}
 		StoreInstr::NextId {
-			sequence,
-			ns,
-			db,
-			dst,
-			draw,
-			reserved,
-		} => {
-			let bounded = matches!(sequence, IdSequence::Enum);
-			let sequence = match sequence {
-				IdSequence::Namespace => CatalogSequence::Namespaces,
-				IdSequence::Database => CatalogSequence::Databases(crate::catalog::NamespaceId(
-					scope(regs, *ns, "namespace")?,
-				)),
-				IdSequence::Table => CatalogSequence::Tables(
-					crate::catalog::NamespaceId(scope(regs, *ns, "namespace")?),
-					crate::catalog::DatabaseId(scope(regs, *db, "database")?),
-				),
-				IdSequence::Enum => CatalogSequence::Enums(
-					crate::catalog::NamespaceId(scope(regs, *ns, "namespace")?),
-					crate::catalog::DatabaseId(scope(regs, *db, "database")?),
-				),
-			};
-			let id = catalog_id(program, *reserved, reserved_taken, ctx, sequence, *draw).await?;
-			if bounded && id >= crate::catalog::TypeId::LIMIT {
-				return Err(ControlFlow::Err(anyhow::Error::new(
-					crate::exec::Error::InvalidStatement(format!(
-						"The database has used all {} type ids",
-						crate::catalog::TypeId::LIMIT
-					)),
-				)));
-			}
-			write(regs, *dst, Value::from(id as i64));
-		}
+			..
+		} => out_of_line(|| next_id_step(program, instr, regs, reserved_taken, ctx)).await?,
 		StoreInstr::SessionNs {
 			dst,
 		} => {
@@ -823,13 +1115,8 @@ async fn step_inner(
 			write(regs, *dst, Value::String(ns.as_ref().into()));
 		}
 		StoreInstr::BumpChangefeedFence {
-			ns,
-			db,
-		} => {
-			let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-			let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-			ctx.txn().bump_changefeed_retention_fence(ns, db).await.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| bump_changefeed_fence_step(instr, regs, ctx)).await?,
 		StoreInstr::SessionDb {
 			dst,
 		} => {
@@ -862,87 +1149,26 @@ async fn step_inner(
 			write(regs, *dst, limit.into_vm_value().map_err(|e| ControlFlow::Err(e.into()))?);
 		}
 		StoreInstr::Lock {
-			route,
-			key,
-		} => {
-			let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
-			ctx.txn().getu_raw(key.into()).await.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| lock_step(instr, regs, ctx)).await?,
 		StoreInstr::Delete {
-			route,
-			key,
-		} => {
-			let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
-			ctx.txn().del(key.into()).await.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| delete_step(instr, regs, ctx)).await?,
 		StoreInstr::DeleteModelArtifact {
-			model,
-		} => {
-			if let Ok(model) = rust::<crate::catalog::StoredMlModelDefinition>(&read(regs, *model))
-				&& let Some(opt) = ctx.options()
-				&& let Ok((ns, db)) = opt.ns_db()
-			{
-				let path = crate::expr::model::get_model_path(
-					ns,
-					db,
-					&model.name,
-					&model.version,
-					&model.hash,
-				);
-				// The artifact outlives a rollback: it is deleted only once the
-				// definition's removal has committed.
-				ctx.txn().on_commit(Box::new(DeleteModelArtifactOnCommit(path))).await;
-			}
-		}
+			..
+		} => out_of_line(|| delete_model_artifact_step(instr, regs, ctx)).await?,
 		StoreInstr::DeleteRange {
-			route,
-			key,
-		} => {
-			let range = range(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
-			ctx.txn().delr(range).await.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| delete_range_step(instr, regs, ctx)).await?,
 		StoreInstr::HoldTableForRemoval {
-			ns,
-			db,
-			tb,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_named(&read(regs, *tb))?;
-			ctx.txn().hold_table_for_removal(ns, db, &tb).await.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| hold_table_for_removal_step(instr, regs, ctx)).await?,
 		StoreInstr::DiscardTableMigration {
-			ns,
-			db,
-			tb,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_named(&read(regs, *tb))?;
-			ctx.txn().discard_tb_migration(ns, db, &tb).await.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| discard_table_migration_step(instr, regs, ctx)).await?,
 		StoreInstr::BufferTableChange {
-			ns,
-			db,
-			tb,
-			definition,
-		} => {
-			let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-			let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-			let tb_val = read(regs, *tb);
-			let Value::String(s) = &tb_val else {
-				return Err(ControlFlow::Err(anyhow!("a table name {tb_val:?}")));
-			};
-			let tb = crate::val::TableName::new(s.as_str());
-			// The changefeed buffer holds the Rust definition it writes at
-			// commit.
-			let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *definition))?;
-			// The external live-query engine leaves the change feed to its host, so a
-			// definition is not recorded in one.
-			if ctx.ctx().config.datastore.live_query_engine.writes_changefeed() {
-				ctx.txn().changefeed_buffer_table_change(ns, db, &tb, &stored);
-			}
-		}
+			..
+		} => buffer_table_change_step(instr, regs, ctx)?,
 		StoreInstr::ClearDatastoreCache => {
 			if let Some(cache) = ctx.ctx().get_cache() {
 				cache.clear();
@@ -956,172 +1182,309 @@ async fn step_inner(
 			}
 		}
 		StoreInstr::RefuseRedefiningTable {
-			ns,
-			db,
-			definition,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let txn = ctx.txn();
-			crate::exec::vm::descriptor::schema(super::schema_host::refuse_redefining_table(
-				ctx, &txn, ns, db, definition,
-			))
-			.await
-			.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| refuse_redefining_table_step(instr, regs, ctx)).await?,
 		StoreInstr::CheckTableChange {
-			ns,
-			db,
-			definition,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let txn = ctx.txn();
-			let existing = crate::exec::vm::descriptor::schema(
-				crate::catalog::providers::TableProvider::get_tb(
-					&*txn,
-					ns,
-					db,
-					&definition.name,
-					None,
-				),
-			)
-			.await
-			.map_err(ControlFlow::Err)?;
-			crate::exec::vm::descriptor::schema(crate::exec::migrate::check_table_change(
-				ctx,
-				ns,
-				db,
-				existing.as_deref(),
-				definition,
-			))
-			.await?;
-		}
+			..
+		} => out_of_line(|| check_table_change_step(instr, regs, ctx)).await?,
 		StoreInstr::RefuseNamedIdConversion {
-			ns,
-			db,
-			table,
-			to,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let table = table_named(&read(regs, *table))?;
-			let txn = ctx.txn();
-			super::schema_host::refuse_named_id_conversion(&txn, ns, db, &table, *to)
-				.await
-				.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| refuse_named_id_conversion_step(instr, regs, ctx)).await?,
 		StoreInstr::ValidateRecordKeys {
-			ns,
-			db,
-			table,
-			key,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let table = table_named(&read(regs, *table))?;
-			super::schema_host::validate_record_keys(ctx, ns, db, &table, key)
-				.await
-				.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| validate_record_keys_step(instr, regs, ctx)).await?,
 		StoreInstr::RefuseRemovingViewed {
-			ns,
-			db,
-			tb,
-		} => {
-			use crate::catalog::providers::TableProvider;
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_named(&read(regs, *tb))?;
-			let txn = ctx.txn();
-			let views = crate::exec::vm::descriptor::schema(txn.all_tb_views(ns, db, &tb, None))
-				.await
-				.map_err(ControlFlow::Err)?;
-			if !views.is_empty() {
-				return Err(ControlFlow::Err(views_error(&tb, &views)));
-			}
-		}
+			..
+		} => out_of_line(|| refuse_removing_viewed_step(instr, regs, ctx)).await?,
 		StoreInstr::RefuseRemovingLightweight {
-			ns,
-			db,
-			tb,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_named(&read(regs, *tb))?;
-			let txn = ctx.txn();
-			let refusal = crate::exec::vm::descriptor::schema(
-				super::schema_host::refuse_removing_lightweight(&txn, ns, db, &tb),
-			)
-			.await
-			.map_err(ControlFlow::Err)?;
-			if let Some(refusal) = refusal {
-				return Err(ControlFlow::Err(refusal.error()));
-			}
-		}
+			..
+		} => out_of_line(|| refuse_removing_lightweight_step(instr, regs, ctx)).await?,
 		StoreInstr::RefuseClauseEffects {
-			ns,
-			db,
-			definition,
-			previous,
-			object,
-		} => {
-			if ctx.options().is_some_and(|options| options.import) {
-				return Ok(None);
-			}
-			use crate::catalog::FromStored as _;
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let txn = ctx.txn();
-			let registry = ctx.function_registry();
-			let check = crate::exec::clause_effects::ClauseCheck {
-				txn: &txn,
-				ns,
-				db,
-				registry,
-			};
-			let value = read(regs, *definition);
-			let previous = previous.map(|reg| read(regs, reg));
-			let refused = match object {
-				ClauseObject::Table => {
-					let table = |value: &Value| -> FlowResult<crate::catalog::TableDefinition> {
-						let stored: crate::catalog::StoredTableDefinition = rust(value)?;
-						crate::catalog::TableDefinition::from_stored(&stored)
-							.map_err(ControlFlow::Err)
-					};
-					let previous = previous.as_ref().map(table).transpose()?;
-					super::descriptor::schema(
-						check.refuse_table(previous.as_ref(), &table(&value)?),
-					)
-					.await
-				}
-				ClauseObject::Field => {
-					let field = |value: &Value| -> FlowResult<crate::catalog::FieldDefinition> {
-						let stored: crate::catalog::StoredFieldDefinition = rust(value)?;
-						crate::catalog::FieldDefinition::from_stored(&stored)
-							.map_err(ControlFlow::Err)
-					};
-					let previous = previous.as_ref().map(field).transpose()?;
-					super::descriptor::schema(
-						check.refuse_field(previous.as_ref(), &field(&value)?),
-					)
-					.await
-				}
-				ClauseObject::Function => {
-					let stored: crate::catalog::StoredFunctionDefinition = rust(&value)?;
-					let function = crate::catalog::FunctionDefinition::from_stored(&stored)
-						.map_err(ControlFlow::Err)?;
-					super::descriptor::schema(check.refuse_function(&function)).await
-				}
-				ClauseObject::Param => {
-					let stored: crate::catalog::StoredParamDefinition = rust(&value)?;
-					let param = crate::catalog::ParamDefinition::from_stored(&stored)
-						.map_err(ControlFlow::Err)?;
-					super::descriptor::schema(check.refuse_param(&param)).await
-				}
-			};
-			refused.map_err(ControlFlow::Err)?;
+			..
+		} => out_of_line(|| refuse_clause_effects_step(instr, regs, ctx)).await?,
+		StoreInstr::PurgeEdgePointers {
+			..
 		}
+		| StoreInstr::ClearViewTable {
+			..
+		}
+		| StoreInstr::RefuseViewCycle {
+			..
+		}
+		| StoreInstr::ViewSources {
+			..
+		}
+		| StoreInstr::Raise {
+			..
+		}
+		| StoreInstr::ClearCache
+		| StoreInstr::Scan {
+			..
+		}
+		| StoreInstr::ScanAt {
+			..
+		}
+		| StoreInstr::VersionStamp {
+			..
+		}
+		| StoreInstr::Clear {
+			..
+		}
+		| StoreInstr::ClearRange {
+			..
+		}
+		| StoreInstr::Compact {
+			..
+		}
+		| StoreInstr::CompactAll
+		| StoreInstr::SetQueryTimeout {
+			..
+		}
+		| StoreInstr::NewDatabaseCompatibility {
+			..
+		}
+		| StoreInstr::SetDefaultCompatibility {
+			..
+		}
+		| StoreInstr::VerifyCompatibility {
+			..
+		}
+		| StoreInstr::DropMethods {
+			..
+		}
+		| StoreInstr::Push {
+			..
+		}
+		| StoreInstr::Render {
+			..
+		}
+		| StoreInstr::RenderOne {
+			..
+		}
+		| StoreInstr::CoerceString {
+			..
+		}
+		| StoreInstr::CoerceName {
+			..
+		}
+		| StoreInstr::Convert {
+			..
+		}
+		| StoreInstr::AccessCheck {
+			..
+		}
+		| StoreInstr::ParseApiPath {
+			..
+		}
+		| StoreInstr::CastComment {
+			..
+		}
+		| StoreInstr::ProcessInfo {
+			..
+		}
+		| StoreInstr::InfoIndex {
+			..
+		}
+		| StoreInstr::JumpIfNoService {
+			..
+		}
+		| StoreInstr::RetireIndexLocally {
+			..
+		}
+		| StoreInstr::RealtimeChecks
+		| StoreInstr::Live {
+			..
+		}
+		| StoreInstr::Kill {
+			..
+		}
+		| StoreInstr::SessionOption {
+			..
+		}
+		| StoreInstr::SessionUseName {
+			..
+		}
+		| StoreInstr::SessionUse {
+			..
+		}
+		| StoreInstr::KillOnCommit {
+			..
+		}
+		| StoreInstr::RefuseField {
+			..
+		}
+		| StoreInstr::FieldCheck {
+			..
+		}
+		| StoreInstr::PurgeDroppedReferences {
+			..
+		}
+		| StoreInstr::RefuseLightweight {
+			..
+		}
+		| StoreInstr::ClaimDocIdsReclaim {
+			..
+		}
+		| StoreInstr::AdmitIndexFormat {
+			..
+		}
+		| StoreInstr::NextIndexId {
+			..
+		}
+		| StoreInstr::IndexReplayReuses {
+			..
+		}
+		| StoreInstr::FieldAdmitsSubFields {
+			..
+		}
+		| StoreInstr::RefuseBlockingBuild {
+			..
+		}
+		| StoreInstr::BuildIndex {
+			..
+		}
+		| StoreInstr::SharesDocIds {
+			..
+		}
+		| StoreInstr::LoadAnalyzer {
+			..
+		}
+		| StoreInstr::CleanupMappers {
+			..
+		}
+		| StoreInstr::EvictModule {
+			..
+		}
+		| StoreInstr::VerifyModule {
+			..
+		}
+		| StoreInstr::LoadModule {
+			..
+		}
+		| StoreInstr::ConnectBucket {
+			..
+		}
+		| StoreInstr::CheckDepth {
+			..
+		}
+		| StoreInstr::SequenceDefinedHere {
+			..
+		}
+		| StoreInstr::EvictSequence {
+			..
+		}
+		| StoreInstr::JumpIfSpeculating {
+			..
+		}
+		| StoreInstr::Refuse {
+			..
+		}
+		| StoreInstr::RefuseNoWrite
+		| StoreInstr::SessionLetChecks {
+			..
+		}
+		| StoreInstr::SessionLet {
+			..
+		}
+		| StoreInstr::EvaluateOver {
+			..
+		}
+		| StoreInstr::BackfillRow {
+			..
+		}
+		| StoreInstr::BackfillGroup {
+			..
+		}
+		| StoreInstr::BackfillGroupRow {
+			..
+		}
+		| StoreInstr::RetireViewRows {
+			..
+		}
+		| StoreInstr::ResolvePath {
+			..
+		}
+		| StoreInstr::ResolveColumns {
+			..
+		}
+		| StoreInstr::DefineField {
+			..
+		}
+		| StoreInstr::InfoMigrations {
+			..
+		}
+		| StoreInstr::QueueVerification {
+			..
+		}
+		| StoreInstr::Migrate {
+			..
+		}
+		| StoreInstr::CheckFieldChange {
+			..
+		}
+		| StoreInstr::RemoveFieldStep {
+			..
+		}
+		| StoreInstr::MigrateTable {
+			..
+		}
+		| StoreInstr::CheckIndexMigrations {
+			..
+		}
+		| StoreInstr::RemoveFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldClauses {
+			..
+		}
+		| StoreInstr::CheckIndexColumns {
+			..
+		}
+		| StoreInstr::AlterType {
+			..
+		}
+		| StoreInstr::RewriteEnumLabels {
+			..
+		}
+		| StoreInstr::CheckTypesDefined {
+			..
+		}
+		| StoreInstr::CheckTypeObject {
+			..
+		}
+		| StoreInstr::CheckTypeUnreferenced {
+			..
+		}
+		| StoreInstr::CheckTypeDefinition {
+			..
+		}
+		| StoreInstr::CheckTableAlter {
+			..
+		}
+		| StoreInstr::JumpIfSessionBase {
+			..
+		} => {
+			return Err(ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+				"a store instruction taken by the wrong group".to_owned(),
+			))));
+		}
+	}
+	Ok(None)
+}
+
+#[allow(unused_variables)]
+async fn step_group_1(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+	lent: Option<super::morsel::places::Statement>,
+) -> FlowResult<Option<usize>> {
+	match instr {
 		StoreInstr::PurgeEdgePointers {
 			ns,
 			db,
@@ -1136,51 +1499,11 @@ async fn step_inner(
 				.map_err(ControlFlow::Err)?;
 		}
 		StoreInstr::ClearViewTable {
-			ns,
-			db,
-			tb,
-			keep_fields,
-			keep_records,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_named(&read(regs, *tb))?;
-			let keep_fields = read(regs, *keep_fields).is_truthy();
-			super::schema_host::clear_view_table(
-				&ctx.txn(),
-				ns,
-				db,
-				&tb,
-				keep_fields,
-				*keep_records,
-			)
-			.await
-			.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| clear_view_table_step(instr, regs, ctx)).await?,
 		StoreInstr::RefuseViewCycle {
-			ns,
-			db,
-			tb,
-			sources,
-			definition,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_named(&read(regs, *tb))?;
-			use crate::catalog::FromStored as _;
-			let txn = ctx.txn();
-			super::schema_host::refuse_view_cycle(&txn, ns, db, &tb, sources)
-				.await
-				.map_err(ControlFlow::Err)?;
-			let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *definition))?;
-			let table =
-				crate::catalog::TableDefinition::from_stored(&stored).map_err(ControlFlow::Err)?;
-			if let Some(view) = &table.view {
-				super::schema_host::refuse_union_extremes(&txn, ns, db, &tb, view)
-					.await
-					.map_err(ControlFlow::Err)?;
-			}
-		}
+			..
+		} => out_of_line(|| refuse_view_cycle_step(instr, regs, ctx)).await?,
 		StoreInstr::ViewSources {
 			ns,
 			db,
@@ -1207,6 +1530,375 @@ async fn step_inner(
 				.unwrap_or_default();
 			write(regs, *dst, Value::Array(crate::val::Array(sources)));
 		}
+		StoreInstr::RealRunOnly
+		| StoreInstr::ShowGrants {
+			..
+		}
+		| StoreInstr::IssueGrant {
+			..
+		}
+		| StoreInstr::RevokeGrants {
+			..
+		}
+		| StoreInstr::PurgeGrants {
+			..
+		}
+		| StoreInstr::Allow {
+			..
+		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
+		| StoreInstr::Get {
+			..
+		}
+		| StoreInstr::StampCatalog {
+			..
+		}
+		| StoreInstr::Put {
+			..
+		}
+		| StoreInstr::Replace {
+			..
+		}
+		| StoreInstr::GetField {
+			..
+		}
+		| StoreInstr::NextId {
+			..
+		}
+		| StoreInstr::SessionNs {
+			..
+		}
+		| StoreInstr::BumpChangefeedFence {
+			..
+		}
+		| StoreInstr::SessionDb {
+			..
+		}
+		| StoreInstr::NewUuid {
+			..
+		}
+		| StoreInstr::SessionAuthLimit {
+			..
+		}
+		| StoreInstr::Lock {
+			..
+		}
+		| StoreInstr::Delete {
+			..
+		}
+		| StoreInstr::DeleteModelArtifact {
+			..
+		}
+		| StoreInstr::DeleteRange {
+			..
+		}
+		| StoreInstr::HoldTableForRemoval {
+			..
+		}
+		| StoreInstr::DiscardTableMigration {
+			..
+		}
+		| StoreInstr::BufferTableChange {
+			..
+		}
+		| StoreInstr::ClearDatastoreCache
+		| StoreInstr::JumpIfImport {
+			..
+		}
+		| StoreInstr::RefuseRedefiningTable {
+			..
+		}
+		| StoreInstr::CheckTableChange {
+			..
+		}
+		| StoreInstr::RefuseNamedIdConversion {
+			..
+		}
+		| StoreInstr::ValidateRecordKeys {
+			..
+		}
+		| StoreInstr::RefuseRemovingViewed {
+			..
+		}
+		| StoreInstr::RefuseRemovingLightweight {
+			..
+		}
+		| StoreInstr::RefuseClauseEffects {
+			..
+		}
+		| StoreInstr::Raise {
+			..
+		}
+		| StoreInstr::ClearCache
+		| StoreInstr::Scan {
+			..
+		}
+		| StoreInstr::ScanAt {
+			..
+		}
+		| StoreInstr::VersionStamp {
+			..
+		}
+		| StoreInstr::Clear {
+			..
+		}
+		| StoreInstr::ClearRange {
+			..
+		}
+		| StoreInstr::Compact {
+			..
+		}
+		| StoreInstr::CompactAll
+		| StoreInstr::SetQueryTimeout {
+			..
+		}
+		| StoreInstr::NewDatabaseCompatibility {
+			..
+		}
+		| StoreInstr::SetDefaultCompatibility {
+			..
+		}
+		| StoreInstr::VerifyCompatibility {
+			..
+		}
+		| StoreInstr::DropMethods {
+			..
+		}
+		| StoreInstr::Push {
+			..
+		}
+		| StoreInstr::Render {
+			..
+		}
+		| StoreInstr::RenderOne {
+			..
+		}
+		| StoreInstr::CoerceString {
+			..
+		}
+		| StoreInstr::CoerceName {
+			..
+		}
+		| StoreInstr::Convert {
+			..
+		}
+		| StoreInstr::AccessCheck {
+			..
+		}
+		| StoreInstr::ParseApiPath {
+			..
+		}
+		| StoreInstr::CastComment {
+			..
+		}
+		| StoreInstr::ProcessInfo {
+			..
+		}
+		| StoreInstr::InfoIndex {
+			..
+		}
+		| StoreInstr::JumpIfNoService {
+			..
+		}
+		| StoreInstr::RetireIndexLocally {
+			..
+		}
+		| StoreInstr::RealtimeChecks
+		| StoreInstr::Live {
+			..
+		}
+		| StoreInstr::Kill {
+			..
+		}
+		| StoreInstr::SessionOption {
+			..
+		}
+		| StoreInstr::SessionUseName {
+			..
+		}
+		| StoreInstr::SessionUse {
+			..
+		}
+		| StoreInstr::KillOnCommit {
+			..
+		}
+		| StoreInstr::RefuseField {
+			..
+		}
+		| StoreInstr::FieldCheck {
+			..
+		}
+		| StoreInstr::PurgeDroppedReferences {
+			..
+		}
+		| StoreInstr::RefuseLightweight {
+			..
+		}
+		| StoreInstr::ClaimDocIdsReclaim {
+			..
+		}
+		| StoreInstr::AdmitIndexFormat {
+			..
+		}
+		| StoreInstr::NextIndexId {
+			..
+		}
+		| StoreInstr::IndexReplayReuses {
+			..
+		}
+		| StoreInstr::FieldAdmitsSubFields {
+			..
+		}
+		| StoreInstr::RefuseBlockingBuild {
+			..
+		}
+		| StoreInstr::BuildIndex {
+			..
+		}
+		| StoreInstr::SharesDocIds {
+			..
+		}
+		| StoreInstr::LoadAnalyzer {
+			..
+		}
+		| StoreInstr::CleanupMappers {
+			..
+		}
+		| StoreInstr::EvictModule {
+			..
+		}
+		| StoreInstr::VerifyModule {
+			..
+		}
+		| StoreInstr::LoadModule {
+			..
+		}
+		| StoreInstr::ConnectBucket {
+			..
+		}
+		| StoreInstr::CheckDepth {
+			..
+		}
+		| StoreInstr::SequenceDefinedHere {
+			..
+		}
+		| StoreInstr::EvictSequence {
+			..
+		}
+		| StoreInstr::JumpIfSpeculating {
+			..
+		}
+		| StoreInstr::Refuse {
+			..
+		}
+		| StoreInstr::RefuseNoWrite
+		| StoreInstr::SessionLetChecks {
+			..
+		}
+		| StoreInstr::SessionLet {
+			..
+		}
+		| StoreInstr::EvaluateOver {
+			..
+		}
+		| StoreInstr::BackfillRow {
+			..
+		}
+		| StoreInstr::BackfillGroup {
+			..
+		}
+		| StoreInstr::BackfillGroupRow {
+			..
+		}
+		| StoreInstr::RetireViewRows {
+			..
+		}
+		| StoreInstr::ResolvePath {
+			..
+		}
+		| StoreInstr::ResolveColumns {
+			..
+		}
+		| StoreInstr::DefineField {
+			..
+		}
+		| StoreInstr::InfoMigrations {
+			..
+		}
+		| StoreInstr::QueueVerification {
+			..
+		}
+		| StoreInstr::Migrate {
+			..
+		}
+		| StoreInstr::CheckFieldChange {
+			..
+		}
+		| StoreInstr::RemoveFieldStep {
+			..
+		}
+		| StoreInstr::MigrateTable {
+			..
+		}
+		| StoreInstr::CheckIndexMigrations {
+			..
+		}
+		| StoreInstr::RemoveFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldClauses {
+			..
+		}
+		| StoreInstr::CheckIndexColumns {
+			..
+		}
+		| StoreInstr::AlterType {
+			..
+		}
+		| StoreInstr::RewriteEnumLabels {
+			..
+		}
+		| StoreInstr::CheckTypesDefined {
+			..
+		}
+		| StoreInstr::CheckTypeObject {
+			..
+		}
+		| StoreInstr::CheckTypeUnreferenced {
+			..
+		}
+		| StoreInstr::CheckTypeDefinition {
+			..
+		}
+		| StoreInstr::CheckTableAlter {
+			..
+		}
+		| StoreInstr::JumpIfSessionBase {
+			..
+		} => {
+			return Err(ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+				"a store instruction taken by the wrong group".to_owned(),
+			))));
+		}
+	}
+	Ok(None)
+}
+
+#[allow(unused_variables)]
+async fn step_group_2(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+	lent: Option<super::morsel::places::Statement>,
+) -> FlowResult<Option<usize>> {
+	match instr {
 		StoreInstr::Raise {
 			error,
 			arg,
@@ -1519,49 +2211,390 @@ async fn step_inner(
 				| StatementError::AccessNsAlreadyExists
 				| StatementError::AccessDbAlreadyExists => unreachable!("raised above"),
 			};
-			return Err(ControlFlow::Err(anyhow::Error::new(err)));
+			Err(ControlFlow::Err(anyhow::Error::new(err)))
 		}
+		StoreInstr::RealRunOnly
+		| StoreInstr::ShowGrants {
+			..
+		}
+		| StoreInstr::IssueGrant {
+			..
+		}
+		| StoreInstr::RevokeGrants {
+			..
+		}
+		| StoreInstr::PurgeGrants {
+			..
+		}
+		| StoreInstr::Allow {
+			..
+		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
+		| StoreInstr::Get {
+			..
+		}
+		| StoreInstr::StampCatalog {
+			..
+		}
+		| StoreInstr::Put {
+			..
+		}
+		| StoreInstr::Replace {
+			..
+		}
+		| StoreInstr::GetField {
+			..
+		}
+		| StoreInstr::NextId {
+			..
+		}
+		| StoreInstr::SessionNs {
+			..
+		}
+		| StoreInstr::BumpChangefeedFence {
+			..
+		}
+		| StoreInstr::SessionDb {
+			..
+		}
+		| StoreInstr::NewUuid {
+			..
+		}
+		| StoreInstr::SessionAuthLimit {
+			..
+		}
+		| StoreInstr::Lock {
+			..
+		}
+		| StoreInstr::Delete {
+			..
+		}
+		| StoreInstr::DeleteModelArtifact {
+			..
+		}
+		| StoreInstr::DeleteRange {
+			..
+		}
+		| StoreInstr::HoldTableForRemoval {
+			..
+		}
+		| StoreInstr::DiscardTableMigration {
+			..
+		}
+		| StoreInstr::BufferTableChange {
+			..
+		}
+		| StoreInstr::ClearDatastoreCache
+		| StoreInstr::JumpIfImport {
+			..
+		}
+		| StoreInstr::RefuseRedefiningTable {
+			..
+		}
+		| StoreInstr::CheckTableChange {
+			..
+		}
+		| StoreInstr::RefuseNamedIdConversion {
+			..
+		}
+		| StoreInstr::ValidateRecordKeys {
+			..
+		}
+		| StoreInstr::RefuseRemovingViewed {
+			..
+		}
+		| StoreInstr::RefuseRemovingLightweight {
+			..
+		}
+		| StoreInstr::RefuseClauseEffects {
+			..
+		}
+		| StoreInstr::PurgeEdgePointers {
+			..
+		}
+		| StoreInstr::ClearViewTable {
+			..
+		}
+		| StoreInstr::RefuseViewCycle {
+			..
+		}
+		| StoreInstr::ViewSources {
+			..
+		}
+		| StoreInstr::ClearCache
+		| StoreInstr::Scan {
+			..
+		}
+		| StoreInstr::ScanAt {
+			..
+		}
+		| StoreInstr::VersionStamp {
+			..
+		}
+		| StoreInstr::Clear {
+			..
+		}
+		| StoreInstr::ClearRange {
+			..
+		}
+		| StoreInstr::Compact {
+			..
+		}
+		| StoreInstr::CompactAll
+		| StoreInstr::SetQueryTimeout {
+			..
+		}
+		| StoreInstr::NewDatabaseCompatibility {
+			..
+		}
+		| StoreInstr::SetDefaultCompatibility {
+			..
+		}
+		| StoreInstr::VerifyCompatibility {
+			..
+		}
+		| StoreInstr::DropMethods {
+			..
+		}
+		| StoreInstr::Push {
+			..
+		}
+		| StoreInstr::Render {
+			..
+		}
+		| StoreInstr::RenderOne {
+			..
+		}
+		| StoreInstr::CoerceString {
+			..
+		}
+		| StoreInstr::CoerceName {
+			..
+		}
+		| StoreInstr::Convert {
+			..
+		}
+		| StoreInstr::AccessCheck {
+			..
+		}
+		| StoreInstr::ParseApiPath {
+			..
+		}
+		| StoreInstr::CastComment {
+			..
+		}
+		| StoreInstr::ProcessInfo {
+			..
+		}
+		| StoreInstr::InfoIndex {
+			..
+		}
+		| StoreInstr::JumpIfNoService {
+			..
+		}
+		| StoreInstr::RetireIndexLocally {
+			..
+		}
+		| StoreInstr::RealtimeChecks
+		| StoreInstr::Live {
+			..
+		}
+		| StoreInstr::Kill {
+			..
+		}
+		| StoreInstr::SessionOption {
+			..
+		}
+		| StoreInstr::SessionUseName {
+			..
+		}
+		| StoreInstr::SessionUse {
+			..
+		}
+		| StoreInstr::KillOnCommit {
+			..
+		}
+		| StoreInstr::RefuseField {
+			..
+		}
+		| StoreInstr::FieldCheck {
+			..
+		}
+		| StoreInstr::PurgeDroppedReferences {
+			..
+		}
+		| StoreInstr::RefuseLightweight {
+			..
+		}
+		| StoreInstr::ClaimDocIdsReclaim {
+			..
+		}
+		| StoreInstr::AdmitIndexFormat {
+			..
+		}
+		| StoreInstr::NextIndexId {
+			..
+		}
+		| StoreInstr::IndexReplayReuses {
+			..
+		}
+		| StoreInstr::FieldAdmitsSubFields {
+			..
+		}
+		| StoreInstr::RefuseBlockingBuild {
+			..
+		}
+		| StoreInstr::BuildIndex {
+			..
+		}
+		| StoreInstr::SharesDocIds {
+			..
+		}
+		| StoreInstr::LoadAnalyzer {
+			..
+		}
+		| StoreInstr::CleanupMappers {
+			..
+		}
+		| StoreInstr::EvictModule {
+			..
+		}
+		| StoreInstr::VerifyModule {
+			..
+		}
+		| StoreInstr::LoadModule {
+			..
+		}
+		| StoreInstr::ConnectBucket {
+			..
+		}
+		| StoreInstr::CheckDepth {
+			..
+		}
+		| StoreInstr::SequenceDefinedHere {
+			..
+		}
+		| StoreInstr::EvictSequence {
+			..
+		}
+		| StoreInstr::JumpIfSpeculating {
+			..
+		}
+		| StoreInstr::Refuse {
+			..
+		}
+		| StoreInstr::RefuseNoWrite
+		| StoreInstr::SessionLetChecks {
+			..
+		}
+		| StoreInstr::SessionLet {
+			..
+		}
+		| StoreInstr::EvaluateOver {
+			..
+		}
+		| StoreInstr::BackfillRow {
+			..
+		}
+		| StoreInstr::BackfillGroup {
+			..
+		}
+		| StoreInstr::BackfillGroupRow {
+			..
+		}
+		| StoreInstr::RetireViewRows {
+			..
+		}
+		| StoreInstr::ResolvePath {
+			..
+		}
+		| StoreInstr::ResolveColumns {
+			..
+		}
+		| StoreInstr::DefineField {
+			..
+		}
+		| StoreInstr::InfoMigrations {
+			..
+		}
+		| StoreInstr::QueueVerification {
+			..
+		}
+		| StoreInstr::Migrate {
+			..
+		}
+		| StoreInstr::CheckFieldChange {
+			..
+		}
+		| StoreInstr::RemoveFieldStep {
+			..
+		}
+		| StoreInstr::MigrateTable {
+			..
+		}
+		| StoreInstr::CheckIndexMigrations {
+			..
+		}
+		| StoreInstr::RemoveFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldClauses {
+			..
+		}
+		| StoreInstr::CheckIndexColumns {
+			..
+		}
+		| StoreInstr::AlterType {
+			..
+		}
+		| StoreInstr::RewriteEnumLabels {
+			..
+		}
+		| StoreInstr::CheckTypesDefined {
+			..
+		}
+		| StoreInstr::CheckTypeObject {
+			..
+		}
+		| StoreInstr::CheckTypeUnreferenced {
+			..
+		}
+		| StoreInstr::CheckTypeDefinition {
+			..
+		}
+		| StoreInstr::CheckTableAlter {
+			..
+		}
+		| StoreInstr::JumpIfSessionBase {
+			..
+		} => Err(ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+			"a store instruction taken by the wrong group".to_owned(),
+		)))),
+	}
+}
+
+#[allow(unused_variables)]
+async fn step_group_3(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+	lent: Option<super::morsel::places::Statement>,
+) -> FlowResult<Option<usize>> {
+	match instr {
 		StoreInstr::ClearCache => ctx.txn().clear_cache(),
 		StoreInstr::Scan {
-			route,
-			key,
-			ty,
-			dst,
-			unread,
-		} => {
-			let scanned = scan(*route, &read(regs, *key), *ty, ctx).await;
-			match (scanned, unread) {
-				(Ok(values), _) => write(regs, *dst, Value::Array(values.into())),
-				// An entry this build refuses is not an entry the statement can do
-				// without: it fails with the refusal, as a read of the entry does.
-				(Err(e), Some(_)) if crate::err::Error::entry_refusal(&e).is_some() => {
-					return Err(ControlFlow::Err(e));
-				}
-				(Err(e), Some(target)) => {
-					warn!(
-						target: "surrealdb::core::exec::vm",
-						route = route.name(),
-						error = %e,
-						"A scan the statement can do without did not read; it continues without it"
-					);
-					return Ok(Some(*target as usize));
-				}
-				(Err(e), None) => return Err(ControlFlow::Err(e)),
-			}
-		}
+			..
+		} => return out_of_line(|| scan_step(instr, regs, ctx)).await,
 		StoreInstr::ScanAt {
-			route,
-			key,
-			ty,
-			version,
-			dst,
-		} => {
-			let stamp = stamp_of(&read(regs, *version))?;
-			let values = scan_at(*route, &read(regs, *key), *ty, Some(stamp), ctx)
-				.await
-				.map_err(ControlFlow::Err)?;
-			write(regs, *dst, Value::Array(values.into()));
-		}
+			..
+		} => out_of_line(|| scan_at_step(instr, regs, ctx)).await?,
 		StoreInstr::VersionStamp {
 			src,
 			dst,
@@ -1576,27 +2609,15 @@ async fn step_inner(
 			write(regs, *dst, Value::from(stamp));
 		}
 		StoreInstr::Clear {
-			route,
-			key,
-		} => {
-			let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
-			ctx.txn().clr(key.into()).await.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| clear_step(instr, regs, ctx)).await?,
 		StoreInstr::ClearRange {
-			route,
-			key,
-		} => {
-			let range = range(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
-			ctx.txn().clrr(range).await.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| clear_range_step(instr, regs, ctx)).await?,
 		StoreInstr::Compact {
-			route,
-			key,
-		} => {
-			let range = range(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
-			ctx.txn().compact_raw(range).await.map_err(ControlFlow::Err)?;
-		}
-		StoreInstr::CompactAll => ctx.txn().compact_all().await.map_err(ControlFlow::Err)?,
+			..
+		} => out_of_line(|| compact_step(instr, regs, ctx)).await?,
+		StoreInstr::CompactAll => out_of_line(|| compact_all_step(instr, ctx)).await?,
 		StoreInstr::SetQueryTimeout {
 			timeout,
 		} => {
@@ -1608,78 +2629,20 @@ async fn step_inner(
 			} else {
 				return Err(ControlFlow::Err(anyhow!("a query timeout {timeout_val:?}")));
 			};
-			ctx.ctx().dynamic_configuration().set_query_timeout(timeout);
+			ctx.ctx().set_query_timeout(timeout).map_err(|e| ControlFlow::Err(e.into()))?;
 		}
 		StoreInstr::NewDatabaseCompatibility {
-			ns,
-			db,
-			dst,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let level =
-				crate::exec::vm::descriptor::schema(ctx.txn().implicit_compatibility(ns, db))
-					.await
-					.map_err(ControlFlow::Err)?;
-			write(regs, *dst, Value::from(i64::from(level.get())));
-		}
+			..
+		} => out_of_line(|| new_database_compatibility_step(instr, regs, ctx)).await?,
 		StoreInstr::SetDefaultCompatibility {
-			level,
-		} => {
-			let level = compatibility_of(&read(regs, *level))?;
-			crate::exec::vm::descriptor::schema(ctx.txn().set_default_compatibility(level))
-				.await
-				.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| set_default_compatibility_step(instr, regs, ctx)).await?,
 		StoreInstr::VerifyCompatibility {
-			ns,
-			db,
-			previous,
-			level,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let previous = compatibility_of(&read(regs, *previous))?;
-			let level = compatibility_of(&read(regs, *level))?;
-			crate::exec::vm::descriptor::schema(crate::exec::migrate::verify_database(
-				ctx,
-				ns,
-				db,
-				previous.get(),
-				level.get(),
-			))
-			.await?;
-		}
+			..
+		} => out_of_line(|| verify_compatibility_step(instr, regs, ctx)).await?,
 		StoreInstr::DropMethods {
-			actions,
-			methods,
-		} => {
-			let Value::Array(drop) = read(regs, *methods) else {
-				return Err(ControlFlow::Err(anyhow!("methods that are not a list")));
-			};
-			let Value::Array(mut list) = read(regs, *actions) else {
-				return Err(ControlFlow::Err(anyhow!("actions that are not a list")));
-			};
-			let mut i = 0;
-			while i < list.len() {
-				let empty = if let Value::Object(action) = &mut list[i] {
-					if let Some(Value::Array(methods)) = action.get_mut("methods") {
-						methods.retain(|m| !drop.contains(m));
-						methods.is_empty()
-					} else {
-						return Err(ControlFlow::Err(anyhow!("an action with no methods")));
-					}
-				} else {
-					return Err(ControlFlow::Err(anyhow!("an action {:?}", &list[i])));
-				};
-				if empty {
-					list.swap_remove(i);
-				} else {
-					i += 1;
-				}
-			}
-			write(regs, *actions, Value::Array(list));
-		}
+			..
+		} => drop_methods_step(instr, regs)?,
 		StoreInstr::Push {
 			list,
 			value,
@@ -1691,32 +2654,8 @@ async fn step_inner(
 			write(regs, *list, Value::Array(items));
 		}
 		StoreInstr::Render {
-			definitions,
-			structured,
-			list,
-			dst,
-			scope,
-			version,
-		} => {
-			let version = match version {
-				Some(version) => Some(stamp_of(&read(regs, *version))?),
-				None => None,
-			};
-			let Value::Array(values) = read(regs, *list) else {
-				return Err(ControlFlow::Err(anyhow!("definitions that are not a list")));
-			};
-			let scope = match scope {
-				Some((ns, db)) => Some((
-					crate::catalog::NamespaceId(id_of(&read(regs, *ns))?),
-					crate::catalog::DatabaseId(id_of(&read(regs, *db))?),
-				)),
-				None => None,
-			};
-			let rendered =
-				super::info::render(*definitions, *structured, &values, scope, version, ctx)
-					.await?;
-			write(regs, *dst, rendered);
-		}
+			..
+		} => out_of_line(|| render_step(instr, regs, ctx)).await?,
 		StoreInstr::RenderOne {
 			definitions,
 			structured,
@@ -1736,145 +2675,14 @@ async fn step_inner(
 			write(regs, *dst, Value::String(value.into()));
 		}
 		StoreInstr::CoerceName {
-			src,
-			dst,
-			into,
-			optional,
-		} => {
-			let into = into.label();
-			let value = if *optional {
-				read(regs, *src)
-					.coerce_naming::<Option<String>>(into)
-					.map_err(|e| ControlFlow::Err(e.into()))?
-					.map_or(Value::None, |name| Value::String(name.into()))
-			} else {
-				let name = read(regs, *src)
-					.coerce_naming::<String>(into)
-					.map_err(|e| ControlFlow::Err(e.into()))?;
-				Value::String(name.into())
-			};
-			write(regs, *dst, value);
-		}
+			..
+		} => coerce_name_step(instr, regs)?,
 		StoreInstr::Convert {
-			src,
-			dst,
-			clause,
-		} => {
-			let value = read(regs, *src);
-			let converted = match clause {
-				ClauseConversion::Duration => value
-					.cast_to::<Option<crate::val::Duration>>()
-					.map(|d| d.map_or(Value::None, Value::Duration))
-					.map_err(anyhow::Error::from),
-				ClauseConversion::Coerced => value
-					.coerce_to::<String>()
-					.map(|s| Value::String(s.into()))
-					.map_err(anyhow::Error::from),
-				ClauseConversion::Cast => value
-					.cast_to::<String>()
-					.map(|s| Value::String(s.into()))
-					.map_err(anyhow::Error::from),
-				ClauseConversion::Integer => {
-					value.cast_to::<i64>().map(Value::from).map_err(anyhow::Error::from)
-				}
-				ClauseConversion::RequiredDuration => value
-					.cast_to::<crate::val::Duration>()
-					.map(Value::Duration)
-					.map_err(anyhow::Error::from),
-				ClauseConversion::Batch => {
-					value.cast_to::<i64>().map_err(anyhow::Error::from).and_then(|batch| {
-						u32::try_from(batch).map(|batch| Value::from(i64::from(batch))).map_err(|_| {
-							anyhow::Error::new(crate::exec::Error::Query {
-								message: format!(
-									"`{batch}` is not valid batch size for a sequence definition. A batch size must be within 0..={}",
-									u32::MAX
-								),
-							})
-						})
-					})
-				}
-			};
-			write(regs, *dst, converted.map_err(ControlFlow::Err)?);
-		}
+			..
+		} => convert_step(instr, regs)?,
 		StoreInstr::AccessCheck {
-			check,
-		} => match check {
-			AccessCheck::RecordToken {
-				token,
-			} => {
-				if read(regs, *token).is_none() {
-					return Err(ControlFlow::Err(anyhow::Error::new(
-						crate::exec::Error::AccessRecordTokenDurationRequired,
-					)));
-				}
-			}
-			AccessCheck::SymmetricKeys {
-				alg,
-				verify,
-				issue,
-			} => {
-				if read(regs, *verify) != read(regs, *issue) {
-					return Err(ControlFlow::Err(anyhow::Error::new(crate::exec::Error::Query {
-						message: format!(
-							"Symmetric algorithm {alg} requires the same key for signing and verification. \
-							Use the same key value for both KEY and WITH ISSUER KEY clauses, or omit WITH ISSUER KEY."
-						),
-					})));
-				}
-			}
-			AccessCheck::Unredacted {
-				key,
-				name,
-			} => {
-				if matches!(read(regs, *key), Value::String(s) if s.as_str() == crate::catalog::schema::REDACTED)
-				{
-					return Err(ControlFlow::Err(anyhow::Error::new(
-						crate::exec::Error::AccessRedactedKey {
-							ac: {
-								let name_val = read(regs, *name);
-								if let Value::String(s) = &name_val {
-									s.as_str().to_owned()
-								} else {
-									surrealdb_types::ToSql::to_sql(&name_val)
-								}
-							},
-						},
-					)));
-				}
-			}
-			AccessCheck::RejectEs512 {
-				existing,
-				overwrite,
-			} => {
-				let import = ctx.options().is_some_and(|opt| opt.import);
-				let existing_val = read(regs, *existing);
-				let existing_uses_es512 = if let Value::Object(_) = &existing_val {
-					if let Ok(stored) =
-						rust::<crate::catalog::StoredAccessDefinition>(&existing_val)
-					{
-						stored.access_type.uses_es512()
-					} else {
-						false
-					}
-				} else {
-					false
-				};
-				if !(import || (existing_uses_es512 && *overwrite)) {
-					return Err(ControlFlow::Err(anyhow::Error::new(
-						crate::exec::Error::AccessUnsupportedAlgorithm,
-					)));
-				}
-			}
-			AccessCheck::Altered {
-				access,
-			} => {
-				use crate::catalog::FromStored as _;
-				let stored: crate::catalog::StoredAccessDefinition = rust(&read(regs, *access))?;
-				let access = crate::catalog::AccessDefinition::from_stored(&stored)
-					.map_err(ControlFlow::Err)?;
-				super::schema_host::check_access_altered(&access).map_err(ControlFlow::Err)?;
-			}
-		},
+			..
+		} => access_check_step(instr, regs, ctx)?,
 		StoreInstr::ParseApiPath {
 			src,
 			text,
@@ -1899,44 +2707,11 @@ async fn step_inner(
 			write(regs, *dst, comment.map_or(Value::None, |s| Value::String(s.into())));
 		}
 		StoreInstr::ProcessInfo {
-			part,
-			dst,
-		} => write(regs, *dst, super::info::process(*part, ctx).await),
+			..
+		} => out_of_line(|| process_info_step(instr, regs, ctx)).await?,
 		StoreInstr::InfoIndex {
-			table,
-			index,
-			dst,
-		} => {
-			let table = table_name_of(&read(regs, *table))?;
-			let index_val = read(regs, *index);
-			let index = if let Value::String(s) = &index_val {
-				s.to_string()
-			} else {
-				surrealdb_types::ToSql::to_sql(&index_val)
-			};
-			let descriptor = crate::exec::vm::descriptor::table_at(ctx, &table, None)
-				.await
-				.map_err(ControlFlow::Err)?;
-			let ix = crate::exec::vm::descriptor::index(ctx, &descriptor, &index)
-				.await
-				.map_err(ControlFlow::Err)?
-				.ok_or_else(|| {
-					ControlFlow::Err(anyhow::Error::new(crate::catalog::Error::IxNotFound {
-						name: index.clone(),
-					}))
-				})?;
-			let (ns, db) = (descriptor.ns, descriptor.db);
-			let ikb = crate::idx::IndexKeyBase::new(ns, db, ix.table_name.clone(), ix.index_id);
-			// Node-local: whether this process runs a pass over the index, unlike the
-			// stored fields beside it.
-			let active = ctx.ctx().get_index_builder().is_some_and(|b| b.is_materialising(&ikb));
-			let txn = ctx.txn();
-			let info =
-				surrealdb_datastore::index_state::index_building_info(&txn, ns, db, &ix, active)
-					.await
-					.map_err(ControlFlow::Err)?;
-			write(regs, *dst, info);
-		}
+			..
+		} => out_of_line(|| info_index_step(instr, regs, ctx)).await?,
 		StoreInstr::JumpIfNoService {
 			service,
 			target,
@@ -1965,29 +2740,324 @@ async fn step_inner(
 			let index: crate::catalog::StoredIndexDefinition = rust(&read(regs, *index))?;
 			let index =
 				crate::catalog::IndexDefinition::from_stored(&index).map_err(ControlFlow::Err)?;
-			let frozen = ctx.ctx();
-			frozen
-				.get_index_stores()
-				.index_removed(ns, db, &table, &index)
-				.await
-				.map_err(ControlFlow::Err)?;
-			// The builder task is process memory, so it is aborted only once
-			// the removal commits; a build this transaction started stops now.
-			if let Some(builder) = frozen.get_index_builder() {
-				builder
-					.stop_build_of_statement(ns, db, &table.name, index.index_id, &ctx.txn())
-					.await;
-				ctx.txn()
-					.on_commit(crate::kvs::index::AbortLocalBuild::boxed(
-						builder.clone(),
-						ns,
-						db,
-						table.name.clone(),
-						index.index_id,
-					))
-					.await;
-			}
+			let txn = ctx.txn();
+			crate::kvs::index::retire_index_locally(
+				ctx.ctx(),
+				&txn,
+				Some(&txn),
+				(ns, db),
+				table,
+				index,
+			)
+			.await;
 		}
+		StoreInstr::RealRunOnly
+		| StoreInstr::ShowGrants {
+			..
+		}
+		| StoreInstr::IssueGrant {
+			..
+		}
+		| StoreInstr::RevokeGrants {
+			..
+		}
+		| StoreInstr::PurgeGrants {
+			..
+		}
+		| StoreInstr::Allow {
+			..
+		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
+		| StoreInstr::Get {
+			..
+		}
+		| StoreInstr::StampCatalog {
+			..
+		}
+		| StoreInstr::Put {
+			..
+		}
+		| StoreInstr::Replace {
+			..
+		}
+		| StoreInstr::GetField {
+			..
+		}
+		| StoreInstr::NextId {
+			..
+		}
+		| StoreInstr::SessionNs {
+			..
+		}
+		| StoreInstr::BumpChangefeedFence {
+			..
+		}
+		| StoreInstr::SessionDb {
+			..
+		}
+		| StoreInstr::NewUuid {
+			..
+		}
+		| StoreInstr::SessionAuthLimit {
+			..
+		}
+		| StoreInstr::Lock {
+			..
+		}
+		| StoreInstr::Delete {
+			..
+		}
+		| StoreInstr::DeleteModelArtifact {
+			..
+		}
+		| StoreInstr::DeleteRange {
+			..
+		}
+		| StoreInstr::HoldTableForRemoval {
+			..
+		}
+		| StoreInstr::DiscardTableMigration {
+			..
+		}
+		| StoreInstr::BufferTableChange {
+			..
+		}
+		| StoreInstr::ClearDatastoreCache
+		| StoreInstr::JumpIfImport {
+			..
+		}
+		| StoreInstr::RefuseRedefiningTable {
+			..
+		}
+		| StoreInstr::CheckTableChange {
+			..
+		}
+		| StoreInstr::RefuseNamedIdConversion {
+			..
+		}
+		| StoreInstr::ValidateRecordKeys {
+			..
+		}
+		| StoreInstr::RefuseRemovingViewed {
+			..
+		}
+		| StoreInstr::RefuseRemovingLightweight {
+			..
+		}
+		| StoreInstr::RefuseClauseEffects {
+			..
+		}
+		| StoreInstr::PurgeEdgePointers {
+			..
+		}
+		| StoreInstr::ClearViewTable {
+			..
+		}
+		| StoreInstr::RefuseViewCycle {
+			..
+		}
+		| StoreInstr::ViewSources {
+			..
+		}
+		| StoreInstr::Raise {
+			..
+		}
+		| StoreInstr::RealtimeChecks
+		| StoreInstr::Live {
+			..
+		}
+		| StoreInstr::Kill {
+			..
+		}
+		| StoreInstr::SessionOption {
+			..
+		}
+		| StoreInstr::SessionUseName {
+			..
+		}
+		| StoreInstr::SessionUse {
+			..
+		}
+		| StoreInstr::KillOnCommit {
+			..
+		}
+		| StoreInstr::RefuseField {
+			..
+		}
+		| StoreInstr::FieldCheck {
+			..
+		}
+		| StoreInstr::PurgeDroppedReferences {
+			..
+		}
+		| StoreInstr::RefuseLightweight {
+			..
+		}
+		| StoreInstr::ClaimDocIdsReclaim {
+			..
+		}
+		| StoreInstr::AdmitIndexFormat {
+			..
+		}
+		| StoreInstr::NextIndexId {
+			..
+		}
+		| StoreInstr::IndexReplayReuses {
+			..
+		}
+		| StoreInstr::FieldAdmitsSubFields {
+			..
+		}
+		| StoreInstr::RefuseBlockingBuild {
+			..
+		}
+		| StoreInstr::BuildIndex {
+			..
+		}
+		| StoreInstr::SharesDocIds {
+			..
+		}
+		| StoreInstr::LoadAnalyzer {
+			..
+		}
+		| StoreInstr::CleanupMappers {
+			..
+		}
+		| StoreInstr::EvictModule {
+			..
+		}
+		| StoreInstr::VerifyModule {
+			..
+		}
+		| StoreInstr::LoadModule {
+			..
+		}
+		| StoreInstr::ConnectBucket {
+			..
+		}
+		| StoreInstr::CheckDepth {
+			..
+		}
+		| StoreInstr::SequenceDefinedHere {
+			..
+		}
+		| StoreInstr::EvictSequence {
+			..
+		}
+		| StoreInstr::JumpIfSpeculating {
+			..
+		}
+		| StoreInstr::Refuse {
+			..
+		}
+		| StoreInstr::RefuseNoWrite
+		| StoreInstr::SessionLetChecks {
+			..
+		}
+		| StoreInstr::SessionLet {
+			..
+		}
+		| StoreInstr::EvaluateOver {
+			..
+		}
+		| StoreInstr::BackfillRow {
+			..
+		}
+		| StoreInstr::BackfillGroup {
+			..
+		}
+		| StoreInstr::BackfillGroupRow {
+			..
+		}
+		| StoreInstr::RetireViewRows {
+			..
+		}
+		| StoreInstr::ResolvePath {
+			..
+		}
+		| StoreInstr::ResolveColumns {
+			..
+		}
+		| StoreInstr::DefineField {
+			..
+		}
+		| StoreInstr::InfoMigrations {
+			..
+		}
+		| StoreInstr::QueueVerification {
+			..
+		}
+		| StoreInstr::Migrate {
+			..
+		}
+		| StoreInstr::CheckFieldChange {
+			..
+		}
+		| StoreInstr::RemoveFieldStep {
+			..
+		}
+		| StoreInstr::MigrateTable {
+			..
+		}
+		| StoreInstr::CheckIndexMigrations {
+			..
+		}
+		| StoreInstr::RemoveFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldClauses {
+			..
+		}
+		| StoreInstr::CheckIndexColumns {
+			..
+		}
+		| StoreInstr::AlterType {
+			..
+		}
+		| StoreInstr::RewriteEnumLabels {
+			..
+		}
+		| StoreInstr::CheckTypesDefined {
+			..
+		}
+		| StoreInstr::CheckTypeObject {
+			..
+		}
+		| StoreInstr::CheckTypeUnreferenced {
+			..
+		}
+		| StoreInstr::CheckTypeDefinition {
+			..
+		}
+		| StoreInstr::CheckTableAlter {
+			..
+		}
+		| StoreInstr::JumpIfSessionBase {
+			..
+		} => {
+			return Err(ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+				"a store instruction taken by the wrong group".to_owned(),
+			))));
+		}
+	}
+	Ok(None)
+}
+
+#[allow(unused_variables)]
+async fn step_group_4(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+	lent: Option<super::morsel::places::Statement>,
+) -> FlowResult<Option<usize>> {
+	match instr {
 		StoreInstr::RealtimeChecks => {
 			let options = ctx.options().ok_or_else(|| {
 				ControlFlow::Err(anyhow!("a realtime statement run without the session's options"))
@@ -1995,52 +3065,11 @@ async fn step_inner(
 			crate::exec::live::realtime_checks(ctx.ctx(), options).map_err(ControlFlow::Err)?;
 		}
 		StoreInstr::Live {
-			target,
-			template,
-			dst,
-		} => {
-			let options = ctx.options().ok_or_else(|| {
-				ControlFlow::Err(anyhow!("a LIVE run without the session's options"))
-			})?;
-			let stored: crate::catalog::StoredSubscriptionDefinition =
-				rust(&read(regs, *template))?;
-			let definition = crate::catalog::SubscriptionDefinition::compile(&stored);
-			if definition.query.compiled().is_none() {
-				return Err(ControlFlow::Err(anyhow!(
-					"the template of a LIVE statement holds text that does not compile"
-				)));
-			}
-			let definition = crate::exec::live::completed(definition, ctx.ctx(), options);
-			let id = crate::exec::live::live_register(
-				read(regs, *target),
-				definition,
-				ctx.ctx(),
-				options,
-				None,
-			)
-			.await
-			.map_err(ControlFlow::Err)?;
-			write(regs, *dst, id);
-		}
+			..
+		} => out_of_line(|| live_step(instr, regs, ctx)).await?,
 		StoreInstr::Kill {
-			id,
-			written,
-		} => {
-			let options = ctx.options().ok_or_else(|| {
-				ControlFlow::Err(anyhow!("a KILL run without the session's options"))
-			})?;
-			let id = read(regs, *id);
-			let written_val = read(regs, *written);
-			let Value::String(text) = &written_val else {
-				return Err(ControlFlow::Err(anyhow!(
-					"the written id of a KILL is {written_val:?}, which is no string"
-				)));
-			};
-			let written = text.as_str().to_owned();
-			crate::exec::kill::kill_subscription(id, || written.clone(), ctx.ctx(), options)
-				.await
-				.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| kill_step(instr, regs, ctx)).await?,
 		StoreInstr::SessionOption {
 			name,
 			what,
@@ -2066,332 +3095,22 @@ async fn step_inner(
 			write(regs, *value, Value::String(name.into()));
 		}
 		StoreInstr::SessionUse {
-			default,
-			ns,
-			db,
-			dst,
-		} => {
-			use crate::catalog::providers::RootProvider as _;
-			let (sink, options) = session_sink_of(ctx, "USE")?;
-			let txn = ctx.txn();
-			let (use_ns, use_db) = match default {
-				true => match txn.get_default_config().await? {
-					Some(config) => (config.namespace.clone(), config.database.clone()),
-					None => (None, None),
-				},
-				false => {
-					let ns = ns
-						.map(|reg| crate::exec::session::use_name(read(regs, reg), "namespace"))
-						.transpose()
-						.map_err(ControlFlow::Err)?;
-					let db = db
-						.map(|reg| crate::exec::session::use_name(read(regs, reg), "database"))
-						.transpose()
-						.map_err(ControlFlow::Err)?;
-					(ns, db)
-				}
-			};
-			// The session as the statement leaves it: what the frame selects, overlaid by the
-			// levels the transactional half selected.
-			let mut ns = options.ns.as_deref().map(str::to_owned);
-			let mut db = options.db.as_deref().map(str::to_owned);
-			let selected = crate::exec::session::use_targets(
-				ctx.ctx(),
-				options,
-				&txn,
-				use_ns,
-				use_db,
-				|level| {
-					if let crate::exec::context::SessionEffect::Use {
-						ns: level_ns,
-						db: level_db,
-					} = &level
-					{
-						ns = level_ns.as_ref().map(|name| name.as_str().to_owned()).or(ns.take());
-						db = level_db.as_ref().map(|name| name.as_str().to_owned()).or(db.take());
-					}
-					sink.record(level);
-				},
-			)
-			.await;
-			selected.map_err(ControlFlow::Err)?;
-			write(regs, *dst, crate::exec::session::use_answer(ns.as_deref(), db.as_deref()));
-		}
+			..
+		} => out_of_line(|| session_use_step(instr, regs, ctx)).await?,
 		StoreInstr::KillOnCommit {
-			subscription,
-		} => {
-			let Some(sender) = ctx.ctx().broker() else {
-				return Ok(None);
-			};
-			let lv: crate::catalog::StoredSubscriptionDefinition =
-				rust(&read(regs, *subscription))?;
-			ctx.txn()
-				.on_commit(crate::dbs::SendKill::boxed(
-					std::sync::Arc::clone(sender),
-					crate::dbs::RoutedNotification::new(
-						lv.node,
-						crate::types::PublicNotification::new(
-							lv.id.into(),
-							None,
-							crate::types::PublicAction::Killed,
-							crate::types::PublicValue::None,
-							crate::types::PublicValue::None,
-						),
-					),
-				))
-				.await;
-		}
+			..
+		} => out_of_line(|| kill_on_commit_step(instr, regs, ctx)).await?,
 		StoreInstr::RefuseField {
 			refusal,
 		} => {
 			return Err(ControlFlow::Err(refusal.error()));
 		}
 		StoreInstr::FieldCheck {
-			check,
-		} => {
-			use crate::catalog::FromStored as _;
-			let field = |reg| -> FlowResult<crate::catalog::FieldDefinition> {
-				let stored: crate::catalog::StoredFieldDefinition = rust(&read(regs, reg))?;
-				crate::catalog::FieldDefinition::from_stored(&stored).map_err(ControlFlow::Err)
-			};
-			match check {
-				FieldCheck::IdField {
-					field: reg,
-				} => crate::exec::field_rules::id_field_restrictions(&field(*reg)?)
-					.map_err(ControlFlow::Err)?,
-				FieldCheck::Reference {
-					field: reg,
-				} => super::schema_host::validate_reference_options(&field(*reg)?)
-					.map_err(ControlFlow::Err)?,
-				FieldCheck::Inline {
-					field: reg,
-					table,
-				} => {
-					let field = field(*reg)?;
-					if field.inline {
-						let stored: crate::catalog::StoredTableDefinition =
-							rust(&read(regs, *table))?;
-						let table = crate::catalog::TableDefinition::from_stored(&stored)
-							.map_err(ControlFlow::Err)?;
-						let descriptor =
-							crate::exec::vm::descriptor::table_at(ctx, &table.name, None)
-								.await
-								.map_err(ControlFlow::Err)?;
-						crate::exec::field_rules::inline_restrictions(
-							&field,
-							&table,
-							&descriptor.fields,
-						)
-						.map_err(ControlFlow::Err)?;
-					}
-				}
-				FieldCheck::Flexible {
-					field: reg,
-					table,
-				} => {
-					let field = field(*reg)?;
-					if field.flexible {
-						let stored: crate::catalog::StoredTableDefinition =
-							rust(&read(regs, *table))?;
-						let table = crate::catalog::TableDefinition::from_stored(&stored)
-							.map_err(ControlFlow::Err)?;
-						crate::exec::field_rules::flexible_restrictions(&field, Some(&table))
-							.map_err(ControlFlow::Err)?;
-					}
-				}
-				FieldCheck::Nesting {
-					field: reg,
-					table,
-				} => {
-					let field = field(*reg)?;
-					let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *table))?;
-					let table = crate::catalog::TableDefinition::from_stored(&stored)
-						.map_err(ControlFlow::Err)?;
-					let descriptor = crate::exec::vm::descriptor::table_at(ctx, &table.name, None)
-						.await
-						.map_err(ControlFlow::Err)?;
-					crate::exec::field_rules::define_field_nesting_restrictions(
-						&descriptor.fields,
-						&field,
-					)
-					.map_err(ControlFlow::Err)?;
-					crate::exec::field_rules::parent_kind_restrictions(&descriptor.fields, &field)
-						.map_err(ControlFlow::Err)?;
-				}
-				FieldCheck::KeyComponents {
-					field: reg,
-					ns,
-					db,
-					kind,
-				} => {
-					let definition = field(*reg)?;
-					let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-					let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-					super::schema_host::check_key_components(ctx, ns, db, kind, &definition)
-						.await
-						.map_err(ControlFlow::Err)?;
-				}
-				FieldCheck::DroppedKeyStructure {
-					field: reg,
-					ns,
-					db,
-				} => {
-					let definition = field(*reg)?;
-					let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-					let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-					super::schema_host::refuse_dropping_key_structure(ctx, ns, db, &definition)
-						.await
-						.map_err(ControlFlow::Err)?;
-				}
-				FieldCheck::ComputedViews {
-					old,
-					field: reg,
-					ns,
-					db,
-				} => {
-					let definition = field(*reg)?;
-					let old = if read(regs, *old).is_none() {
-						None
-					} else {
-						Some(field(*old)?)
-					};
-					let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-					let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-					let txn = ctx.txn();
-					super::schema_host::check_computed_views(
-						&txn,
-						ns,
-						db,
-						old.as_ref(),
-						&definition,
-					)
-					.await
-					.map_err(ControlFlow::Err)?;
-				}
-				FieldCheck::Materialize {
-					field: reg,
-					ns,
-					db,
-				} => {
-					let definition = field(*reg)?;
-					let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-					let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-					let txn = ctx.txn();
-					super::schema_host::validate_materialize(&txn, ns, db, &definition)
-						.await
-						.map_err(ControlFlow::Err)?;
-				}
-				FieldCheck::TableFilled {
-					ns,
-					db,
-					table,
-				} => {
-					let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-					let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-					let table = table_named(&read(regs, *table))?;
-					let txn = ctx.txn();
-					super::schema_host::refuse_removing_filled_table(&txn, ns, db, &table)
-						.await
-						.map_err(ControlFlow::Err)?;
-				}
-				FieldCheck::Destination {
-					old,
-					ns,
-					db,
-				} => {
-					if !read(regs, *old).is_none() {
-						let old = field(*old)?;
-						let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-						let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-						let txn = ctx.txn();
-						super::schema_host::refuse_changing_destination(
-							&txn, ns, db, &old.table, &old.name,
-						)
-						.await
-						.map_err(ControlFlow::Err)?;
-					}
-				}
-				FieldCheck::IdUnread {
-					ns,
-					db,
-					table,
-				} => {
-					let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-					let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-					let table = table_named(&read(regs, *table))?;
-					super::schema_host::refuse_removing_id(ctx, ns, db, &table)
-						.await
-						.map_err(ControlFlow::Err)?;
-				}
-			}
-		}
+			..
+		} => out_of_line(|| field_check_step(instr, regs, ctx)).await?,
 		StoreInstr::PurgeDroppedReferences {
-			ns,
-			db,
-			table,
-			old,
-			new,
-			rebuild,
-		} => {
-			use crate::catalog::FromStored as _;
-			let field = |value: Value| -> FlowResult<crate::catalog::FieldDefinition> {
-				let stored: crate::catalog::StoredFieldDefinition = rust(&value)?;
-				crate::catalog::FieldDefinition::from_stored(&stored).map_err(ControlFlow::Err)
-			};
-			let old = read(regs, *old);
-			let old = if old.is_none() {
-				None
-			} else {
-				Some(field(old)?)
-			};
-			let new = match new {
-				Some(new) => Some(field(read(regs, *new))?),
-				None => None,
-			};
-			let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-			let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-			let table = table_name_of(&read(regs, *table))?;
-			match &new {
-				Some(new) => {
-					crate::exec::vm::descriptor::schema(
-						crate::exec::reference_purge::reconcile_reference_keys(
-							ctx,
-							ns,
-							db,
-							&table,
-							old.as_ref(),
-							new,
-						),
-					)
-					.await
-					.map_err(ControlFlow::Err)?;
-					crate::exec::vm::descriptor::schema(crate::exec::materialize::backfill(
-						ctx,
-						old.as_ref(),
-						new,
-						*rebuild,
-					))
-					.await
-					.map_err(ControlFlow::Err)?;
-				}
-				None => {
-					if let Some(old) = &old {
-						crate::exec::vm::descriptor::schema(
-							crate::exec::reference_purge::purge_dropped_reference_keys(
-								&ctx.txn(),
-								ns,
-								db,
-								&table,
-								old,
-								None,
-							),
-						)
-						.await
-						.map_err(ControlFlow::Err)?;
-					}
-				}
-			}
-		}
+			..
+		} => out_of_line(|| purge_dropped_references_step(instr, regs, ctx)).await?,
 		StoreInstr::RefuseLightweight {
 			table,
 			refusal,
@@ -2454,115 +3173,362 @@ async fn step_inner(
 				));
 			}
 		}
+		StoreInstr::RealRunOnly
+		| StoreInstr::ShowGrants {
+			..
+		}
+		| StoreInstr::IssueGrant {
+			..
+		}
+		| StoreInstr::RevokeGrants {
+			..
+		}
+		| StoreInstr::PurgeGrants {
+			..
+		}
+		| StoreInstr::Allow {
+			..
+		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
+		| StoreInstr::Get {
+			..
+		}
+		| StoreInstr::StampCatalog {
+			..
+		}
+		| StoreInstr::Put {
+			..
+		}
+		| StoreInstr::Replace {
+			..
+		}
+		| StoreInstr::GetField {
+			..
+		}
+		| StoreInstr::NextId {
+			..
+		}
+		| StoreInstr::SessionNs {
+			..
+		}
+		| StoreInstr::BumpChangefeedFence {
+			..
+		}
+		| StoreInstr::SessionDb {
+			..
+		}
+		| StoreInstr::NewUuid {
+			..
+		}
+		| StoreInstr::SessionAuthLimit {
+			..
+		}
+		| StoreInstr::Lock {
+			..
+		}
+		| StoreInstr::Delete {
+			..
+		}
+		| StoreInstr::DeleteModelArtifact {
+			..
+		}
+		| StoreInstr::DeleteRange {
+			..
+		}
+		| StoreInstr::HoldTableForRemoval {
+			..
+		}
+		| StoreInstr::DiscardTableMigration {
+			..
+		}
+		| StoreInstr::BufferTableChange {
+			..
+		}
+		| StoreInstr::ClearDatastoreCache
+		| StoreInstr::JumpIfImport {
+			..
+		}
+		| StoreInstr::RefuseRedefiningTable {
+			..
+		}
+		| StoreInstr::CheckTableChange {
+			..
+		}
+		| StoreInstr::RefuseNamedIdConversion {
+			..
+		}
+		| StoreInstr::ValidateRecordKeys {
+			..
+		}
+		| StoreInstr::RefuseRemovingViewed {
+			..
+		}
+		| StoreInstr::RefuseRemovingLightweight {
+			..
+		}
+		| StoreInstr::RefuseClauseEffects {
+			..
+		}
+		| StoreInstr::PurgeEdgePointers {
+			..
+		}
+		| StoreInstr::ClearViewTable {
+			..
+		}
+		| StoreInstr::RefuseViewCycle {
+			..
+		}
+		| StoreInstr::ViewSources {
+			..
+		}
+		| StoreInstr::Raise {
+			..
+		}
+		| StoreInstr::ClearCache
+		| StoreInstr::Scan {
+			..
+		}
+		| StoreInstr::ScanAt {
+			..
+		}
+		| StoreInstr::VersionStamp {
+			..
+		}
+		| StoreInstr::Clear {
+			..
+		}
+		| StoreInstr::ClearRange {
+			..
+		}
+		| StoreInstr::Compact {
+			..
+		}
+		| StoreInstr::CompactAll
+		| StoreInstr::SetQueryTimeout {
+			..
+		}
+		| StoreInstr::NewDatabaseCompatibility {
+			..
+		}
+		| StoreInstr::SetDefaultCompatibility {
+			..
+		}
+		| StoreInstr::VerifyCompatibility {
+			..
+		}
+		| StoreInstr::DropMethods {
+			..
+		}
+		| StoreInstr::Push {
+			..
+		}
+		| StoreInstr::Render {
+			..
+		}
+		| StoreInstr::RenderOne {
+			..
+		}
+		| StoreInstr::CoerceString {
+			..
+		}
+		| StoreInstr::CoerceName {
+			..
+		}
+		| StoreInstr::Convert {
+			..
+		}
+		| StoreInstr::AccessCheck {
+			..
+		}
+		| StoreInstr::ParseApiPath {
+			..
+		}
+		| StoreInstr::CastComment {
+			..
+		}
+		| StoreInstr::ProcessInfo {
+			..
+		}
+		| StoreInstr::InfoIndex {
+			..
+		}
+		| StoreInstr::JumpIfNoService {
+			..
+		}
+		| StoreInstr::RetireIndexLocally {
+			..
+		}
+		| StoreInstr::AdmitIndexFormat {
+			..
+		}
+		| StoreInstr::NextIndexId {
+			..
+		}
+		| StoreInstr::IndexReplayReuses {
+			..
+		}
+		| StoreInstr::FieldAdmitsSubFields {
+			..
+		}
+		| StoreInstr::RefuseBlockingBuild {
+			..
+		}
+		| StoreInstr::BuildIndex {
+			..
+		}
+		| StoreInstr::SharesDocIds {
+			..
+		}
+		| StoreInstr::LoadAnalyzer {
+			..
+		}
+		| StoreInstr::CleanupMappers {
+			..
+		}
+		| StoreInstr::EvictModule {
+			..
+		}
+		| StoreInstr::VerifyModule {
+			..
+		}
+		| StoreInstr::LoadModule {
+			..
+		}
+		| StoreInstr::ConnectBucket {
+			..
+		}
+		| StoreInstr::CheckDepth {
+			..
+		}
+		| StoreInstr::SequenceDefinedHere {
+			..
+		}
+		| StoreInstr::EvictSequence {
+			..
+		}
+		| StoreInstr::JumpIfSpeculating {
+			..
+		}
+		| StoreInstr::Refuse {
+			..
+		}
+		| StoreInstr::RefuseNoWrite
+		| StoreInstr::SessionLetChecks {
+			..
+		}
+		| StoreInstr::SessionLet {
+			..
+		}
+		| StoreInstr::EvaluateOver {
+			..
+		}
+		| StoreInstr::BackfillRow {
+			..
+		}
+		| StoreInstr::BackfillGroup {
+			..
+		}
+		| StoreInstr::BackfillGroupRow {
+			..
+		}
+		| StoreInstr::RetireViewRows {
+			..
+		}
+		| StoreInstr::ResolvePath {
+			..
+		}
+		| StoreInstr::ResolveColumns {
+			..
+		}
+		| StoreInstr::DefineField {
+			..
+		}
+		| StoreInstr::InfoMigrations {
+			..
+		}
+		| StoreInstr::QueueVerification {
+			..
+		}
+		| StoreInstr::Migrate {
+			..
+		}
+		| StoreInstr::CheckFieldChange {
+			..
+		}
+		| StoreInstr::RemoveFieldStep {
+			..
+		}
+		| StoreInstr::MigrateTable {
+			..
+		}
+		| StoreInstr::CheckIndexMigrations {
+			..
+		}
+		| StoreInstr::RemoveFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldClauses {
+			..
+		}
+		| StoreInstr::CheckIndexColumns {
+			..
+		}
+		| StoreInstr::AlterType {
+			..
+		}
+		| StoreInstr::RewriteEnumLabels {
+			..
+		}
+		| StoreInstr::CheckTypesDefined {
+			..
+		}
+		| StoreInstr::CheckTypeObject {
+			..
+		}
+		| StoreInstr::CheckTypeUnreferenced {
+			..
+		}
+		| StoreInstr::CheckTypeDefinition {
+			..
+		}
+		| StoreInstr::CheckTableAlter {
+			..
+		}
+		| StoreInstr::JumpIfSessionBase {
+			..
+		} => {
+			return Err(ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+				"a store instruction taken by the wrong group".to_owned(),
+			))));
+		}
+	}
+	Ok(None)
+}
+
+#[allow(unused_variables)]
+async fn step_group_5(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+	lent: Option<super::morsel::places::Statement>,
+) -> FlowResult<Option<usize>> {
+	match instr {
 		StoreInstr::AdmitIndexFormat {
-			definition,
-		} => {
-			let Value::Object(mut object) = read(regs, *definition) else {
-				return Err(ControlFlow::Err(anyhow::anyhow!(
-					"an index definition is not an object"
-				)));
-			};
-			let stamped = match object.get("format_version") {
-				Some(Value::Number(n)) => u16::try_from(n.to_int()).map_err(|_| {
-					ControlFlow::Err(anyhow::anyhow!("an index format version is out of range"))
-				})?,
-				_ => {
-					return Err(ControlFlow::Err(anyhow::anyhow!(
-						"an index definition holds no format version"
-					)));
-				}
-			};
-			let is_spatial =
-				matches!(object.get("index"), Some(Value::Object(m)) if m.contains_key("Spatial"));
-			if is_spatial || stamped > crate::catalog::LEGACY_LEVEL_INDEX_FORMAT_VERSION {
-				let txn = ctx.txn();
-				// The stored level, not the datastore's cell, which may lag the store.
-				let level = txn.feature_level_state().await.map_err(ControlFlow::Err)?.level;
-				if is_spatial && level.is_legacy() {
-					return Err(ControlFlow::Err(anyhow::Error::new(
-						crate::kvs::DatastoreError::FeatureNotEnabled {
-							needed: surrealdb_kvs::Release::FIRST_STORED,
-							level,
-						},
-					)));
-				}
-				let admitted =
-					crate::catalog::admitted_index_format_version(stamped, level.is_legacy());
-				if admitted == stamped {
-					txn.admit_floor(surrealdb_kvs::Release::FIRST_STORED)
-						.await
-						.map_err(ControlFlow::Err)?;
-				} else {
-					object.insert("format_version", Value::from(i64::from(admitted)));
-					write(regs, *definition, Value::Object(object));
-				}
-			}
-		}
+			..
+		} => out_of_line(|| admit_index_format_step(instr, regs, ctx)).await?,
 		StoreInstr::NextIndexId {
-			ns,
-			db,
-			tb,
-			dst,
-			draw,
-			reserved,
-		} => {
-			let sequence = CatalogSequence::Indexes(
-				crate::catalog::NamespaceId(id_of(&read(regs, *ns))?),
-				crate::catalog::DatabaseId(id_of(&read(regs, *db))?),
-				table_name_of(&read(regs, *tb))?,
-			);
-			let id = catalog_id(program, *reserved, reserved_taken, ctx, sequence, *draw).await?;
-			write(regs, *dst, Value::from(id as i64));
-		}
+			..
+		} => out_of_line(|| next_index_id_step(program, instr, regs, reserved_taken, ctx)).await?,
 		StoreInstr::IndexReplayReuses {
-			ns,
-			db,
-			existing,
-			template,
-			healthy,
-			dst,
-		} => {
-			use crate::catalog::FromStored as _;
-			let decode = |value: &Value| -> FlowResult<crate::catalog::IndexDefinition> {
-				let stored: crate::catalog::StoredIndexDefinition = rust(value)?;
-				crate::catalog::IndexDefinition::from_stored(&stored).map_err(ControlFlow::Err)
-			};
-			let (existing, template) =
-				(decode(&read(regs, *existing))?, decode(&read(regs, *template))?);
-			let mut reuses = !existing.prepare_remove
-				&& existing.table_name.as_str() == template.table_name.as_str()
-				&& existing.cols == template.cols
-				&& existing.index == template.index
-				&& existing.nulls_not_distinct == template.nulls_not_distinct;
-			if reuses && *healthy {
-				// An index is current when its stamp already gives it the layout a
-				// definition written now would have: its kind's current layout, as
-				// far as the store admits it (no higher than the legacy-level format
-				// on a store held at `Legacy`).
-				let level = ctx.txn().feature_level_state().await.map_err(ControlFlow::Err)?.level;
-				let current = crate::catalog::admitted_index_format_version(
-					crate::catalog::current_layout_format_version(&existing.index),
-					level.is_legacy(),
-				);
-				reuses = existing.format_version >= current && {
-					let ikb = crate::idx::IndexKeyBase::new(
-						crate::catalog::NamespaceId(id_of(&read(regs, *ns))?),
-						crate::catalog::DatabaseId(id_of(&read(regs, *db))?),
-						existing.table_name.clone(),
-						existing.index_id,
-					);
-					let state = ctx
-						.txn()
-						.get_key(&ikb.new_bs_key(), None)
-						.await
-						.map_err(ControlFlow::Err)?;
-					state.is_none_or(|state| {
-						state.phase == crate::kvs::index::IndexBuildPhase::Online
-					})
-				};
-			}
-			write(regs, *dst, Value::Bool(reuses));
-		}
+			..
+		} => out_of_line(|| index_replay_reuses_step(instr, regs, ctx)).await?,
 		StoreInstr::FieldAdmitsSubFields {
 			field,
 			dst,
@@ -2582,10 +3548,384 @@ async fn step_inner(
 			db,
 			tb,
 			index,
+			prior,
 		} => {
-			ctx.txn().flush_held().await.map_err(|e| ControlFlow::Err(e.into()))?;
-			refuse_blocking_build(regs, ctx, *ns, *db, *tb, *index)?;
+			let txn = ctx.txn();
+			txn.flush_held().await.map_err(|e| ControlFlow::Err(e.into()))?;
+			let can_defer_after_commit = txn.accepts_conditional_after_commit_waits()
+				&& prior.is_some_and(|(existing, prior_table)| {
+					!read(regs, existing).is_truthy() && read(regs, prior_table).is_truthy()
+				});
+			if !can_defer_after_commit {
+				refuse_blocking_build(regs, ctx, *ns, *db, *tb, *index)?;
+			}
 		}
+		StoreInstr::RealRunOnly
+		| StoreInstr::ShowGrants {
+			..
+		}
+		| StoreInstr::IssueGrant {
+			..
+		}
+		| StoreInstr::RevokeGrants {
+			..
+		}
+		| StoreInstr::PurgeGrants {
+			..
+		}
+		| StoreInstr::Allow {
+			..
+		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
+		| StoreInstr::Get {
+			..
+		}
+		| StoreInstr::StampCatalog {
+			..
+		}
+		| StoreInstr::Put {
+			..
+		}
+		| StoreInstr::Replace {
+			..
+		}
+		| StoreInstr::GetField {
+			..
+		}
+		| StoreInstr::NextId {
+			..
+		}
+		| StoreInstr::SessionNs {
+			..
+		}
+		| StoreInstr::BumpChangefeedFence {
+			..
+		}
+		| StoreInstr::SessionDb {
+			..
+		}
+		| StoreInstr::NewUuid {
+			..
+		}
+		| StoreInstr::SessionAuthLimit {
+			..
+		}
+		| StoreInstr::Lock {
+			..
+		}
+		| StoreInstr::Delete {
+			..
+		}
+		| StoreInstr::DeleteModelArtifact {
+			..
+		}
+		| StoreInstr::DeleteRange {
+			..
+		}
+		| StoreInstr::HoldTableForRemoval {
+			..
+		}
+		| StoreInstr::DiscardTableMigration {
+			..
+		}
+		| StoreInstr::BufferTableChange {
+			..
+		}
+		| StoreInstr::ClearDatastoreCache
+		| StoreInstr::JumpIfImport {
+			..
+		}
+		| StoreInstr::RefuseRedefiningTable {
+			..
+		}
+		| StoreInstr::CheckTableChange {
+			..
+		}
+		| StoreInstr::RefuseNamedIdConversion {
+			..
+		}
+		| StoreInstr::ValidateRecordKeys {
+			..
+		}
+		| StoreInstr::RefuseRemovingViewed {
+			..
+		}
+		| StoreInstr::RefuseRemovingLightweight {
+			..
+		}
+		| StoreInstr::RefuseClauseEffects {
+			..
+		}
+		| StoreInstr::PurgeEdgePointers {
+			..
+		}
+		| StoreInstr::ClearViewTable {
+			..
+		}
+		| StoreInstr::RefuseViewCycle {
+			..
+		}
+		| StoreInstr::ViewSources {
+			..
+		}
+		| StoreInstr::Raise {
+			..
+		}
+		| StoreInstr::ClearCache
+		| StoreInstr::Scan {
+			..
+		}
+		| StoreInstr::ScanAt {
+			..
+		}
+		| StoreInstr::VersionStamp {
+			..
+		}
+		| StoreInstr::Clear {
+			..
+		}
+		| StoreInstr::ClearRange {
+			..
+		}
+		| StoreInstr::Compact {
+			..
+		}
+		| StoreInstr::CompactAll
+		| StoreInstr::SetQueryTimeout {
+			..
+		}
+		| StoreInstr::NewDatabaseCompatibility {
+			..
+		}
+		| StoreInstr::SetDefaultCompatibility {
+			..
+		}
+		| StoreInstr::VerifyCompatibility {
+			..
+		}
+		| StoreInstr::DropMethods {
+			..
+		}
+		| StoreInstr::Push {
+			..
+		}
+		| StoreInstr::Render {
+			..
+		}
+		| StoreInstr::RenderOne {
+			..
+		}
+		| StoreInstr::CoerceString {
+			..
+		}
+		| StoreInstr::CoerceName {
+			..
+		}
+		| StoreInstr::Convert {
+			..
+		}
+		| StoreInstr::AccessCheck {
+			..
+		}
+		| StoreInstr::ParseApiPath {
+			..
+		}
+		| StoreInstr::CastComment {
+			..
+		}
+		| StoreInstr::ProcessInfo {
+			..
+		}
+		| StoreInstr::InfoIndex {
+			..
+		}
+		| StoreInstr::JumpIfNoService {
+			..
+		}
+		| StoreInstr::RetireIndexLocally {
+			..
+		}
+		| StoreInstr::RealtimeChecks
+		| StoreInstr::Live {
+			..
+		}
+		| StoreInstr::Kill {
+			..
+		}
+		| StoreInstr::SessionOption {
+			..
+		}
+		| StoreInstr::SessionUseName {
+			..
+		}
+		| StoreInstr::SessionUse {
+			..
+		}
+		| StoreInstr::KillOnCommit {
+			..
+		}
+		| StoreInstr::RefuseField {
+			..
+		}
+		| StoreInstr::FieldCheck {
+			..
+		}
+		| StoreInstr::PurgeDroppedReferences {
+			..
+		}
+		| StoreInstr::RefuseLightweight {
+			..
+		}
+		| StoreInstr::ClaimDocIdsReclaim {
+			..
+		}
+		| StoreInstr::BuildIndex {
+			..
+		}
+		| StoreInstr::SharesDocIds {
+			..
+		}
+		| StoreInstr::LoadAnalyzer {
+			..
+		}
+		| StoreInstr::CleanupMappers {
+			..
+		}
+		| StoreInstr::EvictModule {
+			..
+		}
+		| StoreInstr::VerifyModule {
+			..
+		}
+		| StoreInstr::LoadModule {
+			..
+		}
+		| StoreInstr::ConnectBucket {
+			..
+		}
+		| StoreInstr::CheckDepth {
+			..
+		}
+		| StoreInstr::SequenceDefinedHere {
+			..
+		}
+		| StoreInstr::EvictSequence {
+			..
+		}
+		| StoreInstr::JumpIfSpeculating {
+			..
+		}
+		| StoreInstr::Refuse {
+			..
+		}
+		| StoreInstr::RefuseNoWrite
+		| StoreInstr::SessionLetChecks {
+			..
+		}
+		| StoreInstr::SessionLet {
+			..
+		}
+		| StoreInstr::EvaluateOver {
+			..
+		}
+		| StoreInstr::BackfillRow {
+			..
+		}
+		| StoreInstr::BackfillGroup {
+			..
+		}
+		| StoreInstr::BackfillGroupRow {
+			..
+		}
+		| StoreInstr::RetireViewRows {
+			..
+		}
+		| StoreInstr::ResolvePath {
+			..
+		}
+		| StoreInstr::ResolveColumns {
+			..
+		}
+		| StoreInstr::DefineField {
+			..
+		}
+		| StoreInstr::InfoMigrations {
+			..
+		}
+		| StoreInstr::QueueVerification {
+			..
+		}
+		| StoreInstr::Migrate {
+			..
+		}
+		| StoreInstr::CheckFieldChange {
+			..
+		}
+		| StoreInstr::RemoveFieldStep {
+			..
+		}
+		| StoreInstr::MigrateTable {
+			..
+		}
+		| StoreInstr::CheckIndexMigrations {
+			..
+		}
+		| StoreInstr::RemoveFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldClauses {
+			..
+		}
+		| StoreInstr::CheckIndexColumns {
+			..
+		}
+		| StoreInstr::AlterType {
+			..
+		}
+		| StoreInstr::RewriteEnumLabels {
+			..
+		}
+		| StoreInstr::CheckTypesDefined {
+			..
+		}
+		| StoreInstr::CheckTypeObject {
+			..
+		}
+		| StoreInstr::CheckTypeUnreferenced {
+			..
+		}
+		| StoreInstr::CheckTypeDefinition {
+			..
+		}
+		| StoreInstr::CheckTableAlter {
+			..
+		}
+		| StoreInstr::JumpIfSessionBase {
+			..
+		} => {
+			return Err(ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+				"a store instruction taken by the wrong group".to_owned(),
+			))));
+		}
+	}
+	Ok(None)
+}
+
+#[allow(unused_variables)]
+async fn step_group_6(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+	lent: Option<super::morsel::places::Statement>,
+) -> FlowResult<Option<usize>> {
+	match instr {
 		StoreInstr::BuildIndex {
 			table,
 			index,
@@ -2684,8 +4024,35 @@ async fn step_inner(
 			// statement creates, whose build commits too little to outlast any
 			// engine's conflict window, and which a failed build rolls back with
 			// the definition.
+			let defer_after_commit = if !blocking {
+				false
+			} else if txn.accepts_after_commit_waits() {
+				true
+			} else if txn.accepts_conditional_after_commit_waits() {
+				let wrote = txn
+					.wrote_records_of(table.namespace_id, table.database_id, &table.name)
+					.map_err(ControlFlow::Err)?;
+				if wrote {
+					true
+				} else {
+					crate::exec::vm::descriptor::schema(
+						crate::exec::migrate::uncommitted_migration_on_populated_table(
+							&txn,
+							&builder.transaction_factory(),
+							table.namespace_id,
+							table.database_id,
+							&table.name,
+						),
+					)
+					.await
+					.map_err(ControlFlow::Err)?
+					.is_some()
+				}
+			} else {
+				false
+			};
 			let after_commit = match prior {
-				_ if !blocking || !txn.accepts_after_commit_waits() => None,
+				_ if !defer_after_commit => None,
 				None if !*fresh => Some(None),
 				Some((existing, prior_table))
 					if !read(regs, *existing).is_truthy()
@@ -2731,7 +4098,7 @@ async fn step_inner(
 					let rebuild = crate::kvs::index::StagedRebuild::new(
 						builder.clone(),
 						std::sync::Arc::clone(frozen),
-						options.clone(),
+						options,
 						table.namespace_id,
 						table.database_id,
 						table.table_id,
@@ -2755,22 +4122,35 @@ async fn step_inner(
 					Ok(())
 				}
 				(None, Some(undo)) => {
-					builder
+					let res = builder
 						.run_awaited_after_commit(
 							frozen,
-							options.clone(),
+							options,
 							table.table_id,
 							std::sync::Arc::clone(&index),
 							&txn,
 							undo,
 						)
-						.await
+						.await;
+					if res.is_ok() {
+						// While this transaction remains open before commit, hide the not-yet-built
+						// index from scans and allow subsequent writes in the transaction to
+						// proceed.
+						txn.mark_index_unseen(
+							table.namespace_id,
+							table.database_id,
+							&table.name,
+							index.index_id,
+							surrealdb_datastore::unseen_indexes::Unseen::Queued,
+						);
+					}
+					res
 				}
 				(None, None) => {
 					builder
 						.run(
 							frozen,
-							options.clone(),
+							options,
 							table.table_id,
 							std::sync::Arc::clone(&index),
 							blocking,
@@ -2784,10 +4164,8 @@ async fn step_inner(
 			if unstaged && built_inside {
 				builder
 					.note_unseen_definition(
-						frozen,
-						&options,
 						&txn,
-						(table.namespace_id, table.database_id, table.table_id),
+						(table.namespace_id, table.database_id),
 						&index,
 						*fresh,
 						blocking,
@@ -2809,6 +4187,384 @@ async fn step_inner(
 				)));
 			}
 		}
+		StoreInstr::RealRunOnly
+		| StoreInstr::ShowGrants {
+			..
+		}
+		| StoreInstr::IssueGrant {
+			..
+		}
+		| StoreInstr::RevokeGrants {
+			..
+		}
+		| StoreInstr::PurgeGrants {
+			..
+		}
+		| StoreInstr::Allow {
+			..
+		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
+		| StoreInstr::Get {
+			..
+		}
+		| StoreInstr::StampCatalog {
+			..
+		}
+		| StoreInstr::Put {
+			..
+		}
+		| StoreInstr::Replace {
+			..
+		}
+		| StoreInstr::GetField {
+			..
+		}
+		| StoreInstr::NextId {
+			..
+		}
+		| StoreInstr::SessionNs {
+			..
+		}
+		| StoreInstr::BumpChangefeedFence {
+			..
+		}
+		| StoreInstr::SessionDb {
+			..
+		}
+		| StoreInstr::NewUuid {
+			..
+		}
+		| StoreInstr::SessionAuthLimit {
+			..
+		}
+		| StoreInstr::Lock {
+			..
+		}
+		| StoreInstr::Delete {
+			..
+		}
+		| StoreInstr::DeleteModelArtifact {
+			..
+		}
+		| StoreInstr::DeleteRange {
+			..
+		}
+		| StoreInstr::HoldTableForRemoval {
+			..
+		}
+		| StoreInstr::DiscardTableMigration {
+			..
+		}
+		| StoreInstr::BufferTableChange {
+			..
+		}
+		| StoreInstr::ClearDatastoreCache
+		| StoreInstr::JumpIfImport {
+			..
+		}
+		| StoreInstr::RefuseRedefiningTable {
+			..
+		}
+		| StoreInstr::CheckTableChange {
+			..
+		}
+		| StoreInstr::RefuseNamedIdConversion {
+			..
+		}
+		| StoreInstr::ValidateRecordKeys {
+			..
+		}
+		| StoreInstr::RefuseRemovingViewed {
+			..
+		}
+		| StoreInstr::RefuseRemovingLightweight {
+			..
+		}
+		| StoreInstr::RefuseClauseEffects {
+			..
+		}
+		| StoreInstr::PurgeEdgePointers {
+			..
+		}
+		| StoreInstr::ClearViewTable {
+			..
+		}
+		| StoreInstr::RefuseViewCycle {
+			..
+		}
+		| StoreInstr::ViewSources {
+			..
+		}
+		| StoreInstr::Raise {
+			..
+		}
+		| StoreInstr::ClearCache
+		| StoreInstr::Scan {
+			..
+		}
+		| StoreInstr::ScanAt {
+			..
+		}
+		| StoreInstr::VersionStamp {
+			..
+		}
+		| StoreInstr::Clear {
+			..
+		}
+		| StoreInstr::ClearRange {
+			..
+		}
+		| StoreInstr::Compact {
+			..
+		}
+		| StoreInstr::CompactAll
+		| StoreInstr::SetQueryTimeout {
+			..
+		}
+		| StoreInstr::NewDatabaseCompatibility {
+			..
+		}
+		| StoreInstr::SetDefaultCompatibility {
+			..
+		}
+		| StoreInstr::VerifyCompatibility {
+			..
+		}
+		| StoreInstr::DropMethods {
+			..
+		}
+		| StoreInstr::Push {
+			..
+		}
+		| StoreInstr::Render {
+			..
+		}
+		| StoreInstr::RenderOne {
+			..
+		}
+		| StoreInstr::CoerceString {
+			..
+		}
+		| StoreInstr::CoerceName {
+			..
+		}
+		| StoreInstr::Convert {
+			..
+		}
+		| StoreInstr::AccessCheck {
+			..
+		}
+		| StoreInstr::ParseApiPath {
+			..
+		}
+		| StoreInstr::CastComment {
+			..
+		}
+		| StoreInstr::ProcessInfo {
+			..
+		}
+		| StoreInstr::InfoIndex {
+			..
+		}
+		| StoreInstr::JumpIfNoService {
+			..
+		}
+		| StoreInstr::RetireIndexLocally {
+			..
+		}
+		| StoreInstr::RealtimeChecks
+		| StoreInstr::Live {
+			..
+		}
+		| StoreInstr::Kill {
+			..
+		}
+		| StoreInstr::SessionOption {
+			..
+		}
+		| StoreInstr::SessionUseName {
+			..
+		}
+		| StoreInstr::SessionUse {
+			..
+		}
+		| StoreInstr::KillOnCommit {
+			..
+		}
+		| StoreInstr::RefuseField {
+			..
+		}
+		| StoreInstr::FieldCheck {
+			..
+		}
+		| StoreInstr::PurgeDroppedReferences {
+			..
+		}
+		| StoreInstr::RefuseLightweight {
+			..
+		}
+		| StoreInstr::ClaimDocIdsReclaim {
+			..
+		}
+		| StoreInstr::AdmitIndexFormat {
+			..
+		}
+		| StoreInstr::NextIndexId {
+			..
+		}
+		| StoreInstr::IndexReplayReuses {
+			..
+		}
+		| StoreInstr::FieldAdmitsSubFields {
+			..
+		}
+		| StoreInstr::RefuseBlockingBuild {
+			..
+		}
+		| StoreInstr::SharesDocIds {
+			..
+		}
+		| StoreInstr::LoadAnalyzer {
+			..
+		}
+		| StoreInstr::CleanupMappers {
+			..
+		}
+		| StoreInstr::EvictModule {
+			..
+		}
+		| StoreInstr::VerifyModule {
+			..
+		}
+		| StoreInstr::LoadModule {
+			..
+		}
+		| StoreInstr::ConnectBucket {
+			..
+		}
+		| StoreInstr::CheckDepth {
+			..
+		}
+		| StoreInstr::SequenceDefinedHere {
+			..
+		}
+		| StoreInstr::EvictSequence {
+			..
+		}
+		| StoreInstr::JumpIfSpeculating {
+			..
+		}
+		| StoreInstr::Refuse {
+			..
+		}
+		| StoreInstr::RefuseNoWrite
+		| StoreInstr::SessionLetChecks {
+			..
+		}
+		| StoreInstr::SessionLet {
+			..
+		}
+		| StoreInstr::EvaluateOver {
+			..
+		}
+		| StoreInstr::BackfillRow {
+			..
+		}
+		| StoreInstr::BackfillGroup {
+			..
+		}
+		| StoreInstr::BackfillGroupRow {
+			..
+		}
+		| StoreInstr::RetireViewRows {
+			..
+		}
+		| StoreInstr::ResolvePath {
+			..
+		}
+		| StoreInstr::ResolveColumns {
+			..
+		}
+		| StoreInstr::DefineField {
+			..
+		}
+		| StoreInstr::InfoMigrations {
+			..
+		}
+		| StoreInstr::QueueVerification {
+			..
+		}
+		| StoreInstr::Migrate {
+			..
+		}
+		| StoreInstr::CheckFieldChange {
+			..
+		}
+		| StoreInstr::RemoveFieldStep {
+			..
+		}
+		| StoreInstr::MigrateTable {
+			..
+		}
+		| StoreInstr::CheckIndexMigrations {
+			..
+		}
+		| StoreInstr::RemoveFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldClauses {
+			..
+		}
+		| StoreInstr::CheckIndexColumns {
+			..
+		}
+		| StoreInstr::AlterType {
+			..
+		}
+		| StoreInstr::RewriteEnumLabels {
+			..
+		}
+		| StoreInstr::CheckTypesDefined {
+			..
+		}
+		| StoreInstr::CheckTypeObject {
+			..
+		}
+		| StoreInstr::CheckTypeUnreferenced {
+			..
+		}
+		| StoreInstr::CheckTypeDefinition {
+			..
+		}
+		| StoreInstr::CheckTableAlter {
+			..
+		}
+		| StoreInstr::JumpIfSessionBase {
+			..
+		} => {
+			return Err(ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+				"a store instruction taken by the wrong group".to_owned(),
+			))));
+		}
+	}
+	Ok(None)
+}
+
+#[allow(unused_variables)]
+async fn step_group_7(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+	lent: Option<super::morsel::places::Statement>,
+) -> FlowResult<Option<usize>> {
+	match instr {
 		StoreInstr::SharesDocIds {
 			index,
 			dst,
@@ -2820,21 +4576,8 @@ async fn step_inner(
 			write(regs, *dst, Value::Bool(index.uses_shared_doc_ids()));
 		}
 		StoreInstr::LoadAnalyzer {
-			analyzer,
-			mappers,
-		} => {
-			let analyzer: crate::catalog::AnalyzerDefinition = rust(&read(regs, *analyzer))?;
-			let frozen = ctx.ctx();
-			let stores = frozen.get_index_stores();
-			if *mappers {
-				stores
-					.mappers()
-					.load(&analyzer, &frozen.config.idx.file_allowlist)
-					.await
-					.map_err(ControlFlow::Err)?;
-			}
-			stores.segmenters().validate(&analyzer).await.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| load_analyzer_step(instr, regs, ctx)).await?,
 		StoreInstr::CleanupMappers {
 			analyzers,
 		} => {
@@ -2851,304 +4594,28 @@ async fn step_inner(
 			ctx.ctx().get_index_stores().mappers().cleanup(&analyzers);
 		}
 		StoreInstr::EvictModule {
-			ns,
-			db,
-			module,
-		} => {
-			#[cfg(feature = "surrealism")]
-			if let Some(cache) = ctx.ctx().get_surrealism_cache() {
-				use crate::catalog::{FromStored as _, ModuleExecutable};
-				use crate::surrealism::cache::SurrealismCacheLookup;
-				let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-				let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-				let md: crate::catalog::StoredModuleDefinition = rust(&read(regs, *module))?;
-				let md =
-					crate::catalog::ModuleDefinition::from_stored(&md).map_err(ControlFlow::Err)?;
-				let lookup = match &md.executable {
-					ModuleExecutable::Surrealism(surrealism) => {
-						SurrealismCacheLookup::File(&ns, &db, &surrealism.bucket, &surrealism.key)
-					}
-					ModuleExecutable::Silo(silo) => SurrealismCacheLookup::Silo(
-						&ns,
-						&db,
-						&silo.organisation,
-						&silo.package,
-						silo.major,
-						silo.minor,
-						silo.patch,
-					),
-				};
-				if let Some(digest) =
-					md.digest.as_ref().and_then(|d| crate::extension::trust::digest_bytes(d).ok())
-				{
-					cache.remove(&lookup, digest);
-				}
-			}
-			#[cfg(not(feature = "surrealism"))]
-			let _ = (ns, db, module);
-		}
+			..
+		} => evict_module_step(instr, regs, ctx)?,
 		StoreInstr::VerifyModule {
-			ns,
-			db,
-			module,
-		} => {
-			let mut md: crate::catalog::StoredModuleDefinition = rust(&read(regs, *module))?;
-			// An export writes DIGEST, and SIGNER or UNSIGNED, for every
-			// definition that records them, so an imported definition without
-			// DIGEST, or without both SIGNER and UNSIGNED, is one a release
-			// before revision 3 wrote. It is restored as such a release stored
-			// it: no DIGEST, signer or capabilities, so it does not run until it
-			// is defined again. Nothing is fetched.
-			let legacy = md.digest.is_none() || (md.signer.is_none() && !md.unsigned);
-			if legacy && ctx.options().is_some_and(|options| options.import) {
-				md.digest = None;
-				md.signer = None;
-				md.capabilities = None;
-				let value = md.into_vm_value().map_err(|e| ControlFlow::Err(e.into()))?;
-				write(regs, *module, value);
-				return Ok(None);
-			}
-			let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-			let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-			// A binding runs with permissions off on every caller's invocation,
-			// so it is judged as a schema clause: no write, external write,
-			// state advance, blocking call or code whose effects are unknown. An
-			// import restores what an export held, as for every clause.
-			if !md.bindings.is_empty() && !ctx.options().is_some_and(|options| options.import) {
-				use crate::catalog::FromStored as _;
-				let definition =
-					crate::catalog::ModuleDefinition::from_stored(&md).map_err(ControlFlow::Err)?;
-				let txn = ctx.txn();
-				let check = crate::exec::clause_effects::ClauseCheck {
-					txn: &txn,
-					ns,
-					db,
-					registry: ctx.function_registry(),
-				};
-				for binding in &definition.bindings.0 {
-					super::descriptor::schema(check.refuse_clause("BINDINGS", &binding.value))
-						.await
-						.map_err(ControlFlow::Err)?;
-				}
-			}
-			let given = md.digest.is_some();
-			// Reading the archive's bucket reads the bucket's definition: a
-			// load this instruction makes at run time, so it is unsealed.
-			let archive = crate::kvs::catalog_reads::sealed(
-				false,
-				crate::extension::archive::verify_definition(
-					ctx.ctx(),
-					ns,
-					db,
-					&md.executable,
-					&mut md.digest,
-					md.signer.as_ref(),
-					md.unsigned,
-				),
-			)
-			.await
-			.map_err(ControlFlow::Err)?;
-			// The archive just fetched and checked builds the module now, so the
-			// `LoadModule` after the catalog write finds it cached instead of
-			// fetching it again. A failure here is recorded by the cache and
-			// reported by `LoadModule`.
-			#[cfg(feature = "surrealism")]
-			if let Some(archive) = archive {
-				use crate::catalog::FromStored as _;
-				let definition =
-					crate::catalog::ModuleDefinition::from_stored(&md).map_err(ControlFlow::Err)?;
-				let lookup = surrealism_lookup(&ns, &db, &definition.executable);
-				let loaded = crate::kvs::catalog_reads::sealed(
-					false,
-					ctx.ctx().get_surrealism_module_from(
-						lookup,
-						(&definition).into(),
-						Some(archive),
-					),
-				)
-				.await;
-				// The archive declares the names `BINDINGS` must answer.
-				if let Ok(module) = loaded {
-					crate::surrealism::bindings::check_definition(
-						&definition,
-						module.prepared.package(),
-					)
-					.map_err(ControlFlow::Err)?;
-				}
-			}
-			#[cfg(not(feature = "surrealism"))]
-			let _ = archive;
-			if !given {
-				let value = md.into_vm_value().map_err(|e| ControlFlow::Err(e.into()))?;
-				write(regs, *module, value);
-			}
-		}
+			..
+		} => out_of_line(|| verify_module_step(instr, regs, ctx)).await?,
 		StoreInstr::LoadModule {
-			ns,
-			db,
-			module,
-		} => {
-			#[cfg(feature = "surrealism")]
-			{
-				use crate::catalog::{FromStored as _, ModuleExecutable};
-				use crate::surrealism::cache::SurrealismCacheLookup;
-				let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-				let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-				let md: crate::catalog::StoredModuleDefinition = rust(&read(regs, *module))?;
-				let storage_name = md.get_storage_name().ok();
-				let md =
-					crate::catalog::ModuleDefinition::from_stored(&md).map_err(ControlFlow::Err)?;
-				// A definition without `DIGEST` does not run, so there is
-				// nothing to load; see `ModuleDefinition::needs_reinstall`.
-				if md.needs_reinstall() {
-					return Ok(None);
-				}
-				let lookup = match &md.executable {
-					ModuleExecutable::Surrealism(surrealism) => {
-						SurrealismCacheLookup::File(&ns, &db, &surrealism.bucket, &surrealism.key)
-					}
-					ModuleExecutable::Silo(silo) => SurrealismCacheLookup::Silo(
-						&ns,
-						&db,
-						&silo.organisation,
-						&silo.package,
-						silo.major,
-						silo.minor,
-						silo.patch,
-					),
-				};
-				// The eager load reads the bucket the definition names, a load a
-				// running program is allowed, so it is declared unsealed. It
-				// compiles for the engine the definition's grant selects too, so
-				// the first call compiles nothing.
-				let load = async {
-					let module = ctx.ctx().get_surrealism_module(lookup, (&md).into()).await?;
-					if let Some(capabilities) = &md.capabilities {
-						let grant =
-							crate::fnc::module::extension_grant(ctx.ctx(), capabilities).await?;
-						module.prepared.warm(&grant).await?;
-					}
-					anyhow::Ok(())
-				};
-				if let Err(e) = crate::kvs::catalog_reads::sealed(false, load).await {
-					tracing::warn!(
-						module = ?storage_name,
-						error = %e,
-						"Failed to eagerly load surrealism module into cache"
-					);
-				}
-			}
-			#[cfg(not(feature = "surrealism"))]
-			let _ = (ns, db, module);
-		}
+			..
+		} => out_of_line(|| load_module_step(instr, regs, ctx)).await?,
 		StoreInstr::ConnectBucket {
-			ns,
-			db,
-			bucket,
-		} => {
-			let bucket: crate::catalog::StoredBucketDefinition = rust(&read(regs, *bucket))?;
-			let Some(buckets) = ctx.ctx().get_buckets() else {
-				return Err(ControlFlow::Err(anyhow::Error::new(
-					crate::buc::Error::BucketUnavailable(bucket.name.as_str().to_owned()),
-				)));
-			};
-			let ns = match ns {
-				Some(ns) => Some(crate::catalog::NamespaceId(id_of(&read(regs, *ns))?)),
-				None => None,
-			};
-			let db = match db {
-				Some(db) => Some(crate::catalog::DatabaseId(id_of(&read(regs, *db))?)),
-				None => None,
-			};
-			let level = match (ns, db) {
-				(Some(ns), Some(db)) => crate::catalog::BucketLevel::Db(ns, db),
-				(Some(ns), None) => crate::catalog::BucketLevel::Ns(ns),
-				_ => crate::catalog::BucketLevel::Root,
-			};
-			let backend = match (&bucket.backend, level) {
-				(Some(backend), _) => {
-					// The global bucket holds every namespace's objects, so only a
-					// principal who may edit buckets at the root names a path in it.
-					if crate::buc::manager::is_global_backend(backend.as_str()) {
-						let opt = ctx.options().ok_or_else(|| {
-							ControlFlow::Err(anyhow!("a bucket definition outside a statement"))
-						})?;
-						ctx.ctx()
-							.is_allowed(
-								opt,
-								crate::iam::Action::Edit,
-								crate::iam::ResourceKind::Bucket,
-								crate::expr::Base::Root,
-							)
-							.map_err(|_| {
-								ControlFlow::Err(anyhow::Error::new(
-									crate::buc::Error::GlobalBackendNeedsRoot,
-								))
-							})?;
-					}
-					backend.as_str().to_owned()
-				}
-				// Only an import stores a bucket with no backend: a database
-				// bucket, served where the catalog reads it from.
-				(None, crate::catalog::BucketLevel::Db(ns, db)) => {
-					crate::catalog::BucketDefinition::legacy_global_backend(
-						ns,
-						db,
-						bucket.name.as_str(),
-					)
-				}
-				(None, _) => {
-					return Err(ControlFlow::Err(anyhow::Error::new(
-						crate::exec::Error::BucketNeedsBackend,
-					)));
-				}
-			};
-			buckets
-				.new_backend(level, bucket.name.as_str(), bucket.readonly, &backend)
-				.await
-				.map_err(ControlFlow::Err)?;
-			ctx.txn()
-				.on_commit(buckets.evict_on_commit(
-					level,
-					bucket.name.as_str(),
-					&backend,
-					bucket.readonly,
-				))
-				.await;
-		}
+			..
+		} => out_of_line(|| connect_bucket_step(instr, regs, ctx)).await?,
 		StoreInstr::CheckDepth {
 			value,
 		} => {
 			crate::val::check_value_depth(&read(regs, *value)).map_err(ControlFlow::Err)?;
 		}
 		StoreInstr::SequenceDefinedHere {
-			ns,
-			db,
-			name,
-		} => {
-			let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-			let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-			let name_val = read(regs, *name);
-			let Value::String(name) = &name_val else {
-				return Err(ControlFlow::Err(anyhow!("a sequence name {name_val:?}")));
-			};
-			ctx.txn().sequence_defined_here(ns, db, name.to_string()).await;
-		}
+			..
+		} => out_of_line(|| sequence_defined_here_step(instr, regs, ctx)).await?,
 		StoreInstr::EvictSequence {
-			ns,
-			db,
-			name,
-		} => {
-			if let Some(sequences) = ctx.ctx().get_sequences() {
-				let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-				let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-				let name_val = read(regs, *name);
-				let Value::String(name) = &name_val else {
-					return Err(ControlFlow::Err(anyhow!("a sequence name {name_val:?}")));
-				};
-				sequences.sequence_removed(ns, db, name.as_str()).await;
-			}
-		}
+			..
+		} => out_of_line(|| evict_sequence_step(instr, regs, ctx)).await?,
 		StoreInstr::JumpIfSpeculating {
 			target,
 		} => {
@@ -3204,35 +4671,8 @@ async fn step_inner(
 			write(regs, *dst, Value::String(idiom.to_raw_string().into()));
 		}
 		StoreInstr::ResolveColumns {
-			source,
-			list,
-		} => {
-			let paths = match source {
-				ColumnSource::Path(source) => {
-					vec![resolve_path(source, regs).map_err(ControlFlow::Err)?]
-				}
-				ColumnSource::TypeFields(reg) => {
-					super::schema_host::type_fields_paths(read(regs, *reg))
-						.map_err(ControlFlow::Err)?
-				}
-				ColumnSource::TypeField(reg) => {
-					vec![
-						super::schema_host::type_field_path(read(regs, *reg))
-							.map_err(ControlFlow::Err)?,
-					]
-				}
-				ColumnSource::Refused(message) => {
-					return Err(ControlFlow::Err(anyhow!("{message}")));
-				}
-			};
-			let Value::Array(mut items) = read(regs, *list) else {
-				return Err(ControlFlow::Err(anyhow!("columns that are not a list")));
-			};
-			for path in paths {
-				items.push(Value::String(path.to_raw_string().into()));
-			}
-			write(regs, *list, Value::Array(items));
-		}
+			..
+		} => resolve_columns_step(instr, regs)?,
 		StoreInstr::DefineField {
 			definition,
 			kind,
@@ -3260,287 +4700,353 @@ async fn step_inner(
 				.await
 				.map_err(ControlFlow::Err)?;
 		}
+		StoreInstr::RealRunOnly
+		| StoreInstr::ShowGrants {
+			..
+		}
+		| StoreInstr::IssueGrant {
+			..
+		}
+		| StoreInstr::RevokeGrants {
+			..
+		}
+		| StoreInstr::PurgeGrants {
+			..
+		}
+		| StoreInstr::Allow {
+			..
+		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
+		| StoreInstr::Get {
+			..
+		}
+		| StoreInstr::StampCatalog {
+			..
+		}
+		| StoreInstr::Put {
+			..
+		}
+		| StoreInstr::Replace {
+			..
+		}
+		| StoreInstr::GetField {
+			..
+		}
+		| StoreInstr::NextId {
+			..
+		}
+		| StoreInstr::SessionNs {
+			..
+		}
+		| StoreInstr::BumpChangefeedFence {
+			..
+		}
+		| StoreInstr::SessionDb {
+			..
+		}
+		| StoreInstr::NewUuid {
+			..
+		}
+		| StoreInstr::SessionAuthLimit {
+			..
+		}
+		| StoreInstr::Lock {
+			..
+		}
+		| StoreInstr::Delete {
+			..
+		}
+		| StoreInstr::DeleteModelArtifact {
+			..
+		}
+		| StoreInstr::DeleteRange {
+			..
+		}
+		| StoreInstr::HoldTableForRemoval {
+			..
+		}
+		| StoreInstr::DiscardTableMigration {
+			..
+		}
+		| StoreInstr::BufferTableChange {
+			..
+		}
+		| StoreInstr::ClearDatastoreCache
+		| StoreInstr::JumpIfImport {
+			..
+		}
+		| StoreInstr::RefuseRedefiningTable {
+			..
+		}
+		| StoreInstr::CheckTableChange {
+			..
+		}
+		| StoreInstr::RefuseNamedIdConversion {
+			..
+		}
+		| StoreInstr::ValidateRecordKeys {
+			..
+		}
+		| StoreInstr::RefuseRemovingViewed {
+			..
+		}
+		| StoreInstr::RefuseRemovingLightweight {
+			..
+		}
+		| StoreInstr::RefuseClauseEffects {
+			..
+		}
+		| StoreInstr::PurgeEdgePointers {
+			..
+		}
+		| StoreInstr::ClearViewTable {
+			..
+		}
+		| StoreInstr::RefuseViewCycle {
+			..
+		}
+		| StoreInstr::ViewSources {
+			..
+		}
+		| StoreInstr::Raise {
+			..
+		}
+		| StoreInstr::ClearCache
+		| StoreInstr::Scan {
+			..
+		}
+		| StoreInstr::ScanAt {
+			..
+		}
+		| StoreInstr::VersionStamp {
+			..
+		}
+		| StoreInstr::Clear {
+			..
+		}
+		| StoreInstr::ClearRange {
+			..
+		}
+		| StoreInstr::Compact {
+			..
+		}
+		| StoreInstr::CompactAll
+		| StoreInstr::SetQueryTimeout {
+			..
+		}
+		| StoreInstr::NewDatabaseCompatibility {
+			..
+		}
+		| StoreInstr::SetDefaultCompatibility {
+			..
+		}
+		| StoreInstr::VerifyCompatibility {
+			..
+		}
+		| StoreInstr::DropMethods {
+			..
+		}
+		| StoreInstr::Push {
+			..
+		}
+		| StoreInstr::Render {
+			..
+		}
+		| StoreInstr::RenderOne {
+			..
+		}
+		| StoreInstr::CoerceString {
+			..
+		}
+		| StoreInstr::CoerceName {
+			..
+		}
+		| StoreInstr::Convert {
+			..
+		}
+		| StoreInstr::AccessCheck {
+			..
+		}
+		| StoreInstr::ParseApiPath {
+			..
+		}
+		| StoreInstr::CastComment {
+			..
+		}
+		| StoreInstr::ProcessInfo {
+			..
+		}
+		| StoreInstr::InfoIndex {
+			..
+		}
+		| StoreInstr::JumpIfNoService {
+			..
+		}
+		| StoreInstr::RetireIndexLocally {
+			..
+		}
+		| StoreInstr::RealtimeChecks
+		| StoreInstr::Live {
+			..
+		}
+		| StoreInstr::Kill {
+			..
+		}
+		| StoreInstr::SessionOption {
+			..
+		}
+		| StoreInstr::SessionUseName {
+			..
+		}
+		| StoreInstr::SessionUse {
+			..
+		}
+		| StoreInstr::KillOnCommit {
+			..
+		}
+		| StoreInstr::RefuseField {
+			..
+		}
+		| StoreInstr::FieldCheck {
+			..
+		}
+		| StoreInstr::PurgeDroppedReferences {
+			..
+		}
+		| StoreInstr::RefuseLightweight {
+			..
+		}
+		| StoreInstr::ClaimDocIdsReclaim {
+			..
+		}
+		| StoreInstr::AdmitIndexFormat {
+			..
+		}
+		| StoreInstr::NextIndexId {
+			..
+		}
+		| StoreInstr::IndexReplayReuses {
+			..
+		}
+		| StoreInstr::FieldAdmitsSubFields {
+			..
+		}
+		| StoreInstr::RefuseBlockingBuild {
+			..
+		}
+		| StoreInstr::BuildIndex {
+			..
+		}
+		| StoreInstr::InfoMigrations {
+			..
+		}
+		| StoreInstr::QueueVerification {
+			..
+		}
+		| StoreInstr::Migrate {
+			..
+		}
+		| StoreInstr::CheckFieldChange {
+			..
+		}
+		| StoreInstr::RemoveFieldStep {
+			..
+		}
+		| StoreInstr::MigrateTable {
+			..
+		}
+		| StoreInstr::CheckIndexMigrations {
+			..
+		}
+		| StoreInstr::RemoveFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldDefinition {
+			..
+		}
+		| StoreInstr::AlterFieldClauses {
+			..
+		}
+		| StoreInstr::CheckIndexColumns {
+			..
+		}
+		| StoreInstr::AlterType {
+			..
+		}
+		| StoreInstr::RewriteEnumLabels {
+			..
+		}
+		| StoreInstr::CheckTypesDefined {
+			..
+		}
+		| StoreInstr::CheckTypeObject {
+			..
+		}
+		| StoreInstr::CheckTypeUnreferenced {
+			..
+		}
+		| StoreInstr::CheckTypeDefinition {
+			..
+		}
+		| StoreInstr::CheckTableAlter {
+			..
+		}
+		| StoreInstr::JumpIfSessionBase {
+			..
+		} => {
+			return Err(ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+				"a store instruction taken by the wrong group".to_owned(),
+			))));
+		}
+	}
+	Ok(None)
+}
+
+#[allow(unused_variables)]
+async fn step_group_8(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+	lent: Option<super::morsel::places::Statement>,
+) -> FlowResult<Option<usize>> {
+	match instr {
 		StoreInstr::InfoMigrations {
-			ns,
-			db,
-			tb,
-			out,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_name_of(&read(regs, *tb))?;
-			if let Some(section) = crate::exec::vm::descriptor::schema(
-				crate::exec::migrate::info_section(ctx, ns, db, &tb),
-			)
-			.await? && let Value::Object(mut answer) = read(regs, *out)
-			{
-				answer.insert("migrations", section);
-				write(regs, *out, Value::Object(answer));
-			}
-		}
+			..
+		} => out_of_line(|| info_migrations_step(instr, regs, ctx)).await?,
 		StoreInstr::QueueVerification {
-			ns,
-			db,
-			table,
-			field,
-			previous,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_name_of(&read(regs, *table))?;
-			if let Some(definition) = field_definition_of(&read(regs, *field))? {
-				let previous = field_definition_of(&read(regs, *previous))?;
-				crate::exec::vm::descriptor::schema(crate::exec::migrate::queue_verification(
-					ctx,
-					ns,
-					db,
-					&tb,
-					&definition,
-					previous.as_ref(),
-				))
-				.await?;
-			}
-		}
+			..
+		} => out_of_line(|| queue_verification_step(instr, regs, ctx)).await?,
 		StoreInstr::Migrate {
-			ns,
-			db,
-			table,
-			field,
-			previous,
-			fallback,
-			migrate,
-			ran,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_name_of(&read(regs, *table))?;
-			let Some(definition) = field_definition_of(&read(regs, *field))? else {
-				return Err(ControlFlow::Err(anyhow!("a migration of a field with no definition")));
-			};
-			let previous = field_definition_of(&read(regs, *previous))?;
-			let request = crate::exec::migrate::MigrateRequest {
-				name: &migrate.name,
-				using: &migrate.using,
-				fallback: fallback.map(|reg| read(regs, reg)),
-			};
-			let already = crate::exec::vm::descriptor::schema(crate::exec::migrate::define(
-				ctx,
-				ns,
-				db,
-				&tb,
-				&definition,
-				previous.as_ref(),
-				request,
-			))
-			.await?;
-			write(regs, *ran, Value::Bool(already));
-		}
+			..
+		} => out_of_line(|| migrate_step(instr, regs, ctx)).await?,
 		StoreInstr::CheckFieldChange {
-			ns,
-			db,
-			table,
-			field,
-			previous,
-			migrating,
-			kept,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_name_of(&read(regs, *table))?;
-			if let Some(definition) = field_definition_of(&read(regs, *field))? {
-				let previous = field_definition_of(&read(regs, *previous))?;
-				crate::exec::vm::descriptor::schema(crate::exec::migrate::check_field_change(
-					ctx,
-					ns,
-					db,
-					&tb,
-					&definition,
-					previous.as_ref(),
-					*migrating,
-					*kept,
-					ctx.options().is_some_and(|options| options.import),
-				))
-				.await?;
-			}
-		}
+			..
+		} => out_of_line(|| check_field_change_step(instr, regs, ctx)).await?,
 		StoreInstr::RemoveFieldStep {
-			ns,
-			db,
-			table,
-			field,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_name_of(&read(regs, *table))?;
-			if let Some(definition) = field_definition_of(&read(regs, *field))? {
-				crate::exec::vm::descriptor::schema(crate::exec::migrate::remove_field(
-					ctx,
-					ns,
-					db,
-					&tb,
-					&definition,
-				))
-				.await?;
-			}
-		}
+			..
+		} => out_of_line(|| remove_field_step_step(instr, regs, ctx)).await?,
 		StoreInstr::MigrateTable {
-			ns,
-			db,
-			table,
-			migrate,
-			ran,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let tb = table_name_of(&read(regs, *table))?;
-			let fresh = match migrate.action {
-				crate::expr::statements::alter::table::TableMigrateAction::RemoveUndeclaredFields => {
-					crate::exec::vm::descriptor::schema(crate::exec::migrate::remove_undeclared(
-						ctx,
-						ns,
-						db,
-						&tb,
-						&migrate.name,
-					))
-					.await?
-				}
-			};
-			write(regs, *ran, Value::Bool(!fresh));
-		}
+			..
+		} => out_of_line(|| migrate_table_step(instr, regs, ctx)).await?,
 		StoreInstr::CheckIndexMigrations {
-			ns,
-			db,
-			table,
-			columns,
-		} => {
-			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
-			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
-			let table = table_name_of(&read(regs, *table))?;
-			let Value::Array(columns) = read(regs, *columns) else {
-				return Err(ControlFlow::Err(anyhow!("columns that are not a list")));
-			};
-			let columns =
-				columns.iter().map(idiom_of).collect::<FlowResult<Vec<crate::expr::Idiom>>>()?;
-			let txn = ctx.txn();
-			crate::exec::vm::descriptor::schema(crate::exec::migrate::check_index_columns(
-				&txn, ns, db, &table, &columns,
-			))
-			.await
-			.map_err(ControlFlow::Err)?;
-			// Without a builder no index is built, so no build can miss a step.
-			if let Some(builder) = ctx.ctx().get_index_builder() {
-				crate::exec::vm::descriptor::schema(
-					crate::exec::migrate::check_index_build_sees_migrations(
-						&txn,
-						&builder.transaction_factory(),
-						ns,
-						db,
-						&table,
-					),
-				)
-				.await
-				.map_err(ControlFlow::Err)?;
-			}
-		}
+			..
+		} => out_of_line(|| check_index_migrations_step(instr, regs, ctx)).await?,
 		StoreInstr::RemoveFieldDefinition {
-			name,
-			table,
-			if_exists,
-		} => {
-			let name = idiom_of(&read(regs, *name))?;
-			let table = table_name_of(&read(regs, *table))?;
-			let options = ctx.options().ok_or_else(|| {
-				ControlFlow::Err(anyhow!("a field removed without the session's options"))
-			})?;
-			super::schema_host::remove_field(*if_exists, name, table, ctx.ctx(), options)
-				.await
-				.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| remove_field_definition_step(instr, regs, ctx)).await?,
 		StoreInstr::AlterFieldDefinition {
-			name,
-			table,
-			statement,
-		} => {
-			let name = idiom_of(&read(regs, *name))?;
-			let table = table_name_of(&read(regs, *table))?;
-			let options = ctx.options().ok_or_else(|| {
-				ControlFlow::Err(anyhow!("a field altered without the session's options"))
-			})?;
-			super::schema_host::alter_field(statement, name, table, ctx.ctx(), options)
-				.await
-				.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| alter_field_definition_step(instr, regs, ctx)).await?,
 		StoreInstr::AlterFieldClauses {
-			name,
-			table,
-			altered,
-			fields,
-			kind_changed,
-			if_exists,
-			migrate,
-			kept,
-		} => {
-			let name = idiom_of(&read(regs, *name))?;
-			let table = table_name_of(&read(regs, *table))?;
-			use crate::catalog::FromStored as _;
-			let stored: crate::catalog::StoredFieldDefinition = rust(&read(regs, *altered))?;
-			let altered =
-				crate::catalog::FieldDefinition::from_stored(&stored).map_err(ControlFlow::Err)?;
-			let options = ctx.options().ok_or_else(|| {
-				ControlFlow::Err(anyhow!("a field altered without the session's options"))
-			})?;
-			let migration = crate::exec::migrate::FieldMigration {
-				request: migrate
-					.as_deref()
-					.map(crate::exec::migrate::request_of)
-					.transpose()
-					.map_err(ControlFlow::Err)?,
-				kept: *kept,
-			};
-			super::schema_host::alter_field_clauses(
-				&altered,
-				fields,
-				(*kind_changed, *if_exists),
-				migration,
-				name,
-				table,
-				ctx.ctx(),
-				options,
-			)
-			.await
-			.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| alter_field_clauses_step(instr, regs, ctx)).await?,
 		StoreInstr::CheckIndexColumns {
-			ns,
-			db,
-			table,
-			index,
-			columns,
-			schemafull,
-		} => {
-			let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-			let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-			let table = table_name_of(&read(regs, *table))?;
-			let index_val = read(regs, *index);
-			let index = if let Value::String(s) = &index_val {
-				s.to_string()
-			} else {
-				surrealdb_types::ToSql::to_sql(&index_val)
-			};
-			let schemafull = matches!(read(regs, *schemafull), Value::Bool(true));
-			let Value::Array(columns) = read(regs, *columns) else {
-				return Err(ControlFlow::Err(anyhow!("columns that are not a list")));
-			};
-			let txn = ctx.txn();
-			for column in columns.iter() {
-				let column = idiom_of(column)?;
-				super::schema_host::check_index_column(
-					&txn, ns, db, &table, schemafull, &index, &column,
-				)
-				.await
-				.map_err(ControlFlow::Err)?;
-			}
-		}
+			..
+		} => out_of_line(|| check_index_columns_step(instr, regs, ctx)).await?,
 		StoreInstr::AlterType {
 			definition,
 			edits,
@@ -3557,33 +5063,11 @@ async fn step_inner(
 			write(regs, *definition, value);
 		}
 		StoreInstr::RewriteEnumLabels {
-			ns,
-			db,
-			name,
-			edits,
-		} => {
-			let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-			let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-			let name_val = read(regs, *name);
-			let Value::String(name) = &name_val else {
-				return Err(ControlFlow::Err(anyhow!("an enum name that is not a string")));
-			};
-			super::schema_host::rewrite_enum_labels(ctx, ns, db, name.as_str(), edits)
-				.await
-				.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| rewrite_enum_labels_step(instr, regs, ctx)).await?,
 		StoreInstr::CheckTypesDefined {
-			ns,
-			db,
-			names,
-			subject,
-		} => {
-			let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-			let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-			super::schema_host::check_types_defined(&ctx.txn(), ns, db, names, subject)
-				.await
-				.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| check_types_defined_step(instr, regs, ctx)).await?,
 		StoreInstr::CheckTypeObject {
 			definition,
 			object,
@@ -3596,107 +5080,14 @@ async fn step_inner(
 				.map_err(ControlFlow::Err)?;
 		}
 		StoreInstr::CheckTypeUnreferenced {
-			ns,
-			db,
-			name,
-		} => {
-			let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-			let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-			let name_val = read(regs, *name);
-			let Value::String(name) = &name_val else {
-				return Err(ControlFlow::Err(anyhow!("a type name that is not a string")));
-			};
-			super::schema_host::check_type_unreferenced(
-				&ctx.txn(),
-				ns,
-				db,
-				name.as_str(),
-				"remove",
-			)
-			.await
-			.map_err(ControlFlow::Err)?;
-		}
+			..
+		} => out_of_line(|| check_type_unreferenced_step(instr, regs, ctx)).await?,
 		StoreInstr::CheckTypeDefinition {
-			ns,
-			db,
-			existing,
-			definition,
-		} => {
-			use crate::catalog::FromStored as _;
-			let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
-			let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
-			let decode = |value: &Value| -> FlowResult<crate::catalog::TypeDefinition> {
-				let stored: crate::catalog::StoredTypeDefinition = rust(value)?;
-				crate::catalog::TypeDefinition::from_stored(&stored).map_err(ControlFlow::Err)
-			};
-			let mut replacement = decode(&read(regs, *definition))?;
-			let existing = read(regs, *existing);
-			let txn = ctx.txn();
-			if !matches!(existing, Value::None) {
-				let existing = decode(&existing)?;
-				super::schema_host::reconcile_type_overwrite(
-					&txn,
-					ns,
-					db,
-					&existing,
-					&mut replacement,
-				)
-				.await
-				.map_err(ControlFlow::Err)?;
-			}
-			super::schema_host::check_type_definition(&txn, ns, db, &replacement)
-				.await
-				.map_err(ControlFlow::Err)?;
-			if !matches!(existing, Value::None) {
-				super::schema_host::validate_type_held(ctx, ns, db, &replacement)
-					.await
-					.map_err(ControlFlow::Err)?;
-			}
-			let value = replacement
-				.to_stored()
-				.into_vm_value()
-				.map_err(|e| ControlFlow::Err(anyhow::Error::from(e)))?;
-			write(regs, *definition, value);
-		}
+			..
+		} => out_of_line(|| check_type_definition_step(instr, regs, ctx)).await?,
 		StoreInstr::CheckTableAlter {
-			previous,
-			updated,
-		} => {
-			use crate::catalog::FromStored as _;
-			let table = |reg: &u16| -> FlowResult<crate::catalog::TableDefinition> {
-				let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *reg))?;
-				crate::catalog::TableDefinition::from_stored(&stored).map_err(ControlFlow::Err)
-			};
-			let previous = table(previous)?;
-			let mut altered = table(updated)?;
-			let txn = ctx.txn();
-			if !ctx.options().is_some_and(|options| options.import) {
-				let check = crate::exec::clause_effects::ClauseCheck {
-					txn: &txn,
-					ns: previous.namespace_id,
-					db: previous.database_id,
-					registry: ctx.function_registry(),
-				};
-				super::descriptor::schema(check.refuse_table(Some(&previous), &altered))
-					.await
-					.map_err(ControlFlow::Err)?;
-			}
-			super::schema_host::check_table_altered(ctx, &txn, &previous, &mut altered)
-				.await
-				.map_err(ControlFlow::Err)?;
-			// After every other refusal of the change: see `check_table_change`.
-			crate::exec::vm::descriptor::schema(crate::exec::migrate::check_table_change(
-				ctx,
-				previous.namespace_id,
-				previous.database_id,
-				Some(&previous),
-				&altered,
-			))
-			.await?;
-			let normalised =
-				altered.to_stored().into_vm_value().map_err(|e| ControlFlow::Err(e.into()))?;
-			write(regs, *updated, normalised);
-		}
+			..
+		} => out_of_line(|| check_table_alter_step(instr, regs, ctx)).await?,
 		StoreInstr::JumpIfSessionBase {
 			base,
 			target,
@@ -3709,8 +5100,3207 @@ async fn step_inner(
 				return Ok(Some(*target as usize));
 			}
 		}
+		StoreInstr::RealRunOnly
+		| StoreInstr::ShowGrants {
+			..
+		}
+		| StoreInstr::IssueGrant {
+			..
+		}
+		| StoreInstr::RevokeGrants {
+			..
+		}
+		| StoreInstr::PurgeGrants {
+			..
+		}
+		| StoreInstr::Allow {
+			..
+		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
+		| StoreInstr::Get {
+			..
+		}
+		| StoreInstr::StampCatalog {
+			..
+		}
+		| StoreInstr::Put {
+			..
+		}
+		| StoreInstr::Replace {
+			..
+		}
+		| StoreInstr::GetField {
+			..
+		}
+		| StoreInstr::NextId {
+			..
+		}
+		| StoreInstr::SessionNs {
+			..
+		}
+		| StoreInstr::BumpChangefeedFence {
+			..
+		}
+		| StoreInstr::SessionDb {
+			..
+		}
+		| StoreInstr::NewUuid {
+			..
+		}
+		| StoreInstr::SessionAuthLimit {
+			..
+		}
+		| StoreInstr::Lock {
+			..
+		}
+		| StoreInstr::Delete {
+			..
+		}
+		| StoreInstr::DeleteModelArtifact {
+			..
+		}
+		| StoreInstr::DeleteRange {
+			..
+		}
+		| StoreInstr::HoldTableForRemoval {
+			..
+		}
+		| StoreInstr::DiscardTableMigration {
+			..
+		}
+		| StoreInstr::BufferTableChange {
+			..
+		}
+		| StoreInstr::ClearDatastoreCache
+		| StoreInstr::JumpIfImport {
+			..
+		}
+		| StoreInstr::RefuseRedefiningTable {
+			..
+		}
+		| StoreInstr::CheckTableChange {
+			..
+		}
+		| StoreInstr::RefuseNamedIdConversion {
+			..
+		}
+		| StoreInstr::ValidateRecordKeys {
+			..
+		}
+		| StoreInstr::RefuseRemovingViewed {
+			..
+		}
+		| StoreInstr::RefuseRemovingLightweight {
+			..
+		}
+		| StoreInstr::RefuseClauseEffects {
+			..
+		}
+		| StoreInstr::PurgeEdgePointers {
+			..
+		}
+		| StoreInstr::ClearViewTable {
+			..
+		}
+		| StoreInstr::RefuseViewCycle {
+			..
+		}
+		| StoreInstr::ViewSources {
+			..
+		}
+		| StoreInstr::Raise {
+			..
+		}
+		| StoreInstr::ClearCache
+		| StoreInstr::Scan {
+			..
+		}
+		| StoreInstr::ScanAt {
+			..
+		}
+		| StoreInstr::VersionStamp {
+			..
+		}
+		| StoreInstr::Clear {
+			..
+		}
+		| StoreInstr::ClearRange {
+			..
+		}
+		| StoreInstr::Compact {
+			..
+		}
+		| StoreInstr::CompactAll
+		| StoreInstr::SetQueryTimeout {
+			..
+		}
+		| StoreInstr::NewDatabaseCompatibility {
+			..
+		}
+		| StoreInstr::SetDefaultCompatibility {
+			..
+		}
+		| StoreInstr::VerifyCompatibility {
+			..
+		}
+		| StoreInstr::DropMethods {
+			..
+		}
+		| StoreInstr::Push {
+			..
+		}
+		| StoreInstr::Render {
+			..
+		}
+		| StoreInstr::RenderOne {
+			..
+		}
+		| StoreInstr::CoerceString {
+			..
+		}
+		| StoreInstr::CoerceName {
+			..
+		}
+		| StoreInstr::Convert {
+			..
+		}
+		| StoreInstr::AccessCheck {
+			..
+		}
+		| StoreInstr::ParseApiPath {
+			..
+		}
+		| StoreInstr::CastComment {
+			..
+		}
+		| StoreInstr::ProcessInfo {
+			..
+		}
+		| StoreInstr::InfoIndex {
+			..
+		}
+		| StoreInstr::JumpIfNoService {
+			..
+		}
+		| StoreInstr::RetireIndexLocally {
+			..
+		}
+		| StoreInstr::RealtimeChecks
+		| StoreInstr::Live {
+			..
+		}
+		| StoreInstr::Kill {
+			..
+		}
+		| StoreInstr::SessionOption {
+			..
+		}
+		| StoreInstr::SessionUseName {
+			..
+		}
+		| StoreInstr::SessionUse {
+			..
+		}
+		| StoreInstr::KillOnCommit {
+			..
+		}
+		| StoreInstr::RefuseField {
+			..
+		}
+		| StoreInstr::FieldCheck {
+			..
+		}
+		| StoreInstr::PurgeDroppedReferences {
+			..
+		}
+		| StoreInstr::RefuseLightweight {
+			..
+		}
+		| StoreInstr::ClaimDocIdsReclaim {
+			..
+		}
+		| StoreInstr::AdmitIndexFormat {
+			..
+		}
+		| StoreInstr::NextIndexId {
+			..
+		}
+		| StoreInstr::IndexReplayReuses {
+			..
+		}
+		| StoreInstr::FieldAdmitsSubFields {
+			..
+		}
+		| StoreInstr::RefuseBlockingBuild {
+			..
+		}
+		| StoreInstr::BuildIndex {
+			..
+		}
+		| StoreInstr::SharesDocIds {
+			..
+		}
+		| StoreInstr::LoadAnalyzer {
+			..
+		}
+		| StoreInstr::CleanupMappers {
+			..
+		}
+		| StoreInstr::EvictModule {
+			..
+		}
+		| StoreInstr::VerifyModule {
+			..
+		}
+		| StoreInstr::LoadModule {
+			..
+		}
+		| StoreInstr::ConnectBucket {
+			..
+		}
+		| StoreInstr::CheckDepth {
+			..
+		}
+		| StoreInstr::SequenceDefinedHere {
+			..
+		}
+		| StoreInstr::EvictSequence {
+			..
+		}
+		| StoreInstr::JumpIfSpeculating {
+			..
+		}
+		| StoreInstr::Refuse {
+			..
+		}
+		| StoreInstr::RefuseNoWrite
+		| StoreInstr::SessionLetChecks {
+			..
+		}
+		| StoreInstr::SessionLet {
+			..
+		}
+		| StoreInstr::EvaluateOver {
+			..
+		}
+		| StoreInstr::BackfillRow {
+			..
+		}
+		| StoreInstr::BackfillGroup {
+			..
+		}
+		| StoreInstr::BackfillGroupRow {
+			..
+		}
+		| StoreInstr::RetireViewRows {
+			..
+		}
+		| StoreInstr::ResolvePath {
+			..
+		}
+		| StoreInstr::ResolveColumns {
+			..
+		}
+		| StoreInstr::DefineField {
+			..
+		} => {
+			return Err(ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+				"a store instruction taken by the wrong group".to_owned(),
+			))));
+		}
 	}
 	Ok(None)
+}
+
+/// Takes [`StoreInstr::ShowGrants`]: `dst` = what `ACCESS ... SHOW` shows of the grants of
+/// access method `ac`: grant `gr` where it is named, raising where it does not exist, and
+/// otherwise every grant, in key order, that the statement's filter keeps.
+async fn show_grants_step(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::ShowGrants {
+		ac,
+		base,
+		gr,
+		filter,
+		dst,
+	} = instr
+	else {
+		unreachable!("`ShowGrants` is dispatched to its own step");
+	};
+	let shown = show_grants(program, ctx, ac, *base, gr.as_deref(), *filter).await?;
+	write(regs, *dst, shown);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::IssueGrant`]: `dst` = the grant `ACCESS ... GRANT` issues under access
+/// method `ac` to `subject`, shown with its key in plain text, the one time the key is ever
+/// shown.
+async fn issue_grant_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::IssueGrant {
+		ac,
+		base,
+		subject,
+		dst,
+	} = instr
+	else {
+		unreachable!("`IssueGrant` is dispatched to its own step");
+	};
+	let subject = match subject {
+		GrantSubject::User(name) => crate::catalog::Subject::User(name.clone()),
+		GrantSubject::Record(reg) => {
+			grant::record_subject(read(regs, *reg)).map_err(ControlFlow::Err)?
+		}
+	};
+	let issued = grant::create_grant(ac.clone(), *base, subject, ctx.ctx(), session_options(ctx)?)
+		.await
+		.map_err(ControlFlow::Err)?;
+	write(regs, *dst, Value::Object(grant::access_object_from_grant(&issued)));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::RevokeGrants`]: `dst` = an array holding the array of the grants `ACCESS
+/// ... REVOKE` revokes under access method `ac`, each shown as revoked: grant `gr` where it is
+/// named, raising where it does not exist or is revoked already, and otherwise every grant not
+/// yet revoked that the statement's filter keeps.
+async fn revoke_grants_step(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::RevokeGrants {
+		ac,
+		base,
+		gr,
+		filter,
+		dst,
+	} = instr
+	else {
+		unreachable!("`RevokeGrants` is dispatched to its own step");
+	};
+	let revoked = revoke_grants(program, ctx, ac, *base, gr.as_deref(), *filter).await?;
+	write(regs, *dst, revoked);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::PurgeGrants`]: `dst` = an array of the grants `ACCESS ... PURGE` deletes
+/// under access method `ac`, each shown: those expired, revoked, or both as `kind` says, more
+/// than `grace` before now.
+async fn purge_grants_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::PurgeGrants {
+		ac,
+		base,
+		kind,
+		grace,
+		dst,
+	} = instr
+	else {
+		unreachable!("`PurgeGrants` is dispatched to its own step");
+	};
+	let purged = grant::purge_grants(*base, ac, kind, *grace, ctx.ctx(), session_options(ctx)?)
+		.await
+		.map_err(ControlFlow::Err)?;
+	write(regs, *dst, purged);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Get`]: `dst` = the value stored at the key, decoded as `ty`, or `NONE`.
+async fn get_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Get {
+		route,
+		key,
+		ty,
+		dst,
+	} = instr
+	else {
+		unreachable!("`Get` is dispatched to its own step");
+	};
+	let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
+	let value = match ctx.txn().get(key.into(), None).await.map_err(ControlFlow::Err)? {
+		Some(bytes) => {
+			codec::decode_id(ctx.ctx().surface().codec, *ty, &bytes).map_err(ControlFlow::Err)?
+		}
+		None => Value::None,
+	};
+	write(regs, *dst, value);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::StampCatalog`]: stamps table `tb`'s catalog version, in namespace `ns`
+/// and database `db`, as every schema change of the table does: a fresh version, which the
+/// transaction counts so the plans it holds learn the catalog changed.
+async fn stamp_catalog_step(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::StampCatalog {
+		ns,
+		db,
+		tb,
+		draw,
+		reserved,
+	} = instr
+	else {
+		unreachable!("`StampCatalog` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb_val = read(regs, *tb);
+	let tb = if let Value::String(name) = &tb_val {
+		crate::val::TableName::from(name.as_str())
+	} else if let Value::Table(name) = &tb_val {
+		name.clone()
+	} else {
+		return Err(ControlFlow::Err(anyhow!(
+			"stamping the catalog version of {tb_val:?}, which names no table"
+		)));
+	};
+	let version = take_reserved(program, *reserved, reserved_taken).map(uuid::Uuid::from_u128);
+	let version =
+		ctx.txn().stamp_catalog_version(ns, db, &tb, version).await.map_err(ControlFlow::Err)?;
+	super::speculate::drawn(ctx, *draw, version.as_u128());
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Put`]: stores `value`, encoded as `ty`, at the key.
+async fn put_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Put {
+		route,
+		key,
+		ty,
+		value,
+	} = instr
+	else {
+		unreachable!("`Put` is dispatched to its own step");
+	};
+	let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
+	put_value(ctx, key, *ty, &read(regs, *value), LevelledMode::Set).await?;
+	// A queued reclaim entry wakes the reclaim pass once the statement's commit lands.
+	if route.name() == "ReclaimKey" {
+		ctx.txn().trigger_reclaim();
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Replace`]: [`StoreInstr::Put`] through the store's replace, which a
+/// versioned store applies to the key's latest version.
+async fn replace_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Replace {
+		route,
+		key,
+		ty,
+		value,
+	} = instr
+	else {
+		unreachable!("`Replace` is dispatched to its own step");
+	};
+	let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
+	put_value(ctx, key, *ty, &read(regs, *value), LevelledMode::Replace).await?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::NextId`]: `dst` = the next id of `sequence` — within the namespace in
+/// `ns`, for a sequence scoped to one — which the sequence service leases outside the
+/// statement's transaction.
+async fn next_id_step(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::NextId {
+		sequence,
+		ns,
+		db,
+		dst,
+		draw,
+		reserved,
+	} = instr
+	else {
+		unreachable!("`NextId` is dispatched to its own step");
+	};
+	let bounded = matches!(sequence, IdSequence::Enum);
+	let sequence = match sequence {
+		IdSequence::Namespace => CatalogSequence::Namespaces,
+		IdSequence::Database => {
+			CatalogSequence::Databases(crate::catalog::NamespaceId(scope(regs, *ns, "namespace")?))
+		}
+		IdSequence::Table => CatalogSequence::Tables(
+			crate::catalog::NamespaceId(scope(regs, *ns, "namespace")?),
+			crate::catalog::DatabaseId(scope(regs, *db, "database")?),
+		),
+		IdSequence::Enum => CatalogSequence::Enums(
+			crate::catalog::NamespaceId(scope(regs, *ns, "namespace")?),
+			crate::catalog::DatabaseId(scope(regs, *db, "database")?),
+		),
+	};
+	let id = catalog_id(program, *reserved, reserved_taken, ctx, sequence, *draw).await?;
+	if bounded && id >= crate::catalog::TypeId::LIMIT {
+		return Err(ControlFlow::Err(anyhow::Error::new(crate::exec::Error::InvalidStatement(
+			format!("The database has used all {} type ids", crate::catalog::TypeId::LIMIT),
+		))));
+	}
+	write(regs, *dst, Value::from(id as i64));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::BumpChangefeedFence`]: moves the changefeed-retention fence of database
+/// `db` of namespace `ns` to a fresh random value, reading nothing.
+async fn bump_changefeed_fence_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::BumpChangefeedFence {
+		ns,
+		db,
+	} = instr
+	else {
+		unreachable!("`BumpChangefeedFence` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+	let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+	ctx.txn().bump_changefeed_retention_fence(ns, db).await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Lock`]: reads the key, registering it for commit-time conflict
+/// detection, so a concurrent writer of it cannot also commit.
+async fn lock_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Lock {
+		route,
+		key,
+	} = instr
+	else {
+		unreachable!("`Lock` is dispatched to its own step");
+	};
+	let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
+	ctx.txn().getu_raw(key.into()).await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Delete`]: deletes the key.
+async fn delete_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Delete {
+		route,
+		key,
+	} = instr
+	else {
+		unreachable!("`Delete` is dispatched to its own step");
+	};
+	let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
+	ctx.txn().del(key.into()).await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::DeleteModelArtifact`]: deletes the model artifact from the underlying
+/// object store.
+async fn delete_model_artifact_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::DeleteModelArtifact {
+		model,
+	} = instr
+	else {
+		unreachable!("`DeleteModelArtifact` is dispatched to its own step");
+	};
+	if let Ok(model) = rust::<crate::catalog::StoredMlModelDefinition>(&read(regs, *model))
+		&& let Some(opt) = ctx.options()
+		&& let Ok((ns, db)) = opt.ns_db()
+	{
+		let path =
+			crate::expr::model::get_model_path(ns, db, &model.name, &model.version, &model.hash);
+		// The artifact outlives a rollback: it is deleted only once the
+		// definition's removal has committed.
+		ctx.txn().on_commit(Box::new(DeleteModelArtifactOnCommit(path))).await;
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::DeleteRange`]: deletes every key beneath the bound.
+async fn delete_range_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::DeleteRange {
+		route,
+		key,
+	} = instr
+	else {
+		unreachable!("`DeleteRange` is dispatched to its own step");
+	};
+	let range = range(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
+	ctx.txn().delr(range).await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::HoldTableForRemoval`]: keeps the table migration job from rewriting the
+/// rows of the table `tb` of the database `ns`, `db`, which the statement removes, until the
+/// statement's transaction ends ([`crate::kvs::Transaction::hold_table_for_removal`]).
+async fn hold_table_for_removal_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::HoldTableForRemoval {
+		ns,
+		db,
+		tb,
+	} = instr
+	else {
+		unreachable!("`HoldTableForRemoval` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_named(&read(regs, *tb))?;
+	ctx.txn().hold_table_for_removal(ns, db, &tb).await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::DiscardTableMigration`]: discards what the table migration job holds for
+/// the table `tb` of the database `ns`, `db`, which the statement removes
+/// ([`crate::kvs::Transaction::discard_tb_migration`]).
+async fn discard_table_migration_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::DiscardTableMigration {
+		ns,
+		db,
+		tb,
+	} = instr
+	else {
+		unreachable!("`DiscardTableMigration` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_named(&read(regs, *tb))?;
+	ctx.txn().discard_tb_migration(ns, db, &tb).await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::BufferTableChange`]: records a table definition change in the
+/// transaction's changefeed buffer, written at commit.
+#[inline(never)]
+fn buffer_table_change_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::BufferTableChange {
+		ns,
+		db,
+		tb,
+		definition,
+	} = instr
+	else {
+		unreachable!("`BufferTableChange` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+	let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+	let tb_val = read(regs, *tb);
+	let Value::String(s) = &tb_val else {
+		return Err(ControlFlow::Err(anyhow!("a table name {tb_val:?}")));
+	};
+	let tb = crate::val::TableName::new(s.as_str());
+	// The changefeed buffer holds the Rust definition it writes at
+	// commit.
+	let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *definition))?;
+	// The external live-query engine leaves the change feed to its host, so a
+	// definition is not recorded in one.
+	if ctx.ctx().config.datastore.live_query_engine.writes_changefeed() {
+		ctx.txn().changefeed_buffer_table_change(ns, db, &tb, &stored);
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::RefuseRedefiningTable`]: raises what refuses `definition`, a table
+/// definition, as a redefinition of the table as it and its contents stand when the instruction
+/// runs.
+async fn refuse_redefining_table_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::RefuseRedefiningTable {
+		ns,
+		db,
+		definition,
+	} = instr
+	else {
+		unreachable!("`RefuseRedefiningTable` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let txn = ctx.txn();
+	crate::exec::vm::descriptor::schema(super::schema_host::refuse_redefining_table(
+		ctx, &txn, ns, db, definition,
+	))
+	.await
+	.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::CheckTableChange`]: raises what refuses `definition`, a table
+/// definition, in the database `ns`, `db`, as a change of the table it redefines while that
+/// table's rows are behind a migration step: a change of type, or into a view.
+async fn check_table_change_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::CheckTableChange {
+		ns,
+		db,
+		definition,
+	} = instr
+	else {
+		unreachable!("`CheckTableChange` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let txn = ctx.txn();
+	let existing = crate::exec::vm::descriptor::schema(
+		crate::catalog::providers::TableProvider::get_tb(&*txn, ns, db, &definition.name, None),
+	)
+	.await
+	.map_err(ControlFlow::Err)?;
+	crate::exec::vm::descriptor::schema(crate::exec::migrate::check_table_change(
+		ctx,
+		ns,
+		db,
+		existing.as_deref(),
+		definition,
+	))
+	.await?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::RefuseNamedIdConversion`]: raises what refuses turning the table named
+/// in `table` of the database `ns`, `db` into `to`: a record id that names its components, as
+/// the table's `id` stands when the instruction runs.
+async fn refuse_named_id_conversion_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::RefuseNamedIdConversion {
+		ns,
+		db,
+		table,
+		to,
+	} = instr
+	else {
+		unreachable!("`RefuseNamedIdConversion` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let table = table_named(&read(regs, *table))?;
+	let txn = ctx.txn();
+	super::schema_host::refuse_named_id_conversion(&txn, ns, db, &table, *to)
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::ValidateRecordKeys`]: raises what refuses the records of the table named
+/// in `table` of the database `ns`, `db` as records of the record id structure `key`: a record
+/// id it does not admit, or a body that stores a component under another value.
+async fn validate_record_keys_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::ValidateRecordKeys {
+		ns,
+		db,
+		table,
+		key,
+	} = instr
+	else {
+		unreachable!("`ValidateRecordKeys` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let table = table_named(&read(regs, *table))?;
+	super::schema_host::validate_record_keys(ctx, ns, db, &table, key)
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::RefuseRemovingViewed`]: raises what refuses the removal of table `tb` of
+/// the database `ns`, `db` for the views over it: a view whose definition reads `tb`, as the
+/// catalog holds the views when the instruction runs.
+async fn refuse_removing_viewed_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::RefuseRemovingViewed {
+		ns,
+		db,
+		tb,
+	} = instr
+	else {
+		unreachable!("`RefuseRemovingViewed` is dispatched to its own step");
+	};
+	use crate::catalog::providers::TableProvider;
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_named(&read(regs, *tb))?;
+	let txn = ctx.txn();
+	let views = crate::exec::vm::descriptor::schema(txn.all_tb_views(ns, db, &tb, None))
+		.await
+		.map_err(ControlFlow::Err)?;
+	if !views.is_empty() {
+		return Err(ControlFlow::Err(views_error(&tb, &views)));
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::RefuseRemovingLightweight`]: raises what refuses the removal of table
+/// `tb` of the database `ns`, `db`: a non-empty LIGHTWEIGHT relation using it as an endpoint,
+/// or the table being a non-empty LIGHTWEIGHT relation, as the edges stand when the instruction
+/// runs.
+async fn refuse_removing_lightweight_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::RefuseRemovingLightweight {
+		ns,
+		db,
+		tb,
+	} = instr
+	else {
+		unreachable!("`RefuseRemovingLightweight` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_named(&read(regs, *tb))?;
+	let txn = ctx.txn();
+	let refusal = crate::exec::vm::descriptor::schema(
+		super::schema_host::refuse_removing_lightweight(&txn, ns, db, &tb),
+	)
+	.await
+	.map_err(ControlFlow::Err)?;
+	if let Some(refusal) = refusal {
+		return Err(ControlFlow::Err(refusal.error()));
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::RefuseClauseEffects`]: raises [`crate::exec::Error::SchemaClauseEffect`]
+/// when a schema clause of the definition in `definition`, stored as `object` names, has an
+/// effect a schema clause must not have, judged against the catalog of the database `ns`, `db`
+/// as it stands when the instruction runs ([`crate::exec::clause_effects`]).
+async fn refuse_clause_effects_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::RefuseClauseEffects {
+		ns,
+		db,
+		definition,
+		previous,
+		object,
+	} = instr
+	else {
+		unreachable!("`RefuseClauseEffects` is dispatched to its own step");
+	};
+	if ctx.options().is_some_and(|options| options.import) {
+		return Ok(());
+	}
+	use crate::catalog::FromStored as _;
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let txn = ctx.txn();
+	let registry = ctx.function_registry();
+	let check = crate::exec::clause_effects::ClauseCheck {
+		txn: &txn,
+		ns,
+		db,
+		registry,
+	};
+	let value = read(regs, *definition);
+	let previous = previous.map(|reg| read(regs, reg));
+	let refused = match object {
+		ClauseObject::Table => {
+			let table = |value: &Value| -> FlowResult<crate::catalog::TableDefinition> {
+				let stored: crate::catalog::StoredTableDefinition = rust(value)?;
+				crate::catalog::TableDefinition::from_stored(&stored).map_err(ControlFlow::Err)
+			};
+			let previous = previous.as_ref().map(table).transpose()?;
+			super::descriptor::schema(check.refuse_table(previous.as_ref(), &table(&value)?)).await
+		}
+		ClauseObject::Field => {
+			let field = |value: &Value| -> FlowResult<crate::catalog::FieldDefinition> {
+				let stored: crate::catalog::StoredFieldDefinition = rust(value)?;
+				crate::catalog::FieldDefinition::from_stored(&stored).map_err(ControlFlow::Err)
+			};
+			let previous = previous.as_ref().map(field).transpose()?;
+			super::descriptor::schema(check.refuse_field(previous.as_ref(), &field(&value)?)).await
+		}
+		ClauseObject::Function => {
+			let stored: crate::catalog::StoredFunctionDefinition = rust(&value)?;
+			let function = crate::catalog::FunctionDefinition::from_stored(&stored)
+				.map_err(ControlFlow::Err)?;
+			super::descriptor::schema(check.refuse_function(&function)).await
+		}
+		ClauseObject::Param => {
+			let stored: crate::catalog::StoredParamDefinition = rust(&value)?;
+			let param =
+				crate::catalog::ParamDefinition::from_stored(&stored).map_err(ControlFlow::Err)?;
+			super::descriptor::schema(check.refuse_param(&param)).await
+		}
+	};
+	refused.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::ClearViewTable`]: deletes every key beneath the root of the table `tb`
+/// except the registrations of the views that read it and, as `keep_fields` and `keep_records`
+/// say, its field definitions and its records.
+async fn clear_view_table_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::ClearViewTable {
+		ns,
+		db,
+		tb,
+		keep_fields,
+		keep_records,
+	} = instr
+	else {
+		unreachable!("`ClearViewTable` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_named(&read(regs, *tb))?;
+	let keep_fields = read(regs, *keep_fields).is_truthy();
+	super::schema_host::clear_view_table(&ctx.txn(), ns, db, &tb, keep_fields, *keep_records)
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::RefuseViewCycle`]: raises what refuses the view `tb` of the database
+/// `ns`, `db` reading `sources`: a source that is the view itself, or that reads it directly or
+/// through other views, as the registrations stand when the instruction runs.
+async fn refuse_view_cycle_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::RefuseViewCycle {
+		ns,
+		db,
+		tb,
+		sources,
+		definition,
+	} = instr
+	else {
+		unreachable!("`RefuseViewCycle` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_named(&read(regs, *tb))?;
+	use crate::catalog::FromStored as _;
+	let txn = ctx.txn();
+	super::schema_host::refuse_view_cycle(&txn, ns, db, &tb, sources)
+		.await
+		.map_err(ControlFlow::Err)?;
+	let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *definition))?;
+	let table = crate::catalog::TableDefinition::from_stored(&stored).map_err(ControlFlow::Err)?;
+	if let Some(view) = &table.view {
+		super::schema_host::refuse_union_extremes(&txn, ns, db, &tb, view)
+			.await
+			.map_err(ControlFlow::Err)?;
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Scan`]: `dst` = an array of the values stored strictly beneath the
+/// bound, in key order, each decoded as `ty`.
+///
+/// Answers the instruction to jump to, or `None` to continue with the next.
+async fn scan_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<Option<usize>> {
+	let StoreInstr::Scan {
+		route,
+		key,
+		ty,
+		dst,
+		unread,
+	} = instr
+	else {
+		unreachable!("`Scan` is dispatched to its own step");
+	};
+	let scanned = scan(*route, &read(regs, *key), *ty, ctx).await;
+	match (scanned, unread) {
+		(Ok(values), _) => write(regs, *dst, Value::Array(values.into())),
+		// An entry this build refuses is not an entry the statement can do
+		// without: it fails with the refusal, as a read of the entry does.
+		(Err(e), Some(_)) if crate::err::Error::entry_refusal(&e).is_some() => {
+			return Err(ControlFlow::Err(e));
+		}
+		(Err(e), Some(target)) => {
+			warn!(
+				target: "surrealdb::core::exec::vm",
+				route = route.name(),
+				error = %e,
+				"A scan the statement can do without did not read; it continues without it"
+			);
+			return Ok(Some(*target as usize));
+		}
+		(Err(e), None) => return Err(ControlFlow::Err(e)),
+	}
+	Ok(None)
+}
+
+/// Takes [`StoreInstr::ScanAt`]: [`StoreInstr::Scan`] of the catalog as it stood at the version
+/// stamp in `version` ([`StoreInstr::VersionStamp`]).
+async fn scan_at_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::ScanAt {
+		route,
+		key,
+		ty,
+		version,
+		dst,
+	} = instr
+	else {
+		unreachable!("`ScanAt` is dispatched to its own step");
+	};
+	let stamp = stamp_of(&read(regs, *version))?;
+	let values = scan_at(*route, &read(regs, *key), *ty, Some(stamp), ctx)
+		.await
+		.map_err(ControlFlow::Err)?;
+	write(regs, *dst, Value::Array(values.into()));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Clear`]: deletes the key and every earlier version of it.
+async fn clear_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Clear {
+		route,
+		key,
+	} = instr
+	else {
+		unreachable!("`Clear` is dispatched to its own step");
+	};
+	let key = codec::key::encode_id(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
+	ctx.txn().clr(key.into()).await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::ClearRange`]: deletes every key beneath the bound, and every earlier
+/// version of each.
+async fn clear_range_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::ClearRange {
+		route,
+		key,
+	} = instr
+	else {
+		unreachable!("`ClearRange` is dispatched to its own step");
+	};
+	let range = range(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
+	ctx.txn().clrr(range).await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Compact`]: asks the store to compact every key beneath the bound.
+async fn compact_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Compact {
+		route,
+		key,
+	} = instr
+	else {
+		unreachable!("`Compact` is dispatched to its own step");
+	};
+	let range = range(*route, &read(regs, *key)).map_err(ControlFlow::Err)?;
+	ctx.txn().compact_raw(range).await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::CompactAll`]: asks the store to compact its whole keyspace.
+async fn compact_all_step(instr: &StoreInstr, ctx: &ExecutionContext) -> FlowResult<()> {
+	let StoreInstr::CompactAll = instr else {
+		unreachable!("`CompactAll` is dispatched to its own step");
+	};
+	ctx.txn().compact_all().await.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::NewDatabaseCompatibility`]: `dst` = the compatibility level a database
+/// created with no `COMPATIBILITY` clause takes, under the ids in `ns` and `db`
+/// (`Transaction::implicit_compatibility`).
+async fn new_database_compatibility_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::NewDatabaseCompatibility {
+		ns,
+		db,
+		dst,
+	} = instr
+	else {
+		unreachable!("`NewDatabaseCompatibility` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let level = crate::exec::vm::descriptor::schema(ctx.txn().implicit_compatibility(ns, db))
+		.await
+		.map_err(ControlFlow::Err)?;
+	write(regs, *dst, Value::from(i64::from(level.get())));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::SetDefaultCompatibility`]: sets the compatibility level databases
+/// created later take by default to the level in `level`
+/// (`Transaction::set_default_compatibility`).
+async fn set_default_compatibility_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::SetDefaultCompatibility {
+		level,
+	} = instr
+	else {
+		unreachable!("`SetDefaultCompatibility` is dispatched to its own step");
+	};
+	let level = compatibility_of(&read(regs, *level))?;
+	crate::exec::vm::descriptor::schema(ctx.txn().set_default_compatibility(level))
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::VerifyCompatibility`]: queues what the compatibility level of the
+/// database `ns`/`db` rising from the level in `previous` to the one in `level` calls for
+/// (`crate::exec::migrate::verify_database`).
+async fn verify_compatibility_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::VerifyCompatibility {
+		ns,
+		db,
+		previous,
+		level,
+	} = instr
+	else {
+		unreachable!("`VerifyCompatibility` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let previous = compatibility_of(&read(regs, *previous))?;
+	let level = compatibility_of(&read(regs, *level))?;
+	crate::exec::vm::descriptor::schema(crate::exec::migrate::verify_database(
+		ctx,
+		ns,
+		db,
+		previous.get(),
+		level.get(),
+	))
+	.await?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::DropMethods`]: removes from each action in the array in `actions` the
+/// methods the array in `methods` holds; an action left with none is removed by swapping the
+/// last action into its place.
+#[inline(never)]
+fn drop_methods_step(instr: &StoreInstr, regs: &mut [Scalar<'_>]) -> FlowResult<()> {
+	let StoreInstr::DropMethods {
+		actions,
+		methods,
+	} = instr
+	else {
+		unreachable!("`DropMethods` is dispatched to its own step");
+	};
+	let Value::Array(drop) = read(regs, *methods) else {
+		return Err(ControlFlow::Err(anyhow!("methods that are not a list")));
+	};
+	let Value::Array(mut list) = read(regs, *actions) else {
+		return Err(ControlFlow::Err(anyhow!("actions that are not a list")));
+	};
+	let mut i = 0;
+	while i < list.len() {
+		let empty = if let Value::Object(action) = &mut list[i] {
+			if let Some(Value::Array(methods)) = action.get_mut("methods") {
+				methods.retain(|m| !drop.contains(m));
+				methods.is_empty()
+			} else {
+				return Err(ControlFlow::Err(anyhow!("an action with no methods")));
+			}
+		} else {
+			return Err(ControlFlow::Err(anyhow!("an action {:?}", &list[i])));
+		};
+		if empty {
+			list.swap_remove(i);
+		} else {
+			i += 1;
+		}
+	}
+	write(regs, *actions, Value::Array(list));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Render`]: `dst` = the definitions of kind `definitions` in the array in
+/// `list`, rendered for `INFO`: an array of each one's structure when `structured`, and
+/// otherwise an object of each one's SurrealQL keyed by its name, a later definition of a name
+/// replacing an earlier.
+async fn render_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Render {
+		definitions,
+		structured,
+		list,
+		dst,
+		scope,
+		version,
+	} = instr
+	else {
+		unreachable!("`Render` is dispatched to its own step");
+	};
+	let version = match version {
+		Some(version) => Some(stamp_of(&read(regs, *version))?),
+		None => None,
+	};
+	let Value::Array(values) = read(regs, *list) else {
+		return Err(ControlFlow::Err(anyhow!("definitions that are not a list")));
+	};
+	let scope = match scope {
+		Some((ns, db)) => Some((
+			crate::catalog::NamespaceId(id_of(&read(regs, *ns))?),
+			crate::catalog::DatabaseId(id_of(&read(regs, *db))?),
+		)),
+		None => None,
+	};
+	let rendered =
+		super::info::render(*definitions, *structured, &values, scope, version, ctx).await?;
+	write(regs, *dst, rendered);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::CoerceName`]: `dst` = the value in `src` read as the name clause `into`
+/// gives or, when `optional`, as the name or `NONE`; a value of another kind raises the
+/// coercion's refusal.
+#[inline(never)]
+fn coerce_name_step(instr: &StoreInstr, regs: &mut [Scalar<'_>]) -> FlowResult<()> {
+	let StoreInstr::CoerceName {
+		src,
+		dst,
+		into,
+		optional,
+	} = instr
+	else {
+		unreachable!("`CoerceName` is dispatched to its own step");
+	};
+	let into = into.label();
+	let value = if *optional {
+		read(regs, *src)
+			.coerce_naming::<Option<String>>(into)
+			.map_err(|e| ControlFlow::Err(e.into()))?
+			.map_or(Value::None, |name| Value::String(name.into()))
+	} else {
+		let name = read(regs, *src)
+			.coerce_naming::<String>(into)
+			.map_err(|e| ControlFlow::Err(e.into()))?;
+		Value::String(name.into())
+	};
+	write(regs, *dst, value);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Convert`]: `dst` = the value in `src` converted by `clause`, as a schema
+/// statement's body converts an evaluated clause; raises what the conversion refuses.
+#[inline(never)]
+fn convert_step(instr: &StoreInstr, regs: &mut [Scalar<'_>]) -> FlowResult<()> {
+	let StoreInstr::Convert {
+		src,
+		dst,
+		clause,
+	} = instr
+	else {
+		unreachable!("`Convert` is dispatched to its own step");
+	};
+	let value = read(regs, *src);
+	let converted = match clause {
+		ClauseConversion::Duration => value
+			.cast_to::<Option<crate::val::Duration>>()
+			.map(|d| d.map_or(Value::None, Value::Duration))
+			.map_err(anyhow::Error::from),
+		ClauseConversion::Coerced => value
+			.coerce_to::<String>()
+			.map(|s| Value::String(s.into()))
+			.map_err(anyhow::Error::from),
+		ClauseConversion::Cast => value
+			.cast_to::<String>()
+			.map(|s| Value::String(s.into()))
+			.map_err(anyhow::Error::from),
+		ClauseConversion::Integer => {
+			value.cast_to::<i64>().map(Value::from).map_err(anyhow::Error::from)
+		}
+		ClauseConversion::RequiredDuration => value
+			.cast_to::<crate::val::Duration>()
+			.map(Value::Duration)
+			.map_err(anyhow::Error::from),
+		ClauseConversion::Increment => {
+			value.cast_to::<i64>().map_err(anyhow::Error::from).and_then(|increment| {
+				if increment >= 1 {
+					Ok(Value::from(increment))
+				} else {
+					Err(anyhow::Error::new(crate::exec::Error::Query {
+						message: format!(
+							"`{increment}` is not a valid increment for a sequence definition. An increment must be at least 1"
+						),
+					}))
+				}
+			})
+		}
+		ClauseConversion::Batch => {
+			value.cast_to::<i64>().map_err(anyhow::Error::from).and_then(|batch| {
+				u32::try_from(batch).map(|batch| Value::from(i64::from(batch))).map_err(|_| {
+					anyhow::Error::new(crate::exec::Error::Query {
+						message: format!(
+							"`{batch}` is not valid batch size for a sequence definition. A batch size must be within 0..={}",
+							u32::MAX
+						),
+					})
+				})
+			})
+		}
+	};
+	write(regs, *dst, converted.map_err(ControlFlow::Err)?);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::AccessCheck`]: raises what `DEFINE ACCESS` raises when `check` fails.
+#[inline(never)]
+fn access_check_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::AccessCheck {
+		check,
+	} = instr
+	else {
+		unreachable!("`AccessCheck` is dispatched to its own step");
+	};
+	match check {
+		AccessCheck::RecordToken {
+			token,
+		} => {
+			if read(regs, *token).is_none() {
+				return Err(ControlFlow::Err(anyhow::Error::new(
+					crate::exec::Error::AccessRecordTokenDurationRequired,
+				)));
+			}
+		}
+		AccessCheck::SymmetricKeys {
+			alg,
+			verify,
+			issue,
+		} => {
+			if read(regs, *verify) != read(regs, *issue) {
+				return Err(ControlFlow::Err(anyhow::Error::new(crate::exec::Error::Query {
+					message: format!(
+						"Symmetric algorithm {alg} requires the same key for signing and verification. \
+						Use the same key value for both KEY and WITH ISSUER KEY clauses, or omit WITH ISSUER KEY."
+					),
+				})));
+			}
+		}
+		AccessCheck::Unredacted {
+			key,
+			name,
+		} => {
+			if matches!(read(regs, *key), Value::String(s) if s.as_str() == crate::catalog::schema::REDACTED)
+			{
+				return Err(ControlFlow::Err(anyhow::Error::new(
+					crate::exec::Error::AccessRedactedKey {
+						ac: {
+							let name_val = read(regs, *name);
+							if let Value::String(s) = &name_val {
+								s.as_str().to_owned()
+							} else {
+								surrealdb_types::ToSql::to_sql(&name_val)
+							}
+						},
+					},
+				)));
+			}
+		}
+		AccessCheck::RejectEs512 {
+			existing,
+			overwrite,
+		} => {
+			let import = ctx.options().is_some_and(|opt| opt.import);
+			let existing_val = read(regs, *existing);
+			let existing_uses_es512 = if let Value::Object(_) = &existing_val {
+				if let Ok(stored) = rust::<crate::catalog::StoredAccessDefinition>(&existing_val) {
+					stored.access_type.uses_es512()
+				} else {
+					false
+				}
+			} else {
+				false
+			};
+			if !(import || (existing_uses_es512 && *overwrite)) {
+				return Err(ControlFlow::Err(anyhow::Error::new(
+					crate::exec::Error::AccessUnsupportedAlgorithm,
+				)));
+			}
+		}
+		AccessCheck::Altered {
+			access,
+		} => {
+			use crate::catalog::FromStored as _;
+			let stored: crate::catalog::StoredAccessDefinition = rust(&read(regs, *access))?;
+			let access =
+				crate::catalog::AccessDefinition::from_stored(&stored).map_err(ControlFlow::Err)?;
+			super::schema_host::check_access_altered(&access).map_err(ControlFlow::Err)?;
+		}
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::ProcessInfo`]: `dst` = the process's report of `part`, for `INFO FOR
+/// ROOT`.
+async fn process_info_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::ProcessInfo {
+		part,
+		dst,
+	} = instr
+	else {
+		unreachable!("`ProcessInfo` is dispatched to its own step");
+	};
+	write(regs, *dst, super::info::process(*part, ctx).await);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::InfoIndex`]: `dst` = cluster-visible build status for `index` on
+/// `table`.
+async fn info_index_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::InfoIndex {
+		table,
+		index,
+		dst,
+	} = instr
+	else {
+		unreachable!("`InfoIndex` is dispatched to its own step");
+	};
+	let table = table_name_of(&read(regs, *table))?;
+	let index_val = read(regs, *index);
+	let index = if let Value::String(s) = &index_val {
+		s.to_string()
+	} else {
+		surrealdb_types::ToSql::to_sql(&index_val)
+	};
+	let descriptor =
+		crate::exec::vm::descriptor::table_at(ctx, &table, None).await.map_err(ControlFlow::Err)?;
+	let ix = crate::exec::vm::descriptor::index(ctx, &descriptor, &index)
+		.await
+		.map_err(ControlFlow::Err)?
+		.ok_or_else(|| {
+			ControlFlow::Err(anyhow::Error::new(crate::catalog::Error::IxNotFound {
+				name: index.clone(),
+			}))
+		})?;
+	let (ns, db) = (descriptor.ns, descriptor.db);
+	let ikb = crate::idx::IndexKeyBase::new(ns, db, ix.table_name.clone(), ix.index_id);
+	// Node-local: whether this process runs a pass over the index, unlike the
+	// stored fields beside it.
+	let active = ctx.ctx().get_index_builder().is_some_and(|b| b.is_materialising(&ikb));
+	let txn = ctx.txn();
+	let info = surrealdb_datastore::index_state::index_building_info(&txn, ns, db, &ix, active)
+		.await
+		.map_err(ControlFlow::Err)?;
+	write(regs, *dst, info);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Live`]: registers the subscription whose stored definition is the
+/// constant in `template`, over the target in `target`, and leaves its id in `dst`.
+async fn live_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Live {
+		target,
+		template,
+		dst,
+	} = instr
+	else {
+		unreachable!("`Live` is dispatched to its own step");
+	};
+	let options = ctx
+		.options()
+		.ok_or_else(|| ControlFlow::Err(anyhow!("a LIVE run without the session's options")))?;
+	let stored: crate::catalog::StoredSubscriptionDefinition = rust(&read(regs, *template))?;
+	let definition = crate::catalog::SubscriptionDefinition::compile(&stored);
+	if definition.query.compiled().is_none() {
+		return Err(ControlFlow::Err(anyhow!(
+			"the template of a LIVE statement holds text that does not compile"
+		)));
+	}
+	let definition = crate::exec::live::completed(definition, ctx.ctx(), options);
+	let id =
+		crate::exec::live::live_register(read(regs, *target), definition, ctx.ctx(), options, None)
+			.await
+			.map_err(ControlFlow::Err)?;
+	write(regs, *dst, id);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Kill`]: removes the live query whose id is in `id` and queues the
+/// `KILLED` notification to be sent when the transaction commits.
+async fn kill_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Kill {
+		id,
+		written,
+	} = instr
+	else {
+		unreachable!("`Kill` is dispatched to its own step");
+	};
+	let options = ctx
+		.options()
+		.ok_or_else(|| ControlFlow::Err(anyhow!("a KILL run without the session's options")))?;
+	let id = read(regs, *id);
+	let written_val = read(regs, *written);
+	let Value::String(text) = &written_val else {
+		return Err(ControlFlow::Err(anyhow!(
+			"the written id of a KILL is {written_val:?}, which is no string"
+		)));
+	};
+	let written = text.as_str().to_owned();
+	crate::exec::kill::kill_subscription(id, || written.clone(), ctx.ctx(), options)
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::SessionUse`]: takes the transactional half of `USE` in the statement's
+/// transaction, then records the levels it selected for the executor to apply to the session.
+async fn session_use_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::SessionUse {
+		default,
+		ns,
+		db,
+		dst,
+	} = instr
+	else {
+		unreachable!("`SessionUse` is dispatched to its own step");
+	};
+	use crate::catalog::providers::RootProvider as _;
+	let (sink, options) = session_sink_of(ctx, "USE")?;
+	let txn = ctx.txn();
+	let (use_ns, use_db) = match default {
+		true => match txn.get_default_config().await? {
+			Some(config) => (config.namespace.clone(), config.database.clone()),
+			None => (None, None),
+		},
+		false => {
+			let ns = ns
+				.map(|reg| crate::exec::session::use_name(read(regs, reg), "namespace"))
+				.transpose()
+				.map_err(ControlFlow::Err)?;
+			let db = db
+				.map(|reg| crate::exec::session::use_name(read(regs, reg), "database"))
+				.transpose()
+				.map_err(ControlFlow::Err)?;
+			(ns, db)
+		}
+	};
+	// The session as the statement leaves it: what the frame selects, overlaid by the
+	// levels the transactional half selected.
+	let mut ns = options.ns.as_deref().map(str::to_owned);
+	let mut db = options.db.as_deref().map(str::to_owned);
+	let selected =
+		crate::exec::session::use_targets(ctx.ctx(), options, &txn, use_ns, use_db, |level| {
+			if let crate::exec::context::SessionEffect::Use {
+				ns: level_ns,
+				db: level_db,
+			} = &level
+			{
+				ns = level_ns.as_ref().map(|name| name.as_str().to_owned()).or(ns.take());
+				db = level_db.as_ref().map(|name| name.as_str().to_owned()).or(db.take());
+			}
+			sink.record(level);
+		})
+		.await;
+	selected.map_err(ControlFlow::Err)?;
+	write(regs, *dst, crate::exec::session::use_answer(ns.as_deref(), db.as_deref()));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::KillOnCommit`]: tells the subscriber of the subscription defined in
+/// `subscription` that it is killed, once the transaction commits.
+async fn kill_on_commit_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::KillOnCommit {
+		subscription,
+	} = instr
+	else {
+		unreachable!("`KillOnCommit` is dispatched to its own step");
+	};
+	let Some(sender) = ctx.ctx().broker() else {
+		return Ok(());
+	};
+	let lv: crate::catalog::StoredSubscriptionDefinition = rust(&read(regs, *subscription))?;
+	ctx.txn()
+		.on_commit(crate::dbs::SendKill::boxed(
+			std::sync::Arc::clone(sender),
+			crate::dbs::RoutedNotification::new(
+				lv.node,
+				crate::types::PublicNotification::new(
+					lv.id.into(),
+					None,
+					crate::types::PublicAction::Killed,
+					crate::types::PublicValue::None,
+					crate::types::PublicValue::None,
+				),
+			),
+		))
+		.await;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::FieldCheck`]: raises what the body of `DEFINE FIELD`, `ALTER FIELD` or
+/// `REMOVE FIELD` raises when `check` fails, judged when the instruction runs.
+async fn field_check_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::FieldCheck {
+		check,
+	} = instr
+	else {
+		unreachable!("`FieldCheck` is dispatched to its own step");
+	};
+	use crate::catalog::FromStored as _;
+	let field = |reg| -> FlowResult<crate::catalog::FieldDefinition> {
+		let stored: crate::catalog::StoredFieldDefinition = rust(&read(regs, reg))?;
+		crate::catalog::FieldDefinition::from_stored(&stored).map_err(ControlFlow::Err)
+	};
+	match check {
+		FieldCheck::IdField {
+			field: reg,
+		} => crate::exec::field_rules::id_field_restrictions(&field(*reg)?)
+			.map_err(ControlFlow::Err)?,
+		FieldCheck::Reference {
+			field: reg,
+		} => super::schema_host::validate_reference_options(&field(*reg)?)
+			.map_err(ControlFlow::Err)?,
+		FieldCheck::Inline {
+			field: reg,
+			table,
+		} => {
+			let field = field(*reg)?;
+			if field.inline {
+				let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *table))?;
+				let table = crate::catalog::TableDefinition::from_stored(&stored)
+					.map_err(ControlFlow::Err)?;
+				let descriptor = crate::exec::vm::descriptor::table_at(ctx, &table.name, None)
+					.await
+					.map_err(ControlFlow::Err)?;
+				crate::exec::field_rules::inline_restrictions(&field, &table, &descriptor.fields)
+					.map_err(ControlFlow::Err)?;
+			}
+		}
+		FieldCheck::Flexible {
+			field: reg,
+			table,
+		} => {
+			let field = field(*reg)?;
+			if field.flexible {
+				let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *table))?;
+				let table = crate::catalog::TableDefinition::from_stored(&stored)
+					.map_err(ControlFlow::Err)?;
+				crate::exec::field_rules::flexible_restrictions(&field, Some(&table))
+					.map_err(ControlFlow::Err)?;
+			}
+		}
+		FieldCheck::ComputedCycles {
+			field: reg,
+			table,
+		} => {
+			let field = field(*reg)?;
+			if field.has_production_clause() && field.name.field_name().is_some() {
+				let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *table))?;
+				let table = crate::catalog::TableDefinition::from_stored(&stored)
+					.map_err(ControlFlow::Err)?;
+				let descriptor = crate::exec::vm::descriptor::table_at(ctx, &table.name, None)
+					.await
+					.map_err(ControlFlow::Err)?;
+				crate::exec::field_rules::computed_cycles(&descriptor.fields, &field)
+					.map_err(ControlFlow::Err)?;
+			}
+		}
+		FieldCheck::Nesting {
+			field: reg,
+			table,
+		} => {
+			let field = field(*reg)?;
+			let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *table))?;
+			let table =
+				crate::catalog::TableDefinition::from_stored(&stored).map_err(ControlFlow::Err)?;
+			let descriptor = crate::exec::vm::descriptor::table_at(ctx, &table.name, None)
+				.await
+				.map_err(ControlFlow::Err)?;
+			crate::exec::field_rules::define_field_nesting_restrictions(&descriptor.fields, &field)
+				.map_err(ControlFlow::Err)?;
+			crate::exec::field_rules::parent_kind_restrictions(&descriptor.fields, &field)
+				.map_err(ControlFlow::Err)?;
+		}
+		FieldCheck::KeyComponents {
+			field: reg,
+			ns,
+			db,
+			kind,
+		} => {
+			let definition = field(*reg)?;
+			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+			super::schema_host::check_key_components(ctx, ns, db, kind, &definition)
+				.await
+				.map_err(ControlFlow::Err)?;
+		}
+		FieldCheck::DroppedKeyStructure {
+			field: reg,
+			ns,
+			db,
+		} => {
+			let definition = field(*reg)?;
+			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+			super::schema_host::refuse_dropping_key_structure(ctx, ns, db, &definition)
+				.await
+				.map_err(ControlFlow::Err)?;
+		}
+		FieldCheck::ComputedViews {
+			old,
+			field: reg,
+			ns,
+			db,
+		} => {
+			let definition = field(*reg)?;
+			let old = if read(regs, *old).is_none() {
+				None
+			} else {
+				Some(field(*old)?)
+			};
+			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+			let txn = ctx.txn();
+			super::schema_host::check_computed_views(&txn, ns, db, old.as_ref(), &definition)
+				.await
+				.map_err(ControlFlow::Err)?;
+		}
+		FieldCheck::Materialize {
+			field: reg,
+			ns,
+			db,
+		} => {
+			let definition = field(*reg)?;
+			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+			let txn = ctx.txn();
+			super::schema_host::validate_materialize(&txn, ns, db, &definition)
+				.await
+				.map_err(ControlFlow::Err)?;
+		}
+		FieldCheck::TableFilled {
+			ns,
+			db,
+			table,
+		} => {
+			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+			let table = table_named(&read(regs, *table))?;
+			let txn = ctx.txn();
+			super::schema_host::refuse_removing_filled_table(&txn, ns, db, &table)
+				.await
+				.map_err(ControlFlow::Err)?;
+		}
+		FieldCheck::Destination {
+			old,
+			ns,
+			db,
+		} => {
+			if !read(regs, *old).is_none() {
+				let old = field(*old)?;
+				let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+				let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+				let txn = ctx.txn();
+				super::schema_host::refuse_changing_destination(
+					&txn, ns, db, &old.table, &old.name,
+				)
+				.await
+				.map_err(ControlFlow::Err)?;
+			}
+		}
+		FieldCheck::IdUnread {
+			ns,
+			db,
+			table,
+		} => {
+			let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+			let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+			let table = table_named(&read(regs, *table))?;
+			super::schema_host::refuse_removing_id(ctx, ns, db, &table)
+				.await
+				.map_err(ControlFlow::Err)?;
+		}
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::PurgeDroppedReferences`]: deletes the reference keys the field defined
+/// in `old` wrote under target tables the field defined in `new` no longer references, and
+/// writes the keys of the links the table's records already hold when `new` starts or widens a
+/// `REFERENCE`.
+async fn purge_dropped_references_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::PurgeDroppedReferences {
+		ns,
+		db,
+		table,
+		old,
+		new,
+		rebuild,
+	} = instr
+	else {
+		unreachable!("`PurgeDroppedReferences` is dispatched to its own step");
+	};
+	use crate::catalog::FromStored as _;
+	let field = |value: Value| -> FlowResult<crate::catalog::FieldDefinition> {
+		let stored: crate::catalog::StoredFieldDefinition = rust(&value)?;
+		crate::catalog::FieldDefinition::from_stored(&stored).map_err(ControlFlow::Err)
+	};
+	let old = read(regs, *old);
+	let old = if old.is_none() {
+		None
+	} else {
+		Some(field(old)?)
+	};
+	let new = match new {
+		Some(new) => Some(field(read(regs, *new))?),
+		None => None,
+	};
+	let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+	let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+	let table = table_name_of(&read(regs, *table))?;
+	match &new {
+		Some(new) => {
+			crate::exec::vm::descriptor::schema(
+				crate::exec::reference_purge::reconcile_reference_keys(
+					ctx,
+					ns,
+					db,
+					&table,
+					old.as_ref(),
+					new,
+				),
+			)
+			.await
+			.map_err(ControlFlow::Err)?;
+			crate::exec::vm::descriptor::schema(crate::exec::materialize::backfill(
+				ctx,
+				old.as_ref(),
+				new,
+				*rebuild,
+			))
+			.await
+			.map_err(ControlFlow::Err)?;
+		}
+		None => {
+			if let Some(old) = &old {
+				crate::exec::vm::descriptor::schema(
+					crate::exec::reference_purge::purge_dropped_reference_keys(
+						&ctx.txn(),
+						ns,
+						db,
+						&table,
+						old,
+						None,
+					),
+				)
+				.await
+				.map_err(ControlFlow::Err)?;
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::AdmitIndexFormat`]: admits the format version stamped on the index
+/// definition in `definition` to the store's feature level, in place.
+async fn admit_index_format_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::AdmitIndexFormat {
+		definition,
+	} = instr
+	else {
+		unreachable!("`AdmitIndexFormat` is dispatched to its own step");
+	};
+	let Value::Object(mut object) = read(regs, *definition) else {
+		return Err(ControlFlow::Err(anyhow::anyhow!("an index definition is not an object")));
+	};
+	let stamped = match object.get("format_version") {
+		Some(Value::Number(n)) => u16::try_from(n.to_int()).map_err(|_| {
+			ControlFlow::Err(anyhow::anyhow!("an index format version is out of range"))
+		})?,
+		_ => {
+			return Err(ControlFlow::Err(anyhow::anyhow!(
+				"an index definition holds no format version"
+			)));
+		}
+	};
+	let is_spatial =
+		matches!(object.get("index"), Some(Value::Object(m)) if m.contains_key("Spatial"));
+	if is_spatial || stamped > crate::catalog::LEGACY_LEVEL_INDEX_FORMAT_VERSION {
+		let txn = ctx.txn();
+		// The stored level, not the datastore's cell, which may lag the store.
+		let level = txn.feature_level_state().await.map_err(ControlFlow::Err)?.level;
+		if is_spatial && level.is_legacy() {
+			return Err(ControlFlow::Err(anyhow::Error::new(
+				crate::kvs::DatastoreError::FeatureNotEnabled {
+					needed: surrealdb_kvs::Release::FIRST_STORED,
+					level,
+				},
+			)));
+		}
+		let admitted = crate::catalog::admitted_index_format_version(stamped, level.is_legacy());
+		if admitted == stamped {
+			txn.admit_floor(surrealdb_kvs::Release::FIRST_STORED)
+				.await
+				.map_err(ControlFlow::Err)?;
+		} else {
+			object.insert("format_version", Value::from(i64::from(admitted)));
+			write(regs, *definition, Value::Object(object));
+		}
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::NextIndexId`]: `dst` = a fresh id for an index of the table named in
+/// `tb`.
+async fn next_index_id_step(
+	program: &Program,
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	reserved_taken: &mut [bool],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::NextIndexId {
+		ns,
+		db,
+		tb,
+		dst,
+		draw,
+		reserved,
+	} = instr
+	else {
+		unreachable!("`NextIndexId` is dispatched to its own step");
+	};
+	let sequence = CatalogSequence::Indexes(
+		crate::catalog::NamespaceId(id_of(&read(regs, *ns))?),
+		crate::catalog::DatabaseId(id_of(&read(regs, *db))?),
+		table_name_of(&read(regs, *tb))?,
+	);
+	let id = catalog_id(program, *reserved, reserved_taken, ctx, sequence, *draw).await?;
+	write(regs, *dst, Value::from(id as i64));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::IndexReplayReuses`]: `dst` = whether the index defined in `template` may
+/// keep the id, data and format of the index defined in `existing`, which it replaces.
+async fn index_replay_reuses_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::IndexReplayReuses {
+		ns,
+		db,
+		existing,
+		template,
+		healthy,
+		dst,
+	} = instr
+	else {
+		unreachable!("`IndexReplayReuses` is dispatched to its own step");
+	};
+	use crate::catalog::FromStored as _;
+	let decode = |value: &Value| -> FlowResult<crate::catalog::IndexDefinition> {
+		let stored: crate::catalog::StoredIndexDefinition = rust(value)?;
+		crate::catalog::IndexDefinition::from_stored(&stored).map_err(ControlFlow::Err)
+	};
+	let (existing, template) = (decode(&read(regs, *existing))?, decode(&read(regs, *template))?);
+	let mut reuses = !existing.prepare_remove
+		&& existing.table_name.as_str() == template.table_name.as_str()
+		&& existing.cols == template.cols
+		&& existing.index == template.index
+		&& existing.where_cond == template.where_cond
+		&& existing.key_exprs == template.key_exprs
+		&& existing.nulls_not_distinct == template.nulls_not_distinct;
+	if reuses && *healthy {
+		// An index is current when its stamp already gives it the layout a
+		// definition written now would have: its kind's current layout, as
+		// far as the store admits it (no higher than the legacy-level format
+		// on a store held at `Legacy`).
+		let level = ctx.txn().feature_level_state().await.map_err(ControlFlow::Err)?.level;
+		let current = crate::catalog::admitted_index_format_version(
+			crate::catalog::current_layout_format_version(&existing.index),
+			level.is_legacy(),
+		);
+		reuses = existing.format_version >= current && {
+			let ikb = crate::idx::IndexKeyBase::new(
+				crate::catalog::NamespaceId(id_of(&read(regs, *ns))?),
+				crate::catalog::DatabaseId(id_of(&read(regs, *db))?),
+				existing.table_name.clone(),
+				existing.index_id,
+			);
+			let state =
+				ctx.txn().get_key(&ikb.new_bs_key(), None).await.map_err(ControlFlow::Err)?;
+			state.is_none_or(|state| state.phase == crate::kvs::index::IndexBuildPhase::Online)
+		};
+	}
+	write(regs, *dst, Value::Bool(reuses));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::LoadAnalyzer`]: checks the segmenter of the analyzer defined in
+/// `analyzer`, after loading the mapper files it names into the process, within the configured
+/// allowlist, when `mappers` is set.
+async fn load_analyzer_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::LoadAnalyzer {
+		analyzer,
+		mappers,
+	} = instr
+	else {
+		unreachable!("`LoadAnalyzer` is dispatched to its own step");
+	};
+	let analyzer: crate::catalog::AnalyzerDefinition = rust(&read(regs, *analyzer))?;
+	let frozen = ctx.ctx();
+	let stores = frozen.get_index_stores();
+	if *mappers {
+		stores
+			.mappers()
+			.load(&analyzer, &frozen.config.idx.file_allowlist)
+			.await
+			.map_err(ControlFlow::Err)?;
+	}
+	stores.segmenters().validate(&analyzer).await.map_err(ControlFlow::Err)?;
+	crate::idx::ft::analyzer::Analyzer::validate_filters(&analyzer).map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::EvictModule`]: evicts the process's loaded runtime for the module
+/// defined in `module`, of the database in `ns`/`db`.
+#[inline(never)]
+#[cfg_attr(not(feature = "surrealism"), allow(unused_variables))]
+fn evict_module_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::EvictModule {
+		ns,
+		db,
+		module,
+	} = instr
+	else {
+		unreachable!("`EvictModule` is dispatched to its own step");
+	};
+	#[cfg(feature = "surrealism")]
+	if let Some(cache) = ctx.ctx().get_surrealism_cache() {
+		use crate::catalog::{FromStored as _, ModuleExecutable};
+		use crate::surrealism::cache::SurrealismCacheLookup;
+		let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+		let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+		let md: crate::catalog::StoredModuleDefinition = rust(&read(regs, *module))?;
+		let md = crate::catalog::ModuleDefinition::from_stored(&md).map_err(ControlFlow::Err)?;
+		let lookup = match &md.executable {
+			ModuleExecutable::Surrealism(surrealism) => {
+				SurrealismCacheLookup::File(&ns, &db, &surrealism.bucket, &surrealism.key)
+			}
+			ModuleExecutable::Silo(silo) => SurrealismCacheLookup::Silo(
+				&ns,
+				&db,
+				&silo.organisation,
+				&silo.package,
+				silo.major,
+				silo.minor,
+				silo.patch,
+			),
+		};
+		if let Some(digest) =
+			md.digest.as_ref().and_then(|d| crate::extension::trust::digest_bytes(d).ok())
+		{
+			cache.remove(&lookup, digest);
+		}
+	}
+	#[cfg(not(feature = "surrealism"))]
+	let _ = (ns, db, module);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::VerifyModule`]: checks the archive of the module defined in `module`, of
+/// the database in `ns`/`db`, against the definition's `DIGEST` and `SIGNER`, and records its
+/// digest when the definition has none; raises when the check fails.
+async fn verify_module_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::VerifyModule {
+		ns,
+		db,
+		module,
+	} = instr
+	else {
+		unreachable!("`VerifyModule` is dispatched to its own step");
+	};
+	let mut md: crate::catalog::StoredModuleDefinition = rust(&read(regs, *module))?;
+	// An export writes DIGEST, and SIGNER or UNSIGNED, for every
+	// definition that records them, so an imported definition without
+	// DIGEST, or without both SIGNER and UNSIGNED, is one a release
+	// before revision 3 wrote. It is restored as such a release stored
+	// it: no DIGEST, signer or capabilities, so it does not run until it
+	// is defined again. Nothing is fetched.
+	let legacy = md.digest.is_none() || (md.signer.is_none() && !md.unsigned);
+	if legacy && ctx.options().is_some_and(|options| options.import) {
+		md.digest = None;
+		md.signer = None;
+		md.capabilities = None;
+		let value = md.into_vm_value().map_err(|e| ControlFlow::Err(e.into()))?;
+		write(regs, *module, value);
+		return Ok(());
+	}
+	let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+	let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+	// A binding runs with permissions off on every caller's invocation,
+	// so it is judged as a schema clause: no write, external write,
+	// state advance, blocking call or code whose effects are unknown. An
+	// import restores what an export held, as for every clause.
+	if !md.bindings.is_empty() && !ctx.options().is_some_and(|options| options.import) {
+		use crate::catalog::FromStored as _;
+		let definition =
+			crate::catalog::ModuleDefinition::from_stored(&md).map_err(ControlFlow::Err)?;
+		let txn = ctx.txn();
+		let check = crate::exec::clause_effects::ClauseCheck {
+			txn: &txn,
+			ns,
+			db,
+			registry: ctx.function_registry(),
+		};
+		for binding in &definition.bindings.0 {
+			super::descriptor::schema(check.refuse_clause("BINDINGS", &binding.value))
+				.await
+				.map_err(ControlFlow::Err)?;
+		}
+	}
+	let given = md.digest.is_some();
+	// Reading the archive's bucket reads the bucket's definition: a
+	// load this instruction makes at run time, so it is unsealed.
+	let archive = crate::kvs::catalog_reads::sealed(
+		false,
+		crate::extension::archive::verify_definition(
+			ctx.ctx(),
+			ns,
+			db,
+			&md.executable,
+			&mut md.digest,
+			md.signer.as_ref(),
+			md.unsigned,
+		),
+	)
+	.await
+	.map_err(ControlFlow::Err)?;
+	// The archive just fetched and checked builds the module now, so the
+	// `LoadModule` after the catalog write finds it cached instead of
+	// fetching it again. A failure here is recorded by the cache and
+	// reported by `LoadModule`.
+	#[cfg(feature = "surrealism")]
+	if let Some(archive) = archive {
+		use crate::catalog::FromStored as _;
+		let definition =
+			crate::catalog::ModuleDefinition::from_stored(&md).map_err(ControlFlow::Err)?;
+		let lookup = surrealism_lookup(&ns, &db, &definition.executable);
+		let loaded = crate::kvs::catalog_reads::sealed(
+			false,
+			ctx.ctx().get_surrealism_module_from(lookup, (&definition).into(), Some(archive)),
+		)
+		.await;
+		// The archive declares the names `BINDINGS` must answer.
+		if let Ok(module) = loaded {
+			crate::surrealism::bindings::check_definition(&definition, module.prepared.package())
+				.map_err(ControlFlow::Err)?;
+		}
+	}
+	#[cfg(not(feature = "surrealism"))]
+	let _ = archive;
+	if !given {
+		let value = md.into_vm_value().map_err(|e| ControlFlow::Err(e.into()))?;
+		write(regs, *module, value);
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::LoadModule`]: loads the process's runtime for the module defined in
+/// `module`, of the database in `ns`/`db`, logging rather than raising a failure.
+#[cfg_attr(not(feature = "surrealism"), allow(unused_variables))]
+async fn load_module_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::LoadModule {
+		ns,
+		db,
+		module,
+	} = instr
+	else {
+		unreachable!("`LoadModule` is dispatched to its own step");
+	};
+	#[cfg(feature = "surrealism")]
+	{
+		use crate::catalog::{FromStored as _, ModuleExecutable};
+		use crate::surrealism::cache::SurrealismCacheLookup;
+		let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+		let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+		let md: crate::catalog::StoredModuleDefinition = rust(&read(regs, *module))?;
+		let storage_name = md.get_storage_name().ok();
+		let md = crate::catalog::ModuleDefinition::from_stored(&md).map_err(ControlFlow::Err)?;
+		// A definition without `DIGEST` does not run, so there is
+		// nothing to load; see `ModuleDefinition::needs_reinstall`.
+		if md.needs_reinstall() {
+			return Ok(());
+		}
+		let lookup = match &md.executable {
+			ModuleExecutable::Surrealism(surrealism) => {
+				SurrealismCacheLookup::File(&ns, &db, &surrealism.bucket, &surrealism.key)
+			}
+			ModuleExecutable::Silo(silo) => SurrealismCacheLookup::Silo(
+				&ns,
+				&db,
+				&silo.organisation,
+				&silo.package,
+				silo.major,
+				silo.minor,
+				silo.patch,
+			),
+		};
+		// The eager load reads the bucket the definition names, a load a
+		// running program is allowed, so it is declared unsealed. It
+		// compiles for the engine the definition's grant selects too, so
+		// the first call compiles nothing.
+		let load = async {
+			let module = ctx.ctx().get_surrealism_module(lookup, (&md).into()).await?;
+			if let Some(capabilities) = &md.capabilities {
+				let grant = crate::fnc::module::extension_grant(ctx.ctx(), capabilities).await?;
+				module.prepared.warm(&grant).await?;
+			}
+			anyhow::Ok(())
+		};
+		if let Err(e) = crate::kvs::catalog_reads::sealed(false, load).await {
+			tracing::warn!(
+				module = ?storage_name,
+				error = %e,
+				"Failed to eagerly load surrealism module into cache"
+			);
+		}
+	}
+	#[cfg(not(feature = "surrealism"))]
+	let _ = (ns, db, module);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::ConnectBucket`]: registers the storage backend of the bucket defined in
+/// `bucket` with the process's buckets, at the level `ns`/`db` name; raises when the datastore
+/// runs without buckets, and when a principal below the root gives the bucket a `global://`
+/// backend.
+async fn connect_bucket_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::ConnectBucket {
+		ns,
+		db,
+		bucket,
+	} = instr
+	else {
+		unreachable!("`ConnectBucket` is dispatched to its own step");
+	};
+	let bucket: crate::catalog::StoredBucketDefinition = rust(&read(regs, *bucket))?;
+	let Some(buckets) = ctx.ctx().get_buckets() else {
+		return Err(ControlFlow::Err(anyhow::Error::new(crate::buc::Error::BucketUnavailable(
+			bucket.name.as_str().to_owned(),
+		))));
+	};
+	let ns = match ns {
+		Some(ns) => Some(crate::catalog::NamespaceId(id_of(&read(regs, *ns))?)),
+		None => None,
+	};
+	let db = match db {
+		Some(db) => Some(crate::catalog::DatabaseId(id_of(&read(regs, *db))?)),
+		None => None,
+	};
+	let level = match (ns, db) {
+		(Some(ns), Some(db)) => crate::catalog::BucketLevel::Db(ns, db),
+		(Some(ns), None) => crate::catalog::BucketLevel::Ns(ns),
+		_ => crate::catalog::BucketLevel::Root,
+	};
+	let backend = match (&bucket.backend, level) {
+		(Some(backend), _) => {
+			// The global bucket holds every namespace's objects, so only a
+			// principal who may edit buckets at the root names a path in it.
+			if crate::buc::manager::is_global_backend(backend.as_str()) {
+				let opt = ctx.options().ok_or_else(|| {
+					ControlFlow::Err(anyhow!("a bucket definition outside a statement"))
+				})?;
+				ctx.ctx()
+					.is_allowed(
+						opt,
+						crate::iam::Action::Edit,
+						crate::iam::ResourceKind::Bucket,
+						crate::expr::Base::Root,
+					)
+					.map_err(|_| {
+						ControlFlow::Err(anyhow::Error::new(
+							crate::buc::Error::GlobalBackendNeedsRoot,
+						))
+					})?;
+			}
+			backend.as_str().to_owned()
+		}
+		// Only an import stores a bucket with no backend: a database
+		// bucket, served where the catalog reads it from.
+		(None, crate::catalog::BucketLevel::Db(ns, db)) => {
+			crate::catalog::BucketDefinition::legacy_global_backend(ns, db, bucket.name.as_str())
+		}
+		(None, _) => {
+			return Err(ControlFlow::Err(anyhow::Error::new(
+				crate::exec::Error::BucketNeedsBackend,
+			)));
+		}
+	};
+	buckets
+		.new_backend(level, bucket.name.as_str(), bucket.readonly, &backend)
+		.await
+		.map_err(ControlFlow::Err)?;
+	ctx.txn()
+		.on_commit(buckets.evict_on_commit(level, bucket.name.as_str(), &backend, bucket.readonly))
+		.await;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::SequenceDefinedHere`]: records on the transaction that the sequence
+/// named in `name` is defined by it, so a draw later in the transaction is served by the
+/// transaction itself, from the definition it wrote.
+async fn sequence_defined_here_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::SequenceDefinedHere {
+		ns,
+		db,
+		name,
+	} = instr
+	else {
+		unreachable!("`SequenceDefinedHere` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+	let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+	let name_val = read(regs, *name);
+	let Value::String(name) = &name_val else {
+		return Err(ControlFlow::Err(anyhow!("a sequence name {name_val:?}")));
+	};
+	ctx.txn().sequence_defined_here(ns, db, name.to_string()).await;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::EvictSequence`]: evicts the sequence service's state for the sequence
+/// named in `name`.
+async fn evict_sequence_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::EvictSequence {
+		ns,
+		db,
+		name,
+	} = instr
+	else {
+		unreachable!("`EvictSequence` is dispatched to its own step");
+	};
+	if let Some(sequences) = ctx.ctx().get_sequences() {
+		let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+		let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+		let name_val = read(regs, *name);
+		let Value::String(name) = &name_val else {
+			return Err(ControlFlow::Err(anyhow!("a sequence name {name_val:?}")));
+		};
+		sequences.sequence_removed(ns, db, name.as_str()).await;
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::ResolveColumns`]: appends to the array in `list` the text of each field
+/// path `source` names, as a written list of index columns resolves it (`ddl::scalar::fields`).
+#[inline(never)]
+fn resolve_columns_step(instr: &StoreInstr, regs: &mut [Scalar<'_>]) -> FlowResult<()> {
+	let StoreInstr::ResolveColumns {
+		source,
+		list,
+	} = instr
+	else {
+		unreachable!("`ResolveColumns` is dispatched to its own step");
+	};
+	let paths = match source {
+		ColumnSource::Path(source) => {
+			vec![resolve_path(source, regs).map_err(ControlFlow::Err)?]
+		}
+		ColumnSource::TypeFields(reg) => {
+			super::schema_host::type_fields_paths(read(regs, *reg)).map_err(ControlFlow::Err)?
+		}
+		ColumnSource::TypeField(reg) => {
+			vec![super::schema_host::type_field_path(read(regs, *reg)).map_err(ControlFlow::Err)?]
+		}
+		ColumnSource::Refused(message) => {
+			return Err(ControlFlow::Err(anyhow!("{message}")));
+		}
+	};
+	let Value::Array(mut items) = read(regs, *list) else {
+		return Err(ControlFlow::Err(anyhow!("columns that are not a list")));
+	};
+	for path in paths {
+		items.push(Value::String(path.to_raw_string().into()));
+	}
+	write(regs, *list, Value::Array(items));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::InfoMigrations`]: sets `migrations` on the `INFO FOR TABLE` answer in
+/// `out` to what the table has migrated.
+async fn info_migrations_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::InfoMigrations {
+		ns,
+		db,
+		tb,
+		out,
+	} = instr
+	else {
+		unreachable!("`InfoMigrations` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_name_of(&read(regs, *tb))?;
+	if let Some(section) =
+		crate::exec::vm::descriptor::schema(crate::exec::migrate::info_section(ctx, ns, db, &tb))
+			.await?
+		&& let Value::Object(mut answer) = read(regs, *out)
+	{
+		answer.insert("migrations", section);
+		write(regs, *out, Value::Object(answer));
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::QueueVerification`]: queues a verification pass of the stored field
+/// definition in `field` when the change could leave stored values that do not conform to it.
+async fn queue_verification_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::QueueVerification {
+		ns,
+		db,
+		table,
+		field,
+		previous,
+	} = instr
+	else {
+		unreachable!("`QueueVerification` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_name_of(&read(regs, *table))?;
+	if let Some(definition) = field_definition_of(&read(regs, *field))? {
+		let previous = field_definition_of(&read(regs, *previous))?;
+		crate::exec::vm::descriptor::schema(crate::exec::migrate::queue_verification(
+			ctx,
+			ns,
+			db,
+			&tb,
+			&definition,
+			previous.as_ref(),
+		))
+		.await?;
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::Migrate`]: commits the `MIGRATE EXISTING ROWS` clause `migrate` of the
+/// stored field definition in `field`: checks the migration, mints its generation with its
+/// step, and queues the rewrite and the verification of the field.
+async fn migrate_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::Migrate {
+		ns,
+		db,
+		table,
+		field,
+		previous,
+		fallback,
+		migrate,
+		ran,
+	} = instr
+	else {
+		unreachable!("`Migrate` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_name_of(&read(regs, *table))?;
+	let Some(definition) = field_definition_of(&read(regs, *field))? else {
+		return Err(ControlFlow::Err(anyhow!("a migration of a field with no definition")));
+	};
+	let previous = field_definition_of(&read(regs, *previous))?;
+	let request = crate::exec::migrate::MigrateRequest {
+		name: &migrate.name,
+		using: &migrate.using,
+		fallback: fallback.map(|reg| read(regs, reg)),
+	};
+	let already = crate::exec::vm::descriptor::schema(crate::exec::migrate::define(
+		ctx,
+		ns,
+		db,
+		&tb,
+		&definition,
+		previous.as_ref(),
+		request,
+	))
+	.await?;
+	write(regs, *ran, Value::Bool(already));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::CheckFieldChange`]: refuses the stored field definition in `field`,
+/// about to replace the one in `previous`, where the table enforces migrations and its rows
+/// might not satisfy it.
+async fn check_field_change_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::CheckFieldChange {
+		ns,
+		db,
+		table,
+		field,
+		previous,
+		migrating,
+		kept,
+	} = instr
+	else {
+		unreachable!("`CheckFieldChange` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_name_of(&read(regs, *table))?;
+	if let Some(definition) = field_definition_of(&read(regs, *field))? {
+		let previous = field_definition_of(&read(regs, *previous))?;
+		crate::exec::vm::descriptor::schema(crate::exec::migrate::check_field_change(
+			ctx,
+			ns,
+			db,
+			&tb,
+			&definition,
+			previous.as_ref(),
+			*migrating,
+			*kept,
+			ctx.options().is_some_and(|options| options.import),
+		))
+		.await?;
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::RemoveFieldStep`]: mints a step removing the values of the stored field
+/// definition in `field`, being removed from the table named in `table` of the database
+/// `ns`/`db`, when the table enforces migrations (`crate::exec::migrate::enforces_migrations`).
+async fn remove_field_step_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::RemoveFieldStep {
+		ns,
+		db,
+		table,
+		field,
+	} = instr
+	else {
+		unreachable!("`RemoveFieldStep` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_name_of(&read(regs, *table))?;
+	if let Some(definition) = field_definition_of(&read(regs, *field))? {
+		crate::exec::vm::descriptor::schema(crate::exec::migrate::remove_field(
+			ctx,
+			ns,
+			db,
+			&tb,
+			&definition,
+		))
+		.await?;
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::MigrateTable`]: commits the table-level migration `migrate` on the table
+/// named in `table` of the database `ns`/`db`: check it, mint its generation and store its
+/// step.
+async fn migrate_table_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::MigrateTable {
+		ns,
+		db,
+		table,
+		migrate,
+		ran,
+	} = instr
+	else {
+		unreachable!("`MigrateTable` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let tb = table_name_of(&read(regs, *table))?;
+	let fresh = match migrate.action {
+		crate::expr::statements::alter::table::TableMigrateAction::RemoveUndeclaredFields => {
+			crate::exec::vm::descriptor::schema(crate::exec::migrate::remove_undeclared(
+				ctx,
+				ns,
+				db,
+				&tb,
+				&migrate.name,
+			))
+			.await?
+		}
+	};
+	write(regs, *ran, Value::Bool(!fresh));
+	Ok(())
+}
+
+/// Takes [`StoreInstr::CheckIndexMigrations`]: refuses an index over the field paths in
+/// `columns` while a migration step that clears the values of one of them is pending, or while
+/// the transaction holds an uncommitted migration of the table.
+async fn check_index_migrations_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::CheckIndexMigrations {
+		ns,
+		db,
+		table,
+		columns,
+		concurrently,
+		prior,
+	} = instr
+	else {
+		unreachable!("`CheckIndexMigrations` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(scope(regs, Some(*ns), "namespace")?);
+	let db = crate::catalog::DatabaseId(scope(regs, Some(*db), "database")?);
+	let table = table_name_of(&read(regs, *table))?;
+	let Value::Array(columns) = read(regs, *columns) else {
+		return Err(ControlFlow::Err(anyhow!("columns that are not a list")));
+	};
+	let columns = columns
+		.iter()
+		.filter(|v| !matches!(v, Value::String(s) if s.as_str() == "@"))
+		.map(idiom_of)
+		.collect::<FlowResult<Vec<crate::expr::Idiom>>>()?;
+	let txn = ctx.txn();
+	crate::exec::vm::descriptor::schema(crate::exec::migrate::check_index_columns(
+		&txn, ns, db, &table, &columns,
+	))
+	.await
+	.map_err(ControlFlow::Err)?;
+	// A build that runs after this transaction commits (CONCURRENTLY or an owner-awaited
+	// after-commit build) opens its read transactions after the migration commits, so it
+	// sees every migration minted by this transaction.
+	let waits_for_commit = *concurrently
+		|| (txn.accepts_conditional_after_commit_waits()
+			&& prior.is_some_and(|(existing, prior_table)| {
+				!read(regs, existing).is_truthy() && read(regs, prior_table).is_truthy()
+			}));
+	// Without a builder no index is built, so no build can miss a step.
+	if !waits_for_commit && let Some(builder) = ctx.ctx().get_index_builder() {
+		crate::exec::vm::descriptor::schema(
+			crate::exec::migrate::check_index_build_sees_migrations(
+				&txn,
+				&builder.transaction_factory(),
+				ns,
+				db,
+				&table,
+			),
+		)
+		.await
+		.map_err(ControlFlow::Err)?;
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::RemoveFieldDefinition`]: removes the field the text in `name` names from
+/// the table named in `table`, as `REMOVE FIELD` removes it once both are named.
+async fn remove_field_definition_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::RemoveFieldDefinition {
+		name,
+		table,
+		if_exists,
+	} = instr
+	else {
+		unreachable!("`RemoveFieldDefinition` is dispatched to its own step");
+	};
+	let name = idiom_of(&read(regs, *name))?;
+	let table = table_name_of(&read(regs, *table))?;
+	let options = ctx.options().ok_or_else(|| {
+		ControlFlow::Err(anyhow!("a field removed without the session's options"))
+	})?;
+	super::schema_host::remove_field(*if_exists, name, table, ctx.ctx(), options)
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::AlterFieldDefinition`]: alters the field the text in `name` names of the
+/// table named in `table` by the clauses of `statement`, as `ALTER FIELD` alters it once both
+/// are named.
+async fn alter_field_definition_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::AlterFieldDefinition {
+		name,
+		table,
+		statement,
+	} = instr
+	else {
+		unreachable!("`AlterFieldDefinition` is dispatched to its own step");
+	};
+	let name = idiom_of(&read(regs, *name))?;
+	let table = table_name_of(&read(regs, *table))?;
+	let options = ctx.options().ok_or_else(|| {
+		ControlFlow::Err(anyhow!("a field altered without the session's options"))
+	})?;
+	super::schema_host::alter_field(statement, name, table, ctx.ctx(), options)
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::AlterFieldClauses`]: alters the field named in `name` of the table named
+/// in `table` by the clauses the definition in `altered` holds for each of `fields`.
+async fn alter_field_clauses_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::AlterFieldClauses {
+		name,
+		table,
+		altered,
+		fields,
+		kind_changed,
+		if_exists,
+		migrate,
+		kept,
+	} = instr
+	else {
+		unreachable!("`AlterFieldClauses` is dispatched to its own step");
+	};
+	let name = idiom_of(&read(regs, *name))?;
+	let table = table_name_of(&read(regs, *table))?;
+	use crate::catalog::FromStored as _;
+	let stored: crate::catalog::StoredFieldDefinition = rust(&read(regs, *altered))?;
+	let altered =
+		crate::catalog::FieldDefinition::from_stored(&stored).map_err(ControlFlow::Err)?;
+	let options = ctx.options().ok_or_else(|| {
+		ControlFlow::Err(anyhow!("a field altered without the session's options"))
+	})?;
+	let migration = crate::exec::migrate::FieldMigration {
+		request: migrate
+			.as_deref()
+			.map(crate::exec::migrate::request_of)
+			.transpose()
+			.map_err(ControlFlow::Err)?,
+		kept: *kept,
+	};
+	super::schema_host::alter_field_clauses(
+		&altered,
+		fields,
+		(*kind_changed, *if_exists),
+		migration,
+		name,
+		table,
+		ctx.ctx(),
+		options,
+	)
+	.await
+	.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::CheckIndexColumns`]: raises what `DEFINE INDEX` raises of the index over
+/// the columns in `columns`: a column that names a computed field or, when `schemafull` is set,
+/// a field the table does not define.
+async fn check_index_columns_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::CheckIndexColumns {
+		ns,
+		db,
+		table,
+		index,
+		columns,
+		schemafull,
+	} = instr
+	else {
+		unreachable!("`CheckIndexColumns` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+	let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+	let table = table_name_of(&read(regs, *table))?;
+	let index_val = read(regs, *index);
+	let index = if let Value::String(s) = &index_val {
+		s.to_string()
+	} else {
+		surrealdb_types::ToSql::to_sql(&index_val)
+	};
+	let schemafull = matches!(read(regs, *schemafull), Value::Bool(true));
+	let Value::Array(columns) = read(regs, *columns) else {
+		return Err(ControlFlow::Err(anyhow!("columns that are not a list")));
+	};
+	let txn = ctx.txn();
+	for column in columns.iter() {
+		if matches!(column, Value::String(s) if s.as_str() == "@") {
+			continue;
+		}
+		let column = idiom_of(column)?;
+		super::schema_host::check_index_column(&txn, ns, db, &table, schemafull, &index, &column)
+			.await
+			.map_err(ControlFlow::Err)?;
+	}
+	Ok(())
+}
+
+/// Takes [`StoreInstr::RewriteEnumLabels`]: rewrites the stored values that carry a label
+/// `edits` renamed, in every field whose type names the union type `name`, through the writes
+/// of the records that hold them.
+async fn rewrite_enum_labels_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::RewriteEnumLabels {
+		ns,
+		db,
+		name,
+		edits,
+	} = instr
+	else {
+		unreachable!("`RewriteEnumLabels` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+	let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+	let name_val = read(regs, *name);
+	let Value::String(name) = &name_val else {
+		return Err(ControlFlow::Err(anyhow!("an enum name that is not a string")));
+	};
+	super::schema_host::rewrite_enum_labels(ctx, ns, db, name.as_str(), edits)
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::CheckTypesDefined`]: refuses the definition of `subject`, a field or a
+/// function of the database `ns`/`db`, when one of `names`, the types its kinds name, is not a
+/// type the database defines.
+async fn check_types_defined_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::CheckTypesDefined {
+		ns,
+		db,
+		names,
+		subject,
+	} = instr
+	else {
+		unreachable!("`CheckTypesDefined` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+	let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+	super::schema_host::check_types_defined(&ctx.txn(), ns, db, names, subject)
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::CheckTypeUnreferenced`]: refuses to remove the type named in `name` of
+/// the database `ns`/`db` while a field, a function or another type of the database names it.
+async fn check_type_unreferenced_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::CheckTypeUnreferenced {
+		ns,
+		db,
+		name,
+	} = instr
+	else {
+		unreachable!("`CheckTypeUnreferenced` is dispatched to its own step");
+	};
+	let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+	let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+	let name_val = read(regs, *name);
+	let Value::String(name) = &name_val else {
+		return Err(ControlFlow::Err(anyhow!("a type name that is not a string")));
+	};
+	super::schema_host::check_type_unreferenced(&ctx.txn(), ns, db, name.as_str(), "remove")
+		.await
+		.map_err(ControlFlow::Err)?;
+	Ok(())
+}
+
+/// Takes [`StoreInstr::CheckTypeDefinition`]: reconciles and checks the stored type definition
+/// in `definition`, about to replace the stored one in `existing`.
+async fn check_type_definition_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::CheckTypeDefinition {
+		ns,
+		db,
+		existing,
+		definition,
+	} = instr
+	else {
+		unreachable!("`CheckTypeDefinition` is dispatched to its own step");
+	};
+	use crate::catalog::FromStored as _;
+	let ns = crate::catalog::NamespaceId(id_of(&read(regs, *ns))?);
+	let db = crate::catalog::DatabaseId(id_of(&read(regs, *db))?);
+	let decode = |value: &Value| -> FlowResult<crate::catalog::TypeDefinition> {
+		let stored: crate::catalog::StoredTypeDefinition = rust(value)?;
+		crate::catalog::TypeDefinition::from_stored(&stored).map_err(ControlFlow::Err)
+	};
+	let mut replacement = decode(&read(regs, *definition))?;
+	let existing = read(regs, *existing);
+	let txn = ctx.txn();
+	if !matches!(existing, Value::None) {
+		let existing = decode(&existing)?;
+		super::schema_host::reconcile_type_overwrite(&txn, ns, db, &existing, &mut replacement)
+			.await
+			.map_err(ControlFlow::Err)?;
+	}
+	super::schema_host::check_type_definition(&txn, ns, db, &replacement)
+		.await
+		.map_err(ControlFlow::Err)?;
+	if !matches!(existing, Value::None) {
+		super::schema_host::validate_type_held(ctx, ns, db, &replacement)
+			.await
+			.map_err(ControlFlow::Err)?;
+	}
+	let value = replacement
+		.to_stored()
+		.into_vm_value()
+		.map_err(|e| ControlFlow::Err(anyhow::Error::from(e)))?;
+	write(regs, *definition, value);
+	Ok(())
+}
+
+/// Takes [`StoreInstr::CheckTableAlter`]: raises what `ALTER TABLE` raises of the table
+/// definition in `updated`, formed from the one in `previous` by its clauses.
+async fn check_table_alter_step(
+	instr: &StoreInstr,
+	regs: &mut [Scalar<'_>],
+	ctx: &ExecutionContext,
+) -> FlowResult<()> {
+	let StoreInstr::CheckTableAlter {
+		previous,
+		updated,
+	} = instr
+	else {
+		unreachable!("`CheckTableAlter` is dispatched to its own step");
+	};
+	use crate::catalog::FromStored as _;
+	let table = |reg: &u16| -> FlowResult<crate::catalog::TableDefinition> {
+		let stored: crate::catalog::StoredTableDefinition = rust(&read(regs, *reg))?;
+		crate::catalog::TableDefinition::from_stored(&stored).map_err(ControlFlow::Err)
+	};
+	let previous = table(previous)?;
+	let mut altered = table(updated)?;
+	let txn = ctx.txn();
+	if !ctx.options().is_some_and(|options| options.import) {
+		let check = crate::exec::clause_effects::ClauseCheck {
+			txn: &txn,
+			ns: previous.namespace_id,
+			db: previous.database_id,
+			registry: ctx.function_registry(),
+		};
+		super::descriptor::schema(check.refuse_table(Some(&previous), &altered))
+			.await
+			.map_err(ControlFlow::Err)?;
+	}
+	super::schema_host::check_table_altered(ctx, &txn, &previous, &mut altered)
+		.await
+		.map_err(ControlFlow::Err)?;
+	// After every other refusal of the change: see `check_table_change`.
+	crate::exec::vm::descriptor::schema(crate::exec::migrate::check_table_change(
+		ctx,
+		previous.namespace_id,
+		previous.database_id,
+		Some(&previous),
+		&altered,
+	))
+	.await?;
+	let normalised = altered.to_stored().into_vm_value().map_err(|e| ControlFlow::Err(e.into()))?;
+	write(regs, *updated, normalised);
+	Ok(())
 }
 
 /// Every key strictly beneath the bound of route `route` built from `fields`.
@@ -4103,9 +8693,11 @@ async fn catalog_id(
 	let sequences = frozen.try_get_sequences().map_err(ControlFlow::Err)?;
 	let id = match ctx.try_txn().is_some_and(|txn| txn.speculating()) {
 		true => {
-			let id = crate::exec::vm::descriptor::schema(
-				sequences.hold_catalog_id(Some(frozen), &sequence),
-			)
+			let id = out_of_line(|| {
+				crate::exec::vm::descriptor::schema(
+					sequences.hold_catalog_id(Some(frozen), &sequence),
+				)
+			})
 			.await
 			.map_err(ControlFlow::Err)?;
 			super::speculate::held(ctx, sequences, &sequence, id);
@@ -4113,11 +8705,11 @@ async fn catalog_id(
 			super::speculate::pause_after_hold().await;
 			id
 		}
-		false => {
+		false => out_of_line(|| {
 			crate::exec::vm::descriptor::schema(sequences.next_catalog_id(Some(frozen), &sequence))
-				.await
-				.map_err(ControlFlow::Err)?
-		}
+		})
+		.await
+		.map_err(ControlFlow::Err)?,
 	};
 	super::speculate::drawn(ctx, draw, id as i64 as u128);
 	Ok(id)

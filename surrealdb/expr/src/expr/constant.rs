@@ -4,6 +4,7 @@ use surrealdb_types::{SqlFormat, ToSql};
 use crate::val::{Datetime, Duration, Value};
 
 #[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Constant {
 	MathE,
 	MathFrac1Pi,

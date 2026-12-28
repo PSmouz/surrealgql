@@ -209,6 +209,9 @@ pub(super) async fn step(
 		| StoreInstr::Allow {
 			..
 		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
 		| StoreInstr::Get {
 			..
 		}

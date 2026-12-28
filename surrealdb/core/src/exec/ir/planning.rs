@@ -74,10 +74,10 @@ use crate::exec::logical::pipelines::{
 };
 use crate::exec::logical::summaries::CatalogSummaries;
 use crate::exec::planner::Planner;
-use crate::exec::vm::PlanSession;
 use crate::exec::vm::fold_host::HOST_RUNNER;
 use crate::exec::vm::ir_catalog::{PlannerLoader, fill, fill_record_folds, top_up};
 use crate::exec::vm::payload::Refusal;
+use crate::exec::vm::{PlanSession, out_of_line};
 use crate::expr::logical::{LogicalExpr, LogicalOp, Schema, lower, lower_expr};
 use crate::expr::{Kind, PrefixOperator};
 
@@ -170,6 +170,7 @@ pub(crate) async fn plan_request(
 		unit: input.unit.clone(),
 		serves_late: input.serves_late,
 		late_bound: input.late_bound,
+		import: input.import || planning.session.opt.import,
 	};
 	let (ir, rejection, notes) =
 		compile_phase!("bind", bind_loaded(&bound, planner, registry, &memo, &frames).await?);
@@ -327,6 +328,7 @@ async fn bind_only(
 		unit: input.unit.clone(),
 		serves_late: input.serves_late,
 		late_bound: input.late_bound,
+		import: input.import || planning.session.opt.import,
 	};
 	let registry = planner.function_registry();
 	let (ir, rejection, _) = bind_loaded(&bound, planner, registry, &memo, &frames).await?;
@@ -565,6 +567,7 @@ pub(crate) async fn plan_subscription(
 		},
 		serves_late: false,
 		late_bound: false,
+		import: false,
 	};
 	plan_bound(ir, &input, BindNotes::default(), planning, memo, &folder).await
 }
@@ -573,6 +576,10 @@ pub(crate) async fn plan_subscription(
 /// the logical verification and passes, the e-graph, the conversion to the physical dialect and
 /// its rewrites, and the physical verification, in the order [`plan_request`] documents. `notes`
 /// are what the binder noted of the logical plans it bound, and `memo` the catalog the binder read.
+///
+/// Each phase's future is awaited through [`out_of_line`], so this function's state machine holds
+/// a box per phase rather than every phase's future inline, and a phase's code is compiled only
+/// once the request reaches it.
 async fn plan_bound(
 	mut ir: Ir,
 	bound: &RequestInput<'_>,
@@ -584,13 +591,19 @@ async fn plan_bound(
 	let planner = planning.planner;
 	let registry = planner.function_registry();
 	let (mut frames, mut facts) = compile_phase!("bind", {
-		fill(&ir, planner, &mut memo).await?;
-		(ir.frames().clone(), FactCache::new())
+		out_of_line(|| fill(&ir, planner, &mut memo)).await?;
+		(ir.frames().clone(), FactCache::sized_for(ir.op_capacity()))
 	});
 	if let Some(schema) = planner.frozen().surface().schema_binding {
-		compile_phase!("bind", schema.fill_field_checks(&mut ir, &mut facts, planner).await?);
+		compile_phase!(
+			"bind",
+			out_of_line(|| schema.fill_field_checks(&mut ir, &mut facts, planner)).await?
+		);
 	}
-	compile_phase!("bind", state_legalities(planner, bound, &notes, &mut facts).await);
+	compile_phase!(
+		"bind",
+		out_of_line(|| state_legalities(planner, bound, &notes, &mut facts)).await
+	);
 	{
 		let effects = EffectCx {
 			registry,
@@ -616,12 +629,30 @@ async fn plan_bound(
 		compile_phase!("logical", {
 			super::core::rewriter::Rewriter::new(&mut ir, &mut facts)
 				.advance_phase(Phase::Logical)?;
-			run_lo(&mut ir, &mut facts, folder, &effects, &PassConfig::PRODUCTION, &mut NoObserver)
-				.await?
+			let mut observer = NoObserver;
+			out_of_line(|| {
+				run_lo(
+					&mut ir,
+					&mut facts,
+					folder,
+					&effects,
+					&PassConfig::PRODUCTION,
+					&mut observer,
+				)
+			})
+			.await?
 		});
 		compile_phase!(
 			"logical",
-			fill_record_folds(&ir, &mut facts, &effects, planner, &memo, &bound.unit).await?
+			out_of_line(|| fill_record_folds(
+				&ir,
+				&mut facts,
+				&effects,
+				planner,
+				&memo,
+				&bound.unit
+			))
+			.await?
 		);
 	}
 	// The legality of each logical loop, which the e-graph's surgery keeps current and the
@@ -653,7 +684,7 @@ async fn plan_bound(
 		cx.seed = Some(&seed);
 		let mut outcomes = Vec::new();
 		for stmt in statements_of(&ir) {
-			let outcome = plan_statement(&mut ir, &mut facts, stmt, &cx).await;
+			let outcome = out_of_line(|| plan_statement(&mut ir, &mut facts, stmt, &cx)).await;
 			#[cfg(feature = "compile-timers")]
 			outcome.report();
 			outcomes.push(outcome);
@@ -661,7 +692,7 @@ async fn plan_bound(
 		outcomes
 	});
 
-	compile_phase!("phys", top_up(&ir, planner, &memo).await?);
+	compile_phase!("phys", out_of_line(|| top_up(&ir, planner, &memo)).await?);
 	// The physical dialect holds no effect token.
 	tokens::strip(&mut ir, &mut facts);
 	let physical_deps = {
@@ -678,12 +709,12 @@ async fn plan_bound(
 			Placement::from_config(cx.config).with_read_views(cx.physical.io_caps().read_views);
 		let physical = compile_phase!(
 			"phys",
-			plan_physical(&mut ir, &mut facts, &cx, folder, &placement).await?
+			out_of_line(|| plan_physical(&mut ir, &mut facts, &cx, folder, &placement)).await?
 		);
 		compile_phase!("phys", {
 			super::core::rewriter::Rewriter::new(&mut ir, &mut facts)
 				.advance_phase(Phase::Physical)?;
-			rewrite::run(&mut ir, &mut facts, folder, &cx, &placement).await?
+			out_of_line(|| rewrite::run(&mut ir, &mut facts, folder, &cx, &placement)).await?
 		});
 		compile_phase!("cse", phys_cse::run(&mut ir, &mut facts, &cx.effects)?);
 		compile_phase!(

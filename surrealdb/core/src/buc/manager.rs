@@ -468,7 +468,7 @@ mod tests {
 		for res in ds.execute("DEFINE BUCKET b BACKEND 'memory';", &ses, None).await? {
 			res.result?;
 		}
-		let tx = Arc::new(ds.transaction(TransactionType::Read).await?);
+		let tx = ds.transaction(TransactionType::Read).await?;
 		let db = tx.expect_db_by_name("test", "test").await?;
 		let (ns, db) = (db.namespace_id, db.database_id);
 

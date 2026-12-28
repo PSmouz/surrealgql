@@ -23,6 +23,7 @@ use crate::val::table_name_public::IntoTableName;
 use crate::val::{TableName, Value};
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Debug, Default)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ExplainFormat {
 	#[default]
 	Text,
@@ -789,6 +790,32 @@ impl Expr {
 		)
 	}
 
+	/// Whether this is an idiom that starts at a number literal, such as `1u8.a`: written
+	/// after a `-`, the number would lex as one negative literal.
+	pub fn is_idiom_on_number(&self) -> bool {
+		let Expr::Idiom(idiom) = self else {
+			return false;
+		};
+		matches!(
+			idiom.0.first(),
+			Some(Part::Start(Expr::Literal(
+				Literal::Integer(_)
+					| Literal::Float(_)
+					| Literal::Decimal(_)
+					| Literal::BigDecimal(_)
+					| Literal::I8(_)
+					| Literal::U8(_)
+					| Literal::I16(_)
+					| Literal::U16(_)
+					| Literal::I32(_)
+					| Literal::U32(_)
+					| Literal::U64(_)
+					| Literal::F16(_)
+					| Literal::F32(_)
+			)))
+		)
+	}
+
 	pub fn has_left_minus(&self) -> bool {
 		match self {
 			Expr::Prefix {
@@ -966,6 +993,8 @@ impl ToSql for Expr {
 					// `-1u8` lexes as one (negative, out of range) literal, so a negated
 					// unsigned literal keeps its parentheses
 					|| *op == PrefixOperator::Negate && expr.is_unsigned_literal()
+					// `-1.a` lexes as an idiom on the literal `-1`
+					|| *op == PrefixOperator::Negate && expr.is_idiom_on_number()
 				{
 					write_sql!(f, fmt, "{op}({expr})");
 				} else {
@@ -1000,10 +1029,10 @@ impl ToSql for Expr {
 				// A left-associative operator's default nesting already puts a
 				// same-power child on the left (`a - b + c` parses as
 				// `(a - b) + c`), so equal power there needs no parentheses.
-				// `Power` is right-associative, so the opposite holds: a
-				// same-power left child only exists because it was explicitly
-				// parenthesised (`(a ** b) ** c`), and dropping the parens
-				// would reparse it right-associatively instead.
+				// A `Power` child of `Power` is parenthesised on either side,
+				// so the text names its grouping explicitly
+				// (`(a ** b) ** c`, `a ** (b ** c)`) and never depends on the
+				// associativity the parser gives a bare `a ** b ** c`.
 				if left.needs_parentheses()
 					|| left_bp < op_bp
 					|| left_bp == op_bp
@@ -1041,8 +1070,8 @@ impl ToSql for Expr {
 				// Dropping the parentheses would reparse it left-associatively
 				// instead, changing the value for any non-associative pairing
 				// within the group (`-` vs `+`, `/` vs `*`, `??` vs `?:`).
-				// `Power` is right-associative, so its default nesting already
-				// matches and needs no parentheses here.
+				// `Power` is parenthesised on both sides, as for the left
+				// operand.
 				if right.needs_parentheses()
 					|| right_bp < op_bp
 					|| right_bp == op_bp
@@ -1051,7 +1080,7 @@ impl ToSql for Expr {
 							BindingPower::Nullish
 								| BindingPower::Range | BindingPower::Relation
 								| BindingPower::Equality | BindingPower::AddSub
-								| BindingPower::MulDiv
+								| BindingPower::MulDiv | BindingPower::Power
 						) || matches!(op, BinaryOperator::Matches(_))
 					&& right_bp == BindingPower::Relation
 				{
@@ -1193,5 +1222,36 @@ mod length_prefixed_bytes_tests {
 		let observed = walker.with_bytes(|raw| raw.to_vec()).unwrap();
 		assert_eq!(observed.as_slice(), wire_text.as_bytes());
 		assert!(r.is_empty());
+	}
+}
+
+#[cfg(test)]
+mod negation_fmt_tests {
+	use surrealdb_types::ToSql;
+
+	use crate::parser::{ParserConfig, ParserSettings, query_with_settings};
+
+	/// A negated idiom that starts at a number literal keeps its parentheses, so the
+	/// sign does not join the number and the text reads back as the same expression.
+	#[test]
+	fn negated_idiom_on_a_number_round_trips() {
+		let settings = || ParserSettings::all_features(&ParserConfig::default());
+		for (src, expected) in [
+			("RETURN -(1u8.a)", "RETURN -(1u8.a)"),
+			("RETURN -(18882u16.*)", "RETURN -(18882u16.*)"),
+			("RETURN -(1.a)", "RETURN -(1.a)"),
+			("RETURN -(1f.a[0])", "RETURN -(1f.a[0])"),
+			("RETURN -(Infinity.a)", "RETURN -(Infinity.a)"),
+			("RETURN -((-105i8).a)", "RETURN -(-105i8.a)"),
+			("RETURN -a.b", "RETURN -a.b"),
+		] {
+			let parsed = query_with_settings(src, settings())
+				.unwrap_or_else(|e| panic!("failed to parse `{src}`: {e}"));
+			let sql = parsed.to_sql();
+			assert!(sql.starts_with(expected), "`{src}` was written as `{sql}`");
+			let reparsed = query_with_settings(&sql, settings())
+				.unwrap_or_else(|e| panic!("failed to re-parse `{sql}`: {e}"));
+			assert_eq!(reparsed, parsed, "AST mismatch after round-trip of `{src}`");
+		}
 	}
 }

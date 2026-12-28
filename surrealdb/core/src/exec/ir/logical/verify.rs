@@ -23,7 +23,8 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use super::ops::{
-	LogOp, LoopKind, LoopSink, TxnRegionEnd, TxnRegionMode, TxnStart, WriteStageKind,
+	FieldShape, FieldsShape, LogOp, LoopKind, LoopSink, TxnRegionEnd, TxnRegionMode, TxnStart,
+	WriteStageKind,
 };
 use crate::exec::ir::core::ir::{Ir, IrScope};
 use crate::exec::ir::core::op::OpData;
@@ -89,15 +90,39 @@ pub(crate) fn verify_op(ir: &Ir, op: OpId) -> Result<(), VerifyError> {
 /// Only a layer carries the computed fields of its input, or the computed fields its guards read:
 /// a projection that is not one names neither.
 fn layer_computed(op: OpId, log: &LogOp) -> Result<(), VerifyError> {
-	if let LogOp::Project(attrs) = log
-		&& !attrs.layer
-		&& (!attrs.computed.is_empty() || attrs.judged.is_some())
+	let LogOp::Project(attrs) = log else {
+		return Ok(());
+	};
+	if !attrs.layer
+		&& (!attrs.computed.is_empty() || attrs.judged.is_some() || attrs.key_positions.is_some())
 	{
 		return Err(fail(
 			op,
 			VerifyRule::PerOp,
 			"a projection that is not a layer names computed fields".into(),
 		));
+	}
+	if let Some(positions) = &attrs.key_positions {
+		let singles = match &attrs.fields {
+			FieldsShape::Select(fields) => {
+				Some(fields.iter().filter(|f| matches!(f, FieldShape::Single { .. })).count())
+			}
+			FieldsShape::Value {
+				..
+			} => None,
+		};
+		if attrs.omit != 0
+			|| attrs.judged.is_some()
+			|| positions.is_empty()
+			|| singles != Some(positions.len())
+		{
+			return Err(fail(
+				op,
+				VerifyRule::PerOp,
+				"a pure key-part layer must be a non-empty unguarded select layer without omissions"
+					.into(),
+			));
+		}
 	}
 	Ok(())
 }

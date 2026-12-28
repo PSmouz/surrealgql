@@ -36,11 +36,23 @@ fn my(sql: &str) -> Result<BoundSelect, PlanError> {
 	crate::binder::mysql::bind_select(select, &catalog(), &DialectPolicy::mysql(), None)
 }
 
-/// Both dialects bind `sql` to the same result.
+/// Both dialects bind `sql` to the same result, which is returned as PostgreSQL words it. A column
+/// PostgreSQL does not find MySQL reports as the reference that names it
+/// ([`PlanError::UnknownColumn`]).
 fn both(sql: &str) -> Result<(), PlanError> {
 	let pg = pg(sql).map(|_| ());
 	let my = my(sql).map(|_| ());
-	assert_eq!(pg, my, "{sql}");
+	let same = match (&pg, &my) {
+		(
+			Err(PlanError::UndefinedColumn(name)),
+			Err(PlanError::UnknownColumn {
+				column,
+				..
+			}),
+		) => column == name || column.ends_with(&format!(".{name}")),
+		_ => pg == my,
+	};
+	assert!(same, "{sql}: {pg:?} and {my:?}");
 	pg
 }
 
@@ -55,20 +67,65 @@ fn column_of(target: &BoundTarget) -> (usize, &str, usize) {
 	(col.relation_index, col.column.as_str(), col.correlation_depth)
 }
 
+/// MySQL's refusal of the column written `written`, named in `clause`.
+fn unknown(written: &str, clause: &'static str) -> Result<(), PlanError> {
+	Err(PlanError::UnknownColumn {
+		column: written.to_string(),
+		clause: Some(clause),
+	})
+}
+
+/// Each dialect refuses a name a closed table lacks in its own words: PostgreSQL names the column,
+/// MySQL the reference as written and the clause that holds it.
 #[test]
 fn a_name_a_closed_table_lacks_is_an_error() {
-	assert_eq!(both("SELECT nosuch FROM emp"), undefined("nosuch"));
-	assert_eq!(both("SELECT emp.nosuch FROM emp"), undefined("nosuch"));
-	assert_eq!(both("SELECT e.nosuch FROM emp e"), undefined("nosuch"));
-	assert_eq!(both("SELECT name FROM emp WHERE nosuch = 1"), undefined("nosuch"));
-	assert_eq!(both("SELECT name FROM emp ORDER BY nosuch"), undefined("nosuch"));
-	assert_eq!(both("SELECT count(nosuch) FROM emp"), undefined("nosuch"));
-	assert_eq!(both("SELECT name FROM emp GROUP BY nosuch"), undefined("nosuch"));
+	for (sql, column, written, clause) in [
+		("SELECT nosuch FROM emp", "nosuch", "nosuch", "field list"),
+		("SELECT emp.nosuch FROM emp", "nosuch", "emp.nosuch", "field list"),
+		("SELECT e.nosuch FROM emp e", "nosuch", "e.nosuch", "field list"),
+		("SELECT name FROM emp WHERE nosuch = 1", "nosuch", "nosuch", "where clause"),
+		("SELECT name FROM emp ORDER BY nosuch", "nosuch", "nosuch", "order clause"),
+		("SELECT count(nosuch) FROM emp", "nosuch", "nosuch", "field list"),
+		("SELECT name FROM emp GROUP BY nosuch", "nosuch", "nosuch", "group statement"),
+		(
+			"SELECT name FROM emp GROUP BY name HAVING max(nosuch) > 1",
+			"nosuch",
+			"nosuch",
+			"having clause",
+		),
+		(
+			"SELECT emp.name FROM emp JOIN dept ON dept.nosuch = emp.dept",
+			"nosuch",
+			"dept.nosuch",
+			"on clause",
+		),
+		// The innermost query that names the column names the clause.
+		(
+			"SELECT name FROM emp WHERE dept IN (SELECT nosuch FROM dept)",
+			"nosuch",
+			"nosuch",
+			"field list",
+		),
+	] {
+		assert_eq!(pg(sql).map(|_| ()), undefined(column), "{sql}");
+		assert_eq!(my(sql).map(|_| ()), unknown(written, clause), "{sql}");
+	}
+	// A position past the select list is a column MySQL does not find.
+	assert_eq!(my("SELECT name FROM emp ORDER BY 9").map(|_| ()), unknown("9", "order clause"));
+	assert_eq!(my("SELECT name FROM emp GROUP BY 9").map(|_| ()), unknown("9", "group statement"));
+	assert_eq!(
+		my("SELECT nope.name FROM emp").map(|_| ()),
+		Err(PlanError::MissingFromClauseEntry("nope".to_owned()))
+	);
 }
 
 #[test]
 fn a_qualifier_does_not_hide_a_missing_column() {
-	assert_eq!(both("SELECT public.emp.nosuch FROM public.emp"), undefined("nosuch"));
+	assert_eq!(pg("SELECT public.emp.nosuch FROM public.emp").map(|_| ()), undefined("nosuch"));
+	assert_eq!(
+		my("SELECT public.emp.nosuch FROM public.emp").map(|_| ()),
+		unknown("public.emp.nosuch", "field list")
+	);
 	assert_eq!(both("SELECT emp.name FROM public.emp"), Ok(()));
 }
 
@@ -90,10 +147,7 @@ fn a_table_that_does_not_declare_all_its_columns_reads_any_name() {
 #[test]
 fn a_dialect_compares_a_column_as_it_names_identifiers() {
 	assert_eq!(my("SELECT NAME FROM emp").map(|_| ()), Ok(()));
-	assert_eq!(
-		pg("SELECT \"NAME\" FROM emp").map(|_| ()),
-		Err(PlanError::UndefinedColumn("NAME".into()))
-	);
+	assert_eq!(pg("SELECT \"NAME\" FROM emp").map(|_| ()), undefined("NAME"));
 }
 
 #[test]
@@ -300,14 +354,138 @@ fn star_is_the_declared_columns() {
 
 #[test]
 fn star_stays_one_wildcard_where_a_table_does_not_declare_its_columns() {
-	for sql in ["SELECT * FROM loose", "SELECT * FROM emp JOIN dept ON dept = dept.id"] {
-		let bound = pg(sql).expect("bind");
-		assert_eq!(bound.targets.len(), 1, "{sql}");
-		assert!(bound.targets[0].is_unlisted_wildcard(), "{sql}");
-	}
+	let bound = pg("SELECT * FROM loose").expect("bind");
+	assert_eq!(bound.targets.len(), 1);
+	assert!(bound.targets[0].is_unlisted_wildcard());
 	let bound = pg("SELECT * FROM emp JOIN loose ON emp.id = loose.id").expect("bind");
 	assert_eq!(bound.targets.len(), 1);
 	assert!(bound.targets[0].is_unlisted_wildcard());
+}
+
+#[test]
+fn star_over_a_join_of_declared_tables_is_the_columns_of_each_in_order() {
+	for bound in [
+		pg("SELECT * FROM emp JOIN dept ON dept = dept.id"),
+		my("SELECT * FROM emp JOIN dept ON dept = dept.id"),
+	] {
+		let bound = bound.expect("bind");
+		let columns: Vec<_> =
+			bound.targets.iter().map(|t| (column_of(t).0, column_of(t).1)).collect();
+		assert_eq!(columns, [(0, "id"), (0, "dept"), (0, "name"), (1, "id"), (1, "label")]);
+		assert!(!bound.targets.iter().any(BoundTarget::is_unlisted_wildcard));
+	}
+}
+
+/// The `(relation, column)` of each target of `bound`.
+fn star_columns(bound: Result<BoundSelect, PlanError>) -> Vec<(usize, String)> {
+	let bound = bound.expect("bind");
+	assert!(!bound.targets.iter().any(BoundTarget::is_unlisted_wildcard));
+	bound.targets.iter().map(|t| (column_of(t).0, column_of(t).1.to_owned())).collect()
+}
+
+fn named(columns: &[(usize, &str)]) -> Vec<(usize, String)> {
+	columns.iter().map(|(relation, column)| (*relation, (*column).to_owned())).collect()
+}
+
+#[test]
+fn star_over_a_join_that_merges_columns_lists_each_once_ahead_of_the_rest() {
+	// `emp` is relation 0 and `dept` relation 1, except under a RIGHT JOIN, which binds `dept`
+	// first: there `dept` is relation 0.
+	let merged_left = named(&[(0, "id"), (0, "dept"), (0, "name"), (1, "label")]);
+	for sql in
+		["SELECT * FROM emp JOIN dept USING (id)", "SELECT * FROM emp LEFT JOIN dept USING (id)"]
+	{
+		assert_eq!(star_columns(pg(sql)), merged_left, "{sql}");
+		assert_eq!(star_columns(my(sql)), merged_left, "{sql}");
+	}
+	// The merged column of a RIGHT JOIN is the right table's. PostgreSQL then lists the rest of the
+	// left table before the rest of the right one, and MySQL the other way round.
+	let sql = "SELECT * FROM emp RIGHT JOIN dept USING (id)";
+	assert_eq!(
+		star_columns(pg(sql)),
+		named(&[(0, "id"), (1, "dept"), (1, "name"), (0, "label")]),
+		"{sql}"
+	);
+	assert_eq!(
+		star_columns(my(sql)),
+		named(&[(0, "id"), (0, "label"), (1, "dept"), (1, "name")]),
+		"{sql}"
+	);
+	// A RIGHT JOIN with a condition lists the tables in the order of the statement.
+	let sql = "SELECT * FROM emp RIGHT JOIN dept ON emp.id = dept.id";
+	let written = named(&[(1, "id"), (1, "dept"), (1, "name"), (0, "id"), (0, "label")]);
+	assert_eq!(star_columns(pg(sql)), written, "{sql}");
+	assert_eq!(star_columns(my(sql)), written, "{sql}");
+	// PostgreSQL lists the merged columns as USING lists them, and MySQL as the left table does.
+	let two = "SELECT * FROM emp a JOIN emp b USING (name, id)";
+	assert_eq!(
+		star_columns(pg(two)),
+		named(&[(0, "name"), (0, "id"), (0, "dept"), (1, "dept")]),
+		"{two}"
+	);
+	assert_eq!(
+		star_columns(my(two)),
+		named(&[(0, "id"), (0, "name"), (0, "dept"), (1, "dept")]),
+		"{two}"
+	);
+	// A column the join names that a side lacks is undefined.
+	assert_eq!(both("SELECT * FROM emp JOIN dept USING (nosuch)"), undefined("nosuch"));
+	// A column that two relations of one side hold is ambiguous once a later join names it.
+	assert_eq!(
+		both("SELECT * FROM emp a JOIN emp b USING (name) JOIN dept USING (dept)"),
+		Err(PlanError::AmbiguousColumn("dept".to_owned()))
+	);
+	// A join over a later join merges by that join's own columns.
+	let nested = "SELECT * FROM emp JOIN dept USING (id) JOIN dept d2 USING (id)";
+	assert_eq!(
+		star_columns(pg(nested)),
+		named(&[(0, "id"), (0, "dept"), (0, "name"), (1, "label"), (2, "label")]),
+		"{nested}"
+	);
+}
+
+#[test]
+fn a_natural_join_merges_the_columns_both_sides_hold() {
+	for sql in ["SELECT * FROM emp NATURAL JOIN dept", "SELECT * FROM emp NATURAL LEFT JOIN dept"] {
+		let merged = named(&[(0, "id"), (0, "dept"), (0, "name"), (1, "label")]);
+		assert_eq!(star_columns(my(sql)), merged, "{sql}");
+		assert_eq!(star_columns(pg(sql)), merged, "{sql}");
+	}
+	// A NATURAL join over a table whose columns are not known is refused, not a cross join.
+	assert!(matches!(
+		my("SELECT * FROM emp NATURAL JOIN loose"),
+		Err(PlanError::UnsupportedStatement(_) | PlanError::UnsupportedExpression(_))
+	));
+	assert!(matches!(
+		pg("SELECT * FROM emp NATURAL JOIN loose"),
+		Err(PlanError::UnsupportedStatement(_) | PlanError::UnsupportedExpression(_))
+	));
+}
+
+#[test]
+fn a_derived_table_whose_columns_share_a_name_is_refused_by_mysql() {
+	let repeated = |name: &str| Err(PlanError::DuplicateColumn(name.to_owned()));
+	for (sql, name) in [
+		("SELECT * FROM (SELECT id, id FROM emp) d", "id"),
+		("SELECT * FROM (SELECT id, ID FROM emp) d", "id"),
+		("SELECT * FROM (SELECT dept AS a, name AS a FROM emp) d", "a"),
+		("SELECT * FROM (SELECT e.id, d.id FROM emp e JOIN dept d ON e.id = d.id) s", "id"),
+		("SELECT * FROM (SELECT 1, 1) d", "1"),
+		("WITH c AS (SELECT id, id FROM emp) SELECT * FROM c", "id"),
+	] {
+		assert_eq!(my(sql).map(|_| ()), repeated(name), "{sql}");
+	}
+	// Names that differ, a wildcard, and a common table expression nothing reads are accepted.
+	for sql in [
+		"SELECT * FROM (SELECT id, dept FROM emp) d",
+		"SELECT * FROM (SELECT id AS a, id AS b FROM emp) d",
+		"SELECT * FROM (SELECT * FROM emp) d",
+		"WITH c AS (SELECT id, id FROM emp) SELECT 1",
+	] {
+		assert!(my(sql).is_ok(), "{sql}");
+	}
+	// PostgreSQL accepts a derived table of repeated names until one is read.
+	assert!(pg("SELECT 1 FROM (SELECT id, id FROM emp) d").is_ok());
 }
 
 #[test]

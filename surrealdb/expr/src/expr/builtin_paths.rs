@@ -184,6 +184,7 @@ pub static PATHS: phf::Map<UniCase<&'static str>, PathEntry> = phf_map! {
 		UniCase::ascii("geo::distance") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("geo::hash::decode") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("geo::hash::encode") => (PathKind::Function, None, FIRST),
+		UniCase::ascii("geo::hull") => (PathKind::Function, None, Release::new(4, 1)),
 		UniCase::ascii("geo::is_valid") => (PathKind::Function, None, FIRST),
 		//
 		UniCase::ascii("http::head") => (PathKind::Function, None, FIRST),
@@ -312,7 +313,12 @@ pub static PATHS: phf::Map<UniCase<&'static str>, PathEntry> = phf_map! {
 		UniCase::ascii("set::slice") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("set::union") => (PathKind::Function, None, FIRST),
 		//
+		UniCase::ascii("sequence::advance_at_least") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sequence::currval") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sequence::last_sequence") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sequence::lastval") => (PathKind::Function, None, Release::new(4, 1)),
 		UniCase::ascii("sequence::nextval") => (PathKind::Function, None, FIRST),
+		UniCase::ascii("sequence::setval") => (PathKind::Function, None, Release::new(4, 1)),
 		//
 		UniCase::ascii("session::ac") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("session::db") => (PathKind::Function, None, FIRST),
@@ -326,6 +332,9 @@ pub static PATHS: phf::Map<UniCase<&'static str>, PathEntry> = phf_map! {
 		UniCase::ascii("sleep") => (PathKind::Function, None, FIRST),
 		//
 		UniCase::ascii("string::capitalize") => (PathKind::Function, None, FIRST),
+		UniCase::ascii("string::collation_key") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("string::collation_max") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("string::collation_min") => (PathKind::Function, None, Release::new(4, 1)),
 		UniCase::ascii("string::concat") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("string::contains") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("string::ends_with") => (PathKind::Function, None, FIRST),
@@ -561,6 +570,43 @@ pub static PATHS: phf::Map<UniCase<&'static str>, PathEntry> = phf_map! {
 		UniCase::ascii("duration::MAX") => (PathKind::Constant(Constant::DurationMax), None, FIRST),
 		//
 		UniCase::ascii("schema::table::exists") => (PathKind::Function, None, FIRST),
+		UniCase::ascii("sql::at_time_zone") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::check_fk_delete") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::check_fk_ref") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::check_fk_tuple") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::check_fk_tuple_delete") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::fit") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::foreign_key_checks") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::generate_series") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::json_array_elements") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::json_each_values") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::json_object_keys") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::jsonb_contains") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::jsonb_has_all_keys") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::jsonb_has_any_key") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::jsonb_has_key") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::jsonb_set") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::mysql_bin_to_uuid") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::mysql_hex") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::mysql_sleep") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::mysql_unhex") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::mysql_uuid_to_bin") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::network_key") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::network_text") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::pg_decode") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::pg_digest") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::pg_encode") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::pg_gen_random_bytes") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::pg_hmac") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::pg_timezone") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::range_contains") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::range_lower") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::range_overlaps") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::range_upper") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::regexp_replace") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::st_astext") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::st_geomfromtext") => (PathKind::Function, None, Release::new(4, 1)),
+		UniCase::ascii("sql::text") => (PathKind::Function, None, Release::new(4, 1)),
 		UniCase::ascii("enum::cast") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("enum::max") => (PathKind::Function, None, FIRST),
 		UniCase::ascii("enum::min") => (PathKind::Function, None, FIRST),
@@ -578,4 +624,31 @@ pub fn lookup(path: &str) -> Option<&'static PathKind> {
 /// that is not a builtin.
 pub fn release(path: &str) -> Option<Release> {
 	PATHS.get(&UniCase::ascii(path)).map(|(_, _, release)| *release)
+}
+
+/// The builtin paths only the SQL front ends emit. Each is a lowering target with no SurrealQL
+/// meaning of its own, and several act below the permission layer: the foreign-key checks read
+/// records of any table, `setval` and `advance_at_least` reposition a sequence, and
+/// `last_sequence` names the sequence a session last drew from.
+///
+/// Query text a client writes cannot name them: the parser reads each as an unknown path unless
+/// [`ParserSettings::internal_paths`](crate::parser::ParserSettings::internal_paths) is set, which
+/// only stored catalog text and an import set. The front ends build their calls as syntax trees,
+/// and a definition holding one stores it as text that reads back under that setting.
+const INTERNAL: &[&str] = &[
+	"sequence::advance_at_least",
+	"sequence::last_sequence",
+	"sequence::setval",
+	"sql::check_fk_delete",
+	"sql::check_fk_ref",
+	"sql::check_fk_tuple",
+	"sql::check_fk_tuple_delete",
+	"sql::foreign_key_checks",
+	"sql::generate_series",
+	"sql::mysql_sleep",
+];
+
+/// Whether `path`, lower-cased, is an internal path ([`INTERNAL`]).
+pub fn is_internal(path: &str) -> bool {
+	INTERNAL.contains(&path)
 }

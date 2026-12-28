@@ -89,6 +89,7 @@ pub const BUILTIN_METHOD_NAMES: &[&str] = &[
 	"hours",
 	"html_encode",
 	"html_sanitize",
+	"hull",
 	"id",
 	"includes",
 	"index_of",
@@ -355,7 +356,9 @@ const MUTATING: &[&str] = &[
 	"http::patch",
 	"http::post",
 	"http::put",
+	"sequence::advance_at_least",
 	"sequence::nextval",
+	"sequence::setval",
 ];
 
 #[cfg(test)]

@@ -215,6 +215,10 @@ pub(super) struct Ingest {
 	/// column is declared as a link; a value is then inserted as the link
 	/// its text names the key of.
 	pub links: Vec<Option<(String, bool)>>,
+	/// For each column, the declared SQL type when known from the table schema.
+	pub col_types: Vec<Option<surrealdb_sqlplan::SqlType>>,
+	/// The SQL primary-key column name backed by the SurrealDB record `id` field, if renamed.
+	pub record_id_column: Option<String>,
 	/// How far the unconsumed bytes have been scanned.
 	pub scan: ScanState,
 	/// The rows waiting for the next INSERT.
@@ -243,6 +247,8 @@ impl Ingest {
 			ended: false,
 			key_lens: Vec::new(),
 			links: Vec::new(),
+			col_types: Vec::new(),
+			record_id_column: None,
 			scan: ScanState::default(),
 			batch: Vec::new(),
 			batch_bytes: 0,

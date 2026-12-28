@@ -42,6 +42,19 @@ use crate::val::{Bytes, Duration, File, Geometry, Number, Object, RecordId, Set,
 #[case::value_set(Value::Set(Set::new()), "{,}", "{,}")]
 #[case::value_set_one(Value::Set(Set::from(vec![Value::Number(Number::Int(1))])), "{1,}", "{1,}")]
 #[case::value_set_two(Value::Set(Set::from(vec![Value::Number(Number::Int(1)), Value::Number(Number::Int(2))])), "{1, 2}", "{1, 2}")]
+#[case::value_set_record_id_one(
+	Value::Set(Set::from(vec![Value::RecordId(RecordId::new("user".into(), "yard_lead".to_string()))])),
+	"{(user:yard_lead),}",
+	"{(user:yard_lead),}"
+)]
+#[case::value_set_record_id_two(
+	Value::Set(Set::from(vec![
+		Value::RecordId(RecordId::new("user".into(), "7abc".to_string())),
+		Value::RecordId(RecordId::new("user".into(), "yard_lead".to_string())),
+	])),
+	"{(user:7abc), user:yard_lead}",
+	"{(user:7abc), user:yard_lead}"
+)]
 #[case::value_object(Value::Object(Object::from_iter(vec![(String::from("key"), Value::Number(Number::Int(1)))].into_iter())), "{ key: 1 }", "{\n\tkey: 1\n}")]
 #[case::value_geometry(Value::Geometry(Geometry::Point(Point::new(1.0, 2.0))), "(1, 2)", "(1, 2)")]
 #[case::value_bytes(Value::Bytes(Bytes::from(b"hello".to_vec())), "b\"68656C6C6F\"", "b\"68656C6C6F\"")]

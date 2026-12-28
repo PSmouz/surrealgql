@@ -26,7 +26,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use common::str::ParseBytes;
-pub use config::{Config, ConfigMap, format_duration, parse_duration};
+pub use config::{Config, ConfigMap, ReadTracker, format_duration, parse_duration};
 pub use dynamic::DynamicConfiguration;
 use path_clean::PathClean;
 

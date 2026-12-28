@@ -1729,6 +1729,7 @@ fn graph_lookup() -> Box<LogicalLookup> {
 		start: None,
 		alias: None,
 		trace: crate::expr::logical::LookupTrace::None,
+		mark: None,
 	})
 }
 
@@ -1756,6 +1757,7 @@ fn loop_forms_go_to_the_host() -> Result<(), IrError> {
 				recurse: Recurse::Fixed(2),
 				path: None,
 				instruction: None,
+				marks: Vec::new(),
 			})),
 			HostCall::Recurse,
 		),

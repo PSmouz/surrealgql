@@ -1100,8 +1100,11 @@ pub(crate) async fn first_reader(
 			names: index.cols.iter().filter_map(root_name).map(str::to_owned).collect(),
 			unresolved: false,
 		};
-		if let Some(cond) = &index.count_cond {
+		if let Some(cond) = index.guard_cond() {
 			read.extend(record_reads(&cond.0, ReadContext::Record));
+		}
+		for expr in index.key_exprs.iter().flatten().flatten() {
+			read.extend(record_reads(expr, ReadContext::Record));
 		}
 		if let Some(reader) = reader_of(names, &read, "index", || index.name.to_string()) {
 			return Ok(Some(reader));

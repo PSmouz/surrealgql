@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -196,4 +197,73 @@ where
 	}
 
 	Ok(res)
+}
+
+/// A visitor [`scan_with`] lends each entry it reads to, as its key and value.
+pub type EntryVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<()> + Send + 'a;
+
+/// As [`scan`] and [`scanr`], lending each entry to `visit` instead of copying it
+/// out: reads up to `limit` entries of `range` in `dir`, narrowing it in place to
+/// what is left to read. The key and value passed to `visit` are borrowed from the
+/// storage engine for the duration of the call. Returns how many entries `visit`
+/// was given.
+pub async fn scan_with<R>(
+	range: &mut R,
+	tx: &Transaction,
+	dir: Direction,
+	limit: u32,
+	visit: &mut EntryVisitor<'_>,
+) -> Result<usize>
+where
+	R: AnyRange + Resumable + Clone,
+{
+	let bytes = range.clone().into_key_range();
+	if bytes.is_empty() {
+		return Ok(0);
+	}
+
+	// Fast path to avoid a full scan if the key can only be a single value.
+	if range_is_single_key(&bytes) {
+		let res = tx.get(bytes.start.as_borrowed(), None).await?;
+		exhaust(range, &bytes, dir);
+		return match res {
+			Some(val) => {
+				visit(bytes.start.as_slice(), &val)?;
+				Ok(1)
+			}
+			None => Ok(0),
+		};
+	}
+
+	let mut count = 0usize;
+	let mut last = Vec::new();
+	// The visitor's error, which ends the scan; the cursor's own errors are
+	// of another type and propagate as they are.
+	let mut failed = None;
+	{
+		let mut cursor = tx.open_vals_cursor_raw(range.clone(), dir, 0, None).await?;
+		cursor
+			.for_each(limit, &mut |k: &[u8], v: &[u8]| {
+				count += 1;
+				last.clear();
+				last.extend_from_slice(k);
+				if let Err(e) = visit(k, v) {
+					failed = Some(e);
+					return Ok(ControlFlow::Break(()));
+				}
+				Ok(ControlFlow::Continue(()))
+			})
+			.await?;
+	}
+	if let Some(e) = failed {
+		return Err(e);
+	}
+
+	if limit as usize != count {
+		exhaust(range, &bytes, dir);
+	} else if count > 0 {
+		resume(range, &last, dir);
+	}
+
+	Ok(count)
 }

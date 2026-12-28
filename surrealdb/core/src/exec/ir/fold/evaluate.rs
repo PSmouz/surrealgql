@@ -11,15 +11,18 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::collections::HashSet;
 use std::future::{Future, ready};
+use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::Arc;
+
+use smallvec::{SmallVec, smallvec};
 
 use crate::dbs::capabilities::Capabilities;
 use crate::exec::function::{FunctionRegistry, ScalarFunction};
 use crate::exec::ir::analysis::{effects, fallibility};
 use crate::exec::ir::core::facts::FactCache;
+use crate::exec::ir::core::fxhash::FxHashSet;
 use crate::exec::ir::core::ir::{Ir, Walk, WalkOrder};
 use crate::exec::ir::core::value::ValueDef;
 use crate::exec::ir::core::walk::ancestors;
@@ -253,11 +256,54 @@ fn assemble(judged: Vec<Option<FoldOutcome>>, runs: Vec<FoldRun>) -> Vec<FoldOut
 		.collect()
 }
 
+/// A set that stays inline for small trees and spills to [`FxHashSet`] past 16 entries.
+struct SmallSet<T> {
+	inline: SmallVec<[T; 16]>,
+	spilled: Option<FxHashSet<T>>,
+}
+
+impl<T: Copy + Eq + Hash> SmallSet<T> {
+	fn new() -> Self {
+		Self {
+			inline: SmallVec::new(),
+			spilled: None,
+		}
+	}
+
+	fn contains(&self, value: &T) -> bool {
+		match &self.spilled {
+			Some(set) => set.contains(value),
+			None => self.inline.contains(value),
+		}
+	}
+
+	fn insert(&mut self, value: T) -> bool {
+		if let Some(set) = &mut self.spilled {
+			return set.insert(value);
+		}
+		if self.inline.contains(&value) {
+			return false;
+		}
+		if self.inline.len() < 16 {
+			self.inline.push(value);
+			return true;
+		}
+		let mut set = FxHashSet::default();
+		set.reserve(32);
+		for existing in self.inline.drain(..) {
+			set.insert(existing);
+		}
+		set.insert(value);
+		self.spilled = Some(set);
+		true
+	}
+}
+
 /// The ops a value is computed from, and whether it reads a value no op of the tree defines.
 struct Tree {
 	/// The defining op of the value, every op it reaches through operands, and every op in the
 	/// regions of those ops.
-	ops: Vec<OpId>,
+	ops: SmallVec<[OpId; 16]>,
 	/// A block argument bound outside the tree is read.
 	open_leaf: bool,
 }
@@ -265,11 +311,11 @@ struct Tree {
 /// Collects the tree `root` is computed from. A value other than `root` whose fold outcome is a
 /// constant is a leaf and is not entered.
 fn collect(ir: &Ir, facts: &FactCache, root: ValueId) -> Tree {
-	let mut seen: HashSet<OpId> = HashSet::new();
-	let mut ops: Vec<OpId> = Vec::new();
+	let mut seen: SmallSet<OpId> = SmallSet::new();
+	let mut ops: SmallVec<[OpId; 16]> = SmallVec::new();
 	let mut open_leaf = false;
-	let mut pending: Vec<ValueId> = vec![root];
-	let mut done: HashSet<ValueId> = HashSet::new();
+	let mut pending: SmallVec<[ValueId; 16]> = smallvec![root];
+	let mut done: SmallSet<ValueId> = SmallSet::new();
 	while let Some(value) = pending.pop() {
 		if !done.insert(value) {
 			continue;
@@ -384,10 +430,10 @@ fn in_fold_subset(tag: OpTag) -> bool {
 fn builtins_of<'r>(
 	registry: &'r FunctionRegistry,
 	kind: &OpKind,
-) -> Option<Vec<&'r dyn ScalarFunction>> {
+) -> Option<SmallVec<[&'r dyn ScalarFunction; 2]>> {
 	match kind {
 		OpKind::Expr(ExprOp::Call(function)) => match &function.function {
-			Function::Normal(name) => registry.get(name).map(|found| vec![found]),
+			Function::Normal(name) => registry.get(name).map(|found| smallvec![found]),
 			Function::Custom(_)
 			| Function::Script(_)
 			| Function::Model(_)
@@ -511,30 +557,55 @@ pub(crate) fn eligible_under(
 	policy: &CapabilityPolicy,
 ) -> Result<(), NotFoldable> {
 	let tree = collect(ir, facts, value);
-	let kinds: Vec<(OpId, &OpKind)> =
-		tree.ops.iter().filter_map(|op| ir.op(*op).map(|data| (*op, &data.kind))).collect();
+	let kinds: SmallVec<[(OpId, &OpKind, bool); 16]> = tree
+		.ops
+		.iter()
+		.filter_map(|op| ir.op(*op).map(|data| (*op, &data.kind, data.regions.is_empty())))
+		.collect();
 
-	let mut joined = effects::bottom();
+	let mut joined_set = EffectSet::PURE;
+	let mut joined_deps: SmallVec<[ContextDep; 2]> = SmallVec::new();
 	let mut failures = Fallibility::INFALLIBLE;
-	for (op, _) in &kinds {
+	for (op, kind, regionless) in &kinds {
 		// A field read off an object, geometry or scalar literal reads no record: only a record
 		// id, or an array that may hold one, is fetched.
 		if reads_a_field_of_a_plain_literal(ir, *op) {
 			failures = failures.union(Fallibility::VALUE);
 			continue;
 		}
-		joined = effects::join(&joined, &effects::of_with(ir, facts, cx, *op));
-		failures = failures.union(fallibility::of_with(ir, facts, cx, *op));
+		if *regionless
+			&& let OpKind::Expr(expr_op) = kind
+			&& !matches!(expr_op, ExprOp::Invoke | ExprOp::Call(_) | ExprOp::Method { .. })
+		{
+			let own = effects::local(ir, facts, cx, *op);
+			joined_set = joined_set.union(own.set);
+			for dep in own.context_deps {
+				if !joined_deps.contains(&dep) {
+					joined_deps.push(dep);
+				}
+			}
+			failures = failures.union(own.fallibility).union(fallibility::floor(own.set));
+		} else {
+			let full = effects::of_with(ir, facts, cx, *op);
+			joined_set = joined_set.union(full.set);
+			for dep in full.context_deps {
+				if !joined_deps.contains(&dep) {
+					joined_deps.push(dep);
+				}
+			}
+			failures = failures.union(fallibility::of_with(ir, facts, cx, *op));
+		}
 	}
 
 	// 1. the clock
-	let reads_now = kinds.iter().any(|(_, kind)| matches!(kind, OpKind::Expr(ExprOp::Now { .. })));
-	if reads_now || joined.set.contains(EffectSet::CLOCK) {
+	let reads_now =
+		kinds.iter().any(|(_, kind, _)| matches!(kind, OpKind::Expr(ExprOp::Now { .. })));
+	if reads_now || joined_set.contains(EffectSet::CLOCK) {
 		return Err(NotFoldable::Clock);
 	}
 
 	// 2. a stored function
-	let calls_udf = kinds.iter().any(|(_, kind)| match kind {
+	let calls_udf = kinds.iter().any(|(_, kind, _)| match kind {
 		OpKind::Expr(ExprOp::Call(function)) => matches!(function.function, Function::Custom(_)),
 		OpKind::Expr(_) | OpKind::Logical(_) | OpKind::Phys(_) => false,
 	});
@@ -544,18 +615,18 @@ pub(crate) fn eligible_under(
 
 	// 3. the principal
 	let reads_session_param =
-		kinds.iter().any(|(_, kind)| matches!(kind, OpKind::Expr(ExprOp::SessionParam { .. })));
-	let names_value = joined.context_deps.contains(&ContextDep::PrincipalValue);
-	let names_role = joined.context_deps.contains(&ContextDep::PrincipalRole);
+		kinds.iter().any(|(_, kind, _)| matches!(kind, OpKind::Expr(ExprOp::SessionParam { .. })));
+	let names_value = joined_deps.contains(&ContextDep::PrincipalValue);
+	let names_role = joined_deps.contains(&ContextDep::PrincipalRole);
 	if reads_session_param
-		|| joined.set.contains(EffectSet::READS_PRINCIPAL)
+		|| joined_set.contains(EffectSet::READS_PRINCIPAL)
 		|| names_value
 		|| names_role
 	{
 		let role_only = names_role
 			&& !reads_session_param
 			&& !names_value
-			&& !joined.set.contains(EffectSet::READS_PRINCIPAL);
+			&& !joined_set.contains(EffectSet::READS_PRINCIPAL);
 		return Err(NotFoldable::ContextDep(if role_only {
 			ContextDep::PrincipalRole
 		} else {
@@ -564,20 +635,20 @@ pub(crate) fn eligible_under(
 	}
 
 	// 4. records
-	if joined.set.contains(EffectSet::READS_DATA) {
+	if joined_set.contains(EffectSet::READS_DATA) {
 		return Err(NotFoldable::ReadsRecords);
 	}
 
 	// 5. every other effect
-	if joined.set != EffectSet::PURE {
-		return Err(NotFoldable::Effect(joined.set));
+	if joined_set != EffectSet::PURE {
+		return Err(NotFoldable::Effect(joined_set));
 	}
 
 	// 6. context dependences and the failure class
-	if let Some(dep) = joined.context_deps.iter().find(|dep| **dep != ContextDep::Capabilities) {
+	if let Some(dep) = joined_deps.iter().find(|dep| **dep != ContextDep::Capabilities) {
 		return Err(NotFoldable::ContextDep(dep.clone()));
 	}
-	let explained = joined.context_deps.contains(&ContextDep::Capabilities);
+	let explained = joined_deps.contains(&ContextDep::Capabilities);
 	let class = if failures.contains(Fallibility::DATA) {
 		FallibilityClass::Data
 	} else if failures.contains(Fallibility::CONTEXT) && !explained {
@@ -592,7 +663,7 @@ pub(crate) fn eligible_under(
 	}
 
 	// 7. the op subset
-	if kinds.iter().any(|(_, kind)| !in_fold_subset(kind.tag())) {
+	if kinds.iter().any(|(_, kind, _)| !in_fold_subset(kind.tag())) {
 		return Err(NotFoldable::NotConstantInputs);
 	}
 
@@ -602,7 +673,7 @@ pub(crate) fn eligible_under(
 	}
 
 	// 9. error scopes
-	for (op, _) in &kinds {
+	for (op, _, _) in &kinds {
 		for (region, _) in ancestors(ir, *op) {
 			match ir.region(region).map(|held| held.kind) {
 				Some(RegionKind::ErrorScope(_)) => {
@@ -615,10 +686,11 @@ pub(crate) fn eligible_under(
 	}
 
 	// 10. capabilities, then 11. purity
-	let callees: Vec<Option<Vec<&dyn ScalarFunction>>> = kinds
+	type CalleeGroup<'a> = Option<SmallVec<[&'a dyn ScalarFunction; 2]>>;
+	let callees: SmallVec<[CalleeGroup<'_>; 4]> = kinds
 		.iter()
-		.filter(|(_, kind)| is_call(kind))
-		.map(|(_, kind)| builtins_of(cx.registry, kind))
+		.filter(|(_, kind, _)| is_call(kind))
+		.map(|(_, kind, _)| builtins_of(cx.registry, kind))
 		.collect();
 	for callee in callees.iter().flatten() {
 		if callee.iter().any(|function| !policy.allows_call(function.name())) {

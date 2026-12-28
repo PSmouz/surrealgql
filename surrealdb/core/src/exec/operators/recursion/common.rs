@@ -16,6 +16,18 @@ pub(crate) const RECURSION_CONCURRENCY: usize = 16;
 /// reads, so a strategy may run a level's evaluations side by side.
 pub(crate) trait DepthBody: Sync {
 	fn eval<'a>(&'a self, value: &'a Value) -> BoxFut<'a, FlowResult<Value>>;
+
+	/// The body over each of `values`, one answer per value in order, short of the first
+	/// error. By default each value is evaluated on its own, with bounded concurrency.
+	fn eval_batch<'a>(&'a self, values: Vec<&'a Value>) -> BoxFut<'a, FlowResult<Vec<Value>>> {
+		Box::pin(eval_buffered(values.into_iter().map(|v| self.eval(v)).collect()))
+	}
+
+	/// The body over `value`, reached along the records `path`, which it reads as `$path`.
+	fn eval_on_path<'a>(&'a self, value: &'a Value, path: Value) -> BoxFut<'a, FlowResult<Value>> {
+		let _ = path;
+		self.eval(value)
+	}
 }
 
 /// The `{min..max}` range of a recursive idiom (`.{min..max}`) plus the resolved

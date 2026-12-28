@@ -11,8 +11,13 @@
 //!   number, answered as a 64-bit integer, or a text, and a result column that holds it has the
 //!   type of its value. The table holds the server's own settings, so a `SET` of a variable does
 //!   not change what it holds, and it holds nothing about the host the server runs on, such as a
-//!   path, the host name, the port or the operating system. A name MySQL has and the table does not
-//!   model reads as NULL.
+//!   path, the host name, the port or the operating system. The one host variable it answers is
+//!   `socket`, as an empty text: the server has no Unix-domain socket. A name MySQL has and the
+//!   table does not model reads as NULL.
+//!
+//! A `SET` of a numeric variable is checked as MySQL checks it where the server accepts the
+//! variable ([`mysql_integer_variable_range`]): the value must be an integer, and one outside the
+//! range of the variable is taken as the nearest end of it.
 
 use VariableScope::{Both, Global, Session};
 use thiserror::Error;
@@ -74,15 +79,29 @@ pub enum SystemVariableError {
 	/// `@@global.name` of a variable that only a session has. The name is the variable's own.
 	#[error("Variable '{0}' is a SESSION variable")]
 	SessionOnly(String),
+	/// A `SET` of a numeric variable to a value that is not an integer: a text, a number with a
+	/// fraction, a float or NULL. The name is the variable's own.
+	#[error("Incorrect argument type to variable '{0}'")]
+	WrongType(String),
 }
 
 impl SystemVariableError {
-	/// The MySQL error number: `ER_UNKNOWN_SYSTEM_VARIABLE` for an unknown name and
-	/// `ER_INCORRECT_GLOBAL_LOCAL_VAR` for a scope the variable does not have.
+	/// The MySQL error number: `ER_UNKNOWN_SYSTEM_VARIABLE` for an unknown name,
+	/// `ER_INCORRECT_GLOBAL_LOCAL_VAR` for a scope the variable does not have and
+	/// `ER_WRONG_TYPE_FOR_VAR` for a value of the wrong type.
 	pub const fn mysql_error_code(&self) -> u16 {
 		match self {
 			Self::Unknown(_) => 1193,
 			Self::SessionOnly(_) => 1238,
+			Self::WrongType(_) => 1232,
+		}
+	}
+
+	/// The SQLSTATE that goes with [`Self::mysql_error_code`].
+	pub const fn sqlstate(&self) -> [u8; 5] {
+		match self {
+			Self::Unknown(_) | Self::SessionOnly(_) => *b"HY000",
+			Self::WrongType(_) => *b"42000",
 		}
 	}
 
@@ -110,7 +129,18 @@ const VARIABLES: &[(&str, SystemVariable)] = &[
 	("collation_database", SystemVariable::Text(MYSQL_DEFAULT_COLLATION)),
 	("collation_server", SystemVariable::Text(MYSQL_DEFAULT_COLLATION)),
 	("default_storage_engine", SystemVariable::Text("InnoDB")),
+	// A read answers the server's default, ON, as for every variable here. A client that saves
+	// the value to restore it later, as `mysqldump` does, then restores a value MySQL accepts.
+	("foreign_key_checks", SystemVariable::Flag(true)),
+	// The seconds MySQL keeps the statistics columns of `information_schema` before it reads them
+	// again. The server computes `information_schema` on every read, so every value of the
+	// variable's range behaves as 0: a read never finds statistics older than itself.
+	("information_schema_stats_expiry", SystemVariable::Int(86_400)),
 	("init_connect", SystemVariable::Text("")),
+	// The seconds a row-lock wait lasts before it fails with error 1205: the default of every
+	// session. A session's `SET innodb_lock_wait_timeout` bounds its own waits and is what the
+	// session reads of the variable.
+	("innodb_lock_wait_timeout", SystemVariable::Int(50)),
 	("interactive_timeout", SystemVariable::Int(28_800)),
 	("license", SystemVariable::Text("GPL")),
 	("lower_case_table_names", SystemVariable::Int(0)),
@@ -123,6 +153,10 @@ const VARIABLES: &[(&str, SystemVariable)] = &[
 	("session_track_schema", SystemVariable::Flag(true)),
 	("session_track_state_change", SystemVariable::Flag(false)),
 	("session_track_system_variables", SystemVariable::Text("")),
+	// The server listens on TCP only, so there is no socket file to name. A client that prefers a
+	// Unix socket to TCP reads this to find the file and stays on its TCP connection when it is
+	// empty; a NULL here is not a text a client can read.
+	("socket", SystemVariable::Text("")),
 	("sql_auto_is_null", SystemVariable::Flag(false)),
 	("sql_mode", SystemVariable::Text(SQL_MODE)),
 	("system_time_zone", SystemVariable::Text("UTC")),
@@ -147,6 +181,52 @@ pub fn mysql_system_variable(name: &str) -> Option<SystemVariable> {
 /// lower case and none is listed twice.
 pub fn mysql_system_variables() -> &'static [(&'static str, SystemVariable)] {
 	VARIABLES
+}
+
+/// The numeric variables whose `SET` the server checks, with the least and the greatest value each
+/// accepts. Each is a variable of both scopes: `SET`, `SET SESSION`, `SET GLOBAL` and the
+/// `@@name`, `@@session.name`, `@@global.name` spellings all assign it, and `DEFAULT` is a value of
+/// every one.
+const INTEGER_SETTINGS: &[(&str, IntegerRange)] = &[
+	(
+		"information_schema_stats_expiry",
+		IntegerRange {
+			min: 0,
+			max: 31_536_000,
+		},
+	),
+	(
+		"innodb_lock_wait_timeout",
+		IntegerRange {
+			min: 1,
+			max: 1_073_741_824,
+		},
+	),
+];
+
+/// The values a numeric variable accepts, from `min` to `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegerRange {
+	pub min: i64,
+	pub max: i64,
+}
+
+impl IntegerRange {
+	/// Whether `value` lies within the range. MySQL takes a value outside it as the nearest end
+	/// of the range, and answers the `SET` with a warning.
+	pub fn contains(self, value: i128) -> bool {
+		(i128::from(self.min)..=i128::from(self.max)).contains(&value)
+	}
+}
+
+/// The range of the numeric variable `name` when a `SET` of it is checked as MySQL checks it, or
+/// `None` for any other name. A `SET` of a variable that has a range is refused for a value that
+/// is not an integer ([`SystemVariableError::WrongType`]).
+pub fn mysql_integer_variable_range(name: &str) -> Option<IntegerRange> {
+	INTEGER_SETTINGS
+		.iter()
+		.find(|(known, _)| known.eq_ignore_ascii_case(name))
+		.map(|(_, range)| *range)
 }
 
 /// The name of the variable `name` as MySQL spells it and the scopes it can be read in, or `None`

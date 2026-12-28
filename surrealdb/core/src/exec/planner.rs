@@ -274,10 +274,6 @@ pub struct Planner<'ctx> {
 	/// table, parameter and function the statement names is loaded when it
 	/// runs, as the catalog then stands ([`Self::late_binding`]).
 	late_bound: bool,
-	/// Whether the statement being planned is one a block compiles when it
-	/// reaches it, after the block's first schema statement, rather than when
-	/// the block is planned ([`Self::compiled_when_reached`]).
-	when_reached: bool,
 	/// How the statement being planned reaches what code it runs may redefine
 	/// while it runs ([`CatalogWithin`]).
 	within: CatalogWithin,
@@ -312,6 +308,9 @@ pub struct Planner<'ctx> {
 	/// Whether this planner plans a statement the statement cache keeps, whose write may link
 	/// its table's stages ([`Self::linking_stages`]).
 	stages_linked: bool,
+	/// Whether `OPTION IMPORT` is in force for the statement this planner plans, when no
+	/// speculation carries the session's options ([`Self::with_import`]).
+	import: bool,
 }
 
 /// How a statement reaches the catalog objects that code it runs may redefine
@@ -384,7 +383,6 @@ impl<'ctx> Planner<'ctx> {
 			speculation: None,
 			late_after_schema: false,
 			late_bound: false,
-			when_reached: false,
 			within: CatalogWithin::default(),
 			stored_clause: false,
 			trusts_index_shapes: false,
@@ -393,6 +391,7 @@ impl<'ctx> Planner<'ctx> {
 			named_targets: Arc::from(Vec::new()),
 			stages_inline: false,
 			stages_linked: false,
+			import: false,
 		}
 	}
 
@@ -433,7 +432,6 @@ impl<'ctx> Planner<'ctx> {
 			speculation: None,
 			late_after_schema: false,
 			late_bound: false,
-			when_reached: false,
 			within: CatalogWithin::default(),
 			stored_clause: false,
 			trusts_index_shapes: false,
@@ -442,6 +440,7 @@ impl<'ctx> Planner<'ctx> {
 			named_targets: Arc::from(Vec::new()),
 			stages_inline: false,
 			stages_linked: false,
+			import: false,
 		}
 	}
 
@@ -469,6 +468,19 @@ impl<'ctx> Planner<'ctx> {
 	pub(crate) fn with_perms_suppressed(mut self, suppressed: bool) -> Self {
 		self.perms_suppressed = suppressed;
 		self
+	}
+
+	/// Compile under `OPTION IMPORT` when `import` is set.
+	#[must_use]
+	pub(crate) fn with_import(mut self, import: bool) -> Self {
+		self.import = import;
+		self
+	}
+
+	/// Whether `OPTION IMPORT` is in force for what this planner plans.
+	pub(crate) fn importing(&self) -> bool {
+		self.import
+			|| self.speculation.as_ref().is_some_and(|speculating| speculating.options.import)
 	}
 
 	/// The runtime's `should_check_perms(View)` answer for a read of `ns`/`db`
@@ -663,11 +675,16 @@ impl<'ctx> Planner<'ctx> {
 	}
 
 	/// The names this planner never resolves a value for at plan time: the
-	/// row parameters, and every name bound around what it plans
-	/// ([`Self::param_is_shadowed`]), whose value is the one the binding
-	/// gives it when the plan runs, not the ambient context's.
+	/// row parameters, the names a recursion binds per hop (`$from`, `$next`,
+	/// `$path`, `$target`, read by its modifiers and by the statements they
+	/// hold; its markers' names are bound by the plan itself), and
+	/// every name bound around what it plans ([`Self::param_is_shadowed`]),
+	/// whose value is the one the binding gives it when the plan runs, not the
+	/// ambient context's. A name of these that no binding reaches reads the
+	/// context's value when the plan runs, as it would at plan time.
 	pub(crate) fn row_scoped(&self) -> Vec<&str> {
 		let mut names: Vec<&str> = util::SELECT_ITERATION_PARAMS.to_vec();
+		names.extend(["from", "next", "path", "target"]);
 		names.extend(self.shadowed_params.iter().map(String::as_str));
 		names
 	}
@@ -941,14 +958,28 @@ impl<'ctx> Planner<'ctx> {
 		definition: &crate::catalog::FunctionDefinition,
 	) -> Option<Option<Arc<crate::iam::Auth>>> {
 		let limit = crate::iam::AuthLimit::try_from(&definition.auth_limit).ok()?;
-		Some(self.auth.as_ref().map(|auth| Arc::new(auth.new_limited(&limit))))
+		Some(self.auth.as_ref().map(|auth| {
+			let narrowed = auth.new_limited(&limit);
+			if narrowed == **auth {
+				Arc::clone(auth)
+			} else {
+				Arc::new(narrowed)
+			}
+		}))
 	}
 
 	/// This planner, its principal capped by `limit`: the planner for a
 	/// clause that runs under the `AUTH LIMIT` of the definition holding it.
 	pub(crate) fn limited(&self, limit: &crate::iam::AuthLimit) -> Planner<'ctx> {
 		let mut planner = self.shadowing([]);
-		planner.auth = self.auth.as_ref().map(|auth| Arc::new(auth.new_limited(limit)));
+		planner.auth = self.auth.as_ref().map(|auth| {
+			let narrowed = auth.new_limited(limit);
+			if narrowed == **auth {
+				Arc::clone(auth)
+			} else {
+				Arc::new(narrowed)
+			}
+		});
 		planner
 	}
 
@@ -1049,9 +1080,24 @@ impl<'ctx> Planner<'ctx> {
 		})
 	}
 
+	/// Derives the body-scoped [`Planner`] for `snapshot` without re-binding its
+	/// body, used when walking an already-bound call path (`StatementPlanner::caller`).
+	pub(crate) async fn prepare_caller(
+		&self,
+		snapshot: &Arc<crate::kvs::cache::ds::FunctionSnapshot>,
+	) -> Result<Planner<'ctx>, PrepareError> {
+		let (Some(_), Some(_)) = (&self.txn, self.ns_db_ids().await) else {
+			return Err(PrepareError::NoDatabase);
+		};
+		let _ = snapshot.body().map_err(PrepareError::Bind)?;
+		let (planner, _) = self.body_scope(snapshot).ok_or(PrepareError::AuthLimit)?;
+		Ok(planner)
+	}
+
 	/// The planner a body of `snapshot` is compiled with, and the frame it
 	/// compiles in: this planner's principal capped by the definition's
-	/// `AUTH LIMIT`, one re-entry deeper, with the arguments shadowed and the
+	/// `AUTH LIMIT`, with permission enforcement suppressed for a `SECURITY
+	/// DEFINER` definition, one re-entry deeper, with the arguments shadowed and the
 	/// calling statement's shadowed names kept shadowed, so that a name the
 	/// caller binds is a run-time lookup in the body and never a plan-time
 	/// value. The stamp of the statement's `VERSION` carries over: a body runs
@@ -1079,6 +1125,11 @@ impl<'ctx> Planner<'ctx> {
 		planner.within = CatalogWithin::default();
 		planner.depth = self.depth + 1;
 		planner.auth = self.function_principal(definition)?;
+		// A definer's body is planned as it runs ([`crate::exec::vm::function::call`]): with no
+		// permission enforced, so the frame of the unit it lowers to is a suppressed one.
+		if definition.security == crate::catalog::FunctionSecurity::Definer {
+			planner.perms_suppressed = true;
+		}
 		let frame = FunctionFrame {};
 		planner.function_path.push(frame.clone());
 		planner.depth_sites = None;
@@ -1116,7 +1167,6 @@ impl<'ctx> Planner<'ctx> {
 			speculation: None,
 			late_after_schema: self.late_after_schema,
 			late_bound: false,
-			when_reached: false,
 			within: CatalogWithin::default(),
 			stored_clause: false,
 			trusts_index_shapes: false,
@@ -1125,6 +1175,7 @@ impl<'ctx> Planner<'ctx> {
 			named_targets: Arc::from(Vec::new()),
 			stages_inline: false,
 			stages_linked: false,
+			import: false,
 		}
 	}
 
@@ -1137,6 +1188,7 @@ impl<'ctx> Planner<'ctx> {
 		let mut planner = self.shadowing(std::iter::empty());
 		planner.ctx = crate::ctx::Context::new_isolated(&self.ctx).freeze();
 		planner.request_root = false;
+		planner.import = false;
 		planner
 	}
 
@@ -1172,7 +1224,6 @@ impl<'ctx> Planner<'ctx> {
 			speculation: self.speculation.clone(),
 			late_after_schema: self.late_after_schema,
 			late_bound: self.late_bound,
-			when_reached: self.when_reached,
 			within: self.within,
 			stored_clause: self.stored_clause,
 			trusts_index_shapes: self.trusts_index_shapes,
@@ -1181,6 +1232,7 @@ impl<'ctx> Planner<'ctx> {
 			named_targets: Arc::clone(&self.named_targets),
 			stages_inline: self.stages_inline,
 			stages_linked: self.stages_linked,
+			import: self.import,
 		}
 	}
 
@@ -1718,6 +1770,7 @@ pub(crate) async fn plan_statement_on(
 		auth,
 		depth,
 		speculation,
+		false,
 		perms_suppressed,
 		&[],
 		false,
@@ -1746,6 +1799,7 @@ pub(crate) async fn plan_binding_value(
 		0,
 		speculation,
 		false,
+		false,
 		&[],
 		false,
 		true,
@@ -1770,6 +1824,7 @@ pub(crate) async fn plan_statement_scoped(
 	txn: Arc<crate::kvs::Transaction>,
 	auth: Option<Arc<crate::iam::Auth>>,
 	depth: u32,
+	import: bool,
 	perms_suppressed: bool,
 	shadowed: &[String],
 	binds_rows: bool,
@@ -1782,6 +1837,7 @@ pub(crate) async fn plan_statement_scoped(
 		auth,
 		depth,
 		None,
+		import,
 		perms_suppressed,
 		shadowed,
 		false,
@@ -1807,6 +1863,7 @@ pub(crate) async fn plan_request_statement_scoped(
 	registry: &FunctionRegistry,
 	txn: Arc<crate::kvs::Transaction>,
 	auth: Option<Arc<crate::iam::Auth>>,
+	import: bool,
 	perms_suppressed: bool,
 	shadowed: &[String],
 	binds_rows: bool,
@@ -1820,6 +1877,7 @@ pub(crate) async fn plan_request_statement_scoped(
 		auth,
 		0,
 		None,
+		import,
 		perms_suppressed,
 		shadowed,
 		true,
@@ -1900,10 +1958,11 @@ pub(crate) async fn request_statement_rejection(
 	registry: &FunctionRegistry,
 	txn: Arc<crate::kvs::Transaction>,
 	auth: Option<Arc<crate::iam::Auth>>,
+	import: bool,
 	position: usize,
 ) -> Option<crate::exec::vm::payload::Refusal> {
 	let (ns, db) = session_ns_db(ctx);
-	let mut planner = Planner::with_txn(ctx, registry, txn, ns, db);
+	let mut planner = Planner::with_txn(ctx, registry, txn, ns, db).with_import(import);
 	if let Some(auth) = auth {
 		planner = planner.with_auth(auth);
 	}
@@ -1932,6 +1991,7 @@ async fn plan_statement_with(
 	auth: Option<Arc<crate::iam::Auth>>,
 	depth: u32,
 	speculation: Option<Arc<crate::dbs::Options>>,
+	import: bool,
 	perms_suppressed: bool,
 	shadowed: &[String],
 	request_root: bool,
@@ -1957,10 +2017,34 @@ async fn plan_statement_with(
 			reason: why,
 		}));
 	}
+	// An `INSERT` of literal rows is planned as the `INSERT` of a variable read
+	// when it runs, and runs with the rows bound to it.
+	if let Some((freed, literals)) = crate::exec::vm::serve::free_insert_rows(&op, ctx) {
+		let mut shadowed = shadowed.to_vec();
+		shadowed.extend(literals.iter().map(|(name, _)| name.clone()));
+		let plan = Box::pin(plan_statement_with(
+			freed,
+			ctx,
+			registry,
+			txn,
+			auth,
+			depth,
+			speculation,
+			import,
+			perms_suppressed,
+			&shadowed,
+			request_root,
+			binds_rows,
+			named_targets,
+		))
+		.await?;
+		return Ok(Arc::new(crate::exec::vm::serve::LiteralBound::new(plan, literals)));
+	}
 	let _compiling = RequestTiming::begin();
 	let (ns, db) = session_ns_db(ctx);
 	let mut planner = Planner::with_txn(ctx, registry, txn, ns, db)
 		.with_depth(depth)
+		.with_import(import)
 		.with_perms_suppressed(perms_suppressed)
 		.trusting_index_shapes(op.read_only());
 	if binds_rows {
@@ -1970,7 +2054,13 @@ async fn plan_statement_with(
 		planner = planner.with_auth(auth);
 	}
 	if request_root {
-		planner = planner.at_request_root().linking_stages();
+		if matches!(op, LogicalOp::Ddl(_)) {
+			planner = planner.late_binding().at_request_root();
+		} else if !named_targets.is_empty() {
+			planner = planner.at_request_root().linking_stages();
+		} else {
+			planner = planner.at_request_root();
+		}
 	}
 	if !shadowed.is_empty() {
 		planner = planner.shadowing(shadowed.iter().cloned());

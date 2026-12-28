@@ -23,6 +23,7 @@ use crate::val::{
 
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum GeometryKind {
 	Point,
 	Line,
@@ -95,6 +96,7 @@ impl From<crate::types::PublicGeometryKind> for GeometryKind {
 /// The kind, or data type, of a value or field.
 #[revisioned(revision = 2, serialize = false)]
 #[derive(Debug, Default, Eq, PartialEq, surrealdb_stored_derive::DynHash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Kind {
 	/// The most generic type, can be anything.
 	#[default]
@@ -138,15 +140,31 @@ pub enum Kind {
 	Geometry(Vec<GeometryKind>),
 	/// An either type.
 	/// Can be any of the kinds in the vec.
-	Either(Vec<Kind>),
+	Either(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::either_kind))]
+		Vec<Kind>,
+	),
 	/// A set type.
-	Set(Box<Kind>, Option<u64>),
+	Set(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::nested_kind))]
+		Box<Kind>,
+		Option<u64>,
+	),
 	/// An array type.
-	Array(Box<Kind>, Option<u64>),
+	Array(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::nested_kind))]
+		Box<Kind>,
+		Option<u64>,
+	),
 	/// A function type.
 	/// The first option is the argument types, the second is the optional
 	/// return type.
-	Function(Option<Vec<Kind>>, Option<Box<Kind>>),
+	Function(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::nested_kind))]
+		Option<Vec<Kind>>,
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::nested_kind))]
+		Option<Box<Kind>>,
+	),
 	/// A range type.
 	Range,
 	/// A literal type.
@@ -188,7 +206,10 @@ pub enum Kind {
 	/// An inline enum type: a string constrained to an ordered set of labels, in declaration
 	/// order.
 	#[revision(start = 2)]
-	Enum(Vec<String>),
+	Enum(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
+		Vec<String>,
+	),
 	/// An arbitrary-precision decimal number
 	BigDecimal,
 	/// A type declared by `DEFINE TYPE`, by name. What it admits is the catalog's to say: a value
@@ -522,9 +543,12 @@ impl Kind {
 			return true;
 		}
 		match (self, new) {
-			// A value conforming to a union conforms, unchanged, to one of its
-			// arms.
+			// A value conforming to a union or non-empty inline enum conforms,
+			// unchanged, to one of its arms or labels.
 			(Kind::Either(old), _) => !old.is_empty() && old.iter().all(|k| k.widens_to(new)),
+			(Kind::Enum(old), _) if !old.is_empty() => old
+				.iter()
+				.all(|l| Kind::Literal(KindLiteral::String(l.as_str().into())).widens_to(new)),
 			(_, Kind::Either(arms)) => {
 				let domain = self.coerce_domain();
 				for arm in arms {
@@ -574,21 +598,125 @@ impl Kind {
 			// An enum is a string, and an inline enum widens to one whose labels include its own.
 			(Kind::Enum(_), Kind::String) => true,
 			(Kind::Enum(old), Kind::Enum(new)) => old.iter().all(|l| new.contains(l)),
+			(Kind::Array(_, Some(0)), Kind::Literal(KindLiteral::Array(new))) => new.is_empty(),
+			(Kind::Literal(lit), new) => match (lit, new) {
+				(KindLiteral::String(_), Kind::String) => true,
+				(KindLiteral::String(s), Kind::Enum(labels)) => {
+					labels.iter().any(|l| l == s.as_str())
+				}
+				(KindLiteral::Integer(_), Kind::Int | Kind::Number) => true,
+				(KindLiteral::Float(_), Kind::Float | Kind::Number) => true,
+				(KindLiteral::Decimal(_), Kind::Decimal | Kind::Number) => true,
+				(KindLiteral::Duration(_), Kind::Duration) => true,
+				(KindLiteral::Bool(_), Kind::Bool) => true,
+				(KindLiteral::Array(old), Kind::Literal(KindLiteral::Array(new))) => {
+					old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.widens_to(b))
+				}
+				(KindLiteral::Array(old), Kind::Array(new_inner, new_len)) => {
+					(new_len.is_none() || *new_len == Some(old.len() as u64))
+						&& old.iter().all(|e| e.widens_to(new_inner))
+				}
+				(KindLiteral::Object(_), Kind::Object) => true,
+				(KindLiteral::Object(old), Kind::Literal(KindLiteral::Object(new))) => {
+					old.iter().all(|(k, old_kind)| {
+						new.get(k).is_some_and(|new_kind| old_kind.widens_to(new_kind))
+					}) && new
+						.iter()
+						.all(|(k, new_kind)| old.contains_key(k) || new_kind.admits_none())
+				}
+				_ => false,
+			},
 			_ => false,
 		}
 	}
 
-	/// Whether `self` and `other` are literal kinds no value conforms to both:
-	/// two string literals, or two integer literals, of different values. Any
-	/// other pair is not claimed disjoint, since a literal may coerce a value
-	/// of another kind.
+	/// Whether `NONE` conforms to this kind regardless of how named types
+	/// resolve.
+	fn admits_none(&self) -> bool {
+		match self {
+			Kind::None | Kind::Any => true,
+			Kind::Either(arms) => arms.iter().any(Self::admits_none),
+			Kind::Null
+			| Kind::Bool
+			| Kind::Bytes
+			| Kind::Datetime
+			| Kind::Date
+			| Kind::Time
+			| Kind::Timestamp
+			| Kind::Interval
+			| Kind::Decimal
+			| Kind::BigDecimal
+			| Kind::Duration
+			| Kind::Float
+			| Kind::Int
+			| Kind::I8
+			| Kind::U8
+			| Kind::I16
+			| Kind::U16
+			| Kind::I32
+			| Kind::U32
+			| Kind::U64
+			| Kind::F16
+			| Kind::F32
+			| Kind::Number
+			| Kind::Object
+			| Kind::String
+			| Kind::Uuid
+			| Kind::Regex
+			| Kind::Table(_)
+			| Kind::Record(_)
+			| Kind::Geometry(_)
+			| Kind::Set(..)
+			| Kind::Array(..)
+			| Kind::Function(..)
+			| Kind::Range
+			| Kind::Literal(_)
+			| Kind::File(_)
+			| Kind::Enum(_)
+			| Kind::Named(_) => false,
+		}
+	}
+
+	/// Whether no value conforming unchanged to `self` can coerce to `other`:
+	/// kinds with disjoint coercion domains, distinct scalar literals or enum
+	/// labels, numeric literals of unequal mathematical value, tuple literals
+	/// of different lengths or with a disjoint slot, and object shapes with an
+	/// incompatible key that cannot be omitted from both.
 	fn excludes_literal(&self, other: &Kind) -> bool {
 		match (self, other) {
+			(Kind::Either(arms), other) => {
+				!arms.is_empty() && arms.iter().all(|arm| arm.excludes_literal(other))
+			}
+			(me, Kind::Either(arms)) => arms.iter().all(|arm| me.excludes_literal(arm)),
+			_ if self.coerce_domain() & other.coerce_domain() == 0 => true,
 			(Kind::Literal(KindLiteral::String(a)), Kind::Literal(KindLiteral::String(b))) => {
 				a != b
 			}
-			(Kind::Literal(KindLiteral::Integer(a)), Kind::Literal(KindLiteral::Integer(b))) => {
+			(Kind::Literal(KindLiteral::String(s)), Kind::Enum(labels))
+			| (Kind::Enum(labels), Kind::Literal(KindLiteral::String(s))) => {
+				!labels.iter().any(|l| l == s.as_str())
+			}
+			(Kind::Enum(a), Kind::Enum(b)) => !a.is_empty() && !a.iter().any(|l| b.contains(l)),
+			(Kind::Literal(KindLiteral::Bool(a)), Kind::Literal(KindLiteral::Bool(b))) => a != b,
+			(Kind::Literal(KindLiteral::Duration(a)), Kind::Literal(KindLiteral::Duration(b))) => {
 				a != b
+			}
+			(Kind::Literal(a), Kind::Literal(b))
+				if let (Some(na), Some(nb)) = (a.number(), b.number()) =>
+			{
+				na != nb
+			}
+			(Kind::Literal(KindLiteral::Array(a)), Kind::Literal(KindLiteral::Array(b))) => {
+				a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.excludes_literal(y))
+			}
+			(Kind::Literal(KindLiteral::Object(a)), Kind::Literal(KindLiteral::Object(b))) => {
+				a.iter().any(|(k, ka)| !ka.can_be_none() && !b.contains_key(k))
+					|| b.iter().any(|(k, kb)| !kb.can_be_none() && !a.contains_key(k))
+					|| a.iter().any(|(k, ka)| {
+						b.get(k).is_some_and(|kb| {
+							(!ka.can_be_none() || !kb.can_be_none()) && ka.excludes_literal(kb)
+						})
+					})
 			}
 			_ => false,
 		}
@@ -599,7 +727,17 @@ impl Kind {
 	fn coerce_domain(&self) -> u32 {
 		use coerce_domain as d;
 		match self {
-			Kind::Any | Kind::Literal(_) => d::ALL,
+			Kind::Any => d::ALL,
+			Kind::Literal(lit) => match lit {
+				KindLiteral::String(_) => d::STRING,
+				KindLiteral::Integer(_) | KindLiteral::Float(_) | KindLiteral::Decimal(_) => {
+					d::NUMBER
+				}
+				KindLiteral::Duration(_) => d::DURATION,
+				KindLiteral::Bool(_) => d::BOOL,
+				KindLiteral::Array(_) => d::ARRAY,
+				KindLiteral::Object(_) => d::OBJECT,
+			},
 			Kind::None => d::NONE,
 			Kind::Null => d::NULL,
 			Kind::Bool => d::BOOL,
@@ -1783,14 +1921,21 @@ impl From<Kind> for crate::types::PublicKind {
 
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum KindLiteral {
 	String(Strand),
 	Integer(i64),
 	Float(f64),
 	Decimal(Decimal),
 	Duration(Duration),
-	Array(Vec<Kind>),
-	Object(BTreeMap<Strand, Kind>),
+	Array(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::nested_kind))]
+		Vec<Kind>,
+	),
+	Object(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::nested_kind))]
+		BTreeMap<Strand, Kind>,
+	),
 	// This variant is just for a performance optimization.
 	// Should probably be removed when we have a planner.
 	//DiscriminatedObject(String, Vec<BTreeMap<String, Kind>>),
@@ -1934,6 +2079,19 @@ impl Hash for KindLiteral {
 }
 
 impl KindLiteral {
+	fn number(&self) -> Option<Number> {
+		match self {
+			Self::Integer(v) => Some(Number::Int(*v)),
+			Self::Float(v) => Some(Number::Float(*v)),
+			Self::Decimal(v) => Some(Number::Decimal(*v)),
+			Self::String(_)
+			| Self::Duration(_)
+			| Self::Array(_)
+			| Self::Object(_)
+			| Self::Bool(_) => None,
+		}
+	}
+
 	pub fn to_kind(&self) -> Kind {
 		match self {
 			Self::String(_) => Kind::String,
@@ -2458,6 +2616,28 @@ mod widening_tests {
 		"{ a: int }",
 		"{ a: number }",
 		"{ a: int, b: option<string> }",
+		"{ a: int, b: null | string }",
+		"{ a: int, b: mood }",
+		"{ a: int, b: option<mood> }",
+		"{}",
+		"[]",
+		"[int, string]",
+		"[number, string]",
+		"[int, float]",
+		"array<int, 0>",
+		"array<int | string>",
+		"array<int | string, 2>",
+		"array<int | string, 3>",
+		"array<int | float>",
+		"enum<'a', 'b'>",
+		"enum<'a', 'b', 'c'>",
+		"true",
+		"false",
+		"1",
+		"1.5f",
+		"3dec",
+		"1s",
+		"'a'",
 		"'a' | 'b'",
 		"'a' | 'b' | 'c'",
 		"'b' | 'a'",
@@ -2465,17 +2645,32 @@ mod widening_tests {
 		"1 | 2",
 		"1 | 2 | 3",
 		"3 | 1 | 2",
+		"1.0f | int",
+		"2.0f | 1",
 		"1 | 'a'",
 		"int | 'a'",
 		"'a' | int",
+		"{ tag: 'a', x: int } | { tag: 'b', y: string }",
+		"{ tag: 'b', y: string } | { tag: 'a', x: number }",
+		"{ x: int, y: int }",
+		"{ x: option<int>, y: int }",
+		"{ x: option<string>, y: float } | { x: int, y: number }",
+		"{ x: string, y: float } | { x: option<int>, y: number }",
+		"{ x: option<string>, y: float } | { x: option<int>, y: number }",
+		"{ x: 'a' }",
+		"{ x: option<'a'> }",
+		"{ x: option<'b'> } | { x: string }",
+		"{ x: 'b' } | { x: option<string> }",
 	];
 
 	const VALUES: &[&str] = &[
 		"NONE",
 		"NULL",
 		"true",
+		"false",
 		"0",
 		"1",
+		"2u8",
 		"-7",
 		"9007199254740993",
 		"1.5f",
@@ -2490,6 +2685,8 @@ mod widening_tests {
 		"u'00000000-0000-0000-0000-000000000001'",
 		"[]",
 		"[1, 2]",
+		"[1, 'a']",
+		"[1, 2f]",
 		"[1.5f, 2]",
 		"[1, NONE]",
 		"{1, 2}",
@@ -2498,6 +2695,13 @@ mod widening_tests {
 		"{ a: 1.5f }",
 		"{ a: 1, b: 'x' }",
 		"{ a: 1, c: 2 }",
+		"{ tag: 'a', x: 1 }",
+		"{ x: 'a' }",
+		"{ x: 'b' }",
+		"{ x: NONE }",
+		"{ x: 1, y: 1 }",
+		"{ x: NONE, y: 1 }",
+		"{ y: 1 }",
 		"a:1",
 		"b:1",
 		"c:1",
@@ -2515,6 +2719,28 @@ mod widening_tests {
 		)
 	}
 
+	/// Variant-exact equality across numbers and collections, matching the
+	/// representation check `ValueTest::conforms` applies.
+	fn same_value_repr(a: &Value, b: &Value) -> bool {
+		match (a, b) {
+			(Value::Number(a), Value::Number(b)) => {
+				std::mem::discriminant(a) == std::mem::discriminant(b) && a == b
+			}
+			(Value::Array(a), Value::Array(b)) => {
+				a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_value_repr(x, y))
+			}
+			(Value::Set(a), Value::Set(b)) => {
+				a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_value_repr(x, y))
+			}
+			(Value::Object(a), Value::Object(b)) => {
+				a.len() == b.len()
+					&& a.iter()
+						.all(|(k, x)| b.get(k.as_str()).is_some_and(|y| same_value_repr(x, y)))
+			}
+			(a, b) => std::mem::discriminant(a) == std::mem::discriminant(b) && a == b,
+		}
+	}
+
 	/// `widens_to` is a promise about coercion: every value that conforms to
 	/// the old kind, one coercion to it returns unchanged, also conforms to
 	/// the new kind unchanged. Checked over every pair of a matrix of kinds
@@ -2530,11 +2756,13 @@ mod widening_tests {
 					continue;
 				}
 				for (value_text, value) in &values {
-					let conforms = value.clone().coerce_to_kind(old).is_ok_and(|v| v == *value);
+					let conforms =
+						value.clone().coerce_to_kind(old).is_ok_and(|v| same_value_repr(&v, value));
 					if !conforms {
 						continue;
 					}
-					let kept = value.clone().coerce_to_kind(new).is_ok_and(|v| v == *value);
+					let kept =
+						value.clone().coerce_to_kind(new).is_ok_and(|v| same_value_repr(&v, value));
 					if !kept {
 						failures.push(format!("{old_text} -> {new_text} changes {value_text}"));
 					}
@@ -2554,7 +2782,45 @@ mod widening_tests {
 			("array<int>", "array<number>"),
 			("'a' | 'b'", "'a' | 'b' | 'c'"),
 			("'a' | 'b'", "'c' | 'a' | 'b'"),
+			("'a' | 'b'", "string"),
+			("'a' | 'b'", "enum<'a', 'b', 'c'>"),
+			("enum<'a', 'b'>", "'a' | 'b' | 'c'"),
 			("1 | 2", "1 | 2 | 3"),
+			("1 | 2", "int"),
+			("1 | 2", "number"),
+			("1 | 2", "string | int"),
+			("1", "2.0f | 1"),
+			("1.5f | 2.5f", "float"),
+			("1.5f | 2.5f", "number"),
+			("1dec | 2dec", "decimal"),
+			("1dec | 2dec", "number"),
+			("true", "bool"),
+			("false | true", "bool"),
+			("1s | 2s", "duration"),
+			("{}", "object"),
+			("{ a: int }", "object"),
+			("{ a: int }", "{ a: number }"),
+			("{ a: int }", "{ a: int, b: option<int> }"),
+			("{ a: int }", "{ a: int, b: option<mood> }"),
+			("[]", "array"),
+			("[]", "array<int>"),
+			("[]", "array<int, 0>"),
+			("array<int, 0>", "[]"),
+			("[int, string]", "[number, string]"),
+			("[int, string]", "array"),
+			("[int, string]", "array<int | string>"),
+			("[int, string]", "array<int | string, 2>"),
+			(
+				"{ tag: 'a', x: int } | { tag: 'b', y: string }",
+				"{ tag: 'b', y: string } | { tag: 'a', x: number }",
+			),
+			("{ x: 'a' }", "{ x: option<'b'> } | { x: string }"),
+			("{ x: option<'a'> }", "{ x: 'b' } | { x: option<string> }"),
+			("{ x: int, y: int }", "{ x: option<string>, y: float } | { x: int, y: number }"),
+			(
+				"{ x: option<int>, y: int }",
+				"{ x: string, y: float } | { x: option<int>, y: number }",
+			),
 			("date", "date | datetime"),
 			("mood", "option<mood>"),
 		] {
@@ -2566,7 +2832,29 @@ mod widening_tests {
 			("option<int>", "int"),
 			("'a' | 'b'", "'a'"),
 			("'a' | 'b' | 'c'", "'a' | 'b'"),
+			("'a' | 'b'", "enum<'a'>"),
 			("1 | 2", "2"),
+			("1", "float"),
+			("1", "decimal"),
+			("1", "u8"),
+			("1", "1.0f"),
+			("1", "1dec"),
+			("1 | 2", "float | int"),
+			("1 | 2", "1.0f | int"),
+			("1.5f", "decimal"),
+			("{ a: int }", "{}"),
+			("{ a: int }", "{ a: float }"),
+			("{ a: int }", "{ a: int, b: int }"),
+			("{ a: int }", "{ a: int, b: null | int }"),
+			("{ a: int }", "{ a: int, b: mood }"),
+			(
+				"{ x: option<int>, y: int }",
+				"{ x: option<string>, y: float } | { x: option<int>, y: number }",
+			),
+			("[int, string]", "[float, string]"),
+			("[int, string]", "array<int | string, 3>"),
+			("[int, string]", "set<int | string>"),
+			("[int, float]", "array<int | float>"),
 			// The earlier arm coerces the value, since each of these coerces from the others.
 			("date", "datetime | date"),
 			("datetime", "timestamp | datetime"),
@@ -2574,6 +2862,7 @@ mod widening_tests {
 			// A named type may coerce any value, so an arm before the one it widens to may take
 			// it.
 			("int", "mood | int"),
+			("1", "mood | int"),
 		] {
 			assert!(!kind(old).widens_to(&kind(new)), "{old} -> {new}");
 		}

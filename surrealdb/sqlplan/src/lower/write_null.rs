@@ -207,6 +207,36 @@ pub(super) fn membership(value: Expr, items: Vec<Expr>, negated: bool) -> Expr {
 	})
 }
 
+/// `value IN (<items>)` where `items` evaluates to the array of the values of a subquery. Like
+/// [`membership`], except that no value is in an empty set, a NULL one included.
+pub(super) fn membership_of(value: Expr, items: Expr, negated: bool) -> Expr {
+	once(value, "_sql_value", |value| {
+		once(items, "_sql_items", |items| {
+			let contains_null = raw(
+				raw(null(), BinaryOperator::Inside, items.clone()),
+				BinaryOperator::Or,
+				raw(Expr::Literal(Literal::None), BinaryOperator::Inside, items.clone()),
+			);
+			choose(
+				vec![
+					(
+						raw(
+							items.clone(),
+							BinaryOperator::Equal,
+							Expr::Literal(Literal::Array(vec![])),
+						),
+						boolean(negated),
+					),
+					(null_test(value.clone()), null()),
+					(raw(value, BinaryOperator::Inside, items), boolean(!negated)),
+					(contains_null, null()),
+				],
+				boolean(negated),
+			)
+		})
+	})
+}
+
 /// Add SQL NULL semantics to the raw forms emitted by record-key optimizations.
 pub(super) fn guard(expr: Expr) -> Expr {
 	match expr {

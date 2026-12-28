@@ -5,6 +5,7 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 use crate::val::TableName;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum RebuildStatement {
 	Index(RebuildIndexStatement),
 }
@@ -18,6 +19,7 @@ impl ToSql for RebuildStatement {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RebuildIndexStatement {
 	pub name: Strand,
 	pub table: TableName,

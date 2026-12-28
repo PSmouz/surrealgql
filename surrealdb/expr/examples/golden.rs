@@ -117,9 +117,6 @@ fn entry_points() -> Vec<(&'static str, Run)> {
 	}
 	fn legacy() -> ParserSettings {
 		ParserSettings {
-			object_recursion_limit: usize::MAX,
-			query_recursion_limit: usize::MAX,
-			expr_recursion_limit: usize::MAX,
 			legacy_strands: true,
 			..Default::default()
 		}
@@ -277,8 +274,8 @@ fn par_for(workers: usize, n: usize, job: impl Fn(usize) + Sync) {
 	let next = AtomicUsize::new(0);
 	std::thread::scope(|s| {
 		for _ in 0..workers.min(n) {
-			// The legacy entry points parse without a depth limit, so a worker
-			// gets a stack well above the main thread's.
+			// Stored-text entry points allow deeper trees than default workers, so
+			// each worker gets a stack well above the main thread's.
 			std::thread::Builder::new()
 				.stack_size(64 << 20)
 				.spawn_scoped(s, || {

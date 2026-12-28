@@ -95,9 +95,10 @@ use crate::exec::ir::iface::types::TypeKnowledge;
 use crate::exec::ir::logical::constraints::{RegionRejection, rejection_of};
 use crate::exec::ir::logical::ops::{
 	AggregateShape, AssignAttrs, ClosureLoopAttrs, ComputedReadsShape, DecisiveKind, DerivedReads,
-	FieldShape, FieldsShape, ImageLayers, ImageView, LetAttrs, LetBinding, LinkedStages, LogOp,
-	LookupAttrs, LookupSubjectShape, LoopKind, LoopSink, ProjectAttrs, RecurseAttrs,
-	RecurseInstructionShape, RecursePathForm, SortAttrs, SortKeyShape, SortShape, SourceAttrs,
+	FieldShape, FieldsShape, HOP_PATH, HOP_ROW, HopRow, ImageLayers, ImageView, LetAttrs,
+	LetBinding, LinkedStages, LogOp, LookupAttrs, LookupSubjectShape, LoopKind, LoopSink,
+	ProjectAttrs, RecurseAttrs, RecurseInstructionShape, RecurseModeShape, RecurseModifiersShape,
+	RecurseOutputShape, RecursePathForm, SortAttrs, SortKeyShape, SortShape, SourceAttrs,
 	SourceOrder, SourceRefShape, StepAttrs, Stored, TxnControl, TxnRegionMode, WindowCallShape,
 	WindowShape, WriteAttrs, WriteDerived, WriteGates, WriteImage, WriteStageKind, WriteStages,
 	WriteStored,
@@ -237,13 +238,15 @@ pub(crate) async fn bind_request_noted(
 	surface: Option<&'static Surface>,
 ) -> Result<(Ir, Option<RegionRejection>, BindNotes), IrError> {
 	let (mut ir, notes) = bind_statements(input, cx, surface)?;
+	ir.set_importing(input.import);
 	let rejection = if input.unit.checked() {
 		ir.judge_constraints();
 		rejection_of(&ir, cx)?
 	} else {
 		None
 	};
-	tokens::thread(&mut ir, &mut FactCache::new(), cx)?;
+	let capacity = ir.op_capacity();
+	tokens::thread(&mut ir, &mut FactCache::sized_for(capacity), cx)?;
 	Ok((ir, rejection, notes))
 }
 
@@ -674,12 +677,17 @@ pub(crate) fn bind_value_statement(cx: &mut BindCx<'_>, op: &LogicalOp) -> Resul
 /// any other region (a clause, an operand, a value arm, a loop or closure body) its value is that
 /// of a subquery holding it. A parenthesised `FOR` is an expression, so a value arm holds it in a
 /// subquery of its own, which lowers in expression position.
+///
+/// A statement's region runs no statements either while operands that the statement's own ops
+/// read as expressions are bound in it ([`BindCx::binds_own_operands`]): every op of a statement
+/// that runs as a group, such as its `LIMIT`, its `TIMEOUT` or a source in its `FROM`. A `FOR`
+/// there is held in a subquery too.
 fn runs_statements(cx: &BindCx<'_>) -> bool {
 	let Some(kind) = cx.kinds().last() else {
 		return cx.in_statement_list();
 	};
 	match kind {
-		RegionKind::Statement(_) | RegionKind::Subquery => true,
+		RegionKind::Statement(_) | RegionKind::Subquery => !cx.binds_own_operands(),
 		RegionKind::ValueIf | RegionKind::ValueFor => false,
 		RegionKind::Request
 		| RegionKind::Transaction(_)
@@ -863,12 +871,14 @@ fn bind_op(cx: &mut BindCx<'_>, op: &LogicalOp, pos: Pos) -> Result<Flow, IrErro
 		| LogicalOp::Timeout(_)
 		| LogicalOp::VersionScope(_)
 		| LogicalOp::Only(_)
-		| LogicalOp::Explain(_) => bind_relational(cx, op),
-		LogicalOp::Write(write) => bind_write(cx, op, write),
-		LogicalOp::Match(statement) => stmt::bind_match(cx, statement),
+		| LogicalOp::Explain(_) => cx.binding_own_operands(|cx| bind_relational(cx, op)),
+		LogicalOp::Write(write) => cx.binding_own_operands(|cx| bind_write(cx, op, write)),
+		LogicalOp::Match(statement) => {
+			cx.binding_own_operands(|cx| stmt::bind_match(cx, statement))
+		}
 		LogicalOp::Ddl(statement) => {
 			cx.note_catalog_touch();
-			stmt::schema_binding(cx)?.ddl(cx, statement)
+			cx.binding_own_operands(|cx| stmt::schema_binding(cx)?.ddl(cx, statement))
 		}
 		LogicalOp::Info(info) => stmt::schema_binding(cx)?.info(cx, info),
 	}
@@ -1259,7 +1269,7 @@ pub(super) fn raise_refused(cx: &mut BindCx<'_>, refusal: Refusal) -> Result<Flo
 }
 
 /// Refuses a protected name (`$auth`, `$access`, `$token`, `$session`) bound as
-/// a `FOR` variable or a closure parameter, the way [`bind_let_as`] refuses one
+/// a `FOR` variable, a closure parameter or a lookup marker, the way [`bind_let_as`] refuses one
 /// a `LET` names. Answers `Some` with the diverging flow when `name` is
 /// protected and so refused, and `None` when it is free to bind.
 ///
@@ -2234,11 +2244,7 @@ fn version_over_statement_refusal(input: &LogicalOp) -> Option<Refusal> {
 /// A query vector that reads the row in a way its expression does not show is refused when it is
 /// evaluated, with the same error ([`ForbiddenRow`](crate::exec::context::ForbiddenRow)).
 fn knn_vector_refusal(cx: &BindCx<'_>, run: &[&LogicalOp]) -> Option<Refusal> {
-	use crate::exec::planner::row_scope::reads_enclosing_parent;
-	use crate::exec::planner::util::{
-		count_knn_source_operators, first_row_dependent_knn_vector, has_knn_operator,
-		knn_query_vectors, resolve_knn_field_operands,
-	};
+	use crate::exec::planner::util::{has_knn_operator, resolve_knn_field_operands};
 	let mut predicates = Vec::new();
 	for node in run {
 		if let LogicalOp::Filter(LogicalFilter {
@@ -2251,6 +2257,16 @@ fn knn_vector_refusal(cx: &BindCx<'_>, run: &[&LogicalOp]) -> Option<Refusal> {
 			predicates.push(predicate);
 		}
 	}
+	knn_predicates_refusal(cx, &predicates)
+}
+
+/// The refusal of a `KNN` operator of `predicates` whose query vector has no value before a row is
+/// read, or when more than one search-backed `KNN` operator stands across `predicates`.
+fn knn_predicates_refusal(cx: &BindCx<'_>, predicates: &[LogicalExpr]) -> Option<Refusal> {
+	use crate::exec::planner::row_scope::reads_enclosing_parent;
+	use crate::exec::planner::util::{
+		count_knn_source_operators, first_row_dependent_knn_vector, knn_query_vectors,
+	};
 	if predicates.is_empty() {
 		return None;
 	}
@@ -2278,6 +2294,29 @@ fn knn_vector_refusal(cx: &BindCx<'_>, run: &[&LogicalOp]) -> Option<Refusal> {
 			vector.to_sql()
 		),
 	})
+}
+
+/// The refusal of a `KNN` operator of an `UPDATE` or `DELETE` over rows whose query vector reads
+/// the record being scanned, or when more than one search-backed `KNN` operator stands in `WHERE`.
+fn write_knn_vector_refusal(cx: &BindCx<'_>, write: &LogicalWrite) -> Option<Refusal> {
+	use crate::exec::planner::util::{has_knn_operator, resolve_knn_field_operands};
+	match &write.statement {
+		LogicalWriteStatement::Update(_) | LogicalWriteStatement::Delete(_) => {}
+		LogicalWriteStatement::Create(_)
+		| LogicalWriteStatement::Upsert(_)
+		| LogicalWriteStatement::Insert(_)
+		| LogicalWriteStatement::Relate(_) => return None,
+	}
+	match &write.source {
+		LogicalWriteSource::Rows(rows) if value_targets(rows).is_none() => {}
+		LogicalWriteSource::Rows(_)
+		| LogicalWriteSource::Targets(_)
+		| LogicalWriteSource::Inserts(_) => return None,
+	}
+	let cond = write.cond.as_ref().filter(|cond| has_knn_operator(cond))?;
+	let mut predicate = cond.clone();
+	resolve_knn_field_operands(&mut predicate, cx.registry());
+	knn_predicates_refusal(cx, std::slice::from_ref(&predicate))
 }
 
 /// Binds the per-row node `node` over `row`, and answers the row it delivers.
@@ -2474,14 +2513,14 @@ pub(crate) fn receives_row(kind: RegionKind) -> bool {
 /// The arguments of the block of a region that is given the row it is evaluated against: the
 /// statement timestamp when the region is isolated from above, the row, and one argument for each
 /// further value the region's row names bind.
-pub(crate) fn row_region_args(kind: RegionKind) -> Vec<TypeKnowledge> {
+pub(crate) fn row_region_args(kind: RegionKind) -> SmallVec<[TypeKnowledge; 6]> {
 	named_region_args(kind, region_row_names(kind))
 }
 
 /// [`row_region_args`] for a region that binds the names `names` in place of those of its kind.
-fn named_region_args(kind: RegionKind, names: &[RowName]) -> Vec<TypeKnowledge> {
+fn named_region_args(kind: RegionKind, names: &[RowName]) -> SmallVec<[TypeKnowledge; 6]> {
 	let extra = names.iter().map(|(_, at)| *at).max().unwrap_or(0);
-	let mut args = Vec::with_capacity(2 + extra);
+	let mut args = SmallVec::with_capacity(2 + extra);
 	if kind.isolated_from_above() {
 		args.push(timestamp_arg());
 	}
@@ -2871,6 +2910,69 @@ pub(super) fn unaliased_names(fields: &LogicalFields) -> Vec<OutputPath> {
 		.collect()
 }
 
+/// Whether any column in `fields` evaluates under a permission frame.
+fn has_permission_column(fields: &LogicalFields) -> bool {
+	match fields {
+		LogicalFields::Value {
+			..
+		} => false,
+		LogicalFields::Select(list) => list.iter().any(|field| match field {
+			LogicalField::All => false,
+			LogicalField::Single {
+				frame,
+				..
+			} => matches!(frame.mode, EvalMode::Permission | EvalMode::MutablePermission),
+		}),
+	}
+}
+
+/// Borrows a source's [`Schema`] directly through pass-through relational operators when possible,
+/// falling back to [`LogicalOp::schema`] only for operators that construct a new schema.
+fn borrowed_input_schema(mut op: &LogicalOp) -> Cow<'_, crate::expr::logical::Schema> {
+	loop {
+		match op {
+			LogicalOp::Source(source) => {
+				return match source.schema.as_deref() {
+					Some(schema) => Cow::Borrowed(schema),
+					None => Cow::Owned(crate::expr::logical::Schema::open()),
+				};
+			}
+			LogicalOp::Subquery(sub) => op = &sub.input,
+			LogicalOp::Filter(filter) => op = &filter.input,
+			LogicalOp::PermissionFilter(perm) => op = &perm.input,
+			LogicalOp::Distinct(distinct) => op = &distinct.input,
+			LogicalOp::Sort(sort) => op = &sort.input,
+			LogicalOp::Limit(limit) => op = &limit.input,
+			LogicalOp::Timeout(timeout) => op = &timeout.input,
+			LogicalOp::VersionScope(ver) => op = &ver.input,
+			LogicalOp::Only(only) => op = &only.input,
+			LogicalOp::Write(_)
+			| LogicalOp::Values(_)
+			| LogicalOp::Match(_)
+			| LogicalOp::Explain(_)
+			| LogicalOp::Eval(_)
+			| LogicalOp::Sequence(_)
+			| LogicalOp::Let(_)
+			| LogicalOp::Return(_)
+			| LogicalOp::Foreach(_)
+			| LogicalOp::If(_)
+			| LogicalOp::Throw(_)
+			| LogicalOp::Break(_)
+			| LogicalOp::Continue(_)
+			| LogicalOp::Info(_)
+			| LogicalOp::Ddl(_)
+			| LogicalOp::Sleep(_) => return Cow::Owned(crate::expr::logical::Schema::open()),
+			LogicalOp::Fetch(_)
+			| LogicalOp::Window(_)
+			| LogicalOp::Join(_)
+			| LogicalOp::UnionAll(_)
+			| LogicalOp::Project(_)
+			| LogicalOp::Aggregate(_)
+			| LogicalOp::Split(_) => return Cow::Owned(op.schema()),
+		}
+	}
+}
+
 /// `SELECT`'s projection over `input`. A resolver layer's columns land the stored field in their
 /// projection region and are evaluated in a field frame of their own, under the frame the plan
 /// gives each.
@@ -2886,11 +2988,14 @@ fn bind_project(
 	if !layer {
 		return bind_projection(cx, &project.fields, &project.omit, false, Vec::new(), input);
 	}
-	let schema = project.input.schema();
-	let table = permission_subject(&project.input).map(|(table, _)| table);
-	let judged =
-		judged_reads_of(cx.registry(), cx.catalog(), table.as_ref(), &schema, &project.fields)?;
+	let schema = borrowed_input_schema(&project.input);
 	let computed = declared_computed(&schema);
+	let judged = if !computed.is_empty() && has_permission_column(&project.fields) {
+		let table = permission_subject(&project.input).map(|(table, _)| table);
+		judged_reads_of(cx.registry(), cx.catalog(), table.as_ref(), &schema, &project.fields)?
+	} else {
+		None
+	};
 	bind_layer_projection(cx, &project.fields, computed, judged, input)
 }
 
@@ -2959,11 +3064,16 @@ fn bind_projection_judged(
 	};
 	let mut attrs = project_attrs(fields, omit, layer, computed, sort_keys);
 	attrs.judged = judged;
+	attrs.key_positions = pure_key_positions(fields, omit, layer, attrs.judged.is_some());
+	let regionless = attrs.key_positions.is_some();
 	let op = cx.emit(
 		OpKind::Logical(LogOp::Project(Box::new(attrs))),
 		&[input],
 		&[TypeKnowledge::Unknown],
 	)?;
+	if regionless {
+		return first_result(cx, op);
+	}
 	let columns = columns_of(fields);
 	let projection = PROJECTION_CLAUSE;
 	for column in &columns {
@@ -3034,7 +3144,63 @@ pub(crate) fn project_attrs(
 		computed,
 		sort_keys,
 		judged: None,
+		key_positions: None,
 	}
+}
+
+/// The component positions of `fields` when `layer` is an unguarded key-part layer without
+/// omissions or judged derivations, where every `Single` column lands under one field (other than
+/// `id`) and evaluates `id[position]` in the key-part frame.
+fn pure_key_positions(
+	fields: &LogicalFields,
+	omit: u16,
+	layer: bool,
+	has_judged: bool,
+) -> Option<Box<[u32]>> {
+	if !layer || omit != 0 || has_judged {
+		return None;
+	}
+	let LogicalFields::Select(list) = fields else {
+		return None;
+	};
+	let mut positions = Vec::with_capacity(list.len().saturating_sub(1));
+	for field in list {
+		match field {
+			LogicalField::All => {}
+			LogicalField::Single {
+				expr,
+				frame,
+				alias,
+				..
+			} => {
+				if !frame.key_part || frame.mode != EvalMode::Computed || frame.auth.is_some() {
+					return None;
+				}
+				let name = alias.as_ref().and_then(OutputPath::as_field)?;
+				if name == "id" {
+					return None;
+				}
+				let LogicalExpr::Index {
+					base,
+					index,
+				} = expr
+				else {
+					return None;
+				};
+				let LogicalExpr::Field(id_field) = base.as_ref() else {
+					return None;
+				};
+				if id_field.as_str() != "id" {
+					return None;
+				}
+				let LogicalExpr::Literal(LogicalLiteral::Integer(pos)) = index.as_ref() else {
+					return None;
+				};
+				positions.push(u32::try_from(*pos).ok()?);
+			}
+		}
+	}
+	(!positions.is_empty()).then(|| positions.into_boxed_slice())
 }
 
 /// The block arguments of a layer column's frame region: the row, then the value the column
@@ -3474,6 +3640,7 @@ pub(super) fn bind_source(cx: &mut BindCx<'_>, source: &LogicalSource) -> Result
 		with: source.with.clone(),
 		for_update: source.for_update,
 		may_be_defined: cx.tables_may_be_defined(),
+		catalog_may_change: cx.definitions_may_change(),
 		may_meet_change,
 		resolved: source.schema.is_some(),
 	};
@@ -3609,7 +3776,9 @@ fn bind_write(cx: &mut BindCx<'_>, op: &LogicalOp, write: &LogicalWrite) -> Resu
 		.or_else(|| target_variable_table(cx.catalog(), write));
 	// As for a `LET` of a protected name ([`bind_let`]): where the write is planned with its
 	// top-level statement the refusal is the whole statement's, raised before any of it runs.
-	if let Some(refusal) = upsert_knn_refusal(write).or_else(|| mixed_targets_search_refusal(write))
+	if let Some(refusal) = upsert_knn_refusal(write)
+		.or_else(|| mixed_targets_search_refusal(write))
+		.or_else(|| write_knn_vector_refusal(cx, write))
 	{
 		if cx.eager() {
 			cx.hoist_refusal(refusal.clone());
@@ -3696,29 +3865,34 @@ fn bind_write(cx: &mut BindCx<'_>, op: &LogicalOp, write: &LogicalWrite) -> Resu
 	attrs.flags.where_never = matches!(facts.form, PlanForm::Update | PlanForm::Delete)
 		&& !bundled
 		&& cond_verdict(write.cond.as_ref()) == CondVerdict::Never;
-	let Some(into) = bind_into(cx, write)? else {
+	let subjects = cx.binding_bundle_subjects(bundled, |cx| {
+		let Some(into) = bind_into(cx, write)? else {
+			return Ok(None);
+		};
+		let guaranteed = match guaranteed_table(cx, write) {
+			Some((table, targets)) => {
+				let Some(targets) = bind_all(cx, targets)? else {
+					return Ok(None);
+				};
+				Some((table, targets))
+			}
+			None => None,
+		};
+		Ok(Some(match guaranteed {
+			Some((table, targets)) => {
+				let rows = bind_stored_rows(cx, write, table)?;
+				(into, rows, SourceOrder::Delivery, targets)
+			}
+			None => {
+				let Some((source, order)) = bind_subjects(cx, write)? else {
+					return Ok(None);
+				};
+				(into, source, order, Vec::new())
+			}
+		}))
+	})?;
+	let Some((into, source, order, guaranteed)) = subjects else {
 		return Ok(Flow::Diverged);
-	};
-	let guaranteed = match guaranteed_table(cx, write) {
-		Some((table, targets)) => {
-			let Some(targets) = bind_all(cx, targets)? else {
-				return Ok(Flow::Diverged);
-			};
-			Some((table, targets))
-		}
-		None => None,
-	};
-	let (source, order, guaranteed) = match guaranteed {
-		Some((table, targets)) => {
-			let rows = bind_stored_rows(cx, write, table)?;
-			(rows, SourceOrder::Delivery, targets)
-		}
-		None => {
-			let Some((source, order)) = bind_subjects(cx, write)? else {
-				return Ok(Flow::Diverged);
-			};
-			(source, order, Vec::new())
-		}
 	};
 	let linked = attrs.linked.is_some();
 	let sink = LoopSink::Write(Box::new(WriteStages(run.clone().into_boxed_slice())));
@@ -4107,6 +4281,7 @@ fn bind_stored_rows(
 		with,
 		for_update: false,
 		may_be_defined: cx.tables_may_be_defined(),
+		catalog_may_change: cx.definitions_may_change(),
 		may_meet_change: cx.nested_read_may_meet_change(),
 		resolved: false,
 	};
@@ -5230,6 +5405,7 @@ fn bind_plain_call(
 		row_names: u8::try_from(row_names.len())
 			.map_err(|_| IrError::Capacity("row names of a call"))?,
 		callee: None,
+		argument_only: false,
 	};
 	operands.extend(row_names);
 	cx.emit_value(OpKind::Expr(ExprOp::Call(Box::new(attrs))), &operands, TypeKnowledge::Unknown)
@@ -5650,6 +5826,8 @@ fn bind_hop(
 		limit,
 		start,
 		trace: lookup.trace,
+		mark: lookup.mark.as_ref().map(|mark| mark.name.clone()),
+		mark_reads: lookup.mark.as_ref().is_some_and(|mark| mark.reads_fields),
 	};
 	let sink = LoopSink::Output;
 	let entry = vec![TypeKnowledge::Unknown; loop_body_args(&sink)];
@@ -5742,6 +5920,19 @@ fn lookup_clause(
 /// recursion marker of a trailing path standing in it, and the element itself where it has none.
 /// The operand of a shortest-path instruction, the value it looks for, follows the source.
 fn bind_recurse(cx: &mut BindCx<'_>, recurse: &LogicalRecurse) -> Result<Built, IrError> {
+	// SECURITY: a marker may not take a protected name. The hop expressions read each marker
+	// the body binds as a variable of their own, declared over the session's value of that
+	// name, so a marker `$auth` would hand a permission predicate in a hop expression an edge
+	// for the caller's identity. A marker lowered to a closure is refused as its parameter; a
+	// lookup that answers its markers itself binds no closure, so the names are refused here.
+	for mark in &recurse.marks {
+		if let Some(refused) = refuse_protected_binding(cx, mark.as_str())? {
+			return Ok(match refused {
+				Flow::Value(value) => Built::Value(value),
+				Flow::None | Flow::Diverged => Built::Diverged,
+			});
+		}
+	}
 	let Built::Value(source) = bind_expr(cx, &recurse.base)? else {
 		return Ok(Built::Diverged);
 	};
@@ -5770,7 +5961,27 @@ fn bind_recurse(cx: &mut BindCx<'_>, recurse: &LogicalRecurse) -> Result<Built, 
 				inclusive: *inclusive,
 			})
 		}
+		Some(LogicalRecurseInstruction::Modified(modifiers)) => {
+			let (shape, values) =
+				recurse_modifier_shape(modifiers, recurse.path.as_ref(), &recurse.marks);
+			for value in values {
+				let Built::Value(value) = bind_expr(cx, value)? else {
+					return Ok(Built::Diverged);
+				};
+				operands.push(value);
+			}
+			Some(RecurseInstructionShape::Modified {
+				modifiers: shape,
+			})
+		}
 	};
+	let hops: Vec<&LogicalExpr> = match &recurse.instruction {
+		Some(LogicalRecurseInstruction::Modified(modifiers)) => {
+			recurse_hop_exprs(modifiers, &recurse.marks)
+		}
+		_ => Vec::new(),
+	};
+	let modified = matches!(recurse.instruction, Some(LogicalRecurseInstruction::Modified(_)));
 	let (form, body) = match &recurse.path {
 		None => (RecursePathForm::Absent, None),
 		Some(LogicalRecursePath::Nested(body)) => (RecursePathForm::Nested, Some(body)),
@@ -5797,16 +6008,190 @@ fn bind_recurse(cx: &mut BindCx<'_>, recurse: &LogicalRecurse) -> Result<Built, 
 		let element = args.first().copied().ok_or(IrError::Stale("loop element"))?;
 		cx.declare_row_names(element, &[]);
 		cx.with_row(element, |cx| {
-			with_current(cx, element, |cx| match body {
-				Some(body) => match bind_expr(cx, body)? {
-					Built::Value(value) => cx.yield_logical(&[value]),
-					Built::Diverged => Ok(()),
-				},
-				None => cx.yield_logical(&[element]),
+			with_current(cx, element, |cx| {
+				if modified && body.is_some_and(|body| mentions(body, "path")) {
+					declare_hop_param(cx, "path", HOP_PATH)?;
+				}
+				match body {
+					Some(body) => match bind_expr(cx, body)? {
+						Built::Value(value) => cx.yield_logical(&[value]),
+						Built::Diverged => Ok(()),
+					},
+					None => cx.yield_logical(&[element]),
+				}
 			})
 		})
 	})?;
+	// Each hop expression is a region over the hop a recursion takes, its element the hop's row
+	// ([`HopRow`]). The node the hop reaches is the region's row and current value, `$this` and
+	// `$next`; `$from`, `$path`, `$target` and each name the body's markers bind are read off the
+	// hop's row, as the expression reads them.
+	for hop in hops {
+		cx.within(op, RegionKind::Loop, &entry, |cx, args| {
+			let row = args.first().copied().ok_or(IrError::Stale("loop element"))?;
+			cx.declare_variable(Strand::new(HOP_ROW), row);
+			let Some(next) = hop_part(cx, HopRow::Next, None)? else {
+				return Ok(());
+			};
+			for (name, part) in
+				[("from", HopRow::From), ("path", HopRow::Path), ("target", HopRow::Target)]
+			{
+				if mentions(hop, name)
+					&& let Some(value) = hop_part(cx, part, None)?
+				{
+					cx.declare_variable(Strand::new(name), value);
+				}
+			}
+			for mark in &recurse.marks {
+				if mentions(hop, mark.as_str())
+					&& let Some(value) = hop_part(cx, HopRow::Marks, Some(mark))?
+				{
+					cx.declare_variable(mark.clone(), value);
+				}
+			}
+			cx.declare_row_names(next, &["this", "self"]);
+			cx.with_row(next, |cx| {
+				with_current(cx, next, |cx| {
+					cx.declare_variable(Strand::new("next"), next);
+					match bind_expr(cx, hop)? {
+						Built::Value(value) => cx.yield_logical(&[value]),
+						Built::Diverged => Ok(()),
+					}
+				})
+			})
+		})?;
+	}
 	first_result(cx, op).map(Built::Value)
+}
+
+/// The value at `part` of the hop row a hop region reads ([`HOP_ROW`]), and the field `mark` of
+/// it where given. `None` where binding it diverged.
+fn hop_part(
+	cx: &mut BindCx<'_>,
+	part: HopRow,
+	mark: Option<&Strand>,
+) -> Result<Option<ValueId>, IrError> {
+	let mut expr = LogicalExpr::Index {
+		base: Box::new(LogicalExpr::Param(crate::expr::Param::from(HOP_ROW.to_string()))),
+		index: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(part as i64))),
+	};
+	if let Some(mark) = mark {
+		expr = LogicalExpr::Access {
+			base: Box::new(expr),
+			field: mark.clone(),
+		};
+	}
+	Ok(match bind_expr(cx, &expr)? {
+		Built::Value(value) => Some(value),
+		Built::Diverged => None,
+	})
+}
+
+/// Binds `$name` to the frame parameter `param`, which the host sets per hop.
+fn declare_hop_param(cx: &mut BindCx<'_>, name: &str, param: &str) -> Result<(), IrError> {
+	let free = LogicalExpr::Param(crate::expr::Param::from(param.to_string()));
+	if let Built::Value(value) = bind_expr(cx, &free)? {
+		cx.declare_variable(Strand::new(name), value);
+	}
+	Ok(())
+}
+
+/// Whether a `+until` names records to reach rather than a condition to judge: a parameter, a
+/// record id, or an array of record ids. Such a value is evaluated once, where the recursion
+/// stands; a condition is evaluated per hop, and so is a parameter a hop binds: one of the
+/// hop's own names, or a marker of the body (`marks`).
+fn names_targets(expr: &LogicalExpr, marks: &[Strand]) -> bool {
+	if let LogicalExpr::Param(param) = expr {
+		return !matches!(param.as_str(), "this" | "from" | "next" | "path" | "target")
+			&& !marks.iter().any(|mark| mark.as_str() == param.as_str());
+	}
+	if let LogicalExpr::Array(items) = expr {
+		return !items.is_empty()
+			&& items.iter().all(|item| matches!(item, LogicalExpr::RecordId(_)));
+	}
+	matches!(expr, LogicalExpr::RecordId(_))
+}
+
+/// Whether `expr` may read the parameter `name`: it names it, or it holds a statement, whose
+/// reads this does not look into.
+fn mentions(expr: &LogicalExpr, name: &str) -> bool {
+	expr.any(|e| {
+		matches!(e, LogicalExpr::Param(param) if param.as_str() == name)
+			|| matches!(e, LogicalExpr::Subquery(_))
+	})
+}
+
+/// The shape of `modifiers` and the expressions it binds as operands, in operand order.
+fn recurse_modifier_shape<'m>(
+	modifiers: &'m surrealdb_expr::expr::part::RecurseModifiers<LogicalExpr>,
+	path: Option<&'m LogicalRecursePath>,
+	marks: &[Strand],
+) -> (RecurseModifiersShape, Vec<&'m LogicalExpr>) {
+	use surrealdb_expr::expr::part::{RecurseMode, RecurseOutput};
+	let mut values = Vec::new();
+	let output = match &modifiers.output {
+		RecurseOutput::Last => RecurseOutputShape::Last,
+		RecurseOutput::Path => RecurseOutputShape::Path,
+		RecurseOutput::Collect => RecurseOutputShape::Collect,
+		RecurseOutput::Levels => RecurseOutputShape::Levels,
+		RecurseOutput::Shortest(_) => RecurseOutputShape::Shortest,
+	};
+	let until_names_targets =
+		modifiers.until.as_ref().is_some_and(|until| names_targets(until, marks));
+	let target = match (&modifiers.output, &modifiers.until) {
+		(RecurseOutput::Shortest(Some(target)), _) => Some(target),
+		(_, Some(until)) if until_names_targets => Some(until),
+		_ => None,
+	};
+	values.extend(target);
+	values.extend(modifiers.limit.as_ref());
+	values.extend(modifiers.ranks.as_ref());
+	values.extend(modifiers.budget.as_ref());
+	let hops = recurse_hop_exprs(modifiers, marks);
+	let body = path.map(LogicalRecursePath::body);
+	let body_reads_path = body.is_some_and(|body| mentions(body, "path"));
+	let pure = |e: &LogicalExpr| e.read_only() && !e.any(|e| matches!(e, LogicalExpr::Call(..)));
+	let memo = body.is_none_or(|body| pure(body) && !body_reads_path);
+	let hops_pure = hops.iter().all(|hop| pure(hop));
+	let shape = RecurseModifiersShape {
+		output,
+		mode: modifiers.mode.map(|mode| match mode {
+			RecurseMode::Walk => RecurseModeShape::Walk,
+			RecurseMode::Acyclic => RecurseModeShape::Acyclic,
+			RecurseMode::Simple => RecurseModeShape::Simple,
+		}),
+		inclusive: modifiers.inclusive,
+		each: modifiers.each,
+		target: target.is_some(),
+		limit: modifiers.limit.is_some(),
+		ranks: modifiers.ranks.is_some(),
+		budget: modifiers.budget.is_some(),
+		until: modifiers.until.is_some() && !until_names_targets,
+		prune: modifiers.prune.is_some(),
+		weight: modifiers.weight.is_some(),
+		heuristic: modifiers.heuristic.is_some(),
+		body_reads_path,
+		hops_read_path: hops.iter().any(|hop| mentions(hop, "path")),
+		memo,
+		hops_pure,
+		marks: !marks.is_empty(),
+	};
+	(shape, values)
+}
+
+/// The expressions of `modifiers` evaluated per hop, in region order: the `+until` condition,
+/// `+prune`, `+weight`, `+heuristic`.
+fn recurse_hop_exprs<'m>(
+	modifiers: &'m surrealdb_expr::expr::part::RecurseModifiers<LogicalExpr>,
+	marks: &[Strand],
+) -> Vec<&'m LogicalExpr> {
+	let until = modifiers.until.as_ref().filter(|until| !names_targets(until, marks));
+	until
+		.into_iter()
+		.chain(modifiers.prune.as_ref())
+		.chain(modifiers.weight.as_ref())
+		.chain(modifiers.heuristic.as_ref())
+		.collect()
 }
 
 /// A closure literal: the `expr.closure_create` whose operands are the values the body captures,
@@ -6117,38 +6502,42 @@ fn note_free(name: &str, bound: &[&str], names: &mut Vec<Strand>) {
 	names.push(Strand::new(name));
 }
 
-/// Whether `closure`'s body reads the document root of the frame that invokes it through an index
-/// or a method argument. The body then takes the root beside the row it reads by a field, which
-/// differ where the frame is an element filter's body: the row is the element and the root is the
-/// row the filter is applied over.
+/// Whether `closure`'s body reads the document root of the frame that invokes it: through an
+/// index or a method argument, a statement or block it holds, a `$parent` read in an element
+/// filter, block or statement, or a closure nested inside an element body of its own
+/// ([`captures_of`](crate::exec::planner::name_scope::captures_of)). The body then takes the root
+/// beside the row it reads by a field, which differ where the frame is an element filter's body:
+/// the row is the element and the root is the row the filter is applied over.
 pub(crate) fn closure_reads_root(closure: &LogicalClosure) -> bool {
-	crate::exec::planner::name_scope::captures_of(closure).root_by_step
+	closure_reads_root_from(&crate::exec::planner::name_scope::captures_of(closure))
 }
 
-/// Whether `closure`'s body reads the row it is invoked over. The body names a row read
-/// ([`mentions_row`]) and the read is of the invoking row: the current value at the body's own
-/// level or in a statement or block it holds, or the document root through an index, a method
-/// argument, a statement or a `$parent` read in an element filter
-/// ([`captures_of`](crate::exec::planner::name_scope::captures_of)). A read inside an element
-/// filter, a lookup's clause, a recursion or a destructure of the body is of the element that
-/// construct binds, not of the invoking row. The body of a literal that reads it takes the
-/// invoking row ([`bind_closure`]).
-pub(crate) fn closure_reads_row(closure: &LogicalClosure) -> bool {
-	if !mentions_row(closure) {
-		return false;
-	}
-	let captures = crate::exec::planner::name_scope::captures_of(closure);
-	captures.reads_current
-		|| captures.reads_root()
+fn closure_reads_root_from(captures: &crate::exec::planner::name_scope::Captures) -> bool {
+	captures.reads_root()
 		|| captures.parent_in_block
 		|| captures.parent_in_statement
 		|| captures.nested_reads_root
 		|| captures.nested_step_arg_reads_row
 }
 
+/// Whether `closure`'s body reads the row it is invoked over. The body names a row read
+/// ([`mentions_row`]) and the read is of the invoking row: the current value at the body's own
+/// level or in a statement or block it holds, or the document root ([`closure_reads_root`]). A
+/// read inside an element filter, a lookup's clause, a recursion or a destructure of the body is
+/// of the element that construct binds, not of the invoking row. The body of a literal that reads
+/// it takes the invoking row ([`bind_closure`]).
+pub(crate) fn closure_reads_row(closure: &LogicalClosure) -> bool {
+	if !mentions_row(closure) {
+		return false;
+	}
+	let captures = crate::exec::planner::name_scope::captures_of(closure);
+	captures.reads_current || closure_reads_root_from(&captures)
+}
+
 /// Whether `closure`'s body names a row read anywhere in it: a field, `@`, the current value,
-/// `$this`, `$self` or `$parent` that no parameter names, a statement in value position that names
-/// one of those three whether a parameter names it or not (the statement binds them to the
+/// `$this` or `$self` that no parameter names, `$parent` (which an element filter in the body
+/// binds nearer than a parameter of that name), a statement in value position that names one of
+/// those three whether a parameter names it or not (the statement binds them to the row or
 /// document it is taken over), or a call of a projection function or of a function that is not a
 /// builtin, which reads the row of its caller.
 fn mentions_row(closure: &LogicalClosure) -> bool {
@@ -6160,8 +6549,8 @@ fn mentions_row(closure: &LogicalClosure) -> bool {
 			let reads = if let LogicalExpr::Call(call) = expr {
 				call_reads_row(&call.receiver)
 			} else if let LogicalExpr::Param(param) = expr {
-				(ROW_PARAMS.contains(&param.as_str()) || param.as_str() == "parent")
-					&& !named(param.as_str())
+				param.as_str() == "parent"
+					|| (ROW_PARAMS.contains(&param.as_str()) && !named(param.as_str()))
 			} else if let LogicalExpr::Subquery(op) = expr {
 				names_row_param(op)
 			} else {
@@ -6207,7 +6596,7 @@ mod tests {
 	use crate::exec::ir::iface::frame::FrameTable;
 	use crate::exec::ir::iface::ids::{OpId, RegionId, ValueId};
 	use crate::exec::ir::iface::region_kind::{FieldRole, RegionKind, RegionProperties};
-	use crate::exec::ir::logical::ops::LogOp;
+	use crate::exec::ir::logical::ops::{LogOp, LoopKind};
 	use crate::exec::ir::op_kind::OpKind;
 	use crate::exec::ir::{RequestInput, RequestStatement};
 	use crate::expr::Kind;
@@ -6390,6 +6779,32 @@ mod tests {
 	#[test]
 	fn a_method_an_object_receiver_dispatches_reads_only_what_it_names() {
 		assert_eq!(reads("c.len() > 0"), named(&["c"]));
+	}
+
+	#[test]
+	fn inline_closures_non_object_methods_subqueries_and_param_walks_read_only_what_they_name() {
+		for predicate in [
+			"[1].len() = 1",
+			"[1].first() = 1",
+			"\"x\".trim() = \"x\"",
+			"(|| true)()",
+			"(|| a = 1)()",
+			"(SELECT * FROM [1]) != []",
+			"(SELECT * FROM [1] LIMIT a) != []",
+			"$auth->member != []",
+			"->member != []",
+		] {
+			assert_eq!(reads(predicate), None, "{predicate}");
+		}
+		assert_eq!(reads("(|| c = 1)()"), named(&["c"]));
+		assert_eq!(reads("(SELECT * FROM [1] LIMIT c) != []"), named(&["c"]));
+		assert_eq!(reads("(RETURN [c = 1]) != []"), named(&["c"]));
+		assert_eq!(reads("[c].first() = 1"), named(&["c"]));
+		for predicate in
+			["(SELECT VALUE $parent.c FROM [1])[0] = 1", "@.* != []", "$this[\"c\"] = 1"]
+		{
+			assert_eq!(reads(predicate), every(), "{predicate}");
+		}
 	}
 
 	/// A catalog that answers every table with one fixed answer that holds no snapshot.
@@ -6675,5 +7090,144 @@ mod tests {
 		let op =
 			union(vec![union(vec![source(table("a")), source(table("b"))]), source(table("c"))]);
 		assert_eq!(value_targets(&op), None);
+	}
+
+	/// The kinds of the regions that hold each `FOR` loop of `sql`, bound as a request over no
+	/// catalog.
+	async fn regions_holding_for_loops(sql: &str) -> Vec<RegionKind> {
+		let parsed = crate::syn::parse(sql).expect("the request parses").expressions;
+		let ops: Vec<LogicalOp> = parsed
+			.into_iter()
+			.map(|statement| {
+				let TopLevelExpr::Expr(expr) = statement else {
+					panic!("each statement is an expression");
+				};
+				lower(expr).expect("the statement has a logical form")
+			})
+			.collect();
+		let statements: Vec<RequestStatement<'_>> =
+			ops.iter().map(RequestStatement::Logical).collect();
+		let input = RequestInput::request(
+			&statements,
+			IrScope::Request {
+				fragment: None,
+			},
+		);
+		let registry = FunctionRegistry::with_builtins();
+		let frames = FrameTable::default();
+		let cx = EffectCx {
+			registry: &registry,
+			catalog: &NoDefinitions,
+			frames: &frames,
+		};
+		let ir = bind_request(&input, &cx).await.expect("the request binds");
+		let loops = ops_in(&ir, ir.top(), |kind| {
+			matches!(
+				kind,
+				OpKind::Logical(LogOp::Loop {
+					kind: LoopKind::For,
+					..
+				})
+			)
+		});
+		loops
+			.into_iter()
+			.map(|op| ir.region(ir.enclosing_region(op)).expect("the loop's region is held").kind)
+			.collect()
+	}
+
+	/// A parenthesised `FOR` that a read, a write or a schema statement reads as a value in its
+	/// own region is bound in a subquery of its own, which the statement's lowering evaluates as
+	/// an expression; one that is the value of a `RETURN` or a `LET` runs in the statement's
+	/// region, as a statement list's loop does.
+	#[tokio::test]
+	async fn a_for_a_group_reads_as_a_value_is_bound_in_a_subquery() {
+		for sql in [
+			"SELECT * FROM t LIMIT (FOR $x IN [] {;})",
+			"SELECT * FROM t START (FOR $x IN [] {;})",
+			"SELECT * FROM t TIMEOUT (FOR $x IN [] {;})",
+			"SELECT * FROM t VERSION (FOR $x IN [] {;})",
+			"SELECT * FROM (FOR $x IN [] {;})",
+			"SELECT * FROM t:1->e LIMIT (FOR $x IN [] {;})",
+			"(SELECT * FROM t LIMIT (FOR $x IN [] {;}))",
+			"CREATE t TIMEOUT (FOR $x IN [] {;})",
+			"CREATE (FOR $x IN [] {;})",
+			"DEFINE PARAM $p VALUE (FOR $x IN [] {;})",
+		] {
+			assert_eq!(
+				regions_holding_for_loops(sql).await,
+				[RegionKind::Subquery],
+				"the loop of `{sql}` is bound in a subquery"
+			);
+		}
+		for sql in ["RETURN (FOR $x IN [] {;})", "LET $a = (FOR $x IN [] {;})"] {
+			assert!(
+				matches!(
+					regions_holding_for_loops(sql).await.as_slice(),
+					[RegionKind::Statement(_) | RegionKind::Request]
+				),
+				"the loop of `{sql}` runs where its statement stands"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn write_where_knn_refuses_row_dependent_and_duplicate_operators_but_binds_field_paths() {
+		let bind = |sql: &'static str| async move {
+			let parsed = crate::syn::parse(sql).expect("the request parses").expressions;
+			let ops: Vec<LogicalOp> = parsed
+				.into_iter()
+				.map(|statement| {
+					let TopLevelExpr::Expr(expr) = statement else {
+						panic!("each statement is an expression");
+					};
+					lower(expr).expect("the statement has a logical form")
+				})
+				.collect();
+			let statements: Vec<RequestStatement<'_>> =
+				ops.iter().map(RequestStatement::Logical).collect();
+			let input = RequestInput::request(
+				&statements,
+				IrScope::Request {
+					fragment: None,
+				},
+			);
+			let registry = FunctionRegistry::with_builtins();
+			let frames = FrameTable::default();
+			let cx = EffectCx {
+				registry: &registry,
+				catalog: &NoDefinitions,
+				frames: &frames,
+			};
+			bind_request(&input, &cx).await.expect("the request binds")
+		};
+
+		let has_refused = |ir: &Ir| {
+			!ops_in(ir, ir.top(), |kind| {
+				matches!(
+					kind,
+					OpKind::Expr(ExprOp::Raise(raise))
+						if matches!(**raise, crate::exec::ir::expr::ops::RaiseKind::Refused(..))
+				)
+			})
+			.is_empty()
+		};
+
+		for refused_sql in [
+			"UPDATE tile SET hit = true WHERE embedding <|1, 40|> other_vec",
+			"DELETE tile WHERE embedding <|1, 40|> $this.other_vec",
+			"UPDATE tile SET hit = true WHERE embedding <|1, 40|> [1f, 0f] AND embedding <|1, 40|> [0f, 1f]",
+		] {
+			let ir = bind(refused_sql).await;
+			assert!(has_refused(&ir), "expected `{refused_sql}` to emit a planning refusal");
+		}
+
+		for allowed_sql in [
+			"UPDATE tile SET hit = true WHERE embedding <|1, 40|> photo:1.embedding",
+			"DELETE tile WHERE embedding <|1, 40|> $photo.embedding",
+		] {
+			let ir = bind(allowed_sql).await;
+			assert!(!has_refused(&ir), "expected `{allowed_sql}` to bind without refusal");
+		}
 	}
 }

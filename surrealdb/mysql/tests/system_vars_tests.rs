@@ -3,9 +3,10 @@
 //! read from a MySQL 8.4.13 server (and the 8.0.35 server for the names of the 8.0 series).
 
 use surrealdb_mysql::system_vars::{
-	MYSQL_DEFAULT_COLLATION, MYSQL_SERVER_VERSION, SystemVariable, SystemVariableError,
-	VariableScope, check_mysql_system_variable, mysql_system_variable, mysql_system_variable_names,
-	mysql_system_variable_scope, mysql_system_variables,
+	IntegerRange, MYSQL_DEFAULT_COLLATION, MYSQL_SERVER_VERSION, SystemVariable,
+	SystemVariableError, VariableScope, check_mysql_system_variable, mysql_integer_variable_range,
+	mysql_system_variable, mysql_system_variable_names, mysql_system_variable_scope,
+	mysql_system_variables,
 };
 
 #[test]
@@ -160,6 +161,7 @@ fn the_modelled_values_are_those_of_an_unconfigured_server() {
 	assert_eq!(int("max_allowed_packet"), 67_108_864);
 	assert_eq!(int("net_buffer_length"), 16_384);
 	assert_eq!(int("wait_timeout"), 28_800);
+	assert_eq!(int("innodb_lock_wait_timeout"), 50);
 	assert!(flag("autocommit"));
 	assert!(flag("session_track_schema"));
 	assert!(!flag("sql_auto_is_null"));
@@ -236,5 +238,80 @@ fn a_name_mysql_has_is_accepted_whatever_its_scope_and_whether_or_not_the_server
 	for (name, scope) in mysql_system_variable_names() {
 		let accepted = check_mysql_system_variable(name, true).is_ok();
 		assert_eq!(accepted, *scope != VariableScope::Session, "@@global.{name}");
+	}
+}
+
+#[test]
+fn information_schema_stats_expiry_is_a_variable_of_both_scopes_that_reads_as_on_a_fresh_server() {
+	assert_eq!(
+		mysql_system_variable_scope("information_schema_stats_expiry"),
+		Some(VariableScope::Both)
+	);
+	assert_eq!(
+		mysql_system_variable("information_schema_stats_expiry"),
+		Some(SystemVariable::Int(86_400))
+	);
+	assert_eq!(
+		mysql_system_variable("INFORMATION_SCHEMA_STATS_EXPIRY").map(SystemVariable::listed),
+		Some("86400".to_owned())
+	);
+}
+
+#[test]
+fn the_range_of_a_checked_variable_is_found_in_any_case_and_bounds_its_values() {
+	let range = IntegerRange {
+		min: 0,
+		max: 31_536_000,
+	};
+	for name in ["information_schema_stats_expiry", "Information_Schema_Stats_Expiry"] {
+		assert_eq!(mysql_integer_variable_range(name), Some(range), "{name}");
+	}
+	for name in ["autocommit", "sql_mode", "wait_timeout", "no_such_variable", ""] {
+		assert_eq!(mysql_integer_variable_range(name), None, "{name}");
+	}
+	assert_eq!(
+		mysql_integer_variable_range("INNODB_LOCK_WAIT_TIMEOUT"),
+		Some(IntegerRange {
+			min: 1,
+			max: 1_073_741_824,
+		})
+	);
+	for value in [0, 1, 86_400, 31_536_000] {
+		assert!(range.contains(value), "{value}");
+	}
+	for value in [-1, 31_536_001, i128::from(i64::MIN), i128::from(u64::MAX)] {
+		assert!(!range.contains(value), "{value}");
+	}
+}
+
+#[test]
+fn a_variable_with_a_range_is_modelled_inside_it_and_has_both_scopes() {
+	for (name, _) in mysql_system_variables() {
+		let Some(range) = mysql_integer_variable_range(name) else {
+			continue;
+		};
+		let Some(SystemVariable::Int(value)) = mysql_system_variable(name) else {
+			panic!("{name} has a range and is not a number");
+		};
+		assert!(range.contains(i128::from(value)), "{name} = {value}");
+		assert_eq!(mysql_system_variable_scope(name), Some(VariableScope::Both), "{name}");
+	}
+}
+
+#[test]
+fn a_value_of_the_wrong_type_is_error_1232_with_the_sqlstate_mysql_gives() {
+	let error = SystemVariableError::WrongType("information_schema_stats_expiry".to_owned());
+	assert_eq!(error.mysql_error_code(), 1232);
+	assert_eq!(&error.sqlstate(), b"42000");
+	assert_eq!(
+		error.to_string(),
+		"Incorrect argument type to variable 'information_schema_stats_expiry'"
+	);
+	// The other refusals keep the general SQLSTATE.
+	for error in [
+		SystemVariableError::Unknown("x".to_owned()),
+		SystemVariableError::SessionOnly("x".to_owned()),
+	] {
+		assert_eq!(&error.sqlstate(), b"HY000");
 	}
 }

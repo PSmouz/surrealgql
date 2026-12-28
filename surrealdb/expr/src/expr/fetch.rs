@@ -20,7 +20,11 @@ use crate::val::Value;
 /// clobbered by `a`.
 #[revisioned(revision = 1)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct Fetchs(Vec<Fetch>);
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct Fetchs(
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::atleast_one))]
+	Vec<Fetch>,
+);
 
 impl Fetchs {
 	pub fn new(fetches: Vec<Fetch>) -> Self {

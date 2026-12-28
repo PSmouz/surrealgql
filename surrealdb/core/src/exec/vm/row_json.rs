@@ -293,7 +293,23 @@ fn number(out: &mut Vec<u8>, n: Number, scratch: &mut String) -> anyhow::Result<
 
 #[inline]
 fn string(out: &mut Vec<u8>, s: &str) -> anyhow::Result<()> {
-	serde_json::to_writer(&mut *out, s)?;
+	// A JSON string escapes only a control byte, a quote and a backslash, as `serde_json` does: a
+	// string holding none of them is written as it is. The check runs a chunk at a time, with no
+	// early exit inside a chunk, so it is vectorised.
+	let bytes = s.as_bytes();
+	let escapes = bytes.chunks(32).any(|chunk| {
+		chunk
+			.iter()
+			.fold(false, |any, byte| any | (*byte < 0x20) | (*byte == b'"') | (*byte == b'\\'))
+	});
+	if escapes {
+		serde_json::to_writer(&mut *out, s)?;
+	} else {
+		out.reserve(bytes.len() + 2);
+		out.push(b'"');
+		out.extend_from_slice(bytes);
+		out.push(b'"');
+	}
 	Ok(())
 }
 
@@ -315,4 +331,41 @@ fn too_deep(depth: usize) -> anyhow::Result<()> {
 		});
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	/// Every string is written as `serde_json` writes it, whether or not it needs an escape, and
+	/// wherever in it the escape falls.
+	#[test]
+	fn a_string_is_written_as_serde_json_writes_it() {
+		let mut cases: Vec<String> = [
+			"",
+			"plain words and spaces",
+			"a \"quoted\" word",
+			"back\\slash",
+			"tab\tnewline\ncarriage\r",
+			"\u{0}\u{1f}",
+			"del \u{7f} is not escaped",
+			"unicode é ü 漢字 🦀",
+			"</script>",
+		]
+		.into_iter()
+		.map(str::to_owned)
+		.collect();
+		let long = "x".repeat(100);
+		for at in [0, 31, 32, 33, 63, 64, 99] {
+			for escape in ['"', '\\', '\n', '\u{1}'] {
+				let mut s = long.clone();
+				s.replace_range(at..at + 1, &escape.to_string());
+				cases.push(s);
+			}
+		}
+		cases.push(long);
+		for case in cases {
+			let mut out = Vec::new();
+			super::string(&mut out, &case).unwrap();
+			assert_eq!(out, serde_json::to_vec(&case).unwrap(), "{case:?}");
+		}
+	}
 }

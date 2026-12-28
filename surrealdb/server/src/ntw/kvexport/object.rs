@@ -20,13 +20,15 @@
 //! makes the destination abandon the object (a multipart upload is aborted, and
 //! the abort answered) rather than complete it. A request whose body has been
 //! sent whole, such as an object small enough for one request, runs to its
-//! response. The check for an earlier manifest writes nothing, and a stop
-//! abandons it. The export then ends with [`Failure::Stopped`].
+//! response, and so does the create of the export's lock. The checks for an
+//! earlier manifest and the read of a lock the export could not create write
+//! nothing, and a stop abandons them. The export then ends with
+//! [`Failure::Stopped`].
 
 use std::cmp::Reverse;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -37,7 +39,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::Serialize;
 use surrealdb_core::buc::backend_url::BackendUrl;
-use surrealdb_core::buc::store::{ObjectKey, ObjectStore, PutCondition};
+use surrealdb_core::buc::store::{ByteRange, ObjectKey, ObjectStore, PutCondition, PutError};
 use surrealdb_core::kvs::copy::{self, KeyRole, KeyspaceVersion};
 use surrealdb_datastore::Transaction;
 use surrealdb_kvs::Key;
@@ -49,8 +51,39 @@ use super::{
 	frame_len, header_json, put_frame, put_header, range_after, scan,
 };
 
-/// The `format` the manifest declares.
+/// The `format` the manifest of an export with uncompressed chunk objects
+/// declares.
 pub(super) const MANIFEST_FORMAT: u32 = 1;
+
+/// The `format` the manifest of an export whose chunk objects are compressed
+/// with zstd declares. Format 2 is a SurrealQL export, which the importer reads
+/// under the same manifest field.
+pub(super) const ZSTD_MANIFEST_FORMAT: u32 = 3;
+
+/// The zstd level chunk objects are compressed at. Level 1 saves about as much
+/// on a keyspace as the levels above it, at several times their speed.
+pub(super) const ZSTD_LEVEL: i32 = 1;
+
+/// How an export compresses its chunk objects.
+pub(super) use crate::cnf::KvexportCompression as Compression;
+
+impl Compression {
+	/// The `format` the manifest declares.
+	pub(super) fn manifest_format(self) -> u32 {
+		match self {
+			Self::None => MANIFEST_FORMAT,
+			Self::Zstd => ZSTD_MANIFEST_FORMAT,
+		}
+	}
+
+	/// The manifest's `compression`, which a format 1 manifest does not have.
+	pub(super) fn manifest_name(self) -> Option<&'static str> {
+		match self {
+			Self::None => None,
+			Self::Zstd => Some("zstd"),
+		}
+	}
+}
 
 /// The text that stands where a secret was.
 pub(super) const REDACTED: &str = "[REDACTED]";
@@ -70,12 +103,30 @@ pub(super) trait Sink: Send + Sync {
 		body: BoxStream<'static, Result<Bytes, String>>,
 	) -> Result<(), String>;
 
+	/// Writes `body` as the object `key` only when no object is there, as one
+	/// conditional write: of writers that race to create one key, exactly one
+	/// does. Yields `false`, writing nothing, when an object is already there.
+	async fn create(&self, key: &str, body: Bytes) -> Result<bool, String>;
+
+	/// Reads at most the first [`READ_LIMIT`] bytes of the object at `key`, or
+	/// `None` when there is none. An empty object is `Some` of no bytes. A
+	/// longer object yields exactly [`READ_LIMIT`] bytes, which is enough to
+	/// tell it from a lock token without holding the rest of it.
+	async fn read(&self, key: &str) -> Result<Option<Bytes>, String>;
+
 	/// Whether an object exists at `key`.
 	async fn exists(&self, key: &str) -> Result<bool, String>;
 
 	/// Removes the object at `key`. A missing object is not an error.
 	async fn delete(&self, key: &str) -> Result<(), String>;
 }
+
+/// The bytes of the token an export writes into its lock.
+const TOKEN_LEN: usize = 16;
+
+/// The most bytes [`Sink::read`] yields: one past a lock token, so an object
+/// that is longer than a token, whatever its size, never reads as equal to one.
+pub(super) const READ_LIMIT: usize = TOKEN_LEN + 1;
 
 /// A [`Sink`] over a bucket backend's object store.
 pub(super) struct StoreSink(Arc<dyn ObjectStore>);
@@ -99,6 +150,38 @@ impl Sink for StoreSink {
 			.await
 			.map(|_| ())
 			.map_err(|err| err.to_string())
+	}
+
+	async fn create(&self, key: &str, body: Bytes) -> Result<bool, String> {
+		let key = ObjectKey::new(key);
+		let body = futures::stream::once(std::future::ready(Ok(body)));
+		// The body is far below a multipart part, so the store makes one
+		// conditional request, with no placeholder before it.
+		match self.0.put_streamed(&key, Box::pin(body), PutCondition::IfNotExists.into()).await {
+			Ok(_) => Ok(true),
+			Err(PutError::AlreadyExists) => Ok(false),
+			Err(err) => Err(err.to_string()),
+		}
+	}
+
+	async fn read(&self, key: &str) -> Result<Option<Bytes>, String> {
+		let key = ObjectKey::new(key);
+		let range = ByteRange::Bounded(0..READ_LIMIT as u64);
+		let Some(object) = self.0.get_streamed(&key, Some(range)).await? else {
+			// A range resolves to nothing on an empty object, which is there
+			return Ok(self.0.exists(&key).await?.then(Bytes::new));
+		};
+		// The range bounds what the store sends, and the stream is read to its
+		// end so the store sees the read complete. The limit here bounds what is
+		// kept should a store send more.
+		let mut stream = object.stream;
+		let mut read = BytesMut::with_capacity(READ_LIMIT);
+		while let Some(piece) = stream.next().await {
+			let piece = piece?;
+			let room = READ_LIMIT.saturating_sub(read.len());
+			read.extend_from_slice(&piece[..piece.len().min(room)]);
+		}
+		Ok(Some(read.freeze()))
 	}
 
 	async fn exists(&self, key: &str) -> Result<bool, String> {
@@ -372,24 +455,10 @@ pub(super) fn names_miscased_setting(query: &str) -> bool {
 /// and off for anything else.
 const FLAG_PARAMETERS: [&str; 2] = ["anonymous", "use_emulator"];
 
-/// Whether the query `query` gives a flag setting among `read` a value the
-/// backend would not read as written: one other than empty, `true`, `1`, `false`
-/// or `0`, such as `TRUE` or `yes`, which the backend silently takes for off.
-pub(super) fn names_unread_flag(query: &str, read: &[&str]) -> bool {
-	query.split('&').any(|pair| {
-		let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
-		let name = decoded_name(raw_name);
-		FLAG_PARAMETERS.contains(&name.as_str())
-			&& read.contains(&name.as_str())
-			&& !matches!(decoded_name(raw_value).as_str(), "" | "true" | "1" | "false" | "0")
-	})
-}
-
-/// The settings of [`SHOWN_PARAMETERS`] that the backend of `scheme` reads: the
-/// folder backend reads only `lowercase_paths`, S3 `prefix`, `region` and
-/// `anonymous`, Cloud Storage `prefix` and `anonymous`, and Azure `prefix`,
-/// `anonymous` and `use_emulator`. Any other scheme reads none.
-pub(super) fn settings_read_by(scheme: &str) -> &'static [&'static str] {
+/// The settings of [`SHOWN_PARAMETERS`] the backend of `scheme` reads. Any other
+/// shown setting is one that backend ignores. A scheme no backend serves reads
+/// none.
+fn settings_read_by(scheme: &str) -> &'static [&'static str] {
 	match scheme {
 		"file" => &["lowercase_paths"],
 		"s3" | "s3+http" | "s3+https" => &["prefix", "region", "anonymous"],
@@ -399,12 +468,28 @@ pub(super) fn settings_read_by(scheme: &str) -> &'static [&'static str] {
 	}
 }
 
-/// Whether the query `query` names one of [`SHOWN_PARAMETERS`], decoded and in
-/// the spelling a backend reads, that is not among `read`. A backend ignores a
-/// setting it does not read, while the status would show it as if it applied.
-pub(super) fn names_unread_setting(query: &str, read: &[&str]) -> bool {
+/// Whether the query `query` names, as a backend reads the name, a setting of
+/// [`SHOWN_PARAMETERS`] that the backend of `scheme` does not read. The backend
+/// would ignore it, while the status would show it as if it applied.
+pub(super) fn names_unread_setting(query: &str, scheme: &str) -> bool {
+	let read = settings_read_by(scheme);
 	query_parameter_names(query).any(|decoded| {
 		SHOWN_PARAMETERS.contains(&decoded.as_str()) && !read.contains(&decoded.as_str())
+	})
+}
+
+/// Whether the query `query` gives a flag setting the backend of `scheme` reads
+/// a value it would not read as written: one other than empty, `true`, `1`,
+/// `false` or `0`, such as `TRUE` or `yes`, which the backend silently takes for
+/// off.
+pub(super) fn names_unread_flag(query: &str, scheme: &str) -> bool {
+	let read = settings_read_by(scheme);
+	query.split('&').any(|pair| {
+		let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+		let name = decoded_name(raw_name);
+		FLAG_PARAMETERS.contains(&name.as_str())
+			&& read.contains(&name.as_str())
+			&& !matches!(decoded_name(raw_value).as_str(), "" | "true" | "1" | "false" | "0")
 	})
 }
 
@@ -441,21 +526,18 @@ pub(super) fn names_empty(query: &str, name: &str) -> bool {
 	})
 }
 
-/// Whether the URL path `path` of a `file://` destination starts with a root a
-/// folder on Windows is named from: a drive, as in `/C:/exports`
-/// (`file:///C:/exports`), or a UNC share, as in `//server/share/exports`
-/// (`file:////server/share/exports`).
-pub(super) fn names_windows_root(path: &str) -> bool {
+/// Whether the URL path `path` of a `file://` destination starts with a
+/// drive, as in `/C:/exports` (`file:///C:/exports`): a folder on Windows is
+/// named from one. A UNC share cannot be named: the URL parser reads
+/// `file:////server/share/path` as the path `/server/share/path`, which names
+/// no share.
+pub(super) fn names_drive(path: &str) -> bool {
 	let bytes = path.as_bytes();
-	let drive = bytes.len() >= 4
+	bytes.len() >= 4
 		&& bytes[0] == b'/'
 		&& bytes[1].is_ascii_alphabetic()
 		&& bytes[2] == b':'
-		&& bytes[3] == b'/';
-	let share = path.strip_prefix("//").and_then(|rest| rest.split_once('/')).is_some_and(
-		|(server, rest)| !server.is_empty() && !rest.split('/').next().unwrap_or("").is_empty(),
-	);
-	drive || share
+		&& bytes[3] == b'/'
 }
 
 /// The names of the parameters of the query `query`, each read as a backend
@@ -529,6 +611,8 @@ impl Retry {
 pub(super) enum Failure {
 	/// The destination already holds a manifest under the export's id.
 	Exists,
+	/// Another export holds the export's id at the destination.
+	Taken,
 	/// The destination did not accept an object after every attempt.
 	Destination {
 		/// What was being written.
@@ -548,6 +632,9 @@ pub(super) enum Failure {
 	},
 	/// The source could not be read or encoded.
 	Source(anyhow::Error),
+	/// A chunk could not be compressed. The text is the compressor's, which
+	/// holds no part of the destination.
+	Compression(String),
 	/// The export's stop token was cancelled. Whoever cancelled it knows why, and
 	/// reports the export's outcome.
 	Stopped,
@@ -563,7 +650,9 @@ impl Failure {
 				format!("the source could not be read: {}", secrets.scrub(&err.to_string()))
 			}
 			Self::Exists
+			| Self::Taken
 			| Self::Stopped
+			| Self::Compression(_)
 			| Self::Destination {
 				..
 			}
@@ -583,6 +672,9 @@ impl Failure {
 			Self::Exists => "the destination already holds a manifest for this export id; \
 				start a new export under a new id"
 				.to_owned(),
+			Self::Taken => "another export is writing this export id to the destination; \
+				start a new export under a new id"
+				.to_owned(),
 			Self::Destination {
 				what,
 				attempts,
@@ -600,6 +692,7 @@ impl Failure {
 				 start it again with a larger chunk_bytes"
 			),
 			Self::Source(err) => format!("the source could not be read: {err}"),
+			Self::Compression(err) => format!("a chunk could not be compressed: {err}"),
 			Self::Stopped => "the export was stopped".to_owned(),
 		}
 	}
@@ -619,6 +712,11 @@ enum Attempt {
 #[derive(Debug, Error)]
 #[error("the upload ended before the chunk was complete")]
 struct UploadEnded;
+
+/// A piece of a chunk could not be compressed.
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct CompressionFailed(String);
 
 /// The error a chunk's body ends with when the chunk is abandoned.
 const ABANDONED: &str = "the chunk was abandoned";
@@ -667,17 +765,42 @@ pub(super) struct Progress {
 	pub(super) bytes: u64,
 }
 
-/// The objects an export may have written: the chunks it attempted, which are
-/// numbered from 0 with no gap, and the manifest once it attempted that. An
-/// attempt is recorded before it starts, since an upload whose acknowledgement
-/// is lost may still have stored its object.
+/// The objects an export may have written: the lock once it holds it, the
+/// chunks it attempted, which are numbered from 0 with no gap, and the manifest
+/// once it attempted that. A chunk or the manifest is recorded before it is
+/// attempted, since an upload whose acknowledgement is lost may still have
+/// stored its object. The lock is recorded as held only once the export knows
+/// it holds it; before then only its token is, from before the first write that
+/// may create it, so an export that is cut off while it claims the lock removes
+/// the lock only if it holds that token, and never a lock another one holds.
 #[derive(Debug, Default)]
 pub(super) struct Written {
+	token: OnceLock<Bytes>,
+	lock: AtomicBool,
 	chunks: AtomicU32,
 	manifest: AtomicBool,
 }
 
 impl Written {
+	fn claim(&self, token: Bytes) {
+		let _ = self.token.set(token);
+	}
+
+	fn lock(&self) {
+		self.lock.store(true, Ordering::Relaxed);
+	}
+
+	/// The token the export writes into its lock, once it has begun to claim it:
+	/// the lock is the export's when it holds this token.
+	pub(super) fn token(&self) -> Option<&Bytes> {
+		self.token.get()
+	}
+
+	/// Whether the export holds the lock on its id.
+	pub(super) fn has_lock(&self) -> bool {
+		self.lock.load(Ordering::Relaxed)
+	}
+
 	fn chunk(&self, index: u32) {
 		self.chunks.fetch_max(index.saturating_add(1), Ordering::Relaxed);
 	}
@@ -696,7 +819,9 @@ impl Written {
 		self.manifest.load(Ordering::Relaxed)
 	}
 
-	/// The keys of export `id` that were attempted, in the order they were.
+	/// The keys of the chunks and the manifest of export `id` that were
+	/// attempted, in the order they were: the objects an export leaves, which do
+	/// not include its lock.
 	#[cfg(test)]
 	pub(super) fn keys(&self, id: &str) -> Vec<String> {
 		let mut keys: Vec<String> = (0..self.chunks()).map(|index| chunk_key(id, index)).collect();
@@ -733,11 +858,22 @@ pub(super) fn manifest_key(id: &str) -> String {
 	format!("/{id}/manifest.json")
 }
 
+/// The key of the lock of export `id`, relative to the destination: the object
+/// whose creation reserves the id there while the export runs.
+pub(super) fn lock_key(id: &str) -> String {
+	format!("/{id}/lock")
+}
+
 /// The manifest of a whole export.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
 pub(super) struct Manifest {
 	pub(super) format: u32,
+	/// `zstd` in format 3; absent in format 1, which this leaves byte for byte
+	/// as it is without the field.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	#[cfg_attr(test, serde(default))]
+	pub(super) compression: Option<String>,
 	pub(super) export_id: String,
 	pub(super) keyspace_version: KeyspaceVersion,
 	pub(super) stream_header: String,
@@ -756,7 +892,14 @@ pub(super) struct ChunkRecord {
 	pub(super) first_key: String,
 	pub(super) last_key: String,
 	pub(super) frames: u64,
+	/// The size of the chunk object before it is compressed, trailer included.
 	pub(super) bytes: u64,
+	/// In format 3, the size of the object as stored: the zstd frame of the
+	/// `bytes` bytes. Absent in format 1, where the object is stored as it is.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	#[cfg_attr(test, serde(default))]
+	pub(super) stored_bytes: Option<u64>,
+	/// The digest in the chunk's trailer, of the uncompressed frame bytes.
 	pub(super) blake3: String,
 }
 
@@ -766,8 +909,10 @@ struct Chunk {
 	first_key: Vec<u8>,
 	last_key: Vec<u8>,
 	frames: u64,
-	/// The size of the chunk object, trailer included.
+	/// The size of the chunk object, trailer included, before compression.
 	bytes: u64,
+	/// The size of the object as uploaded, when it was compressed.
+	stored_bytes: Option<u64>,
 	/// The digest in the chunk's trailer.
 	digest: [u8; DIGEST_LEN],
 	/// Whether the scan ended because the chunk closed, rather than because the
@@ -776,14 +921,102 @@ struct Chunk {
 	total: blake3::Hasher,
 }
 
+/// The streaming zstd compressor of one chunk object.
+type ZstdEncoder = zstd::stream::write::Encoder<'static, Vec<u8>>;
+
+/// Writes `piece` into the zstd frame `encoder` is writing, and yields what the
+/// frame has gained, with the encoder unless `last`, which closes the frame. It
+/// blocks for as long as compressing takes, so it runs off the async runtime.
+///
+/// The output is reserved up front at zstd's bound for the piece and a block the
+/// encoder may have held back, so it is not grown by doubling, and is yielded
+/// with no spare capacity: what the upload
+/// channel holds of a compressed piece is its compressed size. The frame is never
+/// flushed before it is closed, so its size stays within zstd's bound for the
+/// whole chunk.
+fn compress(
+	mut encoder: ZstdEncoder,
+	piece: &[u8],
+	last: bool,
+) -> std::io::Result<(Option<ZstdEncoder>, Vec<u8>)> {
+	use std::io::Write as _;
+	// The encoder may hold back up to a block of earlier input, which this piece
+	// can release along with its own
+	let held_back = zstd::zstd_safe::BLOCKSIZE_MAX as usize;
+	encoder.get_mut().reserve(zstd::zstd_safe::compress_bound(piece.len() + held_back));
+	encoder.write_all(piece)?;
+	if last {
+		let mut out = encoder.finish()?;
+		out.shrink_to_fit();
+		return Ok((None, out));
+	}
+	let mut out = std::mem::take(encoder.get_mut());
+	out.shrink_to_fit();
+	Ok((Some(encoder), out))
+}
+
+/// Slows each compression by `delay` and counts in `running` the compressions
+/// under way, so a test can see whether one outlives the attempt that started it.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(super) struct CompressHook {
+	pub(super) delay: Duration,
+	pub(super) running: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl CompressHook {
+	/// Counts a compression as running, waits `delay`, and yields what stops the
+	/// count when it is dropped.
+	fn run(self) -> Running {
+		self.running.fetch_add(1, Ordering::SeqCst);
+		std::thread::sleep(self.delay);
+		Running(self.running)
+	}
+}
+
+/// A compression counted by a [`CompressHook`] until this is dropped.
+#[cfg(test)]
+struct Running(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+impl Drop for Running {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::SeqCst);
+	}
+}
+
 /// The chunk being read: it encodes the frames the scan hands over, hashes them,
-/// and streams them to the upload.
+/// and streams them to the upload, through a zstd frame when the export
+/// compresses.
 ///
 /// A chunk closes at the first frame boundary at or after `target`, and a frame
 /// that is itself at least `target` is a chunk of its own.
+///
+/// The digests and sizes are of the frames as encoded, before compression. A
+/// compressed chunk object is one zstd frame of exactly the bytes an
+/// uncompressed one holds: each piece is compressed as it is flushed, and the
+/// trailer closes the frame. A piece is compressed on a blocking thread, and
+/// the sink holds at most that piece, what the compressor made of it and the
+/// compressor's own window. The blocking task holds a permit of `compressing`
+/// until it ends, so whoever drops the sink while a piece is being compressed
+/// can wait for that task rather than leave it running.
 struct ChunkSink {
 	target: u64,
 	sender: surrealdb::channel::Sender<Result<Bytes, String>>,
+	/// Whether the chunk object is compressed.
+	compress: bool,
+	/// The compressor of a compressed chunk object, between two pieces.
+	zstd: Option<ZstdEncoder>,
+	/// One permit, held by the piece being compressed for as long as its
+	/// blocking task runs, whether or not the sink is still waiting for it.
+	compressing: Arc<tokio::sync::Semaphore>,
+	/// Slows each compression and counts those running, so a test can stop an
+	/// export while a piece is being compressed.
+	#[cfg(test)]
+	compress_hook: Option<CompressHook>,
+	/// The bytes of a compressed chunk object sent so far.
+	stored: u64,
 	buffer: BytesMut,
 	chunk_hash: blake3::Hasher,
 	total_hash: blake3::Hasher,
@@ -800,15 +1033,32 @@ struct ChunkSink {
 }
 
 impl ChunkSink {
-	/// A chunk that closes at `target` bytes, continuing the digest `total`.
+	/// A chunk that closes at `target` bytes, continuing the digest `total`, and
+	/// compressed as `compression` says, each piece holding a permit of
+	/// `compressing` while it is compressed.
 	fn new(
 		target: u64,
 		sender: surrealdb::channel::Sender<Result<Bytes, String>>,
 		total: blake3::Hasher,
-	) -> Self {
-		Self {
+		compression: Compression,
+		compressing: Arc<tokio::sync::Semaphore>,
+	) -> Result<Self, CompressionFailed> {
+		let zstd = match compression {
+			Compression::None => None,
+			Compression::Zstd => Some(
+				ZstdEncoder::new(Vec::new(), ZSTD_LEVEL)
+					.map_err(|err| CompressionFailed(err.to_string()))?,
+			),
+		};
+		Ok(Self {
 			target,
 			sender,
+			compress: zstd.is_some(),
+			zstd,
+			compressing,
+			#[cfg(test)]
+			compress_hook: None,
+			stored: 0,
 			buffer: BytesMut::with_capacity(SEND_BYTES),
 			chunk_hash: blake3::Hasher::new(),
 			total_hash: total,
@@ -821,11 +1071,60 @@ impl ChunkSink {
 			fail_after_pieces: None,
 			#[cfg(test)]
 			pieces: 0,
-		}
+		})
 	}
 
 	async fn send(&self, piece: Result<Bytes, String>) -> Result<()> {
 		self.sender.send(piece).await.map_err(|_| anyhow!(UploadEnded))
+	}
+
+	/// Hands the next `piece` of the chunk object to the upload: as it is, or
+	/// through the chunk's zstd frame, which `last` closes. A piece the frame
+	/// holds back sends nothing until a later one releases it.
+	async fn ship(&mut self, piece: Bytes, last: bool) -> Result<()> {
+		if !self.compress {
+			return self.send(Ok(piece)).await;
+		}
+		let failed = |text: String| anyhow::Error::new(CompressionFailed(text));
+		// The compressor is put back after each piece, so it is missing only after
+		// a piece failed, which ended the chunk
+		let encoder = self
+			.zstd
+			.take()
+			.ok_or_else(|| failed("the compressor failed on an earlier piece".to_owned()))?;
+		// Pieces are compressed one at a time, so the permit is free here; the task
+		// keeps it until it ends, even if this future is dropped while it runs
+		let permit = Arc::clone(&self.compressing)
+			.acquire_owned()
+			.await
+			.map_err(|err| failed(err.to_string()))?;
+		#[cfg(test)]
+		let hook = self.compress_hook.clone();
+		let (encoder, out) = tokio::task::spawn_blocking(move || {
+			let _permit = permit;
+			#[cfg(test)]
+			let _running = hook.map(CompressHook::run);
+			compress(encoder, &piece, last)
+		})
+		.await
+		// The runtime cancels a blocking task only as it shuts down, and then the
+		// export ends failed, with this as its message, if it ends at all
+		.map_err(|err| {
+			if err.is_cancelled() {
+				failed(
+					"the compression of a piece was cancelled as the runtime shut down".to_owned(),
+				)
+			} else {
+				failed(err.to_string())
+			}
+		})?
+		.map_err(|err| failed(err.to_string()))?;
+		self.zstd = encoder;
+		if out.is_empty() {
+			return Ok(());
+		}
+		self.stored += out.len() as u64;
+		self.send(Ok(Bytes::from(out))).await
 	}
 
 	/// Tells the upload to abandon the object, so a partial one is never completed.
@@ -837,8 +1136,8 @@ impl ChunkSink {
 	}
 
 	/// Ends the chunk: the frames still buffered, then the byte `0` and the
-	/// digest of the frame bytes. A chunk of no frames is abandoned and yields
-	/// `None`.
+	/// digest of the frame bytes, which close the zstd frame of a compressed
+	/// chunk. A chunk of no frames is abandoned and yields `None`.
 	async fn finish(mut self) -> Result<Option<Chunk>> {
 		let Some(first_key) = self.first_key.take() else {
 			self.abort("the chunk holds no frames").await;
@@ -849,12 +1148,13 @@ impl ChunkSink {
 		let mut trailer = Vec::with_capacity(1 + DIGEST_LEN);
 		trailer.push(TAG_END);
 		trailer.extend_from_slice(&digest);
-		self.send(Ok(Bytes::from(trailer))).await?;
+		self.ship(Bytes::from(trailer), true).await?;
 		Ok(Some(Chunk {
 			first_key,
 			last_key: self.last_key,
 			frames: self.frames,
 			bytes: self.frame_bytes + 1 + DIGEST_LEN as u64,
+			stored_bytes: self.compress.then_some(self.stored),
 			digest,
 			closed: self.closed,
 			total: self.total_hash,
@@ -905,7 +1205,7 @@ impl Frames for ChunkSink {
 		{
 			self.pieces += 1;
 		}
-		self.send(Ok(piece)).await
+		self.ship(piece, false).await
 	}
 }
 
@@ -930,6 +1230,8 @@ pub(super) struct Export<'a> {
 	pub(super) chunk_bytes: usize,
 	/// The destination.
 	pub(super) sink: &'a dyn Sink,
+	/// How the chunk objects are compressed, which sets the manifest's format.
+	pub(super) compression: Compression,
 	/// How an upload that fails is tried again.
 	pub(super) retry: Retry,
 	/// The most chunks the export may write, [`super::MAX_CHUNKS`] for an export a
@@ -949,10 +1251,21 @@ pub(super) struct Export<'a> {
 	/// were sent, as a source does that fails in the middle of a scan.
 	#[cfg(test)]
 	pub(super) fail_read_after_pieces: Option<u64>,
+	/// Slows the compression of each piece and counts those running.
+	#[cfg(test)]
+	pub(super) compress_hook: Option<CompressHook>,
 }
 
 impl Export<'_> {
 	/// Writes the snapshot `tx` reads and returns the key of its manifest.
+	///
+	/// The export first reserves its id at the destination by creating the lock,
+	/// [`lock_key`], which holds a token of its own: a write that fails with an
+	/// unknown outcome is tried again, and a lock that then holds the same token
+	/// is this export's. Only the export that created the lock writes chunks or a
+	/// manifest under the id, and only it removes them. The caller releases the
+	/// lock once the manifest is written, and removes it last, after everything
+	/// else, when the export is abandoned.
 	///
 	/// Every object the export may write is recorded in `written` before it is
 	/// attempted: each chunk, then the manifest. A manifest that was written but
@@ -965,7 +1278,9 @@ impl Export<'_> {
 	/// # Errors
 	///
 	/// Fails with [`Failure::Exists`] when the destination already holds this
-	/// id's manifest, before anything is written; with [`Failure::TooManyChunks`]
+	/// id's manifest, before anything but the lock is written; with
+	/// [`Failure::Taken`] when another export holds the lock, before anything is
+	/// written; with [`Failure::TooManyChunks`]
 	/// when a data frame follows the last of `max_chunks` chunks, before another
 	/// chunk is attempted; with [`Failure::ManifestTooLarge`] when the records of
 	/// the chunks written would take more than `max_manifest_bytes` serialised;
@@ -974,7 +1289,8 @@ impl Export<'_> {
 	/// upload fails every attempt; and with [`Failure::Stopped`] when the stop
 	/// token is cancelled, which is not retried either. A stopped export has
 	/// started no write it has not seen to an end: it looks at the token before
-	/// each chunk and before the manifest, and the chunk being written when the
+	/// the lock, each chunk and the manifest, a create of the lock in flight is
+	/// awaited to its answer, and the chunk being written when the
 	/// token is cancelled is abandoned or, if its body was already sent whole,
 	/// written, before this returns.
 	pub(super) async fn run(
@@ -990,6 +1306,57 @@ impl Export<'_> {
 			.retrying("the check for an earlier manifest", move || async move {
 				// The check writes nothing, so a stop abandons it rather than
 				// waiting for its answer.
+				tokio::select! {
+					biased;
+					() = stop.cancelled() => Err(Attempt::Fatal(Failure::Stopped)),
+					exists = sink.exists(at) => exists.map_err(|_| Attempt::Retry),
+				}
+			})
+			.await?;
+		if exists {
+			return Err(Failure::Exists);
+		}
+
+		// The lock holds a token no other export has, which tells this export's
+		// own lock from another's after a write whose acknowledgement was lost.
+		self.go_on()?;
+		let lock_at = lock_key(self.id);
+		let token: [u8; TOKEN_LEN] = *uuid::Uuid::new_v4().as_bytes();
+		let token = Bytes::copy_from_slice(&token);
+		// Recorded before the first write, which may commit even if its
+		// acknowledgement is lost.
+		written.claim(token.clone());
+		let (lock, token) = (lock_at.as_str(), &token);
+		// The create is a write, so a stop never abandons it: it is awaited to its
+		// answer, and a lock it created is known to be held. The read after a
+		// refused create writes nothing, so a stop abandons it, and the lock is
+		// then not known to be held; the caller tells it by its token.
+		let held = self
+			.retrying("the lock on the export id", move || async move {
+				if sink.create(lock, token.clone()).await.map_err(|_| Attempt::Retry)? {
+					return Ok(true);
+				}
+				let found = tokio::select! {
+					biased;
+					() = stop.cancelled() => return Err(Attempt::Fatal(Failure::Stopped)),
+					found = sink.read(lock) => found.map_err(|_| Attempt::Retry)?,
+				};
+				match found {
+					Some(found) => Ok(found == *token),
+					// The holder released it between the two requests
+					None => Err(Attempt::Retry),
+				}
+			})
+			.await?;
+		if !held {
+			return Err(Failure::Taken);
+		}
+		written.lock();
+		// A manifest written, and its lock released, between the first check and
+		// the lock is seen now, before this export writes over its chunks. The
+		// check writes nothing, so a stop abandons it.
+		let exists = self
+			.retrying("the check for an earlier manifest", move || async move {
 				tokio::select! {
 					biased;
 					() = stop.cancelled() => Err(Attempt::Fatal(Failure::Stopped)),
@@ -1049,6 +1416,7 @@ impl Export<'_> {
 				last_key: encode_hex(&chunk.last_key),
 				frames: chunk.frames,
 				bytes: chunk.bytes,
+				stored_bytes: chunk.stored_bytes,
 				blake3: encode_hex(&chunk.digest),
 			};
 			let mut size = ByteCount::default();
@@ -1082,7 +1450,8 @@ impl Export<'_> {
 		total.update(&[TAG_END]);
 
 		let manifest = Manifest {
-			format: MANIFEST_FORMAT,
+			format: self.compression.manifest_format(),
+			compression: self.compression.manifest_name().map(str::to_owned),
 			export_id: self.id.to_owned(),
 			keyspace_version: version,
 			stream_header: encode_hex(&json),
@@ -1121,10 +1490,19 @@ impl Export<'_> {
 		};
 		let (sender, receiver) =
 			surrealdb::channel::bounded::<Result<Bytes, String>>(CHANNEL_DEPTH);
-		let mut chunk = ChunkSink::new(self.chunk_bytes as u64, sender, total.clone());
+		let compressing = Arc::new(tokio::sync::Semaphore::new(1));
+		let mut chunk = ChunkSink::new(
+			self.chunk_bytes as u64,
+			sender,
+			total.clone(),
+			self.compression,
+			Arc::clone(&compressing),
+		)
+		.map_err(|err| Attempt::Fatal(Failure::Compression(err.0)))?;
 		#[cfg(test)]
 		{
 			chunk.fail_after_pieces = self.fail_read_after_pieces;
+			chunk.compress_hook = self.compress_hook.clone();
 		}
 		// Cancelled with the export's stop, or when the read fails, so either way the
 		// upload's next read of the body is an error.
@@ -1144,28 +1522,50 @@ impl Export<'_> {
 		// never completed.
 		let mut upload = std::pin::pin!(upload);
 		let mut uploaded = None;
-		let produced = {
+		/// How the read ended.
+		enum Ended<T> {
+			/// The upload failed before the read was done.
+			UploadFailed,
+			/// The export was stopped.
+			Stopped,
+			/// The read ran to its end.
+			Produced(T),
+		}
+		let ended = {
 			let mut produce = std::pin::pin!(produce);
 			loop {
 				tokio::select! {
 					biased;
 					result = &mut upload, if uploaded.is_none() => match result {
 						Ok(()) => uploaded = Some(Ok(())),
-						Err(_) => return Err(Attempt::Retry),
+						Err(_) => break Ended::UploadFailed,
 					},
-					() = self.stop.cancelled() => break None,
-					produced = &mut produce => break Some(produced),
+					() = self.stop.cancelled() => break Ended::Stopped,
+					produced = &mut produce => break Ended::Produced(produced),
 				}
 			}
 		};
-		// Stopped: the read is dropped, and the body's next piece is the error, so
-		// the upload abandons the object, or, if it had the whole body already,
-		// completes its request. Either way it has ended before the attempt does.
-		let Some(produced) = produced else {
-			if uploaded.is_none() {
-				let _ = upload.await;
+		// The read is dropped by now. A piece it was compressing when it was dropped
+		// runs on to its end on its blocking thread, holding a copy of the piece; the
+		// attempt waits for it, so while the export is polled to its end no
+		// compression outlives the attempt that started it, and a retry or a stop
+		// never leaves one running. An export whose work is dropped instead, as a
+		// stop that outlasts half the wind-down does, may leave the one compression
+		// it had under way to run on alone; it holds a piece and its output, and
+		// sends nothing. The semaphore is never closed, so the acquire only waits.
+		let _ = compressing.acquire().await;
+		let produced = match ended {
+			Ended::UploadFailed => return Err(Attempt::Retry),
+			// Stopped: the body's next piece is the error, so the upload abandons the
+			// object, or, if it had the whole body already, completes its request.
+			// Either way it has ended before the attempt does.
+			Ended::Stopped => {
+				if uploaded.is_none() {
+					let _ = upload.await;
+				}
+				return Err(Attempt::Fatal(Failure::Stopped));
 			}
-			return Err(Attempt::Fatal(Failure::Stopped));
+			Ended::Produced(produced) => produced,
 		};
 		match produced {
 			// The read failed. The body's next piece is the error, so the upload
@@ -1173,12 +1573,17 @@ impl Export<'_> {
 			// answered) before the attempt ends. An upload that has stopped reading
 			// its body is waited on for `SOURCE_FAILURE_WAIT` at most and then
 			// dropped, which leaves a multipart upload to its guard's own abort.
+			// A compressor that failed, or a compression the shutting-down runtime
+			// cancelled, is treated as a failed read: none is retried.
 			Err(err) if !err.is::<UploadEnded>() => {
 				abandon.cancel();
 				if uploaded.is_none() {
 					let _ = tokio::time::timeout(SOURCE_FAILURE_WAIT, upload).await;
 				}
-				Err(Attempt::Fatal(Failure::Source(err)))
+				Err(Attempt::Fatal(match err.downcast::<CompressionFailed>() {
+					Ok(failed) => Failure::Compression(failed.0),
+					Err(err) => Failure::Source(err),
+				}))
 			}
 			// The chunk was abandoned with an error sent; nothing of it is kept.
 			Ok(None) => Ok(None),

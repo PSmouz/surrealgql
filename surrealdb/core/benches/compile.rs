@@ -35,19 +35,26 @@ use criterion::measurement::WallTime;
 use criterion::{BatchSize, BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use surrealdb_core::dbs::Session;
 use surrealdb_core::kvs::Datastore;
+use surrealdb_rpc::QueryResult;
 use surrealdb_types::Variables;
 use tokio::runtime::Runtime;
 
 /// One corpus entry: the statements that prepare the datastore, and the text generator.
 ///
-/// `text(salt)` must return text whose parse differs for every distinct `salt`, and must succeed
-/// when the same text is executed repeatedly. `vars(salt)`, when present, returns the variables
-/// the text reads; they are sent with the text on every execution and must bind for every `salt`.
+/// `text(salt)` must return text whose parse differs for every distinct `salt`, and every
+/// statement of it must succeed on first execution against the prepared datastore. `vars(salt)`,
+/// when present, returns the variables the text reads; they are sent with the text on every
+/// execution and must bind for every `salt`.
+///
+/// `repeats` states whether the same text, executed again unchanged, still succeeds in every
+/// statement. A case that does not repeat is timed only on texts of salts no earlier execution on
+/// its datastore used, and is left out of the served group, which executes one text repeatedly.
 struct Case {
 	name: &'static str,
 	setup: String,
 	text: fn(u64) -> String,
 	vars: Option<fn(u64) -> Variables>,
+	repeats: bool,
 }
 
 /// Graph and aggregate fixtures shared by the cases that read them.
@@ -190,91 +197,139 @@ fn shape_schema_write(salt: u64) -> String {
 	format!("CREATE sw SET name = 'n{salt}', age = {salt}, tags = ['a', 'b'];")
 }
 
+/// Point-sized writes whose target and values are literals.
+fn literal_create_record(salt: u64) -> String {
+	format!("CREATE person_lit:{salt} SET name = 'n{salt}', age = {salt};")
+}
+
+fn literal_update_record(salt: u64) -> String {
+	format!("UPDATE person:1 SET age = {salt};")
+}
+
+fn literal_delete_record(salt: u64) -> String {
+	format!("DELETE person_gone:{salt};")
+}
+
 fn corpus() -> Vec<Case> {
 	vec![
+		Case {
+			name: "lit_create_record",
+			setup: FIXTURE.into(),
+			text: literal_create_record,
+			vars: None,
+			repeats: false,
+		},
+		Case {
+			name: "lit_update_record",
+			setup: FIXTURE.into(),
+			text: literal_update_record,
+			vars: None,
+			repeats: true,
+		},
+		Case {
+			name: "lit_delete_record",
+			setup: format!("{FIXTURE}\nDEFINE TABLE person_gone SCHEMALESS;"),
+			text: literal_delete_record,
+			vars: None,
+			repeats: true,
+		},
 		Case {
 			name: "point_select_by_id",
 			setup: FIXTURE.into(),
 			text: point_select,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "point_create",
 			setup: FIXTURE.into(),
 			text: point_create,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "indexed_update_three_fields_one_event",
 			setup: FIXTURE.into(),
 			text: indexed_update,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "block_ten_statements_begin_commit",
 			setup: FIXTURE.into(),
 			text: block_of_ten,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "graph_five_way",
 			setup: FIXTURE.into(),
 			text: graph_five_way,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "group_by_four_aggregates",
 			setup: FIXTURE.into(),
 			text: group_by_four,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "insert_literal_1000_objects",
 			setup: FIXTURE.into(),
 			text: insert_literal_1000,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "point_select_by_id_plain",
 			setup: FIXTURE.into(),
 			text: point_select_plain,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "point_create_params",
 			setup: FIXTURE.into(),
 			text: point_create_params,
 			vars: Some(point_create_params_vars),
+			repeats: true,
 		},
 		Case {
 			name: "shape_return_literal",
 			setup: SHAPES_FIXTURE.into(),
 			text: shape_return_literal,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "shape_simple_select",
 			setup: SHAPES_FIXTURE.into(),
 			text: shape_simple_select,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "shape_filtered_indexed_select",
 			setup: SHAPES_FIXTURE.into(),
 			text: shape_filtered_indexed_select,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "shape_five_subqueries",
 			setup: SHAPES_FIXTURE.into(),
 			text: shape_five_subqueries,
 			vars: None,
+			repeats: true,
 		},
 		Case {
 			name: "shape_schema_write",
 			setup: SHAPES_FIXTURE.into(),
 			text: shape_schema_write,
 			vars: None,
+			repeats: true,
 		},
 	]
 }
@@ -284,22 +339,43 @@ fn arrival(case: &Case, salt: u64) -> (String, Option<Variables>) {
 	((case.text)(salt), case.vars.map(|vars| vars(salt)))
 }
 
-/// A datastore prepared for `case`, after proving that the case runs cleanly.
+/// Assert that every statement of `responses`, the outcome of executing a text of the case named
+/// `case`, succeeded: a failed statement is an error path, which no measurement may time as the
+/// case.
+fn assert_clean(case: &str, responses: &[QueryResult]) {
+	for response in responses {
+		assert!(response.result.is_ok(), "{case} failed: {:?}", response.result);
+	}
+}
+
+/// A datastore prepared for `case`, after proving that the case runs cleanly: the probe text
+/// succeeds in every statement, and again when executed a second time where the case repeats.
+///
+/// The probe is the text of salt 0, so no later execution on the datastore may use salt 0 for a
+/// case that does not repeat.
 fn prepare(runtime: &Runtime, case: &Case) -> (Arc<Datastore>, Session) {
 	// One datastore per case, so one case's writes never shape another's
 	let (dbs, ses) = runtime.block_on(setup_datastore());
 	runtime.block_on(dbs.execute(&case.setup, &ses, None)).unwrap();
 	// The case must run cleanly before it is timed
-	let (text, vars) = arrival(case, 0);
-	let probe = runtime.block_on(dbs.execute(&text, &ses, vars)).unwrap();
-	for response in &probe {
-		assert!(response.result.is_ok(), "{} failed: {:?}", case.name, response.result);
+	let runs = if case.repeats {
+		2
+	} else {
+		1
+	};
+	for _ in 0..runs {
+		let (text, vars) = arrival(case, 0);
+		let probe = runtime.block_on(dbs.execute(&text, &ses, vars)).unwrap();
+		assert_clean(case.name, &probe);
 	}
 	(dbs, ses)
 }
 
-/// Time `case` in `group`. `fresh` selects arrival (new text per iteration) over served (one text
-/// repeated).
+/// Time `case` in `group`. `fresh` selects arrival (new text per iteration, salts numbered from
+/// `first`) over served (the text of salt 0 repeated, which only a case that repeats may ask for).
+///
+/// `first` must be above every salt an earlier execution on `dbs` used, for a case that does not
+/// repeat.
 fn time_case(
 	group: &mut BenchmarkGroup<'_, WallTime>,
 	runtime: &Runtime,
@@ -307,9 +383,12 @@ fn time_case(
 	dbs: &Datastore,
 	ses: &Session,
 	fresh: bool,
+	first: u64,
 ) {
-	let salt = AtomicU64::new(1);
+	assert!(fresh || case.repeats, "{} does not repeat, so it cannot be served", case.name);
+	let salt = AtomicU64::new(first);
 	let served = arrival(case, 0);
+	let name = case.name;
 	group.bench_function(case.name, |b| {
 		b.to_async(runtime).iter_batched(
 			|| {
@@ -321,7 +400,9 @@ fn time_case(
 				}
 			},
 			|(query, vars)| async move {
-				std::hint::black_box(dbs.execute(&query, ses, vars).await).unwrap()
+				let responses = dbs.execute(&query, ses, vars).await.unwrap();
+				assert_clean(name, &responses);
+				std::hint::black_box(responses)
 			},
 			BatchSize::SmallInput,
 		)
@@ -329,13 +410,17 @@ fn time_case(
 }
 
 /// Run one group over the whole corpus. `fresh` selects arrival (new text per iteration) over
-/// served (one text repeated).
+/// served (one text repeated); the served group leaves out the cases that do not repeat.
 fn run_group(c: &mut Criterion, group_name: &str, fresh: bool) {
 	let mut group = c.benchmark_group(group_name);
 	let runtime = create_runtime();
 	for case in corpus() {
+		if !fresh && !case.repeats {
+			continue;
+		}
 		let (dbs, ses) = prepare(&runtime, &case);
-		time_case(&mut group, &runtime, &case, &dbs, &ses, fresh);
+		// The probe took salt 0, so the arrivals start above it
+		time_case(&mut group, &runtime, &case, &dbs, &ses, fresh, 1);
 	}
 	group.finish();
 }
@@ -356,7 +441,18 @@ const REPORT_EXECUTIONS: u64 = 100;
 #[cfg(feature = "compile-timers")]
 const WARMUP_EXECUTIONS: u64 = 5;
 
-/// Run `executions` distinct arrivals of `case`, numbered from `first`, one after another.
+/// The first salt of the timed arrivals that follow the counted executions of the allocation
+/// report, above the salts those used: the warm-up from 1 and the report's from
+/// [`REPORT_FIRST_SALT`].
+#[cfg(feature = "compile-timers")]
+const TIMED_FIRST_SALT: u64 = REPORT_FIRST_SALT + REPORT_EXECUTIONS;
+
+/// The first salt of the counted executions in the allocation and phase reports.
+#[cfg(feature = "compile-timers")]
+const REPORT_FIRST_SALT: u64 = 1_000;
+
+/// Run `executions` distinct arrivals of `case`, numbered from `first`, one after another; every
+/// statement of each must succeed.
 #[cfg(feature = "compile-timers")]
 fn execute_arrivals(
 	runtime: &Runtime,
@@ -370,7 +466,9 @@ fn execute_arrivals(
 	let inputs: Vec<_> = (first..first + executions).map(|salt| arrival(case, salt)).collect();
 	runtime.block_on(async {
 		for (query, vars) in inputs {
-			std::hint::black_box(dbs.execute(&query, ses, vars).await).unwrap();
+			let responses = dbs.execute(&query, ses, vars).await.unwrap();
+			assert_clean(case.name, &responses);
+			std::hint::black_box(responses);
 		}
 	});
 }
@@ -437,7 +535,7 @@ fn bench_allocations(c: &mut Criterion) {
 		let (dbs, ses) = prepare(&runtime, &case);
 		execute_arrivals(&runtime, &case, &dbs, &ses, 1, WARMUP_EXECUTIONS);
 		let (allocations, bytes) = counting::totals();
-		execute_arrivals(&runtime, &case, &dbs, &ses, 1_000, REPORT_EXECUTIONS);
+		execute_arrivals(&runtime, &case, &dbs, &ses, REPORT_FIRST_SALT, REPORT_EXECUTIONS);
 		let (allocations_after, bytes_after) = counting::totals();
 		println!(
 			"compile_allocations/{}: {} allocations, {} bytes per execution ({} executions)",
@@ -446,7 +544,8 @@ fn bench_allocations(c: &mut Criterion) {
 			(bytes_after - bytes) / REPORT_EXECUTIONS,
 			REPORT_EXECUTIONS,
 		);
-		time_case(&mut group, &runtime, &case, &dbs, &ses, true);
+		// The timed arrivals start above every salt the counted executions used
+		time_case(&mut group, &runtime, &case, &dbs, &ses, true, TIMED_FIRST_SALT);
 	}
 	group.finish();
 }
@@ -651,7 +750,7 @@ fn bench_phases(_c: &mut Criterion) {
 		execute_arrivals(&runtime, &case, &dbs, &ses, 1, WARMUP_EXECUTIONS);
 		phases::start();
 		let started = web_time::Instant::now();
-		execute_arrivals(&runtime, &case, &dbs, &ses, 1_000, REPORT_EXECUTIONS);
+		execute_arrivals(&runtime, &case, &dbs, &ses, REPORT_FIRST_SALT, REPORT_EXECUTIONS);
 		let wall = started.elapsed();
 		let collected = phases::stop();
 		let executions = REPORT_EXECUTIONS as f64;

@@ -28,27 +28,29 @@ use crate::expr::Literal;
 
 /// Parses a SurrealQL value. Input after the value is not read.
 pub fn value(src: &str, settings: &Settings) -> Result<Value, Error> {
-	Parser::new(src, settings, false, false).run()
+	lit::with_parse_regex_scope(|| Parser::new(src, settings, false, false).run())
 }
 
 /// Parses a JSON value, with `\uXXXX` surrogate pairs. Input after the value
 /// is not read.
 pub fn json(src: &str, settings: &Settings) -> Result<Value, Error> {
-	Parser::new(src, settings, true, true).run()
+	lit::with_parse_regex_scope(|| Parser::new(src, settings, true, true).run())
 }
 
 /// Parses a record id, `table:key`, with a value key. The record id must be
 /// the whole of `src`: text after it is an error rather than ignored, so a
 /// string that only begins with a record id never names that record.
 pub fn record_id(src: &str, settings: &Settings) -> Result<RecordId, Error> {
-	let mut p = Parser::new(src, settings, false, false);
-	let Value::RecordId(r) = p.run_record_id()? else {
-		unreachable!("a record-id parse yields a record id");
-	};
-	if p.tok.kind != T::Eof {
-		return Err(p.unexpected("the end of the record id"));
-	}
-	Ok(r)
+	lit::with_parse_regex_scope(|| {
+		let mut p = Parser::new(src, settings, false, false);
+		let Value::RecordId(r) = p.run_record_id()? else {
+			return Err(p.unexpected("a record id"));
+		};
+		if p.tok.kind != T::Eof {
+			return Err(p.unexpected("the end of the record id"));
+		}
+		Ok(r)
+	})
 }
 
 type R<T> = Result<T, Error>;

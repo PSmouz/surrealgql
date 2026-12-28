@@ -44,6 +44,7 @@ impl ToSql for Permission {
 
 /// Runtime form of [`StoredPermissions`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Permissions {
 	pub select: Permission,
 	pub create: Permission,

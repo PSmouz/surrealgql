@@ -89,7 +89,7 @@ use crate::key::schema::{
 	TableMigrationKey, TableMigrationPrefix, TableMigrationRequestKey, TableMigrationRequestPrefix,
 };
 use crate::key::table_migration::{TableMigrationRequest, TableMigrationState};
-use crate::key::{KVKeyDecode, Key, Resumable};
+use crate::key::{KVKeyDecode, KVValue, Key, Resumable};
 use crate::kvs::tasklease::{LeaseHandler, TaskLeaseType};
 use crate::kvs::tasks::{Pass, Progress};
 use crate::kvs::walk::ListScan;
@@ -201,6 +201,16 @@ pub(super) struct TableMigrationLap {
 	names: LapNames,
 }
 
+impl TableMigrationLap {
+	/// Whether this lap has no in-flight continuation from a previous pass.
+	fn is_fresh(&self) -> bool {
+		self.current.is_none()
+			&& matches!(self.queue, LapQueue::Requests(None))
+			&& self.visited.is_empty()
+			&& self.names.pending.is_none()
+	}
+}
+
 /// The names the databases of a lap's tables are addressed by, keyed by the ids
 /// their queue keys name them by, and the lookup a pass stopped part-way through.
 ///
@@ -307,9 +317,12 @@ impl Datastore {
 	/// [`without_maintenance_tasks`](super::builder::Builder::without_maintenance_tasks) and
 	/// drives the job itself: the pass [`Self::table_migration_pass`] runs, on the calling task.
 	///
-	/// - **Lease.** The pass takes the job's lease, which lasts two `interval`s, and reports
-	///   [`TaskLeaseState::Elsewhere`] with nothing done while another node holds it. A host that
-	///   runs a pass at least once every `interval` while work remains keeps the lease.
+	/// - **Lease.** When work is pending or a lap is in flight, the pass takes the job's lease,
+	///   which lasts two `interval`s, and reports [`TaskLeaseState::Elsewhere`] with nothing done
+	///   while another node holds it. When no lap is in flight, no requests are queued, and no
+	///   progress entry has pending work or holds, the pass returns [`TaskLeaseState::NotLeased`]
+	///   without writing a lease. A host that runs a pass at least once every `interval` while work
+	///   remains keeps the lease.
 	/// - **Bounds.** At most [`SLICE_PAGES`] pages, each one transaction of a table's work (at most
 	///   [`PAGE_ROWS`] rows), a batch of at most [`QUEUE_BATCH`] queue keys, or a page of the
 	///   catalog's lists. A pass stopped anywhere, its future dropped included, loses at most its
@@ -362,6 +375,107 @@ impl Datastore {
 		canceller: CancellationToken,
 		pages: usize,
 	) -> Result<Pass> {
+		Self::ensure_not_cancelled(&canceller).map_err(Pass::pre_lease_failed)?;
+		// Avoid acquiring or renewing the cluster-wide lease when no lap is in
+		// flight, no requests are queued, and no stored progress entry asks for
+		// work or carries a removal hold. Finished verification entries retained
+		// in `/!tm` for `INFO FOR TABLE` (for example on multi-writer stores) do
+		// not require a lease.
+		if pages > 0 && dbs.table_migration_lap.lock().is_fresh() {
+			let has_work = async {
+				let txn = dbs.transaction(TransactionType::Read).await?;
+				let has_work = catch!(
+					txn,
+					async {
+						if !txn
+							.keys(TableMigrationRequestPrefix {}.range()?, 1, 0, None)
+							.await?
+							.is_empty()
+						{
+							return Ok::<_, anyhow::Error>(true);
+						}
+						let scanned = txn
+							.scan_raw(TableMigrationPrefix {}.range()?, QUEUE_BATCH, 0, None)
+							.await?;
+						if scanned.len() >= QUEUE_BATCH as usize {
+							return Ok(true);
+						}
+						let mut finished_dbs: HashSet<(NamespaceId, DatabaseId)> = HashSet::new();
+						for (key, value) in scanned {
+							let Ok(decoded_key) = TableMigrationKey::decode_key(&key) else {
+								return Ok(true);
+							};
+							let Ok(state) = TableMigrationState::kv_decode_value(&value, ()) else {
+								return Ok(true);
+							};
+							if state.has_work() || state.held() {
+								return Ok(true);
+							}
+							finished_dbs.insert((decoded_key.ns, decoded_key.db));
+						}
+						// Finished `/!tm` entries whose namespace or database has
+						// been removed still need a leased pass to delete them.
+						if !finished_dbs.is_empty() {
+							let mut ns_scan =
+								ListScan::<NamespaceDefinition>::new(NamespacePrefix {}.range()?);
+							let Some(ns_page) = ns_scan.next_page(&txn).await? else {
+								return Ok(ns_scan.take_refused() == 0);
+							};
+							if ns_scan.has_more() {
+								return Ok(true);
+							}
+							let ns_refused = ns_scan.take_refused() > 0;
+							let live_ns: HashSet<NamespaceId> =
+								ns_page.into_iter().map(|n| n.namespace_id).collect();
+							let mut by_ns: HashMap<NamespaceId, Vec<DatabaseId>> = HashMap::new();
+							for (ns, db) in finished_dbs {
+								if !live_ns.contains(&ns) {
+									if !ns_refused {
+										return Ok(true);
+									}
+									continue;
+								}
+								by_ns.entry(ns).or_default().push(db);
+							}
+							for (ns, dbs_in_ns) in by_ns {
+								let mut db_scan = ListScan::<DatabaseDefinition>::new(
+									DatabasePrefix {
+										ns,
+									}
+									.range()?,
+								);
+								let Some(db_page) = db_scan.next_page(&txn).await? else {
+									if db_scan.take_refused() == 0 {
+										return Ok(true);
+									}
+									continue;
+								};
+								if db_scan.has_more() {
+									return Ok(true);
+								}
+								if db_scan.take_refused() > 0 {
+									continue;
+								}
+								let live_dbs: HashSet<DatabaseId> =
+									db_page.into_iter().map(|d| d.database_id).collect();
+								if dbs_in_ns.iter().any(|db| !live_dbs.contains(db)) {
+									return Ok(true);
+								}
+							}
+						}
+						Ok(false)
+					}
+					.await
+				);
+				txn.cancel().await?;
+				Ok::<_, anyhow::Error>(has_work)
+			}
+			.await
+			.map_err(Pass::pre_lease_failed)?;
+			if !has_work {
+				return Ok(Pass::done(TaskLeaseState::NotLeased));
+			}
+		}
 		let lh = LeaseHandler::new_with_canceller(
 			dbs.sequences.clone(),
 			dbs.id,
@@ -774,7 +888,7 @@ impl Datastore {
 			if !lh.try_maintain_lease().await? {
 				return Ok(TableOutcome::LeaseLost);
 			}
-			let txn = Arc::new(dbs.transaction(TransactionType::Write).await?);
+			let txn = dbs.transaction(TransactionType::Write).await?;
 			let progress = txn.get_key(&target.key(), None).await?;
 			let requests =
 				txn.tb_migration_requests(target.ns, target.db, &target.tb, QUEUE_BATCH).await?;
@@ -949,7 +1063,7 @@ impl Datastore {
 	/// A page that loses a retryable conflict to another writer (a user statement, or a node that
 	/// took the lease over) applied nothing; it is answered `false` after a short wait, and the
 	/// next page reads the state afresh. The job never makes a writer that beat it fail.
-	async fn page_committed(txn: &Transaction) -> Result<bool> {
+	async fn page_committed(txn: &Arc<Transaction>) -> Result<bool> {
 		match Self::commit_page(txn).await {
 			Ok(()) => Ok(true),
 			Err(e) if surrealdb_datastore::is_retryable_transaction_conflict(&e) => {
@@ -992,7 +1106,7 @@ impl Datastore {
 	/// the table. Answers whether it was committed. No removal of the table is registered while
 	/// the commit is under way ([`surrealdb_datastore::triggers::TableRemovals`]).
 	async fn commit_unless_removing(
-		txn: &Transaction,
+		txn: &Arc<Transaction>,
 		state: &TableMigrationState,
 		removals: &surrealdb_datastore::triggers::TableRemovals,
 		table: &surrealdb_datastore::triggers::FencedTable,
@@ -1048,7 +1162,7 @@ impl Datastore {
 
 	/// Commit a page; a page whose progress moved under it commits nothing and is not an error,
 	/// since the next page reads the progress again.
-	async fn commit_page(txn: &Transaction) -> Result<()> {
+	async fn commit_page(txn: &Arc<Transaction>) -> Result<()> {
 		match txn.commit().await {
 			Ok(()) => Ok(()),
 			Err(e) if crate::kvs::is_conditional_write_conflict(&e) => {

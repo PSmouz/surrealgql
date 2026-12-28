@@ -98,6 +98,41 @@ pub struct GetMultiResult {
 	pub value_bytes: u64,
 }
 
+pub use byteslice::ByteSlice;
+
+/// A value a backend lends to a [`Transactable::getm_with`] visitor.
+///
+/// Both forms are valid only inside the call to the visitor. A visitor that keeps a value clones
+/// a [`Lent::Shared`] one, which shares the backend's allocation, and copies a
+/// [`Lent::Borrowed`] one.
+#[derive(Debug, Clone, Copy)]
+pub enum Lent<'a> {
+	/// Bytes the backend holds in a buffer it does not share.
+	Borrowed(&'a [u8]),
+	/// Bytes the backend holds in a shared, immutable allocation.
+	Shared(&'a ByteSlice),
+}
+
+impl std::ops::Deref for Lent<'_> {
+	type Target = [u8];
+	#[inline]
+	fn deref(&self) -> &[u8] {
+		match self {
+			Lent::Borrowed(bytes) => bytes,
+			Lent::Shared(bytes) => bytes.as_slice(),
+		}
+	}
+}
+
+/// The counts of a [`Transactable::getm_with`] operation, as [`GetMultiResult`] reports them.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GetMultiStats {
+	/// The number of input keys that were found.
+	pub records: u64,
+	/// The total number of value bytes across the keys that were found.
+	pub value_bytes: u64,
+}
+
 /// Position of a single key inside the cursor's reusable byte buffer.
 ///
 /// Backend-internal: backends fill a `Vec<KeySpan>` while iterating, and
@@ -951,6 +986,32 @@ pub trait Transactable: Send + Sync {
 		})
 	}
 
+	/// Fetch many keys as [`Self::getm`] does, handing each value to `visit` as `(index in keys,
+	/// value)` in the order of the keys, where the backend holds it.
+	///
+	/// A key that holds nothing is visited with `None`. The bytes are valid only inside the call
+	/// to `visit`, so a caller that keeps a value copies it there, and one that refuses it never
+	/// pays for a copy. The default fetches with [`Self::getm`] and visits the owned values; a
+	/// backend that can lend its values overrides it. On an error, the keys visited before it
+	/// stay visited.
+	fn getm_with<'a>(
+		&'a self,
+		keys: &'a [Key<'a>],
+		version: Option<u64>,
+		visit: &'a mut (dyn FnMut(usize, Option<Lent<'_>>) + Send),
+	) -> BoxFut<'a, Result<GetMultiStats>> {
+		Box::pin(async move {
+			let found = self.getm(keys, version).await?;
+			for (at, value) in found.values.iter().enumerate() {
+				visit(at, value.as_deref().map(Lent::Borrowed));
+			}
+			Ok(GetMultiStats {
+				records: found.records,
+				value_bytes: found.value_bytes,
+			})
+		})
+	}
+
 	/// The position in `keys` of the first key the transaction's current view holds a value for,
 	/// or `None` when it holds none of them.
 	///
@@ -1484,6 +1545,17 @@ pub trait Transactable: Send + Sync {
 	/// Fails with [`Error::NoSavepoint`] when no save point is open. See
 	/// [`Self::new_save_point`] for the full contract.
 	fn rollback_to_save_point(&self) -> BoxFut<'_, Result<()>>;
+
+	/// Advance this transaction's committed read snapshot to the latest committed state while
+	/// keeping its uncommitted writes, savepoints, and conflict tracking intact (`READ COMMITTED`
+	/// per-statement snapshot semantics).
+	///
+	/// Returns `Ok(true)` when the underlying read snapshot was refreshed (signalling callers to
+	/// clear statement-scoped read caches), or `Ok(false)` for snapshot/serializable transactions
+	/// whose read snapshot stays pinned for the lifetime of the transaction.
+	fn refresh_read_snapshot(&self) -> BoxFut<'_, Result<bool>> {
+		Box::pin(async { Ok(false) })
+	}
 
 	// --------------------------------------------------
 	// Timestamp functions

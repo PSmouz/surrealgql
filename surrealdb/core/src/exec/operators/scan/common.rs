@@ -10,6 +10,10 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use bytes::Bytes;
+use surrealdb_kvs::Key;
+use surrealdb_kvs::api::{ByteSlice, Lent};
+use surrealdb_kvs::key::KVKey;
 use surrealdb_strand::Strand;
 
 use super::pipeline::{FieldState, build_field_state, materialise_fields_with_permissions};
@@ -21,6 +25,7 @@ use crate::exec::object_extract::{
 	PathSegment, project_packed_record_bytes, project_record_bytes, project_record_bytes_excluding,
 };
 use crate::exec::permission::PhysicalPermission;
+use crate::exec::pre_decode_filter::PreDecodeFilter;
 use crate::exec::{Clause, ControlFlowExt, EvalContext, ExecutionContext};
 use crate::expr::{ControlFlow, FlowResult};
 use crate::key::schema::RecordKey;
@@ -239,10 +244,14 @@ fn approx_key_size(key: &RecordIdKey) -> usize {
 /// A record [`ReadAhead`] holds until a batch decodes it, or until
 /// [`ReadAhead::take_records`] hands it on undecoded.
 pub(crate) enum ReadAheadRecord {
-	/// The record's stored bytes, with the layouts that admitted them when the
-	/// record is packed: its decode reads its descriptor from them. A document
-	/// and a `revision` record hold none.
-	Stored(Vec<u8>, Option<Arc<TableLayouts>>),
+	/// The record's stored bytes, with the layouts that admitted them when
+	/// they name a generation: a packed record's decode reads its descriptor
+	/// from them, and the pre-decode filter judges a document of a generation
+	/// they vouch for. A `revision` record and a record of generation 0 hold
+	/// none.
+	///
+	/// The key is the record's storage key, as it was read.
+	Stored(StoredBytes, Option<Arc<TableLayouts>>, Key<'static>),
 	/// The record [`Transaction::get_records`] resolved for a record id with
 	/// no stored value (a lightweight edge, or the empty record of a missing
 	/// one).
@@ -251,6 +260,44 @@ pub(crate) enum ReadAheadRecord {
 	/// it; never left in place once `read` returns.
 	Pending,
 }
+
+/// A record's stored bytes, as a read holds them.
+#[derive(Debug, Clone)]
+pub(crate) enum StoredBytes {
+	/// A view of the buffer the whole read was copied into, which stays allocated while any
+	/// record of that read holds a view of it.
+	Copied(Bytes),
+	/// The datastore's own shared allocation of the value, which stays allocated while the
+	/// record holds it.
+	Shared(ByteSlice),
+}
+
+impl std::ops::Deref for StoredBytes {
+	type Target = [u8];
+	#[inline]
+	fn deref(&self) -> &[u8] {
+		match self {
+			StoredBytes::Copied(bytes) => bytes,
+			StoredBytes::Shared(bytes) => bytes.as_slice(),
+		}
+	}
+}
+
+/// What a read of one record's key found.
+enum Fetched {
+	/// The key holds nothing.
+	Missing,
+	/// Where the stored bytes were copied to in the read's arena: their offset and length.
+	Copy(usize, usize),
+	/// The datastore's shared allocation of the stored bytes, held without a copy.
+	Shared(ByteSlice),
+	/// The pre-decode filter refused the stored bytes where the datastore holds them; the
+	/// number is their length.
+	Refused(usize),
+}
+
+/// The most bytes [`ReadAhead::fetch`] reserves ahead of copying a read's records.
+const MAX_READ_PRESIZE: usize = 4 * 1024 * 1024;
 
 /// Records read from storage ahead of decoding, so a scan decodes each batch
 /// only up to its byte budget.
@@ -278,6 +325,20 @@ pub(crate) struct ReadAhead {
 	budget: usize,
 	/// The most records a batch decodes; see [`ReadAhead::processed`].
 	row_cap: usize,
+	/// What the held records are judged by, from their stored bytes, before they decode; see
+	/// [`Self::with_prefilter`].
+	prefilter: Option<Arc<PreDecodeFilter>>,
+	/// The tables whose records [`Self::read`] may judge by [`Self::prefilter`] as it reads them,
+	/// before they are copied: those with no migration step to bring a record through.
+	judgeable: Vec<TableName>,
+	/// The layout gates of the reads so far, kept so a later read admits a record against layouts
+	/// already loaded without waiting.
+	layouts: Option<LayoutSet>,
+	/// The namespace and database of the last read, which name the keys of the held records.
+	location: Option<(NamespaceId, DatabaseId)>,
+	/// The mean stored size of the records the last read copied, which sizes the next read's
+	/// buffer.
+	stored_size: usize,
 	/// The decoded size and record count of the last batch decoded.
 	last_bytes: usize,
 	last_rows: usize,
@@ -304,9 +365,38 @@ impl ReadAhead {
 			fields,
 			budget,
 			row_cap: usize::MAX,
+			prefilter: None,
+			judgeable: Vec::new(),
+			layouts: None,
+			location: None,
+			stored_size: 0,
 			last_bytes: 0,
 			last_rows: 0,
 		}
+	}
+
+	/// Judge each record's stored bytes by `filter` before [`Self::decode_batch`] decodes it,
+	/// passing over a record it refuses.
+	///
+	/// The filter is the reject-only pre-decode filter of the predicate that is the first thing to
+	/// read these records' rows, so a record it refuses is one that predicate refuses. A record
+	/// behind a migration step of its table is decoded and brought through the steps as it always
+	/// is, and is never judged on its stored bytes.
+	pub(crate) fn with_prefilter(mut self, filter: Option<Arc<PreDecodeFilter>>) -> Self {
+		self.prefilter = filter;
+		self
+	}
+
+	/// Whether [`Self::read`] has a pre-decode filter to judge the records it reads by.
+	pub(crate) fn has_prefilter(&self) -> bool {
+		self.prefilter.is_some()
+	}
+
+	/// Name the tables whose records the next [`Self::read`] may judge by the pre-decode filter
+	/// as it reads them: the tables whose records no migration step brings through. A record of
+	/// another table is copied and judged by [`Self::decode_batch`] after its steps are known.
+	pub(crate) fn set_judgeable(&mut self, tables: Vec<TableName>) {
+		self.judgeable = tables;
 	}
 
 	/// Whether every record read has been decoded.
@@ -334,49 +424,65 @@ impl ReadAhead {
 		rids: Vec<RecordId>,
 		version: Option<u64>,
 	) -> Result<(usize, usize), ControlFlow> {
-		let keys: Vec<RecordKey<'_>> = rids
-			.iter()
-			.map(|rid| RecordKey {
+		let mut keys = Vec::with_capacity(rids.len());
+		for rid in &rids {
+			let key = RecordKey {
 				ns: ns_id,
 				db: db_id,
 				tb: Cow::Borrowed(&rid.table),
 				id: Cow::Borrowed(&rid.key),
-			})
-			.collect();
-		let stored = txn.getm_raw(keys, version).await.context("Failed to fetch records")?;
+			}
+			.encode_key()
+			.map_err(ControlFlow::Err)?;
+			keys.push(key);
+		}
 		// Each stored row's generation is admitted against its table's layouts
 		// before any row is decoded; layouts are loaded for a table only when
 		// one of its rows names a generation above 0.
-		let mut layouts = LayoutSet::new(ns_id, db_id, version);
+		let mut layouts = match self.layouts.take() {
+			Some(layouts) if layouts.is_for(ns_id, db_id, version) => layouts,
+			_ => LayoutSet::new(ns_id, db_id, version),
+		};
+		self.location = Some((ns_id, db_id));
+		let (fetched, arena) = self.fetch(txn, &keys, &rids, version, &layouts).await?;
+		let copied = fetched.iter().filter(|f| matches!(f, Fetched::Copy(..))).count();
+		if let Some(size) = arena.len().checked_div(copied) {
+			self.stored_size = size;
+		}
+		let arena = Bytes::from(arena);
 		let mut read_bytes = 0;
 		let mut read_rows = 0;
 		let mut miss_at = Vec::new();
 		let mut miss_rids = Vec::new();
-		for (rid, bytes) in rids.into_iter().zip(stored) {
-			let record = match bytes {
-				Some(bytes) => {
-					let packed = StoredRecord::is_packed_bytes(&bytes);
-					let (_, admitted) = layouts
-						.admit_with_layouts(txn, &rid.table, &bytes)
-						.await
-						.map_err(ControlFlow::Err)?;
-					let held = if packed {
-						admitted.map(Arc::clone)
-					} else {
-						None
-					};
-					read_bytes += bytes.len();
+		for ((rid, found), key) in rids.into_iter().zip(fetched).zip(keys) {
+			let bytes = match found {
+				Fetched::Copy(at, len) => StoredBytes::Copied(arena.slice(at..at + len)),
+				Fetched::Shared(bytes) => StoredBytes::Shared(bytes),
+				// The pre-decode filter refused it from the bytes the datastore holds, as
+				// [`Self::decode_batch`] would refuse it after they were copied: it is read, and
+				// not held.
+				Fetched::Refused(len) => {
+					read_bytes += len;
 					read_rows += 1;
-					ReadAheadRecord::Stored(bytes, held)
+					continue;
 				}
-				None => {
+				Fetched::Missing => {
 					miss_at.push(self.records.len());
 					miss_rids.push(rid.clone());
-					ReadAheadRecord::Pending
+					self.records.push_back((rid, ReadAheadRecord::Pending));
+					continue;
 				}
 			};
-			self.records.push_back((rid, record));
+			let (_, admitted) = layouts
+				.admit_with_layouts(txn, &rid.table, &bytes)
+				.await
+				.map_err(ControlFlow::Err)?;
+			let held = admitted.map(Arc::clone);
+			read_bytes += bytes.len();
+			read_rows += 1;
+			self.records.push_back((rid, ReadAheadRecord::Stored(bytes, held, key)));
 		}
+		self.layouts = Some(layouts);
 		if !miss_rids.is_empty() {
 			let records = txn
 				.get_records(ns_id, db_id, &miss_rids, version, CachePolicy::ReadOnly)
@@ -394,6 +500,79 @@ impl ReadAhead {
 		Ok((read_bytes, read_rows))
 	}
 
+	/// Read the values of `keys`, the keys of `rids`, as [`Fetched`], with the buffer the copied
+	/// values were written to one after another.
+	///
+	/// Where a pre-decode filter is set and `layouts` already admit a record of a table
+	/// [`Self::set_judgeable`] names, the record is judged from the bytes the datastore holds and
+	/// copied only if the filter does not refuse it. Every other record is copied.
+	async fn fetch(
+		&self,
+		txn: &Transaction,
+		keys: &[Key<'static>],
+		rids: &[RecordId],
+		version: Option<u64>,
+		layouts: &LayoutSet,
+	) -> Result<(Vec<Fetched>, Vec<u8>), ControlFlow> {
+		let mut fetched = Vec::with_capacity(keys.len());
+		// Sized from the records the last read copied, with a quarter to spare, so a read of
+		// records like those copies each into place once.
+		// The reservation is capped, so a read after one very large record reserves no more than
+		// the cap, and the buffer grows past it only as the records copied need.
+		let presize = self
+			.stored_size
+			.saturating_add(self.stored_size / 4)
+			.saturating_mul(keys.len())
+			.min(MAX_READ_PRESIZE);
+		let mut arena = Vec::new();
+		let judge = self.prefilter.as_deref().filter(|_| !self.judgeable.is_empty());
+		let location = self.location;
+		let judgeable = &self.judgeable;
+		txn.getm_encoded_with(keys, version, &mut |at, value| {
+			fetched.push(match value {
+				None => Fetched::Missing,
+				Some(lent) => {
+					let bytes = &*lent;
+					let refused = judge.is_some_and(|filter| {
+						let rid = &rids[at];
+						judgeable.contains(&rid.table)
+							&& layouts.admit_loaded(txn, &rid.table, bytes).is_some_and(
+								|admitted| {
+									Self::judge_rejects(
+										location,
+										filter,
+										rid,
+										bytes,
+										admitted.map(|layouts| &**layouts),
+									)
+									// A record the judgement fails on is copied, and the read of it
+									// fails or passes where it is decoded.
+									.unwrap_or(false)
+								},
+							)
+					});
+					if refused {
+						Fetched::Refused(bytes.len())
+					} else if let Lent::Shared(shared) = lent {
+						Fetched::Shared(shared.clone())
+					} else {
+						// The buffer is reserved when the first record is copied into it, so a
+						// read whose records are all shared allocates none.
+						if arena.capacity() == 0 {
+							arena.reserve(presize);
+						}
+						let at = arena.len();
+						arena.extend_from_slice(bytes);
+						Fetched::Copy(at, bytes.len())
+					}
+				}
+			});
+		})
+		.await
+		.context("Failed to fetch records")?;
+		Ok((fetched, arena))
+	}
+
 	/// Take every held record, in read order, undecoded: a stored record as
 	/// its bytes, admitted as [`Self::read`] admits them, and a record with no
 	/// stored value as the record [`Transaction::get_records`] resolved.
@@ -403,6 +582,54 @@ impl ReadAhead {
 	/// No [`ReadAheadRecord::Pending`] record is ever handed on.
 	pub(crate) fn take_records(&mut self) -> VecDeque<(RecordId, ReadAheadRecord)> {
 		std::mem::take(&mut self.records)
+	}
+
+	/// Whether `filter` refuses the record `rid` from its stored `bytes`, which `layouts` admitted.
+	///
+	/// A packed row is judged from its columns only where the filter judges packed rows, which
+	/// needs the record's key; a document is judged where `layouts` vouch for its generation.
+	fn judge_rejects(
+		location: Option<(NamespaceId, DatabaseId)>,
+		filter: &PreDecodeFilter,
+		rid: &RecordId,
+		bytes: &[u8],
+		layouts: Option<&TableLayouts>,
+	) -> Result<bool, ControlFlow> {
+		let packed = StoredRecord::is_packed_bytes(bytes);
+		if packed && !filter.judges_packed_rows() {
+			return Ok(false);
+		}
+		if !packed {
+			return Ok(crate::exec::vm::in_place_rejects(
+				filter,
+				&crate::exec::packed_view::AdmittedRow::Bytes(bytes),
+				layouts,
+			));
+		}
+		let Some((ns, db)) = location else {
+			return Ok(false);
+		};
+		let key = RecordKey {
+			ns,
+			db,
+			tb: Cow::Borrowed(&rid.table),
+			id: Cow::Borrowed(&rid.key),
+		}
+		.encode_key()
+		.map_err(ControlFlow::Err)?;
+		let admitted =
+			crate::exec::packed_view::AdmittedRow::for_filter(filter, &key, bytes, layouts);
+		Ok(crate::exec::vm::in_place_rejects(filter, &admitted, layouts))
+	}
+
+	fn prefilter_rejects(
+		&self,
+		filter: &PreDecodeFilter,
+		rid: &RecordId,
+		bytes: &[u8],
+		layouts: Option<&TableLayouts>,
+	) -> Result<bool, ControlFlow> {
+		Self::judge_rejects(self.location, filter, rid, bytes, layouts)
 	}
 
 	/// Decode held records, in read order, until the batch holds the budget
@@ -448,12 +675,18 @@ impl ReadAhead {
 			// its stored bytes are not what a read of it sees.
 			let mut replaying = None;
 			let mut data = match record {
-				ReadAheadRecord::Stored(bytes, layouts) => {
+				ReadAheadRecord::Stored(bytes, layouts, _) => {
 					let stamp = replay.as_ref().map(|_| stamp_of(&bytes));
 					if let (Some(replay), Some(stamp)) = (&replay, stamp)
 						&& replay.behind(stamp)
 					{
 						replaying = Some(stamp);
+					}
+					if replaying.is_none()
+						&& let Some(filter) = &self.prefilter
+						&& self.prefilter_rejects(filter, &rid, &bytes, layouts.as_deref())?
+					{
+						continue;
 					}
 					match fields
 						.filter(|_| replaying.is_none())

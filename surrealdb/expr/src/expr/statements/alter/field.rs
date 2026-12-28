@@ -8,6 +8,7 @@ use crate::expr::statements::define::SqlType;
 use crate::expr::{CoverStmts, Expr, KeyNames, KeyNamesError, Kind, KindLiteral, Literal};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum AlterDefault {
 	#[default]
 	None,
@@ -17,6 +18,7 @@ pub enum AlterDefault {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterFieldStatement {
 	pub name: Expr,
 	pub what: Expr,
@@ -26,6 +28,8 @@ pub struct AlterFieldStatement {
 	/// a named `TYPE`, `Drop` with an unnamed `TYPE` or `DROP TYPE`, `None` when
 	/// the statement leaves the type alone. Change it through
 	/// [`Self::set_type`].
+	// Set only through `set_type`, which keeps it matching `kind`.
+	#[cfg_attr(feature = "arbitrary", arbitrary(default))]
 	pub key_names: AlterKind<KeyNames>,
 	pub flexible: AlterKind<()>,
 	pub readonly: AlterKind<()>,
@@ -108,6 +112,14 @@ impl ToSql for AlterFieldStatement {
 			write_sql!(f, fmt, " IF EXISTS");
 		}
 		write_sql!(f, fmt, " {} ON {}", CoverStmts(&self.name), CoverStmts(&self.what));
+		// `FLEXIBLE` goes before `TYPE`: right after a type it would be read as the
+		// `TYPE … FLEXIBLE` form, which refuses a type that holds no object, while a
+		// separate `FLEXIBLE` clause accepts any type.
+		match self.flexible {
+			AlterKind::Set(_) => write_sql!(f, fmt, " FLEXIBLE"),
+			AlterKind::Drop => write_sql!(f, fmt, " DROP FLEXIBLE"),
+			AlterKind::None => {}
+		}
 		match self.kind {
 			AlterKind::Set(ref x) => match (&self.key_names, x) {
 				(AlterKind::Set(names), Kind::Literal(KindLiteral::Array(kinds)))
@@ -123,11 +135,6 @@ impl ToSql for AlterFieldStatement {
 				_ => write_sql!(f, fmt, " TYPE {x}"),
 			},
 			AlterKind::Drop => write_sql!(f, fmt, " DROP TYPE"),
-			AlterKind::None => {}
-		}
-		match self.flexible {
-			AlterKind::Set(_) => write_sql!(f, fmt, " FLEXIBLE"),
-			AlterKind::Drop => write_sql!(f, fmt, " DROP FLEXIBLE"),
 			AlterKind::None => {}
 		}
 		match self.readonly {
@@ -179,6 +186,28 @@ impl ToSql for AlterFieldStatement {
 		}
 		if let Some(ref migrate) = self.migrate {
 			migrate.fmt_sql(f, fmt);
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use surrealdb_types::ToSql;
+
+	use crate::syn;
+
+	#[test]
+	fn flexible_with_a_type_without_object_round_trips() {
+		for src in [
+			"ALTER FIELD a ON t FLEXIBLE TYPE int",
+			"ALTER FIELD a ON t TYPE int READONLY FLEXIBLE",
+			"ALTER FIELD a ON t TYPE object FLEXIBLE",
+			"ALTER FIELD a ON t TYPE null DROP FLEXIBLE",
+		] {
+			let first = syn::parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+			let rendered = first.to_sql();
+			let second = syn::parse(&rendered).unwrap_or_else(|e| panic!("{rendered}: {e}"));
+			assert_eq!(first, second, "round-trip AST mismatch for {src:?} -> {rendered:?}");
 		}
 	}
 }

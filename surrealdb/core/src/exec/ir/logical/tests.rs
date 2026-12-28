@@ -200,6 +200,7 @@ fn fixture(tag: LogTag) -> LogOp {
 			with: None,
 			for_update: false,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		})),
@@ -334,6 +335,7 @@ fn fixture(tag: LogTag) -> LogOp {
 			computed: Vec::new(),
 			sort_keys: Vec::new(),
 			judged: None,
+			key_positions: None,
 		})),
 		LogTag::Fetch => LogOp::Fetch,
 		LogTag::Timeout => LogOp::Timeout,
@@ -1233,6 +1235,8 @@ fn the_columns_and_guards_of_the_maintained_indexes_are_regions_of_the_stage() {
 			format_version: 3,
 			comment: None,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		};
 	let defs: std::sync::Arc<[IndexDefinition]> = std::sync::Arc::from(vec![
 		index(1, &["a", "b.c"], Index::Idx, None, false),
@@ -1276,6 +1280,8 @@ fn the_definitions_of_an_index_set_read_back_from_their_text() {
 		format_version: 3,
 		comment: Some("kept".to_owned()),
 		nulls_not_distinct: false,
+		where_cond: None,
+		key_exprs: None,
 	};
 	let set = IndexDefs::new(std::sync::Arc::from(vec![
 		def(1, "first", Index::Idx, false),
@@ -1883,6 +1889,8 @@ fn the_step_of_a_loop_prints_as_documented() {
 		limit: None,
 		start: None,
 		trace: crate::expr::logical::LookupTrace::None,
+		mark: None,
+		mark_reads: false,
 	};
 	assert_eq!(
 		loop_op(
@@ -1890,7 +1898,7 @@ fn the_step_of_a_loop_prints_as_documented() {
 			SourceOrder::Delivery,
 			Some(Box::new(StepAttrs::Lookup(lookup)))
 		),
-		"kind = GraphStep, sink = Output, order = Delivery, step = some(Lookup({ kind = Graph(Out), only = false, only_path = false, subjects = [{ table = \"knows\", referencing_field = none, range = none }], fields = none, order = none, alias = none, cond = false, split = none, group = none, limit = none, start = none, trace = None }))"
+		"kind = GraphStep, sink = Output, order = Delivery, step = some(Lookup({ kind = Graph(Out), only = false, only_path = false, subjects = [{ table = \"knows\", referencing_field = none, range = none }], fields = none, order = none, alias = none, cond = false, split = none, group = none, limit = none, start = none, trace = None, mark = none, mark_reads = false }))"
 	);
 	let recurse = RecurseAttrs {
 		depth: Recurse::Range(Some(1), None),
@@ -1953,6 +1961,8 @@ fn rich_lookup() -> LookupAttrs {
 		limit: Some(3),
 		start: Some(4),
 		trace: crate::expr::logical::LookupTrace::None,
+		mark: None,
+		mark_reads: false,
 	}
 }
 
@@ -1971,6 +1981,7 @@ fn rich_fixtures() -> Vec<LogOp> {
 			with: Some(With::Index(vec!["a".to_owned(), "b\\c".to_owned()])),
 			for_update: true,
 			may_be_defined: false,
+			catalog_may_change: false,
 			may_meet_change: false,
 			resolved: false,
 		})),
@@ -2028,6 +2039,8 @@ fn rich_fixtures() -> Vec<LogOp> {
 				limit: None,
 				start: None,
 				trace: crate::expr::logical::LookupTrace::None,
+				mark: None,
+				mark_reads: false,
 			}))),
 		},
 		LogOp::Loop {
@@ -2142,6 +2155,7 @@ fn rich_fixtures() -> Vec<LogOp> {
 			computed: vec![strand("c")],
 			sort_keys: Vec::new(),
 			judged: None,
+			key_positions: None,
 		})),
 		LogOp::Choose(Box::new(ChooseSpec {
 			granularity: ChooseGranularity::Morsel,
@@ -2710,6 +2724,7 @@ fn only_a_layer_names_computed_fields() {
 				computed,
 				sort_keys: Vec::new(),
 				judged: None,
+				key_positions: None,
 			}));
 			op_with_regions(rw, block, project, &[input])
 		});
@@ -3386,6 +3401,7 @@ mod region_constraints {
 			what: 1,
 			columns: Box::new([]),
 			index: IndexSpec::Idx,
+			where_cond: None,
 			comment: 2,
 			concurrently: false,
 		})
@@ -4143,6 +4159,47 @@ mod binding {
 		let ir = bind("{ DEFINE TABLE later; RETURN 1; LET $auth = 1; }").await;
 		assert!(raises(&ir).is_empty());
 		assert_eq!(ops_of(&ir, LogTag::Define).len(), 1);
+	}
+
+	/// A `.@` that no recursion encloses raises its refusal where it is reached. In a region whose
+	/// owner reads the value it yields (a grouped projection, a `FETCH` index) the raise is the
+	/// statement of a value block, so the region still ends in a `yield`; written as a statement,
+	/// it ends the statement.
+	#[tokio::test]
+	async fn a_recursion_marker_outside_a_recursion_raises_in_a_value_block() {
+		let refused = || vec![RaiseKind::Refused(Box::new(Refusal::UnsupportedRepeatRecurse))];
+		for sql in [
+			"SELECT friend.@ AS f FROM person GROUP BY f",
+			"SELECT friend.@ AS f FROM person GROUP BY f, f",
+			"SELECT count() AS c, friend.@ AS f FROM person GROUP ALL",
+			"RETURN 1 FETCH a[$p.@]",
+		] {
+			let ir = bind(sql).await;
+			assert_eq!(raises(&ir), refused(), "`{sql}`");
+			assert!(!ops_of(&ir, LogTag::Block).is_empty(), "`{sql}` binds no value block");
+			for op in all_ops(&ir) {
+				for region in &ir.op(op).expect("the op exists").regions {
+					let data = ir.region(*region).expect("the region exists");
+					if !matches!(data.kind, RegionKind::Clause(_)) {
+						continue;
+					}
+					let last = data
+						.blocks
+						.last()
+						.and_then(|block| ir.block(*block))
+						.and_then(|block| block.ops.last().copied())
+						.expect("the region holds an op");
+					assert!(
+						matches!(kind_of(&ir, last), OpKind::Expr(ExprOp::Yield)),
+						"`{sql}`: a clause region ends in {:?}",
+						kind_of(&ir, last)
+					);
+				}
+			}
+		}
+		let ir = bind("RETURN a.@").await;
+		assert_eq!(raises(&ir), refused());
+		assert!(ops_of(&ir, LogTag::Block).is_empty());
 	}
 
 	/// Every op of tag `tag` in `ir`, in pre-order.
@@ -5117,6 +5174,7 @@ mod binding {
 					TemplateHole::Name,
 					TemplateHole::Other("batch"),
 					TemplateHole::Other("start"),
+					TemplateHole::Other("increment"),
 					TemplateHole::Other("timeout"),
 				],
 			),
@@ -5407,6 +5465,18 @@ mod binding {
 			),
 			("SELECT $this AS d FROM t GROUP ALL", this),
 			("SELECT k, $parent AS p FROM t GROUP BY k", parent),
+			(
+				"SELECT math::mean(val) AS mean, count() AS num_items FROM temp_reading GROUP BY mean, num_items",
+				"GROUP BY cannot use the alias `mean` of an aggregate expression",
+			),
+			(
+				"SELECT count() + 1 AS c FROM temp_reading GROUP BY c",
+				"GROUP BY cannot use the alias `c` of an aggregate expression",
+			),
+			(
+				"SELECT math::round(math::mean(val)) AS m FROM temp_reading GROUP BY m",
+				"GROUP BY cannot use the alias `m` of an aggregate expression",
+			),
 		];
 		for (sql, message) in cases {
 			let ir = bind(sql).await;
@@ -5703,6 +5773,7 @@ mod binding {
 			start: None,
 			alias: None,
 			trace: crate::expr::logical::LookupTrace::None,
+			mark: None,
 		};
 		let env = Env::new();
 		let mut ir = Ir::new(request_scope(), RegionKind::Request);
@@ -5773,6 +5844,7 @@ mod binding {
 			start: None,
 			alias: Some(OutputPath::field("friends")),
 			trace: crate::expr::logical::LookupTrace::None,
+			mark: None,
 		};
 		{
 			let mut cx = BindCx::new(&mut ir, &mut facts, env.cx()).expect("the context builds");
@@ -5862,6 +5934,7 @@ mod binding {
 				expects: LogicalExpr::Literal(LogicalLiteral::Integer(9)),
 				inclusive: true,
 			}),
+			marks: Vec::new(),
 		};
 		{
 			let mut cx = BindCx::new(&mut ir, &mut facts, env.cx()).expect("the context builds");
@@ -6501,6 +6574,223 @@ mod binding {
 		}
 	}
 
+	/// Under `OPTION IMPORT`, stored clauses of `DEFINE` and `ALTER` are persisted catalog code
+	/// being restored and are admitted, whether `OPTION IMPORT` stands in the same container or
+	/// started the session earlier; turning `OPTION IMPORT` off judges subsequent definitions
+	/// again, and query clauses (`WHERE`, `LIVE SELECT`) remain judged throughout.
+	#[tokio::test]
+	async fn option_import_admits_restored_definitions_and_judges_queries() {
+		let env = Env::new();
+		let restored = [
+			"DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id;",
+			"DEFINE FIELD wallet ON user DEFAULT ALWAYS (CREATE ONLY account SET balance = 0).id;",
+			"DEFINE FIELD f ON v VALUE (CREATE log2:1 RETURN NONE);",
+			"DEFINE FIELD f ON v COMPUTED (CREATE log2:1 RETURN NONE);",
+			"DEFINE FIELD f ON v ASSERT (CREATE alog:1 RETURN NONE) = [];",
+			"DEFINE FIELD f ON v PERMISSIONS FOR select WHERE (CREATE plog:1 RETURN NONE) = [];",
+			"DEFINE FIELD f ON v DEFAULT (SELECT VALUE id FROM t WHERE (CREATE w:1 RETURN NONE) = []);",
+			"DEFINE TABLE p PERMISSIONS FOR select WHERE (CREATE plog:1 RETURN NONE) = [];",
+			"DEFINE INDEX i ON q FIELDS time::now();",
+			"DEFINE INDEX i ON q FIELDS (SELECT VALUE v FROM other:1);",
+			"ALTER FIELD f ON v DEFAULT (CREATE log2:1 RETURN NONE);",
+			"ALTER FIELD f ON v VALUE (CREATE log2:1 RETURN NONE);",
+			"ALTER FIELD f ON v ASSERT (CREATE alog:1 RETURN NONE) = [];",
+		];
+		for stmt in restored {
+			// Admitted after an inline `OPTION IMPORT;` in the same request.
+			let inline = format!("OPTION IMPORT; {stmt}");
+			assert_eq!(rejection(&inline).await, None, "{inline}");
+
+			// Admitted when the session is already importing before this container binds, and
+			// accepted by the logical boundary verifier as well.
+			let parsed = crate::syn::parse(stmt).expect("the statement parses").expressions;
+			let statements = RequestStatement::of(&parsed);
+			let mut input = RequestInput::request(&statements, request_scope());
+			input.import = true;
+			let (ir, found) =
+				bind_request_checked(&input, &env.cx()).await.expect("the statement binds");
+			assert_eq!(found, None, "session import: {stmt}");
+			assert!(ir.judges_constraints(), "{stmt}");
+			assert!(ir.importing(), "{stmt}");
+			crate::exec::ir::core::verify::verify(
+				&ir,
+				&mut FactCache::new(),
+				crate::exec::ir::core::verify::VerifyAt::PhaseBoundary(
+					crate::exec::ir::iface::conversion::Phase::Logical,
+				),
+				&crate::exec::ir::iface::conversion::LOGICAL_PHASE,
+				&env.cx(),
+			)
+			.expect("the bound import container verifies");
+		}
+
+		// `OPTION IMPORT = false;` restores checking for subsequent definitions in the request.
+		let toggled = "OPTION IMPORT; \
+			DEFINE FIELD ok_f ON user DEFAULT (CREATE ONLY account SET balance = 0).id; \
+			OPTION IMPORT = false; \
+			DEFINE FIELD bad_f ON user DEFAULT (CREATE ONLY account SET balance = 0).id;";
+		let found = rejection(toggled).await.expect("the statement after IMPORT = false rejects");
+		assert_eq!(
+			(found.construct, found.row, found.region, found.loc.stmt + 1),
+			(
+				Construct::Write,
+				Section4bRow::FieldValueFrame,
+				RegionKind::StoredClause(StoredRole::Default),
+				4,
+			)
+		);
+
+		// A query's own clauses and `LIVE SELECT` are not catalog definitions and still reject.
+		for query in [
+			"OPTION IMPORT; SELECT VALUE id FROM t WHERE (CREATE w:1 RETURN NONE) = [];",
+			"OPTION IMPORT; LIVE SELECT * FROM t WHERE (SELECT VALUE id FROM u WHERE (CREATE w:1 RETURN NONE) = []) = [];",
+		] {
+			let found = rejection(query).await.unwrap_or_else(|| panic!("{query}: must reject"));
+			assert_eq!(
+				(found.construct, found.row),
+				(Construct::Write, Section4bRow::ConditionClause),
+				"{query}"
+			);
+		}
+	}
+
+	/// Sub-region checks (`rejection_in`, `check`, `check_with`) inherit the `OPTION IMPORT` state
+	/// in force at that sub-region — whether `ir.importing()` started the container or an earlier
+	/// `OPTION IMPORT;` statement enabled it before a `BEGIN ... COMMIT` transaction or conditional
+	/// block — and reject again once `OPTION IMPORT = false;` turns it off.
+	#[tokio::test]
+	async fn option_import_propagates_into_transactions_and_sub_regions() {
+		use crate::exec::ir::iface::Admission;
+		use crate::exec::ir::iface::ids::RegionId;
+		use crate::exec::ir::logical::constraints;
+
+		let env = Env::new();
+		let sub_regions_of = |ir: &Ir| -> Vec<(RegionId, RegionKind)> {
+			let mut out = Vec::new();
+			ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+				for &region in &ir.op(op).expect("the op exists").regions {
+					let kind = ir.region(region).expect("the region exists").kind;
+					out.push((region, kind));
+				}
+				Walk::Continue
+			});
+			out
+		};
+
+		// 1. Session `ir.importing() == true` with definitions nested in `BEGIN ... COMMIT`, `IF
+		//    ... { ... }`, and `{ ... }`.
+		for nested_sql in [
+			"BEGIN; DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id; COMMIT;",
+			"IF true { DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id; };",
+			"{ DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id; };",
+		] {
+			let parsed = crate::syn::parse(nested_sql).expect("parses").expressions;
+			let statements = RequestStatement::of(&parsed);
+			let mut input = RequestInput::request(&statements, request_scope());
+			input.import = true;
+			let (ir, found) = bind_request_checked(&input, &env.cx()).await.expect("binds");
+			assert_eq!(found, None, "session import top: {nested_sql}");
+			for (region, kind) in sub_regions_of(&ir) {
+				if matches!(kind, RegionKind::StoredClause(_)) {
+					// Starting directly on the stored clause (`start == true`) still judges it.
+					assert_eq!(
+						constraints::check(&ir, region).expect("walked"),
+						Admission::Reject {
+							construct: Construct::Write,
+							row: Section4bRow::FieldValueFrame,
+						},
+						"direct StoredClause check: {nested_sql}"
+					);
+				} else {
+					assert_eq!(
+						constraints::rejection_in(&ir, region).expect("walked"),
+						None,
+						"session import sub-region {kind:?}: {nested_sql}"
+					);
+					assert_eq!(
+						constraints::check_with(&ir, &env.cx(), region).expect("walked"),
+						Admission::Admit,
+						"session import check_with {kind:?}: {nested_sql}"
+					);
+				}
+			}
+		}
+
+		// 2. Inline `OPTION IMPORT;` (with `ir.importing() == false`) before or inside `BEGIN ...
+		//    COMMIT` and before `IF ... { ... }`.
+		for inline_sql in [
+			"OPTION IMPORT; BEGIN; DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id; COMMIT;",
+			"BEGIN; OPTION IMPORT; DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id; COMMIT;",
+			"BEGIN; OPTION IMPORT; COMMIT; BEGIN; DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id; COMMIT;",
+			"OPTION IMPORT; IF true { DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id; };",
+		] {
+			let parsed = crate::syn::parse(inline_sql).expect("parses").expressions;
+			let statements = RequestStatement::of(&parsed);
+			let input = RequestInput::request(&statements, request_scope());
+			let (ir, found) = bind_request_checked(&input, &env.cx()).await.expect("binds");
+			assert!(!ir.importing(), "{inline_sql}");
+			assert_eq!(found, None, "inline import top: {inline_sql}");
+			for (region, kind) in sub_regions_of(&ir) {
+				if !matches!(kind, RegionKind::StoredClause(_)) {
+					assert_eq!(
+						constraints::rejection_in(&ir, region).expect("walked"),
+						None,
+						"inline import sub-region {kind:?}: {inline_sql}"
+					);
+					assert_eq!(
+						constraints::check_with(&ir, &env.cx(), region).expect("walked"),
+						Admission::Admit,
+						"inline import check_with {kind:?}: {inline_sql}"
+					);
+				}
+			}
+		}
+
+		// 3. `OPTION IMPORT = false;` before or inside `BEGIN ... COMMIT` rejects both from
+		//    `ir.top()` and when walking the `Transaction` region directly.
+		for refused_sql in [
+			"OPTION IMPORT; OPTION IMPORT = false; BEGIN; DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id; COMMIT;",
+			"OPTION IMPORT; BEGIN; OPTION IMPORT = false; DEFINE FIELD wallet ON user DEFAULT (CREATE ONLY account SET balance = 0).id; COMMIT;",
+		] {
+			let parsed = crate::syn::parse(refused_sql).expect("parses").expressions;
+			let statements = RequestStatement::of(&parsed);
+			let input = RequestInput::request(&statements, request_scope());
+			let (ir, found) = bind_request_checked(&input, &env.cx()).await.expect("binds");
+			let found = found.unwrap_or_else(|| panic!("{refused_sql}: must reject from top"));
+			assert_eq!(
+				(found.construct, found.row, found.region),
+				(
+					Construct::Write,
+					Section4bRow::FieldValueFrame,
+					RegionKind::StoredClause(StoredRole::Default),
+				),
+				"{refused_sql}"
+			);
+			let txn_region = sub_regions_of(&ir)
+				.into_iter()
+				.find_map(|(region, kind)| {
+					(kind
+						== RegionKind::Transaction(
+							crate::exec::ir::iface::region_kind::TxnKind::Explicit,
+						))
+					.then_some(region)
+				})
+				.expect("explicit transaction region");
+			assert!(
+				constraints::rejection_in(&ir, txn_region).expect("walked").is_some(),
+				"Transaction sub-region must also reject: {refused_sql}"
+			);
+			assert_eq!(
+				constraints::check(&ir, txn_region).expect("walked"),
+				Admission::Reject {
+					construct: Construct::Write,
+					row: Section4bRow::FieldValueFrame,
+				},
+				"{refused_sql}"
+			);
+		}
+	}
+
 	/// The kinds of the regions of every op of `ir`.
 	fn every_region_kind(ir: &Ir) -> Vec<RegionKind> {
 		all_ops(ir).into_iter().flat_map(|op| region_kinds_of(ir, op)).collect()
@@ -6625,6 +6915,86 @@ mod binding {
 				..
 			})
 		)));
+	}
+
+	/// Binds `sql` in a container that serves late-bound statements, and answers the container
+	/// and, for each statement it serves, whether that statement is a write.
+	async fn bind_serving(env: &Env, sql: &str) -> (Ir, Vec<bool>) {
+		let parsed = crate::syn::parse(sql).expect("the request parses").expressions;
+		let statements = RequestStatement::of(&parsed);
+		let mut input = RequestInput::request(&statements, request_scope());
+		input.serves_late = true;
+		let (ir, _, notes) = crate::exec::ir::build::logical::bind_request_noted(
+			&input,
+			&env.cx(),
+			Some(&crate::exec::surface::FULL),
+		)
+		.await
+		.expect("the request binds");
+		let writes = notes
+			.served
+			.iter()
+			.map(|op| matches!(&**op, crate::expr::logical::LogicalOp::Write(_)))
+			.collect();
+		(ir, writes)
+	}
+
+	/// Where the container serves late-bound statements, a group after a schema statement is
+	/// served in every list the program runs as its own block code: a `FOR` body, a transaction,
+	/// and a block or an `IF` in value position, whether it is the value of a `LET` or an operand
+	/// of an expression. A list in a closure body is not, so only the list's own group is served.
+	#[tokio::test]
+	async fn a_group_after_a_schema_statement_in_block_code_is_served() {
+		let env = Env::new();
+		for (sql, served) in [
+			("FOR $x IN [1] { DEFINE TABLE b; SELECT * FROM b }", &[false][..]),
+			("BEGIN; { DEFINE TABLE b; SELECT * FROM b }; COMMIT;", &[false]),
+			("{ DEFINE TABLE b; LET $r = { SELECT * FROM b }; RETURN $r }", &[false]),
+			("FOR $x IN [1] { LET $r = { DEFINE TABLE b; SELECT * FROM b } }", &[false]),
+			("FOR $x IN [1] { LET $r = IF true { DEFINE TABLE b; SELECT * FROM b } }", &[false]),
+			("{ DEFINE TABLE b; LET $r = IF true { SELECT * FROM b } ELSE { 0 } }", &[false]),
+			("RETURN 1 + { DEFINE TABLE b; CREATE b:1; 1 }", &[true]),
+			(
+				"{ DEFINE TABLE b; LET $f = || { DEFINE TABLE c; CREATE c:1 }; SELECT * FROM b }",
+				&[false],
+			),
+		] {
+			let (_, writes) = bind_serving(&env, sql).await;
+			assert_eq!(writes, served, "`{sql}`");
+		}
+	}
+
+	/// Where the container serves late-bound statements, a group after a schema statement in a
+	/// closure body, in a loop body, in a subquery or in an operand a statement's own ops read (a
+	/// `FROM` source, a projection) is bound where it stands: that code may run as a unit of its
+	/// own, which serves no statement.
+	#[tokio::test]
+	async fn a_group_after_a_schema_statement_in_an_expression_is_not_served() {
+		let env = Env::new();
+		for sql in [
+			"FOR $x IN [1] { || { DEFINE TABLE b; CREATE c:1 } }",
+			"FOR $x IN [1] { LET $f = || { DEFINE TABLE b; SELECT * FROM b } }",
+			"SELECT VALUE { DEFINE TABLE b; SELECT * FROM b } FROM [1]",
+			"SELECT * FROM { DEFINE TABLE b; SELECT * FROM b }",
+			"RETURN 1 + { DEFINE TABLE b; (SELECT * FROM b).len() }",
+			"RETURN [1][WHERE { DEFINE TABLE b; SELECT * FROM b }]",
+			"RETURN [1].map(|$v| { DEFINE TABLE b; SELECT * FROM b })",
+		] {
+			let (ir, writes) = bind_serving(&env, sql).await;
+			assert!(writes.is_empty(), "`{sql}` serves {} statements", writes.len());
+			let groups = ops_of(&ir, LogTag::Statement);
+			assert!(!groups.is_empty(), "`{sql}` binds no group");
+			assert!(
+				groups.into_iter().all(|op| matches!(
+					kind_of(&ir, op),
+					OpKind::Logical(LogOp::Statement {
+						served: None,
+						..
+					})
+				)),
+				"`{sql}`"
+			);
+		}
 	}
 
 	/// The value of a `LET` or a `RETURN` of a list that is a statement is the value of its group.
@@ -6840,6 +7210,7 @@ mod binding {
 			unit,
 			serves_late: false,
 			late_bound: false,
+			import: false,
 		};
 		bind_request_checked(&input, &env.cx()).await
 	}
@@ -6962,6 +7333,57 @@ mod binding {
 		}
 	}
 
+	/// A `BREAK`, `CONTINUE` or `THROW` written as an expression in a region whose owner reads the
+	/// value it yields (a clause, a `FETCH` path, a lazy operand) is bound as a value block, so the
+	/// region still ends in a `yield`. Written directly in a statement list, it ends the list.
+	#[tokio::test]
+	async fn control_flow_in_an_expression_region_still_yields() {
+		let yielding = [
+			"RETURN 1 FETCH a[BREAK]",
+			"RETURN 1 FETCH a[CONTINUE].b",
+			"SELECT CONTINUE AS x FROM NONE GROUP BY x, x",
+			"SELECT BREAK FROM NONE GROUP BY `BREAK`",
+			"SELECT count() AS c, BREAK AS x FROM NONE GROUP ALL",
+			"SELECT THROW 'x' AS x FROM NONE GROUP BY x",
+			"SELECT 1 + BREAK AS x FROM NONE GROUP BY x",
+			"SELECT * FROM [{ a: [1] }] FETCH a[BREAK]",
+			"FOR $i IN [1] { SELECT * FROM [1] WHERE BREAK }",
+			"FOR $i IN [1] { SELECT BREAK AS x FROM [1] }",
+			"FOR $i IN [1] { LET $x = true AND CONTINUE }",
+		];
+		for sql in yielding {
+			let ir = bind(sql).await;
+			let mut expression_regions = 0;
+			for op in all_ops(&ir) {
+				for region in &ir.op(op).expect("the op exists").regions {
+					let data = ir.region(*region).expect("the region exists");
+					if !matches!(data.kind, RegionKind::Clause(_) | RegionKind::LazyOperand) {
+						continue;
+					}
+					expression_regions += 1;
+					let last = data
+						.blocks
+						.last()
+						.and_then(|block| ir.block(*block))
+						.and_then(|block| block.ops.last().copied())
+						.expect("the region holds an op");
+					assert!(
+						matches!(kind_of(&ir, last), OpKind::Expr(ExprOp::Yield)),
+						"{sql}: a {:?} region ends in {:?}",
+						data.kind,
+						kind_of(&ir, last)
+					);
+				}
+			}
+			assert!(expression_regions > 0, "{sql}");
+			assert!(!ops_of(&ir, LogTag::Block).is_empty(), "{sql}");
+		}
+
+		let ir = bind("FOR $i IN [1] { BREAK }").await;
+		assert!(ops_of(&ir, LogTag::Block).is_empty());
+		assert_eq!(ops_of(&ir, LogTag::Break).len(), 1);
+	}
+
 	/// A subquery, a closure body and a guard are values: the statement is the value of the region,
 	/// a `RETURN` ends the region, and a `BREAK` with no `FOR` around the unit raises. A subquery
 	/// is judged when it is written in the request and is not when the code that holds it is
@@ -7064,6 +7486,7 @@ mod binding {
 			unit: UnitKind::FunctionBody,
 			serves_late: false,
 			late_bound: false,
+			import: false,
 		};
 		assert!(bind_request_checked(&input, &env.cx()).await.as_ref().is_err_and(invariant));
 	}

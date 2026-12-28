@@ -254,6 +254,15 @@ fn remainder_and_conversion_failures_still_propagate() {
 	assert_propagates(ExprError::TryFrom("a".to_string(), "b"));
 }
 
+/// A numeric result the operands' kind cannot hold, and a division by zero, are arithmetic errors,
+/// not errors about the shape of the data: they fail a query, grouped or not.
+#[test]
+fn arithmetic_failures_propagate() {
+	assert_propagates(ExprError::ArithmeticOverflow("a".to_string()));
+	assert_propagates(ExprError::ArithmeticNegativeOverflow("a".to_string()));
+	assert_propagates(ExprError::DivisionByZero("a".to_string()));
+}
+
 #[test]
 fn system_and_unknown_failures_still_propagate() {
 	assert_propagates(ExecError::Thrown("boom".to_string()));

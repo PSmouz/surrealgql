@@ -12,7 +12,7 @@ use wasmtimer::tokio as time;
 use wasmtimer::tokio::MissedTickBehavior;
 
 use super::{
-	HandleResult, PATH, PING_INTERVAL, SessionState, WsMessage, create_ping_message,
+	Flush, HandleResult, PATH, PING_INTERVAL, SessionState, WsMessage, create_ping_message,
 	handle_response, handle_route, handle_session, replay_session, reset_sessions,
 };
 use crate::conn::{self, Route, Router};
@@ -223,7 +223,7 @@ pub(crate) async fn run_router(
 					}
 
 					match handle_route::<Message, _, _>(
-						route, None, &state.sessions, &state.sink
+						route, None, &state.sessions, &state.sink, Flush::Now
 					).await {
 						HandleResult::Ok => {}
 						HandleResult::Disconnected => {

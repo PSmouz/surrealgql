@@ -9,7 +9,16 @@ use crate::parser::error::ParseResult;
 impl<'a> Parser<'a> {
 	/// Parse an UPDATE statement.
 	pub fn parse_update_stmt(&mut self) -> ParseResult<UpdateStmt> {
-		let start = self.expect_keyword(Keyword::Update, "UPDATE")?.span;
+		self.parse_update_stmt_with(None)
+	}
+
+	/// Parse an UPDATE statement with an optional leading `WITH` clause.
+	pub fn parse_update_stmt_with(
+		&mut self,
+		with: Option<crate::ast::stmt::WithClause>,
+	) -> ParseResult<UpdateStmt> {
+		let update_span = self.expect_keyword(Keyword::Update, "UPDATE")?.span;
+		let start = with.as_ref().map(|w| w.span).unwrap_or(update_span);
 		let table = self.parse_table_references()?;
 
 		self.expect_keyword(Keyword::Set, "SET in UPDATE")?;
@@ -54,6 +63,7 @@ impl<'a> Parser<'a> {
 		let span = start.merge(end);
 
 		Ok(UpdateStmt {
+			with,
 			table,
 			assignments,
 			where_clause,

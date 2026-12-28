@@ -58,9 +58,10 @@ impl NameSet {
 		}
 	}
 
-	/// The tables and functions a table's definitions reach: field `VALUE`, `DEFAULT`, `ASSERT` and
-	/// `COMPUTED` clauses, table and field permissions, view clauses and event clauses. No
-	/// parameter: a definition's `$` names are not answered at plan time.
+	/// The tables and functions a table's definitions reach: field `VALUE`, `DEFAULT`, `ASSERT`,
+	/// `COMPUTED` and `REFERENCE` clauses, table and field permissions, view clauses, index
+	/// columns and `COUNT WHERE` conditions, and event clauses. No parameter: a definition's `$`
+	/// names are not answered at plan time.
 	pub(crate) fn from_table(snapshot: &TableSnapshot, events: &[EventDefinition]) -> NameSet {
 		let mut collector = Collector::default();
 		if let Some(def) = &snapshot.definition {
@@ -76,10 +77,27 @@ impl NameSet {
 			if let DefineDefault::Set(expr) | DefineDefault::Always(expr) = &field.default {
 				let _ = expr.visit(&mut collector);
 			}
+			if let Some(reference) = &field.reference {
+				let _ = reference.visit(&mut collector);
+				if let Some(materialize) = &reference.materialize {
+					collector.names.tables.insert(materialize.table.clone());
+				}
+			}
 			for permission in
 				[&field.select_permission, &field.create_permission, &field.update_permission]
 			{
 				let _ = permission.visit(&mut collector);
+			}
+		}
+		for index in snapshot.indexes.iter() {
+			for col in &index.cols {
+				let _ = col.visit(&mut collector);
+			}
+			for expr in index.key_exprs.iter().flatten().flatten() {
+				let _ = expr.visit(&mut collector);
+			}
+			if let Some(cond) = index.guard_cond() {
+				let _ = cond.0.visit(&mut collector);
 			}
 		}
 		for event in events {
@@ -91,11 +109,38 @@ impl NameSet {
 		collector.names
 	}
 
+	/// The tables and functions a table's index definitions reach (`cols` and `COUNT WHERE`).
+	/// Used after logical binding when table permissions, computed fields, views, and events
+	/// that actually apply to the read have already been bound into the IR.
+	pub(crate) fn from_indexes(snapshot: &TableSnapshot) -> NameSet {
+		let mut collector = Collector::default();
+		for index in snapshot.indexes.iter() {
+			for col in &index.cols {
+				let _ = col.visit(&mut collector);
+			}
+			for expr in index.key_exprs.iter().flatten().flatten() {
+				let _ = expr.visit(&mut collector);
+			}
+			if let Some(cond) = index.guard_cond() {
+				let _ = cond.0.visit(&mut collector);
+			}
+		}
+		collector.names
+	}
+
 	/// The tables and functions a function body and its permission reach. No parameter.
 	pub(crate) fn from_function(def: &FunctionDefinition) -> NameSet {
 		let mut collector = Collector::default();
-		let _ = def.block.visit(&mut collector);
-		let _ = def.permissions.visit(&mut collector);
+		collector.names.tables.extend(def.referenced_tables().iter().cloned());
+		collector.names.functions.extend(
+			def.function_facts()
+				.calls
+				.iter()
+				.map(|name| name.strip_prefix("fn::").unwrap_or(name).to_owned()),
+		);
+		if let crate::catalog::Permission::Specific(expr) = &def.permissions {
+			let _ = expr.visit(&mut collector);
+		}
 		collector.names
 	}
 }

@@ -343,7 +343,11 @@ keyword! {
 		Acyclic => "ACYCLIC",
 		Binding => "BINDING",
 		Bindings => "BINDINGS",
+		// A vendor extension: the weighted path search (`CHEAPEST … COST <expr>`).
+		Cheapest => "CHEAPEST",
 		Connecting => "CONNECTING",
+		// A vendor extension: the hop cost of a weighted path search.
+		Cost => "COST",
 		Destination => "DESTINATION",
 		Different => "DIFFERENT",
 		Directed => "DIRECTED",

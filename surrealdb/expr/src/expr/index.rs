@@ -14,7 +14,6 @@ pub struct FullTextParams {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Hash)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct HnswParams {
 	pub dimension: u16,
 	pub distance: Distance,
@@ -26,10 +25,11 @@ pub struct HnswParams {
 	pub keep_pruned_connections: bool,
 	pub ml: PublicNumber,
 	pub use_hashed_vector: bool,
+	/// The quantization of the vectors the graph is searched on.
+	pub quantizer: Quantizer,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Hash)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DiskAnnParams {
 	/// The vector dimension.
 	pub dimension: u16,
@@ -45,6 +45,42 @@ pub struct DiskAnnParams {
 	pub alpha: PublicNumber,
 	/// Whether vector-document mappings are keyed by vector hash.
 	pub use_hashed_vector: bool,
+	/// The quantization of the vectors the graph is searched on.
+	pub quantizer: Quantizer,
+}
+
+/// The default number of full vectors re-ranked per requested neighbour when
+/// candidates are scored on binary codes.
+pub const DEFAULT_BINARY_OVERSAMPLE: u8 = 4;
+
+/// How a vector index compresses the vectors it scores candidates on.
+///
+/// A quantizer only prunes: the full vectors stay in the index, and the nearest
+/// candidates are re-ranked exactly under the index's distance, so reported
+/// distances never depend on it.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, PartialOrd, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub enum Quantizer {
+	/// No quantizer beyond the index's own element type.
+	#[default]
+	None,
+	/// One sign bit per dimension, scored by Hamming distance.
+	Binary {
+		/// How many candidates are re-ranked exactly per requested neighbour; at least one.
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::index::arb_oversample))]
+		oversample: u8,
+	},
+}
+
+impl ToSql for Quantizer {
+	fn fmt_sql(&self, f: &mut String, fmt: SqlFormat) {
+		match self {
+			Self::None => {}
+			Self::Binary {
+				oversample,
+			} => write_sql!(f, fmt, "QUANTIZER BINARY OVERSAMPLE {}", oversample),
+		}
+	}
 }
 
 #[derive(Clone, Default, Debug, Eq, PartialEq, PartialOrd, Hash)]
@@ -64,7 +100,10 @@ pub enum Distance {
 	/// Manhattan distance.
 	Manhattan,
 	/// Minkowski distance with the supplied order.
-	Minkowski(PublicNumber),
+	Minkowski(
+		#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::index::arb_index_number))]
+		 PublicNumber,
+	),
 	/// Pearson similarity.
 	Pearson,
 	/// Cosine distance for already-normalized vectors.

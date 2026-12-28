@@ -62,9 +62,9 @@ use std::sync::Arc;
 
 use super::Planner;
 use crate::exec::function::FunctionRegistry;
-use crate::exec::logical::reads::{reads_beneath, reads_row_opaquely};
+use crate::exec::logical::reads::row_field_reads;
 use crate::expr::logical::{
-	EvalMode, FieldPath, JoinKind, LogicalExpr, LogicalFilter, LogicalJoin, LogicalOp,
+	EvalMode, JoinKind, LogicalExpr, LogicalFilter, LogicalJoin, LogicalOp,
 	LogicalPermissionFilter, LogicalProject, LogicalSource, Schema, SourceRef,
 };
 use crate::val::{Strand, TableName};
@@ -149,7 +149,7 @@ pub(crate) fn permission_subject(input: &LogicalOp) -> Option<(TableName, Arc<Sc
 /// The computed fields of `schema` a table permission predicate reads, as
 /// [`ComputedFieldGuard::for_reads`](crate::exec::permission::ComputedFieldGuard::for_reads) takes
 /// them: `None` when it reads none of them, `Some(None)` when it reads the row other than by name
-/// ([`reads_row_opaquely`]), so any of them may be read, and otherwise the
+/// ([`row_field_reads`]), so any of them may be read, and otherwise the
 /// names it reads.
 pub(crate) fn computed_reads(
 	predicate: &LogicalExpr,
@@ -165,12 +165,12 @@ pub(crate) fn computed_reads(
 	if computed.is_empty() {
 		return None;
 	}
-	if reads_row_opaquely(predicate, registry) {
+	let Some(fields) = row_field_reads(predicate, registry) else {
 		return Some(None);
-	}
+	};
 	let reads: HashSet<String> = computed
 		.into_iter()
-		.filter(|name| reads_beneath(predicate, &[FieldPath::field((*name).clone())]))
+		.filter(|name| fields.contains(name.as_str()))
 		.map(|name| name.as_str().to_owned())
 		.collect();
 	(!reads.is_empty()).then_some(Some(reads))

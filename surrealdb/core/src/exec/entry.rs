@@ -48,11 +48,12 @@ use crate::val::Value;
 /// its document — `DEFINE PARAM $p VALUE a.b` inside a projection names the
 /// row's `a.b`. A top-level caller has none.
 ///
-/// The namespace and database are resolved when the frame names both, holds a
-/// transaction, and both exist, so an expression that reads a table resolves
-/// it. Anything else is a root frame: a statement that creates the namespace or
-/// database it acts on has none to resolve, and an expression needing one fails
-/// on its own rather than through the frame it was built in.
+/// The namespace and database are resolved as far as the frame names them,
+/// holds a transaction, and each exists, so an expression that reads a
+/// namespace or a table resolves it. Anything above what exists stays at the
+/// level below it: a statement that creates the namespace or database it acts
+/// on has none to resolve, and an expression needing one fails on its own
+/// rather than through the frame it was built in.
 pub(crate) async fn frame(
 	ctx: &FrozenContext,
 	opt: &Options,
@@ -80,27 +81,38 @@ pub(crate) async fn frame(
 		caller_perms_suppressed: !opt.caller_perms,
 		computing_record: None,
 		no_write: opt.no_write,
+		index_predicate: false,
 		version_stamp: opt.version,
 		guard_verdicts: Default::default(),
 		writing: false,
 		caller_view_checked: false,
 		nested_runs: Default::default(),
+		returned_rows: Default::default(),
 		session_effects: None,
 	});
-	let (Ok(ns), Ok(db)) = (opt.ns(), opt.db()) else {
+	let Ok(ns) = opt.ns() else {
 		return root;
 	};
 	let Some(txn) = ctx.try_tx() else {
 		return root;
 	};
-	let (Ok(ns_def), Ok(db_def)) = crate::exec::vm::descriptor::object(async {
-		(txn.expect_ns_by_name(ns).await, txn.expect_db_by_name(ns, db).await)
+	let (ns_def, db_def) = crate::exec::vm::descriptor::object(async {
+		let Ok(ns_def) = txn.expect_ns_by_name(ns).await else {
+			return (None, None);
+		};
+		let db_def = if let Ok(db) = opt.db() {
+			txn.expect_db_by_name(ns, db).await.ok()
+		} else {
+			None
+		};
+		(Some(ns_def), db_def)
 	})
-	.await
-	else {
-		return root;
-	};
-	root.with_database(ns_def, db_def)
+	.await;
+	match (ns_def, db_def) {
+		(Some(ns_def), Some(db_def)) => root.with_database(ns_def, db_def),
+		(Some(ns_def), None) => root.with_namespace(ns_def),
+		(None, _) => root,
+	}
 }
 
 /// Evaluate one expression in `exec`.

@@ -989,20 +989,32 @@ pub(crate) async fn assert_put_streamed_contract(store: &dyn ObjectStore) {
 	);
 
 	// An aborted conditional write must not leave the key claimed, or a
-	// disconnect would permanently block the key it was reserving.
-	let reserved = ObjectKey::new("/put-conditional-aborted.bin");
-	let aborted: BoxStream<'static, Result<Bytes, String>> = Box::pin(stream::iter(vec![
-		Ok(Bytes::from_static(b"partial")),
-		Err("client went away".to_string()),
-	]));
-	store
-		.put_streamed(&reserved, aborted, PutCondition::IfNotExists.into())
-		.await
-		.expect_err("an errored stream must fail");
-	assert!(
-		!store.exists(&reserved).await.unwrap(),
-		"an aborted conditional write must leave the key free"
-	);
+	// disconnect would permanently block the key it was reserving — both below
+	// and above the cloud backend's 8 MiB multipart threshold, where the key is
+	// reserved with a zero-byte placeholder before the upload begins.
+	for (reserved_key, first_chunk) in [
+		("/put-conditional-aborted.bin", Bytes::from_static(b"partial")),
+		("/put-conditional-aborted-large.bin", Bytes::from(vec![b'x'; 8 * 1024 * 1024])),
+	] {
+		let reserved = ObjectKey::new(reserved_key);
+		let aborted: BoxStream<'static, Result<Bytes, String>> =
+			Box::pin(stream::iter(vec![Ok(first_chunk), Err("client went away".to_string())]));
+		store
+			.put_streamed(&reserved, aborted, PutCondition::IfNotExists.into())
+			.await
+			.expect_err("an errored stream must fail");
+		assert!(
+			!store.exists(&reserved).await.unwrap(),
+			"an aborted conditional write must leave {reserved_key} free"
+		);
+		assert!(store.head(&reserved).await.unwrap().is_none());
+		assert!(store.get(&reserved).await.unwrap().is_none());
+		store
+			.put_streamed(&reserved, chunks(&[b"recovered"]), PutCondition::IfNotExists.into())
+			.await
+			.expect("a subsequent conditional write must succeed after an aborted one");
+		assert_eq!(store.get(&reserved).await.unwrap().as_deref(), Some(&b"recovered"[..]));
+	}
 
 	let fresh = ObjectKey::new("/put-aborted.bin");
 	let aborted: BoxStream<'static, Result<Bytes, String>> = Box::pin(stream::iter(vec![

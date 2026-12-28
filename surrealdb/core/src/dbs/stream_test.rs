@@ -653,7 +653,7 @@ async fn a_session_request_ignores_hold() {
 	let mut shapes = Vec::new();
 	for held in [true, false] {
 		let ds = datastore().await;
-		let txn = Arc::new(ds.transaction(TransactionType::Write).await.expect("a transaction"));
+		let txn = ds.transaction(TransactionType::Write).await.expect("a transaction");
 		let (tx, rx) = async_channel::bounded(QUERY_STREAM_BUFFER);
 		let session = session();
 		let mut request = QueryRequest::new("CREATE thing:7; SELECT * FROM thing", &session)

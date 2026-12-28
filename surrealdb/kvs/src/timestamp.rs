@@ -204,49 +204,56 @@ impl HlcTimeStamp {
 	/// This method will never return a timestamp that is less than or equal to any previously
 	/// returned timestamp. If the system clock goes backwards, it continues from the last known
 	/// good timestamp. If more than 65,535 timestamps are requested within the same millisecond,
-	/// it will spin-wait until the next millisecond.
+	/// it advances the logical millisecond component.
 	///
 	/// Note: the atomic counter is **process-local**, so this monotonicity holds only within a
 	/// single process. Distributed/cross-node changefeed ordering must come from the storage
 	/// backend's timestamp oracle (see `TiKVStampImpl`); the mem/surrealkv HLC is
 	/// single-node for changefeed-ordering purposes.
 	pub fn next() -> Self {
-		use std::sync::atomic::{AtomicU64, Ordering};
+		use std::sync::atomic::AtomicU64;
+
+		static LAST_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
+		Self::next_from(&LAST_TIMESTAMP)
+	}
+
+	fn next_from(last_timestamp: &std::sync::atomic::AtomicU64) -> Self {
+		use std::sync::atomic::Ordering;
 
 		use web_time::{SystemTime, UNIX_EPOCH};
 
-		// Set the timestamps and masks
-		static LAST_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
 		const COUNTER_MASK: u64 = 0xFFFF;
 		const COUNTER_MAX: u64 = COUNTER_MASK;
+		// The physical component occupies the upper 48 bits, so it saturates here
+		const MILLIS_MAX: u64 = u64::MAX >> 16;
 		// Set the memory ordering for atomic operations
 		let ordering = Ordering::SeqCst;
 		// Loop until the timestamp is set
 		loop {
 			// Get the current system time
-			let now_millis = SystemTime::now()
-				.duration_since(UNIX_EPOCH)
-				.expect("system time cannot be before epoch")
-				.as_millis() as u64;
+			let now_millis =
+				(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
+					as u64)
+					.min(MILLIS_MAX);
 			// Get the last timestamp
-			let last = LAST_TIMESTAMP.load(ordering);
+			let last = last_timestamp.load(ordering);
 			let last_millis = last >> 16;
 			let last_counter = last & COUNTER_MASK;
 			// Determine the next timestamp
 			let (next_millis, next_counter) = if now_millis > last_millis {
 				// Time advanced, reset counter
 				(now_millis, 0)
-			} else if now_millis == last_millis && last_counter < COUNTER_MAX {
-				// Same millisecond, increment counter
-				(now_millis, last_counter + 1)
+			} else if last_counter < COUNTER_MAX {
+				// Same millisecond or clock went backwards, increment counter
+				(last_millis, last_counter + 1)
 			} else {
-				// Counter exhausted, spin until next millisecond
-				continue;
+				// Counter exhausted, advance logical millisecond
+				((last_millis + 1).min(MILLIS_MAX), 0)
 			};
 			// Create the next timestamp
 			let next = (next_millis << 16) | next_counter;
 			// Compare and exchange the last timestamp with the next timestamp
-			if LAST_TIMESTAMP.compare_exchange_weak(last, next, ordering, Ordering::Relaxed).is_ok()
+			if last_timestamp.compare_exchange_weak(last, next, ordering, Ordering::Relaxed).is_ok()
 			{
 				// The timestamp was successfully set, return the new timestamp
 				return HlcTimeStamp(next);
@@ -613,5 +620,41 @@ mod tests {
 		assert!(ts2 < ts3);
 		assert!(ts1 < ts3);
 		assert_eq!(ts1, ts1);
+	}
+
+	#[test]
+	fn test_hlc_clock_steps_backwards() {
+		use std::sync::atomic::AtomicU64;
+
+		use web_time::{SystemTime, UNIX_EPOCH};
+
+		let now_millis =
+			SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+		let future_millis = now_millis + 60_000;
+		let near_max = (future_millis << 16) | 0xFFFE;
+
+		let last_ts = AtomicU64::new(near_max);
+
+		let ts1 = super::HlcTimeStamp::next_from(&last_ts);
+		let ts2 = super::HlcTimeStamp::next_from(&last_ts);
+		let ts3 = super::HlcTimeStamp::next_from(&last_ts);
+
+		assert_eq!(ts1, super::HlcTimeStamp((future_millis << 16) | 0xFFFF));
+		assert_eq!(ts2, super::HlcTimeStamp((future_millis + 1) << 16));
+		assert_eq!(ts3, super::HlcTimeStamp(((future_millis + 1) << 16) | 1));
+		assert!(ts1 < ts2);
+		assert!(ts2 < ts3);
+	}
+
+	#[test]
+	fn test_hlc_physical_component_saturates() {
+		use std::sync::atomic::AtomicU64;
+
+		let max_millis = u64::MAX >> 16;
+		let last_ts = AtomicU64::new((max_millis << 16) | 0xFFFF);
+
+		let ts = super::HlcTimeStamp::next_from(&last_ts);
+
+		assert_eq!(ts.0 >> 16, max_millis);
 	}
 }

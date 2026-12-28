@@ -198,6 +198,13 @@ impl<'a> Parser<'a> {
 			} else {
 				Ok(None)
 			}
+		} else if self.peek().kind == TokenKind::Keyword(crate::lexer::keyword::Keyword::At) {
+			// gram.y: `a_expr AT TIME ZONE a_expr` binds just below COLLATE (100) and `::` (120).
+			if self.peek2()?.kind == TokenKind::Keyword(crate::lexer::keyword::Keyword::Time) {
+				Ok(Some((95, 96, precedence::Associativity::Left)))
+			} else {
+				Ok(None)
+			}
 		} else if self.peek().kind == TokenKind::Keyword(crate::lexer::keyword::Keyword::Operator) {
 			// gram.y: `%left Op OPERATOR`, so `OPERATOR(schema.op)` binds as any other operator.
 			// Without its parenthesis the word is a name, such as a column alias.

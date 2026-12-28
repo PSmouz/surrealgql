@@ -202,6 +202,12 @@ pub(crate) enum UnitRequest {
 	ClosureBody {
 		digest: ClosureDigest,
 		captures: Vec<String>,
+		/// The `AUTH LIMIT` the literal is made and invoked under, where the frame of its
+		/// creation carries one the requesting container's own frame does not: a clause of a
+		/// definition that caps the principal. The body is then lowered for the principal that
+		/// limit caps, as a call of a user-defined function is ([`Self::FunctionBody`]). Literals
+		/// of one digest made under different limits are different requests.
+		limit: Option<crate::iam::AuthLimit>,
 	},
 	/// The body region `region` of a loop of the requesting container, run as a unit over the one
 	/// value it is given as its element: the body of a recursion.
@@ -1180,16 +1186,60 @@ pub(crate) fn lower_unit(
 	Ok(lowered)
 }
 
+/// An empty [`Program`] with no pipelines of its own.
+pub(crate) fn empty_program() -> Result<Program, NotCovered> {
+	super::emit::Emitter::new()
+		.finish_program(Vec::new(), crate::exec::AccessMode::ReadOnly)
+		.map_err(NotCovered::from)
+}
+
 /// The program of a whole request: no pipeline of its own, the table `units` that the programs of
 /// its statements index, and `request`, its steps and those programs.
 pub(crate) fn request_program(
 	units: crate::exec::vm::UnitTable,
 	request: super::super::program::RequestCode,
 ) -> Result<Program, NotCovered> {
-	let mut program = super::emit::Emitter::new()
-		.finish_program(Vec::new(), crate::exec::AccessMode::ReadOnly)?;
+	let mut program = empty_program()?;
 	program.units = units;
 	program.request = Some(Box::new(request));
+	Ok(program)
+}
+
+/// A bundle unit (`UnitHead::entry = Some(entry)`): holds no pipeline of its own, carries the
+/// head, access mode, required context and row-order flag of its entry body, and owns the
+/// `units` table that the entry body and every unit lowered beneath it index.
+pub(crate) fn bundle_program(
+	units: crate::exec::vm::UnitTable,
+	entry: super::super::program::UnitId,
+) -> Result<Program, NotCovered> {
+	let (access_mode, required_context, keeps_row_order, sig, frame) = {
+		let body = units
+			.get(entry.0 as usize)
+			.ok_or_else(|| NotCovered::internal("a function bundle holds no entry body"))?;
+		let head = body
+			.unit
+			.as_ref()
+			.ok_or_else(|| NotCovered::internal("a function bundle's entry holds no unit head"))?;
+		(
+			body.access_mode,
+			body.required_context,
+			body.keeps_row_order,
+			head.sig.clone(),
+			head.frame.clone(),
+		)
+	};
+	let mut program = super::emit::Emitter::new()
+		.finish_program(Vec::new(), access_mode)
+		.map_err(NotCovered::from)?;
+	program.required_context = required_context;
+	program.keeps_row_order = keeps_row_order;
+	program.units = units;
+	program.unit = Some(UnitHead {
+		sig,
+		frame,
+		entry: Some(entry),
+		closure: None,
+	});
 	Ok(program)
 }
 

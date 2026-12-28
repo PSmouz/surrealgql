@@ -347,6 +347,9 @@ fn store(instr: &StoreInstr) -> Class {
 		| StoreInstr::Allow {
 			..
 		}
+		| StoreInstr::AllowTableSchema {
+			..
+		}
 		| StoreInstr::ViewSources {
 			..
 		}

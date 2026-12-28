@@ -32,13 +32,16 @@ fn install_crypto_provider() {
 async fn setup_datastore_with_root() -> Arc<Datastore> {
 	let ds = Datastore::new("memory").await.expect("Failed to create datastore");
 	let session = Session::owner();
-	let _ = ds
+	let res = ds
 		.run(surrealdb_core::kvs::QueryRequest::new(
 			"DEFINE USER root ON ROOT PASSWORD 'root' ROLES OWNER;",
 			&session,
 		))
 		.await
 		.expect("Failed to define root user");
+	for stmt in res {
+		stmt.result.expect("DEFINE USER root failed");
+	}
 	ds
 }
 
@@ -154,6 +157,8 @@ fn extract_capabilities(handshake_payload: &[u8]) -> u32 {
 
 #[tokio::test]
 async fn test_caching_sha2_password_full_auth_then_fast_auth() {
+	// A user defined with a plaintext `PASSWORD` has no MySQL verifier at rest: the first
+	// connection must perform full authentication, and only that fills the fast-auth cache.
 	let ds = setup_datastore_with_root().await;
 	let ready = Arc::new(AtomicBool::new(true));
 	let shutdown = CancellationToken::new();
@@ -230,6 +235,107 @@ async fn test_caching_sha2_password_full_auth_then_fast_auth() {
 	write_packet(&mut stream2, 0, &q).await;
 	let (_, col_count2) = read_packet(&mut stream2).await;
 	assert_eq!(col_count2[0], 1);
+
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_password_user_cold_auth_requires_full_authentication() {
+	// No MySQL verifier is derived from a `PASSWORD`, so a scramble alone never authenticates a
+	// user the server has not fully authenticated since it started, for either plugin.
+	let ds = setup_datastore_with_root().await;
+	let ready = Arc::new(AtomicBool::new(true));
+	let shutdown = CancellationToken::new();
+
+	let bind_addr: std::net::SocketAddr =
+		"127.0.0.1:0".parse().expect("Failed to parse socket address");
+	let addr =
+		surrealdb_mywire::start(bind_addr, Arc::clone(&ds), ready, shutdown.clone(), None, None)
+			.await
+			.expect("Failed to start mywire server");
+
+	// 1. A cold caching_sha2_password scramble is answered with PERFORM_FULL_AUTHENTICATION.
+	let mut s1 = TcpStream::connect(addr).await.expect("connect 1");
+	let (_, hs1) = read_packet(&mut s1).await;
+	let salt1 = extract_salt(&hs1);
+	let scramble1 = compute_caching_sha2_password_scramble("root", &salt1);
+	write_packet(
+		&mut s1,
+		1,
+		&build_handshake_response("root", None, AUTH_PLUGIN_CACHING_SHA2_PASSWORD, &scramble1),
+	)
+	.await;
+	let (_, more1) = read_packet(&mut s1).await;
+	assert_eq!(more1[0], AUTH_MORE_DATA_HEADER);
+	assert_eq!(
+		more1[1], PERFORM_FULL_AUTHENTICATION,
+		"A cold caching_sha2_password scramble must not fast-authenticate"
+	);
+	drop(s1);
+
+	// 2. A cold mysql_native_password scramble is answered with an AuthSwitchRequest, not OK.
+	let mut s2 = TcpStream::connect(addr).await.expect("connect 2");
+	let (_, hs2) = read_packet(&mut s2).await;
+	let salt2 = extract_salt(&hs2);
+	let scramble2 = compute_mysql_native_password_scramble("root", &salt2);
+	write_packet(
+		&mut s2,
+		1,
+		&build_handshake_response("root", None, AUTH_PLUGIN_MYSQL_NATIVE_PASSWORD, &scramble2),
+	)
+	.await;
+	let (_, switch2) = read_packet(&mut s2).await;
+	assert_eq!(
+		switch2[0],
+		EOF_HEADER,
+		"A cold mysql_native_password scramble must not authenticate, got: {:?}",
+		String::from_utf8_lossy(&switch2)
+	);
+	drop(s2);
+
+	let session = Session::owner();
+
+	// 3. Full authentication warms the cache; once the password changes, a scramble of the old
+	//    password no longer fast-authenticates and the old password is refused.
+	let mut s3 = TcpStream::connect(addr).await.expect("connect 3");
+	let (_, hs3) = read_packet(&mut s3).await;
+	let salt3 = extract_salt(&hs3);
+	let scramble3 = compute_caching_sha2_password_scramble("root", &salt3);
+	write_packet(
+		&mut s3,
+		1,
+		&build_handshake_response("root", None, AUTH_PLUGIN_CACHING_SHA2_PASSWORD, &scramble3),
+	)
+	.await;
+	let (seq3, more3) = read_packet(&mut s3).await;
+	assert_eq!(more3[1], PERFORM_FULL_AUTHENTICATION);
+	write_packet(&mut s3, seq3.wrapping_add(1), b"root\0").await;
+	let (_, ok3) = read_packet(&mut s3).await;
+	assert_eq!(ok3[0], OK_HEADER);
+
+	ds.run(surrealdb_core::kvs::QueryRequest::new(
+		"ALTER USER root ON ROOT PASSWORD 'rotated';",
+		&session,
+	))
+	.await
+	.expect("alter user password");
+
+	let mut s4 = TcpStream::connect(addr).await.expect("connect 4");
+	let (_, hs4) = read_packet(&mut s4).await;
+	let salt4 = extract_salt(&hs4);
+	let old_scramble = compute_caching_sha2_password_scramble("root", &salt4);
+	write_packet(
+		&mut s4,
+		1,
+		&build_handshake_response("root", None, AUTH_PLUGIN_CACHING_SHA2_PASSWORD, &old_scramble),
+	)
+	.await;
+	let (seq4, more4) = read_packet(&mut s4).await;
+	assert_eq!(more4[0], AUTH_MORE_DATA_HEADER);
+	assert_eq!(more4[1], PERFORM_FULL_AUTHENTICATION);
+	write_packet(&mut s4, seq4.wrapping_add(1), b"root\0").await;
+	let (_, err4) = read_packet(&mut s4).await;
+	assert_eq!(err4[0], ERR_HEADER);
 
 	shutdown.cancel();
 }

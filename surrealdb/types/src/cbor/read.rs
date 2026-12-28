@@ -1,23 +1,23 @@
-//! Reading a CBOR item straight into a [`Value`], without building a `ciborium::Value` first.
+//! Reading a CBOR item straight into a [`Value`], without building a [`surrealdb_cbor::Item`] tree
+//! first.
 //!
-//! [`read`] answers exactly what decoding the item with `ciborium` and converting it with
-//! [`super::convert`] answers, including the error, for every input. It reads the forms a
-//! result row is made of where they lie: integers, floats, `true`, `false`, `null` and
+//! [`read`] answers exactly what parsing the item into a tree with [`surrealdb_cbor::parse`] and
+//! converting it with [`super::convert`] answers, including the error, for every input. It reads
+//! the forms a result row is made of where they lie: integers, floats, `true`, `false`, `null` and
 //! `undefined`, definite-length text, bytes, arrays and maps, and the tags of `NONE`, a table,
 //! a record id with an integer or text key, a datetime, a duration, a uuid, a decimal and, in
 //! `cbor.2`, the sized numbers. Any other item, and any item one of those forms does not read
 //! as written (an indefinite length, a malformed tag, a value out of range, a truncated input,
-//! a nesting past the limit), is read again from its first byte through `ciborium` and the
+//! a nesting past the limit), is read again from its first byte through the parse and the
 //! conversion, so what it answers, value or error, is theirs.
 
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
-
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+use surrealdb_cbor::{Decoder, Head};
 
 use super::RecordIdParser;
 use super::convert::{
-	TAG_BIGDECIMAL, TAG_F32, TAG_I8, TAG_I16, TAG_I32, TAG_U8, TAG_U16, TAG_U32, TAG_U64, convert,
+	TAG_BIGDECIMAL, TAG_F32, TAG_I8, TAG_I16, TAG_I32, TAG_REGEX, TAG_U8, TAG_U16, TAG_U32,
+	TAG_U64, convert,
 };
 use crate::{
 	Array, BigDecimal, Datetime, Duration, Number, Object, RecordId, RecordIdKey, Table, Uuid,
@@ -39,7 +39,7 @@ const PRESIZE_LIMIT: u64 = 4096;
 /// The item at the start of `bytes`, and how many bytes it took.
 ///
 /// `recursion_limit` bounds how many arrays, maps and tags may enclose an item, as it bounds
-/// `ciborium::de::from_reader_with_recursion_limit`. `v2` reads the `cbor.2` sized number tags.
+/// [`surrealdb_cbor::parse`]. `v2` reads the `cbor.2` sized number tags.
 pub(super) fn read(
 	bytes: &[u8],
 	recursion_limit: usize,
@@ -47,13 +47,12 @@ pub(super) fn read(
 	record_id: Option<RecordIdParser>,
 ) -> Result<(Value, usize)> {
 	let mut reader = Reader {
-		bytes,
-		pos: 0,
+		d: Decoder::new(bytes),
 		v2,
 		record_id,
 	};
 	let value = reader.item(recursion_limit)?;
-	Ok((value, reader.pos))
+	Ok((value, reader.d.position()))
 }
 
 /// The entries of a CBOR map: each key with the bytes of its value, in the order written.
@@ -64,8 +63,7 @@ pub type MapEntries<'a> = Vec<(&'a str, &'a [u8])>;
 /// text keys in definite-length forms nesting within `recursion_limit`, or is malformed.
 pub fn map_entries(bytes: &[u8], recursion_limit: usize) -> Option<(MapEntries<'_>, usize)> {
 	let mut reader = Reader {
-		bytes,
-		pos: 0,
+		d: Decoder::new(bytes),
 		v2: true,
 		record_id: None,
 	};
@@ -75,121 +73,53 @@ pub fn map_entries(bytes: &[u8], recursion_limit: usize) -> Option<(MapEntries<'
 	for _ in 0..head.arg {
 		let key = reader.head().filter(|h| h.major == 3)?;
 		let key = std::str::from_utf8(reader.take(key.arg)?).ok()?;
-		let start = reader.pos;
+		let start = reader.d.position();
 		reader.skip(budget)?;
-		entries.push((key, &bytes[start..reader.pos]));
+		entries.push((key, &bytes[start..reader.d.position()]));
 	}
-	Some((entries, reader.pos))
-}
-
-/// A CBOR head: its major type, its additional information and the argument that follows.
-#[derive(Clone, Copy)]
-struct Head {
-	major: u8,
-	info: u8,
-	arg: u64,
+	Some((entries, reader.d.position()))
 }
 
 struct Reader<'a> {
-	bytes: &'a [u8],
-	pos: usize,
+	d: Decoder<'a>,
 	v2: bool,
 	record_id: Option<RecordIdParser>,
 }
 
 impl<'a> Reader<'a> {
-	/// The head at the read position, advancing past it; `None` where the input ends inside it
-	/// or it uses a reserved argument form, which the fallback reads (and refuses).
 	#[inline]
 	fn head(&mut self) -> Option<Head> {
-		let first = *self.bytes.get(self.pos)?;
-		let major = first >> 5;
-		let info = first & 0x1f;
-		let (arg, len) = match info {
-			0..=23 => (u64::from(info), 0),
-			24 => (u64::from(*self.bytes.get(self.pos + 1)?), 1),
-			25 => (u64::from(u16::from_be_bytes(self.array_at(self.pos + 1)?)), 2),
-			26 => (u64::from(u32::from_be_bytes(self.array_at(self.pos + 1)?)), 4),
-			27 => (u64::from_be_bytes(self.array_at(self.pos + 1)?), 8),
-			// Reserved forms and indefinite lengths.
-			_ => return None,
-		};
-		self.pos += 1 + len;
-		Some(Head {
-			major,
-			info,
-			arg,
-		})
+		self.d.head()
 	}
 
-	#[inline]
-	fn array_at<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
-		self.bytes.get(at..at + N)?.try_into().ok()
-	}
-
-	/// The next `len` bytes, advancing past them.
 	#[inline]
 	fn take(&mut self, len: u64) -> Option<&'a [u8]> {
-		let len = usize::try_from(len).ok()?;
-		let end = self.pos.checked_add(len)?;
-		let slice = self.bytes.get(self.pos..end)?;
-		self.pos = end;
-		Some(slice)
+		self.d.take(len)
 	}
 
-	/// Move past the item at the read position, enclosed by containers that leave `budget`
-	/// levels, without reading it; `None` where it is not in a definite-length form, nests past
-	/// `budget` or is cut short.
+	#[inline]
 	fn skip(&mut self, budget: usize) -> Option<()> {
-		let mut pending: u64 = 1;
-		// The levels left for the items still to skip at each depth, innermost last.
-		let mut stack: Vec<(u64, usize)> = Vec::new();
-		let mut budget = budget;
-		loop {
-			while pending == 0 {
-				match stack.pop() {
-					Some(outer) => (pending, budget) = outer,
-					None => return Some(()),
-				}
-			}
-			pending -= 1;
-			let head = self.head()?;
-			let (nested, count) = match head.major {
-				0 | 1 | 7 => (false, 0),
-				2 | 3 => {
-					self.take(head.arg)?;
-					(false, 0)
-				}
-				4 => (true, head.arg),
-				5 => (true, head.arg.checked_mul(2)?),
-				6 => (true, 1),
-				_ => return None,
-			};
-			if nested {
-				stack.push((pending, budget));
-				budget = budget.checked_sub(1)?;
-				pending = count;
-			}
-		}
+		self.d.skip(budget)
 	}
 
 	/// The item at the read position, enclosed by containers that leave `budget` levels.
 	fn item(&mut self, budget: usize) -> Result<Value> {
-		let start = self.pos;
+		let start = self.d.position();
+		let snap = crate::regex_engine::save_decode_budget();
 		match self.fast(budget) {
 			Some(value) => Ok(value),
-			None => self.fallback(start, budget),
+			None => {
+				crate::regex_engine::restore_decode_budget(snap);
+				self.fallback(start, budget)
+			}
 		}
 	}
 
-	/// The item at `start`, read through `ciborium` and the conversion.
+	/// The item at `start`, parsed whole into a tree and converted.
 	#[cold]
 	fn fallback(&mut self, start: usize, budget: usize) -> Result<Value> {
-		let mut rest = &self.bytes[start..];
-		let item: ciborium::Value =
-			ciborium::de::from_reader_with_recursion_limit(&mut rest, budget)
-				.map_err(|e| anyhow!(e.to_string()))?;
-		self.pos = self.bytes.len() - rest.len();
+		let (item, read) = surrealdb_cbor::parse(&self.d.bytes()[start..], budget)?;
+		self.d.set_position(start + read);
 		convert(item, self.v2, self.record_id)
 	}
 
@@ -230,17 +160,12 @@ impl<'a> Reader<'a> {
 				if ascending {
 					return Some(Value::Object(Object::from_sorted(entries)));
 				}
-				let mut map = BTreeMap::new();
-				for (key, value) in entries {
-					match map.entry(key) {
-						Entry::Vacant(slot) => {
-							slot.insert(value);
-						}
-						// The conversion refuses a duplicate key, with a message it writes.
-						Entry::Occupied(_) => return None,
-					}
+				entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+				// The conversion refuses a duplicate key, with a message it writes.
+				if entries.windows(2).any(|w| w[0].0 == w[1].0) {
+					return None;
 				}
-				Some(Value::Object(Object(map.into_iter().collect())))
+				Some(Value::Object(Object::from_sorted(entries)))
 			}
 			6 => self.tag(head.arg, budget),
 			7 => match head.info {
@@ -262,15 +187,21 @@ impl<'a> Reader<'a> {
 	/// fallback refuses refuses the container too.
 	#[inline]
 	fn nested(&mut self, budget: usize) -> Option<Value> {
-		let start = self.pos;
-		match self.fast(budget) {
-			Some(value) => Some(value),
-			None => {
-				self.pos = start;
-				None
-			}
+		let start = self.d.position();
+		let snap = crate::regex_engine::save_decode_budget();
+		if let Some(value) = self.fast(budget) {
+			return Some(value);
 		}
-		.or_else(|| self.fallback(start, budget).ok())
+		self.d.set_position(start);
+		crate::regex_engine::restore_decode_budget(snap);
+		if crate::regex_engine::decode_budget_exceeded() {
+			return None;
+		}
+		let value = self.fallback(start, budget).ok();
+		if value.is_none() {
+			crate::regex_engine::restore_decode_budget(snap);
+		}
+		value
 	}
 
 	fn text(&mut self, len: u64) -> Option<String> {
@@ -283,8 +214,8 @@ impl<'a> Reader<'a> {
 		// A tag is a level of nesting for the recursion limit.
 		let budget = budget.checked_sub(1)?;
 		match tag {
-			TAG_NONE => (*self.bytes.get(self.pos)? == 0xf6).then(|| {
-				self.pos += 1;
+			TAG_NONE => (*self.d.rest().first()? == 0xf6).then(|| {
+				self.d.set_position(self.d.position() + 1);
 				Value::None
 			}),
 			TAG_TABLE => {
@@ -352,6 +283,16 @@ impl<'a> Reader<'a> {
 				let decimal = text.parse::<BigDecimal>().ok()?;
 				Some(Value::Number(Number::BigDecimal(Box::new(decimal))))
 			}
+			TAG_REGEX if self.v2 => {
+				let head = self.head().filter(|h| h.major == 3)?;
+				let text = self.text(head.arg)?;
+				let regex = crate::regex_engine::compile_cached(
+					&text,
+					Some(crate::regex_engine::configured_size_limit()),
+				)
+				.ok()?;
+				Some(Value::Regex(regex.into()))
+			}
 			TAG_I8 | TAG_U8 | TAG_I16 | TAG_U16 | TAG_I32 | TAG_U32 | TAG_U64 if self.v2 => {
 				let head = self.head()?;
 				let int = match head.major {
@@ -400,7 +341,7 @@ fn float(f: f64) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use std::collections::BTreeMap;
 	use std::str::FromStr;
 
@@ -449,7 +390,7 @@ mod tests {
 		})
 	}
 
-	fn corpus() -> Vec<Value> {
+	pub(crate) fn corpus() -> Vec<Value> {
 		let mut object = BTreeMap::new();
 		object.insert("name".to_owned(), Value::String("Tobie".to_owned()));
 		object.insert("age".to_owned(), Value::Number(Number::Int(42)));

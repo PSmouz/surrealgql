@@ -15,12 +15,14 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::catalog::providers::{CatalogProvider, NamespaceProvider, RootProvider};
-use crate::ctx::CancelHandle;
+use crate::ctx::{CancelHandle, QueryDeadline};
 use crate::dbs::capabilities::{ExperimentalTarget, MethodTarget};
+use crate::dbs::observe_ctx::session_ns_db;
 use crate::dbs::{
 	AuthPrincipalSnapshot, QueryResult, QueryStreamItem, QueryStreamJob, QueryType, Session,
 };
 use crate::exec::Error as ExecError;
+use crate::exec::vm::out_of_line;
 use crate::expr::statements::live::LiveFields;
 use crate::expr::statements::{
 	CreateStatement, DeleteStatement, InsertStatement, KillStatement, LiveStatement,
@@ -159,6 +161,12 @@ const QUERY_STREAM_STOP_GRACE: Duration = Duration::from_secs(5);
 /// the SDK's own `select` binds it under.
 const SELECT_RECORD_PARAM: &str = "_record_id";
 
+/// The variable the `insert` and `insert_relation` methods read their rows
+/// through. The rows reach the statement as one bound value rather than as a
+/// literal planned element by element, so the statement is one text whatever
+/// rows it carries.
+const INSERT_DATA_PARAM: &str = "_insert_data";
+
 /// The session a streaming execution's `LIVE SELECT`s may be registered
 /// against, held so that registering them cannot race the teardown that would
 /// have removed them.
@@ -167,7 +175,11 @@ const SELECT_RECORD_PARAM: &str = "_record_id";
 /// read guard it ran under, so an auth-lifecycle operation — `invalidate`,
 /// `reset`, a `signin` that changes principal — either runs first and is
 /// followed by a registration under the *new* principal, or runs second and its
-/// `cleanup_lqs` finds the registration and removes it. A streaming query
+/// `cleanup_lqs` finds the registration and removes it. Those operations release
+/// the session write lock before their `cleanup_lqs`, and the sweep removes
+/// every live query of the session whoever registered it, so a live query
+/// registered in that gap under the *new* principal is removed as well: its id
+/// is returned to the client and never delivers. A streaming query
 /// cannot hold that guard: a stream lives as long as its consumer reads, and
 /// holding it would block every `use` / `set` / `signin` on the session behind a
 /// slow client. So it drops the guard and takes this at the end instead.
@@ -225,6 +237,199 @@ pub(crate) fn bounded_by_query_timeout(method: Method, params: &PublicArray) -> 
 		return false;
 	}
 	!method.is_transaction_control() && !matches!(method, Method::Attach | Method::Detach)
+}
+
+/// What [`prepare_auth_candidate`] records for [`commit_auth_candidate`].
+struct PreparedAuth {
+	/// The [`Auth`](surrealdb_iam::Auth) the live session held when the candidate was prepared.
+	au: Arc<surrealdb_iam::Auth>,
+	/// The value the candidate's `ns` and `db` start as. A field still holding it after IAM ran
+	/// was left untouched (e.g. root user signin), as opposed to set to a name or cleared to
+	/// `None` (e.g. root bearer grant). It is generated per call from a fresh UUID and is
+	/// never returned to the client, so no namespace or database name a client supplies can equal
+	/// it.
+	unchanged: String,
+}
+
+/// Builds a scratch [`Session`] carrying the connection metadata (`ip`, `or`)
+/// that IAM access clauses read, without holding the session write lock across
+/// password hashing, token verification, JWKS fetches, or SurrealQL `SIGNIN` /
+/// `SIGNUP` / `AUTHENTICATE` / `CONTEXT` queries.
+///
+/// `ip` and `or` are the only caller fields IAM reads: the access clauses run
+/// on sessions built by `iam::access::access_session` / `context_session`, which
+/// copy those two and nothing else, so session variables never reach them.
+/// `iam::verify::token` also reads `exp`, but only after every successful path
+/// has assigned it, so the default `None` here is never observed. None of
+/// `iam::signup`, `iam::signin`, `iam::verify::token` or `iam::token::refresh`
+/// reads `ns` or `db`; they only write them, which [`PreparedAuth::unchanged`]
+/// detects.
+async fn prepare_auth_candidate(
+	session_lock: &RwLock<Session>,
+	trace_authenticate_session: Option<Uuid>,
+) -> (Session, PreparedAuth) {
+	let session = session_lock.read().await;
+	if let Some(session_id) = trace_authenticate_session {
+		trace!(
+			"Authenticate RPC: session_id={:?}, before: ns={:?}, db={:?}",
+			session_id, session.ns, session.db
+		);
+	}
+	let unchanged = Uuid::new_v4().to_string();
+	let candidate = Session {
+		ip: session.ip.clone(),
+		or: session.or.clone(),
+		ns: Some(unchanged.clone()),
+		db: Some(unchanged.clone()),
+		..Session::default()
+	};
+	let prepared = PreparedAuth {
+		au: Arc::clone(&session.au),
+		unchanged,
+	};
+	(candidate, prepared)
+}
+
+/// What [`commit_auth_candidate`] did with a successful authentication.
+#[derive(Debug, PartialEq, Eq)]
+enum AuthCommit {
+	/// The candidate was applied. `principal_changed` says whether the session
+	/// now acts as a different principal, so its live queries must be torn down
+	/// once the lock is released.
+	Applied {
+		principal_changed: bool,
+	},
+	/// The session was signed out (`invalidate` or `reset`) after the candidate
+	/// was prepared, so the candidate was discarded and the session left as the
+	/// sign-out left it.
+	Superseded,
+}
+
+/// The error a `signup`, `signin` or `authenticate` returns when the session
+/// was signed out while it ran, leaving the session unauthenticated.
+fn superseded_auth_error() -> surrealdb_types::Error {
+	surrealdb_types::Error::not_allowed(
+		"The session was signed out while authentication was in progress".to_string(),
+		surrealdb_types::NotAllowedError::Auth(surrealdb_types::AuthError::UnexpectedAuth),
+	)
+}
+
+/// Atomically applies a successful authentication `candidate` onto the live
+/// [`Session`] under a brief write lock.
+///
+/// `prepared.au` is the [`Auth`](surrealdb_iam::Auth) that
+/// [`prepare_auth_candidate`] saw. `invalidate` and `reset` install a new
+/// anonymous `Auth`, and nothing else on an RPC session does, so a live `Auth`
+/// that is a different allocation and anonymous means the session was signed
+/// out after the candidate was prepared. The candidate is then discarded and
+/// [`AuthCommit::Superseded`] returned: a sign-out acknowledged to the client
+/// is never undone by an authentication that started before it. Holding
+/// `prepared.au` keeps its allocation alive, so the pointer comparison cannot
+/// match a recycled address. An authentication that another one replaced in
+/// between is still applied: of two concurrent authentications, the one that
+/// commits last wins.
+async fn commit_auth_candidate(
+	session_lock: &RwLock<Session>,
+	candidate: Session,
+	prepared: &PreparedAuth,
+	trace_authenticate_session: Option<Uuid>,
+) -> AuthCommit {
+	let mut session = session_lock.write().await;
+	if !Arc::ptr_eq(&session.au, &prepared.au) && session.au.is_anon() {
+		return AuthCommit::Superseded;
+	}
+	let snapshot = AuthPrincipalSnapshot::capture(&session);
+	session.au = candidate.au;
+	session.tk = candidate.tk;
+	session.ac = candidate.ac;
+	session.rd = candidate.rd;
+	session.data = candidate.data;
+	session.exp = candidate.exp;
+	let unchanged = Some(prepared.unchanged.as_str());
+	if candidate.ns.as_deref() != unchanged {
+		session.ns = candidate.ns;
+	}
+	if candidate.db.as_deref() != unchanged {
+		session.db = candidate.db;
+	}
+	if let Some(session_id) = trace_authenticate_session {
+		trace!(
+			"Authenticate RPC: session_id={:?}, after: ns={:?}, db={:?}",
+			session_id, session.ns, session.db
+		);
+	}
+	AuthCommit::Applied {
+		principal_changed: snapshot.differs_from(&session),
+	}
+}
+
+enum UseArgChange<'a> {
+	Unchanged,
+	Clear,
+	Set(&'a str),
+}
+
+fn parse_use_arg<'a>(
+	arg: &'a PublicValue,
+	field: &'static str,
+) -> Result<UseArgChange<'a>, surrealdb_types::Error> {
+	match arg {
+		PublicValue::None => Ok(UseArgChange::Unchanged),
+		PublicValue::Null => Ok(UseArgChange::Clear),
+		PublicValue::String(value) => Ok(UseArgChange::Set(value.as_str())),
+		PublicValue::Bool(_)
+		| PublicValue::Number(_)
+		| PublicValue::Bytes(_)
+		| PublicValue::Duration(_)
+		| PublicValue::Datetime(_)
+		| PublicValue::Uuid(_)
+		| PublicValue::Geometry(_)
+		| PublicValue::Table(_)
+		| PublicValue::RecordId(_)
+		| PublicValue::File(_)
+		| PublicValue::Range(_)
+		| PublicValue::Regex(_)
+		| PublicValue::Array(_)
+		| PublicValue::Object(_)
+		| PublicValue::Set(_)
+		| PublicValue::Date(_)
+		| PublicValue::Time(_)
+		| PublicValue::Timestamp(_)
+		| PublicValue::Interval(_) => {
+			Err(invalid_params(format!("Expected {field} to be string, got {arg:?}")))
+		}
+	}
+}
+
+fn resolve_use_arg<'a>(arg: &'a PublicValue, current: Option<&'a str>) -> Option<&'a str> {
+	match parse_use_arg(arg, "") {
+		Ok(UseArgChange::Set(value)) => Some(value),
+		Ok(UseArgChange::Clear) => None,
+		Ok(UseArgChange::Unchanged) | Err(_) => current,
+	}
+}
+
+fn check_use_tenant_boundary(
+	au: &crate::iam::Auth,
+	resolved_ns: Option<&str>,
+	resolved_db: Option<&str>,
+) -> Result<(), surrealdb_types::Error> {
+	if let Some(ns_name) = resolved_ns {
+		let db_name = resolved_db.unwrap_or("");
+		if !au.can_access_ns_db(ns_name, db_name) {
+			let err = if au.level().ns() == Some(ns_name) {
+				ExecError::DbNotAllowed {
+					db: db_name.to_owned(),
+				}
+			} else {
+				ExecError::NsNotAllowed {
+					ns: ns_name.to_owned(),
+				}
+			};
+			return Err(surrealdb_types::Error::not_allowed(err.to_string(), None));
+		}
+	}
+	Ok(())
 }
 
 #[expect(async_fn_in_trait)]
@@ -579,61 +784,65 @@ pub trait RpcProtocol {
 				} else {
 					None
 				};
-			// Execute the desired method. The session methods are boxed: each holds a larger
-			// state than a query (a signin or an authenticate several times one), and inline they
-			// would size the future of every request, which a transport copies per message.
+			// Execute the desired method. Each method's future is built in a frame of its own,
+			// boxed, and polled through a call that is never inlined, so that no method's body
+			// is part of this future's state machine: a request compiles and holds only the
+			// method it runs, whose future a transport would otherwise copy at the size of the
+			// largest (a signin or an authenticate is several times a query).
 			let dispatched = match method {
 				Method::Ping => Ok(DbResult::Other(PublicValue::None)),
-				Method::Info => self.info(txn, session).await,
-				Method::Use => Box::pin(self.yuse(session, params)).await,
-				Method::Signup => Box::pin(self.signup(session, params)).await,
-				Method::Signin => Box::pin(self.signin(session, params)).await,
-				Method::Authenticate => Box::pin(self.authenticate(session, params)).await,
-				Method::Refresh => Box::pin(self.refresh(session, params)).await,
-				Method::Invalidate => self.invalidate(session).await,
-				Method::Revoke => Box::pin(self.revoke(params)).await,
-				Method::Reset => self.reset(session).await,
-				Method::Kill => self.kill(txn, session, params).await,
-				Method::Live => self.live(txn, session, params).await,
-				Method::Set => self.set(session, params).await,
-				Method::Unset => self.unset(session, params).await,
-				Method::Query => self.query(txn, session, params).await,
-				Method::Gql => self.gql(txn, session, params).await,
-				Method::Graphql => self.graphql(txn, session, params).await,
-				Method::Pgsql => self.pgsql(txn, session, params).await,
-				Method::Mysql => self.mysql(txn, session, params).await,
-				Method::Version => self.version(txn, params).await,
-				Method::Begin => self.begin(txn, session, params).await,
-				Method::Commit => self.commit(txn, session, params).await,
-				Method::Cancel => self.cancel(txn, session, params).await,
-				Method::Sessions => self.sessions().await,
+				Method::Info => out_of_line(|| self.info(txn, session)).await,
+				Method::Use => out_of_line(|| self.yuse(session, params)).await,
+				Method::Signup => out_of_line(|| self.signup(session, params)).await,
+				Method::Signin => out_of_line(|| self.signin(session, params)).await,
+				Method::Authenticate => out_of_line(|| self.authenticate(session, params)).await,
+				Method::Refresh => out_of_line(|| self.refresh(session, params)).await,
+				Method::Invalidate => out_of_line(|| self.invalidate(session)).await,
+				Method::Revoke => out_of_line(|| self.revoke(params)).await,
+				Method::Reset => out_of_line(|| self.reset(session)).await,
+				Method::Kill => out_of_line(|| self.kill(txn, session, params)).await,
+				Method::Live => out_of_line(|| self.live(txn, session, params)).await,
+				Method::Set => out_of_line(|| self.set(session, params)).await,
+				Method::Unset => out_of_line(|| self.unset(session, params)).await,
+				Method::Query => out_of_line(|| self.query(txn, session, params)).await,
+				Method::Gql => out_of_line(|| self.gql(txn, session, params)).await,
+				Method::Graphql => out_of_line(|| self.graphql(txn, session, params)).await,
+				Method::Pgsql => out_of_line(|| self.pgsql(txn, session, params)).await,
+				Method::Mysql => out_of_line(|| self.mysql(txn, session, params)).await,
+				Method::Version => out_of_line(|| self.version(txn, params)).await,
+				Method::Begin => out_of_line(|| self.begin(txn, session, params)).await,
+				Method::Commit => out_of_line(|| self.commit(txn, session, params)).await,
+				Method::Cancel => out_of_line(|| self.cancel(txn, session, params)).await,
+				Method::Sessions => out_of_line(|| self.sessions()).await,
 				Method::Attach => match client_session {
-					Some(id) => self.attach(id).await,
+					Some(id) => out_of_line(|| self.attach(id)).await,
 					None => Err(invalid_params("Expected a session ID")),
 				},
 				Method::Detach => match client_session {
-					Some(id) => self.detach(id).await,
+					Some(id) => out_of_line(|| self.detach(id)).await,
 					None => Err(invalid_params("Expected a session ID")),
 				},
 				// Deprecated methods
-				Method::Select => self.select(txn, session, params).await,
-				Method::Insert => self.insert(txn, session, params).await,
-				Method::Create => self.create(txn, session, params).await,
-				Method::Upsert => self.upsert(txn, session, params).await,
-				Method::Update => self.update(txn, session, params).await,
-				Method::Merge => self.merge(txn, session, params).await,
-				Method::Patch => self.patch(txn, session, params).await,
-				Method::Delete => self.delete(txn, session, params).await,
-				Method::Relate => self.relate(txn, session, params).await,
-				Method::Run => self.run(txn, session, params).await,
-				Method::InsertRelation => self.insert_relation(txn, session, params).await,
+				Method::Select => out_of_line(|| self.select(txn, session, params)).await,
+				Method::Insert => out_of_line(|| self.insert(txn, session, params)).await,
+				Method::Create => out_of_line(|| self.create(txn, session, params)).await,
+				Method::Upsert => out_of_line(|| self.upsert(txn, session, params)).await,
+				Method::Update => out_of_line(|| self.update(txn, session, params)).await,
+				Method::Merge => out_of_line(|| self.merge(txn, session, params)).await,
+				Method::Patch => out_of_line(|| self.patch(txn, session, params)).await,
+				Method::Delete => out_of_line(|| self.delete(txn, session, params)).await,
+				Method::Relate => out_of_line(|| self.relate(txn, session, params)).await,
+				Method::Run => out_of_line(|| self.run(txn, session, params)).await,
+				Method::InsertRelation => {
+					out_of_line(|| self.insert_relation(txn, session, params)).await
+				}
 				// A streaming query is answered with a sequence of frames, so
 				// it cannot come through this single-response dispatch: a
 				// transport that supports it serves the method before ever
 				// reaching `execute`, and every other transport reports it
 				// absent.
 				Method::QueryStream => Err(method_not_found(method.to_string())),
-				Method::QueryCancel => self.query_cancel(params).await,
+				Method::QueryCancel => out_of_line(|| self.query_cancel(params)).await,
 				Method::Unknown => Err(method_not_found(method.to_string())),
 				_ => Err(method_not_found(method.to_string())),
 			};
@@ -651,8 +860,11 @@ pub trait RpcProtocol {
 				&& let Some(before) = tracked
 				&& let Ok(lock) = self.get_session(&session).await
 			{
-				let after = lock.read().await;
-				if before.as_ref() != Some(&*after) {
+				let after = {
+					let guard = lock.read().await;
+					(before.as_ref() != Some(&*guard)).then(|| guard.clone())
+				};
+				if let Some(after) = after {
 					self.persist_session(&session, &after).await;
 				}
 			}
@@ -667,10 +879,11 @@ pub trait RpcProtocol {
 		// commit must be reported are exempt (see `bounded_by_query_timeout`);
 		// the statements executed inside an explicit transaction are still
 		// guarded individually.
-		match self.kvs().query_timeout() {
-			Some(timeout) if bounded => match common::time::timeout(timeout, dispatch).await {
+		if bounded {
+			let query_deadline = QueryDeadline::current_or_from_timeout(self.kvs().query_timeout());
+			match with_query_deadline_guard(query_deadline, dispatch).await {
 				Ok(inner) => inner,
-				Err(_elapsed) => {
+				Err(timeout) => {
 					warn!(
 						target: "surrealdb::core::rpc",
 						timeout = ?timeout,
@@ -685,8 +898,9 @@ pub trait RpcProtocol {
 					}
 					Err(query_timeout_error(timeout))
 				}
-			},
-			_ => dispatch.await,
+			}
+		} else {
+			dispatch.await
 		}
 	}
 
@@ -788,10 +1002,10 @@ pub trait RpcProtocol {
 	) -> Result<DbResult, surrealdb_types::Error> {
 		let session_lock = self.get_session(&session_id).await?;
 
-		// Check permissions with read lock
+		// Check permissions with read lock before parsing arguments so disallowed
+		// subjects receive `MethodNotAllowed` even on malformed params.
 		{
 			let session = session_lock.read().await;
-			// Check if the user is allowed to query
 			if !self.kvs().allows_query_by_subject(session.au.as_ref()) {
 				return Err(method_not_allowed(Method::Use.to_string()));
 			}
@@ -803,122 +1017,143 @@ pub trait RpcProtocol {
 		// as an example
 		let (ns, db) = extract_args::<(PublicValue, PublicValue)>(params.into_vec())
 			.ok_or(invalid_params("Expected (ns, db)".to_string()))?;
-		// Get a write lock on the session to modify it
-		let mut session = session_lock.write().await;
-		// SECURITY (GHSA-2v9j): tenant-boundary gate, mirroring the SurrealQL
-		// `USE` handler (`dbs::executor`) and the embedded `process_use`. The RPC
-		// `use` method dispatches here, so an authenticated Database-, Namespace-
-		// or Record-level principal must be verified as authorized for the target
-		// namespace/database before the session is pivoted; otherwise it could
-		// switch into a foreign tenant and reach any table there with satisfiable
-		// PERMISSIONS. Resolve the target the same way the mutation below does (a
-		// string changes it, `None` leaves it, `Null` unsets it) and check the
-		// authenticated Auth level, which is the source of truth. Root and
-		// anonymous (`Level::No`, e.g. `use` before `signin`) principals are
-		// unrestricted by `can_access_ns_db`, preserving the pre-signin pattern.
-		{
-			let resolved_ns = if let PublicValue::String(ns) = &ns {
-				Some(ns.as_str())
-			} else if let PublicValue::Null = &ns {
-				None
-			} else {
-				session.ns.as_deref()
-			};
-			let resolved_db = if let PublicValue::String(db) = &db {
-				Some(db.as_str())
-			} else if let PublicValue::Null = &db {
-				None
-			} else {
-				session.db.as_deref()
-			};
-			if let Some(ns_name) = resolved_ns {
-				let db_name = resolved_db.unwrap_or_default();
-				if !session.au.can_access_ns_db(ns_name, db_name) {
-					let err = if session.au.level().ns() == Some(ns_name) {
-						ExecError::DbNotAllowed {
-							db: db_name.to_owned(),
-						}
-					} else {
-						ExecError::NsNotAllowed {
-							ns: ns_name.to_owned(),
-						}
-					};
-					return Err(surrealdb_types::Error::not_allowed(err.to_string(), None));
+
+		// Run all KVS config lookups and namespace/database auto-materialisation
+		// transactions outside the session write lock so concurrent queries on the
+		// same session are never queued behind storage I/O. A bounded second pass
+		// handles the case where a concurrent RPC mutates `session.ns` while an
+		// `Unchanged` namespace or empty `USE` prepares its database work. Every
+		// exit of the second pass responds from inside its write guard.
+		let mut attempt = 0u8;
+		loop {
+			let (au, initial_ns, initial_db) = {
+				let session = session_lock.read().await;
+				if !self.kvs().allows_query_by_subject(session.au.as_ref()) {
+					return Err(method_not_allowed(Method::Use.to_string()));
 				}
-			}
-		}
-		// Empty USE call: apply defaults only if session doesn't already have ns/db
-		if ns.is_none() && db.is_none() {
-			// Skip applying defaults if ns is already set (e.g., from token authentication)
-			if session.ns.is_none() {
-				// Fetch defaults from database configuration
-				let kvs = self.kvs();
-				let tx = kvs
-					.transaction(TransactionType::Write)
-					.await
-					.map_err(types_error_from_anyhow)?;
-				let (ns, db) = if let Some(x) = match tx.get_default_config().await {
-					Err(e) => {
-						let _ = tx.cancel().await;
-						return Err(types_error_from_anyhow(e));
-					}
-					Ok(v) => v,
-				} {
-					(x.namespace.clone(), x.database.clone())
-				} else {
-					(None, None)
-				};
+				(Arc::clone(&session.au), session.ns.clone(), session.db.clone())
+			};
 
-				// SECURITY (GHSA-2v9j): gate the resolved default the same way an
-				// explicit `use` is gated, so an empty `use` cannot pivot a scoped
-				// principal onto a foreign default tenant. Root and anonymous
-				// principals are unrestricted by `can_access_ns_db`.
-				if let Some(ns_name) = &ns {
-					let db_name = db.as_deref().unwrap_or_default();
-					if !session.au.can_access_ns_db(ns_name, db_name) {
-						let _ = tx.cancel().await;
-						let err = if session.au.level().ns() == Some(ns_name.as_str()) {
-							ExecError::DbNotAllowed {
-								db: db_name.to_owned(),
-							}
-						} else {
-							ExecError::NsNotAllowed {
-								ns: ns_name.to_owned(),
-							}
-						};
-						return Err(surrealdb_types::Error::not_allowed(err.to_string(), None));
-					}
-				}
+			// SECURITY (GHSA-2v9j): tenant-boundary gate, mirroring the SurrealQL
+			// `USE` handler (`dbs::executor`) and the embedded `process_use`. The RPC
+			// `use` method dispatches here, so an authenticated Database-, Namespace-
+			// or Record-level principal must be verified as authorized for the target
+			// namespace/database before the session is pivoted; otherwise it could
+			// switch into a foreign tenant and reach any table there with satisfiable
+			// PERMISSIONS. Resolve the target the same way the mutation below does (a
+			// string changes it, `None` leaves it, `Null` unsets it) and check the
+			// authenticated Auth level, which is the source of truth. Root and
+			// anonymous (`Level::No`, e.g. `use` before `signin`) principals are
+			// unrestricted by `can_access_ns_db`, preserving the pre-signin pattern.
+			check_use_tenant_boundary(
+				&au,
+				resolve_use_arg(&ns, initial_ns.as_deref()),
+				resolve_use_arg(&db, initial_db.as_deref()),
+			)?;
 
-				if let Some(ns) = ns {
-					match tx.get_or_add_ns(None, &ns).await {
-						Err(e) => {
-							let _ = tx.cancel().await;
-							return Err(types_error_from_anyhow(e));
-						}
-						Ok(v) => v,
-					};
-
-					if let Some(db) = db {
-						match tx.ensure_ns_db(None, &ns, &db).await {
+			// Empty USE call: apply defaults only if session doesn't already have ns/db
+			if ns.is_none() && db.is_none() {
+				let fetched_defaults = if initial_ns.is_none() {
+					// Fetch defaults from database configuration
+					let kvs = self.kvs();
+					let tx = kvs
+						.transaction(TransactionType::Write)
+						.await
+						.map_err(types_error_from_anyhow)?;
+					let (default_ns, default_db) = if let Some(x) =
+						match tx.get_default_config().await {
 							Err(e) => {
 								let _ = tx.cancel().await;
 								return Err(types_error_from_anyhow(e));
 							}
 							Ok(v) => v,
-						};
-						session.db = Some(db);
+						} {
+						(x.namespace.clone(), x.database.clone())
+					} else {
+						(None, None)
+					};
+
+					// SECURITY (GHSA-2v9j): gate the resolved default the same way an
+					// explicit `use` is gated, so an empty `use` cannot pivot a scoped
+					// principal onto a foreign default tenant. Root and anonymous
+					// principals are unrestricted by `can_access_ns_db`.
+					if let Err(err) =
+						check_use_tenant_boundary(&au, default_ns.as_deref(), default_db.as_deref())
+					{
+						let _ = tx.cancel().await;
+						return Err(err);
 					}
 
-					session.ns = Some(ns);
-				}
+					if let Some(ref ns_str) = default_ns {
+						if let Err(e) = tx.get_or_add_ns(None, ns_str).await {
+							let _ = tx.cancel().await;
+							return Err(types_error_from_anyhow(e));
+						}
 
-				if let Err(e) = tx.commit().await {
-					let _ = tx.cancel().await;
-					return Err(types_error_from_anyhow(e));
+						if let Some(ref db_str) = default_db
+							&& let Err(e) = tx.ensure_ns_db(None, ns_str, db_str).await
+						{
+							let _ = tx.cancel().await;
+							return Err(types_error_from_anyhow(e));
+						}
+					}
+
+					if let Err(e) = tx.commit().await {
+						let _ = tx.cancel().await;
+						return Err(types_error_from_anyhow(e));
+					}
+					Some((default_ns, default_db))
+				} else {
+					None
+				};
+
+				let mut session = session_lock.write().await;
+				if !self.kvs().allows_query_by_subject(session.au.as_ref()) {
+					return Err(method_not_allowed(Method::Use.to_string()));
 				}
+				check_use_tenant_boundary(
+					&session.au,
+					session.ns.as_deref(),
+					session.db.as_deref(),
+				)?;
+				// Skip applying defaults if ns is already set (e.g., from token authentication)
+				if session.ns.is_none() {
+					if let Some((default_ns, default_db)) = fetched_defaults {
+						check_use_tenant_boundary(
+							&session.au,
+							default_ns.as_deref(),
+							default_db.as_deref(),
+						)?;
+						if let Some(ns_val) = default_ns {
+							if let Some(db_val) = default_db {
+								session.db = Some(db_val);
+							}
+							session.ns = Some(ns_val);
+						}
+					} else if attempt == 0 {
+						// The namespace was cleared after this pass read it, so no
+						// defaults were fetched: fetch them on a second pass. A
+						// second pass that races the same way responds with the
+						// session as it stands.
+						attempt = 1;
+						drop(session);
+						continue;
+					}
+				}
+				if session.ns.is_none() && session.db.is_some() {
+					session.db = None;
+				}
+				trace!(
+					"USE response: session_id={:?}, ns={:?}, db={:?}",
+					session_id, session.ns, session.db
+				);
+				let value = PublicValue::from_t(object! {
+					namespace: session.ns.clone(),
+					database: session.db.clone(),
+				});
+				return Ok(DbResult::Other(value));
 			}
-		} else {
+
 			// SECURITY: SDKs commonly call `use` before `signin`, so we
 			// set the session context even when the caller cannot
 			// authorize the implicit `DEFINE NAMESPACE` /
@@ -928,12 +1163,10 @@ pub trait RpcProtocol {
 			// clean `NsNotFound` rather than a silently auto-created
 			// resource that the session was never allowed to create.
 			// See `SECURITY_GUIDE.md` section 3.
-			//
-			// Update the selected namespace
-			if let PublicValue::None = ns {
-			} else if let PublicValue::Null = ns {
-				session.ns = None;
-			} else if let PublicValue::String(ns) = ns {
+			let ns_change = parse_use_arg(&ns, "ns")?;
+			let db_change = parse_use_arg(&db, "db")?;
+
+			if let UseArgChange::Set(ns_str) = ns_change {
 				let kvs = self.kvs();
 				let tx = kvs
 					.transaction(TransactionType::Write)
@@ -945,34 +1178,32 @@ pub trait RpcProtocol {
 				// tripping `Transactor::drop`'s "a transaction was dropped
 				// without being committed or cancelled" error and leaving the
 				// transaction to be reaped instead of rolled back promptly.
-				let create =
-					match kvs.should_materialize_ns_on_use(&tx, session.au.as_ref(), &ns).await {
-						Ok(create) => create,
-						Err(e) => {
-							let _ = tx.cancel().await;
-							return Err(types_error_from_anyhow(e));
-						}
-					};
+				let create = match kvs.should_materialize_ns_on_use(&tx, au.as_ref(), ns_str).await
+				{
+					Ok(create) => create,
+					Err(e) => {
+						let _ = tx.cancel().await;
+						return Err(types_error_from_anyhow(e));
+					}
+				};
 				if create {
-					run!(tx, tx.get_or_add_ns(None, &ns).await).map_err(types_error_from_anyhow)?;
+					run!(tx, tx.get_or_add_ns(None, ns_str).await)
+						.map_err(types_error_from_anyhow)?;
 				} else {
 					let _ = tx.cancel().await;
 				}
-				session.ns = Some(ns);
-			} else {
-				return Err(invalid_params(format!("Expected ns to be string, got {ns:?}")));
 			}
-			// Update the selected database
-			if let PublicValue::None = db {
-			} else if let PublicValue::Null = db {
-				session.db = None;
-			} else if let PublicValue::String(db) = db {
-				// SECURITY: a `use` call that sets `db` without a namespace
-				// previously hit `.expect("namespace should be set")`, and the
-				// crate's `panic = 'abort'` setting would have aborted the
-				// whole server process — a one-RPC remote DoS. Return a clean
-				// error instead.
-				let Some(ns) = session.ns.clone() else {
+
+			if let UseArgChange::Set(db_str) = db_change {
+				// SECURITY: reject a `use` call that sets `db` without a selected
+				// namespace with a clean `invalid_params` error rather than
+				// unwrapping (`panic = 'abort'` would terminate the server).
+				let prep_ns = match ns_change {
+					UseArgChange::Set(ns_str) => Some(ns_str),
+					UseArgChange::Clear => None,
+					UseArgChange::Unchanged => initial_ns.as_deref(),
+				};
+				let Some(ns_str) = prep_ns else {
 					return Err(invalid_params(
 						"Cannot set database without first selecting a namespace".to_string(),
 					));
@@ -987,7 +1218,7 @@ pub trait RpcProtocol {
 				// single `use(ns, db)` call passes through both branches, so
 				// the unguarded form could leak two transactions per call.
 				let create = match kvs
-					.should_materialize_db_on_use(&tx, session.au.as_ref(), &ns, &db)
+					.should_materialize_db_on_use(&tx, au.as_ref(), ns_str, db_str)
 					.await
 				{
 					Ok(create) => create,
@@ -997,32 +1228,69 @@ pub trait RpcProtocol {
 					}
 				};
 				if create {
-					run!(tx, tx.ensure_ns_db(None, &ns, &db).await)
+					run!(tx, tx.ensure_ns_db(None, ns_str, db_str).await)
 						.map_err(types_error_from_anyhow)?;
 				} else {
 					let _ = tx.cancel().await;
 				}
-				session.db = Some(db);
-			} else {
-				return Err(invalid_params(format!("Expected db to be string, got {db:?}")));
 			}
+
+			// Acquire a brief write lock with no `.await` inside to commit the
+			// context change and re-verify subject/tenant invariants against
+			// live session state in case a concurrent auth RPC ran meanwhile.
+			let mut session = session_lock.write().await;
+			if !self.kvs().allows_query_by_subject(session.au.as_ref()) {
+				return Err(method_not_allowed(Method::Use.to_string()));
+			}
+			if attempt == 0
+				&& matches!(ns_change, UseArgChange::Unchanged)
+				&& matches!(db_change, UseArgChange::Set(_))
+				&& session.ns != initial_ns
+			{
+				attempt = 1;
+				drop(session);
+				continue;
+			}
+			let next_ns = match ns_change {
+				UseArgChange::Unchanged => session.ns.as_deref(),
+				UseArgChange::Clear => None,
+				UseArgChange::Set(ns_str) => Some(ns_str),
+			};
+			let next_db = match db_change {
+				UseArgChange::Unchanged => session.db.as_deref(),
+				UseArgChange::Clear => None,
+				UseArgChange::Set(db_str) => Some(db_str),
+			};
+			check_use_tenant_boundary(&session.au, next_ns, next_db)?;
+			if matches!(db_change, UseArgChange::Set(_)) && next_ns.is_none() {
+				return Err(invalid_params(
+					"Cannot set database without first selecting a namespace".to_string(),
+				));
+			}
+
+			match ns_change {
+				UseArgChange::Unchanged => {}
+				UseArgChange::Clear => session.ns = None,
+				UseArgChange::Set(ns_str) => session.ns = Some(ns_str.to_owned()),
+			}
+			match db_change {
+				UseArgChange::Unchanged => {}
+				UseArgChange::Clear => session.db = None,
+				UseArgChange::Set(db_str) => session.db = Some(db_str.to_owned()),
+			}
+			if session.ns.is_none() && session.db.is_some() {
+				session.db = None;
+			}
+			trace!(
+				"USE response: session_id={:?}, ns={:?}, db={:?}",
+				session_id, session.ns, session.db
+			);
+			let value = PublicValue::from_t(object! {
+				namespace: session.ns.clone(),
+				database: session.db.clone(),
+			});
+			return Ok(DbResult::Other(value));
 		}
-		// Clear any residual database
-		if session.ns.is_none() && session.db.is_some() {
-			session.db = None;
-		}
-		// Log the session ns/db values for debugging
-		trace!(
-			"USE response: session_id={:?}, ns={:?}, db={:?}",
-			session_id, session.ns, session.db
-		);
-		// Build the return value
-		let value = PublicValue::from_t(object! {
-			namespace: session.ns.clone(),
-			database: session.db.clone(),
-		});
-		// Return the namespace and database
-		Ok(DbResult::Other(value))
 	}
 
 	#[cfg_attr(feature = "observability", tracing::instrument(
@@ -1041,22 +1309,23 @@ pub trait RpcProtocol {
 		let Some(PublicValue::Object(params)) = extract_args(params.into_vec()) else {
 			return Err(invalid_params("Expected (params:object)".to_string()));
 		};
-		// Get a write lock on the session
 		let session_lock = self.get_session(&session_id).await?;
-		let mut session = session_lock.write().await;
-		let snapshot = AuthPrincipalSnapshot::capture(&session);
-		// Attempt signup, mutating the session
-		let out: Result<PublicValue> =
-			crate::iam::signup::signup(self.kvs(), &mut session, params.into())
-				.await
-				.map(SurrealValue::into_value);
-		let principal_changed = snapshot.differs_from(&session);
-		drop(session);
-		if principal_changed {
-			self.cleanup_lqs(&session_id).await;
+		let (mut candidate, prepared) = prepare_auth_candidate(&session_lock, None).await;
+		let value = crate::iam::signup::signup(self.kvs(), &mut candidate, params.into())
+			.await
+			.map(SurrealValue::into_value)
+			.map_err(types_error_from_anyhow)?;
+		match commit_auth_candidate(&session_lock, candidate, &prepared, None).await {
+			AuthCommit::Applied {
+				principal_changed,
+			} => {
+				if principal_changed {
+					self.cleanup_lqs(&session_id).await;
+				}
+			}
+			AuthCommit::Superseded => return Err(superseded_auth_error()),
 		}
-		// Return the signup result
-		out.map(DbResult::Other).map_err(types_error_from_anyhow)
+		Ok(DbResult::Other(value))
 	}
 
 	#[cfg_attr(feature = "observability", tracing::instrument(
@@ -1075,22 +1344,23 @@ pub trait RpcProtocol {
 		let Some(PublicValue::Object(params)) = extract_args(params.into_vec()) else {
 			return Err(invalid_params("Expected (params:object)".to_string()));
 		};
-		// Get a write lock on the session
 		let session_lock = self.get_session(&session_id).await?;
-		let mut session = session_lock.write().await;
-		let snapshot = AuthPrincipalSnapshot::capture(&session);
-		// Attempt signin, mutating the session
-		let out: Result<PublicValue> =
-			crate::iam::signin::signin(self.kvs(), &mut session, params.into())
-				.await
-				.map(SurrealValue::into_value);
-		let principal_changed = snapshot.differs_from(&session);
-		drop(session);
-		if principal_changed {
-			self.cleanup_lqs(&session_id).await;
+		let (mut candidate, prepared) = prepare_auth_candidate(&session_lock, None).await;
+		let value = crate::iam::signin::signin(self.kvs(), &mut candidate, params.into())
+			.await
+			.map(SurrealValue::into_value)
+			.map_err(types_error_from_anyhow)?;
+		match commit_auth_candidate(&session_lock, candidate, &prepared, None).await {
+			AuthCommit::Applied {
+				principal_changed,
+			} => {
+				if principal_changed {
+					self.cleanup_lqs(&session_id).await;
+				}
+			}
+			AuthCommit::Superseded => return Err(superseded_auth_error()),
 		}
-		// Return the signin result
-		out.map(DbResult::Other).map_err(types_error_from_anyhow)
+		Ok(DbResult::Other(value))
 	}
 
 	#[cfg_attr(feature = "observability", tracing::instrument(
@@ -1109,32 +1379,23 @@ pub trait RpcProtocol {
 		let Some(PublicValue::String(token)) = extract_args(params.into_vec()) else {
 			return Err(invalid_params("Expected (token:string)".to_string()));
 		};
-		// Get a write lock on the session
 		let session_lock = self.get_session(&session_id).await?;
-		let mut session = session_lock.write().await;
-		let snapshot = AuthPrincipalSnapshot::capture(&session);
-		// Log before authentication
-		trace!(
-			"Authenticate RPC: session_id={:?}, before: ns={:?}, db={:?}",
-			session_id, session.ns, session.db
-		);
-		// Attempt authentication, mutating the session
-		let out: Result<PublicValue> =
-			crate::iam::verify::token(self.kvs(), &mut session, token.as_str())
-				.await
-				.map(|_| PublicValue::None);
-		// Log after authentication
-		trace!(
-			"Authenticate RPC: session_id={:?}, after: ns={:?}, db={:?}",
-			session_id, session.ns, session.db
-		);
-		let principal_changed = snapshot.differs_from(&session);
-		drop(session);
-		if principal_changed {
-			self.cleanup_lqs(&session_id).await;
+		let (mut candidate, prepared) =
+			prepare_auth_candidate(&session_lock, Some(session_id)).await;
+		crate::iam::verify::token(self.kvs(), &mut candidate, token.as_str())
+			.await
+			.map_err(types_error_from_anyhow)?;
+		match commit_auth_candidate(&session_lock, candidate, &prepared, Some(session_id)).await {
+			AuthCommit::Applied {
+				principal_changed,
+			} => {
+				if principal_changed {
+					self.cleanup_lqs(&session_id).await;
+				}
+			}
+			AuthCommit::Superseded => return Err(superseded_auth_error()),
 		}
-		// Return nothing on success
-		out.map(DbResult::Other).map_err(types_error_from_anyhow)
+		Ok(DbResult::Other(PublicValue::None))
 	}
 
 	/// Refreshes an access token using a refresh token.
@@ -1176,33 +1437,37 @@ pub trait RpcProtocol {
 		let Ok(token) = Token::from_value(value) else {
 			return Err(unexpected());
 		};
-		// Get a write lock on the session
 		let session_lock = self.get_session(&session_id).await?;
-		let mut session = session_lock.write().await;
-		let snapshot = AuthPrincipalSnapshot::capture(&session);
+		let (mut candidate, prepared) = prepare_auth_candidate(&session_lock, None).await;
 		// Attempt token refresh, which will:
 		// - Validate the refresh token
 		// - Revoke the old refresh token
 		// - Create new access and refresh tokens
 		// - Update the session with the new authentication state
-		let out: Result<PublicValue> = crate::iam::token::refresh(token, self.kvs(), &mut session)
+		let value = crate::iam::token::refresh(token, self.kvs(), &mut candidate)
 			.await
-			.map(Token::into_value);
-		let principal_changed = snapshot.differs_from(&session);
-		drop(session);
-		if principal_changed {
+			.map(Token::into_value)
+			.map_err(types_error_from_anyhow)?;
+		// The old refresh token is already revoked, so a refresh superseded by a
+		// sign-out still returns the new pair: the session stays signed out, and
+		// the client keeps a usable refresh token.
+		if let AuthCommit::Applied {
+			principal_changed: true,
+		} = commit_auth_candidate(&session_lock, candidate, &prepared, None).await
+		{
 			self.cleanup_lqs(&session_id).await;
 		}
-		// Return the new token pair
-		out.map(DbResult::Other).map_err(types_error_from_anyhow)
+		Ok(DbResult::Other(value))
 	}
 
 	async fn invalidate(&self, session_id: Uuid) -> Result<DbResult, surrealdb_types::Error> {
 		// Get a write lock on the session
 		let session_lock = self.get_session(&session_id).await?;
-		let mut session = session_lock.write().await;
-		// Clear the current session
-		crate::iam::clear::clear(&mut session).map_err(types_error_from_anyhow)?;
+		{
+			let mut session = session_lock.write().await;
+			// Clear the current session
+			crate::iam::clear::clear(&mut session).map_err(types_error_from_anyhow)?;
+		}
 		// Cleanup live queries so that the now-invalidated session no longer receives
 		// notifications.
 		self.cleanup_lqs(&session_id).await;
@@ -1258,9 +1523,11 @@ pub trait RpcProtocol {
 	async fn reset(&self, session_id: Uuid) -> Result<DbResult, surrealdb_types::Error> {
 		// Get a write lock on the session
 		let session_lock = self.get_session(&session_id).await?;
-		let mut session = session_lock.write().await;
-		// Reset the current session
-		crate::iam::reset::reset(&mut session);
+		{
+			let mut session = session_lock.write().await;
+			// Reset the current session
+			crate::iam::reset::reset(&mut session);
+		}
 		// Cleanup live queries
 		self.cleanup_lqs(&session_id).await;
 		// Cancel any open transactions owned by this session
@@ -1279,8 +1546,10 @@ pub trait RpcProtocol {
 		session_id: Uuid,
 	) -> Result<DbResult, surrealdb_types::Error> {
 		let session_lock = self.get_session(&session_id).await?;
-		let session = session_lock.read().await;
-		let vars = Some(session.variables.clone());
+		let (session, vars) = {
+			let session = session_lock.read().await;
+			(session.clone(), Some(session.variables.clone()))
+		};
 		let mut res = self.kvs().execute("SELECT * FROM $auth", &session, vars).await?;
 
 		let result = res.remove(0).result?;
@@ -1325,6 +1594,7 @@ pub trait RpcProtocol {
 
 		check_protected_param(&key)?;
 		sql_dialect::check_not_transaction_state(&key)?;
+		sql_dialect::check_not_sql_session_state(&key)?;
 		match val {
 			None | Some(PublicValue::None) => session.variables.remove(key.as_str()),
 			Some(val) => session.variables.insert(key, val),
@@ -1357,6 +1627,7 @@ pub trait RpcProtocol {
 
 		check_protected_param(&key)?;
 		sql_dialect::check_not_transaction_state(&key)?;
+		sql_dialect::check_not_sql_session_state(&key)?;
 
 		// Get a write lock on the session
 		let mut session = session_lock.write().await;
@@ -1559,10 +1830,15 @@ pub trait RpcProtocol {
 			Some(Expr::from_surface_value(what))
 		};
 
+		// Specify the query parameters
+		let mut vars = session.variables.clone();
+		vars.insert(INSERT_DATA_PARAM, data);
 		// Build the runtime statement.
 		let sql = InsertStatement {
 			into,
-			data: SqlData::SingleExpression(Expr::from_surface_value(data)),
+			data: SqlData::SingleExpression(Expr::Param(crate::expr::Param::from(
+				INSERT_DATA_PARAM.to_owned(),
+			))),
 			output: Some(Output::After),
 			ignore: false,
 			update: None,
@@ -1570,8 +1846,7 @@ pub trait RpcProtocol {
 			relation: false,
 		};
 		let ast = Ast::single_expr(Expr::Insert(Box::new(sql)));
-		// Specify the query parameters
-		let var = Some(session.variables.clone());
+		let var = Some(vars);
 		// Execute the query on the database
 		let mut res = run_query(self, txn, session_id, &session, QueryForm::Parsed(ast), var)
 			.await
@@ -1607,7 +1882,12 @@ pub trait RpcProtocol {
 			Some(Expr::from_surface_value(what))
 		};
 
-		let data = SqlData::SingleExpression(Expr::from_surface_value(data));
+		// Specify the query parameters
+		let mut vars = session.variables.clone();
+		vars.insert(INSERT_DATA_PARAM, data);
+		let data = SqlData::SingleExpression(Expr::Param(crate::expr::Param::from(
+			INSERT_DATA_PARAM.to_owned(),
+		)));
 
 		// Build the runtime statement.
 		let sql = InsertStatement {
@@ -1620,8 +1900,7 @@ pub trait RpcProtocol {
 			timeout: Expr::Literal(Literal::None),
 		};
 		let ast = Ast::single_expr(Expr::Insert(Box::new(sql)));
-		// Specify the query parameters
-		let var = Some(session.variables.clone());
+		let var = Some(vars);
 		// Execute the query on the database
 		let mut res = run_query(self, txn, session_id, &session, QueryForm::Parsed(ast), var)
 			.await
@@ -2083,8 +2362,11 @@ pub trait RpcProtocol {
 			));
 		}
 
+		// Boxed: held inline, the run that builds public values would make this
+		// future, which every transport awaits for every query, its size, though a
+		// transport that answers in a row format never runs it.
 		Ok(DbResult::Query(
-			run_query_as(
+			Box::pin(run_query_as(
 				self,
 				txn,
 				session_id,
@@ -2092,7 +2374,7 @@ pub trait RpcProtocol {
 				QueryForm::Text(&query, Dialect::SurrealQl),
 				vars,
 				read_only,
-			)
+			))
 			.await
 			.map_err(types_error_from_anyhow)?,
 		))
@@ -2131,6 +2413,21 @@ pub trait RpcProtocol {
 		session_id: Uuid,
 		params: PublicArray,
 		cancel: Option<CancelHandle>,
+		items: Sender<QueryStreamItem>,
+	) -> Result<(QueryStreamJob, AuthPrincipalSnapshot), surrealdb_types::Error> {
+		self.query_stream_with_timeout(txn, session_id, params, cancel, None, items).await
+	}
+
+	/// [`Self::query_stream`] with an optional caller-supplied deadline ceiling
+	/// (`requested_timeout`); the sooner of that ceiling and the server's
+	/// `--query-timeout` bounds the execution.
+	async fn query_stream_with_timeout(
+		&self,
+		txn: Option<Uuid>,
+		session_id: Uuid,
+		params: PublicArray,
+		cancel: Option<CancelHandle>,
+		requested_timeout: Option<Duration>,
 		items: Sender<QueryStreamItem>,
 	) -> Result<(QueryStreamJob, AuthPrincipalSnapshot), surrealdb_types::Error> {
 		// The capability gate lives in `execute`, which this does not go
@@ -2184,6 +2481,7 @@ pub trait RpcProtocol {
 			Some(txn_id) => Some(self.get_tx(txn_id).await?),
 			None => None,
 		};
+		let caller_owns_txn = transaction.is_some();
 		let job = kvs.run_streaming(
 			QueryRequest::new(query.as_str(), &session)
 				.with_variables(vars)
@@ -2214,7 +2512,6 @@ pub trait RpcProtocol {
 		// answered with its timeout and the execution carries on detached,
 		// finalising its own transaction; its results settle themselves, since
 		// nothing is left to hand them to.
-		let timeout = self.kvs().query_timeout();
 		// The observer event `execute` emits on completion. A streaming query
 		// does not pass through `execute`, so it reports itself: the identity
 		// comes from the session already cloned above rather than a second
@@ -2231,42 +2528,75 @@ pub trait RpcProtocol {
 		let started = web_time::Instant::now();
 		let QueryStreamJob {
 			statement_count,
+			query_deadline,
 			mut run,
 		} = job;
+		let stream_deadline = Arc::clone(&query_deadline);
 		let job = QueryStreamJob {
 			statement_count,
+			query_deadline,
 			run: Box::pin(async move {
-				let result = match timeout {
-					Some(timeout) => {
-						let deadline = common::time::sleep(timeout);
-						tokio::pin!(deadline);
-						let mut elapsed = false;
-						loop {
+				let result = {
+					let timed_out = tokio::select! {
+						// The execution is polled first so that it wins
+						// a tie: a run that completes in the same poll
+						// as the deadline has produced a real answer,
+						// and an unbiased choice would discard it and
+						// report a timeout roughly half the time.
+						biased;
+						result = &mut run => Ok(result),
+						timeout = async {
+							match requested_timeout {
+								Some(limit) => tokio::select! {
+									timeout = stream_deadline.expired() => timeout,
+									_ = common::time::sleep(limit) => limit,
+								},
+								None => stream_deadline.expired().await,
+							}
+						} => Err(timeout),
+					};
+					match timed_out {
+						Ok(result) => result,
+						Err(timeout) => {
+							// Cooperative: the execution keeps being
+							// polled until it returns, so it finalises
+							// its transaction itself. Its consumer is
+							// what drains `items`, and it is driving
+							// this future, so closing the channel here
+							// is neither needed nor ours to do.
+							if let Some(cancel) = &guard_cancel {
+								cancel.trip_timeout(timeout);
+							}
+							let grace = common::time::sleep(QUERY_STREAM_STOP_GRACE);
+							tokio::pin!(grace);
 							tokio::select! {
-								// The execution is polled first so that it wins
-								// a tie: a run that completes in the same poll
-								// as the deadline has produced a real answer,
-								// and an unbiased choice would discard it and
-								// report a timeout roughly half the time.
 								biased;
-								result = &mut run => {
-									// The deadline may have fired first, in
-									// which case the execution has just
-									// finished stopping and the timeout is the
-									// caller's answer.
-									break if elapsed {
+								_ = &mut run => {
+									warn!(
+										target: "surrealdb::core::rpc",
+										timeout = ?timeout,
+										"Streaming query exceeded the configured query timeout"
+									);
+									Err(query_timeout_error(timeout))
+								}
+								_ = &mut grace => {
+									if caller_owns_txn {
+										// The caller owns the transaction, so dropping `run`
+										// leaves no unowned transaction behind; detaching it
+										// instead would let it keep mutating the transaction
+										// after the timeout was reported, and dropping it here
+										// poisons the transaction synchronously if the
+										// interrupted statement had already written.
 										warn!(
 											target: "surrealdb::core::rpc",
 											timeout = ?timeout,
-											"Streaming query exceeded the configured query timeout"
+											"Streaming query on a caller-owned transaction did \
+											 not stop within the grace period after its timeout; \
+											 dropping it"
 										);
+										drop(run);
 										Err(query_timeout_error(timeout))
 									} else {
-										result
-									};
-								}
-							_ = &mut deadline => {
-									if elapsed {
 										// The grace elapsed: the execution did
 										// not stop cooperatively. It is handed
 										// on rather than dropped -- dropping it
@@ -2286,7 +2616,7 @@ pub trait RpcProtocol {
 											common::rt::spawn_detached(async move {
 												settle_detached_live_queries(&kvs, run.await).await;
 											});
-											break Err(query_timeout_error(timeout));
+											Err(query_timeout_error(timeout))
 										}
 										// No task to hand it to here, and
 										// dropping it is the one thing that
@@ -2297,28 +2627,13 @@ pub trait RpcProtocol {
 										#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 										{
 											settle_detached_live_queries(&kvs, run.await).await;
-											break Err(query_timeout_error(timeout));
+											Err(query_timeout_error(timeout))
 										}
 									}
-									elapsed = true;
-									// Cooperative: the execution keeps being
-									// polled until it returns, so it finalises
-									// its transaction itself. Its consumer is
-									// what drains `items`, and it is driving
-									// this future, so closing the channel here
-									// is neither needed nor ours to do.
-									if let Some(cancel) = &guard_cancel {
-										cancel.trip();
-									}
-									// Re-arm as the abandonment deadline.
-									deadline.as_mut().reset(
-										common::time::Instant::now() + QUERY_STREAM_STOP_GRACE,
-									);
 								}
 							}
 						}
 					}
-					None => run.await,
 				};
 				if let Some(identity) = &identity {
 					observer.on_rpc_complete(&RpcEvent {
@@ -2425,12 +2740,18 @@ pub trait RpcProtocol {
 			// Resolve the session and check the user is allowed to query. There
 			// is no HTTP route in play here, so -- as agreed -- access is gated
 			// purely on the query capability for the subject, exactly like the
-			// `query` and `gql` RPC methods.
+			// `query` and `gql` RPC methods. Clone the session snapshot and drop
+			// the read guard before executing the GraphQL request so schema
+			// generation and resolver execution cannot block concurrent session
+			// mutations (`use`, `signin`, `set`, `reset`).
 			let session_lock = self.get_session(&session_id).await?;
-			let session = session_lock.read().await;
-			if !self.kvs().allows_query_by_subject(session.au.as_ref()) {
-				return Err(method_not_allowed(Method::Graphql.to_string()));
-			}
+			let session = {
+				let session = session_lock.read().await;
+				if !self.kvs().allows_query_by_subject(session.au.as_ref()) {
+					return Err(method_not_allowed(Method::Graphql.to_string()));
+				}
+				session.clone()
+			};
 			// Process the method arguments: (query, variables?, operationName?)
 			let (query, variables, operation) =
 				extract_args::<(PublicValue, Option<PublicValue>, Option<PublicValue>)>(
@@ -2759,6 +3080,13 @@ where
 			return Err(invalid_params(
 				"Expected statements to be a string or an array of strings and objects".to_string(),
 			));
+		}
+	}
+	// The call's variables layer over the session's, so they may not bind the names the SQL
+	// wire listeners keep a connection's identity under, which `set` refuses too.
+	for vars in call_vars.iter().chain(entries.iter().filter_map(|(_, vars)| vars.as_ref())) {
+		for key in vars.keys() {
+			sql_dialect::check_not_sql_session_state(key)?;
 		}
 	}
 	if dialect == Dialect::Gql {
@@ -3108,7 +3436,6 @@ where
 		.begin_transaction(ctx.options.isolation, read_only)
 		.await
 		.map_err(types_error_from_anyhow)?;
-	let transaction = Arc::new(transaction);
 	let mut statements = Vec::new();
 	let mut failed = false;
 	for (text, entry_vars) in entries {
@@ -3196,11 +3523,18 @@ where
 	T: RpcProtocol + ?Sized,
 	F: std::future::Future,
 {
+	if let Some(query_deadline) = QueryDeadline::current() {
+		return tokio::select! {
+			biased;
+			out = work => Ok(out),
+			limit = query_deadline.expired_backstop() => Err(query_timeout_error(limit)),
+		};
+	}
 	let Some(limit) = this.kvs().query_timeout() else {
 		return Ok(work.await);
 	};
 	let remaining = limit.saturating_sub(started.elapsed());
-	common::time::timeout(remaining, work).await.map_err(|_| query_timeout_error(limit))
+	with_wall_clock_deadline(remaining, limit, work).await.map_err(|_| query_timeout_error(limit))
 }
 
 /// Run one SQL statement `part` in `transaction` (or its own transaction) and shape its one
@@ -3624,6 +3958,17 @@ where
 /// `authenticate` on the same session, all of which a transport may apply
 /// concurrently with this call. The same reasoning already keeps `handle_live`
 /// off the lock — see the snapshot below.
+///
+/// The caller's guard must also stay held until `handle_live` has registered
+/// the query's `LIVE SELECT`s. `signin`, `signup`, `authenticate`, `refresh`,
+/// `invalidate` and `reset` change the principal under the write lock and call
+/// `cleanup_lqs` only after releasing it, so each one either commits before
+/// this query takes its guard, and the query runs and registers as the new
+/// principal, or commits after the registration, and its `cleanup_lqs` removes
+/// it. Dropping the guard before registering would let a teardown pass between
+/// the two and leave a registration owned by a principal that is gone. A
+/// streaming query cannot keep its guard that long and uses
+/// [`live_query_owner`] instead.
 async fn run_query<T>(
 	this: &T,
 	txn: Option<Uuid>,
@@ -3706,8 +4051,7 @@ where
 		)
 		.await
 		.map_err(anyhow::Error::from)?;
-	let live_namespace = session.ns.clone();
-	let live_database = session.db.clone();
+	let (live_namespace, live_database) = session_ns_db(session);
 	for (response, _) in &results {
 		if response.query_type == QueryType::Live
 			&& let Ok(PublicValue::Uuid(lqid)) = &response.result
@@ -3773,8 +4117,7 @@ where
 	// Registration is the only hook here. A statement that ends a subscription
 	// does not report the id it ended, so the transport drops the registration
 	// on that id's `Action::Killed` notification instead.
-	let live_namespace = session.ns.clone();
-	let live_database = session.db.clone();
+	let (live_namespace, live_database) = session_ns_db(session);
 	for response in &res {
 		if response.query_type == QueryType::Live
 			&& let Ok(PublicValue::Uuid(lqid)) = &response.result
@@ -3794,11 +4137,119 @@ tokio::task_local! {
 
 /// Run `dispatch`, one `pgsql` or `mysql` call, so that tripping `handle` cancels the statement
 /// it is running. A transport trips it to cancel that one request.
-pub async fn with_call_cancel<F: std::future::Future>(
+pub fn with_call_cancel<F: std::future::Future>(
 	handle: CancelHandle,
 	dispatch: F,
-) -> F::Output {
-	CALL_CANCEL.scope(handle, dispatch).await
+) -> impl std::future::Future<Output = F::Output> {
+	CALL_CANCEL.scope(handle, dispatch)
+}
+
+tokio::task_local! {
+	/// Chain of enclosing wall-clock query-timeout handles for the active call,
+	/// consulted by [`crate::rpc::format::encoded::collect_encoded`] and
+	/// [`Datastore::run_collected`] when their collecting future is dropped so
+	/// they distinguish a wall-clock timeout from a client disconnect.
+	static CALL_TIMEOUT: TimeoutChain;
+}
+
+/// Chain of per-scope wall-clock timeout handles, allowing nested guards (e.g.
+/// a gRPC per-request deadline wrapping `RpcProtocol::dispatch`'s global
+/// `--query-timeout`) to report whichever timeout fired first.
+#[derive(Clone, Debug)]
+pub(crate) struct TimeoutChain {
+	handle: CancelHandle,
+	parent: Option<Arc<TimeoutChain>>,
+}
+
+impl TimeoutChain {
+	pub(crate) fn timeout(&self) -> Option<Duration> {
+		self.handle.timeout().or_else(|| self.parent.as_ref().and_then(|p| p.timeout()))
+	}
+}
+
+pub(crate) fn current_call_timeout() -> Option<TimeoutChain> {
+	CALL_TIMEOUT.try_with(Clone::clone).ok()
+}
+
+/// Run `fut` under a wall-clock `timeout`, recording `timeout` on the active
+/// call's [`TimeoutChain`] *before* `fut` is dropped when the timer elapses so
+/// any detached query task records a timeout rather than a client cancellation.
+pub fn with_wall_clock_timeout<F>(
+	timeout: Duration,
+	fut: F,
+) -> impl std::future::Future<Output = std::result::Result<F::Output, Duration>>
+where
+	F: std::future::Future,
+{
+	with_wall_clock_deadline(timeout, timeout, fut)
+}
+
+/// Run `fut` under the mutable request-scoped `deadline`, recording the
+/// elapsed limit on the active call's [`TimeoutChain`] *before* `fut` is
+/// dropped so any detached query task records a timeout rather than a client
+/// cancellation. The limit is re-read on every wake-up, so `ALTER SYSTEM
+/// QUERY_TIMEOUT` moves this guard along with the execution.
+///
+/// The call's [`TimeoutChain`] is read when the returned future is first
+/// polled, so a guard built inside another before either is awaited chains to
+/// it. `fut` is placed on the heap once, when this is called, and is not moved
+/// again: the returned future holds only a pointer to it.
+pub fn with_query_deadline_guard<F>(
+	deadline: Arc<QueryDeadline>,
+	fut: F,
+) -> impl std::future::Future<Output = std::result::Result<F::Output, Duration>>
+where
+	F: std::future::Future,
+{
+	let held = Box::pin(QueryDeadline::scope(Arc::clone(&deadline), fut));
+	async move {
+		let handle = CancelHandle::new();
+		let chain = TimeoutChain {
+			handle: handle.clone(),
+			parent: current_call_timeout().map(Arc::new),
+		};
+		let scoped = CALL_TIMEOUT.scope(chain, held);
+		tokio::pin!(scoped);
+		tokio::select! {
+			biased;
+			out = &mut scoped => Ok(out),
+			limit = deadline.expired_backstop() => {
+				handle.trip_timeout(limit);
+				Err(limit)
+			}
+		}
+	}
+}
+
+/// Run `fut` under a wall-clock limit of `wait`, reporting `reported` as the
+/// limit that elapsed; see [`with_query_deadline_guard`] for when the call's
+/// [`TimeoutChain`] is read and where `fut` is held.
+fn with_wall_clock_deadline<F>(
+	wait: Duration,
+	reported: Duration,
+	fut: F,
+) -> impl std::future::Future<Output = std::result::Result<F::Output, Duration>>
+where
+	F: std::future::Future,
+{
+	let held = Box::pin(fut);
+	async move {
+		let handle = CancelHandle::new();
+		let chain = TimeoutChain {
+			handle: handle.clone(),
+			parent: current_call_timeout().map(Arc::new),
+		};
+		let scoped = CALL_TIMEOUT.scope(chain, held);
+		tokio::pin!(scoped);
+		tokio::select! {
+			biased;
+			out = &mut scoped => Ok(out),
+			_ = common::time::sleep(wait) => {
+				handle.trip_timeout(reported);
+				Err(reported)
+			}
+		}
+	}
 }
 
 tokio::task_local! {
@@ -3810,11 +4261,11 @@ tokio::task_local! {
 /// Run `dispatch`, one request's dispatch on a transport shared by requests
 /// that answer in different formats, with `format` as the format its response
 /// is written in.
-pub async fn with_response_format<F: std::future::Future>(
+pub fn with_response_format<F: std::future::Future>(
 	format: Option<surrealdb_rpc::RowFormat>,
 	dispatch: F,
-) -> F::Output {
-	RESPONSE_FORMAT.scope(format, dispatch).await
+) -> impl std::future::Future<Output = F::Output> {
+	RESPONSE_FORMAT.scope(format, dispatch)
 }
 
 /// [`run_query`] on the streaming executor, with rows encoded in `format`:
@@ -3857,8 +4308,7 @@ where
 			.await?;
 	// Registration of each `LIVE SELECT`, as `run_query` does it. A live
 	// statement's value is its id, held on the result whatever streamed.
-	let live_namespace = session.ns.clone();
-	let live_database = session.db.clone();
+	let (live_namespace, live_database) = session_ns_db(session);
 	for response in &res {
 		if response.query_type == QueryType::Live
 			&& let Ok(PublicValue::Uuid(lqid)) = &response.result
@@ -3871,6 +4321,155 @@ where
 
 #[cfg(test)]
 mod tests {
+	/// A guard built inside another before either is awaited chains to it, so
+	/// the outer limit is what the inner call reports when the outer one fires.
+	#[tokio::test]
+	async fn a_guard_built_inside_another_chains_to_it() {
+		use std::time::Duration;
+		let limit = Duration::from_secs(60);
+		let nested = super::with_wall_clock_timeout(
+			limit,
+			super::with_wall_clock_timeout(limit, async {
+				super::current_call_timeout().map(|chain| chain.parent.is_some())
+			}),
+		);
+		assert_eq!(nested.await, Ok(Ok(Some(true))));
+	}
+
+	/// An authentication evaluated outside the session lock is applied only if
+	/// the session was not signed out while it ran.
+	mod auth_commit {
+		use std::sync::Arc;
+
+		use surrealdb_iam::{Auth, Role};
+		use tokio::sync::RwLock;
+
+		use crate::dbs::Session;
+		use crate::rpc::protocol::{AuthCommit, commit_auth_candidate, prepare_auth_candidate};
+
+		fn root() -> Arc<Auth> {
+			Arc::new(Auth::for_root(Role::Owner))
+		}
+
+		#[tokio::test]
+		async fn an_uncontested_authentication_is_applied() {
+			let lock = RwLock::new(Session::default());
+			let (mut candidate, prepared) = prepare_auth_candidate(&lock, None).await;
+			candidate.au = root();
+
+			let outcome = commit_auth_candidate(&lock, candidate, &prepared, None).await;
+			assert_eq!(
+				outcome,
+				AuthCommit::Applied {
+					principal_changed: true
+				}
+			);
+			assert!(lock.read().await.au.is_root());
+		}
+
+		#[tokio::test]
+		async fn an_invalidate_in_between_supersedes_it() {
+			let lock = RwLock::new(Session {
+				au: root(),
+				..Default::default()
+			});
+			let (mut candidate, prepared) = prepare_auth_candidate(&lock, None).await;
+			// What `invalidate` does while the candidate is being evaluated.
+			crate::iam::clear::clear(&mut *lock.write().await).expect("clear");
+			candidate.au = root();
+
+			let outcome = commit_auth_candidate(&lock, candidate, &prepared, None).await;
+			assert_eq!(outcome, AuthCommit::Superseded);
+			assert!(lock.read().await.au.is_anon(), "the sign-out stands");
+		}
+
+		#[tokio::test]
+		async fn a_reset_in_between_supersedes_it_on_an_anonymous_session() {
+			let lock = RwLock::new(Session::default());
+			let (mut candidate, prepared) = prepare_auth_candidate(&lock, None).await;
+			// The session was already anonymous; the reset still counts.
+			crate::iam::reset::reset(&mut *lock.write().await);
+			candidate.au = root();
+
+			let outcome = commit_auth_candidate(&lock, candidate, &prepared, None).await;
+			assert_eq!(outcome, AuthCommit::Superseded);
+			assert!(lock.read().await.au.is_anon(), "the sign-out stands");
+		}
+
+		#[tokio::test]
+		async fn of_two_authentications_the_last_to_commit_wins() {
+			let lock = RwLock::new(Session::default());
+			let (mut candidate, prepared) = prepare_auth_candidate(&lock, None).await;
+			// Another authentication commits while this one is being evaluated.
+			lock.write().await.au = Arc::new(Auth::for_ns(Role::Owner, "ns"));
+			candidate.au = root();
+
+			let outcome = commit_auth_candidate(&lock, candidate, &prepared, None).await;
+			assert_eq!(
+				outcome,
+				AuthCommit::Applied {
+					principal_changed: true
+				}
+			);
+			assert!(lock.read().await.au.is_root());
+		}
+
+		#[tokio::test]
+		async fn a_context_the_authentication_leaves_alone_is_kept() {
+			let lock = RwLock::new(Session {
+				ns: Some("ns".to_owned()),
+				db: Some("db".to_owned()),
+				..Default::default()
+			});
+			let (mut candidate, prepared) = prepare_auth_candidate(&lock, None).await;
+			candidate.au = root();
+
+			commit_auth_candidate(&lock, candidate, &prepared, None).await;
+			let session = lock.read().await;
+			assert_eq!(session.ns.as_deref(), Some("ns"));
+			assert_eq!(session.db.as_deref(), Some("db"));
+		}
+
+		#[tokio::test]
+		async fn any_name_the_authentication_sets_is_applied() {
+			// Namespace and database names may contain NUL, so no fixed name can mark the
+			// context as untouched.
+			let name = "\0__surrealdb_rpc_unchanged__";
+			let lock = RwLock::new(Session {
+				ns: Some("ns".to_owned()),
+				db: Some("db".to_owned()),
+				..Default::default()
+			});
+			let (mut candidate, prepared) = prepare_auth_candidate(&lock, None).await;
+			candidate.au = Arc::new(Auth::for_db(Role::Owner, name, name));
+			candidate.ns = Some(name.to_owned());
+			candidate.db = Some(name.to_owned());
+
+			commit_auth_candidate(&lock, candidate, &prepared, None).await;
+			let session = lock.read().await;
+			assert_eq!(session.ns.as_deref(), Some(name));
+			assert_eq!(session.db.as_deref(), Some(name));
+		}
+
+		#[tokio::test]
+		async fn a_context_the_authentication_clears_is_cleared() {
+			let lock = RwLock::new(Session {
+				ns: Some("ns".to_owned()),
+				db: Some("db".to_owned()),
+				..Default::default()
+			});
+			let (mut candidate, prepared) = prepare_auth_candidate(&lock, None).await;
+			candidate.au = root();
+			candidate.ns = None;
+			candidate.db = None;
+
+			commit_auth_candidate(&lock, candidate, &prepared, None).await;
+			let session = lock.read().await;
+			assert_eq!(session.ns, None);
+			assert_eq!(session.db, None);
+		}
+	}
+
 	/// A streaming execution's live queries belong to the principal that created
 	/// them, so the owner is only granted while the session is still acting as
 	/// that principal — not merely while a session of that id exists.
@@ -3966,14 +4565,15 @@ mod tests {
 	use std::collections::HashMap as StdHashMap;
 	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::{Arc, Mutex};
+	use std::time::Duration;
 
-	use surrealdb_types::HashMap;
+	use surrealdb_types::{HashMap, object};
 	use tokio::sync::RwLock;
 	use uuid::Uuid;
 
 	use super::{DbResult, Method, RpcProtocol, bounded_by_query_timeout};
 	use crate::dbs::Session;
-	use crate::kvs::Datastore;
+	use crate::kvs::{Datastore, Dialect};
 	use crate::types::{PublicArray, PublicValue};
 
 	/// A minimal persisting `RpcProtocol`: sessions live in `sessions` (the
@@ -4144,7 +4744,6 @@ mod tests {
 		methods
 	}
 
-	#[cfg(any(feature = "postgres", feature = "mysql"))]
 	fn text_params(text: &str, vars: Option<PublicValue>) -> PublicArray {
 		let mut params = vec![PublicValue::String(text.to_owned())];
 		params.extend(vars);
@@ -5043,6 +5642,85 @@ mod tests {
 			.expect("own-tenant RPC use must be allowed");
 	}
 
+	/// The RPC `use` gate for Namespace and Record principals: a Namespace
+	/// principal may select any database of its own namespace and no other
+	/// namespace, a Record principal only its own namespace and database, and an
+	/// empty `use` does not pivot either onto a foreign default.
+	#[tokio::test]
+	async fn use_rpc_confines_namespace_and_record_principals() {
+		use surrealdb_iam::{Level, Role};
+
+		let ds = Datastore::new("memory").await.unwrap();
+		ds.execute("DEFINE CONFIG DEFAULT NAMESPACE ns_b DATABASE db_b", &Session::owner(), None)
+			.await
+			.unwrap();
+		let rpc = DurableRpc::new(ds);
+		let ns_only = |ns: &str| -> PublicArray {
+			vec![PublicValue::String(ns.to_owned()), PublicValue::None].into()
+		};
+		let db_only = |db: &str| -> PublicArray {
+			vec![PublicValue::None, PublicValue::String(db.to_owned())].into()
+		};
+		let empty: PublicArray = vec![PublicValue::None, PublicValue::None].into();
+		let selected = |sid: Uuid| {
+			let rpc = &rpc;
+			async move {
+				let lock = rpc.get_session(&sid).await.unwrap();
+				let session = lock.read().await;
+				(session.ns.clone(), session.db.clone())
+			}
+		};
+		let at = |ns: &str, db: &str| (Some(ns.to_owned()), Some(db.to_owned()));
+
+		// A namespace user with nothing selected yet, so an empty `use` reaches the defaults.
+		let ns_user = Uuid::from_u128(43);
+		let mut session = Session::for_level(Level::Namespace("ns_a".to_owned()), Role::Editor);
+		session.ns = None;
+		rpc.set_session(ns_user, Arc::new(RwLock::new(session)));
+		let err = rpc
+			.execute(None, ns_user, Some(ns_user), Method::Use, empty.clone())
+			.await
+			.expect_err("an empty use must not pivot a namespace user onto a foreign default");
+		assert!(err.is_not_allowed(), "{err}");
+		assert_eq!(selected(ns_user).await, (None, None));
+		rpc.execute(None, ns_user, Some(ns_user), Method::Use, use_params("ns_a", "db_x"))
+			.await
+			.expect("a namespace user may select a database of its namespace");
+		rpc.execute(None, ns_user, Some(ns_user), Method::Use, db_only("db_y"))
+			.await
+			.expect("a namespace user may switch database within its namespace");
+		assert_eq!(selected(ns_user).await, at("ns_a", "db_y"));
+		for params in [use_params("ns_b", "db_y"), ns_only("ns_b")] {
+			let err = rpc
+				.execute(None, ns_user, Some(ns_user), Method::Use, params)
+				.await
+				.expect_err("a namespace user must not select a foreign namespace");
+			assert!(err.is_not_allowed(), "{err}");
+		}
+		assert_eq!(selected(ns_user).await, at("ns_a", "db_y"));
+
+		let record_user = Uuid::from_u128(44);
+		let user = PublicValue::RecordId(surrealdb_types::RecordId::new("user", "u"));
+		rpc.set_session(
+			record_user,
+			Arc::new(RwLock::new(Session::for_record("ns_a", "db_a", "acc", user))),
+		);
+		rpc.execute(None, record_user, Some(record_user), Method::Use, use_params("ns_a", "db_a"))
+			.await
+			.expect("a record user may re-select its own database");
+		rpc.execute(None, record_user, Some(record_user), Method::Use, empty)
+			.await
+			.expect("an empty use keeps a record user's selection");
+		for params in [use_params("ns_a", "db_b"), db_only("db_b"), ns_only("ns_b")] {
+			let err = rpc
+				.execute(None, record_user, Some(record_user), Method::Use, params)
+				.await
+				.expect_err("a record user must not select another database");
+			assert!(err.is_not_allowed(), "{err}");
+		}
+		assert_eq!(selected(record_user).await, at("ns_a", "db_a"));
+	}
+
 	/// A root owner's session on `test`/`test`, over a database that holds
 	/// `reading`, a table whose `id` names the components `city` and `time`.
 	async fn keyed_rpc() -> (DurableRpc, Uuid) {
@@ -5142,6 +5820,128 @@ mod tests {
 			(alice, "nosuch:1"),
 		] {
 			assert_eq!(selected(sid, id).await, written(sid, id).await, "{id}");
+		}
+	}
+
+	/// The SDK's read of one record, `SELECT * FROM $_record_id`, answers rows encoded for the wire
+	/// as it answers them as values: a record whose table's unit answers it as stored is read on
+	/// its stored bytes as a point read, without the program running, and every other read — a
+	/// permission that is not `FULL` for a checked caller, a computed field, a field permission, a
+	/// view, a missing record or table — as before.
+	#[tokio::test]
+	async fn a_record_read_by_id_answers_encoded_as_it_answers_as_values() {
+		use std::sync::atomic::Ordering;
+
+		use surrealdb_types::ToSql;
+		let db = crate::exec::operators::test_util::TestDb::new_with_auth(
+			"DEFINE ACCESS user ON DATABASE TYPE RECORD;
+			DEFINE TABLE plain SCHEMALESS;
+			DEFINE TABLE doc SCHEMALESS PERMISSIONS FOR select WHERE owner = $auth;
+			DEFINE TABLE hidden SCHEMALESS PERMISSIONS FOR select NONE;
+			DEFINE TABLE comp SCHEMALESS PERMISSIONS FULL;
+			DEFINE FIELD twice ON comp COMPUTED v * 2;
+			DEFINE TABLE secret SCHEMALESS PERMISSIONS FULL;
+			DEFINE FIELD pin ON secret PERMISSIONS FOR select NONE;
+			DEFINE TABLE view AS SELECT v FROM plain;
+			DEFINE PARAM $pinned VALUE plain:1;
+			CREATE plain:1 SET v = 1, nested = { a: [1, 2, { b: 'c' }] };
+			CREATE doc:1 SET owner = user:alice, v = 1;
+			CREATE doc:2 SET owner = user:bob, v = 2;
+			CREATE hidden:1 SET v = 1;
+			CREATE comp:1 SET v = 3;
+			CREATE secret:1 SET v = 4, pin = 1234;",
+		)
+		.await;
+		let ds = Arc::clone(db.datastore());
+		let rpc = DurableRpc::new(Arc::clone(&ds));
+		let owner = Uuid::from_u128(81);
+		let alice = Uuid::from_u128(82);
+		rpc.set_session(
+			owner,
+			Arc::new(RwLock::new(Session::owner().with_ns("test").with_db("test"))),
+		);
+		let user = PublicValue::RecordId(surrealdb_types::RecordId::new("user", "alice"));
+		rpc.set_session(
+			alice,
+			Arc::new(RwLock::new(Session::for_record("test", "test", "user", user))),
+		);
+		let query =
+			|text: &'static str, sid: Uuid, id: &str, format: Option<surrealdb_rpc::RowFormat>| {
+				let rpc = &rpc;
+				let id = crate::syn::value(id).unwrap();
+				async move {
+					let vars = PublicValue::Object(surrealdb_types::Object::from_iter([(
+						"_record_id".to_owned(),
+						id,
+					)]));
+					let params = vec![PublicValue::String(text.to_owned()), vars];
+					let res = super::with_response_format(
+						format,
+						rpc.execute(None, sid, Some(sid), Method::Query, params.into()),
+					)
+					.await;
+					let res = match res {
+						Ok(DbResult::Encoded(results)) => Ok(DbResult::Query(
+							results.into_iter().map(|r| r.into_query_result()).collect(),
+						)),
+						other => other,
+					};
+					match res {
+						Ok(DbResult::Query(mut results)) => match results.remove(0).result {
+							Ok(value) => value.to_sql(),
+							Err(e) => format!("error: {}", e.message()),
+						},
+						Ok(other) => panic!("`query` answered {other:?}"),
+						Err(e) => format!("error: {}", e.message()),
+					}
+				}
+			};
+		let read = |sid: Uuid, id: &str, format: Option<surrealdb_rpc::RowFormat>| {
+			query("SELECT * FROM $_record_id", sid, id, format)
+		};
+		// A record read by a statement nested in another answers that statement, whose own rows
+		// leave encoded.
+		let nested = "SELECT v, (SELECT * FROM $_record_id) AS child FROM plain";
+		// A record a defined parameter names is read as the program reads it.
+		let pinned = "SELECT * FROM $pinned";
+		for format in [Some(surrealdb_rpc::RowFormat::Cbor), Some(surrealdb_rpc::RowFormat::Cbor2)]
+		{
+			for text in [nested, pinned] {
+				assert_eq!(
+					query(text, owner, "plain:1", format).await,
+					query(text, owner, "plain:1", None).await,
+					"{text} {format:?}"
+				);
+			}
+		}
+		for format in [Some(surrealdb_rpc::RowFormat::Cbor), Some(surrealdb_rpc::RowFormat::Cbor2)]
+		{
+			let before = crate::exec::vm::POINT_READS.load(Ordering::Relaxed);
+			assert_eq!(read(owner, "plain:1", format).await, read(owner, "plain:1", None).await);
+			let after = crate::exec::vm::POINT_READS.load(Ordering::Relaxed);
+			assert!(after > before, "the record is read on its stored bytes in {format:?}");
+			for (sid, id) in [
+				(owner, "plain:9"),
+				(owner, "doc:1"),
+				(owner, "hidden:1"),
+				(owner, "comp:1"),
+				(owner, "secret:1"),
+				(owner, "view:1"),
+				(owner, "nosuch:1"),
+				(alice, "plain:1"),
+				(alice, "doc:1"),
+				(alice, "doc:2"),
+				(alice, "hidden:1"),
+				(alice, "comp:1"),
+				(alice, "secret:1"),
+				(alice, "nosuch:1"),
+			] {
+				assert_eq!(
+					read(sid, id, format).await,
+					read(sid, id, None).await,
+					"{id} {format:?}"
+				);
+			}
 		}
 	}
 
@@ -5365,7 +6165,9 @@ mod tests {
 			]
 			.into()
 		};
-		for name in ["auth", "access", "token", "session"] {
+		for name in
+			["auth", "access", "token", "session", "__sql_pg_current_user", "__sql_pg_session_user"]
+		{
 			for method in [Method::Set, Method::Unset] {
 				let params = if matches!(method, Method::Set) {
 					keyed(name)
@@ -5391,6 +6193,150 @@ mod tests {
 		{
 			rpc.execute(None, sid, Some(sid), Method::Set, keyed(name)).await.unwrap();
 			rpc.execute(None, sid, Some(sid), Method::Unset, key(name)).await.unwrap();
+		}
+	}
+
+	/// The PostgreSQL principal of a `pgsql` call is the signed-in one: a client can neither
+	/// `set` the variable the SQL wire listener keeps the connection's role under nor pass it as
+	/// a variable of the call, so `current_user` stays the session's own id.
+	#[cfg(feature = "postgres")]
+	#[tokio::test]
+	async fn pgsql_keeps_the_signed_in_principal() {
+		let ds = Datastore::builder().with_auth(true).build_with_path("memory").await.unwrap();
+		for result in ds
+			.execute(
+				"DEFINE NAMESPACE test; USE NS test; DEFINE DATABASE test;",
+				&Session::owner(),
+				None,
+			)
+			.await
+			.unwrap()
+		{
+			result.result.unwrap();
+		}
+		let rpc = DurableRpc::new(ds);
+		let sid = Uuid::from_u128(42);
+		rpc.set_session(
+			sid,
+			Arc::new(RwLock::new(Session::viewer().with_ns("test").with_db("test"))),
+		);
+		let alice = PublicValue::String("alice".to_owned());
+		let current_user = |res: &Result<DbResult, surrealdb_types::Error>| -> Vec<PublicValue> {
+			statements_of(res)
+				.iter()
+				.flat_map(rows_of)
+				.filter_map(|row| {
+					if let PublicValue::Object(row) = row {
+						row.get("current_user").cloned()
+					} else {
+						None
+					}
+				})
+				.collect()
+		};
+		let select = || text_params("SELECT current_user", None);
+		let res = rpc.execute(None, sid, Some(sid), Method::Pgsql, select()).await;
+		let signed_in = current_user(&res);
+		assert_eq!(signed_in.len(), 1, "{res:?}");
+		assert_ne!(signed_in, vec![alice.clone()]);
+		let err = rpc
+			.execute(
+				None,
+				sid,
+				Some(sid),
+				Method::Set,
+				vec![PublicValue::String("__sql_pg_current_user".to_owned()), alice.clone()].into(),
+			)
+			.await
+			.expect_err("the listener's role variable is not set by a client");
+		assert!(err.to_string().contains("__sql_pg_current_user"), "{err}");
+		let res = rpc.execute(None, sid, Some(sid), Method::Pgsql, select()).await;
+		assert_eq!(current_user(&res), signed_in, "{res:?}");
+		let vars = PublicValue::Object(
+			[("__sql_pg_current_user".to_owned(), alice.clone())].into_iter().collect(),
+		);
+		let err = rpc
+			.execute(
+				None,
+				sid,
+				Some(sid),
+				Method::Pgsql,
+				text_params("SELECT current_user", Some(vars)),
+			)
+			.await
+			.expect_err("nor is it a variable of the call");
+		assert!(err.to_string().contains("__sql_pg_current_user"), "{err}");
+	}
+
+	/// The `run` method builds its call without the parser, so it is held to the parser's rule
+	/// that no client names a builtin only the SQL front ends emit: a record user calling one,
+	/// in any case, is refused as the parser refuses the path, while an ordinary builtin runs.
+	#[tokio::test]
+	async fn run_refuses_an_internal_builtin() {
+		use surrealdb_types::RecordId;
+
+		let ds = Datastore::new("memory").await.unwrap();
+		for result in ds
+			.execute(
+				"DEFINE NAMESPACE test; USE NS test; DEFINE DATABASE test; USE DB test; \
+				 DEFINE TABLE secret PERMISSIONS NONE; CREATE secret:alice SET password = 'x';",
+				&Session::owner(),
+				None,
+			)
+			.await
+			.unwrap()
+		{
+			result.result.unwrap();
+		}
+		let rpc = DurableRpc::new(ds);
+		let sid = Uuid::from_u128(43);
+		let rid = PublicValue::RecordId(RecordId::new("user", "bob"));
+		rpc.set_session(
+			sid,
+			Arc::new(RwLock::new(Session::for_record("test", "test", "user", rid))),
+		);
+		let run = |name: &str, args: Vec<PublicValue>| -> PublicArray {
+			vec![
+				PublicValue::String(name.to_owned()),
+				PublicValue::None,
+				PublicValue::Array(args.into()),
+			]
+			.into()
+		};
+		let probe = |name: &str| {
+			run(
+				name,
+				vec![
+					PublicValue::String("n".to_owned()),
+					PublicValue::Bool(false),
+					PublicValue::None,
+					PublicValue::String("c".to_owned()),
+					PublicValue::RecordId(RecordId::new("secret", "alice")),
+					PublicValue::String("absent".to_owned()),
+				],
+			)
+		};
+		let ok = rpc
+			.execute(
+				None,
+				sid,
+				Some(sid),
+				Method::Run,
+				run("string::len", vec![PublicValue::String("abc".to_owned())]),
+			)
+			.await
+			.expect("an ordinary builtin runs");
+		assert!(
+			matches!(ok, DbResult::Other(PublicValue::Number(surrealdb_types::Number::Int(3)))),
+			"{ok:?}"
+		);
+		for name in ["sql::check_fk_ref", "SQL::CHECK_FK_REF", "sql::generate_series"] {
+			let err = rpc
+				.execute(None, sid, Some(sid), Method::Run, probe(name))
+				.await
+				.expect_err("an internal builtin is not callable through `run`");
+			assert!(err.to_string().contains("Invalid function/constant path"), "`{name}`: {err}");
+			assert_eq!(err.kind_str(), "Validation", "`{name}`: {err}");
 		}
 	}
 
@@ -5445,6 +6391,472 @@ mod tests {
 		})
 		.await
 		.expect("a query deadlocked against a concurrent session mutation");
+	}
+
+	/// In-memory `RpcProtocol` matching production WebSocket/gRPC/Embedded
+	/// transports (`PERSIST_SESSIONS = false`), with an optional barrier hook in
+	/// `cleanup_lqs` so tests can deterministically observe lock state during
+	/// live-query teardown.
+	struct MemRpc {
+		ds: Arc<Datastore>,
+		sessions: HashMap<Uuid, Arc<RwLock<Session>>>,
+		cleanup_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+	}
+
+	impl MemRpc {
+		fn new(ds: Arc<Datastore>) -> Self {
+			Self {
+				ds,
+				sessions: HashMap::new(),
+				cleanup_gate: Mutex::new(None),
+			}
+		}
+
+		fn arm_cleanup_gate(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+			let entered = Arc::new(tokio::sync::Notify::new());
+			let release = Arc::new(tokio::sync::Notify::new());
+			*self.cleanup_gate.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+			(entered, release)
+		}
+	}
+
+	impl RpcProtocol for MemRpc {
+		fn kvs(&self) -> &Datastore {
+			&self.ds
+		}
+		fn kvs_arc(&self) -> Arc<Datastore> {
+			Arc::clone(&self.ds)
+		}
+		fn version_data(&self) -> DbResult {
+			DbResult::Other(PublicValue::String("surrealdb-test".to_owned()))
+		}
+		fn session_map(&self) -> &HashMap<Uuid, Arc<RwLock<Session>>> {
+			&self.sessions
+		}
+		async fn cleanup_lqs(&self, _id: &Uuid) {
+			let gate = self.cleanup_gate.lock().unwrap().take();
+			if let Some((entered, release)) = gate {
+				entered.notify_one();
+				release.notified().await;
+			}
+		}
+		fn cleanup_all_lqs(&self) -> impl std::future::Future<Output = ()> + Send {
+			std::future::ready(())
+		}
+	}
+
+	/// Deterministically interleaves an outer session read guard (as held by
+	/// `RpcProtocol::query` / `select` / `run`) with a queued `use`, `signin`,
+	/// or `reset` writer on `tokio::sync::RwLock<Session>`, verifying that
+	/// `run_query` never re-acquires the session read lock behind a waiting
+	/// writer.
+	#[tokio::test]
+	async fn query_completes_when_use_signin_or_reset_queues_on_session_write_lock() {
+		let ds = Datastore::new("memory").await.unwrap();
+		let rpc = Arc::new(MemRpc::new(ds));
+		let sid = Uuid::from_u128(81);
+		rpc.set_session(sid, Arc::new(RwLock::new(Session::owner())));
+		rpc.execute(None, sid, Some(sid), Method::Use, use_params("app", "app")).await.unwrap();
+
+		let setup_ddl = "DEFINE TABLE user SCHEMALESS PERMISSIONS FULL; \
+			CREATE user:alice SET name = 'alice'; \
+			DEFINE ACCESS acc ON DATABASE TYPE RECORD \
+				SIGNIN ( SELECT * FROM user WHERE name = $name ) \
+				DURATION FOR TOKEN 1h, FOR SESSION 1h;";
+		rpc.execute(None, sid, Some(sid), Method::Query, text_params(setup_ddl, None))
+			.await
+			.unwrap();
+
+		let signin_params = || -> PublicArray {
+			vec![PublicValue::from_t(object! {
+				NS: "app",
+				DB: "app",
+				AC: "acc",
+				name: "alice",
+			})]
+			.into()
+		};
+
+		for (label, method, params) in [
+			("use", Method::Use, use_params("app", "app")),
+			("signin", Method::Signin, signin_params()),
+			("reset", Method::Reset, PublicArray::new()),
+		] {
+			// Ensure session is owner on app/app before each sub-case.
+			rpc.set_session(
+				sid,
+				Arc::new(RwLock::new(Session::owner().with_ns("app").with_db("app"))),
+			);
+			let session_lock = rpc.get_session(&sid).await.unwrap();
+
+			// Hold the outer read guard, mirroring `RpcProtocol::query` right
+			// before entering `run_query`.
+			let outer_guard = session_lock.read().await;
+
+			// Spawn the concurrent session writer (`use`, `signin`, or `reset`).
+			// `use` and `signin` complete their KVS/IAM preparation without the
+			// write lock and then park on `session_lock.write().await` behind
+			// `outer_guard`.
+			let writer = {
+				let rpc = Arc::clone(&rpc);
+				tokio::spawn(async move { rpc.execute(None, sid, Some(sid), method, params).await })
+			};
+
+			// Wait until `try_read()` fails, proving `tokio::sync::RwLock` now
+			// has the writer queued and is blocking any new read-lock acquisition.
+			tokio::time::timeout(Duration::from_secs(5), async {
+				while session_lock.try_read().is_ok() {
+					tokio::task::yield_now().await;
+				}
+			})
+			.await
+			.unwrap_or_else(|_| panic!("{label} writer never queued on session write lock"));
+
+			// Calling `run_query` with `&outer_guard` must NOT attempt a second
+			// `session_lock.read().await`; otherwise it would deadlock here.
+			let mut results = tokio::time::timeout(
+				Duration::from_secs(2),
+				super::run_query(
+					rpc.as_ref(),
+					None,
+					sid,
+					&outer_guard,
+					super::QueryForm::Text("RETURN 42;", Dialect::SurrealQl),
+					None,
+				),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("run_query deadlocked behind queued `{label}` writer"))
+			.unwrap();
+
+			assert_eq!(
+				results.remove(0).result.unwrap(),
+				PublicValue::Number(surrealdb_types::Number::Int(42)),
+				"`run_query` under `{label}` returned unexpected value"
+			);
+
+			// Releasing the outer read guard unblocks the queued writer promptly.
+			drop(outer_guard);
+			tokio::time::timeout(Duration::from_secs(2), writer)
+				.await
+				.unwrap_or_else(|_| panic!("queued `{label}` writer hung after read guard dropped"))
+				.unwrap()
+				.unwrap_or_else(|err| panic!("`{label}` failed: {err}"));
+		}
+	}
+
+	/// Concurrent `query` / `select` calls racing against `use`, `signin`, and
+	/// `reset` on the same session across worker threads must never deadlock.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn concurrent_queries_and_use_signin_reset_complete_under_load() {
+		let ds = Datastore::new("memory").await.unwrap();
+		let rpc = Arc::new(MemRpc::new(ds));
+		let setup = Uuid::from_u128(82);
+		rpc.set_session(setup, Arc::new(RwLock::new(Session::owner())));
+		rpc.execute(None, setup, Some(setup), Method::Use, use_params("app", "app")).await.unwrap();
+		let ddl = "DEFINE TABLE user SCHEMALESS PERMISSIONS FULL; \
+			DEFINE TABLE item SCHEMALESS PERMISSIONS FULL; \
+			CREATE user:alice SET name = 'alice'; \
+			CREATE item:1 SET v = 1; \
+			DEFINE ACCESS acc ON DATABASE TYPE RECORD \
+				SIGNIN ( SELECT * FROM user WHERE name = $name ) \
+				DURATION FOR TOKEN 1h, FOR SESSION 1h;";
+		rpc.execute(None, setup, Some(setup), Method::Query, text_params(ddl, None)).await.unwrap();
+
+		let sid = Uuid::from_u128(83);
+		rpc.set_session(sid, Arc::new(RwLock::new(Session::owner().with_ns("app").with_db("app"))));
+
+		const ROUNDS: usize = 80;
+		let readers = {
+			let rpc = Arc::clone(&rpc);
+			tokio::spawn(async move {
+				for i in 0..ROUNDS {
+					// Queries may legitimately observe an unset ns/db right after a
+					// concurrent `reset`; what matters is that no call ever hangs.
+					let params: PublicArray =
+						vec![PublicValue::String(format!("RETURN {i};"))].into();
+					let _ = rpc.execute(None, sid, Some(sid), Method::Query, params).await;
+					let sel: PublicArray = vec![crate::syn::value("item:1").unwrap()].into();
+					let _ = rpc.execute(None, sid, Some(sid), Method::Select, sel).await;
+				}
+			})
+		};
+		let writers = {
+			let rpc = Arc::clone(&rpc);
+			tokio::spawn(async move {
+				for i in 0..ROUNDS {
+					rpc.execute(None, sid, Some(sid), Method::Use, use_params("app", "app"))
+						.await
+						.unwrap();
+					let signin: PublicArray = vec![PublicValue::from_t(object! {
+						NS: "app",
+						DB: "app",
+						AC: "acc",
+						name: "alice",
+					})]
+					.into();
+					rpc.execute(None, sid, Some(sid), Method::Signin, signin).await.unwrap();
+					if i % 8 == 7 {
+						rpc.execute(None, sid, Some(sid), Method::Reset, PublicArray::new())
+							.await
+							.unwrap();
+					}
+				}
+			})
+		};
+
+		tokio::time::timeout(Duration::from_secs(30), async {
+			readers.await.unwrap();
+			writers.await.unwrap();
+		})
+		.await
+		.expect("concurrent queries deadlocked against use/signin/reset");
+	}
+
+	/// `signup`, `signin`, `authenticate`, `invalidate`, and `reset` must not
+	/// hold the session write lock across async IAM evaluation or live-query
+	/// teardown, so concurrent queries and session operations on the same
+	/// session complete promptly without stalling behind slow auth work.
+	#[tokio::test]
+	async fn auth_and_session_teardown_do_not_hold_write_lock_across_async_work() {
+		let ds = Datastore::builder()
+			.with_config(
+				surrealdb_cnf::ConfigMap::empty()
+					.with_key_value("insecure_forward_access_errors", "true"),
+			)
+			.build_with_path("memory")
+			.await
+			.unwrap();
+		let rpc = Arc::new(MemRpc::new(ds));
+		let admin = Uuid::from_u128(84);
+		rpc.set_session(admin, Arc::new(RwLock::new(Session::owner())));
+		rpc.execute(None, admin, Some(admin), Method::Use, use_params("app", "app")).await.unwrap();
+		let ddl = "DEFINE TABLE user SCHEMALESS PERMISSIONS FULL; \
+			DEFINE ACCESS acc ON DATABASE TYPE RECORD \
+				SIGNUP ( CREATE user SET name = $name, ip = $session.ip, origin = $session.or, slept = sleep(500ms) ) \
+				SIGNIN ( IF sleep(500ms) IS NONE AND $name != 'denied' { (SELECT VALUE id FROM ONLY user WHERE name = $name) } ELSE { NONE } ) \
+				AUTHENTICATE ( IF sleep(500ms) IS NONE { $auth } ELSE { NONE } ) \
+				DURATION FOR TOKEN 1h, FOR SESSION 1h;";
+		let DbResult::Query(ddl_results) = rpc
+			.execute(None, admin, Some(admin), Method::Query, text_params(ddl, None))
+			.await
+			.unwrap()
+		else {
+			panic!("expected DbResult::Query");
+		};
+		for r in ddl_results {
+			r.result.expect("DDL statement in test setup failed");
+		}
+
+		let sid = Uuid::from_u128(85);
+		let mut initial = Session::default().with_ns("app").with_db("app");
+		initial.ip = Some("198.51.100.7".to_owned());
+		initial.or = Some("https://app.example".to_owned());
+		initial.variables.insert("keep".to_owned(), PublicValue::String("preserved".to_owned()));
+		rpc.set_session(sid, Arc::new(RwLock::new(initial)));
+
+		// 1. Slow `signup` (~600ms) must not block a concurrent `query` on `sid`.
+		let signup_task = {
+			let rpc = Arc::clone(&rpc);
+			tokio::spawn(async move {
+				let params: PublicArray = vec![PublicValue::from_t(object! {
+					NS: "app",
+					DB: "app",
+					AC: "acc",
+					name: "alice",
+				})]
+				.into();
+				rpc.execute(None, sid, Some(sid), Method::Signup, params).await
+			})
+		};
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		tokio::time::timeout(
+			Duration::from_millis(250),
+			rpc.execute(None, sid, Some(sid), Method::Query, text_params("RETURN 1;", None)),
+		)
+		.await
+		.expect("query blocked behind slow signup session write lock")
+		.unwrap();
+
+		let DbResult::Other(PublicValue::String(jwt)) = signup_task.await.unwrap().unwrap() else {
+			panic!("expected JWT string from signup");
+		};
+		{
+			let s = rpc.get_session(&sid).await.unwrap();
+			let guard = s.read().await;
+			assert!(guard.au.is_record(), "signup must authenticate session as record");
+			assert_eq!(guard.ns.as_deref(), Some("app"));
+			assert_eq!(guard.db.as_deref(), Some("app"));
+			assert_eq!(
+				guard.variables.get("keep"),
+				Some(&PublicValue::String("preserved".to_owned())),
+				"signup must preserve session variables"
+			);
+			assert_eq!(guard.ip.as_deref(), Some("198.51.100.7"));
+			assert_eq!(guard.or.as_deref(), Some("https://app.example"));
+		}
+
+		// Verify `$session.ip` and `$session.origin` were forwarded into `SIGNUP`.
+		if let DbResult::Query(mut res) = rpc
+			.execute(
+				None,
+				admin,
+				Some(admin),
+				Method::Query,
+				text_params("SELECT ip, origin FROM ONLY user WHERE name = 'alice';", None),
+			)
+			.await
+			.unwrap()
+		{
+			let row = res.remove(0).result.unwrap();
+			assert_eq!(
+				row,
+				PublicValue::from_t(object! {
+					ip: "198.51.100.7",
+					origin: "https://app.example",
+				})
+			);
+		} else {
+			panic!("expected query result");
+		}
+
+		// 2. Slow failing `signin` (~600ms) must neither block concurrent queries nor disturb the
+		//    existing session principal/state.
+		let failed_signin = {
+			let rpc = Arc::clone(&rpc);
+			tokio::spawn(async move {
+				let params: PublicArray = vec![PublicValue::from_t(object! {
+					NS: "app",
+					DB: "app",
+					AC: "acc",
+					name: "denied",
+				})]
+				.into();
+				rpc.execute(None, sid, Some(sid), Method::Signin, params).await
+			})
+		};
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		tokio::time::timeout(
+			Duration::from_millis(250),
+			rpc.execute(None, sid, Some(sid), Method::Query, text_params("RETURN 2;", None)),
+		)
+		.await
+		.expect("query blocked behind slow failing signin")
+		.unwrap();
+		assert!(failed_signin.await.unwrap().is_err(), "denied signin must fail");
+		assert!(
+			rpc.get_session(&sid).await.unwrap().read().await.au.is_record(),
+			"failed signin must leave existing principal intact"
+		);
+
+		// 3. Slow `authenticate` (~600ms) must not block concurrent queries.
+		let auth_task = {
+			let rpc = Arc::clone(&rpc);
+			let jwt = jwt.clone();
+			tokio::spawn(async move {
+				let params: PublicArray = vec![PublicValue::String(jwt)].into();
+				rpc.execute(None, sid, Some(sid), Method::Authenticate, params).await
+			})
+		};
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		tokio::time::timeout(
+			Duration::from_millis(250),
+			rpc.execute(None, sid, Some(sid), Method::Query, text_params("RETURN 3;", None)),
+		)
+		.await
+		.expect("query blocked behind slow authenticate session write lock")
+		.unwrap();
+		auth_task.await.unwrap().unwrap();
+
+		// 4. `invalidate` and `reset` must release the session write lock before awaiting
+		//    `cleanup_lqs`.
+		for method in [Method::Invalidate, Method::Reset] {
+			let (entered, release) = rpc.arm_cleanup_gate();
+			let teardown = {
+				let rpc = Arc::clone(&rpc);
+				tokio::spawn(async move {
+					rpc.execute(None, sid, Some(sid), method, PublicArray::new()).await
+				})
+			};
+			tokio::time::timeout(Duration::from_secs(2), entered.notified())
+				.await
+				.expect("teardown did not enter cleanup_lqs");
+
+			// While `cleanup_lqs` is paused, mutating the session via `use`
+			// must succeed immediately without blocking on `session_lock.write()`.
+			tokio::time::timeout(
+				Duration::from_millis(250),
+				rpc.execute(None, sid, Some(sid), Method::Use, use_params("app", "app")),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("`use` blocked while `{method}` awaited cleanup_lqs"))
+			.unwrap();
+
+			release.notify_one();
+			teardown.await.unwrap().unwrap();
+		}
+	}
+
+	/// `RpcProtocol::graphql` clones the session snapshot and drops its session
+	/// read guard before `graphql::execute_request`, so slow GraphQL resolvers
+	/// cannot block concurrent `use` or subsequent queries on the same session.
+	#[cfg(all(feature = "graphql", not(target_family = "wasm")))]
+	#[tokio::test]
+	async fn graphql_releases_session_read_lock_before_executing_request() {
+		let ds = Datastore::new("memory").await.unwrap();
+		let rpc = Arc::new(MemRpc::new(ds));
+		let sid = Uuid::from_u128(86);
+		rpc.set_session(sid, Arc::new(RwLock::new(Session::owner())));
+		rpc.execute(None, sid, Some(sid), Method::Use, use_params("app", "app")).await.unwrap();
+
+		let ddl = "DEFINE TABLE item SCHEMAFULL; \
+			DEFINE FIELD name ON item TYPE string; \
+			DEFINE FUNCTION fn::slow() -> int { SLEEP 600ms; RETURN 7; }; \
+			DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO;";
+		rpc.execute(None, sid, Some(sid), Method::Query, text_params(ddl, None)).await.unwrap();
+
+		let gql_task = {
+			let rpc = Arc::clone(&rpc);
+			tokio::spawn(async move {
+				let params: PublicArray =
+					vec![PublicValue::String("{ fn_slow }".to_owned())].into();
+				rpc.execute(None, sid, Some(sid), Method::Graphql, params).await
+			})
+		};
+
+		// Allow `graphql` to start executing `fn::slow`'s 600ms sleep.
+		tokio::time::sleep(Duration::from_millis(50)).await;
+
+		// Both `use` (requires `session_lock.write()`) and a subsequent `query`
+		// (requires `session_lock.read()`) must complete well before `fn::slow`
+		// finishes its 600ms sleep.
+		tokio::time::timeout(
+			Duration::from_millis(250),
+			rpc.execute(None, sid, Some(sid), Method::Use, use_params("other_ns", "other_db")),
+		)
+		.await
+		.expect("`use` blocked behind an in-flight GraphQL request holding session read lock")
+		.unwrap();
+
+		tokio::time::timeout(
+			Duration::from_millis(250),
+			rpc.execute(None, sid, Some(sid), Method::Query, text_params("RETURN 99;", None)),
+		)
+		.await
+		.expect("`query` blocked behind an in-flight GraphQL request")
+		.unwrap();
+
+		let DbResult::Other(resp) = gql_task.await.unwrap().unwrap() else {
+			panic!("expected DbResult::Other from graphql");
+		};
+		assert_eq!(
+			resp,
+			PublicValue::from_t(object! {
+				data: object! {
+					fn_slow: 7,
+				},
+			})
+		);
 	}
 
 	#[tokio::test]
@@ -5744,5 +7156,265 @@ mod trace_option_tests {
 	#[test]
 	fn a_begin_takes_no_trace() {
 		assert!(parse_options(trace(&["relations"]), OptionsFor::Begin).is_err());
+	}
+}
+
+#[cfg(all(test, feature = "kv-mem"))]
+mod viewer_rpc_crud_tests {
+	use std::sync::Arc;
+
+	use surrealdb_rpc::{DbResult, Method};
+	use surrealdb_types::{Array, HashMap, Number, Object, RecordId, Value};
+	use tokio::sync::RwLock;
+	use uuid::Uuid;
+
+	use super::RpcProtocol;
+	use crate::dbs::Session;
+	use crate::iam::{Level, Role};
+	use crate::kvs::{Builder, Datastore};
+
+	struct TestRpc {
+		ds: Arc<Datastore>,
+		sessions: HashMap<Uuid, Arc<RwLock<Session>>>,
+	}
+
+	impl RpcProtocol for TestRpc {
+		fn kvs(&self) -> &Datastore {
+			&self.ds
+		}
+
+		fn kvs_arc(&self) -> Arc<Datastore> {
+			Arc::clone(&self.ds)
+		}
+
+		fn version_data(&self) -> DbResult {
+			DbResult::Other(Value::String("test".to_owned()))
+		}
+
+		fn session_map(&self) -> &HashMap<Uuid, Arc<RwLock<Session>>> {
+			&self.sessions
+		}
+
+		async fn cleanup_lqs(&self, _session_id: &Uuid) {}
+
+		async fn cleanup_all_lqs(&self) {}
+	}
+
+	fn obj(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+		let mut map = Object::new();
+		for (k, v) in entries {
+			map.insert(k, v);
+		}
+		Value::Object(map)
+	}
+
+	#[tokio::test]
+	async fn viewer_system_users_are_refused_every_rpc_crud_write_on_existing_tables() {
+		let ds = Builder::new()
+			.with_auth(true)
+			.build_with_path("memory")
+			.await
+			.expect("in-memory datastore");
+		let owner = Session::owner().with_ns("test").with_db("test");
+		for res in ds
+			.execute(
+				"
+				DEFINE NAMESPACE test;
+				USE NS test;
+				DEFINE DATABASE test;
+				USE NS test DB test;
+				DEFINE ACCESS user ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM person WHERE id = $id);
+				DEFINE TABLE person SCHEMALESS;
+				CREATE person:1 SET name = 'ann';
+				DEFINE TABLE open_item SCHEMALESS PERMISSIONS FULL;
+				CREATE open_item:1 SET name = 'first';
+				DEFINE TABLE knows TYPE RELATION IN person OUT person SCHEMALESS PERMISSIONS FULL;
+				RELATE person:1->knows->person:1;
+				",
+				&owner,
+				None,
+			)
+			.await
+			.expect("seed schema and rows")
+		{
+			res.result.expect("seed statement succeeds");
+		}
+
+		let rpc = TestRpc {
+			ds,
+			sessions: HashMap::default(),
+		};
+
+		let levels = [
+			("root", Level::Root),
+			("namespace", Level::Namespace("test".to_owned())),
+			("database", Level::Database("test".to_owned(), "test".to_owned())),
+		];
+
+		for (label, level) in levels {
+			let sid = Uuid::now_v7();
+			let session = Session::for_level(level, Role::Viewer).with_ns("test").with_db("test");
+			rpc.set_session(sid, Arc::new(RwLock::new(session)));
+
+			// `select` succeeds for VIEWER at every level.
+			let DbResult::Other(Value::Array(selected)) = rpc
+				.dispatch(
+					None,
+					sid,
+					Some(sid),
+					Method::Select,
+					Array::from(vec![Value::String("person".to_owned())]),
+				)
+				.await
+				.expect("viewer select succeeds")
+			else {
+				panic!("{label} viewer select should return an array");
+			};
+			assert_eq!(selected.len(), 1, "{label} viewer sees seeded person:1");
+
+			let person_1 = Value::RecordId(RecordId::new("person", 1i64));
+			let person_2 = Value::RecordId(RecordId::new("person", 2i64));
+			let open_1 = Value::RecordId(RecordId::new("open_item", 1i64));
+			let open_2 = Value::RecordId(RecordId::new("open_item", 2i64));
+
+			let write_calls = [
+				(
+					"create(person:2)",
+					Method::Create,
+					vec![person_2.clone(), obj([("name", Value::String("bo".to_owned()))])],
+				),
+				(
+					"create(open_item:2)",
+					Method::Create,
+					vec![open_2.clone(), obj([("name", Value::String("second".to_owned()))])],
+				),
+				(
+					"insert(person)",
+					Method::Insert,
+					vec![
+						Value::String("person".to_owned()),
+						obj([
+							("id", Value::Number(Number::Int(2))),
+							("name", Value::String("bo".to_owned())),
+						]),
+					],
+				),
+				(
+					"insert(open_item)",
+					Method::Insert,
+					vec![
+						Value::String("open_item".to_owned()),
+						obj([
+							("id", Value::Number(Number::Int(2))),
+							("name", Value::String("second".to_owned())),
+						]),
+					],
+				),
+				(
+					"insert_relation(knows)",
+					Method::InsertRelation,
+					vec![
+						Value::String("knows".to_owned()),
+						obj([
+							("id", Value::Number(Number::Int(2))),
+							("in", person_1.clone()),
+							("out", person_1.clone()),
+						]),
+					],
+				),
+				(
+					"upsert(person:1)",
+					Method::Upsert,
+					vec![person_1.clone(), obj([("name", Value::String("bo".to_owned()))])],
+				),
+				(
+					"upsert(open_item:1)",
+					Method::Upsert,
+					vec![open_1.clone(), obj([("name", Value::String("changed".to_owned()))])],
+				),
+				(
+					"update(person:1)",
+					Method::Update,
+					vec![person_1.clone(), obj([("name", Value::String("bo".to_owned()))])],
+				),
+				(
+					"update(open_item:1)",
+					Method::Update,
+					vec![open_1.clone(), obj([("name", Value::String("changed".to_owned()))])],
+				),
+				(
+					"merge(open_item:1)",
+					Method::Merge,
+					vec![open_1.clone(), obj([("extra", Value::Number(Number::Int(1)))])],
+				),
+				(
+					"patch(open_item:1)",
+					Method::Patch,
+					vec![
+						open_1.clone(),
+						Value::Array(Array::from(vec![obj([
+							("op", Value::String("replace".to_owned())),
+							("path", Value::String("/name".to_owned())),
+							("value", Value::String("patched".to_owned())),
+						])])),
+					],
+				),
+				(
+					"relate(person:1->knows->person:1)",
+					Method::Relate,
+					vec![person_1.clone(), Value::String("knows".to_owned()), person_1.clone()],
+				),
+				("delete(person:1)", Method::Delete, vec![person_1]),
+				("delete(open_item:1)", Method::Delete, vec![open_1]),
+			];
+
+			for (call_name, method, args) in write_calls {
+				let err = rpc
+					.dispatch(None, sid, Some(sid), method, Array::from(args))
+					.await
+					.expect_err(&format!("{label} viewer `{call_name}` must fail"));
+				assert!(
+					err.message().contains("Not enough permissions to perform this action"),
+					"{label} viewer `{call_name}` unexpected error: {err:?}"
+				);
+			}
+		}
+
+		// Record-access users remain governed by table `PERMISSIONS` over RPC CRUD:
+		// denied table returns `None`/`[]` without IAM error; `PERMISSIONS FULL` succeeds.
+		let record_sid = Uuid::now_v7();
+		let record_session =
+			Session::for_record("test", "test", "user", Value::String("person:1".to_owned()));
+		rpc.set_session(record_sid, Arc::new(RwLock::new(record_session)));
+
+		let denied = rpc
+			.dispatch(
+				None,
+				record_sid,
+				Some(record_sid),
+				Method::Create,
+				Array::from(vec![
+					Value::RecordId(RecordId::new("person", 2i64)),
+					obj([("name", Value::String("bo".to_owned()))]),
+				]),
+			)
+			.await
+			.expect("record user on PERMISSIONS NONE table does not get an IAM error");
+		assert!(matches!(denied, DbResult::Other(Value::None)), "got {denied:?}");
+
+		let allowed = rpc
+			.dispatch(
+				None,
+				record_sid,
+				Some(record_sid),
+				Method::Create,
+				Array::from(vec![
+					Value::RecordId(RecordId::new("open_item", 2i64)),
+					obj([("name", Value::String("second".to_owned()))]),
+				]),
+			)
+			.await
+			.expect("record user on PERMISSIONS FULL table can create");
+		assert!(matches!(allowed, DbResult::Other(Value::Object(_))), "got {allowed:?}");
 	}
 }

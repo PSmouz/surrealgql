@@ -566,6 +566,9 @@ fn passes_over_by_score(ir: &Ir, pipeline: OpId, prunes: bool) -> bool {
 				Some(OpKind::Phys(PhysOp::IndexUnion(union))) => {
 					union.topk.as_ref().is_some_and(|(key, _)| key.rejects_entries)
 				}
+				Some(OpKind::Phys(PhysOp::Bitmap(bitmap))) => {
+					bitmap.topk.as_ref().is_some_and(|(key, _)| key.rejects_entries)
+				}
 				Some(_) | None => false,
 			}
 		})

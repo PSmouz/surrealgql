@@ -14,12 +14,15 @@
 //! of the id ([`KeyColumn`]), so a read of the column is the same read made of
 //! the id wherever it stands ([`substitute_record_key_parts`]).
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use super::effects::Oracle;
 use crate::exec::function::FunctionRegistry;
+use crate::expr::Function;
 use crate::expr::logical::{
-	FieldPath, FieldSegment, LogicalExpr, LogicalLiteral, effects_of, invokes_unseen_body,
+	EffectOracle, FieldPath, FieldSegment, ITERATION_PARAMS, LogicalCall, LogicalExpr,
+	LogicalLiteral, LogicalOp, LogicalSource, SourceRef, effects_of, invokes_unseen_body,
 };
 
 /// Whether `expr` may read the row other than by a field's name: through a
@@ -67,6 +70,484 @@ pub(crate) fn reads_row_opaquely(expr: &LogicalExpr, registry: &FunctionRegistry
 /// be stored in.
 pub(crate) fn invokes_an_unseen_body(expr: &LogicalExpr, registry: &FunctionRegistry) -> bool {
 	invokes_unseen_body(expr, &Oracle::new(registry))
+}
+
+/// The root field names of the enclosing row that `expr` reads by name, or
+/// `None` when `expr` may read the row other than by a field's name: through
+/// `@`, an iteration parameter (`$this`, `$self`, `$parent`), a bare step on
+/// the current row other than a lookup (`*`, `["f"]`, `{ f }`), a call
+/// evaluated against the row, an invocation of an unseen body, or a nested
+/// statement that mentions an iteration parameter or runs a `Write` or `Match`
+/// against the enclosing row.
+///
+/// Unlike [`reads_row_opaquely`], this enters a [`LogicalExpr::Subquery`]
+/// whose plan mentions no iteration parameter: its own row clauses (`WHERE`,
+/// `SELECT`, `GROUP BY`, `ORDER BY`, `SPLIT`, `FETCH`, `JOIN`) evaluate against
+/// the subquery's rows, while the scalars evaluated against the enclosing row
+/// (`FROM`, `VALUES`, `LIMIT`/`START`, `TIMEOUT`, `VERSION`, and statement
+/// wrappers that inherit the row) are walked for field reads and opacity.
+pub(crate) fn row_field_reads(
+	expr: &LogicalExpr,
+	registry: &FunctionRegistry,
+) -> Option<HashSet<String>> {
+	let oracle = Oracle::new(registry);
+	let mut fields = HashSet::new();
+	walk_row_reads(expr, false, &oracle, &mut fields).then_some(fields)
+}
+
+/// Whether `expr` or any statement nested inside it (including inside closure
+/// bodies) mentions `$name`.
+pub(crate) fn mentions_param(expr: &LogicalExpr, name: &str) -> bool {
+	let mut found = false;
+	let _: ControlFlow<()> = expr.visit_deep(&mut |inner| {
+		match inner {
+			LogicalExpr::Param(param) if param.as_str() == name => {
+				found = true;
+				return ControlFlow::Break(());
+			}
+			LogicalExpr::Subquery(plan) if plan_mentions_param_source(plan, &[name]) => {
+				found = true;
+				return ControlFlow::Break(());
+			}
+			LogicalExpr::Literal(_)
+			| LogicalExpr::Array(_)
+			| LogicalExpr::Set(_)
+			| LogicalExpr::Object(_)
+			| LogicalExpr::RecordId(_)
+			| LogicalExpr::Param(_)
+			| LogicalExpr::Table(_)
+			| LogicalExpr::Mock(_)
+			| LogicalExpr::Constant(_)
+			| LogicalExpr::Field(_)
+			| LogicalExpr::Doc
+			| LogicalExpr::Current
+			| LogicalExpr::Access {
+				..
+			}
+			| LogicalExpr::Index {
+				..
+			}
+			| LogicalExpr::First(_)
+			| LogicalExpr::Last(_)
+			| LogicalExpr::Each(_)
+			| LogicalExpr::Flatten {
+				..
+			}
+			| LogicalExpr::Filter {
+				..
+			}
+			| LogicalExpr::Method {
+				..
+			}
+			| LogicalExpr::Destructure {
+				..
+			}
+			| LogicalExpr::Optional {
+				..
+			}
+			| LogicalExpr::Lookup {
+				..
+			}
+			| LogicalExpr::Recurse(_)
+			| LogicalExpr::RepeatRecurse(_)
+			| LogicalExpr::Broadcast {
+				..
+			}
+			| LogicalExpr::SetField {
+				..
+			}
+			| LogicalExpr::Prefix {
+				..
+			}
+			| LogicalExpr::Postfix {
+				..
+			}
+			| LogicalExpr::Invoke {
+				..
+			}
+			| LogicalExpr::Binary {
+				..
+			}
+			| LogicalExpr::Call(_)
+			| LogicalExpr::Closure(_)
+			| LogicalExpr::If(_)
+			| LogicalExpr::Throw(_)
+			| LogicalExpr::Break
+			| LogicalExpr::Continue
+			| LogicalExpr::Subquery(_) => {}
+		}
+		ControlFlow::Continue(())
+	});
+	found
+}
+
+fn walk_row_reads(
+	expr: &LogicalExpr,
+	in_step_body: bool,
+	oracle: &Oracle<'_>,
+	fields: &mut HashSet<String>,
+) -> bool {
+	match expr {
+		LogicalExpr::Doc => return false,
+		LogicalExpr::Current => return in_step_body,
+		LogicalExpr::Param(param) => return !ITERATION_PARAMS.contains(&param.as_str()),
+		LogicalExpr::Field(name) => {
+			fields.insert(name.as_str().to_owned());
+			return true;
+		}
+		LogicalExpr::Subquery(plan) => return walk_subquery_reads(plan, oracle, fields),
+		LogicalExpr::Call(call) => {
+			if call_reads_row_opaquely(expr, call, oracle) {
+				return false;
+			}
+		}
+		LogicalExpr::Invoke {
+			..
+		}
+		| LogicalExpr::Method {
+			..
+		} => {
+			if invokes_unseen_body(expr, oracle) {
+				return false;
+			}
+		}
+		// A bare leading lookup (`->edge`) starts at `Current` (the row) and
+		// reads only its `id`; its clauses evaluate over the edges.
+		LogicalExpr::Lookup {
+			base,
+			..
+		} if !in_step_body && matches!(base.as_ref(), LogicalExpr::Current) => {
+			fields.insert("id".to_owned());
+			let mut index = 0;
+			let mut ok = true;
+			expr.for_each_child(&mut |child| {
+				if index > 0 && ok && !walk_row_reads(child, true, oracle, fields) {
+					ok = false;
+				}
+				index += 1;
+			});
+			return ok;
+		}
+		LogicalExpr::Literal(_)
+		| LogicalExpr::Array(_)
+		| LogicalExpr::Set(_)
+		| LogicalExpr::Object(_)
+		| LogicalExpr::RecordId(_)
+		| LogicalExpr::Table(_)
+		| LogicalExpr::Mock(_)
+		| LogicalExpr::Constant(_)
+		| LogicalExpr::Access {
+			..
+		}
+		| LogicalExpr::Index {
+			..
+		}
+		| LogicalExpr::First(_)
+		| LogicalExpr::Last(_)
+		| LogicalExpr::Each(_)
+		| LogicalExpr::Flatten {
+			..
+		}
+		| LogicalExpr::Filter {
+			..
+		}
+		| LogicalExpr::Destructure {
+			..
+		}
+		| LogicalExpr::Optional {
+			..
+		}
+		| LogicalExpr::Lookup {
+			..
+		}
+		| LogicalExpr::Recurse(_)
+		| LogicalExpr::RepeatRecurse(_)
+		| LogicalExpr::Broadcast {
+			..
+		}
+		| LogicalExpr::SetField {
+			..
+		}
+		| LogicalExpr::Prefix {
+			..
+		}
+		| LogicalExpr::Postfix {
+			..
+		}
+		| LogicalExpr::Binary {
+			..
+		}
+		| LogicalExpr::Closure(_)
+		| LogicalExpr::If(_)
+		| LogicalExpr::Throw(_)
+		| LogicalExpr::Break
+		| LogicalExpr::Continue => {}
+	}
+	let step_from = step_body_from(expr);
+	let mut index = 0;
+	let mut ok = true;
+	expr.for_each_child(&mut |child| {
+		if ok {
+			let child_in_step = in_step_body || step_from.is_some_and(|from| index >= from);
+			if !walk_row_reads(child, child_in_step, oracle, fields) {
+				ok = false;
+			}
+		}
+		index += 1;
+	});
+	ok
+}
+
+fn call_reads_row_opaquely(expr: &LogicalExpr, call: &LogicalCall, oracle: &Oracle<'_>) -> bool {
+	let against_row = match &call.receiver {
+		Function::Normal(name) => oracle.evaluates_against_row(name),
+		Function::Model(_) => false,
+		Function::Custom(_)
+		| Function::Script(_)
+		| Function::Module(..)
+		| Function::Silo {
+			..
+		} => true,
+	};
+	against_row || invokes_unseen_body(expr, oracle)
+}
+
+fn step_body_from(expr: &LogicalExpr) -> Option<usize> {
+	match expr {
+		LogicalExpr::Filter {
+			..
+		}
+		| LogicalExpr::Destructure {
+			..
+		}
+		| LogicalExpr::Optional {
+			..
+		}
+		| LogicalExpr::Lookup {
+			..
+		}
+		| LogicalExpr::Recurse(_)
+		| LogicalExpr::Broadcast {
+			..
+		} => Some(1),
+		LogicalExpr::Literal(_)
+		| LogicalExpr::Array(_)
+		| LogicalExpr::Set(_)
+		| LogicalExpr::Object(_)
+		| LogicalExpr::RecordId(_)
+		| LogicalExpr::Param(_)
+		| LogicalExpr::Table(_)
+		| LogicalExpr::Mock(_)
+		| LogicalExpr::Constant(_)
+		| LogicalExpr::Field(_)
+		| LogicalExpr::Doc
+		| LogicalExpr::Current
+		| LogicalExpr::Access {
+			..
+		}
+		| LogicalExpr::Index {
+			..
+		}
+		| LogicalExpr::First(_)
+		| LogicalExpr::Last(_)
+		| LogicalExpr::Each(_)
+		| LogicalExpr::Flatten {
+			..
+		}
+		| LogicalExpr::Method {
+			..
+		}
+		| LogicalExpr::RepeatRecurse(_)
+		| LogicalExpr::SetField {
+			..
+		}
+		| LogicalExpr::Prefix {
+			..
+		}
+		| LogicalExpr::Postfix {
+			..
+		}
+		| LogicalExpr::Invoke {
+			..
+		}
+		| LogicalExpr::Binary {
+			..
+		}
+		| LogicalExpr::Call(_)
+		| LogicalExpr::Closure(_)
+		| LogicalExpr::If(_)
+		| LogicalExpr::Throw(_)
+		| LogicalExpr::Break
+		| LogicalExpr::Continue
+		| LogicalExpr::Subquery(_) => None,
+	}
+}
+
+fn walk_subquery_reads(
+	plan: &LogicalOp,
+	oracle: &Oracle<'_>,
+	fields: &mut HashSet<String>,
+) -> bool {
+	if plan_mentions_any_param(plan, ITERATION_PARAMS) {
+		return false;
+	}
+	walk_enclosing_row_ops(plan, oracle, fields)
+}
+
+fn walk_enclosing_row_ops(
+	plan: &LogicalOp,
+	oracle: &Oracle<'_>,
+	fields: &mut HashSet<String>,
+) -> bool {
+	match plan {
+		LogicalOp::Match(_) | LogicalOp::Write(_) => false,
+		LogicalOp::Source(_)
+		| LogicalOp::Values(_)
+		| LogicalOp::Limit(_)
+		| LogicalOp::Timeout(_)
+		| LogicalOp::VersionScope(_)
+		| LogicalOp::Explain(_)
+		| LogicalOp::Eval(_)
+		| LogicalOp::Sequence(_)
+		| LogicalOp::Let(_)
+		| LogicalOp::Return(_)
+		| LogicalOp::Foreach(_)
+		| LogicalOp::If(_)
+		| LogicalOp::Throw(_)
+		| LogicalOp::Break(_)
+		| LogicalOp::Continue(_)
+		| LogicalOp::Info(_)
+		| LogicalOp::Ddl(_)
+		| LogicalOp::Sleep(_) => {
+			let mut ok = true;
+			let walked: Result<(), std::convert::Infallible> = plan.visit_scalars(&mut |scalar| {
+				if ok && !walk_row_reads(scalar, false, oracle, fields) {
+					ok = false;
+				}
+				Ok(())
+			});
+			let Ok(()) = walked;
+			ok && plan.children().iter().all(|child| walk_enclosing_row_ops(child, oracle, fields))
+		}
+		LogicalOp::Subquery(_)
+		| LogicalOp::UnionAll(_)
+		| LogicalOp::Join(_)
+		| LogicalOp::Filter(_)
+		| LogicalOp::PermissionFilter(_)
+		| LogicalOp::Split(_)
+		| LogicalOp::Aggregate(_)
+		| LogicalOp::Distinct(_)
+		| LogicalOp::Window(_)
+		| LogicalOp::Sort(_)
+		| LogicalOp::Project(_)
+		| LogicalOp::Fetch(_)
+		| LogicalOp::Only(_) => {
+			plan.children().iter().all(|child| walk_enclosing_row_ops(child, oracle, fields))
+		}
+	}
+}
+
+fn plan_mentions_any_param(plan: &LogicalOp, names: &[&str]) -> bool {
+	if plan_mentions_param_source(plan, names) {
+		return true;
+	}
+	let mut found = false;
+	let walked: Result<(), std::convert::Infallible> = plan.visit_scalars(&mut |scalar| {
+		let _: ControlFlow<()> = scalar.visit_deep(&mut |inner| {
+			match inner {
+				LogicalExpr::Param(param) if names.contains(&param.as_str()) => {
+					found = true;
+					return ControlFlow::Break(());
+				}
+				LogicalExpr::Subquery(nested) if plan_mentions_param_source(nested, names) => {
+					found = true;
+					return ControlFlow::Break(());
+				}
+				LogicalExpr::Literal(_)
+				| LogicalExpr::Array(_)
+				| LogicalExpr::Set(_)
+				| LogicalExpr::Object(_)
+				| LogicalExpr::RecordId(_)
+				| LogicalExpr::Param(_)
+				| LogicalExpr::Table(_)
+				| LogicalExpr::Mock(_)
+				| LogicalExpr::Constant(_)
+				| LogicalExpr::Field(_)
+				| LogicalExpr::Doc
+				| LogicalExpr::Current
+				| LogicalExpr::Access {
+					..
+				}
+				| LogicalExpr::Index {
+					..
+				}
+				| LogicalExpr::First(_)
+				| LogicalExpr::Last(_)
+				| LogicalExpr::Each(_)
+				| LogicalExpr::Flatten {
+					..
+				}
+				| LogicalExpr::Filter {
+					..
+				}
+				| LogicalExpr::Method {
+					..
+				}
+				| LogicalExpr::Destructure {
+					..
+				}
+				| LogicalExpr::Optional {
+					..
+				}
+				| LogicalExpr::Lookup {
+					..
+				}
+				| LogicalExpr::Recurse(_)
+				| LogicalExpr::RepeatRecurse(_)
+				| LogicalExpr::Broadcast {
+					..
+				}
+				| LogicalExpr::SetField {
+					..
+				}
+				| LogicalExpr::Prefix {
+					..
+				}
+				| LogicalExpr::Postfix {
+					..
+				}
+				| LogicalExpr::Invoke {
+					..
+				}
+				| LogicalExpr::Binary {
+					..
+				}
+				| LogicalExpr::Call(_)
+				| LogicalExpr::Closure(_)
+				| LogicalExpr::If(_)
+				| LogicalExpr::Throw(_)
+				| LogicalExpr::Break
+				| LogicalExpr::Continue
+				| LogicalExpr::Subquery(_) => {}
+			}
+			ControlFlow::Continue(())
+		});
+		Ok(())
+	});
+	let Ok(()) = walked;
+	found || plan.children().iter().any(|child| plan_mentions_any_param(child, names))
+}
+
+fn plan_mentions_param_source(plan: &LogicalOp, names: &[&str]) -> bool {
+	if let LogicalOp::Source(LogicalSource {
+		source: SourceRef::Param(param),
+		..
+	}) = plan
+		&& names.contains(&param.as_str())
+	{
+		return true;
+	}
+	plan.children().iter().any(|child| plan_mentions_param_source(child, names))
 }
 
 /// Whether `expr` reads a field at or beneath one of `paths`. A nested
@@ -241,6 +722,26 @@ pub(crate) fn substitute_record_key_parts(
 	columns: &[KeyColumn],
 ) -> Option<LogicalExpr> {
 	substitute(expr, columns, true)
+}
+
+/// Replaces bare row-level reads (`LogicalExpr::Field(name)`) of any `(name, body)` in `parts`
+/// with `body` in place, without entering nested plans or closure bodies, and without rewriting
+/// record-parameter accesses (`$this.city`, `@.city`).
+pub(crate) fn substitute_bare_key_parts(
+	expr: &mut LogicalExpr,
+	parts: &[(surrealdb_strand::Strand, LogicalExpr)],
+) {
+	if parts.is_empty() {
+		return;
+	}
+	rewrite_positions(expr, true, &mut |e, at_row| {
+		if at_row
+			&& let LogicalExpr::Field(name) = e
+			&& let Some((_, body)) = parts.iter().find(|(part_name, _)| part_name == name)
+		{
+			*e = body.clone();
+		}
+	});
 }
 
 fn substitute(

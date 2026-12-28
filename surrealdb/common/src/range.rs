@@ -183,16 +183,141 @@ impl Iterator for IntegerRangeIter {
 	}
 
 	fn size_hint(&self) -> (usize, Option<usize>) {
-		let len = if let Some(x) = self.end {
+		let len: Option<u64> = if let Some(x) = self.end {
 			if self.cur >= x {
 				return (0, Some(0));
 			}
-			self.cur.abs_diff(x) - 1
+			Some(self.cur.abs_diff(x))
 		} else {
-			self.cur.abs_diff(i64::MAX)
+			self.cur.abs_diff(i64::MAX).checked_add(1)
 		};
-		// handling if u64::MAX > usize::MAX
-		let upper: Option<usize> = len.try_into().ok();
+		// Handle counts exceeding `usize::MAX` (2^64 elements or 32-bit targets).
+		let upper: Option<usize> = len.and_then(|n| usize::try_from(n).ok());
 		(upper.unwrap_or(usize::MAX), upper)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::ops::Bound;
+
+	use super::TypedRange;
+
+	fn expected_hint_u64(len: u64) -> (usize, Option<usize>) {
+		let upper = usize::try_from(len).ok();
+		(upper.unwrap_or(usize::MAX), upper)
+	}
+
+	fn assert_exact_size_hints(range: TypedRange<i64>, expected: &[i64]) {
+		let mut iter = range.iter();
+		for (idx, &want) in expected.iter().enumerate() {
+			let remaining = expected.len() - idx;
+			assert_eq!(iter.size_hint(), (remaining, Some(remaining)), "before step {idx}");
+			assert_eq!(iter.next(), Some(want), "at step {idx}");
+		}
+		assert_eq!(iter.size_hint(), (0, Some(0)), "after yielding final element");
+		assert_eq!(iter.next(), None);
+		assert_eq!(iter.size_hint(), (0, Some(0)), "after exhaustion");
+		assert_eq!(iter.next(), None);
+		assert_eq!(iter.size_hint(), (0, Some(0)), "fused exhaustion");
+	}
+
+	#[test]
+	fn integer_range_iter_size_hint_empty_ranges() {
+		assert_exact_size_hints(TypedRange::from_range(1..1), &[]);
+		assert_exact_size_hints(
+			TypedRange {
+				start: Bound::Included(3),
+				end: Bound::Excluded(1),
+			},
+			&[],
+		);
+		assert_exact_size_hints(
+			TypedRange {
+				start: Bound::Included(3),
+				end: Bound::Included(2),
+			},
+			&[],
+		);
+		assert_exact_size_hints(
+			TypedRange {
+				start: Bound::Excluded(1),
+				end: Bound::Excluded(2),
+			},
+			&[],
+		);
+		assert_exact_size_hints(
+			TypedRange {
+				start: Bound::Excluded(i64::MAX),
+				end: Bound::Unbounded,
+			},
+			&[],
+		);
+		assert_exact_size_hints(
+			TypedRange {
+				start: Bound::Excluded(i64::MAX),
+				end: Bound::Included(i64::MAX),
+			},
+			&[],
+		);
+		assert_exact_size_hints(TypedRange::from_range(..i64::MIN), &[]);
+	}
+
+	#[test]
+	fn integer_range_iter_size_hint_bounded_and_near_max() {
+		assert_exact_size_hints(TypedRange::from_range(1..3), &[1, 2]);
+		assert_exact_size_hints(TypedRange::from_range(1..=3), &[1, 2, 3]);
+		assert_exact_size_hints(TypedRange::from_range(-2..=2), &[-2, -1, 0, 1, 2]);
+		assert_exact_size_hints(
+			TypedRange {
+				start: Bound::Excluded(1),
+				end: Bound::Included(4),
+			},
+			&[2, 3, 4],
+		);
+		assert_exact_size_hints(TypedRange::from_range(..=i64::MIN), &[i64::MIN]);
+		assert_exact_size_hints(TypedRange::from_range(i64::MAX..=i64::MAX), &[i64::MAX]);
+		assert_exact_size_hints(TypedRange::from_range(i64::MAX..), &[i64::MAX]);
+		assert_exact_size_hints(
+			TypedRange::from_range((i64::MAX - 2)..),
+			&[i64::MAX - 2, i64::MAX - 1, i64::MAX],
+		);
+		assert_exact_size_hints(
+			TypedRange {
+				start: Bound::Excluded(i64::MAX - 2),
+				end: Bound::Unbounded,
+			},
+			&[i64::MAX - 1, i64::MAX],
+		);
+	}
+
+	#[test]
+	fn integer_range_iter_size_hint_large_and_full_width_ranges() {
+		let mut from_zero = TypedRange::from_range(0..).iter();
+		assert_eq!(from_zero.size_hint(), expected_hint_u64((i64::MAX as u64) + 1));
+		assert_eq!(from_zero.next(), Some(0));
+		assert_eq!(from_zero.size_hint(), expected_hint_u64(i64::MAX as u64));
+		assert_eq!(from_zero.next(), Some(1));
+		assert_eq!(from_zero.size_hint(), expected_hint_u64((i64::MAX as u64) - 1));
+
+		let mut min_to_max_excl = TypedRange::from_range(i64::MIN..i64::MAX).iter();
+		assert_eq!(min_to_max_excl.size_hint(), expected_hint_u64(u64::MAX));
+		assert_eq!(min_to_max_excl.next(), Some(i64::MIN));
+		assert_eq!(min_to_max_excl.size_hint(), expected_hint_u64(u64::MAX - 1));
+		assert_eq!(min_to_max_excl.next(), Some(i64::MIN + 1));
+		assert_eq!(min_to_max_excl.size_hint(), expected_hint_u64(u64::MAX - 2));
+
+		for range in [
+			TypedRange::from_range(i64::MIN..=i64::MAX),
+			TypedRange::from_range(i64::MIN..),
+			TypedRange::from_range(..),
+		] {
+			let mut iter = range.iter();
+			assert_eq!(iter.size_hint(), (usize::MAX, None));
+			assert_eq!(iter.next(), Some(i64::MIN));
+			assert_eq!(iter.size_hint(), expected_hint_u64(u64::MAX));
+			assert_eq!(iter.next(), Some(i64::MIN + 1));
+			assert_eq!(iter.size_hint(), expected_hint_u64(u64::MAX - 1));
+		}
 	}
 }

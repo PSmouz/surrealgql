@@ -1,7 +1,7 @@
 //! Lowering of the JSON and array functions that have no single engine function to call.
 
 use surrealdb_expr::expr::BinaryOperator;
-use surrealdb_expr::expr::logical::LogicalExpr;
+use surrealdb_expr::expr::logical::{LogicalExpr, LogicalLiteral};
 
 use super::{
 	binary, bind, call, failure, int, is_null_expr, json_document, lower_args, lower_bound_expr,
@@ -25,6 +25,7 @@ pub(super) fn handles(name: &str, dialect: SqlDialect) -> bool {
 		| "json_extract_path"
 		| "jsonb_extract_path_text"
 		| "json_extract_path_text"
+		| "jsonb_set"
 		| "array_append"
 		| "array_prepend"
 		| "array_cat"
@@ -51,6 +52,7 @@ pub(super) fn lower(
 		"jsonb_extract_path_text" | "json_extract_path_text" => {
 			lower_extract_path(true, args, policy)
 		}
+		"jsonb_set" => lower_jsonb_set(args, policy),
 		"array_append" => lower_array_append(args, policy),
 		"array_prepend" => lower_array_prepend(args, policy),
 		"array_cat" => lower_array_cat(args, policy),
@@ -168,6 +170,40 @@ fn lower_extract_path(
 	} else {
 		absent_as_null(place)
 	})
+}
+
+/// PostgreSQL `jsonb_set(target, path, new_value [, create_if_missing])`.
+fn lower_jsonb_set(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
+	if matches!(args[2], BoundExpr::Literal(crate::ir::BoundLiteral::Null)) {
+		return Ok(null());
+	}
+	let target = document(&args[0], policy)?;
+	let path = lower_bound_expr(&args[1], policy)?;
+	let new_value_is_json_null = is_json_null_literal(&args[2]);
+	let new_value = if new_value_is_json_null {
+		null()
+	} else {
+		document(&args[2], policy)?
+	};
+	let create_missing = match args.get(3) {
+		Some(arg) => lower_bound_expr(arg, policy)?,
+		None => LogicalExpr::Literal(LogicalLiteral::Bool(true)),
+	};
+	Ok(bind(vec![target, path, new_value, create_missing], move |v| {
+		let mut any_null = binary(
+			binary(is_null_expr(v[0].clone()), BinaryOperator::Or, is_null_expr(v[1].clone())),
+			BinaryOperator::Or,
+			is_null_expr(v[3].clone()),
+		);
+		if !new_value_is_json_null {
+			any_null = binary(any_null, BinaryOperator::Or, is_null_expr(v[2].clone()));
+		}
+		when(
+			any_null,
+			null(),
+			call("sql::jsonb_set", vec![v[0].clone(), v[1].clone(), v[2].clone(), v[3].clone()]),
+		)
+	}))
 }
 
 /// `array_append(array, element)`: the array with the element last; a NULL array is empty.

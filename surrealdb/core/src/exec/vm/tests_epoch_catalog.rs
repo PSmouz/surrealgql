@@ -749,7 +749,7 @@ async fn a_writer_that_changed_a_field_reads_its_own_catalog_for_its_gate_and_pu
 	assert!(!purge_gate(&reader).await);
 	reader.cancel().await.expect("cancelled");
 
-	let writer = Arc::new(ds.transaction(TransactionType::Write).await.expect("a transaction"));
+	let writer = ds.transaction(TransactionType::Write).await.expect("a transaction");
 	let sql = "DEFINE FIELD OVERWRITE target ON refd TYPE record<person> REFERENCE";
 	let request = crate::kvs::QueryRequest::new(sql, &owner).with_transaction(Arc::clone(&writer));
 	for response in ds.run(request).await.expect("the request runs") {

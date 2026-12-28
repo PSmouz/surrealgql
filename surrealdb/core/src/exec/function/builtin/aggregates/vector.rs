@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use surrealdb_runtime::util::math::vector::add_assign;
+use surrealdb_types::Wide;
 
 use super::saved::{Loading, Saving};
 use crate::exec::function::{Accumulator, AggregateFunction, Signature};
@@ -38,6 +39,70 @@ impl AggregateFunction for VectorSum {
 	}
 }
 
+/// `n` with a sized integer widened to `i64` (a `u64` above `i64::MAX` to a `Decimal`), so it
+/// does not wrap at its own width. A float keeps its width.
+fn widen_integer(n: &Number) -> Number {
+	match n {
+		Number::I8(_)
+		| Number::U8(_)
+		| Number::I16(_)
+		| Number::U16(_)
+		| Number::I32(_)
+		| Number::U32(_)
+		| Number::U64(_) => n.widened(),
+		Number::Int(_)
+		| Number::Float(_)
+		| Number::Decimal(_)
+		| Number::F16(_)
+		| Number::F32(_)
+		| Number::BigDecimal(_) => n.clone(),
+	}
+}
+
+/// Whether `n` is not an integer.
+fn inexact_lane(n: &Number) -> bool {
+	!matches!(n.wide(), Wide::Int(_))
+}
+
+/// Add `term` into the lane `total`. Where the lane has held only integers (`inexact` is false)
+/// the sum is exact: both are widened ([`widen_integer`]) and two integers whose sum leaves `i64`
+/// continue as a `Decimal` ([`Number::add_exact`]), so the total of a lane's integers is the same
+/// whichever parts its terms were folded in. Any other lane, and a lane whose exact sum has no
+/// representation, takes ordinary `Number` addition over the kinds the terms hold, as the scalar
+/// `vector::sum` does.
+fn fold_lane(total: &mut Number, term: &Number, inexact: bool) {
+	let held = std::mem::take(total);
+	*total = if inexact {
+		held + term.clone()
+	} else {
+		match widen_integer(&held).add_exact(widen_integer(term)) {
+			Ok(sum) => sum,
+			Err(_) => held + term.clone(),
+		}
+	};
+}
+
+/// Add `other`, a vector or partial total whose lanes' integer status is `other_inexact`,
+/// into `total` lane by lane ([`fold_lane`]), and fold that status into `inexact`. A dimension
+/// mismatch is reported against `fnc`.
+fn add_partial(
+	fnc: &str,
+	total: &mut [Number],
+	inexact: &mut [bool],
+	other: &[Number],
+	other_inexact: &[bool],
+) -> anyhow::Result<()> {
+	if total.len() != other.len() {
+		return add_assign(fnc, total, other);
+	}
+	for (((t, flag), v), other_flag) in total.iter_mut().zip(inexact).zip(other).zip(other_inexact)
+	{
+		*flag |= *other_flag;
+		fold_lane(t, v, *flag);
+	}
+	Ok(())
+}
+
 /// Running elementwise total for [`VectorSum`].
 ///
 /// State is a single vector of the group's dimension, so a group costs
@@ -62,6 +127,9 @@ struct VectorSumAccumulator {
 	/// Why the group's total is undefined, if a row ruled it out. Once set, all
 	/// further rows are ignored and `finalize` reports this reason.
 	undefined: Option<String>,
+	/// Per lane of `total`: whether a term that is not an integer was folded into it, so the lane
+	/// is not held to integers.
+	inexact: Vec<bool>,
 }
 
 impl VectorSumAccumulator {
@@ -82,9 +150,11 @@ impl VectorSumAccumulator {
 			&& array.len() == total.len()
 			&& array.iter().all(|v| matches!(v, Value::Number(_)))
 		{
-			for (t, v) in total.iter_mut().zip(array.iter()) {
+			for ((t, inexact), v) in total.iter_mut().zip(self.inexact.iter_mut()).zip(array.iter())
+			{
 				if let Value::Number(n) = v {
-					*t = t.clone() + n.clone();
+					*inexact |= inexact_lane(n);
+					fold_lane(t, n, *inexact);
 				}
 			}
 			return true;
@@ -114,28 +184,41 @@ impl VectorSumAccumulator {
 				return;
 			}
 		};
+		let lanes = vector.iter().map(inexact_lane).collect::<Vec<_>>();
 		match &mut self.total {
-			// `add_assign` reports a dimension mismatch against `vector::sum`,
+			// `add_partial` reports a dimension mismatch against `vector::sum`,
 			// so its message already carries the prefix.
 			Some(total) => {
-				if let Err(e) = add_assign("vector::sum", total, &vector) {
+				if let Err(e) =
+					add_partial("vector::sum", total, &mut self.inexact, &vector, &lanes)
+				{
 					self.undefined = Some(e.to_string());
 				}
 			}
-			None => self.total = Some(vector),
+			None => {
+				self.total = Some(vector);
+				self.inexact = lanes;
+			}
 		}
 	}
 }
 
 impl Accumulator for VectorSumAccumulator {
 	fn save(&self) -> Option<Value> {
-		Some(Saving::default().option_numbers(&self.total).option_string(&self.undefined).done())
+		Some(
+			Saving::default()
+				.option_numbers(&self.total)
+				.option_string(&self.undefined)
+				.values(&self.inexact.iter().map(|&lane| Value::Bool(lane)).collect::<Vec<_>>())
+				.done(),
+		)
 	}
 
 	fn load(&mut self, state: Value) -> Result<()> {
 		let mut state = Loading::new(state)?;
 		self.total = state.option_numbers()?;
 		self.undefined = state.option_string()?;
+		self.inexact = state.values()?.into_iter().map(|lane| lane == Value::Bool(true)).collect();
 		Ok(())
 	}
 
@@ -180,11 +263,16 @@ impl Accumulator for VectorSumAccumulator {
 		if let Some(vector) = &other.total {
 			match &mut self.total {
 				Some(total) => {
-					if let Err(e) = add_assign("vector::sum", total, vector) {
+					if let Err(e) =
+						add_partial("vector::sum", total, &mut self.inexact, vector, &other.inexact)
+					{
 						self.undefined = Some(e.to_string());
 					}
 				}
-				None => self.total = Some(vector.clone()),
+				None => {
+					self.total = Some(vector.clone());
+					self.inexact.clone_from(&other.inexact);
+				}
 			}
 		}
 		Ok(())
@@ -203,13 +291,24 @@ impl Accumulator for VectorSumAccumulator {
 			// No vector was seen, so there is no dimension to return a zero
 			// vector for.
 			None => Ok(Value::None),
-			Some(total) => Ok(total.iter().cloned().map(Value::from).collect::<Vec<_>>().into()),
+			// A total of integers is an integer where it fits an `i64`, however the integers
+			// were grouped on the way.
+			Some(total) => Ok(total
+				.iter()
+				.zip(&self.inexact)
+				.map(|(n, inexact)| match n.as_int_lossless() {
+					Some(int) if !inexact => Value::from(Number::Int(int)),
+					Some(_) | None => Value::from(n.clone()),
+				})
+				.collect::<Vec<_>>()
+				.into()),
 		}
 	}
 
 	fn reset(&mut self) {
 		self.total = None;
 		self.undefined = None;
+		self.inexact.clear();
 	}
 
 	fn clone_box(&self) -> Box<dyn Accumulator> {
@@ -345,5 +444,136 @@ mod tests {
 		acc.reset();
 		acc.update(vector([1, 2, 3])).unwrap();
 		assert_eq!(acc.finalize().unwrap(), vector([1, 2, 3]));
+	}
+
+	/// Integer components that overflow add the same whether the rows are folded in one
+	/// accumulator or in parts that are merged.
+	#[test]
+	fn an_overflowing_total_is_the_same_whichever_parts_fold_it() {
+		let rows = [vector([i64::MAX, 1, 0]), vector([1, 2, 0]), vector([5, 3, 0])];
+
+		let mut serial = accumulator();
+		for row in &rows {
+			serial.update(row.clone()).unwrap();
+		}
+		let expected = serial.finalize().unwrap();
+		assert_ne!(expected, Value::Null);
+
+		for cut in 1..rows.len() {
+			let (mut left, mut right) = (accumulator(), accumulator());
+			for row in &rows[..cut] {
+				left.update(row.clone()).unwrap();
+			}
+			for row in &rows[cut..] {
+				right.update(row.clone()).unwrap();
+			}
+			left.merge(right.clone_box()).unwrap();
+			assert_eq!(left.finalize().unwrap(), expected, "cut at {cut}");
+		}
+	}
+
+	/// A sized integer is widened as it is folded, so a partial total that holds it is the same as
+	/// the serial fold whichever row the group is cut at.
+	#[test]
+	fn a_sized_integer_does_not_wrap_at_its_own_width() {
+		let sized = |v: u8| Value::Array(vec![Value::from(Number::U8(v))].into());
+		let rows = [sized(255), sized(1), sized(0)];
+
+		let mut serial = accumulator();
+		for row in &rows {
+			serial.update(row.clone()).unwrap();
+		}
+		let expected = serial.finalize().unwrap();
+		assert_eq!(expected, Value::Array(vec![Value::from(Number::Int(256))].into()));
+
+		for cut in 1..rows.len() {
+			let (mut left, mut right) = (accumulator(), accumulator());
+			for row in &rows[..cut] {
+				left.update(row.clone()).unwrap();
+			}
+			for row in &rows[cut..] {
+				right.update(row.clone()).unwrap();
+			}
+			left.merge(right.clone_box()).unwrap();
+			assert_eq!(left.finalize().unwrap(), expected, "cut at {cut}");
+		}
+	}
+
+	/// An integer above `i64::MAX` joins the total exactly, wherever the group is cut.
+	#[test]
+	fn an_integer_beyond_i64_is_the_same_whichever_parts_fold_it() {
+		let big = |v: u64| Value::Array(vec![Value::from(Number::U64(v))].into());
+		let int = |v: i64| Value::Array(vec![Value::from(Number::Int(v))].into());
+		let rows = [int(i64::MAX), int(1), big(1 << 63)];
+
+		let mut serial = accumulator();
+		for row in &rows {
+			serial.update(row.clone()).unwrap();
+		}
+		let expected = serial.finalize().unwrap();
+		assert_ne!(expected, Value::Null);
+
+		for cut in 1..rows.len() {
+			let (mut left, mut right) = (accumulator(), accumulator());
+			for row in &rows[..cut] {
+				left.update(row.clone()).unwrap();
+			}
+			for row in &rows[cut..] {
+				right.update(row.clone()).unwrap();
+			}
+			left.merge(right.clone_box()).unwrap();
+			assert_eq!(left.finalize().unwrap(), expected, "cut at {cut}");
+		}
+	}
+
+	/// A float in one lane does not stop another lane's integers from coming back as integers.
+	#[test]
+	fn a_lane_of_integers_stays_integer_beside_a_float_lane() {
+		let row = |a: i64, b: f64| {
+			Value::Array(vec![Value::from(Number::Int(a)), Value::from(Number::Float(b))].into())
+		};
+		let mut acc = accumulator();
+		for r in [row(i64::MAX, 0.5), row(1, 0.5), row(-1, 0.0)] {
+			acc.update(r).unwrap();
+		}
+		assert_eq!(
+			acc.finalize().unwrap(),
+			Value::Array(
+				vec![Value::from(Number::Int(i64::MAX)), Value::from(Number::Float(1.0))].into()
+			)
+		);
+	}
+
+	/// A decimal lane keeps its precision when a float joins it.
+	#[test]
+	fn a_decimal_lane_beside_a_float_keeps_the_decimal() {
+		let dec = "9007199254740993".parse::<rust_decimal::Decimal>().unwrap();
+		let row = |n: Number| Value::Array(vec![Value::from(n)].into());
+		let mut acc = accumulator();
+		acc.update(row(Number::Decimal(dec))).unwrap();
+		acc.update(row(Number::Float(0.0))).unwrap();
+		assert_eq!(acc.finalize().unwrap(), row(Number::Decimal(dec) + Number::Float(0.0)));
+	}
+
+	/// A sized float keeps its width, so its lane adds as the scalar `vector::sum` adds it.
+	#[test]
+	fn a_sized_float_lane_adds_at_its_own_width() {
+		let row = |n: Number| Value::Array(vec![Value::from(n)].into());
+		let (a, b) = (Number::F32(16_777_216.0), Number::F32(1.0));
+		let mut acc = accumulator();
+		acc.update(row(a.clone())).unwrap();
+		acc.update(row(b.clone())).unwrap();
+		assert_eq!(acc.finalize().unwrap(), row(a + b));
+	}
+
+	/// A narrow float lane adds an integer as the scalar `vector::sum` does, at the float's width.
+	#[test]
+	fn a_narrow_float_lane_adds_a_sized_integer_as_the_scalar_does() {
+		let row = |n: Number| Value::Array(vec![Value::from(n)].into());
+		let (a, b) = (Number::F32(16_777_216.0), Number::U8(1));
+		let mut acc = accumulator();
+		acc.update(row(a.clone())).unwrap();
+		acc.update(row(b.clone())).unwrap();
+		assert_eq!(acc.finalize().unwrap(), row(a + b));
 	}
 }

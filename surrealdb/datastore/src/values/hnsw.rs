@@ -393,3 +393,58 @@ impl KVValue for ElementDocs {
 		Ok(DeserializeRevisioned::deserialize_revisioned(&mut bytes)?)
 	}
 }
+
+/// An HNSW graph element's vector as a binary code (`!hq`): one sign bit per component, packed
+/// least-significant bit first into 64-bit words, scored by Hamming distance.
+///
+/// A code is a function of its own vector alone, written with the element and deleted with it.
+/// Stored as a version byte (`1`) then the words as little-endian bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HnswElementCode(pub Vec<u64>);
+
+impl HnswElementCode {
+	const VERSION: u8 = 1;
+}
+
+impl KVValue for HnswElementCode {
+	type KeyContext = ();
+
+	fn kv_encode_value(&self) -> Result<Vec<u8>> {
+		let mut val = Vec::with_capacity(1 + self.0.len() * 8);
+		val.push(Self::VERSION);
+		for w in &self.0 {
+			val.extend_from_slice(&w.to_le_bytes());
+		}
+		Ok(val)
+	}
+
+	fn kv_decode_value(val: &[u8], _: ()) -> Result<Self> {
+		anyhow::ensure!(
+			val.first() == Some(&Self::VERSION) && (val.len() - 1).is_multiple_of(8),
+			"unsupported HNSW element code encoding"
+		);
+		Ok(Self(
+			val[1..]
+				.chunks_exact(8)
+				.map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+				.collect(),
+		))
+	}
+}
+
+#[cfg(test)]
+mod element_code_tests {
+	use surrealdb_kvs::value::KVValue;
+
+	use super::HnswElementCode;
+
+	#[test]
+	fn an_element_code_round_trips_and_a_ragged_one_is_refused() {
+		let code = HnswElementCode(vec![0b101, u64::MAX]);
+		let encoded = code.kv_encode_value().unwrap();
+		assert_eq!(encoded.len(), 17);
+		assert_eq!(HnswElementCode::kv_decode_value(&encoded, ()).unwrap(), code);
+		assert!(HnswElementCode::kv_decode_value(&encoded[..9 + 3], ()).is_err());
+		assert!(HnswElementCode::kv_decode_value(&[2, 0, 0, 0, 0, 0, 0, 0, 0], ()).is_err());
+	}
+}

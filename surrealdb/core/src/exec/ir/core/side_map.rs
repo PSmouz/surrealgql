@@ -25,6 +25,12 @@ impl<K: Key, V> SideMap<K, V> {
 		Self(None)
 	}
 
+	/// A table whose storage is allocated now, sized for keys of up to `capacity` arena slots, so
+	/// that filling it for an arena of that size never grows it.
+	pub(crate) fn with_capacity(capacity: usize) -> Self {
+		Self(Some(SecondaryMap::with_capacity(capacity)))
+	}
+
 	pub(crate) fn get(&self, key: K) -> Option<&V> {
 		self.0.as_ref()?.get(key)
 	}

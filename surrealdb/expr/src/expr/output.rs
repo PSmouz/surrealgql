@@ -4,6 +4,7 @@ use crate::expr::field::{Fields, Selector};
 use crate::expr::{CoverStmts, Field};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Output {
 	#[default]
 	None,

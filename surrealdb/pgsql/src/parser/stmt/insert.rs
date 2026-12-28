@@ -2,8 +2,10 @@
 //!
 //! gram.y: InsertStmt
 
-use crate::ast::stmt::{InsertStmt, OnConflictAction, OnConflictClause, SetClause};
-use crate::error::ParseResult;
+use crate::ast::stmt::{
+	InsertOverriding, InsertStmt, OnConflictAction, OnConflictClause, SetClause,
+};
+use crate::error::{ErrorKind, ParseError, ParseResult};
 use crate::lexer::keyword::Keyword;
 use crate::lexer::token::TokenKind;
 use crate::parser::Parser;
@@ -47,6 +49,27 @@ impl<'a> Parser<'a> {
 			cols
 		} else {
 			Vec::new()
+		};
+
+		// Optional OVERRIDING { SYSTEM | USER } VALUE
+		let overriding = if self.eat(&TokenKind::Keyword(Keyword::Overriding))? {
+			let kind = if self.eat(&TokenKind::Keyword(Keyword::System))? {
+				InsertOverriding::System
+			} else if self.eat(&TokenKind::Keyword(Keyword::User))? {
+				InsertOverriding::User
+			} else {
+				return Err(ParseError::new(
+					self.peek().span,
+					ErrorKind::UnexpectedToken {
+						expected: "'SYSTEM' or 'USER' after 'OVERRIDING'",
+						found: self.peek().kind.to_string(),
+					},
+				));
+			};
+			self.expect(&TokenKind::Keyword(Keyword::Value), "'VALUE'")?;
+			Some(kind)
+		} else {
+			None
 		};
 
 		// Values or Subquery
@@ -163,6 +186,7 @@ impl<'a> Parser<'a> {
 			relation,
 			alias,
 			columns,
+			overriding,
 			values,
 			query,
 			on_conflict,

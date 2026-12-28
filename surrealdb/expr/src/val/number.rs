@@ -36,6 +36,7 @@ use std::hash;
 use std::iter::{Product, Sum};
 use std::ops::{self, Add, Div, Mul, Neg, Rem, Sub};
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 use anyhow::{Result, bail, ensure};
 use revision::{
@@ -107,6 +108,12 @@ impl NumberKind {
 			surrealdb_types::NumberKind::F32 => Self::F32,
 			surrealdb_types::NumberKind::BigDecimal => Self::BigDecimal,
 		}
+	}
+
+	/// Whether the kind holds no negative value.
+	#[must_use]
+	pub const fn is_unsigned(self) -> bool {
+		matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64)
 	}
 
 	/// Result kind of a binary arithmetic operator over `self` and `other`.
@@ -1542,6 +1549,23 @@ impl Number {
 		self.as_decimal_lossless()
 	}
 
+	/// Whether the operand is not a non-finite float (`NaN` or an infinity).
+	fn is_finite_operand(&self) -> bool {
+		match self {
+			Number::Float(_) | Number::F16(_) | Number::F32(_) => self.as_float().is_finite(),
+			Number::Int(_)
+			| Number::Decimal(_)
+			| Number::I8(_)
+			| Number::U8(_)
+			| Number::I16(_)
+			| Number::U16(_)
+			| Number::I32(_)
+			| Number::U32(_)
+			| Number::U64(_)
+			| Number::BigDecimal(_) => true,
+		}
+	}
+
 	fn op_err_string(&self) -> String {
 		match self {
 			Number::Decimal(d) => d.to_string(),
@@ -1755,14 +1779,50 @@ impl Number {
 		}
 	}
 
-	fn repeat_f64(t: f64, m: f64) -> f64 {
-		(t - (t / m).floor() * m).clamp(0.0, m)
+	/// Signed angular delta in `(-180.0, 180.0]` along the shorter turn from `from` to `to`.
+	fn short_angle_f64(from: f64, to: f64) -> f64 {
+		let diff = to - from;
+		let mut dt = if diff.is_finite() || !from.is_finite() || !to.is_finite() {
+			diff % 360.0
+		} else {
+			((to % 360.0) - (from % 360.0)) % 360.0
+		};
+		if dt > 180.0 {
+			dt -= 360.0;
+		} else if dt <= -180.0 {
+			dt += 360.0;
+		} else if dt == 0.0 {
+			dt = 0.0;
+		}
+		dt
 	}
 
-	fn repeat_decimal(t: Decimal, m: Decimal) -> Option<Decimal> {
-		let q = t.checked_div(m)?.floor();
-		let prod = q.checked_mul(m)?;
-		Some(t.checked_sub(prod)?.clamp(Decimal::ZERO, m))
+	/// Signed angular delta in `(-180, 180]` along the shorter turn from `from` to `to`.
+	fn short_angle_decimal(from: Decimal, to: Decimal) -> Option<Decimal> {
+		let turn = Decimal::from(360);
+		let half_turn = Decimal::from(180);
+		let mut dt = to.checked_sub(from)?.checked_rem(turn)?;
+		if dt > half_turn {
+			dt = dt.checked_sub(turn)?;
+		} else if dt <= -half_turn {
+			dt = dt.checked_add(turn)?;
+		}
+		Some(dt)
+	}
+
+	/// Signed angular delta in `(-180, 180]` along the shorter turn from `from` to `to`.
+	fn short_angle_bigdecimal(from: &BigDecimal, to: &BigDecimal) -> Option<BigDecimal> {
+		static TURN: LazyLock<BigDecimal> = LazyLock::new(|| BigDecimal::from(360i64));
+		static HALF_TURN: LazyLock<BigDecimal> = LazyLock::new(|| BigDecimal::from(180i64));
+		static NEG_HALF_TURN: LazyLock<BigDecimal> = LazyLock::new(|| BigDecimal::from(-180i64));
+		let diff = to.checked_sub(from)?;
+		let mut dt = big_rem(&diff, &TURN)?;
+		if dt > *HALF_TURN {
+			dt = dt.checked_sub(&TURN)?;
+		} else if dt <= *NEG_HALF_TURN {
+			dt = dt.checked_add(&TURN)?;
+		}
+		Some(dt)
 	}
 
 	#[allow(
@@ -1774,34 +1834,39 @@ impl Number {
 			return exact_decimal(&from)
 				.zip(exact_decimal(&to))
 				.and_then(|(from, to)| {
-					let diff = to.checked_sub(from)?;
-					let mut dt = Self::repeat_decimal(diff, Decimal::from(360))?;
-					if dt > Decimal::from(180) {
-						dt = Decimal::from(360).checked_sub(dt)?;
-					}
-					let target = from.checked_add(dt)?;
-					Self::lerp_decimal(from, target, val)
+					let dt = Self::short_angle_decimal(from, to)?;
+					dt.checked_mul(val)?.checked_add(from)
 				})
 				.map(Self::Decimal)
 				.unwrap_or_else(|| {
 					let val = Number::Decimal(val).to_float();
 					let from = from.to_float();
 					let to = to.to_float();
-					let mut dt = Self::repeat_f64(to - from, 360.0);
-					if dt > 180.0 {
-						dt = 360.0 - dt;
-					}
-					Self::lerp_f64(from, from + dt, val).into()
+					Number::Float(from + val * Self::short_angle_f64(from, to))
 				});
+		}
+		if let Number::BigDecimal(val) = &self {
+			return match (from.to_big_for_op(), to.to_big_for_op()) {
+				(Some(f), Some(t)) => Self::short_angle_bigdecimal(&f, &t)
+					.and_then(|dt| dt.checked_mul(val.as_ref()))
+					.and_then(|p| p.checked_add(&f))
+					.map(|r| Number::BigDecimal(Box::new(r)))
+					.unwrap_or_else(|| {
+						let f = f.to_f64();
+						let t = t.to_f64();
+						Number::Float(f + val.to_f64() * Self::short_angle_f64(f, t))
+					}),
+				_ => {
+					let from = from.to_float();
+					let to = to.to_float();
+					Number::Float(from + val.to_f64() * Self::short_angle_f64(from, to))
+				}
+			};
 		}
 		let v_f = self.to_float();
 		let from_f = from.to_float();
 		let to_f = to.to_float();
-		let mut dt = Self::repeat_f64(to_f - from_f, 360.0);
-		if dt > 180.0 {
-			dt = 360.0 - dt;
-		}
-		let res = Self::lerp_f64(from_f, from_f + dt, v_f);
+		let res = from_f + v_f * Self::short_angle_f64(from_f, to_f);
 		match self.number_kind().join(from.number_kind()).join(to.number_kind()) {
 			NumberKind::F16 => Number::F16(half::f16::from_f64(res)),
 			NumberKind::F32 => Number::F32(res as f32),
@@ -2091,6 +2156,396 @@ impl PartialOrd for Number {
 	}
 }
 
+/// The error of an integer or decimal operation `lhs op rhs` whose checked form answered nothing,
+/// `result` being the exact result where the operation has one.
+///
+/// A division or a remainder raises `own`, the operation's own error, whatever made it fail: the
+/// `/` operator answers `NaN` for a quotient it cannot compute, and a remainder by zero is the
+/// remainder's own error. Any other failure is a result the operands' kind cannot hold:
+/// [`Error::ArithmeticNegativeOverflow`] for a negative result of an unsigned kind,
+/// [`Error::ArithmeticOverflow`] otherwise. Neither is an error about the shape of the data
+/// ([`Error::is_ignorable`]), so a query fails with it, grouped or not; a pair of operands of the
+/// wrong types raises the operation's own error, which is.
+fn checked_op_error(
+	lhs: &Number,
+	op: &str,
+	rhs: &Number,
+	result: Option<i128>,
+	target: NumberKind,
+	own: impl FnOnce() -> Error,
+) -> Error {
+	if op == "/" || op == "%" {
+		return own();
+	}
+	let text = format!("{} {op} {}", lhs.op_err_string(), rhs.op_err_string());
+	match result {
+		Some(r) if r < 0 && target.is_unsigned() => Error::ArithmeticNegativeOverflow(text),
+		Some(_) | None => Error::ArithmeticOverflow(text),
+	}
+}
+
+/// Whether a negative decimal raised to the decimal `exponent` has a negative real result, or
+/// `None` when it has no real result. The decimal power answers a negative base with the power of
+/// its magnitude carrying the base's sign whatever the exponent, so the sign is decided here.
+///
+/// A decimal exponent is exactly `m / 10^s`. In lowest terms its denominator is odd when `2^s`
+/// divides `m`, and the power is then the odd root of the base raised to the numerator: real, and
+/// negative when the numerator, `m / 2^s` stripped of factors of five, is odd. An even
+/// denominator is an even root of a negative value, which is not real. A float exponent with a
+/// fractional part is `a / 2^k` with `k ≥ 1`, so it always has an even denominator.
+fn negative_base_power_sign(exponent: Decimal) -> Option<bool> {
+	let twos = exponent.mantissa().unsigned_abs().trailing_zeros();
+	match twos.cmp(&exponent.scale()) {
+		Ordering::Less => None,
+		Ordering::Equal => Some(true),
+		Ordering::Greater => Some(false),
+	}
+}
+
+/// The error of `lhs ** rhs` over integers or decimals that answered nothing:
+/// - a non-finite exponent (`NaN` or an infinity) has no decimal result, which is the shape error
+///   [`Error::TryPow`];
+/// - a zero raised to a negative power divides by zero ([`Error::DivisionByZero`]);
+/// - a power whose magnitude is beyond what the kind holds overflows
+///   ([`Error::ArithmeticOverflow`]). Over integers that is any base of magnitude above one raised
+///   to a positive power. Over decimals the checked power also declines an exponent beyond the
+///   range it supports whatever the result, so a base above one raised to a positive power, or a
+///   nonzero base below one raised to a negative power, overflows only where the magnitude of the
+///   result is beyond `Decimal::MAX` too ([`decimal_power_beyond_max`]);
+/// - any other failure is the checked power declining the operands, as it does for an exponent
+///   beyond the range it supports whose result is within the kind, `-1`, `0` or underflows towards
+///   zero, so it is the shape error [`Error::TryPow`].
+fn pow_error(lhs: &Number, rhs: &Number) -> Error {
+	let non_finite = matches!(rhs, Number::Float(_) | Number::F16(_) | Number::F32(_))
+		&& !rhs.as_float().is_finite();
+	if non_finite {
+		return Error::TryPow(lhs.op_err_string(), rhs.op_err_string());
+	}
+	let text = format!("{} ** {}", lhs.op_err_string(), rhs.op_err_string());
+	let positive = *rhs > Number::Int(0);
+	let negative = *rhs < Number::Int(0);
+	if lhs.is_zero() && negative {
+		return Error::DivisionByZero(text);
+	}
+	let beyond_one = *lhs > Number::Int(1) || *lhs < Number::Int(-1);
+	let below_one = !lhs.is_zero() && *lhs < Number::Int(1) && *lhs > Number::Int(-1);
+	let away_from_one = (beyond_one && positive) || (below_one && negative);
+	let decimal = lhs.number_kind().join(rhs.number_kind()) == NumberKind::Decimal;
+	if away_from_one && (!decimal || decimal_power_beyond_max(lhs, rhs)) {
+		Error::ArithmeticOverflow(text)
+	} else {
+		Error::TryPow(lhs.op_err_string(), rhs.op_err_string())
+	}
+}
+
+/// Whether the magnitude of `lhs ** rhs` is beyond `Decimal::MAX`: whether
+/// `rhs * ln|lhs|` exceeds `ln(Decimal::MAX)`, each logarithm taken to [`LN_DIGITS`] fractional
+/// digits ([`big_ln`]) and the product exact. The decision is exact but for a result within
+/// about `1e-49` of `Decimal::MAX`, relatively, which a decimal power does not reach short of
+/// `Decimal::MAX` itself. An operand with no exact decimal, which only a non-finite float lacks,
+/// is not known to be beyond. A float operand is taken as the binary fraction it is
+/// ([`exact_f64`]), not as a decimal rounded from it.
+///
+/// The float estimate settles a power away from that edge first. Where `|lhs|` is not within
+/// about `1e-6` of one, `ln|lhs|` over floats is within a relative `1e-9` of its exact value, and
+/// the estimate is far inside the margin either side of `ln(Decimal::MAX)`, about `66.54`. Nearer
+/// one, the float of `lhs` loses the digits that decide its logarithm (the float of
+/// `1.0000000000000000000000000001` is `1`), so the exact logarithms decide.
+fn decimal_power_beyond_max(lhs: &Number, rhs: &Number) -> bool {
+	static LN_MAX: LazyLock<Option<BigDecimal>> =
+		LazyLock::new(|| big_ln(&BigDecimal::from(Decimal::MAX)));
+	let ln_base = lhs.as_float().abs().ln();
+	if ln_base.abs() > 1e-6 {
+		let estimate = rhs.as_float() * ln_base;
+		if estimate < 66.5 {
+			return false;
+		}
+		if estimate > 66.6 {
+			return true;
+		}
+	}
+	let exact = |n: &Number| match n {
+		Number::Float(_) | Number::F16(_) | Number::F32(_) => exact_f64(n.as_float()),
+		Number::Int(_)
+		| Number::Decimal(_)
+		| Number::BigDecimal(_)
+		| Number::I8(_)
+		| Number::U8(_)
+		| Number::I16(_)
+		| Number::U16(_)
+		| Number::I32(_)
+		| Number::U32(_)
+		| Number::U64(_) => n.to_decimal_for_op().map(BigDecimal::from),
+	};
+	let (Some(base), Some(exponent), Some(ln_max)) = (exact(lhs), exact(rhs), LN_MAX.as_ref())
+	else {
+		return false;
+	};
+	big_ln(&base.abs())
+		.and_then(|ln_base| exponent.checked_mul(&ln_base))
+		.is_some_and(|ln_power| &ln_power > ln_max)
+}
+
+/// `v` exactly, as the binary fraction `mantissa * 2^exponent` it is: `0.1` is
+/// `0.1000000000000000055511151231257827021181583404541015625`. `None` where it is not finite.
+fn exact_f64(v: f64) -> Option<BigDecimal> {
+	if !v.is_finite() {
+		return None;
+	}
+	let bits = v.to_bits();
+	let biased = i64::try_from((bits >> 52) & 0x7ff).ok()?;
+	let fraction = bits & ((1u64 << 52) - 1);
+	let (mantissa, exponent) = if biased == 0 {
+		(fraction, -1074i64)
+	} else {
+		(fraction | (1u64 << 52), biased - 1075)
+	};
+	// A negative power of two is exact as a power of one half.
+	let radix = if exponent >= 0 {
+		BigDecimal::from(2i64)
+	} else {
+		BigDecimal::from(Decimal::new(5, 1))
+	};
+	let magnitude =
+		BigDecimal::from(mantissa).checked_mul(&big_powi(&radix, exponent.unsigned_abs())?)?;
+	Some(if bits >> 63 == 1 {
+		-magnitude
+	} else {
+		magnitude
+	})
+}
+
+/// The fractional digits each step of [`big_ln`] keeps.
+const LN_DIGITS: u32 = 80;
+
+/// The natural logarithm of `x`, to about [`LN_DIGITS`] fractional digits. `None` where `x` is not
+/// positive.
+///
+/// `x` is written `m * 2^k` with `m` in `[1, 2)`, exactly, as halving or doubling a decimal is,
+/// and `ln x` is `ln m + k * ln 2`, each by [`ln_atanh`].
+fn big_ln(x: &BigDecimal) -> Option<BigDecimal> {
+	static LN_2: LazyLock<Option<BigDecimal>> = LazyLock::new(|| ln_atanh(&BigDecimal::from(2i64)));
+	if x.signum() <= 0 {
+		return None;
+	}
+	let one = BigDecimal::from(1i64);
+	let two = BigDecimal::from(2i64);
+	let half = BigDecimal::from(Decimal::new(5, 1));
+	let mut m = x.clone();
+	let mut k = 0i64;
+	while m >= two {
+		m = m.checked_mul(&half)?;
+		k += 1;
+	}
+	while m < one {
+		m = m.checked_mul(&two)?;
+		k -= 1;
+	}
+	let m = m.round(i64::from(LN_DIGITS) + 4).ok()?;
+	let ln_2 = LN_2.as_ref()?;
+	ln_atanh(&m)?.checked_add(&BigDecimal::from(k).checked_mul(ln_2)?)
+}
+
+/// `ln m` as `2 * atanh(z)`, `z = (m - 1) / (m + 1)`, summed as `2 * (z + z^3/3 + z^5/5 + ...)`
+/// to [`LN_DIGITS`] fractional digits. Each term is at most a ninth of the one before for `m` in
+/// `[1, 2]`, so the sum ends within a hundred terms.
+fn ln_atanh(m: &BigDecimal) -> Option<BigDecimal> {
+	let one = BigDecimal::from(1i64);
+	let z = m.checked_sub(&one)?.div(&m.checked_add(&one)?, LN_DIGITS).ok()?;
+	let z2 = z.checked_mul(&z)?.round(i64::from(LN_DIGITS)).ok()?;
+	let mut term = z;
+	let mut sum = BigDecimal::from(0i64);
+	for n in (1i64..).step_by(2).take(200) {
+		let part = term.div(&BigDecimal::from(n), LN_DIGITS).ok()?;
+		if part.is_zero() {
+			return sum.checked_add(&sum);
+		}
+		sum = sum.checked_add(&part)?;
+		term = term.checked_mul(&z2)?.round(i64::from(LN_DIGITS)).ok()?;
+	}
+	None
+}
+
+/// The error of a decimal operation `lhs op rhs` where a finite float operand is beyond
+/// `Decimal::MAX`, so it has no decimal. `estimate` is the operation over the operands as floats.
+///
+/// A division or a remainder raises its own error `own`, as it does over two decimals
+/// ([`checked_op_error`]). Any other operation whose result is beyond `Decimal::MAX` in magnitude
+/// too overflows. A result within it, such as that of `0dec * 1e30f`, is one the operands cannot
+/// reach as decimals, so it is the operation's own error, an error about the shape of the data.
+/// Where the result can lie on either side of `Decimal::MAX` it is placed exactly
+/// ([`exact_result_beyond_decimal`]), since `estimate` rounds: `2^96f - 1dec` is `Decimal::MAX`,
+/// which the float subtraction rounds back to `2^96`.
+fn out_of_range_operand_error(
+	lhs: &Number,
+	op: &str,
+	rhs: &Number,
+	estimate: f64,
+	own: impl FnOnce() -> Error,
+) -> Error {
+	if op == "/" || op == "%" {
+		return own();
+	}
+	// `Decimal::MAX` is `2^96 - 1`, which no float holds: every float of magnitude at least `2^96`
+	// is beyond it, and every float below `2^96` is within it.
+	let beyond = exact_result_beyond_decimal(lhs, op, rhs)
+		.unwrap_or_else(|| estimate.is_nan() || estimate.abs() >= 2f64.powi(96));
+	if beyond {
+		checked_op_error(lhs, op, rhs, None, NumberKind::Decimal, own)
+	} else {
+		own()
+	}
+}
+
+/// Whether the sum, difference or product `lhs op rhs` is beyond `Decimal::MAX` in magnitude,
+/// where one operand is a finite float beyond it and the other has a decimal, decided over the
+/// operands' exact values. `None` for any other operation and where neither operand is such a
+/// float, which the float estimate decides.
+///
+/// A float of magnitude at least `2^96` is an integer `mantissa * 2^exponent`, and a decimal is
+/// `units / 10^scale`. A sum or a difference is placed with whole numbers, and a product by
+/// comparing the cross products of those parts ([`WideUint`]).
+fn exact_result_beyond_decimal(lhs: &Number, op: &str, rhs: &Number) -> Option<bool> {
+	let (float, decimal, float_first) = match (lhs.to_decimal_for_op(), rhs.to_decimal_for_op()) {
+		(None, Some(decimal)) => (lhs.as_float(), decimal, true),
+		(Some(decimal), None) => (rhs.as_float(), decimal, false),
+		(Some(_), Some(_)) | (None, None) => return None,
+	};
+	if !float.is_finite() || float.abs() < 2f64.powi(96) {
+		return None;
+	}
+	const MAX: u128 = (1 << 96) - 1;
+	let bits = float.abs().to_bits();
+	let mantissa = u128::from((bits & ((1 << 52) - 1)) | (1 << 52));
+	let exponent = u32::try_from(((bits >> 52) & 0x7ff) as i64 - 1075).ok()?;
+	let units = decimal.mantissa().unsigned_abs();
+	let ten_to_scale = 10u128.pow(decimal.scale());
+	match op {
+		"+" | "-" => {
+			// Beyond `2^98` the float outweighs any decimal by more than `Decimal::MAX`.
+			if exponent + 53 > 98 {
+				return Some(true);
+			}
+			let float = (mantissa << exponent) as i128
+				* if float < 0.0 {
+					-1
+				} else {
+					1
+				};
+			let negate_float = op == "-" && !float_first;
+			let negate_decimal = op == "-" && float_first;
+			let float = if negate_float {
+				-float
+			} else {
+				float
+			};
+			let decimal = if negate_decimal {
+				-decimal
+			} else {
+				decimal
+			};
+			let whole = decimal.trunc();
+			let fraction = decimal - whole;
+			let whole = float + whole.to_i128()?;
+			let magnitude = whole.unsigned_abs();
+			Some(
+				magnitude > MAX
+					|| (magnitude == MAX
+						&& !fraction.is_zero()
+						&& fraction.is_sign_negative() == (whole < 0)),
+			)
+		}
+		"*" => {
+			if decimal.is_zero() {
+				return Some(false);
+			}
+			// A float beyond `Decimal::MAX` times a decimal of magnitude at least one is beyond it,
+			// and beyond `2^200` so is its product with the least nonzero decimal, `10^-28`.
+			if units >= ten_to_scale || exponent + 53 > 200 {
+				return Some(true);
+			}
+			Some(
+				WideUint::of(mantissa).times(units).shifted(exponent)
+					> WideUint::of(MAX).times(ten_to_scale),
+			)
+		}
+		_ => None,
+	}
+}
+
+/// An unsigned integer of up to 512 bits, as eight 64-bit limbs from the least significant: wide
+/// enough for the cross products [`exact_result_beyond_decimal`] compares, each below `2^300`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WideUint([u64; 8]);
+
+impl WideUint {
+	fn of(value: u128) -> Self {
+		let mut limbs = [0; 8];
+		limbs[0] = value as u64;
+		limbs[1] = (value >> 64) as u64;
+		Self(limbs)
+	}
+
+	/// `self * factor`. The product must fit in 512 bits.
+	fn times(self, factor: u128) -> Self {
+		let mut out = [0u64; 8];
+		for (shift, part) in [(0, factor as u64), (1, (factor >> 64) as u64)] {
+			let mut carry = 0u128;
+			for (at, limb) in self.0.iter().enumerate() {
+				let Some(slot) = out.get_mut(at + shift) else {
+					break;
+				};
+				let sum = u128::from(*limb) * u128::from(part) + u128::from(*slot) + carry;
+				*slot = sum as u64;
+				carry = sum >> 64;
+			}
+		}
+		Self(out)
+	}
+
+	/// `self * 2^bits`. The result must fit in 512 bits.
+	fn shifted(self, bits: u32) -> Self {
+		let (limbs, bits) = ((bits / 64) as usize, bits % 64);
+		let mut out = [0u64; 8];
+		for at in (0..8usize).rev() {
+			let Some(from) = at.checked_sub(limbs) else {
+				continue;
+			};
+			let high = self.0[from] << bits;
+			let low = match from.checked_sub(1) {
+				Some(below) if bits > 0 => self.0[below] >> (64 - bits),
+				Some(_) | None => 0,
+			};
+			out[at] = high | low;
+		}
+		Self(out)
+	}
+}
+
+impl PartialOrd for WideUint {
+	fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+		Some(self.cmp(other))
+	}
+}
+
+impl Ord for WideUint {
+	fn cmp(&self, other: &Self) -> Ordering {
+		self.0.iter().rev().cmp(other.0.iter().rev())
+	}
+}
+
+/// The error of negating `value` of an integer kind: a negative result of an unsigned kind
+/// ([`Error::ArithmeticNegativeOverflow`]), or the least value of a signed kind, whose negation
+/// it cannot hold ([`Error::ArithmeticOverflow`]).
+fn neg_error(value: &Number, unsigned: bool) -> Error {
+	let text = format!("-({})", value.op_err_string());
+	if unsigned {
+		Error::ArithmeticNegativeOverflow(text)
+	} else {
+		Error::ArithmeticOverflow(text)
+	}
+}
+
 /// `lhs` and `rhs` as `BigDecimal`s, combined by `op`. `None` when an operand has no `BigDecimal`
 /// (a NaN or infinite float) or when `op` refuses the result.
 fn big_checked(
@@ -2133,8 +2588,11 @@ fn big_rem(a: &BigDecimal, b: &BigDecimal) -> Option<BigDecimal> {
 /// `base` raised to `power` for a `bigdecimal` result.
 ///
 /// An integer exponent is exact: a non-negative one by repeated multiplication, a negative one as
-/// the reciprocal rounded as [`BigDecimal::div_default`] rounds. A power that is not an integer is
-/// taken as a float. `None` when the exact result cannot be formed within the digit and scale
+/// the reciprocal rounded as [`BigDecimal::div_default`] rounds. An integer exponent beyond `i64`
+/// has an exact power only for a base of `-1`, `0` or `1`; for any other base the power has more
+/// digits than [`MAX_DIGITS`](surrealdb_types::bigdecimal::MAX_DIGITS) or rounds to zero, as it
+/// does for an exponent within `i64` that the digit bound refuses. A power that is not an integer
+/// is taken as a float. `None` when the exact result cannot be formed within the digit and scale
 /// bounds, when the base is NaN or infinite, or when a zero base has a negative exponent.
 fn big_pow(base: &Number, power: &Number) -> Option<Number> {
 	let as_float = || Number::Float(base.to_float().powf(power.to_float()));
@@ -2146,7 +2604,24 @@ fn big_pow(base: &Number, power: &Number) -> Option<Number> {
 		return Some(as_float());
 	}
 	let Some(p) = exponent.to_i64() else {
-		return Some(as_float());
+		let v = base.to_big_for_op()?.normalized();
+		let one = BigDecimal::from(1i64);
+		let positive = exponent.signum() > 0;
+		let odd = exponent.coefficient_digits().ends_with(['1', '3', '5', '7', '9']);
+		let result = if v.is_zero() && positive {
+			0i64
+		} else if v == one {
+			1
+		} else if v == -one {
+			if odd {
+				-1
+			} else {
+				1
+			}
+		} else {
+			return None;
+		};
+		return Some(Number::BigDecimal(Box::new(BigDecimal::from(result))));
 	};
 	let v = base.to_big_for_op()?;
 	let one = BigDecimal::from(1i64);
@@ -2199,7 +2674,7 @@ fn big_powi(base: &BigDecimal, mut exponent: u64) -> Option<BigDecimal> {
 }
 
 macro_rules! impl_simple_try_op {
-	($trt:ident, $fn:ident, $unchecked:ident, $checked:ident, $big:expr) => {
+	($trt:ident, $fn:ident, $unchecked:ident, $checked:ident, $op:literal, $big:expr) => {
 		impl $trt for Number {
 			type Output = Self;
 			fn $fn(self, other: Self) -> Result<Self> {
@@ -2215,23 +2690,39 @@ macro_rules! impl_simple_try_op {
 					| NumberKind::U64 => {
 						let v = self.as_i128().unwrap_or_default();
 						let w = other.as_i128().unwrap_or_default();
-						let res = v.$checked(w).and_then(|r| Self::from_i128_in_kind(r, target));
-						res.ok_or_else(|| {
-							Error::$trt(self.op_err_string(), other.op_err_string()).into()
-						})
+						let result = v.$checked(w);
+						match result.and_then(|r| Self::from_i128_in_kind(r, target)) {
+							Some(res) => Ok(res),
+							None => {
+								Err(checked_op_error(&self, $op, &other, result, target, || {
+									Error::$trt(self.op_err_string(), other.op_err_string())
+								})
+								.into())
+							}
+						}
 					}
 					NumberKind::F16 | NumberKind::F32 | NumberKind::Float => {
 						let res = self.as_float().$unchecked(other.as_float());
 						Ok(Self::from_f64_in_kind(res, target))
 					}
 					NumberKind::Decimal => {
-						let res = self
-							.to_decimal_for_op()
-							.zip(other.to_decimal_for_op())
-							.and_then(|(v, w)| v.$checked(w))
-							.ok_or_else(|| {
-								Error::$trt(self.op_err_string(), other.op_err_string())
-							})?;
+						// A non-finite float operand (`NaN` or an infinity) has no decimal result
+						// at all, which is the operation's own error. A finite float beyond
+						// `Decimal::MAX` has no decimal either, and the operation fails by what
+						// its result would be ([`out_of_range_operand_error`]).
+						let own = || Error::$trt(self.op_err_string(), other.op_err_string());
+						if !self.is_finite_operand() || !other.is_finite_operand() {
+							bail!(own());
+						}
+						let (Some(v), Some(w)) =
+							(self.to_decimal_for_op(), other.to_decimal_for_op())
+						else {
+							let estimate = self.as_float().$unchecked(other.as_float());
+							bail!(out_of_range_operand_error(&self, $op, &other, estimate, own));
+						};
+						let res = v.$checked(w).ok_or_else(|| {
+							checked_op_error(&self, $op, &other, None, target, own)
+						})?;
 						Ok(Number::Decimal(res))
 					}
 					NumberKind::BigDecimal => {
@@ -2246,11 +2737,11 @@ macro_rules! impl_simple_try_op {
 	};
 }
 
-impl_simple_try_op!(TryAdd, try_add, add, checked_add, BigDecimal::checked_add);
-impl_simple_try_op!(TrySub, try_sub, sub, checked_sub, BigDecimal::checked_sub);
-impl_simple_try_op!(TryMul, try_mul, mul, checked_mul, BigDecimal::checked_mul);
-impl_simple_try_op!(TryDiv, try_div, div, checked_div, big_div);
-impl_simple_try_op!(TryRem, try_rem, rem, checked_rem, big_rem);
+impl_simple_try_op!(TryAdd, try_add, add, checked_add, "+", BigDecimal::checked_add);
+impl_simple_try_op!(TrySub, try_sub, sub, checked_sub, "-", BigDecimal::checked_sub);
+impl_simple_try_op!(TryMul, try_mul, mul, checked_mul, "*", BigDecimal::checked_mul);
+impl_simple_try_op!(TryDiv, try_div, div, checked_div, "/", big_div);
+impl_simple_try_op!(TryRem, try_rem, rem, checked_rem, "%", big_rem);
 
 impl TryPow for Number {
 	type Output = Self;
@@ -2271,7 +2762,7 @@ impl TryPow for Number {
 					0 => match p.cmp(&0) {
 						// 0^(-x)
 						Ordering::Less => {
-							bail!(Error::TryPow(self.op_err_string(), power.op_err_string()))
+							bail!(pow_error(&self, &power))
 						}
 						// 0^0
 						Ordering::Equal => 1,
@@ -2290,43 +2781,73 @@ impl TryPow for Number {
 						}
 					}
 					// try_into may cause an error, which would be wrong for the above cases.
-					_ => p.try_into().ok().and_then(|exp| v.checked_pow(exp)).ok_or_else(|| {
-						Error::TryPow(self.op_err_string(), power.op_err_string())
-					})?,
+					_ => p
+						.try_into()
+						.ok()
+						.and_then(|exp| v.checked_pow(exp))
+						.ok_or_else(|| pow_error(&self, &power))?,
 				};
-				Ok(Self::from_i128_in_kind(res, target)
-					.ok_or_else(|| Error::TryPow(self.op_err_string(), power.op_err_string()))?)
+				Ok(Self::from_i128_in_kind(res, target).ok_or_else(|| pow_error(&self, &power))?)
 			}
 			NumberKind::F16 | NumberKind::F32 | NumberKind::Float => {
 				let res = self.as_float().powf(power.as_float());
 				Ok(Self::from_f64_in_kind(res, target))
 			}
-			NumberKind::BigDecimal => Ok(big_pow(&self, &power)
-				.ok_or_else(|| Error::TryPow(self.op_err_string(), power.op_err_string()))?),
+			NumberKind::BigDecimal => {
+				if self.is_zero() && power.is_finite_operand() && power < Number::Int(0) {
+					bail!(pow_error(&self, &power));
+				}
+				let res = big_pow(&self, &power)
+					.ok_or_else(|| Error::TryPow(self.op_err_string(), power.op_err_string()))?;
+				// A power taken over floats answers an infinity from operands within the float
+				// range only where the result is beyond it, which fails as the other kinds do. A
+				// base outside the normal float range is not judged by its float: one beyond it
+				// converts to an infinity, and a nonzero one below it to zero or a subnormal that
+				// has lost the digits deciding the power (a zero base raised to a negative power
+				// has failed above).
+				if matches!(res, Number::Float(f) if f.is_infinite())
+					&& self.as_float().is_normal()
+					&& power.as_float().is_finite()
+				{
+					bail!(pow_error(&self, &power));
+				}
+				Ok(res)
+			}
 			NumberKind::Decimal => match (self.wide(), power.wide()) {
 				(Wide::Decimal(v), Wide::Int(p)) => {
 					if v.is_zero() && p < 0 {
-						bail!(Error::TryPow(self.op_err_string(), power.op_err_string()));
+						bail!(pow_error(&self, &power));
 					}
-					Ok(Self::Decimal(v.checked_powi(p).ok_or_else(|| {
-						Error::TryPow(self.op_err_string(), power.op_err_string())
-					})?))
+					Ok(Self::Decimal(v.checked_powi(p).ok_or_else(|| pow_error(&self, &power))?))
 				}
 				(Wide::Decimal(v), Wide::Float(p)) => {
-					if v.is_zero() && p < 0.0 {
+					// A fractional float exponent has an even denominator: see
+					// `negative_base_power_sign`.
+					if p.fract() != 0.0 && v.is_sign_negative() && !v.is_zero() {
 						bail!(Error::TryPow(self.op_err_string(), power.op_err_string()));
 					}
-					Ok(Self::Decimal(v.checked_powf(p).ok_or_else(|| {
-						Error::TryPow(self.op_err_string(), power.op_err_string())
-					})?))
+					if v.is_zero() && p < 0.0 {
+						bail!(pow_error(&self, &power));
+					}
+					Ok(Self::Decimal(v.checked_powf(p).ok_or_else(|| pow_error(&self, &power))?))
 				}
 				(Wide::Decimal(v), Wide::Decimal(p)) => {
 					if v.is_zero() && p.is_sign_negative() && !p.is_zero() {
-						bail!(Error::TryPow(self.op_err_string(), power.op_err_string()));
+						bail!(pow_error(&self, &power));
 					}
-					Ok(Self::Decimal(v.checked_powd(p).ok_or_else(|| {
-						Error::TryPow(self.op_err_string(), power.op_err_string())
-					})?))
+					if !p.fract().is_zero() && v.is_sign_negative() && !v.is_zero() {
+						let Some(negative) = negative_base_power_sign(p) else {
+							bail!(Error::TryPow(self.op_err_string(), power.op_err_string()));
+						};
+						let magnitude =
+							v.abs().checked_powd(p).ok_or_else(|| pow_error(&self, &power))?;
+						return Ok(Self::Decimal(if negative {
+							-magnitude
+						} else {
+							magnitude
+						}));
+					}
+					Ok(Self::Decimal(v.checked_powd(p).ok_or_else(|| pow_error(&self, &power))?))
 				}
 				(Wide::Int(_), Wide::Decimal(_))
 				| (Wide::Float(_), Wide::Decimal(_))
@@ -2336,18 +2857,27 @@ impl TryPow for Number {
 						&& self.as_i128().is_some()
 					{
 						if v.is_zero() && p < 0 {
-							bail!(Error::TryPow(self.op_err_string(), power.op_err_string()));
+							bail!(pow_error(&self, &power));
 						}
 						let res = match i64::try_from(p) {
 							Ok(pi) => v.checked_powi(pi),
 							Err(_) => v.checked_powd(p_dec),
 						}
-						.ok_or_else(|| {
-							Error::TryPow(self.op_err_string(), power.op_err_string())
-						})?;
+						.ok_or_else(|| pow_error(&self, &power))?;
 						Ok(Self::Decimal(res))
 					} else {
-						Ok(self.as_float().powf(power.as_float()).into())
+						// A power with a decimal exponent the integer power cannot take is
+						// computed over floats. An infinity from finite operands is a zero
+						// raised to a negative power or a result beyond the float range, which
+						// fails as the decimal power does.
+						let res = self.as_float().powf(power.as_float());
+						if res.is_infinite()
+							&& self.is_finite_operand()
+							&& power.is_finite_operand()
+						{
+							bail!(pow_error(&self, &power));
+						}
+						Ok(res.into())
 					}
 				}
 				(Wide::Int(_), Wide::Float(_))
@@ -2365,47 +2895,39 @@ impl TryNeg for Number {
 
 	fn try_neg(self) -> Result<Self::Output> {
 		Ok(match self {
-			Self::Int(n) => {
-				Number::Int(n.checked_neg().ok_or_else(|| Error::TryNeg(self.op_err_string()))?)
-			}
+			Self::Int(n) => Number::Int(n.checked_neg().ok_or_else(|| neg_error(&self, false))?),
 			Self::Float(n) => Number::Float(-n),
 			Self::Decimal(n) => Number::Decimal(-n),
 			Self::BigDecimal(n) => Number::BigDecimal(Box::new(-*n)),
-			Self::I8(n) => {
-				Number::I8(n.checked_neg().ok_or_else(|| Error::TryNeg(self.op_err_string()))?)
-			}
+			Self::I8(n) => Number::I8(n.checked_neg().ok_or_else(|| neg_error(&self, false))?),
 			Self::U8(n) => {
 				if n == 0 {
 					Number::U8(0)
 				} else {
-					bail!(Error::TryNeg(self.op_err_string()))
+					bail!(neg_error(&self, true))
 				}
 			}
-			Self::I16(n) => {
-				Number::I16(n.checked_neg().ok_or_else(|| Error::TryNeg(self.op_err_string()))?)
-			}
+			Self::I16(n) => Number::I16(n.checked_neg().ok_or_else(|| neg_error(&self, false))?),
 			Self::U16(n) => {
 				if n == 0 {
 					Number::U16(0)
 				} else {
-					bail!(Error::TryNeg(self.op_err_string()))
+					bail!(neg_error(&self, true))
 				}
 			}
-			Self::I32(n) => {
-				Number::I32(n.checked_neg().ok_or_else(|| Error::TryNeg(self.op_err_string()))?)
-			}
+			Self::I32(n) => Number::I32(n.checked_neg().ok_or_else(|| neg_error(&self, false))?),
 			Self::U32(n) => {
 				if n == 0 {
 					Number::U32(0)
 				} else {
-					bail!(Error::TryNeg(self.op_err_string()))
+					bail!(neg_error(&self, true))
 				}
 			}
 			Self::U64(n) => {
 				if n == 0 {
 					Number::U64(0)
 				} else {
-					bail!(Error::TryNeg(self.op_err_string()))
+					bail!(neg_error(&self, true))
 				}
 			}
 			Self::F16(n) => Number::F16(-n),
@@ -4259,6 +4781,87 @@ mod tests {
 	}
 
 	#[test]
+	fn lerp_angle_follows_shorter_turn_across_number_kinds() {
+		let dec = |s: &str| Number::Decimal(s.parse().unwrap());
+		let big = |s: &str| Number::BigDecimal(Box::new(s.parse().unwrap()));
+
+		// Backwards shorter turns (Int, Float, Decimal, BigDecimal, F32, F16, sized integers)
+		assert_eq!(Number::Int(1).lerp_angle(Number::Int(90), Number::Int(0)), Number::Float(0.0));
+		assert_eq!(
+			Number::Int(1).lerp_angle(Number::Int(0), Number::Int(270)),
+			Number::Float(-90.0)
+		);
+		assert_eq!(
+			Number::Int(1).lerp_angle(Number::Int(10), Number::Int(350)),
+			Number::Float(-10.0)
+		);
+		for (f, expected) in [(0.0, 10.0), (0.25, 5.0), (0.5, 0.0), (0.75, -5.0), (1.0, -10.0)] {
+			assert_eq!(
+				Number::Float(f).lerp_angle(Number::Int(10), Number::Int(350)),
+				Number::Float(expected)
+			);
+		}
+
+		// Forward turns, half-turns, negative angles, and angles beyond 360
+		assert_eq!(
+			Number::Float(0.5).lerp_angle(Number::Int(350), Number::Int(10)),
+			Number::Float(360.0)
+		);
+		assert_eq!(
+			Number::Float(0.5).lerp_angle(Number::Int(0), Number::Int(180)),
+			Number::Float(90.0)
+		);
+		assert_eq!(
+			Number::Float(0.5).lerp_angle(Number::Int(180), Number::Int(0)),
+			Number::Float(270.0)
+		);
+		assert_eq!(
+			Number::Float(1.0).lerp_angle(Number::Int(10), Number::Int(-10)),
+			Number::Float(-10.0)
+		);
+		assert_eq!(
+			Number::Float(0.5).lerp_angle(Number::Int(-350), Number::Int(-10)),
+			Number::Float(-360.0)
+		);
+		assert_eq!(
+			Number::Float(0.5).lerp_angle(Number::Int(730), Number::Int(710)),
+			Number::Float(720.0)
+		);
+		assert_eq!(
+			Number::Float(1.0).lerp_angle(Number::Int(0), Number::Int(710)),
+			Number::Float(-10.0)
+		);
+
+		// Decimal exact arithmetic
+		assert_eq!(dec("0.25").lerp_angle(dec("10"), dec("350")), dec("5"));
+		assert_eq!(dec("1").lerp_angle(dec("90"), dec("0")), dec("0"));
+		assert_eq!(dec("0.5").lerp_angle(dec("350"), dec("10")), dec("360"));
+		assert_eq!(dec("0.5").lerp_angle(dec("-350"), dec("-10")), dec("-360"));
+
+		// BigDecimal exact arithmetic (including beyond Decimal range)
+		assert_eq!(big("0.25").lerp_angle(big("10"), big("350")), big("5"));
+		assert_eq!(big("1").lerp_angle(big("90"), big("0")), big("0"));
+		assert_eq!(
+			big("0.5").lerp_angle(
+				big("10000000000000000000000000000000000000010"),
+				big("10000000000000000000000000000000000000350"),
+			),
+			big("10000000000000000000000000000000000000000")
+		);
+
+		// Sized floats and sized integers preserve F16 / F32 width
+		assert_eq!(Number::F32(0.5).lerp_angle(Number::I8(10), Number::U16(350)), Number::F32(0.0));
+		assert_eq!(
+			Number::F16(half::f16::from_f32(0.5)).lerp_angle(Number::I8(90), Number::U8(0)),
+			Number::F16(half::f16::from_f32(45.0))
+		);
+		assert_eq!(
+			Number::U32(1).lerp_angle(Number::I16(10), Number::U64(350)),
+			Number::Float(-10.0)
+		);
+	}
+
+	#[test]
 	fn float_decimal_non_finite_pow_zero_negative_and_product_overflow() {
 		let one_dec = Number::Decimal(Decimal::ONE);
 		assert!(
@@ -4614,5 +5217,459 @@ mod bigdecimal_key_tests {
 		zero_byte.extend([0x01; 7]);
 		zero_byte.extend([0x20, 0x00]);
 		assert!(DecimalLexEncoder::decode_key(&zero_byte).is_err());
+	}
+}
+
+#[cfg(test)]
+mod arithmetic_error_tests {
+	use rust_decimal::Decimal;
+	use surrealdb_types::BigDecimal;
+
+	use super::Number;
+	use crate::expr::error::Error;
+	use crate::val::{TryAdd, TryDiv, TryFloatDiv, TryMul, TryNeg, TryPow, TryRem, TrySub, Value};
+
+	fn raised(result: anyhow::Result<impl std::fmt::Debug>) -> Error {
+		result.expect_err("the operation fails").downcast::<Error>().expect("an expression error")
+	}
+
+	/// A result the operands' kind cannot hold is an arithmetic error, which a query fails with,
+	/// grouped or not: it is no error about the shape of the data.
+	#[test]
+	fn an_overflow_is_an_arithmetic_error() {
+		let max = Number::Int(i64::MAX);
+		let min = Number::Int(i64::MIN);
+		for (error, text) in [
+			(raised(max.clone().try_add(Number::Int(1))), "9223372036854775807 + 1"),
+			(raised(min.clone().try_sub(Number::Int(1))), "-9223372036854775808 - 1"),
+			(raised(max.try_mul(Number::Int(2))), "9223372036854775807 * 2"),
+			(raised(Number::Int(2).try_pow(Number::Int(64))), "2 ** 64"),
+			(raised(min.try_neg()), "-(-9223372036854775808)"),
+			(raised(Number::I8(i8::MAX).try_add(Number::I8(1))), "127i8 + 1i8"),
+			(
+				raised(Number::Decimal(Decimal::MAX).try_add(Number::Decimal(Decimal::ONE))),
+				"79228162514264337593543950335 + 1",
+			),
+		] {
+			assert!(
+				matches!(&error, Error::ArithmeticOverflow(found) if found == text),
+				"{error:?}"
+			);
+			assert!(!error.is_ignorable(), "{error:?}");
+		}
+	}
+
+	#[test]
+	fn a_negative_result_of_an_unsigned_kind_is_a_negative_overflow() {
+		for (error, text) in [
+			(raised(Number::U8(1).try_sub(Number::U8(2))), "1u8 - 2u8"),
+			(raised(Number::U64(5).try_neg()), "-(5u64)"),
+		] {
+			assert!(
+				matches!(&error, Error::ArithmeticNegativeOverflow(found) if found == text),
+				"{error:?}"
+			);
+			assert!(!error.is_ignorable(), "{error:?}");
+		}
+	}
+
+	#[test]
+	fn a_zero_raised_to_a_negative_power_divides_by_zero() {
+		for (error, text) in [
+			(raised(Number::Int(0).try_pow(Number::Int(-1))), "0 ** -1"),
+			(raised(Number::Decimal(Decimal::ZERO).try_pow(Number::Int(-1))), "0 ** -1"),
+			(raised(Number::Int(0).try_pow(Number::Decimal(-Decimal::ONE))), "0 ** -1"),
+		] {
+			assert!(matches!(&error, Error::DivisionByZero(found) if found == text), "{error:?}");
+			assert!(!error.is_ignorable(), "{error:?}");
+		}
+		let big_zero = || Number::BigDecimal(Box::new(BigDecimal::from(0i64)));
+		for error in [
+			raised(Number::Float(0.0).try_pow(Number::Decimal(-Decimal::ONE))),
+			raised(big_zero().try_pow(Number::Int(-1))),
+			raised(big_zero().try_pow(Number::Decimal(-Decimal::ONE))),
+		] {
+			assert!(matches!(&error, Error::DivisionByZero(..)), "{error:?}");
+		}
+	}
+
+	/// A power with a decimal exponent the integer power cannot take is computed over floats, and
+	/// one beyond the float range from operands within it overflows rather than answering an
+	/// infinity. A `bigdecimal` power that is not an integer is a float power too, and a
+	/// `bigdecimal` base beyond the normal float range, above or below, is not judged by its
+	/// float: its power is not an overflow, whatever the float power answers.
+	#[test]
+	fn a_float_power_with_a_decimal_exponent_overflows_rather_than_answering_an_infinity() {
+		let big = |text: &str| Number::BigDecimal(Box::new(text.parse().unwrap()));
+		for (base, power) in [
+			(Number::Int(2), Number::Decimal(Decimal::from(1024))),
+			(Number::Int(-2), Number::Decimal(Decimal::from(1025))),
+			(Number::Float(1e300), Number::Decimal(Decimal::TWO)),
+			(big("2"), Number::Decimal("1024.5".parse().unwrap())),
+			(Number::Int(2), big("1024.5")),
+			(big("1e300"), Number::Decimal("2.5".parse().unwrap())),
+			(big("1e-300"), Number::Decimal("-2.5".parse().unwrap())),
+		] {
+			let error = raised(base.clone().try_pow(power.clone()));
+			assert!(
+				matches!(&error, Error::ArithmeticOverflow(..)),
+				"{base:?} ** {power:?}: {error:?}"
+			);
+		}
+		for (base, power) in [
+			(Number::Float(f64::INFINITY), Number::Decimal(Decimal::TWO)),
+			(big("0"), Number::Float(f64::NEG_INFINITY)),
+			(Number::Float(f64::INFINITY), big("2.5")),
+		] {
+			let found = base
+				.clone()
+				.try_pow(power.clone())
+				.unwrap_or_else(|e| panic!("{base:?} ** {power:?}: {e:?}"));
+			assert_eq!(found, Number::Float(f64::INFINITY), "{base:?} ** {power:?}");
+		}
+		for (base, power) in [
+			(big("1e400"), Number::Decimal("0.5".parse().unwrap())),
+			(big("1e-400"), Number::Decimal("-0.5".parse().unwrap())),
+			(big("1e-400"), Number::Decimal("-0.1".parse().unwrap())),
+			(big("7.4e-324"), Number::Decimal("-0.9538".parse().unwrap())),
+		] {
+			let found = base.clone().try_pow(power.clone());
+			assert!(
+				!matches!(
+					found.as_ref().map_err(|e| e.downcast_ref::<Error>()),
+					Err(Some(Error::ArithmeticOverflow(..)))
+				),
+				"{base:?} ** {power:?}: {found:?}"
+			);
+		}
+	}
+
+	/// An integer `bigdecimal` power with an exponent beyond `i64` is exact for a base of `-1`,
+	/// `0` or `1`, and refused for any other base as an exponent at `i64::MAX` is.
+	#[test]
+	fn a_bigdecimal_power_beyond_an_i64_exponent_is_exact_or_refused() {
+		let big = |text: &str| Number::BigDecimal(Box::new(text.parse().unwrap()));
+		let beyond = Number::U64(i64::MAX as u64 + 1);
+		let odd_beyond = Number::U64(i64::MAX as u64 + 2);
+		for (base, power, expected) in [
+			(big("-1"), odd_beyond.clone(), big("-1")),
+			(big("-1"), beyond.clone(), big("1")),
+			(big("-1"), big("1e30"), big("1")),
+			(big("1"), big("-1e30"), big("1")),
+			(big("0"), odd_beyond, big("0")),
+		] {
+			let found = base
+				.clone()
+				.try_pow(power.clone())
+				.unwrap_or_else(|e| panic!("{base:?} ** {power:?}: {e:?}"));
+			assert_eq!(found, expected, "{base:?} ** {power:?}");
+		}
+		for (base, power) in [
+			(big("2"), Number::U64(i64::MAX as u64)),
+			(big("2"), beyond.clone()),
+			(big("0.5"), beyond),
+			(big("-2"), big("1e30")),
+		] {
+			let error = raised(base.clone().try_pow(power.clone()));
+			assert!(matches!(&error, Error::TryPow(..)), "{base:?} ** {power:?}: {error:?}");
+		}
+	}
+
+	/// A quotient the operands' kind cannot hold is the division's own error, which the `/`
+	/// operator answers as `NaN`, whatever made it fail.
+	#[test]
+	fn a_division_that_answers_nothing_is_its_own_error() {
+		let min = || Number::Int(i64::MIN);
+		let dec = |text: &str| Number::Decimal(text.parse().unwrap());
+		for error in [
+			raised(min().try_div(Number::Int(-1))),
+			raised(min().try_float_div(Number::Int(-1))),
+			raised(Number::Int(1).try_div(Number::Int(0))),
+			raised(Number::Int(1).try_float_div(Number::Int(0))),
+			raised(Number::Decimal(Decimal::MAX).try_div(dec("0"))),
+			raised(Number::Float(1e30).try_div(dec("2"))),
+			raised(Number::Float(1e30).try_div(dec("0"))),
+			raised(dec("1").try_div(Number::Float(1e-29))),
+			raised(dec("0").try_div(Number::Float(1e-29))),
+		] {
+			assert!(matches!(&error, Error::TryDiv(..)), "{error:?}");
+		}
+	}
+
+	/// A remainder by zero keeps the remainder's own error.
+	#[test]
+	fn an_operand_with_no_decimal_fails_by_its_result() {
+		let zero = || Number::Decimal(Decimal::ZERO);
+		for other in [f64::NAN, f64::INFINITY] {
+			let other = || Number::Float(other);
+			assert!(matches!(raised(zero().try_add(other())), Error::TryAdd(..)));
+			assert!(matches!(raised(zero().try_sub(other())), Error::TrySub(..)));
+			assert!(matches!(raised(zero().try_mul(other())), Error::TryMul(..)));
+			assert!(matches!(raised(zero().try_div(other())), Error::TryDiv(..)));
+			assert!(matches!(raised(other().try_add(zero())), Error::TryAdd(..)));
+		}
+		// Two decimals whose checked operation fails still overflow or divide by zero.
+		let max = || Number::Decimal(Decimal::MAX);
+		assert!(matches!(raised(max().try_add(max())), Error::ArithmeticOverflow(..)));
+		// A finite float beyond `Decimal::MAX` overflows where the result is beyond it too.
+		let huge = || Number::Float(1e30);
+		let dec = |units: i64| Number::Decimal(Decimal::from(units));
+		assert!(matches!(raised(zero().try_add(huge())), Error::ArithmeticOverflow(..)));
+		assert!(matches!(raised(huge().try_sub(dec(1))), Error::ArithmeticOverflow(..)));
+		assert!(matches!(raised(dec(2).try_mul(huge())), Error::ArithmeticOverflow(..)));
+		// The least float beyond `Decimal::MAX` is `2^96`, which is beyond it however it rounds.
+		let least = || Number::Float(2f64.powi(96));
+		assert!(matches!(raised(zero().try_add(least())), Error::ArithmeticOverflow(..)));
+		assert!(matches!(raised(zero().try_sub(least())), Error::ArithmeticOverflow(..)));
+		assert!(matches!(raised(zero().try_mul(least())), Error::TryMul(..)));
+		// A result within `Decimal::MAX` the operands cannot reach as decimals is the operation's
+		// own error, as a remainder always is.
+		assert!(matches!(raised(zero().try_mul(huge())), Error::TryMul(..)));
+		assert!(matches!(raised(huge().try_rem(dec(7))), Error::TryRem(..)));
+		assert!(matches!(raised(Number::Float(-1e30).try_mul(zero())), Error::TryMul(..)));
+		assert!(matches!(raised(dec(1).try_rem(Number::Float(1e-29))), Error::TryRem(..)));
+	}
+
+	/// A result on the edge of `Decimal::MAX` is placed by the operands' exact values, not by the
+	/// float operation, which rounds a result just within it up to `2^96`.
+	#[test]
+	fn a_result_at_the_edge_of_decimal_max_is_placed_exactly() {
+		let least = || Number::Float(2f64.powi(96));
+		let dec = |text: &str| Number::Decimal(text.parse().unwrap());
+		// `2^96 - 1` is `Decimal::MAX`, and `2^96 - 0.5` is beyond it.
+		assert!(matches!(raised(least().try_sub(dec("1"))), Error::TrySub(..)));
+		assert!(matches!(raised(dec("1").try_sub(least())), Error::TrySub(..)));
+		assert!(matches!(raised(dec("-1").try_add(least())), Error::TryAdd(..)));
+		assert!(matches!(
+			raised(Number::Float(-(2f64.powi(96))).try_add(dec("1"))),
+			Error::TryAdd(..)
+		));
+		assert!(matches!(raised(least().try_sub(dec("0.5"))), Error::ArithmeticOverflow(..)));
+		assert!(matches!(raised(least().try_sub(dec("1.5"))), Error::TrySub(..)));
+		assert!(matches!(raised(least().try_add(dec("-1"))), Error::TryAdd(..)));
+		assert!(matches!(raised(least().try_add(dec("0"))), Error::ArithmeticOverflow(..)));
+		// A product just within `Decimal::MAX`, and one at or past it.
+		let below_one = || dec("0.9999999999999999999999999999");
+		assert!(matches!(raised(least().try_mul(below_one())), Error::TryMul(..)));
+		assert!(matches!(raised(below_one().try_mul(least())), Error::TryMul(..)));
+		assert!(matches!(raised(least().try_mul(dec("1"))), Error::ArithmeticOverflow(..)));
+		// Far beyond `Decimal::MAX`, the least nonzero decimal does not bring a product within it.
+		let tiny = || dec("0.0000000000000000000000000001");
+		assert!(matches!(
+			raised(Number::Float(1e300).try_mul(tiny())),
+			Error::ArithmeticOverflow(..)
+		));
+		assert!(matches!(raised(Number::Float(1e40).try_mul(tiny())), Error::TryMul(..)));
+	}
+
+	#[test]
+	fn a_non_finite_exponent_of_a_decimal_is_a_shape_error() {
+		for power in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+			for base in [Decimal::ZERO, Decimal::TWO] {
+				let error = raised(Number::Decimal(base).try_pow(Number::Float(power)));
+				assert!(matches!(error, Error::TryPow(..)), "{base} ** {power}: {error:?}");
+			}
+		}
+	}
+
+	/// A negative decimal raised to an exponent that is not a whole number has a real result only
+	/// when the exponent, in lowest terms, has an odd denominator: otherwise it is the operation's
+	/// own error, never a value and never an overflow, whatever the magnitude of the power. A
+	/// fractional float exponent always has an even denominator.
+	#[test]
+	fn a_fractional_power_of_a_negative_decimal_is_real_only_for_an_odd_denominator() {
+		let dec = |units: i64, scale: u32| Number::Decimal(Decimal::new(units, scale));
+		for (base, power) in [
+			(dec(-1, 0), dec(5, 1)),
+			(dec(-2, 0), Number::Float(0.5)),
+			(dec(-3, 0), dec(15, 1)),
+			(dec(-32, 0), dec(15, 1)),
+			(dec(-32, 0), dec(1, 2)),
+			(dec(-32, 0), Number::Float(0.2)),
+			(dec(-2, 0), Number::F32(0.5)),
+			(dec(-2, 0), Number::F16(half::f16::from_f32(0.5))),
+			(dec(-100_000, 0), dec(65, 1)),
+			(dec(-100_000, 0), Number::Float(7.5)),
+		] {
+			let error = raised(base.clone().try_pow(power.clone()));
+			assert!(matches!(&error, Error::TryPow(..)), "{base:?} ** {power:?}: {error:?}");
+			assert!(error.is_ignorable(), "{base:?} ** {power:?}: {error:?}");
+		}
+		// An odd denominator answers the power of the magnitude, negative when the numerator is
+		// odd: 0.2 is 1/5, 0.4 is 2/5, 1.2 is 6/5, 0.04 is 1/25 and 0.08 is 2/25.
+		for (base, power, negative) in [
+			(dec(-32, 0), dec(2, 1), true),
+			(dec(-32, 0), dec(20, 2), true),
+			(dec(-32, 0), dec(4, 1), false),
+			(dec(-32, 0), dec(12, 1), false),
+			(dec(-32, 0), dec(-2, 1), true),
+			(dec(-3, 0), dec(4, 2), true),
+			(dec(-3, 0), dec(8, 2), false),
+		] {
+			let Number::Decimal(b) = base else {
+				unreachable!()
+			};
+			let magnitude =
+				Number::Decimal(-b).try_pow(power.clone()).expect("a positive base answers");
+			let expected = if negative {
+				magnitude.try_neg().expect("a decimal negates")
+			} else {
+				magnitude
+			};
+			assert_eq!(
+				base.clone().try_pow(power.clone()).expect("a real power answers"),
+				expected,
+				"{base:?} ** {power:?}"
+			);
+		}
+		assert_eq!(dec(-1, 0).try_pow(dec(2, 1)).expect("a real power answers"), dec(-1, 0));
+		assert_eq!(dec(-1, 0).try_pow(dec(4, 1)).expect("a real power answers"), dec(1, 0));
+		let error = raised(dec(-100_000, 0).try_pow(dec(66, 1)));
+		assert!(matches!(&error, Error::ArithmeticOverflow(..)), "{error:?}");
+		// A whole exponent answers, or overflows.
+		for (base, power, answer) in [
+			(dec(-8, 0), dec(2, 0), dec(64, 0)),
+			(dec(-2, 0), dec(3, 0), dec(-8, 0)),
+			(dec(-2, 0), Number::Float(3.0), dec(-8, 0)),
+			(dec(-2, 0), Number::Int(3), dec(-8, 0)),
+		] {
+			assert_eq!(base.clone().try_pow(power.clone()).expect("a whole power answers"), answer);
+		}
+		for power in [dec(7, 0), Number::Float(7.0), Number::Int(7)] {
+			let error = raised(dec(-100_000, 0).try_pow(power.clone()));
+			assert!(matches!(&error, Error::ArithmeticOverflow(..)), "{power:?}: {error:?}");
+		}
+		// A positive base raised to a fractional exponent answers, or overflows.
+		assert!(matches!(
+			dec(3, 0).try_pow(dec(15, 1)).expect("a positive base answers"),
+			Number::Decimal(_)
+		));
+		let error = raised(dec(100_000, 0).try_pow(dec(65, 1)));
+		assert!(matches!(&error, Error::ArithmeticOverflow(..)), "{error:?}");
+		// An int or float base has no decimal result for a fractional exponent: it answers `NaN`.
+		assert!(Number::Int(-2).try_pow(dec(5, 1)).expect("a float power").is_nan());
+	}
+
+	/// The logarithm a decimal power is placed by agrees with the exact one to sixty digits.
+	#[test]
+	fn a_logarithm_for_placing_a_power_has_sixty_correct_digits() {
+		let big = |s: &str| s.parse::<surrealdb_types::BigDecimal>().unwrap();
+		for (x, ln) in [
+			("2", "0.693147180559945309417232121458176568075500134360255254120680"),
+			("10", "2.302585092994045684017991454684364207601101488628772976033328"),
+			(
+				"79228162514264337593543950335",
+				"66.542129333754749704054283659972328760764476709697916738540677",
+			),
+			(
+				"1.0000000000000000000000000009",
+				"0.000000000000000000000000000899999999999999999999999999595000",
+			),
+			(
+				"0.0000000000000000000000000001",
+				"-64.472382603833279152503760731162197812830841681605643328933181",
+			),
+		] {
+			let got = super::big_ln(&big(x)).unwrap().round(60).unwrap();
+			assert_eq!(got, big(ln), "ln({x})");
+		}
+		assert_eq!(
+			super::exact_f64(0.1).unwrap(),
+			big("0.1000000000000000055511151231257827021181583404541015625")
+		);
+		assert_eq!(super::exact_f64(-1.5).unwrap(), big("-1.5"));
+		assert_eq!(super::exact_f64(2f64.powi(70)).unwrap(), big("1180591620717411303424"));
+		assert!(super::big_ln(&big("0")).is_none());
+		assert!(super::big_ln(&big("-1")).is_none());
+	}
+
+	/// A power the checked power declines is an overflow only where the magnitude of the result is
+	/// beyond the kind; an exponent beyond the range it supports whose result is `-1`, or
+	/// underflows towards zero, is the operation's own error.
+	#[test]
+	fn a_power_beyond_the_supported_exponent_overflows_only_when_its_result_does() {
+		let dec = |units: i64, scale: u32| Number::Decimal(Decimal::new(units, scale));
+		let huge = || Number::Decimal(Decimal::MAX);
+		let negated = || Number::Decimal(-Decimal::MAX);
+		// `1 ± 1e-28`: raised to `±Decimal::MAX`, an exponent the checked power declines, each is
+		// about `e^7.92`, or 2759.
+		let above_one = || Number::Decimal(Decimal::from_i128_with_scale(10i128.pow(28) + 1, 28));
+		let below_one = || Number::Decimal(Decimal::from_i128_with_scale(10i128.pow(28) - 1, 28));
+		for (base, power) in [
+			(dec(-1, 0), huge()),
+			(dec(5, 1), huge()),
+			(dec(2, 0), negated()),
+			(dec(-1, 0), negated()),
+			(above_one(), huge()),
+			(below_one(), negated()),
+			// About `Decimal::MAX - 9.2`, within a rounding error of `2^96` as a float logarithm.
+			(
+				Number::Decimal(Decimal::from_i128_with_scale(10i128.pow(28) + 9, 28)),
+				Number::Decimal(Decimal::from_i128_with_scale(
+					73_935_699_259_727_499_671_171_426_322,
+					0,
+				)),
+			),
+		] {
+			let error = raised(base.clone().try_pow(power.clone()));
+			assert!(matches!(&error, Error::TryPow(..)), "{base:?} ** {power:?}: {error:?}");
+			assert!(error.is_ignorable(), "{base:?} ** {power:?}: {error:?}");
+		}
+		for (base, power) in [
+			(dec(2, 0), huge()),
+			(dec(-2, 0), huge()),
+			(dec(5, 1), negated()),
+			(dec(-5, 1), negated()),
+			// About `e^100`.
+			(above_one(), Number::Float(1e30)),
+			// Exactly `2^96`, one above `Decimal::MAX`.
+			(dec(2, 0), dec(96, 0)),
+			(dec(2, 0), Number::Int(96)),
+			// About `Decimal::MAX + 1.58e14`, below it with the exponent rounded to a decimal.
+			(dec(3, 0), Number::Float(60.569256342859916)),
+			// About `Decimal::MAX + 62`, within a rounding error of `2^96` as a float logarithm.
+			(
+				Number::Decimal(Decimal::from_i128_with_scale(10i128.pow(28) + 9, 28)),
+				Number::Decimal(Decimal::from_i128_with_scale(
+					73_935_699_259_727_499_671_171_426_323,
+					0,
+				)),
+			),
+		] {
+			let error = raised(base.clone().try_pow(power.clone()));
+			assert!(
+				matches!(&error, Error::ArithmeticOverflow(..)),
+				"{base:?} ** {power:?}: {error:?}"
+			);
+			assert!(!error.is_ignorable(), "{base:?} ** {power:?}: {error:?}");
+		}
+		let error = raised(dec(0, 0).try_pow(negated()));
+		assert!(matches!(&error, Error::DivisionByZero(..)), "{error:?}");
+		// One raised to any power is not an error of magnitude either.
+		if let Err(error) = dec(1, 0).try_pow(huge()) {
+			assert!(!matches!(error.downcast_ref::<Error>(), Some(Error::ArithmeticOverflow(..))));
+		}
+		// `2^95` is within it.
+		assert_eq!(
+			dec(2, 0).try_pow(dec(95, 0)).expect("a power within range answers"),
+			Number::Decimal(Decimal::from_i128_with_scale(1i128 << 95, 0))
+		);
+	}
+
+	#[test]
+	fn a_remainder_raises_its_own_error() {
+		assert!(matches!(raised(Number::Int(7).try_rem(Number::Int(0))), Error::TryRem(..)));
+	}
+
+	/// Operands of the wrong types still raise the operation's own error, which is about the
+	/// shape of the data.
+	#[test]
+	fn a_type_mismatch_is_still_a_shape_error() {
+		let error = raised(Value::from(1).try_add(Value::from("a")));
+		assert!(matches!(&error, Error::TryAdd(..)), "{error:?}");
+		assert!(error.is_ignorable());
+		let error = raised(Value::from("a").try_neg());
+		assert!(matches!(&error, Error::TryNeg(..)), "{error:?}");
+		assert!(error.is_ignorable());
 	}
 }

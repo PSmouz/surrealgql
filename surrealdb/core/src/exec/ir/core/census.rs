@@ -17,6 +17,8 @@
 //! again with [`Census::of`]; it never updates in place.
 
 use super::ir::Ir;
+use super::op::OpData;
+use super::value::ValueDef;
 use super::walk::ops_in;
 use crate::exec::ir::expr::ops::{ExprOp, ExprTag};
 use crate::exec::ir::iface::ids::RegionId;
@@ -43,12 +45,19 @@ pub(crate) enum Flag {
 	PermissionFrame,
 	/// A `logical.project` that is a layer, outside stored code.
 	ProjectionLayer,
+	/// A `logical.filter` outside stored code whose input is defined by a `logical.project` layer.
+	FilterAboveLayer,
 }
 
 impl Flag {
 	/// Every flag; the position of a flag is its bit in the flag word.
-	const ALL: [Flag; 4] =
-		[Self::StoredClause, Self::FunctionBodyCall, Self::PermissionFrame, Self::ProjectionLayer];
+	const ALL: [Flag; 5] = [
+		Self::StoredClause,
+		Self::FunctionBodyCall,
+		Self::PermissionFrame,
+		Self::ProjectionLayer,
+		Self::FilterAboveLayer,
+	];
 
 	const fn bit(self) -> u32 {
 		1 << self as u32
@@ -121,7 +130,7 @@ impl Census {
 			let Some(data) = ir.op(op) else {
 				continue;
 			};
-			self.observe_op(&data.kind, stored);
+			self.observe_op(ir, data, stored);
 			for nested in &data.regions {
 				let Some(held) = ir.region(*nested) else {
 					continue;
@@ -134,15 +143,27 @@ impl Census {
 	}
 
 	/// Records an op: its tag when it stands outside stored code, and the flags its kind states.
-	fn observe_op(&mut self, kind: &OpKind, stored: bool) {
+	fn observe_op(&mut self, ir: &Ir, data: &OpData, stored: bool) {
 		if stored {
 			return;
 		}
-		self.set(kind.tag());
-		if let OpKind::Logical(LogOp::Project(attrs)) = kind
+		self.set(data.kind.tag());
+		if let OpKind::Logical(LogOp::Project(attrs)) = &data.kind
 			&& attrs.layer
 		{
 			self.raise(Flag::ProjectionLayer);
+		}
+		if matches!(data.kind, OpKind::Logical(LogOp::Filter))
+			&& let Some(input) = data.operands.first()
+			&& let Some(ValueDef::OpResult {
+				op: below,
+				..
+			}) = ir.value(*input).map(|held| held.def)
+			&& let Some(OpKind::Logical(LogOp::Project(attrs))) =
+				ir.op(below).map(|held| &held.kind)
+			&& attrs.layer
+		{
+			self.raise(Flag::FilterAboveLayer);
 		}
 	}
 

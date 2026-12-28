@@ -9,7 +9,7 @@
 ///
 /// Declared whether or not the `vector-index` feature is enabled, so code that
 /// names the bound compiles in every build.
-pub const HNSW_COMPACTION_MAX_PENDING_KEYS: usize = 1024;
+pub const HNSW_COMPACTION_MAX_PENDING_KEYS: usize = 4096;
 
 #[cfg(feature = "vector-index")]
 mod batch;
@@ -54,7 +54,7 @@ pub(crate) use surrealdb_datastore::values::vector::ElementId;
 #[cfg(feature = "vector-index")]
 use crate::IndexKeyBase;
 #[cfg(feature = "vector-index")]
-use crate::catalog::{HnswParams, TableId};
+use crate::catalog::{HnswParams, Quantizer, TableId};
 #[cfg(feature = "vector-index")]
 use crate::env::IndexEnv;
 #[cfg(feature = "vector-index")]
@@ -87,6 +87,9 @@ struct HnswSearch {
 	k: usize,
 	/// The size of the dynamic candidate list during search (exploration factor).
 	ef: usize,
+	/// How many of the walk's nearest candidates a binary-quantized index ranks exactly. `None`
+	/// walks layer 0 on the vectors.
+	rerank: Option<usize>,
 }
 
 #[cfg(feature = "vector-index")]
@@ -96,7 +99,14 @@ impl HnswSearch {
 			pt,
 			k,
 			ef,
+			rerank: None,
 		}
+	}
+
+	/// Walks layer 0 on binary codes and ranks the `rerank` nearest candidates exactly.
+	pub(super) fn with_rerank(mut self, rerank: usize) -> Self {
+		self.rerank = Some(rerank);
+		self
 	}
 }
 
@@ -139,6 +149,8 @@ where
 	rng: SmallRng,
 	/// Heuristic strategy for neighbor selection.
 	heuristic: Heuristic,
+	/// Whether the index keeps a binary code of every element beside its vector.
+	binary_codes: bool,
 }
 
 #[cfg(feature = "vector-index")]
@@ -156,6 +168,7 @@ where
 		format_version: u16,
 	) -> Result<Self> {
 		let m0 = p.m0 as usize;
+		let binary_codes = matches!(p.quantizer, Quantizer::Binary { .. });
 		Ok(Self {
 			state: Default::default(),
 			m: p.m as usize,
@@ -169,7 +182,8 @@ where
 				p.distance.clone(),
 				vector_cache,
 				format_version,
-			),
+			)
+			.with_binary_codes(binary_codes),
 			// A fixed seed makes graph construction deterministic so build and
 			// search benchmarks are reproducible across runs; with none resolved,
 			// the RNG is seeded from entropy. See `surrealdb_cnf::hnsw_build_seed`
@@ -179,6 +193,7 @@ where
 				None => SmallRng::from_rng(&mut rand::rng()),
 			},
 			heuristic: p.into(),
+			binary_codes,
 			ikb,
 		})
 	}
@@ -532,13 +547,45 @@ where
 	///
 	/// Optionally excludes documents present in `pending_docs` (those with
 	/// pending updates that have already been searched separately).
+	#[cfg(test)]
 	async fn knn_search(
 		&self,
 		ctx: &HnswContext<'_>,
 		search: &HnswSearch,
 		pending_docs: Option<&RoaringTreemap>,
 	) -> Result<Vec<(f64, ElementId)>> {
+		Ok(self.knn_search_walked(ctx, search, pending_docs).await?.0)
+	}
+
+	/// [`knn_search`](Self::knn_search), also reporting whether the walk ran dry: it kept fewer
+	/// than `search.ef` elements, so it expanded every reachable one and a wider list would
+	/// repeat it.
+	pub(super) async fn knn_search_walked(
+		&self,
+		ctx: &HnswContext<'_>,
+		search: &HnswSearch,
+		pending_docs: Option<&RoaringTreemap>,
+	) -> Result<(Vec<(f64, ElementId)>, bool)> {
 		if let Some((ep_dist, ep_id)) = self.search_ep(ctx, &search.pt, pending_docs).await? {
+			// A search that asks for a re-rank budget walks layer 0 on codes, which do not look
+			// at documents: a pending document's stale elements stay in the list and are dropped
+			// by the caller. The `rerank` nearest are then ranked exactly, or all of them when
+			// the walk ran dry.
+			if let Some(rerank) = search.rerank {
+				let query = HnswElements::code_of(&search.pt);
+				let w = self
+					.layer0
+					.search_coded(&ctx.tx, &self.elements, &query, ep_id, search.ef)
+					.await?;
+				let dry = w.len() < search.ef;
+				let limit = if dry {
+					usize::MAX
+				} else {
+					rerank
+				};
+				let found = self.reported_exact(&ctx.tx, search, &w, limit).await?;
+				return Ok((found, dry));
+			}
 			let w = self
 				.layer0
 				.search_single(
@@ -551,9 +598,10 @@ where
 					pending_docs,
 				)
 				.await?;
-			self.reported(&ctx.tx, search, &w).await
+			let dry = w.len() < search.ef;
+			Ok((self.reported(&ctx.tx, search, &w).await?, dry))
 		} else {
-			Ok(vec![])
+			Ok((vec![], true))
 		}
 	}
 
@@ -579,7 +627,20 @@ where
 				.map(|(d, e_id)| (self.elements.reported_distance(d), e_id))
 				.collect());
 		}
-		let results = w.to_vec();
+		self.reported_exact(tx, search, w, usize::MAX).await
+	}
+
+	/// The `k` nearest of the `limit` nearest entries of `w`, by their exact distance to the
+	/// query, read from their vectors. `w` may be ranked by any proxy, such as Hamming distance
+	/// between binary codes: it picks the `limit` entries whose vectors are read.
+	async fn reported_exact(
+		&self,
+		tx: &Transaction,
+		search: &HnswSearch,
+		w: &DoublePriorityQueue,
+		limit: usize,
+	) -> Result<Vec<(f64, ElementId)>> {
+		let results = w.to_vec_limit(limit);
 		let ids: Vec<ElementId> = results.iter().map(|(_, e_id)| *e_id).collect();
 		let vectors = self.elements.get_vectors(tx, &ids).await?;
 		let mut exact: Vec<(f64, ElementId)> = results
@@ -772,8 +833,8 @@ mod tests {
 	use anyhow::Result;
 	use common::EngineError;
 	use ndarray::Array1;
-	use rand::Rng as _;
 	use rand::rngs::SmallRng;
+	use rand::{Rng as _, SeedableRng as _};
 	use roaring::RoaringTreemap;
 	use surrealdb_datastore::is_retryable_transaction_conflict;
 	use surrealdb_datastore::pending_guard::{PendingGuardFamily, pending_guard_shard};
@@ -795,7 +856,7 @@ mod tests {
 	use crate::key::schema::HnswPendingLegacyKey;
 	use crate::test_env::{CancelAtCheckpoint, TestIndexEnv, TestIndexStore};
 	use crate::trees::hnsw::docs::VecDocs;
-	use crate::trees::hnsw::flavor::HnswFlavor;
+	use crate::trees::hnsw::flavor::{HnswFlavor, with_hnsw};
 	use crate::trees::hnsw::index::{HnswContext, HnswIndex};
 	use crate::trees::hnsw::{
 		ElementId, HNSW_COMPACTION_MAX_PENDING_KEYS, HnswRecordPendingUpdate, HnswSearch,
@@ -974,6 +1035,7 @@ mod tests {
 			extend_candidates,
 			keep_pruned_connections,
 			use_hashed_vector,
+			quantizer: Default::default(),
 		}
 	}
 
@@ -1095,6 +1157,130 @@ mod tests {
 		}
 		for f in futures {
 			f.await.expect("Task error");
+		}
+		Ok(())
+	}
+
+	/// Under COSINE a zero vector has no direction and is at distance `NaN` from
+	/// every query. A graph whose zero vectors are inserted first enters the walk
+	/// at one of them, and a walk whose results are bounded by that `NaN` still
+	/// admits the exact match it reaches and drops the zero vector for it. Four
+	/// vectors under `m` 4 are all neighbours, so the walk reaches the match in one
+	/// step; the seed draws the levels that keep a zero vector the entry point.
+	#[test(tokio::test(flavor = "multi_thread"))]
+	async fn cosine_walk_leaves_an_entry_point_with_no_direction() {
+		let p = new_params(2, VectorType::F32, Distance::Cosine, 4, 40, false, false, false);
+		let ds = TestIndexStore::new().await;
+		let (ns, db, tb) = (NamespaceId(1), DatabaseId(2), TableId(3));
+		let tb = StoredTableDefinition::new(ns, db, tb, "tb".into());
+		let ikb = IndexKeyBase::new(ns, db, "tb".into(), IndexId(4));
+		let vec_docs = VecDocs::new(
+			ikb.clone(),
+			tb.table_id,
+			ds.index_stores().vector_cache().clone(),
+			false,
+			0,
+		);
+		let mut h = HnswFlavor::new(
+			tb.table_id,
+			ikb.clone(),
+			&p,
+			ds.index_stores().vector_cache().clone(),
+			0,
+		)
+		.unwrap();
+		with_hnsw!(&mut h, g => g.rng = SmallRng::seed_from_u64(1));
+		let v = |x: f32, y: f32| Vector::F32(Array1::from_vec(vec![x, y]));
+		let exact = {
+			let ctx = new_ctx(&ds, TransactionType::Write).await;
+			let ctx = HnswContext::new(&ctx, ikb.clone(), &vec_docs);
+			for _ in 0..3 {
+				h.insert(&ctx, v(0.0, 0.0)).await.unwrap();
+			}
+			let exact = h.insert(&ctx, v(1.0, 0.0)).await.unwrap();
+			ctx.tx.commit().await.unwrap();
+			exact
+		};
+		let entry = with_hnsw!(&h, g => g.state.enter_point);
+		assert!(entry.is_some_and(|e| e != exact), "the entry point is a zero vector: {entry:?}");
+		let ctx = new_ctx(&ds, TransactionType::Read).await;
+		let ctx = HnswContext::new(&ctx, ikb.clone(), &vec_docs);
+		for ef in [1, 2] {
+			let search = HnswSearch::new(v(1.0, 0.0).into(), 1, ef);
+			let res = h.knn_search(&ctx, &search, None).await.unwrap();
+			assert_eq!(res, vec![(0.0, exact)], "ef {ef}");
+		}
+		ctx.tx.cancel().await.unwrap();
+	}
+
+	/// The filtered walk's twin of
+	/// [`cosine_walk_leaves_an_entry_point_with_no_direction`]: an allow-list
+	/// routes the search through the filtered walk, which enters the graph at a
+	/// zero vector, admits it at `NaN`, and still resolves and admits the exact
+	/// match it reaches in its place. The graph is built by the index's own
+	/// compaction, from three zero vectors written ahead of the match; the seed
+	/// draws the levels that keep a zero vector the entry point.
+	#[test(tokio::test(flavor = "multi_thread"))]
+	async fn cosine_filtered_walk_leaves_an_entry_point_with_no_direction() -> Result<()> {
+		let ds = TestIndexStore::new().await;
+		let ikb = IndexKeyBase::new(NamespaceId(1), DatabaseId(2), "tb".into(), IndexId(4));
+		let p = new_params(2, VectorType::F32, Distance::Cosine, 4, 40, false, false, false);
+		let docids = TableDocIds::new(ikb.ns(), ikb.db(), ikb.table().clone());
+		let v =
+			|x: f32, y: f32| -> SharedVector { Vector::F32(Array1::from_vec(vec![x, y])).into() };
+		let h = {
+			let ctx = new_ctx(&ds, TransactionType::Read).await;
+			let h = HnswIndex::new(
+				ds.index_stores().vector_cache().clone(),
+				&ctx.tx(),
+				ikb.clone(),
+				TableId(3),
+				&p,
+				DOC_IDS_FORMAT_VERSION,
+			)
+			.await?;
+			ctx.tx().cancel().await?;
+			h
+		};
+		{
+			let mut guard = h.resident().write_owned().await;
+			with_hnsw!(&mut guard.graph, g => g.rng = SmallRng::seed_from_u64(1));
+		}
+		let mut docs = Vec::new();
+		{
+			let ctx = new_ctx(&ds, TransactionType::Write).await;
+			let vectors = [v(0.0, 0.0), v(0.0, 0.0), v(0.0, 0.0), v(1.0, 0.0)];
+			for (i, vector) in vectors.iter().enumerate() {
+				let id = RecordIdKey::Number(i as i64 + 1);
+				docs.push(docids.resolve_or_assign(&ctx, &id).await?);
+				h.index(&ctx, &id, None, Some(vector_content(vector))).await?;
+			}
+			ctx.tx().commit().await?;
+		}
+		loop {
+			let ctx = new_ctx(&ds, TransactionType::Write).await;
+			let compacted = h.index_pendings(&ctx).await?;
+			ctx.tx().commit().await?;
+			if compacted == 0 {
+				break;
+			}
+		}
+		{
+			let ctx = new_ctx(&ds, TransactionType::Read).await;
+			let guard = h.resident().read_owned().await;
+			let entry = with_hnsw!(&guard.graph, g => g.state.enter_point).expect("an entry point");
+			let entry = guard.graph.get_vector(&ctx.tx(), &entry).await?.expect("its vector");
+			ctx.tx().cancel().await?;
+			assert_eq!(*entry, Vector::F32(Array1::from_vec(vec![0.0, 0.0])), "the entry point");
+		}
+		let allow = RoaringTreemap::from_iter(docs.iter().copied());
+		let pt = [Number::Float(1.0), Number::Float(0.0)];
+		for ef in [1, 2] {
+			let ctx = new_ctx(&ds, TransactionType::Read).await;
+			let res = h.knn_search(&ctx, &pt, 1, ef, None, Some(&allow)).await?;
+			ctx.tx().cancel().await?;
+			let found: Vec<_> = res.iter().map(|(rid, _, _)| rid.key.clone()).collect();
+			assert_eq!(found, vec![RecordIdKey::Number(4)], "ef {ef}");
 		}
 		Ok(())
 	}

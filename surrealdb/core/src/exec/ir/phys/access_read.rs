@@ -390,6 +390,14 @@ impl Read<'_> {
 					flatten,
 				})
 			}
+			// In the physical dialect a fan-out loop (such as `Broadcast` or `GraphStep`) is
+			// wrapped in a single-region `phys.pipeline` that yields the loop's result.
+			OpKind::Phys(PhysOp::Pipeline(_)) => {
+				match (data.operands.as_slice(), data.regions.as_slice()) {
+					([], [body]) => self.region(*body, false),
+					_ => self.opaque(op),
+				}
+			}
 			OpKind::Logical(_) | OpKind::Phys(_) => self.opaque(op),
 		}
 	}
@@ -419,8 +427,11 @@ impl Read<'_> {
 			limit,
 			start,
 			trace,
+			mark,
+			mark_reads: _,
 		} = attrs;
 		let bare = !*only
+			&& mark.is_none()
 			&& !*only_path
 			&& fields.is_none()
 			&& order.is_none()
@@ -459,6 +470,7 @@ impl Read<'_> {
 				start: None,
 				alias: None,
 				trace: *trace,
+				mark: None,
 			}),
 		}))
 	}

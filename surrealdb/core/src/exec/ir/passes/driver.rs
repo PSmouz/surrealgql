@@ -10,6 +10,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use smallvec::SmallVec;
+
 use super::reg::lo_passes;
 use crate::exec::ir::analysis::tokens;
 use crate::exec::ir::core::census::Census;
@@ -261,13 +263,15 @@ pub(super) async fn run_passes(
 		}
 		verify_after(ir, facts, effects, name)?;
 		// A pass reports every rewrite it applies, so a report of none leaves the census as it
-		// was; a debug build checks that no tag or flag appeared.
-		if report.rewrites > 0 {
+		// was; CSE only erases duplicate regionless expressions whose dominating twin stays live,
+		// so the held census still covers the container; a debug build checks that no tag or flag
+		// appeared.
+		if report.rewrites > 0 && name != "cse" {
 			census = None;
 		} else {
 			debug_assert!(
 				census.as_ref().is_none_or(|held| held.covers(&Census::of(ir))),
-				"pass {name} changed the container and reported no rewrite"
+				"pass {name} introduced a tag or flag not in the held census"
 			);
 		}
 		reports.push((name, report));
@@ -292,7 +296,7 @@ async fn settle_folds(
 	folder: &dyn PlanTimeFolder,
 	effects: &EffectCx<'_>,
 ) {
-	let pending: Vec<FoldRequest> =
+	let pending: SmallVec<[FoldRequest; 4]> =
 		facts.pending_folds().filter(|req| ir.value(req.value).is_some()).collect();
 	if pending.is_empty() {
 		return;

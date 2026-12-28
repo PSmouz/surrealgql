@@ -44,6 +44,28 @@ pub fn durable_index_error_reason(ix: &IndexDefinition, state: &IndexBuildState)
 	state.error.clone().unwrap_or_else(|| format!("Index {} is in an error state", ix.name))
 }
 
+/// The ranges holding a full-text index's backlog: the per-transaction deltas
+/// of both families (`!tx`, `!dx`), the per-document deltas an upgraded index
+/// still carries beneath the `!tt` and `!dc` bounds, and the residuals (`!tr`).
+///
+/// Every key in them is something compaction folds and then deletes, and none
+/// is compacted state, so a drained index holds none of them.
+pub fn fulltext_backlog_ranges(
+	ns: NamespaceId,
+	db: DatabaseId,
+	tb: &TableName,
+	ix_id: IndexId,
+) -> Result<[RawRange; 5]> {
+	let tb = Cow::Borrowed(tb);
+	Ok([
+		TermChangeBatchPrefix::new(ns, db, tb.clone(), ix_id).range()?.into(),
+		DocStatsBatchPrefix::new(ns, db, tb.clone(), ix_id).range()?.into(),
+		TermChangesKey::new(ns, db, tb.clone(), ix_id).range()?.into(),
+		DocStatsKey::new(ns, db, tb.clone(), ix_id).range()?.into(),
+		TermDocsResidualPrefix::new(ns, db, tb, ix_id).range()?.into(),
+	])
+}
+
 /// Whether this index still has record updates waiting to be folded into it.
 ///
 /// Every queued kind answers a read over its compacted state *plus* the updates
@@ -91,19 +113,8 @@ pub async fn index_has_unmaterialised_updates(
 	// collected, and each kind stops at the first range that holds a key.
 	let unmaterialised = match ix.index {
 		Index::FullText(_) => {
-			let ix_id = ix.index_id;
-			// The per-transaction deltas of both families, the per-document
-			// deltas an upgraded index still carries beneath the `!tt` and `!dc`
-			// bounds, and the residuals.
-			let ranges: [RawRange; 5] = [
-				TermChangeBatchPrefix::new(ns, db, tb.clone(), ix_id).range()?.into(),
-				DocStatsBatchPrefix::new(ns, db, tb.clone(), ix_id).range()?.into(),
-				TermChangesKey::new(ns, db, tb.clone(), ix_id).range()?.into(),
-				DocStatsKey::new(ns, db, tb.clone(), ix_id).range()?.into(),
-				TermDocsResidualPrefix::new(ns, db, tb, ix_id).range()?.into(),
-			];
 			let mut unmaterialised = false;
-			for range in ranges {
+			for range in fulltext_backlog_ranges(ns, db, &ix.table_name, ix.index_id)? {
 				if !tx.keys_raw(range, 1, 0, None).await?.is_empty() {
 					unmaterialised = true;
 					break;

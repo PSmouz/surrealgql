@@ -25,6 +25,7 @@ use crate::val::{Datetime, IndexFormat, IndexIdFormat, TryAdd, TrySub, Value};
 #[storekey(format = "()")]
 #[storekey(format = "IndexFormat")]
 #[storekey(format = "IndexIdFormat")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Duration(pub time::Duration);
 
 /// Reads exactly what the derived serializer writes (revision 1: seconds as a varint `u64`, then

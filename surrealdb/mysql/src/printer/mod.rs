@@ -1,18 +1,18 @@
 //! Pretty-printer formatting MySQL AST nodes back into standard MySQL SQL.
 
 use crate::ast::expr::{
-	ColumnRef, Expr, TruthValue, WindowFrame, WindowFrameBound, WindowFrameExclusion,
+	ColumnRef, Expr, SearchMode, TruthValue, WindowFrame, WindowFrameBound, WindowFrameExclusion,
 	WindowFrameUnits, WindowSpec,
 };
 use crate::ast::stmt::{
 	AlterTableAction, AlterTableStmt, ColumnDef, CommonTableExpr, CreateDatabaseStmt,
 	CreateIndexStmt, CreateTableStmt, CreateUserStmt, CreateViewStmt, DeallocateStmt, DeleteStmt,
 	DescribeStmt, DropDatabaseStmt, DropIndexStmt, DropTableStmt, DropUserStmt, DropViewStmt,
-	ExecuteStmt, ExplainStmt, GrantStmt, IndexHint, IndexHintType, InsertStmt, JoinCondition,
-	JoinType, LockTablesStmt, LockType, PrepareStmt, QualifiedName, ReplaceStmt, RevokeStmt,
-	SelectItem, SelectStmt, SetOpKind, SetOperation, SetStmt, ShowStmt, Statement, TableConstraint,
-	TableLockType, TableRef, TransactionStmt, TruncateStmt, UnlockTablesStmt, UpdateStmt, UseStmt,
-	VariableTarget, WindowDef, WithClause,
+	ExecuteStmt, ExplainStmt, GrantStmt, IndexHint, IndexHintType, IndexKind, InsertStmt,
+	JoinCondition, JoinType, LockTablesStmt, LockType, PrepareStmt, QualifiedName, ReplaceStmt,
+	RevokeStmt, SelectItem, SelectStmt, SetOpKind, SetOperation, SetStmt, ShowStmt, Statement,
+	TableConstraint, TableIndex, TableLockType, TableRef, TransactionStmt, TruncateStmt,
+	UnlockTablesStmt, UpdateStmt, UseStmt, VariableTarget, WindowDef, WithClause,
 };
 
 /// Trait for AST nodes that can be formatted as MySQL SQL syntax.
@@ -277,6 +277,31 @@ impl ToMySql for Expr {
 				expr.fmt_mysql(f)?;
 				write!(f, " {unit}")
 			}
+			Self::MatchAgainst {
+				columns,
+				query,
+				mode,
+				query_expansion,
+				..
+			} => {
+				write!(f, "MATCH (")?;
+				for (index, column) in columns.iter().enumerate() {
+					if index > 0 {
+						write!(f, ", ")?;
+					}
+					column.fmt_mysql(f)?;
+				}
+				write!(f, ") AGAINST (")?;
+				query.fmt_mysql(f)?;
+				match mode {
+					SearchMode::NaturalLanguage => write!(f, " IN NATURAL LANGUAGE MODE")?,
+					SearchMode::Boolean => write!(f, " IN BOOLEAN MODE")?,
+				}
+				if *query_expansion {
+					write!(f, " WITH QUERY EXPANSION")?;
+				}
+				write!(f, ")")
+			}
 			Self::Quantified {
 				expr,
 				op,
@@ -358,8 +383,12 @@ impl ToMySql for TableRef {
 			Self::Subquery {
 				subquery,
 				alias,
+				lateral,
 				..
 			} => {
+				if *lateral {
+					write!(f, "LATERAL ")?;
+				}
 				write!(f, "(")?;
 				subquery.fmt_mysql(f)?;
 				write!(f, ") AS {}", escape_mysql_ident(alias))
@@ -372,6 +401,11 @@ impl ToMySql for TableRef {
 				..
 			} => {
 				left.fmt_mysql(f)?;
+				let natural = if matches!(condition, Some(JoinCondition::Natural)) {
+					" NATURAL"
+				} else {
+					""
+				};
 				let jt = match join_type {
 					JoinType::Inner => " JOIN ",
 					JoinType::Left => " LEFT JOIN ",
@@ -379,7 +413,7 @@ impl ToMySql for TableRef {
 					JoinType::Cross => " CROSS JOIN ",
 					JoinType::Straight => " STRAIGHT_JOIN ",
 				};
-				write!(f, "{jt}")?;
+				write!(f, "{natural}{jt}")?;
 				right.fmt_mysql(f)?;
 				if let Some(cond) = condition {
 					match cond {
@@ -397,6 +431,7 @@ impl ToMySql for TableRef {
 							}
 							write!(f, ")")?;
 						}
+						JoinCondition::Natural => {}
 					}
 				}
 				Ok(())
@@ -457,6 +492,16 @@ impl ToMySql for CommonTableExpr {
 
 impl ToMySql for SelectStmt {
 	fn fmt_mysql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		if let Some(group) = &self.group {
+			if let Some(with) = &self.with {
+				with.fmt_mysql(f)?;
+				write!(f, " ")?;
+			}
+			write!(f, "(")?;
+			group.fmt_mysql(f)?;
+			write!(f, ")")?;
+			return self.print_after_query(f);
+		}
 		if let Some(with) = &self.with {
 			with.fmt_mysql(f)?;
 			write!(f, " ")?;
@@ -504,6 +549,13 @@ impl ToMySql for SelectStmt {
 				w.fmt_mysql(f)?;
 			}
 		}
+		self.print_after_query(f)
+	}
+}
+
+impl SelectStmt {
+	/// The set operations that follow the query and the clauses that close the statement.
+	fn print_after_query(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		if let Some(set_op) = &self.set_op {
 			set_op.fmt_mysql(f)?;
 		}
@@ -646,6 +698,10 @@ impl ToMySql for TruncateStmt {
 
 impl ToMySql for UpdateStmt {
 	fn fmt_mysql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		if let Some(w) = &self.with {
+			w.fmt_mysql(f)?;
+			write!(f, " ")?;
+		}
 		write!(f, "UPDATE ")?;
 		self.table.fmt_mysql(f)?;
 		write!(f, " SET ")?;
@@ -684,6 +740,10 @@ impl ToMySql for UpdateStmt {
 
 impl ToMySql for DeleteStmt {
 	fn fmt_mysql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		if let Some(w) = &self.with {
+			w.fmt_mysql(f)?;
+			write!(f, " ")?;
+		}
 		write!(f, "DELETE FROM ")?;
 		self.table.fmt_mysql(f)?;
 		if let Some(w) = &self.where_clause {
@@ -715,12 +775,27 @@ impl ToMySql for DeleteStmt {
 impl ToMySql for ColumnDef {
 	fn fmt_mysql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		write!(f, "{} {}", escape_mysql_ident(&self.name), self.data_type)?;
+		if let Some(charset) = &self.charset {
+			write!(f, " CHARACTER SET {charset}")?;
+		}
+		if let Some(collate) = &self.collate {
+			write!(f, " COLLATE {collate}")?;
+		}
+		if self.explicit_null {
+			write!(f, " NULL")?;
+		}
 		if self.not_null {
 			write!(f, " NOT NULL")?;
 		}
 		if let Some(def) = &self.default {
 			write!(f, " DEFAULT ")?;
 			def.fmt_mysql(f)?;
+		}
+		if let Some(on_update) = &self.on_update {
+			write!(f, " ON UPDATE CURRENT_TIMESTAMP")?;
+			if let Some(precision) = on_update.precision {
+				write!(f, "({precision})")?;
+			}
 		}
 		if self.auto_increment {
 			write!(f, " AUTO_INCREMENT")?;
@@ -730,6 +805,29 @@ impl ToMySql for ColumnDef {
 		}
 		if self.unique {
 			write!(f, " UNIQUE")?;
+		}
+		if let Some(gen_col) = &self.generated {
+			write!(f, " GENERATED ALWAYS AS (")?;
+			gen_col.expr.fmt_mysql(f)?;
+			write!(
+				f,
+				") {}",
+				match gen_col.storage {
+					crate::ast::stmt::GeneratedStorage::Stored => "STORED",
+					crate::ast::stmt::GeneratedStorage::Virtual => "VIRTUAL",
+				}
+			)?;
+		}
+		if let Some(comment) = &self.comment {
+			write!(f, " COMMENT '{}'", comment.replace('\'', "''"))?;
+		}
+		if let Some((c_name, expr)) = &self.check {
+			if let Some(name) = c_name {
+				write!(f, " CONSTRAINT {}", escape_mysql_ident(name))?;
+			}
+			write!(f, " CHECK (")?;
+			expr.fmt_mysql(f)?;
+			write!(f, ")")?;
 		}
 		Ok(())
 	}
@@ -746,71 +844,173 @@ impl ToMySql for CreateTableStmt {
 			write!(f, "IF NOT EXISTS ")?;
 		}
 		self.name.fmt_mysql(f)?;
-		write!(f, " (")?;
-		let mut first = true;
-		for col in &self.columns {
-			if !first {
-				write!(f, ", ")?;
-			}
-			first = false;
-			col.fmt_mysql(f)?;
+		if let Some(like) = &self.like {
+			write!(f, " LIKE ")?;
+			return like.fmt_mysql(f);
 		}
-		for con in &self.constraints {
-			if !first {
+		if !self.columns.is_empty() || !self.constraints.is_empty() || !self.indexes.is_empty() {
+			write!(f, " (")?;
+			let mut first = true;
+			for col in &self.columns {
+				if !first {
+					write!(f, ", ")?;
+				}
+				first = false;
+				col.fmt_mysql(f)?;
+			}
+			for con in &self.constraints {
+				if !first {
+					write!(f, ", ")?;
+				}
+				first = false;
+				match con {
+					TableConstraint::PrimaryKey {
+						columns,
+						..
+					} => {
+						write!(f, "PRIMARY KEY (")?;
+						for (i, c) in columns.iter().enumerate() {
+							if i > 0 {
+								write!(f, ", ")?;
+							}
+							write!(f, "{}", escape_mysql_ident(c))?;
+						}
+						write!(f, ")")?;
+					}
+					TableConstraint::Unique {
+						columns,
+						..
+					} => {
+						write!(f, "UNIQUE (")?;
+						for (i, c) in columns.iter().enumerate() {
+							if i > 0 {
+								write!(f, ", ")?;
+							}
+							write!(f, "{}", escape_mysql_ident(c))?;
+						}
+						write!(f, ")")?;
+					}
+					TableConstraint::ForeignKey {
+						name,
+						columns,
+						ref_table,
+						ref_columns,
+						on_delete,
+						on_update,
+						..
+					} => {
+						write_foreign_key(
+							f,
+							name.as_deref(),
+							columns,
+							ref_table,
+							ref_columns,
+							on_delete.as_deref(),
+							on_update.as_deref(),
+						)?;
+					}
+					TableConstraint::Check {
+						name,
+						expr,
+						..
+					} => {
+						if let Some(name) = name {
+							write!(f, "CONSTRAINT {} ", escape_mysql_ident(name))?;
+						}
+						write!(f, "CHECK (")?;
+						expr.fmt_mysql(f)?;
+						write!(f, ")")?;
+					}
+				}
+			}
+			for index in &self.indexes {
+				if !first {
+					write!(f, ", ")?;
+				}
+				first = false;
+				index.fmt_mysql(f)?;
+			}
+			write!(f, ")")?;
+		}
+		if let Some(n) = self.auto_increment {
+			write!(f, " AUTO_INCREMENT = {n}")?;
+		}
+		if let Some(comment) = &self.comment {
+			write!(f, " COMMENT = '{}'", comment.replace('\'', "''"))?;
+		}
+		if let Some(query) = &self.query {
+			write!(f, " AS ")?;
+			query.fmt_mysql(f)?;
+		}
+		Ok(())
+	}
+}
+
+/// Write `[CONSTRAINT name] FOREIGN KEY (columns) REFERENCES table [(columns)] [ON DELETE action]
+/// [ON UPDATE action]`.
+fn write_foreign_key(
+	f: &mut std::fmt::Formatter<'_>,
+	name: Option<&str>,
+	columns: &[String],
+	ref_table: &QualifiedName,
+	ref_columns: &[String],
+	on_delete: Option<&str>,
+	on_update: Option<&str>,
+) -> std::fmt::Result {
+	let list = |f: &mut std::fmt::Formatter<'_>, names: &[String]| -> std::fmt::Result {
+		write!(f, "(")?;
+		for (i, name) in names.iter().enumerate() {
+			if i > 0 {
 				write!(f, ", ")?;
 			}
-			first = false;
-			match con {
-				TableConstraint::PrimaryKey {
-					columns,
-					..
-				} => {
-					write!(f, "PRIMARY KEY (")?;
-					for (i, c) in columns.iter().enumerate() {
-						if i > 0 {
-							write!(f, ", ")?;
-						}
-						write!(f, "{}", escape_mysql_ident(c))?;
-					}
-					write!(f, ")")?;
-				}
-				TableConstraint::Unique {
-					columns,
-					..
-				} => {
-					write!(f, "UNIQUE (")?;
-					for (i, c) in columns.iter().enumerate() {
-						if i > 0 {
-							write!(f, ", ")?;
-						}
-						write!(f, "{}", escape_mysql_ident(c))?;
-					}
-					write!(f, ")")?;
-				}
-				TableConstraint::ForeignKey {
-					columns,
-					ref_table,
-					ref_columns,
-					..
-				} => {
-					write!(f, "FOREIGN KEY (")?;
-					for (i, c) in columns.iter().enumerate() {
-						if i > 0 {
-							write!(f, ", ")?;
-						}
-						write!(f, "{}", escape_mysql_ident(c))?;
-					}
-					write!(f, ") REFERENCES ")?;
-					ref_table.fmt_mysql(f)?;
-					write!(f, " (")?;
-					for (i, c) in ref_columns.iter().enumerate() {
-						if i > 0 {
-							write!(f, ", ")?;
-						}
-						write!(f, "{}", escape_mysql_ident(c))?;
-					}
-					write!(f, ")")?;
-				}
+			write!(f, "{}", escape_mysql_ident(name))?;
+		}
+		write!(f, ")")
+	};
+	if let Some(name) = name {
+		write!(f, "CONSTRAINT {} ", escape_mysql_ident(name))?;
+	}
+	write!(f, "FOREIGN KEY ")?;
+	list(f, columns)?;
+	write!(f, " REFERENCES ")?;
+	ref_table.fmt_mysql(f)?;
+	if !ref_columns.is_empty() {
+		write!(f, " ")?;
+		list(f, ref_columns)?;
+	}
+	if let Some(action) = on_delete {
+		write!(f, " ON DELETE {action}")?;
+	}
+	if let Some(action) = on_update {
+		write!(f, " ON UPDATE {action}")?;
+	}
+	Ok(())
+}
+
+impl ToMySql for TableIndex {
+	fn fmt_mysql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self.kind {
+			IndexKind::Plain => write!(f, "INDEX")?,
+			IndexKind::Fulltext => write!(f, "FULLTEXT INDEX")?,
+			IndexKind::Spatial => write!(f, "SPATIAL INDEX")?,
+		}
+		if let Some(name) = &self.name {
+			write!(f, " {}", escape_mysql_ident(name))?;
+		}
+		if let Some(using) = &self.using {
+			write!(f, " USING {using}")?;
+		}
+		write!(f, " (")?;
+		for (i, part) in self.columns.iter().enumerate() {
+			if i > 0 {
+				write!(f, ", ")?;
+			}
+			write!(f, "{}", escape_mysql_ident(&part.column))?;
+			if let Some(length) = part.prefix_length {
+				write!(f, "({length})")?;
+			}
+			if part.descending {
+				write!(f, " DESC")?;
 			}
 		}
 		write!(f, ")")
@@ -976,12 +1176,40 @@ impl ToMySql for ShowStmt {
 				}
 				Ok(())
 			}
+			Self::Grants {
+				target,
+				..
+			} => {
+				write!(f, "SHOW GRANTS")?;
+				if let Some(t) = target {
+					write!(f, " FOR {t}")?;
+				}
+				Ok(())
+			}
 			Self::CreateTable {
 				table,
 				..
 			} => {
 				write!(f, "SHOW CREATE TABLE ")?;
 				table.fmt_mysql(f)
+			}
+			Self::CreateView {
+				view,
+				..
+			} => {
+				write!(f, "SHOW CREATE VIEW ")?;
+				view.fmt_mysql(f)
+			}
+			Self::CreateDatabase {
+				if_not_exists,
+				database,
+				..
+			} => {
+				write!(f, "SHOW CREATE DATABASE ")?;
+				if *if_not_exists {
+					write!(f, "IF NOT EXISTS ")?;
+				}
+				write!(f, "{}", escape_mysql_ident(database))
 			}
 			Self::Variables {
 				is_global,
@@ -1101,6 +1329,21 @@ impl ToMySql for Statement {
 			Self::CreateView(s) => s.fmt_mysql(f),
 			Self::DropView(s) => s.fmt_mysql(f),
 			Self::AlterTable(s) => s.fmt_mysql(f),
+			Self::RenameTable {
+				pairs,
+				..
+			} => {
+				write!(f, "RENAME TABLE ")?;
+				for (i, (old, new)) in pairs.iter().enumerate() {
+					if i > 0 {
+						write!(f, ", ")?;
+					}
+					old.fmt_mysql(f)?;
+					write!(f, " TO ")?;
+					new.fmt_mysql(f)?;
+				}
+				Ok(())
+			}
 			Self::CreateUser(s) => s.fmt_mysql(f),
 			Self::DropUser(s) => s.fmt_mysql(f),
 			Self::Grant(s) => s.fmt_mysql(f),
@@ -1146,6 +1389,12 @@ impl ToMySql for CreateIndexStmt {
 		if self.unique {
 			write!(f, "UNIQUE ")?;
 		}
+		if self.fulltext {
+			write!(f, "FULLTEXT ")?;
+		}
+		if self.spatial {
+			write!(f, "SPATIAL ")?;
+		}
 		write!(f, "INDEX {} ON ", escape_mysql_ident(&self.name))?;
 		self.table.fmt_mysql(f)?;
 		write!(f, " (")?;
@@ -1153,7 +1402,13 @@ impl ToMySql for CreateIndexStmt {
 			if i > 0 {
 				write!(f, ", ")?;
 			}
-			write!(f, "{}", escape_mysql_ident(c))?;
+			if let Some(expr) = self.key_exprs.get(i).and_then(Option::as_ref) {
+				write!(f, "(")?;
+				expr.fmt_mysql(f)?;
+				write!(f, ")")?;
+			} else {
+				write!(f, "{}", escape_mysql_ident(c))?;
+			}
 		}
 		write!(f, ")")
 	}
@@ -1235,6 +1490,17 @@ impl ToMySql for AlterTableStmt {
 					write!(f, "CHANGE COLUMN {} ", escape_mysql_ident(old_name))?;
 					new_def.fmt_mysql(f)?;
 				}
+				AlterTableAction::RenameColumn {
+					old_name,
+					new_name,
+				} => {
+					write!(
+						f,
+						"RENAME COLUMN {} TO {}",
+						escape_mysql_ident(old_name),
+						escape_mysql_ident(new_name)
+					)?;
+				}
 				AlterTableAction::AddConstraint(c) => {
 					write!(f, "ADD ")?;
 					match c {
@@ -1274,33 +1540,61 @@ impl ToMySql for AlterTableStmt {
 							columns,
 							ref_table,
 							ref_columns,
+							on_delete,
+							on_update,
+							..
+						} => {
+							write_foreign_key(
+								f,
+								name.as_deref(),
+								columns,
+								ref_table,
+								ref_columns,
+								on_delete.as_deref(),
+								on_update.as_deref(),
+							)?;
+						}
+						TableConstraint::Check {
+							name,
+							expr,
 							..
 						} => {
 							if let Some(n) = name {
 								write!(f, "CONSTRAINT {} ", escape_mysql_ident(n))?;
 							}
-							write!(f, "FOREIGN KEY (")?;
-							for (j, col) in columns.iter().enumerate() {
-								if j > 0 {
-									write!(f, ", ")?;
-								}
-								write!(f, "{}", escape_mysql_ident(col))?;
-							}
-							write!(f, ") REFERENCES ")?;
-							ref_table.fmt_mysql(f)?;
-							write!(f, " (")?;
-							for (j, col) in ref_columns.iter().enumerate() {
-								if j > 0 {
-									write!(f, ", ")?;
-								}
-								write!(f, "{}", escape_mysql_ident(col))?;
-							}
+							write!(f, "CHECK (")?;
+							expr.fmt_mysql(f)?;
 							write!(f, ")")?;
 						}
 					}
 				}
+				AlterTableAction::AddIndex(index) => {
+					write!(f, "ADD ")?;
+					index.fmt_mysql(f)?;
+				}
 				AlterTableAction::DropPrimaryKey => {
 					write!(f, "DROP PRIMARY KEY")?;
+				}
+				AlterTableAction::DropForeignKey {
+					name,
+				} => {
+					write!(f, "DROP FOREIGN KEY {}", escape_mysql_ident(name))?;
+				}
+				AlterTableAction::DropConstraint {
+					name,
+				} => {
+					write!(f, "DROP CONSTRAINT {}", escape_mysql_ident(name))?;
+				}
+				AlterTableAction::DropCheck {
+					name,
+				} => {
+					write!(f, "DROP CHECK {}", escape_mysql_ident(name))?;
+				}
+				AlterTableAction::TableComment(comment) => {
+					write!(f, "COMMENT = '{}'", comment.replace('\'', "''"))?;
+				}
+				AlterTableAction::AutoIncrement(n) => {
+					write!(f, "AUTO_INCREMENT = {n}")?;
 				}
 				AlterTableAction::DropIndex {
 					name,

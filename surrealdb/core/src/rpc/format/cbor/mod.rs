@@ -1,7 +1,12 @@
+//! CBOR decoding for values that reach the server. Each decoder reads its item under one regex
+//! compilation budget ([`with_decode_budget`]), so the regexes one request carries are bounded
+//! together.
+
 pub use surrealdb_types::cbor::{
 	TAG_BIGDECIMAL, TAG_DATE, TAG_F16, TAG_F32, TAG_I8, TAG_I16, TAG_I32, TAG_INTERVAL, TAG_REGEX,
 	TAG_TIME, TAG_TIMESTAMP, TAG_U8, TAG_U16, TAG_U32, TAG_U64, encode, encode_v2,
 };
+use surrealdb_types::regex_engine::with_decode_budget;
 use surrealdb_types::{RecordId, Value, cbor as convert};
 
 /// A record id a client wrote as text, read with the SurrealQL parser.
@@ -11,21 +16,21 @@ fn record_id(input: &str) -> anyhow::Result<RecordId> {
 
 const RECORD_ID: Option<convert::RecordIdParser> = Some(record_id);
 
-/// A decoded CBOR item as a public value.
-pub(crate) fn to_value(item: ciborium::Value) -> anyhow::Result<Value> {
-	convert::to_value(item, RECORD_ID)
+/// A parsed CBOR item as a public value.
+pub(crate) fn to_value(item: surrealdb_cbor::Item) -> anyhow::Result<Value> {
+	with_decode_budget(|| convert::to_value(item, RECORD_ID))
 }
 
-pub(crate) fn to_value_v2(item: ciborium::Value) -> anyhow::Result<Value> {
-	convert::to_value_v2(item, RECORD_ID)
+pub(crate) fn to_value_v2(item: surrealdb_cbor::Item) -> anyhow::Result<Value> {
+	with_decode_budget(|| convert::to_value_v2(item, RECORD_ID))
 }
 
 pub fn decode(bytes: &[u8], recursion_limit: usize) -> anyhow::Result<Value> {
-	convert::decode(bytes, recursion_limit, RECORD_ID)
+	with_decode_budget(|| convert::decode(bytes, recursion_limit, RECORD_ID))
 }
 
 pub fn decode_v2(bytes: &[u8], recursion_limit: usize) -> anyhow::Result<Value> {
-	convert::decode_v2(bytes, recursion_limit, RECORD_ID)
+	with_decode_budget(|| convert::decode_v2(bytes, recursion_limit, RECORD_ID))
 }
 
 /// A client request: the CBOR item at the start of `bytes` (trailing bytes as `decode`), where
@@ -37,10 +42,20 @@ pub fn decode_v2(bytes: &[u8], recursion_limit: usize) -> anyhow::Result<Value> 
 /// the densest plain CBOR decodes to), and nest within `recursion_limit`.
 /// A build without the `shaped` feature refuses blocks as `decode` does.
 pub fn decode_request(bytes: &[u8], recursion_limit: usize) -> anyhow::Result<Value> {
+	with_decode_budget(|| decode_request_inner(bytes, recursion_limit))
+}
+
+fn decode_request_inner(bytes: &[u8], recursion_limit: usize) -> anyhow::Result<Value> {
 	#[cfg(feature = "shaped")]
 	{
-		let encoding = ciborium::de::from_reader_with_recursion_limit(bytes, recursion_limit)
-			.map_err(|e| anyhow::anyhow!(e.to_string()))?;
+		// A request without a shaped block reads straight into a value; one with a block, or one
+		// that does not decode, is read again below, which answers what it answers.
+		let snap = surrealdb_types::regex_engine::save_decode_budget();
+		if let Ok(value) = decode(bytes, recursion_limit) {
+			return Ok(value);
+		}
+		surrealdb_types::regex_engine::restore_decode_budget(snap);
+		let (encoding, _) = surrealdb_cbor::parse(bytes, recursion_limit)?;
 		let mut blocks = convert::RequestBlocks {
 			budget: surrealdb_types::shaped::Budget::new(128 * bytes.len() as u64 + (1 << 20)),
 			limit: recursion_limit,
@@ -55,10 +70,21 @@ pub fn decode_request(bytes: &[u8], recursion_limit: usize) -> anyhow::Result<Va
 }
 
 pub fn decode_request_v2(bytes: &[u8], recursion_limit: usize) -> anyhow::Result<Value> {
+	with_decode_budget(|| decode_request_v2_inner(bytes, recursion_limit))
+}
+
+fn decode_request_v2_inner(bytes: &[u8], recursion_limit: usize) -> anyhow::Result<Value> {
 	#[cfg(feature = "shaped")]
 	{
-		let encoding = ciborium::de::from_reader_with_recursion_limit(bytes, recursion_limit)
-			.map_err(|e| anyhow::anyhow!(e.to_string()))?;
+		// A request without a shaped block reads straight into a value; one with a block, or one
+		// that does not decode, is read again below, which answers what it answers.
+		let snap = surrealdb_types::regex_engine::save_decode_budget();
+		match decode_v2(bytes, recursion_limit) {
+			Ok(value) => return Ok(value),
+			Err(e) if surrealdb_types::regex_engine::decode_budget_exceeded() => return Err(e),
+			Err(_) => surrealdb_types::regex_engine::restore_decode_budget(snap),
+		}
+		let (encoding, _) = surrealdb_cbor::parse(bytes, recursion_limit)?;
 		let mut blocks = convert::RequestBlocks {
 			budget: surrealdb_types::shaped::Budget::new(128 * bytes.len() as u64 + (1 << 20)),
 			limit: recursion_limit,
@@ -74,11 +100,11 @@ pub fn decode_request_v2(bytes: &[u8], recursion_limit: usize) -> anyhow::Result
 
 /// Decode `bytes` as exactly one CBOR item: bytes after the item are an error.
 pub fn decode_exact(bytes: &[u8], recursion_limit: usize) -> anyhow::Result<Value> {
-	convert::decode_exact(bytes, recursion_limit, RECORD_ID)
+	with_decode_budget(|| convert::decode_exact(bytes, recursion_limit, RECORD_ID))
 }
 
 pub fn decode_exact_v2(bytes: &[u8], recursion_limit: usize) -> anyhow::Result<Value> {
-	convert::decode_exact_v2(bytes, recursion_limit, RECORD_ID)
+	with_decode_budget(|| convert::decode_exact_v2(bytes, recursion_limit, RECORD_ID))
 }
 
 /// The `id` of a request envelope whose decoding failed.
@@ -112,11 +138,7 @@ pub fn request_id(bytes: &[u8], recursion_limit: usize) -> Option<Value> {
 		let start = scan.pos;
 		scan.skip_item()?;
 		if is_id {
-			let id: ciborium::Value = ciborium::de::from_reader_with_recursion_limit(
-				&bytes[start..scan.pos],
-				recursion_limit,
-			)
-			.ok()?;
+			let (id, _) = surrealdb_cbor::parse(&bytes[start..scan.pos], recursion_limit).ok()?;
 			let val = to_value_v2(id).ok()?;
 			return if matches!(
 				val,
@@ -781,6 +803,85 @@ mod tests {
 			let v1 = encode(v.clone()).unwrap();
 			let v2 = encode_v2(v.clone()).unwrap();
 			assert_eq!(v1, v2, "pre-existing value {v:?} changed bytes between cbor and cbor.2");
+		}
+	}
+
+	#[cfg(feature = "shaped")]
+	#[test]
+	fn regexes_preceding_a_shaped_block_do_not_double_charge_the_decode_budget() {
+		use std::sync::Arc;
+
+		use surrealdb_types::shaped::{Shape, ShapeDef, ShapeScope, block_contents, write_block};
+
+		let shape = Arc::new(Shape::new(ShapeDef::object(false, &[])).expect("a shape"));
+		let mut scope = ShapeScope::new();
+		let mut framed = Vec::new();
+		write_block(&mut framed, &mut scope, std::iter::once((&shape, 1u32, &[][..])))
+			.expect("frames");
+		let contents = block_contents(&framed).expect("a block").to_vec();
+		let block = Cbor::Tag(57, Box::new(Cbor::Bytes(contents)));
+
+		let regex_count = 150;
+		let regexes: Vec<Cbor> = (0..regex_count)
+			.map(|i| Cbor::Tag(TAG_REGEX, Box::new(text(&format!("^before_block_{i}$")))))
+			.collect();
+		let request = encode_cbor(&Cbor::Map(vec![
+			(text("id"), 1.into()),
+			(text("method"), text("query")),
+			(text("params"), Cbor::Array(vec![Cbor::Array(regexes), block])),
+		]));
+
+		// A budget that holds each regex once: the read that meets the block is rolled back
+		// before the request is read again.
+		let budget = regex_count * (2 << 10);
+		let Value::Object(decoded) =
+			surrealdb_types::regex_engine::with_custom_decode_budget(budget, || {
+				decode_request_v2(&request, 64)
+			})
+			.expect("regexes before shaped block must decode")
+		else {
+			panic!("expected request object");
+		};
+		let Value::Array(params) = &decoded["params"] else {
+			panic!("expected params array");
+		};
+		assert_eq!(params.len(), 2);
+		let Value::Array(decoded_regexes) = &params[0] else {
+			panic!("expected regex array");
+		};
+		assert_eq!(decoded_regexes.len(), regex_count);
+		let Value::Array(rows) = &params[1] else {
+			panic!("expected shaped block rows array");
+		};
+		assert_eq!(rows.len(), 1);
+	}
+
+	#[test]
+	fn a_request_holds_hundreds_of_regexes() {
+		for (name, distinct) in [("repeated", false), ("distinct", true)] {
+			let regexes: Vec<Cbor> = (0..300)
+				.map(|i| {
+					let pattern = match distinct {
+						true => format!("^request_{name}_{i}$"),
+						false => format!("^request_{name}$"),
+					};
+					Cbor::Tag(TAG_REGEX, Box::new(text(&pattern)))
+				})
+				.collect();
+			let request = encode_cbor(&Cbor::Map(vec![
+				(text("id"), 1.into()),
+				(text("method"), text("query")),
+				(text("params"), Cbor::Array(regexes)),
+			]));
+			let Value::Object(decoded) = decode_request_v2(&request, 64)
+				.unwrap_or_else(|e| panic!("300 {name} regexes decode: {e}"))
+			else {
+				panic!("expected request object");
+			};
+			let Value::Array(params) = &decoded["params"] else {
+				panic!("expected params array");
+			};
+			assert_eq!(params.len(), 300);
 		}
 	}
 

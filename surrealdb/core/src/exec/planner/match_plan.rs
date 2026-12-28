@@ -82,6 +82,12 @@ enum SearchRouting {
 	Shortest {
 		selector: ShortestSelector,
 	},
+	/// A search ranked by total cost (the `CHEAPEST` family), via the
+	/// `CheapestPathExpand` cheapest-first search. The selector compares the
+	/// costs of paths where the shortest family compares their lengths.
+	Cheapest {
+		selector: ShortestSelector,
+	},
 }
 
 /// The fold of a [`MatchPlan`]'s stages into one node of `backend`.
@@ -125,6 +131,22 @@ fn resolve_path_search(search: Option<PathPrefixPlan>) -> (PathMode, SearchRouti
 		PathSearch::ShortestGroups {
 			count,
 		} => SearchRouting::Shortest {
+			selector: ShortestSelector::CountedGroups(count),
+		},
+		PathSearch::AllCheapest => SearchRouting::Cheapest {
+			selector: ShortestSelector::AllShortest,
+		},
+		PathSearch::AnyCheapest => SearchRouting::Cheapest {
+			selector: ShortestSelector::AnyShortest,
+		},
+		PathSearch::CheapestCounted {
+			count,
+		} => SearchRouting::Cheapest {
+			selector: ShortestSelector::Counted(count),
+		},
+		PathSearch::CheapestGroups {
+			count,
+		} => SearchRouting::Cheapest {
 			selector: ShortestSelector::CountedGroups(count),
 		},
 	};
@@ -1149,8 +1171,26 @@ impl<B: BindingBackend> MatchFold<'_, B> {
 
 				// Path-search routing (V2_DESIGN path-search): `None`/`ALL` → every
 				// path (the `PathExpand` DFS); `ANY [k]` and the SHORTEST family →
-				// the bounded `ShortestPathExpand` BFS.
+				// the bounded `ShortestPathExpand` BFS; the CHEAPEST family → the
+				// `CheapestPathExpand` cheapest-first search, with the pattern's cost.
 				let (exec_mode, routing) = resolve_path_search(pattern.search);
+				let (selector, cost) = match routing {
+					SearchRouting::Every => (None, None),
+					SearchRouting::Shortest {
+						selector,
+					} => (Some(selector), None),
+					SearchRouting::Cheapest {
+						selector,
+					} => {
+						let Some(cost) = pattern.cost.clone() else {
+							return Err(EngineError::Internal(
+								"GQL planning: a CHEAPEST path search carries no COST".to_string(),
+							)
+							.into());
+						};
+						(Some(selector), Some(cost))
+					}
+				};
 				// A reverse-anchored selective search (`reversed`) expands from the
 				// pattern's far node; per-endpoint grouping and path length are
 				// symmetric so selection is unaffected, and the operator flips the
@@ -1175,12 +1215,8 @@ impl<B: BindingBackend> MatchFold<'_, B> {
 							group_binding,
 							path_binding,
 							mode: exec_mode,
-							selector: match routing {
-								SearchRouting::Every => None,
-								SearchRouting::Shortest {
-									selector,
-								} => Some(selector),
-							},
+							selector,
+							cost,
 							reversed,
 						},
 					)
@@ -1835,6 +1871,7 @@ mod tests {
 		let pattern = PatternPlan {
 			path_var: None,
 			search: None,
+			cost: None,
 			start: nodestep(0, None),
 			steps: vec![(edgestep(1, Some("e"), ExpandDirection::Out), nodestep(2, None))],
 		};

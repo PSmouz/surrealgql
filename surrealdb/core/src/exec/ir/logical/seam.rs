@@ -217,6 +217,9 @@ pub(crate) struct BindCx<'a> {
 	/// it, rather than as the refusal of the whole top-level statement: the subscripts and filters
 	/// of a write's place ([`Self::deferring_let`]).
 	defers_let: bool,
+	/// The depth of [`Self::kinds`] at which operands that the statement's own ops read are being
+	/// bound ([`Self::binding_own_operands`]): that region runs no statement list.
+	own_operands_at: Option<usize>,
 	/// Whether the text of each expression bound is recorded on the op that computes it: the
 	/// statements under an `EXPLAIN`, which prints their clauses as written.
 	writing: bool,
@@ -232,6 +235,9 @@ pub(crate) struct BindCx<'a> {
 	bundle_table: Option<BundleTable>,
 	/// The table the next write bound writes to, which its statement names only through a value.
 	named_table: Option<surrealdb_strand::TableName>,
+	/// Whether the subjects of a stage bundle's write are being bound
+	/// ([`Self::binding_bundle_subjects`]).
+	bundle_subjects: bool,
 	/// Whether a write of request code that names its one table runs its stages as the bundle the
 	/// compile links for that table ([`Self::links_stages`]).
 	links_stages: bool,
@@ -303,11 +309,13 @@ impl<'a> BindCx<'a> {
 			catalog_touched: false,
 			hoisted: None,
 			defers_let: false,
+			own_operands_at: None,
 			writing: false,
 			deps: ValueDeps::new(),
 			notes: BindNotes::default(),
 			bundle_table: None,
 			named_table: None,
+			bundle_subjects: false,
 			links_stages: false,
 		})
 	}
@@ -619,6 +627,14 @@ impl<'a> BindCx<'a> {
 		self.catalog_may_change() || self.statement_writes || !self.eager
 	}
 
+	/// Whether a read bound now may meet table or index definitions the catalog the statement is
+	/// bound against does not hold: the statement may change the catalog, the read follows a
+	/// statement of its list that may have, or the container runs after a change its planning
+	/// cannot know.
+	pub(crate) fn definitions_may_change(&self) -> bool {
+		self.catalog_may_change() || !self.eager
+	}
+
 	/// Whether the statement bound now is planned with its top-level statement.
 	pub(crate) fn eager(&self) -> bool {
 		self.eager
@@ -680,9 +696,56 @@ impl<'a> BindCx<'a> {
 	}
 
 	/// Whether the statement bound now is one the program plans when it reaches it: one that is
-	/// not planned eagerly, where the container serves such statements.
+	/// not planned eagerly, where the container serves such statements, standing in a statement
+	/// list the program runs as its own block code. That code is the request, a transaction, a
+	/// statement, and a block, an `IF` or a `FOR` in statement or value position, where no
+	/// operand a statement's own ops read is being bound ([`Self::binding_own_operands`]).
+	///
+	/// No other code serves a late-bound statement: a closure body, a loop body, a subquery, an
+	/// operand a statement's own ops read (a source in its `FROM`, a projection), or any other
+	/// region an expression holds may run as a unit of its own, which serves none, and a closure
+	/// may run in a frame that holds another program's late-bound statements. A statement there is
+	/// bound in place, as one after a catalog change is in a container that serves none.
+	///
+	/// A statement bound in place meets the catalog the request was planned with, changed by the
+	/// schema statements written before it in the code the bind reads. A change made by code the
+	/// plan does not show is not seen there: a computed field defined by the body of a function
+	/// called before it is not derived by its reads.
 	pub(crate) fn binds_served(&self) -> bool {
-		self.serves_late && !self.eager
+		self.serves_late
+			&& !self.eager
+			&& self.own_operands_at.is_none()
+			// Every kind is listed, so a new one is judged here rather than bound in place,
+			// where a catalog change made by a call would go unseen.
+			&& self.kinds.iter().all(|kind| match kind {
+				RegionKind::Request
+				| RegionKind::Transaction(_)
+				| RegionKind::Statement(_)
+				| RegionKind::Block
+				| RegionKind::ValueBlock
+				| RegionKind::StatementIf
+				| RegionKind::ValueIf
+				| RegionKind::StatementFor
+				| RegionKind::ValueFor => true,
+				RegionKind::Loop
+				| RegionKind::Subquery
+				| RegionKind::FunctionBody
+				| RegionKind::ClosureBody
+				| RegionKind::PermissionFrame
+				| RegionKind::FieldFrame(_)
+				| RegionKind::EventFrame
+				| RegionKind::SubscriberFrame
+				| RegionKind::Clause(_)
+				| RegionKind::LazyOperand
+				| RegionKind::ErrorScope(_)
+				| RegionKind::ChooseArm
+				| RegionKind::Pipeline
+				| RegionKind::JoinLookupArm
+				| RegionKind::WriteStage
+				| RegionKind::CatalogUnit
+				| RegionKind::Deadline
+				| RegionKind::StoredClause(_) => false,
+			})
 	}
 
 	/// Records `op`, a statement bound as late-bound, as written, and answers the index its
@@ -733,6 +796,29 @@ impl<'a> BindCx<'a> {
 		let outcome = body(self);
 		self.defers_let = outer;
 		outcome
+	}
+
+	/// Runs `body`, which binds in the region being bound operands that the statement's own ops
+	/// read as expressions, and restores the previous setting whether `body` succeeded or not.
+	/// A statement that runs as a group (a read, a write, a schema statement or a `MATCH`) binds
+	/// all of its ops so: its `LIMIT`, its `TIMEOUT`, a source in its `FROM`. While `body` runs,
+	/// that region is no statement list ([`Self::binds_own_operands`]), though its kind may be a
+	/// statement's; a region `body` enters is judged by its own kind.
+	pub(crate) fn binding_own_operands<R>(
+		&mut self,
+		body: impl FnOnce(&mut Self) -> Result<R, IrError>,
+	) -> Result<R, IrError> {
+		let outer = self.own_operands_at.replace(self.kinds.len());
+		let outcome = body(self);
+		self.own_operands_at = outer;
+		outcome
+	}
+
+	/// Whether the point being bound stands directly in the region whose operands
+	/// [`Self::binding_own_operands`] binds, where an op is read by an op of the statement as an
+	/// operand and never runs as a statement of a list.
+	pub(crate) fn binds_own_operands(&self) -> bool {
+		self.own_operands_at == Some(self.kinds.len())
 	}
 
 	/// Answers the refusal hoisted to the top-level statement, and clears it.
@@ -851,6 +937,23 @@ impl<'a> BindCx<'a> {
 			unit: current.unit.clone(),
 		};
 		self.rw.intern_frame(frame)
+	}
+
+	/// Runs `body`, which binds the `INTO` table and the subjects of a write, where `bundled` says
+	/// whether the write is the one of a stage bundle. A bundle's pipelines are numbered by the
+	/// sites of the write it serves, which loads it only where its subjects yielded a value. The
+	/// bundle never evaluates the subjects, so it binds a `BREAK`, `CONTINUE` or `THROW` written
+	/// among them as a value block ([`ExprHost::ends_region_on_divergence`]) rather than as the
+	/// end of its statement, and reaches every site.
+	pub(crate) fn binding_bundle_subjects<R>(
+		&mut self,
+		bundled: bool,
+		body: impl FnOnce(&mut Self) -> Result<R, IrError>,
+	) -> Result<R, IrError> {
+		let outer = mem::replace(&mut self.bundle_subjects, bundled);
+		let outcome = body(self);
+		self.bundle_subjects = outer;
+		outcome
 	}
 
 	/// Runs `body` with every op it creates under `frame`, and restores the frame whether `body`
@@ -1075,11 +1178,13 @@ impl<'a> BindCx<'a> {
 		}
 	}
 
-	/// Binds the row names a statement in value position takes from the frame it is entered from
-	/// to that frame's document, the row [`Self::declare_parent`] binds: `this` and `parent`, and
-	/// `self` as well where `inherits_row` holds. The bindings shadow every outer binding of the
-	/// names, a closure's parameters included. A frame with no row binds none, and neither does an
-	/// element body, whose element is not the document.
+	/// Binds the row names a statement in value position takes from the frame it is entered from:
+	/// `this` (and `self` where `inherits_row` holds) to the frame's row, and `parent` to the
+	/// frame's document, the row [`Self::declare_parent`] binds (which differs from the frame's
+	/// row in a closure body invoked from an element filter, where the row is the element and the
+	/// document is the filter's outer root). The bindings shadow every outer binding of the names,
+	/// a closure's parameters included. A frame with no row binds none, and neither does an element
+	/// body, whose element is not the document.
 	///
 	/// `this` and `parent` are bound as the statement's entry names, which a closure literal the
 	/// statement holds may capture ([`Self::lookup_variable_or_entered`]), where the document is a
@@ -1089,22 +1194,20 @@ impl<'a> BindCx<'a> {
 		if self.field_base.is_some() {
 			return;
 		}
-		let root = self.step_root.filter(|_| self.row.is_some() && self.row == self.step_root_row);
-		let Some(document) = root.or(self.row) else {
+		let Some(row) = self.row else {
 			return;
 		};
-		let invoked = self.closure_row.is_some()
-			&& (self.closure_row == Some(document) || self.step_root == Some(document));
-		let kind = if invoked {
+		let root = self.step_root.filter(|_| Some(row) == self.step_root_row);
+		let document = root.unwrap_or(row);
+		let kind = if self.closure_row == Some(row) {
 			BindingKind::Row
 		} else {
 			BindingKind::Entered
 		};
-		for name in ["this", "parent"] {
-			self.declare_unnamed_as(Strand::new(name), document, kind);
-		}
+		self.declare_unnamed_as(Strand::new("this"), row, kind);
+		self.declare_unnamed_as(Strand::new("parent"), document, kind);
 		if inherits_row {
-			self.declare_unnamed(Strand::new("self"), document);
+			self.declare_unnamed(Strand::new("self"), row);
 		}
 	}
 
@@ -1345,6 +1448,53 @@ impl ExprHost for BindCx<'_> {
 		FieldRead::Plain
 	}
 
+	fn existing_row_field(&self, row: ValueId, name: &Strand) -> Option<ValueId> {
+		if self.writing || name.as_str() != "id" {
+			return None;
+		}
+		let ir = self.rw.ir();
+		let ValueDef::BlockArg {
+			block: row_block,
+			..
+		} = ir.value(row)?.def
+		else {
+			return None;
+		};
+		let mut child_owner: Option<OpId> = None;
+		let mut reached = false;
+		for (entry, kind) in self.stack.iter().zip(&self.kinds).rev() {
+			if entry.block == row_block {
+				reached = true;
+				break;
+			}
+			if !matches!(kind, RegionKind::LazyOperand | RegionKind::ValueIf) {
+				return None;
+			}
+			child_owner = Some(ir.parent_op(entry.region)?);
+		}
+		if !reached {
+			return None;
+		}
+		for &op in &ir.block(row_block)?.ops {
+			if Some(op) == child_owner {
+				break;
+			}
+			let Some(data) = ir.op(op) else {
+				continue;
+			};
+			if data.frame == self.frame
+				&& data.snapshot == self.snapshot
+				&& data.operands.as_slice() == [row]
+				&& matches!(
+					&data.kind,
+					OpKind::Expr(ExprOp::Field { name: held }) if held == name
+				) {
+				return data.results.first().copied();
+			}
+		}
+		None
+	}
+
 	fn aggregating(&self) -> bool {
 		self.aggregating
 	}
@@ -1372,6 +1522,16 @@ impl ExprHost for BindCx<'_> {
 
 	fn bind_loop_site(&mut self, site: LoopSite<'_>) -> Result<Built, IrError> {
 		bind_loop_site(self, site)
+	}
+
+	/// A statement list and a statement end in their terminator, except the statement of a stage
+	/// bundle's write while its subjects are bound ([`BindCx::binding_bundle_subjects`]). Every
+	/// other region is an expression's, whose value its owner reads from the region's `yield`: a
+	/// clause, a `FETCH` path, a lazy operand.
+	fn ends_region_on_divergence(&self) -> bool {
+		self.in_statement_list()
+			|| (!self.bundle_subjects
+				&& matches!(self.kinds.last(), Some(RegionKind::Statement(_))))
 	}
 
 	fn bind_closure(&mut self, closure: &LogicalClosure) -> Result<ValueId, IrError> {

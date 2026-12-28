@@ -183,8 +183,9 @@ async fn statements_of_one_request_each_read_their_own_literal() {
 
 /// A literal that is not the record a statement reads only as its source stays in the statement
 /// as written: a range, a filter's operand (which may choose an index), an ordering, a `LIMIT`,
-/// a literal inside a closure or a subquery. Each is compiled for its own value or with its
-/// request, and answers as main does.
+/// a literal inside a closure or a subquery. A statement that holds one and reads no request
+/// variable is kept for its own text from the second time it is written, and answers as a
+/// statement compiled with its request does.
 #[tokio::test]
 async fn other_literals_are_kept_exactly_or_compiled_with_their_request() {
 	let db = Pair::new(TABLES).await;
@@ -204,7 +205,7 @@ async fn other_literals_are_kept_exactly_or_compiled_with_their_request() {
 			db.same(&owner, sql).await;
 		}
 	}
-	assert_eq!(since(before, db.stats()), stats(0, 0, 0));
+	assert_eq!(since(before, db.stats()), stats(0, 8, 0));
 	// The source is freed; the other literals stay as written and key the compilation.
 	let before = db.stats();
 	for (sql, served) in [
@@ -264,6 +265,34 @@ async fn a_catalog_change_is_read_by_a_kept_literal_source() {
 	assert_eq!(db.same(&alice, &read(1)).await, vec!["[]"]);
 	db.run("REMOVE TABLE ls").await;
 	db.same(&alice, &read(1)).await;
+}
+
+/// A `DEFINE FIELD` whose name, table or comment is read from a request variable is compiled
+/// with its request: a second request with the same text and another binding defines the field
+/// that binding names, as a datastore that keeps no statement does.
+#[tokio::test]
+async fn a_field_defined_from_a_variable_follows_the_binding_of_each_request() {
+	let db = Pair::new(TABLES).await;
+	let owner = TestDb::owner();
+	let define = "DEFINE FIELD OVERWRITE $field ON $table COMMENT $comment";
+	for (field, table, comment) in
+		[("a", "ls", "first"), ("b", "pk", "second"), ("c", "ls", "third")]
+	{
+		let mut vars = Variables::new();
+		vars.insert("field", field);
+		vars.insert("table", table);
+		vars.insert("comment", comment);
+		db.same_with(&owner, define, Some(vars)).await;
+	}
+	for (table, defined, absent) in
+		[("ls", &["'a'", "'c'"][..], "'b'"), ("pk", &["'b'"][..], "'c'")]
+	{
+		let info = db.same(&owner, &format!("INFO FOR TABLE {table} STRUCTURE")).await.concat();
+		for name in defined {
+			assert!(info.contains(&format!("name: {name}")), "{table} lacks {name}: {info}");
+		}
+		assert!(!info.contains(&format!("name: {absent}")), "{table} holds {absent}: {info}");
+	}
 }
 
 /// What a request shows of a statement whose literal a kept compilation frees is the literal as
@@ -401,4 +430,29 @@ async fn literal_sources_in_transactions_lets_and_lists_answer_as_written() {
 			db.same(&owner, sql).await;
 		}
 	}
+}
+
+/// A read that names no variable and is kept for its text is served to each user as that user:
+/// the rows a table permission refuses and the fields a field permission hides stay refused and
+/// hidden, whichever user asked the one before.
+#[tokio::test]
+async fn a_kept_constant_read_is_judged_for_each_user_that_runs_it() {
+	let db = Pair::new(TABLES).await;
+	let before = db.stats();
+	let (owner, alice, bob) = (TestDb::owner(), record_user("alice"), record_user("bob"));
+	for _ in 0..4 {
+		for user in [&alice, &bob, &owner, &alice, &bob] {
+			for sql in [
+				"SELECT VALUE name FROM ls ORDER BY name",
+				"SELECT * FROM ls ORDER BY name",
+				"SELECT * FROM pk WHERE age = 30 ORDER BY name",
+				"SELECT VALUE secret FROM pk WHERE age = 30 ORDER BY name",
+				"SELECT name FROM pk WHERE owner = user:alice ORDER BY name",
+			] {
+				db.same(user, sql).await;
+			}
+		}
+	}
+	let served = since(before, db.stats());
+	assert!(served.hits > 0, "the reads are kept: {served:?}");
 }

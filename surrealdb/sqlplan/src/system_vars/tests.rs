@@ -41,23 +41,40 @@ fn literal(value: LogicalLiteral) -> LogicalExpr {
 fn a_variable_is_typed_as_the_value_it_answers() {
 	for (name, variable) in mysql_system_variables() {
 		let (ty, lowered) = read(&format!("@@{name}"));
+		let is_session_mutable =
+			matches!(*name, "autocommit" | "sql_mode" | "innodb_lock_wait_timeout");
+		let (_, global_lowered) = if is_session_mutable {
+			read(&format!("@@global.{name}"))
+		} else {
+			(ty, lowered.clone())
+		};
 		match variable {
 			SystemVariable::Int(value) => {
 				assert_eq!(ty, SqlType::Int8, "@@{name}");
-				assert_eq!(lowered, literal(LogicalLiteral::Integer(*value)), "@@{name}");
+				assert_eq!(global_lowered, literal(LogicalLiteral::Integer(*value)), "@@{name}");
 			}
 			SystemVariable::Flag(on) => {
 				assert_eq!(ty, SqlType::Int8, "@@{name}");
-				assert_eq!(lowered, literal(LogicalLiteral::Integer(i64::from(*on))), "@@{name}");
+				assert_eq!(
+					global_lowered,
+					literal(LogicalLiteral::Integer(i64::from(*on))),
+					"@@{name}"
+				);
 			}
 			SystemVariable::Text(value) => {
 				assert_eq!(ty, SqlType::Text, "@@{name}");
 				assert_eq!(
-					lowered,
+					global_lowered,
 					literal(LogicalLiteral::String(Strand::from(*value))),
 					"@@{name}"
 				);
 			}
+		}
+		if is_session_mutable {
+			assert!(
+				matches!(lowered, LogicalExpr::If(_)),
+				"session-mutable @@{name} reads live session state"
+			);
 		}
 	}
 }
@@ -179,7 +196,6 @@ fn the_table_holds_nothing_about_the_host() {
 		"tmpdir",
 		"plugin_dir",
 		"lc_messages_dir",
-		"socket",
 		"pid_file",
 		"log_error",
 		"general_log_file",
@@ -209,6 +225,15 @@ fn the_table_holds_nothing_about_the_host() {
 				"@@{name} answers the platform"
 			);
 		}
+	}
+}
+
+#[test]
+fn the_socket_is_an_empty_text_because_the_server_has_no_unix_socket() {
+	assert_eq!(mysql_system_variable("socket"), Some(SystemVariable::Text("")));
+	let empty = literal(LogicalLiteral::String(Strand::from("")));
+	for scoped in ["@@socket", "@@global.socket", "@@GLOBAL.Socket"] {
+		assert_eq!(read(scoped).1, empty, "{scoped}");
 	}
 }
 

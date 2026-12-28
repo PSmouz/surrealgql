@@ -48,15 +48,15 @@ use crate::expr::logical::{LogicalOp, lower, lower_select};
 use crate::expr::statements::{IfelseStatement, SelectStatement, UpdateStatement};
 use crate::expr::{
 	AssignOperator, BinaryOperator, ControlFlow, Data, Expr, Fields, Function, FunctionCall, Idiom,
-	Literal, Param,
+	Literal, Output, Param,
 };
 use crate::val::Value;
 
 /// `$__materialize_parent`: the referenced record whose list a write changes.
 pub(crate) const PARENT: &str = "__materialize_parent";
-/// `$__materialize_child`: the referencing record that joins or leaves the list.
-pub(crate) const CHILD: &str = "__materialize_child";
-/// `$__materialize_add`: whether the write joins the list (`true`) or leaves it.
+/// `$__materialize_remove`: the referencing records leaving the list, in ascending id order.
+pub(crate) const REMOVE: &str = "__materialize_remove";
+/// `$__materialize_add`: the referencing records joining the list, in ascending id order.
 pub(crate) const ADD: &str = "__materialize_add";
 /// `$__materialize_image`: the image of a referencing record its `WHERE` condition is judged on.
 pub(crate) const IMAGE: &str = "__materialize_image";
@@ -113,22 +113,36 @@ fn update_list(dest: &Idiom, value: Expr) -> Result<LogicalOp, ControlFlow> {
 			operator: AssignOperator::Assign,
 			value,
 		}])),
+		output: Some(Output::None),
 		..Default::default()
 	})))
 }
 
-/// `UPDATE $__materialize_parent SET dest = IF $__materialize_add { array::sort(array::union(dest
-/// ?? [], [$child])) } ELSE { array::complement(dest ?? [], [$child]) }`: the child joins the
-/// list, which stays in ascending order and holds it once, or leaves it, the order kept.
+/// Update `$__materialize_parent`'s `dest` list in a single write by removing
+/// `$__materialize_remove` and adding `$__materialize_add` (both sorted, duplicate-free arrays of
+/// referencing record ids), keeping the destination distinct and in ascending id order while
+/// avoiding redundant set/sort passes when either delta or the stored list is empty.
 pub(crate) fn write_statement(dest: &Idiom) -> Result<LogicalOp, ControlFlow> {
-	let child = || Expr::Literal(Literal::Array(vec![param(CHILD)]));
-	let join = call("array::sort", vec![call("array::union", vec![held(dest), child()])]);
-	let leave = call("array::complement", vec![held(dest), child()]);
+	let is_empty = |expr| call("array::is_empty", vec![expr]);
+	let empty_remove_and_held = Expr::Binary {
+		left: Box::new(is_empty(param(REMOVE))),
+		op: BinaryOperator::And,
+		right: Box::new(is_empty(held(dest))),
+	};
+	let only_add = Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![(is_empty(param(ADD)), held(dest))],
+		close: Some(call("array::sort", vec![call("array::union", vec![held(dest), param(ADD)])])),
+	}));
+	let stripped = || call("array::complement", vec![held(dest), param(REMOVE)]);
+	let remove_and_maybe_add = Expr::IfElse(Box::new(IfelseStatement {
+		exprs: vec![(is_empty(param(ADD)), stripped())],
+		close: Some(call("array::sort", vec![call("array::union", vec![stripped(), param(ADD)])])),
+	}));
 	update_list(
 		dest,
 		Expr::IfElse(Box::new(IfelseStatement {
-			exprs: vec![(param(ADD), join)],
-			close: Some(leave),
+			exprs: vec![(empty_remove_and_held, param(ADD)), (is_empty(param(REMOVE)), only_add)],
+			close: Some(remove_and_maybe_add),
 		})),
 	)
 }
@@ -227,7 +241,7 @@ pub(crate) async fn backfill(
 					Err(err) => err,
 				})?;
 			let update_text = format!(
-				"UPDATE {dest_table} SET {dest_field} = array::sort(array::intersect({source}, $__materialize_matching))"
+				"UPDATE {dest_table} SET {dest_field} = array::sort(array::intersect({source}, $__materialize_matching)) RETURN NONE"
 			);
 			let update_stmt = crate::syn::expr(&update_text)?;
 			let update_frame = exec
@@ -236,7 +250,8 @@ pub(crate) async fn backfill(
 			crate::exec::entry::statement(&update_frame, &update_stmt).await?;
 		}
 		None => {
-			let text = format!("UPDATE {dest_table} SET {dest_field} = array::sort({source})");
+			let text =
+				format!("UPDATE {dest_table} SET {dest_field} = array::sort({source}) RETURN NONE");
 			let statement = crate::syn::expr(&text)?;
 			let frame = exec.with_perms_suppressed(true).with_params([mark()]);
 			crate::exec::entry::statement(&frame, &statement).await?;
@@ -317,5 +332,260 @@ mod tests {
 		}
 		let last = res.into_iter().last().unwrap().result.unwrap();
 		assert_eq!(last.to_sql(), "[{ name: 'Alicia', posts: [post:1] }]");
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn bulk_writes_coalesce_per_parent_record() {
+		use crate::exec::vm::CASCADE_UNITS_RUN;
+
+		let ds = Datastore::new("memory").await.unwrap();
+		let ses = Session::owner().with_ns("test").with_db("test");
+
+		for r in ds
+			.execute(
+				"DEFINE NAMESPACE test;
+				 DEFINE DATABASE test;
+				 DEFINE TABLE users SCHEMAFULL;
+				 DEFINE FIELD name ON users TYPE string;
+				 DEFINE FIELD posts_mat ON users TYPE array<record<posts>> DEFAULT [] READONLY;
+				 DEFINE TABLE posts SCHEMAFULL;
+				 DEFINE FIELD title ON posts TYPE string;
+				 DEFINE FIELD author ON posts TYPE option<record<users>> REFERENCE MATERIALIZE INTO users.posts_mat;
+				 CREATE |users:1..=3| SET name = 'User ' + <string>id;",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap()
+		{
+			assert!(r.result.is_ok(), "setup failed: {:?}", r.result);
+		}
+
+		CASCADE_UNITS_RUN.with(|runs| runs.set(0));
+		let res = ds
+			.execute(
+				"CREATE |posts:1..=300| SET title = 'Post', author = type::record('users', (record::id(id) % 3) + 1) RETURN NONE;",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap();
+		assert!(res[0].result.is_ok(), "bulk CREATE failed: {:?}", res[0].result);
+		let create_units = CASCADE_UNITS_RUN.with(|runs| runs.get());
+		assert_eq!(
+			create_units, 3,
+			"expected 3 parent updates for 300 creates, got {create_units}"
+		);
+
+		let verify = ds
+			.execute(
+				"SELECT posts_mat == array::sort(<~(posts FIELD author)) AS eq, array::len(posts_mat) AS len FROM users ORDER BY id;",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap();
+		assert_eq!(
+			verify[0].result.as_ref().unwrap().to_sql(),
+			"[{ eq: true, len: 100 }, { eq: true, len: 100 }, { eq: true, len: 100 }]"
+		);
+
+		CASCADE_UNITS_RUN.with(|runs| runs.set(0));
+		let res = ds
+			.execute(
+				"UPDATE posts SET author = users:2 WHERE author = users:1 RETURN NONE;",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap();
+		assert!(res[0].result.is_ok(), "bulk UPDATE failed: {:?}", res[0].result);
+		let update_units = CASCADE_UNITS_RUN.with(|runs| runs.get());
+		assert_eq!(update_units, 2, "expected 2 parent updates for 100 moves, got {update_units}");
+
+		let verify = ds
+			.execute(
+				"SELECT posts_mat == array::sort(<~(posts FIELD author)) AS eq, array::len(posts_mat) AS len FROM users ORDER BY id;",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap();
+		assert_eq!(
+			verify[0].result.as_ref().unwrap().to_sql(),
+			"[{ eq: true, len: 0 }, { eq: true, len: 200 }, { eq: true, len: 100 }]"
+		);
+
+		CASCADE_UNITS_RUN.with(|runs| runs.set(0));
+		let res = ds.execute("DELETE posts RETURN NONE;", &ses, None).await.unwrap();
+		assert!(res[0].result.is_ok(), "bulk DELETE failed: {:?}", res[0].result);
+		let delete_units = CASCADE_UNITS_RUN.with(|runs| runs.get());
+		assert_eq!(
+			delete_units, 2,
+			"expected 2 parent updates on non-empty parents, got {delete_units}"
+		);
+
+		let verify = ds
+			.execute("SELECT VALUE array::len(posts_mat) FROM users ORDER BY id;", &ses, None)
+			.await
+			.unwrap();
+		assert_eq!(verify[0].result.as_ref().unwrap().to_sql(), "[0, 0, 0]");
+	}
+
+	#[tokio::test]
+	async fn bulk_materialize_preserves_visibility_savepoints_and_cycles() {
+		let ds = Datastore::new("memory").await.unwrap();
+		let ses = Session::owner().with_ns("test").with_db("test");
+
+		// 1. Mid-statement visibility via RETURN dereferencing parent and multi-table target.
+		let res = ds
+			.execute(
+				"DEFINE NAMESPACE test;
+				 DEFINE DATABASE test;
+				 DEFINE TABLE author SCHEMAFULL;
+				 DEFINE FIELD name ON author TYPE string DEFAULT 'x';
+				 DEFINE FIELD slug ON author TYPE option<string>;
+				 DEFINE INDEX idx_slug ON author FIELDS slug UNIQUE;
+				 DEFINE FIELD post_count ON author COMPUTED array::len(posts);
+				 DEFINE FIELD posts ON author TYPE array<record<post>> DEFAULT [] READONLY;
+				 DEFINE FIELD capped ON author TYPE array<record<post>> DEFAULT [] READONLY;
+				 DEFINE TABLE author_ev SCHEMALESS;
+				 DEFINE EVENT ev_author ON author WHEN $event = 'UPDATE' THEN (CREATE author_ev SET target = $after.id, seen_posts = $after.posts);
+				 DEFINE TABLE post SCHEMAFULL;
+				 DEFINE FIELD code ON post TYPE option<string>;
+				 DEFINE INDEX idx_code ON post FIELDS code UNIQUE;
+				 DEFINE FIELD published ON post TYPE bool DEFAULT true;
+				 DEFINE FIELD author ON post TYPE option<record<author>> REFERENCE MATERIALIZE INTO author.posts WHERE published = true;
+				 DEFINE FIELD capped_author ON post TYPE option<record<author>> REFERENCE MATERIALIZE INTO author.capped WHERE array::len(capped_author.capped ?? []) < 2;
+				 CREATE author:a SET name = 'A', slug = 'a';
+				 CREATE author:b SET name = 'B', slug = 'b';
+				 CREATE [post:1, post:2] SET author = author:a RETURN VALUE [id, author.posts];
+				 CREATE |post:3..=6| SET capped_author = author:a RETURN NONE;
+				 SELECT posts, capped, post_count FROM author:a;
+				 SELECT count() FROM author_ev GROUP ALL;",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap();
+		for r in &res {
+			assert!(r.result.is_ok(), "unexpected error: {:?}", r.result);
+		}
+		assert_eq!(
+			res[19].result.as_ref().unwrap().to_sql(),
+			"[[post:1, [post:1]], [post:2, [post:1, post:2]]]"
+		);
+		assert_eq!(
+			res[21].result.as_ref().unwrap().to_sql(),
+			"[{ capped: [post:3, post:4], post_count: 2, posts: [post:1, post:2] }]"
+		);
+		assert_eq!(res[22].result.as_ref().unwrap().to_sql(), "[{ count: 0 }]");
+
+		// 2. Multi-table subject list `[post:1, author:a]` flushes before reading `author:a`.
+		let res = ds
+			.execute(
+				"DEFINE FIELD published ON author TYPE option<bool>;
+				 UPDATE [post:1, author:a] SET published = false;
+				 SELECT published, posts FROM author:a;
+				 SELECT seen_posts FROM author_ev;",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap();
+		for r in &res {
+			assert!(r.result.is_ok(), "multi-table update failed: {:?}", r.result);
+		}
+		assert_eq!(
+			res[2].result.as_ref().unwrap().to_sql(),
+			"[{ posts: [post:2], published: false }]"
+		);
+		assert_eq!(res[3].result.as_ref().unwrap().to_sql(), "[{ seen_posts: [post:2] }]");
+
+		// 3. Savepoint rollback on INSERT IGNORE / ODKU and failing UPSERT leaves zero ghost
+		//    entries.
+		let res = ds
+			.execute(
+				"INSERT INTO post [
+					{ id: post:10, author: author:a, code: 'u1', published: true },
+					{ id: post:10, author: author:b, code: 'u1', published: true }
+				 ] ON DUPLICATE KEY UPDATE author = $input.author;
+				 SELECT posts FROM [author:a, author:b];",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap();
+		assert!(res[0].result.is_ok(), "ODKU failed: {:?}", res[0].result);
+		assert_eq!(
+			res[1].result.as_ref().unwrap().to_sql(),
+			"[{ posts: [post:2] }, { posts: [post:10] }]"
+		);
+
+		let res = ds
+			.execute(
+				"INSERT IGNORE INTO post [
+					{ id: post:11, author: author:a, code: 'u2', published: true },
+					{ id: post:12, author: author:a, code: 'u1', published: true }
+				 ];
+				 SELECT posts FROM author:a;",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap();
+		assert!(res[0].result.is_ok(), "INSERT IGNORE failed: {:?}", res[0].result);
+		assert_eq!(res[1].result.as_ref().unwrap().to_sql(), "[{ posts: [post:2, post:11] }]");
+
+		let res = ds
+			.execute(
+				"UPSERT post:13 SET author = author:a, code = 'u1', published = true;
+				 SELECT posts FROM author:a;",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap();
+		assert!(res[0].result.is_err(), "expected unique index conflict on UPSERT");
+		assert_eq!(res[1].result.as_ref().unwrap().to_sql(), "[{ posts: [post:2, post:11] }]");
+
+		// 4. Self-referential (`node -> node`) and 3-table chain (`leaf -> mid -> root`).
+		let res = ds
+			.execute(
+				"DEFINE TABLE node SCHEMAFULL;
+				 DEFINE FIELD children ON node TYPE array<record<node>> DEFAULT [] READONLY;
+				 DEFINE FIELD parent ON node TYPE option<record<node>> REFERENCE MATERIALIZE INTO node.children;
+				 CREATE [node:1, node:2, node:3] SET parent = IF id = node:1 { NONE } ELSE { node:1 };
+				 UPDATE node:1 REPLACE { parent: NONE };
+				 SELECT id, children FROM node ORDER BY id;
+				 DEFINE TABLE root SCHEMAFULL;
+				 DEFINE FIELD mids ON root TYPE array<record<mid>> DEFAULT [] READONLY;
+				 DEFINE TABLE mid SCHEMAFULL;
+				 DEFINE FIELD root ON mid TYPE record<root> REFERENCE MATERIALIZE INTO root.mids;
+				 DEFINE FIELD leaves ON mid TYPE array<record<leaf>> DEFAULT [] READONLY;
+				 DEFINE TABLE leaf SCHEMAFULL;
+				 DEFINE FIELD mid ON leaf TYPE record<mid> REFERENCE MATERIALIZE INTO mid.leaves;
+				 CREATE root:r;
+				 CREATE [mid:1, mid:2] SET root = root:r;
+				 CREATE |leaf:1..=4| SET mid = IF record::id(id) <= 2 { mid:1 } ELSE { mid:2 };
+				 SELECT mids FROM root:r;
+				 SELECT id, leaves FROM mid ORDER BY id;",
+				&ses,
+				None,
+			)
+			.await
+			.unwrap();
+		for r in &res {
+			assert!(r.result.is_ok(), "self-ref/chain failed: {:?}", r.result);
+		}
+		assert_eq!(
+			res[5].result.as_ref().unwrap().to_sql(),
+			"[{ children: [node:2, node:3], id: node:1 }, { children: [], id: node:2 }, { children: [], id: node:3 }]"
+		);
+		assert_eq!(res[16].result.as_ref().unwrap().to_sql(), "[{ mids: [mid:1, mid:2] }]");
+		assert_eq!(
+			res[17].result.as_ref().unwrap().to_sql(),
+			"[{ id: mid:1, leaves: [leaf:1, leaf:2] }, { id: mid:2, leaves: [leaf:3, leaf:4] }]"
+		);
 	}
 }

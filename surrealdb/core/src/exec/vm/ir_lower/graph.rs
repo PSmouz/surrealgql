@@ -50,8 +50,10 @@
 //! permission and field view when it reads the record. The `WHERE` of a hop is a host pipeline
 //! over the record reached, whose block argument is the row. A hop the physical plan gave a key
 //! condition ([`crate::exec::ir::phys::hop_key`]) judges that pipeline over each adjacency entry
-//! instead, before its edge is read. The bounds of a range subject are host scalars, evaluated
-//! with no row when the hop is taken. The program needs the database context.
+//! instead, before its edge is read. A bound of a range subject is a constant, or a value the
+//! code computes where the lookup stands, before the lookup is taken, which the lookup reads
+//! ([`HopBound::Taken`]): it is evaluated as the lookup's source is, over the same row, arguments
+//! and document, once each time that code runs. The program needs the database context.
 //!
 //! # Reads that go unchecked
 //!
@@ -72,8 +74,9 @@ use std::sync::Arc;
 
 use super::super::plain::ValueData;
 use super::super::program::{
-	CompareOp, DegreeSpec, EdgeSpec, HopRead, HostScalar, Instr, KeyCheck, KeyCond,
-	KeyShape as RecordKey, LookupHop, LookupPage, LookupSpec, NavOp, Operand, ReferenceSubject,
+	CompareOp, DegreeSpec, EdgeSpec, HopBound, HopRead, Instr, KeyCheck, KeyCond,
+	KeyShape as RecordKey, LookupHop, LookupMarkSpec, LookupPage, LookupSpec, NavOp, Operand,
+	ReferenceSubject,
 };
 use super::closure::wrapped_value_loop;
 use super::emit::HopLookup;
@@ -264,6 +267,10 @@ enum Paging {
 /// the statement of its clauses (`ir::build::lookup`), never as a hop.
 const HOP_STATEMENT: &str =
 	"ir_lower::graph: a lookup with clauses of its own, which the binder builds as a statement";
+
+/// Why a hop whose elements a marker binds is never a lookup apart from the hop after it: the
+/// pairs it answers are the answer of the run it ends, never the records a later hop reads.
+const MARK_APART: &str = "ir_lower::graph: a marked hop lowered apart from the hop after it";
 
 /// The hop the loop that defines `value` states, when it is a graph step.
 fn hop_of(ir: &Ir, value: ValueId) -> Option<Hop<'_>> {
@@ -543,38 +550,62 @@ impl Lowerer<'_> {
 				crate::expr::logical::LookupTrace::None
 					| crate::expr::logical::LookupTrace::Partial
 			);
-		if fuse && chain.len() == 1 {
+		// A hop whose elements a marker binds answers pairs only as one lookup with the hop after
+		// it, so a marked hop wrapped in a pipeline of its own joins the chain too.
+		if chain.len() == 1 {
 			let edge = match value_hop_of(ir, source)? {
 				Some(edge) if joins(edge) => Some(edge),
 				Some(_) | None => None,
 			};
 			if let Some(edge) = edge
 				&& standing_region(ir, edge)? == standing_region(ir, last)?
-				&& through_hop(edge, last)?.is_some()
+				&& ((fuse && through_hop(edge, last)?.is_some()) || edge.attrs.mark.is_some())
 			{
 				source = first_operand(edge.data)?;
 				chain.push(edge);
 			}
+		}
+		if chain.iter().all(|hop| hop.attrs.mark.is_none())
+			&& value_hop_of(ir, source)?.is_some_and(|hop| hop.attrs.mark.is_some())
+		{
+			return Err(invariant(MARK_APART));
 		}
 		chain.reverse();
 		let only = chain.iter().any(|hop| hop.attrs.only);
 		if page.is_some() && (only || last.attrs.only_path) {
 			return Err(invariant(HOP_STATEMENT));
 		}
+		// The value the lookup starts from runs before the code that builds its bounds.
+		let src = self.value(source)?;
 		let mut hops = Vec::with_capacity(chain.len());
+		let mut bounds = Vec::new();
+		let mut mark = None;
+		let marker = |hop: Hop<'_>, index: usize, through: bool| {
+			hop.attrs.mark.as_ref().map(|name| LookupMarkSpec {
+				name: name.clone(),
+				hop: index,
+				through,
+				reads: hop.attrs.mark_reads,
+			})
+		};
 		let mut at = 0;
 		while let Some(hop) = chain.get(at).copied() {
-			let through = match chain.get(at + 1) {
-				Some(vertex) if fuse => through_hop(hop, *vertex)?,
+			let vertex = chain.get(at + 1).copied();
+			let through = match vertex {
+				Some(vertex) if fuse => through_hop(hop, vertex)?,
 				_ => None,
 			};
+			let index = hops.len();
 			match through {
 				Some(through) => {
+					mark = mark.or(marker(hop, index, true));
+					mark = mark.or(vertex.and_then(|vertex| marker(vertex, index, false)));
 					hops.push(through);
 					at += 2;
 				}
 				None => {
-					hops.push(self.lookup_hop(hop)?);
+					mark = mark.or(marker(hop, index, false));
+					hops.push(self.lookup_hop(hop, &mut bounds)?);
 					at += 1;
 				}
 			}
@@ -590,8 +621,8 @@ impl Lowerer<'_> {
 			page,
 			window: chain.iter().all(|hop| self.em.serves_hop(hop.op)),
 			trace: last.attrs.trace,
+			mark,
 		};
-		let src = self.value(source)?;
 		let lookup = self.em.lookup(spec)?;
 		self.em.note_hop_lookup(
 			last.op,
@@ -606,6 +637,7 @@ impl Lowerer<'_> {
 			src,
 			dst,
 			frame: self.frame.program,
+			bounds,
 		});
 		self.requires(ContextLevel::Database);
 		Ok(Operand::Reg(dst))
@@ -675,13 +707,18 @@ impl Lowerer<'_> {
 	}
 
 	/// The hop `hop` states: what it reads from each record it is handed, and the host pipeline of
-	/// its `WHERE` over each record it reaches.
+	/// its `WHERE` over each record it reaches. The values of its key bounds that are not
+	/// constants are pushed onto `bounds`, which the lookup reads when it is taken.
 	///
 	/// Its operands after the source are the operands of the key bounds of its range subjects,
 	/// subject by subject, start before end, and then its paging values, which the hop does not
 	/// read. The `WHERE` reads the row of the pipeline the lookup stands in as `$parent`, which the
 	/// lookup binds for every hop's `WHERE`; it reads no other value of that pipeline.
-	fn lookup_hop(&mut self, hop: Hop<'_>) -> Result<LookupHop, IrError> {
+	fn lookup_hop(
+		&mut self,
+		hop: Hop<'_>,
+		bounds: &mut Vec<Operand>,
+	) -> Result<LookupHop, IrError> {
 		let attrs = hop.attrs;
 		let regions = 1 + usize::from(attrs.cond);
 		if hop.data.regions.len() != regions {
@@ -694,7 +731,7 @@ impl Lowerer<'_> {
 				let mut specs = Vec::with_capacity(attrs.subjects.len());
 				for subject in attrs.subjects.iter() {
 					let (start, end) =
-						self.subject_bounds(subject.range.as_ref(), &mut operands)?;
+						self.subject_bounds(subject.range.as_ref(), &mut operands, bounds)?;
 					specs.push(EdgeSpec {
 						table: subject.table.clone(),
 						start,
@@ -714,7 +751,7 @@ impl Lowerer<'_> {
 				let mut subjects = Vec::with_capacity(attrs.subjects.len().max(1));
 				for subject in attrs.subjects.iter() {
 					let (start, end) =
-						self.subject_bounds(subject.range.as_ref(), &mut operands)?;
+						self.subject_bounds(subject.range.as_ref(), &mut operands, bounds)?;
 					let mut prefix = encoded(&subject.table)?;
 					if let Some(field) = &subject.referencing_field {
 						prefix.extend(storekey::encode_vec(field.as_str()).map_err(|_| {
@@ -776,37 +813,40 @@ impl Lowerer<'_> {
 		})
 	}
 
-	/// The bounds of the key range of a subject, each a host scalar the hop evaluates with no row;
-	/// both unbounded for a subject with none. `operands` yields the values the bounds name.
+	/// The bounds of the key range of a subject ([`Self::hop_bound`]); both unbounded for a
+	/// subject with none. `operands` yields the values the bounds name.
 	fn subject_bounds(
 		&mut self,
 		range: Option<&crate::exec::ir::expr::ops::KeyRange>,
 		operands: &mut std::iter::Copied<std::slice::Iter<'_, ValueId>>,
-	) -> Result<(Bound<HostScalar>, Bound<HostScalar>), IrError> {
+		bounds: &mut Vec<Operand>,
+	) -> Result<(Bound<HopBound>, Bound<HopBound>), IrError> {
 		let Some(range) = range else {
 			return Ok((Bound::Unbounded, Bound::Unbounded));
 		};
-		let start = self.bound_scalar(&range.start, operands)?;
-		let end = self.bound_scalar(&range.end, operands)?;
+		let start = self.hop_bound(&range.start, operands, bounds)?;
+		let end = self.hop_bound(&range.end, operands, bounds)?;
 		Ok((start, end))
 	}
 
-	/// One bound of a key range as a host scalar. A key of literal parts is a constant. An array
-	/// or an object key is a host pipeline that builds it from the values it names, which no row
-	/// is read for. A generated key has no value to bound by and answers an invariant error.
-	fn bound_scalar(
+	/// One bound of a key range. A key of literal parts is a constant. An array or an object key
+	/// is built from the values it names by code emitted where the lookup stands, and the value
+	/// it builds is pushed onto `bounds` for the lookup to read. A generated key has no value to
+	/// bound by and answers an invariant error.
+	fn hop_bound(
 		&mut self,
 		bound: &Bound<KeyBound>,
 		operands: &mut std::iter::Copied<std::slice::Iter<'_, ValueId>>,
-	) -> Result<Bound<HostScalar>, IrError> {
-		let (key, wrap): (_, fn(HostScalar) -> Bound<HostScalar>) = match bound {
+		bounds: &mut Vec<Operand>,
+	) -> Result<Bound<HopBound>, IrError> {
+		let (key, wrap): (_, fn(HopBound) -> Bound<HopBound>) = match bound {
 			Bound::Unbounded => return Ok(Bound::Unbounded),
 			Bound::Included(key) => (key, Bound::Included),
 			Bound::Excluded(key) => (key, Bound::Excluded),
 		};
 		let constant = |value: Value| {
 			ValueData::new(value, "a hop's key bound")
-				.map(HostScalar::Const)
+				.map(HopBound::Const)
 				.map_err(|_| IrError::Stale("ir_lower::graph: a key bound"))
 		};
 		let scalar = match key {
@@ -818,42 +858,44 @@ impl Lowerer<'_> {
 			}
 			KeyBound::Array {
 				len,
-			} => HostScalar::Code(self.collection_bound(
+			} => self.collection_bound(
 				&crate::exec::ir::expr::ops::KeyShape::Array {
 					len: *len,
 				},
 				operands,
-			)?),
+				bounds,
+			)?,
 			KeyBound::Object {
 				keys,
-			} => HostScalar::Code(self.collection_bound(
+			} => self.collection_bound(
 				&crate::exec::ir::expr::ops::KeyShape::Object {
 					keys: keys.clone(),
 				},
 				operands,
-			)?),
+				bounds,
+			)?,
 		};
 		Ok(wrap(scalar))
 	}
 
-	/// The host pipeline that emits the array or the object key `shape` names once, over no row.
-	/// The pipeline is built beside the one in flight and reads the values it names afresh.
+	/// The array or the object key `shape` names, built where the lookup stands from the values
+	/// it names, as the value the lookup reads at the next place of `bounds`.
 	fn collection_bound(
 		&mut self,
 		shape: &crate::exec::ir::expr::ops::KeyShape,
 		operands: &mut std::iter::Copied<std::slice::Iter<'_, ValueId>>,
-	) -> Result<u16, IrError> {
-		let aside = self.em.set_aside();
-		let beside = self.beside();
-		let built = self.record_key(shape, operands).and_then(|key| match key {
-			RecordKey::Array(built) | RecordKey::Object(built) => self.emit_value_pipeline(built),
+		bounds: &mut Vec<Operand>,
+	) -> Result<HopBound, IrError> {
+		let built = match self.record_key(shape, operands)? {
+			RecordKey::Array(built) | RecordKey::Object(built) => built,
 			RecordKey::Fixed(_) | RecordKey::Generate(_) | RecordKey::Range(..) => {
-				Err(invariant("a collection key that is not one"))
+				return Err(invariant("a collection key that is not one"));
 			}
-		});
-		self.rejoin(beside);
-		self.em.restore(aside);
-		self.em.host_code(built?)
+		};
+		let at =
+			u16::try_from(bounds.len()).map_err(|_| IrError::Capacity("a lookup's key bounds"))?;
+		bounds.push(built);
+		Ok(HopBound::Taken(at))
 	}
 }
 
@@ -1361,6 +1403,8 @@ mod step_tests {
 			limit: None,
 			start: None,
 			trace: crate::expr::logical::LookupTrace::None,
+			mark: None,
+			mark_reads: false,
 		}
 	}
 
@@ -1849,7 +1893,7 @@ mod step_tests {
 	}
 
 	#[test]
-	fn a_range_subject_bounds_its_edges_by_host_scalars() {
+	fn a_range_subject_bounds_its_edges_by_values_the_lookup_reads() {
 		let mut ranged = subject("knows");
 		ranged.range = Some(KeyRange {
 			start: Bound::Included(KeyBound::Number(3)),
@@ -1867,12 +1911,42 @@ mod step_tests {
 			panic!("one edge table");
 		};
 		assert!(
-			matches!(&spec.start, Bound::Included(HostScalar::Const(v)) if **v == Value::from(3_i64))
+			matches!(&spec.start, Bound::Included(HopBound::Const(v)) if **v == Value::from(3_i64))
 		);
-		assert!(matches!(&spec.end, Bound::Excluded(HostScalar::Code(0))));
-		let code = &program.host_code[0].code;
-		assert!(code.iter().any(|i| matches!(i, Instr::NewArray { .. })));
-		assert!(code.iter().any(|i| matches!(i, Instr::ArrayPush { .. })));
+		assert!(matches!(&spec.end, Bound::Excluded(HopBound::Taken(0))));
+		// The array key is built where the lookup stands, and the lookup reads it.
+		assert!(program.host_code.is_empty());
+		let code = &program.pipelines[0].code;
+		let built = code
+			.iter()
+			.find_map(|i| {
+				if let Instr::NewArray {
+					dst,
+				} = i
+				{
+					Some(*dst)
+				} else {
+					None
+				}
+			})
+			.expect("the key is built");
+		assert!(
+			code.iter().any(|i| matches!(i, Instr::ArrayPush { array, .. } if *array == built))
+		);
+		assert!(code.iter().any(|i| matches!(
+			i,
+			Instr::Lookup { bounds, .. } if bounds[..] == [Operand::Reg(built)]
+		)));
+		// The value the lookup starts from is read before the key is built.
+		let source_at = code
+			.iter()
+			.position(|i| matches!(i, Instr::LoadParam { .. }))
+			.expect("the source is read");
+		let built_at = code
+			.iter()
+			.position(|i| matches!(i, Instr::NewArray { .. }))
+			.expect("the key is built");
+		assert!(source_at < built_at);
 	}
 
 	#[test]

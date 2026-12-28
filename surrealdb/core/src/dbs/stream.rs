@@ -13,10 +13,13 @@
 //! from.
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use futures::Stream;
 use surrealdb_rpc::{QueryResult, QueryStreamItem};
 use surrealdb_types::Error as TypesError;
+
+use crate::ctx::QueryDeadline;
 
 /// A query that has been parsed and is ready to stream its results.
 ///
@@ -30,6 +33,11 @@ pub struct QueryStreamJob {
 	/// `BEGIN` block short-circuits the rest — and a skipped statement emits no
 	/// items at all.
 	pub statement_count: usize,
+	/// Mutable request-scoped query-timeout deadline shared with the streaming
+	/// execution's [`Context`](crate::ctx::Context), so transport wall-clock
+	/// guards observe `ALTER SYSTEM QUERY_TIMEOUT` and `ALTER SYSTEM DROP
+	/// QUERY_TIMEOUT` immediately.
+	pub query_deadline: Arc<QueryDeadline>,
 	/// The execution itself, which sends into the channel it was built with.
 	///
 	/// Drive this while draining that channel; doing both on one task

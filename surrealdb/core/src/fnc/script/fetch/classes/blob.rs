@@ -1,9 +1,15 @@
 //! Blob class implementation
 
+use std::sync::Arc;
+
 use bytes::{Bytes, BytesMut};
 use js::class::Trace;
 use js::prelude::{Coerced, Opt};
 use js::{ArrayBuffer, Class, Ctx, Exception, FromJs, JsLifetime, Object, Result, Value};
+
+use crate::exec::memory::Reservation;
+use crate::fnc::script::fetch::control_flow_message;
+use crate::fnc::script::modules::surrealdb::query::QueryContext;
 
 #[derive(Clone, Copy)]
 pub enum EndingType {
@@ -11,11 +17,24 @@ pub enum EndingType {
 	Native,
 }
 
+fn charge_blob_reservation<'js>(
+	ctx: &Ctx<'js>,
+	reservation: &mut Reservation,
+	additional: usize,
+) -> Result<()> {
+	let _ = reservation.charge(additional);
+	if let Err(cf) = reservation.insist_now() {
+		return Err(Exception::throw_type(ctx, &control_flow_message(cf)));
+	}
+	Ok(())
+}
+
 fn append_blob_part<'js>(
 	ctx: &Ctx<'js>,
 	value: Value<'js>,
 	ending: EndingType,
 	data: &mut BytesMut,
+	reservation: &mut Reservation,
 ) -> Result<()> {
 	#[cfg(windows)]
 	const LINE_ENDING: &[u8] = b"\r\n";
@@ -24,7 +43,9 @@ fn append_blob_part<'js>(
 
 	if let Some(object) = value.as_object() {
 		if let Some(x) = Class::<Blob>::from_object(object) {
-			data.extend_from_slice(&x.borrow().data);
+			let borrow = x.borrow();
+			charge_blob_reservation(ctx, reservation, borrow.data.len())?;
+			data.extend_from_slice(&borrow.data);
 			return Ok(());
 		}
 		if let Some(x) = ArrayBuffer::from_object(object.clone()) {
@@ -34,14 +55,19 @@ fn append_blob_part<'js>(
 			let bytes = unsafe { x.as_bytes() }.ok_or_else(|| {
 				Exception::throw_type(ctx, "Tried to construct blob with detached buffer")
 			})?;
+			charge_blob_reservation(ctx, reservation, bytes.len())?;
 			data.extend_from_slice(bytes);
 			return Ok(());
 		}
 	}
 	let string = Coerced::<String>::from_js(ctx, value)?.0;
 	if let EndingType::Transparent = ending {
+		charge_blob_reservation(ctx, reservation, string.len())?;
 		data.extend_from_slice(string.as_bytes());
 	} else {
+		// Converting `\n` to `\r\n` on Windows can at most double the byte count.
+		let worst_case = string.len().saturating_mul(LINE_ENDING.len());
+		charge_blob_reservation(ctx, reservation, worst_case)?;
 		data.reserve(string.len());
 		let mut iter = string.as_bytes().iter().copied();
 		// replace all line endings with native.
@@ -64,6 +90,7 @@ fn append_blob_part<'js>(
 				data.extend([x])
 			}
 		}
+		let _ = reservation.settle(data.len());
 	}
 	Ok(())
 }
@@ -96,9 +123,10 @@ pub(super) fn content_type_from_headers(headers: &reqwest::header::HeaderMap) ->
 #[js::class]
 pub struct Blob {
 	pub(crate) mime: String,
-	// TODO: make bytes?
 	#[qjs(skip_trace)]
 	pub(crate) data: Bytes,
+	#[qjs(skip_trace)]
+	pub(crate) reservation: Option<Arc<Reservation>>,
 }
 
 #[js::methods]
@@ -132,6 +160,13 @@ impl Blob {
 			}
 		}
 
+		let has_memory =
+			ctx.userdata::<QueryContext<'js>>().and_then(|qctx| qctx.context.memory().cloned());
+		let mut reservation = match &has_memory {
+			Some(mem) => mem.pinned_reservation(),
+			None => Reservation::unbounded(),
+		};
+
 		let data = if let Some(parts) = parts.into_inner() {
 			let array = parts
 				.into_array()
@@ -141,15 +176,21 @@ impl Blob {
 
 			for elem in array.iter::<Value>() {
 				let elem = elem?;
-				append_blob_part(&ctx, elem, endings, &mut buffer)?;
+				append_blob_part(&ctx, elem, endings, &mut buffer, &mut reservation)?;
 			}
 			buffer.freeze()
 		} else {
 			Bytes::new()
 		};
+		let reservation = if has_memory.is_some() && !data.is_empty() {
+			Some(Arc::new(reservation))
+		} else {
+			None
+		};
 		Ok(Self {
 			mime: r#type,
 			data,
+			reservation,
 		})
 	}
 
@@ -187,9 +228,15 @@ impl Blob {
 			Some(ct) => normalize_type(ct),
 			None => String::new(),
 		};
+		let reservation = if start < end {
+			self.reservation.clone()
+		} else {
+			None
+		};
 		Blob {
 			mime: content_type,
 			data,
+			reservation,
 		}
 	}
 

@@ -681,3 +681,36 @@ async fn websocket_connection_starts_in_its_scope() {
 		.await;
 	assert_eq!(res["result"][1]["result"], json!(["foo", "baz"]), "{res}");
 }
+
+#[tokio::test]
+async fn sql_websocket_answers_long_and_short_results_in_order() {
+	use futures::{SinkExt, StreamExt};
+	use tokio_tungstenite::tungstenite::Message;
+	use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+	let server = TestServer::start().await;
+	let mut request = format!("ws://{}/ns/foo/db/bar/sql", server.address)
+		.into_client_request()
+		.expect("a websocket request");
+	request
+		.headers_mut()
+		.insert("Authorization", "Basic cm9vdDpyb290".parse().expect("a basic header"));
+	let (mut ws, _) = tokio_tungstenite::connect_async(request).await.expect("connect");
+	// A result longer than the socket writes through tungstenite's buffer, then a short one.
+	ws.send(Message::Text("RETURN string::repeat('ab', 100000)".into())).await.expect("send");
+	ws.send(Message::Text("RETURN 1".into())).await.expect("send");
+	let mut read = async || {
+		let message = tokio::time::timeout(std::time::Duration::from_secs(30), ws.next())
+			.await
+			.expect("a message within the read timeout")
+			.expect("an open connection")
+			.expect("a websocket message");
+		let Message::Text(text) = message else {
+			panic!("a text message, got {message:?}");
+		};
+		serde_json::from_str::<Value>(&text).expect("json")
+	};
+	let long = read().await;
+	assert_eq!(long[0]["result"].as_str().map(str::len), Some(200_000), "{}", long[0]["status"]);
+	let short = read().await;
+	assert_eq!(short[0]["result"], json!(1), "{short}");
+}

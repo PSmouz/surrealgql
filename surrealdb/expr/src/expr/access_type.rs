@@ -9,6 +9,7 @@ use crate::expr::{Algorithm, CoverStmts, Expr, Literal};
 /// The type of access methods available
 
 #[derive(Debug, Hash, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum AccessType {
 	Record(Box<RecordAccess>),
 	Jwt(JwtAccess),
@@ -83,6 +84,7 @@ impl Default for JwtAccess {
 }
 
 #[derive(Debug, Hash, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct JwtAccessIssue {
 	pub alg: Algorithm,
 	pub key: Expr,
@@ -100,6 +102,7 @@ impl Default for JwtAccessIssue {
 }
 
 #[derive(Debug, Hash, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum JwtAccessVerify {
 	Key(JwtAccessVerifyKey),
 	Jwks(JwtAccessVerifyJwks),
@@ -113,6 +116,7 @@ impl Default for JwtAccessVerify {
 	}
 }
 #[derive(Debug, Hash, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct JwtAccessVerifyKey {
 	pub alg: Algorithm,
 	pub key: Expr,
@@ -130,11 +134,13 @@ impl Default for JwtAccessVerifyKey {
 }
 
 #[derive(Debug, Hash, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct JwtAccessVerifyJwks {
 	pub url: Expr,
 }
 
 #[derive(Debug, Hash, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RecordAccess {
 	pub signup: Option<Expr>,
 	pub signin: Option<Expr>,
@@ -156,6 +162,7 @@ impl Default for RecordAccess {
 }
 
 #[derive(Debug, Hash, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BearerAccess {
 	pub kind: BearerAccessType,
 	pub subject: BearerAccessSubject,
@@ -175,6 +182,7 @@ impl Default for BearerAccess {
 }
 
 #[derive(Debug, Hash, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum BearerAccessType {
 	Bearer,
 	Refresh,
@@ -191,6 +199,7 @@ impl BearerAccessType {
 }
 
 #[derive(Debug, Hash, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum BearerAccessSubject {
 	Record,
 	User,

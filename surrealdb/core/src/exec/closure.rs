@@ -92,7 +92,6 @@ pub(crate) async fn invoke_in(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-	use std::sync::Arc;
 
 	use super::invoke_in;
 	use crate::dbs::{Session, Variables};
@@ -114,7 +113,7 @@ mod tests {
 		let ds = Datastore::new("memory").await.unwrap();
 		let session = Session::owner().with_ns("test").with_db("test");
 		let mut ctx = ds.setup_ctx().unwrap();
-		ctx.set_transaction(Arc::new(ds.transaction(TransactionType::Read).await.unwrap()));
+		ctx.set_transaction(ds.transaction(TransactionType::Read).await.unwrap());
 		let ctx = ctx.freeze();
 		let opt = ds.setup_options(&session);
 		invoke_in(closure, &ctx, &opt, None, args).await

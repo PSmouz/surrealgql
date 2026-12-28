@@ -20,14 +20,19 @@ pub use json::{JsonTable, JsonTableColumn};
 pub use literal::Literal;
 pub use op::{BinaryOperator, UnaryOperator};
 pub use stmt::{
-	AlterDomainAction, AlterDomainStmt, AlterTableAction, AlterTableStmt, AlterTypeAction,
+	AlterDomainAction, AlterDomainStmt, AlterIndexStmt, AlterPolicyStmt, AlterRoleAction,
+	AlterRoleStmt, AlterSequenceStmt, AlterTableAction, AlterTableStmt, AlterTypeAction,
 	AlterTypeStmt, ColumnConstraint, ColumnDef, CommonTableExpr, CompositeAttribute, CopyDirection,
 	CopyFormat, CopyOptions, CopyStmt, CopyTarget, CreateCompositeTypeStmt, CreateDomainStmt,
-	CreateExtensionStmt, CreateIndexStmt, CreateSchemaStmt, CreateTableStmt, CreateTypeStmt,
-	CreateViewStmt, DeallocateStmt, DeleteStmt, DistinctClause, DomainConstraint,
-	DomainConstraintKind, DropObjectType, DropStmt, EnumValuePlacement, ExecuteStmt, ExplainStmt,
-	IndexElem, InsertStmt, IsolationLevel, JoinCondition, JoinType, LockingClause, LockingStrength,
-	LockingWaitPolicy, OnConflictAction, OnConflictClause, PrepareStmt, RelOption, ResTarget,
-	ResetStmt, SelectStmt, SetClause, SetOpKind, SetOperation, SetStmt, ShowStmt, Statement,
-	TableAlias, TableConstraint, TableRef, TransactionStmt, UpdateStmt, WindowDef, WithClause,
+	CreateExtensionStmt, CreateIndexStmt, CreatePolicyStmt, CreateRoleStmt, CreateSchemaStmt,
+	CreateSequenceStmt, CreateTableStmt, CreateTypeStmt, CreateViewStmt, DeallocateStmt,
+	DeleteStmt, DiscardStmt, DiscardTarget, DistinctClause, DoStmt, DomainConstraint,
+	DomainConstraintKind, DropObjectType, DropPolicyStmt, DropRoleStmt, DropStmt,
+	EnumValuePlacement, ExecuteStmt, ExplainOption, ExplainStmt, GrantStmt, IdentityGeneration,
+	IdentityOptions, IndexElem, InsertStmt, IsolationLevel, JoinCondition, JoinType, LockingClause,
+	LockingStrength, LockingWaitPolicy, MaterializedViewClauses, OnCommitAction, OnConflictAction,
+	OnConflictClause, PolicyCommand, PrepareStmt, PrivilegeKind, RefreshMaterializedViewStmt,
+	RelOption, ResTarget, ResetStmt, RevokeStmt, RoleOptions, SelectStmt, SetClause, SetOpKind,
+	SetOperation, SetStmt, ShowStmt, Statement, TableAlias, TableConstraint, TablePrivilege,
+	TableRef, TransactionStmt, UnsupportedStmt, UpdateStmt, WindowDef, WithClause,
 };

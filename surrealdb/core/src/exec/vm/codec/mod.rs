@@ -143,14 +143,24 @@ pub(crate) fn encode_id(codec: &'static Codec, ty: TypeId, value: &Value) -> Res
 /// Encode `value` as type `name`, at its current revision. A catalog type is
 /// written for a store at the legacy feature level, in `revision`.
 pub(crate) fn encode(codec: &'static Codec, name: &str, value: &Value) -> Result<Vec<u8>> {
+	encode_at(codec, name, value, &EncodeContext::LEGACY)
+}
+
+/// [`encode`] at the level `ctx` gives: a catalog type is written in the grammar of that level,
+/// and refused where it holds a clause the level does not admit.
+pub(crate) fn encode_at(
+	codec: &'static Codec,
+	name: &str,
+	value: &Value,
+	ctx: &EncodeContext<'_>,
+) -> Result<Vec<u8>> {
 	if name == UTF8 {
 		let Value::String(s) = value else {
 			bail!("a {UTF8} value that is not a string: {value:?}");
 		};
 		return Ok(s.as_bytes().to_vec());
 	}
-	encode_desc(codec, codec.lookup(name)?, value, &EncodeContext::LEGACY)
-		.map(|encoded| encoded.bytes)
+	encode_desc(codec, codec.lookup(name)?, value, ctx).map(|encoded| encoded.bytes)
 }
 
 /// Encode `value` as the type `desc` describes.

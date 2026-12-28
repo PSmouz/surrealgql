@@ -85,6 +85,15 @@ impl<T: Clone, E: Clone> SessionEntry<T, E> {
 		self.guard().clone()
 	}
 
+	/// The payload of this session if it is established and satisfies
+	/// `predicate`, cloned only on a match.
+	pub fn established_matching(&self, predicate: &mut impl FnMut(&T) -> bool) -> Option<T> {
+		match self.guard().as_ref() {
+			Some(Ok(payload)) if predicate(payload) => Some(payload.clone()),
+			_ => None,
+		}
+	}
+
 	/// Publishes the outcome of establishing this session.
 	///
 	/// A failure is published rather than swallowed so that waiters fail with
@@ -183,6 +192,19 @@ impl<T: Clone, E: Clone + From<SessionError>> SessionRegistry<T, E> {
 	/// notification, say, which has nowhere to go if its session is gone.
 	pub fn established(&self, id: Uuid) -> Option<Established<T, E>> {
 		self.map().live.get(&id).cloned()?.outcome()
+	}
+
+	/// The first established session whose payload satisfies `predicate`,
+	/// without waiting for sessions that are still being established.
+	///
+	/// Used when work arrives named by something a session owns — a live query
+	/// id on a `Killed` notification, which the datastore queues without a
+	/// session — rather than by the session id itself.
+	pub fn find_established(&self, mut predicate: impl FnMut(&T) -> bool) -> Option<T> {
+		// The registry lock is released before any session is inspected, so the
+		// scan never holds it while taking a session's own lock.
+		let entries: Vec<_> = self.map().live.values().cloned().collect();
+		entries.iter().find_map(|entry| entry.established_matching(&mut predicate))
 	}
 
 	/// Ends a session, failing anything waiting on it.
@@ -316,5 +338,23 @@ mod tests {
 
 		assert!(matches!(waiter.await.unwrap(), Err(SessionError::NotFound(_))));
 		assert!(matches!(sessions.resolve(Uuid::new_v4()).await, Err(SessionError::NotFound(_))));
+	}
+
+	#[test]
+	fn find_established_returns_the_matching_live_session() {
+		let sessions = registry();
+		let pending = Uuid::new_v4();
+		let failed = Uuid::new_v4();
+		let ended = Uuid::new_v4();
+		let matching = Uuid::new_v4();
+
+		drop(sessions.entry(pending));
+		sessions.entry(failed).publish(Err(SessionError::NotFound(failed)));
+		sessions.entry(ended).publish(Ok(5));
+		sessions.end(ended);
+		sessions.entry(matching).publish(Ok(9));
+
+		assert_eq!(sessions.find_established(|&v| v == 5), None);
+		assert_eq!(sessions.find_established(|&v| v == 9), Some(9));
 	}
 }

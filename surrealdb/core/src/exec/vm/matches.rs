@@ -161,6 +161,11 @@ pub(crate) struct MatchesEval {
 	/// [`Error::NoIndexFoundForMatch`] when the expression is unregistered or
 	/// unresolvable.
 	executor_tables: ExecutorTables,
+	/// The watched table when this operator belongs to a `LIVE SELECT`
+	/// subscriber clause: the operand's in-memory value is analyzed with the
+	/// covering full-text index's analyzer and compared against the query terms
+	/// without reading index bitmaps.
+	subscriber_table: Option<TableName>,
 	/// The expression as the error names it: `left operator right`.
 	sql: String,
 	/// Per-row-table resolution cache.
@@ -179,6 +184,7 @@ impl MatchesEval {
 		probe: Option<MatchProbe>,
 		registered: bool,
 		executor_tables: ExecutorTables,
+		subscriber_table: Option<TableName>,
 		sql: String,
 	) -> Self {
 		Self {
@@ -186,6 +192,7 @@ impl MatchesEval {
 			probe,
 			registered,
 			executor_tables,
+			subscriber_table,
 			sql,
 			resolution: tokio::sync::Mutex::new(HashMap::new()),
 			resolved_queries: tokio::sync::Mutex::new(HashMap::new()),
@@ -287,10 +294,11 @@ impl MatchesEval {
 		let indexes =
 			crate::exec::vm::descriptor::object(tx.all_tb_indexes(ns_id, db_id, table, version))
 				.await?;
-		let indexes = if version.is_none() {
+		let indexes = if version.is_none() && self.subscriber_table.is_none() {
 			// MATCHES must not read a full-text index until durable state
 			// has published it as queryable. Which indexes are online is a
-			// catalog fact, read in one load.
+			// catalog fact, read in one load. Subscriber value evaluation only
+			// uses the index's analyzer and query tokens, never its bitmaps.
 			crate::exec::vm::descriptor::object(filter_online_indexes(
 				tx.as_ref(),
 				ns_id,
@@ -303,6 +311,7 @@ impl MatchesEval {
 		};
 		let local = indexes.iter().find(|idx| {
 			matches!(&idx.index, Index::FullText(_))
+				&& (self.subscriber_table.is_none() || !idx.prepare_remove)
 				&& idx.cols.iter().any(|col| column_path(col).as_ref() == Some(path))
 				&& !(check_perms && index_columns_touch_restricted(&idx.cols, &fields))
 		});
@@ -364,8 +373,8 @@ impl MatchesEval {
 		Ok(MatchTarget::Unresolved)
 	}
 
-	/// Resolve a full-text index on one record-link target table whose first
-	/// column is the remaining path.
+	/// Resolve a full-text index on one record-link target table covering the
+	/// remaining path.
 	#[expect(clippy::too_many_arguments)]
 	async fn resolve_remote_target(
 		&self,
@@ -394,10 +403,7 @@ impl MatchesEval {
 		let index_def = indexes.iter().find(|idx| {
 			matches!(&idx.index, Index::FullText(_))
 				&& !idx.prepare_remove
-				&& idx
-					.cols
-					.first()
-					.is_some_and(|col| column_path(col).as_ref() == Some(remote_field))
+				&& idx.cols.iter().any(|col| column_path(col).as_ref() == Some(remote_field))
 				&& !(check_perms && index_columns_touch_restricted(&idx.cols, &fields))
 		});
 		match index_def {
@@ -449,21 +455,35 @@ impl MatchesEval {
 
 		let query_terms = {
 			let az_fn = StreamingAnalyzerFunction::new(ctx.exec_ctx);
-			// The terms are read through the node's cache, keyed by the table's
-			// catalog version, which the run reads as it reads the version a
-			// compiled unit is kept under.
-			// They are only asked which documents carry them.
-			crate::exec::compiles::seam(fti.extract_membership_terms(
-				frozen,
-				&az_fn,
-				query.to_owned(),
-				true,
-			))
-			.await?
+			if self.subscriber_table.is_some() {
+				crate::exec::compiles::seam(fti.extract_value_terms(&az_fn, query.to_owned()))
+					.await?
+			} else {
+				// The terms are read through the node's cache, keyed by the table's
+				// catalog version, which the run reads as it reads the version a
+				// compiled unit is kept under.
+				// They are only asked which documents carry them.
+				crate::exec::compiles::seam(fti.extract_membership_terms(
+					frozen,
+					&az_fn,
+					query.to_owned(),
+					true,
+				))
+				.await?
+			}
 		};
 
 		Ok((fti, query_terms))
 	}
+}
+
+#[cfg(test)]
+thread_local! {
+	/// How many times this thread has read a record's doc id from its id
+	/// mapping to judge a `MATCHES` on its own table, rather than taking the one
+	/// the scan resolved the row from.
+	pub(crate) static MATCHES_DOC_ID_READS: std::cell::Cell<usize> =
+		const { std::cell::Cell::new(0) };
 }
 
 impl MatchesEval {
@@ -471,9 +491,13 @@ impl MatchesEval {
 	/// operator's left operand, and is called only on the record-link path;
 	/// `right` reads its right operand, and is called only for a probe whose
 	/// query is read when the operator is evaluated ([`MatchProbe::query`]).
+	/// `hint` holds the doc ids of the records the run's last full-text scan
+	/// batch handed on, taken for a row of its table where the operator's index
+	/// reads the same shared doc-id mapping.
 	pub(crate) async fn evaluate<L, F, R, G>(
 		&self,
 		ctx: &EvalContext<'_>,
+		hint: Option<&super::fulltext::DocIdHints>,
 		left: L,
 		right: R,
 	) -> FlowResult<Value>
@@ -483,6 +507,47 @@ impl MatchesEval {
 		R: FnOnce() -> G,
 		G: std::future::Future<Output = FlowResult<Value>>,
 	{
+		if let Some(table) = &self.subscriber_table {
+			if !self.registered {
+				return self.no_index_error();
+			}
+			let target = match &self.probe {
+				None => return self.no_index_error(),
+				Some(
+					probe @ MatchProbe {
+						query: Some(query),
+						..
+					},
+				) => self.resolve_for_table(ctx, table, probe, query).await?,
+				Some(probe) => {
+					let query = right().await?.to_raw_string();
+					self.resolve_for_query(ctx, table, probe, query).await?
+				}
+			};
+			return match target.as_ref() {
+				MatchTarget::Unresolved => self.no_index_error(),
+				MatchTarget::Local(fti, qt) | MatchTarget::Remote(fti, qt) => {
+					if qt.is_empty() {
+						return Ok(Value::Bool(false));
+					}
+					let value = left().await?;
+					if value.is_nullish() {
+						return Ok(Value::Bool(false));
+					}
+					let az_fn = StreamingAnalyzerFunction::new(ctx.exec_ctx);
+					Ok(Value::Bool(
+						crate::exec::compiles::seam(fti.matches_value(
+							&az_fn,
+							qt,
+							self.operator.operator,
+							value,
+						))
+						.await?,
+					))
+				}
+			};
+		}
+
 		// Rows without a record id never match and never error.
 		let Some(rid) = extract_record_id(ctx.value_in_scope().read()?) else {
 			return Ok(Value::Bool(false));
@@ -570,7 +635,17 @@ impl MatchesEval {
 				// Resolve RecordId → DocId, then judge the document as the
 				// transaction holds the index now: a record the statement wrote
 				// after the terms were read is judged as its write left it.
-				let matches = match fti.get_doc_id(&tx, &rid).await? {
+				let hinted =
+					hint.filter(|_| fti.uses_shared_doc_ids()).and_then(|hint| hint.doc_id(&rid));
+				let doc_id = match hinted {
+					Some(doc_id) => Some(doc_id),
+					None => {
+						#[cfg(test)]
+						MATCHES_DOC_ID_READS.with(|reads| reads.set(reads.get() + 1));
+						fti.get_doc_id(&tx, &rid).await?
+					}
+				};
+				let matches = match doc_id {
 					Some(doc_id) => fti.contains_doc_now(&tx, qt, doc_id, self.operator.operator),
 					// Record not in the index → doesn't match
 					None => false,
@@ -602,12 +677,97 @@ impl Clone for MatchesEval {
 			probe: self.probe.clone(),
 			registered: self.registered,
 			executor_tables: self.executor_tables.clone(),
+			subscriber_table: self.subscriber_table.clone(),
 			sql: self.sql.clone(),
 			// The caches are not Clone — the clone lazily re-resolves.
 			resolution: tokio::sync::Mutex::new(HashMap::new()),
 			resolved_queries: tokio::sync::Mutex::new(HashMap::new()),
 		}
 	}
+}
+
+/// Whether `table` (or a record-link target its fields declare) has a usable
+/// full-text index for `path` as `tx` reads the catalog.
+///
+/// Used when registering a `LIVE SELECT` so a subscription whose `MATCHES`
+/// clause resolves to no full-text index is refused at registration time rather
+/// than waiting forever without notifying.
+pub(crate) async fn has_subscriber_match_index(
+	tx: &crate::kvs::Transaction,
+	ns_id: crate::catalog::NamespaceId,
+	db_id: crate::catalog::DatabaseId,
+	table: &TableName,
+	path: &FieldPath,
+	check_perms: bool,
+) -> Result<bool, anyhow::Error> {
+	use crate::catalog::providers::{DatabaseProvider, TableProvider};
+
+	let fields = tx.all_tb_fields(ns_id, db_id, table, None).await?;
+	let indexes = tx.all_tb_indexes(ns_id, db_id, table, None).await?;
+	let indexes = filter_online_indexes(tx, ns_id, db_id, indexes).await?;
+	for idx in indexes.iter() {
+		if let Index::FullText(ft) = &idx.index
+			&& !idx.prepare_remove
+			&& idx.cols.iter().any(|col| column_path(col).as_ref() == Some(path))
+			&& !(check_perms && index_columns_touch_restricted(&idx.cols, &fields))
+			&& tx.get_db_analyzer(ns_id, db_id, &ft.analyzer, None).await.is_ok()
+		{
+			return Ok(true);
+		}
+	}
+
+	if path.segments().len() > 1 {
+		for field in fields.iter() {
+			let Some(Kind::Record(targets)) = &field.field_kind else {
+				continue;
+			};
+			let Some(link) = column_path(&field.name) else {
+				continue;
+			};
+			let Some(remote_field) = path.segments().strip_prefix(link.segments()) else {
+				continue;
+			};
+			if remote_field.is_empty() {
+				break;
+			}
+			if check_perms
+				&& index_columns_touch_restricted(std::slice::from_ref(&field.name), &fields)
+			{
+				return Ok(false);
+			}
+			let remote_field = FieldPath::new(remote_field.to_vec());
+			let mut resolved = false;
+			for target in targets {
+				let target_fields = tx.all_tb_fields(ns_id, db_id, target, None).await?;
+				let target_indexes = tx.all_tb_indexes(ns_id, db_id, target, None).await?;
+				let mut target_ok = false;
+				for idx in target_indexes.iter() {
+					if let Index::FullText(ft) = &idx.index
+						&& !idx.prepare_remove
+						&& idx
+							.cols
+							.iter()
+							.any(|col| column_path(col).as_ref() == Some(&remote_field))
+						&& !(check_perms
+							&& index_columns_touch_restricted(&idx.cols, &target_fields))
+						&& tx.get_db_analyzer(ns_id, db_id, &ft.analyzer, None).await.is_ok()
+					{
+						target_ok = true;
+						break;
+					}
+				}
+				if target_ok {
+					resolved = true;
+				} else {
+					resolved = false;
+					break;
+				}
+			}
+			return Ok(resolved);
+		}
+	}
+
+	Ok(false)
 }
 
 /// The declared position a catalog index column or field name declares.

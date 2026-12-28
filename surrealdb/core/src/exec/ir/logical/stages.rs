@@ -1548,17 +1548,15 @@ pub(crate) fn derivations_of(
 	reads: Option<&[String]>,
 ) -> Option<Vec<Derivation>> {
 	let mut computed = Vec::new();
-	let mut order: Vec<(String, Vec<String>)> = Vec::new();
+	let mut order: Vec<(String, Vec<String>, bool)> = Vec::new();
 	for field in fields {
 		let (Some(stored), Some(body)) = (field.computed.as_ref(), field.computed_logical()) else {
 			continue;
 		};
 		let body = body.ok()?.clone();
 		let name = field.name.field_name()?;
-		order.push((
-			name.to_owned(),
-			crate::expr::computed_deps::extract_computed_deps(stored).fields,
-		));
+		let deps = crate::expr::computed_deps::extract_computed_deps(stored);
+		order.push((name.to_owned(), deps.fields, deps.reads_whole_row));
 		let auth = narrowing_auth_limit(&field.auth_limit).ok()?;
 		computed.push(Derivation {
 			field: DerivedField {
@@ -1571,7 +1569,7 @@ pub(crate) fn derivations_of(
 		});
 	}
 	let needed = reads.map(|reads| needed_fields(&order, reads));
-	let sorted = crate::expr::computed_deps::topological_sort_computed_fields(&order);
+	let sorted = crate::expr::computed_deps::topological_sort_computed_fields_whole_row(&order);
 	let mut slots: Vec<Option<Derivation>> = computed.into_iter().map(Some).collect();
 	Some(
 		sorted
@@ -1589,16 +1587,25 @@ pub(crate) fn derivations_of(
 /// The names of the `COMPUTED` fields that `reads` reaches through `order`. Each field's name is
 /// listed with the fields its body reads: the computed fields among `reads`, and every computed
 /// field one of them reads, transitively.
-fn needed_fields(order: &[(String, Vec<String>)], reads: &[String]) -> Vec<String> {
+fn needed_fields(order: &[(String, Vec<String>, bool)], reads: &[String]) -> Vec<String> {
 	let mut needed: Vec<String> = Vec::new();
 	let mut pending: Vec<&str> = reads.iter().map(String::as_str).collect();
 	while let Some(name) = pending.pop() {
 		if needed.iter().any(|seen| seen == name) {
 			continue;
 		}
-		if let Some((name, deps)) = order.iter().find(|(field, _)| field == name) {
+		if let Some((idx, (name, deps, reads_whole_row))) =
+			order.iter().enumerate().find(|(_, (field, _, _))| field == name)
+		{
 			needed.push(name.clone());
 			pending.extend(deps.iter().map(String::as_str));
+			if *reads_whole_row {
+				for (other_idx, (other, _, other_whole)) in order.iter().enumerate() {
+					if other_idx != idx && (!*other_whole || other_idx < idx) {
+						pending.push(other.as_str());
+					}
+				}
+			}
 		}
 	}
 	needed
@@ -2106,7 +2113,7 @@ fn field_guard_derivations(
 	predicate: &LogicalExpr,
 	registry: &FunctionRegistry,
 ) -> Option<Vec<Derivation>> {
-	use crate::exec::logical::reads::{reads_beneath, reads_row_opaquely};
+	use crate::exec::logical::reads::row_field_reads;
 	let computed: Vec<&str> = fields
 		.iter()
 		.filter(|field| field.computed.is_some())
@@ -2115,14 +2122,12 @@ fn field_guard_derivations(
 	if computed.is_empty() {
 		return Some(Vec::new());
 	}
-	if reads_row_opaquely(predicate, registry) {
+	let Some(read_fields) = row_field_reads(predicate, registry) else {
 		return derivations_of(fields, None);
-	}
+	};
 	let reads: Vec<String> = computed
 		.into_iter()
-		.filter(|name| {
-			reads_beneath(predicate, &[crate::expr::logical::FieldPath::field(name.to_owned())])
-		})
+		.filter(|name| read_fields.contains(*name))
 		.map(str::to_owned)
 		.collect();
 	if reads.is_empty() {
@@ -2194,13 +2199,21 @@ pub(crate) fn indexes_over(
 	};
 	let mut regions = Vec::with_capacity(facts.region_count());
 	for index in indexes.iter().filter(|index| !index.prepare_remove) {
-		for column in canonical_columns(key, &index.cols).iter() {
-			let Some(body) = body_of(Expr::Idiom(column.clone())) else {
-				return unlowerable(facts);
+		for (col_idx, column) in canonical_columns(key, &index.cols).iter().enumerate() {
+			let body = if let Some(key_expr) = index.key_expr(col_idx) {
+				let Some(body) = body_of(key_expr.clone()) else {
+					return unlowerable(facts);
+				};
+				canonical_guard(key, &body).unwrap_or(body)
+			} else {
+				let Some(body) = body_of(Expr::Idiom(column.clone())) else {
+					return unlowerable(facts);
+				};
+				body
 			};
 			regions.push(region(body));
 		}
-		if let Some(guard) = &index.count_cond {
+		if let Some(guard) = index.guard_cond() {
 			let Some(body) = body_of(guard.0.clone()) else {
 				return unlowerable(facts);
 			};
@@ -3322,15 +3335,23 @@ mod tests {
 	/// and nothing else.
 	#[test]
 	fn the_fields_a_clause_derives_are_the_computed_fields_it_reaches() {
-		let order = |entries: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+		let order = |entries: &[(&str, &[&str], bool)]| -> Vec<(String, Vec<String>, bool)> {
 			entries
 				.iter()
-				.map(|(name, reads)| {
-					((*name).to_owned(), reads.iter().map(|read| (*read).to_owned()).collect())
+				.map(|(name, reads, whole)| {
+					(
+						(*name).to_owned(),
+						reads.iter().map(|read| (*read).to_owned()).collect(),
+						*whole,
+					)
 				})
 				.collect()
 		};
-		let fields = order(&[("total", &["net", "tax"]), ("tax", &["net"]), ("label", &["name"])]);
+		let fields = order(&[
+			("total", &["net", "tax"], false),
+			("tax", &["net"], false),
+			("label", &["name"], false),
+		]);
 		let reached = |reads: &[&str]| {
 			let reads: Vec<String> = reads.iter().map(|read| (*read).to_owned()).collect();
 			let mut found = needed_fields(&fields, &reads);

@@ -10,10 +10,10 @@ use surrealdb_kvs::impl_kv_value_revisioned;
 use surrealdb_strand::Strand;
 use surrealdb_types::{SqlFormat, ToSql, write_sql};
 
-use crate::catalog::{FromStored, IdiomText, SurqlText};
+use crate::catalog::{ExprText, FromStored, IdiomText, SurqlText};
 use crate::expr::statements::define::DefineKind;
 use crate::expr::statements::info::InfoStructure;
-use crate::expr::{Cond, Idiom};
+use crate::expr::{Cond, Expr, Idiom, Part};
 use crate::stored::{Stored, impl_stored_id};
 use crate::val::{Array, Number, TableName, Value};
 use crate::{expr as runtime, impl_kv_value_catalog};
@@ -236,7 +236,7 @@ pub const HNSW_PENDING_GUARDS_FORMAT_VERSION: u16 = 6;
 /// allow-list scoring reads the records instead until the index is rebuilt.
 pub const VECTOR_DOC_ELEMENTS_FORMAT_VERSION: u16 = 3;
 
-#[revisioned(revision = 3)]
+#[revisioned(revision = 4)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
 pub struct StoredIndexDefinition {
@@ -277,6 +277,20 @@ pub struct StoredIndexDefinition {
 	#[revision(start = 3)]
 	#[stored(n = 16, default = "bool::default")]
 	pub nulls_not_distinct: bool,
+	/// Optional partial-index filter predicate (`DEFINE INDEX ... WHERE <cond>`).
+	/// Only rows for which this condition evaluates truthy are stored in the index
+	/// and checked for uniqueness. `None` for full-table indexes and definitions
+	/// written before revision 4.
+	#[revision(start = 4)]
+	#[stored(n = 18, since = "4.1")]
+	pub where_cond: Option<CondText>,
+	/// Optional per-column key expressions for expression indexes (`EXPRESSION (<expr>)`).
+	/// When `None`, every key column is read from `cols` as an idiom path. When `Some(exprs)`,
+	/// `exprs.len() == cols.len()`, and each `Some(expr)` entry is evaluated per row in place of
+	/// `cols[i]`.
+	#[revision(start = 4)]
+	#[stored(n = 20, since = "4.1")]
+	pub key_exprs: Option<Vec<Option<ExprText>>>,
 }
 
 impl_kv_value_catalog!(StoredIndexDefinition);
@@ -305,7 +319,9 @@ impl IndexDefinition {
 			name: runtime::Expr::Idiom(runtime::Idiom::field(self.name.clone())),
 			what: runtime::Expr::Table(self.table_name.clone()),
 			cols: self.cols.iter().map(|i| runtime::Expr::Idiom(i.clone())).collect(),
+			key_exprs: self.key_exprs.clone().unwrap_or_default(),
 			index: self.index_to_runtime_definition(),
+			where_cond: self.where_cond.clone(),
 			comment: self
 				.comment
 				.clone()
@@ -319,6 +335,18 @@ impl IndexDefinition {
 impl InfoStructure for IndexDefinition {
 	fn structure(self) -> Value {
 		let index = Value::from(self.index_to_runtime_definition().to_sql());
+		let cols = self
+			.cols
+			.iter()
+			.enumerate()
+			.map(|(i, col)| {
+				if let Some(expr) = self.key_expr(i) {
+					Value::from(format!("EXPRESSION ({})", expr.to_sql()))
+				} else {
+					col.clone().structure()
+				}
+			})
+			.collect();
 		Value::from(map! {
 			"name" => self.name.into(),
 			"table" => Value::String(self.table_name.into()),
@@ -327,8 +355,9 @@ impl InfoStructure for IndexDefinition {
 			// named `value` would render here as `value` while the same
 			// definition's `index` key and plain `INFO FOR TABLE` both render it
 			// as `` `value` ``. The two INFO forms must agree.
-			"cols" => Value::Array(Array(self.cols.iter().map(|i| i.clone().structure()).collect())),
+			"cols" => Value::Array(Array(cols)),
 			"index" => index,
+			"where", if let Some(v) = self.where_cond => Value::from(v.0.to_sql()),
 			"comment", if let Some(v) = self.comment => v.into(),
 			"prepare_remove", if self.prepare_remove => self.prepare_remove.into()
 		})
@@ -794,7 +823,7 @@ impl From<VectorType> for runtime::index::VectorType {
 }
 
 /// HNSW index parameters.
-#[revisioned(revision = 2)]
+#[revisioned(revision = 3)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
 pub struct HnswParams {
@@ -829,6 +858,54 @@ pub struct HnswParams {
 	#[revision(start = 2)]
 	#[stored(n = 20)]
 	pub use_hashed_vector: bool,
+	/// The quantization of the vectors the graph is searched on.
+	#[revision(start = 3)]
+	#[stored(n = 22, since = "4.1", default = "Quantizer::default")]
+	pub quantizer: Quantizer,
+}
+
+/// How a vector index compresses the vectors it scores candidates on.
+#[revisioned(revision = 1)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Hash, Stored)]
+#[stored(since = "4.1")]
+pub enum Quantizer {
+	/// No quantizer beyond the index's own element type.
+	#[default]
+	#[stored(n = 1)]
+	None,
+	/// One sign bit per dimension, scored by Hamming distance and re-ranked exactly.
+	#[stored(n = 2)]
+	Binary {
+		/// Candidates re-ranked exactly per requested neighbour.
+		#[stored(n = 2)]
+		oversample: u8,
+	},
+}
+
+impl From<runtime::index::Quantizer> for Quantizer {
+	fn from(v: runtime::index::Quantizer) -> Self {
+		match v {
+			runtime::index::Quantizer::None => Self::None,
+			runtime::index::Quantizer::Binary {
+				oversample,
+			} => Self::Binary {
+				oversample,
+			},
+		}
+	}
+}
+
+impl From<Quantizer> for runtime::index::Quantizer {
+	fn from(v: Quantizer) -> Self {
+		match v {
+			Quantizer::None => Self::None,
+			Quantizer::Binary {
+				oversample,
+			} => Self::Binary {
+				oversample,
+			},
+		}
+	}
 }
 
 impl From<runtime::index::HnswParams> for HnswParams {
@@ -844,6 +921,7 @@ impl From<runtime::index::HnswParams> for HnswParams {
 			extend_candidates: v.extend_candidates,
 			keep_pruned_connections: v.keep_pruned_connections,
 			use_hashed_vector: v.use_hashed_vector,
+			quantizer: v.quantizer.into(),
 		}
 	}
 }
@@ -861,12 +939,13 @@ impl From<HnswParams> for runtime::index::HnswParams {
 			extend_candidates: v.extend_candidates,
 			keep_pruned_connections: v.keep_pruned_connections,
 			use_hashed_vector: v.use_hashed_vector,
+			quantizer: v.quantizer.into(),
 		}
 	}
 }
 
 /// DiskANN index parameters.
-#[revisioned(revision = 1)]
+#[revisioned(revision = 2)]
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Stored)]
 #[stored(since = "4.0")]
 pub struct DiskAnnParams {
@@ -891,6 +970,10 @@ pub struct DiskAnnParams {
 	/// Whether to use vector hashes for vector retrieval.
 	#[stored(n = 14)]
 	pub use_hashed_vector: bool,
+	/// The quantization of the vectors the graph is searched on.
+	#[revision(start = 2)]
+	#[stored(n = 16, since = "4.1", default = "Quantizer::default")]
+	pub quantizer: Quantizer,
 }
 
 impl From<runtime::index::DiskAnnParams> for DiskAnnParams {
@@ -903,6 +986,7 @@ impl From<runtime::index::DiskAnnParams> for DiskAnnParams {
 			l_build: v.l_build,
 			alpha: v.alpha.into(),
 			use_hashed_vector: v.use_hashed_vector,
+			quantizer: v.quantizer.into(),
 		}
 	}
 }
@@ -917,6 +1001,7 @@ impl From<DiskAnnParams> for runtime::index::DiskAnnParams {
 			l_build: v.l_build,
 			alpha: v.alpha.into(),
 			use_hashed_vector: v.use_hashed_vector,
+			quantizer: v.quantizer.into(),
 		}
 	}
 }
@@ -941,9 +1026,38 @@ pub struct IndexDefinition {
 	pub comment: Option<String>,
 	/// See [`StoredIndexDefinition::nulls_not_distinct`].
 	pub nulls_not_distinct: bool,
+	/// See [`StoredIndexDefinition::where_cond`].
+	pub where_cond: Option<Cond>,
+	/// See [`StoredIndexDefinition::key_exprs`].
+	pub key_exprs: Option<Vec<Option<Expr>>>,
 }
 
 impl IndexDefinition {
+	/// Placeholder idiom stored in `cols[i]` when `key_exprs[i]` holds an expression key.
+	pub fn expr_placeholder_idiom() -> Idiom {
+		Idiom(vec![Part::Doc])
+	}
+
+	/// Return the expression key at column position `col`, if this slot is an expression key.
+	pub fn key_expr(&self, col: usize) -> Option<&Expr> {
+		self.key_exprs.as_ref().and_then(|exprs| exprs.get(col)).and_then(Option::as_ref)
+	}
+
+	/// Whether any column of this index is an expression key.
+	pub fn has_key_exprs(&self) -> bool {
+		self.key_exprs.as_ref().is_some_and(|exprs| exprs.iter().any(Option::is_some))
+	}
+
+	/// Whether this index carries a partial-index `WHERE` filter predicate.
+	pub fn is_partial(&self) -> bool {
+		self.where_cond.is_some()
+	}
+
+	/// The active filter guard for this index (`count_cond` for `COUNT` indexes, `where_cond` for
+	/// partial B-tree indexes).
+	pub fn guard_cond(&self) -> Option<&Cond> {
+		self.count_cond.as_ref().or(self.where_cond.as_ref())
+	}
 	pub fn has_entry_doc_ids(&self) -> bool {
 		matches!(self.index, Index::Idx | Index::Uniq | Index::Spatial)
 			&& self.format_version >= BTREE_ENTRY_DOC_IDS_FORMAT_VERSION
@@ -1074,7 +1188,25 @@ impl FromStored for IndexDefinition {
 				index_id: stored.index_id,
 				name: stored.name.clone(),
 				table_name: TableName::from(stored.table_name.clone()),
-				cols: stored.cols.iter().map(|t| t.compile()).collect::<anyhow::Result<_>>()?,
+				cols: stored
+					.cols
+					.iter()
+					.enumerate()
+					.map(|(i, t)| {
+						if t.as_str() == "@"
+							&& stored
+								.key_exprs
+								.as_ref()
+								.and_then(|v| v.get(i))
+								.and_then(Option::as_ref)
+								.is_some()
+						{
+							Ok(IndexDefinition::expr_placeholder_idiom())
+						} else {
+							t.compile()
+						}
+					})
+					.collect::<anyhow::Result<_>>()?,
 				index: stored.index.clone(),
 				count_cond: if let Index::Count(Some(cond)) = &stored.index {
 					Some(cond.0.compile()?)
@@ -1085,6 +1217,17 @@ impl FromStored for IndexDefinition {
 				format_version: stored.format_version,
 				comment: stored.comment.clone(),
 				nulls_not_distinct: stored.nulls_not_distinct,
+				where_cond: stored.where_cond.as_ref().map(|c| c.0.compile()).transpose()?,
+				key_exprs: stored
+					.key_exprs
+					.as_ref()
+					.map(|exprs| {
+						exprs
+							.iter()
+							.map(|e| e.as_ref().map(|t| t.compile()).transpose())
+							.collect::<anyhow::Result<Vec<_>>>()
+					})
+					.transpose()?,
 			})
 		}
 		build(stored).with_context(|| {
@@ -1114,6 +1257,12 @@ impl IndexDefinition {
 			prepare_remove: self.prepare_remove,
 			format_version: self.format_version,
 			nulls_not_distinct: self.nulls_not_distinct,
+			where_cond: self.where_cond.as_ref().map(|c| CondText(SurqlText::new(c))),
+			key_exprs: self
+				.key_exprs
+				.as_ref()
+				.filter(|exprs| exprs.iter().any(Option::is_some))
+				.map(|exprs| exprs.iter().map(|e| e.as_ref().map(ExprText::new)).collect()),
 		}
 	}
 }
@@ -1227,5 +1376,36 @@ mod tests {
 	fn revision_1_vector_type_variants_keep_their_main_discriminants() {
 		let vector_type = revision_decode::<VectorType>(&revision_encode(&OldVectorType::I16));
 		assert_eq!(vector_type, VectorType::I16);
+	}
+
+	#[test]
+	fn partial_and_expression_index_round_trips_through_stored() {
+		let key_expr = surrealdb_expr::parser::expr(
+			"IF email = NULL OR email = NONE THEN NULL ELSE string::lowercase(email) END",
+		)
+		.expect("parse key expr");
+		let where_expr = surrealdb_expr::parser::expr("deleted_at = NULL OR deleted_at = NONE")
+			.expect("parse where");
+		let def = IndexDefinition {
+			index_id: IndexId(7),
+			name: "idx_lower_active".into(),
+			table_name: TableName::from("users"),
+			cols: vec![Idiom::field("tenant_id"), IndexDefinition::expr_placeholder_idiom()],
+			index: Index::Uniq,
+			count_cond: None,
+			where_cond: Some(Cond(where_expr)),
+			key_exprs: Some(vec![None, Some(key_expr)]),
+			comment: None,
+			prepare_remove: false,
+			format_version: INDEX_FORMAT_VERSION,
+			nulls_not_distinct: false,
+		};
+		let stored = def.to_stored();
+		let round_tripped = IndexDefinition::from_stored(&stored).expect("from_stored");
+		assert_eq!(round_tripped, def);
+		assert!(round_tripped.is_partial());
+		assert!(round_tripped.has_key_exprs());
+		assert!(round_tripped.key_expr(0).is_none());
+		assert!(round_tripped.key_expr(1).is_some());
 	}
 }

@@ -461,6 +461,41 @@ pub(crate) async fn select_permission(
 	})
 }
 
+/// The `UPDATE` permission of `table` in `ctx`, compiled: the guard a locked read judges a record
+/// against before it may hold its lock
+/// ([`crate::exec::operators::fetch::lock_authority`]). Served as the field state is
+/// ([`field_state`]).
+pub(crate) async fn update_permission(
+	ctx: &ExecutionContext,
+	table: &TableName,
+) -> FlowResult<PhysicalPermission> {
+	let cached = from_cache(
+		ctx,
+		table,
+		true,
+		UnitObject::UpdatePermission,
+		super::units::CompiledUnits::update_permissions,
+		|planner| {
+			Box::pin(async move {
+				let descriptor = self::table(ctx, table).await.map_err(ControlFlow::Err)?;
+				crate::exec::permission::table_update_permission_physical(
+					descriptor.definition.as_deref(),
+					planner,
+				)
+				.await
+				.context("Failed to convert permission")
+				.map_err(ControlFlow::Err)
+			})
+		},
+	)
+	.await?;
+	cached.ok_or_else(|| {
+		ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(
+			"an UPDATE permission the compile cache answered nothing for".to_owned(),
+		)))
+	})
+}
+
 /// The index `name` of `descriptor`'s table, as of the stamp it was read at;
 /// `None` where the table defines no such index.
 pub(crate) async fn index(

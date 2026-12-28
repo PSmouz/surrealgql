@@ -40,7 +40,6 @@ use crate::exec::ir::logical::ops::LoopKind;
 use crate::exec::ir::op_kind::OpKind;
 use crate::exec::logical::pipelines::SourceSplit;
 use crate::exec::planner::placement::{NestedUse, PhysicalFacts, SinkKind, SourceKind};
-use crate::exec::vm::payload::ValuesRead;
 use crate::expr::Mock;
 use crate::expr::with::With;
 
@@ -1162,10 +1161,7 @@ pub(super) fn writes_by_shape(op: &PhysOp) -> bool {
 			| PhysOp::Remove(..)
 			| PhysOp::Alter(..)
 			| PhysOp::Rebuild(..)
-			| PhysOp::Values {
-				read: ValuesRead::Locked,
-			}
-	) || matches!(op, PhysOp::RecordScan(attrs) if attrs.for_update)
+	) || op.is_for_update_read()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1235,7 +1231,7 @@ pub(crate) fn table_facts_of(
 	let indexes = admissible_access_candidates(answers, with)?;
 	let withheld_order = match &answers.restricted {
 		RestrictedSelect::Unresolved => return None,
-		RestrictedSelect::None => FieldSet::Some(SmallVec::new()),
+		RestrictedSelect::None => FieldSet::none(),
 		RestrictedSelect::Fields(paths) => {
 			let mut roots: SmallVec<[Strand; 4]> = SmallVec::new();
 			let mut every_field = false;
@@ -1249,7 +1245,7 @@ pub(crate) fn table_facts_of(
 			if every_field {
 				FieldSet::All
 			} else {
-				FieldSet::Some(roots)
+				FieldSet::of(&roots)
 			}
 		}
 	};
@@ -1359,6 +1355,7 @@ mod tests {
 			stated: None,
 			rechecked: false,
 			decode: None,
+			prefilter: None,
 			read: ReadClauses::default(),
 		}))
 	}
@@ -1387,7 +1384,7 @@ mod tests {
 	fn source_kinds_follow_the_access_path() {
 		let lookup = PhysOp::IndexLookup(Box::new(IndexLookupAttrs {
 			table: table("t"),
-			index: index_ref(),
+			index: Some(index_ref()),
 			field: Strand::new("a"),
 			key: LookupKeyShape::Parent,
 			read: ReadClauses::default(),
@@ -1413,6 +1410,11 @@ mod tests {
 			decode: None,
 			read: ReadClauses::default(),
 			topk: None,
+			ids_only: false,
+			reaches_sort: false,
+			order_index: None,
+			order_backward: false,
+			order_key: None,
 		}));
 		let key_range = PhysOp::KeyRangeScan(Box::new(KeyRangeScanAttrs {
 			prefilter: None,
@@ -1659,6 +1661,8 @@ mod tests {
 			prepare_remove: false,
 			format_version: 1,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -1792,12 +1796,12 @@ mod tests {
 	fn a_restricted_field_withholds_its_order() {
 		let mut table_answers = answers(vec![idx(1, "ix", &["x"]), idx(2, "iy", &["y"])]);
 		let open = table_facts_of(&table_answers, None, true).expect("an entry");
-		assert_eq!(open.withheld_order, FieldSet::Some(SmallVec::new()));
+		assert_eq!(open.withheld_order, FieldSet::none());
 		table_answers.restricted = restricted("x.inner");
 		let table_answers =
 			table_answers.with_indexes(vec![idx(1, "ix", &["x"]), idx(2, "iy", &["y"])]);
 		let facts = table_facts_of(&table_answers, None, true).expect("an entry");
-		assert_eq!(facts.withheld_order, FieldSet::Some(smallvec![Strand::from("x")]));
+		assert_eq!(facts.withheld_order, FieldSet::of(&[Strand::from("x")]));
 		// The restricted column's index is not a candidate.
 		assert_eq!(facts.indexes.len(), 1);
 		assert_eq!(facts.indexes[0].index.index, Strand::from("iy"));

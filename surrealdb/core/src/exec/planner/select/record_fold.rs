@@ -350,11 +350,21 @@ fn candidate_record_path(expr: &LogicalExpr) -> Option<(RecordId, Vec<Strand>)> 
 
 /// Subexpressions the fold never descends into: each evaluates in its own
 /// scope at execution time — a nested statement resolves its own predicate
-/// when it is planned, and a closure body runs per invocation, possibly after
-/// writes — so a value folded inside one at plan time would not match what
-/// execution observes.
+/// when it is planned, a closure body runs per invocation, possibly after
+/// writes, and a `KNN` operator's query vector is evaluated once when its
+/// search opens rather than per row in a residual filter — so folding inside
+/// one at plan time would either diverge from what execution observes or
+/// bypass the search's runtime vector checks and lazy open.
 fn is_fold_boundary(expr: &LogicalExpr) -> bool {
-	matches!(expr, LogicalExpr::Subquery(_) | LogicalExpr::Closure(_))
+	matches!(
+		expr,
+		LogicalExpr::Subquery(_)
+			| LogicalExpr::Closure(_)
+			| LogicalExpr::Binary {
+				op: crate::expr::BinaryOperator::NearestNeighbor(_),
+				..
+			}
+	)
 }
 
 /// Collects foldable record-path candidates, stopping at fold boundaries
@@ -386,5 +396,40 @@ fn apply_folds(expr: &mut LogicalExpr, folded: &HashMap<LogicalExpr, Option<Logi
 	}
 	for child in expr.children_mut() {
 		apply_folds(child, folded);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::expr::logical::{LogicalLiteral, lower_expr};
+
+	fn expr(sql: &str) -> LogicalExpr {
+		lower_expr(crate::syn::expr(sql).expect("valid expression")).expect("lowers to logical")
+	}
+
+	#[test]
+	fn knn_operator_is_a_record_fold_boundary_while_sibling_conjuncts_fold() {
+		let mut cond = expr("cat = cfg:1.cat AND embedding <|1, 40|> photo:1.embedding");
+		let mut candidates = Vec::new();
+		collect_candidates(&cond, &mut candidates);
+		assert_eq!(candidates.len(), 1, "only the sibling comparison candidate is collected");
+		assert_eq!(candidates[0].1.table.as_str(), "cfg");
+		assert_eq!(candidates[0].2, vec![Strand::from("cat")]);
+
+		let mut folded = HashMap::new();
+		folded.insert(
+			candidates[0].0.clone(),
+			Some(LogicalExpr::Literal(LogicalLiteral::String(Strand::from("land")))),
+		);
+		folded.insert(
+			expr("photo:1.embedding"),
+			Some(LogicalExpr::Array(vec![
+				LogicalExpr::Literal(LogicalLiteral::Float(1.0)),
+				LogicalExpr::Literal(LogicalLiteral::Float(0.0)),
+			])),
+		);
+		apply_folds(&mut cond, &folded);
+		assert_eq!(cond, expr("cat = 'land' AND embedding <|1, 40|> photo:1.embedding"));
 	}
 }

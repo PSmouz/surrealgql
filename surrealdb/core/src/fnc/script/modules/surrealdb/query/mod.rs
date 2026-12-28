@@ -1,4 +1,6 @@
 use std::cell::{Cell, RefCell};
+#[cfg(feature = "http")]
+use std::sync::{Arc, Mutex as StdMutex};
 
 use js::class::{JsClass, OwnedBorrow, Readable, Trace};
 use js::prelude::{Coerced, Opt};
@@ -15,12 +17,22 @@ pub(crate) use classes::Query;
 
 use crate::ctx::Context;
 
+/// Wall-clock deadline and trip flag for the running script invocation.
+#[cfg(feature = "http")]
+#[derive(Clone, JsLifetime)]
+pub struct ScriptDeadline {
+	pub deadline: Option<web_time::Instant>,
+	pub tripped: Arc<StdMutex<bool>>,
+}
+
 /// A class to carry the data to run subqueries.
 #[derive(JsLifetime)]
 pub struct QueryContext<'js> {
 	pub context: &'js FrozenContext,
 	pub opt: &'js Options,
 	pub doc: Option<&'js CursorDoc>,
+	#[cfg(feature = "http")]
+	pub script_deadline: ScriptDeadline,
 	/// The last `surrealdb.query` the script started, which the next one waits
 	/// for, so that the script's queries run one at a time in the order it
 	/// started them.

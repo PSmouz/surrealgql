@@ -15,6 +15,8 @@
 //!   and their order.
 //! - An enum is a type whose body is a union of its labels.
 
+use std::collections::{BTreeSet, HashMap};
+
 use surrealdb_expr::expr::statements::alter::{
 	AlterStatement, AlterTypeAction, AlterTypeStatement, EnumPosition,
 };
@@ -35,16 +37,19 @@ use surrealdb_strand::Strand;
 use super::super::write::lower_pgsql_expr;
 use super::{domain_of, lower_pgsql_domain_check, map_pgsql_type_in, pgsql_declared_type};
 use crate::SqlType;
-use crate::catalog::{BinderCatalog, DomainCheck, DomainType};
+use crate::catalog::{BinderCatalog, DomainCheck, DomainType, UserTypes};
 use crate::error::PlanError;
+use crate::type_name::engine_type_name;
 
-/// The name a statement gives a type, as the catalog keys it.
+/// The name a statement gives a type, as the catalog keys it: the name the engine holds the type
+/// under ([`engine_type_name`]).
 fn type_name(parts: &[String]) -> Result<String, PlanError> {
 	let (_, name) = crate::namespace::resolve_pgsql_table_name(parts, None)?;
-	Ok(name.as_str().to_owned())
+	Ok(engine_type_name(name.as_str()).into_owned())
 }
 
-/// The domain `name` of `catalog`, looked up as written and as PostgreSQL folds it.
+/// The domain of `catalog` held under the engine name `name`, looked up as written and as
+/// PostgreSQL folds it.
 fn find_domain(catalog: &dyn BinderCatalog, name: &str) -> Option<DomainType> {
 	catalog.domain_type(name).or_else(|| catalog.domain_type(&name.to_lowercase()))
 }
@@ -112,9 +117,10 @@ pub(crate) fn lower_create_domain(
 	super::super::vector_ddl::check_column(&create.data_type)?;
 	if let Some(base) = create.data_type.name.parts.last() {
 		let base = base.trim_end_matches("[]");
-		if find_domain(catalog, base).is_some()
-			|| catalog.composite_type(base).is_some()
-			|| catalog.composite_type(&base.to_lowercase()).is_some()
+		let engine = engine_type_name(base);
+		if find_domain(catalog, &engine).is_some()
+			|| catalog.composite_type(&engine).is_some()
+			|| catalog.composite_type(&engine.to_lowercase()).is_some()
 		{
 			return Err(PlanError::unsupported(format!(
 				"a domain over the user-defined type \"{base}\""
@@ -327,14 +333,11 @@ fn expression_type_refused(
 	} else {
 		Family::Number
 	};
-	let bound = crate::binder::pgsql::bind_expr(
-		default,
-		&crate::QueryScope::new(),
-		catalog,
-		&crate::DialectPolicy::postgres(),
-	)
-	.ok()?;
-	let found = crate::ir::BoundSelect::default().infer_expr_type(&bound, catalog);
+	let policy = crate::DialectPolicy::postgres();
+	let bound =
+		crate::binder::pgsql::bind_expr(default, &crate::QueryScope::new(), catalog, &policy)
+			.ok()?;
+	let found = crate::ir::BoundSelect::default().infer_expr_type(&bound, catalog, &policy);
 	let family = if matches!(
 		found,
 		SqlType::Int2
@@ -673,9 +676,12 @@ pub fn lower_create_enum(create: &PgCreateTypeStmt) -> Result<Vec<Expr>, PlanErr
 	})])
 }
 
-/// Lower `ALTER TYPE name ADD VALUE ...` and `ALTER TYPE name RENAME VALUE ...`.
-pub fn lower_alter_enum(alter: &PgAlterTypeStmt) -> Result<Vec<Expr>, PlanError> {
-	let name = type_name(&alter.name.parts)?;
+/// Lower `ALTER TYPE name ADD VALUE ...`, `RENAME VALUE ...`, and `RENAME TO ...`.
+pub fn lower_alter_enum(
+	alter: &PgAlterTypeStmt,
+	catalog: &dyn BinderCatalog,
+) -> Result<Vec<Expr>, PlanError> {
+	let old_engine = type_name(&alter.name.parts)?;
 	let action = match &alter.action {
 		PgAlterTypeAction::AddValue {
 			if_not_exists,
@@ -696,9 +702,135 @@ pub fn lower_alter_enum(alter: &PgAlterTypeStmt) -> Result<Vec<Expr>, PlanError>
 			from: from.clone(),
 			to: to.clone(),
 		},
+		PgAlterTypeAction::RenameTo {
+			new_name,
+		} => {
+			let (_, old_resolved) =
+				crate::namespace::resolve_pgsql_table_name(&alter.name.parts, Some(catalog))?;
+			let new_resolved = match old_resolved.split_once('.') {
+				Some((schema, _)) if !schema.is_empty() => format!("{schema}.{new_name}"),
+				_ => new_name.clone(),
+			};
+			if old_resolved == new_resolved {
+				return Ok(Vec::new());
+			}
+			let new_engine = engine_type_name(&new_resolved);
+			// Request the table listing ahead of any deferred-check early return so the second
+			// pass loads every table whose column references the renamed type.
+			let tables = catalog.constraint_tables();
+			let mut exprs = Vec::new();
+			if let Some(enum_ty) = catalog.enum_type(&old_resolved) {
+				exprs.push(define(DefineTypeStatement {
+					name: Strand::new(new_engine.clone()),
+					body: union_kind(enum_ty.labels.iter().map(|l| l.label.as_str())),
+					..Default::default()
+				}));
+			} else if let Some(domain) = catalog.domain_type(&old_resolved) {
+				exprs.push(define(DefineTypeStatement {
+					name: Strand::new(new_engine.clone()),
+					body: domain.base.clone(),
+					sql_type: Some(domain.base_type),
+					..Default::default()
+				}));
+			} else if let Some(comp) = catalog.composite_type(&old_resolved) {
+				let mut obj = std::collections::BTreeMap::new();
+				for (fname, fkind) in &comp.fields {
+					obj.insert(Strand::new(fname.as_str()), fkind.clone());
+				}
+				exprs.push(define(DefineTypeStatement {
+					name: Strand::new(new_engine.clone()),
+					body: Kind::Literal(KindLiteral::Object(obj)),
+					..Default::default()
+				}));
+			} else if catalog.defers_schema_checks() {
+				return Ok(Vec::new());
+			} else {
+				return Err(PlanError::UndefinedType(old_resolved));
+			}
+			// Update any column referencing the old type to reference the renamed type before
+			// removing the old type definition. Using `ALTER FIELD` preserves defaults, assertions
+			// and comments while switching the field's type reference.
+			let new_type_kind = Kind::Named(new_engine.to_string());
+			for table in tables {
+				let rid = table.record_id_column.as_deref();
+				for col in &table.columns {
+					let matches_enum = col.enum_held.as_ref().is_some_and(|e| {
+						matches!(
+							&e.reference,
+							crate::catalog::EnumRef::Named(n) if n == &old_resolved
+						)
+					});
+					let matches_domain = col.domain.as_deref() == Some(old_resolved.as_str());
+					let matches_comp = col.composite.as_deref() == Some(old_resolved.as_str());
+					if !matches_enum && !matches_domain && !matches_comp {
+						continue;
+					}
+					let stored = crate::catalog::stored_field_name(&col.name, rid);
+					let base = if let Some(ref held) = col.enum_held {
+						match held.shape {
+							crate::catalog::EnumShape::Scalar => new_type_kind.clone(),
+							crate::catalog::EnumShape::Set => {
+								Kind::Set(Box::new(new_type_kind.clone()), None)
+							}
+							crate::catalog::EnumShape::Array => {
+								Kind::Array(Box::new(new_type_kind.clone()), None)
+							}
+						}
+					} else {
+						new_type_kind.clone()
+					};
+					let field_kind = if col.is_nullable {
+						Kind::either(vec![Kind::None, Kind::Null, base])
+					} else {
+						base
+					};
+					let sql_type = col.declared.as_ref().map(|d| {
+						let new_text = d.canonical_text().replace(&old_resolved, &new_resolved);
+						surrealdb_expr::expr::statements::define::SqlType {
+							dialect: d.dialect(),
+							text: new_text,
+						}
+					});
+					let existing_shape = crate::lower::foreign_key::engine_column_shape(
+						catalog,
+						&table.name,
+						&col.name,
+					);
+					let mut alter_f =
+						surrealdb_expr::expr::statements::alter::AlterFieldStatement {
+							name: Expr::Idiom(surrealdb_expr::expr::Idiom::field(stored)),
+							what: Expr::Table(surrealdb_strand::TableName::from(
+								table.name.as_str(),
+							)),
+							kind: surrealdb_expr::expr::statements::alter::AlterKind::Set(
+								field_kind,
+							),
+							..Default::default()
+						};
+					if existing_shape
+						.is_some_and(|s| s.assert == crate::catalog::ColumnAssert::NotNull)
+					{
+						alter_f.assert = surrealdb_expr::expr::statements::alter::AlterKind::Set(
+							super::not_null_assertion(),
+						);
+					}
+					if let Some(st) = sql_type {
+						alter_f.sql_type =
+							surrealdb_expr::expr::statements::alter::AlterKind::Set(st);
+					}
+					exprs.push(Expr::Alter(Box::new(AlterStatement::Field(Box::new(alter_f)))));
+				}
+			}
+			exprs.push(Expr::Remove(Box::new(RemoveStatement::Type(RemoveTypeStatement {
+				name: Strand::new(old_engine),
+				if_exists: true,
+				object: Some(SqlTypeObject::Type),
+			}))));
+			return Ok(exprs);
+		}
 	};
 	Ok(vec![Expr::Alter(Box::new(AlterStatement::Type(AlterTypeStatement {
-		name: Strand::new(name),
+		name: Strand::new(old_engine),
 		if_exists: false,
 		actions: vec![action],
 	})))])
@@ -722,8 +854,92 @@ pub(crate) fn drop_type(
 		return Err(PlanError::unsupported(format!("{what} ... CASCADE")));
 	}
 	Ok(Expr::Remove(Box::new(RemoveStatement::Type(RemoveTypeStatement {
-		name: Strand::new(name),
+		name: Strand::new(engine_type_name(name)),
 		if_exists,
 		object: Some(object),
 	}))))
+}
+
+/// The removal of every user type in `types`, as `DROP TYPE` and `DROP DOMAIN` remove them, in an
+/// order that removes a type before the types it names: a composite type or a domain is removed
+/// before the enum, domain or composite type of its attribute or base, and otherwise types go in
+/// name order. Each removal tolerates a type that is already gone, so the list is safe to run
+/// after the tables that used the types have been removed.
+///
+/// A type name an enum, a domain and a composite type share is one type to the engine, so it is
+/// removed once.
+pub(crate) fn drop_all_types(types: &UserTypes) -> Vec<Expr> {
+	struct Node<'a> {
+		name: &'a str,
+		names: Vec<String>,
+	}
+	let mut nodes: Vec<Node<'_>> = Vec::new();
+	for enum_type in &types.enums {
+		nodes.push(Node {
+			name: &enum_type.name,
+			names: Vec::new(),
+		});
+	}
+	for domain in &types.domains {
+		let mut names = Vec::new();
+		domain.base.each_named_type(&mut |name| names.push(name.to_owned()));
+		nodes.push(Node {
+			name: &domain.name,
+			names,
+		});
+	}
+	for composite in &types.composites {
+		let mut names = Vec::new();
+		for (_, kind) in &composite.fields {
+			kind.each_named_type(&mut |name| names.push(name.to_owned()));
+		}
+		nodes.push(Node {
+			name: &composite.name,
+			names,
+		});
+	}
+	nodes.sort_by(|a, b| a.name.cmp(b.name));
+	nodes.dedup_by(|a, b| a.name == b.name);
+	let position: HashMap<&str, usize> =
+		nodes.iter().enumerate().map(|(at, node)| (node.name, at)).collect();
+	let reads: Vec<Vec<usize>> = nodes
+		.iter()
+		.map(|node| {
+			let mut named: Vec<usize> =
+				node.names.iter().filter_map(|name| position.get(name.as_str()).copied()).collect();
+			named.sort_unstable();
+			named.dedup();
+			named
+		})
+		.collect();
+	// `readers[at]` is how many types left still name type `at`.
+	let mut readers = vec![0usize; nodes.len()];
+	for named in reads.iter().flatten() {
+		readers[*named] += 1;
+	}
+	let mut ready: BTreeSet<usize> = (0..nodes.len()).filter(|at| readers[*at] == 0).collect();
+	let mut removed = vec![false; nodes.len()];
+	let mut order: Vec<usize> = Vec::with_capacity(nodes.len());
+	while let Some(at) = ready.pop_first() {
+		removed[at] = true;
+		order.push(at);
+		for named in &reads[at] {
+			readers[*named] -= 1;
+			if readers[*named] == 0 {
+				ready.insert(*named);
+			}
+		}
+	}
+	// Types that name each other, which the engine does not allow, go last in name order.
+	order.extend((0..nodes.len()).filter(|at| !removed[*at]));
+	order
+		.into_iter()
+		.map(|at| {
+			Expr::Remove(Box::new(RemoveStatement::Type(RemoveTypeStatement {
+				name: Strand::new(nodes[at].name),
+				if_exists: true,
+				object: None,
+			})))
+		})
+		.collect()
 }

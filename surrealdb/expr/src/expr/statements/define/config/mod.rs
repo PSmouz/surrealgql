@@ -10,6 +10,7 @@ use crate::expr::statements::define::DefineKind;
 use crate::iam::ConfigKind;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DefineConfigStatement {
 	pub kind: DefineKind,
 	pub inner: ConfigInner,
@@ -18,6 +19,7 @@ pub struct DefineConfigStatement {
 /// The config struct as a computation target.
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ConfigInner {
 	GraphQL(GraphQLConfig),
 	Api(ApiConfig),

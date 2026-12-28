@@ -6,7 +6,7 @@
 
 pub use surrealdb_runtime::geo::*;
 
-use crate::val::Geometry;
+use crate::val::{Geometry, Value};
 
 crate::fnc::feature::disabled_functions! {
 	"geo";
@@ -14,4 +14,5 @@ crate::fnc::feature::disabled_functions! {
 	bearing((Geometry, Geometry)) => "geo::bearing";
 	centroid((Geometry,)) => "geo::centroid";
 	distance((Geometry, Geometry)) => "geo::distance";
+	hull((Value, crate::fnc::args::Optional<f64>)) => "geo::hull";
 }

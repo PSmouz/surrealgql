@@ -13,8 +13,8 @@ pub use self::literal::Literal;
 pub use self::operator::{BinaryOperator, UnaryOperator};
 pub use self::stmt::{
 	ColumnDef, CommonTableExpr, CreateTableStmt, DeleteStmt, DescribeStmt, DropTableStmt,
-	ExplainStmt, InsertStmt, JoinCondition, JoinType, LimitClause, LockClause, LockType,
-	QualifiedName, ReplaceStmt, SelectItem, SelectStmt, SetStmt, ShowStmt, Statement,
-	TableConstraint, TableRef, TransactionStmt, UpdateStmt, UseStmt, VariableTarget, WindowDef,
-	WithClause,
+	ExplainStmt, IndexKeyPart, IndexKind, InsertStmt, JoinCondition, JoinType, LimitClause,
+	LockClause, LockType, OnUpdateTimestamp, QualifiedName, ReplaceStmt, SelectItem, SelectStmt,
+	SetStmt, ShowStmt, Statement, TableConstraint, TableIndex, TableRef, TransactionStmt,
+	UpdateStmt, UseStmt, VariableTarget, WindowDef, WithClause,
 };

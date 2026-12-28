@@ -28,6 +28,7 @@ test-utils = []
 
 [dependencies]
 anyhow.workspace = true
+byteslice.workspace = true
 roaring = { workspace = true, features = ["serde"] }
 revision = { workspace = true }
 common.workspace = true

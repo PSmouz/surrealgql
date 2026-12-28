@@ -116,7 +116,8 @@ pub(crate) enum ExprOp {
 	Table {
 		name: TableName,
 	},
-	/// A generated set of record ids; reads nothing.
+	/// A generated set of record ids: a count draws fresh random keys, and a range steps over its
+	/// integer bounds.
 	Mock(Box<Mock>),
 	/// A named constant.
 	Constant {
@@ -478,6 +479,12 @@ pub(crate) struct CallAttrs {
 	/// the physical phase, for any other function, and for a call in a stored-clause region, which
 	/// is never run.
 	pub(crate) callee: Option<CalleeFacts>,
+	/// Whether the call is of a user-defined function whose body reads its arguments alone: a
+	/// body the inline pass admitted at the call's site and kept as a call, because the site is in
+	/// an aggregate (`passes::inline`). Such a call passes no
+	/// row names, and an aggregate judges whether it depends on the row by its arguments, as it
+	/// would the body inlined. Set by that pass alone; `false` for every other call.
+	pub(crate) argument_only: bool,
 }
 
 /// Whether a call of `function` passes row names: a user-defined, module or silo function whose
@@ -503,6 +510,7 @@ impl CallAttrs {
 			function,
 			row_names: 0,
 			callee: None,
+			argument_only: false,
 		}
 	}
 }

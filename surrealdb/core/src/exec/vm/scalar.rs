@@ -56,6 +56,11 @@ pub(crate) enum Held<'a> {
 	Owned(Value),
 	/// Shared with the binding it was read from.
 	Shared(Arc<Value>),
+	/// The register's own array-of-rows envelope gathered from a row-producing
+	/// statement.
+	OwnedRows(Value),
+	/// [`Held::OwnedRows`] once shared across registers.
+	SharedRows(Arc<Value>),
 }
 
 impl Held<'_> {
@@ -64,8 +69,8 @@ impl Held<'_> {
 	pub(crate) fn into_owned(self) -> Value {
 		match self {
 			Held::Borrowed(value) => value.clone(),
-			Held::Owned(value) => value,
-			Held::Shared(value) => Arc::unwrap_or_clone(value),
+			Held::Owned(value) | Held::OwnedRows(value) => value,
+			Held::Shared(value) | Held::SharedRows(value) => Arc::unwrap_or_clone(value),
 		}
 	}
 
@@ -73,14 +78,15 @@ impl Held<'_> {
 	/// still holds, is first copied into the register's own, so the change
 	/// reaches neither the row, the program nor the binding it was read from.
 	pub(crate) fn to_mut(&mut self) -> &mut Value {
-		if !matches!(self, Held::Owned(_)) {
-			let owned = std::mem::replace(self, Held::Owned(Value::None)).into_owned();
-			*self = Held::Owned(owned);
-		}
 		match self {
 			Held::Owned(value) => value,
-			Held::Borrowed(_) | Held::Shared(_) => {
-				unreachable!("the value was made the register's own above")
+			other @ (Held::Borrowed(_)
+			| Held::Shared(_)
+			| Held::OwnedRows(_)
+			| Held::SharedRows(_)) => {
+				let owned = std::mem::replace(other, Held::Owned(Value::None)).into_owned();
+				*other = Held::Owned(owned);
+				other.to_mut()
 			}
 		}
 	}
@@ -97,6 +103,12 @@ impl<'a> Held<'a> {
 		match self {
 			Held::Borrowed(value) => Held::Borrowed(value),
 			Held::Shared(value) => Held::Shared(Arc::clone(value)),
+			Held::SharedRows(value) => Held::SharedRows(Arc::clone(value)),
+			Held::OwnedRows(value) => {
+				let shared = Arc::new(std::mem::take(value));
+				*self = Held::SharedRows(Arc::clone(&shared));
+				Held::SharedRows(shared)
+			}
 			Held::Owned(
 				value @ (Value::None
 				| Value::Null
@@ -139,8 +151,8 @@ impl std::ops::Deref for Held<'_> {
 	fn deref(&self) -> &Value {
 		match self {
 			Held::Borrowed(value) => value,
-			Held::Owned(value) => value,
-			Held::Shared(value) => value,
+			Held::Owned(value) | Held::OwnedRows(value) => value,
+			Held::Shared(value) | Held::SharedRows(value) => value,
 		}
 	}
 }
@@ -153,6 +165,22 @@ impl AsRef<Value> for Held<'_> {
 }
 
 impl<'a> Scalar<'a> {
+	/// An array-of-rows envelope gathered from a row-producing statement,
+	/// marked so that when it leaves as the statement's value, public
+	/// conversion converts each row as its own root rather than charging the
+	/// envelope a nesting level.
+	#[inline]
+	pub(crate) fn rows(value: Value) -> Self {
+		Scalar::Value(Held::OwnedRows(value))
+	}
+
+	/// Whether this scalar holds an array-of-rows envelope gathered from a
+	/// row-producing statement ([`Scalar::rows`]).
+	#[inline]
+	pub(crate) fn is_rows(&self) -> bool {
+		matches!(self, Scalar::Value(Held::OwnedRows(_) | Held::SharedRows(_)))
+	}
+
 	/// The value this scalar holds whole — an array, a set, an object and so
 	/// on — borrowed; `None` for a scalar held unboxed.
 	#[inline]
@@ -161,6 +189,50 @@ impl<'a> Scalar<'a> {
 			Some(value.as_ref())
 		} else {
 			None
+		}
+	}
+
+	/// The number this scalar holds, borrowed, whether unboxed or inside [`Scalar::Value`].
+	#[inline]
+	pub(crate) fn as_number(&self) -> Option<&Number> {
+		if let Scalar::Number(n) = self {
+			Some(n)
+		} else if let Scalar::Value(v) = self
+			&& let Value::Number(n) = v.as_ref()
+		{
+			Some(n)
+		} else {
+			None
+		}
+	}
+
+	/// The owned scalar that denotes `value`, unboxing immediate scalar kinds.
+	#[inline]
+	pub(crate) fn owned(value: Value) -> Scalar<'static> {
+		match value {
+			Value::None => Scalar::None,
+			Value::Null => Scalar::Null,
+			Value::Bool(v) => Scalar::Bool(v),
+			Value::Number(v) => Scalar::Number(v),
+			Value::Duration(v) => Scalar::Duration(v),
+			Value::Datetime(v) => Scalar::Datetime(v),
+			Value::Uuid(v) => Scalar::Uuid(v),
+			other @ (Value::String(_)
+			| Value::Bytes(_)
+			| Value::Array(_)
+			| Value::Date(_)
+			| Value::Time(_)
+			| Value::Timestamp(_)
+			| Value::Interval(_)
+			| Value::Set(_)
+			| Value::Object(_)
+			| Value::Geometry(_)
+			| Value::Table(_)
+			| Value::RecordId(_)
+			| Value::File(_)
+			| Value::Regex(_)
+			| Value::Range(_)
+			| Value::Closure(_)) => Scalar::Value(Held::Owned(other)),
 		}
 	}
 

@@ -328,6 +328,8 @@ pub(crate) fn kv_scan_stream(
 			// between this refresh and the end of the batch.
 			gate.refresh(&txn).await?;
 			let layouts: &TableLayouts = gate.layouts();
+			#[cfg(test)]
+			crate::exec::vm::note_cursor_chunk(batch_size);
 			let stats = cursor
 				.for_each(batch_size, &mut |key, val| {
 					match gate.admit(val) {
@@ -1004,7 +1006,21 @@ pub(crate) async fn compile_field_state(
 				})?
 				.to_owned();
 
-			let deps = crate::expr::computed_deps::extract_computed_deps(expr);
+			let mut deps = crate::expr::computed_deps::extract_computed_deps(expr);
+			if !deps.is_complete
+				&& let Ok(logical) = body
+				&& let Some(fields) = crate::exec::logical::reads::row_field_reads(
+					logical,
+					planner.function_registry(),
+				) {
+				let mut sorted: Vec<String> = fields.into_iter().collect();
+				sorted.sort();
+				deps = crate::expr::computed_deps::ComputedDeps {
+					fields: sorted,
+					is_complete: true,
+					reads_whole_row: false,
+				};
+			}
 
 			dep_map.insert(field_name.clone(), deps.clone());
 
@@ -1040,9 +1056,15 @@ pub(crate) async fn compile_field_state(
 	}
 
 	// Topologically sort ALL computed fields for correct evaluation order
-	let topo_input: Vec<(String, Vec<String>)> =
-		raw_computed.iter().map(|(name, _, _, deps, _, _)| (name.clone(), deps.clone())).collect();
-	let sorted_indices = crate::expr::computed_deps::topological_sort_computed_fields(&topo_input);
+	let topo_input: Vec<(String, Vec<String>, bool)> = raw_computed
+		.iter()
+		.map(|(name, _, _, deps, _, _)| {
+			let whole_row = dep_map.get(name).is_some_and(|d| d.reads_whole_row);
+			(name.clone(), deps.clone(), whole_row)
+		})
+		.collect();
+	let sorted_indices =
+		crate::expr::computed_deps::topological_sort_computed_fields_whole_row(&topo_input);
 
 	let mut computed_fields = Vec::with_capacity(sorted_indices.len());
 	for idx in sorted_indices {
@@ -1077,13 +1099,43 @@ pub(crate) async fn compile_field_state(
 				Permission::Full => continue,
 				Permission::None => PhysicalPermission::Deny,
 				Permission::Specific(expr) => {
-					let reads =
+					let logical_perm = fd.select_permission_logical();
+					let registry = planner.function_registry();
+					let mut reads =
 						crate::expr::computed_deps::extract_computed_deps_binding(expr, &["value"]);
+					if !reads.is_complete
+						&& let Ok(crate::expr::logical::LogicalPermission::Specific(logical)) =
+							&logical_perm && let Some(fields) =
+						crate::exec::logical::reads::row_field_reads(logical, registry)
+					{
+						let mut sorted: Vec<String> = fields.into_iter().collect();
+						sorted.sort();
+						reads = crate::expr::computed_deps::ComputedDeps {
+							fields: sorted,
+							is_complete: true,
+							reads_whole_row: false,
+						};
+					}
 					match (&mut guard_reads, reads.is_complete) {
 						(Some(all), true) => all.extend(reads.fields),
-						_ => guard_reads = None,
+						(Some(_), false) | (None, true | false) => guard_reads = None,
 					}
-					let deps = crate::expr::computed_deps::extract_computed_deps(expr);
+					let mut deps = crate::expr::computed_deps::extract_computed_deps(expr);
+					if !deps.is_complete
+						&& let Ok(crate::expr::logical::LogicalPermission::Specific(logical)) =
+							&logical_perm && !crate::exec::logical::reads::mentions_param(
+						logical, "value",
+					) && let Some(fields) =
+						crate::exec::logical::reads::row_field_reads(logical, registry)
+					{
+						let mut sorted: Vec<String> = fields.into_iter().collect();
+						sorted.sort();
+						deps = crate::expr::computed_deps::ComputedDeps {
+							fields: sorted,
+							is_complete: true,
+							reads_whole_row: false,
+						};
+					}
 					if !deps.is_complete {
 						// Read the flag *before* flipping it below so we only
 						// emit on the first opaque field — one log line per
@@ -1103,7 +1155,7 @@ pub(crate) async fn compile_field_state(
 					// its text.
 					read_permission_to_physical(
 						&fd.select_permission,
-						fd.select_permission_logical(),
+						logical_perm,
 						GuardKind::Read,
 						planner,
 					)
@@ -1437,7 +1489,9 @@ async fn derive_fields(
 		// Evaluate with the row as both current value and document root so
 		// nested subqueries see the same `$parent` as top-level projections.
 		let row_ctx = narrowed_eval_ctx.with_value_and_doc(value);
-		let computed_value = match cf.expr.evaluate(row_ctx).await {
+		let ran = cf.expr.evaluate(row_ctx).await;
+		field_ctx.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
+		let computed_value = match ran {
 			Ok(v) => v,
 			Err(ControlFlow::Return(v)) => v,
 			Err(e) => return Err(e),

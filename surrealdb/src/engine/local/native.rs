@@ -105,4 +105,37 @@ mod tests {
 			db.query("SELECT VALUE name FROM person").await.unwrap().take(0).unwrap();
 		assert_eq!(names, vec!["a".to_string()]);
 	}
+
+	#[test_log::test(tokio::test)]
+	async fn a_supplied_datastore_enforces_arbitrary_query_capabilities() {
+		use surrealdb_rpc::capabilities::{ArbitraryQueryTarget, Capabilities, Targets};
+		use surrealdb_types::NotAllowedError;
+
+		let datastore = Datastore::builder()
+			.with_capabilities(
+				Capabilities::all()
+					.without_arbitrary_query(Targets::Some([ArbitraryQueryTarget::Guest].into())),
+			)
+			.build_with_path("memory")
+			.await
+			.unwrap();
+		let db =
+			Surreal::<Db>::unstable_from_datastore(Arc::clone(&datastore), None).await.unwrap();
+
+		let err = db.use_ns("test").await.expect_err("guest use_ns should be denied");
+		assert_eq!(
+			err.not_allowed_details(),
+			Some(&NotAllowedError::Method {
+				name: "use".to_string(),
+			})
+		);
+
+		let err = db.query("RETURN 1").await.expect_err("guest query should be denied");
+		assert_eq!(
+			err.not_allowed_details(),
+			Some(&NotAllowedError::Method {
+				name: "query".to_string(),
+			})
+		);
+	}
 }

@@ -25,11 +25,11 @@ use surrealdb_strand::TableName;
 use surrealdb_types::ToSql;
 
 use super::fields::{idiom_is_id, path_steps};
-use super::literals::try_bound_operand;
+use super::literals::{try_bound_operand_with_params, try_param_bound};
 use crate::catalog::{Distance, KeyStructure};
 use crate::exec::function::FunctionRegistry;
-use crate::exec::index::access_path::BoundOperand;
 pub(crate) use crate::exec::index::access_path::KnnQueryVector;
+use crate::exec::index::access_path::{BoundOperand, ParamBound};
 use crate::exec::index::key_range::component_position;
 use crate::exec::planner::row_scope::reads_scanned_row;
 use crate::expr::logical::{LogicalExpr, LogicalLiteral, LogicalRecordIdKey};
@@ -693,10 +693,14 @@ fn step_rendering(step: &LogicalExpr) -> String {
 
 /// Whether a field reference in a containment leaf (`field CONTAINS v`,
 /// `v INSIDE field`) is served by an array-element index column: the column
-/// must flatten (`.*` / `[*]`), and the two paths must agree once every
-/// flatten is removed from both.
+/// must flatten (`.*` / `[*]`), must not end in `…` (which stores the
+/// resulting array whole rather than by element), and the two paths must
+/// agree once every `.*` / `[*]` is removed from both.
 pub(crate) fn idiom_matches_containment(expr: &LogicalExpr, index_col: &Idiom) -> bool {
-	if !expr.is_path() || !index_col.0.iter().any(|p| matches!(p, Part::All)) {
+	if !expr.is_path()
+		|| !index_col.0.iter().any(|p| matches!(p, Part::All))
+		|| matches!(index_col.0.last(), Some(&Part::Flatten))
+	{
 		return false;
 	}
 	let col_without_all: Vec<&Part> =
@@ -725,10 +729,36 @@ pub(crate) fn strip_index_conditions_in(
 	cols: &[Idiom],
 	key: Option<&KeyStructure>,
 ) -> Option<LogicalExpr> {
+	strip_index_conditions_mode(cond, access, cols, key, false)
+}
+
+/// Like [`strip_index_conditions_in`], also matching runtime query-parameter bounds and SQL
+/// non-nullish guards on those parameters.
+///
+/// Sound only for callers that inspect resolved parameter values at runtime and fall back to the
+/// unstripped predicate whenever any parameter resolves to `NULL`/`NONE` or an unkeyable value
+/// (such as parameterised index-only `COUNT` scans).
+pub(crate) fn strip_index_conditions_in_with_params(
+	cond: &LogicalExpr,
+	access: &crate::exec::index::access_path::BTreeAccess,
+	cols: &[Idiom],
+	key: Option<&KeyStructure>,
+) -> Option<LogicalExpr> {
+	strip_index_conditions_mode(cond, access, cols, key, true)
+}
+
+fn strip_index_conditions_mode(
+	cond: &LogicalExpr,
+	access: &crate::exec::index::access_path::BTreeAccess,
+	cols: &[Idiom],
+	key: Option<&KeyStructure>,
+	match_params: bool,
+) -> Option<LogicalExpr> {
 	let matcher = IndexConditionMatcher {
 		cols,
 		access,
 		key,
+		match_params,
 	};
 	strip_and_simplify(cond.clone(), |e| {
 		if let LogicalExpr::Binary {
@@ -746,7 +776,7 @@ pub(crate) fn strip_index_conditions_in(
 
 /// Decides whether a single binary comparison leaf is covered by a chosen
 /// BTree access pattern. Used as the leaf predicate by
-/// [`strip_index_conditions_in`].
+/// [`strip_index_conditions_in`] and [`strip_index_conditions_in_with_params`].
 struct IndexConditionMatcher<'a> {
 	/// Index columns in definition order (`IndexDefinition.cols`).
 	cols: &'a [Idiom],
@@ -755,12 +785,129 @@ struct IndexConditionMatcher<'a> {
 	/// The structure of the table's record ids, where a column and a path may
 	/// address one component by different spellings.
 	key: Option<&'a KeyStructure>,
+	/// Whether runtime query-parameter bounds and their non-nullish guards may be stripped.
+	match_params: bool,
 }
 
 impl IndexConditionMatcher<'_> {
+	/// Whether `operand` is guaranteed to resolve to a non-nullish value whenever this access
+	/// executes without falling back.
+	fn bound_is_non_nullish(&self, operand: &BoundOperand) -> bool {
+		match operand {
+			BoundOperand::Literal(v) => !v.is_nullish(),
+			BoundOperand::StatementClock(_) => true,
+			BoundOperand::Param(_) => self.match_params,
+		}
+	}
+
+	/// Whether `self.access` guarantees that every entry scanned has a strictly non-nullish
+	/// value at `idiom` (either pinned to a non-nullish equality/prefix value or lower-bounded by
+	/// a non-nullish value, since `None < Null < all non-nullish values` in key order).
+	fn access_guarantees_non_nullish(&self, idiom: &LogicalExpr) -> bool {
+		use crate::exec::index::access_path::BTreeAccess;
+		match self.access {
+			BTreeAccess::Equality(val) => self.cols.first().is_some_and(|col| {
+				idiom_matches_column_in(idiom, col, self.key) && self.bound_is_non_nullish(val)
+			}),
+			BTreeAccess::Range {
+				range,
+			} => self.cols.first().is_some_and(|col| {
+				idiom_matches_column_in(idiom, col, self.key)
+					&& matches!(
+						&range.start,
+						Bound::Included(v) | Bound::Excluded(v) if self.bound_is_non_nullish(v)
+					)
+			}),
+			BTreeAccess::Compound {
+				prefix,
+				range,
+				..
+			} => {
+				for (col, val) in self.cols.iter().zip(prefix.iter()) {
+					if idiom_matches_column_in(idiom, col, self.key)
+						&& self.bound_is_non_nullish(val)
+					{
+						return true;
+					}
+				}
+				if let Some((BinaryOperator::MoreThan | BinaryOperator::MoreThanEqual, val)) = range
+					&& let Some(col) = self.cols.get(prefix.len())
+					&& idiom_matches_column_in(idiom, col, self.key)
+					&& self.bound_is_non_nullish(val)
+				{
+					return true;
+				}
+				false
+			}
+			BTreeAccess::FullText {
+				..
+			}
+			| BTreeAccess::Knn {
+				..
+			} => false,
+		}
+	}
+
+	/// Whether `self.access` contains a parameter bound whose non-nullish check implies
+	/// `guard_pb != NULL` / `guard_pb != NONE`.
+	fn access_uses_param(&self, guard_pb: &ParamBound) -> bool {
+		use crate::exec::index::access_path::BTreeAccess;
+		let matches_pb = |op: &BoundOperand| match op {
+			BoundOperand::Param(pb) => {
+				if guard_pb.cast.is_none() && guard_pb.record_table.is_none() {
+					pb.name == guard_pb.name
+				} else {
+					pb == guard_pb
+				}
+			}
+			BoundOperand::Literal(_) | BoundOperand::StatementClock(_) => false,
+		};
+		match self.access {
+			BTreeAccess::Equality(v) => matches_pb(v),
+			BTreeAccess::Range {
+				range,
+			} => range.operands().any(matches_pb),
+			BTreeAccess::Compound {
+				prefix,
+				range,
+				upper,
+			} => {
+				prefix.iter().any(matches_pb)
+					|| range.as_ref().is_some_and(|(_, v)| matches_pb(v))
+					|| upper.as_ref().is_some_and(|(_, v)| matches_pb(v))
+			}
+			BTreeAccess::FullText {
+				..
+			}
+			| BTreeAccess::Knn {
+				..
+			} => false,
+		}
+	}
+
 	/// Check whether a binary comparison leaf is covered by the access pattern.
 	fn matches_access(&self, left: &LogicalExpr, op: &BinaryOperator, right: &LogicalExpr) -> bool {
 		use crate::exec::index::access_path::BTreeAccess;
+
+		// SQL lowers comparisons with explicit `col != NULL` / `col != NONE` and `$p != NULL` /
+		// `$p != NONE` guards. Strip them whenever the access already guarantees non-nullishness.
+		if *op == BinaryOperator::NotEqual {
+			let guarded = match (left, right) {
+				(other, LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None))
+				| (LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None), other) => Some(other),
+				_ => None,
+			};
+			if let Some(other) = guarded {
+				if other.is_path() && self.access_guarantees_non_nullish(other) {
+					return true;
+				}
+				if self.match_params
+					&& try_param_bound(other).is_some_and(|pb| self.access_uses_param(&pb))
+				{
+					return true;
+				}
+			}
+		}
 
 		// Extract field, value, and the effective operator (normalized so the
 		// field is always on the left side of the comparison). `idiom_on_left`
@@ -768,59 +915,63 @@ impl IndexConditionMatcher<'_> {
 		// only valid when the field was the left operand (see the Inside
 		// normalisation below).
 		//
-		// The value side is a literal or the statement clock, as the access
-		// holds either; it is covered only where it equals the access's own
-		// operand.
+		// The value side is a literal, the statement clock, or (when
+		// `match_params` is set) a query parameter; it is covered only where
+		// it equals the access's own operand.
 		let (idiom, value, effective_op, idiom_on_left) = match (left, right) {
-			(i, other) if i.is_path() => match try_bound_operand(other, true) {
-				Some(v) => (i, v, op.clone(), true),
-				None => return false,
-			},
-			(other, i) if i.is_path() => match try_bound_operand(other, true) {
-				Some(v) => {
-					let flipped = match op {
-						BinaryOperator::LessThan => BinaryOperator::MoreThan,
-						BinaryOperator::LessThanEqual => BinaryOperator::MoreThanEqual,
-						BinaryOperator::MoreThan => BinaryOperator::LessThan,
-						BinaryOperator::MoreThanEqual => BinaryOperator::LessThanEqual,
-						other @ BinaryOperator::Subtract
-						| other @ BinaryOperator::Add
-						| other @ BinaryOperator::Multiply
-						| other @ BinaryOperator::Divide
-						| other @ BinaryOperator::Remainder
-						| other @ BinaryOperator::Power
-						| other @ BinaryOperator::Equal
-						| other @ BinaryOperator::ExactEqual
-						| other @ BinaryOperator::NotEqual
-						| other @ BinaryOperator::AllEqual
-						| other @ BinaryOperator::AnyEqual
-						| other @ BinaryOperator::Or
-						| other @ BinaryOperator::And
-						| other @ BinaryOperator::NullCoalescing
-						| other @ BinaryOperator::TenaryCondition
-						| other @ BinaryOperator::Contain
-						| other @ BinaryOperator::NotContain
-						| other @ BinaryOperator::ContainAll
-						| other @ BinaryOperator::ContainAny
-						| other @ BinaryOperator::ContainNone
-						| other @ BinaryOperator::Inside
-						| other @ BinaryOperator::NotInside
-						| other @ BinaryOperator::AllInside
-						| other @ BinaryOperator::AnyInside
-						| other @ BinaryOperator::NoneInside
-						| other @ BinaryOperator::Outside
-						| other @ BinaryOperator::Intersects
-						| other @ BinaryOperator::Range
-						| other @ BinaryOperator::RangeInclusive
-						| other @ BinaryOperator::RangeSkip
-						| other @ BinaryOperator::RangeSkipInclusive
-						| other @ BinaryOperator::Matches(_)
-						| other @ BinaryOperator::NearestNeighbor(_) => other.clone(),
-					};
-					(i, v, flipped, false)
+			(i, other) if i.is_path() => {
+				match try_bound_operand_with_params(other, true, self.match_params) {
+					Some(v) => (i, v, op.clone(), true),
+					None => return false,
 				}
-				None => return false,
-			},
+			}
+			(other, i) if i.is_path() => {
+				match try_bound_operand_with_params(other, true, self.match_params) {
+					Some(v) => {
+						let flipped = match op {
+							BinaryOperator::LessThan => BinaryOperator::MoreThan,
+							BinaryOperator::LessThanEqual => BinaryOperator::MoreThanEqual,
+							BinaryOperator::MoreThan => BinaryOperator::LessThan,
+							BinaryOperator::MoreThanEqual => BinaryOperator::LessThanEqual,
+							other @ BinaryOperator::Subtract
+							| other @ BinaryOperator::Add
+							| other @ BinaryOperator::Multiply
+							| other @ BinaryOperator::Divide
+							| other @ BinaryOperator::Remainder
+							| other @ BinaryOperator::Power
+							| other @ BinaryOperator::Equal
+							| other @ BinaryOperator::ExactEqual
+							| other @ BinaryOperator::NotEqual
+							| other @ BinaryOperator::AllEqual
+							| other @ BinaryOperator::AnyEqual
+							| other @ BinaryOperator::Or
+							| other @ BinaryOperator::And
+							| other @ BinaryOperator::NullCoalescing
+							| other @ BinaryOperator::TenaryCondition
+							| other @ BinaryOperator::Contain
+							| other @ BinaryOperator::NotContain
+							| other @ BinaryOperator::ContainAll
+							| other @ BinaryOperator::ContainAny
+							| other @ BinaryOperator::ContainNone
+							| other @ BinaryOperator::Inside
+							| other @ BinaryOperator::NotInside
+							| other @ BinaryOperator::AllInside
+							| other @ BinaryOperator::AnyInside
+							| other @ BinaryOperator::NoneInside
+							| other @ BinaryOperator::Outside
+							| other @ BinaryOperator::Intersects
+							| other @ BinaryOperator::Range
+							| other @ BinaryOperator::RangeInclusive
+							| other @ BinaryOperator::RangeSkip
+							| other @ BinaryOperator::RangeSkipInclusive
+							| other @ BinaryOperator::Matches(_)
+							| other @ BinaryOperator::NearestNeighbor(_) => other.clone(),
+						};
+						(i, v, flipped, false)
+					}
+					None => return false,
+				}
+			}
 			_ => return false,
 		};
 
@@ -1389,10 +1540,13 @@ pub(crate) fn extract_table_from_matches(
 
 #[cfg(test)]
 mod tests {
+	use std::str::FromStr;
+
 	use surrealdb_strand::TableName;
 	use surrealdb_types::ToSql;
 
-	use super::extract_record_id_list_lookup;
+	use super::{extract_record_id_list_lookup, idiom_matches_containment};
+	use crate::expr::Idiom;
 	use crate::expr::logical::{LogicalExpr, lower_expr};
 
 	fn expr(sql: &str) -> LogicalExpr {
@@ -1433,5 +1587,52 @@ mod tests {
 		assert_eq!(listed("other IN [t:1]"), None);
 		assert_eq!(listed("id CONTAINS t:1"), None);
 		assert_eq!(listed("id = t:1"), None);
+	}
+
+	#[test]
+	fn a_column_ending_in_flatten_does_not_match_containment() {
+		let col = |s: &str| Idiom::from_str(s).expect("valid idiom");
+		assert!(idiom_matches_containment(&expr("tags"), &col("tags.*")));
+		assert!(idiom_matches_containment(&expr("items….tags"), &col("items….tags.*")));
+		assert!(!idiom_matches_containment(&expr("tags…"), &col("tags…")));
+		assert!(!idiom_matches_containment(&expr("items.*…"), &col("items.*…")));
+		assert!(!idiom_matches_containment(&expr("items…"), &col("items.*…")));
+	}
+
+	#[test]
+	fn idiom_matches_column_in_matches_id_dot_component_only_on_id_field() {
+		use surrealdb_strand::Strand;
+
+		use super::idiom_matches_column_in;
+		use crate::catalog::KeyStructure;
+		use crate::catalog::view::view_to_definition;
+		use crate::expr::{Groups, Idiom, KeyNames, Kind, KindLiteral, View};
+
+		let names =
+			KeyNames::new(vec![Strand::new("city"), Strand::new("time")], 2).expect("key names");
+		let kind = Kind::Literal(KindLiteral::Array(vec![Kind::String, Kind::Datetime]));
+		let id_key = KeyStructure::from_id_field(&kind, &names).expect("id key structure");
+
+		let city_col = Idiom::field(Strand::new("city"));
+		let time_col = Idiom::field(Strand::new("time"));
+		let id0_col = KeyStructure::component_idiom(0);
+
+		assert!(idiom_matches_column_in(&expr("id.city"), &city_col, Some(&id_key)));
+		assert!(idiom_matches_column_in(&expr("id.city"), &id0_col, Some(&id_key)));
+		assert!(idiom_matches_column_in(&expr("id.time"), &time_col, Some(&id_key)));
+		assert!(!idiom_matches_column_in(&expr("id.city"), &time_col, Some(&id_key)));
+		assert!(!idiom_matches_column_in(&expr("id.city.sub"), &city_col, Some(&id_key)));
+		assert!(!idiom_matches_column_in(&expr("id.city"), &city_col, None));
+
+		let view = View {
+			expr: crate::syn::runtime::fields_for_definition("city, count() AS n")
+				.expect("view fields parse"),
+			what: vec![TableName::from("src")],
+			cond: None,
+			group: Some(Groups(vec![crate::expr::Group(city_col.clone())])),
+		};
+		let view_def = view_to_definition(&view).expect("view definition");
+		let view_key = KeyStructure::from_view(&view_def).expect("view key structure");
+		assert!(!idiom_matches_column_in(&expr("id.city"), &city_col, Some(&view_key)));
 	}
 }

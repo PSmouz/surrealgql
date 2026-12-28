@@ -29,7 +29,10 @@
 //! never rewritten.
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::sync::Arc;
+
 use smallvec::{SmallVec, smallvec};
+use surrealdb_strand::Strand;
 
 use super::driver::{LoCx, LoPass, PassConfig, PassReport, PassRun};
 use super::rehome::{and_chain, can_rehome, rebuild_and_chain, rebuild_and_chain_bound};
@@ -113,11 +116,11 @@ impl LoPass for PushBelowLayer {
 	/// [`run_push`] with [`Target::Layer`] offers each op outside stored code to
 	/// [`push_below_layer`], which returns before any fact is read or the container touched
 	/// unless [`where_filter`] finds a `logical.filter` and [`layer_stack`], through
-	/// [`target_below`], finds a `logical.project` whose `layer` attribute is set beneath it.
-	/// A filter and a layer projection outside stored code are what the census states: the filter
-	/// is read through `live_ops`, and the layer stands in the filter's own block.
+	/// [`target_below`], finds that the filter's input is defined by a `logical.project` whose
+	/// `layer` attribute is set. [`Flag::FilterAboveLayer`] records every such filter outside
+	/// stored code.
 	fn needs(&self, census: &Census) -> bool {
-		census.has(LogTag::Filter) && census.flag(Flag::ProjectionLayer)
+		census.flag(Flag::FilterAboveLayer)
 	}
 
 	fn run<'a, 'b>(&'a self, cx: &'a mut LoCx<'b>) -> PassRun<'a> {
@@ -166,7 +169,7 @@ pub(super) fn in_stored_clause(ir: &Ir, op: OpId) -> bool {
 
 /// Every op outside stored clauses, in program order: an op before the ops of its regions.
 pub(super) fn live_ops(ir: &Ir) -> OpList {
-	ir.collect_ops(ir.top(), WalkOrder::PreOrder, |op| !in_stored_clause(ir, op))
+	ir.collect_ops_outside_stored(ir.top(), WalkOrder::PreOrder)
 }
 
 /// The op that defines `value`, or `None` for a block argument and for a dangling id.
@@ -695,22 +698,29 @@ fn push_below_permission(cx: &mut LoCx<'_>, op: OpId) -> Result<bool, IrError> {
 	Ok(true)
 }
 
+/// How a layer column derives an element of the record id, when it depends on the id alone.
+#[derive(Clone, Copy)]
+enum LayerKey {
+	None,
+	Frame(RegionId),
+	Position(u32),
+}
+
 /// A column of a projection layer.
 struct LayerColumn {
 	/// The field the column lands under.
 	name: String,
-	/// Whether the column reads one element of the record id, which depends on the id alone.
-	key: bool,
-	/// The field frame that derives the column.
-	frame: RegionId,
+	/// How the column reads one element of the record id, when it depends on the id alone.
+	key: LayerKey,
 }
 
 /// The columns of the layer `layer`, in order, or `None` when its regions do not pair with them.
 ///
 /// A column is a `Single` field of the layer's shape; `*` names nothing. Its field frame is the
 /// `FieldFrame(Computed)` region at the same position among the layer's frames, and it is a key
-/// column when that frame is the key-part frame. The frames after the columns' derive the computed
-/// fields the layer's guards read (`ProjectAttrs::judged`).
+/// column when that frame is the key-part frame (or when `ProjectAttrs::key_positions` names its
+/// component position directly). The frames after the columns' derive the computed fields the
+/// layer's guards read (`ProjectAttrs::judged`).
 fn layer_columns(ir: &Ir, layer: OpId) -> Option<Vec<LayerColumn>> {
 	let data = ir.op(layer)?;
 	let OpKind::Logical(LogOp::Project(attrs)) = &data.kind else {
@@ -723,6 +733,21 @@ fn layer_columns(ir: &Ir, layer: OpId) -> Option<Vec<LayerColumn>> {
 		return None;
 	}
 	let names = select_names(shape)?;
+	if let Some(positions) = &attrs.key_positions {
+		if positions.len() != names.len() {
+			return None;
+		}
+		return Some(
+			names
+				.into_iter()
+				.zip(positions.iter().copied())
+				.map(|(name, pos)| LayerColumn {
+					name,
+					key: LayerKey::Position(pos),
+				})
+				.collect(),
+		);
+	}
 	let frames: Vec<RegionId> = data
 		.regions
 		.iter()
@@ -741,8 +766,11 @@ fn layer_columns(ir: &Ir, layer: OpId) -> Option<Vec<LayerColumn>> {
 			.zip(frames)
 			.map(|(name, frame)| LayerColumn {
 				name,
-				key: frame_is_key_part(ir, frame),
-				frame,
+				key: if frame_is_key_part(ir, frame) {
+					LayerKey::Frame(frame)
+				} else {
+					LayerKey::None
+				},
 			})
 			.collect(),
 	)
@@ -861,8 +889,11 @@ fn reads_of(
 		};
 		match columns.iter().find(|column| column.name == name.as_str()) {
 			None => {}
-			Some(column) if column.key && key_tree(ir, column).is_some() => keys.push(held.user),
-			Some(_) => return Reads::Held,
+			Some(column) => match column.key {
+				LayerKey::Position(_) => keys.push(held.user),
+				LayerKey::Frame(frame) if key_tree(ir, frame).is_some() => keys.push(held.user),
+				LayerKey::Frame(_) | LayerKey::None => return Reads::Held,
+			},
 		}
 	}
 	if keys.is_empty() {
@@ -892,8 +923,8 @@ pub(super) fn reads_through_operands(ir: &Ir, user: OpId, ops: &[OpId]) -> bool 
 
 /// The op that yields the value of the key column `column` and the row its frame reads, when the
 /// frame is a tree of ops that read that row alone and own no region.
-fn key_tree(ir: &Ir, column: &LayerColumn) -> Option<(OpId, ValueId)> {
-	let block = ir.block(*ir.region(column.frame)?.blocks.first()?)?;
+fn key_tree(ir: &Ir, frame: RegionId) -> Option<(OpId, ValueId)> {
+	let block = ir.block(*ir.region(frame)?.blocks.first()?)?;
 	// The frame's arguments: the statement timestamp, the row and the judged value.
 	let [timestamp, row, judged] = block.args.as_slice() else {
 		return None;
@@ -901,7 +932,7 @@ fn key_tree(ir: &Ir, column: &LayerColumn) -> Option<(OpId, ValueId)> {
 	if !ir.uses(*timestamp).is_empty() || !ir.uses(*judged).is_empty() {
 		return None;
 	}
-	let root = def_op(ir, yielded_value(ir, column.frame)?)?;
+	let root = def_op(ir, yielded_value(ir, frame)?)?;
 	let tree = computing_ops(ir, ir.op(root)?.results.first().copied()?);
 	let inert = tree.iter().all(|op| {
 		ir.op(*op).is_some_and(|data| {
@@ -1082,7 +1113,7 @@ fn push_below_layer(cx: &mut LoCx<'_>, op: OpId, report: &mut PassReport) -> Res
 	// A name two layers set is told from neither: no read of it is a read of an element of the id.
 	for at in 0..columns.len() {
 		if columns.iter().filter(|other| other.name == columns[at].name).count() > 1 {
-			columns[at].key = false;
+			columns[at].key = LayerKey::None;
 		}
 	}
 	let Some(layer) = stack.last().copied() else {
@@ -1225,28 +1256,114 @@ fn substitute_key_reads(
 		else {
 			continue;
 		};
-		if let Some(at) =
-			columns.iter().position(|column| column.key && column.name == name.as_str())
-		{
+		if let Some(at) = columns.iter().position(|column| {
+			!matches!(column.key, LayerKey::None) && column.name == name.as_str()
+		}) {
 			reads.push((held.user, at));
 		}
 	}
 	for (read, at) in reads {
-		let Some((root, frame_row)) = key_tree(rw.ir(), &columns[at]) else {
-			return Err(IrError::Refused("key column frame"));
-		};
 		let data = rw.ir().op(read).ok_or(IrError::Stale("op"))?;
-		let (result, frame, snapshot) =
-			(data.results.first().copied().ok_or(IrError::Stale("op"))?, data.frame, data.snapshot);
-		let root_result = rw
-			.ir()
-			.op(root)
-			.and_then(|held| held.results.first().copied())
-			.ok_or(IrError::Stale("op"))?;
-		let tree = computing_ops(rw.ir(), root_result);
-		let copied = copy_ops(rw, &tree, read, (frame_row, row), frame, snapshot)?;
-		let Some(value) = copied.get(&root_result).copied() else {
-			return Err(IrError::Refused("key column frame"));
+		let (result, frame, snapshot, loc) = (
+			data.results.first().copied().ok_or(IrError::Stale("op"))?,
+			data.frame,
+			data.snapshot,
+			data.loc.clone(),
+		);
+		let value = match columns[at].key {
+			LayerKey::Position(pos) => {
+				let has_text = loc.text().is_some();
+				let id_loc = if has_text {
+					loc.clone().with_text(Arc::new(String::from("id")))
+				} else {
+					loc.clone()
+				};
+				let pos_loc = if has_text {
+					loc.clone().with_text(Arc::new(pos.to_string()))
+				} else {
+					loc.clone()
+				};
+				let idx_loc = if has_text {
+					loc.with_text(Arc::new(format!("id[{pos}]")))
+				} else {
+					loc
+				};
+				let id_kind = ExprOp::Field {
+					name: Strand::new("id"),
+				};
+				let id_ty = result_type(&id_kind, &[]);
+				let id_op = rw.derived(&[read], |rw| {
+					rw.create(
+						InsertPoint::Before(read),
+						OpSpec {
+							kind: OpKind::Expr(id_kind),
+							operands: smallvec![row],
+							results: smallvec![id_ty],
+							frame,
+							snapshot,
+							loc: id_loc,
+						},
+					)
+				})?;
+				let id_val = rw
+					.ir()
+					.op(id_op)
+					.and_then(|held| held.results.first().copied())
+					.ok_or(IrError::Stale("op"))?;
+				let pos_kind = ExprOp::Literal(Box::new(Value::from(i64::from(pos))));
+				let pos_ty = result_type(&pos_kind, &[]);
+				let pos_op = rw.derived(&[read], |rw| {
+					rw.create(
+						InsertPoint::Before(read),
+						OpSpec {
+							kind: OpKind::Expr(pos_kind),
+							operands: SmallVec::new(),
+							results: smallvec![pos_ty],
+							frame,
+							snapshot,
+							loc: pos_loc,
+						},
+					)
+				})?;
+				let pos_val = rw
+					.ir()
+					.op(pos_op)
+					.and_then(|held| held.results.first().copied())
+					.ok_or(IrError::Stale("op"))?;
+				let idx_kind = ExprOp::Index;
+				let idx_ty = result_type(&idx_kind, &[]);
+				let idx_op = rw.derived(&[read], |rw| {
+					rw.create(
+						InsertPoint::Before(read),
+						OpSpec {
+							kind: OpKind::Expr(idx_kind),
+							operands: smallvec![id_val, pos_val],
+							results: smallvec![idx_ty],
+							frame,
+							snapshot,
+							loc: idx_loc,
+						},
+					)
+				})?;
+				rw.ir()
+					.op(idx_op)
+					.and_then(|held| held.results.first().copied())
+					.ok_or(IrError::Stale("op"))?
+			}
+			LayerKey::Frame(frame_region) => {
+				let Some((root, frame_row)) = key_tree(rw.ir(), frame_region) else {
+					return Err(IrError::Refused("key column frame"));
+				};
+				let root_result = rw
+					.ir()
+					.op(root)
+					.and_then(|held| held.results.first().copied())
+					.ok_or(IrError::Stale("op"))?;
+				let tree = computing_ops(rw.ir(), root_result);
+				let copied = copy_ops(rw, &tree, read, (frame_row, row), frame, snapshot)?;
+				copied.get(&root_result).copied().ok_or(IrError::Refused("key column frame"))?
+			}
+			LayerKey::None => return Err(IrError::Refused("key column frame")),
 		};
 		rw.replace_all_uses(result, value)?;
 		rw.erase(read, EliminationReason::DeadPure)?;

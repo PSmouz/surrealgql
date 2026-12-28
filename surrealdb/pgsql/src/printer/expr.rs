@@ -181,6 +181,9 @@ pub fn expr_precedence(expr: &Expr) -> u8 {
 			| BinaryOperator::HashLongArrow
 			| BinaryOperator::Contains
 			| BinaryOperator::ContainedBy
+			| BinaryOperator::JsonKeyExists
+			| BinaryOperator::JsonAnyKeyExists
+			| BinaryOperator::JsonAllKeysExist
 			| BinaryOperator::Custom(_) => 65,
 		},
 		Expr::UnaryOp {
@@ -224,6 +227,9 @@ pub fn expr_precedence(expr: &Expr) -> u8 {
 		| Expr::QuantifiedArray {
 			..
 		} => 40,
+		Expr::AtTimeZone {
+			..
+		} => 95,
 		Expr::Collate {
 			..
 		} => 100,
@@ -518,6 +524,7 @@ impl ToPgSql for Expr {
 				name,
 				args,
 				distinct,
+				order_by,
 				filter,
 				over,
 				..
@@ -532,6 +539,15 @@ impl ToPgSql for Expr {
 						f.write_str(", ")?;
 					}
 					arg.to_pgsql(f)?;
+				}
+				if !order_by.is_empty() {
+					f.write_str(" ORDER BY ")?;
+					for (i, item) in order_by.iter().enumerate() {
+						if i > 0 {
+							f.write_str(", ")?;
+						}
+						item.to_pgsql(f)?;
+					}
 				}
 				f.write_str(")")?;
 				if let Some(cond) = filter {
@@ -577,6 +593,17 @@ impl ToPgSql for Expr {
 				print_sub_expr(f, expr, parent_prec, false)?;
 				f.write_str(" COLLATE ")?;
 				collation.to_pgsql(f)
+			}
+
+			Self::AtTimeZone {
+				expr,
+				zone,
+				..
+			} => {
+				let parent_prec = 95;
+				print_sub_expr(f, expr, parent_prec, false)?;
+				f.write_str(" AT TIME ZONE ")?;
+				print_sub_expr(f, zone, parent_prec, true)
 			}
 
 			Self::ArrayConstructor {

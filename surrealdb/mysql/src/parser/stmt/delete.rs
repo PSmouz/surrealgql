@@ -8,7 +8,16 @@ use crate::parser::error::ParseResult;
 impl<'a> Parser<'a> {
 	/// Parse a DELETE statement.
 	pub fn parse_delete_stmt(&mut self) -> ParseResult<DeleteStmt> {
-		let start = self.expect_keyword(Keyword::Delete, "DELETE")?.span;
+		self.parse_delete_stmt_with(None)
+	}
+
+	/// Parse a DELETE statement with an optional leading `WITH` clause.
+	pub fn parse_delete_stmt_with(
+		&mut self,
+		with: Option<crate::ast::stmt::WithClause>,
+	) -> ParseResult<DeleteStmt> {
+		let delete_span = self.expect_keyword(Keyword::Delete, "DELETE")?.span;
+		let start = with.as_ref().map(|w| w.span).unwrap_or(delete_span);
 		self.expect_keyword(Keyword::From, "FROM after DELETE")?;
 		let table = self.parse_qualified_name()?;
 
@@ -38,6 +47,7 @@ impl<'a> Parser<'a> {
 		let span = start.merge(end);
 
 		Ok(DeleteStmt {
+			with,
 			table,
 			where_clause,
 			order_by,

@@ -494,6 +494,8 @@ fn only_a_row_every_row_holds_is_counted_as_a_row() {
 		enum_column: None,
 		composite: None,
 		declared_sql: None,
+		collation: None,
+		detached_id: false,
 		aggregate_output: false,
 		key_read: crate::ir::KeyRead::None,
 		also_in: Vec::new(),

@@ -144,7 +144,11 @@ fn widened(datetime: &Datetime, side: Side) -> Option<Datetime> {
 /// scan opens, so it has no widening either.
 fn widen_bound(bound: &Bound<BoundOperand>, side: Side) -> Option<Bound<BoundOperand>> {
 	match bound {
-		Bound::Included(operand) | Bound::Excluded(operand) if operand.is_clock() => None,
+		Bound::Included(operand) | Bound::Excluded(operand)
+			if operand.is_clock() || operand.is_param() =>
+		{
+			None
+		}
 		Bound::Included(BoundOperand::Literal(Value::Datetime(datetime)))
 		| Bound::Excluded(BoundOperand::Literal(Value::Datetime(datetime))) => widened(datetime, side)
 			.map(|datetime| Bound::Included(BoundOperand::Literal(Value::Datetime(datetime)))),
@@ -195,7 +199,7 @@ pub(crate) fn widen_access(index: &IndexRef, access: &mut BTreeAccess) -> bool {
 				};
 				let datetime = match operand {
 					BoundOperand::Literal(Value::Datetime(datetime)) => datetime,
-					BoundOperand::StatementClock(_) => return false,
+					BoundOperand::StatementClock(_) | BoundOperand::Param(_) => return false,
 					BoundOperand::Literal(_) => continue,
 				};
 				let (side, op) = match op {
@@ -417,6 +421,8 @@ mod tests {
 			prepare_remove: false,
 			format_version: 1,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}];
 		let index = IndexRef::new(&defs, 0);
 		match flags {

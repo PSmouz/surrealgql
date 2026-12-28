@@ -34,8 +34,8 @@ use surrealdb_strand::Strand;
 use super::super::program::{
 	BlockInstr, CALL_FRAME, CallSpec, ClosureValueSpec, DeferredVector, DegreeSpec, ExternalSpec,
 	FetchPlan, FetchStepSpec, FunctionSpec, Instr, KnnQuery, Label, LookupSpec, MatchesSpec,
-	MethodSpec, NestedSpec, ParamSpec, PermissionSpec, Pipeline, Program, ROW, RecordIdSpec, Reg,
-	Source, SubquerySpec, reads_row, reads_row_register,
+	MethodSpec, NestedSpec, Operand, ParamSpec, PermissionSpec, Pipeline, Program, ROW,
+	RecordIdSpec, Reg, Source, SubquerySpec, reads_row, reads_row_register,
 };
 use super::super::row::FieldName;
 use crate::exec::field_path::FieldPath;
@@ -161,12 +161,13 @@ pub(super) struct Aside {
 	pipeline_lookups: Vec<u32>,
 }
 
-/// The identity under which a constant is pooled: two constants share an entry only when their
-/// keys are equal. A scalar's key holds its exact content, so an equal key is a hit without a
-/// further comparison. Any other value is keyed by its `Debug` text and confirmed with `==`.
-/// A scalar's key partitions constants as the `Debug` text confirmed by `==` does: `Int(1)` and
-/// `Float(1.0)` differ, as do `Float(0.0)` and `Float(-0.0)` and decimals of different scale, and
-/// every NaN, whatever its sign or payload, shares one key as `Value` equality treats them as one.
+/// The identity under which a constant is pooled: two constants share an entry exactly when their
+/// keys are equal, with no further comparison. A key holds the constant's whole content: a
+/// scalar's own, any other value's `revision` encoding. `Int(1)` and `Float(1.0)` differ, as do
+/// `Float(0.0)` and `Float(-0.0)`, decimals of different scale and `[1]` and `[1f]`, though `==`
+/// equates each pair. A scalar NaN, whatever its sign or payload, shares one key. A value the
+/// encoding refuses (one holding a closure) has no key and is never pooled with another. No key
+/// is read from `Debug` text, which a build may shorten to the type or variant name.
 #[derive(Hash, PartialEq, Eq)]
 enum ConstKey {
 	None,
@@ -186,12 +187,13 @@ enum ConstKey {
 	F16(u16),
 	F32(u32),
 	Strand(String),
-	Text(String),
+	Encoded(Vec<u8>),
 }
 
 impl ConstKey {
-	fn of(value: &Value) -> Self {
-		match value {
+	/// The key of `value`, or `None` for a value with no key.
+	fn of(value: &Value) -> Option<Self> {
+		Some(match value {
 			Value::None => Self::None,
 			Value::Null => Self::Null,
 			Value::Bool(b) => Self::Bool(*b),
@@ -231,13 +233,8 @@ impl ConstKey {
 			| Value::File(_)
 			| Value::Regex(_)
 			| Value::Range(_)
-			| Value::Closure(_)) => Self::Text(format!("{other:?}")),
-		}
-	}
-
-	/// Whether the key holds the constant's whole content.
-	fn is_exact(&self) -> bool {
-		!matches!(self, Self::Text(_))
+			| Value::Closure(_)) => Self::Encoded(revision::to_vec(other).ok()?),
+		})
 	}
 }
 
@@ -447,15 +444,12 @@ impl Emitter {
 		let next = |consts: &[Value]| {
 			u32::try_from(consts.len()).map_err(|_| IrError::Capacity("vm constants"))
 		};
-		let index = match self.const_index.entry(ConstKey::of(&value)) {
-			Entry::Occupied(held) => {
-				let index = *held.get();
-				if held.key().is_exact() || self.consts[index as usize] == value {
-					return Ok(index);
-				}
-				next(&self.consts)?
-			}
-			Entry::Vacant(slot) => *slot.insert(next(&self.consts)?),
+		let index = match ConstKey::of(&value) {
+			Some(key) => match self.const_index.entry(key) {
+				Entry::Occupied(held) => return Ok(*held.get()),
+				Entry::Vacant(slot) => *slot.insert(next(&self.consts)?),
+			},
+			None => next(&self.consts)?,
 		};
 		self.consts.push(value);
 		Ok(index)
@@ -660,6 +654,47 @@ impl Emitter {
 		Ok(index)
 	}
 
+	/// Appends a one-row host pipeline that loads the parameter `name` in the program's own frame
+	/// and emits it unchanged, answering its index in the host pipelines.
+	pub(super) fn host_param(&mut self, name: Strand) -> Result<u16, IrError> {
+		let param = self.param(ParamSpec {
+			name,
+			guard: None,
+		})?;
+		self.host_code(Pipeline {
+			source: Source::Once,
+			code: vec![
+				Instr::LoadParam {
+					param,
+					dst: ROW + 1,
+					frame: None,
+				},
+				Instr::Load {
+					dst: ROW + 2,
+					src: Operand::Reg(ROW + 1),
+				},
+				Instr::Emit {
+					src: ROW + 2,
+				},
+				Instr::EndRow,
+			],
+			registers: usize::from(ROW + 3),
+			in_place: false,
+			stored_rows: false,
+			reads_row: false,
+			enforce: None,
+			limits: Vec::new(),
+			parallel: Parallel::Serial,
+			group: None,
+			deref_windows: false,
+			frontier_rows: None,
+			read_ahead: false,
+			rows_ahead: None,
+			unit: None,
+			for_update: false,
+		})
+	}
+
 	/// The index of a new entry for the fetch of `paths`, each the steps one `FETCH` path walks,
 	/// which reads its links in windows where `windows`.
 	pub(super) fn fetch(
@@ -768,10 +803,18 @@ impl Emitter {
 					.ok_or(IrError::Stale("ir_lower::emit: label never bound"))?;
 			}
 		}
-		let host_free =
-			!jumps_back(&code) && code.iter().all(runs_on_the_row) && !reads_row_register(&code);
+		let host_free = !jumps_back(&code)
+			&& code.iter().all(|instr| runs_on_the_row(instr, &self.calls))
+			&& !reads_row_register(&code);
 		let in_place = source.reads_storage() && host_free;
-		let stored_rows = matches!(source, Source::Sorted { .. }) && host_free;
+		let stored_rows = matches!(
+			source,
+			Source::Sorted { .. }
+				| Source::Values {
+					read: super::super::payload::ValuesRead::Dynamic,
+					..
+				}
+		) && host_free;
 		let reads_row = in_place && reads_row(&code);
 		Ok(Pipeline {
 			source,
@@ -789,6 +832,7 @@ impl Emitter {
 			read_ahead: false,
 			rows_ahead: None,
 			unit: None,
+			for_update: false,
 		})
 	}
 
@@ -929,13 +973,30 @@ fn jumps_back(code: &[Instr]) -> bool {
 /// such instructions runs on the stored bytes of a record without a hand-off to the host.
 ///
 /// An instruction that yields to the host (a parameter read, a call, a method), reads a record,
-/// writes or defines is not one, and neither is any instruction this list does not name. The
+/// writes or defines is not one, and neither is any instruction this list does not name. A call of
+/// a builtin that answers from its arguments alone ([`CallSpec::inline`], of `calls`), made in the
+/// frame the body runs in against the row, and its capability check, are: the run checks the
+/// session may call it as it starts, and the body calls it. The
 /// paging instructions ([`Instr::Skip`], [`Instr::Take`], [`Instr::JumpIfLimitReached`]) are: they
 /// read and count the statement's paging state alone, never the row. A brute-force ranking
 /// ([`Instr::KnnRank`]) is one where its query vector is in hand before any row is read
 /// ([`KnnRank::before_rows`](crate::exec::vm::program::KnnRank)): it then reads the row's vector
-/// and computes a distance, and hands the host nothing.
-fn runs_on_the_row(instr: &Instr) -> bool {
+/// and computes a distance, and hands the host nothing. A region that reads an error as `NONE`
+/// ([`Instr::TryNone`] to [`Instr::TryEnd`]) is one: the in-place run catches the error itself.
+fn runs_on_the_row(instr: &Instr, calls: &[CallSpec]) -> bool {
+	if let Instr::Call {
+		call,
+		frame: None,
+		elem: None,
+		..
+	}
+	| Instr::CallAllowed {
+		call,
+		frame: None,
+	} = instr
+	{
+		return calls.get(*call as usize).is_some_and(|spec| spec.inline);
+	}
 	if let Instr::KnnRank {
 		rank,
 		..
@@ -963,6 +1024,8 @@ fn runs_on_the_row(instr: &Instr) -> bool {
 			| Instr::JumpIfCompare { .. }
 			| Instr::FilterCompare { .. }
 			| Instr::Filter { .. }
+			| Instr::TryNone { .. }
+			| Instr::TryEnd
 			| Instr::Jump { .. }
 			| Instr::JumpIf { .. }
 			| Instr::JumpIfNullish { .. }
@@ -1087,6 +1150,23 @@ mod tests {
 		assert_ne!(zero, negative_zero);
 	}
 
+	/// A compound constant is pooled by its whole content: `[1]` and `[1f]` compare equal and are
+	/// two entries, and two arrays of equal content are one.
+	#[test]
+	fn compound_constants_are_interned_by_content() {
+		let array = |value: Value| Value::Array(vec![value].into());
+		let mut em = Emitter::new();
+		let int = em.constant(array(Value::from(1_i64))).unwrap();
+		let float = em.constant(array(Value::from(1.0_f64))).unwrap();
+		let other = em.constant(array(Value::from(2_i64))).unwrap();
+		assert_eq!(array(Value::from(1_i64)), array(Value::from(1.0_f64)));
+		assert_ne!(int, float);
+		assert_ne!(int, other);
+		assert_eq!(em.constant(array(Value::from(1_i64))).unwrap(), int);
+		assert_eq!(em.constant(array(Value::from(1.0_f64))).unwrap(), float);
+		assert_eq!(em.constants().len(), 3);
+	}
+
 	#[test]
 	fn scalar_constants_keep_their_dedup_classes() {
 		use rust_decimal::Decimal;
@@ -1140,6 +1220,7 @@ mod tests {
 			plan_depth: 0,
 			index: None,
 			closure_args: Vec::new(),
+			inline: false,
 		};
 		assert_eq!(em.call(call.clone()).unwrap(), 0);
 		assert_eq!(em.call(call).unwrap(), 1);

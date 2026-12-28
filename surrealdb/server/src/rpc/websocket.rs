@@ -1,10 +1,11 @@
 use core::fmt;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use axum::extract::ws::close_code::AGAIN;
+use axum::extract::ws::close_code::{AGAIN, NORMAL, POLICY};
 use axum::extract::ws::{CloseFrame, Message};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -23,7 +24,8 @@ use surrealdb_observe::{
 	SessionAction, SessionEvent, SessionEventCtx, SessionEventSafe, SessionProtocol,
 };
 use surrealdb_rpc::error::{invalid_params, stream_not_found};
-use surrealdb_rpc::{DbResponse, DbResult, Method};
+use surrealdb_rpc::framing::stream_stopped;
+use surrealdb_rpc::{DbResponse, DbResult, Method, Request};
 use surrealdb_types::{Array, Error as TypesError, HashMap, ToSql, Value};
 use tokio::sync::RwLock;
 use tokio::sync::mpsc::error::TrySendError;
@@ -34,7 +36,7 @@ use tokio_stream::wrappers::ReceiverStream;
 /// The merged view of a connection's outbound queues; see
 /// [`Websocket::outbound_queues`].
 type Outbound = futures::stream::Select<
-	futures::stream::Select<ReceiverStream<Message>, ReceiverStream<Message>>,
+	futures::stream::Select<MeteredReceiver, ReceiverStream<Message>>,
 	ReceiverStream<Message>,
 >;
 use tokio_util::sync::CancellationToken;
@@ -45,8 +47,11 @@ use uuid::Uuid;
 use super::RpcState;
 use crate::cnf::{
 	MAX_TRANSACTIONS_PER_CONNECTION, MAX_TRANSACTIONS_PER_SESSION, PKG_NAME, PKG_VERSION,
-	WEBSOCKET_MAX_ATTACHED_SESSIONS, WEBSOCKET_PING_FREQUENCY, WEBSOCKET_RESPONSE_BUFFER_SIZE,
+	WEBSOCKET_IDLE_TIMEOUT, WEBSOCKET_MAX_ATTACHED_SESSIONS, WEBSOCKET_MAX_CONCURRENT_REQUESTS,
+	WEBSOCKET_MAX_CONNECTIONS, WEBSOCKET_MAX_INFLIGHT_BYTES, WEBSOCKET_MAX_MISSED_PONGS,
+	WEBSOCKET_MAX_QUEUED_BYTES, WEBSOCKET_PING_FREQUENCY, WEBSOCKET_RESPONSE_BUFFER_SIZE,
 	WEBSOCKET_RESPONSE_CHANNEL_SIZE, WEBSOCKET_RESPONSE_FLUSH_PERIOD,
+	WEBSOCKET_STREAM_SEND_TIMEOUT_SECS,
 };
 use crate::ntw::memory_guard;
 use crate::rpc::CONN_CLOSED_ERR;
@@ -70,6 +75,188 @@ const REQUEST_CANCELLED: &str = "The request was cancelled because the WebSocket
 /// An error string sent when a client stops reading the notifications its
 /// live queries produce, filling the connection's outbound queue
 const CLIENT_LAGGING: &str = "Notifications were produced faster than this connection read them";
+
+/// Close-frame reason sent when keepalive pings go unanswered past
+/// `SURREAL_WEBSOCKET_MAX_MISSED_PONGS`.
+const PONG_TIMEOUT: &str = "WebSocket keepalive ping went unanswered";
+
+/// Close-frame reason sent when a connection sends no RPC for
+/// `SURREAL_WEBSOCKET_IDLE_TIMEOUT` while holding no active live queries.
+const IDLE_TIMEOUT: &str = "WebSocket idle timeout elapsed";
+
+/// Bounded classification of why a WebSocket connection closed, surfaced as
+/// the `reason` attribute on `surrealdb.websocket.closed` and
+/// `surrealdb.websocket.age`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WebsocketCloseReason {
+	Normal = 1,
+	PongTimeout = 2,
+	IdleTimeout = 3,
+	ClientLagging = 4,
+	Overloaded = 5,
+	Shutdown = 6,
+	TransportError = 7,
+}
+
+impl WebsocketCloseReason {
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Normal => "normal",
+			Self::PongTimeout => "pong_timeout",
+			Self::IdleTimeout => "idle_timeout",
+			Self::ClientLagging => "client_lagging",
+			Self::Overloaded => "overloaded",
+			Self::Shutdown => "shutdown",
+			Self::TransportError => "transport_error",
+		}
+	}
+
+	const fn from_u8(raw: u8) -> Option<Self> {
+		match raw {
+			1 => Some(Self::Normal),
+			2 => Some(Self::PongTimeout),
+			3 => Some(Self::IdleTimeout),
+			4 => Some(Self::ClientLagging),
+			5 => Some(Self::Overloaded),
+			6 => Some(Self::Shutdown),
+			7 => Some(Self::TransportError),
+			_ => None,
+		}
+	}
+}
+
+/// Bounded classification of why a WebSocket HTTP upgrade was refused before
+/// upgrading, surfaced on `surrealdb.websocket.rejected`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebsocketRejectReason {
+	MaxConnections,
+}
+
+impl WebsocketRejectReason {
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::MaxConnections => "max_connections",
+		}
+	}
+}
+
+/// Runtime keepalive, idle-timeout, and connection-cap configuration for
+/// WebSocket connections. Defaults to the resolved `SURREAL_WEBSOCKET_*`
+/// environment variables via [`Self::from_env`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebsocketConfig {
+	pub ping_frequency: Duration,
+	pub max_missed_pongs: Option<NonZeroU32>,
+	pub idle_timeout: Option<Duration>,
+	pub max_connections: Option<NonZeroUsize>,
+}
+
+impl Default for WebsocketConfig {
+	fn default() -> Self {
+		Self::from_env()
+	}
+}
+
+impl WebsocketConfig {
+	pub fn from_env() -> Self {
+		Self {
+			ping_frequency: *WEBSOCKET_PING_FREQUENCY,
+			max_missed_pongs: *WEBSOCKET_MAX_MISSED_PONGS,
+			idle_timeout: *WEBSOCKET_IDLE_TIMEOUT,
+			max_connections: *WEBSOCKET_MAX_CONNECTIONS,
+		}
+	}
+}
+
+/// Enforces `SURREAL_WEBSOCKET_MAX_CONNECTIONS` across WebSocket endpoints and
+/// supplies per-router [`WebsocketConfig`] to newly opened connections.
+pub struct WebsocketLimiter {
+	active: AtomicUsize,
+	/// Cached connection cap (`0` means unlimited) so upgrade admission stays
+	/// lock-free on the hot path.
+	max_connections: AtomicUsize,
+	config: std::sync::RwLock<WebsocketConfig>,
+	metrics_observer: Option<Arc<crate::observe::metrics::MetricsObserver>>,
+}
+
+impl WebsocketLimiter {
+	pub fn new(
+		config: WebsocketConfig,
+		metrics_observer: Option<Arc<crate::observe::metrics::MetricsObserver>>,
+	) -> Self {
+		Self {
+			active: AtomicUsize::new(0),
+			max_connections: AtomicUsize::new(config.max_connections.map_or(0, NonZeroUsize::get)),
+			config: std::sync::RwLock::new(config),
+			metrics_observer,
+		}
+	}
+
+	pub fn from_env(
+		metrics_observer: Option<Arc<crate::observe::metrics::MetricsObserver>>,
+	) -> Self {
+		Self::new(WebsocketConfig::from_env(), metrics_observer)
+	}
+
+	pub fn config(&self) -> WebsocketConfig {
+		*self.config.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	pub fn set_config(&self, config: WebsocketConfig) {
+		self.max_connections
+			.store(config.max_connections.map_or(0, NonZeroUsize::get), Ordering::Release);
+		*self.config.write().unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+	}
+
+	pub fn active_connections(&self) -> usize {
+		self.active.load(Ordering::Acquire)
+	}
+
+	/// Claim a connection slot before upgrading an HTTP request to a WebSocket.
+	/// Returns `Err(cap)` when `max_connections` is already reached.
+	pub fn try_acquire(self: &Arc<Self>) -> Result<WebsocketPermit, usize> {
+		let cap = self.max_connections.load(Ordering::Acquire);
+		if cap > 0 {
+			if self
+				.active
+				.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+					(current < cap).then_some(current + 1)
+				})
+				.is_err()
+			{
+				if let Some(obs) = self.metrics_observer.as_ref() {
+					obs.record_websocket_rejected(WebsocketRejectReason::MaxConnections.as_str());
+				}
+				return Err(cap);
+			}
+		} else {
+			self.active.fetch_add(1, Ordering::AcqRel);
+		}
+		if let Some(obs) = self.metrics_observer.as_ref() {
+			obs.adjust_websocket_active(1);
+		}
+		Ok(WebsocketPermit {
+			limiter: Arc::clone(self),
+		})
+	}
+}
+
+/// RAII guard holding one slot in [`WebsocketLimiter`] for the lifetime of an
+/// upgraded WebSocket connection. Releases its slot and decrements
+/// `surrealdb.websocket.active` on drop (including failed upgrades or panics).
+pub struct WebsocketPermit {
+	limiter: Arc<WebsocketLimiter>,
+}
+
+impl Drop for WebsocketPermit {
+	fn drop(&mut self) {
+		self.limiter.active.fetch_sub(1, Ordering::AcqRel);
+		if let Some(obs) = self.limiter.metrics_observer.as_ref() {
+			obs.adjust_websocket_active(-1);
+		}
+	}
+}
 
 /// How long the write loop may spend, in total, draining what is still
 /// queued once the connection is being torn down.
@@ -204,9 +391,437 @@ pub struct Websocket {
 			(surrealdb_types::shaped::ValueShaper, surrealdb_types::shaped::ShapeScope),
 		>,
 	>,
+	/// Monotonic reference instant for connection activity timestamps.
+	pub(crate) epoch: tokio::time::Instant,
+	/// Nanoseconds elapsed since [`Self::epoch`] at the most recent RPC
+	/// arrival, RPC completion, or live-query teardown.
+	pub(crate) last_active_ns: AtomicU64,
+	/// Consecutive keepalive ping intervals that elapsed without receiving any
+	/// frame from the client. Reset to `0` on any received frame.
+	pub(crate) unanswered_pings: AtomicU32,
+	/// Number of active `LIVE` queries registered on this connection. While
+	/// non-zero, the connection is waiting on subscriptions and does not count
+	/// as idle.
+	pub(crate) active_live_queries: AtomicUsize,
+	/// Wakes the read loop when [`Self::active_live_queries`] drops to zero so
+	/// the idle timer starts counting immediately.
+	pub(crate) idle_notify: tokio::sync::Notify,
+	/// First-writer-wins [`WebsocketCloseReason`] (`0` until set).
+	pub(crate) close_reason: AtomicU8,
+	/// Per-connection admission and outbound response byte bounds.
+	pub(crate) flow_control: Arc<FlowControl>,
 }
 
+/// Per-connection flow-control state bounding in-flight requests, retained
+/// request payload bytes, and queued outbound response bytes.
+pub(crate) struct FlowControl {
+	/// Maximum concurrent requests admitted on this connection.
+	pub(crate) max_concurrent_requests: usize,
+	/// How many `query_cancel` requests may run at once, and the most the read
+	/// loop stages beyond them.
+	pub(crate) max_concurrent_cancels: usize,
+	/// Set while the read loop has stopped polling the socket because its
+	/// staging is full. The keepalive does not count unanswered pings then: the
+	/// peer's pongs sit unread behind the frames the server is not reading.
+	pub(crate) read_paused: std::sync::atomic::AtomicBool,
+	/// Maximum aggregate bytes of in-flight request payloads retained on this
+	/// connection before the read loop pauses reading new frames.
+	pub(crate) max_inflight_bytes: usize,
+	/// Maximum aggregate bytes of encoded responses queued or being written on
+	/// this connection.
+	pub(crate) max_queued_bytes: usize,
+	/// Maximum time a response handler may wait for outbound queue capacity
+	/// before the stalled connection is cancelled.
+	pub(crate) send_timeout: Duration,
+	/// Semaphore enforcing `max_concurrent_requests` for ordinary requests.
+	pub(crate) request_slots: Arc<tokio::sync::Semaphore>,
+	/// Dedicated semaphore for `query_cancel` requests so cancellation can
+	/// proceed even when all ordinary request slots are occupied.
+	pub(crate) cancel_slots: Arc<tokio::sync::Semaphore>,
+	/// Currently retained request payload bytes across in-flight handlers.
+	pub(crate) inflight_request_bytes: AtomicUsize,
+	/// Notifies the read loop when an in-flight handler releases its request
+	/// payload bytes.
+	pub(crate) inflight_bytes_notify: tokio::sync::Notify,
+	/// Synchronizes recording a queued byte permit and sending the corresponding
+	/// message on the reply channel so permit order matches channel FIFO order.
+	pub(crate) outbound_encode_lock: std::sync::Mutex<()>,
+	/// Semaphore enforcing [`Self::max_queued_bytes`].
+	pub(crate) outbound_bytes: Arc<tokio::sync::Semaphore>,
+	/// Permits held by responses currently queued in [`Websocket::channel`].
+	pub(crate) queued_permits:
+		std::sync::Mutex<std::collections::VecDeque<(usize, tokio::sync::OwnedSemaphorePermit)>>,
+	/// Permits held by responses dequeued from [`MeteredReceiver`] (including a
+	/// frame peeked by [`Websocket::write`]) that have not yet been taken for a
+	/// socket write.
+	pub(crate) dequeued_permits:
+		std::sync::Mutex<std::collections::VecDeque<(usize, tokio::sync::OwnedSemaphorePermit)>>,
+	/// Permits held by responses passed to `socket.feed` or `socket.send` that
+	/// have not yet been flushed to the peer.
+	pub(crate) unflushed_permits:
+		std::sync::Mutex<std::collections::VecDeque<tokio::sync::OwnedSemaphorePermit>>,
+	/// Set while [`Websocket::write`] is running so permits stay held until
+	/// fed frames are flushed.
+	pub(crate) hold_write_permits: std::sync::atomic::AtomicBool,
+	/// Total number of responses serialized via [`Self::encode_response`].
+	pub(crate) encoded_responses: AtomicUsize,
+}
+
+impl Default for FlowControl {
+	fn default() -> Self {
+		Self::new(
+			*WEBSOCKET_MAX_CONCURRENT_REQUESTS,
+			*WEBSOCKET_MAX_INFLIGHT_BYTES,
+			*WEBSOCKET_MAX_QUEUED_BYTES,
+			Duration::from_secs(*WEBSOCKET_STREAM_SEND_TIMEOUT_SECS),
+		)
+	}
+}
+
+impl FlowControl {
+	pub(crate) fn new(
+		max_concurrent_requests: usize,
+		max_inflight_bytes: usize,
+		max_queued_bytes: usize,
+		send_timeout: Duration,
+	) -> Self {
+		let max_concurrent_requests =
+			max_concurrent_requests.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+		let max_concurrent_cancels =
+			max_concurrent_requests.max(8).clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+		let max_inflight_bytes = max_inflight_bytes.max(1);
+		let max_permits = (u32::MAX as usize).min(tokio::sync::Semaphore::MAX_PERMITS);
+		let max_queued_bytes = max_queued_bytes.clamp(1, max_permits);
+		Self {
+			max_concurrent_requests,
+			max_concurrent_cancels,
+			read_paused: std::sync::atomic::AtomicBool::new(false),
+			max_inflight_bytes,
+			max_queued_bytes,
+			send_timeout,
+			request_slots: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests)),
+			cancel_slots: Arc::new(tokio::sync::Semaphore::new(max_concurrent_cancels)),
+			inflight_request_bytes: AtomicUsize::new(0),
+			inflight_bytes_notify: tokio::sync::Notify::new(),
+			outbound_encode_lock: std::sync::Mutex::new(()),
+			outbound_bytes: Arc::new(tokio::sync::Semaphore::new(max_queued_bytes)),
+			queued_permits: std::sync::Mutex::new(std::collections::VecDeque::new()),
+			dequeued_permits: std::sync::Mutex::new(std::collections::VecDeque::new()),
+			unflushed_permits: std::sync::Mutex::new(std::collections::VecDeque::new()),
+			hold_write_permits: std::sync::atomic::AtomicBool::new(false),
+			encoded_responses: AtomicUsize::new(0),
+		}
+	}
+
+	/// How many ordinary request slots are currently held on this connection.
+	#[cfg(test)]
+	pub(crate) fn in_flight_requests(&self) -> usize {
+		self.max_concurrent_requests.saturating_sub(self.request_slots.available_permits())
+	}
+
+	/// How many request payload bytes are currently retained by in-flight handlers.
+	#[cfg(test)]
+	pub(crate) fn in_flight_request_bytes(&self) -> usize {
+		self.inflight_request_bytes.load(Ordering::Acquire)
+	}
+
+	/// How many outbound response bytes are currently reserved by queued or
+	/// in-write responses.
+	#[cfg(test)]
+	pub(crate) fn queued_response_bytes(&self) -> usize {
+		self.max_queued_bytes.saturating_sub(self.outbound_bytes.available_permits())
+	}
+
+	/// How many responses have been serialized on this connection.
+	#[cfg(test)]
+	pub(crate) fn encoded_response_count(&self) -> usize {
+		self.encoded_responses.load(Ordering::Acquire)
+	}
+
+	pub(crate) fn outbound_charge(&self, bytes: usize) -> u32 {
+		bytes.clamp(1, self.max_queued_bytes) as u32
+	}
+
+	pub(crate) fn encode_response(&self, response: DbResponse, fmt: Format) -> (usize, Message) {
+		self.encoded_responses.fetch_add(1, Ordering::AcqRel);
+		crate::rpc::response::encode_with_len(response, fmt)
+	}
+
+	pub(crate) async fn wait_for_send<F, T>(&self, rpc: &Websocket, fut: F) -> Option<T>
+	where
+		F: std::future::Future<Output = T>,
+	{
+		let conn_cancel = rpc.cancel.token();
+		let shutdown = rpc.shutdown.clone();
+		let shutdown_already = shutdown.is_cancelled();
+		let timeout = if shutdown_already {
+			TEARDOWN_FLUSH_GRACE.min(self.send_timeout)
+		} else {
+			self.send_timeout
+		};
+		let sleep = tokio::time::sleep(timeout);
+		tokio::pin!(fut);
+		tokio::pin!(sleep);
+		tokio::select! {
+			biased;
+			_ = conn_cancel.cancelled() => None,
+			res = &mut fut => Some(res),
+			_ = shutdown.cancelled(), if !shutdown_already => {
+				let grace = TEARDOWN_FLUSH_GRACE.min(self.send_timeout);
+				tokio::select! {
+					biased;
+					_ = conn_cancel.cancelled() => None,
+					res = &mut fut => Some(res),
+					_ = tokio::time::sleep(grace) => {
+						rpc.cancel_all();
+						None
+					}
+				}
+			}
+			_ = &mut sleep => {
+				rpc.cancel_all();
+				None
+			}
+		}
+	}
+
+	pub(crate) fn try_acquire_outbound_bytes(
+		&self,
+		needed: u32,
+	) -> Option<tokio::sync::OwnedSemaphorePermit> {
+		Arc::clone(&self.outbound_bytes).try_acquire_many_owned(needed.max(1)).ok()
+	}
+
+	pub(crate) fn record_queued_permit(
+		&self,
+		payload_len: usize,
+		permit: tokio::sync::OwnedSemaphorePermit,
+	) {
+		self.queued_permits
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.push_back((payload_len, permit));
+	}
+
+	pub(crate) fn on_reply_dequeued(&self, payload_len: usize) {
+		let mut queued =
+			self.queued_permits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let popped = if queued.front().is_some_and(|(len, _)| *len == payload_len) {
+			queued.pop_front()
+		} else {
+			None
+		};
+		drop(queued);
+		if let Some(entry) = popped
+			&& self.hold_write_permits.load(Ordering::Acquire)
+		{
+			self.dequeued_permits
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.push_back(entry);
+		}
+	}
+
+	/// Move the permit for a dequeued reply into [`Self::unflushed_permits`]
+	/// when [`Websocket::write`] takes the frame from `outbound` to feed or
+	/// send it on the socket.
+	pub(crate) fn on_frame_taken(&self, payload_len: usize) {
+		let mut dequeued =
+			self.dequeued_permits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let popped = if dequeued.front().is_some_and(|(len, _)| *len == payload_len) {
+			dequeued.pop_front().map(|(_, permit)| permit)
+		} else {
+			None
+		};
+		drop(dequeued);
+		if let Some(permit) = popped {
+			self.unflushed_permits
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.push_back(permit);
+		}
+	}
+
+	/// Release all permits for frames that have now been flushed to the socket.
+	pub(crate) fn on_sink_flushed(&self) {
+		self.unflushed_permits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+	}
+
+	pub(crate) fn clear_queued_permits(&self) {
+		self.hold_write_permits.store(false, Ordering::Release);
+		self.unflushed_permits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+		self.dequeued_permits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+		self.queued_permits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+	}
+}
+
+/// Stream wrapper around the connection's reply [`Receiver`] that releases the
+/// outbound byte permit associated with each dequeued response.
+pub(crate) struct MeteredReceiver {
+	inner: Receiver<Message>,
+	flow_control: Arc<FlowControl>,
+}
+
+impl MeteredReceiver {
+	pub(crate) fn new(inner: Receiver<Message>, flow_control: Arc<FlowControl>) -> Self {
+		Self {
+			inner,
+			flow_control,
+		}
+	}
+}
+
+impl Stream for MeteredReceiver {
+	type Item = Message;
+
+	fn poll_next(
+		mut self: Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Option<Self::Item>> {
+		let poll = self.inner.poll_recv(cx);
+		if let std::task::Poll::Ready(Some(ref msg)) = poll
+			&& !matches!(msg, Message::Close(_))
+		{
+			self.flow_control.on_reply_dequeued(Websocket::payload_len(msg));
+		}
+		poll
+	}
+}
+
+impl Drop for MeteredReceiver {
+	fn drop(&mut self) {
+		self.flow_control.clear_queued_permits();
+	}
+}
+
+/// Requests the read loop has read past the connection's in-flight caps,
+/// waiting for admission in arrival order.
+///
+/// Holding them is what lets the loop keep reading the socket, so a
+/// `query_cancel` or a close sent after a burst of pipelined requests is seen
+/// while those requests wait. The staging is bounded like the in-flight
+/// requests themselves: at most `max_concurrent_requests` (and never fewer
+/// than [`MIN_STAGED_REQUESTS`]) ordinary requests and `max_inflight_bytes` of
+/// payload (overshot by at most the frame that fills it), plus
+/// `max_concurrent_cancels` cancels. Once it is full the loop
+/// stops reading until admission drains it, and a client pipelining past that
+/// is held back by TCP.
+/// The fewest ordinary requests the read loop stages, so a connection allowed
+/// a single request in flight still reads past a pipelined one to a cancel or
+/// a close.
+const MIN_STAGED_REQUESTS: usize = 64;
+
+#[derive(Default)]
+struct Staged {
+	ordinary: std::collections::VecDeque<(Message, usize)>,
+	ordinary_bytes: usize,
+	cancels: std::collections::VecDeque<(Message, Request)>,
+}
+
+impl Staged {
+	fn has_room(&self, flow: &FlowControl) -> bool {
+		self.ordinary.len() < flow.max_concurrent_requests.max(MIN_STAGED_REQUESTS)
+			&& self.ordinary_bytes < flow.max_inflight_bytes
+			&& self.cancels.len() < flow.max_concurrent_cancels
+	}
+
+	fn is_empty(&self) -> bool {
+		self.ordinary.is_empty() && self.cancels.is_empty()
+	}
+
+	fn push(&mut self, msg: Message, bytes: usize) {
+		self.ordinary_bytes = self.ordinary_bytes.saturating_add(bytes);
+		self.ordinary.push_back((msg, bytes));
+	}
+
+	fn pop(&mut self) -> Option<(Message, usize)> {
+		let (msg, bytes) = self.ordinary.pop_front()?;
+		self.ordinary_bytes = self.ordinary_bytes.saturating_sub(bytes);
+		Some((msg, bytes))
+	}
+
+	/// Remove the staged request whose id is `target`, as the protocol's
+	/// cancel registries compare ids.
+	fn take(&mut self, fmt: Format, target: &Value, rec_limit: usize) -> Option<Message> {
+		let target = target.to_sql();
+		let pos = self.ordinary.iter().position(|(msg, _)| {
+			fmt.req_id_ws(msg, rec_limit).is_some_and(|id| id.to_sql() == target)
+		})?;
+		let (msg, bytes) = self.ordinary.remove(pos)?;
+		self.ordinary_bytes = self.ordinary_bytes.saturating_sub(bytes);
+		Some(msg)
+	}
+}
+
+/// Admission permits acquired before dispatching a request from the socket.
+enum RequestAdmission {
+	Ordinary {
+		_connection_slot: tokio::sync::OwnedSemaphorePermit,
+		_node_slot: tokio::sync::OwnedSemaphorePermit,
+	},
+	Cancel {
+		_cancel_slot: tokio::sync::OwnedSemaphorePermit,
+	},
+}
+
+/// Guard held for the lifetime of an in-flight WebSocket request handler
+/// (including response encoding and queuing), releasing its request payload
+/// bytes and concurrency slots on drop.
+pub(crate) struct InflightRequest {
+	flow_control: Arc<FlowControl>,
+	bytes: usize,
+	_admission: RequestAdmission,
+}
+
+impl Drop for InflightRequest {
+	fn drop(&mut self) {
+		if self.bytes > 0 {
+			self.flow_control.inflight_request_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+			self.flow_control.inflight_bytes_notify.notify_waiters();
+		}
+	}
+}
+
+/// The most responses written into a WebSocket's buffer, while others are queued behind them,
+/// before the socket is flushed.
+const UNFLUSHED_RESPONSES: usize = 32;
+
 impl Websocket {
+	pub(crate) fn new(
+		id: Uuid,
+		format: Format,
+		state: Arc<RpcState>,
+		datastore: Arc<Datastore>,
+		channel: Sender<Message>,
+		notifications: Sender<Message>,
+		lagging_close: Sender<Message>,
+	) -> Self {
+		Self {
+			id,
+			format,
+			state,
+			datastore,
+			sessions: HashMap::new(),
+			transactions: DashMap::new(),
+			counters: DashMap::new(),
+			streams: DashMap::new(),
+			stream_slots: AtomicUsize::new(0),
+			shutdown: CancellationToken::new(),
+			cancel: surrealdb_core::ctx::CancelHandle::new(),
+			channel,
+			notifications,
+			lagging_close,
+			live_shapes: Default::default(),
+			epoch: tokio::time::Instant::now(),
+			last_active_ns: AtomicU64::new(0),
+			unanswered_pings: AtomicU32::new(0),
+			active_live_queries: AtomicUsize::new(0),
+			idle_notify: tokio::sync::Notify::new(),
+			close_reason: AtomicU8::new(0),
+			flow_control: Default::default(),
+		}
+	}
+
 	/// Trip the connection cancel handle, signalling both its
 	/// `AtomicBool` flag (executor's hot-path) and `CancellationToken`
 	/// (bare-await `select!` sites) so in-flight queries short-circuit at
@@ -214,6 +829,86 @@ impl Websocket {
 	/// (`SLEEP`, etc.) wake up immediately.
 	pub(crate) fn cancel_all(&self) {
 		self.cancel.trip();
+	}
+
+	/// Record RPC or live-query teardown activity against [`Self::epoch`].
+	pub(crate) fn touch_activity(&self) {
+		let elapsed = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+		self.last_active_ns.fetch_max(elapsed, Ordering::AcqRel);
+	}
+
+	/// Compute the next RPC-idle deadline from the most recent activity
+	/// timestamp plus `timeout`.
+	pub(crate) fn idle_deadline(&self, timeout: Duration) -> tokio::time::Instant {
+		let last_ns = self.last_active_ns.load(Ordering::Acquire);
+		self.epoch + Duration::from_nanos(last_ns) + timeout
+	}
+
+	/// Decrement [`Self::active_live_queries`] when `count` subscriptions on
+	/// this connection end, refreshing [`Self::last_active_ns`] first and
+	/// waking the read loop when the last live query is removed so the idle
+	/// timer begins counting from that moment.
+	pub(crate) fn on_live_queries_removed(&self, count: usize) {
+		if count == 0 {
+			return;
+		}
+		self.touch_activity();
+		let prev = self
+			.active_live_queries
+			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+				Some(cur.saturating_sub(count))
+			})
+			.unwrap_or(0);
+		if prev > 0 && prev <= count {
+			self.idle_notify.notify_one();
+		}
+	}
+
+	/// Record why this connection is closing (first writer wins so teardown
+	/// cascade errors do not overwrite the root cause).
+	pub(crate) fn record_close_reason(&self, reason: WebsocketCloseReason) {
+		let _ = self.close_reason.compare_exchange(
+			0,
+			reason as u8,
+			Ordering::AcqRel,
+			Ordering::Acquire,
+		);
+	}
+
+	pub(crate) fn resolved_close_reason(&self) -> WebsocketCloseReason {
+		WebsocketCloseReason::from_u8(self.close_reason.load(Ordering::Acquire)).unwrap_or_else(
+			|| {
+				if self.shutdown.is_cancelled() {
+					WebsocketCloseReason::Shutdown
+				} else {
+					WebsocketCloseReason::Normal
+				}
+			},
+		)
+	}
+
+	fn close_for_pong_timeout(&self) {
+		self.record_close_reason(WebsocketCloseReason::PongTimeout);
+		let frame = CloseFrame {
+			code: POLICY,
+			reason: PONG_TIMEOUT.into(),
+		};
+		if self.lagging_close.try_send(Message::Close(Some(frame))).is_ok() {
+			debug!("Closing WebSocket {} after unanswered keepalive pings", self.id);
+		}
+		self.cancel_all();
+	}
+
+	fn close_for_idle_timeout(&self) {
+		self.record_close_reason(WebsocketCloseReason::IdleTimeout);
+		let frame = CloseFrame {
+			code: NORMAL,
+			reason: IDLE_TIMEOUT.into(),
+		};
+		if self.lagging_close.try_send(Message::Close(Some(frame))).is_ok() {
+			debug!("Closing idle WebSocket {}", self.id);
+		}
+		self.cancel_all();
 	}
 
 	/// Serve the RPC endpoint
@@ -224,6 +919,7 @@ impl Websocket {
 		session: Session,
 		datastore: Arc<Datastore>,
 		state: Arc<RpcState>,
+		rate_limit: Option<crate::ntw::rate_limit::RequestRateLimit>,
 	) {
 		// Log the succesful WebSocket connection
 		trace!("WebSocket {id} connected");
@@ -237,23 +933,17 @@ impl Websocket {
 		let (closer, close_receiver) = channel(1);
 		let rec_limit = datastore.parser_config().max_object_parsing_depth as usize;
 		// Create and store the RPC connection
-		let rpc = Arc::new(Websocket {
+		let rpc = Arc::new(Self::new(
 			id,
 			format,
-			state: Arc::clone(&state),
-			shutdown: CancellationToken::new(),
-			cancel: surrealdb_core::ctx::CancelHandle::new(),
-			sessions: HashMap::new(),
-			transactions: DashMap::new(),
-			counters: DashMap::new(),
-			streams: DashMap::new(),
-			stream_slots: AtomicUsize::new(0),
-			channel: sender.clone(),
-			notifications: notifier.clone(),
-			lagging_close: closer.clone(),
-			live_shapes: Default::default(),
+			Arc::clone(&state),
 			datastore,
-		});
+			sender.clone(),
+			notifier.clone(),
+			closer.clone(),
+		));
+		let _rate_limit_guard =
+			crate::ntw::rate_limit::WsRateLimitGuard::new(Arc::as_ptr(&rpc).addr(), rate_limit);
 
 		// Store the default session keyed by connection id
 		let session = session.with_rt(true);
@@ -339,11 +1029,12 @@ impl Websocket {
 		// time. `MetricsObserver::on_session_event` decrements
 		// `surrealdb.session.active` and records the elapsed time on
 		// `surrealdb.session.duration`.
+		let elapsed = connected_at.elapsed();
 		rpc.datastore.observer().on_session_event(&SessionEvent {
 			safe: SessionEventSafe {
 				action: SessionAction::Disconnect,
 				protocol: SessionProtocol::WebSocket,
-				duration: Some(connected_at.elapsed()),
+				duration: Some(elapsed),
 			},
 			ctx: SessionEventCtx {
 				session_id: Some(id),
@@ -351,6 +1042,9 @@ impl Websocket {
 				..Default::default()
 			},
 		});
+		if let Some(obs) = state.metrics_observer.as_ref() {
+			obs.record_websocket_closed(rpc.resolved_close_reason().as_str(), elapsed);
+		}
 	}
 
 	/// One view of a connection's outbound queues.
@@ -372,13 +1066,14 @@ impl Websocket {
 	/// The stream ends only when every queue does, so one closing early
 	/// cannot strand what is left in another.
 	fn outbound_queues(
+		flow_control: Arc<FlowControl>,
 		replies: Receiver<Message>,
 		notifications: Receiver<Message>,
 		lagging_close: Receiver<Message>,
 	) -> Outbound {
 		futures::stream::select(
 			futures::stream::select(
-				ReceiverStream::new(replies),
+				MeteredReceiver::new(replies, flow_control),
 				ReceiverStream::new(notifications),
 			),
 			ReceiverStream::new(lagging_close),
@@ -399,8 +1094,17 @@ impl Websocket {
 	) where
 		<S as Sink<Message>>::Error: fmt::Display,
 	{
-		let mut outbound =
-			Self::outbound_queues(internal_receiver, notification_receiver, close_receiver);
+		rpc.flow_control.hold_write_permits.store(true, Ordering::Release);
+		// Peekable, so that a response is flushed only once no other is ready behind it.
+		let mut outbound = Self::outbound_queues(
+			Arc::clone(&rpc.flow_control),
+			internal_receiver,
+			notification_receiver,
+			close_receiver,
+		)
+		.peekable();
+		// How many responses have gone into the socket's buffer since it was last flushed.
+		let mut unflushed = 0usize;
 		// Clone the WebSocket cancellation token (awaitable view of the
 		// shared cancel handle).
 		let canceller = rpc.cancel.token();
@@ -408,9 +1112,22 @@ impl Websocket {
 		let buffer = *WEBSOCKET_RESPONSE_BUFFER_SIZE > 0;
 		// How often should responses be flushed
 		let period = Duration::from_millis(*WEBSOCKET_RESPONSE_FLUSH_PERIOD);
+		let ws_config = rpc.state.websocket_limiter.config();
+		let ping_frequency = ws_config.ping_frequency.max(Duration::from_millis(1));
+		let max_missed_pongs = ws_config.max_missed_pongs;
+		// Bound on a stalled write, kept between 5 and 30 seconds so that a very
+		// short ping frequency cannot cause spurious closures on minor jitter.
+		let ping_send_timeout = max_missed_pongs
+			.map(|n| {
+				ping_frequency
+					.saturating_mul(n.get())
+					.max(Duration::from_secs(5))
+					.min(Duration::from_secs(30))
+			})
+			.unwrap_or(Duration::from_secs(30));
 		// Keepalive ticker. The leading tick fires immediately, so a connection
 		// is pinged as soon as it opens.
-		let mut ping = tokio::time::interval(WEBSOCKET_PING_FREQUENCY);
+		let mut ping = tokio::time::interval(ping_frequency);
 		// Pings convey liveness, not history: after a stall, one ping says as
 		// much as the whole backlog, so missed ticks are dropped rather than
 		// burst onto the socket.
@@ -430,18 +1147,51 @@ impl Websocket {
 				// keepalive; a tick is only ready once per period, so it
 				// delays a queued response by at most one message.
 				_ = ping.tick() => {
+					// Record the outbound ping before handing it to the sink so
+					// an instant Pong from a localhost peer cannot race ahead
+					// and have its reset clobbered by our increment.
+					// While the read loop has paused reading, the peer's pongs
+					// are queued unread behind its requests, so silence is not
+					// evidence it has gone away.
+					if rpc.flow_control.read_paused.load(Ordering::Acquire) {
+						rpc.unanswered_pings.store(0, Ordering::Release);
+					} else if let Some(limit) = max_missed_pongs {
+						let unanswered = rpc.unanswered_pings.fetch_add(1, Ordering::AcqRel);
+						if unanswered >= limit.get() {
+							rpc.close_for_pong_timeout();
+							break;
+						}
+					}
 					// Write through the same buffer-aware path as responses so
-					// the ping cannot overtake an already-queued message.
+					// the ping cannot overtake an already-queued message, and
+					// bound the send so a stalled TCP window cannot park the
+					// keepalive task indefinitely.
 					let msg = Message::Ping(Bytes::from_static(b""));
 					let result = match buffer {
-						true => socket.feed(msg).await,
-						false => socket.send(msg).await,
+						true => tokio::time::timeout(ping_send_timeout, socket.feed(msg)).await,
+						false => tokio::time::timeout(ping_send_timeout, socket.send(msg)).await,
+					};
+					let result = match result {
+						Ok(res) => res,
+						Err(_) => {
+							trace!("WebSocket ping write timed out");
+							if max_missed_pongs.is_some() {
+								rpc.close_for_pong_timeout();
+							} else {
+								rpc.record_close_reason(WebsocketCloseReason::TransportError);
+								rpc.cancel_all();
+							}
+							break;
+						}
 					};
 					// Close the connection if the message fails
 					if let Err(err) = result {
 						// Output any errors if not a close error
-						if err.to_string() != CONN_CLOSED_ERR {
+						if err.to_string() == CONN_CLOSED_ERR {
+							rpc.record_close_reason(WebsocketCloseReason::Normal);
+						} else {
 							trace!("WebSocket error: {err}");
+							rpc.record_close_reason(WebsocketCloseReason::TransportError);
 						}
 						// Cancel the WebSocket tasks AND the executor cancel
 						// flag so in-flight queries return early.
@@ -456,21 +1206,42 @@ impl Websocket {
 					// into the sink so we can fold it into the outbound
 					// Prometheus counter when metrics are enabled.
 					let out_bytes = Self::payload_len(&res);
+					rpc.flow_control.on_frame_taken(out_bytes);
 					// And whether this is the last frame the wire may carry.
 					let terminal = Self::ends_the_connection(&res);
 					// Check if the socket is buffered; bound the write so a
 					// stalled peer cannot hold the write task indefinitely.
 					let send_timeout = std::time::Duration::from_secs(30);
-					let result = match buffer {
+					// Unbuffered, a response is written and flushed, except that while another is
+					// already queued behind it, it is written and left for that one's flush, at
+					// most `UNFLUSHED_RESPONSES` in a row: the responses ready together go out in
+					// one write, and none waits on one not yet made.
+					let flush = !buffer
+						&& (terminal
+							|| unflushed + 1 >= UNFLUSHED_RESPONSES
+							|| !matches!(
+								std::pin::Pin::new(&mut outbound).peek().now_or_never(),
+								Some(Some(_))
+							));
+					let result = match (buffer, flush) {
 						// Send the message to the socket buffer
-						true => tokio::time::timeout(send_timeout, socket.feed(res)).await,
+						(true, _) | (false, false) => {
+							tokio::time::timeout(send_timeout, socket.feed(res)).await
+						}
 						// Send the message direct to the socket
-						false => tokio::time::timeout(send_timeout, socket.send(res)).await,
+						(false, true) => tokio::time::timeout(send_timeout, socket.send(res)).await,
+					};
+					// Counted only unbuffered, where it decides the next flush.
+					unflushed = if buffer || flush {
+						0
+					} else {
+						unflushed + 1
 					};
 					let result = match result {
 						Ok(res) => res,
 						Err(_) => {
 							trace!("WebSocket write timed out");
+							rpc.record_close_reason(WebsocketCloseReason::TransportError);
 							rpc.cancel_all();
 							break;
 						}
@@ -478,14 +1249,20 @@ impl Websocket {
 					// Check if there was an error
 					if let Err(err) = result {
 						// Output any errors if not a close error
-						if err.to_string() != CONN_CLOSED_ERR {
+						if err.to_string() == CONN_CLOSED_ERR {
+							rpc.record_close_reason(WebsocketCloseReason::Normal);
+						} else {
 							trace!("WebSocket error: {err}");
+							rpc.record_close_reason(WebsocketCloseReason::TransportError);
 						}
 						// Cancel the WebSocket tasks AND the executor cancel
 						// flag so in-flight queries return early.
 						rpc.cancel_all();
 						// Exit out of the loop
 						break;
+					}
+					if !buffer && flush {
+						rpc.flow_control.on_sink_flushed();
 					}
 					// Record outbound bytes on success. We deliberately avoid
 					// double-counting on the error path above.
@@ -502,11 +1279,16 @@ impl Websocket {
 					// Flush the WebSocket socket buffer within a bounded timeout
 					let flush_timeout = std::time::Duration::from_secs(30);
 					match tokio::time::timeout(flush_timeout, socket.flush()).await {
-						Ok(Ok(())) => {}
+						Ok(Ok(())) => {
+							rpc.flow_control.on_sink_flushed();
+						}
 						Ok(Err(err)) => {
 							// Output any errors if not a close error
-							if err.to_string() != CONN_CLOSED_ERR {
+							if err.to_string() == CONN_CLOSED_ERR {
+								rpc.record_close_reason(WebsocketCloseReason::Normal);
+							} else {
 								trace!("WebSocket error: {err}");
+								rpc.record_close_reason(WebsocketCloseReason::TransportError);
 							}
 							// Cancel the WebSocket tasks AND the executor cancel
 							// flag so in-flight queries return early.
@@ -516,6 +1298,7 @@ impl Websocket {
 						}
 						Err(_) => {
 							trace!("WebSocket flush timed out");
+							rpc.record_close_reason(WebsocketCloseReason::TransportError);
 							rpc.cancel_all();
 							break;
 						}
@@ -525,6 +1308,7 @@ impl Websocket {
 		}
 		// Write out whatever teardown left in the queues, and close.
 		rpc.flush_on_teardown(&mut socket, &mut outbound, closed).await;
+		rpc.flow_control.clear_queued_permits();
 	}
 
 	/// Write what is already queued and close the socket, so the close frame
@@ -729,6 +1513,137 @@ impl Websocket {
 		}
 	}
 
+	/// Acquire per-connection and node-wide request admission before reading
+	/// another frame from the WebSocket stream.
+	async fn acquire_request_admission(rpc: &Arc<Websocket>) -> Option<RequestAdmission> {
+		loop {
+			while rpc.flow_control.inflight_request_bytes.load(Ordering::Acquire)
+				>= rpc.flow_control.max_inflight_bytes
+			{
+				let notified = rpc.flow_control.inflight_bytes_notify.notified();
+				if rpc.flow_control.inflight_request_bytes.load(Ordering::Acquire)
+					< rpc.flow_control.max_inflight_bytes
+				{
+					break;
+				}
+				notified.await;
+			}
+
+			let connection_slot =
+				Arc::clone(&rpc.flow_control.request_slots).acquire_owned().await.ok()?;
+			let node_slot = Arc::clone(&rpc.state.request_permits).acquire_owned().await.ok()?;
+
+			if rpc.flow_control.inflight_request_bytes.load(Ordering::Acquire)
+				< rpc.flow_control.max_inflight_bytes
+			{
+				return Some(RequestAdmission::Ordinary {
+					_connection_slot: connection_slot,
+					_node_slot: node_slot,
+				});
+			}
+		}
+	}
+
+	/// Bind an admitted request slot to the retained request payload byte size
+	/// for the lifetime of the request handler.
+	fn retain_request(&self, admission: RequestAdmission, bytes: usize) -> InflightRequest {
+		self.flow_control.inflight_request_bytes.fetch_add(bytes, Ordering::AcqRel);
+		InflightRequest {
+			flow_control: Arc::clone(&self.flow_control),
+			bytes,
+			_admission: admission,
+		}
+	}
+
+	/// Try to acquire per-connection and node-wide request admission without
+	/// waiting, returning `None` if all ordinary slots or the retained byte
+	/// ceiling are currently saturated.
+	fn try_retain_request(&self, bytes: usize) -> Option<InflightRequest> {
+		if self.flow_control.inflight_request_bytes.load(Ordering::Acquire)
+			>= self.flow_control.max_inflight_bytes
+		{
+			return None;
+		}
+		let connection_slot =
+			Arc::clone(&self.flow_control.request_slots).try_acquire_owned().ok()?;
+		let node_slot = Arc::clone(&self.state.request_permits).try_acquire_owned().ok()?;
+		Some(self.retain_request(
+			RequestAdmission::Ordinary {
+				_connection_slot: connection_slot,
+				_node_slot: node_slot,
+			},
+			bytes,
+		))
+	}
+
+	/// `msg` parsed, when it is a small `query_cancel` request: one that may run
+	/// on its own slots while every ordinary request slot is held.
+	///
+	/// Only frames that mention the method name are parsed.
+	fn parse_query_cancel(&self, msg: &Message, rec_limit: usize) -> Option<Request> {
+		const METHOD: &[u8] = b"query_cancel";
+		let data = match msg {
+			Message::Text(text) => text.as_bytes(),
+			Message::Binary(bytes) => bytes.as_ref(),
+			Message::Ping(_) | Message::Pong(_) | Message::Close(_) => return None,
+		};
+		if data.len() > 4096 || !data.windows(METHOD.len()).any(|w| w == METHOD) {
+			return None;
+		}
+		self.format
+			.req_ws(msg.clone(), rec_limit)
+			.ok()
+			.filter(|req| req.method == Method::QueryCancel)
+	}
+
+	/// Run a `query_cancel` request under its cancel slot.
+	///
+	/// A cancel whose target is still staged removes it: the target is answered
+	/// as a stopped request without ever running, and the cancel as a success.
+	/// Any other cancel is dispatched to the protocol, which stops a running
+	/// stream or SQL call.
+	fn dispatch_cancel(
+		rpc: &Arc<Websocket>,
+		staged: &mut Staged,
+		req: Request,
+		slot: tokio::sync::OwnedSemaphorePermit,
+		chn: Sender<Message>,
+		rec_limit: usize,
+	) -> Option<InflightRequest> {
+		let permit = InflightRequest {
+			flow_control: Arc::clone(&rpc.flow_control),
+			bytes: 0,
+			_admission: RequestAdmission::Cancel {
+				_cancel_slot: slot,
+			},
+		};
+		let target = match req.params.first() {
+			Some(target) if req.params.len() == 1 => target,
+			_ => return Some(permit),
+		};
+		let Some(stopped) = staged.take(rpc.format, target, rec_limit) else {
+			return Some(permit);
+		};
+		let stopped_session = rpc
+			.format
+			.req_ws(stopped, rec_limit)
+			.ok()
+			.and_then(|stopped| stopped.session_id.map(Into::into));
+		let stopped = DbResponse::failure(Some(target.clone()), stopped_session, stream_stopped());
+		let answer = DbResponse::success(
+			req.id,
+			req.session_id.map(Into::into),
+			DbResult::Other(Value::None),
+		);
+		let rpc = Arc::clone(rpc);
+		tokio::spawn(async move {
+			crate::rpc::response::send_bounded(&rpc, stopped, chn.clone()).await;
+			crate::rpc::response::send_bounded(&rpc, answer, chn).await;
+			drop(permit);
+		});
+		None
+	}
+
 	/// Read messages sent from the client
 	async fn read(
 		rpc: Arc<Websocket>,
@@ -744,62 +1659,174 @@ impl Websocket {
 		// The requests in flight, each run inline until it has run its quanta of work and on a task
 		// of its own after that: see [`Dispatched`].
 		let mut tasks = FuturesUnordered::new();
+		let idle_timeout = rpc.state.websocket_limiter.config().idle_timeout;
+		let idle_sleep = tokio::time::sleep_until(
+			idle_timeout.map(|timeout| rpc.idle_deadline(timeout)).unwrap_or(rpc.epoch),
+		);
+		tokio::pin!(idle_sleep);
+		// Requests read past the in-flight caps, waiting for admission. The
+		// socket stays polled while they wait, so a `query_cancel`, a close or
+		// a pong sent after them is still read; reading pauses only once the
+		// staging itself is full. See [`Staged`].
+		let mut staged = Staged::default();
+		let flow = Arc::clone(&rpc.flow_control);
 		// Loop, and listen for messages to write
 		loop {
+			let can_read = staged.has_room(&flow);
+			flow.read_paused.store(!can_read, Ordering::Release);
 			tokio::select! {
 				// Process brances in order
 				biased;
 				// Remove any completed tasks
-				_ = tasks.next(), if !tasks.is_empty() => {},
+				_ = tasks.next(), if !tasks.is_empty() => {
+					rpc.touch_activity();
+					if let Some(timeout) = idle_timeout
+						&& tasks.is_empty()
+						&& staged.is_empty()
+						&& rpc.active_live_queries.load(Ordering::Acquire) == 0
+					{
+						idle_sleep.as_mut().reset(rpc.idle_deadline(timeout));
+					}
+				},
 				// Check if we are shutting down
-				_ = shutdown.cancelled() => break,
+				_ = shutdown.cancelled() => {
+					rpc.record_close_reason(WebsocketCloseReason::Shutdown);
+					break;
+				},
 				// Check if we should teardown
 				_ = canceller.cancelled() => break,
-				// Wait for the next received message
-				msg = socket.next() => match msg {
+				// Run a staged cancel once a cancel slot frees up
+				slot = Arc::clone(&flow.cancel_slots).acquire_owned(), if !staged.cancels.is_empty() => {
+					let Ok(slot) = slot else {
+						rpc.cancel_all();
+						break;
+					};
+					let (msg, req) = staged.cancels.pop_front().expect("a staged cancel");
+					let chn = internal_sender.clone();
+					if let Some(permit) =
+						Self::dispatch_cancel(&rpc, &mut staged, req, slot, chn.clone(), rec_limit)
+					{
+						tasks.push(Dispatched::inline(Self::handle_dispatched_message(
+							Arc::clone(&rpc),
+							msg,
+							chn,
+							rec_limit,
+							Some(permit),
+						)));
+					}
+				},
+				// Admit the oldest staged request once a slot and byte budget free up
+				admission = Self::acquire_request_admission(&rpc), if !staged.ordinary.is_empty() => {
+					let Some(admission) = admission else {
+						rpc.cancel_all();
+						break;
+					};
+					let (msg, req_bytes) = staged.pop().expect("a staged request");
+					let permit = rpc.retain_request(admission, req_bytes);
+					tasks.push(Dispatched::inline(Self::handle_dispatched_message(
+						Arc::clone(&rpc),
+						msg,
+						internal_sender.clone(),
+						rec_limit,
+						Some(permit),
+					)));
+				},
+				// Wait for the next received message while the staging has room
+				msg = socket.next(), if can_read => match msg {
 					// We've received a message from the client
-					Some(Ok(msg)) => match msg {
-						Message::Text(_) | Message::Binary(_) => {
-							// Clone the response sending channel
-							let chn = internal_sender.clone();
-							// Check to see whether we have available memory
-							if memory_guard::admit(RefusalSite::Websocket).is_some() {
-								// Reject the message
-								Self::close_socket(Arc::clone(&rpc)).await;
+					Some(Ok(msg)) => {
+						// Any frame arriving from the peer proves it is still
+						// alive and reading/writing on this connection.
+						rpc.unanswered_pings.store(0, Ordering::Release);
+						match msg {
+							Message::Text(_) | Message::Binary(_) => {
+								rpc.touch_activity();
+								// Check to see whether we have available memory
+								if memory_guard::admit(RefusalSite::Websocket).is_some() {
+									// Reject the message
+									Self::close_socket(Arc::clone(&rpc)).await;
+									// Exit out of the loop
+									break;
+								}
+								let req_bytes = Self::payload_len(&msg).max(1);
+								// With nothing staged ahead of it, a request
+								// that fits the caps runs straight away.
+								let admitted = if staged.ordinary.is_empty() {
+									rpc.try_retain_request(req_bytes)
+								} else {
+									None
+								};
+								if let Some(permit) = admitted {
+									tasks.push(Dispatched::inline(Self::handle_dispatched_message(
+										Arc::clone(&rpc),
+										msg,
+										internal_sender.clone(),
+										rec_limit,
+										Some(permit),
+									)));
+								} else if let Some(req) = rpc.parse_query_cancel(&msg, rec_limit) {
+									// A cancel never waits behind the requests
+									// it may be meant to stop.
+									match Arc::clone(&flow.cancel_slots).try_acquire_owned() {
+										Ok(slot) => {
+											let chn = internal_sender.clone();
+											if let Some(permit) = Self::dispatch_cancel(
+												&rpc,
+												&mut staged,
+												req,
+												slot,
+												chn.clone(),
+												rec_limit,
+											) {
+												tasks.push(Dispatched::inline(
+													Self::handle_dispatched_message(
+														Arc::clone(&rpc),
+														msg,
+														chn,
+														rec_limit,
+														Some(permit),
+													),
+												));
+											}
+										}
+										Err(_) => staged.cancels.push_back((msg, req)),
+									}
+								} else {
+									staged.push(msg, req_bytes);
+								}
+							}
+							Message::Close(_) => {
+								// The close frame RFC 6455 section 5.5.1 requires
+								// in response to this one is already queued inside
+								// the transport, which read the connection as
+								// closing and refuses a second one from us. What
+								// writes it out is `write` closing the sink from
+								// [`Self::flush_on_teardown`], so tripping the
+								// canceller is what sends the reply on its way.
+								//
+								// Cancel the WebSocket tasks AND the executor
+								// cancel flag so in-flight queries return early.
+								rpc.record_close_reason(WebsocketCloseReason::Normal);
+								rpc.cancel_all();
 								// Exit out of the loop
 								break;
 							}
-							// Otherwise handle the message
-							let rpc = Arc::clone(&rpc);
-							tasks.push(Dispatched::inline(async move {
-								Self::handle_message(&rpc, msg, chn, rec_limit).await
-							}));
+							Message::Ping(_) => {
+								// Ping messages are responded to automatically
+							}
+							Message::Pong(_) => {
+								// Pong messages are handled automatically
+							}
 						}
-						Message::Close(_) => {
-							// The close frame RFC 6455 section 5.5.1 requires
-							// in response to this one is already queued inside
-							// the transport, which read the connection as
-							// closing and refuses a second one from us. What
-							// writes it out is `write` closing the sink from
-							// [`Self::flush_on_teardown`], so tripping the
-							// canceller is what sends the reply on its way.
-							//
-							// Cancel the WebSocket tasks AND the executor
-							// cancel flag so in-flight queries return early.
-							rpc.cancel_all();
-							// Exit out of the loop
-							break;
-						}
-						Message::Ping(_) => {
-							// Ping messages are responded to automatically
-						}
-						Message::Pong(_) => {
-							// Pong messages are handled automatically
-						}
-					},
+					}
 					Some(Err(err)) => {
 						// There was an error with the WebSocket
-						trace!("WebSocket error: {err}");
+						if err.to_string() == CONN_CLOSED_ERR {
+							rpc.record_close_reason(WebsocketCloseReason::Normal);
+						} else {
+							trace!("WebSocket error: {err}");
+							rpc.record_close_reason(WebsocketCloseReason::TransportError);
+						}
 						// Cancel the WebSocket tasks AND the executor cancel
 						// flag so in-flight queries return early.
 						rpc.cancel_all();
@@ -808,12 +1835,39 @@ impl Websocket {
 					}
 					None => {
 						// The stream reached EOF without a Close frame
+						rpc.record_close_reason(WebsocketCloseReason::Normal);
 						rpc.cancel_all();
+						break;
+					}
+				},
+				// Rearm the idle timer when the last active live query ends
+				// from an external KILL or schema drop.
+				_ = rpc.idle_notify.notified(), if idle_timeout.is_some() => {
+					if let Some(timeout) = idle_timeout {
+						idle_sleep.as_mut().reset(rpc.idle_deadline(timeout));
+					}
+				},
+				// Close connections that have sent no RPC for `idle_timeout`
+				// while holding no active live queries, no in-flight RPCs and
+				// no staged requests.
+				_ = &mut idle_sleep, if idle_timeout.is_some()
+					&& tasks.is_empty()
+					&& staged.is_empty()
+					&& rpc.active_live_queries.load(Ordering::Acquire) == 0 =>
+				{
+					if let Some(timeout) = idle_timeout {
+						let deadline = rpc.idle_deadline(timeout);
+						if tokio::time::Instant::now() < deadline {
+							idle_sleep.as_mut().reset(deadline);
+							continue;
+						}
+						rpc.close_for_idle_timeout();
 						break;
 					}
 				}
 			}
 		}
+		flow.read_paused.store(false, Ordering::Release);
 		// We have left the main loop -- either the connection canceller
 		// fired (client disconnect, socket error, close frame) or the
 		// server is gracefully shutting down. In either case we drain
@@ -844,11 +1898,24 @@ impl Websocket {
 	}
 
 	/// Handle an individual WebSocket message
+	#[cfg(test)]
 	async fn handle_message(
 		rpc: &Arc<Websocket>,
 		msg: Message,
 		chn: Sender<Message>,
 		rec_limit: usize,
+	) {
+		Self::handle_dispatched_message(Arc::clone(rpc), msg, chn, rec_limit, None).await;
+	}
+
+	/// Handle an individual WebSocket message while holding its in-flight
+	/// request admission permit until the response is queued or handed off.
+	async fn handle_dispatched_message(
+		rpc: Arc<Websocket>,
+		msg: Message,
+		chn: Sender<Message>,
+		rec_limit: usize,
+		request_permit: Option<InflightRequest>,
 	) {
 		// Clone the WebSocket shutdown token. The connection-level canceller
 		// is NOT raced against the handler future here -- see the comment
@@ -908,6 +1975,8 @@ impl Websocket {
 		// payload when cloned.
 		let raw = msg.clone();
 		let parsed = rpc.format.req_ws(msg, rec_limit);
+		let err_id = parsed.is_err().then(|| rpc.format.req_id_ws(&raw, rec_limit)).flatten();
+		drop(raw);
 		if let Ok(req) = &parsed {
 			// Now that we know the method, update the tracing span so
 			// structured fields show up on any OTel-bridged trace.
@@ -946,6 +2015,8 @@ impl Websocket {
 			}
 		}
 		async move {
+			let rpc = &rpc;
+			let mut request_permit = request_permit;
 			match parsed {
 				Ok(req) => {
 					// Don't start processing if we are gracefully shutting
@@ -953,26 +2024,26 @@ impl Websocket {
 					// handlers before closing, so this is observed by new
 					// arrivals only.
 					if shutdown.is_cancelled() {
-						crate::rpc::response::send(
+						crate::rpc::response::send_bounded(
+							rpc,
 							DbResponse::failure(
 								req.id,
 								req.session_id.map(Into::into),
 								TypesError::internal(SERVER_SHUTTING_DOWN.to_string()),
 							),
-							rpc.format,
 							chn,
 						)
 						.await;
 					}
 					// Check to see whether we have available memory
 					else if memory_guard::admit(RefusalSite::Websocket).is_some() {
-						crate::rpc::response::send(
+						crate::rpc::response::send_bounded(
+							rpc,
 							DbResponse::failure(
 								req.id,
 								req.session_id.map(Into::into),
 								TypesError::internal(SERVER_OVERLOADED.to_string()),
 							),
-							rpc.format,
 							chn,
 						)
 						.await;
@@ -1009,16 +2080,15 @@ impl Websocket {
 					// whole exchange, including every failure answer.
 					else if req.method == Method::QueryStream {
 						let client_session: Option<Uuid> = req.session_id.map(Into::into);
-						let session_id = client_session.unwrap_or(rpc.id);
-						crate::rpc::streaming::process_query_stream(
+						Box::pin(crate::rpc::streaming::process_query_stream(
 							rpc,
 							req.id,
-							session_id,
 							client_session,
 							req.txn.map(Into::into),
 							req.params,
 							chn,
-						)
+							request_permit.take(),
+						))
 						.await;
 					}
 					// Otherwise process the request message inline
@@ -1051,7 +2121,11 @@ impl Websocket {
 						);
 						let result = match &call_cancel {
 							Some(handle) => {
-								surrealdb_core::rpc::with_call_cancel(handle.clone(), work).await
+								Box::pin(surrealdb_core::rpc::with_call_cancel(
+									handle.clone(),
+									work,
+								))
+								.await
 							}
 							None => work.await,
 						};
@@ -1061,7 +2135,8 @@ impl Websocket {
 						if let Some(key) = &call_key {
 							SQL_CANCELS.remove(key);
 						}
-						crate::rpc::response::send(
+						crate::rpc::response::send_bounded(
+							rpc,
 							match result {
 								Ok(result) => DbResponse::success(
 									req.id,
@@ -1072,7 +2147,6 @@ impl Websocket {
 									DbResponse::failure(req.id, req.session_id.map(Into::into), err)
 								}
 							},
-							rpc.format,
 							chn,
 						)
 						.await;
@@ -1081,11 +2155,15 @@ impl Websocket {
 				Err(err) => {
 					// Answer the request that was refused, by its id, so the
 					// client can match the failure to the call that caused it.
-					let id = rpc.format.req_id_ws(&raw, rec_limit);
-					crate::rpc::response::send(DbResponse::failure(id, None, err), rpc.format, chn)
-						.await;
+					crate::rpc::response::send_bounded(
+						rpc,
+						DbResponse::failure(err_id, None, err),
+						chn,
+					)
+					.await;
 				}
 			}
+			drop(request_permit);
 		}
 		.instrument(span)
 		.await;
@@ -1110,6 +2188,20 @@ impl Websocket {
 				}),
 			));
 		}
+		// Enforce per-address authentication rate limiting on RPC authentication methods.
+		if let Some(endpoint) = crate::ntw::rate_limit::rpc_auth_endpoint(method) {
+			let ws_key = Arc::as_ptr(&rpc).addr();
+			let fallback_ip = if crate::ntw::rate_limit::has_ws_connection_key(ws_key) {
+				None
+			} else if let Ok(lock) = rpc.get_session(&rpc.id).await {
+				lock.read().await.ip.clone()
+			} else if let Ok(lock) = rpc.get_session(&session_id).await {
+				lock.read().await.ip.clone()
+			} else {
+				None
+			};
+			crate::ntw::rate_limit::admit_ws_rpc(ws_key, endpoint, fallback_ip.as_deref())?;
+		}
 		// Execute the specified method
 		RpcProtocol::execute(rpc.as_ref(), txn, session_id, client_session, method, params).await
 	}
@@ -1119,6 +2211,7 @@ impl Websocket {
 	/// The frame goes on the solicited-output queue, not the notification
 	/// one: it answers the request being refused.
 	async fn close_socket(rpc: Arc<Websocket>) {
+		rpc.record_close_reason(WebsocketCloseReason::Overloaded);
 		// Create a custom close frame
 		let frame = CloseFrame {
 			code: AGAIN,
@@ -1185,6 +2278,7 @@ impl Websocket {
 		// anything else, so the only way to lose it is to another delivery
 		// that found the queue full at the same moment -- which has queued
 		// the same frame this one would have. Whoever claims it logs it.
+		self.record_close_reason(WebsocketCloseReason::ClientLagging);
 		let frame = CloseFrame {
 			code: AGAIN,
 			reason: CLIENT_LAGGING.into(),
@@ -1474,16 +2568,21 @@ impl RpcProtocol for Websocket {
 			);
 			return;
 		}
-		live_queries.insert(
-			*lqid,
-			crate::rpc::LiveQueryEntry {
-				websocket_id: self.id,
-				session_id,
-				namespace: namespace.clone(),
-				database: database.clone(),
-			},
-		);
+		let inserted = live_queries
+			.insert(
+				*lqid,
+				crate::rpc::LiveQueryEntry {
+					websocket_id: self.id,
+					session_id,
+					namespace: namespace.clone(),
+					database: database.clone(),
+				},
+			)
+			.is_none();
 		drop(live_queries);
+		if inserted {
+			self.active_live_queries.fetch_add(1, Ordering::AcqRel);
+		}
 		if let Some(obs) = self.state.metrics_observer.as_ref() {
 			obs.adjust_live_query_active(1, namespace.as_deref(), database.as_deref());
 		}
@@ -1584,7 +2683,7 @@ impl RpcProtocol for Websocket {
 		debug!("WebSocket begin: created transaction {id}");
 		// Store the transaction in the map, tagged with the owning session so it
 		// can be cleaned up when that session is detached or reset.
-		self.transactions.insert(id, (session_id, Arc::new(tx)));
+		self.transactions.insert(id, (session_id, tx));
 		debug!(
 			"WebSocket begin: stored transaction {id}, map now has {} transactions",
 			self.transactions.len()
@@ -1623,6 +2722,7 @@ impl RpcProtocol for Websocket {
 			}
 			let isolation =
 				match request.isolation.unwrap_or(surrealdb_core::kvs::Isolation::Snapshot) {
+					surrealdb_core::kvs::Isolation::ReadCommitted => "read_committed",
 					surrealdb_core::kvs::Isolation::Snapshot => "snapshot",
 					surrealdb_core::kvs::Isolation::Serializable => "serializable",
 				};
@@ -1752,6 +2852,7 @@ impl Websocket {
 			}
 			false
 		});
+		self.on_live_queries_removed(gc.len());
 		if let Some(obs) = self.state.metrics_observer.as_ref() {
 			for (ns, db) in &decrements {
 				obs.adjust_live_query_active(-1, ns.as_deref(), db.as_deref());
@@ -1794,7 +2895,7 @@ impl Websocket {
 	async fn cancel_aware_begin(
 		&self,
 		request: surrealdb_core::kvs::BeginRequest,
-	) -> Result<(Transaction, Option<Value>), surrealdb_types::Error> {
+	) -> Result<(Arc<Transaction>, Option<Value>), surrealdb_types::Error> {
 		if self.cancel.is_cancelled() {
 			return Err(TypesError::internal(REQUEST_CANCELLED.to_string()));
 		}
@@ -2076,6 +3177,7 @@ mod tests {
 
 	/// The receiving ends of a connection's outbound queues.
 	struct Queues {
+		flow_control: Arc<FlowControl>,
 		replies: Receiver<Message>,
 		notifications: Receiver<Message>,
 		lagging_close: Receiver<Message>,
@@ -2085,7 +3187,12 @@ mod tests {
 		/// The queues as the write loop reads them, through the same
 		/// construction it uses, so a test sees production's ordering.
 		fn merged(self) -> Outbound {
-			Websocket::outbound_queues(self.replies, self.notifications, self.lagging_close)
+			Websocket::outbound_queues(
+				self.flow_control,
+				self.replies,
+				self.notifications,
+				self.lagging_close,
+			)
 		}
 	}
 
@@ -2100,23 +3207,7 @@ mod tests {
 		let (tx, _rx) = channel::<Message>(8);
 		let (notifier, _notify_rx) = channel::<Message>(8);
 		let (closer, _close_rx) = channel::<Message>(1);
-		Arc::new(Websocket {
-			id,
-			format: Format::Json,
-			state,
-			datastore: ds,
-			sessions: HashMap::new(),
-			transactions: DashMap::new(),
-			counters: DashMap::new(),
-			streams: DashMap::new(),
-			stream_slots: AtomicUsize::new(0),
-			shutdown: CancellationToken::new(),
-			cancel: surrealdb_core::ctx::CancelHandle::new(),
-			channel: tx,
-			notifications: notifier,
-			lagging_close: closer,
-			live_shapes: Default::default(),
-		})
+		Arc::new(Websocket::new(id, Format::Json, state, ds, tx, notifier, closer))
 	}
 
 	/// A bare connection whose reply and notification queues each have the
@@ -2141,26 +3232,13 @@ mod tests {
 		let (tx, rx) = channel::<Message>(capacity);
 		let (notifier, notify_rx) = channel::<Message>(capacity);
 		let (closer, close_rx) = channel::<Message>(1);
-		let rpc = Arc::new(Websocket {
-			id: Uuid::new_v4(),
-			format: Format::Json,
-			state,
-			datastore: ds,
-			sessions: HashMap::new(),
-			transactions: DashMap::new(),
-			counters: DashMap::new(),
-			streams: DashMap::new(),
-			stream_slots: AtomicUsize::new(0),
-			shutdown: CancellationToken::new(),
-			cancel: surrealdb_core::ctx::CancelHandle::new(),
-			channel: tx,
-			notifications: notifier,
-			lagging_close: closer,
-			live_shapes: Default::default(),
-		});
+		let rpc =
+			Arc::new(Websocket::new(Uuid::new_v4(), Format::Json, state, ds, tx, notifier, closer));
+		let flow_control = Arc::clone(&rpc.flow_control);
 		(
 			rpc,
 			Queues {
+				flow_control,
 				replies: rx,
 				notifications: notify_rx,
 				lagging_close: close_rx,
@@ -2187,23 +3265,15 @@ mod tests {
 				let (tx, _rx) = channel::<Message>(8);
 				let (notifier, _notify_rx) = channel::<Message>(8);
 				let (closer, _close_rx) = channel::<Message>(1);
-				let rpc = Arc::new(Websocket {
-					id: Uuid::new_v4(),
+				let rpc = Arc::new(Websocket::new(
+					Uuid::new_v4(),
 					format,
-					state: Arc::new(crate::rpc::RpcState::new(Arc::clone(&ds))),
-					datastore: ds,
-					sessions: HashMap::new(),
-					transactions: DashMap::new(),
-					counters: DashMap::new(),
-					streams: DashMap::new(),
-					stream_slots: AtomicUsize::new(0),
-					shutdown: CancellationToken::new(),
-					cancel: surrealdb_core::ctx::CancelHandle::new(),
-					channel: tx,
-					notifications: notifier,
-					lagging_close: closer,
-					live_shapes: Default::default(),
-				});
+					Arc::new(crate::rpc::RpcState::new(Arc::clone(&ds))),
+					ds,
+					tx,
+					notifier,
+					closer,
+				));
 				rpc.set_session(rpc.id, Arc::new(RwLock::new(session)));
 				let mut request = surrealdb_types::Object::new();
 				request.insert("id", Value::String("1".into()));
@@ -2288,23 +3358,15 @@ mod tests {
 		let (tx, _rx) = channel::<Message>(8);
 		let (notifier, _notify_rx) = channel::<Message>(8);
 		let (closer, _close_rx) = channel::<Message>(1);
-		let rpc = Arc::new(Websocket {
-			id: Uuid::new_v4(),
+		let rpc = Arc::new(Websocket::new(
+			Uuid::new_v4(),
 			format,
-			state: Arc::new(crate::rpc::RpcState::new(Arc::clone(&ds))),
-			datastore: ds,
-			sessions: HashMap::new(),
-			transactions: DashMap::new(),
-			counters: DashMap::new(),
-			streams: DashMap::new(),
-			stream_slots: AtomicUsize::new(0),
-			shutdown: CancellationToken::new(),
-			cancel: surrealdb_core::ctx::CancelHandle::new(),
-			channel: tx,
-			notifications: notifier,
-			lagging_close: closer,
-			live_shapes: Default::default(),
-		});
+			Arc::new(crate::rpc::RpcState::new(Arc::clone(&ds))),
+			ds,
+			tx,
+			notifier,
+			closer,
+		));
 		rpc.set_session(rpc.id, Arc::new(RwLock::new(Session::owner())));
 		let (chn, mut replies) = channel::<Message>(8);
 		Websocket::handle_message(&rpc, Message::Binary(request.into()), chn, 1024).await;
@@ -2411,23 +3473,15 @@ mod tests {
 				let (tx, _rx) = channel::<Message>(8);
 				let (notifier, _notify_rx) = channel::<Message>(8);
 				let (closer, _close_rx) = channel::<Message>(1);
-				let rpc = Arc::new(Websocket {
-					id: Uuid::new_v4(),
+				let rpc = Arc::new(Websocket::new(
+					Uuid::new_v4(),
 					format,
-					state: Arc::new(crate::rpc::RpcState::new(Arc::clone(&ds))),
-					datastore: ds,
-					sessions: HashMap::new(),
-					transactions: DashMap::new(),
-					counters: DashMap::new(),
-					streams: DashMap::new(),
-					stream_slots: AtomicUsize::new(0),
-					shutdown: CancellationToken::new(),
-					cancel: surrealdb_core::ctx::CancelHandle::new(),
-					channel: tx,
-					notifications: notifier,
-					lagging_close: closer,
-					live_shapes: Default::default(),
-				});
+					Arc::new(crate::rpc::RpcState::new(Arc::clone(&ds))),
+					ds,
+					tx,
+					notifier,
+					closer,
+				));
 				rpc.set_session(rpc.id, Arc::new(RwLock::new(session)));
 				let (chn, mut replies) = channel::<Message>(8);
 				Websocket::handle_message(&rpc, Message::Binary(bytes.into()), chn, 1024).await;
@@ -2523,23 +3577,15 @@ mod tests {
 	async fn shaped_notifications_share_their_live_query_s_shape_scope() {
 		use surrealdb_types::{Action, Notification, RecordId};
 		let (rpc, queues) = ws_with_channel(8).await;
-		let rpc = Arc::new(Websocket {
-			id: rpc.id,
-			format: Format::Shaped,
-			state: Arc::clone(&rpc.state),
-			datastore: Arc::clone(&rpc.datastore),
-			sessions: HashMap::new(),
-			transactions: DashMap::new(),
-			counters: DashMap::new(),
-			streams: DashMap::new(),
-			stream_slots: AtomicUsize::new(0),
-			shutdown: CancellationToken::new(),
-			cancel: surrealdb_core::ctx::CancelHandle::new(),
-			channel: rpc.channel.clone(),
-			notifications: rpc.notifications.clone(),
-			lagging_close: rpc.lagging_close.clone(),
-			live_shapes: Default::default(),
-		});
+		let rpc = Arc::new(Websocket::new(
+			rpc.id,
+			Format::Shaped,
+			Arc::clone(&rpc.state),
+			Arc::clone(&rpc.datastore),
+			rpc.channel.clone(),
+			rpc.notifications.clone(),
+			rpc.lagging_close.clone(),
+		));
 		let mut frames = queues.merged();
 		let live = uuid::Uuid::from_u128(9);
 		let record = |n: i64| {
@@ -3212,6 +4258,28 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn default_and_teardown_network_ctx_drop_tenant_fields_for_anonymous_session() {
+		// An anonymous WebSocket connection (e.g. `GET /rpc` upgraded with
+		// `Surreal-NS` / `Surreal-DB` headers or after a pre-signin `use`
+		// RPC) must not emit client-supplied namespace/database labels onto
+		// `surrealdb.network.*` metrics.
+		let observer: Arc<dyn ExecutionObserver> = Arc::new(CapturingObserver::default());
+		let rpc = ws_with_observer(Some(observer)).await;
+		let sess = Session::default().with_ns("forged-ws-ns").with_db("forged-ws-db");
+		rpc.session_map().insert(rpc.id, Arc::new(RwLock::new(sess)));
+
+		let default_ctx = rpc.default_network_ctx().await;
+		assert!(default_ctx.namespace.is_none());
+		assert!(default_ctx.database.is_none());
+		assert!(default_ctx.user.is_none());
+
+		let teardown_ctx = rpc.teardown_network_ctx().await;
+		assert!(teardown_ctx.namespace.is_none());
+		assert!(teardown_ctx.database.is_none());
+		assert!(teardown_ctx.user.is_none());
+	}
+
+	#[tokio::test]
 	async fn default_network_ctx_with_missing_session_returns_default() {
 		// Active observer but no session under `self.id` (corner case
 		// during disconnect/teardown). The helper must fall back to
@@ -3485,23 +4553,15 @@ mod tests {
 			let (chn_internal, _chn_internal_rx) = channel::<Message>(8);
 			let (chn_notify, _chn_notify_rx) = channel::<Message>(8);
 			let (chn_close, _chn_close_rx) = channel::<Message>(1);
-			let rpc = Arc::new(Websocket {
+			let rpc = Arc::new(Websocket::new(
 				id,
-				format: Format::Json,
+				Format::Json,
 				state,
-				datastore: ds,
-				sessions: HashMap::new(),
-				transactions: DashMap::new(),
-				counters: DashMap::new(),
-				streams: DashMap::new(),
-				stream_slots: AtomicUsize::new(0),
-				shutdown: CancellationToken::new(),
-				cancel: surrealdb_core::ctx::CancelHandle::new(),
-				channel: chn_internal,
-				notifications: chn_notify,
-				lagging_close: chn_close,
-				live_shapes: Default::default(),
-			});
+				ds,
+				chn_internal,
+				chn_notify,
+				chn_close,
+			));
 
 			// Pin the owner session under the connection's default session
 			// id so `process_message` resolves it via `get_session(rpc.id)`.
@@ -3612,23 +4672,15 @@ mod tests {
 			let (chn_internal, _chn_internal_rx) = channel::<Message>(8);
 			let (chn_notify, _chn_notify_rx) = channel::<Message>(8);
 			let (chn_close, _chn_close_rx) = channel::<Message>(1);
-			let rpc = Arc::new(Websocket {
+			let rpc = Arc::new(Websocket::new(
 				id,
-				format: Format::Json,
-				state: Arc::clone(&state),
-				datastore: ds,
-				sessions: HashMap::new(),
-				transactions: DashMap::new(),
-				counters: DashMap::new(),
-				streams: DashMap::new(),
-				stream_slots: AtomicUsize::new(0),
-				shutdown: CancellationToken::new(),
-				cancel: surrealdb_core::ctx::CancelHandle::new(),
-				channel: chn_internal,
-				notifications: chn_notify,
-				lagging_close: chn_close,
-				live_shapes: Default::default(),
-			});
+				Format::Json,
+				Arc::clone(&state),
+				ds,
+				chn_internal,
+				chn_notify,
+				chn_close,
+			));
 
 			// LIVE queries require a realtime-enabled session.
 			let sess = Session::owner().with_ns("test").with_db("test").with_rt(true);
@@ -3727,23 +4779,15 @@ mod tests {
 			let (chn_internal, _chn_internal_rx) = channel::<Message>(8);
 			let (chn_notify, _chn_notify_rx) = channel::<Message>(8);
 			let (chn_close, _chn_close_rx) = channel::<Message>(1);
-			let rpc = Arc::new(Websocket {
+			let rpc = Arc::new(Websocket::new(
 				id,
-				format: Format::Json,
-				state: Arc::clone(&state),
-				datastore: ds,
-				sessions: HashMap::new(),
-				transactions: DashMap::new(),
-				counters: DashMap::new(),
-				streams: DashMap::new(),
-				stream_slots: AtomicUsize::new(0),
-				shutdown: CancellationToken::new(),
-				cancel: surrealdb_core::ctx::CancelHandle::new(),
-				channel: chn_internal,
-				notifications: chn_notify,
-				lagging_close: chn_close,
-				live_shapes: Default::default(),
-			});
+				Format::Json,
+				Arc::clone(&state),
+				ds,
+				chn_internal,
+				chn_notify,
+				chn_close,
+			));
 
 			// Set the canceller before calling handle_live.
 			rpc.cancel_all();
@@ -3825,23 +4869,15 @@ mod tests {
 			// what the dispatcher sends unprompted.
 			let (closer, close_frames) = channel::<Message>(1);
 			let (channel, replies) = channel::<Message>(8);
-			let rpc = Arc::new(Websocket {
-				id: Uuid::new_v4(),
-				format: Format::Json,
-				state: Arc::clone(&state),
-				datastore: ds,
-				sessions: HashMap::new(),
-				transactions: DashMap::new(),
-				counters: DashMap::new(),
-				streams: DashMap::new(),
-				stream_slots: AtomicUsize::new(0),
-				shutdown: CancellationToken::new(),
-				cancel: surrealdb_core::ctx::CancelHandle::new(),
+			let rpc = Arc::new(Websocket::new(
+				Uuid::new_v4(),
+				Format::Json,
+				Arc::clone(&state),
+				ds,
 				channel,
-				notifications: notifier,
-				lagging_close: closer,
-				live_shapes: Default::default(),
-			});
+				notifier,
+				closer,
+			));
 			// The dispatcher delivers to connected WebSockets only.
 			state.web_sockets.write().await.insert(rpc.id, Arc::clone(&rpc));
 			// LIVE queries require a realtime-enabled session.
@@ -4052,23 +5088,15 @@ mod tests {
 			let (chn_internal, _chn_internal_rx) = channel::<Message>(8);
 			let (chn_notify, _chn_notify_rx) = channel::<Message>(8);
 			let (chn_close, _chn_close_rx) = channel::<Message>(1);
-			let rpc = Arc::new(Websocket {
+			let rpc = Arc::new(Websocket::new(
 				id,
-				format: Format::Json,
+				Format::Json,
 				state,
-				datastore: ds,
-				sessions: HashMap::new(),
-				transactions: DashMap::new(),
-				counters: DashMap::new(),
-				streams: DashMap::new(),
-				stream_slots: AtomicUsize::new(0),
-				shutdown: CancellationToken::new(),
-				cancel: surrealdb_core::ctx::CancelHandle::new(),
-				channel: chn_internal,
-				notifications: chn_notify,
-				lagging_close: chn_close,
-				live_shapes: Default::default(),
-			});
+				ds,
+				chn_internal,
+				chn_notify,
+				chn_close,
+			));
 			let sess = Session::owner().with_ns("test").with_db("test");
 			rpc.set_session(rpc.id, Arc::new(RwLock::new(sess)));
 
@@ -4443,23 +5471,8 @@ mod tests {
 		let (tx, _rx) = channel::<Message>(8);
 		let (notifier, _notify_rx) = channel::<Message>(8);
 		let (closer, _close_rx) = channel::<Message>(1);
-		let rpc = Arc::new(Websocket {
-			id: Uuid::new_v4(),
-			format: Format::Json,
-			state,
-			datastore: ds,
-			sessions: HashMap::new(),
-			transactions: DashMap::new(),
-			counters: DashMap::new(),
-			streams: DashMap::new(),
-			stream_slots: AtomicUsize::new(0),
-			shutdown: CancellationToken::new(),
-			cancel: surrealdb_core::ctx::CancelHandle::new(),
-			channel: tx,
-			notifications: notifier,
-			lagging_close: closer,
-			live_shapes: Default::default(),
-		});
+		let rpc =
+			Arc::new(Websocket::new(Uuid::new_v4(), Format::Json, state, ds, tx, notifier, closer));
 		let sess = Session::owner().with_ns("test").with_db("test").with_rt(true);
 		rpc.set_session(rpc.id, Arc::new(RwLock::new(sess)));
 		rpc
@@ -5275,23 +6288,15 @@ mod tests {
 			// The frames of this connection are encoded as CBOR.
 			let (notifier, _notify_rx) = channel::<Message>(8);
 			let (closer, _close_rx) = channel::<Message>(1);
-			let rpc = Arc::new(Websocket {
-				id: rpc.id,
-				format: Format::Cbor,
-				state: Arc::clone(&rpc.state),
-				datastore: Arc::clone(&rpc.datastore),
-				sessions: HashMap::new(),
-				transactions: DashMap::new(),
-				counters: DashMap::new(),
-				streams: DashMap::new(),
-				stream_slots: AtomicUsize::new(0),
-				shutdown: CancellationToken::new(),
-				cancel: surrealdb_core::ctx::CancelHandle::new(),
-				channel: rpc.channel.clone(),
-				notifications: notifier,
-				lagging_close: closer,
-				live_shapes: Default::default(),
-			});
+			let rpc = Arc::new(Websocket::new(
+				rpc.id,
+				Format::Cbor,
+				Arc::clone(&rpc.state),
+				Arc::clone(&rpc.datastore),
+				rpc.channel.clone(),
+				notifier,
+				closer,
+			));
 			let sess = Session::owner().with_ns("test").with_db("test").with_rt(true);
 			rpc.set_session(rpc.id, Arc::new(RwLock::new(sess)));
 
@@ -5505,6 +6510,652 @@ mod tests {
 					messages[0],
 				);
 			}
+		});
+	}
+
+	/// Build a WebSocket test harness with explicit flow-control bounds.
+	async fn ws_with_flow_control(
+		channel_capacity: usize,
+		flow_control: FlowControl,
+	) -> (Arc<Websocket>, Queues) {
+		use surrealdb_rpc::capabilities::Capabilities;
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.build_with_path("memory")
+			.await
+			.unwrap();
+		let owner = Session::owner();
+		ds.execute("DEFINE NS `test`", &owner, None).await.unwrap();
+		let owner_ns = owner.clone().with_ns("test");
+		ds.execute("DEFINE DB `test`", &owner_ns, None).await.unwrap();
+
+		let state = Arc::new(crate::rpc::RpcState::new(Arc::clone(&ds)));
+		let (tx, rx) = channel::<Message>(channel_capacity);
+		let (notifier, notify_rx) = channel::<Message>(channel_capacity);
+		let (closer, close_rx) = channel::<Message>(1);
+		let flow_control = Arc::new(flow_control);
+		let mut rpc = Websocket::new(Uuid::new_v4(), Format::Json, state, ds, tx, notifier, closer);
+		rpc.flow_control = Arc::clone(&flow_control);
+		let rpc = Arc::new(rpc);
+		let sess = Session::owner().with_ns("test").with_db("test");
+		rpc.set_session(rpc.id, Arc::new(RwLock::new(sess)));
+		(
+			rpc,
+			Queues {
+				flow_control,
+				replies: rx,
+				notifications: notify_rx,
+				lagging_close: close_rx,
+			},
+		)
+	}
+
+	/// `query_stream` frames are charged to the outbound byte budget like
+	/// every other reply: a stream whose client is not reading parks once the
+	/// budget is spent, and resumes as the queue drains.
+	#[test]
+	fn query_stream_frames_are_bounded_by_the_queued_byte_cap() {
+		with_big_stack(|| async {
+			let max_queued_bytes = 8192;
+			let (rpc, queues) = ws_with_flow_control(
+				256,
+				FlowControl::new(4, 16 << 20, max_queued_bytes, Duration::from_secs(30)),
+			)
+			.await;
+			let body = serde_json::json!({
+				"id": "s1",
+				"method": "query_stream",
+				"params": ["SELECT * FROM array::repeat({ v: string::repeat('x', 200) }, 2000);"],
+			});
+			let msg = Message::Text(body.to_string().into());
+			let handler = tokio::spawn({
+				let rpc = Arc::clone(&rpc);
+				async move {
+					let chn = rpc.channel.clone();
+					Websocket::handle_message(&rpc, msg, chn, 1024).await;
+				}
+			});
+			// Nothing reads the queue, so the stream fills the budget and parks.
+			for _ in 0..100 {
+				if rpc.flow_control.queued_response_bytes() > 0 {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+			let queued = rpc.flow_control.queued_response_bytes();
+			assert!(
+				queued > 0 && queued <= max_queued_bytes,
+				"queued stream bytes ({queued}) must stay within max_queued_bytes ({max_queued_bytes})",
+			);
+			assert!(!handler.is_finished(), "the stream parks while its frames are unread");
+			// Draining the queue lets the stream run to its terminal frame.
+			let mut outbound = queues.merged();
+			let mut ended = false;
+			while let Ok(Some(frame)) =
+				tokio::time::timeout(Duration::from_secs(10), outbound.next()).await
+			{
+				assert!(rpc.flow_control.queued_response_bytes() <= max_queued_bytes);
+				if frame_tag(&decode_json(frame)) == Some("end") {
+					ended = true;
+					break;
+				}
+			}
+			assert!(ended, "the stream completes once its frames are read");
+			tokio::time::timeout(Duration::from_secs(5), handler)
+				.await
+				.expect("the stream finishes")
+				.expect("the handler completes cleanly");
+		});
+	}
+
+	/// A client pipelining ordinary WebSocket
+	/// RPC requests while not reading encounters a fixed in-flight request slot
+	/// ceiling and queued outbound response byte ceiling. Blocked handlers do
+	/// not serialize/materialize encoded responses before outbound byte budget
+	/// and channel capacity are available, and teardown completes promptly.
+	#[test]
+	fn pipelined_requests_on_a_stalled_client_are_bounded_by_inflight_and_queued_byte_caps() {
+		with_big_stack(|| async {
+			let max_concurrent_requests = 3;
+			// Small enough that the staged requests reach it well before all
+			// the pipelined frames are read.
+			let max_inflight_bytes = 1024;
+			// Each response for the ~180-byte payload below is ~230 bytes of
+			// JSON, so a 256-byte queued response budget fits exactly 1
+			// response in the outbound queue even though the mpsc channel has
+			// capacity for 64 messages.
+			let max_queued_bytes = 256;
+			let (rpc, queues) = ws_with_flow_control(
+				64,
+				FlowControl::new(
+					max_concurrent_requests,
+					max_inflight_bytes,
+					max_queued_bytes,
+					Duration::from_secs(30),
+				),
+			)
+			.await;
+			let mut outbound = queues.merged();
+
+			let (sock_tx, mut sock_rx) =
+				tokio::sync::mpsc::unbounded_channel::<Result<Message, axum::Error>>();
+			let pulled_from_socket = Arc::new(AtomicUsize::new(0));
+			let pulled_counter = Arc::clone(&pulled_from_socket);
+			let socket = futures::stream::poll_fn(move |cx| {
+				use std::task::Poll;
+				match sock_rx.poll_recv(cx) {
+					Poll::Ready(Some(item)) => {
+						pulled_counter.fetch_add(1, Ordering::AcqRel);
+						Poll::Ready(Some(item))
+					}
+					Poll::Ready(None) => Poll::Ready(None),
+					Poll::Pending => Poll::Pending,
+				}
+			});
+
+			let payload = "x".repeat(180);
+			let total_pipelined = 24usize;
+			for i in 0..total_pipelined {
+				let body = serde_json::json!({
+					"id": format!("req-{i}"),
+					"method": "query",
+					"params": [format!("RETURN '{payload}';")],
+				});
+				sock_tx
+					.send(Ok(Message::Text(body.to_string().into())))
+					.expect("pipeline request into socket stream");
+			}
+
+			let read_task = tokio::spawn({
+				let rpc = Arc::clone(&rpc);
+				let chn = rpc.channel.clone();
+				async move {
+					Websocket::read(rpc, socket, chn, 1024).await;
+				}
+			});
+
+			// Wait until the first response is queued and the in-flight slots
+			// saturate on the stalled outbound byte budget.
+			for _ in 0..100 {
+				if rpc.flow_control.encoded_response_count() >= 1
+					&& rpc.flow_control.in_flight_requests() == max_concurrent_requests
+				{
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			// Give the read loop extra ticks to verify it cannot admit any more
+			// frames or encode any more responses while the client is stalled.
+			for _ in 0..10 {
+				tokio::task::yield_now().await;
+			}
+
+			let in_flight = rpc.flow_control.in_flight_requests();
+			let queued_bytes = rpc.flow_control.queued_response_bytes();
+			let encoded_count = rpc.flow_control.encoded_response_count();
+			let pulled = pulled_from_socket.load(Ordering::Acquire);
+
+			assert_eq!(
+				in_flight, max_concurrent_requests,
+				"in-flight handlers must be capped at max_concurrent_requests ({max_concurrent_requests}), got {in_flight}",
+			);
+			assert!(
+				queued_bytes > 0 && queued_bytes <= max_queued_bytes,
+				"queued response bytes ({queued_bytes}) must be bounded by max_queued_bytes ({max_queued_bytes})",
+			);
+			assert_eq!(
+				encoded_count, 1,
+				"handlers waiting on outbound byte capacity must NOT encode responses before capacity is available; encoded_count={encoded_count}",
+			);
+			assert!(
+				pulled < total_pipelined,
+				"read loop must apply backpressure instead of draining all {total_pipelined} pipelined frames; pulled={pulled}",
+			);
+
+			// Reading one response from the outbound stream frees its queued
+			// byte permit, allowing the next blocked handler to encode and
+			// queue its response.
+			let first = tokio::time::timeout(Duration::from_secs(5), outbound.next())
+				.await
+				.expect("first response arrives")
+				.expect("outbound stream open");
+			let first_json = decode_json(first);
+			assert!(
+				first_json["id"].as_str().unwrap_or_default().starts_with("req-"),
+				"unexpected response id: {first_json}",
+			);
+			assert_eq!(first_json["result"][0]["status"], "OK");
+
+			for _ in 0..100 {
+				if rpc.flow_control.encoded_response_count() >= 2 {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			assert_eq!(
+				rpc.flow_control.encoded_response_count(),
+				2,
+				"draining one response admits exactly one waiting response into the byte budget",
+			);
+			assert!(
+				rpc.flow_control.queued_response_bytes() <= max_queued_bytes,
+				"queued response bytes remain within max_queued_bytes after advancing",
+			);
+
+			// Cancelling the connection while the client is still stalled tears
+			// down in bounded time without deadlocking on the full byte budget.
+			rpc.cancel_all();
+			tokio::time::timeout(Duration::from_secs(5), read_task)
+				.await
+				.expect("read loop drains in bounded time on teardown")
+				.expect("read task completes cleanly");
+
+			assert_eq!(
+				rpc.flow_control.in_flight_requests(),
+				0,
+				"all in-flight request slots must be released after teardown",
+			);
+			assert_eq!(
+				rpc.flow_control.in_flight_request_bytes(),
+				0,
+				"all retained request bytes must be released after teardown",
+			);
+
+			drop(outbound);
+			assert_eq!(
+				rpc.flow_control.queued_response_bytes(),
+				0,
+				"dropping the outbound queue releases all remaining queued response byte permits",
+			);
+		});
+	}
+
+	/// The per-connection in-flight request
+	/// byte cap pauses reading new frames even when request count slots are
+	/// still available, and teardown releases all retained byte accounting.
+	#[test]
+	fn inflight_request_byte_cap_bounds_retained_request_memory_and_tears_down_cleanly() {
+		with_big_stack(|| async {
+			// Allow up to 32 concurrent requests by count, but cap retained
+			// in-flight request payload bytes at 512 bytes.
+			let max_concurrent_requests = 32;
+			let max_inflight_bytes = 512;
+			let (rpc, _queues) = ws_with_flow_control(
+				64,
+				FlowControl::new(
+					max_concurrent_requests,
+					max_inflight_bytes,
+					16 << 20,
+					Duration::from_secs(30),
+				),
+			)
+			.await;
+
+			let (sock_tx, mut sock_rx) =
+				tokio::sync::mpsc::unbounded_channel::<Result<Message, axum::Error>>();
+			let pulled_from_socket = Arc::new(AtomicUsize::new(0));
+			let pulled_counter = Arc::clone(&pulled_from_socket);
+			let socket = futures::stream::poll_fn(move |cx| {
+				use std::task::Poll;
+				match sock_rx.poll_recv(cx) {
+					Poll::Ready(Some(item)) => {
+						pulled_counter.fetch_add(1, Ordering::AcqRel);
+						Poll::Ready(Some(item))
+					}
+					Poll::Ready(None) => Poll::Ready(None),
+					Poll::Pending => Poll::Pending,
+				}
+			});
+
+			// Each request frame is ~300 bytes and stays in flight on SLEEP.
+			// After 2 frames (~600 bytes >= 512), `acquire_request_admission`
+			// must pause before reading a 3rd frame from the socket.
+			let padding = "p".repeat(240);
+			for i in 0..16 {
+				let body = serde_json::json!({
+					"id": format!("slow-{i}"),
+					"method": "query",
+					"params": [format!("SLEEP 30s; RETURN '{padding}';")],
+				});
+				sock_tx
+					.send(Ok(Message::Text(body.to_string().into())))
+					.expect("pipeline slow request");
+			}
+
+			let read_task = tokio::spawn({
+				let rpc = Arc::clone(&rpc);
+				let chn = rpc.channel.clone();
+				async move {
+					Websocket::read(rpc, socket, chn, 1024).await;
+				}
+			});
+
+			for _ in 0..100 {
+				if rpc.flow_control.in_flight_request_bytes() >= max_inflight_bytes {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			for _ in 0..10 {
+				tokio::task::yield_now().await;
+			}
+
+			let pulled = pulled_from_socket.load(Ordering::Acquire);
+			let in_flight = rpc.flow_control.in_flight_requests();
+			let in_flight_bytes = rpc.flow_control.in_flight_request_bytes();
+
+			// Two requests run and two more are staged before the staged
+			// bytes also reach the cap.
+			assert_eq!(in_flight, 2);
+			assert!(
+				pulled <= 4,
+				"read loop must stop pulling frames once in-flight request bytes ({in_flight_bytes}) reach max_inflight_bytes ({max_inflight_bytes}); pulled={pulled}",
+			);
+
+			// Cancel the connection and verify bounded teardown and cleanup.
+			rpc.cancel_all();
+			tokio::time::timeout(Duration::from_secs(5), read_task)
+				.await
+				.expect("read loop drains in bounded time on cancel")
+				.expect("read task completes cleanly");
+
+			assert_eq!(rpc.flow_control.in_flight_requests(), 0);
+			assert_eq!(rpc.flow_control.in_flight_request_bytes(), 0);
+		});
+	}
+
+	/// When `max_concurrent_requests` is saturated (e.g. 1) and a request is
+	/// staged behind it, `query_cancel` and WebSocket `Close` frames sent after
+	/// that request are still read and handled without waiting for an ordinary
+	/// request slot, and a cancel naming the staged request removes it.
+	#[test]
+	fn query_cancel_and_close_frame_succeed_when_all_ordinary_request_slots_are_occupied() {
+		with_big_stack(|| async {
+			let (rpc, queues) = ws_with_flow_control(
+				16,
+				FlowControl::new(1, 16 << 20, 16 << 20, Duration::from_secs(30)),
+			)
+			.await;
+			let mut outbound = queues.merged();
+
+			let (sock_tx, mut sock_rx) =
+				tokio::sync::mpsc::unbounded_channel::<Result<Message, axum::Error>>();
+			let socket = futures::stream::poll_fn(move |cx| sock_rx.poll_recv(cx));
+
+			let read_task = tokio::spawn({
+				let rpc = Arc::clone(&rpc);
+				let chn = rpc.channel.clone();
+				async move {
+					Websocket::read(rpc, socket, chn, 1024).await;
+				}
+			});
+
+			// Register an active cancellable query key so we can verify `query_cancel`
+			// executes and trips its handle while the sole ordinary slot is busy.
+			let target_id = Value::String("target-call-1".to_string());
+			let call_cancel = surrealdb_core::ctx::CancelHandle::new();
+			SQL_CANCELS.insert((rpc.id, target_id.to_sql()), call_cancel.clone());
+
+			// Occupy the sole ordinary request slot (max_concurrent_requests = 1)
+			// with a slow SLEEP query.
+			let slow_query = serde_json::json!({
+				"id": "slow-1",
+				"method": "query",
+				"params": ["SLEEP 30s; RETURN 1;"],
+			});
+			sock_tx
+				.send(Ok(Message::Text(slow_query.to_string().into())))
+				.expect("send slow query");
+
+			for _ in 0..100 {
+				if rpc.flow_control.in_flight_requests() == 1 {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			assert_eq!(rpc.flow_control.in_flight_requests(), 1);
+
+			// A second request has no slot, so it is staged; the cancels and the
+			// close below arrive behind it on the socket.
+			let staged_query = serde_json::json!({
+				"id": "staged-1",
+				"method": "query",
+				"params": ["RETURN 2;"],
+			});
+			sock_tx
+				.send(Ok(Message::Text(staged_query.to_string().into())))
+				.expect("send staged query");
+
+			// Send `query_cancel` while the single ordinary request slot is occupied.
+			let cancel_req = serde_json::json!({
+				"id": "cancel-1",
+				"method": "query_cancel",
+				"params": ["target-call-1"],
+			});
+			sock_tx
+				.send(Ok(Message::Text(cancel_req.to_string().into())))
+				.expect("send query_cancel");
+
+			let cancel_reply = tokio::time::timeout(Duration::from_secs(5), outbound.next())
+				.await
+				.expect("query_cancel reply must arrive while ordinary slot is full")
+				.expect("outbound queue open");
+			let cancel_json = decode_json(cancel_reply);
+			assert_eq!(cancel_json["id"], "cancel-1");
+			assert!(
+				call_cancel.token().is_cancelled(),
+				"query_cancel must trip the target cancel handle even when all ordinary slots are full",
+			);
+			SQL_CANCELS.remove(&(rpc.id, target_id.to_sql()));
+
+			// Cancelling the staged request removes it before it ever runs: it
+			// is answered as stopped, and the cancel as a success.
+			let cancel_staged = serde_json::json!({
+				"id": "cancel-2",
+				"method": "query_cancel",
+				"params": ["staged-1"],
+			});
+			sock_tx
+				.send(Ok(Message::Text(cancel_staged.to_string().into())))
+				.expect("send query_cancel for the staged request");
+			let mut replies = std::collections::HashMap::new();
+			for _ in 0..2 {
+				let reply = tokio::time::timeout(Duration::from_secs(5), outbound.next())
+					.await
+					.expect("the staged request and its cancel are both answered")
+					.expect("outbound queue open");
+				let reply = decode_json(reply);
+				replies.insert(reply["id"].as_str().unwrap_or_default().to_string(), reply);
+			}
+			assert!(replies["staged-1"]["error"].is_object(), "{:?}", replies["staged-1"]);
+			assert!(replies["cancel-2"]["error"].is_null(), "{:?}", replies["cancel-2"]);
+			assert_eq!(rpc.flow_control.in_flight_requests(), 1);
+
+			// Now send a WebSocket `Close` frame while the ordinary slot is still
+			// occupied and verify that the connection cancels and tears down in bounded time.
+			sock_tx.send(Ok(Message::Close(None))).expect("send Close frame");
+
+			tokio::time::timeout(Duration::from_secs(5), read_task)
+				.await
+				.expect("Close frame must cancel in-flight query and finish read loop")
+				.expect("read task completes cleanly");
+			assert_eq!(rpc.flow_control.in_flight_requests(), 0);
+		});
+	}
+
+	/// Regression test: frames fed into the WebSocket sink via `socket.feed`
+	/// retain their outbound byte permits until `socket.flush` / `socket.send`
+	/// actually flushes the sink.
+	#[test]
+	fn fed_frames_retain_queued_byte_permits_until_socket_flushes() {
+		with_big_stack(|| async {
+			use std::pin::Pin;
+			use std::sync::Mutex;
+			use std::task::{Context, Poll};
+
+			struct ControlledSink {
+				fed: Arc<Mutex<Vec<Message>>>,
+				flushed_count: Arc<AtomicUsize>,
+				allow_flush: Arc<tokio::sync::Notify>,
+				flush_ready: Arc<std::sync::atomic::AtomicBool>,
+				// A keepalive ping was handed to the sink and not yet flushed. Pings
+				// carry no frame the test tracks, so flushing one must complete at
+				// once: the write loop's keepalive can tick between the two replies,
+				// and a ping flush that waited on the held reply would stall the
+				// loop before it feeds the second.
+				ping_unflushed: bool,
+			}
+
+			impl futures::Sink<Message> for ControlledSink {
+				type Error = axum::Error;
+
+				fn poll_ready(
+					self: Pin<&mut Self>,
+					_cx: &mut Context<'_>,
+				) -> Poll<Result<(), Self::Error>> {
+					Poll::Ready(Ok(()))
+				}
+
+				fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+					if matches!(item, Message::Ping(_)) {
+						self.ping_unflushed = true;
+					} else {
+						self.fed.lock().unwrap().push(item);
+					}
+					Ok(())
+				}
+
+				fn poll_flush(
+					mut self: Pin<&mut Self>,
+					cx: &mut Context<'_>,
+				) -> Poll<Result<(), Self::Error>> {
+					if std::mem::take(&mut self.ping_unflushed) {
+						return Poll::Ready(Ok(()));
+					}
+					if self.fed.lock().unwrap().is_empty() {
+						return Poll::Ready(Ok(()));
+					}
+					if self.flush_ready.load(Ordering::Acquire) {
+						let drained = {
+							let mut guard = self.fed.lock().unwrap();
+							let len = guard.len();
+							guard.clear();
+							len
+						};
+						self.flushed_count.fetch_add(drained, Ordering::AcqRel);
+						Poll::Ready(Ok(()))
+					} else {
+						let notify = Arc::clone(&self.allow_flush);
+						let waker = cx.waker().clone();
+						tokio::spawn(async move {
+							notify.notified().await;
+							waker.wake();
+						});
+						Poll::Pending
+					}
+				}
+
+				fn poll_close(
+					self: Pin<&mut Self>,
+					cx: &mut Context<'_>,
+				) -> Poll<Result<(), Self::Error>> {
+					self.poll_flush(cx)
+				}
+			}
+
+			// Room for both replies' pre-encode reservations at once.
+			let max_queued_bytes = 4096;
+			let (rpc, queues) = ws_with_flow_control(
+				16,
+				FlowControl::new(4, 16 << 20, max_queued_bytes, Duration::from_secs(30)),
+			)
+			.await;
+
+			let fed = Arc::new(Mutex::new(Vec::new()));
+			let flushed_count = Arc::new(AtomicUsize::new(0));
+			let allow_flush = Arc::new(tokio::sync::Notify::new());
+			let flush_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+			let sink = ControlledSink {
+				fed: Arc::clone(&fed),
+				flushed_count: Arc::clone(&flushed_count),
+				allow_flush: Arc::clone(&allow_flush),
+				flush_ready: Arc::clone(&flush_ready),
+				ping_unflushed: false,
+			};
+
+			// Enqueue two replies before spawning `Websocket::write` so
+			// `outbound.peek()` is Some when the first reply is written,
+			// causing `Websocket::write` to call `socket.feed(first)` and then
+			// `socket.send(second)` (which blocks in `poll_flush`).
+			let payload = "x".repeat(120);
+			let r1 = DbResponse::success(
+				Some(Value::String("r1".to_string())),
+				None,
+				DbResult::Other(Value::String(payload.clone())),
+			);
+			let r2 = DbResponse::success(
+				Some(Value::String("r2".to_string())),
+				None,
+				DbResult::Other(Value::String(payload)),
+			);
+			crate::rpc::response::send_bounded(&rpc, r1, rpc.channel.clone()).await;
+			crate::rpc::response::send_bounded(&rpc, r2, rpc.channel.clone()).await;
+			let expected_bytes = rpc.flow_control.queued_response_bytes();
+			assert!(expected_bytes > 0);
+
+			let write_task = tokio::spawn({
+				let rpc = Arc::clone(&rpc);
+				let replies = queues.replies;
+				let notifications = queues.notifications;
+				let lagging_close = queues.lagging_close;
+				async move {
+					Websocket::write(rpc, sink, replies, notifications, lagging_close).await;
+				}
+			});
+
+			// Wait until both messages have been fed into the sink (`start_send`),
+			// while `poll_flush` is still Pending.
+			for _ in 0..100 {
+				if fed.lock().unwrap().len() == 2 {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			assert_eq!(fed.lock().unwrap().len(), 2);
+			assert_eq!(flushed_count.load(Ordering::Acquire), 0);
+
+			// Crucial invariant: even though the first frame was handed to
+			// `socket.feed` and completed `feed().await`, neither frame's byte
+			// permit may be released until `poll_flush` completes.
+			let held_while_unflushed = rpc.flow_control.queued_response_bytes();
+			assert_eq!(
+				held_while_unflushed, expected_bytes,
+				"byte permits for fed frames must remain held until the sink flushes; held={held_while_unflushed}",
+			);
+
+			// Allow the sink to flush and verify that all byte permits are now released.
+			flush_ready.store(true, Ordering::Release);
+			allow_flush.notify_waiters();
+
+			for _ in 0..100 {
+				if flushed_count.load(Ordering::Acquire) == 2
+					&& rpc.flow_control.queued_response_bytes() == 0
+				{
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			assert_eq!(flushed_count.load(Ordering::Acquire), 2);
+			assert_eq!(
+				rpc.flow_control.queued_response_bytes(),
+				0,
+				"all byte permits must be released once the sink flushes",
+			);
+
+			rpc.cancel_all();
+			let _ = tokio::time::timeout(Duration::from_secs(5), write_task).await;
 		});
 	}
 }

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::marker::PhantomData;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use tokio::sync::watch;
 use url::Url;
@@ -33,7 +33,7 @@ impl Surreal<Client> {
 		address: impl IntoEndpoint<P, Client = Client>,
 	) -> Connect<Client, ()> {
 		Connect {
-			surreal: Arc::clone(&self.inner).into(),
+			surreal: self.share_session(),
 			address: address.into_endpoint(),
 			capacity: 0,
 			response_type: PhantomData,
@@ -54,6 +54,7 @@ impl conn::Sealed for Client {
 			let (route_tx, route_rx) = async_channel::bounded(capacity);
 			let mut features = HashSet::new();
 			features.insert(ExtraFeatures::Backup);
+			features.insert(ExtraFeatures::LiveQueries);
 			let router = Router::from_route_sender(route_tx, features, address.config);
 			server::mock(route_rx);
 			let session_clone = session_clone.unwrap_or_else(SessionClone::new);

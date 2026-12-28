@@ -8,9 +8,11 @@
 //! run the architecture the build was compiled for, which on an x86-64 build
 //! without AVX target features is the scalar fallback.) `diskann-wide` has no
 //! wasm SIMD backend, so on wasm the comparers run its scalar emulation. On
-//! other targets the `f32` kernels are portable Rust and the narrow integer
-//! kernels do not exist. The
-//! `f32` kernels accumulate in `f32` and sum in different orders, so the same
+//! other targets the `f32` and `f16` kernels are portable Rust and the narrow integer
+//! kernels do not exist. `diskann-vector` has no `f64` comparers, so the `f64`
+//! kernels are portable Rust on every target; they accumulate in eight
+//! independent lanes, which vectorise at the build's baseline instruction set. The
+//! `f32` and `f16` kernels accumulate in `f32` and sum in different orders, so the same
 //! pair of vectors can differ in the low digits across targets and instruction
 //! sets; within one process a pair always scores the same.
 
@@ -19,6 +21,7 @@ use std::sync::OnceLock;
 
 #[cfg(diskann)]
 use diskann_vector::distance::{Distance, DistanceProvider, Metric};
+use surrealdb_runtime::util::math::ToFloat;
 
 /// The runtime-dispatched comparers of one element type, for slices of any
 /// length.
@@ -60,7 +63,7 @@ macro_rules! kernel_element {
 }
 
 #[cfg(diskann)]
-kernel_element!(f32, i8, u8);
+kernel_element!(f32, half::f16, i8, u8);
 
 /// The dot product of two vectors of equal length. Negating the comparer's
 /// negated inner product is exact.
@@ -102,13 +105,63 @@ pub(crate) fn squared_l2_f32(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(not(diskann))]
 #[inline]
 pub(crate) fn squared_l2_f32(a: &[f32], b: &[f32]) -> f32 {
-	a.iter()
-		.zip(b)
-		.map(|(x, y)| {
-			let d = x - y;
-			d * d
-		})
-		.sum()
+	sum_in_lanes(a, b, |x, y| (x - y) * (x - y))
+}
+
+/// `Σ term(aᵢ, bᵢ)` over two slices of equal length, accumulated in eight
+/// independent `f32` lanes. Unlike a single running total, the lanes carry no
+/// dependency on one another, which is what lets the loop vectorise.
+#[cfg(not(diskann))]
+#[inline]
+fn sum_in_lanes<T>(a: &[T], b: &[T], term: impl Fn(&T, &T) -> f32) -> f32 {
+	let mut p = [0.0f32; 8];
+	let (chunks_a, chunks_b) = (a.chunks_exact(8), b.chunks_exact(8));
+	let (rest_a, rest_b) = (chunks_a.remainder(), chunks_b.remainder());
+	for (x, y) in chunks_a.zip(chunks_b) {
+		for lane in 0..8 {
+			p[lane] += term(&x[lane], &y[lane]);
+		}
+	}
+	let mut acc = (p[0] + p[4]) + (p[1] + p[5]) + (p[2] + p[6]) + (p[3] + p[7]);
+	for (x, y) in rest_a.iter().zip(rest_b) {
+		acc += term(x, y);
+	}
+	acc
+}
+
+/// The dot product of two `f16` vectors of equal length, with each component
+/// widened to `f32` and accumulated in `f32`.
+#[cfg(diskann)]
+#[inline]
+pub(crate) fn dot_f16(a: &[half::f16], b: &[half::f16]) -> f32 {
+	dot(a, b)
+}
+
+/// The dot product of two `f16` vectors of equal length, with each component
+/// widened to `f32` and accumulated in `f32`.
+#[cfg(not(diskann))]
+#[inline]
+pub(crate) fn dot_f16(a: &[half::f16], b: &[half::f16]) -> f32 {
+	sum_in_lanes(a, b, |x, y| x.to_f32() * y.to_f32())
+}
+
+/// The squared Euclidean distance between two `f16` vectors of equal length,
+/// with each component widened to `f32` and accumulated in `f32`.
+#[cfg(diskann)]
+#[inline]
+pub(crate) fn squared_l2_f16(a: &[half::f16], b: &[half::f16]) -> f32 {
+	squared_l2(a, b)
+}
+
+/// The squared Euclidean distance between two `f16` vectors of equal length,
+/// with each component widened to `f32` and accumulated in `f32`.
+#[cfg(not(diskann))]
+#[inline]
+pub(crate) fn squared_l2_f16(a: &[half::f16], b: &[half::f16]) -> f32 {
+	sum_in_lanes(a, b, |x, y| {
+		let d = x.to_f32() - y.to_f32();
+		d * d
+	})
 }
 
 /// The squared Euclidean distance between two equal-length vectors of a
@@ -126,6 +179,51 @@ pub(crate) fn squared_l2_narrow<T: KernelElement>(a: &[T], b: &[T]) -> f32 {
 #[inline]
 pub(crate) fn dot_narrow<T: KernelElement>(a: &[T], b: &[T]) -> f32 {
 	dot(a, b)
+}
+
+/// The dot product of two `f64` vectors of equal length: ndarray's `dot`, which
+/// accumulates in eight independent lanes.
+#[inline]
+pub(crate) fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+	ndarray::ArrayView1::from(a).dot(&ndarray::ArrayView1::from(b))
+}
+
+/// The squared Euclidean distance between two `f64` vectors of equal length.
+#[inline]
+pub(crate) fn squared_l2_f64(a: &[f64], b: &[f64]) -> f64 {
+	sum_of_squared_differences(a, b)
+}
+
+/// `Σ (aᵢ - bᵢ)²`, measured in `f64`, over two contiguous slices of equal
+/// length, without materialising the squared differences.
+///
+/// Accumulates in eight independent lanes, combined in the order ndarray's
+/// `sum` combines its own, so the result is bit-identical to summing a
+/// collected array of the squared differences — and, unlike a single running
+/// total, the lanes carry no dependency on one another, which is what lets the
+/// loop vectorise.
+#[inline]
+pub(crate) fn sum_of_squared_differences<T: ToFloat>(a: &[T], b: &[T]) -> f64 {
+	let sq = |x: &T, y: &T| {
+		let d = x.to_float() - y.to_float();
+		d * d
+	};
+	let mut p = [0.0f64; 8];
+	let (chunks_a, chunks_b) = (a.chunks_exact(8), b.chunks_exact(8));
+	let (rest_a, rest_b) = (chunks_a.remainder(), chunks_b.remainder());
+	for (x, y) in chunks_a.zip(chunks_b) {
+		for lane in 0..8 {
+			p[lane] += sq(&x[lane], &y[lane]);
+		}
+	}
+	let mut acc = 0.0 + (p[0] + p[4]);
+	acc += p[1] + p[5];
+	acc += p[2] + p[6];
+	acc += p[3] + p[7];
+	for (x, y) in rest_a.iter().zip(rest_b) {
+		acc += sq(x, y);
+	}
+	acc
 }
 
 /// The cache line size the prefetch steps by.
@@ -156,6 +254,35 @@ pub(crate) fn prefetch<T>(values: &[T]) {
 	}
 	#[cfg(not(target_arch = "x86_64"))]
 	let _ = values;
+}
+
+/// Asks the CPU to start loading the cache line holding `addr`; a hint that changes nothing.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+#[inline]
+pub(crate) fn prefetch_address(addr: *const u8) {
+	#[cfg(target_arch = "x86_64")]
+	{
+		use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+		// SAFETY: `_mm_prefetch` needs SSE, which every `x86_64` target has. The instruction only
+		// hints the cache hierarchy: the address is never dereferenced by the program, so it may
+		// be any address, held or freed, and a prefetch cannot fault.
+		unsafe { _mm_prefetch::<_MM_HINT_T0>(addr.cast::<i8>()) };
+	}
+	#[cfg(target_arch = "aarch64")]
+	{
+		// SAFETY: `prfm` is in the base `aarch64` instruction set. Like `_mm_prefetch`, it only
+		// hints the cache hierarchy: a prefetch to any address, held or freed, neither faults nor
+		// writes memory, and the block touches no register beyond its input and no stack or flags.
+		unsafe {
+			std::arch::asm!(
+				"prfm pldl1keep, [{addr}]",
+				addr = in(reg) addr,
+				options(nostack, readonly, preserves_flags),
+			);
+		}
+	}
+	#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+	let _ = addr;
 }
 
 /// The offsets into a slice of `bytes` bytes at address `addr` at which one
@@ -202,6 +329,31 @@ mod tests {
 				);
 				assert!(
 					(squared_l2_f32(a, b) as f64 - l2).abs() <= 1e-5 * l2.max(1.0),
+					"squared L2, len {len}, skip {skip_a}/{skip_b}"
+				);
+			}
+		}
+	}
+
+	/// The `f64` kernels agree with a running-sum reference, over the same
+	/// lengths and offsets as the `f32` kernels.
+	#[test]
+	fn f64_kernels_match_a_running_sum() {
+		for len in [0, 1, 3, 7, 8, 15, 16, 17, 31, 64, 100, 768, 1023] {
+			for (skip_a, skip_b) in OFFSETS {
+				let wide = |v: Vec<f32>| v.into_iter().map(f64::from).collect::<Vec<_>>();
+				let a = wide(vectors(len + skip_a).0);
+				let b = wide(vectors(len + skip_b).1);
+				let (a, b) = (&a[skip_a..], &b[skip_b..]);
+				let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+				let l2: f64 = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum();
+				let scale = a.iter().zip(b).map(|(x, y)| (x * y).abs()).sum::<f64>();
+				assert!(
+					(dot_f64(a, b) - dot).abs() <= 1e-12 * scale.max(1.0),
+					"dot, len {len}, skip {skip_a}/{skip_b}"
+				);
+				assert!(
+					(squared_l2_f64(a, b) - l2).abs() <= 1e-12 * l2.max(1.0),
 					"squared L2, len {len}, skip {skip_a}/{skip_b}"
 				);
 			}
@@ -265,6 +417,35 @@ mod tests {
 				}) % 256) as u8
 			}
 		});
+	}
+
+	/// The `f16` kernels agree with an `f64` reference over the components
+	/// widened exactly to `f32`, to `f32` precision, over the same lengths and
+	/// offsets as the `f32` kernels.
+	#[test]
+	fn f16_kernels_match_an_f64_reference() {
+		for len in [0, 1, 3, 7, 8, 15, 16, 17, 31, 64, 100, 768, 1023] {
+			for (skip_a, skip_b) in OFFSETS {
+				let (a, _) = vectors(len + skip_a);
+				let (_, b) = vectors(len + skip_b);
+				let a: Vec<half::f16> =
+					a[skip_a..].iter().map(|x| half::f16::from_f32(*x)).collect();
+				let b: Vec<half::f16> =
+					b[skip_b..].iter().map(|x| half::f16::from_f32(*x)).collect();
+				let wide = |x: &half::f16| x.to_f32() as f64;
+				let dot: f64 = a.iter().zip(&b).map(|(x, y)| wide(x) * wide(y)).sum();
+				let l2: f64 = a.iter().zip(&b).map(|(x, y)| (wide(x) - wide(y)).powi(2)).sum();
+				let scale = a.iter().zip(&b).map(|(x, y)| (wide(x) * wide(y)).abs()).sum::<f64>();
+				assert!(
+					(dot_f16(&a, &b) as f64 - dot).abs() <= 1e-5 * scale.max(1.0),
+					"dot, len {len}, skip {skip_a}/{skip_b}"
+				);
+				assert!(
+					(squared_l2_f16(&a, &b) as f64 - l2).abs() <= 1e-5 * l2.max(1.0),
+					"squared L2, len {len}, skip {skip_a}/{skip_b}"
+				);
+			}
+		}
 	}
 
 	/// One offset per cache line a slice spans, at every alignment and length:

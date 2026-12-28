@@ -16,7 +16,8 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use super::AppState;
 use super::auth::{
-	CookiePolicy, cookie_output, require_allowed_origin, session_scope, token_cookies,
+	CookiePolicy, auth_storage_error, cookie_output, require_allowed_origin, session_scope,
+	token_cookies,
 };
 use super::error::ResponseError;
 use super::headers::Accept;
@@ -111,7 +112,12 @@ async fn handler(
 					}
 				}
 				// There was an error with authentication
-				Err(err) => Err(ResponseError(err)),
+				Err(err) => {
+					if let Some(unavailable) = auth_storage_error(&err) {
+						return Err(unavailable.into());
+					}
+					Err(ResponseError(err))
+				}
 			}
 		}
 		// The provided value was not an object
@@ -154,7 +160,12 @@ async fn cookie_handler(
 					Ok((out, cookie_output(accept.as_deref())?))
 				}
 				// There was an error with authentication
-				Err(err) => Err(ResponseError(err)),
+				Err(err) => {
+					if let Some(unavailable) = auth_storage_error(&err) {
+						return Err(unavailable.into());
+					}
+					Err(ResponseError(err))
+				}
 			}
 		}
 		// The provided value was not an object

@@ -32,7 +32,7 @@ use crate::expr::Base;
 use crate::iam::{Action, Auth, ResourceKind};
 use crate::kvs::index::filter_online_indexes;
 use crate::kvs::{Datastore, Transaction};
-use crate::val::{Datetime, TableName, Value};
+use crate::val::{Datetime, RecordId, TableName, Value};
 
 /// Parameters passed to queries (e.g., `$param` values).
 pub(crate) type Parameters = HashMap<Strand, Arc<Value>>;
@@ -84,14 +84,6 @@ impl SessionSink {
 		std::mem::take(&mut *self.0.lock())
 	}
 }
-
-/// Shared cache of [`FieldState`](crate::exec::operators::scan::pipeline::FieldState)
-/// keyed by `(table_name, check_perms)`.
-pub(crate) type FieldStateCache = Arc<
-	tokio::sync::RwLock<
-		HashMap<(TableName, bool), Arc<crate::exec::operators::scan::pipeline::FieldState>>,
-	>,
->;
 
 /// The minimum context level required by an execution plan.
 ///
@@ -191,6 +183,17 @@ impl SessionInfo {
 			exp: None,
 		})
 	}
+}
+
+/// A read of a record by its id, refused in a frame that evaluates an index's `WHERE` clause or
+/// one of its `EXPRESSION` keys ([`RootContext::index_predicate`]).
+#[derive(Debug, thiserror::Error)]
+#[error(
+	"A read of another record is not allowed in an index definition: its WHERE clause or EXPRESSION key reads {record}"
+)]
+pub(crate) struct IndexRecordRead {
+	/// The record the clause read, as SurrealQL.
+	pub(crate) record: String,
 }
 
 /// Root-level context - always available.
@@ -313,6 +316,13 @@ pub struct RootContext {
 	/// writes — its clauses are reached from a mutation and may carry side
 	/// effects — and so does an event body.
 	pub(crate) no_write: Option<crate::dbs::NoWriteFrame>,
+	/// Whether this frame evaluates an index's `WHERE` clause or one of its `EXPRESSION` keys,
+	/// where a read of a record by its id is refused ([`IndexRecordRead`]). The entry is derived
+	/// when the indexed record is written, and a write of any other record does not re-derive it,
+	/// so a value read from another record would go stale in the index. A dereference of the
+	/// record being indexed answers from its image ([`RootContext::computing_record`]) and reads
+	/// nothing.
+	pub(crate) index_predicate: bool,
 	/// Evaluated VERSION timestamp for time-travel queries.
 	///
 	/// Set by the `VersionScope` operator when a SELECT has a VERSION clause.
@@ -364,6 +374,19 @@ pub struct RootContext {
 	/// the shape of the data as `NONE` only where the count did not move while
 	/// the value was evaluated (`exec::vm::interp::Region::Try`).
 	pub(crate) nested_runs: Arc<std::sync::atomic::AtomicU64>,
+	/// Whether the value a scalar or `RETURN` statement ended with is an
+	/// array-of-rows envelope gathered from a row-producing statement rather
+	/// than a scalar value, so public conversion converts each row as its own
+	/// root against the value-nesting cap.
+	///
+	/// A side channel: the evaluation that ends in a value clears it before it
+	/// runs and the consumer reads it right after, with no other evaluation
+	/// of the same root between the two. Evaluations that run beside each
+	/// other each hold their own flag
+	/// ([`ExecutionContext::with_own_nested_runs`]); evaluations that are
+	/// merely interleaved on one task, such as a batch of record reads, only
+	/// ever clear it.
+	pub(crate) returned_rows: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The state of a KNN query vector's evaluation.
@@ -567,14 +590,6 @@ pub struct DatabaseContext {
 	pub ns_ctx: NamespaceContext,
 	/// The selected database definition
 	pub db: Arc<DatabaseDefinition>,
-	/// Cache of field states (computed fields + permissions) keyed by (table, check_perms).
-	/// Avoids repeated KV lookups for the same table within a single query execution.
-	///
-	/// Uses `tokio::sync::RwLock` so lock acquisition is async and cannot
-	/// block the tokio runtime. The access pattern is heavily read-biased:
-	/// the first scan operator populates the cache, and all subsequent operators
-	/// only read.
-	pub(crate) field_state_cache: FieldStateCache,
 	/// Cache of table definitions keyed by table name.
 	/// Avoids repeated `get_tb_by_name` KV lookups across scan operators
 	/// within the same query execution.
@@ -585,13 +600,6 @@ pub struct DatabaseContext {
 	/// runtime index analysis within the same query execution.
 	pub(crate) index_def_cache:
 		Arc<tokio::sync::RwLock<HashMap<TableName, Arc<[IndexDefinition]>>>>,
-	/// The compiled table `SELECT` permission a record read by id — a `FETCH`
-	/// target, a record dereference — is checked against, keyed by table.
-	/// Compiled once per table per execution by
-	/// `exec::operators::fetch::table_select_permission`; a versioned read
-	/// bypasses it, as [`Self::get_table_def`] bypasses its cache.
-	pub(crate) select_permission_cache:
-		Arc<tokio::sync::RwLock<HashMap<TableName, crate::exec::permission::PhysicalPermission>>>,
 }
 
 impl std::fmt::Debug for DatabaseContext {
@@ -599,7 +607,6 @@ impl std::fmt::Debug for DatabaseContext {
 		f.debug_struct("DatabaseContext")
 			.field("ns_ctx", &self.ns_ctx)
 			.field("db", &self.db)
-			.field("field_state_cache", &"<cache>")
 			.field("table_def_cache", &"<cache>")
 			.finish()
 	}
@@ -836,6 +843,7 @@ impl ExecutionContext {
 			caller_perms_suppressed: true,
 			computing_record: None,
 			no_write: None,
+			index_predicate: false,
 			version_stamp: None,
 			guard_verdicts: Default::default(),
 			writing: false,
@@ -843,6 +851,7 @@ impl ExecutionContext {
 			forbidden_row: None,
 			inherited_knn: None,
 			nested_runs: Default::default(),
+			returned_rows: Default::default(),
 			session_effects: None,
 		};
 		Self::Database(DatabaseContext {
@@ -851,10 +860,8 @@ impl ExecutionContext {
 				ns,
 			},
 			db,
-			field_state_cache: Default::default(),
 			table_def_cache: Default::default(),
 			index_def_cache: Default::default(),
-			select_permission_cache: Default::default(),
 		})
 	}
 
@@ -881,12 +888,15 @@ impl ExecutionContext {
 		self.root().nested_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	}
 
-	/// This context with a count of nested statements of its own, for work
-	/// that runs beside the evaluation that holds this one, such as a morsel's
-	/// worker, so that neither counts what the other starts.
+	/// This context with a count of nested statements and a returned-rows flag
+	/// of its own, for work that runs beside the evaluation that holds this
+	/// one, such as a morsel's worker, so that neither counts what the other
+	/// starts and neither reads or clears the flag the other set
+	/// ([`RootContext::returned_rows`]).
 	pub(crate) fn with_own_nested_runs(&self) -> Self {
 		let mut own = self.clone();
 		own.root_mut().nested_runs = Default::default();
+		own.root_mut().returned_rows = Default::default();
 		own
 	}
 
@@ -906,6 +916,14 @@ impl ExecutionContext {
 	/// it was made in: for work that outlives that request.
 	pub(crate) fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
 		self.root_mut().cancellation = Arc::new(cancellation);
+		self
+	}
+
+	/// This context with the admissions of a statement that `may_write` and has admitted nothing
+	/// yet, as [`statement_context`] gives the statement it builds a context for.
+	pub(crate) fn with_statement_admissions(mut self, may_write: bool) -> Self {
+		self.root_mut().guard_verdicts =
+			Arc::new(crate::exec::guard_verdicts::GuardVerdicts::for_statement(may_write));
 		self
 	}
 
@@ -1063,11 +1081,13 @@ impl ExecutionContext {
 				caller_perms_suppressed: r.caller_perms_suppressed,
 				computing_record: r.computing_record.clone(),
 				no_write: r.no_write,
+				index_predicate: r.index_predicate,
 				version_stamp: r.version_stamp,
 				guard_verdicts: Arc::clone(&r.guard_verdicts),
 				writing: r.writing,
 				caller_view_checked: r.caller_view_checked,
 				nested_runs: Arc::clone(&r.nested_runs),
+				returned_rows: Arc::clone(&r.returned_rows),
 				session_effects: None,
 			}),
 			Self::Namespace(n) => Self::Namespace(NamespaceContext {
@@ -1087,11 +1107,13 @@ impl ExecutionContext {
 					caller_perms_suppressed: n.root.caller_perms_suppressed,
 					computing_record: n.root.computing_record.clone(),
 					no_write: n.root.no_write,
+					index_predicate: n.root.index_predicate,
 					version_stamp: n.root.version_stamp,
 					guard_verdicts: Arc::clone(&n.root.guard_verdicts),
 					writing: n.root.writing,
 					caller_view_checked: n.root.caller_view_checked,
 					nested_runs: Arc::clone(&n.root.nested_runs),
+					returned_rows: Arc::clone(&n.root.returned_rows),
 					session_effects: None,
 				},
 				ns: Arc::clone(&n.ns),
@@ -1114,20 +1136,20 @@ impl ExecutionContext {
 						caller_perms_suppressed: d.ns_ctx.root.caller_perms_suppressed,
 						computing_record: d.ns_ctx.root.computing_record.clone(),
 						no_write: d.ns_ctx.root.no_write,
+						index_predicate: d.ns_ctx.root.index_predicate,
 						version_stamp: d.ns_ctx.root.version_stamp,
 						guard_verdicts: Arc::clone(&d.ns_ctx.root.guard_verdicts),
 						writing: d.ns_ctx.root.writing,
 						caller_view_checked: d.ns_ctx.root.caller_view_checked,
 						nested_runs: Arc::clone(&d.ns_ctx.root.nested_runs),
+						returned_rows: Arc::clone(&d.ns_ctx.root.returned_rows),
 						session_effects: None,
 					},
 					ns: Arc::clone(&d.ns_ctx.ns),
 				},
 				db: Arc::clone(&d.db),
-				field_state_cache: Arc::clone(&d.field_state_cache),
 				table_def_cache: Arc::clone(&d.table_def_cache),
 				index_def_cache: Arc::clone(&d.index_def_cache),
-				select_permission_cache: Arc::clone(&d.select_permission_cache),
 			}),
 		}
 	}
@@ -1392,13 +1414,18 @@ impl ExecutionContext {
 
 	/// This context, spending `consumed` of the computation-depth budget
 	/// without failing where less is left — the next spend fails instead —
-	/// and evaluating per expression where `per_expression`.
+	/// and evaluating per expression where `per_expression`. Stored code
+	/// never runs as part of a SQL dialect request ([`Options::sql_request`]).
 	pub(crate) fn entering_stored_code(&self, consumed: u32, per_expression: bool) -> Self {
 		let Some(options) = self.options() else {
 			return self.clone();
 		};
 		let mut options = options.with_dive_consumed(consumed);
 		options.per_expression_depth = per_expression;
+		// Stored code (an event, a function, an API handler) is no statement a SQL front end
+		// lowered, so it does not write the SQL metadata table under a SQL request's exemption
+		// (`require_authority_to_write_sql_metadata`).
+		options.sql_request = false;
 		let mut new = self.clone();
 		let root = match &mut new {
 			Self::Root(r) => r,
@@ -1584,10 +1611,25 @@ impl ExecutionContext {
 		new
 	}
 
-	/// Whether this context evaluates a field migration's transform, which
-	/// may not dereference a record.
-	pub(crate) fn refuses_dereference(&self) -> bool {
-		self.root().no_write == Some(crate::dbs::NoWriteFrame::Migration)
+	/// Derive the frame an index's `WHERE` clause or `EXPRESSION` key is evaluated in, where a
+	/// read of a record by its id is refused ([`RootContext::index_predicate`]).
+	pub(crate) fn evaluating_index_predicate(mut self) -> Self {
+		self.root_mut().index_predicate = true;
+		self
+	}
+
+	/// The error a read of `rid` by its id raises in this context, when the context refuses
+	/// one: a field migration's transform reads `$value` alone, and an index's `WHERE` clause or
+	/// `EXPRESSION` key reads the record being indexed alone.
+	pub(crate) fn dereference_refusal(&self, rid: &RecordId) -> Option<anyhow::Error> {
+		if self.root().no_write == Some(crate::dbs::NoWriteFrame::Migration) {
+			return Some(anyhow::Error::new(crate::exec::migrate::MigrationError::Dereference));
+		}
+		self.root().index_predicate.then(|| {
+			anyhow::Error::new(IndexRecordRead {
+				record: surrealdb_types::ToSql::to_sql(rid),
+			})
+		})
 	}
 
 	/// Derive a context for code a write statement reaches
@@ -2026,10 +2068,8 @@ impl ExecutionContext {
 				ns,
 			},
 			db,
-			field_state_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
 			table_def_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
 			index_def_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-			select_permission_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
 		})
 	}
 
@@ -2069,6 +2109,34 @@ impl ExecutionContext {
 	/// Get the cancellation token.
 	pub fn cancellation(&self) -> &CancellationToken {
 		&self.root().cancellation
+	}
+
+	/// Run `wait`, a wait for another transaction's pessimistic row lock, until it ends or this
+	/// statement is cancelled (`KILL QUERY`, a PostgreSQL cancel request) or reaches
+	/// its deadline (`statement_timeout`, a query `TIMEOUT`), whichever comes first.
+	///
+	/// A stop fails with [`crate::err::EngineError::QueryCancelled`] or
+	/// [`crate::err::EngineError::QueryTimedout`]. `wait` is polled first, so a lock that is free
+	/// is taken without arming a timer, and it is dropped on a stop: the row-lock waits are
+	/// cancel-safe and register nothing once dropped.
+	pub(crate) async fn row_lock_wait<T>(
+		&self,
+		wait: impl std::future::Future<Output = anyhow::Result<T>>,
+	) -> anyhow::Result<T> {
+		use crate::ctx::reason::Reason;
+		use crate::err::EngineError;
+
+		tokio::select! {
+			biased;
+			res = wait => res,
+			() = self.cancellation().cancelled() => {
+				Err(anyhow::Error::new(match self.ctx().done(true)? {
+					Some(Reason::Timedout(d)) => EngineError::QueryTimedout(d.0),
+					Some(Reason::Canceled) | None => EngineError::QueryCancelled,
+				}))
+			}
+			d = self.ctx().expired() => Err(anyhow::Error::new(EngineError::QueryTimedout(d))),
+		}
 	}
 
 	/// Get the evaluation `Options` (if available).
@@ -2152,11 +2220,13 @@ pub(crate) async fn statement_context(
 		caller_perms_suppressed: false,
 		computing_record: None,
 		no_write: None,
+		index_predicate: false,
 		version_stamp: None,
 		guard_verdicts: Arc::new(crate::exec::guard_verdicts::GuardVerdicts::for_statement(writes)),
 		writing: false,
 		caller_view_checked: false,
 		nested_runs: Default::default(),
+		returned_rows: Default::default(),
 		session_effects: None,
 	};
 
@@ -2178,8 +2248,19 @@ pub(crate) async fn statement_context(
 	// (which would also fail on a read-only transaction). `expect_ns_by_name` /
 	// `expect_db_by_name` surface a clean `NsNotFound` / `DbNotFound` instead.
 
-	let ns_def = if required_level >= ContextLevel::Namespace {
-		Some(txn.expect_ns_by_name(opt.ns()?).await?)
+	// A missing selection is reported before any catalog lookup, so the error names the
+	// unselected level rather than a lookup that never ran.
+	let selected_ns = if required_level >= ContextLevel::Namespace {
+		Some(opt.ns()?)
+	} else {
+		None
+	};
+	if required_level >= ContextLevel::Database {
+		opt.db()?;
+	}
+
+	let ns_def = if let Some(ns_name) = selected_ns {
+		Some(txn.expect_ns_by_name(ns_name).await?)
 	} else if let Ok(ns_name) = opt.ns() {
 		txn.expect_ns_by_name(ns_name).await.ok()
 	} else {
@@ -2204,10 +2285,8 @@ pub(crate) async fn statement_context(
 				ns: ns_def,
 			},
 			db: db_def,
-			field_state_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
 			table_def_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
 			index_def_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-			select_permission_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
 		}),
 		(Some(ns_def), None) => ExecutionContext::Namespace(NamespaceContext {
 			root: root_ctx,
@@ -2521,5 +2600,40 @@ mod tests {
 		// A derivation that changes nothing is still the statement's own context.
 		assert!(ctx.clone().with_skip_fetch_perms(false).session_sink().is_some());
 		assert!(ctx.with_perms_suppressed(false).session_sink().is_some());
+	}
+
+	#[test]
+	fn evaluations_sharing_a_root_share_the_returned_rows_flag() {
+		use std::sync::atomic::Ordering::Relaxed;
+		let ctx = root_ctx_with_options();
+		let derived = ctx.with_param("x", Value::from(1));
+		derived.root().returned_rows.store(true, Relaxed);
+		assert!(ctx.root().returned_rows.load(Relaxed));
+		ctx.root().returned_rows.store(false, Relaxed);
+		assert!(!derived.root().returned_rows.load(Relaxed));
+	}
+
+	#[test]
+	fn a_context_with_its_own_flag_does_not_share_the_flag_of_its_source() {
+		use std::sync::atomic::Ordering::Relaxed;
+		let ctx = root_ctx_with_options();
+		let own = ctx.with_own_nested_runs();
+		own.root().returned_rows.store(true, Relaxed);
+		let workers: Vec<_> = (0..4)
+			.map(|_| {
+				let ctx = ctx.clone();
+				std::thread::spawn(move || {
+					for _ in 0..1000 {
+						ctx.root().returned_rows.store(false, Relaxed);
+						ctx.root().returned_rows.swap(false, Relaxed);
+					}
+				})
+			})
+			.collect();
+		for worker in workers {
+			worker.join().expect("worker panicked");
+		}
+		assert!(own.root().returned_rows.load(Relaxed), "a sharer of the root cleared the flag");
+		assert!(!ctx.root().returned_rows.load(Relaxed));
 	}
 }

@@ -44,13 +44,14 @@ use crate::exec::ir::iface::region_kind::{ErrorScope, RegionKind};
 use crate::exec::ir::iface::types::TypeKnowledge;
 use crate::exec::ir::logical::seam::invariant;
 use crate::exec::ir::op_kind::OpKind;
-use crate::exec::logical::pipelines::aggregate_combine;
+use crate::exec::logical::pipelines::aggregate_combine_of;
 use crate::exec::planner::name_scope;
 use crate::exec::vm::payload::Refusal;
 use crate::expr::logical::{
-	LogicalCall, LogicalClosure, LogicalDestructureField, LogicalExpr, LogicalLiteral,
-	LogicalLookup, LogicalOp, LogicalRecordIdKey, LogicalRecordIdKeyRange, LogicalRecordIdLit,
-	LogicalRecurse, coercion_is_identity,
+	LogicalBreak, LogicalCall, LogicalClosure, LogicalContinue, LogicalDestructureField,
+	LogicalEval, LogicalExpr, LogicalLiteral, LogicalLookup, LogicalOp, LogicalRecordIdKey,
+	LogicalRecordIdKeyRange, LogicalRecordIdLit, LogicalRecurse, LogicalSequence, LogicalThrow,
+	coercion_is_identity,
 };
 use crate::expr::{BinaryOperator, Function, PrefixOperator};
 use crate::val::{RecordId, RecordIdKey, Value};
@@ -201,6 +202,12 @@ pub(crate) trait ExprHost {
 	/// carries the run-time check, stays for a denied name.
 	fn allows_function(&self, name: &str) -> bool;
 	fn field(&self, name: &Strand) -> FieldRead;
+	/// A dominating plain `ExprOp::Field` already bound against `row` for `name` under the current
+	/// frame and snapshot, when reusing it preserves text recording and error-scope verification.
+	fn existing_row_field(&self, row: ValueId, name: &Strand) -> Option<ValueId> {
+		let _ = (row, name);
+		None
+	}
 	/// Whether an aggregate function called here is an aggregate of the enclosing statement.
 	fn aggregating(&self) -> bool;
 	/// A conversion site distinct from every other handed out for this request.
@@ -211,6 +218,14 @@ pub(crate) trait ExprHost {
 	/// region included.
 	fn bind_value_statement(&mut self, op: &LogicalOp) -> Result<Built, IrError>;
 	fn bind_loop_site(&mut self, site: LoopSite<'_>) -> Result<Built, IrError>;
+	/// Whether an expression that never yields (`BREAK`, `CONTINUE`, `THROW`, a recurse symbol
+	/// outside a recursion) may end the current region with its terminator. Where it may not, the
+	/// expression is bound as the value block `{ BREAK }` (`{ CONTINUE }`, `{ THROW ... }`) is, so
+	/// the region still yields a value: one the block never produces, as control leaves it first. A
+	/// host whose regions all take a terminator answers `true`.
+	fn ends_region_on_divergence(&self) -> bool {
+		true
+	}
 	/// Binds a closure literal: `expr.closure_create` with its captures and `ClosureBody`.
 	fn bind_closure(&mut self, closure: &LogicalClosure) -> Result<ValueId, IrError>;
 	/// The definition of the user-defined function `name` when a call written here may run in the
@@ -280,7 +295,7 @@ pub(crate) trait ExprHost {
 }
 
 /// The names that denote the caller's session rather than a parameter.
-const SESSION_NAMES: [&str; 4] = ["auth", "session", "token", "access"];
+pub(crate) const SESSION_NAMES: [&str; 4] = ["auth", "session", "token", "access"];
 
 /// Binds `expr` at the end of the current block.
 ///
@@ -362,16 +377,25 @@ fn bind_node(host: &mut dyn ExprHost, expr: &LogicalExpr) -> Result<Built, IrErr
 			},
 			SmallVec::new(),
 		)),
-		LogicalExpr::Field(name) => {
-			let op = match host.field(name) {
-				FieldRead::Plain => ExprOp::Field {
-					name: name.clone(),
-				},
-				FieldRead::Computed(attrs) => ExprOp::ComputedRead(attrs),
-			};
-			let row = host.row()?;
-			value(emit(host, op, smallvec![row]))
-		}
+		LogicalExpr::Field(name) => match host.field(name) {
+			FieldRead::Plain => {
+				let row = host.row()?;
+				if let Some(existing) = host.existing_row_field(row, name) {
+					return Ok(Built::Value(existing));
+				}
+				value(emit(
+					host,
+					ExprOp::Field {
+						name: name.clone(),
+					},
+					smallvec![row],
+				))
+			}
+			FieldRead::Computed(attrs) => {
+				let row = host.row()?;
+				value(emit(host, ExprOp::ComputedRead(attrs), smallvec![row]))
+			}
+		},
 		LogicalExpr::Doc => {
 			let row = host.row()?;
 			value(emit(host, ExprOp::Doc, smallvec![row]))
@@ -411,7 +435,24 @@ fn bind_node(host: &mut dyn ExprHost, expr: &LogicalExpr) -> Result<Built, IrErr
 			bind_step(host, &[&**base], op)
 		}
 		// A marker that stands in no recursion's body raises when it is reached, after its base
-		// is evaluated, so every marker the IR holds stands in the body of a `Recurse` loop.
+		// is evaluated, so every marker the IR holds stands in the body of a `Recurse` loop. Where
+		// the region may not end in the raise, the base is bound in the region, where an aggregate
+		// it holds reads its group, and the raise is the statement of a value block.
+		LogicalExpr::RepeatRecurse(base)
+			if !host.in_recursion_body() && !host.ends_region_on_divergence() =>
+		{
+			let Built::Value(_) = bind_expr(host, base)? else {
+				return Ok(Built::Diverged);
+			};
+			bind_in_value_block(
+				host,
+				LogicalOp::Eval(LogicalEval {
+					expr: LogicalExpr::RepeatRecurse(Box::new(LogicalExpr::Literal(
+						crate::expr::logical::LogicalLiteral::None,
+					))),
+				}),
+			)
+		}
 		LogicalExpr::RepeatRecurse(base) => {
 			let Built::Value(base) = bind_expr(host, base)? else {
 				return Ok(Built::Diverged);
@@ -462,6 +503,12 @@ fn bind_node(host: &mut dyn ExprHost, expr: &LogicalExpr) -> Result<Built, IrErr
 			flatten: *flatten,
 		}),
 		LogicalExpr::Closure(closure) => Ok(Built::Value(host.bind_closure(closure)?)),
+		LogicalExpr::Break if !host.ends_region_on_divergence() => {
+			bind_in_value_block(host, LogicalOp::Break(LogicalBreak))
+		}
+		LogicalExpr::Continue if !host.ends_region_on_divergence() => {
+			bind_in_value_block(host, LogicalOp::Continue(LogicalContinue))
+		}
 		LogicalExpr::Break => host.bind_control(Control::Break),
 		LogicalExpr::Continue => host.bind_control(Control::Continue),
 		LogicalExpr::Subquery(op) => host.bind_value_statement(op),
@@ -616,6 +663,12 @@ fn bind_node(host: &mut dyn ExprHost, expr: &LogicalExpr) -> Result<Built, IrErr
 		},
 		LogicalExpr::Call(call) => bind_call(host, call),
 		LogicalExpr::If(chain) => bind_if(host, &chain.branches, chain.otherwise.as_ref()),
+		LogicalExpr::Throw(thrown) if !host.ends_region_on_divergence() => bind_in_value_block(
+			host,
+			LogicalOp::Throw(LogicalThrow {
+				value: (**thrown).clone(),
+			}),
+		),
 		LogicalExpr::Throw(thrown) => {
 			let Built::Value(error) = bind_expr(host, thrown)? else {
 				return Ok(Built::Diverged);
@@ -624,6 +677,14 @@ fn bind_node(host: &mut dyn ExprHost, expr: &LogicalExpr) -> Result<Built, IrErr
 			Ok(Built::Diverged)
 		}
 	}
+}
+
+/// Binds `statement`, which never yields, as the only statement of a value block, whose value
+/// stands for it ([`ExprHost::ends_region_on_divergence`]).
+fn bind_in_value_block(host: &mut dyn ExprHost, statement: LogicalOp) -> Result<Built, IrError> {
+	host.bind_value_statement(&LogicalOp::Sequence(LogicalSequence {
+		stmts: vec![statement],
+	}))
 }
 
 /// Binds `expr` as the body of the current region: its value, then `expr.yield` of it. A body
@@ -1383,6 +1444,7 @@ fn bind_call(host: &mut dyn ExprHost, call: &LogicalCall) -> Result<Built, IrErr
 		row_names: u8::try_from(row_names.len())
 			.map_err(|_| IrError::Capacity("row names of a call"))?,
 		callee: None,
+		argument_only: false,
 	};
 	let inlining = match &call.receiver {
 		Function::Custom(name) => inline_site(host, name, &operands),
@@ -1440,14 +1502,12 @@ struct InlineSite {
 }
 
 /// The definition of `name` and the types of its parameters, when the call of it with `args` may
-/// have its body bound beneath it: the host admits the function, its body is one that may stand in
-/// the caller, and the call names no more arguments than the function declares.
+/// have its body bound beneath it: the host admits the function and its body is one that may stand
+/// in the caller. A call that names more arguments than the function declares has its body bound
+/// as well; the inlining pass leaves it a call, which raises the error of surplus arguments.
 fn inline_site(host: &mut dyn ExprHost, name: &str, args: &[ValueId]) -> Option<InlineSite> {
 	let definition = host.inlinable_definition(name)?;
 	crate::exec::ir::build::inline::inlinable_body(&definition, host.registry())?;
-	if args.len() > definition.args.len() {
-		return None;
-	}
 	let ir = host.ir();
 	let types = definition
 		.args
@@ -1495,11 +1555,12 @@ fn bind_aggregate(
 	kind: &'static str,
 	args: &[LogicalExpr],
 ) -> Result<Built, IrError> {
+	let combine = aggregate_combine_of(name, args, host.registry());
 	let owner = emit_op(
 		host,
 		ExprOp::Agg {
 			kind,
-			combine: aggregate_combine(name),
+			combine,
 		},
 		SmallVec::new(),
 	)?;

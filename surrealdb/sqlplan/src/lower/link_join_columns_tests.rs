@@ -143,14 +143,19 @@ fn a_cte_or_a_derived_table_with_a_column_list_rules_out_the_columns_it_does_not
 }
 
 #[test]
-fn a_derived_table_without_a_column_list_may_hold_any_column() {
+fn a_derived_table_without_a_column_list_rules_out_the_columns_its_query_does_not_name() {
 	let catalog = MemoryCatalog::new();
 	assert_eq!(
 		relations("SELECT v, w FROM ja JOIN (SELECT k, w FROM jb) d ON ja.k = d.k", &catalog),
-		vec![(0, vec![1]), (0, vec![1])]
+		vec![(0, vec![]), (1, vec![])]
 	);
 	assert_eq!(
 		relations("SELECT v, w FROM (SELECT k, w FROM jb) d JOIN ja ON ja.k = d.k", &catalog),
+		vec![(1, vec![]), (0, vec![])]
+	);
+	// A query with a `*` may hold any column.
+	assert_eq!(
+		relations("SELECT v, w FROM ja JOIN (SELECT * FROM jb) d ON ja.k = d.k", &catalog),
 		vec![(0, vec![1]), (0, vec![1])]
 	);
 }
@@ -214,19 +219,13 @@ fn a_column_the_catalog_describes_for_one_table_leads() {
 fn a_link_column_of_the_second_table_is_compared_with_the_record_it_names() {
 	let catalog = MemoryCatalog::new().with_link("jb", "owner", "ja");
 	let op = pg_select_in("SELECT v FROM ja JOIN jb ON ja.k = jb.k WHERE owner = 1", &catalog);
-	assert_eq!(
-		predicate(&op),
-		"IF (_join0.owner ?? owner) = NULL OR (_join0.owner ?? owner) = NONE OR (ja:1) = NULL OR (ja:1) = NONE THEN NULL ELSE (_join0.owner ?? owner) = (ja:1) END"
-	);
+	assert_eq!(predicate(&op), "(_join0.owner ?? owner) = (ja:1)");
 }
 
 #[test]
 fn a_column_in_the_where_clause_of_a_join_is_read_from_whichever_table_holds_it() {
 	let op = pg_select_in(&format!("SELECT v {JOIN} WHERE w = 'b2'"), &EmptyCatalog);
-	assert_eq!(
-		predicate(&op),
-		"IF (w ?? _join0.w) = NULL OR (w ?? _join0.w) = NONE OR 'b2' = NULL OR 'b2' = NONE THEN NULL ELSE (w ?? _join0.w) = 'b2' END"
-	);
+	assert_eq!(predicate(&op), "(w ?? _join0.w) = 'b2'");
 }
 
 #[test]

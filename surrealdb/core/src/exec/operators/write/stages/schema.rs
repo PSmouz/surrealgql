@@ -87,12 +87,15 @@ pub(crate) fn normalise_set_elements<'a>(
 /// only when the field is `FLEXIBLE`, and a literal admits only the places it
 /// names. A member of a union is held to this alone, so a literal member opens
 /// nothing a value of another member holds.
+///
+/// `top_level` is the sorted names of the definitions in `fields` whose whole path is one key.
 pub(crate) fn refuse_undefined_fields(
 	current: &Value,
 	fields: &[FieldDefinition],
+	top_level: &[String],
 	table: &crate::val::TableName,
 ) -> Result<(), ControlFlow> {
-	if flat_and_defined(current, fields) {
+	if flat_and_defined(current, top_level) {
 		return Ok(());
 	}
 	// Which paths a definition reaches, and whether paths *below* each one are
@@ -173,22 +176,45 @@ pub(crate) fn refuse_undefined_fields(
 
 /// Whether `current` is an object each of whose places is a key holding
 /// neither an object nor an array, every key being the record's own (`id`,
-/// `in`, `out`) or the whole path of a field definition.
+/// `in`, `out`) or one of `top_level`, the sorted names of the field definitions whose whole
+/// path is one key.
 ///
 /// Such a record holds no undefined field: each of its paths is a key a
 /// definition names exactly or a special one, so [`refuse_undefined_fields`]
 /// admits it, and answers so here without building its trie. `false` says
 /// only that the full judgement is needed.
-fn flat_and_defined(current: &Value, fields: &[FieldDefinition]) -> bool {
+fn flat_and_defined(current: &Value, top_level: &[String]) -> bool {
 	let Value::Object(object) = current else {
 		return false;
 	};
-	object.0.iter().all(|(key, value)| {
-		!matches!(value, Value::Object(_) | Value::Array(_))
-			&& (matches!(key.as_str(), "id" | "in" | "out")
-				|| fields.iter().any(
-					|fd| matches!(fd.name.0.as_slice(), [Part::Field(name)] if name.as_str() == key.as_str()),
-				))
+	let is_defined = |key: &str| top_level.binary_search_by(|name| name.as_str().cmp(key)).is_ok();
+	object.0.iter().all(|(key, value)| match value {
+		Value::Object(_) => false,
+		Value::Array(arr) => {
+			arr.iter().all(|elem| !matches!(elem, Value::Object(_) | Value::Array(_)))
+				&& is_defined(key.as_str())
+		}
+		Value::None
+		| Value::Null
+		| Value::Bool(_)
+		| Value::Number(_)
+		| Value::String(_)
+		| Value::Duration(_)
+		| Value::Datetime(_)
+		| Value::Date(_)
+		| Value::Time(_)
+		| Value::Timestamp(_)
+		| Value::Interval(_)
+		| Value::Uuid(_)
+		| Value::Set(_)
+		| Value::Geometry(_)
+		| Value::Bytes(_)
+		| Value::Table(_)
+		| Value::RecordId(_)
+		| Value::File(_)
+		| Value::Range(_)
+		| Value::Regex(_)
+		| Value::Closure(_) => matches!(key.as_str(), "id" | "in" | "out") || is_defined(key.as_str()),
 	})
 }
 
@@ -388,7 +414,7 @@ pub(crate) fn has_record_observers(ctx: &WriteCtx) -> bool {
 	if ctx.exec().options().is_some_and(|options| options.import) {
 		return false;
 	}
-	!ctx.events.is_empty()
+	(!ctx.events.is_empty() && !crate::exec::materialize::is_marked(ctx.exec()))
 		|| ctx.live_observed
 		|| ctx.table.changefeed.is_some()
 		|| ctx.db.changefeed.is_some()

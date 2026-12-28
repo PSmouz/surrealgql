@@ -6,6 +6,7 @@ use crate::expr::{Base, CoverStmts, Expr};
 use crate::val::{Object, Value};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum InfoStatement {
 	/// Root information
 	Root(bool, Option<Expr>),

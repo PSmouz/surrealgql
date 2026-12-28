@@ -4,9 +4,9 @@ use std::iter::once;
 use std::ops::Bound;
 
 use anyhow::{Context, Result, anyhow};
-use ciborium::Value as CborValue;
 use geo_types::{LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon};
 use rust_decimal::Decimal;
+use surrealdb_cbor::Item as CborValue;
 
 use super::RecordIdParser;
 use crate::{
@@ -19,27 +19,27 @@ use crate::{
 };
 
 // Tags from the spec - https://www.iana.org/assignments/cbor-tags/cbor-tags.xhtml
-const TAG_SPEC_UUID: u64 = 37;
+pub(super) const TAG_SPEC_UUID: u64 = 37;
 
 // Custom tags (6->15 is unassigned)
-const TAG_NONE: u64 = 6;
-const TAG_TABLE: u64 = 7;
-const TAG_RECORDID: u64 = 8;
-const TAG_STRING_DECIMAL: u64 = 10;
+pub(super) const TAG_NONE: u64 = 6;
+pub(super) const TAG_TABLE: u64 = 7;
+pub(super) const TAG_RECORDID: u64 = 8;
+pub(super) const TAG_STRING_DECIMAL: u64 = 10;
 // const TAG_BINARY_DECIMAL: u64 = 11;
-const TAG_CUSTOM_DATETIME: u64 = 12;
-const TAG_CUSTOM_DURATION: u64 = 14;
+pub(super) const TAG_CUSTOM_DATETIME: u64 = 12;
+pub(super) const TAG_CUSTOM_DURATION: u64 = 14;
 // unused but the for backwards compatibility kept around to maybe avoid using
 // that tag again.
 const _TAG_FUTURE: u64 = 15;
 
 // Ranges (49->51 is unassigned)
-const TAG_RANGE: u64 = 49;
-const TAG_BOUND_INCLUDED: u64 = 50;
-const TAG_BOUND_EXCLUDED: u64 = 51;
+pub(super) const TAG_RANGE: u64 = 49;
+pub(super) const TAG_BOUND_INCLUDED: u64 = 50;
+pub(super) const TAG_BOUND_EXCLUDED: u64 = 51;
 
 // A shaped block, accepted in requests only (`decode_request`)
-const TAG_SHAPED_BLOCK: u64 = crate::shaped::CBOR_TAG;
+pub(super) const TAG_SHAPED_BLOCK: u64 = crate::shaped::CBOR_TAG;
 
 // Sized number tags (IANA unassigned 180..=188)
 /// `cbor.2`: an `i8` number.
@@ -77,17 +77,17 @@ pub const TAG_BIGDECIMAL: u64 = 192;
 pub const TAG_REGEX: u64 = 193;
 
 // Custom tags (55->60 is unassigned)
-const TAG_FILE: u64 = 55;
-const TAG_SET: u64 = 56;
+pub(super) const TAG_FILE: u64 = 55;
+pub(super) const TAG_SET: u64 = 56;
 
 // Custom Geometries (88->95 is unassigned)
-const TAG_GEOMETRY_POINT: u64 = 88;
-const TAG_GEOMETRY_LINE: u64 = 89;
-const TAG_GEOMETRY_POLYGON: u64 = 90;
-const TAG_GEOMETRY_MULTIPOINT: u64 = 91;
-const TAG_GEOMETRY_MULTILINE: u64 = 92;
-const TAG_GEOMETRY_MULTIPOLYGON: u64 = 93;
-const TAG_GEOMETRY_COLLECTION: u64 = 94;
+pub(super) const TAG_GEOMETRY_POINT: u64 = 88;
+pub(super) const TAG_GEOMETRY_LINE: u64 = 89;
+pub(super) const TAG_GEOMETRY_POLYGON: u64 = 90;
+pub(super) const TAG_GEOMETRY_MULTIPOINT: u64 = 91;
+pub(super) const TAG_GEOMETRY_MULTILINE: u64 = 92;
+pub(super) const TAG_GEOMETRY_MULTIPOLYGON: u64 = 93;
+pub(super) const TAG_GEOMETRY_COLLECTION: u64 = 94;
 
 fn value(val: CborValue, ctx: &mut Ctx) -> Result<PublicValue> {
 	match val {
@@ -492,9 +492,12 @@ fn value(val: CborValue, ctx: &mut Ctx) -> Result<PublicValue> {
 					let CborValue::Text(v) = *v else {
 						return Err(anyhow!("Expected a CBOR text under tag {TAG_REGEX}"));
 					};
-					crate::regex_engine::compile(&v, None)
-						.map(|r| PublicValue::Regex(r.into()))
-						.map_err(|e| anyhow!("Expected a valid regex under tag {TAG_REGEX}: {e}"))
+					crate::regex_engine::compile_cached(
+						&v,
+						Some(crate::regex_engine::configured_size_limit()),
+					)
+					.map(|r| PublicValue::Regex(r.into()))
+					.map_err(|e| anyhow!("Expected a valid regex under tag {TAG_REGEX}: {e}"))
 				}
 				TAG_I8 if ctx.v2 => {
 					if let CborValue::Integer(i) = *v {
@@ -563,7 +566,6 @@ fn value(val: CborValue, ctx: &mut Ctx) -> Result<PublicValue> {
 				t => Err(unsupported_tag(t)),
 			}
 		}
-		_ => Err(anyhow!("Encountered an unknown CBOR data type")),
 	}
 }
 
@@ -1185,7 +1187,6 @@ fn to_record_id_key(val: CborValue, ctx: &mut Ctx) -> Result<PublicRecordIdKey> 
 		| CborValue::Bool(_)
 		| CborValue::Null
 		| CborValue::Tag(..) => Err(anyhow!("Expected a CBOR integer, text, array or map")),
-		_ => Err(anyhow!("Expected a CBOR integer, text, array or map")),
 	}
 }
 
@@ -1217,43 +1218,42 @@ fn from_array(array: PublicArray, v2: bool) -> Result<CborValue> {
 
 /// A CBOR integer as the `i64` every integer value holds; one outside that range is refused
 /// rather than wrapped.
-fn to_i64(v: ciborium::value::Integer) -> Result<i64> {
-	i64::try_from(v)
-		.map_err(|_| anyhow!("integer {} is outside the 64-bit signed range", i128::from(v)))
+fn to_i64(v: i128) -> Result<i64> {
+	i64::try_from(v).map_err(|_| anyhow!("integer {} is outside the 64-bit signed range", v))
 }
 
-fn to_i8(v: ciborium::value::Integer) -> Result<i8> {
-	let n = i128::from(v);
+fn to_i8(v: i128) -> Result<i8> {
+	let n = v;
 	i8::try_from(n).map_err(|_| anyhow!("integer {n} is outside the 8-bit signed range"))
 }
 
-fn to_u8(v: ciborium::value::Integer) -> Result<u8> {
-	let n = i128::from(v);
+fn to_u8(v: i128) -> Result<u8> {
+	let n = v;
 	u8::try_from(n).map_err(|_| anyhow!("integer {n} is outside the 8-bit unsigned range"))
 }
 
-fn to_i16(v: ciborium::value::Integer) -> Result<i16> {
-	let n = i128::from(v);
+fn to_i16(v: i128) -> Result<i16> {
+	let n = v;
 	i16::try_from(n).map_err(|_| anyhow!("integer {n} is outside the 16-bit signed range"))
 }
 
-fn to_u16(v: ciborium::value::Integer) -> Result<u16> {
-	let n = i128::from(v);
+fn to_u16(v: i128) -> Result<u16> {
+	let n = v;
 	u16::try_from(n).map_err(|_| anyhow!("integer {n} is outside the 16-bit unsigned range"))
 }
 
-fn to_i32(v: ciborium::value::Integer) -> Result<i32> {
-	let n = i128::from(v);
+fn to_i32(v: i128) -> Result<i32> {
+	let n = v;
 	i32::try_from(n).map_err(|_| anyhow!("integer {n} is outside the 32-bit signed range"))
 }
 
-fn to_u32(v: ciborium::value::Integer) -> Result<u32> {
-	let n = i128::from(v);
+fn to_u32(v: i128) -> Result<u32> {
+	let n = v;
 	u32::try_from(n).map_err(|_| anyhow!("integer {n} is outside the 32-bit unsigned range"))
 }
 
-fn to_u64(v: ciborium::value::Integer) -> Result<u64> {
-	let n = i128::from(v);
+fn to_u64(v: i128) -> Result<u64> {
+	let n = v;
 	u64::try_from(n).map_err(|_| anyhow!("integer {n} is outside the 64-bit unsigned range"))
 }
 

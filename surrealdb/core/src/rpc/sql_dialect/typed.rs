@@ -263,9 +263,9 @@ async fn analyse_statement(
 	match dialect {
 		#[cfg(feature = "postgres")]
 		Dialect::PgSql => {
-			use surrealdb_pgsql::ast::stmt::Statement;
+			use surrealdb_pgsql::ast::stmt::{DropObjectType, Statement};
 			use surrealdb_sqlplan::DialectPolicy;
-			use surrealdb_sqlplan::binder::pgsql::bind_select;
+			use surrealdb_sqlplan::binder::pgsql::bind_top_select;
 
 			let statements = match crate::pgsql::parse(text) {
 				Ok(statements) => statements,
@@ -283,10 +283,10 @@ async fn analyse_statement(
 					let catalog = ds.pgsql_catalog(session, transaction, select).await?;
 					let policy = DialectPolicy::postgres();
 					let mut described = Described::plain(Kind::Select);
-					match bind_select(select, &catalog, &policy, None) {
+					match bind_top_select(select, &catalog, &policy) {
 						Ok(bound) => {
 							described.params = bound
-								.describe_parameters(&catalog)
+								.describe_parameters_with(&catalog, &policy)
 								.param_types
 								.into_iter()
 								.map(TypeMeta::from_sql)
@@ -320,15 +320,32 @@ async fn analyse_statement(
 					described
 				}
 				Statement::Truncate(_) => Described::plain(Kind::Other(Some("TRUNCATE TABLE"))),
-				Statement::CreateTable(_) => Described::plain(Kind::Other(Some("CREATE TABLE"))),
+				Statement::CreateTable(_) | Statement::CreateTableAs(_) => {
+					Described::plain(Kind::Other(Some("CREATE TABLE")))
+				}
 				Statement::CreateIndex(_) => Described::plain(Kind::Other(Some("CREATE INDEX"))),
-				Statement::CreateView(_) => Described::plain(Kind::Other(Some("CREATE VIEW"))),
+				Statement::CreateView(view) => {
+					Described::plain(Kind::Other(Some(if view.materialized.is_some() {
+						"CREATE MATERIALIZED VIEW"
+					} else {
+						"CREATE VIEW"
+					})))
+				}
+				Statement::RefreshMaterializedView(_) => {
+					Described::plain(Kind::Other(Some("REFRESH MATERIALIZED VIEW")))
+				}
 				Statement::CreateSchema(_) => Described::plain(Kind::Other(Some("CREATE SCHEMA"))),
 				Statement::CreateExtension(_) => {
 					Described::plain(Kind::Other(Some("CREATE EXTENSION")))
 				}
 				Statement::AlterTable(_) => Described::plain(Kind::Other(Some("ALTER TABLE"))),
-				Statement::Drop(_) => Described::plain(Kind::Other(Some("DROP TABLE"))),
+				Statement::Drop(drop) => Described::plain(Kind::Other(Some(
+					if drop.object_type == DropObjectType::MaterializedView {
+						"DROP MATERIALIZED VIEW"
+					} else {
+						"DROP TABLE"
+					},
+				))),
 				_ => Described::plain(Kind::Other(None)),
 			};
 			if described.kind.writes_rows() && !described.returns_rows {
@@ -361,7 +378,7 @@ async fn analyse_statement(
 					match bind_select(select, &catalog, &policy, None) {
 						Ok(bound) => {
 							described.params = bound
-								.describe_parameters(&catalog)
+								.describe_parameters_with(&catalog, &policy)
 								.param_types
 								.into_iter()
 								.map(TypeMeta::from_sql)

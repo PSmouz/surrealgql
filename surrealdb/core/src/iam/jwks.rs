@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use chrono::{Duration, Utc};
 use jsonwebtoken::Algorithm::*;
 use jsonwebtoken::jwk::AlgorithmParameters::*;
-use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse};
+use jsonwebtoken::jwk::{Jwk, JwkSet, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{DecodingKey, Validation};
 use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
@@ -115,23 +115,9 @@ pub(super) async fn config(
 	// parameter This is discouraged, as it requires relying on the algorithm
 	// specified in the token Source: https://datatracker.ietf.org/doc/html/rfc7517#section-4.4
 	let alg = match jwk.common.key_algorithm {
-		Some(alg) => match alg {
-			KeyAlgorithm::HS256 => HS256,
-			KeyAlgorithm::HS384 => HS384,
-			KeyAlgorithm::HS512 => HS512,
-			KeyAlgorithm::EdDSA => EdDSA,
-			KeyAlgorithm::ES256 => ES256,
-			KeyAlgorithm::ES384 => ES384,
-			KeyAlgorithm::PS256 => PS256,
-			KeyAlgorithm::PS384 => PS384,
-			KeyAlgorithm::PS512 => PS512,
-			KeyAlgorithm::RS256 => RS256,
-			KeyAlgorithm::RS384 => RS384,
-			KeyAlgorithm::RS512 => RS512,
-			KeyAlgorithm::RSA1_5
-			| KeyAlgorithm::RSA_OAEP
-			| KeyAlgorithm::RSA_OAEP_256
-			| KeyAlgorithm::UNKNOWN_ALGORITHM => {
+		Some(alg) => match jsonwebtoken::Algorithm::try_from(alg) {
+			Ok(alg) => alg,
+			Err(_) => {
 				warn!("Unspported value for parameter 'alg' in JWK object: '{:?}'", alg);
 				bail!(AuthError::InvalidAuth); // Return opaque error
 			}
@@ -176,6 +162,10 @@ pub(super) async fn config(
 						"Algorithm from token '{:?}' does not match JWK key type '{:?}'",
 						token_alg, key.key_type
 					);
+					bail!(AuthError::InvalidAuth); // Return opaque error
+				}
+				(other, _) => {
+					warn!("Unsupported JWK key parameters: '{:?}'", other);
 					bail!(AuthError::InvalidAuth); // Return opaque error
 				}
 			}
@@ -320,10 +310,10 @@ fn check_capabilities_url(kvs: &Datastore, url: &str) -> Result<()> {
 //     private/special-use IPs unless they are explicitly allowed, and applies to redirect targets
 //     as well as the original URL.
 #[cfg(not(target_family = "wasm"))]
-fn build_jwks_client(kvs: &Datastore) -> Result<Client> {
+fn build_jwks_client(kvs: &Datastore, initial_port: Option<u16>) -> Result<Client> {
 	use reqwest::redirect::Policy;
 
-	use crate::net::{FilteringResolver, NetFilter};
+	use crate::net::{ActivePort, FilteringResolver, NetFilter};
 
 	// Snapshot the capabilities and redirect budget so the policy closure (which
 	// must be `'static + Send + Sync`) does not borrow the datastore.
@@ -336,6 +326,8 @@ fn build_jwks_client(kvs: &Datastore) -> Result<Client> {
 		allow: capabilities.allow_net.clone(),
 		deny: capabilities.deny_net.clone(),
 	});
+	let active_port = Arc::new(ActivePort::new(initial_port));
+	let policy_port = Arc::clone(&active_port);
 
 	let policy = Policy::custom(move |attempt| {
 		if attempt.previous().len() >= max_redirects {
@@ -343,28 +335,28 @@ fn build_jwks_client(kvs: &Datastore) -> Result<Client> {
 		}
 		// Extract owned values from the borrowed URL before moving `attempt`.
 		let url_str = attempt.url().to_string();
+		let port = attempt.url().port_or_known_default();
 		// Re-validate the redirect target host (and explicit port, if any) against
 		// the configured network capabilities, mirroring `check_capabilities_url`.
 		// `port_or_known_default` for the same reason as the initial check: an
 		// implicit default port must still be matched against port-specific
 		// deny rules.
-		let target = attempt.url().host().map(|host| {
-			NetTarget::Host(NetTarget::canonical_host(host), attempt.url().port_or_known_default())
-		});
-		match target {
-			Some(target) if capabilities.allows_network_target(&target) => attempt.follow(),
-			_ => {
-				warn!(
-					"Capabilities denied JWKS redirect to disallowed network target: '{url_str}'"
-				);
-				attempt.error(Error::InvalidUrl(url_str))
-			}
+		let target =
+			attempt.url().host().map(|host| NetTarget::Host(NetTarget::canonical_host(host), port));
+		if let Some(target) = target
+			&& capabilities.allows_network_target(&target)
+		{
+			policy_port.set(port);
+			attempt.follow()
+		} else {
+			warn!("Capabilities denied JWKS redirect to disallowed network target: '{url_str}'");
+			attempt.error(Error::InvalidUrl(url_str))
 		}
 	});
 
 	Ok(Client::builder()
 		.redirect(policy)
-		.dns_resolver(FilteringResolver::from_net_filter(filter))
+		.dns_resolver(FilteringResolver::with_active_port(filter, active_port))
 		.build()?)
 }
 
@@ -377,7 +369,10 @@ async fn fetch_jwks_from_url(kvs: &Datastore, url: &str) -> Result<JwkSet> {
 	common::future::assert_send(async move {
 		let cache = kvs.cache();
 		#[cfg(not(target_family = "wasm"))]
-		let client = build_jwks_client(kvs)?;
+		let client = {
+			let initial_port = Url::parse(url).ok().and_then(|u| u.port_or_known_default());
+			build_jwks_client(kvs, initial_port)?
+		};
 		// The runtime's `fetch` takes the redirect and DNS decisions on wasm, so the client carries
 		// only the configured User-Agent, which the Workers `fetch` permits setting.
 		#[cfg(target_family = "wasm")]
@@ -444,6 +439,7 @@ fn cache_key_from_url(url: &str) -> String {
 mod tests {
 	use std::str::FromStr;
 
+	use jsonwebtoken::jwk::KeyAlgorithm;
 	use rand::distr::{Alphanumeric, SampleString};
 	use wiremock::matchers::{header, method, path};
 	use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1311,5 +1307,111 @@ mod tests {
 		);
 
 		// `internal_server` is configured with `.expect(0)`: enforced on drop.
+	}
+
+	// Regression test: when a hostname is allowed on multiple ports (e.g.
+	// `localhost:<denied_port>` and `localhost:<allowed_port>`) and `deny_net`
+	// blocks the resolved `IP:<denied_port>`, JWKS fetches (both direct and via
+	// 302 redirect) to `localhost:<denied_port>` must be blocked by
+	// `FilteringResolver` before connecting, while `localhost:<allowed_port>`
+	// remains reachable.
+	#[tokio::test]
+	#[cfg(not(target_family = "wasm"))]
+	async fn test_multi_port_host_allow_with_ip_port_deny_is_enforced() {
+		let denied_server = MockServer::start().await;
+		let denied_path = format!("{}/jwks.json", random_path());
+		Mock::given(method("GET"))
+			.and(path(&denied_path))
+			.respond_with(ResponseTemplate::new(200).set_body_json(DEFAULT_JWKS.clone()))
+			.expect(0)
+			.mount(&denied_server)
+			.await;
+		let denied_port = denied_server.address().port();
+		let denied_url = format!("http://localhost:{denied_port}/{denied_path}");
+
+		let allowed_server = MockServer::start().await;
+		let allowed_path = format!("{}/jwks.json", random_path());
+		let redirect_path = format!("{}/redirect", random_path());
+		Mock::given(method("GET"))
+			.and(path(&allowed_path))
+			.respond_with(ResponseTemplate::new(200).set_body_json(DEFAULT_JWKS.clone()))
+			.expect(1)
+			.mount(&allowed_server)
+			.await;
+		Mock::given(method("GET"))
+			.and(path(&redirect_path))
+			.respond_with(ResponseTemplate::new(302).insert_header("Location", denied_url.as_str()))
+			.expect(1)
+			.mount(&allowed_server)
+			.await;
+		let allowed_port = allowed_server.address().port();
+
+		let ds = Datastore::builder()
+			.with_capabilities(
+				Capabilities::default()
+					.with_network_targets(Targets::<NetTarget>::Some(
+						[
+							NetTarget::from_str(&format!("localhost:{denied_port}"))
+								.expect("target"),
+							NetTarget::from_str(&format!("localhost:{allowed_port}"))
+								.expect("target"),
+							NetTarget::from_str("127.0.0.1").expect("target"),
+							NetTarget::from_str("::1").expect("target"),
+						]
+						.into(),
+					))
+					.without_network_targets(Targets::<NetTarget>::Some(
+						[
+							NetTarget::from_str(&format!("127.0.0.1:{denied_port}"))
+								.expect("target"),
+							NetTarget::from_str(&format!("[::1]:{denied_port}")).expect("target"),
+						]
+						.into(),
+					)),
+			)
+			.build_with_path("memory")
+			.await
+			.expect("datastore");
+
+		// 1. Direct JWKS fetch to `localhost:<denied_port>` passes `check_capabilities_url` (since
+		//    `localhost:<denied_port>` is in `allow_net`) and must be blocked by
+		//    `FilteringResolver` against the resolved `IP:<denied_port>` deny rule.
+		let direct_denied =
+			config(&ds, "test_1", &denied_url, jsonwebtoken::Algorithm::RS256).await;
+		assert!(
+			direct_denied.is_err(),
+			"direct JWKS fetch to localhost:{denied_port} must be blocked by IP:port deny"
+		);
+
+		// 2. Redirect from `localhost:<allowed_port>` to `localhost:<denied_port>` must likewise
+		//    update `ActivePort` and be blocked by `FilteringResolver` before connecting.
+		let redirect_denied = config(
+			&ds,
+			"test_1",
+			&format!("http://localhost:{allowed_port}/{redirect_path}"),
+			jsonwebtoken::Algorithm::RS256,
+		)
+		.await;
+		assert!(
+			redirect_denied.is_err(),
+			"JWKS redirect to localhost:{denied_port} must be blocked by IP:port deny"
+		);
+
+		// 3. Direct JWKS fetch to `localhost:<allowed_port>` must still succeed.
+		let allowed_res = config(
+			&ds,
+			"test_1",
+			&format!("http://localhost:{allowed_port}/{allowed_path}"),
+			jsonwebtoken::Algorithm::RS256,
+		)
+		.await;
+		assert!(
+			allowed_res.is_ok(),
+			"JWKS fetch to non-denied port localhost:{allowed_port} must succeed: {:?}",
+			allowed_res.err()
+		);
+
+		allowed_server.verify().await;
+		denied_server.verify().await;
 	}
 }

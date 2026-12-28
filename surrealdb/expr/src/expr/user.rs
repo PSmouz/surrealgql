@@ -5,6 +5,7 @@ use crate::val::Duration;
 // Durations representing the expiration of different elements of user
 // authentication In this context, the None variant represents that the element
 // does not expire
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct UserDuration {
 	// Duration after which the token obtained after authenticating with user credentials expires
 	pub token: Expr,
@@ -27,6 +28,7 @@ impl Default for UserDuration {
 
 /// A password that has not yet been hashed. Debug output never exposes it.
 #[derive(Hash, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct PendingPassword(pub String);
 
 impl std::fmt::Debug for PendingPassword {

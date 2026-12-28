@@ -20,9 +20,11 @@ pub enum Keyword {
 	Join,
 	Inner,
 	Left,
+	Lateral,
 	Right,
 	Cross,
 	Outer,
+	Natural,
 	StraightJoin,
 	On,
 	Using,
@@ -218,9 +220,11 @@ impl Keyword {
 			Self::Join => "JOIN",
 			Self::Inner => "INNER",
 			Self::Left => "LEFT",
+			Self::Lateral => "LATERAL",
 			Self::Right => "RIGHT",
 			Self::Cross => "CROSS",
 			Self::Outer => "OUTER",
+			Self::Natural => "NATURAL",
 			Self::StraightJoin => "STRAIGHT_JOIN",
 			Self::On => "ON",
 			Self::Using => "USING",
@@ -633,6 +637,8 @@ impl Keyword {
 					Some(Self::Collate)
 				} else if s.eq_ignore_ascii_case("columns") {
 					Some(Self::Columns)
+				} else if s.eq_ignore_ascii_case("lateral") {
+					Some(Self::Lateral)
 				} else if s.eq_ignore_ascii_case("convert") {
 					Some(Self::Convert)
 				} else if s.eq_ignore_ascii_case("current") {
@@ -649,6 +655,8 @@ impl Keyword {
 					Some(Self::Explain)
 				} else if s.eq_ignore_ascii_case("foreign") {
 					Some(Self::Foreign)
+				} else if s.eq_ignore_ascii_case("natural") {
+					Some(Self::Natural)
 				} else if s.eq_ignore_ascii_case("persist") {
 					Some(Self::Persist)
 				} else if s.eq_ignore_ascii_case("prepare") {
@@ -770,5 +778,68 @@ impl Keyword {
 			}
 			_ => None,
 		}
+	}
+}
+
+impl Keyword {
+	/// Whether MySQL 8.4 accepts the word as an unquoted column name in an expression, as
+	/// `SELECT status FROM t` or `SELECT collation AS c FROM information_schema.statistics`.
+	///
+	/// This is the set of keywords the lexer knows that MySQL does not reserve, read from a MySQL
+	/// 8.4 server: each answers "unknown column" where a reserved word answers a syntax error. The
+	/// words that start an expression of their own (`CAST`, `COALESCE`, `IFNULL`, `NULLIF`) are
+	/// parsed by their own rules and are not in it.
+	#[must_use]
+	pub fn names_a_column(self) -> bool {
+		matches!(
+			self,
+			Self::Any
+				| Self::AutoIncrement
+				| Self::Begin
+				| Self::Charset
+				| Self::Collation
+				| Self::Columns
+				| Self::Commit
+				| Self::Current
+				| Self::Deallocate
+				| Self::Duplicate
+				| Self::End | Self::Engine
+				| Self::Engines
+				| Self::Errors
+				| Self::Exclude
+				| Self::Execute
+				| Self::Following
+				| Self::Full | Self::Global
+				| Self::Identified
+				| Self::Local
+				| Self::Locked
+				| Self::Mode | Self::Modify
+				| Self::No | Self::Nowait
+				| Self::Offset
+				| Self::Others
+				| Self::Persist
+				| Self::PersistOnly
+				| Self::Preceding
+				| Self::Prepare
+				| Self::Processlist
+				| Self::Rollback
+				| Self::Rollup
+				| Self::Savepoint
+				| Self::Session
+				| Self::Share
+				| Self::Skip | Self::Some
+				| Self::Start
+				| Self::Status
+				| Self::Tables
+				| Self::Temporary
+				| Self::Ties | Self::Transaction
+				| Self::Truncate
+				| Self::Unbounded
+				| Self::Unknown
+				| Self::User | Self::Value
+				| Self::Variables
+				| Self::View | Self::Warnings
+				| Self::Work
+		)
 	}
 }

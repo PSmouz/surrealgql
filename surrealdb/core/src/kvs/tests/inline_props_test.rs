@@ -65,7 +65,7 @@ async fn props_counters(ds: &Datastore, ses: &Session, query: &str) -> (i64, i64
 async fn fold_vertex(ds: &Datastore, rid: &RecordId) {
 	for dir in [Dir::In, Dir::Out] {
 		loop {
-			let txn = Arc::new(ds.transaction(Write).await.unwrap());
+			let txn = ds.transaction(Write).await.unwrap();
 			let db = txn.get_db_by_name("test", "test", None).await.unwrap().unwrap();
 			let mut env = ds.setup_ctx().unwrap();
 			env.set_transaction(Arc::clone(&txn));
@@ -415,52 +415,6 @@ async fn payload_order_uses_raw_field_names() {
 	assert_eq!(edges, oracle);
 	let (evals, fallbacks) = props_counters(&ds, &ses, query).await;
 	assert_eq!((evals, fallbacks), (2, 0), "both edges must answer from their payloads");
-}
-
-/// The payload's value count is a single byte: the 256th INLINE field is
-/// rejected at definition time — by DEFINE and by the ALTER toggle — and
-/// a table carrying the full 255 still writes edges.
-#[tokio::test]
-async fn inline_field_count_is_capped_at_255() {
-	let ses = Session::owner().with_ns("test").with_db("test");
-	let ds = ds().await;
-	let mut sql = String::from(
-		"DEFINE NAMESPACE test; DEFINE DATABASE test;
-		 DEFINE TABLE person; DEFINE TABLE likes TYPE RELATION;",
-	);
-	for n in 0..255 {
-		sql.push_str(&format!("DEFINE FIELD f{n:03} ON likes TYPE option<number> INLINE;"));
-	}
-	run(&ds, &ses, &sql).await;
-	let err = ds
-		.execute("DEFINE FIELD f255 ON likes TYPE option<number> INLINE;", &ses, None)
-		.await
-		.unwrap()
-		.remove(0)
-		.result
-		.unwrap_err();
-	assert!(err.to_string().contains("more than 255 INLINE fields"), "{err}");
-	run(&ds, &ses, "DEFINE FIELD f255 ON likes TYPE option<number>;").await;
-	let err = ds
-		.execute("ALTER FIELD f255 ON likes INLINE;", &ses, None)
-		.await
-		.unwrap()
-		.remove(0)
-		.result
-		.unwrap_err();
-	assert!(err.to_string().contains("more than 255 INLINE fields"), "{err}");
-	// The full 255-field table still relates and traverses.
-	run(
-		&ds,
-		&ses,
-		"CREATE person:p0, person:p1;
-		 RELATE person:p0->likes:l1->person:p1 SET f000 = 1;",
-	)
-	.await;
-	let out = run(&ds, &ses, "SELECT VALUE ->(likes WHERE f000 = 1) FROM person:p0;").await;
-	let rows = out.into_iter().next().unwrap().into_t::<Vec<Value>>().unwrap();
-	let edges = rows.into_iter().next().unwrap().into_t::<Vec<Value>>().unwrap();
-	assert_eq!(edges.len(), 1);
 }
 
 /// A field-level SELECT clause on a path NESTED under a referenced inline

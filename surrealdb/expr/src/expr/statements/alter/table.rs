@@ -21,6 +21,7 @@ use crate::expr::{ChangeFeed, CoverStmts, Expr, Literal};
 /// - When switching to a `RELATION` table type, in/out fields are created as needed via
 ///   `DefineTableStatement::add_in_out_fields`.
 /// - When `compact` is true, underlying storage for this table is compacted.
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AlterTableStatement {
 	/// Table name.
 	pub name: Expr,
@@ -49,6 +50,7 @@ pub struct AlterTableStatement {
 /// `MIGRATE EXISTING ROWS AS <name> <action>` on `ALTER TABLE`: a named
 /// migration of every row stored before the statement.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct TableMigrateClause {
 	/// The migration's name, unique per table.
 	pub name: String,
@@ -58,6 +60,7 @@ pub struct TableMigrateClause {
 
 /// What a table-level migration does to each row stored before it.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum TableMigrateAction {
 	/// `REMOVE UNDECLARED FIELDS`: clear every top-level field no definition
 	/// of the table declares.

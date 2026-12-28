@@ -486,6 +486,86 @@ async fn test_prepared_statement_send_long_data_and_reset() {
 }
 
 #[tokio::test]
+async fn test_prepared_statement_long_data_past_the_bound_fails_execute_until_reset() {
+	let ds = setup_test_datastore().await;
+	let ready = Arc::new(AtomicBool::new(true));
+	let shutdown = CancellationToken::new();
+
+	let addr = surrealdb_mywire::start(
+		"127.0.0.1:0".parse().unwrap(),
+		ds,
+		ready,
+		shutdown.clone(),
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+
+	let mut stream = TcpStream::connect(addr).await.unwrap();
+	let (_, auth_ok) = perform_handshake(&mut stream, CLIENT_DEPRECATE_EOF).await;
+	assert_eq!(auth_ok[0], OK_HEADER);
+
+	execute_query(&mut stream, "CREATE TABLE blobs (id INT, body LONGTEXT);").await;
+
+	let mut prep = vec![COM_STMT_PREPARE];
+	prep.extend_from_slice(b"INSERT INTO blobs (id, body) VALUES (?, ?)");
+	write_packet(&mut stream, 0, &prep).await;
+	let (_, prep_resp) = read_packet(&mut stream).await;
+	let ok_prep = StmtPrepareOk::deserialize(&prep_resp).expect("Valid StmtPrepareOk");
+	let stmt_id = ok_prep.statement_id;
+	let _ = read_packet(&mut stream).await;
+	let _ = read_packet(&mut stream).await;
+
+	let send_long_data = |payload: &[u8]| {
+		let mut chunk = vec![COM_STMT_SEND_LONG_DATA];
+		chunk.extend_from_slice(&stmt_id.to_le_bytes());
+		chunk.extend_from_slice(&1u16.to_le_bytes());
+		chunk.extend_from_slice(payload);
+		chunk
+	};
+	let execute = || {
+		let mut exec = vec![COM_STMT_EXECUTE];
+		exec.extend_from_slice(&stmt_id.to_le_bytes());
+		exec.push(CURSOR_TYPE_NO_CURSOR);
+		exec.extend_from_slice(&1u32.to_le_bytes());
+		exec.push(0x00);
+		exec.push(0x01);
+		exec.extend_from_slice(&[MYSQL_TYPE_LONG, 0x00]);
+		exec.extend_from_slice(&[MYSQL_TYPE_VAR_STRING, 0x00]);
+		exec.extend_from_slice(&1i32.to_le_bytes());
+		exec
+	};
+
+	// Five chunks of 15 MiB overrun the 64 MiB the connection may hold.
+	let big = vec![b'x'; 15 * 1024 * 1024];
+	for _ in 0..5 {
+		write_packet(&mut stream, 0, &send_long_data(&big)).await;
+	}
+	write_packet(&mut stream, 0, &execute()).await;
+	let (_, resp) = read_packet(&mut stream).await;
+	assert_eq!(resp[0], 0xff, "an execute after a long-data overrun must fail");
+	assert_eq!(u16::from_le_bytes([resp[1], resp[2]]), 1105);
+
+	// The statement stays failed until COM_STMT_RESET.
+	write_packet(&mut stream, 0, &send_long_data(b"small")).await;
+	write_packet(&mut stream, 0, &execute()).await;
+	let (_, resp) = read_packet(&mut stream).await;
+	assert_eq!(resp[0], 0xff, "the overrun persists until the statement is reset");
+
+	let mut reset = vec![COM_STMT_RESET];
+	reset.extend_from_slice(&stmt_id.to_le_bytes());
+	write_packet(&mut stream, 0, &reset).await;
+	let (_, resp) = read_packet(&mut stream).await;
+	assert_eq!(resp[0], OK_HEADER);
+
+	write_packet(&mut stream, 0, &send_long_data(b"small")).await;
+	write_packet(&mut stream, 0, &execute()).await;
+	let (_, resp) = read_packet(&mut stream).await;
+	assert_eq!(resp[0], OK_HEADER, "a reset statement accepts long data again");
+}
+
+#[tokio::test]
 async fn test_prepared_statement_close_and_reset_connection() {
 	let ds = setup_test_datastore().await;
 	let ready = Arc::new(AtomicBool::new(true));
@@ -717,6 +797,48 @@ async fn test_prepared_statement_without_deprecate_eof() {
 }
 
 #[tokio::test]
+async fn test_prepared_statement_with_a_named_lock_call_inside_is_refused_as_unsupported() {
+	let ds = setup_test_datastore().await;
+	let shutdown = CancellationToken::new();
+	let addr = surrealdb_mywire::start(
+		"127.0.0.1:0".parse().unwrap(),
+		ds,
+		Arc::new(AtomicBool::new(true)),
+		shutdown.clone(),
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+	let mut stream = TcpStream::connect(addr).await.unwrap();
+	let (_, auth_ok) = perform_handshake(&mut stream, CLIENT_DEPRECATE_EOF).await;
+	assert_eq!(auth_ok[0], OK_HEADER);
+	execute_query(&mut stream, "CREATE TABLE tenants (id INT PRIMARY KEY);").await;
+
+	let mut prep = vec![COM_STMT_PREPARE];
+	prep.extend_from_slice(b"SELECT GET_LOCK(CONCAT('tenant-', id), 1) FROM tenants");
+	write_packet(&mut stream, 0, &prep).await;
+	let (_, prep_resp) = read_packet(&mut stream).await;
+	let ok_prep = StmtPrepareOk::deserialize(&prep_resp).expect("Valid StmtPrepareOk");
+	for _ in 0..u32::from(ok_prep.num_params) + u32::from(ok_prep.num_columns) {
+		read_packet(&mut stream).await;
+	}
+	let mut exec = vec![COM_STMT_EXECUTE];
+	exec.extend_from_slice(&ok_prep.statement_id.to_le_bytes());
+	exec.push(CURSOR_TYPE_NO_CURSOR);
+	exec.extend_from_slice(&1u32.to_le_bytes());
+	write_packet(&mut stream, 0, &exec).await;
+	let (_, err_resp) = read_packet(&mut stream).await;
+	assert_eq!(err_resp[0], ERR_HEADER, "{}", String::from_utf8_lossy(&err_resp));
+	assert_eq!(u16::from_le_bytes([err_resp[1], err_resp[2]]), 1235);
+	assert_eq!(&err_resp[4..9], b"42000");
+	let msg = String::from_utf8_lossy(&err_resp[9..]);
+	assert!(msg.contains("GET_LOCK() in this statement"), "{msg}");
+
+	shutdown.cancel();
+}
+
+#[tokio::test]
 async fn test_prepared_statement_unbound_param_rejected_in_simple_query() {
 	let ds = setup_test_datastore().await;
 	let ready = Arc::new(AtomicBool::new(true));
@@ -827,8 +949,8 @@ async fn test_prepared_statement_binary_rows_carry_datetimes_durations_and_json(
 	// seen: DATETIME 1980-01-01 12:30:45.123456 (length 11).
 	expected.extend_from_slice(&[11, 0xbc, 0x07, 1, 1, 12, 30, 45, 0x40, 0xe2, 0x01, 0x00]);
 	// tags: JSON as a length-encoded string.
-	expected.push(13);
-	expected.extend_from_slice(b"[\"rust\",\"db\"]");
+	expected.push(14);
+	expected.extend_from_slice(b"[\"rust\", \"db\"]");
 	// took: a duration is a binary TIME of 1 day and 2 hours (length 8, positive).
 	expected.extend_from_slice(&[8, 0, 1, 0, 0, 0, 2, 0, 0]);
 	assert_eq!(row, expected);
@@ -976,5 +1098,115 @@ async fn test_prepared_statement_mysql_dialect_writes_a_key_into_a_link_field_an
 	let sess = Session::owner().with_ns("test").with_db("test");
 	let mut res = seed_ds.execute("SELECT VALUE dept.dname FROM emp:8", &sess, None).await.unwrap();
 	assert_eq!(res.remove(0).result.unwrap().to_sql(), "['Engineering']");
+	shutdown.cancel();
+}
+
+/// Execute the prepared statement `statement_id`, whose one parameter is the string `value`, and
+/// answer the first cell of each row of the result set, or the error packet.
+async fn execute_with_string(
+	stream: &mut TcpStream,
+	statement_id: u32,
+	columns: u8,
+	value: &str,
+) -> Result<Vec<String>, (u16, String, String)> {
+	let mut exec = vec![COM_STMT_EXECUTE];
+	exec.extend_from_slice(&statement_id.to_le_bytes());
+	exec.push(CURSOR_TYPE_NO_CURSOR);
+	exec.extend_from_slice(&1u32.to_le_bytes());
+	exec.push(0x00); // null bitmap
+	exec.push(0x01); // new params bound
+	exec.extend_from_slice(&[MYSQL_TYPE_VAR_STRING, 0x00]);
+	exec.push(value.len() as u8);
+	exec.extend_from_slice(value.as_bytes());
+	write_packet(stream, 0, &exec).await;
+
+	let (_, first) = read_packet(stream).await;
+	if first[0] == 0xff {
+		let number = u16::from_le_bytes([first[1], first[2]]);
+		let state = String::from_utf8_lossy(&first[4..9]).into_owned();
+		return Err((number, state, String::from_utf8_lossy(&first[9..]).into_owned()));
+	}
+	assert_eq!(first[0], columns, "a result set was expected: {first:?}");
+	for _ in 0..columns {
+		read_packet(stream).await;
+	}
+	let mut cells = Vec::new();
+	loop {
+		let (_, row) = read_packet(stream).await;
+		if row[0] == 0xfe && row.len() < 9 {
+			break;
+		}
+		// A binary row: the header, the null bitmap, then the first column as a length-encoded
+		// string.
+		let bitmap = (usize::from(columns) + 9) / 8;
+		let at = 1 + bitmap;
+		let len = row[at] as usize;
+		cells.push(String::from_utf8_lossy(&row[at + 1..at + 1 + len]).into_owned());
+	}
+	Ok(cells)
+}
+
+#[tokio::test]
+async fn test_prepared_statement_mysql_dialect_binds_a_search_string_and_refuses_a_bad_one_bare() {
+	let ds = setup_test_datastore().await;
+	let shutdown = CancellationToken::new();
+	let addr = surrealdb_mywire::start(
+		"127.0.0.1:0".parse().unwrap(),
+		ds,
+		Arc::new(AtomicBool::new(true)),
+		shutdown.clone(),
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+	let mut stream = TcpStream::connect(addr).await.unwrap();
+	let (_, auth_ok) = perform_handshake(&mut stream, CLIENT_DEPRECATE_EOF).await;
+	assert_eq!(auth_ok[0], OK_HEADER, "Handshake should succeed");
+
+	execute_query(
+		&mut stream,
+		"CREATE TABLE notes (id INT PRIMARY KEY, title VARCHAR(50), body TEXT, FULLTEXT KEY ft (body))",
+	)
+	.await;
+	execute_query(
+		&mut stream,
+		"INSERT INTO notes (id, title, body) VALUES (1, 'one', 'the quick brown fox'), \
+		 (2, 'two', 'the lazy dog'), (3, 'three', 'a quick lazy fox')",
+	)
+	.await;
+
+	let mut prep = vec![COM_STMT_PREPARE];
+	prep.extend_from_slice(
+		b"SELECT title FROM notes WHERE MATCH (body) AGAINST (? IN BOOLEAN MODE) ORDER BY id",
+	);
+	write_packet(&mut stream, 0, &prep).await;
+	let (_, prepared) = read_packet(&mut stream).await;
+	let prepared = StmtPrepareOk::deserialize(&prepared).expect("Valid StmtPrepareOk");
+	assert_eq!(prepared.num_params, 1);
+	// The parameter definition, then the column definitions the statement describes.
+	for _ in 0..(u32::from(prepared.num_params) + u32::from(prepared.num_columns)) {
+		read_packet(&mut stream).await;
+	}
+
+	for (value, expected) in [("+quick +fox", vec!["one", "three"]), ("+lazy -fox", vec!["two"])] {
+		let cells = execute_with_string(&mut stream, prepared.statement_id, 1, value)
+			.await
+			.unwrap_or_else(|error| panic!("{value}: {error:?}"));
+		assert_eq!(cells, expected, "{value}");
+	}
+
+	// A string MySQL refuses is refused as MySQL refuses it: the number, the SQLSTATE and the bare
+	// message, with nothing of the engine's wording around it.
+	for (value, message) in [
+		("+-fox", "syntax error, unexpected '-'"),
+		("++fox", "syntax error, unexpected '+'"),
+		("fox)", "syntax error, unexpected ')', expecting $end"),
+	] {
+		let refused = execute_with_string(&mut stream, prepared.statement_id, 1, value)
+			.await
+			.expect_err(value);
+		assert_eq!(refused, (1064, "42000".to_owned(), message.to_owned()), "{value}");
+	}
 	shutdown.cancel();
 }

@@ -81,17 +81,47 @@ pub(crate) enum DepCause {
 /// which holds no token, answer `Dependent(Opaque(scope))`. The memo inside one query holds only
 /// ops judged in that query.
 pub(crate) fn invariant_in(ir: &Ir, value: ValueId, scope: OpId) -> Invariance {
-	let body = body_regions(ir, scope);
-	if body.is_empty() || !ir.is_threaded() || in_stored_clause(ir, scope) {
-		return Invariance::Dependent(DepCause::Opaque(scope));
+	ScopeQuery::new(ir, scope).invariant(value)
+}
+
+/// Reusable invariance query bound to an immutable view of `ir` and a single loop `scope`.
+///
+/// Shares the op-level memo across all `invariant` queries against `scope` while `ir` cannot be
+/// mutated, avoiding repeated re-traversal of large shared subexpressions such as wide `IN` lists.
+pub(crate) struct ScopeQuery<'a> {
+	scope: OpId,
+	inner: Option<Query<'a>>,
+}
+
+impl<'a> ScopeQuery<'a> {
+	pub(crate) fn new(ir: &'a Ir, scope: OpId) -> Self {
+		let body = body_regions(ir, scope);
+		let inner = if body.is_empty() || !ir.is_threaded() || in_stored_clause(ir, scope) {
+			None
+		} else {
+			Some(Query {
+				ir,
+				scope,
+				body,
+				memo: FxHashMap::default(),
+				depth_limited: false,
+			})
+		};
+		Self {
+			scope,
+			inner,
+		}
 	}
-	let mut query = Query {
-		ir,
-		scope,
-		body,
-		memo: FxHashMap::default(),
-	};
-	query.value(value, 0)
+
+	pub(crate) fn invariant(&mut self, value: ValueId) -> Invariance {
+		match self.inner.as_mut() {
+			Some(query) => {
+				query.depth_limited = false;
+				query.value(value, 0)
+			}
+			None => Invariance::Dependent(DepCause::Opaque(self.scope)),
+		}
+	}
 }
 
 /// The outermost enclosing loop of `value`'s position for which the value is invariant.
@@ -298,6 +328,9 @@ struct Query<'a> {
 	scope: OpId,
 	body: SmallVec<[RegionId; 2]>,
 	memo: FxHashMap<OpId, Invariance>,
+	/// Set whenever a nested call hit [`MAX_DEPTH`], so an answer that depended on the depth
+	/// cutoff is not cached for shallower queries in a reused [`ScopeQuery`].
+	depth_limited: bool,
 }
 
 impl Query<'_> {
@@ -361,10 +394,17 @@ impl Query<'_> {
 			return known.clone();
 		}
 		if depth > MAX_DEPTH {
+			self.depth_limited = true;
 			return Invariance::Dependent(DepCause::Opaque(op));
 		}
+		let prev_limited = self.depth_limited;
+		self.depth_limited = false;
 		let answer = self.judge(op, depth);
-		self.memo.insert(op, answer.clone());
+		let limited = self.depth_limited;
+		self.depth_limited = prev_limited || limited;
+		if !limited {
+			self.memo.insert(op, answer.clone());
+		}
 		answer
 	}
 
@@ -372,6 +412,25 @@ impl Query<'_> {
 		let ir = self.ir;
 		if let Some(kind) = self.barrier_on_path(op) {
 			return Invariance::Dependent(DepCause::Barrier(kind));
+		}
+		let Some(root_data) = ir.op(op) else {
+			return Invariance::Dependent(DepCause::Opaque(op));
+		};
+		// Fast path for flat ops with no owned regions: avoids allocating temporary collections.
+		if root_data.regions.is_empty() {
+			let tag = root_data.kind.tag();
+			if is_control_terminator(tag) {
+				return Invariance::Dependent(DepCause::Terminator(op));
+			}
+			if !root_data.kind.is_terminator() && ir.holds_no_tokens(op) {
+				return Invariance::Dependent(DepCause::Opaque(op));
+			}
+			for operand in root_data.operands.iter().chain(ir.token_operands(op)).copied() {
+				if let Invariance::Dependent(cause) = self.value(operand, depth + 1) {
+					return Invariance::Dependent(cause);
+				}
+			}
+			return Invariance::Invariant;
 		}
 		let mut ops = Vec::new();
 		let mut regions = FxHashSet::default();

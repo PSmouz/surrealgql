@@ -86,6 +86,16 @@ where
 	into_future! {query_value}
 }
 
+impl<'r, Client> IntoFuture for Select<'r, Client, crate::method::RawResult>
+where
+	Client: Connection,
+{
+	type Output = Result<crate::method::RawResult>;
+	type IntoFuture = BoxFuture<'r, Self::Output>;
+
+	into_future! {query_raw}
+}
+
 impl<'r, Client, R> IntoFuture for Select<'r, Client, Option<R>>
 where
 	Client: Connection,

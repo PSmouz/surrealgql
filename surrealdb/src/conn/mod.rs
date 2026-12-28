@@ -9,13 +9,15 @@ use async_channel::Sender;
 // Which of these a build uses depends on which engines it enables.
 #[allow(unused_imports)]
 pub(crate) use surrealdb_engine_api::{
-	Command, EngineContext, RequestData, Route, RouteChannelEngine, SurrealEngine, single_result,
+	Command, EngineContext, Reply, RequestData, ResponseSender, Route, RouteChannelEngine,
+	SurrealEngine, single_result,
 };
 use surrealdb_rpc::QueryResult;
 use uuid::Uuid;
 
 use super::opt::Config;
 use crate::method::BoxFuture;
+use crate::method::query::{Lead, raw_item, raw_items};
 use crate::opt::Endpoint;
 use crate::types::{SurrealValue, Value, Variables};
 use crate::{Error, ExtraFeatures, Result, Surreal};
@@ -122,6 +124,38 @@ impl Router {
 		Box::pin(async move { single_result(self.engine.query(ctx, query, variables).await?) })
 	}
 
+	/// Runs a query of one statement and returns its result: decoded, or as it arrived where
+	/// the engine holds it so ([`SurrealEngine::query_reply`]). A reply of any other number of
+	/// statements answers as [`Self::query_value`] does.
+	async fn single_reply(
+		&self,
+		ctx: EngineContext,
+		query: Cow<'static, str>,
+		variables: Variables,
+	) -> Result<Single> {
+		match self.engine.query_reply(ctx, query, variables).await? {
+			Reply::Raw(raw) if raw.len() == 1 => {
+				Ok(Single::Raw(raw.into_statements().pop().expect("one statement")))
+			}
+			reply @ (Reply::Results(_) | Reply::Raw(_) | Reply::Frame(_)) => {
+				Ok(Single::Value(single_result(reply.into_results()?)?))
+			}
+		}
+	}
+
+	/// Runs a query of one statement and returns its result as it arrived, to be read into
+	/// types that borrow from it ([`crate::method::RawResult`]).
+	pub(crate) fn query_raw(
+		&self,
+		ctx: EngineContext,
+		query: Cow<'static, str>,
+		variables: Variables,
+	) -> BoxFuture<'_, Result<crate::method::RawResult>> {
+		Box::pin(async move {
+			self.single_reply(ctx, query, variables).await.map(crate::method::RawResult)
+		})
+	}
+
 	/// Runs a query and deserialises its result as an optional record.
 	pub(crate) fn query_opt<R>(
 		&self,
@@ -132,45 +166,7 @@ impl Router {
 	where
 		R: SurrealValue,
 	{
-		Box::pin(async move {
-			match self.query_value(ctx, query, variables).await? {
-				Value::None | Value::Null => Ok(None),
-				Value::Array(array) => match array.len() {
-					// No match is not an error for an `Option<R>` caller.
-					0 => Ok(None),
-					// Operating on a record id yields a one-element array.
-					1 => {
-						let value =
-							array.into_iter().next().expect("array has exactly one element");
-						Ok(Some(R::from_value(value).map_err(deserialization_error)?))
-					}
-					// More than one should not happen here, but deserialising
-					// the whole array gives a clearer error than truncating.
-					_ => {
-						Ok(Some(R::from_value(Value::Array(array)).map_err(deserialization_error)?))
-					}
-				},
-				value @ (Value::Bool(_)
-				| Value::Number(_)
-				| Value::String(_)
-				| Value::Bytes(_)
-				| Value::Duration(_)
-				| Value::Datetime(_)
-				| Value::Date(_)
-				| Value::Time(_)
-				| Value::Timestamp(_)
-				| Value::Interval(_)
-				| Value::Uuid(_)
-				| Value::Geometry(_)
-				| Value::Table(_)
-				| Value::RecordId(_)
-				| Value::File(_)
-				| Value::Range(_)
-				| Value::Regex(_)
-				| Value::Object(_)
-				| Value::Set(_)) => Ok(Some(R::from_value(value).map_err(deserialization_error)?)),
-			}
-		})
+		Box::pin(async move { opt_of_single(self.single_reply(ctx, query, variables).await?) })
 	}
 
 	/// Runs a query and deserialises its result as a list of records.
@@ -183,34 +179,18 @@ impl Router {
 	where
 		R: SurrealValue,
 	{
-		Box::pin(async move {
-			match self.query_value(ctx, query, variables).await? {
-				Value::None | Value::Null => Ok(Vec::new()),
-				Value::Array(array) => array
-					.into_iter()
-					.map(|value| R::from_value(value).map_err(deserialization_error))
-					.collect(),
-				value @ (Value::Bool(_)
-				| Value::Number(_)
-				| Value::String(_)
-				| Value::Bytes(_)
-				| Value::Duration(_)
-				| Value::Datetime(_)
-				| Value::Date(_)
-				| Value::Time(_)
-				| Value::Timestamp(_)
-				| Value::Interval(_)
-				| Value::Uuid(_)
-				| Value::Geometry(_)
-				| Value::Table(_)
-				| Value::RecordId(_)
-				| Value::File(_)
-				| Value::Range(_)
-				| Value::Regex(_)
-				| Value::Object(_)
-				| Value::Set(_)) => Ok(vec![R::from_value(value).map_err(deserialization_error)?]),
-			}
-		})
+		Box::pin(async move { vec_of_single(self.single_reply(ctx, query, variables).await?) })
+	}
+
+	/// Runs a query, returning every statement's result as the engine answers it: decoded, or
+	/// as it arrived ([`SurrealEngine::query_reply`]).
+	pub(crate) fn query_reply(
+		&self,
+		ctx: EngineContext,
+		query: Cow<'static, str>,
+		variables: Variables,
+	) -> BoxFuture<'_, Result<Reply>> {
+		Box::pin(async move { self.engine.query_reply(ctx, query, variables).await })
 	}
 
 	/// Runs a query, returning every statement's result.
@@ -221,6 +201,106 @@ impl Router {
 		variables: Variables,
 	) -> BoxFuture<'_, Result<Vec<QueryResult>>> {
 		Box::pin(async move { self.engine.query(ctx, query, variables).await })
+	}
+}
+
+/// The result of a query of one statement ([`Router::single_reply`]).
+pub(crate) enum Single {
+	Value(Value),
+	Raw(surrealdb_rpc::RawStatement),
+}
+
+/// The result of a query of one statement, read as an optional record.
+pub(crate) fn opt_of_single<R: SurrealValue>(single: Single) -> Result<Option<R>> {
+	let value = match single {
+		Single::Value(value) => value,
+		Single::Raw(raw) => match Lead::of(&raw) {
+			Lead::Array(0) => return Ok(None),
+			// Operating on a record id yields a one-element array.
+			Lead::Array(1) => {
+				let mut reader = raw.reader();
+				reader.array();
+				return R::from_cbor(&mut reader).map(Some).map_err(deserialization_error);
+			}
+			Lead::Array(_) | Lead::Plain => {
+				return raw_item::<R>(&raw).map(Some).map_err(deserialization_error);
+			}
+			Lead::Decode => raw.value()?,
+		},
+	};
+	match value {
+		Value::None | Value::Null => Ok(None),
+		Value::Array(array) => match array.len() {
+			// No match is not an error for an `Option<R>` caller.
+			0 => Ok(None),
+			// Operating on a record id yields a one-element array.
+			1 => {
+				let value = array.into_iter().next().expect("array has exactly one element");
+				Ok(Some(R::from_value(value).map_err(deserialization_error)?))
+			}
+			// More than one should not happen here, but deserialising
+			// the whole array gives a clearer error than truncating.
+			_ => Ok(Some(R::from_value(Value::Array(array)).map_err(deserialization_error)?)),
+		},
+		value @ (Value::Bool(_)
+		| Value::Number(_)
+		| Value::String(_)
+		| Value::Bytes(_)
+		| Value::Duration(_)
+		| Value::Datetime(_)
+		| Value::Date(_)
+		| Value::Time(_)
+		| Value::Timestamp(_)
+		| Value::Interval(_)
+		| Value::Uuid(_)
+		| Value::Geometry(_)
+		| Value::Table(_)
+		| Value::RecordId(_)
+		| Value::File(_)
+		| Value::Range(_)
+		| Value::Regex(_)
+		| Value::Object(_)
+		| Value::Set(_)) => Ok(Some(R::from_value(value).map_err(deserialization_error)?)),
+	}
+}
+
+/// The result of a query of one statement, read as a list of records.
+pub(crate) fn vec_of_single<R: SurrealValue>(single: Single) -> Result<Vec<R>> {
+	let value = match single {
+		Single::Value(value) => value,
+		Single::Raw(raw) => match Lead::of(&raw) {
+			Lead::Array(_) => return raw_items::<R>(&raw, deserialization_error),
+			Lead::Plain => {
+				return Ok(vec![raw_item::<R>(&raw).map_err(deserialization_error)?]);
+			}
+			Lead::Decode => raw.value()?,
+		},
+	};
+	match value {
+		Value::None | Value::Null => Ok(Vec::new()),
+		Value::Array(array) => array
+			.into_iter()
+			.map(|value| R::from_value(value).map_err(deserialization_error))
+			.collect(),
+		value @ (Value::Bool(_)
+		| Value::Number(_)
+		| Value::String(_)
+		| Value::Bytes(_)
+		| Value::Duration(_)
+		| Value::Datetime(_)
+		| Value::Date(_)
+		| Value::Time(_)
+		| Value::Timestamp(_)
+		| Value::Interval(_)
+		| Value::Uuid(_)
+		| Value::Geometry(_)
+		| Value::Table(_)
+		| Value::RecordId(_)
+		| Value::File(_)
+		| Value::Range(_)
+		| Value::Regex(_)
+		| Value::Object(_)
+		| Value::Set(_)) => Ok(vec![R::from_value(value).map_err(deserialization_error)?]),
 	}
 }
 

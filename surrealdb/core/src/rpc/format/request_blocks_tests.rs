@@ -200,6 +200,15 @@ fn each_block_has_a_scope_of_its_own() {
 }
 
 #[test]
+fn a_request_without_a_block_decodes_as_a_plain_item() {
+	let item = request(vec![Cbor::Array(vec![rows_as_cbor(&all_kinds())])]);
+	let bytes = cbor_bytes(&item);
+	let expected = decode(&bytes, LIMIT).expect("decodes");
+	let actual = decode_request(&bytes, LIMIT).expect("decodes");
+	assert_eq!(canonical(actual), canonical(expected));
+}
+
+#[test]
 fn decode_does_not_accept_a_block() {
 	let item = request(vec![tag57(block_of(&all_kinds()))]);
 	let err = decode(&cbor_bytes(&item), LIMIT).expect_err("refused").to_string();

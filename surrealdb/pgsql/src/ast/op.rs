@@ -77,6 +77,12 @@ pub enum BinaryOperator {
 	LongArrow,
 	HashArrow,
 	HashLongArrow,
+	/// JSONB top-level key or array string element existence (`?`).
+	JsonKeyExists,
+	/// JSONB any-key existence (`?|`).
+	JsonAnyKeyExists,
+	/// JSONB all-keys existence (`?&`).
+	JsonAllKeysExist,
 
 	// --- Geometric & Containment ---
 	Contains,
@@ -123,6 +129,9 @@ impl fmt::Display for BinaryOperator {
 			Self::LongArrow => f.write_str("->>"),
 			Self::HashArrow => f.write_str("#>"),
 			Self::HashLongArrow => f.write_str("#>>"),
+			Self::JsonKeyExists => f.write_str("?"),
+			Self::JsonAnyKeyExists => f.write_str("?|"),
+			Self::JsonAllKeysExist => f.write_str("?&"),
 			Self::Contains => f.write_str("@>"),
 			Self::ContainedBy => f.write_str("<@"),
 			Self::Custom(op) => write!(f, "{}", op),

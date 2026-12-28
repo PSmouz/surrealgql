@@ -971,11 +971,6 @@ async fn lives(
 
 /// Open a SurrealKV datastore in `dir` with a `test`/`test` database, with
 /// commits fsynced (the default) or not.
-///
-/// A grouped fsync stretches every commit, which serialises the contenders on one
-/// live-query stamp for longer than a statement's bounded re-runs cover on a
-/// slow disk. The tests that pin the re-run behaviour itself run without it;
-/// the ones that run with it are ignored, and show where the budget runs out.
 #[cfg(feature = "kv-surrealkv")]
 async fn surrealkv_ds_with(
 	dir: &temp_dir::TempDir,
@@ -1059,7 +1054,7 @@ async fn live_and_kill_on_one_task(fsync: bool) -> Result<()> {
 #[cfg(feature = "kv-surrealkv")]
 async fn live_and_kill_across_connections(fsync: bool) -> Result<()> {
 	const ROUNDS: usize = 20;
-	const PER_ROUND: usize = 8;
+	const PER_ROUND: usize = 30;
 
 	let dir = temp_dir::TempDir::new()?;
 	let ds = surrealkv_ds_with(&dir, fsync).await?;
@@ -1099,18 +1094,17 @@ async fn concurrent_live_and_kill_across_connections_leave_no_live_query() -> Re
 	live_and_kill_across_connections(false).await
 }
 
-// The same with commits fsynced, as by default: 30 contenders on one table's
-// live-query stamp use up the statement's bounded re-runs and a conflict
-// reaches the caller.
+// The same with commits fsynced, as by default: re-runs wait for in-flight
+// fsynced commits to become visible and take turns, so 30 concurrent pairs on
+// one table's live-query stamp complete without exhausting their bounded
+// re-runs.
 #[cfg(feature = "kv-surrealkv")]
-#[ignore = "30 concurrent pairs exhaust the bounded re-runs when commits are fsynced"]
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_live_and_kill_on_one_task_with_fsync() -> Result<()> {
 	live_and_kill_on_one_task(true).await
 }
 
 #[cfg(feature = "kv-surrealkv")]
-#[ignore = "30 concurrent pairs exhaust the bounded re-runs when commits are fsynced"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_live_and_kill_across_connections_with_fsync() -> Result<()> {
 	live_and_kill_across_connections(true).await
@@ -1466,7 +1460,7 @@ async fn a_caller_owned_transaction_is_not_owed_its_writes_before_its_live() -> 
 	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
 	skip_ok(&mut dbs.execute("DEFINE TABLE tb", &ses, None).await?, 1)?;
 
-	let tx = Arc::new(dbs.transaction(TransactionType::Write).await?);
+	let tx = dbs.transaction(TransactionType::Write).await?;
 	for query in ["CREATE tb:1", "LIVE SELECT * FROM tb"] {
 		for response in
 			dbs.run(QueryRequest::new(query, &ses).with_transaction(Arc::clone(&tx))).await?
@@ -1893,6 +1887,1080 @@ async fn live_query_script_fetch_may_not_exfiltrate() -> Result<()> {
 		"a LIVE projection's script must not fetch-POST to an external system at notification time, the sink got {} request(s)",
 		received.len(),
 	);
+
+	Ok(())
+}
+
+/// Regression test for #2148: a record-independent write subquery in a `LIVE
+/// SELECT`'s `WHERE` clause must not execute writes during registration (nor at
+/// notification time), whether run as a top-level statement, through a custom
+/// function, inside a transaction block (`StoreInstr::Live`), or with a `SET`
+/// clause.
+#[tokio::test]
+async fn live_query_record_independent_where_write_subquery_may_not_write() -> Result<()> {
+	let (_, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let res = &mut dbs
+		.execute(
+			"DEFINE TABLE t7 SCHEMALESS; \
+			 DEFINE TABLE m7 SCHEMALESS; \
+			 DEFINE FUNCTION fn::write_m7() { CREATE m7; RETURN true; };",
+			&ses,
+			None,
+		)
+		.await?;
+	skip_ok(res, 3)?;
+
+	// Exact #2148 reproducer: `(CREATE m7) != NONE` has no field idioms or
+	// document params, so `live_register` validates it eagerly. That validation
+	// must run under `NoWriteFrame::LiveClause` and refuse `CREATE` without
+	// writing to `m7`.
+	let res =
+		&mut dbs.execute("LIVE SELECT * FROM t7 WHERE (CREATE m7) != NONE;", &ses, None).await?;
+	let err = match res.remove(0).result {
+		Ok(val) => {
+			anyhow::bail!("expected registration refusal for write WHERE clause, got {val:?}")
+		}
+		Err(err) => err.to_string(),
+	};
+	assert!(
+		err.contains("LIVE query WHERE clause is invalid and will never match")
+			&& err.contains("The LIVE clause must not have effects: `CREATE` writes data"),
+		"unexpected registration error: {err}",
+	);
+
+	// The same refusal must hold through a custom function call and through a
+	// compiled transaction block (`StoreInstr::Live`).
+	let res = &mut dbs.execute("LIVE SELECT * FROM t7 WHERE fn::write_m7();", &ses, None).await?;
+	assert!(
+		res.remove(0).result.is_err(),
+		"a write inside a custom function in a constant LIVE WHERE must be refused",
+	);
+
+	let res = &mut dbs
+		.execute(
+			"BEGIN TRANSACTION; LIVE SELECT * FROM t7 WHERE (CREATE m7) != NONE; COMMIT TRANSACTION;",
+			&ses,
+			None,
+		)
+		.await?;
+	assert!(
+		res.iter().any(|r| r.result.is_err()),
+		"a constant write WHERE inside a transaction block must fail without committing writes",
+	);
+
+	// Zero rows may exist in `m7` after all registration attempts above.
+	let res = &mut dbs.execute("SELECT VALUE id FROM m7;", &ses, None).await?;
+	assert_eq!(
+		res.remove(0).result?,
+		Value::Array(Default::default()),
+		"no records may be written to m7 during LIVE SELECT registration",
+	);
+
+	// A semantically record-independent write subquery with `SET` (`Idiom("k")`
+	// skips registration pre-evaluation) must register without writing to `m7`
+	// and must also write nothing when a notification is triggered.
+	let res = &mut dbs
+		.execute("LIVE SELECT * FROM t7 WHERE (CREATE m7 SET k = 1) != NONE;", &ses, None)
+		.await?;
+	assert_eq!(res.remove(0).result?.kind(), Kind::Uuid);
+
+	let res = &mut dbs.execute("SELECT VALUE id FROM m7;", &ses, None).await?;
+	assert_eq!(
+		res.remove(0).result?,
+		Value::Array(Default::default()),
+		"no records may be written to m7 at registration for SET subquery",
+	);
+
+	let res = &mut dbs.execute("CREATE t7:1;", &ses, None).await?;
+	skip_ok(res, 1)?;
+
+	let res = &mut dbs.execute("SELECT VALUE id FROM m7;", &ses, None).await?;
+	assert_eq!(
+		res.remove(0).result?,
+		Value::Array(Default::default()),
+		"no records may be written to m7 at notification time",
+	);
+
+	Ok(())
+}
+
+/// Regression test for #2148 across a script re-entry boundary: even if an
+/// embedded script in a document-independent `WHERE` catches the write refusal
+/// and returns `true` so registration succeeds, `surrealdb.query('CREATE m7')`
+/// must be refused both at registration time and at notification time.
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn live_query_record_independent_where_script_may_not_write() -> Result<()> {
+	let (channel, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let res = &mut dbs
+		.execute("DEFINE TABLE t7 SCHEMALESS; DEFINE TABLE m7 SCHEMALESS;", &ses, None)
+		.await?;
+	skip_ok(res, 2)?;
+
+	let res = &mut dbs
+		.execute(
+			"LIVE SELECT * FROM t7 WHERE (function() { \
+				try { await surrealdb.query('CREATE m7'); } catch (e) {} \
+				return true; \
+			});",
+			&ses,
+			None,
+		)
+		.await?;
+	let lqid = res.remove(0).result?;
+	assert_eq!(lqid.kind(), Kind::Uuid);
+
+	let res = &mut dbs.execute("SELECT VALUE id FROM m7;", &ses, None).await?;
+	assert_eq!(
+		res.remove(0).result?,
+		Value::Array(Default::default()),
+		"script write in document-independent WHERE must not write at registration",
+	);
+
+	let res = &mut dbs.execute("CREATE t7:1;", &ses, None).await?;
+	skip_ok(res, 1)?;
+
+	let notification = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+		.await
+		.map_err(|_| anyhow::anyhow!("expected notification after caught script error"))??;
+	assert_eq!(notification.action, Action::Create);
+	assert_eq!(Value::Uuid(notification.id), lqid);
+
+	let res = &mut dbs.execute("SELECT VALUE id FROM m7;", &ses, None).await?;
+	assert_eq!(
+		res.remove(0).result?,
+		Value::Array(Default::default()),
+		"script write in document-independent WHERE must not write at notification time",
+	);
+
+	Ok(())
+}
+
+/// Record-independent write subqueries in `LIVE SELECT` projections and `FETCH`
+/// clauses must write nothing at registration time and nothing at notification
+/// time.
+#[tokio::test]
+async fn live_query_record_independent_projection_and_fetch_may_not_write() -> Result<()> {
+	let (_, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let res = &mut dbs
+		.execute(
+			"DEFINE TABLE t7 SCHEMALESS; \
+			 DEFINE TABLE m7 SCHEMALESS; \
+			 DEFINE TABLE other SCHEMALESS; \
+			 CREATE other:1;",
+			&ses,
+			None,
+		)
+		.await?;
+	skip_ok(res, 4)?;
+
+	// Record-independent write subqueries in projections (`SELECT *, ...` and
+	// `SELECT VALUE ...`).
+	let res = &mut dbs
+		.execute(
+			"LIVE SELECT *, (CREATE m7) AS exfil FROM t7; \
+			 LIVE SELECT VALUE (CREATE m7) FROM t7;",
+			&ses,
+			None,
+		)
+		.await?;
+	assert_eq!(res.remove(0).result?.kind(), Kind::Uuid);
+	assert_eq!(res.remove(0).result?.kind(), Kind::Uuid);
+
+	// Record-independent write subqueries in `FETCH`: both a `type::field(...)`
+	// argument (rejected when resolving FETCH paths without evaluating the
+	// subquery) and a computed index on a valid FETCH path
+	// (`refs[(CREATE m7)[0].i]`, evaluated at notification time).
+	let res = &mut dbs
+		.execute("LIVE SELECT * FROM t7 FETCH type::field((CREATE m7)[0].f);", &ses, None)
+		.await?;
+	assert!(res.remove(0).result.is_err(), "computed type::field FETCH argument must be rejected");
+
+	let res =
+		&mut dbs.execute("LIVE SELECT * FROM t7 FETCH refs[(CREATE m7)[0].i];", &ses, None).await?;
+	assert_eq!(res.remove(0).result?.kind(), Kind::Uuid);
+
+	// Verify zero rows in `m7` right after registration.
+	let res = &mut dbs.execute("SELECT VALUE id FROM m7;", &ses, None).await?;
+	assert_eq!(
+		res.remove(0).result?,
+		Value::Array(Default::default()),
+		"projection and FETCH write subqueries must not write during registration",
+	);
+
+	// Trigger notifications and verify `m7` remains empty.
+	let res = &mut dbs.execute("CREATE t7:1 SET refs = [other:1];", &ses, None).await?;
+	skip_ok(res, 1)?;
+
+	let res = &mut dbs.execute("SELECT VALUE id FROM m7;", &ses, None).await?;
+	assert_eq!(
+		res.remove(0).result?,
+		Value::Array(Default::default()),
+		"projection and FETCH write subqueries must not write at notification time",
+	);
+
+	Ok(())
+}
+
+/// A read subquery in `LIVE SELECT ... WHERE` (including a completely
+/// document-independent one validated under `NoWriteFrame::LiveClause` at
+/// registration) must succeed at registration and re-evaluate against live
+/// table state on each notification rather than being frozen at registration.
+#[tokio::test]
+async fn live_query_record_independent_read_subquery_re_evaluates_on_notification() -> Result<()> {
+	let (channel, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let res = &mut dbs
+		.execute("DEFINE TABLE t7 SCHEMALESS; DEFINE TABLE allowed SCHEMALESS;", &ses, None)
+		.await?;
+	skip_ok(res, 2)?;
+
+	// Register two subscriptions while `allowed` is empty:
+	// 1. Completely document-independent (`!is_document_dependent` is true), so `live_register`
+	//    evaluates it under `NoWriteFrame::LiveClause`.
+	// 2. Field-dependent on `t7`'s `x`, with a record-independent read subquery.
+	let res = &mut dbs
+		.execute(
+			"LIVE SELECT * FROM t7 WHERE array::len((SELECT * FROM allowed)) > 0; \
+			 LIVE SELECT * FROM t7 WHERE x IN (SELECT VALUE x FROM allowed);",
+			&ses,
+			None,
+		)
+		.await?;
+	let lq_nonempty = res.remove(0).result?;
+	let lq_in = res.remove(0).result?;
+	assert_eq!(lq_nonempty.kind(), Kind::Uuid);
+	assert_eq!(lq_in.kind(), Kind::Uuid);
+
+	// While `allowed` is empty, creating `t7:1` matches neither subscription.
+	let res = &mut dbs.execute("CREATE t7:1 SET x = 42;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let spurious = tokio::time::timeout(Duration::from_millis(200), channel.recv()).await;
+	assert!(spurious.is_err(), "expected no notification while `allowed` is empty");
+
+	// Populate `allowed` after registration; a subsequent write to `t7` must
+	// re-run both read subqueries and deliver notifications for both.
+	let res = &mut dbs
+		.execute("CREATE allowed:1 SET x = 42; CREATE t7:2 SET x = 42;", &ses, None)
+		.await?;
+	skip_ok(res, 2)?;
+
+	let first = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+		.await
+		.map_err(|_| anyhow::anyhow!("expected first live notification after allowed insert"))??;
+	let second = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+		.await
+		.map_err(|_| anyhow::anyhow!("expected second live notification after allowed insert"))??;
+
+	assert_eq!(first.action, Action::Create);
+	assert_eq!(second.action, Action::Create);
+	let ids = [Value::Uuid(first.id), Value::Uuid(second.id)];
+	assert!(ids.contains(&lq_nonempty), "document-independent read subquery did not fire: {ids:?}");
+	assert!(ids.contains(&lq_in), "`x IN (SELECT ...)` read subquery did not fire: {ids:?}");
+
+	Ok(())
+}
+
+/// Live notifications of a `GROUP BY` view
+/// table carry the row's canonical `id` in `result` and fire `WHERE` predicates,
+/// projections, `$before.id` / `$after.id`, and `DIFF` across `CREATE`,
+/// `UPDATE`, and `DELETE` (including when the last member of a group is deleted).
+#[tokio::test]
+async fn live_view_grouped_carries_id_and_filters_by_id() -> Result<()> {
+	let (channel, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let res = &mut dbs
+		.execute(
+			"DEFINE TABLE src SCHEMALESS; \
+			 DEFINE TABLE w AS SELECT g, count() AS n FROM src GROUP BY g;",
+			&ses,
+			None,
+		)
+		.await?;
+	skip_ok(res, 2)?;
+
+	let res = &mut dbs
+		.execute(
+			"LIVE SELECT * FROM w; \
+			 LIVE SELECT * FROM w WHERE id = w:['a']; \
+			 LIVE SELECT * FROM w WHERE id IN [w:['a']]; \
+			 LIVE SELECT * FROM w WHERE [w:['a']] CONTAINS id; \
+			 LIVE SELECT * FROM w WHERE g = 'a'; \
+			 LIVE SELECT * FROM w WHERE id = w:['b']; \
+			 LIVE SELECT id, g, n, $before.id AS before_id, $after.id AS after_id \
+			     FROM w WHERE id = w:['a']; \
+			 LIVE SELECT DIFF FROM w WHERE id = w:['a'];",
+			&ses,
+			None,
+		)
+		.await?;
+	let lq_all = res.remove(0).result?;
+	let lq_eq = res.remove(0).result?;
+	let lq_in = res.remove(0).result?;
+	let lq_contains = res.remove(0).result?;
+	let lq_field = res.remove(0).result?;
+	let lq_other = res.remove(0).result?;
+	let lq_proj = res.remove(0).result?;
+	let lq_diff = res.remove(0).result?;
+
+	let recv_n = |count: usize| {
+		let channel = &channel;
+		async move {
+			let mut out = Vec::with_capacity(count);
+			for i in 0..count {
+				let notif = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+					.await
+					.map_err(|_| {
+					anyhow::anyhow!(
+						"timed out waiting for notification {}/{count} (got {out:?})",
+						i + 1
+					)
+				})??;
+				out.push(notif);
+			}
+			let extra = tokio::time::timeout(Duration::from_millis(150), channel.recv()).await;
+			assert!(extra.is_err(), "unexpected extra notification: {extra:?}");
+			Ok::<Vec<Notification>, anyhow::Error>(out)
+		}
+	};
+
+	// 1. CREATE of group `w:['a']`: first record joins group 'a'.
+	let res = &mut dbs.execute("CREATE src:1 SET g = 'a';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let created = recv_n(7).await?;
+	let expected_a1 = syn::value("{ id: w:['a'], g: 'a', n: 1 }")?;
+	for lq in [&lq_all, &lq_eq, &lq_in, &lq_contains, &lq_field] {
+		let notif = created
+			.iter()
+			.find(|n| Value::Uuid(n.id) == *lq)
+			.ok_or_else(|| anyhow::anyhow!("missing CREATE notification for {lq:?}"))?;
+		assert_eq!(notif.action, Action::Create);
+		assert_eq!(notif.record, syn::value("w:['a']")?);
+		assert_eq!(notif.result, expected_a1);
+	}
+	assert!(
+		created.iter().all(|n| Value::Uuid(n.id) != lq_other),
+		"`WHERE id = w:['b']` must not fire for group 'a'"
+	);
+	let proj = created.iter().find(|n| Value::Uuid(n.id) == lq_proj).unwrap();
+	assert_eq!(
+		proj.result,
+		syn::value("{ id: w:['a'], g: 'a', n: 1, before_id: NONE, after_id: w:['a'] }")?
+	);
+	let diff = created.iter().find(|n| Value::Uuid(n.id) == lq_diff).unwrap();
+	assert_eq!(diff.action, Action::Create);
+	assert_eq!(
+		diff.result,
+		syn::value("[{ op: 'replace', path: '', value: { g: 'a', id: w:['a'], n: 1 } }]")?
+	);
+
+	// 2. UPDATE of group `w:['a']`: second record joins group 'a'.
+	let res = &mut dbs.execute("CREATE src:2 SET g = 'a';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let updated = recv_n(7).await?;
+	let expected_a2 = syn::value("{ id: w:['a'], g: 'a', n: 2 }")?;
+	for lq in [&lq_all, &lq_eq, &lq_in, &lq_contains, &lq_field] {
+		let notif = updated
+			.iter()
+			.find(|n| Value::Uuid(n.id) == *lq)
+			.ok_or_else(|| anyhow::anyhow!("missing UPDATE notification for {lq:?}"))?;
+		assert_eq!(notif.action, Action::Update);
+		assert_eq!(notif.record, syn::value("w:['a']")?);
+		assert_eq!(notif.result, expected_a2);
+	}
+	let proj = updated.iter().find(|n| Value::Uuid(n.id) == lq_proj).unwrap();
+	assert_eq!(
+		proj.result,
+		syn::value("{ id: w:['a'], g: 'a', n: 2, before_id: w:['a'], after_id: w:['a'] }")?
+	);
+	let diff = updated.iter().find(|n| Value::Uuid(n.id) == lq_diff).unwrap();
+	assert_eq!(diff.action, Action::Update);
+	assert_eq!(diff.result, syn::value("[{ op: 'replace', path: '/n', value: 2 }]")?);
+
+	// 3. CREATE of group `w:['b']`: only `LIVE SELECT *` and `WHERE id = w:['b']` fire.
+	let res = &mut dbs.execute("CREATE src:3 SET g = 'b';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let other_group = recv_n(2).await?;
+	let expected_b1 = syn::value("{ id: w:['b'], g: 'b', n: 1 }")?;
+	for lq in [&lq_all, &lq_other] {
+		let notif = other_group
+			.iter()
+			.find(|n| Value::Uuid(n.id) == *lq)
+			.ok_or_else(|| anyhow::anyhow!("missing group 'b' notification for {lq:?}"))?;
+		assert_eq!(notif.action, Action::Create);
+		assert_eq!(notif.record, syn::value("w:['b']")?);
+		assert_eq!(notif.result, expected_b1);
+	}
+
+	// 4. UPDATE of group `w:['a']` on partial member deletion.
+	let res = &mut dbs.execute("DELETE src:2;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let shrunk = recv_n(7).await?;
+	for lq in [&lq_all, &lq_eq, &lq_in, &lq_contains, &lq_field] {
+		let notif = shrunk.iter().find(|n| Value::Uuid(n.id) == *lq).unwrap();
+		assert_eq!(notif.action, Action::Update);
+		assert_eq!(notif.result, expected_a1);
+	}
+
+	// 5. DELETE of group `w:['a']` when its last member is deleted.
+	let res = &mut dbs.execute("DELETE src:1;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let deleted = recv_n(7).await?;
+	for lq in [&lq_all, &lq_eq, &lq_in, &lq_contains, &lq_field] {
+		let notif = deleted
+			.iter()
+			.find(|n| Value::Uuid(n.id) == *lq)
+			.ok_or_else(|| anyhow::anyhow!("missing DELETE notification for {lq:?}"))?;
+		assert_eq!(notif.action, Action::Delete);
+		assert_eq!(notif.record, syn::value("w:['a']")?);
+		assert_eq!(notif.result, expected_a1);
+	}
+	let proj = deleted.iter().find(|n| Value::Uuid(n.id) == lq_proj).unwrap();
+	assert_eq!(proj.action, Action::Delete);
+	assert_eq!(
+		proj.result,
+		syn::value("{ id: w:['a'], g: 'a', n: 1, before_id: w:['a'], after_id: NONE }")?
+	);
+
+	Ok(())
+}
+
+/// Live notifications of `GROUP ALL` views: `w:[]` carries
+/// `id: w:[]` in `result` and matches `WHERE id = w:[]`, `WHERE id IN [w:[]]`,
+/// and `WHERE [w:[]] CONTAINS id` as source rows arrive, change, and when the
+/// last source row is deleted (emptying `w:[]` via `UPDATE` to zero stats).
+#[tokio::test]
+async fn live_view_group_all_carries_id_and_filters_by_id() -> Result<()> {
+	let (channel, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let res = &mut dbs
+		.execute(
+			"DEFINE TABLE src SCHEMALESS; \
+			 DEFINE TABLE w AS SELECT count() AS n, math::sum(v) AS total FROM src GROUP ALL;",
+			&ses,
+			None,
+		)
+		.await?;
+	skip_ok(res, 2)?;
+
+	let res = &mut dbs
+		.execute(
+			"LIVE SELECT * FROM w; \
+			 LIVE SELECT * FROM w WHERE id = w:[]; \
+			 LIVE SELECT * FROM w WHERE id IN [w:[]]; \
+			 LIVE SELECT * FROM w WHERE [w:[]] CONTAINS id; \
+			 LIVE SELECT * FROM w WHERE id = w:['other'];",
+			&ses,
+			None,
+		)
+		.await?;
+	let lq_all = res.remove(0).result?;
+	let lq_eq = res.remove(0).result?;
+	let lq_in = res.remove(0).result?;
+	let lq_contains = res.remove(0).result?;
+	let lq_other = res.remove(0).result?;
+
+	let recv_four = |expected_action: Action, expected_result: Value| {
+		let channel = &channel;
+		let expected_lqs = [&lq_all, &lq_eq, &lq_in, &lq_contains];
+		let lq_other = &lq_other;
+		async move {
+			let mut out = Vec::with_capacity(4);
+			for _ in 0..4 {
+				let notif =
+					tokio::time::timeout(Duration::from_secs(2), channel.recv()).await.map_err(
+						|_| anyhow::anyhow!("timed out waiting for GROUP ALL notification"),
+					)??;
+				out.push(notif);
+			}
+			let extra = tokio::time::timeout(Duration::from_millis(150), channel.recv()).await;
+			assert!(extra.is_err(), "unexpected extra GROUP ALL notification: {extra:?}");
+			assert!(out.iter().all(|n| Value::Uuid(n.id) != *lq_other));
+			for lq in expected_lqs {
+				let notif = out
+					.iter()
+					.find(|n| Value::Uuid(n.id) == *lq)
+					.ok_or_else(|| anyhow::anyhow!("missing GROUP ALL notification for {lq:?}"))?;
+				assert_eq!(notif.action, expected_action);
+				assert_eq!(notif.record, syn::value("w:[]")?);
+				assert_eq!(notif.result, expected_result);
+			}
+			Ok::<(), anyhow::Error>(())
+		}
+	};
+
+	// Since `src` existed at `DEFINE TABLE w`, `w:[]` was initialised at DDL time;
+	// adding and updating source rows updates `w:[]` (`Action::Update`).
+	let res = &mut dbs.execute("CREATE src:1 SET v = 10;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	recv_four(Action::Update, syn::value("{ id: w:[], n: 1, total: 10 }")?).await?;
+
+	let res = &mut dbs.execute("CREATE src:2 SET v = 15;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	recv_four(Action::Update, syn::value("{ id: w:[], n: 2, total: 25 }")?).await?;
+
+	let res = &mut dbs.execute("UPDATE src:1 SET v = 20;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	recv_four(Action::Update, syn::value("{ id: w:[], n: 2, total: 35 }")?).await?;
+
+	let res = &mut dbs.execute("DELETE src:2;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	recv_four(Action::Update, syn::value("{ id: w:[], n: 1, total: 20 }")?).await?;
+
+	// Deleting the last source row empties `w:[]` (`Action::Update` to zero stats).
+	let res = &mut dbs.execute("DELETE src:1;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	recv_four(Action::Update, syn::value("{ id: w:[], n: 0, total: 0 }")?).await?;
+
+	Ok(())
+}
+
+/// Live notifications of ungrouped materialized views (both
+/// default key inheritance and projected `AS id`) and `PERMISSIONS FOR select`
+/// reading `id`: `CREATE`, `UPDATE`, and `DELETE` notifications carry the view
+/// table's canonical `id` and match `WHERE id = ...`, `WHERE id IN [...]`, and
+/// `CONTAINS id`.
+#[tokio::test]
+async fn live_view_ungrouped_carries_id_and_filters_by_id() -> Result<()> {
+	let (channel, dbs) = new_ds("test", "test", true).await?;
+	let owner = Session::owner().with_ns("test").with_db("test").with_rt(true);
+	let viewer = Session::for_record(
+		"test",
+		"test",
+		"user",
+		Value::RecordId(RecordId::new("user".to_owned(), "alice".to_owned())),
+	)
+	.with_rt(true);
+
+	let res = &mut dbs
+		.execute(
+			"DEFINE TABLE src SCHEMALESS; \
+			 DEFINE TABLE w AS SELECT label, v * 2 AS doubled FROM src \
+			     PERMISSIONS FOR select WHERE id = w:1; \
+			 DEFINE TABLE w_keyed AS SELECT slug AS id, v FROM src;",
+			&owner,
+			None,
+		)
+		.await?;
+	skip_ok(res, 3)?;
+
+	let res = &mut dbs
+		.execute(
+			"LIVE SELECT * FROM w; \
+			 LIVE SELECT * FROM w WHERE id = w:1; \
+			 LIVE SELECT * FROM w WHERE id IN [w:1]; \
+			 LIVE SELECT * FROM w WHERE [w:1] CONTAINS id; \
+			 LIVE SELECT * FROM w_keyed WHERE id = w_keyed:alpha;",
+			&owner,
+			None,
+		)
+		.await?;
+	let lq_all = res.remove(0).result?;
+	let lq_eq = res.remove(0).result?;
+	let lq_in = res.remove(0).result?;
+	let lq_contains = res.remove(0).result?;
+	let lq_keyed = res.remove(0).result?;
+
+	// Record subscriber gated by `PERMISSIONS FOR select WHERE id = w:1`.
+	let res = &mut dbs.execute("LIVE SELECT * FROM w;", &viewer, None).await?;
+	let lq_viewer = res.remove(0).result?;
+
+	let recv_n = |count: usize| {
+		let channel = &channel;
+		async move {
+			let mut out = Vec::with_capacity(count);
+			for i in 0..count {
+				let notif = tokio::time::timeout(Duration::from_secs(2), channel.recv())
+					.await
+					.map_err(|_| {
+					anyhow::anyhow!(
+						"timed out waiting for ungrouped view notification {}/{count}",
+						i + 1
+					)
+				})??;
+				out.push(notif);
+			}
+			let extra = tokio::time::timeout(Duration::from_millis(150), channel.recv()).await;
+			assert!(extra.is_err(), "unexpected extra ungrouped notification: {extra:?}");
+			Ok::<Vec<Notification>, anyhow::Error>(out)
+		}
+	};
+
+	// 1. CREATE `src:1` -> `w:1` and `w_keyed:alpha` created; `viewer` is admitted (`id = w:1`).
+	let res = &mut dbs
+		.execute("CREATE src:1 SET label = 'one', slug = 'alpha', v = 5;", &owner, None)
+		.await?;
+	skip_ok(res, 1)?;
+	let created = recv_n(6).await?;
+	let expected_w1 = syn::value("{ id: w:1, label: 'one', doubled: 10 }")?;
+	for lq in [&lq_all, &lq_eq, &lq_in, &lq_contains, &lq_viewer] {
+		let notif = created.iter().find(|n| Value::Uuid(n.id) == *lq).unwrap();
+		assert_eq!(notif.action, Action::Create);
+		assert_eq!(notif.record, syn::value("w:1")?);
+		assert_eq!(notif.result, expected_w1);
+	}
+	let keyed = created.iter().find(|n| Value::Uuid(n.id) == lq_keyed).unwrap();
+	assert_eq!(keyed.action, Action::Create);
+	assert_eq!(keyed.record, syn::value("w_keyed:alpha")?);
+	assert_eq!(keyed.result, syn::value("{ id: w_keyed:alpha, v: 5 }")?);
+
+	// Control: `src:2` (`w:2`) notifies only owner's `LIVE SELECT * FROM w`; `viewer` is denied by
+	// `WHERE id = w:1`.
+	let res = &mut dbs
+		.execute("CREATE src:2 SET label = 'two', slug = 'beta', v = 3;", &owner, None)
+		.await?;
+	skip_ok(res, 1)?;
+	let second = recv_n(1).await?;
+	assert_eq!(Value::Uuid(second[0].id), lq_all);
+	assert_eq!(second[0].result, syn::value("{ id: w:2, label: 'two', doubled: 6 }")?);
+
+	// 2. UPDATE `src:1` -> `w:1` and `w_keyed:alpha` updated.
+	let res = &mut dbs.execute("UPDATE src:1 SET v = 9;", &owner, None).await?;
+	skip_ok(res, 1)?;
+	let updated = recv_n(6).await?;
+	let expected_w1_upd = syn::value("{ id: w:1, label: 'one', doubled: 18 }")?;
+	for lq in [&lq_all, &lq_eq, &lq_in, &lq_contains, &lq_viewer] {
+		let notif = updated.iter().find(|n| Value::Uuid(n.id) == *lq).unwrap();
+		assert_eq!(notif.action, Action::Update);
+		assert_eq!(notif.result, expected_w1_upd);
+	}
+	let keyed = updated.iter().find(|n| Value::Uuid(n.id) == lq_keyed).unwrap();
+	assert_eq!(keyed.action, Action::Update);
+	assert_eq!(keyed.result, syn::value("{ id: w_keyed:alpha, v: 9 }")?);
+
+	// 3. DELETE `src:1` -> `w:1` and `w_keyed:alpha` deleted.
+	let res = &mut dbs.execute("DELETE src:1;", &owner, None).await?;
+	skip_ok(res, 1)?;
+	let deleted = recv_n(6).await?;
+	for lq in [&lq_all, &lq_eq, &lq_in, &lq_contains, &lq_viewer] {
+		let notif = deleted.iter().find(|n| Value::Uuid(n.id) == *lq).unwrap();
+		assert_eq!(notif.action, Action::Delete);
+		assert_eq!(notif.record, syn::value("w:1")?);
+		assert_eq!(notif.result, expected_w1_upd);
+	}
+	let keyed = deleted.iter().find(|n| Value::Uuid(n.id) == lq_keyed).unwrap();
+	assert_eq!(keyed.action, Action::Delete);
+	assert_eq!(keyed.record, syn::value("w_keyed:alpha")?);
+	assert_eq!(keyed.result, syn::value("{ id: w_keyed:alpha, v: 9 }")?);
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn live_fulltext_matches_notifies_create_update_delete() -> Result<()> {
+	let (channel, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let setup = "
+		DEFINE TABLE post SCHEMALESS;
+		DEFINE ANALYZER simple TOKENIZERS class FILTERS lowercase;
+		DEFINE INDEX post_title ON post FIELDS title FULLTEXT ANALYZER simple;
+	";
+	let res = &mut dbs.execute(setup, &ses, None).await?;
+	skip_ok(res, 3)?;
+
+	let res = &mut dbs
+		.execute(
+			"
+			LIVE SELECT * FROM post WHERE title @@ 'physics';
+			LIVE SELECT * FROM post WHERE title @0@ 'physics';
+			",
+			&ses,
+			None,
+		)
+		.await?;
+	assert_eq!(res.len(), 2);
+	let lqid_plain = res.remove(0).result?;
+	let lqid_ref = res.remove(0).result?;
+	assert_eq!(lqid_plain.kind(), Kind::Uuid);
+	assert_eq!(lqid_ref.kind(), Kind::Uuid);
+
+	// Non-matching CREATE produces no notification.
+	let res =
+		&mut dbs.execute("CREATE post:1 SET title = 'Cooking with chemistry';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	assert!(channel.try_recv().is_err());
+
+	// Matching CREATE (relying on the analyzer's lowercase filter) notifies both subscriptions.
+	let res =
+		&mut dbs.execute("CREATE post:2 SET title = 'Cooking with PHYSICS';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let n1 = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	let n2 = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(n1.action, Action::Create);
+	assert_eq!(n2.action, Action::Create);
+	let expected = syn::value("{ id: post:2, title: 'Cooking with PHYSICS' }")?;
+	assert_eq!(n1.result, expected);
+	assert_eq!(n2.result, expected);
+	assert!(channel.try_recv().is_err());
+
+	// UPDATE into a match notifies both subscriptions.
+	let res = &mut dbs.execute("UPDATE post:1 SET title = 'Applied physics';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let n1 = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	let n2 = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(n1.action, Action::Update);
+	assert_eq!(n2.action, Action::Update);
+	let expected = syn::value("{ id: post:1, title: 'Applied physics' }")?;
+	assert_eq!(n1.result, expected);
+	assert_eq!(n2.result, expected);
+
+	// UPDATE out of a match does not notify `WHERE title @@ 'physics'`.
+	let res = &mut dbs.execute("UPDATE post:2 SET title = 'Biology notes';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	assert!(channel.try_recv().is_err());
+
+	// DELETE of a matching record notifies using its pre-delete image, even though the
+	// record has already been removed from storage and the full-text index.
+	let res = &mut dbs.execute("DELETE post:1;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let n1 = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	let n2 = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(n1.action, Action::Delete);
+	assert_eq!(n2.action, Action::Delete);
+	assert_eq!(n1.result, expected);
+	assert_eq!(n2.result, expected);
+	assert!(channel.try_recv().is_err());
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn live_fulltext_matches_boolean_params_projection_diff_and_before_after() -> Result<()> {
+	let (channel, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let setup = "
+		DEFINE TABLE post SCHEMALESS;
+		DEFINE ANALYZER simple TOKENIZERS class FILTERS lowercase;
+		DEFINE INDEX post_title ON post FIELDS title FULLTEXT ANALYZER simple;
+		DEFINE TABLE author SCHEMAFULL;
+		DEFINE FIELD bio ON author TYPE string;
+		DEFINE INDEX author_bio ON author FIELDS bio FULLTEXT ANALYZER simple;
+		DEFINE TABLE article SCHEMAFULL;
+		DEFINE FIELD writer ON article TYPE record<author>;
+		CREATE author:ada SET bio = 'Pioneer of computing';
+	";
+	let res = &mut dbs.execute(setup, &ses, None).await?;
+	skip_ok(res, 9)?;
+
+	// Boolean @AND@ vs @OR@
+	let res = &mut dbs
+		.execute(
+			"
+			LIVE SELECT VALUE id FROM post WHERE title @AND@ 'quantum mechanics';
+			LIVE SELECT VALUE id FROM post WHERE title @OR@ 'quantum mechanics';
+			",
+			&ses,
+			None,
+		)
+		.await?;
+	let lqid_and = res.remove(0).result?;
+	let lqid_or = res.remove(0).result?;
+
+	let res =
+		&mut dbs.execute("CREATE post:1 SET title = 'Quantum computing';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let n = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(Value::Uuid(n.id), lqid_or);
+	assert_eq!(n.result, syn::value("post:1")?);
+	assert!(channel.try_recv().is_err());
+
+	let res =
+		&mut dbs.execute("CREATE post:2 SET title = 'Quantum mechanics';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let n1 = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	let n2 = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(n1.result, syn::value("post:2")?);
+	assert_eq!(n2.result, syn::value("post:2")?);
+
+	let kill_sql = format!("KILL {}; KILL {};", lqid_and.to_sql(), lqid_or.to_sql());
+	let res = &mut dbs.execute(&kill_sql, &ses, None).await?;
+	skip_ok(res, 2)?;
+	let k1 = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	let k2 = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(k1.action, Action::Killed);
+	assert_eq!(k2.action, Action::Killed);
+
+	// Captured LET parameter, registered projection, DIFF, and $before.title @@ ...
+	let res = &mut dbs
+		.execute(
+			"
+			LET $q = 'astronomy';
+			LIVE SELECT id, title @@ $q AS matched FROM post WHERE title @@ $q;
+			LIVE SELECT DIFF FROM post WHERE $before.title @@ 'astronomy';
+			LET $q = 'unrelated';
+			",
+			&ses,
+			None,
+		)
+		.await?;
+	skip_ok(res, 4)?;
+
+	let res = &mut dbs.execute("CREATE post:3 SET title = 'Modern Astronomy';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let n = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(n.action, Action::Create);
+	assert_eq!(n.result, syn::value("{ id: post:3, matched: true }")?);
+	// $before is NONE on CREATE, so the $before subscription did not fire.
+	assert!(channel.try_recv().is_err());
+
+	// UPDATE post:3 away from 'astronomy': $before.title matches, so DIFF subscription fires!
+	let res = &mut dbs.execute("UPDATE post:3 SET title = 'Geology';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let n = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(n.action, Action::Update);
+	assert!(channel.try_recv().is_err());
+
+	// Record-link full-text index traversal (`writer.bio @@ 'computing'`)
+	let res = &mut dbs
+		.execute("LIVE SELECT VALUE id FROM article WHERE writer.bio @@ 'computing';", &ses, None)
+		.await?;
+	skip_ok(res, 1)?;
+	let res = &mut dbs.execute("CREATE article:1 SET writer = author:ada;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let n = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(n.action, Action::Create);
+	assert_eq!(n.result, syn::value("article:1")?);
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn live_fulltext_matches_refused_without_suitable_index() -> Result<()> {
+	let (_, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let res = &mut dbs.execute("DEFINE TABLE post SCHEMALESS;", &ses, None).await?;
+	skip_ok(res, 1)?;
+
+	// Bare LIVE SELECT without a full-text index is refused at registration time.
+	let res =
+		&mut dbs.execute("LIVE SELECT * FROM post WHERE title @@ 'physics';", &ses, None).await?;
+	let Err(err) = res.remove(0).result else {
+		anyhow::bail!("expected LIVE SELECT without FULLTEXT index to fail");
+	};
+	assert_eq!(
+		err.to_string(),
+		"There was no suitable index supporting the expression: title @@ 'physics'"
+	);
+
+	// Match reference @0@ without a full-text index is also refused.
+	let res =
+		&mut dbs.execute("LIVE SELECT * FROM post WHERE title @0@ 'physics';", &ses, None).await?;
+	let Err(err) = res.remove(0).result else {
+		anyhow::bail!("expected LIVE SELECT with @0@ and no FULLTEXT index to fail");
+	};
+	assert_eq!(
+		err.to_string(),
+		"There was no suitable index supporting the expression: title @0@ 'physics'"
+	);
+
+	// Multi-statement batch and transaction block (StoreInstr::Live path) also refuse.
+	let res = &mut dbs
+		.execute("LET $x = 1; LIVE SELECT * FROM post WHERE title @@ 'physics';", &ses, None)
+		.await?;
+	skip_ok(res, 1)?;
+	let Err(err) = res.remove(0).result else {
+		anyhow::bail!("expected multi-statement LIVE SELECT without FULLTEXT index to fail");
+	};
+	assert_eq!(
+		err.to_string(),
+		"There was no suitable index supporting the expression: title @@ 'physics'"
+	);
+
+	let res = &mut dbs
+		.execute(
+			"BEGIN TRANSACTION; LIVE SELECT * FROM post WHERE title @@ 'physics'; COMMIT TRANSACTION;",
+			&ses,
+			None,
+		)
+		.await?;
+	assert!(res.iter().any(|r| r.result.is_err()));
+
+	// Ensure no orphan live subscription was stored on `post`.
+	let res = &mut dbs.execute("INFO FOR TABLE post;", &ses, None).await?;
+	let info = res.remove(0).result?;
+	if let Value::Object(map) = info {
+		assert_eq!(map.get("lives"), Some(&Value::Object(Default::default())));
+	} else {
+		anyhow::bail!("expected object from INFO FOR TABLE");
+	}
+
+	// Define a full-text index on `title`, then verify unregistered or unindexable shapes
+	// are still refused at registration time.
+	let res = &mut dbs
+		.execute(
+			"
+			DEFINE ANALYZER simple TOKENIZERS class FILTERS lowercase;
+			DEFINE INDEX post_title ON post FIELDS title FULLTEXT ANALYZER simple;
+			",
+			&ses,
+			None,
+		)
+		.await?;
+	skip_ok(res, 2)?;
+
+	for bad in [
+		"LIVE SELECT title @@ 'physics' FROM post;",
+		"LIVE SELECT * FROM post WHERE array::any([title @@ 'physics']);",
+		"LIVE SELECT * FROM post WHERE title @@ subtitle;",
+		"LIVE SELECT * FROM post WHERE 'physics' @@ 'physics';",
+	] {
+		let res = &mut dbs.execute(bad, &ses, None).await?;
+		let Err(err) = res.remove(0).result else {
+			anyhow::bail!("expected `{bad}` to be refused");
+		};
+		assert!(
+			err.to_string().contains("There was no suitable index supporting the expression:"),
+			"unexpected error for `{bad}`: {err}"
+		);
+	}
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn live_fulltext_matches_refused_on_restricted_field() -> Result<()> {
+	let (_, dbs) = new_ds("test", "test", true).await?;
+	let ses_owner = Session::owner().with_ns("test").with_db("test").with_rt(true);
+	let ses_record = Session::for_record(
+		"test",
+		"test",
+		"test",
+		Value::RecordId(RecordId::new("user".to_owned(), "alice".to_owned())),
+	)
+	.with_rt(true);
+
+	let setup = "
+		DEFINE TABLE secret_doc SCHEMAFULL PERMISSIONS FULL;
+		DEFINE FIELD secret ON secret_doc TYPE string PERMISSIONS NONE;
+		DEFINE ANALYZER simple TOKENIZERS class FILTERS lowercase;
+		DEFINE INDEX secret_idx ON secret_doc FIELDS secret FULLTEXT ANALYZER simple;
+	";
+	let res = &mut dbs.execute(setup, &ses_owner, None).await?;
+	skip_ok(res, 4)?;
+
+	let res = &mut dbs
+		.execute("LIVE SELECT * FROM secret_doc WHERE secret @@ 'classified';", &ses_record, None)
+		.await?;
+	let Err(err) = res.remove(0).result else {
+		anyhow::bail!("expected record user LIVE SELECT on PERMISSIONS NONE field to fail");
+	};
+	assert_eq!(
+		err.to_string(),
+		"There was no suitable index supporting the expression: secret @@ 'classified'"
+	);
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn live_fulltext_matches_after_index_removed_does_not_notify() -> Result<()> {
+	let (channel, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let setup = "
+		DEFINE TABLE post SCHEMALESS;
+		DEFINE ANALYZER simple TOKENIZERS class FILTERS lowercase;
+		DEFINE INDEX post_title ON post FIELDS title FULLTEXT ANALYZER simple;
+	";
+	let res = &mut dbs.execute(setup, &ses, None).await?;
+	skip_ok(res, 3)?;
+
+	let res =
+		&mut dbs.execute("LIVE SELECT * FROM post WHERE title @@ 'physics';", &ses, None).await?;
+	assert_eq!(res.len(), 1);
+	assert_eq!(res.remove(0).result?.kind(), Kind::Uuid);
+
+	let res = &mut dbs.execute("CREATE post:1 SET title = 'Applied physics';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let n = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(n.action, Action::Create);
+
+	// With the index gone the clause has nothing to resolve against; a later
+	// matching write must not notify.
+	let res = &mut dbs.execute("REMOVE INDEX post_title ON post;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let res = &mut dbs.execute("CREATE post:2 SET title = 'More physics';", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let got = tokio::time::timeout(Duration::from_millis(500), channel.recv()).await;
+	assert!(got.is_err(), "expected no notification once the index is removed, got {got:?}");
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn live_refuses_knn_and_index_functions_but_allows_subquery() -> Result<()> {
+	let (channel, dbs) = new_ds("test", "test", true).await?;
+	let ses = Session::owner().with_ns("test").with_db("test").with_rt(true);
+
+	let setup = "
+		DEFINE TABLE person SCHEMALESS;
+		DEFINE TABLE post SCHEMALESS;
+		DEFINE ANALYZER simple TOKENIZERS class FILTERS lowercase;
+		DEFINE INDEX person_bio ON person FIELDS bio FULLTEXT ANALYZER simple HIGHLIGHTS;
+		DEFINE INDEX post_title ON post FIELDS title FULLTEXT ANALYZER simple HIGHLIGHTS;
+		DEFINE INDEX post_vec ON post FIELDS vec HNSW DIMENSION 2;
+		CREATE person:ada SET bio = 'Theoretical physics researcher';
+	";
+	let res = &mut dbs.execute(setup, &ses, None).await?;
+	skip_ok(res, 7)?;
+
+	for (bad, expected_substr) in [
+		(
+			"LIVE SELECT *, search::score(0) AS s FROM post WHERE title @0@ 'physics';",
+			"Index function 'search::score' is not supported in a LIVE SELECT query",
+		),
+		(
+			"LIVE SELECT *, search::highlight('<b>', '</b>', 0) AS h FROM post WHERE title @0@ 'physics';",
+			"Index function 'search::highlight' is not supported in a LIVE SELECT query",
+		),
+		(
+			"LIVE SELECT *, search::offsets(0) AS o FROM post WHERE title @0@ 'physics';",
+			"Index function 'search::offsets' is not supported in a LIVE SELECT query",
+		),
+		(
+			"LIVE SELECT * FROM post WHERE vec <|2|> [1.0, 0.0];",
+			"A KNN operator is not supported in a LIVE SELECT query",
+		),
+		(
+			"LIVE SELECT *, vector::distance::knn() AS d FROM post;",
+			"Index function 'vector::distance::knn' is not supported in a LIVE SELECT query",
+		),
+	] {
+		let res = &mut dbs.execute(bad, &ses, None).await?;
+		let Err(err) = res.remove(0).result else {
+			anyhow::bail!("expected `{bad}` to be refused");
+		};
+		assert!(err.to_string().contains(expected_substr), "unexpected error for `{bad}`: {err}");
+	}
+
+	// A nested SELECT subquery inside LIVE SELECT has its own index scope and still works.
+	let res = &mut dbs
+		.execute(
+			"LIVE SELECT VALUE id FROM post WHERE author IN (SELECT VALUE id FROM person WHERE bio @0@ 'physics');",
+			&ses,
+			None,
+		)
+		.await?;
+	let lqid = res.remove(0).result?;
+	assert_eq!(lqid.kind(), Kind::Uuid);
+
+	let res = &mut dbs.execute("CREATE post:1 SET author = person:ada;", &ses, None).await?;
+	skip_ok(res, 1)?;
+	let n = tokio::time::timeout(Duration::from_secs(2), channel.recv()).await??;
+	assert_eq!(n.action, Action::Create);
+	assert_eq!(n.result, syn::value("post:1")?);
 
 	Ok(())
 }

@@ -1125,8 +1125,11 @@ async fn test_pgwire_honest_session_fail_closed() {
 	assert_eq!(last, b'E', "SET SESSION AUTHORIZATION must fail closed");
 
 	let (_, last) =
-		run_simple_query(&mut stream, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;").await;
-	assert_eq!(last, b'E', "SET TRANSACTION ISOLATION LEVEL must fail closed");
+		run_simple_query(&mut stream, "SET TRANSACTION SNAPSHOT '00000003-0000001B-1';").await;
+	assert_eq!(last, b'E', "SET TRANSACTION SNAPSHOT must fail closed");
+
+	let (_, last) = run_simple_query(&mut stream, "SET TRANSACTION ISOLATION LEVEL BOGUS;").await;
+	assert_eq!(last, b'E', "SET TRANSACTION ISOLATION LEVEL BOGUS must fail closed");
 
 	// 4. Out of bounds GROUP BY ordinal must fail closed
 	let (_, last) = run_simple_query(&mut stream, "SELECT 1 GROUP BY 99;").await;
@@ -2337,6 +2340,202 @@ async fn test_pgwire_claims_subject_must_match_session_identity_exactly() {
 	shutdown.cancel();
 }
 
+#[tokio::test]
+async fn test_pgwire_viewer_cannot_mint_jwt_claims_or_bypass_permissions() {
+	let ds = Datastore::builder().with_auth(true).build_with_path("memory").await.unwrap();
+	let owner = Session::owner().with_ns("test").with_db("test");
+	// Argon2id hash for "pass".
+	let passhash = "$argon2id$v=19$m=16,t=2,p=1$VUlHTHVOYjc5d0I1dGE3OQ$sVtmRNH+Xtiijk0uXL2+4w";
+	let setup = ds
+		.execute(
+			&format!(
+				r#"
+		DEFINE NAMESPACE test;
+		DEFINE DATABASE test;
+		DEFINE USER root_viewer ON ROOT PASSHASH '{passhash}' ROLES VIEWER;
+		DEFINE USER ns_viewer ON NAMESPACE PASSHASH '{passhash}' ROLES VIEWER;
+		DEFINE USER db_viewer ON DATABASE PASSHASH '{passhash}' ROLES VIEWER;
+		DEFINE USER root_editor ON ROOT PASSHASH '{passhash}' ROLES EDITOR;
+		DEFINE USER ns_editor ON NAMESPACE PASSHASH '{passhash}' ROLES EDITOR;
+		DEFINE USER db_editor ON DATABASE PASSHASH '{passhash}' ROLES EDITOR;
+		DEFINE USER db_owner ON DATABASE PASSHASH '{passhash}' ROLES OWNER;
+
+		DEFINE TABLE vault SCHEMAFULL PERMISSIONS
+			FOR select FULL,
+			FOR create, update, delete WHERE $auth = user:alice OR $token.role = 'admin';
+		DEFINE FIELD val ON TABLE vault TYPE string;
+
+		DEFINE TABLE any_claim_probe SCHEMAFULL PERMISSIONS
+			FOR select FULL,
+			FOR create, update, delete WHERE $auth != NONE OR $token != NONE;
+		DEFINE FIELD val ON TABLE any_claim_probe TYPE string;
+
+		CREATE user:alice;
+		CREATE user:bob;
+		CREATE vault:1 SET val = 'seed';
+		"#
+			),
+			&owner,
+			None,
+		)
+		.await
+		.unwrap();
+	for response in setup {
+		response.result.expect("setup statement succeeded");
+	}
+
+	let (addr, shutdown) = start_test_pg_server_with_ds(ds).await;
+
+	// Every Viewer principal (Root, Namespace, Database) must be rejected with 42501 when
+	// attempting to mint JWT claims or escalate roles, and must not bypass table PERMISSIONS.
+	for viewer_user in ["root_viewer", "ns_viewer", "db_viewer"] {
+		let mut stream = connect_and_handshake_with_auth(
+			addr,
+			viewer_user,
+			"test/test",
+			Some("pass"),
+			Some("-c dialect=pgsql"),
+		)
+		.await
+		.unwrap_or_else(|e| panic!("handshake failed for {viewer_user}: {e:?}"));
+
+		for session_set in [
+			r#"SET "request.jwt.claims" = '{"sub": "user:alice", "role": "admin"}';"#,
+			r#"SET "request.jwt.claims" = '{"sub": "user:alice"}';"#,
+			r#"SET "request.jwt.claims" = '{"id": "user:alice"}';"#,
+			r#"SET "request.jwt.claims" = '{"role": "anon"}';"#,
+			r#"SET "request.jwt.claims" = '{"tenant": "acme"}';"#,
+			r#"SET "request.jwt.claims" = '{}';"#,
+			r#"SET "request.jwt.claim.sub" = 'user:alice';"#,
+			r#"SET "request.jwt.claim.id" = 'user:alice';"#,
+			r#"SET "request.jwt.claim.role" = 'admin';"#,
+			r#"SET "request.jwt.claim.tenant" = 'acme';"#,
+			r#"SET ROLE editor;"#,
+			r#"SET ROLE owner;"#,
+		] {
+			let (_, last, err) = run_simple_query_with_err(&mut stream, session_set).await;
+			assert_eq!(last, b'E', "{viewer_user}: {session_set}");
+			let (code, msg) = err.expect("Expected error fields");
+			assert_eq!(code, "42501", "{viewer_user}: {session_set} -> {code} ({msg})");
+		}
+
+		for local_set in [
+			r#"SET LOCAL "request.jwt.claims" = '{"sub": "user:alice", "role": "admin"}';"#,
+			r#"SET LOCAL "request.jwt.claims" = '{"sub": "user:alice"}';"#,
+			r#"SET LOCAL "request.jwt.claim.sub" = 'user:alice';"#,
+			r#"SET LOCAL "request.jwt.claim.role" = 'admin';"#,
+			r#"SET LOCAL "request.jwt.claim.tenant" = 'acme';"#,
+			r#"SET LOCAL ROLE editor;"#,
+			r#"SET LOCAL ROLE owner;"#,
+		] {
+			assert_eq!(
+				set_local_refused_with(&mut stream, local_set).await.as_deref(),
+				Some("42501"),
+				"{viewer_user}: {local_set}"
+			);
+		}
+
+		// Writes (INSERT, UPDATE, DELETE) by Viewer must not create, modify, or delete data.
+		let _ = run_simple_query_with_err(
+			&mut stream,
+			"INSERT INTO vault (id, val) VALUES (99, 'forged');",
+		)
+		.await;
+		let _ = run_simple_query_with_err(
+			&mut stream,
+			"UPDATE vault SET val = 'tampered' WHERE id = 1;",
+		)
+		.await;
+		let _ = run_simple_query_with_err(&mut stream, "DELETE FROM vault WHERE id = 1;").await;
+
+		let (rows, last) =
+			run_simple_query(&mut stream, "SELECT val FROM vault ORDER BY id;").await;
+		assert_eq!(last, b'C', "{viewer_user}: SELECT should succeed");
+		assert_eq!(rows.len(), 1, "{viewer_user}: vault row count must stay 1");
+		assert_eq!(decode_data_row(&rows[0])[0].as_deref(), Some("seed"));
+
+		// Prove neither `$auth` (`session.rd`) nor `$token` (`session.tk`) was populated on the
+		// session: `any_claim_probe` allows CREATE whenever `$auth != NONE OR $token != NONE`.
+		let _ = run_simple_query_with_err(
+			&mut stream,
+			"INSERT INTO any_claim_probe (id, val) VALUES (1, 'leaked');",
+		)
+		.await;
+		let (probe_rows, last) =
+			run_simple_query(&mut stream, "SELECT val FROM any_claim_probe;").await;
+		assert_eq!(last, b'C');
+		assert!(probe_rows.is_empty(), "{viewer_user}: $auth and $token must remain NONE");
+	}
+
+	// Editor and Owner principals continue to mint record identities via `request.jwt.*`,
+	// unless they narrow their active role to `viewer`.
+	for (idx, priv_user) in
+		["root_editor", "ns_editor", "db_editor", "db_owner"].into_iter().enumerate()
+	{
+		let mut stream = connect_and_handshake_with_auth(
+			addr,
+			priv_user,
+			"test/test",
+			Some("pass"),
+			Some("-c dialect=pgsql"),
+		)
+		.await
+		.unwrap_or_else(|e| panic!("handshake failed for {priv_user}: {e:?}"));
+
+		let row_id = (idx + 10) as i64;
+		let (_, last) = run_simple_query(&mut stream, "BEGIN;").await;
+		assert_eq!(last, b'C');
+		let (_, last) = run_simple_query(
+			&mut stream,
+			r#"SET LOCAL "request.jwt.claims" = '{"sub": "user:alice"}';"#,
+		)
+		.await;
+		assert_eq!(last, b'C', "{priv_user}: SET LOCAL request.jwt.claims should succeed");
+		let (_, last) = run_simple_query(
+			&mut stream,
+			&format!("INSERT INTO vault (id, val) VALUES ({row_id}, 'by_{priv_user}');"),
+		)
+		.await;
+		assert_eq!(last, b'C', "{priv_user}: impersonating user:alice should allow INSERT");
+		let (_, last) = run_simple_query(&mut stream, "COMMIT;").await;
+		assert_eq!(last, b'C');
+
+		// Impersonating `user:bob` enforces RLS as `user:bob` (cannot modify/insert into `vault`
+		// whose PERMISSIONS require `$auth = user:alice`).
+		let (_, last) = run_simple_query(&mut stream, "BEGIN;").await;
+		assert_eq!(last, b'C');
+		let (_, last) =
+			run_simple_query(&mut stream, r#"SET LOCAL "request.jwt.claim.sub" = 'user:bob';"#)
+				.await;
+		assert_eq!(last, b'C');
+		let _ = run_simple_query_with_err(
+			&mut stream,
+			"UPDATE vault SET val = 'bob_tamper' WHERE id = 1;",
+		)
+		.await;
+		let (_, last) = run_simple_query(&mut stream, "ROLLBACK;").await;
+		assert_eq!(last, b'C');
+
+		// When narrowed to `SET LOCAL ROLE viewer`, minting JWT claims must be refused with 42501
+		// and writes must be denied by table PERMISSIONS.
+		let (_, last) = run_simple_query(&mut stream, "BEGIN;").await;
+		assert_eq!(last, b'C');
+		let (_, last) = run_simple_query(&mut stream, "SET LOCAL ROLE viewer;").await;
+		assert_eq!(last, b'C');
+		let (_, last, err) = run_simple_query_with_err(
+			&mut stream,
+			r#"SET LOCAL "request.jwt.claims" = '{"sub": "user:alice"}';"#,
+		)
+		.await;
+		assert_eq!(last, b'E');
+		assert_eq!(err.expect("Expected error").0, "42501");
+		let (_, last) = run_simple_query(&mut stream, "ROLLBACK;").await;
+		assert_eq!(last, b'C');
+	}
+
+	shutdown.cancel();
+}
+
 /// How a `COPY ... FROM STDIN` data stream ends.
 enum CopyEnd {
 	Done,
@@ -2564,7 +2763,7 @@ async fn test_pgwire_copy_from_stdin_streams_many_text_rows() {
 }
 
 #[tokio::test]
-async fn test_pgwire_copy_from_stdin_inserts_rows_while_the_stream_is_open() {
+async fn test_pgwire_copy_from_stdin_commits_atomically_on_copy_done() {
 	let ds = Datastore::new("memory").await.expect("Failed to create datastore");
 	let (addr, shutdown) = start_test_pg_server_with_ds(Arc::clone(&ds)).await;
 	let mut stream = connect_and_handshake(addr).await;
@@ -2574,14 +2773,9 @@ async fn test_pgwire_copy_from_stdin_inserts_rows_while_the_stream_is_open() {
 	for piece in pieces(data.as_bytes(), 8192) {
 		copy_in_send(&mut stream, piece).await;
 	}
-	// The rows already received, all but the last slice, are inserted without waiting for CopyDone.
-	timeout(Duration::from_secs(30), async {
-		while stored_count(&ds, "copy_early").await < 10_000 {
-			sleep(Duration::from_millis(50)).await;
-		}
-	})
-	.await
-	.expect("rows must be inserted before CopyDone");
+	// Autocommit COPY runs inside an atomic transaction, so rows are not visible to other
+	// sessions until CopyDone commits them.
+	assert_eq!(stored_count(&ds, "copy_early").await, 0);
 
 	let outcome = copy_in_finish(&mut stream, CopyEnd::Done).await;
 	assert!(outcome.errors.is_empty(), "COPY failed: {:?}", outcome.messages);
@@ -2768,14 +2962,15 @@ async fn datastore_with_typed_table() -> Arc<Datastore> {
 }
 
 #[tokio::test]
-async fn test_pgwire_copy_from_stdin_insert_failure_midway_reports_once_and_keeps_earlier_batches()
-{
+async fn test_pgwire_copy_from_stdin_insert_failure_midway_reports_once_and_rolls_back_earlier_batches()
+ {
 	let ds = datastore_with_typed_table().await;
 	let (addr, shutdown) = start_test_pg_server_with_ds(Arc::clone(&ds)).await;
 	let mut stream = connect_and_handshake(addr).await;
 
-	// The 60,001st row is not an integer. The server finds that while the data is still being
-	// sent, reports one error, and reads the rest of the stream without acting on it.
+	// The 30,001st row is not an integer. The server finds that while the data is still being
+	// sent, reports one error, cancels the COPY transaction so no partial batches remain, and
+	// reads the rest of the stream without acting on it.
 	let data = rows_around("abc\n");
 	let outcome = copy_in_raw(
 		&mut stream,
@@ -2786,8 +2981,7 @@ async fn test_pgwire_copy_from_stdin_insert_failure_midway_reports_once_and_keep
 	.await;
 	assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.messages);
 	assert_eq!(outcome.ready, b'I');
-	// Each batch commits as it is inserted: the 60 whole batches before the failing one stay.
-	assert_eq!(stored_count(&ds, "copy_typed").await, 30_000);
+	assert_eq!(stored_count(&ds, "copy_typed").await, 0);
 
 	let (_, last) = run_simple_query(&mut stream, "SELECT 1;").await;
 	assert_eq!(last, b'C');
@@ -2857,7 +3051,7 @@ async fn test_pgwire_copy_from_stdin_inside_a_transaction_commits_or_rolls_back_
 }
 
 #[tokio::test]
-async fn test_pgwire_copy_from_stdin_copy_fail_midway_keeps_the_batches_already_inserted() {
+async fn test_pgwire_copy_from_stdin_copy_fail_midway_rolls_back_earlier_batches() {
 	let ds = Datastore::new("memory").await.expect("Failed to create datastore");
 	let (addr, shutdown) = start_test_pg_server_with_ds(Arc::clone(&ds)).await;
 	let mut stream = connect_and_handshake(addr).await;
@@ -2872,8 +3066,8 @@ async fn test_pgwire_copy_from_stdin_copy_fail_midway_keeps_the_batches_already_
 	.await;
 	assert_eq!(outcome.errors, ["57014"]);
 	assert_eq!(outcome.ready, b'I');
-	// Rows are inserted as they arrive, so those received before the abort remain.
-	assert!(stored_count(&ds, "copy_failed").await > 0);
+	// Autocommit COPY rolls back atomically on CopyFail, leaving zero rows committed.
+	assert_eq!(stored_count(&ds, "copy_failed").await, 0);
 
 	let (_, last) = run_simple_query(&mut stream, "SELECT 1;").await;
 	assert_eq!(last, b'C');
@@ -2899,7 +3093,7 @@ async fn test_pgwire_copy_from_stdin_refuses_invalid_utf8_midway_and_stays_in_st
 	.await;
 	assert_eq!(outcome.errors, ["22P04"]);
 	assert_eq!(outcome.ready, b'I');
-	assert!(stored_count(&ds, "copy_utf8").await > 0);
+	assert_eq!(stored_count(&ds, "copy_utf8").await, 0);
 
 	let (_, last) = run_simple_query(&mut stream, "SELECT 1;").await;
 	assert_eq!(last, b'C');
@@ -3538,7 +3732,7 @@ async fn test_pgwire_information_schema() {
 	let (rows, last) =
 		run_simple_query(&mut stream, "SELECT table_name FROM information_schema.views;").await;
 	assert_eq!(last, b'C');
-	assert_eq!(rows.len(), 7);
+	assert_eq!(rows.len(), 10);
 
 	shutdown.cancel();
 }
@@ -4295,7 +4489,7 @@ fn error_sqlstates(messages: &[(u8, Vec<u8>)]) -> Vec<Vec<u8>> {
 /// not supported is `0A000`, a path that is not a text array is `22P02` and an index that is
 /// neither text nor a 32-bit integer is an operator that does not exist, `42883`.
 const JSON_REFUSALS: [(&str, &[u8]); 10] = [
-	("SELECT data @> '{\"a\":1}' FROM jt", b"0A000"),
+	("SELECT '((0,0),(1,1))'::box @> '(0,0)'::point FROM jt", b"0A000"),
 	("SELECT data #> $1 FROM jt", b"0A000"),
 	("SELECT data #>> $1 FROM jt", b"0A000"),
 	("SELECT data #>> '{a,' FROM jt", b"22P02"),
@@ -4372,16 +4566,18 @@ async fn test_pgwire_planner_refusals_carry_their_sqlstate_in_the_extended_proto
 	let types: Vec<u8> = messages.iter().map(|(ty, _)| *ty).collect();
 	assert_eq!(types, vec![b'1', b'Z']);
 
-	// The session carries on, and a statement that is not refused still runs.
-	let packets = [
-		build_parse("", "SELECT data ->> 'a' AS a FROM jt", &[]),
-		build_bind("", "", &[], &[]),
-		build_exec("", 0),
-		build_sync(),
-	];
-	let messages = run_extended_batch_messages(&mut stream, &packets).await;
-	assert!(error_sqlstates(&messages).is_empty(), "{messages:?}");
-	assert!(messages.iter().any(|(ty, _)| *ty == b'C'), "{messages:?}");
+	// The session carries on, and statements that are not refused still run.
+	for sql in ["SELECT data ->> 'a' AS a FROM jt", "SELECT data @> '{\"a\":1}' AS c FROM jt"] {
+		let packets = [
+			build_parse("", sql, &[]),
+			build_bind("", "", &[], &[]),
+			build_exec("", 0),
+			build_sync(),
+		];
+		let messages = run_extended_batch_messages(&mut stream, &packets).await;
+		assert!(error_sqlstates(&messages).is_empty(), "{sql}: {messages:?}");
+		assert!(messages.iter().any(|(ty, _)| *ty == b'C'), "{sql}: {messages:?}");
+	}
 
 	shutdown.cancel();
 }
@@ -4398,9 +4594,9 @@ async fn test_pgwire_planner_refusals_leave_the_statement_out_of_the_metrics() {
 	// A SELECT is refused while it is bound, and a write while it is lowered. Each one is sent
 	// as a simple query and as a prepared statement, with a literal of its own.
 	let refusals = [
-		"SELECT ARRAY[918273641] AS a FROM jt",
+		"SELECT 918273641 < ANY (ARRAY[1, 2]) FROM jt",
 		"SELECT (918273642, 1) AS a FROM jt",
-		"UPDATE jt SET n = ARRAY[918273643] WHERE n = 1",
+		"UPDATE jt SET n = 1 WHERE data ->> '918273643' = 'b'",
 		"UPDATE jt SET n = 1 WHERE (918273644, 2) = (n, n)",
 	];
 	for sql in refusals {
@@ -5597,30 +5793,70 @@ async fn test_pgwire_write_binary_types_casts_and_command_tags() {
 }
 
 #[tokio::test]
-async fn test_pgwire_joined_writes_reject_without_mutating_either_table() {
+async fn test_pgwire_joined_writes_write_only_the_target_table() {
 	let (addr, shutdown) = start_test_pg_server().await;
 	let mut stream = connect_and_handshake(addr).await;
 	for sql in [
 		"CREATE TABLE write_target (id int, active boolean)",
 		"CREATE TABLE write_source (id int, active boolean)",
-		"INSERT INTO write_target (id, active) VALUES (1, false)",
+		"INSERT INTO write_target (id, active) VALUES (1, false), (2, false)",
 		"INSERT INTO write_source (id, active) VALUES (1, false)",
 	] {
 		let (_, _, error) = run_simple_query_with_err(&mut stream, sql).await;
 		assert!(error.is_none(), "{sql}: {error:?}");
 	}
+
+	// The target row the join matches is written; the relation the join reads is not.
+	let sql = "UPDATE write_target SET active = true FROM write_source \
+	           WHERE write_source.id = write_target.id";
+	let (_, _, error) = run_simple_query_with_err(&mut stream, sql).await;
+	assert!(error.is_none(), "{sql}: {error:?}");
+	let result =
+		describe_simple(&mut stream, "SELECT id, active FROM write_target ORDER BY id").await;
+	assert_eq!(result.rows.len(), 2);
+	assert_eq!(result.cell(0, "active").as_deref(), Some("t"));
+	assert_eq!(result.cell(1, "active").as_deref(), Some("f"));
+	let result = describe_simple(&mut stream, "SELECT id, active FROM write_source").await;
+	assert_eq!(result.rows.len(), 1);
+	assert_eq!(result.cell(0, "active").as_deref(), Some("f"));
+
+	let sql = "DELETE FROM write_target USING write_source WHERE write_source.id = write_target.id";
+	let (_, _, error) = run_simple_query_with_err(&mut stream, sql).await;
+	assert!(error.is_none(), "{sql}: {error:?}");
+	let result = describe_simple(&mut stream, "SELECT id FROM write_target").await;
+	assert_eq!(result.rows.len(), 1);
+	assert_eq!(result.cell(0, "id").as_deref(), Some("2"));
+	let result = describe_simple(&mut stream, "SELECT id FROM write_source").await;
+	assert_eq!(result.rows.len(), 1);
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_pgwire_a_joined_write_that_fails_writes_nothing() {
+	let (addr, shutdown) = start_test_pg_server().await;
+	let mut stream = connect_and_handshake(addr).await;
 	for sql in [
-		"UPDATE write_target SET active = true FROM write_source",
-		"DELETE FROM write_target USING write_source",
+		"CREATE TABLE write_target (id int, active boolean)",
+		"CREATE TABLE write_source (id int, active boolean)",
+		"INSERT INTO write_target (id, active) VALUES (1, false), (2, false)",
+		"INSERT INTO write_source (id, active) VALUES (1, false), (2, false)",
 	] {
 		let (_, _, error) = run_simple_query_with_err(&mut stream, sql).await;
-		assert_eq!(error.expect("joined write must be rejected").0, "0A000", "{sql}");
-		for table in ["write_target", "write_source"] {
-			let result =
-				describe_simple(&mut stream, &format!("SELECT id, active FROM {table}")).await;
-			assert_eq!(result.rows.len(), 1, "{sql}: {table}");
-			assert_eq!(result.cell(0, "active").as_deref(), Some("f"), "{sql}: {table}");
-		}
+		assert!(error.is_none(), "{sql}: {error:?}");
+	}
+	let sql = "UPDATE write_target SET id = 'x' FROM write_source \
+	           WHERE write_source.id = write_target.id";
+	let (_, _, error) = run_simple_query_with_err(&mut stream, sql).await;
+	assert!(error.is_some(), "{sql}");
+	for table in ["write_target", "write_source"] {
+		let result =
+			describe_simple(&mut stream, &format!("SELECT id, active FROM {table} ORDER BY id"))
+				.await;
+		assert_eq!(result.rows.len(), 2, "{table}");
+		assert_eq!(result.cell(0, "id").as_deref(), Some("1"), "{table}");
+		assert_eq!(result.cell(1, "id").as_deref(), Some("2"), "{table}");
+		assert_eq!(result.cell(0, "active").as_deref(), Some("f"), "{table}");
+		assert_eq!(result.cell(1, "active").as_deref(), Some("f"), "{table}");
 	}
 	shutdown.cancel();
 }
@@ -5658,6 +5894,109 @@ async fn test_pgwire_pagination_parameters_infer_integer_types() {
 }
 
 #[tokio::test]
+async fn test_pgwire_insert_select_describes_and_writes_the_rows_of_an_ordered_query() {
+	let (addr, shutdown) = start_test_pg_server().await;
+	let mut stream = connect_and_handshake(addr).await;
+	run_all(
+		&mut stream,
+		&[
+			"CREATE TABLE sn_notifications (id serial PRIMARY KEY, message text NOT NULL)",
+			"CREATE TABLE sn_users (id serial PRIMARY KEY, name text NOT NULL)",
+			"CREATE TABLE sn_links (user_id int REFERENCES sn_users(id), \
+			 notification_id int REFERENCES sn_notifications(id))",
+			"INSERT INTO sn_notifications (message) VALUES ('lucky')",
+			"INSERT INTO sn_users (name) VALUES ('Alice'), ('Bob'), ('Charlie'), ('David'), ('Eve')",
+		],
+	)
+	.await;
+
+	// The statement drizzle sends for `insert(...).select(...)`: the parameter in the item list
+	// is typed as the column it is written to, the others as the query types them.
+	let sql = "INSERT INTO sn_links (user_id, notification_id) \
+	           SELECT id, $1 AS notification_id FROM sn_users \
+	           WHERE name IN ($2, $3, $4) ORDER BY id ASC RETURNING user_id, notification_id";
+	let (parameters, columns) = describe_write_statement(&mut stream, "sn", sql, &[]).await;
+	assert_eq!(parameters, [23, 25, 25, 25]);
+	assert_eq!(
+		columns,
+		Some(vec![("user_id".to_string(), 23), ("notification_id".to_string(), 23)])
+	);
+	let (rows, last) = run_extended_query(
+		&mut stream,
+		sql,
+		&[],
+		&[Some(b"1"), Some(b"Alice"), Some(b"Charlie"), Some(b"Eve")],
+	)
+	.await;
+	assert_eq!(last, b'C');
+	let rows: Vec<_> = rows.iter().map(|row| decode_data_row(row)).collect();
+	let cell = |value: &str| Some(value.to_string());
+	assert_eq!(
+		rows,
+		[vec![cell("1"), cell("1")], vec![cell("3"), cell("1")], vec![cell("5"), cell("1")]]
+	);
+
+	// A limit read as a parameter is the number of rows written.
+	let sql = "INSERT INTO sn_links (user_id, notification_id) \
+	           SELECT id, 1 FROM sn_users ORDER BY id DESC LIMIT $1";
+	let (parameters, _) = describe_write_statement(&mut stream, "sl", sql, &[]).await;
+	assert_eq!(parameters, [20]);
+	let (_, last) = run_extended_query(&mut stream, sql, &[], &[Some(b"2")]).await;
+	assert_eq!(last, b'C');
+	let rows = text_rows(&mut stream, "SELECT user_id FROM sn_links ORDER BY user_id").await;
+	assert_eq!(rows, vec![["1"], ["3"], ["4"], ["5"], ["5"]]);
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_pgwire_insert_select_describes_the_parameters_of_every_query_of_a_set_operation() {
+	let (addr, shutdown) = start_test_pg_server().await;
+	let mut stream = connect_and_handshake(addr).await;
+	run_all(
+		&mut stream,
+		&[
+			"CREATE TABLE so_src (id int PRIMARY KEY, name text NOT NULL)",
+			"CREATE TABLE so_dst (n int)",
+			"INSERT INTO so_src (id, name) VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+		],
+	)
+	.await;
+
+	// A parameter that only a later query of the set operation uses is typed by how that query
+	// uses it, as the parameter of the first query is.
+	let sql = "INSERT INTO so_dst (n) SELECT id FROM so_src WHERE name = $1 \
+	           UNION ALL SELECT id FROM so_src WHERE id = $2 ORDER BY 1 RETURNING n";
+	let (parameters, _) = describe_write_statement(&mut stream, "so", sql, &[]).await;
+	assert_eq!(parameters, [25, 23]);
+	let (rows, last) = run_extended_query(&mut stream, sql, &[], &[Some(b"two"), Some(b"3")]).await;
+	assert_eq!(last, b'C');
+	let rows: Vec<_> = rows.iter().map(|row| decode_data_row(row)).collect();
+	let cell = |value: &str| Some(value.to_string());
+	assert_eq!(rows, [vec![cell("2")], vec![cell("3")]]);
+
+	let sql = "INSERT INTO so_dst (n) SELECT id FROM so_src WHERE false \
+	           UNION ALL SELECT id FROM so_src WHERE id = $1";
+	let (parameters, _) = describe_write_statement(&mut stream, "sp", sql, &[]).await;
+	assert_eq!(parameters, [23]);
+	let (_, last) = run_extended_query(&mut stream, sql, &[], &[Some(b"1")]).await;
+	assert_eq!(last, b'C');
+
+	// A parameter that is a whole item of a later query is typed by the column it is written to,
+	// and arrives as that type.
+	let sql = "INSERT INTO so_dst (n) SELECT id FROM so_src WHERE false \
+	           UNION ALL SELECT $1 RETURNING n";
+	let (parameters, _) = describe_write_statement(&mut stream, "sq", sql, &[]).await;
+	assert_eq!(parameters, [23]);
+	let (rows, last) = run_extended_query(&mut stream, sql, &[], &[Some(b"7")]).await;
+	assert_eq!(last, b'C');
+	let rows: Vec<_> = rows.iter().map(|row| decode_data_row(row)).collect();
+	assert_eq!(rows, [vec![cell("7")]]);
+	let rows = text_rows(&mut stream, "SELECT n FROM so_dst ORDER BY n").await;
+	assert_eq!(rows, vec![["1"], ["2"], ["3"], ["7"]]);
+	shutdown.cancel();
+}
+
+#[tokio::test]
 async fn test_pgwire_session_database_and_numeric_server_version() {
 	let (addr, shutdown) = start_test_pg_server().await;
 	let mut stream = connect_and_handshake(addr).await;
@@ -5671,6 +6010,255 @@ async fn test_pgwire_session_database_and_numeric_server_version() {
 	let (_, _, error) =
 		run_simple_query_with_err(&mut stream, "SET server_version_num = '150000'").await;
 	assert_eq!(error.expect("read-only setting").0, "55P02");
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_pgwire_a_joined_update_returns_the_value_it_stored() {
+	let (addr, shutdown) = start_test_pg_server().await;
+	let mut stream = connect_and_handshake(addr).await;
+	run_all(
+		&mut stream,
+		&[
+			"CREATE TABLE draw_target (id int, v double precision)",
+			"CREATE TABLE draw_source (id int)",
+			"INSERT INTO draw_target (id, v) VALUES (1, 0), (2, 0), (3, 0)",
+			"INSERT INTO draw_source (id) VALUES (1), (2), (3)",
+		],
+	)
+	.await;
+
+	// A volatile value is drawn once for each row written, and RETURNING lists the value drawn.
+	let mut returned = text_rows(
+		&mut stream,
+		"UPDATE draw_target SET v = random() FROM draw_source \
+		 WHERE draw_source.id = draw_target.id RETURNING draw_target.id, v",
+	)
+	.await;
+	returned.sort();
+	let stored = text_rows(&mut stream, "SELECT id, v FROM draw_target ORDER BY id").await;
+	assert_eq!(returned.len(), 3);
+	assert_eq!(returned, stored);
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_pgwire_a_joined_update_returns_the_row_as_the_column_stores_it() {
+	let (addr, shutdown) = start_test_pg_server().await;
+	let mut stream = connect_and_handshake(addr).await;
+	run_all(
+		&mut stream,
+		&[
+			"CREATE TABLE stored_target (id int PRIMARY KEY, amount numeric(5,2), label text)",
+			"CREATE TABLE stored_source (id int, v numeric(8,3))",
+			"INSERT INTO stored_target (id, amount, label) VALUES (1, 0, 'a'), (2, 0, 'b')",
+			"INSERT INTO stored_source (id, v) VALUES (1, 123.456), (2, 1.005)",
+		],
+	)
+	.await;
+
+	// The column rounds what it is given, and an alias that spells a column the plan adds is
+	// answered as written.
+	let mut returned = text_rows(
+		&mut stream,
+		"UPDATE stored_target SET amount = stored_source.v FROM stored_source \
+		 WHERE stored_source.id = stored_target.id \
+		 RETURNING stored_target.id, stored_target.amount, stored_target.label AS __sql_write_key",
+	)
+	.await;
+	returned.sort();
+	assert_eq!(returned, vec![["1", "123.46", "a"], ["2", "1.01", "b"]]);
+	let stored = text_rows(&mut stream, "SELECT id, amount FROM stored_target ORDER BY id").await;
+	assert_eq!(stored, vec![["1", "123.46"], ["2", "1.01"]]);
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_pgwire_a_joined_update_returns_expressions_over_the_row_it_stored() {
+	let (addr, shutdown) = start_test_pg_server().await;
+	let mut stream = connect_and_handshake(addr).await;
+	run_all(
+		&mut stream,
+		&[
+			"CREATE TABLE expr_target (id int PRIMARY KEY, amount numeric(5,2), pts double precision)",
+			"CREATE TABLE expr_source (id int, v numeric(8,3))",
+			"INSERT INTO expr_target (id, amount, pts) VALUES (1, 0, 0), (2, 0, 0)",
+			"INSERT INTO expr_source (id, v) VALUES (1, 123.456), (2, 1.005)",
+		],
+	)
+	.await;
+
+	// The column rounds what it is given, and an expression over it and over a column of the
+	// joined relation is computed from the row as stored.
+	let mut returned = text_rows(
+		&mut stream,
+		"UPDATE expr_target SET amount = expr_source.v FROM expr_source \
+		 WHERE expr_source.id = expr_target.id \
+		 RETURNING expr_target.id, expr_target.amount + 0, expr_target.amount * 2, \
+		 expr_source.v + expr_target.amount",
+	)
+	.await;
+	returned.sort();
+	assert_eq!(
+		returned,
+		vec![["1", "123.46", "246.92", "246.916"], ["2", "1.01", "2.02", "2.015"]]
+	);
+
+	// A volatile expression is evaluated once for the write: the column, an expression over it and
+	// the table afterwards hold one value.
+	let returned = text_rows(
+		&mut stream,
+		"UPDATE expr_target SET pts = random() FROM expr_source \
+		 WHERE expr_source.id = expr_target.id AND expr_target.id = 1 \
+		 RETURNING expr_target.pts, expr_target.pts + 0, expr_target.pts * 1",
+	)
+	.await;
+	let stored = text_rows(&mut stream, "SELECT pts FROM expr_target WHERE id = 1").await;
+	assert_eq!(returned.len(), 1);
+	assert_eq!(returned[0][0], returned[0][1]);
+	assert_eq!(returned[0][1], returned[0][2]);
+	assert_eq!(returned[0][0], stored[0][0]);
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_pgwire_a_joined_write_evaluates_its_items_over_the_rows_it_wrote() {
+	let (addr, shutdown) = start_test_pg_server().await;
+	let mut stream = connect_and_handshake(addr).await;
+	run_all(
+		&mut stream,
+		&[
+			"CREATE TABLE shape_a (id int PRIMARY KEY, x int, note text)",
+			"CREATE TABLE shape_b (id int PRIMARY KEY, y int, a_id int)",
+			"CREATE TABLE shape_t (id int PRIMARY KEY, n int, name text)",
+			"INSERT INTO shape_a (id, x, note) VALUES (1, 10, 'n1'), (2, 20, 'n2'), (3, 30, 'n3')",
+			"INSERT INTO shape_b (id, y, a_id) VALUES (1, 100, 1), (2, 200, 2)",
+			"INSERT INTO shape_t (id, n, name) VALUES (1, 0, 'x1'), (2, 0, 'x2'), (3, 0, 'x3')",
+		],
+	)
+	.await;
+
+	// A join expression is planned before the target, so the target is the last relation of the
+	// join the items are evaluated over; the items read the row written and the joined columns.
+	let mut returned = text_rows(
+		&mut stream,
+		"UPDATE shape_t SET n = 2 FROM shape_a JOIN shape_b ON shape_b.a_id = shape_a.id \
+		 WHERE shape_a.id = shape_t.id \
+		 RETURNING shape_t.id, shape_a.x + shape_t.n, shape_b.y, shape_t.name || shape_a.note",
+	)
+	.await;
+	returned.sort();
+	assert_eq!(returned, vec![["1", "12", "100", "x1n1"], ["2", "22", "200", "x2n2"]]);
+
+	// A column of a relation that matched no row is NULL.
+	let mut returned = text_rows(
+		&mut stream,
+		"UPDATE shape_t SET n = 3 FROM shape_a LEFT JOIN shape_b ON shape_b.a_id = shape_a.id \
+		 WHERE shape_a.id = shape_t.id \
+		 RETURNING shape_t.id, shape_b.y, shape_b.y IS NULL",
+	)
+	.await;
+	returned.sort();
+	assert_eq!(returned, vec![["1", "100", "f"], ["2", "200", "f"], ["3", "NULL", "t"]]);
+
+	// A `DELETE ... USING` returns the row it removed.
+	let returned = text_rows(
+		&mut stream,
+		"DELETE FROM shape_t USING shape_a JOIN shape_b ON shape_b.a_id = shape_a.id \
+		 WHERE shape_a.id = shape_t.id AND shape_t.id = 2 \
+		 RETURNING shape_t.id, shape_t.n + shape_a.x, shape_t.name || shape_a.note",
+	)
+	.await;
+	assert_eq!(returned, vec![["2", "23", "x2n2"]]);
+	let rows = text_rows(&mut stream, "SELECT id, n FROM shape_t ORDER BY id").await;
+	assert_eq!(rows, vec![["1", "3"], ["3", "3"]]);
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_pgwire_a_joined_write_resolves_the_names_of_its_relations_as_postgres_does() {
+	let (addr, shutdown) = start_test_pg_server().await;
+	let mut stream = connect_and_handshake(addr).await;
+	run_all(
+		&mut stream,
+		&[
+			"CREATE TABLE names_target (id int PRIMARY KEY, n int, x int)",
+			"CREATE TABLE names_source (id int PRIMARY KEY, n int, x int)",
+			"INSERT INTO names_target (id, n, x) VALUES (1, 0, 1), (2, 0, 2), (3, 0, 3)",
+			"INSERT INTO names_source (id, n, x) VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)",
+		],
+	)
+	.await;
+
+	// A name that two relations of the statement have is refused, and so is a column that two
+	// relations have and the statement names without one.
+	for (sql, state, message) in [
+		(
+			"UPDATE names_target SET n = 1 FROM names_source AS names_target \
+			 WHERE names_target.id = 1",
+			"42601",
+			"table name \"names_target\" specified more than once",
+		),
+		(
+			"DELETE FROM names_target USING names_target WHERE names_target.id = 99",
+			"42601",
+			"table name \"names_target\" specified more than once",
+		),
+		(
+			"UPDATE names_target SET x = names_source.x FROM names_source \
+			 WHERE names_source.id = names_target.id RETURNING x + 1",
+			"42702",
+			"column reference \"x\" is ambiguous",
+		),
+	] {
+		let (_, _, error) = run_simple_query_with_err(&mut stream, sql).await;
+		let (code, text) = error.expect(sql);
+		assert_eq!(code, state, "{sql}");
+		assert!(text.contains(message), "{sql}: {text}");
+	}
+	let rows = text_rows(&mut stream, "SELECT id, n, x FROM names_target ORDER BY id").await;
+	assert_eq!(
+		rows,
+		vec![["1", "0", "1"], ["2", "0", "2"], ["3", "0", "3"]],
+		"nothing was written"
+	);
+
+	// A common table expression named like the target is not the target.
+	let mut returned = text_rows(
+		&mut stream,
+		"WITH names_target AS (SELECT 2 AS id) UPDATE names_target SET n = names_source.n \
+		 FROM names_source WHERE names_source.id = names_target.id \
+		 RETURNING names_target.id, names_target.n",
+	)
+	.await;
+	returned.sort();
+	assert_eq!(returned, vec![["1", "10"], ["2", "20"], ["3", "30"]]);
+	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_pgwire_a_joined_update_refuses_default_with_feature_not_supported() {
+	let (addr, shutdown) = start_test_pg_server().await;
+	let mut stream = connect_and_handshake(addr).await;
+	run_all(
+		&mut stream,
+		&[
+			"CREATE TABLE dflt_target (id int, name text DEFAULT 'none')",
+			"CREATE TABLE dflt_source (id int)",
+			"INSERT INTO dflt_target (id, name) VALUES (1, 'x')",
+			"INSERT INTO dflt_source (id) VALUES (1)",
+		],
+	)
+	.await;
+	let (_, _, error) = run_simple_query_with_err(
+		&mut stream,
+		"UPDATE dflt_target SET name = DEFAULT FROM dflt_source \
+		 WHERE dflt_source.id = dflt_target.id",
+	)
+	.await;
+	assert_eq!(error.expect("DEFAULT is refused").0, "0A000");
+	let rows = text_rows(&mut stream, "SELECT name FROM dflt_target").await;
+	assert_eq!(rows, vec![["x"]], "nothing was written");
 	shutdown.cancel();
 }
 
@@ -5704,9 +6292,12 @@ async fn test_pgwire_scalar_functions_in_from() {
 		same.cell(0, "b"),
 		"one function result shared by both references"
 	);
-	for sql in
-		["SELECT * FROM generate_series(1, 2)", "SELECT * FROM abs(2) WITH ORDINALITY AS a(n,n)"]
-	{
+	let rows = text_rows(&mut stream, "SELECT * FROM generate_series(1, 2)").await;
+	assert_eq!(rows, vec![["1"], ["2"]]);
+	for sql in [
+		"SELECT * FROM generate_series(1.5, 3.5)",
+		"SELECT * FROM abs(2) WITH ORDINALITY AS a(n,n)",
+	] {
 		let (_, _, error) = run_simple_query_with_err(&mut stream, sql).await;
 		assert_eq!(error.expect("unsupported function source").0, "0A000", "{sql}");
 	}
@@ -6191,10 +6782,10 @@ async fn test_pgwire_information_schema_reports_array_columns_as_array() {
 	assert_eq!(
 		rows,
 		vec![
+			["tags", "ARRAY", "_text", "pg_catalog"],
+			["scores", "ARRAY", "_int4", "pg_catalog"],
 			["big", "ARRAY", "_int8", "pg_catalog"],
 			["plain", "text", "text", "pg_catalog"],
-			["scores", "ARRAY", "_int4", "pg_catalog"],
-			["tags", "ARRAY", "_text", "pg_catalog"],
 		]
 	);
 
@@ -6206,7 +6797,7 @@ async fn test_pgwire_information_schema_reports_array_columns_as_array() {
 		 WHERE c.relname = 'ArrCols' AND a.attname IN ('tags', 'scores') ORDER BY a.attnum",
 	)
 	.await;
-	assert_eq!(rows, vec![["scores", "1007", "integer[]", "1"], ["tags", "1009", "text[]", "1"]]);
+	assert_eq!(rows, vec![["tags", "1009", "text[]", "1"], ["scores", "1007", "integer[]", "1"]]);
 
 	shutdown.cancel();
 }
@@ -6345,7 +6936,7 @@ async fn test_pgwire_alter_table_add_foreign_key_converts_a_scalar_column_and_it
 	let add_author = r#"ALTER TABLE "AfPost" ADD CONSTRAINT fk_a FOREIGN KEY ("authorId") REFERENCES "AfUser"(id) ON DELETE CASCADE"#;
 	let (code, message) = sqlstate_of(&mut stream, add_author).await.unwrap();
 	assert_eq!(code, "23503", "{message}");
-	assert!(message.contains(r#"constraint "AfPost_authorId_fkey""#), "{message}");
+	assert!(message.contains(r#"constraint "fk_a""#), "{message}");
 	run_all(&mut stream, &[r#"INSERT INTO "AfPost" (id, "authorId") VALUES (4, 98)"#]).await;
 	run_all(&mut stream, &[r#"DELETE FROM "AfPost" WHERE id IN (3, 4)"#]).await;
 
@@ -6384,10 +6975,10 @@ async fn test_pgwire_alter_table_add_foreign_key_converts_a_scalar_column_and_it
 	let rows = text_rows(
 		&mut stream,
 		"SELECT conname, confdeltype FROM pg_catalog.pg_constraint \
-		 WHERE conname LIKE 'AfPost_%_fkey' ORDER BY conname",
+		 WHERE contype = 'f' AND conrelid = '\"AfPost\"'::regclass ORDER BY conname",
 	)
 	.await;
-	assert_eq!(rows, vec![["AfPost_authorId_fkey", "c"], ["AfPost_editorId_fkey", "a"]]);
+	assert_eq!(rows, vec![["AfPost_editorId_fkey", "r"], ["fk_a", "c"]]);
 
 	// A write that names no row of the target is a foreign key violation, an insert and an update.
 	for sql in [
@@ -6424,31 +7015,38 @@ async fn test_pgwire_alter_table_add_foreign_key_converts_a_scalar_column_and_it
 
 	// Dropping the constraint keeps the column a link that is written as a key, and lifts the
 	// check.
-	run_all(&mut stream, &[r#"ALTER TABLE "AfPost" DROP CONSTRAINT "AfPost_authorId_fkey""#]).await;
+	run_all(&mut stream, &[r#"ALTER TABLE "AfPost" DROP CONSTRAINT fk_a"#]).await;
 	run_all(&mut stream, &[r#"INSERT INTO "AfPost" (id, "authorId") VALUES (6, 77)"#]).await;
 	let rows = text_rows(&mut stream, r#"SELECT "authorId" FROM "AfPost""#).await;
 	assert_eq!(rows, vec![["77"]]);
 
-	// A composite key and a key to a column other than the id are refused, not ignored; so is a
-	// column of a type that is no record key.
+	// A key whose target has no unique constraint over the referenced columns, and one that names
+	// a column twice, are refused as PostgreSQL refuses them; so is a column of a type that is no
+	// record key.
 	run_all(
 		&mut stream,
 		&[r#"CREATE TABLE "AfOther" (id integer PRIMARY KEY, a integer, b boolean)"#],
 	)
 	.await;
-	for (sql, reason) in [
+	for (sql, state, reason) in [
 		(
 			r#"ALTER TABLE "AfOther" ADD FOREIGN KEY (a, id) REFERENCES "AfUser"(id, id)"#,
-			"one column",
+			"42701",
+			"must not contain duplicates",
 		),
-		(r#"ALTER TABLE "AfOther" ADD FOREIGN KEY (a) REFERENCES "AfUser"(name)"#, "id column"),
+		(
+			r#"ALTER TABLE "AfOther" ADD FOREIGN KEY (a) REFERENCES "AfUser"(name)"#,
+			"42830",
+			"no unique constraint matching given keys",
+		),
 		(
 			r#"ALTER TABLE "AfOther" ADD FOREIGN KEY (b) REFERENCES "AfUser"(id)"#,
+			"0A000",
 			"integer, text or uuid",
 		),
 	] {
 		let (code, message) = sqlstate_of(&mut stream, sql).await.unwrap();
-		assert_eq!(code, "0A000", "{sql}: {message}");
+		assert_eq!(code, state, "{sql}: {message}");
 		assert!(message.contains(reason), "{sql}: {message}");
 	}
 	// The same over the extended protocol, which lowers against the schema as well.
@@ -6460,6 +7058,158 @@ async fn test_pgwire_alter_table_add_foreign_key_converts_a_scalar_column_and_it
 	)
 	.await;
 	assert_eq!(last, b'E');
+
+	shutdown.cancel();
+}
+
+/// A key over several columns and a key to a column other than the id are enforced by events, and
+/// a client reads their violations, their actions and the constraints as it does for a link.
+#[tokio::test]
+async fn test_pgwire_foreign_key_over_several_columns_and_to_another_column_is_enforced() {
+	let (addr, shutdown) = start_test_pg_server().await;
+	let mut stream = connect_and_handshake(addr).await;
+	run_all(
+		&mut stream,
+		&[
+			r#"CREATE TABLE "KfSku" (id integer PRIMARY KEY, region integer NOT NULL, code text NOT NULL, UNIQUE (region, code))"#,
+			r#"CREATE TABLE "KfUser" (id integer PRIMARY KEY, handle text UNIQUE)"#,
+			r#"CREATE TABLE "KfStock" (id integer PRIMARY KEY, region integer, code text, qty integer, CONSTRAINT "KfStock_sku" FOREIGN KEY (region, code) REFERENCES "KfSku"(region, code) ON DELETE CASCADE ON UPDATE CASCADE)"#,
+			r#"CREATE TABLE "KfPost" (id integer PRIMARY KEY, author text, FOREIGN KEY (author) REFERENCES "KfUser"(handle) ON DELETE SET NULL)"#,
+			r#"INSERT INTO "KfSku" (id, region, code) VALUES (1, 1, 'a'), (2, 2, 'b')"#,
+			r#"INSERT INTO "KfUser" (id, handle) VALUES (1, 'eve'), (2, 'sam')"#,
+			r#"INSERT INTO "KfStock" (id, region, code, qty) VALUES (1, 1, 'a', 5), (2, NULL, 'z', 5)"#,
+			r#"INSERT INTO "KfPost" (id, author) VALUES (1, 'eve'), (2, 'sam')"#,
+		],
+	)
+	.await;
+
+	// A write that names no row of the target is refused with the message PostgreSQL gives, and a
+	// NULL column is not checked.
+	for sql in [
+		r#"INSERT INTO "KfStock" (id, region, code, qty) VALUES (3, 9, 'z', 1)"#,
+		r#"UPDATE "KfStock" SET code = 'q' WHERE id = 1"#,
+	] {
+		let (code, message) = sqlstate_of(&mut stream, sql).await.unwrap();
+		assert_eq!(code, "23503", "{sql}: {message}");
+		assert_eq!(
+			message,
+			r#"insert or update on table "KfStock" violates foreign key constraint "KfStock_sku""#,
+			"{sql}"
+		);
+	}
+	let (code, message) =
+		sqlstate_of(&mut stream, r#"INSERT INTO "KfPost" (id, author) VALUES (3, 'zed')"#)
+			.await
+			.unwrap();
+	assert_eq!(code, "23503", "{message}");
+	assert_eq!(
+		message,
+		r#"insert or update on table "KfPost" violates foreign key constraint "KfPost_author_fkey""#
+	);
+
+	// The constraints are listed with their actions.
+	let rows = text_rows(
+		&mut stream,
+		"SELECT conname, confupdtype, confdeltype FROM pg_catalog.pg_constraint \
+		 WHERE contype = 'f' AND conname LIKE 'Kf%' ORDER BY conname",
+	)
+	.await;
+	assert_eq!(rows, vec![["KfPost_author_fkey", "a", "n"], ["KfStock_sku", "c", "c"]]);
+
+	// TypeORM unnests the key's columns on both sides at once and joins `pg_attribute` for each:
+	// the columns of a key over several columns come back as pairs, one row per pair.
+	let mut keys =
+		text_rows(&mut stream, &typeorm_foreign_keys_query(&["KfStock", "KfPost"])).await;
+	keys.sort();
+	let key = |name: &str,
+	           table: &str,
+	           column: &str,
+	           target: &str,
+	           referenced: &str,
+	           on_delete: &str,
+	           on_update: &str| {
+		vec![
+			name.to_owned(),
+			"public".to_owned(),
+			table.to_owned(),
+			column.to_owned(),
+			"public".to_owned(),
+			target.to_owned(),
+			referenced.to_owned(),
+			on_delete.to_owned(),
+			on_update.to_owned(),
+			"f".to_owned(),
+			"INITIALLY IMMEDIATE".to_owned(),
+		]
+	};
+	assert_eq!(
+		keys,
+		vec![
+			key(
+				"KfPost_author_fkey",
+				"KfPost",
+				"author",
+				"KfUser",
+				"handle",
+				"SET NULL",
+				"NO ACTION"
+			),
+			key("KfStock_sku", "KfStock", "code", "KfSku", "code", "CASCADE", "CASCADE"),
+			key("KfStock_sku", "KfStock", "region", "KfSku", "region", "CASCADE", "CASCADE"),
+		]
+	);
+	let constraints = text_rows(&mut stream, &typeorm_constraints_query(&["KfStock"])).await;
+	let mut definitions: Vec<_> = constraints
+		.iter()
+		.filter(|row| row[2] == "KfStock_sku")
+		.map(|row| (row[3].clone(), row[5].clone()))
+		.collect();
+	definitions.sort_by(|a, b| a.1.cmp(&b.1));
+	let expression = "FOREIGN KEY (region, code) REFERENCES \"KfSku\"(region, code) ON UPDATE CASCADE ON DELETE CASCADE";
+	assert_eq!(
+		definitions,
+		vec![
+			(expression.to_owned(), "code".to_owned()),
+			(expression.to_owned(), "region".to_owned())
+		]
+	);
+
+	// ON UPDATE CASCADE follows the key, ON DELETE SET NULL clears it, ON DELETE CASCADE takes
+	// the rows.
+	run_all(
+		&mut stream,
+		&[r#"UPDATE "KfSku" SET code = 'c' WHERE id = 1"#, r#"DELETE FROM "KfUser" WHERE id = 2"#],
+	)
+	.await;
+	let rows = text_rows(&mut stream, r#"SELECT id, code FROM "KfStock" ORDER BY id"#).await;
+	assert_eq!(rows, vec![["1", "c"], ["2", "z"]]);
+	let rows = text_rows(&mut stream, r#"SELECT id, author FROM "KfPost" ORDER BY id"#).await;
+	assert_eq!(rows, vec![["1", "eve"], ["2", "NULL"]]);
+	run_all(&mut stream, &[r#"DELETE FROM "KfSku" WHERE id = 1"#]).await;
+	let rows = text_rows(&mut stream, r#"SELECT id FROM "KfStock" ORDER BY id"#).await;
+	assert_eq!(rows, vec![["2"]]);
+
+	// The target cannot be dropped while keys refer to it, and a key whose target has no unique
+	// constraint over the referenced columns is refused.
+	let (code, _) = sqlstate_of(&mut stream, r#"DROP TABLE "KfSku""#).await.unwrap();
+	assert_eq!(code, "2BP01");
+	let (code, _) = sqlstate_of(
+		&mut stream,
+		r#"ALTER TABLE "KfStock" ADD FOREIGN KEY (qty) REFERENCES "KfSku"(region)"#,
+	)
+	.await
+	.unwrap();
+	assert_eq!(code, "42830");
+
+	// Dropping the constraint by its name lifts the check.
+	run_all(
+		&mut stream,
+		&[
+			r#"ALTER TABLE "KfStock" DROP CONSTRAINT "KfStock_sku""#,
+			r#"INSERT INTO "KfStock" (id, region, code, qty) VALUES (3, 9, 'z', 1)"#,
+		],
+	)
+	.await;
 
 	shutdown.cancel();
 }
@@ -6560,7 +7310,7 @@ async fn test_pgwire_foreign_key_in_create_table_is_a_link_column() {
 	.await;
 	assert_eq!(
 		rows,
-		vec![["authorId", "integer", "NO"], ["editorId", "integer", "YES"], ["tag", "text", "YES"]]
+		vec![["authorId", "integer", "NO"], ["tag", "text", "YES"], ["editorId", "integer", "YES"]]
 	);
 	let rows = text_rows(
 		&mut stream,
@@ -6605,13 +7355,17 @@ async fn test_pgwire_foreign_key_in_create_table_is_a_link_column() {
 	let rows = text_rows(&mut stream, r#"SELECT id, "editorId" FROM "CfPost" ORDER BY id"#).await;
 	assert_eq!(rows, vec![["1", "NULL"]]);
 
-	// A composite key and a key to another column are refused.
-	for sql in [
-		r#"CREATE TABLE "CfBad" (a integer, b integer, FOREIGN KEY (a, b) REFERENCES "CfUser"(id, id))"#,
-		r#"CREATE TABLE "CfBad" (a integer REFERENCES "CfUser"(name))"#,
+	// A key that names a column twice, and one to a column no unique constraint covers, are
+	// refused as PostgreSQL refuses them.
+	for (sql, state) in [
+		(
+			r#"CREATE TABLE "CfBad" (a integer, b integer, FOREIGN KEY (a, b) REFERENCES "CfUser"(id, id))"#,
+			"42701",
+		),
+		(r#"CREATE TABLE "CfBad" (a integer REFERENCES "CfUser"(name))"#, "42830"),
 	] {
 		let (code, message) = sqlstate_of(&mut stream, sql).await.unwrap();
-		assert_eq!(code, "0A000", "{sql}: {message}");
+		assert_eq!(code, state, "{sql}: {message}");
 	}
 
 	shutdown.cancel();
@@ -6662,10 +7416,10 @@ async fn test_pgwire_foreign_key_added_in_the_request_that_creates_the_table() {
 	.await;
 	let rows = text_rows(
 		&mut stream,
-		"SELECT conname FROM pg_catalog.pg_constraint WHERE conname LIKE 'TxPost_%_fkey'",
+		"SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = '\"TxPost\"'::regclass AND contype = 'f'",
 	)
 	.await;
-	assert_eq!(rows, vec![["TxPost_authorId_fkey"]]);
+	assert_eq!(rows, vec![["x"]]);
 
 	shutdown.cancel();
 }
@@ -6744,7 +7498,7 @@ async fn test_pgwire_drizzle_sequence_user_and_index_catalog_queries() {
 	assert_eq!(rows.len(), 1);
 	let cells: Vec<_> =
 		decode_data_row(&rows[0]).into_iter().map(Option::unwrap_or_default).collect();
-	assert_eq!(cells, ["public", "Counter_id_seq", "1", "1", "9223372036854775807", "1", "f", "1"]);
+	assert_eq!(cells, ["public", "Counter_id_seq", "1", "1", "2147483647", "1", "f", "1"]);
 
 	// The schema listing joins each namespace to its owner; every namespace has one, and
 	// `public` is not listed.
@@ -7624,7 +8378,7 @@ async fn test_pgwire_declared_sql_types_are_reported_with_their_modifiers() {
 	assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("xy   "));
 
 	// The catalog reports the modifier through atttypmod and format_type; a field's attnum follows
-	// the order of the field names.
+	// column declaration order.
 	let msgs = exchange(
 		&mut stream,
 		&[simple_query_packet(
@@ -7642,10 +8396,10 @@ async fn test_pgwire_declared_sql_types_are_reported_with_their_modifiers() {
 		data_rows(&msgs),
 		vec![
 			row("id", -1, "integer"),
+			row("v", 24, "character varying(20)"),
 			row("c", 9, "character(5)"),
 			row("n", numeric, "numeric(10,2)"),
 			row("ts", 3, "timestamp(3) without time zone"),
-			row("v", 24, "character varying(20)"),
 		]
 	);
 
@@ -7664,6 +8418,15 @@ async fn test_pgwire_declared_sql_types_are_reported_with_their_modifiers() {
 	assert_eq!(
 		data_rows(&msgs),
 		vec![
+			cells([
+				Some("v"),
+				Some("character varying"),
+				Some("20"),
+				None,
+				None,
+				None,
+				Some("varchar")
+			]),
 			cells([Some("c"), Some("character"), Some("5"), None, None, None, Some("bpchar")]),
 			cells([Some("n"), Some("numeric"), None, Some("10"), Some("2"), None, Some("numeric")]),
 			cells([
@@ -7674,15 +8437,6 @@ async fn test_pgwire_declared_sql_types_are_reported_with_their_modifiers() {
 				None,
 				Some("3"),
 				Some("timestamp"),
-			]),
-			cells([
-				Some("v"),
-				Some("character varying"),
-				Some("20"),
-				None,
-				None,
-				None,
-				Some("varchar")
 			]),
 		]
 	);
@@ -7721,4 +8475,87 @@ async fn test_pgwire_a_mysql_declared_column_is_reported_as_the_nearest_postgres
 		]]
 	);
 	shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_pgwire_cluster_wide_advisory_locks_across_two_listeners() {
+	let ds = Datastore::new("memory").await.expect("datastore");
+	let sess = Session::owner();
+	ds.execute(
+		"DEFINE NAMESPACE test; DEFINE DATABASE test; \
+		 DEFINE NAMESPACE other; DEFINE DATABASE other;",
+		&sess,
+		None,
+	)
+	.await
+	.expect("seed namespaces");
+	let (addr_a, shutdown_a) = start_test_pg_server_with_ds(Arc::clone(&ds)).await;
+	let (addr_b, shutdown_b) = start_test_pg_server_with_ds(Arc::clone(&ds)).await;
+
+	let mut a = connect_and_handshake(addr_a).await;
+	let mut b = connect_and_handshake(addr_b).await;
+
+	// Exclusive lock acquired on Listener A blocks Listener B.
+	let msgs = exchange(&mut a, &[simple_query_packet("SELECT pg_advisory_lock(42)")]).await;
+	assert!(error_code(&msgs).is_none(), "{:?}", error_code(&msgs));
+	let msgs = exchange(&mut b, &[simple_query_packet("SELECT pg_try_advisory_lock(42)")]).await;
+	assert_eq!(data_rows(&msgs), vec![vec![Some("f".to_owned())]]);
+
+	// Tenant isolation: a different namespace/database does not conflict on key 42.
+	let mut other = connect_and_handshake_with_auth(
+		addr_b,
+		"root",
+		"other/other",
+		None,
+		Some("-c dialect=pgsql"),
+	)
+	.await
+	.expect("connect other/other");
+	let msgs =
+		exchange(&mut other, &[simple_query_packet("SELECT pg_try_advisory_lock(42)")]).await;
+	assert_eq!(data_rows(&msgs), vec![vec![Some("t".to_owned())]]);
+	drop(other);
+
+	// Blocking wait on Listener B unblocks when Listener A unlocks.
+	let waiter = tokio::spawn(async move {
+		let msgs = exchange(&mut b, &[simple_query_packet("SELECT pg_advisory_lock(42)")]).await;
+		assert!(error_code(&msgs).is_none(), "{:?}", error_code(&msgs));
+		b
+	});
+	sleep(Duration::from_millis(60)).await;
+	assert!(!waiter.is_finished(), "Listener B waiter must block while Listener A holds lock 42");
+	let msgs = exchange(&mut a, &[simple_query_packet("SELECT pg_advisory_unlock(42)")]).await;
+	assert_eq!(data_rows(&msgs), vec![vec![Some("t".to_owned())]]);
+	let b = timeout(Duration::from_secs(5), waiter).await.expect("waiter timeout").expect("join");
+
+	// Listener B now holds lock 42; disconnecting Listener B releases the KV lease so Listener A
+	// can acquire it.
+	let msgs = exchange(&mut a, &[simple_query_packet("SELECT pg_try_advisory_lock(42)")]).await;
+	assert_eq!(data_rows(&msgs), vec![vec![Some("f".to_owned())]]);
+	drop(b);
+	let msgs = timeout(Duration::from_secs(5), async {
+		exchange(&mut a, &[simple_query_packet("SELECT pg_advisory_lock(42)")]).await
+	})
+	.await
+	.expect("reacquire after remote disconnect");
+	assert!(error_code(&msgs).is_none(), "{:?}", error_code(&msgs));
+	let _ = exchange(&mut a, &[simple_query_packet("SELECT pg_advisory_unlock(42)")]).await;
+
+	// Shared locks allow concurrent holds across listeners while blocking exclusive locks.
+	let mut b2 = connect_and_handshake(addr_b).await;
+	let mut b3 = connect_and_handshake(addr_b).await;
+	let msgs = exchange(&mut a, &[simple_query_packet("SELECT pg_advisory_lock_shared(99)")]).await;
+	assert!(error_code(&msgs).is_none(), "{:?}", error_code(&msgs));
+	let msgs =
+		exchange(&mut b2, &[simple_query_packet("SELECT pg_try_advisory_lock_shared(99)")]).await;
+	assert_eq!(data_rows(&msgs), vec![vec![Some("t".to_owned())]]);
+	let msgs = exchange(&mut b3, &[simple_query_packet("SELECT pg_try_advisory_lock(99)")]).await;
+	assert_eq!(data_rows(&msgs), vec![vec![Some("f".to_owned())]]);
+	let _ = exchange(&mut a, &[simple_query_packet("SELECT pg_advisory_unlock_shared(99)")]).await;
+	let _ = exchange(&mut b2, &[simple_query_packet("SELECT pg_advisory_unlock_shared(99)")]).await;
+	let msgs = exchange(&mut b3, &[simple_query_packet("SELECT pg_try_advisory_lock(99)")]).await;
+	assert_eq!(data_rows(&msgs), vec![vec![Some("t".to_owned())]]);
+
+	shutdown_a.cancel();
+	shutdown_b.cancel();
 }

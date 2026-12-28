@@ -31,7 +31,7 @@ use smallvec::SmallVec;
 
 use super::facts::NestedReading;
 use super::ops::{
-	BranchReadShape, KeyEqShape, KeyRangeShape, PhysOp, PhysTag, ScoreSum, SortAttrs,
+	BitmapShape, BranchReadShape, KeyEqShape, KeyRangeShape, PhysOp, PhysTag, ScoreSum, SortAttrs,
 	SortKeyReadShape,
 };
 use super::placement::{Placement, install, place_all_reading};
@@ -77,6 +77,7 @@ pub(crate) fn patterns() -> Vec<Box<dyn Pattern<PhysDialect>>> {
 		Box::new(AnsweredByLookup),
 		Box::new(AnsweredByIndex),
 		Box::new(AnsweredBySearch),
+		Box::new(AnsweredByBitmap),
 		Box::new(AnsweredByUnion),
 		Box::new(ConjunctOrder),
 	]
@@ -139,28 +140,103 @@ pub(crate) async fn run(
 		GREEDY_DEFAULT,
 	)
 	.await?;
-	report.rewrites += join_lookup::run(ir, facts, cx)?;
-	report.rewrites += hold_left::run(ir, facts, cx)?;
-	report.rewrites += nested::run(ir, facts, cx)?;
-	report.rewrites += once::run(ir, facts, cx)?;
-	prefilter::run(ir, facts, cx)?;
+	let mut has_join = false;
+	let mut has_subquery = false;
+	let mut has_filter = false;
+	let mut has_prefilter_scan = false;
+	let mut has_index_scan = false;
+	let mut has_hop = false;
+	let mut has_topk = false;
+	let mut has_score_scan = false;
+	ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+		match ir.op(op).map(|data| &data.kind) {
+			Some(OpKind::Phys(PhysOp::Join(_))) => has_join = true,
+			Some(OpKind::Expr(ExprOp::Subquery(_))) => has_subquery = true,
+			Some(OpKind::Phys(PhysOp::Filter)) => has_filter = true,
+			Some(OpKind::Phys(PhysOp::TableScan(attrs))) => {
+				has_prefilter_scan = true;
+				has_topk |= attrs.topk.is_some();
+			}
+			Some(OpKind::Phys(PhysOp::KeyRangeScan(attrs))) => {
+				has_prefilter_scan = true;
+				has_topk |= attrs.topk.is_some();
+			}
+			Some(OpKind::Phys(PhysOp::IndexScan(_))) => {
+				has_prefilter_scan = true;
+				has_index_scan = true;
+			}
+			Some(OpKind::Phys(PhysOp::FullTextScan(attrs))) => {
+				has_prefilter_scan = true;
+				has_score_scan = true;
+				has_topk |= attrs.topk.is_some();
+			}
+			Some(OpKind::Phys(PhysOp::IndexUnion(attrs))) => {
+				has_score_scan = true;
+				has_topk |= attrs.topk.is_some();
+			}
+			Some(OpKind::Phys(PhysOp::Loop {
+				kind: crate::exec::ir::logical::ops::LoopKind::GraphStep,
+				..
+			})) => has_hop = true,
+			// A scan the passes above do not single out may carry any of the attributes they
+			// settle, so every pass that reads scans runs for it.
+			Some(OpKind::Phys(
+				PhysOp::Bitmap(_)
+				| PhysOp::IndexLookup(_)
+				| PhysOp::RecordScan(_)
+				| PhysOp::Count(_),
+			)) => {
+				has_prefilter_scan = true;
+				has_index_scan = true;
+				has_score_scan = true;
+				has_topk = true;
+			}
+			Some(OpKind::Phys(_) | OpKind::Expr(_) | OpKind::Logical(_)) | None => {}
+		}
+		Walk::Continue
+	});
+	if has_join {
+		report.rewrites += join_lookup::run(ir, facts, cx)?;
+		report.rewrites += hold_left::run(ir, facts, cx)?;
+	}
+	if has_subquery {
+		report.rewrites += nested::run(ir, facts, cx)?;
+	}
+	if has_filter {
+		report.rewrites += once::run(ir, facts, cx)?;
+	}
+	let mut attrs_changed = 0usize;
+	if has_prefilter_scan {
+		attrs_changed += prefilter::run(ir, facts, cx)?;
+	}
+	// Ranking and id-only reads are settled for every select loop, whatever scan it reads.
 	knn_ids::run(ir, facts, cx)?;
-	recheck::run(ir, facts)?;
-	hop_key::run(ir, facts, cx);
-	topk_packed::run(ir, facts, &cx.effects)?;
-	let placed = place_all_reading(
-		ir,
-		facts,
-		cx.effects.registry,
-		placement,
-		cx.physical.backend(),
-		NestedReading::Strategy,
-		&mut |ir, facts, pipeline, physical| {
-			prunes_by_score(ir, facts, &cx.effects, pipeline, physical)
-		},
-	)?;
-	settle_thresholds(ir, facts, &placed)?;
-	install(ir.placement_table_mut(), placed);
+	attrs_changed += 1;
+	if has_index_scan {
+		attrs_changed += recheck::run(ir, facts)?;
+	}
+	if has_hop {
+		hop_key::run(ir, facts, cx);
+	}
+	if has_topk {
+		attrs_changed += topk_packed::run(ir, facts, &cx.effects)?;
+	}
+	if report.rewrites > 0 || attrs_changed > 0 || has_subquery || has_score_scan || has_topk {
+		let placed = place_all_reading(
+			ir,
+			facts,
+			cx.effects.registry,
+			placement,
+			cx.physical.backend(),
+			NestedReading::Strategy,
+			&mut |ir, facts, pipeline, physical| {
+				prunes_by_score(ir, facts, &cx.effects, pipeline, physical)
+					|| prunes_in_order(ir, facts, &cx.effects, pipeline, physical)
+			},
+		)?;
+		settle_thresholds(ir, facts, &placed)?;
+		install(ir.placement_table_mut(), placed);
+	}
 	io::run(ir, facts, cx)?;
 	Ok(report)
 }
@@ -181,7 +257,19 @@ fn settle_thresholds(
 	placed: &[(OpId, PlacementAttr)],
 ) -> Result<(), IrError> {
 	let mut keyed = Vec::new();
+	// A full-text scan that reads its hits in an order index's order leaves the body of every hit
+	// past the sort's threshold unrun: only a pipeline that prunes, or that raises for none of
+	// those hits ([`prunes_in_order`]), keeps that read.
+	let mut ordered = Vec::new();
 	for (pipeline, attr) in placed {
+		if !attr.prunes()
+			&& !attr.prunes_by_score()
+			&& let Some(source) = super::facts::source_of(ir, *pipeline)
+			&& let Some(PhysOp::FullTextScan(attrs)) = phys(ir, source)
+			&& attrs.order_key.as_ref().is_some_and(|key| key.rejects_entries)
+		{
+			ordered.push(source);
+		}
 		if attr.prunes() || attr.prunes_by_score() {
 			continue;
 		}
@@ -193,6 +281,7 @@ fn settle_thresholds(
 			Some(PhysOp::KeyRangeScan(attrs)) => attrs.topk.as_ref(),
 			Some(PhysOp::FullTextScan(attrs)) => attrs.topk.as_ref(),
 			Some(PhysOp::IndexUnion(attrs)) => attrs.topk.as_ref().map(|(key, _)| key),
+			Some(PhysOp::Bitmap(attrs)) => attrs.topk.as_ref().map(|(key, _)| key),
 			Some(_) | None => None,
 		};
 		let keep_coarse = key.is_some_and(|key| key.coarse_cutoff.is_some())
@@ -204,6 +293,15 @@ fn settle_thresholds(
 		}
 	}
 	let mut rw = Rewriter::new(ir, facts);
+	for scan in ordered {
+		rw.update_kind(scan, |kind| {
+			if let OpKind::Phys(PhysOp::FullTextScan(attrs)) = kind
+				&& let Some(key) = attrs.order_key.as_mut()
+			{
+				key.rejects_entries = false;
+			}
+		})?;
+	}
 	for (scan, keep_coarse) in keyed {
 		rw.update_kind(scan, |kind| {
 			let key = match kind {
@@ -211,6 +309,7 @@ fn settle_thresholds(
 				OpKind::Phys(PhysOp::KeyRangeScan(attrs)) => attrs.topk.as_mut(),
 				OpKind::Phys(PhysOp::FullTextScan(attrs)) => attrs.topk.as_mut(),
 				OpKind::Phys(PhysOp::IndexUnion(attrs)) => attrs.topk.as_mut().map(|(key, _)| key),
+				OpKind::Phys(PhysOp::Bitmap(attrs)) => attrs.topk.as_mut().map(|(key, _)| key),
 				OpKind::Phys(_) | OpKind::Logical(_) | OpKind::Expr(_) => None,
 			};
 			if let Some(key) = key {
@@ -279,6 +378,7 @@ fn prunes_by_score(
 	let keyed = match phys(ir, source) {
 		Some(PhysOp::FullTextScan(scan)) => scan.topk.is_some(),
 		Some(PhysOp::IndexUnion(union)) => union.topk.is_some(),
+		Some(PhysOp::Bitmap(bitmap)) => bitmap.topk.is_some(),
 		Some(_) | None => false,
 	};
 	if !keyed {
@@ -311,16 +411,125 @@ fn prunes_by_score(
 		else {
 			return false;
 		};
-		if chain.crossed.iter().any(|op| raises(facts, *op)) {
+		if chain.crossed.iter().any(|op| {
+			raises(facts, *op) && !judges_totally(ir, *op, &mut |inner| !raises(facts, inner))
+		}) {
+			return false;
+		}
+		let regions = ir.op(sort).map(|data| data.regions.clone()).unwrap_or_default();
+		regions.iter().all(|region| {
+			ops_in_region(ir, *region).iter().all(|op| {
+				computing.contains(op)
+					|| reads_field_of_row(ir, *region, *op)
+					|| !raises(facts, *op)
+			})
+		})
+	})
+}
+
+/// Whether the full-text scan of `pipeline`, which does not prune, may still read its hits in the
+/// order of the index the sort above it orders by ([`FullTextScanAttrs::order_key`]), ending the
+/// read at the sort's threshold.
+///
+/// The read leaves unrun, for every hit past the threshold, the ops between the scan and the sort
+/// and the sort's keys. It may when none of those raises for any hit: every crossed predicate
+/// raises for no row or judges every row, and every key of the sort reads a field of the row or
+/// raises for no row. A pipeline holding a block or a nested statement is refused, as for
+/// [`PlacementAttr::prunes`].
+fn prunes_in_order(
+	ir: &Ir,
+	facts: &mut FactCache,
+	effects: &crate::exec::ir::iface::catalog::EffectCx<'_>,
+	pipeline: OpId,
+	physical: &crate::exec::planner::placement::PhysicalFacts,
+) -> bool {
+	if physical.host_blocks || physical.nested != crate::exec::planner::placement::NestedUse::None {
+		return false;
+	}
+	let Some(source) = super::facts::source_of(ir, pipeline) else {
+		return false;
+	};
+	if !matches!(phys(ir, source), Some(PhysOp::FullTextScan(scan)) if scan.order_key.is_some()) {
+		return false;
+	}
+	let mut sorts = Vec::new();
+	ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+		if matches!(phys(ir, op), Some(PhysOp::Sort(_))) {
+			sorts.push(op);
+		}
+		Walk::Continue
+	});
+	sorts.into_iter().any(|sort| {
+		let raises = |facts: &mut FactCache, op: OpId| {
+			!crate::exec::ir::analysis::fallibility::of_with(ir, facts, effects, op).is_infallible()
+		};
+		let Some(chain) = ir
+			.op(sort)
+			.and_then(|data| data.operands.first().copied())
+			.and_then(|input| beneath(ir, input, keeps_scan))
+		else {
+			return false;
+		};
+		if chain.source != source {
+			return false;
+		}
+		if chain.crossed.iter().any(|op| {
+			raises(facts, *op) && !judges_totally(ir, *op, &mut |inner| !raises(facts, inner))
+		}) {
 			return false;
 		}
 		let regions = ir.op(sort).map(|data| data.regions.clone()).unwrap_or_default();
 		regions.iter().all(|region| {
 			ops_in_region(ir, *region)
 				.iter()
-				.all(|op| computing.contains(op) || !raises(facts, *op))
+				.all(|op| reads_field_of_row(ir, *region, *op) || !raises(facts, *op))
 		})
 	})
+}
+
+/// Whether `op` reads a field of the row `region` binds, its block argument. The rows of a scan
+/// beneath filters alone are records, or objects holding a record id, so such a read answers
+/// for every row and fetches nothing.
+fn reads_field_of_row(ir: &Ir, region: RegionId, op: OpId) -> bool {
+	let Some(data) = ir.op(op) else {
+		return false;
+	};
+	if !matches!(data.kind, OpKind::Expr(ExprOp::Field { .. })) {
+		return false;
+	}
+	let Some(block) = ir.region(region).and_then(|held| held.blocks.first().copied()) else {
+		return false;
+	};
+	data.operands.first().and_then(|value| ir.value(*value)).is_some_and(
+		|value| matches!(value.def, ValueDef::BlockArg { block: held, .. } if held == block),
+	)
+}
+
+/// Whether `op` is a filter that raises for no row and has no effect: every op it holds is a total
+/// form ([`conjunct::is_total_form`]), and each that holds no region is either a read of a field
+/// of the row it judges or infallible by `infallible`. A total form that holds regions, such as a
+/// short-circuit, is judged by the ops of its regions. A hit the scan beneath such a filter
+/// passes over leaves nothing unjudged that could have failed the statement. A parameter is
+/// judged by its own fallibility, since a stored parameter's permission may deny it.
+fn judges_totally(ir: &Ir, op: OpId, infallible: &mut dyn FnMut(OpId) -> bool) -> bool {
+	fn total_in(ir: &Ir, region: RegionId, infallible: &mut dyn FnMut(OpId) -> bool) -> bool {
+		ops_in_region(ir, region).iter().all(|op| {
+			let Some(data) = ir.op(*op) else {
+				return false;
+			};
+			if !conjunct::is_total_form(ir, data) {
+				return false;
+			}
+			if !data.regions.is_empty() {
+				return data.regions.iter().all(|inner| total_in(ir, *inner, infallible));
+			}
+			matches!(data.kind, OpKind::Expr(ExprOp::Field { .. } | ExprOp::Doc)) || infallible(*op)
+		})
+	}
+	matches!(phys(ir, op), Some(PhysOp::Filter))
+		&& ir
+			.op(op)
+			.is_some_and(|data| data.regions.iter().all(|region| total_in(ir, *region, infallible)))
 }
 
 /// The physical op `op` is, or `None` for an op of another dialect or one that is gone.
@@ -709,6 +918,11 @@ fn region_row_path(ir: &Ir, region: RegionId) -> Option<Vec<&str>> {
 /// the key part: the column's expression is evaluated in the field frame region it holds, under
 /// the frame recorded for the column.
 fn layer_key_part(ir: &Ir, layer: OpId, nth: usize, key: &KeyStructure) -> Option<u32> {
+	if let Some(PhysOp::Layer(attrs)) = phys(ir, layer)
+		&& let Some(positions) = &attrs.key_positions
+	{
+		return positions.get(nth).copied().filter(|&p| (p as usize) < key.arity());
+	}
 	let region = ir
 		.op(layer)?
 		.regions
@@ -733,9 +947,9 @@ fn ops_in_region(ir: &Ir, region: RegionId) -> &[OpId] {
 }
 
 /// The component position the single value `region` yields reads: `id[i]` for an `i` within the
-/// arity of `key`, or, with `allow_first`, the first element of `id` and a path that addresses a
-/// component through an alias of `key` ([`KeyStructure::aliases`]). The `id` and the path are read
-/// from the row the region binds.
+/// arity of `key`, `id.<name>` for a named component of an `id` field, or, with `allow_first`, the
+/// first element of `id` and a path that addresses a component through an alias of `key`
+/// ([`KeyStructure::aliases`]). The `id` and the path are read from the row the region binds.
 ///
 /// A path beneath a component, a path with a step that is not a plain field read, and a path no
 /// alias names read no component.
@@ -762,6 +976,19 @@ fn component_read(ir: &Ir, region: RegionId, key: &KeyStructure, allow_first: bo
 			if allow_first && reads_id_of_row(ir, *base, region) =>
 		{
 			0
+		}
+		(
+			OpKind::Expr(ExprOp::Access {
+				field,
+			}),
+			[base],
+		) if key.origin == crate::catalog::KeyOrigin::IdField
+			&& reads_id_of_row(ir, *base, region) =>
+		{
+			return key
+				.components
+				.iter()
+				.find_map(|c| (c.name.as_deref() == Some(field.as_str())).then_some(c.position));
 		}
 		(
 			OpKind::Expr(
@@ -884,6 +1111,11 @@ fn layer_writes_field(ir: &Ir, crossed: &[OpId], path: &FieldPath) -> bool {
 
 /// Whether the `nth` column of the layer `layer` is evaluated under a key-part frame.
 fn layer_column_is_key_part(ir: &Ir, layer: OpId, nth: usize) -> bool {
+	if let Some(PhysOp::Layer(attrs)) = phys(ir, layer)
+		&& let Some(positions) = &attrs.key_positions
+	{
+		return nth < positions.len();
+	}
 	let Some(region) = ir
 		.op(layer)
 		.into_iter()
@@ -1002,13 +1234,16 @@ pub(super) enum ScoreTarget {
 	Scan(OpId),
 	/// The index union whose full-text branches answer every clause the sum scores.
 	Union(OpId, ScoreSum),
+	/// The bitmap read whose root `AND` holds a full-text child answering every clause the sum
+	/// scores.
+	Bitmap(OpId, ScoreSum),
 }
 
 impl ScoreTarget {
 	/// The op that rejects hits by the key.
 	pub(super) fn op(&self) -> OpId {
 		match self {
-			Self::Scan(op) | Self::Union(op, _) => *op,
+			Self::Scan(op) | Self::Union(op, _) | Self::Bitmap(op, _) => *op,
 		}
 	}
 }
@@ -1076,6 +1311,35 @@ fn score_target(ir: &Ir, op: OpId, sort: &SortAttrs) -> Option<(ScoreTarget, Top
 			}
 			ScoreTarget::Union(chain.source, sum)
 		}
+	} else if let PhysOp::Bitmap(bitmap) = source {
+		// A root with a fallback read may hand its rows to that read, which judges no threshold.
+		if bitmap.fallback {
+			return None;
+		}
+		let children = scored_leaves(&bitmap.root)?;
+		// A child with no reference only narrows the intersection, as a b-tree child does.
+		let mut answered = Vec::with_capacity(children.len());
+		for child in children {
+			if let BitmapShape::FullText {
+				operator,
+				..
+			} = child && let Some(rf) = operator.rf
+			{
+				answered.push(rf);
+			}
+		}
+		let mut scored = Vec::new();
+		sum.clauses(&mut scored);
+		if scored.is_empty() || !scored.iter().all(|clause| answered.contains(clause)) {
+			return None;
+		}
+		let mut distinct = answered.clone();
+		distinct.sort_unstable();
+		distinct.dedup();
+		if distinct.len() != answered.len() {
+			return None;
+		}
+		ScoreTarget::Bitmap(chain.source, sum)
 	} else {
 		return None;
 	};
@@ -1142,6 +1406,33 @@ fn answering<'a>(
 					..
 				}
 				| BranchReadShape::BTree(_) => None,
+			})
+		}
+		ScoreTarget::Bitmap(op, _) => {
+			let Some(PhysOp::Bitmap(bitmap)) = phys(ir, *op) else {
+				return None;
+			};
+			scored_leaves(&bitmap.root)?.into_iter().find_map(|child| match child {
+				BitmapShape::FullText {
+					query,
+					operator,
+					column: Some(column),
+					..
+				} if operator.rf == Some(rf) => Some((column, query.as_str())),
+				BitmapShape::FullText {
+					..
+				}
+				| BitmapShape::BTree {
+					..
+				}
+				| BitmapShape::Graph {
+					..
+				}
+				| BitmapShape::And(_)
+				| BitmapShape::Or(_)
+				| BitmapShape::AndNot {
+					..
+				} => None,
 			})
 		}
 	}
@@ -1322,6 +1613,7 @@ impl Pattern<PhysDialect> for BoundSortTopK {
 		let score_takes = score.clone().filter(|(target, ..)| match phys(ir, target.op()) {
 			Some(PhysOp::FullTextScan(attrs)) => attrs.topk.is_none(),
 			Some(PhysOp::IndexUnion(attrs)) => attrs.topk.is_none(),
+			Some(PhysOp::Bitmap(attrs)) => attrs.topk.is_none(),
 			Some(_) | None => false,
 		});
 		let pushdown = key.is_some() || score.is_some();
@@ -1333,6 +1625,7 @@ impl Pattern<PhysDialect> for BoundSortTopK {
 				Some(PhysOp::KeyRangeScan(scan)) => {
 					!reads_key_component(&key.path, &scan.access.key)
 				}
+				Some(PhysOp::FullTextScan(scan)) => scan.order_index.is_some(),
 				Some(_) | None => false,
 			};
 			takes_key.then_some(chain.source)
@@ -1340,6 +1633,7 @@ impl Pattern<PhysDialect> for BoundSortTopK {
 		let scan_takes = scan.filter(|scan| match phys(ir, *scan) {
 			Some(PhysOp::TableScan(attrs)) => attrs.topk.is_none(),
 			Some(PhysOp::KeyRangeScan(attrs)) => attrs.topk.is_none(),
+			Some(PhysOp::FullTextScan(attrs)) => attrs.order_key.is_none(),
 			Some(_) | None => false,
 		});
 		if attrs.keep == Some(keep)
@@ -1358,7 +1652,11 @@ impl Pattern<PhysDialect> for BoundSortTopK {
 				} else if let (
 					OpKind::Phys(PhysOp::IndexUnion(attrs)),
 					ScoreTarget::Union(_, sum),
-				) = (kind, &target)
+				) = (&mut *kind, &target)
+				{
+					attrs.topk = Some((key.clone(), sum.clone()));
+				} else if let (OpKind::Phys(PhysOp::Bitmap(attrs)), ScoreTarget::Bitmap(_, sum)) =
+					(kind, &target)
 				{
 					attrs.topk = Some((key.clone(), sum.clone()));
 				}
@@ -1370,6 +1668,8 @@ impl Pattern<PhysDialect> for BoundSortTopK {
 					attrs.topk = Some(key);
 				} else if let OpKind::Phys(PhysOp::KeyRangeScan(attrs)) = kind {
 					attrs.topk = Some(key);
+				} else if let OpKind::Phys(PhysOp::FullTextScan(attrs)) = kind {
+					attrs.order_key = Some(key);
 				}
 			})?;
 		}
@@ -1819,6 +2119,234 @@ impl Pattern<PhysDialect> for AnsweredBySearch {
 	}
 }
 
+/// A conjunct that is the probe of a full-text branch of the intersection a bitmap read beneath a
+/// predicate lists is dropped.
+///
+/// A bitmap read whose root is an intersection lists only records every branch of it holds: the
+/// first branch anchors the intersection, and a full-text branch is a posting bitmap read whole,
+/// with no budget to overflow, so no full-text branch is ever passed over. Such a branch holds
+/// exactly the records whose indexed column its query matches under its operator, so its probe
+/// ([`index_answer::answers_search`]) holds of every row the read lists. The ops between the
+/// filter and the read pass its rows on in order ([`keeps_order`]). The conjuncts that stay keep
+/// their order and their laziness, as for [`AnsweredBySearch`].
+struct AnsweredByBitmap;
+
+impl Pattern<PhysDialect> for AnsweredByBitmap {
+	fn name(&self) -> &'static str {
+		"answered_by_bitmap"
+	}
+
+	fn root(&self) -> PhysTag {
+		PhysTag::Filter
+	}
+
+	fn benefit(&self) -> u16 {
+		14
+	}
+
+	fn apply(&self, op: OpId, rw: &mut Rewriter<'_>) -> Result<bool, IrError> {
+		let ir = rw.ir();
+		let Some(site) = conjunct::site(ir, op) else {
+			return Ok(false);
+		};
+		let Some(chain) = beneath(ir, site.input, keeps_order) else {
+			return Ok(false);
+		};
+		let Some(PhysOp::Bitmap(bitmap)) = phys(ir, chain.source) else {
+			return Ok(false);
+		};
+		if let super::ops::BitmapShape::Or(members) = &bitmap.root {
+			let (members, fallback) = (members.clone(), bitmap.fallback);
+			return answered_by_bitmap_union(rw, &site, &members, fallback);
+		}
+		let super::ops::BitmapShape::And(branches) = &bitmap.root else {
+			return Ok(false);
+		};
+		let probes: Vec<(&crate::expr::Idiom, &crate::expr::operator::MatchesOperator, &str)> =
+			branches
+				.iter()
+				.filter_map(|branch| match branch {
+					super::ops::BitmapShape::FullText {
+						query,
+						operator,
+						column: Some(column),
+						..
+					} => Some((column, operator, query.as_str())),
+					super::ops::BitmapShape::FullText {
+						column: None,
+						..
+					}
+					| super::ops::BitmapShape::BTree {
+						..
+					}
+					| super::ops::BitmapShape::Graph {
+						..
+					}
+					| super::ops::BitmapShape::And(_)
+					| super::ops::BitmapShape::Or(_)
+					| super::ops::BitmapShape::AndNot {
+						..
+					} => None,
+				})
+				.collect();
+		if probes.is_empty() {
+			return Ok(false);
+		}
+		let leaves = conjunct::leaves(ir, &site);
+		let dropped: Vec<ValueId> = leaves
+			.iter()
+			.copied()
+			.filter(|leaf| {
+				probes.iter().any(|(column, operator, query)| {
+					index_answer::answers_search(ir, *leaf, column, operator, query)
+				})
+			})
+			.collect();
+		if dropped.is_empty() {
+			return Ok(false);
+		}
+		conjunct::drop_conjuncts(rw, &site, &leaves, &dropped)
+	}
+}
+
+/// The members of the bitmap `root` whose clauses a score-ordered top k may sum, each a full-text
+/// leaf scoring every doc id the root lists as its clause's own scan would.
+///
+/// - Under an intersection, its children: every doc id the root lists matches each child. A child
+///   that is no full-text leaf only narrows the intersection.
+/// - Under a union whose every leaf is a full-text posting bitmap, joined by unions and
+///   intersections alone, all of its leaves: a doc id carrying none of a leaf's terms scores zero
+///   under its clause, as the clause's call scores it.
+///
+/// `None` for any other root.
+fn scored_leaves(root: &BitmapShape) -> Option<Vec<&BitmapShape>> {
+	fn postings<'a>(shape: &'a BitmapShape, into: &mut Vec<&'a BitmapShape>) -> bool {
+		match shape {
+			BitmapShape::FullText {
+				..
+			} => {
+				into.push(shape);
+				true
+			}
+			BitmapShape::And(children) | BitmapShape::Or(children) => {
+				children.iter().all(|child| postings(child, into))
+			}
+			BitmapShape::BTree {
+				..
+			}
+			| BitmapShape::Graph {
+				..
+			}
+			| BitmapShape::AndNot {
+				..
+			} => false,
+		}
+	}
+	match root {
+		BitmapShape::And(children) => Some(children.iter().collect()),
+		BitmapShape::Or(_) => {
+			let mut leaves = Vec::new();
+			postings(root, &mut leaves).then_some(leaves)
+		}
+		BitmapShape::FullText {
+			..
+		}
+		| BitmapShape::BTree {
+			..
+		}
+		| BitmapShape::Graph {
+			..
+		}
+		| BitmapShape::AndNot {
+			..
+		} => None,
+	}
+}
+
+/// The probe of a full-text posting bitmap `shape`, when it is one with a column.
+fn probe_of(shape: &super::ops::BitmapShape) -> Option<index_answer::SearchProbe<'_>> {
+	match shape {
+		super::ops::BitmapShape::FullText {
+			query,
+			operator,
+			column: Some(column),
+			..
+		} => Some(index_answer::SearchProbe {
+			column,
+			operator,
+			query,
+		}),
+		super::ops::BitmapShape::FullText {
+			column: None,
+			..
+		}
+		| super::ops::BitmapShape::BTree {
+			..
+		}
+		| super::ops::BitmapShape::Graph {
+			..
+		}
+		| super::ops::BitmapShape::And(_)
+		| super::ops::BitmapShape::Or(_)
+		| super::ops::BitmapShape::AndNot {
+			..
+		} => None,
+	}
+}
+
+/// The conjuncts of the predicate at `site` that a bitmap union, `members`, answers are dropped
+/// ([`index_answer::answers_bitmap_union`]).
+///
+/// Each member must be a full-text posting bitmap or an intersection of them, and the read must
+/// have no fallback: a posting bitmap is read whole, with no budget to overflow, so the union
+/// lists exactly the records some member lists, and a read with a fallback may list another read's
+/// rows.
+fn answered_by_bitmap_union(
+	rw: &mut Rewriter<'_>,
+	site: &conjunct::Site,
+	members: &[super::ops::BitmapShape],
+	fallback: bool,
+) -> Result<bool, IrError> {
+	if fallback {
+		return Ok(false);
+	}
+	let Some(members) = members
+		.iter()
+		.map(|member| match member {
+			super::ops::BitmapShape::And(children) => {
+				children.iter().map(probe_of).collect::<Option<Vec<_>>>()
+			}
+			other @ (super::ops::BitmapShape::FullText {
+				..
+			}
+			| super::ops::BitmapShape::BTree {
+				..
+			}
+			| super::ops::BitmapShape::Graph {
+				..
+			}
+			| super::ops::BitmapShape::Or(_)
+			| super::ops::BitmapShape::AndNot {
+				..
+			}) => probe_of(other).map(|probe| vec![probe]),
+		})
+		.collect::<Option<Vec<_>>>()
+	else {
+		return Ok(false);
+	};
+	let ir = rw.ir();
+	let leaves = conjunct::leaves(ir, site);
+	let dropped: Vec<ValueId> = leaves
+		.iter()
+		.copied()
+		.filter(|leaf| index_answer::answers_bitmap_union(ir, *leaf, &members))
+		.collect();
+	if dropped.is_empty() {
+		return Ok(false);
+	}
+	conjunct::drop_conjuncts(rw, site, &leaves, &dropped)
+}
+
 /// A conjunct that is the disjunction of the probes of the index union beneath a predicate is
 /// dropped.
 ///
@@ -1955,7 +2483,10 @@ impl Pattern<PhysDialect> for ConjunctOrder {
 			return Ok(false);
 		};
 		let leaves = conjunct::leaves(ir, &site);
-		let judged: Vec<conjunct::Judgement> =
+		if leaves.len() < 2 {
+			return Ok(false);
+		}
+		let judged: SmallVec<[conjunct::Judgement; 8]> =
 			leaves.iter().map(|leaf| conjunct::judge(ir, *leaf)).collect();
 		let Some(order) = conjunct::ordered(&leaves, &judged) else {
 			return Ok(false);
@@ -1966,23 +2497,53 @@ impl Pattern<PhysDialect> for ConjunctOrder {
 
 #[cfg(all(test, feature = "kv-mem"))]
 mod tests {
+	use std::sync::Arc;
+
+	use surrealdb_expr::parser::TopLevelExpr;
+
 	use super::*;
 	use crate::exec::ir::core::ir::IrScope;
 	use crate::exec::ir::tests_plan_request::plan_on;
-	use crate::exec::ir::{RequestInput, RequestStatement};
+	use crate::exec::ir::{PlannedRequest, RequestInput, RequestStatement};
 	use crate::exec::operators::test_util::TestDb;
+	use crate::exec::planner::Planner;
+	use crate::expr::logical::lower;
+	use crate::kvs::TransactionType;
 
-	async fn key_range_coarse_cutoff(setup: &str, sql: &str) -> Option<CoarseCutoff> {
+	async fn planned_bound(setup: &str, sql: &str) -> PlannedRequest {
 		let db = TestDb::new(setup).await;
+		let ctx = db.exec_ctx_as(&TestDb::owner(), TransactionType::Read).await;
+		let txn = ctx.try_txn().expect("a transaction");
+		let planner = Planner::with_txn(
+			ctx.ctx(),
+			ctx.function_registry(),
+			txn,
+			Some("test".to_owned()),
+			Some("test".to_owned()),
+		)
+		.with_auth(Arc::clone(&ctx.root().auth));
 		let parsed = crate::syn::parse(sql).expect("the request parses").expressions;
-		let statements = RequestStatement::of(&parsed);
+		let mut resolved = Vec::with_capacity(parsed.len());
+		for statement in &parsed {
+			let TopLevelExpr::Expr(expr) = statement else {
+				panic!("expected expression statement");
+			};
+			let op = lower(expr.clone()).expect("the statement has a logical form");
+			resolved.push(planner.bind(op).await.expect("the statement binds"));
+		}
+		let statements: Vec<RequestStatement<'_>> =
+			resolved.iter().map(RequestStatement::Logical).collect();
 		let input = RequestInput::request(
 			&statements,
 			IrScope::Request {
 				fragment: None,
 			},
 		);
-		let planned = plan_on(&db, &input).await.expect("the request plans");
+		plan_on(&db, &input).await.expect("the request plans")
+	}
+
+	async fn key_range_coarse_cutoff(setup: &str, sql: &str) -> Option<CoarseCutoff> {
+		let planned = planned_bound(setup, sql).await;
 		let ir = &planned.ir;
 		let mut cutoff = None;
 		ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
@@ -1995,16 +2556,7 @@ mod tests {
 	}
 
 	async fn has_sort(setup: &str, sql: &str) -> bool {
-		let db = TestDb::new(setup).await;
-		let parsed = crate::syn::parse(sql).expect("the request parses").expressions;
-		let statements = RequestStatement::of(&parsed);
-		let input = RequestInput::request(
-			&statements,
-			IrScope::Request {
-				fragment: None,
-			},
-		);
-		let planned = plan_on(&db, &input).await.expect("the request plans");
+		let planned = planned_bound(setup, sql).await;
 		let ir = &planned.ir;
 		let mut found = false;
 		ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
@@ -2071,6 +2623,130 @@ mod tests {
 		);
 		assert!(
 			has_sort(setup, "SELECT * FROM item WHERE name >= 'a' ORDER BY name NUMERIC ASC").await
+		);
+	}
+
+	#[tokio::test]
+	async fn bound_sort_topk_keeps_sort_above_values_source() {
+		let setup = "DEFINE TABLE item SCHEMALESS;";
+		for (sql, expected_keep) in [
+			(
+				"SELECT VALUE id FROM array::concat((SELECT id FROM item WHERE g = 1), (SELECT id FROM item WHERE g = 2)) ORDER BY id LIMIT 2 START 1",
+				3,
+			),
+			(
+				"SELECT VALUE id FROM array::concat((SELECT VALUE id FROM item WHERE g = 1), (SELECT VALUE id FROM item WHERE g = 2)) WHERE g = 2 ORDER BY id LIMIT 2",
+				2,
+			),
+		] {
+			let db = TestDb::new(setup).await;
+			let parsed = crate::syn::parse(sql).expect("the request parses").expressions;
+			let statements = RequestStatement::of(&parsed);
+			let input = RequestInput::request(
+				&statements,
+				IrScope::Request {
+					fragment: None,
+				},
+			);
+			let planned = plan_on(&db, &input).await.expect("the request plans");
+			let ir = &planned.ir;
+
+			let mut limit_above_sort = false;
+			let mut sort_keep = None;
+			let mut values_under_sort = false;
+			let mut limit_under_sort = false;
+
+			ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+				if matches!(phys(ir, op), Some(PhysOp::Limit { .. }))
+					&& let Some(child) = ir
+						.op(op)
+						.and_then(|data| data.operands.first().copied())
+						.and_then(|val| producer(ir, val))
+					&& let Some(PhysOp::Sort(attrs)) = phys(ir, child)
+				{
+					limit_above_sort = true;
+					sort_keep = attrs.keep;
+					if let Some(chain) = ir
+						.op(child)
+						.and_then(|data| data.operands.first().copied())
+						.and_then(|input| beneath(ir, input, keeps_order))
+					{
+						values_under_sort =
+							matches!(phys(ir, chain.source), Some(PhysOp::Values { .. }));
+						limit_under_sort = chain
+							.crossed
+							.iter()
+							.any(|node| matches!(phys(ir, *node), Some(PhysOp::Limit { .. })));
+					}
+				}
+				Walk::Continue
+			});
+
+			assert!(limit_above_sort, "expected Limit directly above Sort for `{sql}`");
+			assert_eq!(sort_keep, Some(expected_keep), "unexpected Sort keep bound for `{sql}`");
+			assert!(values_under_sort, "expected Values source beneath Sort for `{sql}`");
+			assert!(!limit_under_sort, "Limit must not be pushed beneath Sort for `{sql}`");
+		}
+	}
+
+	#[tokio::test]
+	async fn id_dot_component_elides_exact_sort_and_attaches_coarse_cutoff() {
+		let counter_setup = "
+			DEFINE TABLE counter SCHEMALESS;
+			DEFINE FIELD id ON counter TYPE [site: string, n: int];
+		";
+		assert!(
+			!has_sort(counter_setup, "SELECT * FROM counter WHERE id.site = 'a' ORDER BY id.n ASC")
+				.await
+		);
+		assert!(
+			!has_sort(
+				counter_setup,
+				"SELECT * FROM counter WHERE id.site = 'a' ORDER BY id.n DESC"
+			)
+			.await
+		);
+		assert!(
+			!has_sort(
+				counter_setup,
+				"SELECT hits AS n FROM counter WHERE id.site = 'a' ORDER BY id.n DESC"
+			)
+			.await
+		);
+
+		let tick_setup = "
+			DEFINE TABLE tick SCHEMALESS;
+			DEFINE FIELD id ON tick TYPE [feed: string, at: datetime];
+			DEFINE INDEX idx_at ON tick FIELDS at;
+		";
+		assert_eq!(
+			key_range_coarse_cutoff(
+				tick_setup,
+				"SELECT n FROM tick WHERE id.feed = 'f' ORDER BY id.at LIMIT 2"
+			)
+			.await,
+			Some(CoarseCutoff {
+				position: 1,
+				keep: 2,
+			})
+		);
+		assert_eq!(
+			key_range_coarse_cutoff(
+				tick_setup,
+				"SELECT n AS at FROM tick WHERE id.feed = 'f' ORDER BY id.at LIMIT 2"
+			)
+			.await,
+			Some(CoarseCutoff {
+				position: 1,
+				keep: 2,
+			})
+		);
+		assert!(
+			!has_sort(
+				tick_setup,
+				"SELECT * FROM tick WHERE id.at >= d'2024-01-01T00:00:00Z' ORDER BY id.at ASC"
+			)
+			.await
 		);
 	}
 }

@@ -17,12 +17,13 @@ pub fn impl_enum(
 
 	let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
 
+	let surreal_value_ty = crate_path.surreal_value();
 	let value_ty = crate_path.value();
 	let kind_ty = crate_path.kind();
 	let error_result = crate_path.error_result();
 
 	quote! {
-		impl #impl_generics SurrealValue for #name #type_generics #where_clause {
+		impl #impl_generics #surreal_value_ty for #name #type_generics #where_clause {
 			fn into_value(self) -> #value_ty {
 				#into_value
 			}

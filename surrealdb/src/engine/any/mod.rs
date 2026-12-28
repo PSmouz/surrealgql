@@ -138,7 +138,6 @@
 //! In this case, the binary you build will have support for accessing an
 //! external server via WebSockets or embedding the database using SurrealKV.
 
-use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(target_family = "wasm")]
@@ -148,7 +147,7 @@ use std::marker::PhantomData;
 
 use url::Url;
 
-use crate::opt::{Config, Endpoint, path_to_string};
+use crate::opt::{Config, Endpoint, connection_str_to_string};
 use crate::{Connect, Error, Result, Surreal};
 
 /// A trait for converting inputs to a server address object
@@ -262,7 +261,7 @@ impl into_endpoint::Sealed for &str {
 				(
 					Url::parse(&protocol)
 						.map_err(|_| Error::internal(format!("Invalid URL: {}", self)))?,
-					path_to_string(&protocol, path),
+					connection_str_to_string(&protocol, &path),
 				)
 			}
 		};
@@ -324,7 +323,7 @@ impl Surreal<Any> {
 	/// ```
 	pub fn connect(&self, address: impl IntoEndpoint) -> Connect<Any, ()> {
 		Connect {
-			surreal: Arc::clone(&self.inner).into(),
+			surreal: self.share_session(),
 			address: address.into_endpoint(),
 			capacity: 0,
 			response_type: PhantomData,

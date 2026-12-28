@@ -165,7 +165,11 @@ pub(super) async fn render(
 			Ok(v.name.to_string())
 		}),
 		Definitions::Config => {
-			listed(compiled::<catalog::ConfigDefinition>(values)?, structured, |v| Ok(v.name()))
+			// `DEFAULT` is root-scoped and reported under `(INFO FOR ROOT).defaults`, so any
+			// `Default` entry stored under `DbConfigPrefix` is excluded here.
+			let mut configs = compiled::<catalog::ConfigDefinition>(values)?;
+			configs.retain(|v| !matches!(v, catalog::ConfigDefinition::Default(_)));
+			listed(configs, structured, |v| Ok(v.name()))
 		}
 		Definitions::Sequence => {
 			let sequences = decoded::<catalog::SequenceDefinition>(values)?;

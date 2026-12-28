@@ -14,7 +14,8 @@
 //!
 //! ## Algorithm: BFS over partial paths
 //!
-//! Per source row the search runs a breadth-first traversal whose frontier is
+//! Per source row the search runs a breadth-first traversal (the shared
+//! traversal loop with a [`Fifo`] frontier, see [`super::walk`]) whose frontier is
 //! a FIFO queue of partial paths `{ tip, edges, nodes }` (the same struct
 //! path expansion uses). Because successors are enqueued at the back, paths are
 //! processed in non-decreasing depth (hop count), so a terminal is *reached* in
@@ -35,37 +36,50 @@
 //! ## Extension pruning & termination
 //!
 //! With `min <= 1` (the common case, where the in-window shortest equals the
-//! global shortest) every selector caps how many times each node is extended,
-//! keeping the frontier O(k·E) instead of enumerating all paths:
-//! - `ANY SHORTEST` / `ALL SHORTEST` are the `k == 1` cases — visit each node once (count cap 1),
-//!   resp. extend every arrival at its minimum depth (depth cap 1, the shortest-path DAG). Exact:
-//!   shortest paths are simple, so the cap never drops one. Cheap even on unbounded `*`.
-//! - `SHORTEST k` extends each node from at most `k` paths; `SHORTEST k GROUP(S)` extends each node
-//!   across its `k` smallest distinct depths (all ties). This is the standard per-node k-shortest
-//!   relaxation — exact whenever the k-shortest paths are simple (the common case), and otherwise a
-//!   sound bound on work (it never *adds* spurious paths, only bounds exploration).
-//! - `ANY [k]` reuses the counted cap and is **always** exact: returning `k` valid paths per
-//!   terminal is a valid arbitrary answer.
+//! global shortest) a selector that keeps one path or one length per terminal
+//! caps how many times each node is extended, so the frontier is O(E) instead
+//! of every path: `ANY SHORTEST` and `ANY` visit each node once (count cap 1),
+//! and `ALL SHORTEST`, `SHORTEST 1 GROUP` extend every arrival at a node's
+//! minimum depth (depth cap 1, the shortest-path DAG). These caps are exact:
+//! a shortest path is simple and every prefix of one is a shortest path to its
+//! tip. Cheap even on unbounded `*`.
+//!
+//! A selector that keeps `k > 1` paths or lengths caps nothing. A path never
+//! repeats an edge, and under `ACYCLIC` or `SIMPLE` never a node, so the first
+//! `k` paths to reach a node may each hold an edge or node every continuation
+//! from it needs; a per-node cap of `k` could fill with paths that cannot go on
+//! and drop the one that can.
 //!
 //! With `min > 1` the in-window shortest can sit above a node's globally
-//! smallest depths, so the caps are disabled (full enumeration); termination
+//! smallest depths, so the caps are disabled too (full enumeration). Without a
+//! cap, termination
 //! then rests on edge-uniqueness (each path has at most `|E|` edges) and the
 //! per-source `SURREAL_GQL_MAX_PATH_ROWS` budget, which counts every frontier
 //! push and every emit.
+//!
+//! ## Weighted: the `CHEAPEST` family
+//!
+//! [`expand_cheapest`] is the same search ranked by total cost instead of hop
+//! count (a vendor extension: `CHEAPEST … COST <expr>`). The cost of a hop is
+//! the pattern's cost expression evaluated over that hop's edge, and a path's
+//! cost is the sum over its hops. The frontier is a [`BestFirst`] heap ordered
+//! by accumulated cost (Dijkstra's order; ties in push order), and a path is
+//! judged when it is *taken* from the heap rather than when it is reached, so a
+//! terminal is settled in non-decreasing cost order — the same property the
+//! breadth-first search gives the hop count. The selectors and the per-node
+//! caps are those above with the cost as the length, applied at that moment.
+//! A cap is sound only when every path may extend as far as the cheapest one,
+//! so it is applied only when `min <= 1` and `max` is unbounded; otherwise
+//! every path is kept and edge-uniqueness plus the per-source budget bound the
+//! search. Costs tie when they are equal as `f64`.
 
 #![cfg_attr(not(feature = "gql"), allow(dead_code))]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
-use tracing::debug;
-
-use super::path_expand::{
-	PartialPath, PathCaches, PathFlush, PathParams, StepKind, assemble_row, build_group_and_path,
-	edge_target, node_id, node_passes_label, path_rows_exceeded, push_row, scan_dir,
-	source_record_id, step_kind, target_field,
-};
-use crate::exec::operators::scan::fetch::resolve_with_field_state;
-use crate::exec::operators::scan::graph_keys::collect_adjacency;
+use super::path_expand::{PathCaches, PathFlush, PathParams, walk};
+use super::walk::{BatchSink, CostedPath, HopCost, WeightedExpander, WeightedWalk};
+use crate::exec::operators::traverse::{BestFirst, Fifo, Outcome, traverse};
 use crate::exec::{ExecutionContext, FlowResult};
 use crate::val::{RecordId, Value};
 
@@ -77,7 +91,7 @@ use crate::val::{RecordId, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShortestSelector {
 	/// `k` arbitrary paths per endpoint (`ANY [k]`); implemented as the `k`
-	/// shortest (a valid arbitrary choice) for O(k·E) cost.
+	/// shortest (a valid arbitrary choice).
 	Any {
 		count: u32,
 	},
@@ -108,44 +122,89 @@ impl ShortestSelector {
 			ShortestSelector::CountedGroups(k) => format!("shortest {k} groups"),
 		}
 	}
+
+	/// The EXPLAIN label for this selector ranking paths by cost (`CHEAPEST`).
+	pub(crate) fn cheapest_attr(self) -> String {
+		match self {
+			ShortestSelector::Any {
+				count: 1,
+			} => "any".to_string(),
+			ShortestSelector::Any {
+				count,
+			} => format!("any {count}"),
+			ShortestSelector::AnyShortest => "any cheapest".to_string(),
+			ShortestSelector::AllShortest => "all cheapest".to_string(),
+			ShortestSelector::Counted(k) => format!("cheapest {k}"),
+			ShortestSelector::CountedGroups(k) => format!("cheapest {k} groups"),
+		}
+	}
 }
 
-/// Per-source-row emission/extension bookkeeping for a [`ShortestSelector`].
+/// Per-source-row emission/extension bookkeeping for a [`ShortestSelector`],
+/// over path lengths `L`: the hop count (`u32`) of the shortest family, or the
+/// total cost (`f64`) of the cheapest family. Arrivals must be judged in
+/// non-decreasing length order.
 ///
 /// All state is keyed by record id. The emission maps decide which arrivals at a
 /// terminal are surfaced; the extension maps prune the frontier for the
 /// shortest selectors (see the module docs).
-struct TerminalSelector {
+pub(crate) struct TerminalSelector<L = u32> {
 	selector: ShortestSelector,
 	/// Whether to prune the frontier with per-node extension caps. Sound only
-	/// when the window starts at the natural shortest (`min <= 1`); for `min > 1`
-	/// the in-window shortest may sit above a node's globally-smallest depths, so
-	/// pruning could miss in-window terminals and the search falls back to full
-	/// enumeration.
+	/// when the window starts at the natural shortest (`min <= 1`) and the cap is
+	/// one path or one length; for `min > 1` the in-window shortest may sit above
+	/// a node's globally-smallest depths, and a cap of `k > 1` may fill with paths
+	/// that a repeated edge or node keeps from going on, so the search falls back
+	/// to full enumeration.
 	prune: bool,
 	/// `ANY SHORTEST`: terminals already emitted.
 	any_emitted: HashSet<RecordId>,
-	/// `ALL SHORTEST`: the minimum in-window depth emitted per terminal.
-	best_emit_depth: HashMap<RecordId, u32>,
+	/// `ALL SHORTEST`: the minimum in-window length emitted per terminal.
+	best_emit_depth: HashMap<RecordId, L>,
 	/// `ANY [k]` / `SHORTEST k`: paths emitted per terminal.
 	counts: HashMap<RecordId, u32>,
 	/// `SHORTEST k GROUP(S)`: `(distinct lengths emitted, last length)` per
-	/// terminal. `u32::MAX` marks "no length yet".
-	groups: HashMap<RecordId, (u32, u32)>,
+	/// terminal. `None` marks "no length yet".
+	groups: HashMap<RecordId, (u32, Option<L>)>,
 	/// Count-based extension cap: paths already extended from each node (drives
 	/// the visit-once `ANY SHORTEST` and the `≤ k` `ANY [k]` / `SHORTEST k` bound).
 	extend_count: HashMap<RecordId, u32>,
-	/// Depth-based extension cap: `(distinct depths extended, last depth)` per
+	/// Depth-based extension cap: `(distinct lengths extended, last length)` per
 	/// node (drives the min-depth-DAG `ALL SHORTEST` and the `≤ k` smallest
 	/// distinct depths `SHORTEST k GROUP(S)` bound).
-	extend_groups: HashMap<RecordId, (u32, u32)>,
+	extend_groups: HashMap<RecordId, (u32, Option<L>)>,
 }
 
-impl TerminalSelector {
-	fn new(selector: ShortestSelector, min: u32) -> Self {
+impl TerminalSelector<u32> {
+	/// The selector of a search by hop count, whose caps prune when `min <= 1`.
+	pub(crate) fn new(selector: ShortestSelector, min: u32) -> Self {
+		Self::with_pruning(selector, min <= 1)
+	}
+}
+
+impl TerminalSelector<f64> {
+	/// The selector of a search by total cost, whose caps prune when `min <= 1`
+	/// and `max` is unbounded: under a bounded `max` a costlier path with fewer
+	/// hops may reach further than the cheapest one, so no path may be capped.
+	pub(crate) fn weighted(selector: ShortestSelector, min: u32, max: Option<u32>) -> Self {
+		Self::with_pruning(selector, min <= 1 && max.is_none())
+	}
+}
+
+impl<L: Copy + PartialEq> TerminalSelector<L> {
+	fn with_pruning(selector: ShortestSelector, prune: bool) -> Self {
+		let one = matches!(
+			selector,
+			ShortestSelector::AnyShortest
+				| ShortestSelector::AllShortest
+				| ShortestSelector::Any {
+					count: 1
+				} | ShortestSelector::Counted(1)
+				| ShortestSelector::CountedGroups(1)
+		);
 		Self {
 			selector,
-			prune: min <= 1,
+			prune: prune && one,
 			any_emitted: HashSet::new(),
 			best_emit_depth: HashMap::new(),
 			counts: HashMap::new(),
@@ -175,14 +234,14 @@ impl TerminalSelector {
 		matches!(self.selector, ShortestSelector::AllShortest | ShortestSelector::CountedGroups(_))
 	}
 
-	/// Record the source as already extended at depth 0 so a later cycle back
-	/// onto it is bounded by the cap (only when pruning is active).
-	fn mark_source(&mut self, source: &RecordId) {
+	/// Record the source as already extended at length `zero` so a later cycle
+	/// back onto it is bounded by the cap (only when pruning is active).
+	pub(crate) fn mark_source(&mut self, source: &RecordId, zero: L) {
 		if !self.prune {
 			return;
 		}
 		if self.depth_based() {
-			self.extend_groups.insert(source.clone(), (1, 0));
+			self.extend_groups.insert(source.clone(), (1, Some(zero)));
 		} else {
 			self.extend_count.insert(source.clone(), 1);
 		}
@@ -190,7 +249,7 @@ impl TerminalSelector {
 
 	/// Whether an in-window arrival at `terminal` at `depth` should be emitted,
 	/// recording it.
-	fn should_emit(&mut self, terminal: &RecordId, depth: u32) -> bool {
+	pub(crate) fn should_emit(&mut self, terminal: &RecordId, depth: L) -> bool {
 		match self.selector {
 			ShortestSelector::AnyShortest => self.any_emitted.insert(terminal.clone()),
 			ShortestSelector::AllShortest => match self.best_emit_depth.get(terminal).copied() {
@@ -213,13 +272,13 @@ impl TerminalSelector {
 				}
 			}
 			ShortestSelector::CountedGroups(k) => {
-				let entry = self.groups.entry(terminal.clone()).or_insert((0, u32::MAX));
+				let entry = self.groups.entry(terminal.clone()).or_insert((0, None));
 				let (groups_seen, last_len) = *entry;
-				if last_len == depth {
+				if last_len == Some(depth) {
 					// Another path of a length already counted for this terminal.
 					true
 				} else if groups_seen < k {
-					*entry = (groups_seen + 1, depth);
+					*entry = (groups_seen + 1, Some(depth));
 					true
 				} else {
 					false
@@ -230,29 +289,24 @@ impl TerminalSelector {
 
 	/// Whether a path reaching `tip` at `depth` should be extended (enqueued).
 	///
-	/// With pruning active (`min <= 1`), each node is extended from at most `k`
-	/// paths (count-based selectors) or across its `k` smallest distinct depths
-	/// (depth-based selectors). For `k == 1` this is the exact visit-once /
-	/// shortest-path-DAG traversal (shortest paths are simple, so the bound never
-	/// drops one). For `k > 1` it is the standard per-node k-shortest relaxation:
-	/// exact on graphs whose k-shortest paths are simple (the common case) and a
-	/// sound upper bound on work otherwise. For an arbitrary-path `ANY [k]` it is
-	/// always exact (k valid paths per terminal is a valid answer). Without
-	/// pruning (`min > 1`) every path is kept; edge-uniqueness + the per-source
-	/// row budget terminate the search.
-	fn should_extend(&mut self, tip: &RecordId, depth: u32) -> bool {
+	/// With pruning active (`min <= 1` and a cap of one), each node is extended
+	/// from one path (count-based selectors) or across its smallest depth
+	/// (depth-based selectors): the exact visit-once / shortest-path-DAG
+	/// traversal, since shortest paths are simple. Without pruning every path is
+	/// kept; edge-uniqueness + the per-source row budget terminate the search.
+	pub(crate) fn should_extend(&mut self, tip: &RecordId, depth: L) -> bool {
 		if !self.prune {
 			return true;
 		}
 		let cap = self.extend_cap();
 		if self.depth_based() {
-			let entry = self.extend_groups.entry(tip.clone()).or_insert((0, u32::MAX));
+			let entry = self.extend_groups.entry(tip.clone()).or_insert((0, None));
 			let (seen, last) = *entry;
-			if last == depth {
+			if last == Some(depth) {
 				// Another sub-path at a depth already opened — needed for the ties.
 				true
 			} else if seen < cap {
-				*entry = (seen + 1, depth);
+				*entry = (seen + 1, Some(depth));
 				true
 			} else {
 				false
@@ -285,21 +339,33 @@ pub(crate) async fn expand_shortest(
 	out: &mut Vec<Value>,
 	flush: &mut dyn PathFlush,
 ) -> FlowResult<bool> {
-	let db_ctx = ctx.database()?;
-	let txn = ctx.txn();
-	let ns_id = db_ctx.ns_ctx.ns.namespace_id;
-	let db_id = db_ctx.db.database_id;
-	let version = ctx.version_stamp();
-	let dir = scan_dir(params.direction);
-	let tgt_field = target_field(params.direction);
-	let path_row_limit = params.path_row_limit;
+	let selector = TerminalSelector::new(selector, params.min);
+	walk::<Fifo<_>>(ctx, params, Some(selector), caches, row, out, flush).await
+}
 
-	let Some(source_rid) = source_record_id(row, &params.source) else {
-		debug!(
-			target: "surrealdb::exec::shortest_path_expand",
-			"ShortestPathExpand source binding {} is not a bound node; dropping row",
-			params.source,
-		);
+/// The paths from the node bound at `params.source` in `row` that `selector`
+/// keeps when paths are ranked by total cost, `cost` answering the cost of
+/// each hop, as the rows of `out`: cheapest first, so a terminal is settled in
+/// non-decreasing cost, with a full batch handed to `flush` as it forms.
+/// Selection and the per-source budget (frontier pushes and emits) are per
+/// source row.
+///
+/// Fails when a hop's cost is not a finite number of at least 0. `false` once
+/// `flush` refused a batch, which ends the search.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn expand_cheapest(
+	ctx: &ExecutionContext,
+	params: &PathParams,
+	selector: ShortestSelector,
+	cost: &mut dyn HopCost,
+	caches: &mut PathCaches,
+	row: &Value,
+	out: &mut Vec<Value>,
+	flush: &mut dyn PathFlush,
+) -> FlowResult<bool> {
+	// Fail on a context without a database before reading the row.
+	ctx.database()?;
+	let Some(source) = super::path_expand::source_record_id(row, &params.source) else {
 		return Ok(true);
 	};
 	let source_obj = if let Value::Object(obj) = row {
@@ -307,173 +373,29 @@ pub(crate) async fn expand_shortest(
 	} else {
 		Value::Null
 	};
-
-	// Per-source budget (frontier pushes + emits) and selector state.
-	let mut path_count: usize = 0;
-	let mut state = TerminalSelector::new(selector, params.min);
-	state.mark_source(&source_rid);
-
-	// --- Zero-length path: the source is its own terminal at depth 0.
-	// Emitted iff min == 0, the source passes the label, and the selector
-	// admits it.
-	if params.min == 0
-		&& node_passes_label(&source_obj, params.target_label.as_ref())
-		&& state.should_emit(&source_rid, 0)
-	{
-		path_count += 1;
-		if path_count > path_row_limit {
-			return Err(path_rows_exceeded(path_row_limit));
-		}
-		let assembled = assemble_row(
-			row,
-			&params.target_binding,
-			source_obj.clone(),
-			params.group_binding.as_deref(),
-			&[],
-			params.path_binding.as_deref(),
-			std::slice::from_ref(&source_obj),
-		);
-		if !push_row(params, out, assembled, flush).await? {
-			return Ok(false);
-		}
-	}
-
-	// --- BFS frontier (FIFO => non-decreasing depth).
-	let mut queue: VecDeque<PartialPath> = VecDeque::new();
-	if params.extends_past(0) {
-		path_count += 1;
-		if path_count > path_row_limit {
-			return Err(path_rows_exceeded(path_row_limit));
-		}
-		queue.push_back(PartialPath {
-			tip: source_rid.clone(),
-			edges: Vec::new(),
-			nodes: vec![source_obj.clone()],
-		});
-	}
-
-	while let Some(path) = queue.pop_front() {
-		crate::exec::vm::fuel::tick(ctx, 1).await?;
-		let depth = path.depth();
-
-		// Enumerate the tip's adjacency, retaining only edges not already on
-		// the path (DIFFERENT EDGES), filtered per streamed item. Same scan as
-		// path expansion.
-		let mut edge_ids: Vec<RecordId> = Vec::new();
-		let mut decoded_targets: Vec<Option<RecordId>> = Vec::new();
-		collect_adjacency(
-			&txn,
-			ns_id,
-			db_id,
-			&path.tip,
-			dir,
-			&params.edge_specs,
-			ctx,
-			version,
-			&mut caches.adjacency,
-			|item| {
-				if !path.contains_edge(&item.edge) {
-					edge_ids.push(item.edge);
-					decoded_targets.push(item.target);
-				}
-				Ok(())
-			},
-		)
-		.await?;
-
-		if edge_ids.is_empty() {
-			continue;
-		}
-
-		let edge_objs = resolve_with_field_state(ctx, &mut caches.edges, &edge_ids).await?;
-
-		let mut step_edges: Vec<(RecordId, Value)> = Vec::new();
-		let mut node_ids: Vec<RecordId> = Vec::new();
-		for ((edge_id, decoded_target), edge_obj) in
-			edge_ids.into_iter().zip(decoded_targets).zip(edge_objs)
-		{
-			let Some(edge_obj) = edge_obj else {
-				continue;
-			};
-			let next_id = decoded_target.or_else(|| edge_target(&edge_obj, tgt_field));
-			let Some(next_id) = next_id else {
-				continue;
-			};
-			step_edges.push((edge_id, edge_obj));
-			node_ids.push(next_id);
-		}
-
-		if node_ids.is_empty() {
-			continue;
-		}
-
-		let node_objs = resolve_with_field_state(ctx, &mut caches.nodes, &node_ids).await?;
-
-		let new_depth = depth + 1;
-		for ((edge_id, edge_obj), node_obj) in step_edges.into_iter().zip(node_objs) {
-			let Some(node_obj) = node_obj else {
-				continue;
-			};
-			let Some(target_id) = node_id(&node_obj) else {
-				// A node without an id cannot be an endpoint or be
-				// deduplicated; skip it.
-				continue;
-			};
-
-			let kind = step_kind(params.mode, &path.nodes, &target_id);
-			if matches!(kind, StepKind::Reject) {
-				continue;
-			}
-
-			let mut edges = path.edges.clone();
-			edges.push((edge_id, edge_obj));
-			let mut nodes = path.nodes.clone();
-			nodes.push(node_obj.clone());
-
-			// Emit when in window, label-passing, and the selector admits this
-			// arrival at `target_id`.
-			if params.emits_at(new_depth)
-				&& node_passes_label(&node_obj, params.target_label.as_ref())
-				&& state.should_emit(&target_id, new_depth)
-			{
-				path_count += 1;
-				if path_count > path_row_limit {
-					return Err(path_rows_exceeded(path_row_limit));
-				}
-				let (group, path_arr) = build_group_and_path(&nodes, &edges, params.reversed);
-				let assembled = assemble_row(
-					row,
-					&params.target_binding,
-					node_obj.clone(),
-					params.group_binding.as_deref(),
-					&group,
-					params.path_binding.as_deref(),
-					&path_arr,
-				);
-				if !push_row(params, out, assembled, flush).await? {
-					return Ok(false);
-				}
-			}
-
-			// Extend when the mode permits (a SIMPLE close does not) another
-			// hop is allowed, and the selector's frontier pruning admits it.
-			if matches!(kind, StepKind::EmitAndExtend)
-				&& params.extends_past(new_depth)
-				&& state.should_extend(&target_id, new_depth)
-			{
-				path_count += 1;
-				if path_count > path_row_limit {
-					return Err(path_rows_exceeded(path_row_limit));
-				}
-				queue.push_back(PartialPath {
-					tip: target_id,
-					edges,
-					nodes,
-				});
-			}
-		}
-	}
-	Ok(true)
+	let policy = WeightedWalk {
+		params,
+		row,
+		source,
+		selector: TerminalSelector::weighted(selector, params.min, params.max),
+		path_count: 0,
+	};
+	let mut expander = WeightedExpander::new(ctx, params, caches, cost);
+	let mut sink = BatchSink {
+		params,
+		out,
+		flush,
+	};
+	// The pattern's own bounds stop each branch, so the search has no depth cap of its own.
+	let outcome = traverse::<_, BestFirst<CostedPath>>(
+		&source_obj,
+		&mut expander,
+		policy,
+		u32::MAX,
+		&mut sink,
+	)
+	.await?;
+	Ok(!matches!(outcome, Outcome::Stopped))
 }
 
 #[cfg(test)]
@@ -517,30 +439,31 @@ mod tests {
 	}
 
 	#[test]
-	fn counted_emits_k_and_extends_up_to_k() {
+	fn counted_emits_k_and_caps_no_extension() {
 		let mut s = TerminalSelector::new(ShortestSelector::Counted(2), 1);
 		let t = rid("t");
 		assert!(s.should_emit(&t, 2));
 		assert!(s.should_emit(&t, 3));
 		assert!(!s.should_emit(&t, 4)); // k == 2 reached
-		// Count-based extension cap: each node extends at most k = 2 paths.
+		// A cap of two could fill with paths a repeated edge keeps from going on.
 		let x = rid("x");
 		assert!(s.should_extend(&x, 1));
 		assert!(s.should_extend(&x, 1));
-		assert!(!s.should_extend(&x, 5)); // 3rd extension pruned
+		assert!(s.should_extend(&x, 5));
 	}
 
 	#[test]
-	fn counted_groups_extends_k_distinct_depths() {
-		let mut s = TerminalSelector::new(ShortestSelector::CountedGroups(2), 1);
+	fn one_group_extends_the_least_depth_only() {
+		let mut s = TerminalSelector::new(ShortestSelector::CountedGroups(1), 1);
 		let x = rid("x");
-		// Depth-based cap: extend across the k = 2 smallest distinct depths, all
-		// ties at each; the 3rd distinct depth is pruned.
-		assert!(s.should_extend(&x, 1)); // depth 1, group 1
+		assert!(s.should_extend(&x, 1)); // depth 1
 		assert!(s.should_extend(&x, 1)); // tie at depth 1
-		assert!(s.should_extend(&x, 2)); // depth 2, group 2
-		assert!(s.should_extend(&x, 2)); // tie at depth 2
-		assert!(!s.should_extend(&x, 3)); // 3rd distinct depth pruned
+		assert!(!s.should_extend(&x, 2)); // a deeper arrival is pruned
+		// Two groups cap nothing.
+		let mut s = TerminalSelector::new(ShortestSelector::CountedGroups(2), 1);
+		assert!(s.should_extend(&x, 1));
+		assert!(s.should_extend(&x, 2));
+		assert!(s.should_extend(&x, 3));
 	}
 
 	#[test]
@@ -552,6 +475,45 @@ mod tests {
 		assert!(s.should_emit(&t, 3)); // group 2 (len 3)
 		assert!(s.should_emit(&t, 3)); // same group
 		assert!(!s.should_emit(&t, 4)); // would be a 3rd group
+	}
+
+	#[test]
+	fn weighted_selectors_compare_costs() {
+		let t = rid("t");
+		// ALL CHEAPEST: every arrival tied at the first (minimum) cost.
+		let mut s = TerminalSelector::weighted(ShortestSelector::AllShortest, 1, None);
+		assert!(s.should_emit(&t, 2.5));
+		assert!(s.should_emit(&t, 2.5));
+		assert!(!s.should_emit(&t, 3.0));
+		// CHEAPEST 2 GROUPS: the two smallest distinct costs, every tie in each.
+		let mut s = TerminalSelector::weighted(ShortestSelector::CountedGroups(2), 1, None);
+		assert!(s.should_emit(&t, 1.0));
+		assert!(s.should_emit(&t, 1.5));
+		assert!(s.should_emit(&t, 1.5));
+		assert!(!s.should_emit(&t, 4.0));
+		// CHEAPEST 1 GROUP: every arrival at a node's least cost extends, no costlier one.
+		let mut s = TerminalSelector::weighted(ShortestSelector::CountedGroups(1), 1, None);
+		let x = rid("x");
+		assert!(s.should_extend(&x, 0.75));
+		assert!(s.should_extend(&x, 0.75));
+		assert!(!s.should_extend(&x, 1.0));
+	}
+
+	#[test]
+	fn weighted_pruning_needs_an_unbounded_max() {
+		let x = rid("x");
+		// Unbounded: ANY CHEAPEST extends each node from its cheapest path only.
+		let mut s = TerminalSelector::weighted(ShortestSelector::AnyShortest, 1, None);
+		assert!(s.should_extend(&x, 1.0));
+		assert!(!s.should_extend(&x, 2.0));
+		// Bounded: a costlier path with fewer hops may reach further, so no cap.
+		let mut s = TerminalSelector::weighted(ShortestSelector::AnyShortest, 1, Some(3));
+		assert!(s.should_extend(&x, 1.0));
+		assert!(s.should_extend(&x, 2.0));
+		// A window above one disables the caps as it does by hop count.
+		let mut s = TerminalSelector::weighted(ShortestSelector::AnyShortest, 2, None);
+		assert!(s.should_extend(&x, 1.0));
+		assert!(s.should_extend(&x, 2.0));
 	}
 
 	#[test]

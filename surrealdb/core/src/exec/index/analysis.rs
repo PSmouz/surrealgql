@@ -14,7 +14,8 @@ use super::access_path::{
 use crate::catalog::{Index, IndexDefinition, KeyStructure, spells_normalised_decimal_keys};
 use crate::exec::planner::util::{
 	KnnQueryVector, KnnVectorClass, classify_knn_vector, expr_contains_matches,
-	idiom_matches_column_in, idiom_matches_containment, try_bound_operand, try_literal_to_value,
+	idiom_matches_column_in, idiom_matches_containment, try_bound_operand_with_params,
+	try_literal_to_value,
 };
 use crate::expr::logical::{LogicalCall, LogicalExpr, LogicalOrdering};
 use crate::expr::operator::{MatchesOperator, NearestNeighbor, PrefixOperator};
@@ -32,6 +33,11 @@ pub struct IndexAnalyzer<'a> {
 	/// The values of the parameters a KNN operator names as its query vector
 	/// (see [`KnnQueryVectors`]).
 	knn_query_vectors: Option<&'a KnnQueryVectors>,
+	/// The points the parameters of a `geo::distance` sort key hold (see
+	/// [`GeoDistanceCenters`]).
+	geo_centers: Option<&'a GeoDistanceCenters>,
+	/// Whether a table permission predicate governs the caller's reads of the table.
+	permissioned: bool,
 	/// Per index of `indexes`, whether a containment leaf may not seek each
 	/// column; a column past the end of its index's flags may be sought.
 	/// `None` withholds nothing.
@@ -83,6 +89,12 @@ pub struct IndexAnalyzer<'a> {
 	/// [`super::access_path::ElementColumns::elements_or_nullish`]); a column
 	/// past the end of its index's flags does not. `None` knows of none.
 	elements_or_nullish: Option<Arc<[super::access_path::ColumnFlags]>>,
+	/// Per index of `indexes`, whether each plain column's declared kind admits
+	/// only booleans and nullish values (see
+	/// [`super::access_path::ElementColumns::low_cardinality`]); a column past
+	/// the end of its index's flags does not. `None` knows of none. Carried on
+	/// each [`IndexRef`] made.
+	low_cardinality: Option<Arc<[super::access_path::ColumnFlags]>>,
 	/// Memoized Hilbert cell coverings and spherical area fractions computed
 	/// during this analyzer's lifetime, keyed by a 64-bit hash of
 	/// `(predicate, include_ancestors, max_ops)` and verified by equality on
@@ -101,6 +113,11 @@ type SpatialPlanCacheBucket =
 /// once, and a KNN operator naming one reads its vector here.
 pub type KnnQueryVectors = HashMap<String, Arc<[Number]>>;
 
+/// The `(longitude, latitude)` of the point each parameter of an `ORDER BY geo::distance(..)` key
+/// holds at plan time, by parameter name. A parameter that holds anything but one point is absent,
+/// and the key it is an argument of is answered by the sort alone.
+pub type GeoDistanceCenters = HashMap<String, (f64, f64)>;
+
 impl<'a> IndexAnalyzer<'a> {
 	/// Create a new analyzer for the given table and indexes.
 	pub fn new(
@@ -112,6 +129,8 @@ impl<'a> IndexAnalyzer<'a> {
 			indexes,
 			with_hints,
 			knn_query_vectors: None,
+			geo_centers: None,
+			permissioned: false,
 			no_containment: None,
 			scalar: None,
 			registry,
@@ -122,6 +141,7 @@ impl<'a> IndexAnalyzer<'a> {
 			point_only_spatial: None,
 			non_geometry_spatial: None,
 			elements_or_nullish: None,
+			low_cardinality: None,
 			spatial_plan_cache: std::cell::RefCell::new(HashMap::new()),
 		}
 	}
@@ -211,6 +231,16 @@ impl<'a> IndexAnalyzer<'a> {
 		self
 	}
 
+	/// Know the columns `flags` marks, per index of `indexes`, as declared
+	/// boolean-only.
+	pub(crate) fn with_low_cardinality_columns(
+		mut self,
+		flags: Arc<[super::access_path::ColumnFlags]>,
+	) -> Self {
+		self.low_cardinality = Some(flags);
+		self
+	}
+
 	/// A reference to index `idx` of `indexes`, carrying which of its columns
 	/// are known to hold no array and which are datetime components of the
 	/// record id, whose entries order only by the whole second, and whether
@@ -219,6 +249,12 @@ impl<'a> IndexAnalyzer<'a> {
 		let index_ref = IndexRef::new(&self.indexes, idx);
 		let index_ref = match self.scalar.as_ref().and_then(|flags| flags.get(idx)) {
 			Some(flags) if flags.contains(&true) => index_ref.with_scalar_columns(flags.clone()),
+			_ => index_ref,
+		};
+		let index_ref = match self.low_cardinality.as_ref().and_then(|flags| flags.get(idx)) {
+			Some(flags) if flags.contains(&true) => {
+				index_ref.with_low_cardinality_columns(flags.clone())
+			}
 			_ => index_ref,
 		};
 		let Some(key) = self.key.as_deref() else {
@@ -266,11 +302,10 @@ impl<'a> IndexAnalyzer<'a> {
 	/// The seek is taken only when the column holds elements for the path, is
 	/// not withheld, and either:
 	/// - the query path itself takes every element (`tags.* CONTAINS v`, `tags[*]`), under which a
-	///   stored scalar or set evaluates to `NONE` and cannot match. The flatten step (`tags...`)
-	///   does not qualify: it returns a scalar unchanged. Nor is the rule exact: a stored object is
-	///   kept whole and a stored record link is replaced by the record it names, and either matches
-	///   a key `v` with no element entry for it, so the seek misses that record. Only evidence from
-	///   the writer can rule such values out; or
+	///   stored scalar evaluates to `NONE` and cannot match. The flatten step (`tags...`) does not
+	///   qualify: it returns a scalar unchanged. A stored set, object, or fetched record link under
+	///   `.*` is stored whole in the column (`ValueShape::Whole`), which withholds the column on a
+	///   tracked index ([`super::access_path::with_array_columns_as_elements`]); or
 	/// - the seek on the column is known to be complete ([`Self::element_seek_is_complete`]).
 	fn seeks_containment(&self, idx: usize, col: usize, path: &LogicalExpr) -> bool {
 		let withheld = self
@@ -301,11 +336,13 @@ impl<'a> IndexAnalyzer<'a> {
 	///
 	/// The column takes every element of a path of plain fields, and the
 	/// index has recorded storing nothing whole in it. A value at the path
-	/// that contains `v` is then an array or a set holding `v` (listed under
-	/// `v`), or a value whose elements the path does not take — a scalar,
-	/// whose column value is `NONE` — while an object, the one other value
-	/// that contains a key, would have been stored whole. The seek is a
-	/// superset: the leaf is judged again over every record it yields.
+	/// that contains a non-record-id `v` is then an array holding `v` (listed
+	/// under `v`), or a value whose elements the path does not take — a scalar,
+	/// whose column value is `NONE` — while a set or an object would have been
+	/// stored whole. A sought `RecordId` is excluded by
+	/// [`Self::containment_with_nullish`], since `.*` replaces a `RecordId`
+	/// element of an array with the record it names. The seek is a superset:
+	/// the leaf is judged again over every record it yields.
 	fn seeks_containment_with_nullish(&self, idx: usize, col: usize, path: &LogicalExpr) -> bool {
 		let flagged = |flags: &Option<Arc<[super::access_path::ColumnFlags]>>| {
 			flags.as_ref().is_some_and(|flags| {
@@ -322,6 +359,20 @@ impl<'a> IndexAnalyzer<'a> {
 	/// operand is a parameter from `vectors`.
 	pub fn with_knn_query_vectors(mut self, vectors: &'a KnnQueryVectors) -> Self {
 		self.knn_query_vectors = Some(vectors);
+		self
+	}
+
+	/// The analyzer reading the centre of a `geo::distance` sort key whose argument is a
+	/// parameter from `centers`.
+	pub fn with_geo_centers(mut self, centers: &'a GeoDistanceCenters) -> Self {
+		self.geo_centers = Some(centers);
+		self
+	}
+
+	/// The analyzer for a caller whose reads of the table a table permission predicate governs,
+	/// where `permissioned`.
+	pub(crate) fn with_permissioned(mut self, permissioned: bool) -> Self {
+		self.permissioned = permissioned;
 		self
 	}
 
@@ -357,6 +408,10 @@ impl<'a> IndexAnalyzer<'a> {
 		if let Some(ordering) = order {
 			self.analyze_order(ordering, &mut candidates);
 		}
+
+		// Partial indexes hold only rows matching their WHERE predicate; refuse
+		// any candidate whose partial predicate is not implied by the query WHERE.
+		candidates.retain(|c| self.partial_index_admitted(c.index_ref.definition(), cond));
 
 		// Filter out indexes not allowed by WITH hints. A KNN candidate is
 		// exempt: the KNN operator can only be computed by its KnnScan, so it
@@ -439,6 +494,17 @@ impl<'a> IndexAnalyzer<'a> {
 		or_expr: &LogicalExpr,
 		direction: Direction,
 	) -> Option<(AccessPath, u32)> {
+		self.or_union_branches(or_expr, direction).map(|(path, score, _)| (path, score))
+	}
+
+	/// [`Self::or_union_from_expr`], also answering whether the union holds exactly one path per
+	/// OR branch, in the branches' order: no branch was dropped as empty and none expanded into
+	/// spatial cell ranges.
+	fn or_union_branches(
+		&self,
+		or_expr: &LogicalExpr,
+		direction: Direction,
+	) -> Option<(AccessPath, u32, bool)> {
 		// Flatten OR branches from the expression tree
 		let mut branches = Vec::new();
 		Self::flatten_or(or_expr, &mut branches);
@@ -458,8 +524,13 @@ impl<'a> IndexAnalyzer<'a> {
 		let mut branch_paths = Vec::with_capacity(branches.len());
 		let mut min_score = u32::MAX;
 		let mut total_spatial_area = 0.0_f64;
+		let mut one_path_per_branch = true;
 		for branch_expr in branches {
-			let candidates = self.analyze(Some(branch_expr), None);
+			let candidates: Vec<_> = self
+				.analyze(Some(branch_expr), None)
+				.into_iter()
+				.filter(|c| !c.access.has_param())
+				.collect();
 			let branch_score = candidates.iter().map(|c| c.score()).max().unwrap_or(0);
 			if let Some((
 				AccessPath::Union {
@@ -478,6 +549,7 @@ impl<'a> IndexAnalyzer<'a> {
 				if branch_paths.len() + paths.len() > surrealdb_idx::spatial::MAX_SPATIAL_SCAN_OPS {
 					return None;
 				}
+				one_path_per_branch = false;
 				branch_paths.extend(paths);
 				if pinned_cols == 0 {
 					total_spatial_area = (total_spatial_area + branch_area).clamp(0.0, 1.0);
@@ -502,6 +574,7 @@ impl<'a> IndexAnalyzer<'a> {
 					// it contributes no rows to the OR, so drop it. Note:
 					// `build_union_sub_operator` has no arm for EmptyScan
 					// and would error otherwise.
+					one_path_per_branch = false;
 					continue;
 				}
 				AccessPath::BTreeScan {
@@ -528,14 +601,14 @@ impl<'a> IndexAnalyzer<'a> {
 
 		// If every branch turned out to be empty the whole OR is empty.
 		if branch_paths.is_empty() {
-			return Some((AccessPath::EmptyScan, u32::MAX));
+			return Some((AccessPath::EmptyScan, u32::MAX, false));
 		}
 
 		// A single surviving branch is a degenerate union — return it
 		// directly rather than wrapping in `AccessPath::Union(...)`
 		// (the planner's union dispatch expects ≥ 2 sub-paths).
 		if branch_paths.len() == 1 {
-			return branch_paths.into_iter().next().map(|p| (p, min_score));
+			return branch_paths.into_iter().next().map(|p| (p, min_score, false));
 		}
 
 		// OR branches are independent predicates that may both hold
@@ -547,6 +620,7 @@ impl<'a> IndexAnalyzer<'a> {
 				dedupe: true,
 			},
 			min_score,
+			one_path_per_branch,
 		))
 	}
 
@@ -715,6 +789,47 @@ impl<'a> IndexAnalyzer<'a> {
 			}
 		}
 
+		// The candidates hold one full-text match per index. Every other `MATCHES` conjunct over
+		// an index already in the intersection, with a query of its own, narrows it as well, so
+		// each becomes a branch too rather than a residual filter judged on every record.
+		if and_children.iter().any(|child| matches!(child, BitmapPlan::FullText { .. })) {
+			for conjunct in &conjuncts {
+				let mut matched = Vec::new();
+				self.analyze_condition(conjunct, &mut matched);
+				for c in matched {
+					let BTreeAccess::FullText {
+						query,
+						operator,
+					} = &c.access
+					else {
+						continue;
+					};
+					let held = and_children.iter().any(|child| {
+						matches!(
+							child,
+							BitmapPlan::FullText {
+								index_ref,
+								query: held,
+								operator: held_operator,
+							} if index_ref.idx == c.index_ref.idx
+								&& held == query
+								&& held_operator == operator
+						)
+					});
+					let fused = and_children.iter().any(|child| {
+						matches!(child, BitmapPlan::FullText { index_ref, .. }
+							if index_ref.idx == c.index_ref.idx)
+					});
+					if fused
+						&& !held && let Some(leaf) = Self::bitmap_leaf_from_candidate(&c)
+					{
+						and_children.push(leaf);
+						and_children_cols.push(Vec::new());
+					}
+				}
+			}
+		}
+
 		// OR / IN / containment conjuncts become union members when every
 		// branch is independently bitmap-capable.
 		for conjunct in &conjuncts {
@@ -742,8 +857,32 @@ impl<'a> IndexAnalyzer<'a> {
 			if let Some(path) = path
 				&& let Some(node) = Self::bitmap_plan_from_access_path(&path)
 			{
-				and_children.push(node);
-				and_children_cols.push(Vec::new());
+				if node.anchor_is_materialized()
+					&& and_children_cols.first().is_some_and(Vec::is_empty)
+					&& !and_children[0].anchor_is_materialized()
+				{
+					and_children.insert(0, node);
+					and_children_cols.insert(0, Vec::new());
+				} else {
+					and_children.push(node);
+					and_children_cols.push(Vec::new());
+				}
+			}
+		}
+
+		// Plain containment over a tracked element column (`read CONTAINSANY C`,
+		// `tags CONTAINS v`) seeks the target values together with `NONE` and
+		// `NULL`. Appended only alongside an existing anchor (and never against a
+		// <=1-row unique anchor) so the nullish keys are always bounded by the
+		// adaptive sibling budget and dropped on overflow.
+		if !and_children.is_empty() && !anchor_at_most_one_row {
+			for conjunct in &conjuncts {
+				if let Some(path) = self.try_nullish_containment(Some(conjunct), Direction::Forward)
+					&& let Some(node) = Self::bitmap_plan_from_access_path(&path)
+				{
+					and_children.push(node);
+					and_children_cols.push(Vec::new());
+				}
 			}
 		}
 
@@ -877,14 +1016,56 @@ impl<'a> IndexAnalyzer<'a> {
 		) {
 			return None;
 		}
-		let (path, _) = self.or_union_from_expr(cond, direction)?;
-		if let BitmapPlan::Or(children) = Self::bitmap_plan_from_access_path(&path)?
+		let (path, _, one_path_per_branch) = self.or_union_branches(cond, direction)?;
+		if let BitmapPlan::Or(mut children) = Self::bitmap_plan_from_access_path(&path)?
 			&& children.len() >= 2
 			&& !Self::equality_branches_disjoint(&children)
 		{
+			if one_path_per_branch {
+				self.intersect_and_branches(cond, &mut children);
+			}
 			Some((BitmapPlan::Or(children), path))
 		} else {
 			None
+		}
+	}
+
+	/// Narrow each union member answering an AND branch to that branch's intersection.
+	///
+	/// The union's member for `A AND B` is the leaf of the branch's best single candidate, a
+	/// superset of the branch that every other conjunct then judges per record. When the branch
+	/// fuses ([`Self::try_bitmap_fusion`]) into a plan holding that same leaf, the plan replaces
+	/// it: the plan is still a superset of the branch, and only a subset of the leaf's records is
+	/// read. `children` holds exactly one member per branch of `cond`, in the branches' order
+	/// ([`Self::or_union_branches`]); a member is replaced only when the fused plan holds it.
+	fn intersect_and_branches(&self, cond: &LogicalExpr, children: &mut [BitmapPlan]) {
+		let mut branches = Vec::new();
+		Self::flatten_or(cond, &mut branches);
+		if branches.len() != children.len() {
+			return;
+		}
+		for (branch, child) in branches.into_iter().zip(children.iter_mut()) {
+			if !matches!(
+				branch,
+				LogicalExpr::Binary {
+					op: BinaryOperator::And,
+					..
+				}
+			) {
+				continue;
+			}
+			let candidates = self.analyze(Some(branch), None);
+			// No subtraction: a column is never claimed to hold one entry per record, so the
+			// fused plan only intersects and over-approximates the branch.
+			let Some(fused) = self.try_bitmap_fusion(Some(branch), &candidates, &|_, _| false)
+			else {
+				continue;
+			};
+			if let BitmapPlan::And(members) = &fused
+				&& members.contains(child)
+			{
+				*child = fused;
+			}
 		}
 	}
 
@@ -949,7 +1130,7 @@ impl<'a> IndexAnalyzer<'a> {
 	/// feeds, see [`Self::try_knn_prefilter`]), and a full-range scan (no
 	/// WHERE selectivity) contributes nothing to an intersection.
 	fn bitmap_capable_candidate(c: &IndexCandidate) -> bool {
-		if c.empty {
+		if c.empty || c.access.has_param() {
 			return false;
 		}
 		match &c.access {
@@ -975,6 +1156,9 @@ impl<'a> IndexAnalyzer<'a> {
 	/// The index columns a candidate pins, used to skip branches made
 	/// redundant by an already-selected candidate.
 	fn candidate_pinned_columns(c: &IndexCandidate) -> Vec<Idiom> {
+		if c.index_ref.has_key_exprs() {
+			return Vec::new();
+		}
 		let cols = &c.index_ref.definition().cols;
 		match &c.access {
 			BTreeAccess::Equality(_)
@@ -1004,7 +1188,7 @@ impl<'a> IndexAnalyzer<'a> {
 	/// [`Self::try_match_comparison`]) or as a rangeless compound prefix
 	/// covering every column, and none of the pinned values is exempt from
 	/// uniqueness ([`IndexDefinition::exempts_from_uniqueness`]).
-	fn candidate_returns_at_most_one_row(c: &IndexCandidate) -> bool {
+	pub(super) fn candidate_returns_at_most_one_row(c: &IndexCandidate) -> bool {
 		if !c.index_ref.is_unique() {
 			return false;
 		}
@@ -1034,6 +1218,9 @@ impl<'a> IndexAnalyzer<'a> {
 
 	/// Convert a positive candidate into a bitmap leaf.
 	fn bitmap_leaf_from_candidate(c: &IndexCandidate) -> Option<BitmapPlan> {
+		if c.access.has_param() {
+			return None;
+		}
 		match &c.access {
 			BTreeAccess::Equality(_)
 			| BTreeAccess::Range {
@@ -1072,7 +1259,7 @@ impl<'a> IndexAnalyzer<'a> {
 				access,
 				..
 			} => {
-				if !index_ref.definition().has_entry_doc_ids() {
+				if access.has_param() || !index_ref.definition().has_entry_doc_ids() {
 					return None;
 				}
 				Some(BitmapPlan::BTree {
@@ -1271,9 +1458,12 @@ impl<'a> IndexAnalyzer<'a> {
 	/// correct any approximation, so *every* conjunct must be exactly
 	/// represented by its branch bitmap (see [`Self::bitmap_exact_plan`]);
 	/// a single non-qualifying conjunct disqualifies the plan. A single-conjunct
-	/// WHERE clause is admitted only when it is an exact point-only spatial
-	/// predicate ([`Self::try_spatial_exact_bitmap_plan`]); all other
-	/// single-conjunct WHERE clauses are left to the single-index key-only count.
+	/// WHERE clause is admitted only when it is a full-text `MATCHES`, or an `OR`
+	/// of them, whose merged posting bitmap is its truth set (no key-only count
+	/// answers a `MATCHES`, so the alternative fetches every hit), or an exact
+	/// point-only spatial predicate ([`Self::try_spatial_exact_bitmap_plan`]);
+	/// all other single-conjunct WHERE clauses are left to the single-index
+	/// key-only count.
 	pub(crate) fn try_bitmap_count_fusion(
 		&self,
 		cond: &LogicalExpr,
@@ -1289,6 +1479,11 @@ impl<'a> IndexAnalyzer<'a> {
 		Self::flatten_and(cond, &mut conjuncts);
 		if conjuncts.len() < 2 {
 			if conjuncts.len() == 1 && Self::as_negated_expr(conjuncts[0]).is_none() {
+				if let Some(plan) = self.bitmap_exact_plan(conjuncts[0], exact_col)
+					&& Self::is_full_text_only(&plan)
+				{
+					return Some(plan);
+				}
 				return self.try_spatial_exact_bitmap_plan(conjuncts[0], None);
 			}
 			return None;
@@ -1333,6 +1528,27 @@ impl<'a> IndexAnalyzer<'a> {
 		})
 	}
 
+	/// Whether `plan` reads full-text posting bitmaps alone: a `MATCHES` leaf, or
+	/// a union of plans that do.
+	fn is_full_text_only(plan: &BitmapPlan) -> bool {
+		match plan {
+			BitmapPlan::FullText {
+				..
+			} => true,
+			BitmapPlan::Or(children) => children.iter().all(Self::is_full_text_only),
+			BitmapPlan::BTree {
+				..
+			}
+			| BitmapPlan::Graph {
+				..
+			}
+			| BitmapPlan::And(_)
+			| BitmapPlan::AndNot {
+				..
+			} => false,
+		}
+	}
+
 	/// Build a bitmap plan that *exactly* equals a predicate's truth set —
 	/// `bitmap(B) == truth(B)` — as required wherever no residual filter can
 	/// correct an approximation: the subtract side of an AND-NOT (an inexact
@@ -1355,28 +1571,33 @@ impl<'a> IndexAnalyzer<'a> {
 		inner: &LogicalExpr,
 		exact_col: &dyn Fn(&IndexRef, usize) -> bool,
 	) -> Option<BitmapPlan> {
-		self.bitmap_plan_of(inner, &|c| match &c.access {
-			BTreeAccess::FullText {
-				..
-			} => true,
-			// A range over a datetime component of the record id lists records
-			// whose datetime lies in the second of a bound, not beyond it, so
-			// its bitmap is a superset of the truth set.
-			access if super::derived_columns::range_is_widened(&c.index_ref, access) => false,
-			BTreeAccess::Equality(_)
-			| BTreeAccess::Range {
-				..
+		self.bitmap_plan_of(inner, &|c| {
+			if c.index_ref.is_partial() || c.index_ref.has_key_exprs() {
+				return false;
 			}
-			| BTreeAccess::Compound {
-				..
-			}
-			| BTreeAccess::Knn {
-				..
-			} => {
-				super::access_path::range_matches_comparison(&c.index_ref, &c.access)
-					&& Self::equality_keys_cover(&c.index_ref, &c.access)
-					&& (0..Self::candidate_pinned_columns(c).len())
-						.all(|col| exact_col(&c.index_ref, col))
+			match &c.access {
+				BTreeAccess::FullText {
+					..
+				} => true,
+				// A range over a datetime component of the record id lists records
+				// whose datetime lies in the second of a bound, not beyond it, so
+				// its bitmap is a superset of the truth set.
+				access if super::derived_columns::range_is_widened(&c.index_ref, access) => false,
+				BTreeAccess::Equality(_)
+				| BTreeAccess::Range {
+					..
+				}
+				| BTreeAccess::Compound {
+					..
+				}
+				| BTreeAccess::Knn {
+					..
+				} => {
+					super::access_path::range_matches_comparison(&c.index_ref, &c.access)
+						&& Self::equality_keys_cover(&c.index_ref, &c.access)
+						&& (0..Self::candidate_pinned_columns(c).len())
+							.all(|col| exact_col(&c.index_ref, col))
+				}
 			}
 		})
 	}
@@ -1434,6 +1655,9 @@ impl<'a> IndexAnalyzer<'a> {
 	/// own, which a bitmap that stands in for the conjunct would omit. A range
 	/// bound is judged by [`super::access_path::range_matches_comparison`].
 	fn equality_keys_cover(index: &IndexDefinition, access: &BTreeAccess) -> bool {
+		if access.has_param() {
+			return false;
+		}
 		let normalised = spells_normalised_decimal_keys(index.format_version);
 		let covers = |operand: &BoundOperand| {
 			operand.as_literal().is_none_or(|value| Self::key_equality_covers(value, normalised))
@@ -1497,19 +1721,95 @@ impl<'a> IndexAnalyzer<'a> {
 		// A single predicate: analyze it in isolation and keep the best
 		// admitted candidate.
 		let candidates = self.analyze(Some(inner), None);
-		candidates
+		if let Some(leaf) = candidates
 			.into_iter()
 			.filter(|c| Self::bitmap_capable_candidate(c) && admits(c))
 			.max_by_key(|c| c.score())
 			.as_ref()
 			.and_then(Self::bitmap_leaf_from_candidate)
+		{
+			return Some(leaf);
+		}
+
+		// `field IN [v1, v2, ...]` — the union of its per-element equality
+		// leaves when every expanded branch is bitmap-capable and admitted.
+		if matches!(
+			inner,
+			LogicalExpr::Binary {
+				op: BinaryOperator::Inside,
+				..
+			}
+		) {
+			match self.try_in_expansion(Some(inner), Direction::Forward)? {
+				AccessPath::BTreeScan {
+					index_ref,
+					access,
+					..
+				} => {
+					let c = IndexCandidate {
+						index_ref,
+						access,
+						covers_order: false,
+						empty: false,
+					};
+					if Self::bitmap_capable_candidate(&c) && admits(&c) {
+						return Self::bitmap_leaf_from_candidate(&c);
+					}
+				}
+				AccessPath::Union {
+					paths,
+					dedupe: false,
+				} => {
+					let mut children = Vec::with_capacity(paths.len());
+					for path in paths {
+						let AccessPath::BTreeScan {
+							index_ref,
+							access,
+							..
+						} = path
+						else {
+							return None;
+						};
+						let c = IndexCandidate {
+							index_ref,
+							access,
+							covers_order: false,
+							empty: false,
+						};
+						if !Self::bitmap_capable_candidate(&c) || !admits(&c) {
+							return None;
+						}
+						children.push(Self::bitmap_leaf_from_candidate(&c)?);
+					}
+					return Some(BitmapPlan::Or(children));
+				}
+				AccessPath::TableScan
+				| AccessPath::EmptyScan
+				| AccessPath::KeyRange(_)
+				| AccessPath::FullTextSearch {
+					..
+				}
+				| AccessPath::KnnSearch {
+					..
+				}
+				| AccessPath::Union {
+					dedupe: true,
+					..
+				}
+				| AccessPath::BitmapFusion {
+					..
+				} => {}
+			}
+		}
+
+		None
 	}
 
 	/// A bitmap plan holding every record that satisfies `inner`, and possibly
 	/// others, whatever the indexed columns hold: an equality between a plain
 	/// column and a value [`Self::key_equality_covers`] admits for the index
 	/// answering it, answered by a b-tree leaf that pins every column it reads,
-	/// or an OR of such equalities.
+	/// or an OR / scalar `IN` list of such equalities.
 	///
 	/// A value equal to the sought one is stored under its own key, and a
 	/// record holding an array is listed under each element besides, so the
@@ -1537,15 +1837,18 @@ impl<'a> IndexAnalyzer<'a> {
 				.collect::<Option<Vec<_>>>()?;
 			Some(BitmapPlan::Or(children))
 		} else if let LogicalExpr::Binary {
-			op: BinaryOperator::Equal | BinaryOperator::ExactEqual,
+			op,
 			..
-		} = inner
+		} = inner && !matches!(op, BinaryOperator::And | BinaryOperator::Or)
 		{
-			self.bitmap_plan_of(inner, &|c| {
+			if matches!(
+				op,
+				BinaryOperator::Equal | BinaryOperator::ExactEqual | BinaryOperator::Inside
+			) && let Some(plan) = self.bitmap_plan_of(inner, &|c| {
 				let pinned_plain = || {
 					Self::candidate_pinned_columns(c)
 						.iter()
-						.all(|col| !col.0.iter().any(|p| matches!(p, Part::All | Part::Flatten)))
+						.all(super::access_path::is_plain_column)
 				};
 				let sought: &[BoundOperand] = match &c.access {
 					BTreeAccess::Equality(value) => std::slice::from_ref(value),
@@ -1574,14 +1877,9 @@ impl<'a> IndexAnalyzer<'a> {
 						.as_literal()
 						.is_some_and(|value| Self::key_equality_covers(value, normalised))
 				}) && pinned_plain()
-			})
-		} else if matches!(
-			inner,
-			LogicalExpr::Binary {
-				op,
-				..
-			} if !matches!(op, BinaryOperator::And | BinaryOperator::Or)
-		) {
+			}) {
+				return Some(plan);
+			}
 			self.try_spatial_expansion_in_context(Some(inner), context_cond, Direction::Forward)
 				.and_then(|(path, _, _)| Self::bitmap_plan_from_access_path(&path))
 		} else {
@@ -1714,32 +2012,114 @@ impl<'a> IndexAnalyzer<'a> {
 		})
 	}
 
-	/// Maximum number of array elements to expand for `field IN [...]`.
+	/// Maximum number of distinct array elements to expand for an unhinted
+	/// `field IN [...]` or array containment predicate.
 	///
-	/// Beyond this threshold, the per-operator overhead of creating individual
-	/// `IndexScan` operators inside a `UnionIndexScan` outweighs the benefit
-	/// of targeted lookups. Arrays larger than this fall back to a table scan
-	/// with a predicate filter, which performs a single sequential pass.
+	/// Beyond this heuristic threshold, per-branch cursor setup in
+	/// `UnionIndexScan` / `BitmapOr` can outweigh targeted lookups on small or
+	/// medium tables, so unhinted queries fall back to a sequential table scan
+	/// (or remaining selective indexes) unless an explicit `WITH INDEX` hint
+	/// names the index ([`Self::MAX_HINTED_IN_EXPANSION_SIZE`]).
+	pub(crate) const MAX_IN_EXPANSION_SIZE: usize = 256;
+
+	/// Structural safety ceiling on distinct array elements when an explicit
+	/// `WITH INDEX` hint names the index.
 	///
-	/// The value 32 is a heuristic, not measured against a crossover point. Raising it requires
-	/// benchmarking the per-element `UnionIndexScan` overhead vs the table-scan cost for typical
-	/// row counts. The `index_analyzer` criterion bench at
-	/// `surrealdb/core/benches/index_analyzer.rs` is the right place to
-	/// gather that signal.
-	const MAX_IN_EXPANSION_SIZE: usize = 32;
+	/// Prevents unbounded IR / cursor fan-out on pathological inputs while
+	/// honoring explicit index hints well past the default heuristic cap.
+	pub(crate) const MAX_HINTED_IN_EXPANSION_SIZE: usize = 4096;
+
+	/// Maximum number of distinct `IN` / containment elements this analyzer
+	/// will expand into per-element index probes.
+	fn max_in_expansion_size(&self) -> usize {
+		if matches!(self.with_hints, Some(With::Index(_))) {
+			Self::MAX_HINTED_IN_EXPANSION_SIZE
+		} else {
+			Self::MAX_IN_EXPANSION_SIZE
+		}
+	}
+
+	/// Position of `ix_def` in an explicit `WITH INDEX` list, or `0` when
+	/// unhinted. Returns `None` if `WITH INDEX` is active and omits `ix_def`.
+	fn hint_priority(&self, ix_def: &IndexDefinition) -> Option<usize> {
+		match self.with_hints {
+			Some(With::NoIndex) => None,
+			Some(With::Index(names)) => {
+				names.iter().position(|n| n.as_str() == ix_def.name.as_str())
+			}
+			None => Some(0),
+		}
+	}
+
+	/// Deduplicates byte-identical values in `values` while preserving
+	/// first-seen order, before knowing which index (and format stamp) will
+	/// answer the scan.
+	///
+	/// Uses `storekey::encode_vec` so distinct representations that compare `==`
+	/// in SurrealQL (`1` vs `1.0`, `2.5dec` vs `2.50dec`) stay separate until
+	/// [`Self::dedup_index_values`] folds them under the chosen index's
+	/// keyspace.
+	///
+	/// `None` when any value cannot be encoded: it has no key to compare, so
+	/// the list is not expanded rather than deduplicated by pairwise equality,
+	/// which would be quadratic in the list length.
+	fn dedup_exact_values(values: &[Value]) -> Option<Vec<Value>> {
+		let mut seen: std::collections::HashSet<Vec<u8>> =
+			std::collections::HashSet::with_capacity(values.len());
+		let mut out = Vec::with_capacity(values.len());
+		for v in values {
+			let bytes = storekey::encode_vec(v).ok()?;
+			if seen.insert(bytes) {
+				out.push(v.clone());
+			}
+		}
+		Some(out)
+	}
+
+	/// Deduplicates `values` by the exact B-tree key range each value probes on
+	/// `ix_def`, preserving first-seen order.
+	///
+	/// Two values that map to the same index entry key prefix on `ix_def` (for
+	/// example `1` and `1.0`, or `2.5dec` and `2.50dec` on an index stamped
+	/// with normalised decimal keys) scan the exact same entries, so keeping
+	/// both branches would scan those entries twice and break
+	/// record-disjointness on scalar `IN` unions and composite `ORDER BY`
+	/// merges. On an older index whose format version stores `2.5dec` and
+	/// `2.50dec` under distinct keys, `IndexKeyspace` produces distinct ranges
+	/// so both branches are kept.
+	///
+	/// `None` when any value cannot be encoded by the keyspace, so the list is
+	/// not expanded instead of being compared pairwise.
+	fn dedup_index_values(ix_def: &IndexDefinition, values: &[Value]) -> Option<Vec<Value>> {
+		// Only the key shape is compared, never read from storage, so the
+		// namespace and database ids are placeholders.
+		let ks = crate::idx::kernels::btree::IndexKeyspace::of(
+			crate::catalog::NamespaceId(0),
+			crate::catalog::DatabaseId(0),
+			ix_def,
+		);
+		let mut seen: std::collections::HashSet<(Vec<u8>, Vec<u8>)> =
+			std::collections::HashSet::with_capacity(values.len());
+		let mut out = Vec::with_capacity(values.len());
+		for v in values {
+			let range = ks.equality(false, v).ok()?;
+			if seen.insert((range.start().to_vec(), range.end().to_vec())) {
+				out.push(v.clone());
+			}
+		}
+		Some(out)
+	}
 
 	/// Try to expand `field IN [v1, v2, ...]` into a union of equality lookups.
 	///
 	/// Walks the condition (through AND nodes) looking for `INSIDE` expressions
 	/// where the right side is a multi-element array literal. For each, if a
-	/// single-column index exists on the field, creates `AccessPath::Union`
-	/// with one `BTreeScan::Equality` per array element.
+	/// matching B-tree index exists with `field` as its leading column, creates
+	/// `AccessPath::Union` with one `BTreeScan` per distinct index key (or a
+	/// single `AccessPath::BTreeScan` when duplicates collapse to one key).
 	///
-	/// Arrays larger than [`Self::MAX_IN_EXPANSION_SIZE`] are not expanded to
-	/// avoid excessive per-operator overhead.
-	///
-	/// This is a fallback for when `analyze()` and `try_or_union()` both fail
-	/// to find index candidates (e.g. standalone `field IN [1, 2]`).
+	/// Arrays with more distinct elements than [`Self::max_in_expansion_size`]
+	/// are not expanded to avoid excessive per-operator overhead.
 	pub fn try_in_expansion(
 		&self,
 		cond: Option<&LogicalExpr>,
@@ -1751,29 +2131,33 @@ impl<'a> IndexAnalyzer<'a> {
 			return None;
 		}
 
+		let max_size = self.max_in_expansion_size();
+
 		// Collect IN expressions from the condition
 		let mut in_exprs = Vec::new();
-		Self::collect_in_expressions(cond, &mut in_exprs);
+		self.collect_in_expressions(cond, &mut in_exprs);
 
 		for (path, values) in &in_exprs {
-			if values.len() < 2 || values.len() > Self::MAX_IN_EXPANSION_SIZE {
-				continue; // Single-element handled by match_operator_to_access; too-large skipped
+			if values.len() < 2 {
+				continue; // Single-element handled by match_operator_to_access
 			}
 			// No key is a whole array (see `match_operator_to_access`), so a
 			// list holding one cannot be answered branch by branch.
 			if values.iter().any(|v| matches!(v, Value::Array(_))) {
 				continue;
 			}
+			let Some(deduped) = Self::dedup_exact_values(values) else {
+				continue;
+			};
+			if deduped.len() > max_size {
+				continue;
+			}
 
-			// Track best candidate: prefer single-column indexes (fewer
-			// columns) because they produce BTreeAccess::Equality sub-paths
-			// which enable merge-by-id on UnionIndexScan for ORDER BY id
-			// sort elimination.  Multi-column indexes create Compound
-			// sub-paths that are sorted by remaining columns, not by id,
-			// so they cannot participate in the merge optimisation.  When
-			// no single-column index exists, we fall back to the narrowest
-			// compound index available.
-			let mut best: Option<(usize, usize)> = None; // (index idx, num cols)
+			// Track best candidate: honor explicit `WITH INDEX` order first,
+			// then prefer single-column indexes (fewer columns) because they
+			// produce BTreeAccess::Equality sub-paths which enable merge-by-id
+			// on UnionIndexScan for ORDER BY id sort elimination.
+			let mut best: Option<(usize, usize, usize)> = None; // (hint_pos, ncols, idx)
 
 			for (idx, ix_def) in self.indexes.iter().enumerate() {
 				if ix_def.prepare_remove {
@@ -1783,52 +2167,48 @@ impl<'a> IndexAnalyzer<'a> {
 				{
 					continue;
 				}
-
-				if let Some(With::Index(names)) = self.with_hints
-					&& !names.iter().any(|n| n.as_str() == ix_def.name.as_str())
-				{
+				if !self.partial_index_admitted(ix_def, Some(cond)) {
 					continue;
 				}
+				let Some(hint_pos) = self.hint_priority(ix_def) else {
+					continue;
+				};
 
 				// The IN column must be the FIRST column of the index.
-				if let Some(first_col) = ix_def.cols.first()
-					&& path_matches_column(path, first_col, self.key.as_deref())
-				{
+				if !ix_def.cols.is_empty() && self.expr_matches_index_col(path, ix_def, 0) {
 					let ncols = ix_def.cols.len();
-					if best.is_none_or(|(_, best_ncols)| ncols < best_ncols) {
-						best = Some((idx, ncols));
+					let key = (hint_pos, ncols);
+					if best.is_none_or(|(best_hint, best_ncols, _)| key < (best_hint, best_ncols)) {
+						best = Some((hint_pos, ncols, idx));
 					}
 				}
 			}
 
-			if let Some((idx, ncols)) = best {
-				let index_ref = self.index_ref(idx);
-				let paths: Vec<AccessPath> = if ncols == 1 {
-					// Single-column index: equality scans
-					values
-						.iter()
-						.map(|v| AccessPath::BTreeScan {
-							index_ref: index_ref.clone(),
-							access: BTreeAccess::literal_equality(v.clone()),
-							direction,
-						})
-						.collect()
-				} else {
-					// Compound index: prefix scans with IN value as first
-					// column.  The remaining columns provide ordering and
-					// selectivity for other WHERE conditions.
-					values
-						.iter()
-						.map(|v| AccessPath::BTreeScan {
-							index_ref: index_ref.clone(),
-							access: BTreeAccess::literal_compound(vec![v.clone()], None),
-							direction,
-						})
-						.collect()
+			if let Some((_, ncols, idx)) = best {
+				let Some(mut unique_values) =
+					Self::dedup_index_values(&self.indexes[idx], &deduped)
+				else {
+					continue;
 				};
+				let index_ref = self.index_ref(idx);
+				let make_scan = |v: Value| AccessPath::BTreeScan {
+					index_ref: index_ref.clone(),
+					access: if ncols == 1 {
+						BTreeAccess::literal_equality(v)
+					} else {
+						BTreeAccess::literal_compound(vec![v], None)
+					},
+					direction,
+				};
+				if unique_values.len() == 1
+					&& let Some(only) = unique_values.pop()
+				{
+					return Some(make_scan(only));
+				}
+				let paths: Vec<AccessPath> = unique_values.into_iter().map(make_scan).collect();
 				// Scalar `IN`-expansion: each row's field value equals
-				// at most one literal, so branches are record-disjoint
-				// — no dedupe needed.
+				// at most one distinct index key, so branches are
+				// record-disjoint — no dedupe needed.
 				return Some(AccessPath::Union {
 					paths,
 					dedupe: false,
@@ -1857,14 +2237,22 @@ impl<'a> IndexAnalyzer<'a> {
 			return None;
 		}
 
+		let max_size = self.max_in_expansion_size();
 		let mut exprs = Vec::new();
 		Self::collect_containment_expressions(cond, &mut exprs);
 
 		for (path, values) in &exprs {
-			if values.is_empty() || values.len() > Self::MAX_IN_EXPANSION_SIZE {
+			if values.is_empty() {
+				continue;
+			}
+			let Some(deduped) = Self::dedup_exact_values(values) else {
+				continue;
+			};
+			if deduped.len() > max_size {
 				continue;
 			}
 
+			let mut best: Option<(usize, usize, usize)> = None; // (hint_pos, ncols, idx)
 			for (idx, ix_def) in self.indexes.iter().enumerate() {
 				if ix_def.prepare_remove {
 					continue;
@@ -1873,41 +2261,66 @@ impl<'a> IndexAnalyzer<'a> {
 				{
 					continue;
 				}
-
-				if let Some(With::Index(names)) = self.with_hints
-					&& !names.iter().any(|n| n.as_str() == ix_def.name.as_str())
-				{
+				if !self.partial_index_admitted(ix_def, Some(cond)) {
 					continue;
 				}
+				let Some(hint_pos) = self.hint_priority(ix_def) else {
+					continue;
+				};
 
 				if self.seeks_containment(idx, 0, path) {
-					let index_ref = self.index_ref(idx);
-					let is_composite = ix_def.cols.len() > 1;
-					let paths: Vec<AccessPath> = values
-						.iter()
-						.map(|v| {
-							let access = if is_composite {
-								BTreeAccess::literal_compound(vec![v.clone()], None)
-							} else {
-								BTreeAccess::literal_equality(v.clone())
-							};
-							AccessPath::BTreeScan {
-								index_ref: index_ref.clone(),
-								access,
-								direction,
-							}
-						})
-						.collect();
-					// CONTAINS-on-array: a row whose indexed array
-					// contains multiple branch values sits in
-					// multiple branches' prefix ranges.  Dedupe
-					// required to avoid emitting the row twice
-					// through the merge.
-					return Some(AccessPath::Union {
-						paths,
-						dedupe: true,
+					let ncols = ix_def.cols.len();
+					let key = (hint_pos, ncols);
+					if best.is_none_or(|(best_hint, best_ncols, _)| key < (best_hint, best_ncols)) {
+						best = Some((hint_pos, ncols, idx));
+					}
+				}
+			}
+
+			if let Some((_, ncols, idx)) = best {
+				let Some(mut unique_values) =
+					Self::dedup_index_values(&self.indexes[idx], &deduped)
+				else {
+					continue;
+				};
+				let index_ref = self.index_ref(idx);
+				let is_composite = ncols > 1;
+				// A single value on a single-column index lists each record
+				// once, so no union or dedupe is needed.
+				if !is_composite
+					&& unique_values.len() == 1
+					&& let Some(only) = unique_values.pop()
+				{
+					return Some(AccessPath::BTreeScan {
+						index_ref,
+						access: BTreeAccess::literal_equality(only),
+						direction,
 					});
 				}
+				let paths: Vec<AccessPath> = unique_values
+					.into_iter()
+					.map(|v| {
+						let access = if is_composite {
+							BTreeAccess::literal_compound(vec![v], None)
+						} else {
+							BTreeAccess::literal_equality(v)
+						};
+						AccessPath::BTreeScan {
+							index_ref: index_ref.clone(),
+							access,
+							direction,
+						}
+					})
+					.collect();
+				// CONTAINS-on-array: a row whose indexed array
+				// contains multiple branch values sits in
+				// multiple branches' prefix ranges. Dedupe
+				// required to avoid emitting the row twice
+				// through the merge.
+				return Some(AccessPath::Union {
+					paths,
+					dedupe: true,
+				});
 			}
 		}
 
@@ -1936,15 +2349,20 @@ impl<'a> IndexAnalyzer<'a> {
 		let mut singles = Vec::new();
 		Self::collect_single_containments(cond, &mut singles);
 		if let Some(path) = singles.iter().find_map(|(path, value)| {
-			self.containment_with_nullish(path, std::slice::from_ref(value), direction)
+			self.containment_with_nullish(cond, path, std::slice::from_ref(value), direction)
 		}) {
 			return Some(path);
 		}
+		let max_size = self.max_in_expansion_size();
 		let mut exprs = Vec::new();
 		Self::collect_containment_expressions(cond, &mut exprs);
 		exprs.iter().find_map(|(path, values)| {
-			(!values.is_empty() && values.len() <= Self::MAX_IN_EXPANSION_SIZE)
-				.then(|| self.containment_with_nullish(path, values, direction))
+			if values.is_empty() {
+				return None;
+			}
+			let deduped = Self::dedup_exact_values(values)?;
+			(deduped.len() <= max_size)
+				.then(|| self.containment_with_nullish(cond, path, &deduped, direction))
 				.flatten()
 		})
 	}
@@ -1995,28 +2413,42 @@ impl<'a> IndexAnalyzer<'a> {
 	/// that lists every record under its elements or under `NONE` or `NULL`
 	/// ([`Self::seeks_containment_with_nullish`]): one seek per value and one
 	/// per nullish key. `None` when no such column is the leading column of an
-	/// index.
+	/// index, or when any sought value is a `RecordId` (which `.*` fetches into
+	/// its target object rather than indexing under the `RecordId` key).
 	fn containment_with_nullish(
 		&self,
+		cond: &LogicalExpr,
 		path: &LogicalExpr,
 		values: &[Value],
 		direction: Direction,
 	) -> Option<AccessPath> {
-		let (idx, ix_def) = self.indexes.iter().enumerate().find(|(idx, ix_def)| {
-			!ix_def.prepare_remove
-				&& matches!(ix_def.index, Index::Idx | Index::Uniq)
-				&& !matches!(self.with_hints, Some(With::Index(names))
-					if !names.iter().any(|n| n.as_str() == ix_def.name.as_str()))
-				&& self.seeks_containment_with_nullish(*idx, 0, path)
-		})?;
+		if values.iter().any(|v| matches!(v, Value::RecordId(_))) {
+			return None;
+		}
+		let (_, idx, ix_def) = self
+			.indexes
+			.iter()
+			.enumerate()
+			.filter_map(|(idx, ix_def)| {
+				if ix_def.prepare_remove
+					|| !matches!(ix_def.index, Index::Idx | Index::Uniq)
+					|| !self.partial_index_admitted(ix_def, Some(cond))
+				{
+					return None;
+				}
+				let hint_pos = self.hint_priority(ix_def)?;
+				self.seeks_containment_with_nullish(idx, 0, path).then_some((
+					(hint_pos, ix_def.cols.len(), idx),
+					idx,
+					ix_def,
+				))
+			})
+			.min_by_key(|(key, _, _)| *key)?;
 		let index_ref = self.index_ref(idx);
 		let is_composite = ix_def.cols.len() > 1;
-		let mut keys: Vec<Value> = Vec::with_capacity(values.len() + 2);
-		for v in values.iter().cloned().chain([Value::None, Value::Null]) {
-			if !keys.contains(&v) {
-				keys.push(v);
-			}
-		}
+		let raw_keys: Vec<Value> =
+			values.iter().cloned().chain([Value::None, Value::Null]).collect();
+		let keys = Self::dedup_index_values(ix_def, &raw_keys)?;
 		let paths = keys
 			.into_iter()
 			.map(|v| AccessPath::BTreeScan {
@@ -2082,23 +2514,28 @@ impl<'a> IndexAnalyzer<'a> {
 		}
 	}
 
-	/// Collect `field INSIDE [values]` expressions from an AND tree.
-	fn collect_in_expressions(expr: &LogicalExpr, results: &mut Vec<(LogicalExpr, Vec<Value>)>) {
+	/// Collect `field INSIDE [values]` (and `<expr> INSIDE [values]` for expression indexes)
+	/// from an AND tree.
+	fn collect_in_expressions(
+		&self,
+		expr: &LogicalExpr,
+		results: &mut Vec<(LogicalExpr, Vec<Value>)>,
+	) {
 		if let LogicalExpr::Binary {
 			left,
 			op: BinaryOperator::And,
 			right,
 		} = expr
 		{
-			Self::collect_in_expressions(left, results);
-			Self::collect_in_expressions(right, results);
+			self.collect_in_expressions(left, results);
+			self.collect_in_expressions(right, results);
 		} else if let LogicalExpr::Binary {
 			left,
 			op: BinaryOperator::Inside,
 			right,
 		} = expr
 		{
-			if left.is_path()
+			if (left.is_path() || self.matches_any_expr_column(left))
 				&& let Some(Value::Array(arr)) = index_literal(right)
 			{
 				results.push((left.as_ref().clone(), arr.0));
@@ -2108,7 +2545,7 @@ impl<'a> IndexAnalyzer<'a> {
 			expr: inner,
 		} = expr && !matches!(op, PrefixOperator::Not)
 		{
-			Self::collect_in_expressions(inner, results);
+			self.collect_in_expressions(inner, results);
 		}
 	}
 
@@ -2952,7 +3389,9 @@ impl<'a> IndexAnalyzer<'a> {
 	/// it and `op` is an equality or an ordering comparison
 	/// ([`try_bound_operand`]).
 	fn operand_of(&self, expr: &LogicalExpr, op: &BinaryOperator) -> Option<BoundOperand> {
-		let operand = try_bound_operand(expr, self.clock_allowed && is_ordering_comparison(op))?;
+		let ordering = is_ordering_comparison(op);
+		let operand =
+			try_bound_operand_with_params(expr, self.clock_allowed && ordering, ordering)?;
 		match operand.as_literal() {
 			Some(value) if !keyed_as_compared(value, is_range_comparison(op)) => None,
 			_ => Some(operand),
@@ -2968,14 +3407,14 @@ impl<'a> IndexAnalyzer<'a> {
 		op: &BinaryOperator,
 		right: &LogicalExpr,
 	) -> Option<SimpleCondition> {
-		let (path, value, position) = match (left, right) {
-			(lhs, rhs) if lhs.is_path() && !rhs.is_path() => {
-				(lhs.clone(), self.operand_of(rhs, op)?, IdiomPosition::Left)
-			}
-			(lhs, rhs) if rhs.is_path() => {
-				(rhs.clone(), self.operand_of(lhs, op)?, IdiomPosition::Right)
-			}
-			_ => return None,
+		let lhs_ok = left.is_path() || self.matches_any_expr_column(left);
+		let rhs_ok = right.is_path() || self.matches_any_expr_column(right);
+		let (path, value, position) = if lhs_ok && let Some(v) = self.operand_of(right, op) {
+			(left.clone(), v, IdiomPosition::Left)
+		} else if rhs_ok && let Some(v) = self.operand_of(left, op) {
+			(right.clone(), v, IdiomPosition::Right)
+		} else {
+			return None;
 		};
 
 		// Normalise single-element `field IN [v]` to `field = v` so it can
@@ -3042,7 +3481,7 @@ impl<'a> IndexAnalyzer<'a> {
 			let mut range_condition: Option<(BinaryOperator, BoundOperand)> = None;
 			let mut upper_condition: Option<(BinaryOperator, BoundOperand)> = None;
 
-			for (col_idx, col) in ix_def.cols.iter().enumerate() {
+			for (col_idx, _col) in ix_def.cols.iter().enumerate() {
 				// Prefer an equality condition that pins this column so that an
 				// earlier non-equality conjunct on the same column (such as
 				// `b != 99` or a range bound) does not prematurely terminate
@@ -3050,7 +3489,7 @@ impl<'a> IndexAnalyzer<'a> {
 				// whole array (see `match_operator_to_access`), so a comparison
 				// to one cannot pin a column.
 				let equality_cond = conditions.iter().find(|c| {
-					path_matches_column(&c.path, col, self.key.as_deref())
+					self.expr_matches_index_col(&c.path, ix_def, col_idx)
 						&& matches!(c.op, BinaryOperator::Equal | BinaryOperator::ExactEqual)
 						&& !matches!(c.value.as_literal(), Some(Value::Array(_)))
 				});
@@ -3096,7 +3535,7 @@ impl<'a> IndexAnalyzer<'a> {
 				if let Some(op) = conditions
 					.iter()
 					.filter(|c| {
-						path_matches_column(&c.path, col, self.key.as_deref())
+						self.expr_matches_index_col(&c.path, ix_def, col_idx)
 							&& !matches!(c.value.as_literal(), Some(Value::Array(_)))
 					})
 					.find_map(|c| normalize_range_op(&c.op, c.position))
@@ -3121,7 +3560,7 @@ impl<'a> IndexAnalyzer<'a> {
 					let mut upper = None;
 					for c in conditions
 						.iter()
-						.filter(|c| path_matches_column(&c.path, col, self.key.as_deref()))
+						.filter(|c| self.expr_matches_index_col(&c.path, ix_def, col_idx))
 					{
 						let Some(op) = normalize_range_op(&c.op, c.position) else {
 							continue;
@@ -3162,7 +3601,7 @@ impl<'a> IndexAnalyzer<'a> {
 											&& matches!(lower_op, BinaryOperator::MoreThanEqual)
 											&& matches!(upper_op, BinaryOperator::LessThanEqual))
 								}
-								_ => false,
+								_ => lo.is_param() || up.is_param(),
 							}
 						}
 						_ => false,
@@ -3180,7 +3619,7 @@ impl<'a> IndexAnalyzer<'a> {
 						upper_condition = Some((op, value.clone()));
 					}
 				} else if let Some(cond) = conditions.iter().find(|c| {
-					path_matches_column(&c.path, col, self.key.as_deref())
+					self.expr_matches_index_col(&c.path, ix_def, col_idx)
 						&& matches!(c.op, BinaryOperator::NotEqual)
 						&& matches!(c.value.as_literal(), Some(Value::None))
 				}) {
@@ -3373,31 +3812,33 @@ impl<'a> IndexAnalyzer<'a> {
 		// `LogicalExpr::Param` reaching the analyzer means the param could not
 		// be resolved at plan time, so it cannot be pushed down to the index
 		// and the comparison falls through to the table-scan path.
-		let (path, value, position) = match (left, right) {
-			(lhs, rhs) if lhs.is_path() && !rhs.is_path() => match self.operand_of(rhs, op) {
-				Some(value) => (lhs, value, IdiomPosition::Left),
-				None => return,
-			},
-			(lhs, rhs) if rhs.is_path() => match self.operand_of(lhs, op) {
-				Some(value) => (rhs, value, IdiomPosition::Right),
-				None => return,
-			},
-			_ => return,
+		let lhs_ok = left.is_path() || self.matches_any_expr_column(left);
+		let rhs_ok = right.is_path() || self.matches_any_expr_column(right);
+		let (path, value, position) = if lhs_ok && let Some(v) = self.operand_of(right, op) {
+			(left, v, IdiomPosition::Left)
+		} else if rhs_ok && let Some(v) = self.operand_of(left, op) {
+			(right, v, IdiomPosition::Right)
+		} else {
+			return;
 		};
 
-		// Find indexes that match this path
+		// Find indexes that match this path or key expression
 		for (idx, ix_def) in self.indexes.iter().enumerate() {
 			// Skip indexes being removed
 			if ix_def.prepare_remove {
 				continue;
 			}
 
-			// Check if the path matches the first column of the index
-			if let Some(first_col) = ix_def.cols.first()
-				&& path_matches_column(path, first_col, self.key.as_deref())
-				&& let Some(access) =
-					self.match_operator_to_access(op, &value, position, &ix_def.index)
-			{
+			// Check if the path/expression matches the first column of the index
+			if !ix_def.cols.is_empty()
+				&& self.expr_matches_index_col(path, ix_def, 0)
+				&& let Some(access) = self.match_operator_to_access(
+					op,
+					&value,
+					position,
+					&ix_def.index,
+					ix_def.has_key_exprs() || ix_def.is_partial(),
+				) {
 				// For compound indexes (>1 column), a single-column equality
 				// match on the first column must use a prefix scan rather
 				// than a point lookup, because the index key includes all
@@ -3430,6 +3871,7 @@ impl<'a> IndexAnalyzer<'a> {
 		value: &BoundOperand,
 		position: IdiomPosition,
 		index_type: &Index,
+		allow_bare_param: bool,
 	) -> Option<BTreeAccess> {
 		// Only Idx and Uniq support these access patterns
 		if !matches!(index_type, Index::Idx | Index::Uniq) {
@@ -3456,9 +3898,20 @@ impl<'a> IndexAnalyzer<'a> {
 			})
 		};
 		match (op, position) {
-			// Equality
+			// Equality: leave bare single-column parameter equality (`x = $p`) on plain
+			// non-partial indexes to `deferred_lookup` (`PhysOp::IndexLookup`), while
+			// expression/partial indexes and cast or `type::record` parameter bounds use
+			// `IndexScan` directly.
 			(BinaryOperator::Equal | BinaryOperator::ExactEqual, _) => {
-				Some(BTreeAccess::Equality(value.clone()))
+				if !allow_bare_param
+					&& matches!(
+						value,
+						BoundOperand::Param(pb) if pb.cast.is_none() && pb.record_table.is_none()
+					) {
+					None
+				} else {
+					Some(BTreeAccess::Equality(value.clone()))
+				}
 			}
 
 			// Less than (field < value)
@@ -3554,7 +4007,7 @@ impl<'a> IndexAnalyzer<'a> {
 		let [path, literal] = call.args.as_slice() else {
 			return;
 		};
-		if !path.is_path() {
+		if !path.is_path() && !self.matches_any_expr_column(path) {
 			return;
 		}
 		let Some(Value::String(prefix)) = try_literal_to_value(literal) else {
@@ -3583,9 +4036,7 @@ impl<'a> IndexAnalyzer<'a> {
 			{
 				continue;
 			}
-			if let Some(col) = ix_def.cols.first()
-				&& path_matches_column(path, col, self.key.as_deref())
-			{
+			if !ix_def.cols.is_empty() && self.expr_matches_index_col(path, ix_def, 0) {
 				let index_ref = self.index_ref(idx);
 				candidates.push(IndexCandidate::new(index_ref, access.clone()));
 			}
@@ -3824,6 +4275,77 @@ impl<'a> IndexAnalyzer<'a> {
 		}
 	}
 
+	/// The nearest search that answers the sort key `key`, `geo::distance(field, center)` (either
+	/// way round), over its `k` first rows: a [`BTreeAccess::Knn`] candidate over a `SPATIAL`
+	/// index on `field` whose vector is the centre's `[longitude, latitude]` and whose `ef` is
+	/// unused. `None` where no search answers the key as the sort over every row does.
+	///
+	/// The sort measures every record of the table, so the index must hold each one at the point
+	/// the sort measures: an index of the one column `field`, not being removed, written with the
+	/// current covering, whose recorded shapes say it has stored only single in-domain points
+	/// (each record at one leaf cell, with the point in its entry) and no value that is not a
+	/// geometry (which stores no entry, and for which `geo::distance` raises). The centre is a
+	/// point literal, or a parameter that holds one ([`GeoDistanceCenters`]), finite and inside
+	/// the WGS84 domain. A `WITH NOINDEX` hint, or a `WITH INDEX` hint that does not name the
+	/// index, declines it, and so does a table permission predicate that governs the caller's
+	/// reads: the search is planned only where no permission gates its candidates.
+	fn spatial_nearest(&self, key: &LogicalExpr, k: u32) -> Option<IndexCandidate> {
+		if self.permissioned {
+			return None;
+		}
+		let LogicalExpr::Call(call) = key else {
+			return None;
+		};
+		let Function::Normal(name) = &call.receiver else {
+			return None;
+		};
+		let [a, b] = call.args.as_slice() else {
+			return None;
+		};
+		if !name.eq_ignore_ascii_case("geo::distance") {
+			return None;
+		}
+		let center_of = |expr: &LogicalExpr| -> Option<(f64, f64)> {
+			let (x, y) = if let LogicalExpr::Param(param) = expr {
+				*self.geo_centers?.get(param.as_str())?
+			} else if let (crate::val::Geometry::Point(point), true) =
+				Self::try_eval_literal_geometry(expr)?
+			{
+				(point.x(), point.y())
+			} else {
+				return None;
+			};
+			surrealdb_idx::spatial::point_in_wgs84_bounds(x, y).then_some((x, y))
+		};
+		let (field, (x, y)) = [(a, b), (b, a)].into_iter().find_map(|(field, center)| {
+			field.is_path().then(|| center_of(center)).flatten().map(|c| (field, c))
+		})?;
+		let hinted = |name: &str| match self.with_hints {
+			None => true,
+			Some(With::NoIndex) => false,
+			Some(With::Index(names)) => names.iter().any(|n| n.as_str() == name),
+		};
+		let idx = self.indexes.iter().enumerate().position(|(idx, ix)| {
+			matches!(ix.index, Index::Spatial)
+				&& !ix.prepare_remove
+				&& crate::catalog::uses_current_spatial_covering(ix.format_version)
+				&& hinted(ix.name.as_str())
+				&& self.is_point_only_spatial(idx)
+				&& !self.has_non_geometry_spatial(idx)
+				&& matches!(ix.cols.as_slice(), [col] if path_matches_column(field, col, None))
+		})?;
+		let mut candidate = IndexCandidate::new(
+			self.index_ref(idx),
+			BTreeAccess::Knn {
+				vector: Arc::from([Number::Float(x), Number::Float(y)]),
+				k,
+				ef: 0,
+			},
+		);
+		candidate.covers_order = true;
+		Some(candidate)
+	}
+
 	/// Analyze ORDER BY for index-ordered scan opportunities.
 	///
 	/// Delegates to the planner's authoritative
@@ -3934,6 +4456,22 @@ impl<'a> IndexAnalyzer<'a> {
 			}
 		}
 
+		// Pass 0b — `ORDER BY geo::distance(field, point) [ASC] LIMIT k`, served by a nearest
+		// search of a one-column SPATIAL index on `field` when no condition gives a candidate of
+		// its own. The search is exact, and answers the k rows, in the order, the sort over every
+		// row answers ([`Self::spatial_nearest`]).
+		if let Some(k) = self.limit_k.filter(|&k| k > 0)
+			&& candidates.is_empty()
+			&& let LogicalOrdering::Order(keys) = ordering
+			&& let [key] = keys.as_slice()
+			&& key.direction
+			&& !key.collate
+			&& !key.numeric
+			&& let Some(candidate) = self.spatial_nearest(&key.value, k)
+		{
+			candidates.push(candidate);
+		}
+
 		// Pass 1 — mark existing candidates that the authoritative check
 		// proves can satisfy ORDER BY in either direction.
 		for candidate in candidates.iter_mut() {
@@ -3972,6 +4510,70 @@ impl<'a> IndexAnalyzer<'a> {
 				candidates.push(candidate);
 			}
 		}
+	}
+
+	/// Whether `expr` matches column `col_idx` of `ix_def`: structural expression
+	/// equivalence when `ix_def.key_expr(col_idx)` is `Some`, or
+	/// [`path_matches_column`] otherwise.
+	fn expr_matches_index_col(
+		&self,
+		expr: &LogicalExpr,
+		ix_def: &IndexDefinition,
+		col_idx: usize,
+	) -> bool {
+		if let Some(key_expr) = ix_def.key_expr(col_idx) {
+			let Ok(key_logical) = crate::expr::logical::lower_expr(key_expr.clone()) else {
+				return false;
+			};
+			let key_canon =
+				super::derived_columns::canonical_guard(self.key.as_deref(), &key_logical)
+					.unwrap_or(key_logical);
+			let expr_canon = super::derived_columns::canonical_guard(self.key.as_deref(), expr);
+			let lhs = expr_canon.as_ref().unwrap_or(expr);
+			logical_expr_equiv(lhs, &key_canon)
+		} else if let Some(col) = ix_def.cols.get(col_idx) {
+			path_matches_column(expr, col, self.key.as_deref())
+		} else {
+			false
+		}
+	}
+
+	/// Whether `expr` matches any expression key column of any live index on this table.
+	fn matches_any_expr_column(&self, expr: &LogicalExpr) -> bool {
+		self.indexes.iter().any(|ix| {
+			!ix.prepare_remove
+				&& ix.has_key_exprs()
+				&& (0..ix.cols.len()).any(|col_idx| {
+					ix.key_expr(col_idx).is_some() && self.expr_matches_index_col(expr, ix, col_idx)
+				})
+		})
+	}
+
+	/// Whether a partial index `ix_def` may serve a query with `WHERE` clause `cond`.
+	///
+	/// Non-partial indexes are always admitted. Partial indexes are admitted only when
+	/// `cond` is present and its top-level `AND` conjuncts structurally imply every
+	/// top-level `AND` conjunct of `ix_def.where_cond`.
+	fn partial_index_admitted(&self, ix_def: &IndexDefinition, cond: Option<&LogicalExpr>) -> bool {
+		let Some(where_cond) = &ix_def.where_cond else {
+			return true;
+		};
+		let Some(query_cond) = cond else {
+			return false;
+		};
+		let Ok(pred_logical) = crate::expr::logical::lower_expr(where_cond.0.clone()) else {
+			return false;
+		};
+		let pred_canon =
+			super::derived_columns::canonical_guard(self.key.as_deref(), &pred_logical)
+				.unwrap_or(pred_logical);
+		let query_canon = super::derived_columns::canonical_guard(self.key.as_deref(), query_cond);
+		let query = query_canon.as_ref().unwrap_or(query_cond);
+		let mut query_conjuncts = Vec::new();
+		Self::flatten_and(query, &mut query_conjuncts);
+		let mut pred_conjuncts = Vec::new();
+		Self::flatten_and(&pred_canon, &mut pred_conjuncts);
+		pred_conjuncts.iter().all(|p| conjuncts_imply(&query_conjuncts, p))
 	}
 }
 
@@ -4114,21 +4716,106 @@ impl IndexCandidate {
 		score
 	}
 
+	/// Whether this candidate pins only low-cardinality boolean keys and neither
+	/// returns at most one row nor delivers the statement's `ORDER BY`.
+	///
+	/// Without table statistics, an equality on a boolean literal (`true` or
+	/// `false`), or on a column whose declared kind admits only booleans and
+	/// nullish values (`bool`, `option<bool>`), partitions a non-unique index
+	/// into at most a handful of buckets — one of which commonly holds nearly
+	/// the whole table (for instance `hidden = false`). Under `ORDER BY ...
+	/// LIMIT`, scanning and sorting such a bucket is dominated by walking an
+	/// index that already delivers the `ORDER BY` and stopping once the limit
+	/// is met.
+	pub(crate) fn is_low_cardinality_equality(&self) -> bool {
+		if self.empty || self.covers_order || IndexAnalyzer::candidate_returns_at_most_one_row(self)
+		{
+			return false;
+		}
+		let is_bool_pin = |col: usize, op: &BoundOperand| {
+			matches!(op.as_literal(), Some(Value::Bool(_)))
+				|| (self.index_ref.is_low_cardinality(col)
+					&& matches!(op.as_literal(), Some(Value::None | Value::Null)))
+		};
+		match &self.access {
+			BTreeAccess::Equality(op) => is_bool_pin(0, op),
+			BTreeAccess::Compound {
+				prefix,
+				..
+			} => {
+				!prefix.is_empty()
+					&& prefix.iter().enumerate().all(|(col, op)| is_bool_pin(col, op))
+			}
+			BTreeAccess::Range {
+				..
+			}
+			| BTreeAccess::FullText {
+				..
+			}
+			| BTreeAccess::Knn {
+				..
+			} => false,
+		}
+	}
+
+	/// [`Self::score`] for a low-cardinality boolean equality or prefix under a
+	/// `LIMIT`, when the candidate neither returns at most one row nor delivers
+	/// the `ORDER BY`: scaled into `314..=336` so it stays above an un-ordered
+	/// bounded range (`300`) when no index covers the `ORDER BY`, yet yields to
+	/// an order-delivering full-range scan (`350`).
+	fn low_cardinality_limited_rank(&self) -> Option<u32> {
+		const MAX_COMPOUND_PREFIX_BONUS_COLS: u32 = 6;
+
+		if !self.is_low_cardinality_equality() {
+			return None;
+		}
+		match &self.access {
+			BTreeAccess::Equality(_) => Some(318),
+			BTreeAccess::Compound {
+				prefix,
+				range,
+				..
+			} => {
+				let len = (prefix.len() as u32).min(MAX_COMPOUND_PREFIX_BONUS_COLS);
+				let range_bonus = if range.is_some() {
+					2
+				} else {
+					0
+				};
+				Some(310 + len * 4 + range_bonus)
+			}
+			BTreeAccess::Range {
+				..
+			}
+			| BTreeAccess::FullText {
+				..
+			}
+			| BTreeAccess::Knn {
+				..
+			} => None,
+		}
+	}
+
 	/// [`Self::score`] for a statement that does or does not page its rows
 	/// with a `LIMIT`.
 	///
 	/// Under a `LIMIT`, a candidate that delivers the `ORDER BY` lets the
 	/// pipeline stop once the limit is met, where any other driver reads every
 	/// row it lists and sorts them before the first is returned. Such a
-	/// candidate then outranks a range over another index and a table scan,
-	/// but not an equality on a key or a key prefix, whose bucket the rules
-	/// take to be small enough to sort. A scan that reaches a record through
+	/// candidate then outranks a range over another index, a non-unique
+	/// low-cardinality boolean equality or prefix, and a table scan, but not a
+	/// selective equality on a key or key prefix, whose bucket the rules take
+	/// to be small enough to sort. A scan that reaches a record through
 	/// several entries delivers no order whatever its columns, and earns
 	/// nothing.
 	pub fn rank(&self, limited: bool) -> u32 {
 		/// Lifts an order-covering full-range scan (50 + 100) above a bounded
-		/// range (300) and keeps it below a one-column compound prefix (450).
+		/// range (300) and a low-cardinality boolean equality (314..=336), while
+		/// keeping it below a selective one-column compound prefix (450).
 		const ORDER_UNDER_LIMIT_BONUS: u32 = 200;
+		if limited && let Some(rank) = self.low_cardinality_limited_rank() {
+			return rank;
+		}
 		let score = self.score();
 		if limited
 			&& self.covers_order
@@ -4153,6 +4840,8 @@ impl IndexCandidate {
 	/// - a full-text or ANN candidate answers an operator nothing else answers, and wins;
 	/// - a unique equality whose key takes part in uniqueness (see
 	///   [`IndexAnalyzer::candidate_returns_at_most_one_row`]) returns at most one row, and wins;
+	/// - under a `LIMIT`, a key range that delivers the `ORDER BY` stops once the page is full, and
+	///   wins over a non-unique low-cardinality boolean equality or prefix that does not;
 	/// - an index pinning strictly more columns than the key range wins: each pinned column narrows
 	///   the scan more than the key range's next one can;
 	/// - at an equal count, under a `LIMIT`, an index that covers the `ORDER BY` wins over a key
@@ -4186,6 +4875,9 @@ impl IndexCandidate {
 		};
 		if IndexAnalyzer::candidate_returns_at_most_one_row(self) {
 			return true;
+		}
+		if limited && delivers_order && self.is_low_cardinality_equality() {
+			return false;
 		}
 		if equalities > pinned {
 			return true;
@@ -4397,8 +5089,276 @@ fn is_ordering_comparison(op: &BinaryOperator) -> bool {
 /// components, a path and a column that address the same component match
 /// whichever way each spells it ([`idiom_matches_column_in`]).
 fn path_matches_column(path: &LogicalExpr, index_col: &Idiom, key: Option<&KeyStructure>) -> bool {
-	!index_col.0.iter().any(|p| matches!(p, Part::All))
+	!index_col.0.iter().any(|p| matches!(p, Part::All | Part::Doc))
 		&& idiom_matches_column_in(path, index_col, key)
+}
+
+/// Structural equivalence of two `LogicalExpr` trees modulo commutative binary
+/// operators (`=`, `==`, `!=`, `AND`, `OR`, `+`, `*`) and flipped ordering
+/// comparisons (`<` vs `>`, `<=` vs `>=`).
+fn logical_expr_equiv(a: &LogicalExpr, b: &LogicalExpr) -> bool {
+	if a == b {
+		return true;
+	}
+	match (a, b) {
+		(
+			LogicalExpr::Binary {
+				left: al,
+				op: aop,
+				right: ar,
+			},
+			LogicalExpr::Binary {
+				left: bl,
+				op: bop,
+				right: br,
+			},
+		) => {
+			let commutative = matches!(
+				aop,
+				BinaryOperator::Equal
+					| BinaryOperator::ExactEqual
+					| BinaryOperator::NotEqual
+					| BinaryOperator::And
+					| BinaryOperator::Or
+					| BinaryOperator::Add
+					| BinaryOperator::Multiply
+			);
+			if aop == bop {
+				(logical_expr_equiv(al, bl) && logical_expr_equiv(ar, br))
+					|| (commutative && logical_expr_equiv(al, br) && logical_expr_equiv(ar, bl))
+			} else {
+				let flipped = matches!(
+					(aop, bop),
+					(BinaryOperator::LessThan, BinaryOperator::MoreThan)
+						| (BinaryOperator::MoreThan, BinaryOperator::LessThan)
+						| (BinaryOperator::LessThanEqual, BinaryOperator::MoreThanEqual)
+						| (BinaryOperator::MoreThanEqual, BinaryOperator::LessThanEqual)
+				);
+				flipped && logical_expr_equiv(al, br) && logical_expr_equiv(ar, bl)
+			}
+		}
+		(
+			LogicalExpr::Prefix {
+				op: aop,
+				expr: ae,
+			},
+			LogicalExpr::Prefix {
+				op: bop,
+				expr: be,
+			},
+		) => aop == bop && logical_expr_equiv(ae, be),
+		(LogicalExpr::Call(ac), LogicalExpr::Call(bc)) => {
+			ac.receiver == bc.receiver
+				&& ac.args.len() == bc.args.len()
+				&& ac.args.iter().zip(&bc.args).all(|(x, y)| logical_expr_equiv(x, y))
+		}
+		(
+			LogicalExpr::Access {
+				base: ab,
+				field: af,
+			},
+			LogicalExpr::Access {
+				base: bb,
+				field: bf,
+			},
+		) => af == bf && logical_expr_equiv(ab, bb),
+		(
+			LogicalExpr::Index {
+				base: ab,
+				index: ai,
+			},
+			LogicalExpr::Index {
+				base: bb,
+				index: bi,
+			},
+		) => logical_expr_equiv(ab, bb) && logical_expr_equiv(ai, bi),
+		(LogicalExpr::If(ai), LogicalExpr::If(bi)) => {
+			ai.branches.len() == bi.branches.len()
+				&& ai.branches.iter().zip(&bi.branches).all(|((ac, av), (bc, bv))| {
+					logical_expr_equiv(ac, bc) && logical_expr_equiv(av, bv)
+				}) && match (&ai.otherwise, &bi.otherwise) {
+				(Some(ao), Some(bo)) => logical_expr_equiv(ao, bo),
+				(None, None) => true,
+				_ => false,
+			}
+		}
+		(LogicalExpr::Array(aa), LogicalExpr::Array(ba)) => {
+			aa.len() == ba.len() && aa.iter().zip(ba).all(|(x, y)| logical_expr_equiv(x, y))
+		}
+		(LogicalExpr::Object(ao), LogicalExpr::Object(bo)) => {
+			ao.len() == bo.len()
+				&& ao
+					.iter()
+					.zip(bo)
+					.all(|((ak, av), (bk, bv))| ak == bk && logical_expr_equiv(av, bv))
+		}
+		_ => false,
+	}
+}
+
+/// Whether `query_conjuncts` structurally imply the single predicate conjunct `pred`.
+fn conjuncts_imply(query_conjuncts: &[&LogicalExpr], pred: &LogicalExpr) -> bool {
+	if query_conjuncts.iter().any(|q| single_conjunct_implies(q, pred)) {
+		return true;
+	}
+	// Disjunction introduction: if `query_conjuncts` imply either disjunct of `p1 OR p2`,
+	// they imply `p1 OR p2`.
+	if let LogicalExpr::Binary {
+		left,
+		op: BinaryOperator::Or,
+		right,
+	} = pred
+	{
+		return conjuncts_imply(query_conjuncts, left) || conjuncts_imply(query_conjuncts, right);
+	}
+	// De Morgan equivalence for `!(a OR b)` vs `(!a) AND (!b)` (covers SQL `IS NOT NULL`
+	// lowered as `!(x = NULL OR x = NONE)` vs `x != NULL AND x != NONE`).
+	if let LogicalExpr::Prefix {
+		op: PrefixOperator::Not,
+		expr,
+	} = pred
+	{
+		if let LogicalExpr::Binary {
+			left,
+			op: BinaryOperator::Or,
+			right,
+		} = expr.as_ref()
+		{
+			let not_left = LogicalExpr::Prefix {
+				op: PrefixOperator::Not,
+				expr: left.clone(),
+			};
+			let not_right = LogicalExpr::Prefix {
+				op: PrefixOperator::Not,
+				expr: right.clone(),
+			};
+			return conjuncts_imply(query_conjuncts, &not_left)
+				&& conjuncts_imply(query_conjuncts, &not_right);
+		}
+		if let LogicalExpr::Binary {
+			left,
+			op: BinaryOperator::Equal | BinaryOperator::ExactEqual,
+			right,
+		} = expr.as_ref()
+		{
+			let neq = LogicalExpr::Binary {
+				left: left.clone(),
+				op: BinaryOperator::NotEqual,
+				right: right.clone(),
+			};
+			return conjuncts_imply(query_conjuncts, &neq);
+		}
+	}
+	false
+}
+
+/// Whether a single query conjunct `q` implies a single predicate conjunct `p`.
+fn single_conjunct_implies(q: &LogicalExpr, p: &LogicalExpr) -> bool {
+	if logical_expr_equiv(q, p) {
+		return true;
+	}
+	// De Morgan: `!(a OR b)` implies `!a`, `!b`, and `lhs != rhs` when `a` or `b` is `lhs = rhs`.
+	if let LogicalExpr::Prefix {
+		op: PrefixOperator::Not,
+		expr,
+	} = q
+	{
+		if let LogicalExpr::Binary {
+			left,
+			op: BinaryOperator::Or,
+			right,
+		} = expr.as_ref()
+		{
+			let not_left = LogicalExpr::Prefix {
+				op: PrefixOperator::Not,
+				expr: left.clone(),
+			};
+			let not_right = LogicalExpr::Prefix {
+				op: PrefixOperator::Not,
+				expr: right.clone(),
+			};
+			if single_conjunct_implies(&not_left, p) || single_conjunct_implies(&not_right, p) {
+				return true;
+			}
+		}
+		if let LogicalExpr::Binary {
+			left,
+			op: BinaryOperator::Equal | BinaryOperator::ExactEqual,
+			right,
+		} = expr.as_ref()
+		{
+			let neq = LogicalExpr::Binary {
+				left: left.clone(),
+				op: BinaryOperator::NotEqual,
+				right: right.clone(),
+			};
+			if logical_expr_equiv(&neq, p) {
+				return true;
+			}
+		}
+	}
+	// Equality to a concrete non-nullish literal (`expr = lit`) implies `expr != NULL`
+	// and `expr != NONE` (and their negated equalities).
+	if let LogicalExpr::Binary {
+		left,
+		op: BinaryOperator::Equal | BinaryOperator::ExactEqual,
+		right,
+	} = q
+	{
+		let is_concrete_lit = |e: &LogicalExpr| {
+			matches!(
+				e,
+				LogicalExpr::Literal(lit)
+					if !matches!(
+						lit,
+						crate::expr::logical::LogicalLiteral::None
+							| crate::expr::logical::LogicalLiteral::Null
+							| crate::expr::logical::LogicalLiteral::UnboundedRange
+					)
+			)
+		};
+		let subject = if is_concrete_lit(right) {
+			Some(left.as_ref())
+		} else if is_concrete_lit(left) {
+			Some(right.as_ref())
+		} else {
+			None
+		};
+		if let Some(subj) = subject {
+			let is_nullish = |e: &LogicalExpr| {
+				matches!(
+					e,
+					LogicalExpr::Literal(
+						crate::expr::logical::LogicalLiteral::None
+							| crate::expr::logical::LogicalLiteral::Null
+					)
+				)
+			};
+			if let LogicalExpr::Binary {
+				left: pl,
+				op: BinaryOperator::NotEqual,
+				right: pr,
+			} = p && ((logical_expr_equiv(subj, pl) && is_nullish(pr))
+				|| (logical_expr_equiv(subj, pr) && is_nullish(pl)))
+			{
+				return true;
+			}
+			if let LogicalExpr::Prefix {
+				op: PrefixOperator::Not,
+				expr: pe,
+			} = p && let LogicalExpr::Binary {
+				left: pl,
+				op: BinaryOperator::Equal | BinaryOperator::ExactEqual,
+				right: pr,
+			} = pe.as_ref()
+				&& ((logical_expr_equiv(subj, pl) && is_nullish(pr))
+					|| (logical_expr_equiv(subj, pr) && is_nullish(pl)))
+			{
+				return true;
+			}
+		}
+	}
+	false
 }
 
 /// Whether a field reference in a containment leaf (`field CONTAINS v`,
@@ -4420,7 +5380,7 @@ fn spatial_path_matches_column(
 	if path_matches_column(path, index_col, key) || path_matches_containment(path, index_col) {
 		return true;
 	}
-	if !index_col.0.iter().any(|p| matches!(p, Part::All | Part::Flatten)) {
+	if super::access_path::is_plain_column(index_col) {
 		let mut elem_col = index_col.clone();
 		elem_col.0.push(Part::All);
 		return idiom_matches_containment(path, &elem_col);
@@ -4821,6 +5781,8 @@ mod tests {
 			prepare_remove: false,
 			format_version: 1,
 			nulls_not_distinct: false,
+			where_cond: None,
+			key_exprs: None,
 		}
 	}
 
@@ -5009,6 +5971,64 @@ mod tests {
 			let cond = parse_cond("a = 1 OR b = 2 OR c = 3");
 			let plan = fuse_union(&az, &cond).expect("nested OR flattens");
 			assert!(matches!(plan, BitmapPlan::Or(ref children) if children.len() == 3));
+		}
+
+		#[test]
+		fn an_and_branch_of_a_union_is_its_intersection() {
+			let az = analyzer(
+				vec![
+					idx_v2(1, "idx_a", &["a"]),
+					idx_v2(2, "idx_b", &["b"]),
+					idx_v2(3, "idx_c", &["c"]),
+				],
+				None,
+			);
+			let cond = parse_cond("(a = 1 AND b = 2) OR c = 3");
+			let plan = fuse_union(&az, &cond).expect("two capable branches union");
+			let BitmapPlan::Or(children) = plan else {
+				panic!("expected a union, got {plan:?}");
+			};
+			assert_eq!(children.len(), 2);
+			assert!(
+				matches!(&children[0], BitmapPlan::And(members) if members.len() == 2),
+				"the AND branch is its intersection: {:?}",
+				children[0]
+			);
+			assert!(matches!(&children[1], BitmapPlan::BTree { .. }));
+		}
+
+		#[test]
+		fn a_union_missing_an_empty_branch_keeps_its_leaves() {
+			// The empty branch is dropped, so the union's members no longer line up with the OR's
+			// branches, and no member is taken for a branch it does not answer.
+			let az = scalar_analyzer(
+				vec![
+					idx_v2(1, "idx_a", &["a"]),
+					idx_v2(2, "idx_b", &["b"]),
+					idx_v2(3, "idx_c", &["c"]),
+				],
+				None,
+			);
+			let cond = parse_cond("(c > 5 AND c < 3) OR (a = 1 AND b = 2) OR c = 3");
+			let plan = fuse_union(&az, &cond).expect("two capable branches union");
+			assert!(
+				matches!(&plan, BitmapPlan::Or(children)
+					if children.len() == 2
+						&& children.iter().all(|c| matches!(c, BitmapPlan::BTree { .. }))),
+				"{plan:?}"
+			);
+		}
+
+		#[test]
+		fn an_and_branch_with_one_indexed_conjunct_stays_a_leaf() {
+			let az = analyzer(vec![idx_v2(1, "idx_a", &["a"]), idx_v2(3, "idx_c", &["c"])], None);
+			let cond = parse_cond("(a = 1 AND unindexed = 2) OR c = 3");
+			let plan = fuse_union(&az, &cond).expect("two capable branches union");
+			assert!(
+				matches!(&plan, BitmapPlan::Or(children)
+					if children.iter().all(|c| matches!(c, BitmapPlan::BTree { .. }))),
+				"{plan:?}"
+			);
 		}
 
 		#[test]
@@ -5295,6 +6315,52 @@ mod tests {
 			let cond = parse_cond("a = 1 AND b = 2");
 			assert!(az.try_bitmap_count_fusion(&cond, &|_, _| false).is_none());
 		}
+
+		#[test]
+		fn count_fusion_admits_a_lone_full_text_match() {
+			let ft = |id, name: &str, cols: &[&str]| {
+				let mut def = idx_ft(id, name, cols);
+				def.format_version = INDEX_FORMAT_VERSION;
+				def
+			};
+			let az =
+				analyzer(vec![ft(1, "ft_title", &["title"]), ft(2, "ft_body", &["body"])], None);
+			// A lone match, and an OR of matches over one or several indexes, are
+			// counted from their posting bitmaps.
+			let cond = parse_cond("title @@ 'q'");
+			assert!(matches!(
+				az.try_bitmap_count_fusion(&cond, &|_, _| false),
+				Some(BitmapPlan::FullText { .. })
+			));
+			let cond = parse_cond("title @@ 'q' OR title @@ 'r'");
+			assert!(matches!(
+				az.try_bitmap_count_fusion(&cond, &|_, _| false),
+				Some(BitmapPlan::Or(_))
+			));
+			let cond = parse_cond("title @@ 'q' OR body @@ 'r'");
+			assert!(matches!(
+				az.try_bitmap_count_fusion(&cond, &|_, _| false),
+				Some(BitmapPlan::Or(_))
+			));
+			// A negated match, an OR with a B-tree or unindexed branch, and a match
+			// over a column no index covers are not.
+			let cond = parse_cond("!(title @@ 'q')");
+			assert!(az.try_bitmap_count_fusion(&cond, &|_, _| false).is_none());
+			let cond = parse_cond("title @@ 'q' OR note = 1");
+			assert!(az.try_bitmap_count_fusion(&cond, &|_, _| false).is_none());
+			let cond = parse_cond("note @@ 'q'");
+			assert!(az.try_bitmap_count_fusion(&cond, &|_, _| false).is_none());
+			// An index with private doc ids lists postings no table bitmap can count.
+			let mut legacy = idx_ft(1, "ft_title", &["title"]);
+			legacy.format_version = 0;
+			let az = analyzer(vec![legacy], None);
+			let cond = parse_cond("title @@ 'q'");
+			assert!(az.try_bitmap_count_fusion(&cond, &|_, _| false).is_none());
+			// A lone B-tree equality stays with the key-only count.
+			let az = analyzer(vec![idx_v2(1, "idx_a", &["a"])], None);
+			let cond = parse_cond("a = 1");
+			assert!(az.try_bitmap_count_fusion(&cond, &|_, _| true).is_none());
+		}
 	}
 
 	// ------------------------------------------------------------------
@@ -5414,6 +6480,23 @@ mod tests {
 				None
 			);
 			assert_eq!(union_keys(&["tags.*"], "tags CONTAINS 'x' OR n = 1", true, false), None);
+		}
+
+		#[test]
+		fn a_record_id_containment_is_not_sought_through_element_fetch() {
+			// `tags.*` fetches a `RecordId` element of `tags` into its target
+			// object, so `[r:1]` is indexed under `{ id: r:1, ... }` rather
+			// than under `r:1`, `NONE` or `NULL`.
+			for cond in [
+				"tags CONTAINS r:1",
+				"r:1 INSIDE tags",
+				"tags CONTAINSANY [r:1, 'x']",
+				"tags CONTAINSALL [r:1, 'x']",
+				"[r:1, 'x'] ANYINSIDE tags",
+				"[r:1, 'x'] ALLINSIDE tags",
+			] {
+				assert_eq!(union_keys(&["tags.*"], cond, true, false), None, "{cond}");
+			}
 		}
 	}
 
@@ -6467,23 +7550,19 @@ mod tests {
 		}
 
 		#[test]
-		fn oversized_in_skips_expansion() {
-			let a = analyzer(vec![idx_basic(1, "ix_a", &["a"])], None);
-			// 33 elements exceeds MAX_IN_EXPANSION_SIZE (32).
-			let lit = (1..=33).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
-			let cond = parse_cond(&format!("a IN [{lit}]"));
-			let path = a.try_in_expansion(Some(&cond), crate::kvs::Direction::Forward);
-			assert!(path.is_none(), "33-element IN should not expand");
-		}
+		fn medium_batch_in_expands_standalone_and_in_bitmap_fusion() {
+			// 100 elements must expand both
+			// standalone and inside `AND is_current = true` bitmap fusion /
+			// bitmap count fusion.
+			let defs =
+				vec![idx_current(1, "c_ev", &["ev"]), idx_current(2, "c_current", &["current"])];
+			let a = scalar_analyzer(defs, None);
+			let lit = (1..=100).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
 
-		#[test]
-		fn in_threshold_boundary_at_32() {
-			let a = analyzer(vec![idx_basic(1, "ix_a", &["a"])], None);
-			let lit = (1..=32).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
-			let cond = parse_cond(&format!("a IN [{lit}]"));
+			let standalone = parse_cond(&format!("ev IN [{lit}]"));
 			let path = a
-				.try_in_expansion(Some(&cond), crate::kvs::Direction::Forward)
-				.expect("32-element IN expands");
+				.try_in_expansion(Some(&standalone), crate::kvs::Direction::Forward)
+				.expect("100-element IN should expand");
 			let AccessPath::Union {
 				paths,
 				dedupe,
@@ -6491,8 +7570,147 @@ mod tests {
 			else {
 				panic!("expected Union, got {path:?}");
 			};
-			assert_eq!(paths.len(), 32);
+			assert_eq!(paths.len(), 100);
 			assert!(!dedupe);
+
+			let conj = parse_cond(&format!("ev IN [{lit}] AND current = true"));
+			let cands = a.analyze(Some(&conj), None);
+			let fused = a
+				.try_bitmap_fusion(Some(&conj), &cands, &|index, col| {
+					index.one_entry_per_record(col)
+				})
+				.expect("100-element IN + boolean equality should bitmap-fuse");
+			assert!(matches!(fused, BitmapPlan::And(_)), "expected BitmapPlan::And, got {fused:?}");
+
+			let count_fused = a
+				.try_bitmap_count_fusion(&conj, &|index, col| index.one_entry_per_record(col))
+				.expect("100-element IN + boolean equality should bitmap-count-fuse");
+			assert!(
+				matches!(count_fused, BitmapPlan::And(_)),
+				"expected BitmapPlan::And for count fusion, got {count_fused:?}"
+			);
+		}
+
+		#[test]
+		fn oversized_in_skips_expansion_when_unhinted() {
+			let a = analyzer(vec![idx_basic(1, "ix_a", &["a"])], None);
+			// 257 elements exceeds MAX_IN_EXPANSION_SIZE (256).
+			let lit = (1..=257).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+			let cond = parse_cond(&format!("a IN [{lit}]"));
+			let path = a.try_in_expansion(Some(&cond), crate::kvs::Direction::Forward);
+			assert!(path.is_none(), "257-element unhinted IN should not expand");
+		}
+
+		#[test]
+		fn in_threshold_boundary_at_256() {
+			let a = analyzer(vec![idx_basic(1, "ix_a", &["a"])], None);
+			let lit = (1..=256).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+			let cond = parse_cond(&format!("a IN [{lit}]"));
+			let path = a
+				.try_in_expansion(Some(&cond), crate::kvs::Direction::Forward)
+				.expect("256-element IN expands");
+			let AccessPath::Union {
+				paths,
+				dedupe,
+			} = path
+			else {
+				panic!("expected Union, got {path:?}");
+			};
+			assert_eq!(paths.len(), 256);
+			assert!(!dedupe);
+		}
+
+		#[test]
+		fn with_index_hint_expands_past_unhinted_cap_up_to_safety_ceiling() {
+			let (cond_300, _, with) = parse_select_parts(&format!(
+				"WITH INDEX ix_a WHERE a IN [{}]",
+				(1..=300).map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
+			));
+			let cond_300 = cond_300.expect("WHERE");
+			let with = with.expect("WITH");
+			let a = analyzer(vec![idx_basic(1, "ix_a", &["a"])], Some(&with));
+			let path = a
+				.try_in_expansion(Some(&cond_300), crate::kvs::Direction::Forward)
+				.expect("300-element hinted IN should expand");
+			let AccessPath::Union {
+				paths,
+				dedupe,
+			} = path
+			else {
+				panic!("expected Union, got {path:?}");
+			};
+			assert_eq!(paths.len(), 300);
+			assert!(!dedupe);
+
+			// Above MAX_HINTED_IN_EXPANSION_SIZE (4096), safety ceiling skips expansion.
+			let cond_over = parse_cond(&format!(
+				"a IN [{}]",
+				(1..=4097).map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
+			));
+			assert!(
+				a.try_in_expansion(Some(&cond_over), crate::kvs::Direction::Forward).is_none(),
+				"4097-element hinted IN should stop at structural ceiling"
+			);
+		}
+
+		#[test]
+		fn duplicates_are_deduplicated_before_cap_and_across_equal_index_keys() {
+			let a = analyzer(vec![idx_basic(1, "ix_a", &["a"])], None);
+
+			// 300 total items with only 3 distinct values shrinks to 3 before cap check.
+			let repeated =
+				(0..300).map(|i| ((i % 3) + 1).to_string()).collect::<Vec<_>>().join(", ");
+			let cond = parse_cond(&format!("a IN [{repeated}]"));
+			let path = a
+				.try_in_expansion(Some(&cond), crate::kvs::Direction::Forward)
+				.expect("repeated IN list with 3 distinct values should expand");
+			let AccessPath::Union {
+				paths,
+				dedupe,
+			} = path
+			else {
+				panic!("expected Union, got {path:?}");
+			};
+			assert_eq!(paths.len(), 3);
+			assert!(!dedupe);
+
+			// `[1, 1]` collapses to a single BTreeScan rather than a duplicate 2-branch Union.
+			let single_dup = parse_cond("a IN [1, 1]");
+			let single_path = a
+				.try_in_expansion(Some(&single_dup), crate::kvs::Direction::Forward)
+				.expect("a IN [1, 1] should collapse to one scan");
+			assert!(
+				matches!(single_path, AccessPath::BTreeScan { .. }),
+				"expected single BTreeScan for a IN [1, 1], got {single_path:?}"
+			);
+
+			// `1` and `1.0` share the same index key range in IndexFormat and collapse to one
+			// branch.
+			let numeric_dup = parse_cond("a IN [1, 1.0, 2]");
+			let numeric_path = a
+				.try_in_expansion(Some(&numeric_dup), crate::kvs::Direction::Forward)
+				.expect("a IN [1, 1.0, 2] should expand");
+			let AccessPath::Union {
+				paths: num_paths,
+				..
+			} = numeric_path
+			else {
+				panic!("expected Union, got {numeric_path:?}");
+			};
+			assert_eq!(num_paths.len(), 2, "1 and 1.0 probe the same B-tree key prefix");
+		}
+
+		#[test]
+		fn unencodable_values_abandon_expansion() {
+			let regex: crate::val::Regex = "a".parse().expect("valid regex");
+			let values = vec![Value::from(1), Value::Regex(regex)];
+			assert!(IndexAnalyzer::dedup_exact_values(&values).is_none());
+			let ix = idx_basic(1, "ix_a", &["a"]);
+			assert!(IndexAnalyzer::dedup_index_values(&ix, &values).is_none());
+			assert_eq!(
+				IndexAnalyzer::dedup_index_values(&ix, &values[..1]).map(|v| v.len()),
+				Some(1)
+			);
 		}
 	}
 
@@ -6684,6 +7902,7 @@ mod tests {
 					extend_candidates: false,
 					keep_pruned_connections: false,
 					use_hashed_vector: false,
+					quantizer: Default::default(),
 				}),
 			)
 		}
@@ -7354,6 +8573,237 @@ mod tests {
 				empty: false,
 			};
 			assert_eq!(fanning.rank(true), fanning.score());
+		}
+
+		#[test]
+		fn under_a_limit_an_order_covering_scan_outranks_a_low_cardinality_bool_equality() {
+			use crate::exec::index::access_path::select_access_path_paged;
+			use crate::exec::planner::adjust_direction_for_order;
+
+			// `WHERE hidden = false ORDER BY updated DESC LIMIT 20`
+			// must drive from `item_updated` (Backward) rather than scanning
+			// the non-unique `item_hidden` bucket and sorting.
+			let az = scalar_analyzer(
+				vec![
+					idx_basic(1, "item_hidden", &["hidden"]),
+					idx_basic(2, "item_updated", &["updated"]),
+				],
+				None,
+			);
+			let (cond, order, _) = parse_select_parts("WHERE hidden = false ORDER BY updated DESC");
+			let cands = az.analyze(cond.as_ref(), order.as_ref());
+
+			// With LIMIT: `item_updated` wins and walks backward with no Sort.
+			let limited_path =
+				select_access_path_paged(cands.clone(), None, Direction::Forward, true);
+			let (limited_path, dir) =
+				adjust_direction_for_order(limited_path, order.as_ref(), Direction::Forward);
+			let AccessPath::BTreeScan {
+				index_ref,
+				access: BTreeAccess::Range {
+					..
+				},
+				..
+			} = &limited_path
+			else {
+				panic!("expected BTreeScan Range on item_updated, got {limited_path:?}");
+			};
+			assert_eq!(index_ref.name.as_str(), "item_updated");
+			assert_eq!(dir, Direction::Backward);
+
+			// Without LIMIT: `item_hidden` keeps existing ranking (500 > 150).
+			let unlimited_path = select_access_path_paged(cands, None, Direction::Forward, false);
+			let AccessPath::BTreeScan {
+				index_ref,
+				access: BTreeAccess::Equality(_),
+				..
+			} = &unlimited_path
+			else {
+				panic!("expected BTreeScan Equality on item_hidden, got {unlimited_path:?}");
+			};
+			assert_eq!(index_ref.name.as_str(), "item_hidden");
+
+			// When no index covers ORDER BY, `item_hidden` is still chosen over
+			// TableScan and over an un-ordered bounded range.
+			let (cond_no_ord, order_no_ord, _) = parse_select_parts(
+				"WHERE hidden = false AND age >= 18 AND age <= 65 ORDER BY unindexed DESC",
+			);
+			let az_no_ord = scalar_analyzer(
+				vec![idx_basic(1, "item_hidden", &["hidden"]), idx_basic(2, "item_age", &["age"])],
+				None,
+			);
+			let cands_no_ord = az_no_ord.analyze(cond_no_ord.as_ref(), order_no_ord.as_ref());
+			let no_ord_path =
+				select_access_path_paged(cands_no_ord, None, Direction::Forward, true);
+			let AccessPath::BTreeScan {
+				index_ref,
+				access: BTreeAccess::Equality(_),
+				..
+			} = &no_ord_path
+			else {
+				panic!("expected item_hidden to beat bounded range, got {no_ord_path:?}");
+			};
+			assert_eq!(index_ref.name.as_str(), "item_hidden");
+
+			// A compound index `(hidden, updated)` both narrows `hidden = false`
+			// and covers `ORDER BY updated DESC`, beating both single-column indexes.
+			let az_comp = scalar_analyzer(
+				vec![
+					idx_basic(1, "item_hidden", &["hidden"]),
+					idx_basic(2, "item_updated", &["updated"]),
+					idx_basic(3, "item_hidden_updated", &["hidden", "updated"]),
+				],
+				None,
+			);
+			let cands_comp = az_comp.analyze(cond.as_ref(), order.as_ref());
+			let comp_path = select_access_path_paged(cands_comp, None, Direction::Forward, true);
+			let AccessPath::BTreeScan {
+				index_ref,
+				access: BTreeAccess::Compound {
+					..
+				},
+				..
+			} = &comp_path
+			else {
+				panic!("expected compound item_hidden_updated to win, got {comp_path:?}");
+			};
+			assert_eq!(index_ref.name.as_str(), "item_hidden_updated");
+
+			// A compound index `(hidden, category)` with only `hidden = false`
+			// pinned yields to `item_updated` under LIMIT, whereas pinning both
+			// `hidden = false AND category = 'books'` is selective and wins.
+			let az_hc = scalar_analyzer(
+				vec![
+					idx_basic(1, "item_hidden_category", &["hidden", "category"]),
+					idx_basic(2, "item_updated", &["updated"]),
+				],
+				None,
+			);
+			let cands_bool_only = az_hc.analyze(cond.as_ref(), order.as_ref());
+			let bool_only_path =
+				select_access_path_paged(cands_bool_only, None, Direction::Forward, true);
+			let AccessPath::BTreeScan {
+				index_ref,
+				..
+			} = &bool_only_path
+			else {
+				panic!("expected item_updated over bool-only prefix, got {bool_only_path:?}");
+			};
+			assert_eq!(index_ref.name.as_str(), "item_updated");
+
+			let (cond_both, order_both, _) = parse_select_parts(
+				"WHERE hidden = false AND category = 'books' ORDER BY updated DESC",
+			);
+			let cands_both = az_hc.analyze(cond_both.as_ref(), order_both.as_ref());
+			let both_path = select_access_path_paged(cands_both, None, Direction::Forward, true);
+			let AccessPath::BTreeScan {
+				index_ref,
+				..
+			} = &both_path
+			else {
+				panic!("expected selective compound prefix to win, got {both_path:?}");
+			};
+			assert_eq!(index_ref.name.as_str(), "item_hidden_category");
+
+			// A non-boolean equality (`category = 'books'`) keeps outranking
+			// `item_updated` under LIMIT, and a UNIQUE index on `hidden` keeps
+			// winning (at most one row).
+			let az_sel = scalar_analyzer(
+				vec![
+					idx_basic(1, "item_category", &["category"]),
+					idx_basic(2, "item_updated", &["updated"]),
+				],
+				None,
+			);
+			let (cond_cat, order_cat, _) =
+				parse_select_parts("WHERE category = 'books' ORDER BY updated DESC");
+			let cat_path = select_access_path_paged(
+				az_sel.analyze(cond_cat.as_ref(), order_cat.as_ref()),
+				None,
+				Direction::Forward,
+				true,
+			);
+			let AccessPath::BTreeScan {
+				index_ref,
+				..
+			} = &cat_path
+			else {
+				panic!("expected item_category to win, got {cat_path:?}");
+			};
+			assert_eq!(index_ref.name.as_str(), "item_category");
+
+			let az_uniq = scalar_analyzer(
+				vec![
+					idx_uniq(1, "u_hidden", &["hidden"]),
+					idx_basic(2, "item_updated", &["updated"]),
+				],
+				None,
+			);
+			let uniq_path = select_access_path_paged(
+				az_uniq.analyze(cond.as_ref(), order.as_ref()),
+				None,
+				Direction::Forward,
+				true,
+			);
+			let AccessPath::BTreeScan {
+				index_ref,
+				..
+			} = &uniq_path
+			else {
+				panic!("expected unique index u_hidden to win, got {uniq_path:?}");
+			};
+			assert_eq!(index_ref.name.as_str(), "u_hidden");
+
+			// Declared `option<bool>` column with `= NONE` is also recognized as
+			// low-cardinality under LIMIT, while an undeclared column with
+			// `= NONE` is not assumed boolean.
+			let (cond_none, order_none, _) =
+				parse_select_parts("WHERE hidden = NONE ORDER BY updated DESC");
+			let az_opt_bool = scalar_analyzer(
+				vec![
+					idx_basic(1, "item_hidden", &["hidden"]),
+					idx_basic(2, "item_updated", &["updated"]),
+				],
+				None,
+			)
+			.with_low_cardinality_columns(Arc::from([
+				vec![true].into_boxed_slice(),
+				vec![false].into_boxed_slice(),
+			]));
+			let opt_bool_path = select_access_path_paged(
+				az_opt_bool.analyze(cond_none.as_ref(), order_none.as_ref()),
+				None,
+				Direction::Forward,
+				true,
+			);
+			let AccessPath::BTreeScan {
+				index_ref,
+				..
+			} = &opt_bool_path
+			else {
+				panic!("expected item_updated for option<bool> = NONE, got {opt_bool_path:?}");
+			};
+			assert_eq!(index_ref.name.as_str(), "item_updated");
+
+			// Against an order-delivering key range with `pinned = 0` under LIMIT,
+			// a low-cardinality bool equality does not displace the key range,
+			// whereas a selective equality does.
+			let bool_cand = IndexCandidate {
+				index_ref: IndexRef::new(&[idx_basic(1, "item_hidden", &["hidden"])], 0),
+				access: BTreeAccess::Equality(Value::Bool(false).into()),
+				covers_order: false,
+				empty: false,
+			};
+			let str_cand = IndexCandidate {
+				index_ref: IndexRef::new(&[idx_basic(1, "item_cat", &["category"])], 0),
+				access: BTreeAccess::Equality(Value::String("books".into()).into()),
+				covers_order: false,
+				empty: false,
+			};
+			assert!(!bool_cand.outranks_key_range(0, true, true));
+			assert!(bool_cand.outranks_key_range(0, true, false));
+			assert!(bool_cand.outranks_key_range(0, false, true));
+			assert!(str_cand.outranks_key_range(0, true, true));
 		}
 	}
 
@@ -9219,13 +10669,11 @@ mod tests {
 		));
 		assert!(crate::exec::index::access_path::index_scan_is_id_only(
 			false,
-			pt_branch_access,
 			false,
 			Some(&id_only_decode),
 		));
 		assert!(!crate::exec::index::access_path::index_scan_is_id_only(
 			false,
-			pt_branch_access,
 			true,
 			Some(&id_only_decode),
 		));

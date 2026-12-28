@@ -511,6 +511,7 @@ fn is_value_class(error: &crate::expr::Error) -> bool {
 				| Error::TimestampOverflow(_)
 				| Error::ArithmeticOverflow(_)
 				| Error::ArithmeticNegativeOverflow(_)
+				| Error::DivisionByZero(_)
 				| Error::InvalidBytesize
 				| Error::ValueTooDeep { .. }
 				| Error::IdInvalid { .. }
@@ -553,6 +554,7 @@ pub(in crate::exec::vm) mod tests {
 				read_ahead: false,
 				rows_ahead: None,
 				unit: None,
+				for_update: false,
 			}],
 			consts: ValueData::new(consts, "the constant pool").expect("the pool holds no closure"),
 			fields: Vec::new(),
@@ -612,6 +614,7 @@ pub(in crate::exec::vm) mod tests {
 			plan_depth: 0,
 			index: None,
 			closure_args: Vec::new(),
+			inline: false,
 		}
 	}
 

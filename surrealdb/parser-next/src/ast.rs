@@ -166,9 +166,9 @@ pub enum Tag {
 	Mock,
 	/// `.@`.
 	PartRepeat,
-	/// `.{…}` recursion: `a` index into `extra` of `[0 fixed | 1 range, min
-	/// Int or NONE, max Int or NONE, instruction 0 none | 1 path | 2 collect |
-	/// 3 shortest, shortest target or NONE, inclusive, nested idiom or NONE]`.
+	/// `.{…}` recursion: `a` index into `extra` of the 17-slot record `recurse_part` documents
+	/// (depth, output, shortest target, inclusive, nested idiom, mode, the modifier expressions
+	/// and flags, and whether any modifier beyond the three instructions is given).
 	PartRecurse,
 	/// `.{ … }` destructuring: `a` the list of [`Tag::DestructEntry`]s.
 	PartDestructure,
@@ -451,6 +451,10 @@ pub enum Cl {
 	Unique,
 	/// `a`: condition or `NONE`.
 	Count,
+	/// `DEFINE INDEX ... WHERE a`: `a` partial-index condition expression.
+	Where,
+	/// `DEFINE INDEX ... FIELDS ..., EXPRESSION (b)`: `a` 0-based column slot, `b` expression.
+	IndexExpr,
 	/// `a`: analyzer `Name` or `NONE`; `b`: index into `extra` of `[k1, b]`
 	/// for `BM25(k1, b)`, `NONE` for no `BM25`, or `NONE - 1` for a bare
 	/// `BM25`. Highlights follow as [`Cl::Highlights`].
@@ -563,9 +567,9 @@ pub enum Cl {
 	/// `CAPABILITIES`: `a` expression, which lowering requires to be an object
 	/// literal.
 	Capabilities,
-	/// `SECURITY DEFINER | INVOKER` on an API: `a` 0 for `DEFINER`, 1 for
-	/// `INVOKER`.
-	ApiSecurity,
+	/// `SECURITY DEFINER | INVOKER` on an API or a function: `a` 0 for
+	/// `DEFINER`, 1 for `INVOKER`.
+	Security,
 	/// `MATERIALIZE INTO table.field [WHERE cond]` on a field: `a` index into
 	/// `extra` of `[table Name, field Name, cond or NONE]`.
 	Materialize,
@@ -587,6 +591,8 @@ pub enum Cl {
 	/// `BINDINGS` on an extension: `a` expression, which lowering requires to
 	/// be an object literal.
 	Bindings,
+	/// `INCREMENT` of a sequence: `a` expression.
+	Increment,
 }
 
 /// Slots of an HNSW or DiskANN record in `extra`. Absent parts are `NONE`.
@@ -608,7 +614,11 @@ pub mod vector {
 	/// Bit 0 `EXTEND_CANDIDATES`, bit 1 `KEEP_PRUNED_CONNECTIONS`, bit 2
 	/// `HASHED_VECTOR`.
 	pub const FLAGS: usize = 8;
-	pub const LEN: usize = 9;
+	/// `QUANTIZER` kind `Name`.
+	pub const QUANTIZER: usize = 9;
+	/// `OVERSAMPLE` of a quantizer.
+	pub const OVERSAMPLE: usize = 10;
+	pub const LEN: usize = 11;
 }
 
 /// Slots of a JWT record in `extra`. Absent parts are `NONE`.
@@ -832,6 +842,13 @@ pub mod select {
 	/// `SPLIT` idiom list.
 	pub const SPLIT: usize = 14;
 	pub const LEN: usize = 15;
+}
+
+/// Field offsets a lookup's clause record uses beyond the [`select`] layout it shares.
+pub mod lookup {
+	/// The [`super::Tag::Param`] of `($name = …)`, or `NONE`. A lookup has no `VERSION`
+	/// clause, so the marker takes its slot.
+	pub const MARK: usize = super::select::VERSION;
 }
 
 /// Field offsets of the `CREATE`/`UPDATE` clause record in `extra`.

@@ -170,9 +170,9 @@ const REMOVED_ROCKSDB_KEYS: &[&str] = &[
 
 impl Config for SurrealKvConfig {
 	fn parse(&mut self, map: &surrealdb_cnf::ConfigMap) {
-		map.parse_key("datastore_versioned", &mut self.versioned)
+		map.parse_key_bool("datastore_versioned", &mut self.versioned)
 			.parse_key_with("datastore_retention", &mut self.retention, |x| parse_duration(x).ok())
-			.parse_key("surrealkv_enable_vlog", &mut self.enable_vlog)
+			.parse_key_bool("surrealkv_enable_vlog", &mut self.enable_vlog)
 			.parse_key("surrealkv_block_size", &mut self.block_size)
 			.parse_key("surrealkv_vlog_max_file_size", &mut self.vlog_max_file_size)
 			.parse_key("surrealkv_vlog_threshold", &mut self.vlog_threshold)
@@ -181,6 +181,7 @@ impl Config for SurrealKvConfig {
 			.parse_key_bool("experimental_upgrade_from_3x", &mut self.experimental_upgrade_from_3x);
 
 		if map.has_key("datastore_sync") {
+			let _ = map.has_key("datastore_sync_data");
 			map.parse_key("datastore_sync", &mut self.sync_mode);
 		} else {
 			map.parse_key("datastore_sync_data", &mut self.sync_mode);
@@ -309,5 +310,17 @@ mod test {
 		let map = ConfigMap::from_config_string("sync=5s").map_keys(|x| format!("datastore_{x}"));
 		let config = map.load::<SurrealKvConfig>();
 		assert_eq!(config.sync_mode, SyncMode::Interval(Duration::from_secs(5)));
+	}
+
+	#[test]
+	fn test_surrealkv_config_case_insensitive_booleans() {
+		let map = ConfigMap::from_config_string("Versioned=TRUE&Enable_Vlog=FALSE");
+		let map = map
+			.clone()
+			.map_keys(|x| format!("datastore_{x}"))
+			.join(map.map_keys(|x| format!("surrealkv_{x}")));
+		let config = map.load::<SurrealKvConfig>();
+		assert!(config.versioned);
+		assert!(!config.enable_vlog);
 	}
 }

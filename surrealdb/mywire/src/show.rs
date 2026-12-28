@@ -4,8 +4,10 @@
 //! set come from the statement: their names, their order and their types are MySQL's, and a
 //! statement that has no rows to report still answers with a result set of its columns.
 
-use surrealdb_mysql::translate::{ShowColumnKind, show_columns};
+use surrealdb_mysql::show::{ShowColumnKind, show_columns};
 use surrealdb_sqlplan::{ResultColumn, ResultDescriptor, SqlType};
+
+use crate::sql_text::statement_head;
 
 /// The descriptor of the result of `sql` when its first statement is a `SHOW`, `DESCRIBE` or
 /// `EXPLAIN <table>`, and `None` otherwise. `database` is the session's database, which names the
@@ -39,25 +41,9 @@ pub(crate) fn describe(sql: &str, database: &str) -> Option<ResultDescriptor> {
 /// Whether the first word of `sql`, after any leading whitespace and comments, is `SHOW`,
 /// `DESCRIBE`, `DESC` or `EXPLAIN`.
 fn starts_with_show_keyword(sql: &str) -> bool {
-	let mut rest = sql;
-	loop {
-		rest = rest.trim_start();
-		if let Some(comment) = rest.strip_prefix("/*") {
-			let Some(end) = comment.find("*/") else {
-				return false;
-			};
-			rest = &comment[end + 2..];
-		} else if rest.starts_with("--") || rest.starts_with('#') {
-			let Some(end) = rest.find('\n') else {
-				return false;
-			};
-			rest = &rest[end + 1..];
-		} else {
-			break;
-		}
-	}
-	let word_end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
-	let word = &rest[..word_end];
+	let head = statement_head(sql);
+	let word_end = head.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(head.len());
+	let word = &head[..word_end];
 	["SHOW", "DESCRIBE", "DESC", "EXPLAIN"].iter().any(|keyword| word.eq_ignore_ascii_case(keyword))
 }
 
@@ -110,6 +96,10 @@ mod tests {
 		assert!(starts_with_show_keyword("  /* tool */ show tables"));
 		assert!(starts_with_show_keyword("-- tool\nSHOW TABLES"));
 		assert!(starts_with_show_keyword("# tool\ndesc t"));
+		assert!(starts_with_show_keyword("/* tool /*! tag */ show tables"));
+		assert!(starts_with_show_keyword("-- tool /*! tag\nshow tables"));
+		assert!(starts_with_show_keyword("/*! show tables */"));
+		assert!(!starts_with_show_keyword("--show tables"));
 		assert!(!starts_with_show_keyword("/* unterminated SHOW TABLES"));
 		assert!(!starts_with_show_keyword("SHOWN TABLES"));
 		assert!(!starts_with_show_keyword("SELECT 'SHOW'"));

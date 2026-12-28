@@ -4,6 +4,7 @@ use surrealdb_types::{SqlFormat, ToSql, write_sql};
 
 use super::AlterKind;
 use crate::expr::permission::Permission;
+use crate::expr::statements::define::FunctionSecurity;
 use crate::expr::{Block, Kind};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -15,6 +16,7 @@ pub struct AlterFunctionStatement {
 	pub comment: AlterKind<String>,
 	pub permissions: Option<Permission>,
 	pub returns: AlterKind<Kind>,
+	pub security: Option<FunctionSecurity>,
 }
 
 impl ToSql for AlterFunctionStatement {
@@ -55,6 +57,10 @@ impl ToSql for AlterFunctionStatement {
 			AlterKind::Set(ref v) => write_sql!(f, fmt, " COMMENT {}", QuoteStr(v)),
 			AlterKind::Drop => f.push_str(" DROP COMMENT"),
 			AlterKind::None => {}
+		}
+
+		if let Some(security) = self.security {
+			write_sql!(f, fmt, " SECURITY {}", security);
 		}
 
 		if let Some(ref p) = self.permissions {

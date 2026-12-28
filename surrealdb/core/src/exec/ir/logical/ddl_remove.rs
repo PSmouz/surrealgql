@@ -5,7 +5,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use super::ddl::{DdlForm, DdlOperand, DdlPlan, Planned, Slots};
+use super::ddl::{DdlForm, DdlOperand, DdlPlan, Planned, Slots, table_ddl_resource};
 use super::ops::{LogOp, RebuildAttrs, RemoveAttrs};
 use crate::exec::ir::iface::statements::{DdlChecks, RemoveObject};
 use crate::expr::Base;
@@ -97,7 +97,7 @@ pub(super) fn plan_remove(remove: &RemoveStatement, checks: DdlChecks) -> Planne
 				if stmt.expunge {
 					ResourceKind::Any
 				} else {
-					ResourceKind::Table
+					table_ddl_resource(&stmt.name, ResourceKind::Table, false)
 				},
 				Base::Db,
 			),
@@ -112,7 +112,7 @@ pub(super) fn plan_remove(remove: &RemoveStatement, checks: DdlChecks) -> Planne
 			let name = s.name(DdlOperand::Name, &stmt.name)?;
 			(
 				DdlForm::RemoveEvent,
-				(EDIT, ResourceKind::Event, Base::Db),
+				(EDIT, table_ddl_resource(&stmt.table_name, ResourceKind::Event, false), Base::Db),
 				RemoveObject::Event {
 					name,
 					table,
@@ -126,7 +126,7 @@ pub(super) fn plan_remove(remove: &RemoveStatement, checks: DdlChecks) -> Planne
 			let name = s.field_name(&stmt.name)?;
 			(
 				DdlForm::RemoveField,
-				(EDIT, ResourceKind::Field, Base::Db),
+				(EDIT, table_ddl_resource(&stmt.table_name, ResourceKind::Field, false), Base::Db),
 				RemoveObject::Field {
 					name,
 					table,
@@ -140,7 +140,7 @@ pub(super) fn plan_remove(remove: &RemoveStatement, checks: DdlChecks) -> Planne
 			let table = s.name(DdlOperand::Table, &stmt.what)?;
 			(
 				DdlForm::RemoveIndex,
-				(EDIT, ResourceKind::Index, Base::Db),
+				(EDIT, table_ddl_resource(&stmt.what, ResourceKind::Index, false), Base::Db),
 				RemoveObject::Index {
 					name,
 					table,

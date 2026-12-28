@@ -41,6 +41,7 @@ fn predicate(op: &LogicalOp) -> String {
 		LogicalOp::Sort(s) => predicate(&s.input),
 		LogicalOp::Limit(l) => predicate(&l.input),
 		LogicalOp::Aggregate(a) => predicate(&a.input),
+		LogicalOp::Join(j) => predicate(j.left()),
 		other @ LogicalOp::Source(_)
 		| other @ LogicalOp::Values(_)
 		| other @ LogicalOp::Match(_)
@@ -48,7 +49,6 @@ fn predicate(op: &LogicalOp) -> String {
 		| other @ LogicalOp::Write(_)
 		| other @ LogicalOp::Ddl(_)
 		| other @ LogicalOp::UnionAll(_)
-		| other @ LogicalOp::Join(_)
 		| other @ LogicalOp::PermissionFilter(_)
 		| other @ LogicalOp::Split(_)
 		| other @ LogicalOp::Distinct(_)
@@ -265,9 +265,9 @@ fn the_lookup_conjunct_is_found_among_the_conjuncts() {
 }
 
 #[test]
-fn a_predicate_without_a_lookup_keeps_the_three_valued_and() {
+fn a_predicate_without_a_lookup_joins_its_comparisons_by_the_engines_and() {
 	let op = pg_select("SELECT name FROM person WHERE name = 'x' AND age > 3");
-	assert!(predicate(&op).starts_with("IF "), "{}", predicate(&op));
+	assert_eq!(predicate(&op), "name = 'x' AND age != NULL AND age != NONE AND age > 3");
 }
 
 #[test]
@@ -317,6 +317,8 @@ fn a_column_named_star_is_not_a_wildcard_and_gets_no_key() {
 #[test]
 fn a_wildcard_over_a_derived_table_is_not_followed_by_the_key() {
 	let op = pg_select("SELECT * FROM (SELECT id, name FROM person) d");
+	assert_eq!(projection(&op), vec!["id AS id".to_string(), "name AS name".to_string()]);
+	let op = pg_select("SELECT * FROM (SELECT * FROM person) d");
 	assert_eq!(projection(&op), vec!["*".to_string()]);
 }
 
@@ -861,25 +863,44 @@ fn pg_write(sql: &str) -> String {
 			lower_pgsql_delete(delete, &catalog())
 		}
 		surrealdb_pgsql::ast::stmt::Statement::Copy(_)
+		| surrealdb_pgsql::ast::stmt::Statement::Unsupported(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Select(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Insert(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Truncate(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateTable(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CreateTableAs(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateIndex(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateView(_)
+		| surrealdb_pgsql::ast::stmt::Statement::RefreshMaterializedView(_)
 		| surrealdb_pgsql::ast::stmt::Statement::AlterTable(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateSchema(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CreateDatabase(_)
+		| surrealdb_pgsql::ast::stmt::Statement::DropDatabase(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateExtension(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateType(_)
 		| surrealdb_pgsql::ast::stmt::Statement::AlterType(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateDomain(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CreateSequence(_)
+		| surrealdb_pgsql::ast::stmt::Statement::AlterSequence(_)
 		| surrealdb_pgsql::ast::stmt::Statement::AlterDomain(_)
 		| surrealdb_pgsql::ast::stmt::Statement::CreateCompositeType(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Drop(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CommentOn(_)
+		| surrealdb_pgsql::ast::stmt::Statement::Grant(_)
+		| surrealdb_pgsql::ast::stmt::Statement::Revoke(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CreatePolicy(_)
+		| surrealdb_pgsql::ast::stmt::Statement::AlterPolicy(_)
+		| surrealdb_pgsql::ast::stmt::Statement::DropPolicy(_)
+		| surrealdb_pgsql::ast::stmt::Statement::CreateRole(_)
+		| surrealdb_pgsql::ast::stmt::Statement::AlterRole(_)
+		| surrealdb_pgsql::ast::stmt::Statement::DropRole(_)
+		| surrealdb_pgsql::ast::stmt::Statement::Do(_)
+		| surrealdb_pgsql::ast::stmt::Statement::AlterIndex(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Transaction(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Set(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Show(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Reset(_)
+		| surrealdb_pgsql::ast::stmt::Statement::Discard(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Explain(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Prepare(_)
 		| surrealdb_pgsql::ast::stmt::Statement::Execute(_)

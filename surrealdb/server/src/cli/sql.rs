@@ -10,7 +10,7 @@ use rustyline::{Completer, Editor, Helper, Highlighter, Hinter};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use serde_json::ser::PrettyFormatter;
-use surrealdb::engine::any::{self, connect};
+use surrealdb::engine::any;
 use surrealdb::method::WithStats;
 use surrealdb::opt::Config;
 use surrealdb::{IndexedResults, Notification, Stats};
@@ -18,9 +18,8 @@ use surrealdb_core::syn::runtime::ParserConfig;
 use surrealdb_rpc::capabilities::Capabilities as CoreCapabilities;
 use surrealdb_types::{SurrealValue, ToSql, Value, object};
 
-use crate::cli::abstraction::auth::{CredentialsBuilder, CredentialsLevel};
 use crate::cli::abstraction::{
-	AuthArguments, DatabaseConnectionArguments, LevelSelectionArguments,
+	AuthArguments, DatabaseConnectionArguments, LevelSelectionArguments, with_client,
 };
 use crate::cnf::PKG_VERSION;
 use crate::dbs::DbsCapabilities;
@@ -52,12 +51,7 @@ pub struct SqlCommandArguments {
 
 pub async fn init(
 	SqlCommandArguments {
-		auth: AuthArguments {
-			username,
-			password,
-			token,
-			auth_level,
-		},
+		auth,
 		conn: DatabaseConnectionArguments {
 			endpoint,
 		},
@@ -77,90 +71,67 @@ pub async fn init(
 	let capabilities = capabilities.into_cli_capabilities();
 	let config = Config::new().capabilities(capabilities.clone().into());
 	let is_local = any::__into_endpoint(&endpoint)?.parse_kind()?.is_local();
-	// If username and password are specified, and we are connecting to a remote
-	// SurrealDB server, then we need to authenticate. If we are connecting
-	// directly to a datastore (i.e. surrealkv://local.skv or tikv://...), then we
-	// don't need to authenticate because we use an embedded (local) SurrealDB
-	// instance with auth disabled.
-	let client = if username.is_some() && password.is_some() && !is_local {
-		debug!("Connecting to the database engine with authentication");
-		let creds = CredentialsBuilder::default()
-			.with_username(username.clone())
-			.with_password(password.clone())
-			.with_namespace(namespace.clone())
-			.with_database(database.clone());
+	let client = auth.connect(endpoint, config, namespace.clone(), database.clone()).await?;
 
-		let client = connect(endpoint).await?;
+	with_client(client, async |client| {
+		// Create a new terminal REPL
+		let mut rl = Editor::new()?;
+		// Set custom input validation
+		let rejected = AtomicBool::new(false);
+		rl.set_helper(Some(InputValidator {
+			multi,
+			capabilities: &capabilities,
+			rejected: &rejected,
+		}));
+		// Load the command-line history
+		let _ = rl.load_history("history.txt");
 
-		debug!("Signing in to the database engine at '{:?}' level", auth_level);
-		match auth_level {
-			CredentialsLevel::Root => client.signin(creds.root()?).await?,
-			CredentialsLevel::Namespace => client.signin(creds.namespace()?).await?,
-			CredentialsLevel::Database => client.signin(creds.database()?).await?,
+		// Keep track of current namespace/database.
+		let is_not_empty = |s: &&str| !s.is_empty();
+		let namespace = namespace.as_deref().map(str::trim).filter(is_not_empty);
+		let database = database.as_deref().map(str::trim).filter(is_not_empty);
+		let (namespace, database) = match (namespace, database) {
+			(Some(namespace), Some(database)) => client.use_ns(namespace).use_db(database).await?,
+			(Some(namespace), None) => client.use_ns(namespace).await?,
+			(None, None) => match client.use_defaults().await? {
+				// A server selects `main` / `main` when it starts. An embedded datastore has no
+				// configured default, so the REPL selects them the same way.
+				(None, None) if is_local => client.use_ns("main").use_db("main").await?,
+				selected => selected,
+			},
+			_ => (None, None),
 		};
 
-		client
-	} else if token.is_some() && !is_local {
-		let client = connect(endpoint).await?;
-		if let Some(token) = token {
-			client.authenticate(token).await?;
-		}
-		client
-	} else {
-		debug!("Connecting to the database engine without authentication");
-		connect((endpoint, config)).await?
-	};
-
-	// Create a new terminal REPL
-	let mut rl = Editor::new()?;
-	// Set custom input validation
-	let rejected = AtomicBool::new(false);
-	rl.set_helper(Some(InputValidator {
-		multi,
-		capabilities: &capabilities,
-		rejected: &rejected,
-	}));
-	// Load the command-line history
-	let _ = rl.load_history("history.txt");
-
-	// Keep track of current namespace/database.
-	let is_not_empty = |s: &&str| !s.is_empty();
-	let namespace = namespace.as_deref().map(str::trim).filter(is_not_empty);
-	let database = database.as_deref().map(str::trim).filter(is_not_empty);
-	let (namespace, database) = match (namespace, database) {
-		(Some(namespace), Some(database)) => client.use_ns(namespace).use_db(database).await?,
-		(Some(namespace), None) => client.use_ns(namespace).await?,
-		(None, None) => client.use_defaults().await?,
-		_ => (None, None),
-	};
-
-	let mut prompt = if let Some(namespace) = &namespace {
-		if let Some(database) = &database {
-			format!("{namespace}/{database}> ")
+		let mut prompt = if let Some(namespace) = &namespace {
+			if let Some(database) = &database {
+				format!("{namespace}/{database}> ")
+			} else {
+				format!("{namespace}> ")
+			}
 		} else {
-			format!("{namespace}> ")
-		}
-	} else {
-		"> ".to_owned()
-	};
+			"> ".to_owned()
+		};
 
-	if !hide_welcome {
-		let hints = [
-			(true, "Different statements within a query should be separated by a (;) semicolon."),
-			(
-				!multi,
-				"To create a multi-line query, end your lines with a (\\) backslash, and press enter.",
-			),
-			(true, "To exit, send a SIGTERM or press CTRL+C"),
-		]
-		.iter()
-		.filter(|(show, _)| *show)
-		.map(|(_, hint)| format!("#    - {hint}"))
-		.collect::<Vec<String>>()
-		.join("\n");
+		if !hide_welcome {
+			let hints = [
+				(
+					true,
+					"Different statements within a query should be separated by a (;) semicolon.",
+				),
+				(
+					!multi,
+					"To create a multi-line query, end your lines with a (\\) backslash, and press enter.",
+				),
+				(true, "To exit, send a SIGTERM or press CTRL+C"),
+			]
+			.iter()
+			.filter(|(show, _)| *show)
+			.map(|(_, hint)| format!("#    - {hint}"))
+			.collect::<Vec<String>>()
+			.join("\n");
 
-		eprintln!(
-			"
+			eprintln!(
+				"
 #
 #  Welcome to the SurrealDB SQL shell
 #
@@ -172,135 +143,137 @@ pub async fn init(
 #  SurrealDB version: {}
 #
 		",
-			*PKG_VERSION
-		);
-	}
-
-	// Whether any input failed to parse or any statement returned an error
-	let mut failed = false;
-	// Loop over each command-line input
-	loop {
-		// Prompt the user to input SQL and check the input.
-		let line = match rl.readline(&prompt) {
-			// The user typed a query
-			Ok(line) => {
-				// Filter out all new lines
-				let line = filter_line_continuations(&line);
-				// Add the entry to the history
-				if let Err(e) = rl.add_history_entry(line.as_str()) {
-					eprintln!("{e}");
-				}
-				line
-			}
-			// The user typed CTRL-C or CTRL-D
-			Err(ReadlineError::Interrupted | ReadlineError::Eof) => {
-				break;
-			}
-			// There was en error
-			Err(e) => {
-				eprintln!("Error: {e:?}");
-				break;
-			}
-		};
-		// Move on if the line is empty
-		if line.trim().is_empty() {
-			continue;
+				*PKG_VERSION
+			);
 		}
-		// Complete the request
-		match surrealdb_core::syn::parse_with_capabilities(
-			&line,
-			&capabilities,
-			&ParserConfig::default(),
-		) {
-			Ok(query) => {
-				let init_length = query.num_statements();
-				let vars = query.get_let_statements();
 
-				// The parse validates the line and tells us how many results to
-				// expect; the server gets the user's own text. Re-rendering the
-				// AST would send something the user did not write, so any gap
-				// in `ToSql` would silently rewrite their query.
-				//
-				// The capture expressions are appended on their own lines so a
-				// trailing line comment cannot swallow them. They are the final
-				// top-level expressions, and so the final results. A name comes
-				// back from `get_let_statements` unescaped, so it is rendered
-				// as a `Param` rather than interpolated: `$`a-b`` reads the
-				// variable, `$a-b` is a subtraction.
-				let mut request = line.trim_end().to_string();
-				request.push_str("\n;");
-				for var in &vars {
-					request.push('\n');
-					request.push('$');
-					request.push_str(&common::fmt::EscapeKwFreeIdent(var).to_sql());
-					request.push(';');
-				}
-				request.push_str("\n$session;");
-
-				// Extract the namespace and database from the current prompt
-				let (prompt_ns, _) = split_prompt(&prompt)?;
-				// The namespace should be set before the database can be set
-				if namespace.is_none() && prompt_ns.is_empty() && database.is_some() {
-					eprintln!("Specify a namespace to use\n");
-					continue;
-				}
-				// Run the query provided
-				let mut result = client.query(request).with_stats().await;
-
-				let mut use_ns = None;
-				let mut use_db = None;
-				if let Ok(WithStats(res)) = &mut result {
-					if let Ok(Value::Object(obj)) = res.take(init_length + vars.len()) {
-						if let Some(Value::String(ns)) = obj.get("ns") {
-							use_ns = Some(ns.clone());
-						}
-						if let Some(Value::String(db)) = obj.get("db") {
-							use_db = Some(db.clone());
-						}
+		// Whether any input failed to parse or any statement returned an error
+		let mut failed = false;
+		// Loop over each command-line input
+		loop {
+			// Prompt the user to input SQL and check the input.
+			let line = match rl.readline(&prompt) {
+				// The user typed a query
+				Ok(line) => {
+					// Filter out all new lines
+					let line = filter_line_continuations(&line);
+					// Add the entry to the history
+					if let Err(e) = rl.add_history_entry(line.as_str()) {
+						eprintln!("{e}");
 					}
-
-					for (i, n) in vars.into_iter().enumerate() {
-						if let Result::<Value, _>::Ok(v) = res.take(init_length + i) {
-							let _ = client.set(n, v).await;
-						}
-					}
+					line
 				}
-
-				let result = process(pretty, json, result, &mut failed);
-				let result_is_error = result.is_err();
-				failed |= result_is_error;
-				print(result);
-				if result_is_error {
-					continue;
+				// The user typed CTRL-C or CTRL-D
+				Err(ReadlineError::Interrupted | ReadlineError::Eof) => {
+					break;
 				}
-
-				// Process the last `use` statements, if any
-				if let Some(use_ns) = use_ns {
-					if let Some(use_db) = use_db {
-						if client.use_ns(use_ns.clone()).use_db(use_db.clone()).await.is_ok() {
-							prompt = format!("{use_ns}/{use_db}> ");
-						}
-					} else if client.use_ns(use_ns.clone()).await.is_ok() {
-						prompt = format!("{use_ns}> ");
-					}
+				// There was en error
+				Err(e) => {
+					eprintln!("Error: {e:?}");
+					break;
 				}
+			};
+			// Move on if the line is empty
+			if line.trim().is_empty() {
+				continue;
 			}
-			Err(e) => {
-				failed = true;
-				eprintln!("{e}\n");
+			// Complete the request
+			match surrealdb_core::syn::parse_with_capabilities(
+				&line,
+				&capabilities,
+				&ParserConfig::default(),
+			) {
+				Ok(query) => {
+					let init_length = query.num_statements();
+					let vars = query.get_let_statements();
+
+					// The parse validates the line and tells us how many results to
+					// expect; the server gets the user's own text. Re-rendering the
+					// AST would send something the user did not write, so any gap
+					// in `ToSql` would silently rewrite their query.
+					//
+					// The capture expressions are appended on their own lines so a
+					// trailing line comment cannot swallow them. They are the final
+					// top-level expressions, and so the final results. A name comes
+					// back from `get_let_statements` unescaped, so it is rendered
+					// as a `Param` rather than interpolated: `$`a-b`` reads the
+					// variable, `$a-b` is a subtraction.
+					let mut request = line.trim_end().to_string();
+					request.push_str("\n;");
+					for var in &vars {
+						request.push('\n');
+						request.push('$');
+						request.push_str(&common::fmt::EscapeKwFreeIdent(var).to_sql());
+						request.push(';');
+					}
+					request.push_str("\n$session;");
+
+					// Extract the namespace and database from the current prompt
+					let (prompt_ns, _) = split_prompt(&prompt)?;
+					// The namespace should be set before the database can be set
+					if namespace.is_none() && prompt_ns.is_empty() && database.is_some() {
+						eprintln!("Specify a namespace to use\n");
+						continue;
+					}
+					// Run the query provided
+					let mut result = client.query(request).with_stats().await;
+
+					let mut use_ns = None;
+					let mut use_db = None;
+					if let Ok(WithStats(res)) = &mut result {
+						if let Ok(Value::Object(obj)) = res.take(init_length + vars.len()) {
+							if let Some(Value::String(ns)) = obj.get("ns") {
+								use_ns = Some(ns.clone());
+							}
+							if let Some(Value::String(db)) = obj.get("db") {
+								use_db = Some(db.clone());
+							}
+						}
+
+						for (i, n) in vars.into_iter().enumerate() {
+							if let Result::<Value, _>::Ok(v) = res.take(init_length + i) {
+								let _ = client.set(n, v).await;
+							}
+						}
+					}
+
+					let result = process(pretty, json, result, &mut failed);
+					let result_is_error = result.is_err();
+					failed |= result_is_error;
+					print(result);
+					if result_is_error {
+						continue;
+					}
+
+					// Process the last `use` statements, if any
+					if let Some(use_ns) = use_ns {
+						if let Some(use_db) = use_db {
+							if client.use_ns(use_ns.clone()).use_db(use_db.clone()).await.is_ok() {
+								prompt = format!("{use_ns}/{use_db}> ");
+							}
+						} else if client.use_ns(use_ns.clone()).await.is_ok() {
+							prompt = format!("{use_ns}> ");
+						}
+					}
+				}
+				Err(e) => {
+					failed = true;
+					eprintln!("{e}\n");
+				}
 			}
 		}
-	}
-	// Save the inputs to the history
-	let _ = rl.save_history("history.txt");
-	// A script piping statements in has no one watching each result, so a
-	// failure must reach it as the exit status. An interactive session has
-	// already shown every error to the person who typed it.
-	if (failed || rejected.load(Ordering::Relaxed)) && !std::io::stdin().is_terminal() {
-		bail!("One or more statements failed");
-	}
-	// All ok
-	Ok(())
+		// Save the inputs to the history
+		let _ = rl.save_history("history.txt");
+		// A script piping statements in has no one watching each result, so a
+		// failure must reach it as the exit status. An interactive session has
+		// already shown every error to the person who typed it.
+		if (failed || rejected.load(Ordering::Relaxed)) && !std::io::stdin().is_terminal() {
+			bail!("One or more statements failed");
+		}
+		// All ok
+		Ok(())
+	})
+	.await
 }
 
 fn pretty_print_json(value: &JsonValue) -> String {

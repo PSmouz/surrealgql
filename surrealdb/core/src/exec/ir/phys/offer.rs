@@ -7,7 +7,8 @@
 //! end early. A permission filter or a resolver layer met on the way says the read's table is
 //! enforced above the read. The predicate of a permission filter over the source's own rows is
 //! offered after the statement's conjuncts, unless those hold a `MATCHES` or `KNN` operator: only
-//! its conjuncts that name no parameter, and the filter keeps its whole predicate. Everything the
+//! its conjuncts that name no parameter but the session's, and the filter keeps its whole
+//! predicate. Everything the
 //! walk cannot read stays where it is, a residual of the filter above the read: an offer states
 //! less than the statement says, never more.
 //!
@@ -33,6 +34,7 @@ use std::ops::Range;
 
 use super::access::SortKeys;
 use super::access_expr::{Reconstructed, expr_def, ordering_of, predicate_of_region};
+use crate::exec::ir::build::expr::SESSION_NAMES;
 use crate::exec::ir::core::ir::Ir;
 use crate::exec::ir::core::walk::ops_in;
 use crate::exec::ir::error::IrError;
@@ -107,6 +109,8 @@ struct State {
 	/// source delivers.
 	ordering_layered: Vec<String>,
 	ordering: Option<LogicalOrdering>,
+	/// Whether a sort met at this point orders the rows by keys the offer does not state.
+	unstated_sort: bool,
 	limited: bool,
 	limit: Option<u32>,
 	/// Past resolver layers alone, the first key of each column they write: a `KNN` operator over
@@ -136,6 +140,7 @@ fn offer_walk(ir: &Ir, source: OpId, across: bool) -> Result<Offer, IrError> {
 		ordering_open: true,
 		ordering_layered: Vec::new(),
 		ordering: None,
+		unstated_sort: false,
 		limited: false,
 		limit: None,
 		layered: None,
@@ -195,6 +200,7 @@ fn offer_walk(ir: &Ir, source: OpId, across: bool) -> Result<Offer, IrError> {
 				reshape(ir, only.user, attrs, &mut state);
 			}
 			LogOp::Sort(attrs) => {
+				let stated_before = state.ordering.is_some();
 				if state.ordering_open && state.ordering.is_none() {
 					let ordering = match &attrs.ordering {
 						SortShape::Random => Some(LogicalOrdering::Random),
@@ -217,6 +223,7 @@ fn offer_walk(ir: &Ir, source: OpId, across: bool) -> Result<Offer, IrError> {
 						ordering => state.ordering = ordering,
 					}
 				}
+				state.unstated_sort |= !stated_before && state.ordering.is_none();
 			}
 			LogOp::Limit {
 				limit,
@@ -339,6 +346,7 @@ fn offer_walk(ir: &Ir, source: OpId, across: bool) -> Result<Offer, IrError> {
 			ordering: state.ordering,
 			limited: state.limited,
 			limit: state.limit,
+			unstated_sort: state.unstated_sort,
 		});
 	}
 	Ok(offer)
@@ -524,20 +532,21 @@ fn take_permission(op: OpId, offer: &mut Offer, state: &State) {
 }
 
 /// Adds the conjuncts of the predicates of the permission filters over the source's own rows, when
-/// the statement's conjuncts hold no `MATCHES` or `KNN` operator: the access path is chosen from
+/// the statement's conjuncts hold no `MATCHES` operator: the access path is chosen from
 /// what the permission admits as well as from what the statement asks. Every such filter keeps
 /// its predicate whole ([`FilterPart::permission`]), so a row the access lists is still judged on
 /// it.
 ///
-/// A conjunct is offered only when its form names nothing the run binds: a parameter or a value
-/// of the definer's frame stays in the permission and is never read beside the scan. A conjunct
+/// A conjunct is offered only when its form names no parameter but the session's: a parameter the
+/// caller may bind or a value of the definer's frame stays in the permission and is never read
+/// beside the scan. A conjunct
 /// that is the literal `false`, or that holds an index operator, is withheld.
 fn take_permission_predicates(ir: &Ir, offer: &mut Offer) -> Result<(), IrError> {
 	if offer.write_subjects || offer.united {
 		return Ok(());
 	}
 	let scoped = |expr: &LogicalExpr| has_knn_operator(expr) || expr_contains_matches(expr);
-	if offer.predicate.condition().as_ref().is_some_and(scoped) {
+	if offer.predicate.condition().as_ref().is_some_and(expr_contains_matches) {
 		return Ok(());
 	}
 	for filter in offer.permissions.clone() {
@@ -565,6 +574,7 @@ fn take_permission_predicates(ir: &Ir, offer: &mut Offer) -> Result<(), IrError>
 			.collect();
 		let positions: Vec<usize> = offered.iter().map(|(at, _)| *at).collect();
 		offer.predicate.conjuncts.extend(offered.into_iter().map(|(at, c)| (start + at, c)));
+		offer.predicate.permission.extend(positions.iter().map(|at| start + at));
 		offer
 			.predicate
 			.withheld
@@ -580,15 +590,26 @@ fn take_permission_predicates(ir: &Ir, offer: &mut Offer) -> Result<(), IrError>
 	Ok(())
 }
 
-/// Whether the permission conjunct `conjunct` names nothing the run binds and is not the literal
-/// `false`.
+/// Whether the permission conjunct `conjunct` names no parameter but the session's and is not the
+/// literal `false`.
+///
+/// An access path's bounds are evaluated when the scan opens, in the caller's frame, while the
+/// predicate is the definer's. A session name (`$auth`, `$session`, `$token`, `$access`) is
+/// protected: no caller binds it, so it reads the same value in both frames and is read when the
+/// scan opens, never folded into the plan. Any other parameter may be one the caller binds, and is
+/// not offered. The filter stays above the access path and judges every row it yields.
 fn offerable(conjunct: &LogicalExpr) -> bool {
 	if matches!(conjunct, LogicalExpr::Literal(LogicalLiteral::Bool(false))) {
 		return false;
 	}
 	let mut bound = false;
 	visit_binding_pruning(conjunct, &mut |expr| {
-		if matches!(expr, LogicalExpr::Param(_)) {
+		if bound {
+			return Descend::Over;
+		}
+		if let LogicalExpr::Param(param) = expr
+			&& !SESSION_NAMES.contains(&param.as_str())
+		{
 			bound = true;
 			return Descend::Over;
 		}
@@ -831,6 +852,9 @@ fn derives_key_only(ir: &Ir, op: OpId, attrs: &ProjectAttrs) -> bool {
 	{
 		return false;
 	}
+	if attrs.key_positions.is_some() {
+		return true;
+	}
 	let Some(data) = ir.op(op) else {
 		return false;
 	};
@@ -851,4 +875,45 @@ fn derives_key_only(ir: &Ir, op: OpId, attrs: &ProjectAttrs) -> bool {
 				.and_then(|first| ir.frame(first.frame))
 				.is_some_and(|frame| frame.eval.key_part)
 		})
+}
+
+#[cfg(test)]
+mod tests {
+	use surrealdb_strand::Strand;
+
+	use super::*;
+	use crate::expr::Param;
+
+	fn equals(left: LogicalExpr, right: LogicalExpr) -> LogicalExpr {
+		LogicalExpr::Binary {
+			left: Box::new(left),
+			op: BinaryOperator::Equal,
+			right: Box::new(right),
+		}
+	}
+
+	#[test]
+	fn session_parameters_are_offerable_while_bound_parameters_are_withheld() {
+		for name in SESSION_NAMES {
+			let direct = equals(
+				LogicalExpr::Field(Strand::from("owner")),
+				LogicalExpr::Param(Param::from(Strand::from(name))),
+			);
+			assert!(offerable(&direct), "${name} should be offerable");
+			let nested = equals(
+				LogicalExpr::Field(Strand::from("owner")),
+				LogicalExpr::Access {
+					base: Box::new(LogicalExpr::Param(Param::from(Strand::from(name)))),
+					field: Strand::from("id"),
+				},
+			);
+			assert!(offerable(&nested), "${name}.id should be offerable");
+		}
+		let caller_param = equals(
+			LogicalExpr::Field(Strand::from("owner")),
+			LogicalExpr::Param(Param::from(Strand::from("caller"))),
+		);
+		assert!(!offerable(&caller_param));
+		assert!(!offerable(&LogicalExpr::Literal(LogicalLiteral::Bool(false))));
+	}
 }

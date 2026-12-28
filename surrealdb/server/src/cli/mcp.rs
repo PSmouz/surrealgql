@@ -41,7 +41,8 @@ pub struct McpCommandArguments {
 		short = 'u',
 		long = "username",
 		visible_alias = "user",
-		requires = "password"
+		requires = "password",
+		value_parser = super::validator::non_empty_credential
 	)]
 	username: Option<String>,
 	#[arg(
@@ -55,7 +56,8 @@ pub struct McpCommandArguments {
 		short = 'p',
 		long = "password",
 		visible_alias = "pass",
-		requires = "username"
+		requires = "username",
+		value_parser = super::validator::non_empty_credential
 	)]
 	password: Option<String>,
 	#[command(flatten)]
@@ -125,7 +127,8 @@ pub async fn init<
 	// report through, so run the deferred startup work inline before serving any
 	// tool requests. A failure in either phase aborts the command.
 	dbs::initialise_datastore(&composer, &datastore, &pending_startup).await?;
-	dbs::finish_startup(&datastore, &pending_startup).await?;
+	dbs::run_startup_import(&datastore, &pending_startup).await?;
+	dbs::initialise_credentials(&datastore, &pending_startup).await?;
 	let datastore = Arc::new(datastore);
 
 	// The STDIO transport is a locally-trusted, in-process connection: the

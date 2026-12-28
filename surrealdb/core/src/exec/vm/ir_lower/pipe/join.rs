@@ -100,14 +100,18 @@ pub(super) fn open_join(
 				Ok(None)
 			})?;
 			// The lookup arm is a group of the program too, read in place of the build group for
-			// the first left rows. The run hands it the left row's key.
+			// the first left rows. The run hands it the left row's key. Its pipelines live in the
+			// arm's own region rather than the join's, so none of them were counted as owned by
+			// the enclosing region.
 			if let (Some(key), [region]) = (attrs.lookup, arm) {
 				let rows = arm_rows(ir, *region)?;
+				let (held, unowned) = (reads.pipelines.len(), reads.unowned);
 				let looked = lower_group(em, cx, facts, reads, |em, cx, facts, reads| {
 					let (input, trail) = pipeline_behind(ir, rows)?;
 					lower_feeder(em, cx, ir, facts, input, &trail, &Sink::Output, reads)?;
 					Ok(None)
 				})?;
+				reads.unowned = unowned + (reads.pipelines.len() - held);
 				let spec =
 					reads.joins.get_mut(at).ok_or_else(|| invariant("a join reserved and lost"))?;
 				spec.lookup = Some((looked, usize::from(key)));

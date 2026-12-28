@@ -522,3 +522,134 @@ async fn a_write_on_the_edge_maintains_an_index() {
 		edge(&b, &session(), "UPDATE t:1 SET name = 'b'; CREATE t:3 SET name = 'a';").await;
 	assert!(outcome.iter().all(|outcome| outcome.is_ok()), "{outcome:?}");
 }
+
+/// Calls of different builtins over one operand answer each its own function's value on both
+/// entries, whether the operand is a literal or a field of a stored record.
+#[tokio::test]
+async fn different_builtins_called_with_one_argument_each_answer_their_own_value() {
+	use surrealdb_types::ToSql;
+	let (a, b) = pair().await;
+	let s = session();
+	schema(&a, &b, "CREATE t:1 SET v = 'x', n = -1.5").await;
+	for (sql, expected) in [
+		(
+			"SELECT VALUE [string::len(v), string::uppercase(v), type::is_string(v)] FROM t:1",
+			"[[1, 'X', true]]",
+		),
+		("SELECT VALUE [math::abs(n), math::floor(n)] FROM t:1", "[[1.5f, -2f]]"),
+		("SELECT VALUE v FROM t WHERE type::is_string(v) AND string::len(v) >= 1", "['x']"),
+		("RETURN [math::abs(-1.5), math::floor(-1.5)]", "[1.5f, -2f]"),
+		(
+			"RETURN [string::uppercase('x'), string::len('x'), type::is_string('x')]",
+			"['X', 1, true]",
+		),
+		("RETURN type::is_string('x') AND string::len('x') >= 1", "true"),
+		(
+			"SELECT VALUE v FROM [{ v: 'x' }] WHERE type::is_string(v) AND string::len(v) >= 1",
+			"['x']",
+		),
+		(
+			"RETURN array::all(['x'], |$e: any| type::is_string($e) AND string::len($e) >= 1)",
+			"true",
+		),
+	] {
+		let expected = crate::syn::value(expected).expect("the expectation parses");
+		let on_full = a.execute(sql, &s, None).await.expect("the call runs");
+		let on_edge = b.execute_edge(sql, &s, None).await.expect("the call runs");
+		for (entry, mut results) in [("full", on_full), ("edge", on_edge)] {
+			assert_eq!(results.len(), 1, "{sql} on the {entry} entry");
+			let value = results.remove(0).result.expect("the statement runs");
+			// Compared as values, never as `Debug` text, which a build may shorten.
+			assert!(
+				value == expected,
+				"{sql} on the {entry} entry: {} is not {}",
+				value.to_sql(),
+				expected.to_sql()
+			);
+		}
+	}
+}
+
+/// Multiple mock targets in one `CREATE` keep each target's table and bounds on both entries,
+/// count mocks draw fresh keys per occurrence, and a collision in a later target names the stored
+/// record that collided rather than the first target's first record.
+#[tokio::test]
+async fn multiple_mock_targets_create_each_range_and_name_the_stored_duplicate() {
+	use surrealdb_types::ToSql;
+	let (a, b) = pair().await;
+	let s = session();
+	schema(
+		&a,
+		&b,
+		"DEFINE TABLE a; DEFINE TABLE b; DEFINE TABLE c; DEFINE TABLE d; \
+		 DEFINE TABLE e; DEFINE TABLE i; DEFINE TABLE j; DEFINE TABLE k;",
+	)
+	.await;
+
+	for (sql, expected) in [
+		(
+			"CREATE |a:5000..5002|, |b:6000..6002| RETURN VALUE id",
+			"[a:5000, a:5001, b:6000, b:6001]",
+		),
+		("SELECT VALUE id FROM a", "[a:5000, a:5001]"),
+		("SELECT VALUE id FROM b", "[b:6000, b:6001]"),
+		(
+			"CREATE |i:1000..1003|, |i:2000..2003|, |i:3000..3003| RETURN VALUE id",
+			"[i:1000, i:1001, i:1002, i:2000, i:2001, i:2002, i:3000, i:3001, i:3002]",
+		),
+		("CREATE |j:1000..1003|, |k:1..4|, |j:2000..2003| RETURN NONE", "[]"),
+		("SELECT VALUE id FROM j", "[j:1000, j:1001, j:1002, j:2000, j:2001, j:2002]"),
+		("SELECT VALUE id FROM k", "[k:1, k:2, k:3]"),
+		("CREATE |c:2|, |d:2| RETURN NONE", "[]"),
+		("RETURN [count(SELECT VALUE id FROM c), count(SELECT VALUE id FROM d)]", "[2, 2]"),
+		("RETURN array::len(array::distinct(array::flatten([|c:2|, |c:2|])))", "4"),
+		("CREATE |e:1..1000| RETURN NONE", "[]"),
+	] {
+		let expected = crate::syn::value(expected).expect("the expectation parses");
+		let on_full = a.execute(sql, &s, None).await.expect("the call runs");
+		let on_edge = b.execute_edge(sql, &s, None).await.expect("the call runs");
+		for (entry, mut results) in [("full", on_full), ("edge", on_edge)] {
+			assert_eq!(results.len(), 1, "{sql} on the {entry} entry");
+			let value = results.remove(0).result.expect("the statement runs");
+			assert!(
+				value == expected,
+				"{sql} on the {entry} entry: {} is not {}",
+				value.to_sql(),
+				expected.to_sql()
+			);
+		}
+	}
+
+	for sql in [
+		"CREATE |e:2000..2100|, |e:900..2000| RETURN NONE",
+		"CREATE |e:2000..2002|, |e:900..901| RETURN NONE",
+		"CREATE |e:2000..2100|, |e:2200..2300|, e:900 RETURN NONE",
+	] {
+		let on_full = a.execute(sql, &s, None).await.expect("the call runs");
+		let on_edge = b.execute_edge(sql, &s, None).await.expect("the call runs");
+		for (entry, mut results) in [("full", on_full), ("edge", on_edge)] {
+			assert_eq!(results.len(), 1, "{sql} on the {entry} entry");
+			let err = results.remove(0).result.expect_err("the duplicate fails").to_string();
+			assert_eq!(err, "Database record `e:900` already exists", "{sql} on the {entry} entry");
+		}
+	}
+
+	let expected = crate::syn::value("999").expect("the expectation parses");
+	for (entry, mut results) in [
+		(
+			"full",
+			a.execute("RETURN count(SELECT VALUE id FROM e)", &s, None)
+				.await
+				.expect("the call runs"),
+		),
+		(
+			"edge",
+			b.execute_edge("RETURN count(SELECT VALUE id FROM e)", &s, None)
+				.await
+				.expect("the call runs"),
+		),
+	] {
+		let value = results.remove(0).result.expect("the count runs");
+		assert!(value == expected, "{entry}: {}", value.to_sql());
+	}
+}

@@ -9,6 +9,7 @@ use crate::expr::Kind;
 use crate::val::File;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ModuleExecutable {
 	Surrealism(SurrealismExecutable),
 	Silo(SiloExecutable),
@@ -31,7 +32,11 @@ pub struct Signature {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct SurrealismExecutable(pub File);
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct SurrealismExecutable(
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::extension::arb_file_executable))]
+	pub File,
+);
 
 impl ToSql for SurrealismExecutable {
 	fn fmt_sql(&self, f: &mut String, fmt: SqlFormat) {
@@ -40,8 +45,11 @@ impl ToSql for SurrealismExecutable {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct SiloExecutable {
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_ident))]
 	pub organisation: String,
+	#[cfg_attr(feature = "arbitrary", arbitrary(with = crate::expr::arbitrary::arb_ident))]
 	pub package: String,
 	pub major: u32,
 	pub minor: u32,
@@ -54,8 +62,8 @@ impl ToSql for SiloExecutable {
 			f,
 			fmt,
 			"silo::{}::{}<{}.{}.{}>",
-			self.organisation,
-			self.package,
+			EscapeKwFreeIdent(&self.organisation),
+			EscapeKwFreeIdent(&self.package),
 			self.major,
 			self.minor,
 			self.patch
@@ -71,6 +79,7 @@ impl ToSql for SiloExecutable {
 /// The storage name of a named extension keeps the `mod::` prefix, which is
 /// part of its catalog key; the SurrealQL and display forms write `ext::`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ModuleName {
 	Module(String),
 	Silo(String, String, u32, u32, u32),
@@ -134,6 +143,29 @@ impl ToSql for ModuleName {
 					EscapeKwFreeIdent(pkg)
 				);
 			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use surrealdb_types::ToSql;
+
+	use crate::parser::parse;
+
+	#[test]
+	fn silo_executable_names_round_trip() {
+		for src in [
+			"DEFINE EXTENSION ext::a FROM silo::org::pkg<1.2.3> UNSIGNED",
+			"DEFINE EXTENSION ext::a FROM silo::`a b`::`c-d`<1.2.3> UNSIGNED",
+			"DEFINE EXTENSION ext::a FROM silo::`:`::`<`<0.0.4294967295> UNSIGNED",
+			"DEFINE EXTENSION ext::a FROM silo::`7`::`ab\\`c`<1.0.0> UNSIGNED",
+			"DEFINE EXTENSION ext::a FROM silo::select::from<1.0.0> UNSIGNED",
+		] {
+			let first = parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+			let rendered = first.to_sql();
+			let second = parse(&rendered).unwrap_or_else(|e| panic!("{src} -> {rendered}: {e}"));
+			assert_eq!(first, second, "round-trip AST mismatch for {src:?} -> {rendered:?}");
 		}
 	}
 }

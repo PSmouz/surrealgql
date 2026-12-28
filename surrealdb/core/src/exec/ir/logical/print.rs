@@ -53,13 +53,14 @@ use super::ops::{
 	GateClause, ImageLayers, ImageView, IndexDefs, LetAttrs, LetBinding, LinkedStages, LiveAttrs,
 	LogOp, LogTag, LookupAttrs, LookupSubjectShape, LoopKind, LoopSink, MatchInsertAttrs,
 	MatchUpdateAttrs, ProjectAttrs, RebuildAttrs, RecurseAttrs, RecurseInstructionShape,
-	RecursePathForm, RemoveAttrs, RepairField, RepairKind, RepairTable, ShowAttrs, SortAttrs,
-	SortKeyShape, SortShape, SourceAttrs, SourceOrder, SourceRefShape, StepAttrs, Stored,
-	SubscriberAdmission, SubscriberAttrs, SubscriberLayer, SubscriberProjection, TableDefs,
-	TxnControl, TxnRegionEnd, TxnRegionMode, TxnStart, UseTarget, WindowCallShape, WindowShape,
-	WriteAttrs, WriteBody, WriteBranching, WriteDerived, WriteGates, WriteImage, WriteIndexes,
-	WriteMark, WriteMaterialized, WriteRepairs, WriteRetry, WriteSchema, WriteStageKind,
-	WriteStages, WriteStored, WriteViews,
+	RecurseModeShape, RecurseModifiersShape, RecurseOutputShape, RecursePathForm, RemoveAttrs,
+	RepairField, RepairKind, RepairTable, ShowAttrs, SortAttrs, SortKeyShape, SortShape,
+	SourceAttrs, SourceOrder, SourceRefShape, StepAttrs, Stored, SubscriberAdmission,
+	SubscriberAttrs, SubscriberLayer, SubscriberProjection, TableDefs, TxnControl, TxnRegionEnd,
+	TxnRegionMode, TxnStart, UseTarget, WindowCallShape, WindowShape, WriteAttrs, WriteBody,
+	WriteBranching, WriteDerived, WriteGates, WriteImage, WriteIndexes, WriteMark,
+	WriteMaterialized, WriteRepairs, WriteRetry, WriteSchema, WriteStageKind, WriteStages,
+	WriteStored, WriteViews,
 };
 use crate::doc::Action as DocAction;
 use crate::exec::field_path::{FieldPath, FieldPathPart};
@@ -100,7 +101,9 @@ use crate::expr::access_type::{BearerAccessSubject, BearerAccessType};
 use crate::expr::graphql_config::{
 	GraphQLConfig, GraphQLFunctionsConfig, GraphQLIntrospectionConfig, GraphQLTablesConfig,
 };
-use crate::expr::index::{DiskAnnParams, Distance, FullTextParams, HnswParams, VectorType};
+use crate::expr::index::{
+	DiskAnnParams, Distance, FullTextParams, HnswParams, Quantizer, VectorType,
+};
 use crate::expr::language::Language;
 use crate::expr::logical::{
 	Emission, GuardKind, JoinKind, LookupTrace, OutputPath, OutputPathPart, RelationAlias,
@@ -2202,12 +2205,14 @@ text_enum!(With {
 });
 
 text_enum!(PathSearch {
-	unit [All, AllShortest, AnyShortest]
+	unit [All, AllShortest, AnyShortest, AllCheapest, AnyCheapest]
 	tuple []
 	named [
 		Any { count: u32 },
 		ShortestCounted { count: u32 },
-		ShortestGroups { count: u32 }
+		ShortestGroups { count: u32 },
+		CheapestCounted { count: u32 },
+		CheapestGroups { count: u32 }
 	]
 });
 
@@ -2291,7 +2296,9 @@ text_struct!(LookupAttrs {
 	group: Option<u16>,
 	limit: Option<u16>,
 	start: Option<u16>,
-	trace: LookupTrace
+	trace: LookupTrace,
+	mark: Option<Strand>,
+	mark_reads: bool
 });
 
 text_unit_enum!(LookupTrace {
@@ -2319,8 +2326,43 @@ text_enum!(RecurseInstructionShape {
 	named [
 		Path { inclusive: bool },
 		Collect { inclusive: bool },
-		Shortest { inclusive: bool }
+		Shortest { inclusive: bool },
+		Modified { modifiers: RecurseModifiersShape }
 	]
+});
+
+text_struct!(RecurseModifiersShape {
+	output: RecurseOutputShape,
+	mode: Option<RecurseModeShape>,
+	inclusive: bool,
+	each: bool,
+	target: bool,
+	limit: bool,
+	ranks: bool,
+	budget: bool,
+	until: bool,
+	prune: bool,
+	weight: bool,
+	heuristic: bool,
+	body_reads_path: bool,
+	hops_read_path: bool,
+	memo: bool,
+	hops_pure: bool,
+	marks: bool
+});
+
+text_unit_enum!(RecurseOutputShape {
+	Last,
+	Path,
+	Collect,
+	Levels,
+	Shortest
+});
+
+text_unit_enum!(RecurseModeShape {
+	Walk,
+	Acyclic,
+	Simple
 });
 
 text_enum!(LookupKind {
@@ -2522,7 +2564,7 @@ text_enum!(AlterDefaultShape {
 
 text_enum!(IndexColumn {
 	unit []
-	tuple [Path(place: Place), Stored(region: u16)]
+	tuple [Path(place: Place), Expression(region: u16), Stored(region: u16)]
 	named []
 });
 
@@ -2544,6 +2586,12 @@ text_enum!(Distance {
 	]
 	tuple [Minkowski(order: PublicNumber)]
 	named []
+});
+
+text_enum!(Quantizer {
+	unit [None]
+	tuple []
+	named [Binary { oversample: u8 }]
 });
 
 text_enum!(Scoring {
@@ -2673,6 +2721,7 @@ text_enum!(DefineObject {
 			what: u16,
 			columns: Box<[IndexColumn]>,
 			index: IndexSpec,
+			where_cond: Option<u16>,
 			comment: u16,
 			concurrently: bool
 		},
@@ -2699,7 +2748,7 @@ text_enum!(DefineObject {
 			readonly: bool,
 			comment: u16
 		},
-		Sequence { name: u16, batch: u16, start: u16, timeout: u16 },
+		Sequence { name: u16, batch: u16, start: u16, increment: u16, timeout: u16 },
 		Type { name: Strand, comment: u16, permissions: PermissionShape }
 	]
 });
@@ -2774,7 +2823,7 @@ text_enum!(AlterObject {
 			comment: AlterKind<String>
 		},
 		Index { name: u16, table: u16, prepare_remove: bool, comment: AlterKind<String> },
-		Sequence { name: u16, timeout: Option<u16> },
+		Sequence { name: u16, increment: Option<u16>, timeout: Option<u16> },
 		Param {
 			name: Strand,
 			value: Option<u16>,
@@ -2816,6 +2865,7 @@ text_struct!(SourceAttrs {
 	with: Option<With>,
 	for_update: bool,
 	may_be_defined: bool,
+	catalog_may_change: bool,
 	may_meet_change: bool,
 	resolved: bool,
 });
@@ -2875,6 +2925,7 @@ text_struct!(BindPathShape {
 	path_binding: Option<String>,
 	mode: OperatorPathMode,
 	selector: Option<ShortestSelector>,
+	cost: bool,
 	reversed: bool
 });
 text_struct!(BindJoinShape {
@@ -3199,7 +3250,8 @@ text_struct!(ProjectAttrs {
 	names: Vec<OutputPath>,
 	computed: Vec<Strand>,
 	sort_keys: Vec<(u16, u16)>,
-	judged: Option<Box<ComputedReadsShape>>
+	judged: Option<Box<ComputedReadsShape>>,
+	key_positions: Option<Box<[u32]>>
 });
 text_struct!(LetAttrs { name: Strand, binding: LetBinding, ty: Option<Kind> });
 text_struct!(AccessAttrs { ac: Strand, base: Option<Base>, op: AccessOp });
@@ -3335,7 +3387,8 @@ text_struct!(HnswParams {
 	extend_candidates: bool,
 	keep_pruned_connections: bool,
 	ml: PublicNumber,
-	use_hashed_vector: bool
+	use_hashed_vector: bool,
+	quantizer: Quantizer
 });
 text_struct!(DiskAnnParams {
 	dimension: u16,
@@ -3344,7 +3397,8 @@ text_struct!(DiskAnnParams {
 	degree: u16,
 	l_build: u16,
 	alpha: PublicNumber,
-	use_hashed_vector: bool
+	use_hashed_vector: bool,
+	quantizer: Quantizer
 });
 text_struct!(File {
 	bucket: String,

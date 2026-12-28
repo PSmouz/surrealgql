@@ -166,12 +166,11 @@ async fn run_in_transaction(windows: bool, how: &Setup<'_>, setup: &str, request
 		config = config.with_key_value(*key, *value);
 	}
 	let db = TestDb::new_with_config(setup, config).await;
-	let txn = std::sync::Arc::new(
-		db.datastore()
-			.transaction(crate::kvs::TransactionType::Write)
-			.await
-			.expect("a transaction"),
-	);
+	let txn = db
+		.datastore()
+		.transaction(crate::kvs::TransactionType::Write)
+		.await
+		.expect("a transaction");
 	let session = TestDb::owner();
 	reset_fills();
 	let mut answers = Vec::new();
@@ -710,9 +709,8 @@ async fn reads_of(
 		ConfigMap::empty().with_key_value("morsel_split_rows", "18446744073709551615"),
 	)
 	.await;
-	let txn = std::sync::Arc::new(
-		db.datastore().transaction(crate::kvs::TransactionType::Read).await.expect("a transaction"),
-	);
+	let txn =
+		db.datastore().transaction(crate::kvs::TransactionType::Read).await.expect("a transaction");
 	let session = TestDb::owner();
 	let request = crate::kvs::request::QueryRequest::new(sql, &session)
 		.with_transaction(std::sync::Arc::clone(&txn));

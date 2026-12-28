@@ -23,14 +23,16 @@ use surrealdb_strand::{Strand, TableName};
 use crate::ir::{BoundColumnRef, BoundExpr, BoundLiteral, KeyRead};
 use crate::lower::expr::lower_column_raw;
 
-/// A `BoundExpr` that names the key of a record: an integer or string literal, or a parameter.
+/// A `BoundExpr` that names the key of a record: an integer, string, or UUID literal, or a
+/// parameter.
 pub(crate) enum KeyOperand<'a> {
 	Int(i64),
 	Str(&'a str),
+	Uuid(surrealdb_expr::val::Uuid),
 	Param(&'a str),
 }
 
-/// The key `expr` names, when `expr` is an integer or string literal or a parameter.
+/// The key `expr` names, when `expr` is an integer, string, or UUID literal or a parameter.
 ///
 /// Every other expression, including a float, a boolean, `NULL` and the empty string (which is no
 /// record key), is not a key operand: it is compared through the key-extraction path, where SQL's
@@ -45,6 +47,63 @@ pub(crate) fn key_operand(expr: &BoundExpr) -> Option<KeyOperand<'_>> {
 			name,
 			..
 		} => Some(KeyOperand::Param(name.as_str())),
+		BoundExpr::Cast {
+			expr: inner,
+			target_type,
+		} if target_type.eq_ignore_ascii_case("uuid") => match inner.as_ref() {
+			BoundExpr::Literal(BoundLiteral::String(s)) => {
+				s.parse::<surrealdb_expr::val::Uuid>().ok().map(KeyOperand::Uuid)
+			}
+			BoundExpr::Param {
+				name,
+				..
+			} => Some(KeyOperand::Param(name.as_str())),
+			BoundExpr::Literal(_)
+			| BoundExpr::Column(_)
+			| BoundExpr::Access {
+				..
+			}
+			| BoundExpr::Binary {
+				..
+			}
+			| BoundExpr::Unary {
+				..
+			}
+			| BoundExpr::FunctionCall {
+				..
+			}
+			| BoundExpr::Case {
+				..
+			}
+			| BoundExpr::Between {
+				..
+			}
+			| BoundExpr::InList {
+				..
+			}
+			| BoundExpr::IsNull {
+				..
+			}
+			| BoundExpr::Cast {
+				..
+			}
+			| BoundExpr::Collate {
+				..
+			}
+			| BoundExpr::ScalarSubquery(_)
+			| BoundExpr::Exists(_)
+			| BoundExpr::InSubquery {
+				..
+			}
+			| BoundExpr::ArraySubquery(_)
+			| BoundExpr::WindowFunction {
+				..
+			}
+			| BoundExpr::UserVar(_)
+			| BoundExpr::SystemVar {
+				..
+			} => None,
+		},
 		BoundExpr::Literal(_)
 		| BoundExpr::Column(_)
 		| BoundExpr::Access {
@@ -72,6 +131,9 @@ pub(crate) fn key_operand(expr: &BoundExpr) -> Option<KeyOperand<'_>> {
 			..
 		}
 		| BoundExpr::Cast {
+			..
+		}
+		| BoundExpr::Collate {
 			..
 		}
 		| BoundExpr::ScalarSubquery(_)
@@ -123,6 +185,9 @@ pub(crate) fn id_column(expr: &BoundExpr) -> Option<(&BoundColumnRef, &str)> {
 			..
 		}
 		| BoundExpr::Cast {
+			..
+		}
+		| BoundExpr::Collate {
 			..
 		}
 		| BoundExpr::ScalarSubquery(_)
@@ -483,7 +548,11 @@ pub(crate) fn record_of_operand_typed(
 			if let LogicalExpr::Literal(LogicalLiteral::Integer(number)) = read_key {
 				record_of_operand(table, &KeyOperand::Int(number))
 			} else if read == KeyRead::Uuid {
-				record_of(table, read_key)
+				if let Ok(uuid) = text.parse::<surrealdb_expr::val::Uuid>() {
+					record_of_operand(table, &KeyOperand::Uuid(uuid))
+				} else {
+					record_of(table, read_key)
+				}
 			} else {
 				record_of_operand(table, key)
 			}
@@ -492,7 +561,7 @@ pub(crate) fn record_of_operand_typed(
 			table,
 			key_read_as(read, LogicalExpr::Param(Param::from((*name).to_string()))),
 		),
-		KeyOperand::Int(_) => record_of_operand(table, key),
+		KeyOperand::Int(_) | KeyOperand::Uuid(_) => record_of_operand(table, key),
 	}
 }
 
@@ -506,6 +575,10 @@ pub(crate) fn record_of_operand(table: &str, key: &KeyOperand<'_>) -> LogicalExp
 		KeyOperand::Str(s) => LogicalExpr::RecordId(Box::new(LogicalRecordIdLit {
 			table: TableName::from(table),
 			key: LogicalRecordIdKey::String(Strand::from(*s)),
+		})),
+		KeyOperand::Uuid(u) => LogicalExpr::RecordId(Box::new(LogicalRecordIdLit {
+			table: TableName::from(table),
+			key: LogicalRecordIdKey::Uuid(*u),
 		})),
 		KeyOperand::Param(name) => {
 			record_of(table, LogicalExpr::Param(Param::from((*name).to_string())))
@@ -536,6 +609,10 @@ pub(crate) fn contains_subquery(expr: &BoundExpr) -> bool {
 			..
 		}
 		| BoundExpr::Cast {
+			expr,
+			..
+		}
+		| BoundExpr::Collate {
 			expr,
 			..
 		}

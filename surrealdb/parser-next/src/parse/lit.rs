@@ -59,13 +59,14 @@ impl<'a, 's> Parser<'a, 's> {
 	}
 
 	/// A floating-point number (an `f32`/`f64` token value): digits with
-	/// an optional fraction and exponent, an adjacent sign, `NaN` or
-	/// `Infinity`.
+	/// an optional adjacent sign, fraction and exponent, `NaN`, or
+	/// `Infinity` with an optional adjacent sign.
 	pub(crate) fn float_lit(&mut self) -> R<NodeId> {
 		self.numeric_lit(false)
 	}
 
-	/// A number (a `Number` token value): an integer, float or decimal.
+	/// A number (a `Number` token value): an integer, float or decimal,
+	/// `NaN`, or `Infinity` with an optional adjacent sign.
 	pub(crate) fn number_lit(&mut self) -> R<NodeId> {
 		self.numeric_lit(true)
 	}
@@ -84,6 +85,24 @@ impl<'a, 's> Parser<'a, 's> {
 			false
 		} else if t.kind == T::Plus || t.kind == T::Minus {
 			self.bump();
+			if self.tok.kind == T::Infinity && !self.tok.ws() {
+				// `-Infinity` and `+Infinity` are one number.
+				let end = self.bump().end;
+				let f = if t.kind == T::Minus {
+					f64::NEG_INFINITY
+				} else {
+					f64::INFINITY
+				};
+				let bits = f.to_bits();
+				return Ok(self.leaf_span(
+					Tag::Float,
+					0,
+					bits as u32,
+					(bits >> 32) as u32,
+					t.start,
+					end,
+				));
+			}
 			if self.tok.kind != T::Digits || self.tok.ws() {
 				let mode = if decimal {
 					Compound::Number

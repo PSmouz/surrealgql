@@ -45,7 +45,7 @@ async fn test_live_notification_from_caller_owned_transaction() {
 	ds.execute(&format!("LIVE SELECT * FROM {tb}"), &ses, None).await.unwrap();
 	while recv.try_recv().is_ok() {}
 
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await.unwrap());
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
 	let ses_write = Session::owner().with_ns(ns).with_db(db);
 	let mut res = ds
 		.run(QueryRequest::new("CREATE person:42", &ses_write).with_transaction(Arc::clone(&tx)))
@@ -82,7 +82,7 @@ async fn test_no_live_notification_from_rolled_back_caller_owned_transaction() {
 	ds.execute(&format!("LIVE SELECT * FROM {tb}"), &ses, None).await.unwrap();
 	while recv.try_recv().is_ok() {}
 
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await.unwrap());
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
 	let ses_write = Session::owner().with_ns(ns).with_db(db);
 	let mut res = ds
 		.run(QueryRequest::new("CREATE person:99", &ses_write).with_transaction(Arc::clone(&tx)))
@@ -124,7 +124,7 @@ async fn test_live_notifications_from_several_batches_in_one_transaction() {
 	ds.execute(&format!("LIVE SELECT * FROM {tb}"), &ses, None).await.unwrap();
 	while recv.try_recv().is_ok() {}
 
-	let tx = Arc::new(ds.transaction(TransactionType::Write).await.unwrap());
+	let tx = ds.transaction(TransactionType::Write).await.unwrap();
 	let ses_write = Session::owner().with_ns(ns).with_db(db);
 	for sql in ["CREATE person:1", "CREATE person:2"] {
 		let mut res = ds
@@ -795,6 +795,56 @@ async fn test_live_fetch_error_does_not_abort_create() {
 		.await
 		.expect("execute should not return an Err");
 	res.remove(0).result.expect("CREATE should succeed despite invalid FETCH expression");
+}
+
+/// A computed index in a subscription's `FETCH` path reads the notified row,
+/// as a statement's does: `authors[i]` fetches the element the row's `i` names
+/// and leaves the others as they are.
+#[tokio::test]
+async fn test_live_fetch_path_index_reads_the_row() {
+	let (recv, ds) = new_ds_with_broker().await.unwrap();
+	let (ns, db, tb) = ("test", "test", "post");
+	setup_ns_db_table(&ds, ns, db, tb).await;
+
+	let ses_write = Session::owner().with_ns(ns).with_db(db);
+	let mut res = ds
+		.execute("CREATE person:1 SET name = 'a'; CREATE person:2 SET name = 'b'", &ses_write, None)
+		.await
+		.expect("execute should not return an Err");
+	for response in res.drain(..) {
+		response.result.expect("CREATE should succeed");
+	}
+
+	let ses = Session::owner().with_ns(ns).with_db(db).with_rt(true);
+	let mut res = ds.execute("LIVE SELECT * FROM post FETCH authors[i]", &ses, None).await.unwrap();
+	res.remove(0).result.expect("the LIVE query registers");
+	while recv.try_recv().is_ok() {}
+
+	let mut res = ds
+		.execute("CREATE post:1 SET authors = [person:1, person:2], i = 1", &ses_write, None)
+		.await
+		.expect("execute should not return an Err");
+	res.remove(0).result.expect("CREATE should succeed");
+
+	let notif = tokio::time::timeout(tokio::time::Duration::from_secs(3), recv.recv())
+		.await
+		.expect("notification should arrive within timeout")
+		.expect("channel should not be closed");
+	assert_eq!(notif.action, PublicAction::Create);
+	let PublicValue::Object(obj) = notif.result else {
+		panic!("CREATE result should be an object, got: {:?}", notif.result);
+	};
+	let Some(PublicValue::Array(authors)) = obj.get("authors") else {
+		panic!("the authors should be an array, got: {obj:?}");
+	};
+	assert!(
+		matches!(authors.first(), Some(PublicValue::RecordId(_))),
+		"the element `i` does not name stays a link: {authors:?}"
+	);
+	let Some(PublicValue::Object(second)) = authors.get(1) else {
+		panic!("the element `i` names should be fetched, got: {authors:?}");
+	};
+	assert_eq!(second.get("name"), Some(&PublicValue::String("b".to_string())));
 }
 
 /// ISOLATION: a LIVE subscriber whose per-field SELECT permission

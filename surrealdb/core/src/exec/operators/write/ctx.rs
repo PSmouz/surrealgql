@@ -40,12 +40,82 @@ pub(crate) enum TableExistence {
 	DefinedOnDemand,
 }
 
+/// Whether the caller may write records in the database at all, returning
+/// whether table and field `PERMISSIONS` gate the statement's subjects.
+///
+/// System users (`ROOT`, `NAMESPACE`, `DATABASE`) carry IAM roles rather than
+/// table `PERMISSIONS`: `OWNER` and `EDITOR` within their tenant hold
+/// [`crate::iam::Action::Edit`] authority, while `VIEWER` holds only
+/// [`crate::iam::Action::View`] and is refused every write before any subject or
+/// table clause is consulted.
+///
+/// Record-access users (`Level::Record`) and guest sessions (`Level::No`) carry
+/// no IAM role; their writes on existing tables are governed by table and field
+/// `PERMISSIONS` (`Ok(true)`), while [`require_authority_to_define_table`] still
+/// refuses an anonymous caller from defining a missing table on demand. A frame
+/// that runs without permission enforcement (an event body, a view's
+/// maintenance, a reference cascade, a `SECURITY DEFINER` API) writes with its
+/// definer's authority (`Ok(false)`).
+///
+/// Tenant confinement runs before the role check so a principal outside its
+/// namespace or database receives `NsNotAllowed` / `DbNotAllowed` rather than a
+/// generic role error, even when the statement touches zero rows.
+pub(crate) fn require_authority_to_write(exec: &ExecutionContext) -> Result<bool, ControlFlow> {
+	use crate::iam::{Action, ResourceKind};
+	exec.namespace()?;
+	let db_ctx = exec.database()?;
+	let checked = crate::exec::permission::should_check_perms(db_ctx, Action::Edit)?;
+	if checked {
+		crate::exec::permission::validate_record_user_access(db_ctx)?;
+		let auth = &exec.root().auth;
+		if !auth.is_record() && !auth.is_anon() {
+			exec.is_allowed(Action::Edit, ResourceKind::Record, crate::expr::Base::Db)?;
+		}
+	}
+	Ok(checked)
+}
+
+/// Whether the caller may write records of `table`, which for the SQL metadata table
+/// (`__sql_metadata`) only an owner may do outside a SQL dialect request.
+///
+/// The table holds the SQL front ends' description of the database, the grants, row-level
+/// security switches and policies included, which those front ends enforce on SQL-wire
+/// traffic. An editor writing it directly could lift a restriction an owner placed, or grant
+/// itself a privilege, so a write by a principal below owner is refused whatever the transport.
+/// A SQL dialect request lowers its own writes of the table, as the DDL of an editor does, and
+/// the front end refuses any statement that names the table and any security DDL of a
+/// non-owner itself. With authentication disabled every caller may write it.
+pub(crate) fn require_authority_to_write_sql_metadata(
+	exec: &ExecutionContext,
+	table: &TableName,
+) -> Result<(), ControlFlow> {
+	if table.as_str() != SQL_METADATA_TABLE {
+		return Ok(());
+	}
+	let root = exec.root();
+	if !exec.ctx().auth_enabled
+		|| root.auth.has_owner_role()
+		|| root.options.as_ref().is_some_and(|opt| opt.sql_request)
+	{
+		return Ok(());
+	}
+	Err(ControlFlow::Err(anyhow::Error::new(crate::iam::PolicyError::NotAllowed {
+		actor: root.auth.id().to_owned(),
+		action: crate::iam::Action::Edit.to_string(),
+		resource: format!("table {table}"),
+	})))
+}
+
+/// The table the SQL front ends keep their metadata in (`surrealdb_sqlplan::catalog::metadata`).
+pub(crate) const SQL_METADATA_TABLE: &str = "__sql_metadata";
+
 /// Whether the caller may define a table the statement names and the database
 /// does not hold.
 ///
 /// Defining a table on demand is a schema change, so it needs the authority
 /// `DEFINE TABLE` needs (editor or owner at the database's level); a principal
-/// who lacks it is refused as that statement refuses it. A record user is not
+/// who lacks it (such as an anonymous guest session) is refused as that
+/// statement refuses it. A record user is not
 /// asked: the table it would define is one its own permissions then deny
 /// (an undefined table carries none), and a block's later reads of it rely on
 /// the definition. A `STRICT` database never defines a table on demand, so
@@ -287,6 +357,10 @@ pub(crate) struct WriteCtx {
 	///
 	/// [`Idiom::to_raw_string`]: crate::expr::idiom::Idiom::to_raw_string
 	pub(crate) field_names: Arc<OnceLock<Box<[String]>>>,
+	/// The names of `fields` whose path is one plain key (`foo`), sorted: built the first time a
+	/// record of the statement is checked for undefined fields, and read by every later record.
+	/// Shared with every context [`Self::rebound`] from this one.
+	top_level_names: Arc<OnceLock<Box<[String]>>>,
 	/// The declared SQL type of each of `fields`, parsed the first time a record of the statement
 	/// writes a field that declares one, and read by every later record. `None` for a field that
 	/// declares no type. Shared with every context [`Self::rebound`] from this one.
@@ -375,9 +449,44 @@ pub(crate) struct WriteCtx {
 	/// transaction saw them when the context was resolved: a write of a shape
 	/// one has not recorded records it ([`surrealdb_datastore::index_shapes`]).
 	pub(crate) index_shapes: TableIndexShapes,
+	/// Per-statement in-memory cache of index shapes verified or recorded during this statement,
+	/// keyed by `((layout_epoch, shape_epoch), shapes_by_index)` so multi-row bulk writes skip
+	/// redundant KVS reads after the first row while layout changes and savepoint rollbacks drop
+	/// invalidated entries automatically.
+	recorded_shapes: std::sync::Mutex<(
+		(u64, u64),
+		HashMap<crate::catalog::IndexId, surrealdb_datastore::index_shapes::IndexShapes>,
+	)>,
 }
 
 impl WriteCtx {
+	/// Whether the per-statement shape cache at `epoch` already records every shape in `shapes`
+	/// for index `ix`.
+	pub(crate) fn cached_shapes_record_all(
+		&self,
+		ix: crate::catalog::IndexId,
+		epoch: (u64, u64),
+		shapes: impl IntoIterator<Item = (u16, surrealdb_datastore::index_shapes::ValueShape)>,
+	) -> bool {
+		let guard = self.recorded_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		guard.0 == epoch && guard.1.get(&ix).is_some_and(|known| known.records_all(shapes))
+	}
+
+	/// Record `shapes` for index `ix` in the per-statement cache at `epoch`.
+	pub(crate) fn cache_recorded_shapes(
+		&self,
+		ix: crate::catalog::IndexId,
+		epoch: (u64, u64),
+		shapes: surrealdb_datastore::index_shapes::IndexShapes,
+	) {
+		let mut guard =
+			self.recorded_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if guard.0 != epoch {
+			guard.0 = epoch;
+			guard.1.clear();
+		}
+		guard.1.insert(ix, shapes);
+	}
 	/// The declared SQL type of each of `fields`, in the same order, parsed once per statement.
 	pub(crate) fn declared_types(&self) -> &[Option<DeclaredTypeResult>] {
 		self.declared_types.get_or_init(|| {
@@ -385,6 +494,23 @@ impl WriteCtx {
 				.iter()
 				.map(|fd| fd.sql_type.as_ref().map(DeclaredSqlType::from_sql_type))
 				.collect()
+		})
+	}
+
+	/// The names of `fields` whose path is one plain key (`foo`), sorted, built once per
+	/// statement.
+	pub(crate) fn top_level_names(&self) -> &[String] {
+		self.top_level_names.get_or_init(|| {
+			let mut names: Vec<String> = self
+				.fields
+				.iter()
+				.filter_map(|fd| match fd.name.0.as_slice() {
+					[crate::expr::part::Part::Field(name)] => Some(name.as_str().to_owned()),
+					_ => None,
+				})
+				.collect();
+			names.sort_unstable();
+			names.into()
 		})
 	}
 
@@ -533,6 +659,7 @@ impl WriteCtx {
 			table: catalog.tb,
 			fields: catalog.fields,
 			field_names: Arc::new(OnceLock::new()),
+			top_level_names: Arc::new(OnceLock::new()),
 			declared_types: Arc::new(OnceLock::new()),
 			events: catalog.events,
 			views: catalog.tables,
@@ -553,6 +680,7 @@ impl WriteCtx {
 			format: RecordFormatSlot::empty(),
 			conformance_forfeit: AtomicU64::new(u64::MAX),
 			index_shapes,
+			recorded_shapes: std::sync::Mutex::new(((u64::MAX, u64::MAX), HashMap::new())),
 		})
 	}
 
@@ -568,6 +696,7 @@ impl WriteCtx {
 			table: Arc::clone(&self.table),
 			fields: Arc::clone(&self.fields),
 			field_names: Arc::clone(&self.field_names),
+			top_level_names: Arc::clone(&self.top_level_names),
 			declared_types: Arc::clone(&self.declared_types),
 			events: Arc::clone(&self.events),
 			views: Arc::clone(&self.views),
@@ -588,6 +717,7 @@ impl WriteCtx {
 			format: RecordFormatSlot::empty(),
 			conformance_forfeit: AtomicU64::new(u64::MAX),
 			index_shapes: self.index_shapes.clone(),
+			recorded_shapes: std::sync::Mutex::new(((u64::MAX, u64::MAX), HashMap::new())),
 		}
 	}
 

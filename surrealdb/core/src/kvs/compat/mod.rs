@@ -45,6 +45,7 @@ mod diskann_state;
 mod durable_session;
 mod field_migrations;
 pub(crate) mod fixtures;
+mod function_security;
 mod generator;
 mod index_build_state;
 mod module_definition;

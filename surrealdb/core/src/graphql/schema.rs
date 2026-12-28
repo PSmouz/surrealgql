@@ -1044,39 +1044,39 @@ pub fn filter_type_name(ty: &TypeRef) -> String {
 ///
 /// On success, `return Ok(out)` exits the enclosing function immediately.
 macro_rules! either_try_kind {
-	($ks:ident, $val:expr_2021, Kind::Array) => {
+	($ks:ident, $val:expr_2021, $depth:expr_2021, Kind::Array) => {
 		for arr_kind in $ks.iter().filter(|k| matches!(k, Kind::Array(_, _))).cloned() {
-			either_try_kind!($ks, $val, arr_kind);
+			either_try_kind!($ks, $val, $depth, arr_kind);
 		}
 	};
-	($ks:ident, $val:expr_2021, Array) => {
+	($ks:ident, $val:expr_2021, $depth:expr_2021, Array) => {
 		for arr_kind in $ks.iter().filter(|k| matches!(k, Kind::Array(_, _))).cloned() {
-			either_try_kind!($ks, $val, arr_kind);
+			either_try_kind!($ks, $val, $depth, arr_kind);
 		}
 	};
-	($ks:ident, $val:expr_2021, Record) => {
+	($ks:ident, $val:expr_2021, $depth:expr_2021, Record) => {
 		for rec_kind in $ks.iter().filter(|k| matches!(k, Kind::Record(_))).cloned() {
-			either_try_kind!($ks, $val, rec_kind);
+			either_try_kind!($ks, $val, $depth, rec_kind);
 		}
 	};
-	($ks:ident, $val:expr_2021, AllNumbers) => {
-		either_try_kind!($ks, $val, Kind::Int);
-		either_try_kind!($ks, $val, Kind::I8);
-		either_try_kind!($ks, $val, Kind::I16);
-		either_try_kind!($ks, $val, Kind::I32);
-		either_try_kind!($ks, $val, Kind::U8);
-		either_try_kind!($ks, $val, Kind::U16);
-		either_try_kind!($ks, $val, Kind::U32);
-		either_try_kind!($ks, $val, Kind::U64);
-		either_try_kind!($ks, $val, Kind::Float);
-		either_try_kind!($ks, $val, Kind::F16);
-		either_try_kind!($ks, $val, Kind::F32);
-		either_try_kind!($ks, $val, Kind::Decimal);
-		either_try_kind!($ks, $val, Kind::Number);
+	($ks:ident, $val:expr_2021, $depth:expr_2021, AllNumbers) => {
+		either_try_kind!($ks, $val, $depth, Kind::Int);
+		either_try_kind!($ks, $val, $depth, Kind::I8);
+		either_try_kind!($ks, $val, $depth, Kind::I16);
+		either_try_kind!($ks, $val, $depth, Kind::I32);
+		either_try_kind!($ks, $val, $depth, Kind::U8);
+		either_try_kind!($ks, $val, $depth, Kind::U16);
+		either_try_kind!($ks, $val, $depth, Kind::U32);
+		either_try_kind!($ks, $val, $depth, Kind::U64);
+		either_try_kind!($ks, $val, $depth, Kind::Float);
+		either_try_kind!($ks, $val, $depth, Kind::F16);
+		either_try_kind!($ks, $val, $depth, Kind::F32);
+		either_try_kind!($ks, $val, $depth, Kind::Decimal);
+		either_try_kind!($ks, $val, $depth, Kind::Number);
 	};
-	($ks:ident, $val:expr_2021, $kind:expr_2021) => {
+	($ks:ident, $val:expr_2021, $depth:expr_2021, $kind:expr_2021) => {
 		if $ks.contains(&$kind) {
-			if let Ok(out) = graphql_to_sql_kind($val, $kind) {
+			if let Ok(out) = graphql_to_sql_kind_at($val, $kind, Option::None, $depth) {
 				return Ok(out);
 			}
 		}
@@ -1084,14 +1084,14 @@ macro_rules! either_try_kind {
 }
 
 macro_rules! either_try_kinds {
-	($ks:ident, $val:expr_2021, $($kind:tt),+) => {
-		$(either_try_kind!($ks, $val, $kind));+
+	($ks:ident, $val:expr_2021, $depth:expr_2021, $($kind:tt),+) => {
+		$(either_try_kind!($ks, $val, $depth, $kind));+
 	};
 }
 
 macro_rules! any_try_kind {
 	($val:expr_2021, $kind:expr_2021) => {
-		if let Ok(out) = graphql_to_sql_kind($val, $kind) {
+		if let Ok(out) = graphql_scalar_to_sql_kind($val, $kind) {
 			return Ok(out);
 		}
 	};
@@ -1102,20 +1102,111 @@ macro_rules! any_try_kinds {
 	};
 }
 
+fn value_too_deep() -> GraphqlError {
+	GraphqlError::DbError(anyhow::Error::new(crate::expr::Error::ValueTooDeep {
+		max: crate::val::MAX_VALUE_DEPTH,
+	}))
+}
+
+/// Drops static literal expression subtrees on an explicit worklist so a
+/// rejected expression cannot exhaust the call stack during `Drop`.
+fn discard_expr_trees(mut work: Vec<Expr>) {
+	use crate::expr::RecordIdKeyLit;
+	while let Some(expr) = work.pop() {
+		if let Expr::Literal(lit) = expr {
+			match lit {
+				Literal::Array(items) | Literal::Set(items) => work.extend(items),
+				Literal::Object(entries) => {
+					work.extend(entries.into_iter().map(|e| e.value));
+				}
+				Literal::RecordId(rid) => match rid.key {
+					RecordIdKeyLit::Array(items) => work.extend(items),
+					RecordIdKeyLit::Object(entries) => {
+						work.extend(entries.into_iter().map(|e| e.value));
+					}
+					RecordIdKeyLit::Number(_)
+					| RecordIdKeyLit::String(_)
+					| RecordIdKeyLit::Uuid(_)
+					| RecordIdKeyLit::Generate(_)
+					| RecordIdKeyLit::Range(_) => {}
+				},
+				Literal::None
+				| Literal::Null
+				| Literal::UnboundedRange
+				| Literal::Bool(_)
+				| Literal::Float(_)
+				| Literal::Integer(_)
+				| Literal::Decimal(_)
+				| Literal::BigDecimal(_)
+				| Literal::String(_)
+				| Literal::Bytes(_)
+				| Literal::Regex(_)
+				| Literal::Duration(_)
+				| Literal::Datetime(_)
+				| Literal::Uuid(_)
+				| Literal::Geometry(_)
+				| Literal::File(_)
+				| Literal::I8(_)
+				| Literal::U8(_)
+				| Literal::I16(_)
+				| Literal::U16(_)
+				| Literal::I32(_)
+				| Literal::U32(_)
+				| Literal::U64(_)
+				| Literal::F16(_)
+				| Literal::F32(_)
+				| Literal::Date(_)
+				| Literal::Time(_)
+				| Literal::Timestamp(_)
+				| Literal::Interval(_) => {}
+			}
+		}
+	}
+}
+
+fn discard_record_id_key_lit(key: crate::expr::RecordIdKeyLit) {
+	use crate::expr::RecordIdKeyLit;
+	match key {
+		RecordIdKeyLit::Array(items) => discard_expr_trees(items),
+		RecordIdKeyLit::Object(entries) => {
+			discard_expr_trees(entries.into_iter().map(|e| e.value).collect());
+		}
+		RecordIdKeyLit::Number(_)
+		| RecordIdKeyLit::String(_)
+		| RecordIdKeyLit::Uuid(_)
+		| RecordIdKeyLit::Generate(_)
+		| RecordIdKeyLit::Range(_) => {}
+	}
+}
+
 /// Convert a static RecordIdKeyLit to RecordIdKey
 /// Only works for static literals (no expressions)
-fn convert_static_record_id_key(
+fn convert_static_record_id_key_at(
 	key: crate::expr::RecordIdKeyLit,
+	depth: usize,
 ) -> Result<SurRecordIdKey, GraphqlError> {
 	use crate::expr::RecordIdKeyLit;
+	if depth > crate::val::MAX_VALUE_DEPTH {
+		discard_record_id_key_lit(key);
+		return Err(value_too_deep());
+	}
 	match key {
 		RecordIdKeyLit::Number(n) => Ok(SurRecordIdKey::Number(n)),
 		RecordIdKeyLit::String(s) => Ok(SurRecordIdKey::String(s)),
 		RecordIdKeyLit::Uuid(u) => Ok(SurRecordIdKey::Uuid(u)),
 		RecordIdKeyLit::Array(exprs) => {
-			let vals: Result<Vec<SurValue>, GraphqlError> =
-				exprs.into_iter().map(convert_static_expr).collect();
-			Ok(SurRecordIdKey::Array(SurArray(vals?)))
+			let mut vals = Vec::with_capacity(exprs.len());
+			let mut iter = exprs.into_iter();
+			while let Some(item) = iter.next() {
+				match convert_static_expr_at(item, depth + 1) {
+					Ok(v) => vals.push(v),
+					Err(e) => {
+						discard_expr_trees(iter.collect());
+						return Err(e);
+					}
+				}
+			}
+			Ok(SurRecordIdKey::Array(SurArray(vals)))
 		}
 		RecordIdKeyLit::Object(entries) => {
 			// Collect into `BTreeMap<Strand, _>` directly so the
@@ -1126,8 +1217,17 @@ fn convert_static_record_id_key(
 			// heap allocation per key and then re-convert every key
 			// back to `Strand` inside `From<BTreeMap<String, Value>>`.
 			let mut map = BTreeMap::new();
-			for entry in entries {
-				map.insert(entry.key, convert_static_expr(entry.value)?);
+			let mut iter = entries.into_iter();
+			while let Some(entry) = iter.next() {
+				match convert_static_expr_at(entry.value, depth + 1) {
+					Ok(v) => {
+						map.insert(entry.key, v);
+					}
+					Err(e) => {
+						discard_expr_trees(iter.map(|e| e.value).collect());
+						return Err(e);
+					}
+				}
 			}
 			Ok(SurRecordIdKey::Object(SurObject::from(map)))
 		}
@@ -1142,19 +1242,115 @@ fn convert_static_record_id_key(
 
 /// Convert a static Expr to Value
 /// Only works for static literals (no parameters, idioms, function calls, etc.)
+#[cfg(test)]
 fn convert_static_expr(expr: Expr) -> Result<SurValue, GraphqlError> {
+	convert_static_expr_at(expr, 1)
+}
+
+fn convert_static_expr_at(expr: Expr, depth: usize) -> Result<SurValue, GraphqlError> {
+	if depth > crate::val::MAX_VALUE_DEPTH {
+		discard_expr_trees(vec![expr]);
+		return Err(value_too_deep());
+	}
 	if let Expr::Literal(lit) = expr {
-		convert_static_literal(lit)
+		match lit {
+			Literal::RecordId(record_id_lit) => {
+				let key = convert_static_record_id_key_at(record_id_lit.key, depth + 1)?;
+				Ok(SurValue::RecordId(SurRecordId {
+					table: record_id_lit.table,
+					key,
+				}))
+			}
+			Literal::Array(exprs) => {
+				let mut vals = Vec::with_capacity(exprs.len());
+				let mut iter = exprs.into_iter();
+				while let Some(item) = iter.next() {
+					match convert_static_expr_at(item, depth + 1) {
+						Ok(v) => vals.push(v),
+						Err(e) => {
+							discard_expr_trees(iter.collect());
+							return Err(e);
+						}
+					}
+				}
+				Ok(SurValue::Array(SurArray(vals)))
+			}
+			Literal::Set(exprs) => {
+				let mut vals = Vec::with_capacity(exprs.len());
+				let mut iter = exprs.into_iter();
+				while let Some(item) = iter.next() {
+					match convert_static_expr_at(item, depth + 1) {
+						Ok(v) => vals.push(v),
+						Err(e) => {
+							discard_expr_trees(iter.collect());
+							return Err(e);
+						}
+					}
+				}
+				Ok(SurValue::Set(SurSet::from(vals)))
+			}
+			Literal::Object(entries) => {
+				// See `convert_static_record_id_key_at` for why the
+				// accumulator is `BTreeMap<Strand, _>` rather than
+				// `BTreeMap<String, _>`.
+				let mut map = BTreeMap::new();
+				let mut iter = entries.into_iter();
+				while let Some(entry) = iter.next() {
+					match convert_static_expr_at(entry.value, depth + 1) {
+						Ok(v) => {
+							map.insert(entry.key, v);
+						}
+						Err(e) => {
+							discard_expr_trees(iter.map(|e| e.value).collect());
+							return Err(e);
+						}
+					}
+				}
+				Ok(SurValue::Object(SurObject::from(map)))
+			}
+			scalar_lit @ (Literal::None
+			| Literal::Null
+			| Literal::UnboundedRange
+			| Literal::Bool(_)
+			| Literal::Float(_)
+			| Literal::Integer(_)
+			| Literal::Decimal(_)
+			| Literal::BigDecimal(_)
+			| Literal::String(_)
+			| Literal::Bytes(_)
+			| Literal::Regex(_)
+			| Literal::Duration(_)
+			| Literal::Datetime(_)
+			| Literal::Uuid(_)
+			| Literal::Geometry(_)
+			| Literal::File(_)
+			| Literal::I8(_)
+			| Literal::U8(_)
+			| Literal::I16(_)
+			| Literal::U16(_)
+			| Literal::I32(_)
+			| Literal::U32(_)
+			| Literal::U64(_)
+			| Literal::F16(_)
+			| Literal::F32(_)
+			| Literal::Date(_)
+			| Literal::Time(_)
+			| Literal::Timestamp(_)
+			| Literal::Interval(_)) => convert_scalar_literal(scalar_lit),
+		}
 	} else if let Expr::Table(t) = expr {
 		Ok(SurValue::Table(t))
 	} else {
+		discard_expr_trees(vec![expr]);
 		Err(resolver_error("Only literal values are supported in GraphQL inputs"))
 	}
 }
 
-/// Convert a static Literal to Value
-/// Only works for static literals (no expressions that need evaluation)
-fn convert_static_literal(lit: Literal) -> Result<SurValue, GraphqlError> {
+/// Convert a non-container static [`Literal`] to [`SurValue`]. Outlined so the
+/// recursive container walk in [`convert_static_expr_at`] keeps a compact stack
+/// frame even in unoptimised debug builds.
+#[inline(never)]
+fn convert_scalar_literal(lit: Literal) -> Result<SurValue, GraphqlError> {
 	match lit {
 		Literal::None => Ok(SurValue::None),
 		Literal::Null => Ok(SurValue::Null),
@@ -1175,33 +1371,6 @@ fn convert_static_literal(lit: Literal) -> Result<SurValue, GraphqlError> {
 		Literal::String(s) => Ok(SurValue::String(s)),
 		Literal::Bytes(b) => Ok(SurValue::Bytes(b)),
 		Literal::Regex(r) => Ok(SurValue::Regex(r)),
-		Literal::RecordId(record_id_lit) => {
-			let key = convert_static_record_id_key(record_id_lit.key)?;
-			Ok(SurValue::RecordId(SurRecordId {
-				table: record_id_lit.table,
-				key,
-			}))
-		}
-		Literal::Array(exprs) => {
-			let vals: Result<Vec<SurValue>, GraphqlError> =
-				exprs.into_iter().map(convert_static_expr).collect();
-			Ok(SurValue::Array(SurArray(vals?)))
-		}
-		Literal::Set(exprs) => {
-			let vals: Result<Vec<SurValue>, GraphqlError> =
-				exprs.into_iter().map(convert_static_expr).collect();
-			Ok(SurValue::Set(SurSet::from(vals?)))
-		}
-		Literal::Object(entries) => {
-			// See `convert_static_record_id_key` for why the
-			// accumulator is `BTreeMap<Strand, _>` rather than
-			// `BTreeMap<String, _>`.
-			let mut map = BTreeMap::new();
-			for entry in entries {
-				map.insert(entry.key, convert_static_expr(entry.value)?);
-			}
-			Ok(SurValue::Object(SurObject::from(map)))
-		}
 		Literal::Duration(d) => Ok(SurValue::Duration(d)),
 		Literal::Datetime(dt) => Ok(SurValue::Datetime(dt)),
 		Literal::Date(v) => Ok(SurValue::Date(v)),
@@ -1213,6 +1382,9 @@ fn convert_static_literal(lit: Literal) -> Result<SurValue, GraphqlError> {
 		Literal::File(f) => Ok(SurValue::File(f)),
 		Literal::UnboundedRange => {
 			Err(resolver_error("Unbounded ranges are not supported in GraphQL"))
+		}
+		Literal::RecordId(_) | Literal::Array(_) | Literal::Set(_) | Literal::Object(_) => {
+			Err(resolver_error("Container literals are not valid scalar literals"))
 		}
 	}
 }
@@ -1279,32 +1451,308 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 	kind: Kind,
 	enum_scope: Option<&str>,
 ) -> Result<SurValue, GraphqlError> {
-	use crate::syn;
+	let out = graphql_to_sql_kind_at(val, kind, enum_scope, 1)?;
+	if let Err(e) = crate::val::check_value_depth(&out) {
+		crate::val::discard_value(out);
+		return Err(e.into());
+	}
+	Ok(out)
+}
+
+fn graphql_to_sql_kind_at(
+	val: &GraphqlValue,
+	kind: Kind,
+	enum_scope: Option<&str>,
+	depth: usize,
+) -> Result<SurValue, GraphqlError> {
+	if depth > crate::val::MAX_VALUE_DEPTH {
+		return Err(value_too_deep());
+	}
 	match kind {
 		Kind::Any | Kind::Named(_) => match val {
-			GraphqlValue::String(s) => {
-				use Kind::*;
-				// Detect the temporal/uuid formats the datastore cannot coerce
-				// from a plain string, so nested `datetime`/`duration`/`uuid`
-				// subfields inside `object`-typed fields still work. These
-				// checks are format-guarded and never match a plain string
-				// like "9000" or "10:00". Any other string is kept verbatim —
-				// GraphQL input strings are data, not embedded SurrealQL, so we
-				// must not re-parse them (doing so turned "9000" into the
-				// integer 9000 and broke coercion against `TYPE string`).
-				any_try_kinds!(val, Datetime, Duration, Uuid);
-				Ok(SurValue::String(s.as_str().into()))
+			GraphqlValue::Object(o) => {
+				let mut out = BTreeMap::new();
+				for (k, v) in o {
+					out.insert(
+						k.to_string(),
+						graphql_to_sql_kind_at(v, Kind::Any, Option::None, depth + 1)?,
+					);
+				}
+				Ok(SurValue::Object(out.into()))
 			}
-			GraphqlValue::Null => Ok(SurValue::Null),
-			obj @ GraphqlValue::Object(_) => graphql_to_sql_kind(obj, Kind::Object),
-			num @ GraphqlValue::Number(_) => graphql_to_sql_kind(num, Kind::Number),
-			GraphqlValue::Boolean(b) => Ok(SurValue::Bool(*b)),
-			bin @ GraphqlValue::Binary(_) => graphql_to_sql_kind(bin, Kind::Bytes),
-			GraphqlValue::Enum(s) => Ok(SurValue::String(s.as_str().into())),
-			arr @ GraphqlValue::List(_) => {
-				graphql_to_sql_kind(arr, Kind::Array(Box::new(Kind::Any), None))
+			GraphqlValue::List(l) => {
+				let mut out = Vec::with_capacity(l.len());
+				for v in l {
+					out.push(graphql_to_sql_kind_at(v, Kind::Any, Option::None, depth + 1)?);
+				}
+				Ok(out.into())
 			}
+			GraphqlValue::Null
+			| GraphqlValue::Number(_)
+			| GraphqlValue::String(_)
+			| GraphqlValue::Boolean(_)
+			| GraphqlValue::Binary(_)
+			| GraphqlValue::Enum(_) => graphql_any_scalar_to_sql(val),
 		},
+		Kind::Object => {
+			if let GraphqlValue::Object(o) = val {
+				let mut out = BTreeMap::new();
+				for (k, v) in o {
+					out.insert(
+						k.to_string(),
+						graphql_to_sql_kind_at(v, Kind::Any, Option::None, depth + 1)?,
+					);
+				}
+				Ok(SurValue::Object(out.into()))
+			} else {
+				graphql_object_non_map_to_sql_at(val, kind, depth)
+			}
+		}
+		Kind::Array(ref k, n) => {
+			if let GraphqlValue::List(l) = val {
+				let mut out = Vec::with_capacity(l.len());
+				for v in l {
+					out.push(graphql_to_sql_kind_at(v, (**k).clone(), Option::None, depth + 1)?);
+				}
+				if let Some(n) = n
+					&& out.len() as u64 != n
+				{
+					return Err(type_error(kind, val));
+				}
+				Ok(out.into())
+			} else {
+				Err(type_error(kind, val))
+			}
+		}
+		Kind::Record(ts) => graphql_record_to_sql_at(val, ts, depth),
+		Kind::Geometry(ref geo_kinds) => {
+			if let GraphqlValue::Object(obj) = val {
+				let geometry = graphql_geometry_from_object_at(obj, geo_kinds, depth)?;
+				Ok(SurValue::Geometry(geometry))
+			} else {
+				Err(type_error(kind, val))
+			}
+		}
+		Kind::Either(ks) => graphql_either_to_sql_kind_at(val, ks, enum_scope, depth),
+		Kind::Literal(literal) => {
+			let base_kind = literal_to_base_kind(&literal);
+			let converted = graphql_to_sql_kind_at(val, base_kind, enum_scope, depth)?;
+			if literal.validate_value(&converted) {
+				Ok(converted)
+			} else {
+				Err(type_error(Kind::Literal(literal), val))
+			}
+		}
+		Kind::Enum(_) => graphql_scalar_to_sql_kind(val, Kind::String),
+		scalar_kind @ (Kind::None
+		| Kind::Null
+		| Kind::Bool
+		| Kind::Bytes
+		| Kind::Datetime
+		| Kind::Decimal
+		| Kind::Duration
+		| Kind::Float
+		| Kind::Int
+		| Kind::Number
+		| Kind::String
+		| Kind::Uuid
+		| Kind::Regex
+		| Kind::Table(_)
+		| Kind::Set(_, _)
+		| Kind::Function(_, _)
+		| Kind::Range
+		| Kind::File(_)
+		| Kind::I8
+		| Kind::U8
+		| Kind::I16
+		| Kind::U16
+		| Kind::I32
+		| Kind::U32
+		| Kind::U64
+		| Kind::F16
+		| Kind::F32
+		| Kind::Date
+		| Kind::Time
+		| Kind::Timestamp
+		| Kind::Interval
+		| Kind::BigDecimal) => graphql_scalar_to_sql_kind(val, scalar_kind),
+	}
+}
+
+#[inline(never)]
+fn graphql_any_scalar_to_sql(val: &GraphqlValue) -> Result<SurValue, GraphqlError> {
+	match val {
+		GraphqlValue::String(s) => {
+			use Kind::*;
+			// Detect the temporal/uuid formats the datastore cannot coerce
+			// from a plain string, so nested `datetime`/`duration`/`uuid`
+			// subfields inside `object`-typed fields still work. These
+			// checks are format-guarded and never match a plain string
+			// like "9000" or "10:00". Any other string is kept verbatim —
+			// GraphQL input strings are data, not embedded SurrealQL, so we
+			// must not re-parse them (doing so turned "9000" into the
+			// integer 9000 and broke coercion against `TYPE string`).
+			any_try_kinds!(val, Datetime, Duration, Uuid);
+			Ok(SurValue::String(s.as_str().into()))
+		}
+		GraphqlValue::Null => Ok(SurValue::Null),
+		num @ GraphqlValue::Number(_) => graphql_scalar_to_sql_kind(num, Kind::Number),
+		GraphqlValue::Boolean(b) => Ok(SurValue::Bool(*b)),
+		bin @ GraphqlValue::Binary(_) => graphql_scalar_to_sql_kind(bin, Kind::Bytes),
+		GraphqlValue::Enum(s) => Ok(SurValue::String(s.as_str().into())),
+		GraphqlValue::Object(_) | GraphqlValue::List(_) => {
+			Err(resolver_error("Container values are not valid scalar values"))
+		}
+	}
+}
+
+#[inline(never)]
+fn graphql_object_non_map_to_sql_at(
+	val: &GraphqlValue,
+	kind: Kind,
+	depth: usize,
+) -> Result<SurValue, GraphqlError> {
+	use crate::syn;
+	if let GraphqlValue::String(s) = val {
+		let expr: Expr = syn::expr_legacy_strand(s.as_str())?;
+		if let Expr::Literal(Literal::Object(o)) = expr {
+			// See `convert_static_record_id_key_at` for why the accumulator is
+			// `BTreeMap<Strand, _>`.
+			let mut map = BTreeMap::new();
+			let mut iter = o.into_iter();
+			while let Some(entry) = iter.next() {
+				match convert_static_expr_at(entry.value, depth + 1) {
+					Ok(v) => {
+						map.insert(entry.key, v);
+					}
+					Err(e) => {
+						discard_expr_trees(iter.map(|e| e.value).collect());
+						return Err(e);
+					}
+				}
+			}
+			Ok(SurValue::Object(SurObject::from(map)))
+		} else {
+			discard_expr_trees(vec![expr]);
+			Err(type_error(kind, val))
+		}
+	} else {
+		Err(type_error(kind, val))
+	}
+}
+
+#[inline(never)]
+fn graphql_record_to_sql_at(
+	val: &GraphqlValue,
+	ts: Vec<TableName>,
+	depth: usize,
+) -> Result<SurValue, GraphqlError> {
+	use crate::syn;
+	if let GraphqlValue::String(s) = val {
+		let record_id_expr: Expr = syn::expr(s)?;
+		if let Expr::Literal(Literal::RecordId(t)) = record_id_expr {
+			// Empty `ts` means "any record table" — accept all.
+			let table_allowed = ts.is_empty() || ts.contains(&t.table);
+			if table_allowed {
+				let key = convert_static_record_id_key_at(t.key, depth + 1)?;
+				Ok(SurValue::RecordId(SurRecordId {
+					table: t.table,
+					key,
+				}))
+			} else {
+				discard_record_id_key_lit(t.key);
+				Err(type_error(Kind::Record(ts), val))
+			}
+		} else {
+			discard_expr_trees(vec![record_id_expr]);
+			Err(type_error(Kind::Record(ts), val))
+		}
+	} else {
+		Err(type_error(Kind::Record(ts), val))
+	}
+}
+
+#[inline(never)]
+fn graphql_either_to_sql_kind_at(
+	val: &GraphqlValue,
+	ks: Vec<Kind>,
+	enum_scope: Option<&str>,
+	depth: usize,
+) -> Result<SurValue, GraphqlError> {
+	// Parser-built unions are already flat, so only pay the
+	// `Kind::either` flatten + de-dupe cost when a nested variant is
+	// actually present. Flattening may collapse the union to a single
+	// variant; recurse in that case.
+	let ks = if ks.iter().any(|k| matches!(k, Kind::Either(_))) {
+		let flat = Kind::either(ks);
+		let Kind::Either(ks) = flat else {
+			return graphql_to_sql_kind_at(val, flat, enum_scope, depth);
+		};
+		ks
+	} else {
+		ks
+	};
+	use Kind::*;
+
+	match val {
+		GraphqlValue::Null => {
+			if ks.contains(&Kind::None) {
+				Ok(SurValue::None)
+			} else if ks.contains(&Kind::Null) {
+				Ok(SurValue::Null)
+			} else {
+				Err(type_error(Kind::Either(ks), val))
+			}
+		}
+		num @ GraphqlValue::Number(_) => {
+			either_try_kind!(ks, num, depth, AllNumbers);
+			Err(type_error(Kind::Either(ks), val))
+		}
+		string @ GraphqlValue::String(_) => {
+			either_try_kinds!(
+				ks, string, depth, Datetime, Duration, AllNumbers, Uuid, Record, Array, Any, String
+			);
+			either_try_kind!(ks, string, depth, Kind::Object);
+			Err(type_error(Kind::Either(ks), val))
+		}
+		bool @ GraphqlValue::Boolean(_) => {
+			either_try_kind!(ks, bool, depth, Kind::Bool);
+			Err(type_error(Kind::Either(ks), val))
+		}
+		GraphqlValue::Binary(_) => {
+			Err(resolver_error("binary input for Either is not yet supported"))
+		}
+		GraphqlValue::Enum(n) => {
+			if let Some(literal) = enum_token_to_literal(&ks, n.as_str(), enum_scope) {
+				return Ok(SurValue::String(literal.into()));
+			}
+			either_try_kind!(ks, &GraphqlValue::String(n.to_string()), depth, Kind::String);
+			Err(type_error(Kind::Either(ks), val))
+		}
+		list @ GraphqlValue::List(_) => {
+			either_try_kind!(ks, list, depth, Kind::Array);
+			Err(type_error(Kind::Either(ks), val))
+		}
+		obj @ GraphqlValue::Object(_) => {
+			// Try geometry kinds first (geometry inputs are objects)
+			for geo_kind in ks.iter().filter(|k| matches!(k, Kind::Geometry(_))).cloned() {
+				if let Ok(out) = graphql_to_sql_kind_at(obj, geo_kind, Option::None, depth) {
+					return Ok(out);
+				}
+			}
+			either_try_kind!(ks, obj, depth, Kind::Object);
+			Err(type_error(Kind::Either(ks), val))
+		}
+	}
+}
+
+/// Convert a non-container [`Kind`] from a GraphQL input value. Outlined so
+/// [`graphql_to_sql_kind_at`] keeps a small stack frame across recursive
+/// container levels even in unoptimised debug builds.
+#[inline(never)]
+fn graphql_scalar_to_sql_kind(val: &GraphqlValue, kind: Kind) -> Result<SurValue, GraphqlError> {
+	use crate::syn;
+	match kind {
 		Kind::None => {
 			if let GraphqlValue::Null = val {
 				Ok(SurValue::None)
@@ -1647,35 +2095,6 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 				Err(type_error(kind, val))
 			}
 		}
-		Kind::Object => {
-			if let GraphqlValue::Object(o) = val {
-				let out: Result<BTreeMap<String, SurValue>, GraphqlError> = o
-					.iter()
-					.map(|(k, v)| {
-						graphql_to_sql_kind(v, Kind::Any).map(|sqlv| (k.to_string(), sqlv))
-					})
-					.collect();
-				Ok(SurValue::Object(out?.into()))
-			} else if let GraphqlValue::String(s) = val {
-				let expr = syn::expr_legacy_strand(s.as_str())?;
-				let expr: Expr = expr;
-
-				if let Expr::Literal(Literal::Object(o)) = expr {
-					// See `convert_static_record_id_key` for
-					// why the accumulator is
-					// `BTreeMap<Strand, _>`.
-					let mut map = BTreeMap::new();
-					for entry in o {
-						map.insert(entry.key, convert_static_expr(entry.value)?);
-					}
-					Ok(SurValue::Object(SurObject::from(map)))
-				} else {
-					Err(type_error(kind, val))
-				}
-			} else {
-				Err(type_error(kind, val))
-			}
-		}
 		Kind::String => {
 			if let GraphqlValue::String(s) = val {
 				Ok(SurValue::String(s.as_str().into()))
@@ -1705,141 +2124,20 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 				Err(type_error(kind, val))
 			}
 		}
-		Kind::Record(ref ts) => {
-			if let GraphqlValue::String(s) = val {
-				let record_id_expr = syn::expr(s)?;
-				let record_id_expr: Expr = record_id_expr;
-
-				if let Expr::Literal(Literal::RecordId(t)) = record_id_expr {
-					// Empty `ts` means "any record table" — accept all.
-					let table_allowed = ts.is_empty() || ts.contains(&t.table);
-					if table_allowed {
-						let key = convert_static_record_id_key(t.key)?;
-						Ok(SurValue::RecordId(SurRecordId {
-							table: t.table,
-							key,
-						}))
-					} else {
-						Err(type_error(kind, val))
-					}
-				} else {
-					Err(type_error(kind, val))
-				}
-			} else {
-				Err(type_error(kind, val))
-			}
-		}
-		Kind::Geometry(ref geo_kinds) => {
-			if let GraphqlValue::Object(obj) = val {
-				let geometry = graphql_geometry_from_object(obj, geo_kinds)?;
-				Ok(SurValue::Geometry(geometry))
-			} else {
-				Err(type_error(kind, val))
-			}
-		}
-		Kind::Either(ks) => {
-			// Parser-built unions are already flat, so only pay the
-			// `Kind::either` flatten + de-dupe cost when a nested variant is
-			// actually present. Flattening may collapse the union to a single
-			// variant; recurse in that case.
-			let ks = if ks.iter().any(|k| matches!(k, Kind::Either(_))) {
-				let flat = Kind::either(ks);
-				let Kind::Either(ks) = flat else {
-					return graphql_to_sql_kind_with_scope(val, flat, enum_scope);
-				};
-				ks
-			} else {
-				ks
-			};
-			use Kind::*;
-
-			match val {
-				GraphqlValue::Null => {
-					if ks.contains(&Kind::None) {
-						Ok(SurValue::None)
-					} else if ks.contains(&Kind::Null) {
-						Ok(SurValue::Null)
-					} else {
-						Err(type_error(Kind::Either(ks), val))
-					}
-				}
-				num @ GraphqlValue::Number(_) => {
-					either_try_kind!(ks, num, AllNumbers);
-					Err(type_error(Kind::Either(ks), val))
-				}
-				string @ GraphqlValue::String(_) => {
-					either_try_kinds!(
-						ks, string, Datetime, Duration, AllNumbers, Uuid, Record, Array, Any,
-						String
-					);
-					either_try_kind!(ks, string, Kind::Object);
-					Err(type_error(Kind::Either(ks), val))
-				}
-				bool @ GraphqlValue::Boolean(_) => {
-					either_try_kind!(ks, bool, Kind::Bool);
-					Err(type_error(Kind::Either(ks), val))
-				}
-				GraphqlValue::Binary(_) => {
-					Err(resolver_error("binary input for Either is not yet supported"))
-				}
-				GraphqlValue::Enum(n) => {
-					if let Some(literal) = enum_token_to_literal(&ks, n.as_str(), enum_scope) {
-						return Ok(SurValue::String(literal.into()));
-					}
-					either_try_kind!(ks, &GraphqlValue::String(n.to_string()), Kind::String);
-					Err(type_error(Kind::Either(ks), val))
-				}
-				list @ GraphqlValue::List(_) => {
-					either_try_kind!(ks, list, Kind::Array);
-					Err(type_error(Kind::Either(ks), val))
-				}
-				obj @ GraphqlValue::Object(_) => {
-					// Try geometry kinds first (geometry inputs are objects)
-					for geo_kind in ks.iter().filter(|k| matches!(k, Kind::Geometry(_))).cloned() {
-						if let Ok(out) = graphql_to_sql_kind(obj, geo_kind) {
-							return Ok(out);
-						}
-					}
-					either_try_kind!(ks, obj, Kind::Object);
-					Err(type_error(Kind::Either(ks), val))
-				}
-			}
-		}
 		Kind::Set(_k, _n) => Err(resolver_error("Sets are not yet supported")),
-		Kind::Array(ref k, n) => {
-			if let GraphqlValue::List(l) = val {
-				let list_iter = l.iter().map(|v| graphql_to_sql_kind(v, *k.to_owned()));
-				let list: Result<Vec<SurValue>, GraphqlError> = list_iter.collect();
-
-				match (list, n) {
-					(Ok(l), Some(n)) => {
-						if l.len() as u64 == n {
-							Ok(l.into())
-						} else {
-							Err(type_error(kind, val))
-						}
-					}
-					(Ok(l), None) => Ok(l.into()),
-					(Err(e), _) => Err(e),
-				}
-			} else {
-				Err(type_error(kind, val))
-			}
-		}
 		Kind::Function(_, _) => Err(resolver_error("Functions are not yet supported")),
 		Kind::Range => Err(resolver_error("Ranges are not yet supported")),
-		Kind::Literal(literal) => {
-			let base_kind = literal_to_base_kind(&literal);
-			let converted = graphql_to_sql_kind_with_scope(val, base_kind, enum_scope)?;
-			if literal.validate_value(&converted) {
-				Ok(converted)
-			} else {
-				Err(type_error(Kind::Literal(literal), val))
-			}
-		}
 		Kind::Regex => Err(resolver_error("Regexes are not yet supported")),
 		Kind::File(_) => Err(resolver_error("Files are not yet supported")),
-		Kind::Enum(_) => graphql_to_sql_kind_with_scope(val, Kind::String, enum_scope),
+		Kind::Any
+		| Kind::Named(_)
+		| Kind::Object
+		| Kind::Array(_, _)
+		| Kind::Record(_)
+		| Kind::Geometry(_)
+		| Kind::Either(_)
+		| Kind::Literal(_)
+		| Kind::Enum(_) => Err(resolver_error("Composite kinds are not valid scalar kinds")),
 	}
 }
 
@@ -2050,9 +2348,23 @@ pub(crate) fn register_geometry_types(types: &mut Vec<Type>) {
 	));
 }
 
+/// Maximum coordinate array nesting depth (`MultiPolygon` uses 4 levels:
+/// `[[[[lng, lat], ...], ...], ...]`).
+const MAX_GEOMETRY_COORD_DEPTH: usize = 8;
+
 /// Convert a GraphQL coordinate value (nested arrays of numbers) to a SurrealDB
 /// `Value` suitable for `Geometry::array_to_*` helpers.
 fn graphql_coords_to_sur_value(val: &GraphqlValue) -> Result<SurValue, GraphqlError> {
+	graphql_coords_to_sur_value_at(val, 0)
+}
+
+fn graphql_coords_to_sur_value_at(
+	val: &GraphqlValue,
+	depth: usize,
+) -> Result<SurValue, GraphqlError> {
+	if depth > MAX_GEOMETRY_COORD_DEPTH {
+		return Err(resolver_error("Geometry coordinates are nested too deeply"));
+	}
 	if let GraphqlValue::Number(n) = val {
 		let f = n
 			.as_f64()
@@ -2060,7 +2372,7 @@ fn graphql_coords_to_sur_value(val: &GraphqlValue) -> Result<SurValue, GraphqlEr
 		Ok(SurValue::Number(SurNumber::Float(f)))
 	} else if let GraphqlValue::List(items) = val {
 		let vals: Result<Vec<SurValue>, GraphqlError> =
-			items.iter().map(graphql_coords_to_sur_value).collect();
+			items.iter().map(|item| graphql_coords_to_sur_value_at(item, depth + 1)).collect();
 		Ok(vals?.into())
 	} else {
 		Err(resolver_error("Expected number or array in geometry coordinates"))
@@ -2073,10 +2385,14 @@ fn graphql_coords_to_sur_value(val: &GraphqlValue) -> Result<SurValue, GraphqlEr
 /// For typed inputs (e.g. `GeometryPointInput`), the `type` field is optional
 /// and the variant is inferred from `expected_kind`. For the unified
 /// `GeometryInput`, the `type` field is required.
-fn graphql_geometry_from_object(
+fn graphql_geometry_from_object_at(
 	obj: &IndexMap<Name, GraphqlValue>,
 	expected_kind: &[GeometryKind],
+	depth: usize,
 ) -> Result<SurGeometry, GraphqlError> {
+	if depth > crate::val::MAX_VALUE_DEPTH {
+		return Err(value_too_deep());
+	}
 	// Determine the geometry type: from explicit `type` field or from expected_kind
 	let geo_type: &str = if let Some(ty) = obj.get("type") {
 		if let GraphqlValue::Enum(s) = ty {
@@ -2198,7 +2514,7 @@ fn graphql_geometry_from_object(
 			for item in list {
 				if let GraphqlValue::Object(sub_obj) = item {
 					// Recursively parse each sub-geometry (allow any type)
-					geometries.push(graphql_geometry_from_object(sub_obj, &[])?);
+					geometries.push(graphql_geometry_from_object_at(sub_obj, &[], depth + 1)?);
 				} else {
 					return Err(resolver_error(
 						"Each item in 'geometries' must be a geometry object",
@@ -2434,5 +2750,171 @@ mod tests {
 		assert_eq!(data["public"]["secret_ref"], serde_json::Value::Null);
 		assert_eq!(data["_get"], serde_json::Value::Null);
 		assert_eq!(data["fn_get_secret"], serde_json::Value::Null);
+	}
+
+	#[test]
+	fn object_scalar_string_and_value_depth_limits() {
+		// Valid shallow object strings (including legacy strand record IDs)
+		// continue to parse for both `Kind::Object` and `option<object>`.
+		let shallow = GraphqlValue::String("{ tag: 'v1', owner: 'person:alice' }".to_owned());
+		let parsed = graphql_to_sql_kind(&shallow, Kind::Object).unwrap();
+		let SurValue::Object(ref map) = parsed else {
+			panic!("expected Object, got {parsed:?}");
+		};
+		assert_eq!(map.get("tag"), Some(&SurValue::from("v1")));
+		assert_eq!(
+			map.get("owner"),
+			Some(&SurValue::RecordId(SurRecordId::new("person".into(), "alice".to_owned()))),
+		);
+
+		let opt_kind = Kind::Either(vec![Kind::None, Kind::Object]);
+		assert_eq!(graphql_to_sql_kind(&shallow, opt_kind.clone()).unwrap(), parsed);
+
+		// Deeply nested `{a:{a:...}}` strings (500 and 65,000 levels) must
+		// return a clean error without overflowing even a 2 MiB thread stack,
+		// and synthetically deep `Expr` / `GraphqlValue` inputs must also be
+		// bounded by `MAX_VALUE_DEPTH` without stack-overflowing on conversion
+		// or drop.
+		std::thread::Builder::new()
+			.stack_size(2 * 1024 * 1024)
+			.spawn(move || {
+				for depth in [500, 65_000] {
+					let payload = GraphqlValue::String(format!(
+						"{}1{}",
+						"{a:".repeat(depth),
+						"}".repeat(depth),
+					));
+					assert!(
+						graphql_to_sql_kind(&payload, Kind::Object).is_err(),
+						"expected error for Kind::Object string at depth {depth}"
+					);
+					assert!(
+						graphql_to_sql_kind(&payload, opt_kind.clone()).is_err(),
+						"expected error for option<object> string at depth {depth}"
+					);
+				}
+
+				// Inline GraphqlValue::Object exceeding MAX_VALUE_DEPTH is rejected.
+				let over_limit = crate::val::MAX_VALUE_DEPTH + 8;
+				let mut gql_obj = GraphqlValue::Number(Number::from(1));
+				for _ in 0..over_limit {
+					let mut m = IndexMap::new();
+					m.insert(Name::new("a"), gql_obj);
+					gql_obj = GraphqlValue::Object(m);
+				}
+				assert!(graphql_to_sql_kind(&gql_obj, Kind::Object).is_err());
+
+				// Synthetically constructed 65,000-deep Expr::Literal(Literal::Object)
+				// is rejected by convert_static_expr and torn down iteratively.
+				let mut deep_expr = Expr::Literal(Literal::Integer(1));
+				for _ in 0..65_000 {
+					deep_expr = Expr::Literal(Literal::Object(vec![crate::expr::ObjectEntry {
+						key: "a".into(),
+						value: deep_expr,
+					}]));
+				}
+				assert!(convert_static_expr(deep_expr).is_err());
+			})
+			.expect("spawn 2 MiB stack thread")
+			.join()
+			.expect("object scalar depth checks must not overflow a 2 MiB stack");
+	}
+
+	#[tokio::test]
+	async fn graphql_object_scalar_string_rejects_deep_nesting_and_accepts_shallow_objects() {
+		let ds = Datastore::new("memory").await.unwrap();
+		let sess = Session::owner().with_ns("test").with_db("test");
+		for res in ds
+			.execute(
+				"
+				DEFINE NAMESPACE test;
+				DEFINE DATABASE test;
+				DEFINE TABLE item SCHEMAFULL;
+				DEFINE FIELD meta ON item TYPE object FLEXIBLE;
+				DEFINE FIELD extra ON item TYPE option<object> FLEXIBLE;
+				DEFINE FUNCTION fn::inspect($obj: object) -> object { RETURN $obj; };
+				DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO;
+				",
+				&sess,
+				None,
+			)
+			.await
+			.unwrap()
+		{
+			res.result.unwrap();
+		}
+
+		// Valid shallow object scalar strings succeed in mutations, queries, and functions.
+		let create_resp = crate::graphql::exec::execute_request(
+			&ds,
+			&sess,
+			"mutation($meta: object!, $extra: object) { createItem(data: { id: \"1\", meta: $meta, extra: $extra }) { id meta extra } }".to_string(),
+			serde_json::json!({
+				"meta": "{ count: 2, nested: { ok: true } }",
+				"extra": "{ tag: 'alpha' }",
+			}),
+			None,
+		)
+		.await
+		.unwrap();
+		assert!(
+			create_resp.get("errors").is_none(),
+			"unexpected GraphQL errors for shallow object string: {create_resp}"
+		);
+		assert_eq!(
+			create_resp["data"]["createItem"]["meta"],
+			serde_json::json!({ "count": 2, "nested": { "ok": true } })
+		);
+		assert_eq!(
+			create_resp["data"]["createItem"]["extra"],
+			serde_json::json!({ "tag": "alpha" })
+		);
+
+		let fn_resp = crate::graphql::exec::execute_request(
+			&ds,
+			&sess,
+			"query($obj: object!) { fn_inspect(obj: $obj) }".to_string(),
+			serde_json::json!({ "obj": "{ hello: 'world' }" }),
+			None,
+		)
+		.await
+		.unwrap();
+		assert!(fn_resp.get("errors").is_none(), "unexpected fn_inspect errors: {fn_resp}");
+		assert_eq!(fn_resp["data"]["fn_inspect"], serde_json::json!({ "hello": "world" }));
+
+		// 65,000-level `{a:{a:...}}` string (~260 KB, under the 1 MiB GraphQL body limit)
+		// returns a clean GraphQL error in both mutations and function queries without crashing.
+		let deep_str = format!("{}1{}", "{a:".repeat(65_000), "}".repeat(65_000));
+
+		let deep_mut_resp = crate::graphql::exec::execute_request(
+			&ds,
+			&sess,
+			"mutation($meta: object!) { createItem(data: { id: \"deep\", meta: $meta }) { id } }"
+				.to_string(),
+			serde_json::json!({ "meta": deep_str }),
+			None,
+		)
+		.await
+		.unwrap();
+		assert!(
+			deep_mut_resp
+				.get("errors")
+				.is_some_and(|e| e.as_array().is_some_and(|a| !a.is_empty())),
+			"expected GraphQL errors for deeply nested mutation object string: {deep_mut_resp}"
+		);
+
+		let deep_fn_resp = crate::graphql::exec::execute_request(
+			&ds,
+			&sess,
+			"query($obj: object!) { fn_inspect(obj: $obj) }".to_string(),
+			serde_json::json!({ "obj": deep_str }),
+			None,
+		)
+		.await
+		.unwrap();
+		assert!(
+			deep_fn_resp.get("errors").is_some_and(|e| e.as_array().is_some_and(|a| !a.is_empty())),
+			"expected GraphQL errors for deeply nested fn_inspect object string: {deep_fn_resp}"
+		);
 	}
 }

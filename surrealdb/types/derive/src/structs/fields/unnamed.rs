@@ -41,38 +41,40 @@ impl UnnamedFields {
 	}
 
 	pub fn arr_assignments(&self, crate_path: &CratePath) -> Vec<TokenStream2> {
+		let surreal_value_ty = crate_path.surreal_value();
 		self.fields
 			.iter()
 			.enumerate()
 			.map(|(i, _)| {
 				let field_name = &self.field_names[i];
 				let potentially_wrapped = if self.wrap[i] {
-					let crate_path = crate_path.wrapper();
-					quote! {#crate_path(#field_name)}
+					let wrapper = crate_path.wrapper();
+					quote! {#wrapper(#field_name)}
 				} else {
 					quote! {#field_name}
 				};
 				quote! {
-					arr.push(#potentially_wrapped.into_value());
+					arr.push(#surreal_value_ty::into_value(#potentially_wrapped));
 				}
 			})
 			.collect()
 	}
 
 	pub fn arr_retrievals(&self, crate_path: &CratePath) -> Vec<TokenStream2> {
+		let surreal_value_ty = crate_path.surreal_value();
 		self.fields
 			.iter()
 			.enumerate()
 			.map(|(i, ty)| {
 				let ident = Ident::new(&format!("field_{}", i), Span::call_site());
 				let (potentially_wrapped, val_access) = if self.wrap[i] {
-					let crate_path = crate_path.wrapper();
-					(quote! {#crate_path::<#ty>}, quote! {.0})
+					let wrapper = crate_path.wrapper();
+					(quote! {#wrapper::<#ty>}, quote! {.0})
 				} else {
 					(quote! {#ty}, quote! {})
 				};
 				quote! {
-					let #ident = <#potentially_wrapped as SurrealValue>::from_value(arr.remove(0))?#val_access;
+					let #ident = <#potentially_wrapped as #surreal_value_ty>::from_value(arr.remove(0))?#val_access;
 				}
 			})
 			.collect()
@@ -94,20 +96,21 @@ impl UnnamedFields {
 	}
 
 	pub fn field_checks(&self, crate_path: &CratePath) -> Vec<TokenStream2> {
+		let surreal_value_ty = crate_path.surreal_value();
 		self.fields
 			.iter()
 			.enumerate()
 			.map(|(i, ty)| {
 				let potentially_wrapped = if self.wrap[i] {
-					let crate_path = crate_path.wrapper();
-					quote! {#crate_path::<#ty>}
+					let wrapper = crate_path.wrapper();
+					quote! {#wrapper::<#ty>}
 				} else {
 					quote! {#ty}
 				};
 				quote! {
 					if valid {
 						if let Some(v) = arr.get(#i) {
-							if !<#potentially_wrapped as SurrealValue>::is_value(v) {
+							if !<#potentially_wrapped as #surreal_value_ty>::is_value(v) {
 								valid = false;
 							}
 						} else {
@@ -121,6 +124,7 @@ impl UnnamedFields {
 
 	pub fn arr_types(&self, type_name: &syn::Ident, crate_path: &CratePath) -> Vec<TokenStream2> {
 		let kind_ty = crate_path.kind();
+		let surreal_value_ty = crate_path.surreal_value();
 		self.fields
 			.iter()
 			.enumerate()
@@ -130,12 +134,12 @@ impl UnnamedFields {
 				}
 
 				let potentially_wrapped = if self.wrap[i] {
-					let crate_path = crate_path.wrapper();
-					quote! {#crate_path::<#ty>}
+					let wrapper = crate_path.wrapper();
+					quote! {#wrapper::<#ty>}
 				} else {
 					quote! {#ty}
 				};
-				quote! { arr.push(<#potentially_wrapped as SurrealValue>::kind_of()); }
+				quote! { arr.push(<#potentially_wrapped as #surreal_value_ty>::kind_of()); }
 			})
 			.collect()
 	}

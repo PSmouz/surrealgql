@@ -97,6 +97,42 @@ async fn branch_choice_keeps_the_taken_arm() {
 	assert!(!has_literal(&ir, "yes"));
 }
 
+/// The op that defines a folded condition does not outlive the `IF` it decided: it is replaced by
+/// a literal of its constant, so no expression is left that only the `IF` read.
+#[tokio::test]
+async fn a_folded_condition_is_left_as_its_literal() {
+	for sql in
+		["RETURN IF 1 + 1 = 2 { 'yes' } ELSE { 'no' }", "IF 1 + 1 = 2 { 'yes' } ELSE { 'no' }"]
+	{
+		let mut ir = bind(sql).await;
+		assert_eq!(binaries(&ir, &BinaryOperator::Equal), 1, "`{sql}`");
+		let folder = ScriptedFolder::new().on("Equal", constant(Value::Bool(true)));
+		fold(&mut ir, &folder, &mut RecordingObserver::default()).await;
+		assert_eq!(ifs(&ir), 0, "`{sql}`");
+		assert_eq!(binaries(&ir, &BinaryOperator::Equal), 0, "`{sql}`");
+		assert!(has_literal(&ir, "yes"), "`{sql}`");
+	}
+}
+
+/// The ops a folded condition reads go with it: a cast that only the condition read is erased, so
+/// no expression is left that only the `IF` read.
+#[tokio::test]
+async fn a_folded_condition_leaves_no_operand_behind() {
+	for sql in [
+		"RETURN IF <int> <any> 1 = 1 { 'yes' } ELSE { 'no' }",
+		"IF <int> <any> 1 = 1 { 'yes' } ELSE { 'no' }",
+	] {
+		let mut ir = bind(sql).await;
+		assert!(!ops_of_tag(&ir, OpTag::Expr(ExprTag::Convert)).is_empty(), "`{sql}`");
+		let folder = ScriptedFolder::new().on("Equal", constant(Value::Bool(true)));
+		fold(&mut ir, &folder, &mut RecordingObserver::default()).await;
+		assert_eq!(ifs(&ir), 0, "`{sql}`");
+		assert_eq!(binaries(&ir, &BinaryOperator::Equal), 0, "`{sql}`");
+		assert!(ops_of_tag(&ir, OpTag::Expr(ExprTag::Convert)).is_empty(), "`{sql}`");
+		assert!(has_literal(&ir, "yes"), "`{sql}`");
+	}
+}
+
 /// A literal condition needs no fold: the folder is never asked and the observer is never told.
 #[tokio::test]
 async fn literal_if_collapses_without_a_fold() {
@@ -719,10 +755,11 @@ async fn non_collapsible_statement_if_leaves_container_untouched() {
 	assert_eq!(ops_of_tag(&ir, OpTag::Logical(LogTag::Block)).len(), blocks_before);
 }
 
-/// Inlining an identity function call `fn::id($x) { $x }` inside an `ErrorScope` when its argument
-/// is defined outside that `ErrorScope` replaces uses without violating `VerifyRule::ErrorScope`.
+/// Rebuilding an identity function call `fn::id($x) { $x }` as an argument-only call inside an
+/// `ErrorScope`, when its argument is defined outside that `ErrorScope`, replaces uses without
+/// violating `VerifyRule::ErrorScope`.
 #[tokio::test]
-async fn cross_error_scope_inline_calls_preserves_provenance() {
+async fn cross_error_scope_kept_call_preserves_provenance() {
 	use std::sync::Arc;
 
 	use surrealdb_expr::parser::TopLevelExpr;
@@ -771,6 +808,7 @@ async fn cross_error_scope_inline_calls_preserves_provenance() {
 		auth_limit: crate::catalog::auth::AuthLimit::new_no_limit(),
 		graphql_alias: None,
 		graphql_deprecated: None,
+		security: stmt.security.into(),
 	});
 
 	let env = Env::new();
@@ -823,6 +861,225 @@ async fn cross_error_scope_inline_calls_preserves_provenance() {
 	.await
 	.expect("InlineCalls runs");
 	assert_eq!(reports[0].1.rewrites, 1);
-	assert!(ops_of_tag(&ir, OpTag::Expr(ExprTag::Call)).is_empty());
-	verify_logical(&ir, &mut FactCache::new(), &env).expect("the inlined container verifies");
+	let calls = ops_of_tag(&ir, OpTag::Expr(ExprTag::Call));
+	assert_eq!(calls.len(), 1, "the call in the aggregate stays a call");
+	verify_logical(&ir, &mut FactCache::new(), &env).expect("the rebuilt container verifies");
+}
+
+/// A call in an aggregate, or in a graph lookup's `GROUP` clause, whose body the site admits stays
+/// a call, whatever the body: it passes no row names, holds no body, takes its arguments as
+/// operands and is marked as reading its arguments alone. Outside an aggregate the same body is
+/// inlined.
+#[tokio::test]
+async fn a_call_in_an_aggregate_stays_an_argument_only_call() {
+	use std::collections::HashMap;
+	use std::sync::Arc;
+
+	use surrealdb_expr::parser::TopLevelExpr;
+
+	use super::driver::NoObserver;
+	use super::inline::InlineCalls;
+	use super::tests_support::request_scope;
+	use crate::catalog::{FunctionDefinition, LogicalBlockBody, LogicalPermissionBody};
+	use crate::exec::ir::build::logical::bind_request;
+	use crate::exec::ir::iface::catalog::{CatalogAnswer, EffectCx, SemanticCatalog};
+	use crate::exec::ir::{RequestInput, RequestStatement};
+	use crate::expr::statements::DefineStatement;
+
+	struct Functions(HashMap<String, Arc<FunctionDefinition>>);
+
+	impl SemanticCatalog for Functions {
+		fn function(&self, name: &str) -> CatalogAnswer<Arc<FunctionDefinition>> {
+			match self.0.get(name) {
+				Some(definition) => CatalogAnswer::Found(Arc::clone(definition)),
+				None => CatalogAnswer::Unknown,
+			}
+		}
+	}
+
+	fn definition(text: &str) -> Arc<FunctionDefinition> {
+		let parsed = crate::syn::parse(text).expect("the definition parses");
+		let Some(TopLevelExpr::Expr(crate::expr::Expr::Define(define))) =
+			parsed.expressions.into_iter().next()
+		else {
+			panic!("expected a DEFINE FUNCTION");
+		};
+		let DefineStatement::Function(stmt) = *define else {
+			panic!("expected a function definition");
+		};
+		Arc::new(FunctionDefinition {
+			name: stmt.name,
+			args: stmt.args,
+			block: stmt.block.clone(),
+			body: LogicalBlockBody::of(&stmt.block),
+			permissions: stmt.permissions.clone(),
+			permissions_body: LogicalPermissionBody::of(&stmt.permissions),
+			returns: stmt.returns,
+			comment: None,
+			auth_limit: crate::catalog::auth::AuthLimit::new_no_limit(),
+			graphql_alias: None,
+			graphql_deprecated: None,
+			security: stmt.security.into(),
+		})
+	}
+
+	let catalog = Functions(
+		[
+			("adds", "DEFINE FUNCTION fn::adds($x: any) { RETURN $x + 'a' }"),
+			("inc_any", "DEFINE FUNCTION fn::inc_any($x: any) { RETURN $x + 1 }"),
+			("mixed", "DEFINE FUNCTION fn::mixed($x: int) { RETURN $x + 'a' }"),
+			("cast", "DEFINE FUNCTION fn::cast($x: any) { RETURN <int> $x }"),
+			("inc", "DEFINE FUNCTION fn::inc($x: int) { RETURN $x + 1 }"),
+			("double", "DEFINE FUNCTION fn::double($x: int) { RETURN -($x * 2) ** 2 / 3 }"),
+			("half", "DEFINE FUNCTION fn::half($x: float) { RETURN $x / 2f }"),
+			("same", "DEFINE FUNCTION fn::same($x: any) { RETURN $x == 1 OR $x % 2 > 0 }"),
+			("dec_float", "DEFINE FUNCTION fn::dec_float($x: float) { RETURN 1dec + $x }"),
+			("dec_int", "DEFINE FUNCTION fn::dec_int($x: decimal) { RETURN $x * 2 + 1 }"),
+			("dec_quot", "DEFINE FUNCTION fn::dec_quot($x: i8) { RETURN 1dec + ($x / 0i8) }"),
+			("dec_pow", "DEFINE FUNCTION fn::dec_pow($x: int) { RETURN 1dec + ($x ** 0.5dec) }"),
+			("ret", "DEFINE FUNCTION fn::ret($x: int) -> int { RETURN $x + 1 }"),
+			("opt", "DEFINE FUNCTION fn::opt($x: option<int>) { RETURN $x }"),
+			("req", "DEFINE FUNCTION fn::req($x: int) { RETURN $x + 1 }"),
+		]
+		.into_iter()
+		.map(|(name, text)| (name.to_owned(), definition(text)))
+		.collect(),
+	);
+	let env = Env::new();
+	let base_cx = env.cx();
+	let cx = EffectCx {
+		registry: base_cx.registry,
+		catalog: &catalog,
+		frames: base_cx.frames,
+	};
+	let run = |text: String| {
+		let cx = &cx;
+		let env = &env;
+		async move {
+			let parsed = crate::syn::parse(&text).expect("the request parses").expressions;
+			let statements = RequestStatement::of(&parsed);
+			let input = RequestInput::request(&statements, request_scope());
+			let mut ir = bind_request(&input, cx).await.expect("the request binds");
+			let mut facts = FactCache::new();
+			let passes: Vec<Box<dyn LoPass>> = vec![Box::new(InlineCalls)];
+			run_passes(
+				&passes,
+				&mut ir,
+				&mut facts,
+				&NotYetFolder,
+				cx,
+				&PassConfig::ALL_ON,
+				&mut NoObserver,
+			)
+			.await
+			.expect("InlineCalls runs");
+			verify_logical(&ir, &mut FactCache::new(), env).expect("the container verifies");
+			ir
+		}
+	};
+
+	// `fn::inc_any` is called with a field of the row, whose kind is not known.
+	let calls = [
+		("adds", "1"),
+		("inc_any", "v"),
+		("inc_any", "1"),
+		("mixed", "1"),
+		("cast", "1"),
+		("inc", "1"),
+		("double", "1"),
+		("half", "1f"),
+		("same", "1"),
+		("dec_float", "1f"),
+		("dec_int", "1dec"),
+		("dec_quot", "1i8"),
+		("dec_pow", "2"),
+	];
+	let argument_only_of = |ir: &Ir, arguments: usize| {
+		let calls = ops_of_tag(ir, OpTag::Expr(ExprTag::Call));
+		assert_eq!(calls.len(), 1, "the call stays a call");
+		let data = ir.op(calls[0]).expect("the call exists");
+		let OpKind::Expr(ExprOp::Call(attrs)) = &data.kind else {
+			panic!("expected a call");
+		};
+		assert!(attrs.argument_only, "the call is marked as reading its arguments alone");
+		assert_eq!(attrs.row_names, 0, "the call passes no row names");
+		assert_eq!(data.operands.len(), arguments, "the call takes its arguments alone");
+		assert!(data.regions.is_empty(), "the call holds no body");
+	};
+	let argument_only = |ir: &Ir| argument_only_of(ir, 1);
+	for (name, argument) in calls {
+		// An aggregate's argument.
+		let grouped =
+			run(format!("SELECT count(fn::{name}({argument})) FROM [{{ v: 1 }}] GROUP ALL")).await;
+		argument_only(&grouped);
+		// A grouped field.
+		let field =
+			run(format!("SELECT fn::{name}({argument}) AS k, v FROM [{{ v: 1 }}] GROUP BY v"))
+				.await;
+		argument_only(&field);
+		let ungrouped = run(format!("SELECT fn::{name}({argument}) FROM [{{ v: 1 }}]")).await;
+		assert!(
+			ops_of_tag(&ungrouped, OpTag::Expr(ExprTag::Call)).is_empty(),
+			"outside an aggregate fn::{name} is inlined"
+		);
+	}
+
+	// Under an aggregate the decision rests on the callee alone: a call whose site would refuse
+	// to inline the body (a parameter, an argument that is not folded and may raise, a declared
+	// return kind, an omitted optional argument) stays an argument-only call as well.
+	for (arguments, call) in [
+		(1, "fn::inc($p)"),
+		(1, "fn::inc(2 + 3)"),
+		(1, "fn::ret(5)"),
+		(1, "fn::ret($p)"),
+		(0, "fn::opt()"),
+		(1, "fn::opt($p)"),
+	] {
+		for query in [
+			format!("SELECT count({call}) FROM [{{ v: 1 }}] GROUP ALL"),
+			format!("SELECT {call} AS k, v FROM [{{ v: 1 }}] GROUP BY v"),
+		] {
+			argument_only_of(&run(query).await, arguments);
+		}
+	}
+	// A call that leaves out a required argument stays a call that raises the error of a missing
+	// argument when it runs.
+	argument_only_of(&run("SELECT count(fn::req()) FROM [{ v: 1 }] GROUP ALL".to_owned()).await, 0);
+	// A call that passes too many arguments stays a call that raises the error of surplus
+	// arguments when it runs, and keeps every argument.
+	for query in [
+		"SELECT count(fn::req(1, 2)) FROM [{ v: 1 }] GROUP ALL",
+		"SELECT fn::req(1, 2) AS k, v FROM [{ v: 1 }] GROUP BY v",
+	] {
+		argument_only_of(&run(query.to_owned()).await, 2);
+	}
+
+	// A graph lookup's `GROUP` binds as the statement of its clauses, whose aggregate holds the
+	// call: a group key, a grouped field and an aggregate's argument.
+	for lookup in [
+		"SELECT ->(SELECT fn::inc(1) AS k, g FROM e GROUP BY g) FROM s",
+		"SELECT ->(SELECT fn::inc(1) AS k FROM e GROUP BY k) FROM s",
+		"SELECT ->(SELECT count(fn::inc(1)) AS c FROM e GROUP ALL) FROM s",
+	] {
+		argument_only(&run(lookup.to_owned()).await);
+	}
+	let ungrouped = run("SELECT ->(SELECT fn::inc(1) AS k, g FROM e) FROM s".to_owned()).await;
+	assert!(
+		ops_of_tag(&ungrouped, OpTag::Expr(ExprTag::Call)).is_empty(),
+		"in a graph lookup with no GROUP fn::inc is inlined"
+	);
+
+	// A subquery, a graph lookup or a block with no `GROUP` of its own, nested in an aggregate, is
+	// a nested run of its own: a call in it is inlined as it is outside the aggregate.
+	for nested in [
+		"SELECT count((SELECT fn::inc(1) AS k FROM e)) FROM [1] GROUP ALL",
+		"SELECT array::group(->(SELECT fn::inc(1) AS k FROM e)) FROM s GROUP ALL",
+		"SELECT array::group({ LET $x = fn::inc(1); RETURN $x; }) FROM s GROUP ALL",
+	] {
+		let ir = run(nested.to_owned()).await;
+		assert!(
+			ops_of_tag(&ir, OpTag::Expr(ExprTag::Call)).is_empty(),
+			"beneath a nested run in an aggregate fn::inc is inlined: {nested}"
+		);
+	}
 }

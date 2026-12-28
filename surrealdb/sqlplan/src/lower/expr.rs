@@ -1,17 +1,19 @@
 //! Lowering from BoundExpr to SurrealDB `LogicalExpr`.
 
+use std::str::FromStr;
+
 use surrealdb_expr::expr::logical::{
 	LogicalCall, LogicalExpr, LogicalField, LogicalIf, LogicalLiteral, LogicalOrder, OutputPath,
 	RelationAlias,
 };
 use surrealdb_expr::expr::{BinaryOperator, Function, Kind, Param, PrefixOperator};
+use surrealdb_expr::val::{Bytes, Uuid};
 use surrealdb_strand::Strand;
 
-use crate::SqlType;
 use crate::array_literal::{is_array_space, parse_text_array_literal};
 use crate::dialect::{DialectPolicy, SqlDialect};
 use crate::error::PlanError;
-use crate::functions::FunctionRegistry;
+use crate::functions::{FunctionRegistry, SqlFunctionDef};
 use crate::ir::{
 	BoundBinaryOp, BoundColumnRef, BoundExpr, BoundLiteral, BoundOrder, BoundOrderDirection,
 	BoundTarget, BoundUnaryOp,
@@ -30,9 +32,10 @@ use crate::lower::network_rank::{
 };
 use crate::lower::plan::lower_bound_subquery;
 use crate::lower::quote_ident::{lower_quote_ident, quote_ident_str};
-use crate::lower::sql_like::like_pattern_regex;
+use crate::lower::sql_like::{LikeSubstring, like_pattern_regex};
 use crate::semantics::sql_like_to_regex;
 use crate::system_vars::{MYSQL_SERVER_VERSION, SystemVariable, mysql_system_variable};
+use crate::{SqlType, session_vars};
 
 /// The engine kind a cast to the SQL type produces, `Kind::Any` for a type the cast leaves as it
 /// is.
@@ -252,7 +255,8 @@ fn mysql_time_operand(value: LogicalExpr) -> LogicalExpr {
 		}))),
 	}
 }
-
+/// Lower a `BoundExpr` to a SurrealDB `LogicalExpr`. An arm that is more than a few lines is a
+/// function of its own that is never inlined here, so a call compiles only the arms it reaches.
 /// Lower a `BoundExpr` to a SurrealDB `LogicalExpr`.
 pub fn lower_bound_expr(
 	expr: &BoundExpr,
@@ -317,997 +321,28 @@ pub fn lower_bound_expr(
 		BoundExpr::Unary {
 			op,
 			expr,
-		} => {
-			if *op == BoundUnaryOp::Not
-				&& let BoundExpr::Binary {
-					left,
-					op: regex_op @ (BoundBinaryOp::Regexp | BoundBinaryOp::RegexpCi),
-					right,
-				} = &**expr
-			{
-				return lower_regex_match(
-					left,
-					right,
-					*regex_op == BoundBinaryOp::RegexpCi,
-					true,
-					policy,
-				);
-			}
-			let inner = lower_bound_expr(expr, policy)?;
-			match op {
-				BoundUnaryOp::Not => Ok(LogicalExpr::If(Box::new(LogicalIf {
-					branches: vec![(
-						is_null_expr(inner.clone()),
-						LogicalExpr::Literal(LogicalLiteral::Null),
-					)],
-					otherwise: Some(LogicalExpr::Prefix {
-						op: PrefixOperator::Not,
-						expr: Box::new(inner),
-					}),
-				}))),
-				BoundUnaryOp::Positive => Ok(inner),
-				BoundUnaryOp::Negate => Ok(LogicalExpr::If(Box::new(LogicalIf {
-					branches: vec![(
-						is_null_expr(inner.clone()),
-						LogicalExpr::Literal(LogicalLiteral::Null),
-					)],
-					otherwise: Some(LogicalExpr::Prefix {
-						op: PrefixOperator::Negate,
-						expr: Box::new(inner),
-					}),
-				}))),
-			}
-		}
+		} => lower_unary(*op, expr, policy),
 		BoundExpr::FunctionCall {
 			name,
 			args,
 			distinct,
-		} => {
-			if *distinct {
-				match name.as_str() {
-					"count" => {
-						let lowered_arg = if args.len() == 1 {
-							lower_bound_expr(&args[0], policy)?
-						} else {
-							return Err(PlanError::UnsupportedExpression(
-								"COUNT(DISTINCT) requires 1 argument".into(),
-							));
-						};
-						// COUNT(DISTINCT x) counts the distinct values of x other than NULL, as
-						// COUNT(x) counts the rows whose x is not NULL. A missing x reads as NONE,
-						// which array::group keeps apart from NULL, so both are removed.
-						let group_call = LogicalExpr::Call(Box::new(LogicalCall {
-							receiver: Function::Normal("array::group".to_string()),
-							args: vec![lowered_arg],
-						}));
-						let non_null = LogicalExpr::Call(Box::new(LogicalCall {
-							receiver: Function::Normal("array::complement".to_string()),
-							args: vec![
-								group_call,
-								LogicalExpr::Array(vec![
-									LogicalExpr::Literal(LogicalLiteral::Null),
-									LogicalExpr::Literal(LogicalLiteral::None),
-								]),
-							],
-						}));
-						return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-							receiver: Function::Normal("array::len".to_string()),
-							args: vec![non_null],
-						})));
-					}
-					"sum" => {
-						let lowered_arg = if args.len() == 1 {
-							lower_bound_expr(&args[0], policy)?
-						} else {
-							return Err(PlanError::UnsupportedExpression(
-								"SUM(DISTINCT) requires 1 argument".into(),
-							));
-						};
-						// The engine's aggregate that folds each distinct number of the group
-						// once, and answers NULL for a group with none.
-						return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-							receiver: Function::Normal("math::sum_distinct".to_string()),
-							args: vec![lowered_arg],
-						})));
-					}
-					"avg" => {
-						let lowered_arg = if args.len() == 1 {
-							lower_bound_expr(&args[0], policy)?
-						} else {
-							return Err(PlanError::UnsupportedExpression(
-								"AVG(DISTINCT) requires 1 argument".into(),
-							));
-						};
-						// The engine's aggregate that folds each distinct number of the group
-						// once, and answers NULL for a group with none.
-						return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-							receiver: Function::Normal("math::mean_distinct".to_string()),
-							args: vec![lowered_arg],
-						})));
-					}
-					"min" | "max" => {
-						// MIN(DISTINCT x) is identical to MIN(x)
-						// MAX(DISTINCT x) is identical to MAX(x)
-					}
-					"string_agg" | "group_concat" | "array_agg" | "json_agg" | "jsonb_agg"
-					| "stddev" | "stddev_samp" | "variance" | "var_samp" | "std" | "stddev_pop"
-					| "var_pop" | "json_arrayagg" => {
-						return Err(PlanError::UnsupportedExpression(format!(
-							"{}(DISTINCT ...)",
-							name.to_uppercase()
-						)));
-					}
-					_ => {}
-				}
-			}
-
-			let func_def = FunctionRegistry::lookup(name, policy.dialect)
-				.ok_or_else(|| PlanError::UndefinedFunction(name.clone()))?;
-
-			if let Some(metric) = crate::vector::VectorMetric::from_function(name)
-				&& let [a, b] = args.as_slice()
-			{
-				return Ok(super::vector_expr::lower_distance(
-					metric,
-					lower_bound_expr(a, policy)?,
-					lower_bound_expr(b, policy)?,
-				));
-			}
-			if name == "inner_product"
-				&& let [a, b] = args.as_slice()
-			{
-				return Ok(super::vector_expr::lower_inner_product(
-					lower_bound_expr(a, policy)?,
-					lower_bound_expr(b, policy)?,
-				));
-			}
-			if let Some(lowered) = crate::lower::functions::lower_function(name, args, policy)? {
-				return Ok(lowered);
-			}
-
-			// Special built-in lowering logic
-			match name.as_str() {
-				"coalesce" | "ifnull" => {
-					let mut iter = args.iter().rev();
-					let Some(last) = iter.next() else {
-						return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
-					};
-					let mut current = lower_bound_expr(last, policy)?;
-					for prev in iter {
-						let prev_l = lower_bound_expr(prev, policy)?;
-						current = LogicalExpr::Binary {
-							left: Box::new(prev_l),
-							op: BinaryOperator::NullCoalescing,
-							right: Box::new(current),
-						};
-					}
-					return Ok(current);
-				}
-				"nullif" if args.len() == 2 => {
-					let l_a = lower_bound_expr(&args[0], policy)?;
-					let l_b = lower_bound_expr(&args[1], policy)?;
-					return Ok(LogicalExpr::If(Box::new(LogicalIf {
-						branches: vec![(
-							LogicalExpr::Binary {
-								left: Box::new(l_a.clone()),
-								op: BinaryOperator::Equal,
-								right: Box::new(l_b),
-							},
-							LogicalExpr::Literal(LogicalLiteral::Null),
-						)],
-						otherwise: Some(l_a),
-					})));
-				}
-				"unnest" => {
-					return Err(PlanError::UnsupportedExpression(
-						"UNNEST outside a select-list target".into(),
-					));
-				}
-				crate::functions::BIT_AND => {
-					let [value, BoundExpr::Literal(BoundLiteral::Integer(mask))] = args.as_slice()
-					else {
-						return Err(PlanError::UnsupportedExpression(
-							"`&` against anything but an integer constant".into(),
-						));
-					};
-					if *mask <= 0 || mask & (mask - 1) != 0 {
-						return Err(PlanError::UnsupportedExpression(
-							"`&` with a mask that is not a single bit".into(),
-						));
-					}
-					let value = lower_bound_expr(value, policy)?;
-					let integer = |n: i64| LogicalExpr::Literal(LogicalLiteral::Integer(n));
-					// The bit is `floor(value / mask) % 2`, scaled back to the mask. The remainder
-					// takes the sign of the dividend, so a negative value (two's complement in
-					// PostgreSQL) is brought to 0 or 1 by adding the divisor and taking it again.
-					let remainder = LogicalExpr::Binary {
-						left: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
-							receiver: Function::Normal("math::floor".to_string()),
-							args: vec![LogicalExpr::Binary {
-								left: Box::new(value.clone()),
-								op: BinaryOperator::Divide,
-								right: Box::new(integer(*mask)),
-							}],
-						}))),
-						op: BinaryOperator::Remainder,
-						right: Box::new(integer(2)),
-					};
-					let bit = LogicalExpr::Binary {
-						left: Box::new(LogicalExpr::Binary {
-							left: Box::new(remainder),
-							op: BinaryOperator::Add,
-							right: Box::new(integer(2)),
-						}),
-						op: BinaryOperator::Remainder,
-						right: Box::new(integer(2)),
-					};
-					return Ok(LogicalExpr::If(Box::new(LogicalIf {
-						branches: vec![(
-							LogicalExpr::Call(Box::new(LogicalCall {
-								receiver: Function::Normal("type::is_number".to_string()),
-								args: vec![value],
-							})),
-							LogicalExpr::Binary {
-								left: Box::new(bit),
-								op: BinaryOperator::Multiply,
-								right: Box::new(integer(*mask)),
-							},
-						)],
-						otherwise: Some(LogicalExpr::Literal(LogicalLiteral::Null)),
-					})));
-				}
-				crate::functions::SUBSCRIPT => {
-					let [array, index] = args.as_slice() else {
-						return Err(PlanError::UnsupportedExpression("an array subscript".into()));
-					};
-					// Subscripts count from one, except in a vector column of the catalog, which
-					// counts from zero; one outside the array is NULL.
-					let first = i64::from(!matches!(
-						array,
-						BoundExpr::Column(BoundColumnRef {
-							declared_type: crate::SqlType::Int2Vector | crate::SqlType::OidVector,
-							..
-						})
-					));
-					let index = lower_bound_expr(index, policy)?;
-					let null = || LogicalExpr::Literal(LogicalLiteral::Null);
-					return Ok(LogicalExpr::If(Box::new(LogicalIf {
-						branches: vec![(
-							LogicalExpr::Binary {
-								left: Box::new(index.clone()),
-								op: BinaryOperator::MoreThanEqual,
-								right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(
-									first,
-								))),
-							},
-							LogicalExpr::Binary {
-								left: Box::new(LogicalExpr::Index {
-									base: Box::new(lower_bound_expr(array, policy)?),
-									index: Box::new(LogicalExpr::Binary {
-										left: Box::new(index),
-										op: BinaryOperator::Subtract,
-										right: Box::new(LogicalExpr::Literal(
-											LogicalLiteral::Integer(first),
-										)),
-									}),
-								}),
-								op: BinaryOperator::NullCoalescing,
-								right: Box::new(null()),
-							},
-						)],
-						otherwise: Some(null()),
-					})));
-				}
-				"generate_subscripts" => {
-					return Err(PlanError::UnsupportedExpression(
-						"GENERATE_SUBSCRIPTS other than as a bare select-list target".into(),
-					));
-				}
-				crate::functions::QUANTIFIED_ARRAY => {
-					let [
-						value,
-						array,
-						BoundExpr::Literal(BoundLiteral::Boolean(equal)),
-						BoundExpr::Literal(BoundLiteral::Boolean(all)),
-					] = args.as_slice()
-					else {
-						return Err(PlanError::UnsupportedExpression(
-							"a quantified comparison against an array".into(),
-						));
-					};
-					return Ok(sql_quantified(
-						lower_bound_expr(value, policy)?,
-						lower_bound_expr(array, policy)?,
-						*equal,
-						*all,
-					));
-				}
-				"if" if args.len() == 3 => {
-					let cond = lower_bound_expr(&args[0], policy)?;
-					let then_val = lower_bound_expr(&args[1], policy)?;
-					let else_val = lower_bound_expr(&args[2], policy)?;
-					return Ok(LogicalExpr::If(Box::new(LogicalIf {
-						branches: vec![(cond, then_val)],
-						otherwise: Some(else_val),
-					})));
-				}
-				"greatest" if !args.is_empty() => {
-					let lowered_args = args
-						.iter()
-						.map(|a| lower_bound_expr(a, policy))
-						.collect::<Result<Vec<_>, _>>()?;
-					return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal("math::max".to_string()),
-						args: vec![LogicalExpr::Array(lowered_args)],
-					})));
-				}
-				"least" if !args.is_empty() => {
-					let lowered_args = args
-						.iter()
-						.map(|a| lower_bound_expr(a, policy))
-						.collect::<Result<Vec<_>, _>>()?;
-					return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal("math::min".to_string()),
-						args: vec![LogicalExpr::Array(lowered_args)],
-					})));
-				}
-				"version" => {
-					let ver = match policy.dialect {
-						SqlDialect::MySql => MYSQL_SERVER_VERSION,
-						SqlDialect::Postgres => "PostgreSQL 16.0 (SurrealDB)",
-					};
-					return Ok(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(ver))));
-				}
-				"connection_id" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Integer(1)));
-				}
-				"last_insert_id" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Integer(0)));
-				}
-				"row_count" | "found_rows" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Integer(0)));
-				}
-				"curdate" | "curtime" | "utc_timestamp" => {
-					return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal("time::now".to_string()),
-						args: vec![],
-					})));
-				}
-				"unix_timestamp" => {
-					if args.is_empty() {
-						let now_call = LogicalExpr::Call(Box::new(LogicalCall {
-							receiver: Function::Normal("time::now".to_string()),
-							args: vec![],
-						}));
-						return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-							receiver: Function::Normal("time::unix".to_string()),
-							args: vec![now_call],
-						})));
-					} else {
-						let arg = lower_bound_expr(&args[0], policy)?;
-						return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-							receiver: Function::Normal("time::unix".to_string()),
-							args: vec![arg],
-						})));
-					}
-				}
-				"from_unixtime" if !args.is_empty() => {
-					let arg = lower_bound_expr(&args[0], policy)?;
-					return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal("time::from::unix".to_string()),
-						args: vec![arg],
-					})));
-				}
-				"regexp" | "regexp_like" if args.len() >= 2 => {
-					// MySQL matches without regard to case unless a third argument says `c`.
-					let case_insensitive = match args.get(2) {
-						None => true,
-						// A NULL argument makes the whole match NULL.
-						Some(BoundExpr::Literal(BoundLiteral::Null)) => {
-							return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
-						}
-						Some(BoundExpr::Literal(BoundLiteral::String(flags))) => {
-							let mut ignore_case = true;
-							for flag in flags.chars() {
-								match flag {
-									'c' => ignore_case = false,
-									'i' => ignore_case = true,
-									_ => {
-										return Err(PlanError::UnsupportedExpression(format!(
-											"match type '{flag}' of {name}"
-										)));
-									}
-								}
-							}
-							ignore_case
-						}
-						Some(_) => {
-							return Err(PlanError::UnsupportedExpression(format!(
-								"a match type of {name} that is not a string literal"
-							)));
-						}
-					};
-					return lower_regex_match(&args[0], &args[1], case_insensitive, false, policy);
-				}
-				"current_database" | "database" | "schema" => {
-					return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal("session::db".to_string()),
-						args: Vec::new(),
-					})));
-				}
-				"current_schema" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
-						"public",
-					))));
-				}
-				"current_schemas" => {
-					let include_implicit = match args.first() {
-						Some(BoundExpr::Literal(BoundLiteral::Boolean(b))) => *b,
-						_ => true,
-					};
-					let schemas = if include_implicit {
-						vec![
-							LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
-								"pg_catalog",
-							))),
-							LogicalExpr::Literal(LogicalLiteral::String(Strand::from("public"))),
-						]
-					} else {
-						vec![LogicalExpr::Literal(LogicalLiteral::String(Strand::from("public")))]
-					};
-					return Ok(LogicalExpr::Array(schemas));
-				}
-				"current_user" | "session_user" | "user" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::String(Strand::from("root"))));
-				}
-				"pg_backend_pid" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Integer(
-						std::process::id() as i64
-					)));
-				}
-				"pg_is_in_recovery" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Bool(false)));
-				}
-				"to_regtype" if args.len() == 1 => {
-					// The OID of the type a name spells, or NULL for a name that is none the
-					// catalog lists; a name that is known only when the statement runs is looked
-					// up then.
-					let name = lower_bound_expr(&args[0], policy)?;
-					let mut lookup = LogicalExpr::Literal(LogicalLiteral::Null);
-					for (type_name, oid) in crate::catalog::system::REGTYPE_NAMES.iter().rev() {
-						lookup = LogicalExpr::If(Box::new(LogicalIf {
-							branches: vec![(
-								LogicalExpr::Binary {
-									left: Box::new(LogicalExpr::Current),
-									op: BinaryOperator::Equal,
-									right: Box::new(LogicalExpr::Literal(LogicalLiteral::String(
-										Strand::from(*type_name),
-									))),
-								},
-								LogicalExpr::Literal(LogicalLiteral::Integer(i64::from(*oid))),
-							)],
-							otherwise: Some(lookup),
-						}));
-					}
-					return Ok(LogicalExpr::Optional {
-						base: Box::new(name),
-						then: Box::new(lookup),
-					});
-				}
-				"pg_get_userbyid" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::String(Strand::from("root"))));
-				}
-				"pg_get_statisticsobjdef_columns" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
-				}
-				"pg_relation_is_publishable" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Bool(false)));
-				}
-				"pg_partition_ancestors" if args.len() == 1 => {
-					// No table is partitioned, so a relation's ancestors are the relation alone.
-					if let BoundExpr::Literal(BoundLiteral::String(text)) = &args[0]
-						&& let Ok(oid) = text.trim().parse::<i64>()
-					{
-						return Ok(LogicalExpr::Literal(LogicalLiteral::Integer(oid)));
-					}
-					return lower_bound_expr(&args[0], policy);
-				}
-				"pg_encoding_to_char" if args.len() == 1 => {
-					// The server encoding is UTF8, whose number is 6; an unknown number has no
-					// name.
-					let encoding = lower_bound_expr(&args[0], policy)?;
-					let utf8 = LogicalExpr::Binary {
-						left: Box::new(encoding),
-						op: BinaryOperator::Equal,
-						right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(6))),
-					};
-					return Ok(LogicalExpr::If(Box::new(LogicalIf {
-						branches: vec![(
-							utf8,
-							LogicalExpr::Literal(LogicalLiteral::String(Strand::from("UTF8"))),
-						)],
-						otherwise: Some(LogicalExpr::Literal(LogicalLiteral::String(
-							Strand::from(""),
-						))),
-					})));
-				}
-				"format_type" if !args.is_empty() => {
-					if let BoundExpr::Literal(BoundLiteral::Integer(oid)) = &args[0] {
-						let name = PG_TYPES
-							.iter()
-							.find(|(type_oid, ..)| type_oid == oid)
-							.map(|(_, _, name)| (*name).to_owned())
-							.or_else(|| crate::reported_type::pg_format_type(*oid, -1))
-							.unwrap_or_else(|| "text".to_owned());
-						return Ok(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
-							name.as_str(),
-						))));
-					}
-					// A NULL or unknown oid matches no branch and yields NULL.
-					let oid = lower_bound_expr(&args[0], policy)?;
-					let known = PG_TYPES.iter().map(|(type_oid, _, name)| (*type_oid, *name));
-					let others = other_builtin_type_names()
-						.iter()
-						.filter(|(type_oid, _)| {
-							PG_TYPES.iter().all(|(listed, ..)| listed != type_oid)
-						})
-						.map(|(type_oid, name)| (*type_oid, name.as_str()));
-					let branches = known
-						.chain(others)
-						.map(|(type_oid, name)| {
-							(
-								LogicalExpr::Binary {
-									left: Box::new(oid.clone()),
-									op: BinaryOperator::Equal,
-									right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(
-										type_oid,
-									))),
-								},
-								LogicalExpr::Literal(LogicalLiteral::String(Strand::from(name))),
-							)
-						})
-						.collect();
-					return Ok(LogicalExpr::If(Box::new(LogicalIf {
-						branches,
-						otherwise: None,
-					})));
-				}
-				"pg_table_is_visible"
-				| "pg_type_is_visible"
-				| "pg_function_is_visible"
-				| "has_schema_privilege"
-				| "has_table_privilege"
-				| "has_database_privilege"
-				| "has_column_privilege" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Bool(true)));
-				}
-				"quote_ident" if args.len() == 1 => {
-					return Ok(match &args[0] {
-						BoundExpr::Literal(BoundLiteral::String(s)) => LogicalExpr::Literal(
-							LogicalLiteral::String(Strand::from(quote_ident_str(s).as_str())),
-						),
-						BoundExpr::Literal(BoundLiteral::Null) => {
-							LogicalExpr::Literal(LogicalLiteral::Null)
-						}
-						arg @ BoundExpr::Literal(_)
-						| arg @ BoundExpr::Column(_)
-						| arg @ BoundExpr::Access {
-							..
-						}
-						| arg @ BoundExpr::Param {
-							..
-						}
-						| arg @ BoundExpr::Binary {
-							..
-						}
-						| arg @ BoundExpr::Unary {
-							..
-						}
-						| arg @ BoundExpr::FunctionCall {
-							..
-						}
-						| arg @ BoundExpr::Case {
-							..
-						}
-						| arg @ BoundExpr::Between {
-							..
-						}
-						| arg @ BoundExpr::InList {
-							..
-						}
-						| arg @ BoundExpr::IsNull {
-							..
-						}
-						| arg @ BoundExpr::Cast {
-							..
-						}
-						| arg @ BoundExpr::ScalarSubquery(_)
-						| arg @ BoundExpr::Exists(_)
-						| arg @ BoundExpr::InSubquery {
-							..
-						}
-						| arg @ BoundExpr::ArraySubquery(_)
-						| arg @ BoundExpr::WindowFunction {
-							..
-						}
-						| arg @ BoundExpr::UserVar(_)
-						| arg @ BoundExpr::SystemVar {
-							..
-						} => lower_quote_ident(lower_bound_expr(arg, policy)?),
-					});
-				}
-				"obj_description" | "col_description" | "shobj_description" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
-				}
-				// The catalog stores an expression as the text `pg_get_expr` answers, and lists no
-				// expression it does not store that way (`indexprs` and `indpred` are NULL).
-				"pg_get_expr" if !args.is_empty() => {
-					return lower_bound_expr(&args[0], policy);
-				}
-				// A lock waits on other sessions, which a query cannot; the wire front end runs
-				// a statement that is one call and passes nothing else here.
-				"pg_advisory_lock"
-				| "pg_try_advisory_lock"
-				| "pg_advisory_unlock"
-				| "pg_advisory_unlock_all" => {
-					return Err(PlanError::UnsupportedExpression(format!(
-						"{name} is supported only as a whole statement, `SELECT {name}(...)`"
-					)));
-				}
-				// A function listed in `pg_proc` is built in and has no source to render.
-				"pg_get_functiondef" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
-				}
-				// Every index is over plain columns, so no index column is an expression.
-				"pg_get_indexdef" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
-				}
-				"pg_relation_size" | "pg_total_relation_size" => {
-					return Ok(LogicalExpr::Literal(LogicalLiteral::Integer(0)));
-				}
-				// A planned statement has no session to keep the setting in: the call answers
-				// with the value it was asked to set, as the function does.
-				"set_config" => {
-					return lower_bound_expr(&args[1], policy);
-				}
-				"current_setting" => {
-					let BoundExpr::Literal(BoundLiteral::String(s)) = &args[0] else {
-						return Err(PlanError::UnsupportedExpression(
-							"current_setting requires a string literal argument".into(),
-						));
-					};
-					let name_str = s.as_str();
-					let val = match name_str.to_ascii_lowercase().as_str() {
-						"timezone" | "time zone" => "UTC",
-						"server_version" => "16.0-surrealdb",
-						"server_version_num" => "160000",
-						"server_encoding" => "UTF8",
-						"client_encoding" => "UTF8",
-						"datestyle" => "ISO, MDY",
-						"integer_datetimes" => "on",
-						"standard_conforming_strings" => "on",
-						"application_name" => "",
-						"search_path" => "\"$user\", public",
-						"extra_float_digits" => "1",
-						"bytea_output" => "hex",
-						"intervalstyle" => "postgres",
-						"is_superuser" => "on",
-						"session_authorization" => "root",
-						_ => {
-							if args.len() > 1 {
-								return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
-							} else {
-								return Err(PlanError::UndefinedObject(format!(
-									"unrecognized configuration parameter \"{name_str}\""
-								)));
-							}
-						}
-					};
-					return Ok(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(val))));
-				}
-				"jsonb_build_object" | "json_build_object" | "json_object" => {
-					let mut obj = Vec::new();
-					for chunk in args.chunks(2) {
-						let key = if let BoundExpr::Literal(BoundLiteral::String(s)) = &chunk[0] {
-							s.clone()
-						} else {
-							let k_low = lower_bound_expr(&chunk[0], policy)?;
-							format!("{k_low}")
-						};
-						let val = if chunk.len() > 1 {
-							lower_bound_expr(&chunk[1], policy)?
-						} else {
-							LogicalExpr::Literal(LogicalLiteral::Null)
-						};
-						obj.push((key, val));
-					}
-					return Ok(LogicalExpr::Object(obj));
-				}
-				"json_array" => {
-					let items = args
-						.iter()
-						.map(|a| lower_bound_expr(a, policy))
-						.collect::<Result<Vec<_>, _>>()?;
-					return Ok(LogicalExpr::Array(items));
-				}
-				_ => {}
-			}
-
-			let mapped_fn = func_def.internal_name.unwrap_or(func_def.name);
-			if matches!(func_def.name, "min" | "max")
-				&& let [arg] = args.as_slice()
-				&& let Some(reference) = scalar_enum(arg)
-			{
-				return Ok(extreme(
-					reference,
-					lower_bound_expr(arg, policy)?,
-					func_def.name == "max",
-				));
-			}
-			if func_def.name == "group_concat" && args.len() > 1 {
-				return Err(PlanError::UnsupportedExpression(
-					"GROUP_CONCAT over several expressions".into(),
-				));
-			}
-			let lower_args = if mapped_fn == "count"
-				&& (args.is_empty()
-					|| (args.len() == 1
-						&& (matches!(&args[0], BoundExpr::Column(col) if counts_every_row(col))
-							|| matches!(&args[0], BoundExpr::Literal(BoundLiteral::Integer(_))))))
-			{
-				Vec::new()
-			} else if mapped_fn == "count" && args.len() == 1 {
-				// The engine's aggregate that counts the values that are neither NULL nor NONE,
-				// folding the argument as written: a per-row test inside the fold would keep the
-				// scan from running on the stored row.
-				return Ok(LogicalExpr::Call(Box::new(LogicalCall {
-					receiver: Function::Normal("count::present".to_string()),
-					args: vec![lower_stored(&args[0], policy)?],
-				})));
-			} else {
-				args.iter().map(|a| lower_bound_expr(a, policy)).collect::<Result<Vec<_>, _>>()?
-			};
-			// A string function fails on a NULL argument where SQL answers NULL. An argument that
-			// is a column, a literal or a parameter is read again in the test rather than bound,
-			// so that the call stays a plain call over the stored row, as an index key needs.
-			let string_function = func_def.is_scalar()
-				&& matches!(
-					mapped_fn,
-					"string::lowercase"
-						| "crypto::md5" | "crypto::sha1"
-						| "string::uppercase"
-						| "string::len" | "string::reverse"
-						| "string::replace"
-						| "string::repeat"
-				);
-			let present_literals = args.iter().all(
-				|arg| matches!(arg, BoundExpr::Literal(literal) if !matches!(literal, BoundLiteral::Null)),
-			);
-			let plain_arguments = args.iter().all(|arg| {
-				matches!(
-					arg,
-					BoundExpr::Column(_) | BoundExpr::Literal(_) | BoundExpr::Param { .. }
-				)
-			});
-			if string_function && !lower_args.is_empty() && !present_literals && plain_arguments {
-				let null = lower_args
-					.iter()
-					.cloned()
-					.map(is_null_expr)
-					.reduce(LogicalExpr::or)
-					.unwrap_or(LogicalExpr::Literal(LogicalLiteral::Bool(false)));
-				return Ok(LogicalExpr::If(Box::new(LogicalIf {
-					branches: vec![(null, LogicalExpr::Literal(LogicalLiteral::Null))],
-					otherwise: Some(LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal(mapped_fn.to_string()),
-						args: lower_args,
-					}))),
-				})));
-			}
-			if func_def.is_scalar()
-				&& (mapped_fn.starts_with("math::") || (string_function && !present_literals))
-				&& !lower_args.is_empty()
-				&& !args.iter().all(|arg| {
-					matches!(
-						arg,
-						BoundExpr::Literal(BoundLiteral::Integer(_) | BoundLiteral::Float(_))
-					)
-				}) {
-				let refs: Vec<_> =
-					(0..lower_args.len()).map(|index| current_item(index as i64)).collect();
-				let null = refs
-					.iter()
-					.cloned()
-					.map(is_null_expr)
-					.reduce(LogicalExpr::or)
-					.unwrap_or(LogicalExpr::Literal(LogicalLiteral::Bool(false)));
-				return Ok(LogicalExpr::Optional {
-					base: Box::new(LogicalExpr::Array(lower_args)),
-					then: Box::new(LogicalExpr::If(Box::new(LogicalIf {
-						branches: vec![(null, LogicalExpr::Literal(LogicalLiteral::Null))],
-						otherwise: Some(LogicalExpr::Call(Box::new(LogicalCall {
-							receiver: Function::Normal(mapped_fn.to_string()),
-							args: refs,
-						}))),
-					}))),
-				});
-			}
-			// The value that decides whether the group holds any, as written.
-			let counted = (matches!(mapped_fn, "math::sum" | "math::mean" | "array::join")
-				&& !lower_args.is_empty())
-			.then(|| lower_args[0].clone());
-			let lower_args = if mapped_fn == "array::join" && !lower_args.is_empty() {
-				// The value joins as text, so that a float or a decimal carries no SurrealQL
-				// suffix and NULL stays NULL, which the join skips. A NULL separator is none, and
-				// `GROUP_CONCAT(x)` joins on a comma.
-				let mut given = lower_args.into_iter();
-				let value = given.next().into_iter().map(|value| LogicalExpr::Optional {
-					base: Box::new(value),
-					then: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal("type::string".to_string()),
-						args: vec![LogicalExpr::Current],
-					}))),
-				});
-				let separator = match given.next() {
-					Some(separator) => LogicalExpr::Binary {
-						left: Box::new(separator),
-						op: BinaryOperator::NullCoalescing,
-						right: Box::new(LogicalExpr::Literal(LogicalLiteral::String(
-							Strand::from(""),
-						))),
-					},
-					None => LogicalExpr::Literal(LogicalLiteral::String(Strand::from(","))),
-				};
-				value.chain(std::iter::once(separator)).collect()
-			} else {
-				lower_args
-			};
-			let call = LogicalExpr::Call(Box::new(LogicalCall {
-				receiver: Function::Normal(mapped_fn.to_string()),
-				args: lower_args,
-			}));
-			// The engine folds no value to 0 (and 0/0 to NaN), joins none to the empty string and
-			// no value to NONE for MIN and MAX; SQL answers NULL when the group holds no value at
-			// all, and an array aggregate answers NULL over no row. `array::min` skips NULL and
-			// NONE and answers NONE where nothing is left, so it witnesses a group with no value
-			// while folding the argument as written: a per-row test inside the fold would keep
-			// the scan from running on the stored row.
-			let empty = match counted {
-				Some(value) => Some(LogicalExpr::Binary {
-					left: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal("array::min".to_string()),
-						args: vec![value],
-					}))),
-					op: BinaryOperator::Equal,
-					right: Box::new(LogicalExpr::Literal(LogicalLiteral::None)),
-				}),
-				None if mapped_fn == "array::collect" => Some(LogicalExpr::Binary {
-					left: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal("count".to_string()),
-						args: Vec::new(),
-					}))),
-					op: BinaryOperator::Equal,
-					right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(0))),
-				}),
-				None => None,
-			};
-			if let Some(empty) = empty {
-				return Ok(LogicalExpr::If(Box::new(LogicalIf {
-					branches: vec![(empty, LogicalExpr::Literal(LogicalLiteral::Null))],
-					otherwise: Some(call),
-				})));
-			}
-			if matches!(mapped_fn, "array::min" | "array::max") {
-				return Ok(LogicalExpr::Binary {
-					left: Box::new(call),
-					op: BinaryOperator::NullCoalescing,
-					right: Box::new(LogicalExpr::Literal(LogicalLiteral::Null)),
-				});
-			}
-			Ok(call)
-		}
+		} => lower_function_call(name, args, *distinct, policy),
 		BoundExpr::Case {
 			operand,
 			branches,
 			else_expr,
-		} => {
-			let mut lower_branches = Vec::new();
-			for (cond, val) in branches {
-				let condition = if let Some(base) = operand {
-					let subject = lower_bound_expr(base, policy)?;
-					let mut candidate = lower_bound_expr(cond, policy)?;
-					if let Some(truth) = pg_bool_spelling(cond) {
-						candidate = bool_if_boolean(&subject, truth, candidate);
-					}
-					LogicalExpr::Binary {
-						left: Box::new(subject),
-						op: BinaryOperator::Equal,
-						right: Box::new(candidate),
-					}
-				} else {
-					lower_bound_expr(cond, policy)?
-				};
-				let value = lower_bound_expr(val, policy)?;
-				lower_branches.push((condition, value));
-			}
-			let otherwise = else_expr.as_ref().map(|e| lower_bound_expr(e, policy)).transpose()?;
-			Ok(LogicalExpr::If(Box::new(LogicalIf {
-				branches: lower_branches,
-				otherwise,
-			})))
-		}
-
+		} => lower_case(operand, branches, else_expr, policy),
 		BoundExpr::Between {
 			expr,
 			low,
 			high,
 			negated,
-		} => {
-			let promoted =
-				super::temporal::promoted_group(&[&**expr, &**low, &**high], policy.dialect);
-			let (value, low_bound, high_bound) = (
-				lower_bound_expr(super::temporal::operand_at(&promoted, 0, expr), policy)?,
-				lower_bound_expr(super::temporal::operand_at(&promoted, 1, low), policy)?,
-				lower_bound_expr(super::temporal::operand_at(&promoted, 2, high), policy)?,
-			);
-			let reference =
-				scalar_enum(expr).or_else(|| scalar_enum(low)).or_else(|| scalar_enum(high));
-			let network = common_network([&**expr, &**low, &**high].into_iter());
-			Ok(match (reference, network) {
-				(Some(reference), _) => sql_between(
-					rank(reference, value),
-					rank(reference, low_bound),
-					rank(reference, high_bound),
-					*negated,
-				),
-				(None, Some(network)) => {
-					refuse_non_network_peers(network, [&**expr, &**low, &**high], ">=")?;
-					sql_between(
-						network_key(network_operand(network, expr, value)?),
-						network_key(network_operand(network, low, low_bound)?),
-						network_key(network_operand(network, high, high_bound)?),
-						*negated,
-					)
-				}
-				(None, None) => sql_between(value, low_bound, high_bound, *negated),
-			})
-		}
+		} => lower_between(expr, low, high, *negated, policy),
 		BoundExpr::InList {
 			expr,
 			list,
 			negated,
-		} => {
-			if let Some((col, table)) = id_column(expr)
-				&& let Some((records, true)) =
-					id_member_records(table, col.key_read, list, policy, true)?
-			{
-				return Ok(sql_membership(
-					lower_column_raw(col),
-					LogicalExpr::Array(records),
-					*negated,
-				));
-			}
-			if let Some((col, table)) = link_column(expr) {
-				return lower_link_membership(col, table, list, *negated, policy);
-			}
-			let operands: Vec<&BoundExpr> = std::iter::once(&**expr).chain(list.iter()).collect();
-			let promoted = super::temporal::promoted_group(&operands, policy.dialect);
-			let operands = promoted
-				.as_ref()
-				.map_or_else(|| operands.clone(), |promoted| promoted.iter().collect());
-			let val = lower_bound_expr(operands[0], policy)?;
-			let items = operands[1..]
-				.iter()
-				.map(|item| lower_bound_expr(item, policy))
-				.collect::<Result<Vec<_>, _>>()?;
-			// The subject and the items take one network type when any of them is a network, as
-			// PostgreSQL resolves an untyped subject from the items.
-			if let Some(network) = common_network(std::iter::once(&**expr).chain(list)) {
-				refuse_non_network_peers(network, std::iter::once(&**expr).chain(list), "=")?;
-				return lower_network_membership(network, expr, val, list, items, *negated);
-			}
-			Ok(sql_membership(val, LogicalExpr::Array(items), *negated))
-		}
+		} => lower_in_list(expr, list, *negated, policy),
 		BoundExpr::IsNull {
 			expr,
 			negated,
@@ -1322,218 +357,21 @@ pub fn lower_bound_expr(
 				Ok(is_null)
 			}
 		}
+		BoundExpr::Collate {
+			expr,
+			..
+		} => lower_bound_expr(expr, policy),
 		BoundExpr::Cast {
 			expr,
 			target_type,
-		} => {
-			if policy.dialect == SqlDialect::Postgres {
-				// An interval cast with a field qualifier or a precision is the cast to `interval`,
-				// truncated and rounded to the declared type.
-				if let Some(declared) = super::functions::interval_typmod(target_type) {
-					let plain = BoundExpr::Cast {
-						expr: expr.clone(),
-						target_type: "interval".to_owned(),
-					};
-					let lowered = lower_bound_expr(&plain, policy)?;
-					return Ok(super::functions::adjust_interval(lowered, &declared));
-				}
-				if let BoundExpr::Literal(BoundLiteral::String(text)) = expr.as_ref()
-					&& let Some(lowered) = super::family_cast::lower_text_cast(text, target_type)
-				{
-					return lowered;
-				}
-				if let Some(lowered) = super::family_cast::lower_cast_to_text(expr, target_type) {
-					return lowered;
-				}
-			}
-			let lowered = lower_bound_expr(expr, policy)?;
-			// The text form of an array of enum labels is read when the expression is lowered.
-			let lowered = if let BoundExpr::Literal(BoundLiteral::String(text)) = expr.as_ref()
-				&& target_type.starts_with("enum:")
-				&& target_type.ends_with("[]")
-			{
-				let items = parse_text_array_literal(text).ok_or_else(|| {
-					PlanError::InvalidTextRepresentation(format!(
-						"malformed array literal: \"{text}\""
-					))
-				})?;
-				LogicalExpr::Array(
-					items
-						.into_iter()
-						.map(|item| match item {
-							Some(label) => LogicalExpr::Literal(LogicalLiteral::String(
-								Strand::from(label.as_str()),
-							)),
-							None => LogicalExpr::Literal(LogicalLiteral::Null),
-						})
-						.collect(),
-				)
-			} else {
-				lowered
-			};
-			let clean_type = target_type.to_lowercase();
-			if clean_type == "regtype" {
-				return Ok(lower_regtype(lowered));
-			}
-			if clean_type == "regtype[]"
-				&& let BoundExpr::Literal(BoundLiteral::String(text)) = expr.as_ref()
-			{
-				return lower_regtype_array_literal(text);
-			}
-			if let Some(array) = lower_multidim_array_cast(expr, target_type)? {
-				return Ok(array);
-			}
-			let base_type = clean_type.split('(').next().unwrap_or(&clean_type).trim();
-			if base_type == "vector" {
-				let dimensions = clean_type
-					.split_once('(')
-					.and_then(|(_, rest)| rest.strip_suffix(')'))
-					.and_then(|count| count.trim().parse::<usize>().ok());
-				return super::vector_expr::lower_cast(lowered, dimensions);
-			}
-			// A value read at run time is cast to a type with a family of its own as a write to a
-			// column of the type reads it: its text is parsed and the value canonicalised.
-			if policy.dialect == SqlDialect::Postgres
-				&& super::family_cast::is_family_target(&clean_type)
-			{
-				return Ok(call(
-					"sql::fit",
-					vec![lowered, string_literal(&clean_type), string_literal("postgresql")],
-				));
-			}
-			let kind = cast_kind(target_type, policy.dialect);
-			if matches!(kind, Kind::Any) {
-				return Ok(lowered);
-			}
-			// A cast to text writes the value as PostgreSQL writes it, by its declared type when
-			// the operand has one: a date as `2026-10-27`, a numeric with its scale, a range in
-			// brackets, an `inet` with its prefix.
-			if policy.dialect == SqlDialect::Postgres
-				&& matches!(kind, Kind::String)
-				&& !is_text_operand(expr, policy.dialect)
-			{
-				return Ok(call(
-					"sql::text",
-					vec![lowered, string_literal(&declared_text(expr).unwrap_or_default())],
-				));
-			}
-			if matches!(lowered, LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None))
-			{
-				return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
-			}
-			// An operand that is already a date, time, timestamp or interval needs no reading of
-			// its text.
-			let operand_is_temporal =
-				crate::lower::temporal::static_type(expr, policy.dialect).is_temporal();
-			let lowered = if matches!(kind, Kind::Datetime)
-				|| (matches!(kind, Kind::Date | Kind::Timestamp) && !operand_is_temporal)
-			{
-				crate::lower::functions::datetime_cast_operand(lowered)
-			} else {
-				lowered
-			};
-			let lowered = crate::lower::functions::timetz_cast_operand(&clean_type, lowered);
-			let lowered = if matches!(kind, Kind::Time) {
-				crate::lower::functions::time_of_timestamp_text(lowered)
-			} else {
-				lowered
-			};
-			let lowered = if policy.dialect == SqlDialect::MySql
-				&& matches!(kind, Kind::Interval)
-				&& !matches!(lowered, LogicalExpr::Literal(_))
-			{
-				mysql_time_operand(lowered)
-			} else {
-				lowered
-			};
-			// A cast to `numeric(p,s)` rounds to the scale and refuses more integer digits than
-			// the precision leaves, as a write to a column of the type does.
-			if let Some(scaled) = scaled_numeric(&clean_type, policy.dialect) {
-				let cast = if matches!(lowered, LogicalExpr::Literal(_)) {
-					LogicalExpr::Prefix {
-						op: PrefixOperator::Cast(kind),
-						expr: Box::new(lowered),
-					}
-				} else {
-					LogicalExpr::Optional {
-						base: Box::new(lowered),
-						then: Box::new(LogicalExpr::Prefix {
-							op: PrefixOperator::Cast(kind),
-							expr: Box::new(LogicalExpr::Current),
-						}),
-					}
-				};
-				let dialect = match policy.dialect {
-					SqlDialect::Postgres => "postgresql",
-					SqlDialect::MySql => "mysql",
-				};
-				return Ok(call(
-					"sql::fit",
-					vec![cast, string_literal(&scaled), string_literal(dialect)],
-				));
-			}
-			if matches!(lowered, LogicalExpr::Literal(_)) {
-				return Ok(LogicalExpr::Prefix {
-					op: PrefixOperator::Cast(kind),
-					expr: Box::new(lowered),
-				});
-			}
-			// A cast of NULL or NONE is NULL. The operand is evaluated once and the cast applies to
-			// it as `Current`, so chained casts grow linearly; `??` maps the NONE that `Optional`
-			// passes through to NULL.
-			Ok(LogicalExpr::Binary {
-				left: Box::new(LogicalExpr::Optional {
-					base: Box::new(lowered),
-					then: Box::new(LogicalExpr::Prefix {
-						op: PrefixOperator::Cast(kind),
-						expr: Box::new(LogicalExpr::Current),
-					}),
-				}),
-				op: BinaryOperator::NullCoalescing,
-				right: Box::new(LogicalExpr::Literal(LogicalLiteral::Null)),
-			})
-		}
-		BoundExpr::ScalarSubquery(subquery) => {
-			// Two rows are enough to tell more than one from one, so a subquery with no LIMIT of
-			// its own yields no more than two, and is copied only to carry that LIMIT. A LIMIT of
-			// its own is kept as bound and the check applies to the rows it leaves: `LIMIT 1`
-			// never fails and `LIMIT 5` over several rows does.
-			let mut sub = std::borrow::Cow::Borrowed(&**subquery);
-			if sub.limit.is_none() {
-				sub.to_mut().limit = Some(BoundExpr::Literal(BoundLiteral::Integer(2)));
-			}
-			let rows = LogicalExpr::Subquery(Box::new(lower_bound_subquery(&sub, policy)?));
-			Ok(one_row_or_error(rows, policy))
-		}
-		BoundExpr::Exists(subquery) => {
-			let mut sub = *subquery.clone();
-			if sub.limit.is_none() {
-				sub.limit = Some(BoundExpr::Literal(BoundLiteral::Integer(1)));
-			}
-			let sub_op = lower_bound_subquery(&sub, policy)?;
-			let len_call = LogicalExpr::Call(Box::new(LogicalCall {
-				receiver: Function::Normal("array::len".to_string()),
-				args: vec![LogicalExpr::Subquery(Box::new(sub_op))],
-			}));
-			Ok(LogicalExpr::Binary {
-				left: Box::new(len_call),
-				op: BinaryOperator::MoreThan,
-				right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(0))),
-			})
-		}
+		} => lower_cast(expr, target_type, policy),
+		BoundExpr::ScalarSubquery(subquery) => lower_scalar_subquery(subquery, policy),
+		BoundExpr::Exists(subquery) => lower_exists(subquery, policy),
 		BoundExpr::InSubquery {
 			expr,
 			subquery,
 			negated,
-		} => {
-			// The values of a subquery are keys, so a link column is compared by its key.
-			let val = match link_column(expr) {
-				Some((col, _)) => key_of(lower_column_raw(col), true),
-				None => lower_bound_expr(expr, policy)?,
-			};
-			let sub_op = lower_bound_subquery(subquery, policy)?;
-			Ok(sql_membership(val, LogicalExpr::Subquery(Box::new(sub_op)), *negated))
-		}
+		} => lower_in_subquery(expr, subquery, *negated, policy),
 		BoundExpr::ArraySubquery(subquery) => {
 			let sub_op = lower_bound_subquery(subquery, policy)?;
 			Ok(LogicalExpr::Subquery(Box::new(sub_op)))
@@ -1544,6 +382,1473 @@ pub fn lower_bound_expr(
 		BoundExpr::WindowFunction {
 			..
 		} => Err(PlanError::WindowNotAllowed("this context".into())),
+	}
+}
+
+/// A unary operator: `NOT` of a regex match is the negated match, and the others are NULL where
+/// the operand is.
+#[inline(never)]
+fn lower_unary(
+	op: BoundUnaryOp,
+	expr: &BoundExpr,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	if op == BoundUnaryOp::Not
+		&& let BoundExpr::Binary {
+			left,
+			op: regex_op @ (BoundBinaryOp::Regexp | BoundBinaryOp::RegexpCi),
+			right,
+		} = expr
+	{
+		return lower_regex_match(left, right, *regex_op == BoundBinaryOp::RegexpCi, true, policy);
+	}
+	let inner = lower_bound_expr(expr, policy)?;
+	match op {
+		BoundUnaryOp::Not => Ok(LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(
+				is_null_expr(inner.clone()),
+				LogicalExpr::Literal(LogicalLiteral::Null),
+			)],
+			otherwise: Some(LogicalExpr::Prefix {
+				op: PrefixOperator::Not,
+				expr: Box::new(inner),
+			}),
+		}))),
+		BoundUnaryOp::Positive => Ok(inner),
+		BoundUnaryOp::Negate => Ok(LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(
+				is_null_expr(inner.clone()),
+				LogicalExpr::Literal(LogicalLiteral::Null),
+			)],
+			otherwise: Some(LogicalExpr::Prefix {
+				op: PrefixOperator::Negate,
+				expr: Box::new(inner),
+			}),
+		}))),
+	}
+}
+
+/// A function call: its DISTINCT form, the vector functions, the dialects' function lowerings, the
+/// built-ins with a lowering of their own, and otherwise the engine function the registry names.
+#[inline(never)]
+fn lower_function_call(
+	name: &str,
+	args: &[BoundExpr],
+	distinct: bool,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	if name == crate::lower::fulltext::MATCH_FUNCTION {
+		return crate::lower::fulltext::lower_match(args, policy);
+	}
+	if distinct && let Some(lowered) = lower_distinct_call(name, args, policy)? {
+		return Ok(lowered);
+	}
+
+	let func_def = FunctionRegistry::lookup(name, policy.dialect)
+		.ok_or_else(|| FunctionRegistry::unregistered(name, policy.dialect))?;
+
+	if let Some(metric) = crate::vector::VectorMetric::from_function(name)
+		&& let [a, b] = args
+	{
+		return Ok(super::vector_expr::lower_distance(
+			metric,
+			lower_bound_expr(a, policy)?,
+			lower_bound_expr(b, policy)?,
+		));
+	}
+	if name == "inner_product"
+		&& let [a, b] = args
+	{
+		return Ok(super::vector_expr::lower_inner_product(
+			lower_bound_expr(a, policy)?,
+			lower_bound_expr(b, policy)?,
+		));
+	}
+	if let Some(lowered) = crate::lower::functions::lower_function(name, args, policy)? {
+		return Ok(lowered);
+	}
+	if let Some(lowered) = lower_special_call(name, args, policy)? {
+		return Ok(lowered);
+	}
+	lower_registry_call(args, func_def, policy)
+}
+
+/// The lowering of an aggregate called with DISTINCT, or `None` where the call lowers as it does
+/// without DISTINCT (`MIN` and `MAX`) or is not one this handles.
+#[inline(never)]
+fn lower_distinct_call(
+	name: &str,
+	args: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<Option<LogicalExpr>, PlanError> {
+	match name {
+		"count" => {
+			// A value of a collated text is counted once for all the spellings its collation
+			// holds equal, so the values compared are their collation keys.
+			let lower_keyed = |arg: &BoundExpr| -> Result<LogicalExpr, PlanError> {
+				let lowered = lower_bound_expr(arg, policy)?;
+				Ok(match super::collation::resolve_collation(std::iter::once(arg))? {
+					Some(mode) => super::collation::wrap_key(mode, lowered),
+					None => lowered,
+				})
+			};
+			let lowered_arg = if args.len() == 1 {
+				lower_keyed(&args[0])?
+			} else if args.len() > 1 {
+				let lowered_args: Vec<LogicalExpr> =
+					args.iter().map(lower_keyed).collect::<Result<Vec<_>, _>>()?;
+				// MySQL `COUNT(DISTINCT e1, e2, ...)` skips rows where ANY argument is
+				// NULL. PostgreSQL `COUNT(DISTINCT (e1, e2, ...))` skips rows only when
+				// ALL fields of the composite row are NULL.
+				let skip_row = match policy.dialect {
+					SqlDialect::MySql => lowered_args
+						.iter()
+						.cloned()
+						.map(is_null_expr)
+						.reduce(LogicalExpr::or)
+						.unwrap_or(LogicalExpr::Literal(LogicalLiteral::Bool(false))),
+					SqlDialect::Postgres => lowered_args
+						.iter()
+						.cloned()
+						.map(is_null_expr)
+						.reduce(LogicalExpr::and)
+						.unwrap_or(LogicalExpr::Literal(LogicalLiteral::Bool(false))),
+				};
+				// Normalize `NONE` to `NULL` inside the tuple and wrap the tuple in a
+				// single-key object so `array::group` deduplicates whole tuples rather
+				// than flattening nested arrays.
+				let normalized: Vec<LogicalExpr> = lowered_args
+					.into_iter()
+					.map(|e| LogicalExpr::Binary {
+						left: Box::new(e),
+						op: BinaryOperator::NullCoalescing,
+						right: Box::new(LogicalExpr::Literal(LogicalLiteral::Null)),
+					})
+					.collect();
+				LogicalExpr::If(Box::new(LogicalIf {
+					branches: vec![(skip_row, LogicalExpr::Literal(LogicalLiteral::Null))],
+					otherwise: Some(LogicalExpr::Object(vec![(
+						"k".to_string(),
+						LogicalExpr::Array(normalized),
+					)])),
+				}))
+			} else {
+				return Err(PlanError::UnsupportedExpression(
+					"COUNT(DISTINCT) requires 1 argument".into(),
+				));
+			};
+			// COUNT(DISTINCT x) counts the distinct values of x other than NULL, as
+			// COUNT(x) counts the rows whose x is not NULL. A missing x reads as NONE,
+			// which array::group keeps apart from NULL, so both are removed.
+			let group_call = LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("array::group".to_string()),
+				args: vec![lowered_arg],
+			}));
+			let non_null = LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("array::complement".to_string()),
+				args: vec![
+					group_call,
+					LogicalExpr::Array(vec![
+						LogicalExpr::Literal(LogicalLiteral::Null),
+						LogicalExpr::Literal(LogicalLiteral::None),
+					]),
+				],
+			}));
+			return Ok(Some(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("array::len".to_string()),
+				args: vec![non_null],
+			}))));
+		}
+		"sum" => {
+			let lowered_arg = if args.len() == 1 {
+				lower_bound_expr(&args[0], policy)?
+			} else {
+				return Err(PlanError::UnsupportedExpression(
+					"SUM(DISTINCT) requires 1 argument".into(),
+				));
+			};
+			// The engine's aggregate that folds each distinct number of the group
+			// once, and answers NULL for a group with none.
+			return Ok(Some(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("math::sum_distinct".to_string()),
+				args: vec![lowered_arg],
+			}))));
+		}
+		"avg" => {
+			let lowered_arg = if args.len() == 1 {
+				lower_bound_expr(&args[0], policy)?
+			} else {
+				return Err(PlanError::UnsupportedExpression(
+					"AVG(DISTINCT) requires 1 argument".into(),
+				));
+			};
+			if let Some(scale) = avg_exact_scale(&args[0], policy.dialect) {
+				let mean = LogicalExpr::Call(Box::new(LogicalCall {
+					receiver: Function::Normal("math::mean_distinct".to_string()),
+					args: vec![cast_non_null_bigdecimal(lowered_arg)],
+				}));
+				return Ok(Some(fit_avg_decimal(mean, scale, policy.dialect)));
+			}
+			// The engine's aggregate that folds each distinct number of the group
+			// once, and answers NULL for a group with none.
+			return Ok(Some(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("math::mean_distinct".to_string()),
+				args: vec![lowered_arg],
+			}))));
+		}
+		"min" | "max" => {
+			// MIN(DISTINCT x) is identical to MIN(x)
+			// MAX(DISTINCT x) is identical to MAX(x)
+		}
+		"string_agg" | "group_concat" | "array_agg" | "json_agg" | "jsonb_agg" | "stddev"
+		| "stddev_samp" | "variance" | "var_samp" | "std" | "stddev_pop" | "var_pop"
+		| "json_arrayagg" => {
+			return Err(PlanError::UnsupportedExpression(format!(
+				"{}(DISTINCT ...)",
+				name.to_uppercase()
+			)));
+		}
+		_ => {}
+	}
+	Ok(None)
+}
+
+/// The lowering of the built-in `name` that has one of its own, or `None` for a name that has none.
+/// Each lowering that is more than a few lines is a function of its own, so a call compiles only
+/// the ones it reaches.
+#[inline(never)]
+fn lower_special_call(
+	name: &str,
+	args: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<Option<LogicalExpr>, PlanError> {
+	match name {
+		"coalesce" | "ifnull" => return lower_coalesce(args, policy).map(Some),
+		"nullif" if args.len() == 2 => return lower_nullif(args, policy).map(Some),
+		"unnest" => {
+			return Err(PlanError::UnsupportedExpression(
+				"UNNEST outside a select-list target".into(),
+			));
+		}
+		crate::functions::ARRAY_CONSTRUCTOR => {
+			let lowered = args
+				.iter()
+				.map(|arg| lower_bound_expr(arg, policy))
+				.collect::<Result<Vec<_>, _>>()?;
+			return Ok(Some(LogicalExpr::Array(lowered)));
+		}
+		"jsonb_array_elements"
+		| "json_array_elements"
+		| "jsonb_array_elements_text"
+		| "json_array_elements_text"
+		| "jsonb_object_keys"
+		| "json_object_keys"
+		| "jsonb_each"
+		| "json_each"
+		| "jsonb_each_text"
+		| "json_each_text"
+		| crate::functions::ORDINALITY => {
+			return Err(PlanError::UnsupportedExpression(format!(
+				"{name} outside a FROM clause or bare select-list target"
+			)));
+		}
+		crate::functions::BIT_AND => return lower_bit_and(args, policy).map(Some),
+		crate::functions::SUBSCRIPT => return lower_subscript(args, policy).map(Some),
+		"generate_subscripts" => {
+			return Err(PlanError::UnsupportedExpression(
+				"GENERATE_SUBSCRIPTS other than as a bare select-list target".into(),
+			));
+		}
+		crate::functions::QUANTIFIED_ARRAY => {
+			return lower_quantified_array(args, policy).map(Some);
+		}
+		"if" if args.len() == 3 => {
+			let cond = lower_bound_expr(&args[0], policy)?;
+			let then_val = lower_bound_expr(&args[1], policy)?;
+			let else_val = lower_bound_expr(&args[2], policy)?;
+			return Ok(Some(LogicalExpr::If(Box::new(LogicalIf {
+				branches: vec![(cond, then_val)],
+				otherwise: Some(else_val),
+			}))));
+		}
+		"greatest" if !args.is_empty() => {
+			let lowered_args =
+				args.iter().map(|a| lower_bound_expr(a, policy)).collect::<Result<Vec<_>, _>>()?;
+			return Ok(Some(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("math::max".to_string()),
+				args: vec![LogicalExpr::Array(lowered_args)],
+			}))));
+		}
+		"least" if !args.is_empty() => {
+			let lowered_args =
+				args.iter().map(|a| lower_bound_expr(a, policy)).collect::<Result<Vec<_>, _>>()?;
+			return Ok(Some(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("math::min".to_string()),
+				args: vec![LogicalExpr::Array(lowered_args)],
+			}))));
+		}
+		"version" => {
+			let ver = match policy.dialect {
+				SqlDialect::MySql => MYSQL_SERVER_VERSION,
+				SqlDialect::Postgres => "PostgreSQL 16.0 (SurrealDB)",
+			};
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(ver)))));
+		}
+		"connection_id" => {
+			return Ok(Some(session_var_or(
+				session_vars::MYSQL_CONNECTION_ID,
+				LogicalExpr::Literal(LogicalLiteral::Integer(1)),
+			)));
+		}
+		"last_insert_id" => {
+			if let Some(arg) = args.first() {
+				return lower_bound_expr(arg, policy).map(Some);
+			}
+			return Ok(Some(session_var_or(
+				session_vars::MYSQL_LAST_INSERT_ID,
+				LogicalExpr::Literal(LogicalLiteral::Integer(0)),
+			)));
+		}
+		"row_count" => {
+			return Ok(Some(session_var_or(
+				session_vars::MYSQL_ROW_COUNT,
+				LogicalExpr::Literal(LogicalLiteral::Integer(-1)),
+			)));
+		}
+		"found_rows" => {
+			return Ok(Some(session_var_or(
+				session_vars::MYSQL_FOUND_ROWS,
+				LogicalExpr::Literal(LogicalLiteral::Integer(0)),
+			)));
+		}
+		"curdate" | "curtime" | "utc_timestamp" => {
+			return Ok(Some(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("time::now".to_string()),
+				args: vec![],
+			}))));
+		}
+		"unix_timestamp" => return lower_unix_seconds(args, policy).map(Some),
+		"from_unixtime" if !args.is_empty() => {
+			let arg = lower_bound_expr(&args[0], policy)?;
+			return Ok(Some(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("time::from::unix".to_string()),
+				args: vec![arg],
+			}))));
+		}
+		"regexp" | "regexp_like" if args.len() >= 2 => {
+			return lower_regexp_call(name, args, policy).map(Some);
+		}
+		"current_database" | "database" | "schema" => {
+			return Ok(Some(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("session::db".to_string()),
+				args: Vec::new(),
+			}))));
+		}
+		"current_schema" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::String(Strand::from("public")))));
+		}
+		"current_schemas" => return lower_current_schemas(args).map(Some),
+		"current_user" | "user" => {
+			let var = match policy.dialect {
+				SqlDialect::MySql => session_vars::MYSQL_CURRENT_USER,
+				SqlDialect::Postgres => session_vars::PG_CURRENT_USER,
+			};
+			return Ok(Some(session_var_or(
+				var,
+				LogicalExpr::Literal(LogicalLiteral::String(Strand::from("root"))),
+			)));
+		}
+		"session_user" => {
+			return Ok(Some(session_var_or(
+				session_vars::PG_SESSION_USER,
+				LogicalExpr::Literal(LogicalLiteral::String(Strand::from("root"))),
+			)));
+		}
+		"pg_backend_pid" => {
+			return Ok(Some(session_var_or(
+				session_vars::PG_BACKEND_PID,
+				LogicalExpr::Literal(LogicalLiteral::Integer(std::process::id() as i64)),
+			)));
+		}
+		"pg_is_in_recovery" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::Bool(false))));
+		}
+		"to_regtype" if args.len() == 1 => return lower_to_regtype(args, policy).map(Some),
+		"pg_get_userbyid" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::String(Strand::from("root")))));
+		}
+		"pg_get_statisticsobjdef_columns" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::Null)));
+		}
+		"pg_relation_is_publishable" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::Bool(false))));
+		}
+		"pg_partition_ancestors" if args.len() == 1 => {
+			// No table is partitioned, so a relation's ancestors are the relation alone.
+			if let BoundExpr::Literal(BoundLiteral::String(text)) = &args[0]
+				&& let Ok(oid) = text.trim().parse::<i64>()
+			{
+				return Ok(Some(LogicalExpr::Literal(LogicalLiteral::Integer(oid))));
+			}
+			return lower_bound_expr(&args[0], policy).map(Some);
+		}
+		"pg_encoding_to_char" if args.len() == 1 => {
+			return lower_pg_encoding_to_char(args, policy).map(Some);
+		}
+		"format_type" if !args.is_empty() => return lower_format_type(args, policy).map(Some),
+		"pg_table_is_visible"
+		| "pg_type_is_visible"
+		| "pg_function_is_visible"
+		| "has_schema_privilege"
+		| "has_table_privilege"
+		| "has_database_privilege"
+		| "has_column_privilege" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::Bool(true))));
+		}
+		"quote_ident" if args.len() == 1 => return lower_quote_ident_call(args, policy).map(Some),
+		"obj_description" | "col_description" | "shobj_description" | "pg_tablespace_location" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::Null)));
+		}
+		// The catalog stores an expression as the text `pg_get_expr` answers, and lists no
+		// expression it does not store that way (`indexprs` and `indpred` are NULL).
+		"pg_get_expr" if !args.is_empty() => {
+			return lower_bound_expr(&args[0], policy).map(Some);
+		}
+		// A lock waits on other sessions, which a query cannot; the wire front end runs
+		// a statement that is one call and passes nothing else here.
+		"pg_advisory_lock"
+		| "pg_try_advisory_lock"
+		| "pg_advisory_unlock"
+		| "pg_advisory_unlock_all" => {
+			return Err(PlanError::UnsupportedExpression(format!(
+				"{name} is supported only as a whole statement, `SELECT {name}(...)`"
+			)));
+		}
+		"nextval" | "currval" | "setval" => {
+			let target_fn = match name {
+				"nextval" => "sequence::nextval",
+				"currval" => "sequence::currval",
+				"setval" => "sequence::setval",
+				_ => unreachable!(),
+			};
+			return lower_pg_sequence_call(target_fn, args, policy).map(Some);
+		}
+		"lastval" => return Ok(Some(lower_pg_lastval(args))),
+		// A function listed in `pg_proc` is built in and has no source to render.
+		"pg_get_functiondef" | "pg_get_viewdef" | "pg_get_function_result" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::Null)));
+		}
+		"pg_get_function_arguments" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::String(Strand::from("")))));
+		}
+		"pg_cancel_backend" | "pg_terminate_backend" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::Bool(false))));
+		}
+		// Every index is over plain columns, so no index column is an expression.
+		"pg_get_indexdef" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::Null)));
+		}
+		"pg_relation_size" | "pg_total_relation_size" => {
+			return Ok(Some(LogicalExpr::Literal(LogicalLiteral::Integer(0))));
+		}
+		"pg_size_pretty" if args.len() == 1 => {
+			return Ok(Some(lower_pg_size_pretty(lower_bound_expr(&args[0], policy)?)));
+		}
+		// A planned statement has no session to keep the setting in: the call answers
+		// with the value it was asked to set, as the function does.
+		"set_config" => {
+			return lower_bound_expr(&args[1], policy).map(Some);
+		}
+		"current_setting" => return lower_current_setting(args, policy).map(Some),
+		"jsonb_build_object" | "json_build_object" | "json_object" => {
+			return lower_json_object_call(args, policy).map(Some);
+		}
+		"json_array" => {
+			let items =
+				args.iter().map(|a| lower_bound_expr(a, policy)).collect::<Result<Vec<_>, _>>()?;
+			return Ok(Some(LogicalExpr::Array(items)));
+		}
+		_ => {}
+	}
+	Ok(None)
+}
+
+/// The call of the engine function the registry maps `func_def` to, with the NULL handling SQL
+/// asks for and the aggregates' answers for a group that holds no value.
+#[inline(never)]
+fn lower_registry_call(
+	args: &[BoundExpr],
+	func_def: &SqlFunctionDef,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let mapped_fn = func_def.internal_name.unwrap_or(func_def.name);
+	if matches!(func_def.name, "min" | "max")
+		&& let [arg] = args
+	{
+		if let Some(reference) = scalar_enum(arg) {
+			return Ok(extreme(reference, lower_bound_expr(arg, policy)?, func_def.name == "max"));
+		}
+		if let Some(mode) = super::collation::resolve_collation([arg])? {
+			return Ok(super::collation::extreme(
+				mode,
+				lower_bound_expr(arg, policy)?,
+				func_def.name == "max",
+			));
+		}
+	}
+	if func_def.name == "group_concat" && args.len() > 1 {
+		return Err(PlanError::UnsupportedExpression(
+			"GROUP_CONCAT over several expressions".into(),
+		));
+	}
+	let lower_args = if mapped_fn == "count"
+		&& (args.is_empty()
+			|| (args.len() == 1
+				&& (matches!(&args[0], BoundExpr::Column(col) if counts_every_row(col))
+					|| matches!(&args[0], BoundExpr::Literal(BoundLiteral::Integer(_))))))
+	{
+		Vec::new()
+	} else if mapped_fn == "count" && args.len() == 1 {
+		// The engine's aggregate that counts the values that are neither NULL nor NONE,
+		// folding the argument as written: a per-row test inside the fold would keep the
+		// scan from running on the stored row.
+		return Ok(LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("count::present".to_string()),
+			args: vec![lower_stored(&args[0], policy)?],
+		})));
+	} else {
+		args.iter().map(|a| lower_bound_expr(a, policy)).collect::<Result<Vec<_>, _>>()?
+	};
+	// A string function fails on a NULL argument where SQL answers NULL. An argument that
+	// is a column, a literal or a parameter is read again in the test rather than bound,
+	// so that the call stays a plain call over the stored row, as an index key needs.
+	let string_function =
+		func_def.is_scalar()
+			&& matches!(
+				mapped_fn,
+				"string::lowercase"
+					| "crypto::md5" | "crypto::sha1"
+					| "string::uppercase"
+					| "string::len" | "string::reverse"
+					| "string::replace"
+					| "string::repeat"
+			);
+	let present_literals = args.iter().all(
+		|arg| matches!(arg, BoundExpr::Literal(literal) if !matches!(literal, BoundLiteral::Null)),
+	);
+	let plain_arguments = args.iter().all(|arg| {
+		matches!(arg, BoundExpr::Column(_) | BoundExpr::Literal(_) | BoundExpr::Param { .. })
+	});
+	if string_function && !lower_args.is_empty() && !present_literals && plain_arguments {
+		let null = lower_args
+			.iter()
+			.cloned()
+			.map(is_null_expr)
+			.reduce(LogicalExpr::or)
+			.unwrap_or(LogicalExpr::Literal(LogicalLiteral::Bool(false)));
+		return Ok(LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(null, LogicalExpr::Literal(LogicalLiteral::Null))],
+			otherwise: Some(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal(mapped_fn.to_string()),
+				args: lower_args,
+			}))),
+		})));
+	}
+	if func_def.is_scalar()
+		&& (mapped_fn.starts_with("math::") || (string_function && !present_literals))
+		&& !lower_args.is_empty()
+		&& !args.iter().all(|arg| {
+			matches!(arg, BoundExpr::Literal(BoundLiteral::Integer(_) | BoundLiteral::Float(_)))
+		}) {
+		let refs: Vec<_> = (0..lower_args.len()).map(|index| current_item(index as i64)).collect();
+		let null = refs
+			.iter()
+			.cloned()
+			.map(is_null_expr)
+			.reduce(LogicalExpr::or)
+			.unwrap_or(LogicalExpr::Literal(LogicalLiteral::Bool(false)));
+		return Ok(LogicalExpr::Optional {
+			base: Box::new(LogicalExpr::Array(lower_args)),
+			then: Box::new(LogicalExpr::If(Box::new(LogicalIf {
+				branches: vec![(null, LogicalExpr::Literal(LogicalLiteral::Null))],
+				otherwise: Some(LogicalExpr::Call(Box::new(LogicalCall {
+					receiver: Function::Normal(mapped_fn.to_string()),
+					args: refs,
+				}))),
+			}))),
+		});
+	}
+	// The value that decides whether the group holds any, as written.
+	let counted = (matches!(mapped_fn, "math::sum" | "math::mean" | "array::join")
+		&& !lower_args.is_empty())
+	.then(|| lower_args[0].clone());
+	let exact_avg_scale = if mapped_fn == "math::mean" && args.len() == 1 {
+		avg_exact_scale(&args[0], policy.dialect)
+	} else {
+		None
+	};
+	let lower_args = if exact_avg_scale.is_some() && lower_args.len() == 1 {
+		lower_args.into_iter().map(cast_non_null_bigdecimal).collect()
+	} else if mapped_fn == "array::join" && !lower_args.is_empty() {
+		// The value joins as text, so that a float or a decimal carries no SurrealQL
+		// suffix and NULL stays NULL, which the join skips. A NULL separator is none, and
+		// `GROUP_CONCAT(x)` joins on a comma.
+		let mut given = lower_args.into_iter();
+		let value = given.next().into_iter().map(|value| LogicalExpr::Optional {
+			base: Box::new(value),
+			then: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("type::string".to_string()),
+				args: vec![LogicalExpr::Current],
+			}))),
+		});
+		let separator = match given.next() {
+			Some(separator) => LogicalExpr::Binary {
+				left: Box::new(separator),
+				op: BinaryOperator::NullCoalescing,
+				right: Box::new(LogicalExpr::Literal(LogicalLiteral::String(Strand::from("")))),
+			},
+			None => LogicalExpr::Literal(LogicalLiteral::String(Strand::from(","))),
+		};
+		value.chain(std::iter::once(separator)).collect()
+	} else {
+		lower_args
+	};
+	let call = LogicalExpr::Call(Box::new(LogicalCall {
+		receiver: Function::Normal(mapped_fn.to_string()),
+		args: lower_args,
+	}));
+	let call = match exact_avg_scale {
+		Some(scale) => fit_avg_decimal(call, scale, policy.dialect),
+		None => call,
+	};
+	// The engine folds no value to 0 (and 0/0 to NaN), joins none to the empty string and
+	// no value to NONE for MIN and MAX; SQL answers NULL when the group holds no value at
+	// all, and an array aggregate answers NULL over no row. `array::min` skips NULL and
+	// NONE and answers NONE where nothing is left, so it witnesses a group with no value
+	// while folding the argument as written: a per-row test inside the fold would keep
+	// the scan from running on the stored row.
+	let empty = match counted {
+		Some(value) => Some(LogicalExpr::Binary {
+			left: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("array::min".to_string()),
+				args: vec![value],
+			}))),
+			op: BinaryOperator::Equal,
+			right: Box::new(LogicalExpr::Literal(LogicalLiteral::None)),
+		}),
+		None if mapped_fn == "array::collect" => Some(LogicalExpr::Binary {
+			left: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("count".to_string()),
+				args: Vec::new(),
+			}))),
+			op: BinaryOperator::Equal,
+			right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(0))),
+		}),
+		None => None,
+	};
+	if let Some(empty) = empty {
+		return Ok(LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(empty, LogicalExpr::Literal(LogicalLiteral::Null))],
+			otherwise: Some(call),
+		})));
+	}
+	if matches!(mapped_fn, "array::min" | "array::max") {
+		return Ok(LogicalExpr::Binary {
+			left: Box::new(call),
+			op: BinaryOperator::NullCoalescing,
+			right: Box::new(LogicalExpr::Literal(LogicalLiteral::Null)),
+		});
+	}
+	Ok(call)
+}
+
+/// `coalesce(a, b, ...)` and `ifnull`: the first argument that is not NULL.
+#[inline(never)]
+fn lower_coalesce(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
+	let mut iter = args.iter().rev();
+	let Some(last) = iter.next() else {
+		return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
+	};
+	let mut current = lower_bound_expr(last, policy)?;
+	for prev in iter {
+		let prev_l = lower_bound_expr(prev, policy)?;
+		current = LogicalExpr::Binary {
+			left: Box::new(prev_l),
+			op: BinaryOperator::NullCoalescing,
+			right: Box::new(current),
+		};
+	}
+	Ok(current)
+}
+
+/// `nullif(a, b)`: NULL when the two are equal, `a` otherwise.
+#[inline(never)]
+fn lower_nullif(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
+	let l_a = lower_bound_expr(&args[0], policy)?;
+	let l_b = lower_bound_expr(&args[1], policy)?;
+	Ok(LogicalExpr::If(Box::new(LogicalIf {
+		branches: vec![(
+			LogicalExpr::Binary {
+				left: Box::new(l_a.clone()),
+				op: BinaryOperator::Equal,
+				right: Box::new(l_b),
+			},
+			LogicalExpr::Literal(LogicalLiteral::Null),
+		)],
+		otherwise: Some(l_a),
+	})))
+}
+
+/// `a & mask` for a mask that is a single bit: the bit, scaled back to the mask.
+#[inline(never)]
+fn lower_bit_and(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
+	let [value, BoundExpr::Literal(BoundLiteral::Integer(mask))] = args else {
+		return Err(PlanError::UnsupportedExpression(
+			"`&` against anything but an integer constant".into(),
+		));
+	};
+	if *mask <= 0 || mask & (mask - 1) != 0 {
+		return Err(PlanError::UnsupportedExpression(
+			"`&` with a mask that is not a single bit".into(),
+		));
+	}
+	let value = lower_bound_expr(value, policy)?;
+	let integer = |n: i64| LogicalExpr::Literal(LogicalLiteral::Integer(n));
+	// The bit is `floor(value / mask) % 2`, scaled back to the mask. The remainder
+	// takes the sign of the dividend, so a negative value (two's complement in
+	// PostgreSQL) is brought to 0 or 1 by adding the divisor and taking it again.
+	let remainder = LogicalExpr::Binary {
+		left: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("math::floor".to_string()),
+			args: vec![LogicalExpr::Binary {
+				left: Box::new(value.clone()),
+				op: BinaryOperator::Divide,
+				right: Box::new(integer(*mask)),
+			}],
+		}))),
+		op: BinaryOperator::Remainder,
+		right: Box::new(integer(2)),
+	};
+	let bit = LogicalExpr::Binary {
+		left: Box::new(LogicalExpr::Binary {
+			left: Box::new(remainder),
+			op: BinaryOperator::Add,
+			right: Box::new(integer(2)),
+		}),
+		op: BinaryOperator::Remainder,
+		right: Box::new(integer(2)),
+	};
+	Ok(LogicalExpr::If(Box::new(LogicalIf {
+		branches: vec![(
+			LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("type::is_number".to_string()),
+				args: vec![value],
+			})),
+			LogicalExpr::Binary {
+				left: Box::new(bit),
+				op: BinaryOperator::Multiply,
+				right: Box::new(integer(*mask)),
+			},
+		)],
+		otherwise: Some(LogicalExpr::Literal(LogicalLiteral::Null)),
+	})))
+}
+
+/// An array subscript: the element at a one-based index, or NULL outside the array.
+#[inline(never)]
+fn lower_subscript(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
+	let [array, index] = args else {
+		return Err(PlanError::UnsupportedExpression("an array subscript".into()));
+	};
+	// Subscripts count from one, except in a vector column of the catalog, which
+	// counts from zero; one outside the array is NULL.
+	let first = i64::from(!matches!(
+		array,
+		BoundExpr::Column(BoundColumnRef {
+			declared_type: crate::SqlType::Int2Vector | crate::SqlType::OidVector,
+			..
+		})
+	));
+	let index = lower_bound_expr(index, policy)?;
+	let null = || LogicalExpr::Literal(LogicalLiteral::Null);
+	Ok(LogicalExpr::If(Box::new(LogicalIf {
+		branches: vec![(
+			LogicalExpr::Binary {
+				left: Box::new(index.clone()),
+				op: BinaryOperator::MoreThanEqual,
+				right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(first))),
+			},
+			LogicalExpr::Binary {
+				left: Box::new(LogicalExpr::Index {
+					base: Box::new(lower_bound_expr(array, policy)?),
+					index: Box::new(LogicalExpr::Binary {
+						left: Box::new(index),
+						op: BinaryOperator::Subtract,
+						right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(first))),
+					}),
+				}),
+				op: BinaryOperator::NullCoalescing,
+				right: Box::new(null()),
+			},
+		)],
+		otherwise: Some(null()),
+	})))
+}
+
+/// A quantified comparison against an array.
+#[inline(never)]
+fn lower_quantified_array(
+	args: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let [
+		value,
+		array,
+		BoundExpr::Literal(BoundLiteral::Boolean(equal)),
+		BoundExpr::Literal(BoundLiteral::Boolean(all)),
+	] = args
+	else {
+		return Err(PlanError::UnsupportedExpression(
+			"a quantified comparison against an array".into(),
+		));
+	};
+	Ok(sql_quantified(
+		lower_bound_expr(value, policy)?,
+		lower_bound_expr(array, policy)?,
+		*equal,
+		*all,
+	))
+}
+
+/// `unix_timestamp([ts])`: the seconds since the epoch of `ts`, or of now.
+#[inline(never)]
+fn lower_unix_seconds(
+	args: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	if args.is_empty() {
+		let now_call = LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("time::now".to_string()),
+			args: vec![],
+		}));
+		Ok(LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("time::unix".to_string()),
+			args: vec![now_call],
+		})))
+	} else {
+		let arg = lower_bound_expr(&args[0], policy)?;
+		Ok(LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("time::unix".to_string()),
+			args: vec![arg],
+		})))
+	}
+}
+
+/// MySQL `regexp(s, pattern[, match_type])` and `regexp_like`.
+#[inline(never)]
+fn lower_regexp_call(
+	name: &str,
+	args: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	// MySQL matches without regard to case unless a third argument says `c`.
+	let case_insensitive = match args.get(2) {
+		None => true,
+		// A NULL argument makes the whole match NULL.
+		Some(BoundExpr::Literal(BoundLiteral::Null)) => {
+			return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
+		}
+		Some(BoundExpr::Literal(BoundLiteral::String(flags))) => {
+			let mut ignore_case = true;
+			for flag in flags.chars() {
+				match flag {
+					'c' => ignore_case = false,
+					'i' => ignore_case = true,
+					_ => {
+						return Err(PlanError::UnsupportedExpression(format!(
+							"match type '{flag}' of {name}"
+						)));
+					}
+				}
+			}
+			ignore_case
+		}
+		Some(_) => {
+			return Err(PlanError::UnsupportedExpression(format!(
+				"a match type of {name} that is not a string literal"
+			)));
+		}
+	};
+	lower_regex_match(&args[0], &args[1], case_insensitive, false, policy)
+}
+
+/// PostgreSQL `current_schemas(include_implicit)`.
+#[inline(never)]
+fn lower_current_schemas(args: &[BoundExpr]) -> Result<LogicalExpr, PlanError> {
+	let include_implicit = match args.first() {
+		Some(BoundExpr::Literal(BoundLiteral::Boolean(b))) => *b,
+		_ => true,
+	};
+	let schemas = if include_implicit {
+		vec![
+			LogicalExpr::Literal(LogicalLiteral::String(Strand::from("pg_catalog"))),
+			LogicalExpr::Literal(LogicalLiteral::String(Strand::from("public"))),
+		]
+	} else {
+		vec![LogicalExpr::Literal(LogicalLiteral::String(Strand::from("public")))]
+	};
+	Ok(LogicalExpr::Array(schemas))
+}
+
+/// PostgreSQL `to_regtype(name)`: the OID of the type a name spells, or NULL.
+#[inline(never)]
+fn lower_to_regtype(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
+	// The OID of the type a name spells, or NULL for a name that is none the
+	// catalog lists; a name that is known only when the statement runs is looked
+	// up then.
+	let name = lower_bound_expr(&args[0], policy)?;
+	let mut lookup = LogicalExpr::Literal(LogicalLiteral::Null);
+	for (type_name, oid) in crate::catalog::system::REGTYPE_NAMES.iter().rev() {
+		lookup = LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(
+				LogicalExpr::Binary {
+					left: Box::new(LogicalExpr::Current),
+					op: BinaryOperator::Equal,
+					right: Box::new(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
+						*type_name,
+					)))),
+				},
+				LogicalExpr::Literal(LogicalLiteral::Integer(i64::from(*oid))),
+			)],
+			otherwise: Some(lookup),
+		}));
+	}
+	Ok(LogicalExpr::Optional {
+		base: Box::new(name),
+		then: Box::new(lookup),
+	})
+}
+
+/// PostgreSQL `pg_encoding_to_char(n)`: `UTF8` for 6, and the empty string for any other number.
+#[inline(never)]
+fn lower_pg_encoding_to_char(
+	args: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	// The server encoding is UTF8, whose number is 6; an unknown number has no
+	// name.
+	let encoding = lower_bound_expr(&args[0], policy)?;
+	let utf8 = LogicalExpr::Binary {
+		left: Box::new(encoding),
+		op: BinaryOperator::Equal,
+		right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(6))),
+	};
+	Ok(LogicalExpr::If(Box::new(LogicalIf {
+		branches: vec![(utf8, LogicalExpr::Literal(LogicalLiteral::String(Strand::from("UTF8"))))],
+		otherwise: Some(LogicalExpr::Literal(LogicalLiteral::String(Strand::from("")))),
+	})))
+}
+
+/// PostgreSQL `format_type(oid, typmod)`: the name of the type the OID names.
+#[inline(never)]
+fn lower_format_type(args: &[BoundExpr], policy: &DialectPolicy) -> Result<LogicalExpr, PlanError> {
+	if let BoundExpr::Literal(BoundLiteral::Integer(oid)) = &args[0] {
+		let name = PG_TYPES
+			.iter()
+			.find(|(type_oid, ..)| type_oid == oid)
+			.map(|(_, _, name)| (*name).to_owned())
+			.or_else(|| crate::reported_type::pg_format_type(*oid, -1))
+			.unwrap_or_else(|| "text".to_owned());
+		return Ok(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(name.as_str()))));
+	}
+	// A NULL or unknown oid matches no branch and yields NULL.
+	let oid = lower_bound_expr(&args[0], policy)?;
+	let known = PG_TYPES.iter().map(|(type_oid, _, name)| (*type_oid, *name));
+	let others = other_builtin_type_names()
+		.iter()
+		.filter(|(type_oid, _)| PG_TYPES.iter().all(|(listed, ..)| listed != type_oid))
+		.map(|(type_oid, name)| (*type_oid, name.as_str()));
+	let entries: Vec<(i64, &str)> = known.chain(others).collect();
+	Ok(crate::lower::functions::text_of_oid(oid, &entries))
+}
+
+/// PostgreSQL `quote_ident(s)`.
+#[inline(never)]
+fn lower_quote_ident_call(
+	args: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	Ok(match &args[0] {
+		BoundExpr::Literal(BoundLiteral::String(s)) => {
+			LogicalExpr::Literal(LogicalLiteral::String(Strand::from(quote_ident_str(s).as_str())))
+		}
+		BoundExpr::Literal(BoundLiteral::Null) => LogicalExpr::Literal(LogicalLiteral::Null),
+		arg @ BoundExpr::Literal(_)
+		| arg @ BoundExpr::Column(_)
+		| arg @ BoundExpr::Access {
+			..
+		}
+		| arg @ BoundExpr::Param {
+			..
+		}
+		| arg @ BoundExpr::Binary {
+			..
+		}
+		| arg @ BoundExpr::Unary {
+			..
+		}
+		| arg @ BoundExpr::FunctionCall {
+			..
+		}
+		| arg @ BoundExpr::Case {
+			..
+		}
+		| arg @ BoundExpr::Between {
+			..
+		}
+		| arg @ BoundExpr::InList {
+			..
+		}
+		| arg @ BoundExpr::IsNull {
+			..
+		}
+		| arg @ BoundExpr::Cast {
+			..
+		}
+		| arg @ BoundExpr::Collate {
+			..
+		}
+		| arg @ BoundExpr::ScalarSubquery(_)
+		| arg @ BoundExpr::Exists(_)
+		| arg @ BoundExpr::InSubquery {
+			..
+		}
+		| arg @ BoundExpr::ArraySubquery(_)
+		| arg @ BoundExpr::WindowFunction {
+			..
+		}
+		| arg @ BoundExpr::UserVar(_)
+		| arg @ BoundExpr::SystemVar {
+			..
+		} => lower_quote_ident(lower_bound_expr(arg, policy)?),
+	})
+}
+
+/// `json_build_object`, `jsonb_build_object` and `json_object`: an object of the key and value
+/// pairs.
+#[inline(never)]
+fn lower_json_object_call(
+	args: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let mut obj = Vec::new();
+	for chunk in args.chunks(2) {
+		let key = if let BoundExpr::Literal(BoundLiteral::String(s)) = &chunk[0] {
+			s.clone()
+		} else {
+			let k_low = lower_bound_expr(&chunk[0], policy)?;
+			format!("{k_low}")
+		};
+		let val = if chunk.len() > 1 {
+			lower_bound_expr(&chunk[1], policy)?
+		} else {
+			LogicalExpr::Literal(LogicalLiteral::Null)
+		};
+		obj.push((key, val));
+	}
+	Ok(LogicalExpr::Object(obj))
+}
+
+/// `CASE`, searched or with an operand compared to each `WHEN`.
+#[inline(never)]
+fn lower_case(
+	operand: &Option<Box<BoundExpr>>,
+	branches: &[(BoundExpr, BoundExpr)],
+	else_expr: &Option<Box<BoundExpr>>,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let mut lower_branches = Vec::new();
+	for (cond, val) in branches {
+		let condition = if let Some(base) = operand {
+			let subject = lower_bound_expr(base, policy)?;
+			let mut candidate = lower_bound_expr(cond, policy)?;
+			if let Some(truth) = pg_bool_spelling(cond) {
+				candidate = bool_if_boolean(&subject, truth, candidate);
+			}
+			LogicalExpr::Binary {
+				left: Box::new(subject),
+				op: BinaryOperator::Equal,
+				right: Box::new(candidate),
+			}
+		} else {
+			lower_bound_expr(cond, policy)?
+		};
+		let value = lower_bound_expr(val, policy)?;
+		lower_branches.push((condition, value));
+	}
+	let otherwise = else_expr.as_ref().map(|e| lower_bound_expr(e, policy)).transpose()?;
+	Ok(LogicalExpr::If(Box::new(LogicalIf {
+		branches: lower_branches,
+		otherwise,
+	})))
+}
+
+/// `expr [NOT] BETWEEN low AND high`.
+#[inline(never)]
+fn lower_between(
+	expr: &BoundExpr,
+	low: &BoundExpr,
+	high: &BoundExpr,
+	negated: bool,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let promoted = super::temporal::promoted_group(&[expr, low, high], policy.dialect);
+	let is_uuid = policy.dialect == SqlDialect::Postgres && is_uuid_operand(expr, policy.dialect);
+	let (value, low_bound, high_bound) = (
+		lower_bound_expr(super::temporal::operand_at(&promoted, 0, expr), policy)?,
+		lower_uuid_peer(super::temporal::operand_at(&promoted, 1, low), is_uuid, policy)?,
+		lower_uuid_peer(super::temporal::operand_at(&promoted, 2, high), is_uuid, policy)?,
+	);
+	let reference = scalar_enum(expr).or_else(|| scalar_enum(low)).or_else(|| scalar_enum(high));
+	let network = common_network([expr, low, high].into_iter());
+	let collation = super::collation::resolve_collation([expr, low, high])?;
+	Ok(match (reference, network, collation) {
+		(Some(reference), _, _) => sql_between(
+			rank(reference, value),
+			rank(reference, low_bound),
+			rank(reference, high_bound),
+			negated,
+		),
+		(None, Some(network), _) => {
+			refuse_non_network_peers(network, [expr, low, high], ">=")?;
+			sql_between(
+				network_key(network_operand(network, expr, value)?),
+				network_key(network_operand(network, low, low_bound)?),
+				network_key(network_operand(network, high, high_bound)?),
+				negated,
+			)
+		}
+		(None, None, Some(mode)) => sql_between(
+			super::collation::wrap_key(mode, value),
+			super::collation::wrap_key(mode, low_bound),
+			super::collation::wrap_key(mode, high_bound),
+			negated,
+		),
+		(None, None, None) => sql_between(value, low_bound, high_bound, negated),
+	})
+}
+
+/// `expr [NOT] IN (list)`.
+#[inline(never)]
+fn lower_in_list(
+	expr: &BoundExpr,
+	list: &[BoundExpr],
+	negated: bool,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	if let Some((col, table)) = id_column(expr)
+		&& list.iter().any(is_key_or_link)
+		&& let Some((records, true)) = id_member_records(table, col.key_read, list, policy, true)?
+	{
+		return Ok(sql_membership(lower_column_raw(col), LogicalExpr::Array(records), negated));
+	}
+	if let Some((col, table)) = link_column(expr) {
+		return lower_link_membership(col, table, list, negated, policy);
+	}
+	let operands: Vec<&BoundExpr> = std::iter::once(expr).chain(list.iter()).collect();
+	let promoted = super::temporal::promoted_group(&operands, policy.dialect);
+	let operands =
+		promoted.as_ref().map_or_else(|| operands.clone(), |promoted| promoted.iter().collect());
+	let val = lower_bound_expr(operands[0], policy)?;
+	let is_uuid = policy.dialect == SqlDialect::Postgres && is_uuid_operand(expr, policy.dialect);
+	let items = operands[1..]
+		.iter()
+		.map(|item| {
+			let lowered = lower_uuid_peer(item, is_uuid, policy)?;
+			Ok(if policy.dialect == SqlDialect::MySql {
+				mysql_bool_numeric_peer(operands[0], &val, item, lowered)
+			} else {
+				lowered
+			})
+		})
+		.collect::<Result<Vec<_>, _>>()?;
+	// The subject and the items take one network type when any of them is a network, as
+	// PostgreSQL resolves an untyped subject from the items.
+	if let Some(network) = common_network(std::iter::once(expr).chain(list)) {
+		refuse_non_network_peers(network, std::iter::once(expr).chain(list), "=")?;
+		return lower_network_membership(network, expr, val, list, items, negated);
+	}
+	if let Some(mode) = super::collation::resolve_collation(std::iter::once(expr).chain(list))? {
+		let val = super::collation::wrap_key(mode, val);
+		let items = items.into_iter().map(|item| super::collation::wrap_key(mode, item)).collect();
+		return Ok(sql_membership(val, LogicalExpr::Array(items), negated));
+	}
+	Ok(sql_membership(val, LogicalExpr::Array(items), negated))
+}
+
+/// `CAST(expr AS target_type)`, in the dialect's reading of the type.
+#[inline(never)]
+fn lower_cast(
+	expr: &BoundExpr,
+	target_type: &str,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	if policy.dialect == SqlDialect::Postgres {
+		// An interval cast with a field qualifier or a precision is the cast to `interval`,
+		// truncated and rounded to the declared type.
+		if let Some(declared) = super::functions::interval_typmod(target_type) {
+			let coerced_expr = if let BoundExpr::Literal(BoundLiteral::String(raw)) = expr
+				&& let Some(unit) = single_interval_unit(target_type)
+				&& is_bare_number(raw)
+			{
+				Box::new(BoundExpr::Literal(BoundLiteral::String(format!("{} {unit}", raw.trim()))))
+			} else {
+				Box::new(expr.clone())
+			};
+			let plain = BoundExpr::Cast {
+				expr: coerced_expr,
+				target_type: "interval".to_owned(),
+			};
+			let lowered = lower_bound_expr(&plain, policy)?;
+			return Ok(super::functions::adjust_interval(lowered, &declared));
+		}
+		if target_type.eq_ignore_ascii_case("uuid")
+			&& let BoundExpr::Literal(BoundLiteral::String(text)) = expr
+		{
+			return parse_uuid_literal(text);
+		}
+		if target_type.eq_ignore_ascii_case("bytea")
+			&& let BoundExpr::Literal(BoundLiteral::String(text)) = expr
+		{
+			return parse_bytea_literal(text);
+		}
+		if let BoundExpr::Literal(BoundLiteral::String(text)) = expr
+			&& let Some(lowered) = super::family_cast::lower_text_cast(text, target_type)
+		{
+			return lowered;
+		}
+		if let Some(lowered) = super::family_cast::lower_cast_to_text(expr, target_type) {
+			return lowered;
+		}
+	}
+	let lowered = lower_bound_expr(expr, policy)?;
+	// The text form of an array of enum labels is read when the expression is lowered.
+	let lowered = if let BoundExpr::Literal(BoundLiteral::String(text)) = expr
+		&& target_type.starts_with("enum:")
+		&& target_type.ends_with("[]")
+	{
+		let items = parse_text_array_literal(text).ok_or_else(|| {
+			PlanError::InvalidTextRepresentation(format!("malformed array literal: \"{text}\""))
+		})?;
+		LogicalExpr::Array(
+			items
+				.into_iter()
+				.map(|item| match item {
+					Some(label) => {
+						LogicalExpr::Literal(LogicalLiteral::String(Strand::from(label.as_str())))
+					}
+					None => LogicalExpr::Literal(LogicalLiteral::Null),
+				})
+				.collect(),
+		)
+	} else {
+		lowered
+	};
+	let clean_type = target_type.to_lowercase();
+	if clean_type == "regtype" {
+		return Ok(lower_regtype(lowered));
+	}
+	if clean_type == "regtype[]"
+		&& let BoundExpr::Literal(BoundLiteral::String(text)) = expr
+	{
+		return lower_regtype_array_literal(text);
+	}
+	if let Some(array) = lower_multidim_array_cast(expr, target_type)? {
+		return Ok(array);
+	}
+	let base_type = clean_type.split('(').next().unwrap_or(&clean_type).trim();
+	if base_type == "vector" {
+		let dimensions = clean_type
+			.split_once('(')
+			.and_then(|(_, rest)| rest.strip_suffix(')'))
+			.and_then(|count| count.trim().parse::<usize>().ok());
+		return super::vector_expr::lower_cast(lowered, dimensions);
+	}
+	// A value read at run time is cast to a type with a family of its own as a write to a
+	// column of the type reads it: its text is parsed and the value canonicalised.
+	if policy.dialect == SqlDialect::Postgres && super::family_cast::is_family_target(&clean_type) {
+		return Ok(call(
+			"sql::fit",
+			vec![lowered, string_literal(&clean_type), string_literal("postgresql")],
+		));
+	}
+	let kind = cast_kind(target_type, policy.dialect);
+	if matches!(kind, Kind::Any) {
+		return Ok(lowered);
+	}
+	// A cast to text writes the value as PostgreSQL writes it, by its declared type when
+	// the operand has one: a date as `2026-10-27`, a numeric with its scale, a range in
+	// brackets, an `inet` with its prefix.
+	if policy.dialect == SqlDialect::Postgres
+		&& matches!(kind, Kind::String)
+		&& !is_text_operand(expr, policy.dialect)
+	{
+		return Ok(call(
+			"sql::text",
+			vec![lowered, string_literal(&declared_text(expr).unwrap_or_default())],
+		));
+	}
+	if matches!(lowered, LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None)) {
+		return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
+	}
+	// An operand that is already a date, time, timestamp or interval needs no reading of
+	// its text.
+	let operand_type = crate::lower::temporal::static_type(expr, policy.dialect);
+	// In PostgreSQL, casts between `timestamptz` and local temporal types (`timestamp`,
+	// `date`, `time`) convert using the session `TimeZone` GUC.
+	let lowered = if policy.dialect == SqlDialect::Postgres {
+		if (operand_type == SqlType::TimestampTz && matches!(kind, Kind::Timestamp))
+			|| (matches!(operand_type, SqlType::Timestamp | SqlType::Date)
+				&& matches!(kind, Kind::Datetime))
+		{
+			return Ok(call("sql::at_time_zone", vec![lowered, pg_session_timezone()]));
+		} else if operand_type == SqlType::TimestampTz && matches!(kind, Kind::Date | Kind::Time) {
+			call("sql::at_time_zone", vec![lowered, pg_session_timezone()])
+		} else {
+			lowered
+		}
+	} else {
+		lowered
+	};
+	let operand_is_temporal = operand_type.is_temporal();
+	let lowered = if matches!(kind, Kind::Datetime)
+		|| (matches!(kind, Kind::Date | Kind::Timestamp) && !operand_is_temporal)
+	{
+		crate::lower::functions::datetime_cast_operand(lowered)
+	} else {
+		lowered
+	};
+	let lowered = crate::lower::functions::timetz_cast_operand(&clean_type, lowered);
+	let lowered = if matches!(kind, Kind::Time) {
+		crate::lower::functions::time_of_timestamp_text(lowered)
+	} else {
+		lowered
+	};
+	let lowered = if policy.dialect == SqlDialect::MySql
+		&& matches!(kind, Kind::Interval)
+		&& !matches!(lowered, LogicalExpr::Literal(_))
+	{
+		mysql_time_operand(lowered)
+	} else {
+		lowered
+	};
+	// A cast to `numeric(p,s)` rounds to the scale and refuses more integer digits than
+	// the precision leaves, as a write to a column of the type does.
+	if let Some(scaled) = scaled_numeric(&clean_type, policy.dialect) {
+		let cast = if matches!(lowered, LogicalExpr::Literal(_)) {
+			LogicalExpr::Prefix {
+				op: PrefixOperator::Cast(kind),
+				expr: Box::new(lowered),
+			}
+		} else {
+			LogicalExpr::Optional {
+				base: Box::new(lowered),
+				then: Box::new(LogicalExpr::Prefix {
+					op: PrefixOperator::Cast(kind),
+					expr: Box::new(LogicalExpr::Current),
+				}),
+			}
+		};
+		let dialect = match policy.dialect {
+			SqlDialect::Postgres => "postgresql",
+			SqlDialect::MySql => "mysql",
+		};
+		return Ok(call("sql::fit", vec![cast, string_literal(&scaled), string_literal(dialect)]));
+	}
+	if matches!(lowered, LogicalExpr::Literal(_)) {
+		return Ok(LogicalExpr::Prefix {
+			op: PrefixOperator::Cast(kind),
+			expr: Box::new(lowered),
+		});
+	}
+	// A cast of NULL or NONE is NULL. The operand is evaluated once and the cast applies to
+	// it as `Current`, so chained casts grow linearly; `??` maps the NONE that `Optional`
+	// passes through to NULL.
+	Ok(LogicalExpr::Binary {
+		left: Box::new(LogicalExpr::Optional {
+			base: Box::new(lowered),
+			then: Box::new(LogicalExpr::Prefix {
+				op: PrefixOperator::Cast(kind),
+				expr: Box::new(LogicalExpr::Current),
+			}),
+		}),
+		op: BinaryOperator::NullCoalescing,
+		right: Box::new(LogicalExpr::Literal(LogicalLiteral::Null)),
+	})
+}
+
+/// A scalar subquery: its row, NONE for none, and an error for more than one.
+#[inline(never)]
+fn lower_scalar_subquery(
+	subquery: &crate::ir::BoundSelect,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	// Two rows are enough to tell more than one from one, so a subquery with no LIMIT of
+	// its own yields no more than two, and is copied only to carry that LIMIT. A LIMIT of
+	// its own is kept as bound and the check applies to the rows it leaves: `LIMIT 1`
+	// never fails and `LIMIT 5` over several rows does.
+	let mut sub = std::borrow::Cow::Borrowed(subquery);
+	if sub.limit.is_none() {
+		sub.to_mut().limit = Some(BoundExpr::Literal(BoundLiteral::Integer(2)));
+	}
+	let rows = LogicalExpr::Subquery(Box::new(lower_bound_subquery(&sub, policy)?));
+	Ok(one_row_or_error(rows, policy))
+}
+
+/// `EXISTS (subquery)`: whether the subquery answers a row.
+#[inline(never)]
+fn lower_exists(
+	subquery: &crate::ir::BoundSelect,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let mut sub = subquery.clone();
+	if sub.limit.is_none() {
+		sub.limit = Some(BoundExpr::Literal(BoundLiteral::Integer(1)));
+	}
+	let sub_op = lower_bound_subquery(&sub, policy)?;
+	let len_call = LogicalExpr::Call(Box::new(LogicalCall {
+		receiver: Function::Normal("array::len".to_string()),
+		args: vec![LogicalExpr::Subquery(Box::new(sub_op))],
+	}));
+	Ok(LogicalExpr::Binary {
+		left: Box::new(len_call),
+		op: BinaryOperator::MoreThan,
+		right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(0))),
+	})
+}
+
+/// `expr [NOT] IN (subquery)`.
+#[inline(never)]
+fn lower_in_subquery(
+	expr: &BoundExpr,
+	subquery: &crate::ir::BoundSelect,
+	negated: bool,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	// The values of a subquery are keys, so a link column is compared by its key.
+	let val = match link_column(expr) {
+		Some((col, _)) => key_of(lower_column_raw(col), true),
+		None => lower_bound_expr(expr, policy)?,
+	};
+	let sub_op = lower_bound_subquery(subquery, policy)?;
+	Ok(sql_membership(val, LogicalExpr::Subquery(Box::new(sub_op)), negated))
+}
+
+/// The error a subquery used as a value raises when it answers more than one row.
+pub(crate) fn more_than_one_row_message(dialect: SqlDialect) -> &'static str {
+	match dialect {
+		SqlDialect::Postgres => "more than one row returned by a subquery used as an expression",
+		SqlDialect::MySql => "Subquery returns more than 1 row",
 	}
 }
 
@@ -1559,10 +1864,7 @@ fn one_row_or_error(rows: LogicalExpr, policy: &DialectPolicy) -> LogicalExpr {
 		op: BinaryOperator::MoreThan,
 		right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(1))),
 	};
-	let message = match policy.dialect {
-		SqlDialect::Postgres => "more than one row returned by a subquery used as an expression",
-		SqlDialect::MySql => "Subquery returns more than 1 row",
-	};
+	let message = more_than_one_row_message(policy.dialect);
 	LogicalExpr::Optional {
 		base: Box::new(rows),
 		then: Box::new(LogicalExpr::If(Box::new(LogicalIf {
@@ -1590,12 +1892,21 @@ pub(crate) fn counts_every_row(col: &BoundColumnRef) -> bool {
 /// a query further up is read from the parameter the query below it binds to its value
 /// ([`BoundColumnRef::carried_as`]), as `$parent` names no row beyond the one above.
 pub(crate) fn lower_column_raw(col: &BoundColumnRef) -> LogicalExpr {
+	let stored_col = if col.id_table.is_some() && !col.aggregate_output {
+		"id"
+	} else if col.detached_id && !col.aggregate_output {
+		crate::catalog::DETACHED_ID_FIELD
+	} else {
+		col.column.as_str()
+	};
 	if let Some(carried) = &col.carried_as {
 		LogicalExpr::Param(Param::from(carried.clone()))
+	} else if col.correlation_depth > 0 && col.relation_index > 0 {
+		lower_parent_column(col)
 	} else if col.correlation_depth > 0 {
 		LogicalExpr::Access {
 			base: Box::new(LogicalExpr::Param(Param::from("parent".to_string()))),
-			field: Strand::from(col.column.as_str()),
+			field: Strand::from(stored_col),
 		}
 	} else if col.column == "*" && col.relation_index > 0 {
 		// A joined relation's whole row, which an outer join leaves absent where it matched none.
@@ -1605,14 +1916,13 @@ pub(crate) fn lower_column_raw(col: &BoundColumnRef) -> LogicalExpr {
 	} else {
 		// The value of the first relation that holds one: the relations of `also_in` are read
 		// only when the schema left it open which relation owns the column.
-		col.also_in.iter().fold(
-			relation_field(col.relation_index, &col.column),
-			|read, relation| LogicalExpr::Binary {
+		col.also_in.iter().fold(relation_field(col.relation_index, stored_col), |read, relation| {
+			LogicalExpr::Binary {
 				left: Box::new(read),
 				op: BinaryOperator::NullCoalescing,
-				right: Box::new(relation_field(*relation, &col.column)),
-			},
-		)
+				right: Box::new(relation_field(*relation, stored_col)),
+			}
+		})
 	}
 }
 
@@ -1630,9 +1940,16 @@ pub(crate) fn lower_parent_column(col: &BoundColumnRef) -> LogicalExpr {
 	if col.column == "*" {
 		joined
 	} else {
+		let stored_col = if col.id_table.is_some() && !col.aggregate_output {
+			"id"
+		} else if col.detached_id && !col.aggregate_output {
+			crate::catalog::DETACHED_ID_FIELD
+		} else {
+			col.column.as_str()
+		};
 		LogicalExpr::Access {
 			base: Box::new(joined),
-			field: Strand::from(col.column.as_str()),
+			field: Strand::from(stored_col),
 		}
 	}
 }
@@ -1689,6 +2006,17 @@ fn names_scanned_record(col: &BoundColumnRef) -> bool {
 	col.relation_index == 0 && col.correlation_depth == 0
 }
 
+/// Maximum number of non-literal members in an `id IN (...)` or `link IN (...)` list for which
+/// each member is expanded inline with `record_of(...)`. Larger parameterised lists cannot use
+/// literal record-id list lookups anyway, and inline expansion multiplies AST size by ~135x per
+/// element; past this threshold, membership compares `record::id(col)` against the raw list.
+const MAX_INLINE_RECORD_IN_MEMBERS: usize = 64;
+
+fn exceeds_inline_record_in_limit(list: &[BoundExpr]) -> bool {
+	let dynamic = list.iter().filter(|member| !matches!(member, BoundExpr::Literal(_))).count();
+	dynamic > MAX_INLINE_RECORD_IN_MEMBERS && !list.iter().any(is_key_or_link)
+}
+
 /// The lookup form of `expr`, a top-level conjunct of a `WHERE` predicate that compares the `id`
 /// of a base table, or a link column, with keys: `id = <key>` or `id IN (<keys>)`, where a key is
 /// an integer or string literal, a parameter, or a column or expression that holds the key or a
@@ -1739,7 +2067,7 @@ pub(crate) fn lower_lookup_predicate(
 	} = expr
 	{
 		if let Some((col, table)) = link_column(expr) {
-			if !names_scanned_record(col) {
+			if !names_scanned_record(col) || exceeds_inline_record_in_limit(list) {
 				return Ok(None);
 			}
 			let mut records = Vec::with_capacity(list.len());
@@ -1763,7 +2091,7 @@ pub(crate) fn lower_lookup_predicate(
 		let Some((col, table)) = id_column(expr) else {
 			return Ok(None);
 		};
-		if !names_scanned_record(col) {
+		if !names_scanned_record(col) || exceeds_inline_record_in_limit(list) {
 			return Ok(None);
 		}
 		let Some((records, _)) = id_member_records(table, col.key_read, list, policy, false)?
@@ -1828,6 +2156,17 @@ fn lower_link_membership(
 	negated: bool,
 	policy: &DialectPolicy,
 ) -> Result<LogicalExpr, PlanError> {
+	if exceeds_inline_record_in_limit(list) {
+		let members = list
+			.iter()
+			.map(|member| lower_bound_expr(member, policy))
+			.collect::<Result<Vec<_>, _>>()?;
+		return Ok(sql_membership(
+			key_of(lower_column_raw(col), true),
+			LogicalExpr::Array(members),
+			negated,
+		));
+	}
 	let mut records = Vec::with_capacity(list.len());
 	for member in list {
 		match link_comparison_operand(table, col.key_read, member, policy)? {
@@ -1929,6 +2268,71 @@ fn lower_operands(
 			l = bool_if_boolean(&r, truth, l);
 		}
 	}
+	if policy.dialect == SqlDialect::MySql
+		&& matches!(
+			op,
+			BoundBinaryOp::Equal
+				| BoundBinaryOp::NotEqual
+				| BoundBinaryOp::NullSafeEqual
+				| BoundBinaryOp::LessThan
+				| BoundBinaryOp::LessThanEqual
+				| BoundBinaryOp::GreaterThan
+				| BoundBinaryOp::GreaterThanEqual
+		) {
+		let r_coerced = mysql_bool_numeric_peer(left, &l, right, r);
+		l = mysql_bool_numeric_peer(right, &r_coerced, left, l);
+		r = r_coerced;
+	}
+	// A string literal compared with a PostgreSQL `uuid` column or expression is read as a UUID
+	// literal so equality and ordering match stored `Kind::Uuid` values and can seek B-tree
+	// indexes directly.
+	if policy.dialect == SqlDialect::Postgres
+		&& matches!(
+			op,
+			BoundBinaryOp::Equal
+				| BoundBinaryOp::NotEqual
+				| BoundBinaryOp::NullSafeEqual
+				| BoundBinaryOp::DistinctFrom
+				| BoundBinaryOp::LessThan
+				| BoundBinaryOp::LessThanEqual
+				| BoundBinaryOp::GreaterThan
+				| BoundBinaryOp::GreaterThanEqual
+		) {
+		if is_uuid_operand(left, policy.dialect)
+			&& let BoundExpr::Literal(BoundLiteral::String(text)) = right
+		{
+			r = parse_uuid_literal(text)?;
+		} else if is_uuid_operand(right, policy.dialect)
+			&& let BoundExpr::Literal(BoundLiteral::String(text)) = left
+		{
+			l = parse_uuid_literal(text)?;
+		}
+	}
+	// A string literal compared with a PostgreSQL `json` / `jsonb` column or JSON extraction
+	// (`->`, `#>`) is decoded as JSON so equality compares structured values rather than raw text.
+	if policy.dialect == SqlDialect::Postgres
+		&& matches!(
+			op,
+			BoundBinaryOp::Equal
+				| BoundBinaryOp::NotEqual
+				| BoundBinaryOp::NullSafeEqual
+				| BoundBinaryOp::DistinctFrom
+		) {
+		if is_pg_json_operand(left) && matches!(right, BoundExpr::Literal(BoundLiteral::String(_)))
+		{
+			r = LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("encoding::json::decode".to_string()),
+				args: vec![r],
+			}));
+		} else if is_pg_json_operand(right)
+			&& matches!(left, BoundExpr::Literal(BoundLiteral::String(_)))
+		{
+			l = LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("encoding::json::decode".to_string()),
+				args: vec![l],
+			}));
+		}
+	}
 	if matches!(
 		op,
 		BoundBinaryOp::LessThan
@@ -1996,7 +2400,43 @@ fn lower_operands(
 			return Ok((network_key(l), network_key(r)));
 		}
 	}
+	if matches!(
+		op,
+		BoundBinaryOp::Equal
+			| BoundBinaryOp::NotEqual
+			| BoundBinaryOp::NullSafeEqual
+			| BoundBinaryOp::DistinctFrom
+			| BoundBinaryOp::LessThan
+			| BoundBinaryOp::LessThanEqual
+			| BoundBinaryOp::GreaterThan
+			| BoundBinaryOp::GreaterThanEqual
+	) && let Some(mode) = super::collation::resolve_collation([left, right])?
+	{
+		return Ok((super::collation::wrap_key(mode, l), super::collation::wrap_key(mode, r)));
+	}
 	Ok((l, r))
+}
+
+/// Whether `expr` yields a PostgreSQL `json` or `jsonb` value whose comparison against an untyped
+/// string literal decodes that literal as JSON.
+fn is_pg_json_operand(expr: &BoundExpr) -> bool {
+	if let BoundExpr::Column(col) = expr {
+		col.declared_type == crate::SqlType::Json
+	} else if let BoundExpr::Binary {
+		op: BoundBinaryOp::JsonExtract | BoundBinaryOp::JsonPathExtract,
+		..
+	} = expr
+	{
+		true
+	} else if let BoundExpr::Cast {
+		target_type,
+		..
+	} = expr
+	{
+		target_type.eq_ignore_ascii_case("json") || target_type.eq_ignore_ascii_case("jsonb")
+	} else {
+		false
+	}
 }
 
 /// The name of the type `expr` is declared as when it is declared as something other than a
@@ -2146,6 +2586,221 @@ fn bool_if_boolean(subject: &LogicalExpr, truth: bool, text: LogicalExpr) -> Log
 	}))
 }
 
+fn is_mysql_numeric_type(ty: &crate::SqlType) -> bool {
+	matches!(
+		ty,
+		crate::SqlType::Int2
+			| crate::SqlType::Int4
+			| crate::SqlType::Int8
+			| crate::SqlType::UInt8
+			| crate::SqlType::Float4
+			| crate::SqlType::Float8
+			| crate::SqlType::Numeric
+			| crate::SqlType::Year
+			| crate::SqlType::MySqlBit(_)
+	)
+}
+
+fn bound_declared_scalar_type(expr: &BoundExpr) -> Option<crate::SqlType> {
+	match expr {
+		// A MySQL `BOOLEAN` column is reported as the `TINYINT(1)` it is an alias of, and holds
+		// booleans: its declared type says which.
+		BoundExpr::Column(col)
+			if col
+				.declared_sql
+				.as_deref()
+				.is_some_and(|declared| matches!(declared.base(), "bool" | "boolean")) =>
+		{
+			Some(crate::SqlType::Bool)
+		}
+		BoundExpr::Column(col) if col.declared_type != crate::SqlType::Unknown => {
+			Some(col.declared_type)
+		}
+		BoundExpr::Literal(BoundLiteral::Boolean(_)) => Some(crate::SqlType::Bool),
+		BoundExpr::Literal(
+			BoundLiteral::Integer(_)
+			| BoundLiteral::Unsigned(_)
+			| BoundLiteral::Float(_)
+			| BoundLiteral::Numeric(_),
+		) => Some(crate::SqlType::Int8),
+		BoundExpr::Column(_)
+		| BoundExpr::Literal(_)
+		| BoundExpr::Param {
+			..
+		}
+		| BoundExpr::UserVar(_)
+		| BoundExpr::SystemVar {
+			..
+		}
+		| BoundExpr::Binary {
+			..
+		}
+		| BoundExpr::Unary {
+			..
+		}
+		| BoundExpr::FunctionCall {
+			..
+		}
+		| BoundExpr::Case {
+			..
+		}
+		| BoundExpr::Between {
+			..
+		}
+		| BoundExpr::InList {
+			..
+		}
+		| BoundExpr::IsNull {
+			..
+		}
+		| BoundExpr::Cast {
+			..
+		}
+		| BoundExpr::Collate {
+			..
+		}
+		| BoundExpr::Access {
+			..
+		}
+		| BoundExpr::ScalarSubquery(_)
+		| BoundExpr::Exists(_)
+		| BoundExpr::InSubquery {
+			..
+		}
+		| BoundExpr::ArraySubquery(_)
+		| BoundExpr::WindowFunction {
+			..
+		} => None,
+	}
+}
+
+/// In MySQL, `TRUE` is `1` and `FALSE` is `0`, and `BOOLEAN` columns are often declared as
+/// `TINYINT(1)` (stored as `i8`) while `BOOL`/`BOOLEAN` is stored as `Kind::Bool`. Coerce
+/// boolean/numeric comparison peers so `tinyint_col = true`, `tinyint_col = ?` (bound as bool),
+/// and `bool_col = 1` match as MySQL does.
+fn mysql_bool_numeric_peer(
+	subject_bound: &BoundExpr,
+	subject: &LogicalExpr,
+	peer_bound: &BoundExpr,
+	peer: LogicalExpr,
+) -> LogicalExpr {
+	let subject_ty = bound_declared_scalar_type(subject_bound);
+	let is_num = |e: LogicalExpr| {
+		LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("type::is_number".to_string()),
+			args: vec![e],
+		}))
+	};
+	let is_bool = |e: LogicalExpr| {
+		LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("type::is_bool".to_string()),
+			args: vec![e],
+		}))
+	};
+	let bool_to_int = |e: LogicalExpr| {
+		LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(e, LogicalExpr::Literal(LogicalLiteral::Integer(1)))],
+			otherwise: Some(LogicalExpr::Literal(LogicalLiteral::Integer(0))),
+		}))
+	};
+	let num_to_bool = |e: LogicalExpr| LogicalExpr::Binary {
+		left: Box::new(e),
+		op: BinaryOperator::NotEqual,
+		right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(0))),
+	};
+	match peer_bound {
+		BoundExpr::Literal(BoundLiteral::Boolean(b)) => match subject_ty {
+			Some(ref ty) if is_mysql_numeric_type(ty) => {
+				LogicalExpr::Literal(LogicalLiteral::Integer(i64::from(*b)))
+			}
+			None => LogicalExpr::If(Box::new(LogicalIf {
+				branches: vec![(
+					is_num(subject.clone()),
+					LogicalExpr::Literal(LogicalLiteral::Integer(i64::from(*b))),
+				)],
+				otherwise: Some(peer),
+			})),
+			Some(_) => peer,
+		},
+		// The lowering of a MySQL statement over a table with a `BOOLEAN` column is told its type
+		// (`Purpose::LoweringMySql`), so a literal compared with it is read as a boolean where it
+		// is lowered, and an index on the column still serves the comparison.
+		BoundExpr::Literal(BoundLiteral::Integer(n)) if *n == 0 || *n == 1 => match subject_ty {
+			Some(crate::SqlType::Bool) => LogicalExpr::Literal(LogicalLiteral::Bool(*n != 0)),
+			Some(_) | None => peer,
+		},
+		BoundExpr::Literal(BoundLiteral::Unsigned(n)) if *n <= 1 => match subject_ty {
+			Some(crate::SqlType::Bool) => LogicalExpr::Literal(LogicalLiteral::Bool(*n != 0)),
+			Some(_) | None => peer,
+		},
+		BoundExpr::Param {
+			..
+		} => match subject_ty {
+			Some(ref ty) if is_mysql_numeric_type(ty) => LogicalExpr::If(Box::new(LogicalIf {
+				branches: vec![(is_bool(peer.clone()), bool_to_int(peer.clone()))],
+				otherwise: Some(peer),
+			})),
+			Some(crate::SqlType::Bool) => LogicalExpr::If(Box::new(LogicalIf {
+				branches: vec![(is_num(peer.clone()), num_to_bool(peer.clone()))],
+				otherwise: Some(peer),
+			})),
+			None => LogicalExpr::If(Box::new(LogicalIf {
+				branches: vec![
+					(is_num(subject.clone()).and(is_bool(peer.clone())), bool_to_int(peer.clone())),
+					(is_bool(subject.clone()).and(is_num(peer.clone())), num_to_bool(peer.clone())),
+				],
+				otherwise: Some(peer),
+			})),
+			Some(_) => peer,
+		},
+		BoundExpr::Column(_)
+		| BoundExpr::Literal(_)
+		| BoundExpr::UserVar(_)
+		| BoundExpr::SystemVar {
+			..
+		}
+		| BoundExpr::Binary {
+			..
+		}
+		| BoundExpr::Unary {
+			..
+		}
+		| BoundExpr::FunctionCall {
+			..
+		}
+		| BoundExpr::Case {
+			..
+		}
+		| BoundExpr::Between {
+			..
+		}
+		| BoundExpr::InList {
+			..
+		}
+		| BoundExpr::IsNull {
+			..
+		}
+		| BoundExpr::Cast {
+			..
+		}
+		| BoundExpr::Collate {
+			..
+		}
+		| BoundExpr::Access {
+			..
+		}
+		| BoundExpr::ScalarSubquery(_)
+		| BoundExpr::Exists(_)
+		| BoundExpr::InSubquery {
+			..
+		}
+		| BoundExpr::ArraySubquery(_)
+		| BoundExpr::WindowFunction {
+			..
+		} => peer,
+	}
+}
+
 /// The two sides of a comparison of the link column `col` to `table` with `other`: the column (or
 /// its key when `other` holds a subquery) and what `other` is compared as.
 fn link_comparison(
@@ -2210,6 +2865,67 @@ fn mysql_widened_operands(
 	))
 }
 
+/// The operands of the text concatenation `left || right`, left to right, with the operands of a
+/// concatenation among them in its place: `(a || b) || (c || d)` has the operands `a`, `b`, `c`
+/// and `d`. Concatenation is associative, so the operands join the same text however they group.
+fn concatenation_operands<'e>(left: &'e BoundExpr, right: &'e BoundExpr) -> Vec<&'e BoundExpr> {
+	let mut operands = Vec::new();
+	let mut pending = vec![right, left];
+	while let Some(next) = pending.pop() {
+		if let BoundExpr::Binary {
+			left,
+			op: BoundBinaryOp::Concat,
+			right,
+		} = next
+		{
+			pending.push(right);
+			pending.push(left);
+		} else {
+			operands.push(next);
+		}
+	}
+	operands
+}
+
+/// `left || right` as one concatenation of all its operands, which is NULL when any operand is.
+///
+/// Each operand is lowered once and read three times by the result: by the two comparisons of its
+/// own test for NULL and by the concatenation. A chain of `||` is flattened before it is lowered so
+/// that no operand is read from within the lowered text of the operands before it, which keeps the
+/// size of the result in proportion to the size of the operands however long the chain is.
+fn lower_concatenation(
+	left: &BoundExpr,
+	right: &BoundExpr,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let operands = concatenation_operands(left, right)
+		.into_iter()
+		.map(|operand| lower_bound_expr(operand, policy))
+		.collect::<Result<Vec<_>, _>>()?;
+	let null_check = operands
+		.iter()
+		.cloned()
+		.map(is_null_expr)
+		.reduce(LogicalExpr::or)
+		.unwrap_or(LogicalExpr::Literal(LogicalLiteral::Bool(false)));
+	let concat_expr = LogicalExpr::Call(Box::new(LogicalCall {
+		receiver: Function::Normal("string::concat".to_string()),
+		args: operands
+			.into_iter()
+			.map(|operand| {
+				LogicalExpr::Call(Box::new(LogicalCall {
+					receiver: Function::Normal("type::string".to_string()),
+					args: vec![operand],
+				}))
+			})
+			.collect(),
+	}));
+	Ok(LogicalExpr::If(Box::new(LogicalIf {
+		branches: vec![(null_check, LogicalExpr::Literal(LogicalLiteral::Null))],
+		otherwise: Some(concat_expr),
+	})))
+}
+
 /// Lower binary operations preserving SQL 3VL, NULL propagation, and dialect rules.
 fn lower_binary_op(
 	left: &BoundExpr,
@@ -2217,6 +2933,18 @@ fn lower_binary_op(
 	right: &BoundExpr,
 	policy: &DialectPolicy,
 ) -> Result<LogicalExpr, PlanError> {
+	let array_op = if matches!(op, BoundBinaryOp::ArrayContains) {
+		Some(ArrayOp::Contains)
+	} else if matches!(op, BoundBinaryOp::ArrayContainedBy) {
+		Some(ArrayOp::ContainedBy)
+	} else if matches!(op, BoundBinaryOp::ArrayOverlaps) {
+		Some(ArrayOp::Overlaps)
+	} else {
+		None
+	};
+	if let Some(array_op) = array_op {
+		return lower_array_op(left, array_op, right, policy);
+	}
 	if matches!(
 		op,
 		BoundBinaryOp::JsonExtract
@@ -2224,6 +2952,9 @@ fn lower_binary_op(
 			| BoundBinaryOp::JsonPathExtract
 			| BoundBinaryOp::JsonPathExtractText
 			| BoundBinaryOp::JsonContains
+			| BoundBinaryOp::JsonKeyExists
+			| BoundBinaryOp::JsonAnyKeyExists
+			| BoundBinaryOp::JsonAllKeysExist
 	) {
 		return lower_json_op(left, op, right, policy);
 	}
@@ -2238,6 +2969,9 @@ fn lower_binary_op(
 		super::temporal::promoted_operands(left, op, right, policy.dialect)
 	{
 		return lower_binary_op(&promoted_left, op, &promoted_right, policy);
+	}
+	if op == BoundBinaryOp::Concat {
+		return lower_concatenation(left, right, policy);
 	}
 	let (l, r) = lower_operands(left, op, right, policy)?;
 
@@ -2320,41 +3054,32 @@ fn lower_binary_op(
 				otherwise: Some(LogicalExpr::Literal(LogicalLiteral::Null)),
 			})))
 		}
-		BoundBinaryOp::Concat => {
-			// NULL || 'a' -> NULL
-			let null_check = is_null_expr(l.clone()).or(is_null_expr(r.clone()));
-			let concat_expr = LogicalExpr::Call(Box::new(LogicalCall {
-				receiver: Function::Normal("string::concat".to_string()),
-				args: vec![
-					LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal("type::string".to_string()),
-						args: vec![l],
-					})),
-					LogicalExpr::Call(Box::new(LogicalCall {
-						receiver: Function::Normal("type::string".to_string()),
-						args: vec![r],
-					})),
-				],
-			}));
-			Ok(LogicalExpr::If(Box::new(LogicalIf {
-				branches: vec![(null_check, LogicalExpr::Literal(LogicalLiteral::Null))],
-				otherwise: Some(concat_expr),
-			})))
-		}
 		BoundBinaryOp::Like => {
-			let case_insensitive = policy.dialect == SqlDialect::MySql;
+			// A `citext` operand compares its text without case, so PostgreSQL matches it as
+			// `ILIKE` does.
+			let case_insensitive = policy.dialect == SqlDialect::MySql
+				|| [left, right].into_iter().any(|operand| {
+					super::collation::expr_collation(operand)
+						.is_some_and(|c| c.id == crate::collation::CollationId::PgCitext)
+				});
 			let null_check = is_null_expr(l.clone()).or(is_null_expr(r.clone()));
 			let match_call = if let BoundExpr::Literal(BoundLiteral::String(pat)) = right {
-				let regex_str = sql_like_to_regex(pat, case_insensitive);
-				LogicalExpr::Call(Box::new(LogicalCall {
-					receiver: Function::Normal("string::matches".to_string()),
-					args: vec![
-						l,
-						LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
-							regex_str.as_str(),
-						))),
-					],
-				}))
+				if let Some(substring) =
+					(!case_insensitive).then(|| LikeSubstring::of(pat)).flatten()
+				{
+					substring.test(l)
+				} else {
+					let regex_str = sql_like_to_regex(pat, case_insensitive);
+					LogicalExpr::Call(Box::new(LogicalCall {
+						receiver: Function::Normal("string::matches".to_string()),
+						args: vec![
+							l,
+							LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
+								regex_str.as_str(),
+							))),
+						],
+					}))
+				}
 			} else {
 				LogicalExpr::Call(Box::new(LogicalCall {
 					receiver: Function::Normal("string::matches".to_string()),
@@ -2495,9 +3220,16 @@ fn lower_binary_op(
 		| BoundBinaryOp::JsonPathExtract
 		| BoundBinaryOp::JsonPathExtractText
 		| BoundBinaryOp::JsonContains
+		| BoundBinaryOp::JsonKeyExists
+		| BoundBinaryOp::JsonAnyKeyExists
+		| BoundBinaryOp::JsonAllKeysExist
+		| BoundBinaryOp::ArrayContains
+		| BoundBinaryOp::ArrayContainedBy
+		| BoundBinaryOp::ArrayOverlaps
 		| BoundBinaryOp::VectorDistance(_)
 		| BoundBinaryOp::Regexp
-		| BoundBinaryOp::RegexpCi => unreachable!(),
+		| BoundBinaryOp::RegexpCi
+		| BoundBinaryOp::Concat => unreachable!(),
 	}
 }
 
@@ -2513,11 +3245,713 @@ fn null_propagating_binary(l: LogicalExpr, r: LogicalExpr, op: BinaryOperator) -
 	}))
 }
 
+fn is_uuid_operand(expr: &BoundExpr, dialect: SqlDialect) -> bool {
+	super::temporal::static_type(expr, dialect) == SqlType::Uuid
+}
+
+fn parse_bytea_literal(text: &str) -> Result<LogicalExpr, PlanError> {
+	let bytes = super::default_text::read_bytea(text).map_err(|err| match err {
+		super::default_text::Rejection::Hex(msg) => PlanError::InvalidParameterValue(msg),
+		super::default_text::Rejection::Syntax
+		| super::default_text::Rejection::Range
+		| super::default_text::Rejection::Unsupported(_) => PlanError::InvalidTextRepresentation(
+			format!("invalid input syntax for type bytea: \"{text}\""),
+		),
+	})?;
+	Ok(LogicalExpr::Literal(LogicalLiteral::Bytes(Bytes::from(bytes))))
+}
+
+fn parse_uuid_literal(text: &str) -> Result<LogicalExpr, PlanError> {
+	let canonical = super::default_text::read_uuid(text).map_err(|_| {
+		PlanError::InvalidTextRepresentation(format!(
+			"invalid input syntax for type uuid: \"{text}\""
+		))
+	})?;
+	let uuid = Uuid::from_str(&canonical).map_err(|_| {
+		PlanError::InvalidTextRepresentation(format!(
+			"invalid input syntax for type uuid: \"{text}\""
+		))
+	})?;
+	Ok(LogicalExpr::Literal(LogicalLiteral::Uuid(uuid)))
+}
+
+fn lower_uuid_peer(
+	expr: &BoundExpr,
+	is_uuid: bool,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	if is_uuid && let BoundExpr::Literal(BoundLiteral::String(text)) = expr {
+		return parse_uuid_literal(text);
+	}
+	lower_bound_expr(expr, policy)
+}
+
+/// Whether `expr` is a side-effect-free, non-throwing scalar operand safe to repeat inside a
+/// flat `AND` null-guard chain for truth-only predicates.
+fn is_pure_simple_bound(expr: &BoundExpr) -> bool {
+	let expr = super::collation::strip_collate(expr);
+	if matches!(expr, BoundExpr::Column(_) | BoundExpr::Literal(_) | BoundExpr::Param { .. }) {
+		return true;
+	}
+	if let BoundExpr::Cast {
+		expr: inner,
+		..
+	} = expr
+	{
+		return matches!(inner.as_ref(), BoundExpr::Literal(_) | BoundExpr::Param { .. });
+	}
+	false
+}
+
+/// Unwrap an outer `string::collation_key(x, mode)` call to its underlying value expression `x`.
+/// Since `string::collation_key` preserves `NULL` and `NONE`, null-testing `x` is equivalent to
+/// null-testing the wrapped key while avoiding redundant sort-key computation.
+fn unwrap_collation_key_arg(expr: &LogicalExpr) -> &LogicalExpr {
+	if let LogicalExpr::Call(call) = expr
+		&& matches!(&call.receiver, Function::Normal(name) if name == "string::collation_key")
+		&& let [arg, _] = call.args.as_slice()
+	{
+		arg
+	} else {
+		expr
+	}
+}
+
+/// Whether a lowered expression is a non-null, non-none literal constant (or literal record id, or
+/// `string::collation_key` over a non-null literal).
+fn is_non_null_literal(expr: &LogicalExpr) -> bool {
+	let expr = unwrap_collation_key_arg(expr);
+	if let LogicalExpr::Literal(lit) = expr {
+		!matches!(lit, LogicalLiteral::Null | LogicalLiteral::None)
+	} else if let LogicalExpr::RecordId(rid) = expr {
+		!matches!(rid.key, surrealdb_expr::expr::logical::LogicalRecordIdKey::Range(_))
+	} else {
+		false
+	}
+}
+
+/// Whether a lowered expression is cheap and pure to duplicate in a null-guard (`!= NULL && !=
+/// NONE`).
+fn logical_expr_is_simple(expr: &LogicalExpr) -> bool {
+	let expr = unwrap_collation_key_arg(expr);
+	if matches!(
+		expr,
+		LogicalExpr::Field(_)
+			| LogicalExpr::Literal(_)
+			| LogicalExpr::Param(_)
+			| LogicalExpr::RecordId(_)
+	) {
+		return true;
+	}
+	if let LogicalExpr::Prefix {
+		op: PrefixOperator::Cast(_),
+		expr: inner,
+	} = expr
+	{
+		return logical_expr_is_simple(inner);
+	}
+	false
+}
+
+fn and_chain(mut parts: Vec<LogicalExpr>) -> LogicalExpr {
+	let mut iter = parts.drain(..);
+	let first = iter.next().expect("non-empty AND chain");
+	iter.fold(first, |acc, next| LogicalExpr::Binary {
+		left: Box::new(acc),
+		op: BinaryOperator::And,
+		right: Box::new(next),
+	})
+}
+
+/// Lower a comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`) in a truth-alone context (`WHERE`,
+/// `HAVING`, `JOIN ON`).
+///
+/// When both operands are pure and simple, emits a flat `AND` chain of non-null guards and the
+/// bare `LogicalExpr::Binary` comparison instead of `LogicalExpr::If`, exposing equality and
+/// range predicates directly to the engine's B-tree and composite index analyzer.
+/// Whether `expr` contains a subquery (`ScalarSubquery`, `Exists`, `InSubquery`, `ArraySubquery`).
+fn bound_expr_contains_subquery(expr: &BoundExpr) -> bool {
+	match expr {
+		BoundExpr::ScalarSubquery(_)
+		| BoundExpr::Exists(_)
+		| BoundExpr::InSubquery {
+			..
+		}
+		| BoundExpr::ArraySubquery(_) => true,
+		BoundExpr::Literal(_)
+		| BoundExpr::Column(_)
+		| BoundExpr::Param {
+			..
+		}
+		| BoundExpr::UserVar(_)
+		| BoundExpr::SystemVar {
+			..
+		} => false,
+		BoundExpr::Access {
+			base,
+			..
+		}
+		| BoundExpr::Unary {
+			expr: base,
+			..
+		}
+		| BoundExpr::IsNull {
+			expr: base,
+			..
+		}
+		| BoundExpr::Cast {
+			expr: base,
+			..
+		}
+		| BoundExpr::Collate {
+			expr: base,
+			..
+		} => bound_expr_contains_subquery(base),
+		BoundExpr::Binary {
+			left,
+			right,
+			..
+		} => bound_expr_contains_subquery(left) || bound_expr_contains_subquery(right),
+		BoundExpr::FunctionCall {
+			args,
+			..
+		} => args.iter().any(bound_expr_contains_subquery),
+		BoundExpr::WindowFunction {
+			args,
+			..
+		} => args.iter().any(bound_expr_contains_subquery),
+		BoundExpr::Case {
+			operand,
+			branches,
+			else_expr,
+		} => {
+			operand.as_deref().is_some_and(bound_expr_contains_subquery)
+				|| branches.iter().any(|(w, t)| {
+					bound_expr_contains_subquery(w) || bound_expr_contains_subquery(t)
+				}) || else_expr.as_deref().is_some_and(bound_expr_contains_subquery)
+		}
+		BoundExpr::Between {
+			expr,
+			low,
+			high,
+			..
+		} => {
+			bound_expr_contains_subquery(expr)
+				|| bound_expr_contains_subquery(low)
+				|| bound_expr_contains_subquery(high)
+		}
+		BoundExpr::InList {
+			expr,
+			list,
+			..
+		} => bound_expr_contains_subquery(expr) || list.iter().any(bound_expr_contains_subquery),
+	}
+}
+
+pub(crate) fn lower_comparison_for_truth(
+	left: &BoundExpr,
+	op: BoundBinaryOp,
+	right: &BoundExpr,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let is_index_bound_operand = |e: &BoundExpr| {
+		if matches!(e, BoundExpr::Literal(_) | BoundExpr::Param { .. }) {
+			true
+		} else if let BoundExpr::Cast {
+			expr: inner,
+			target_type,
+		} = e
+		{
+			!target_type.to_ascii_lowercase().starts_with("reg")
+				&& matches!(inner.as_ref(), BoundExpr::Literal(_) | BoundExpr::Param { .. })
+		} else {
+			false
+		}
+	};
+	let can_flatten = (is_pure_simple_bound(left) && is_pure_simple_bound(right))
+		|| (op == BoundBinaryOp::Equal
+			&& ((is_index_bound_operand(right) && !bound_expr_contains_subquery(left))
+				|| (is_index_bound_operand(left) && !bound_expr_contains_subquery(right))));
+	if !can_flatten {
+		return lower_binary_op(left, op, right, policy);
+	}
+	if let Some((promoted_left, promoted_right)) =
+		super::temporal::promoted_operands(left, op, right, policy.dialect)
+	{
+		return lower_comparison_for_truth(&promoted_left, op, &promoted_right, policy);
+	}
+	let bin_op = if op == BoundBinaryOp::Equal {
+		BinaryOperator::Equal
+	} else if op == BoundBinaryOp::NotEqual {
+		BinaryOperator::NotEqual
+	} else if op == BoundBinaryOp::LessThan {
+		BinaryOperator::LessThan
+	} else if op == BoundBinaryOp::LessThanEqual {
+		BinaryOperator::LessThanEqual
+	} else if op == BoundBinaryOp::GreaterThan {
+		BinaryOperator::MoreThan
+	} else if op == BoundBinaryOp::GreaterThanEqual {
+		BinaryOperator::MoreThanEqual
+	} else {
+		return lower_binary_op(left, op, right, policy);
+	};
+	let (l, r) = lower_operands(left, op, right, policy)?;
+	if matches!(bin_op, BinaryOperator::Equal) {
+		// In SurrealQL, `NULL = <non-null>` and `NONE = <non-null>` are both `false`.
+		// So if either operand is guaranteed non-null/non-none, the bare equality is
+		// truth-equivalent to SQL 3VL equality.
+		if is_non_null_literal(&l) || is_non_null_literal(&r) {
+			return Ok(LogicalExpr::Binary {
+				left: Box::new(l),
+				op: bin_op,
+				right: Box::new(r),
+			});
+		}
+		// Guard the non-column side when simple (e.g. a parameter `$1`) so it folds to `true`
+		// at bind time and leaves the equality directly indexable.
+		let l_raw = unwrap_collation_key_arg(&l);
+		let r_raw = unwrap_collation_key_arg(&r);
+		let guard = if !matches!(r_raw, LogicalExpr::Field(_)) && logical_expr_is_simple(&r) {
+			Some(is_not_null_expr(r_raw.clone()))
+		} else if !matches!(l_raw, LogicalExpr::Field(_)) && logical_expr_is_simple(&l) {
+			Some(is_not_null_expr(l_raw.clone()))
+		} else if logical_expr_is_simple(&r) {
+			Some(is_not_null_expr(r_raw.clone()))
+		} else if logical_expr_is_simple(&l) {
+			Some(is_not_null_expr(l_raw.clone()))
+		} else {
+			None
+		};
+		let Some(guard) = guard else {
+			return Ok(null_propagating_binary(l, r, bin_op));
+		};
+		return Ok(and_chain(vec![
+			guard,
+			LogicalExpr::Binary {
+				left: Box::new(l),
+				op: bin_op,
+				right: Box::new(r),
+			},
+		]));
+	}
+	// Ordering and inequality operators (`!=`, `<`, `<=`, `>`, `>=`) require both non-literal
+	// operands to be non-null and non-none, since SurrealQL orders `NONE < NULL < values`.
+	let need_l = !is_non_null_literal(&l);
+	let need_r = !is_non_null_literal(&r);
+	if (need_l && !logical_expr_is_simple(&l)) || (need_r && !logical_expr_is_simple(&r)) {
+		return Ok(null_propagating_binary(l, r, bin_op));
+	}
+	let l_raw = unwrap_collation_key_arg(&l);
+	let r_raw = unwrap_collation_key_arg(&r);
+	let mut parts = Vec::with_capacity(3);
+	// Put non-field guards (parameters) first so NULL parameters short-circuit immediately.
+	if need_r && !matches!(r_raw, LogicalExpr::Field(_)) {
+		parts.push(is_not_null_expr(r_raw.clone()));
+	}
+	if need_l && !matches!(l_raw, LogicalExpr::Field(_)) {
+		parts.push(is_not_null_expr(l_raw.clone()));
+	}
+	if need_l && matches!(l_raw, LogicalExpr::Field(_)) {
+		parts.push(is_not_null_expr(l_raw.clone()));
+	}
+	if need_r && matches!(r_raw, LogicalExpr::Field(_)) {
+		parts.push(is_not_null_expr(r_raw.clone()));
+	}
+	parts.push(LogicalExpr::Binary {
+		left: Box::new(l),
+		op: bin_op,
+		right: Box::new(r),
+	});
+	Ok(and_chain(parts))
+}
+
+/// Lower a non-negated `expr BETWEEN low AND high` in a truth-alone context as flat
+/// `expr >= low AND expr <= high` with non-null guards so the B-tree index analyzer merges both
+/// bounds into a single range or compound-index scan.
+pub(crate) fn lower_between_for_truth(
+	expr: &BoundExpr,
+	low: &BoundExpr,
+	high: &BoundExpr,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let reference = scalar_enum(expr).or_else(|| scalar_enum(low)).or_else(|| scalar_enum(high));
+	let network = common_network([expr, low, high].into_iter());
+	if reference.is_some()
+		|| network.is_some()
+		|| !(is_pure_simple_bound(expr) && is_pure_simple_bound(low) && is_pure_simple_bound(high))
+	{
+		return lower_bound_expr(
+			&BoundExpr::Between {
+				expr: Box::new(expr.clone()),
+				low: Box::new(low.clone()),
+				high: Box::new(high.clone()),
+				negated: false,
+			},
+			policy,
+		);
+	}
+	let promoted = super::temporal::promoted_group(&[expr, low, high], policy.dialect);
+	let e0 = super::temporal::operand_at(&promoted, 0, expr);
+	let l0 = super::temporal::operand_at(&promoted, 1, low);
+	let h0 = super::temporal::operand_at(&promoted, 2, high);
+	let is_uuid = policy.dialect == SqlDialect::Postgres && is_uuid_operand(expr, policy.dialect);
+	let collation = super::collation::resolve_collation([expr, low, high])?;
+	let mut value = lower_bound_expr(e0, policy)?;
+	let mut low_val = lower_uuid_peer(l0, is_uuid, policy)?;
+	let mut high_val = lower_uuid_peer(h0, is_uuid, policy)?;
+	if let Some(mode) = collation {
+		value = super::collation::wrap_key(mode, value);
+		low_val = super::collation::wrap_key(mode, low_val);
+		high_val = super::collation::wrap_key(mode, high_val);
+	}
+	let need_v = !is_non_null_literal(&value);
+	let need_lo = !is_non_null_literal(&low_val);
+	let need_hi = !is_non_null_literal(&high_val);
+	if (need_v && !logical_expr_is_simple(&value))
+		|| (need_lo && !logical_expr_is_simple(&low_val))
+		|| (need_hi && !logical_expr_is_simple(&high_val))
+	{
+		return Ok(sql_between(value, low_val, high_val, false));
+	}
+	let mut parts = Vec::with_capacity(5);
+	if need_lo {
+		parts.push(is_not_null_expr(unwrap_collation_key_arg(&low_val).clone()));
+	}
+	if need_hi {
+		parts.push(is_not_null_expr(unwrap_collation_key_arg(&high_val).clone()));
+	}
+	if need_v {
+		parts.push(is_not_null_expr(unwrap_collation_key_arg(&value).clone()));
+	}
+	parts.push(LogicalExpr::Binary {
+		left: Box::new(value.clone()),
+		op: BinaryOperator::MoreThanEqual,
+		right: Box::new(low_val),
+	});
+	parts.push(LogicalExpr::Binary {
+		left: Box::new(value),
+		op: BinaryOperator::LessThanEqual,
+		right: Box::new(high_val),
+	});
+	Ok(and_chain(parts))
+}
+
+/// Lower a non-negated `expr IN (list...)` in a truth-alone context as a flat `INSIDE` predicate
+/// (with a non-null guard on `expr` when any list item may be NULL) so the B-tree index analyzer
+/// can index `IN` lists directly.
+pub(crate) fn lower_in_list_for_truth(
+	expr: &BoundExpr,
+	list: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	if id_column(expr).is_some()
+		|| link_column(expr).is_some()
+		|| common_network(std::iter::once(expr).chain(list)).is_some()
+		|| bound_expr_contains_subquery(expr)
+	{
+		return lower_bound_expr(
+			&BoundExpr::InList {
+				expr: Box::new(expr.clone()),
+				list: list.to_vec(),
+				negated: false,
+			},
+			policy,
+		);
+	}
+	let operands: Vec<&BoundExpr> = std::iter::once(expr).chain(list.iter()).collect();
+	let promoted = super::temporal::promoted_group(&operands, policy.dialect);
+	let operands =
+		promoted.as_ref().map_or_else(|| operands.clone(), |promoted| promoted.iter().collect());
+	let val = lower_bound_expr(operands[0], policy)?;
+	let is_uuid = policy.dialect == SqlDialect::Postgres && is_uuid_operand(expr, policy.dialect);
+	let items = operands[1..]
+		.iter()
+		.map(|item| {
+			let lowered = lower_uuid_peer(item, is_uuid, policy)?;
+			Ok(if policy.dialect == SqlDialect::MySql {
+				mysql_bool_numeric_peer(operands[0], &val, item, lowered)
+			} else {
+				lowered
+			})
+		})
+		.collect::<Result<Vec<_>, _>>()?;
+	if items.is_empty() {
+		return Ok(LogicalExpr::Literal(LogicalLiteral::Bool(false)));
+	}
+	let (val, items) = if let Some(mode) =
+		super::collation::resolve_collation(std::iter::once(expr).chain(list))?
+	{
+		(
+			super::collation::wrap_key(mode, val),
+			items.into_iter().map(|i| super::collation::wrap_key(mode, i)).collect(),
+		)
+	} else {
+		(val, items)
+	};
+	let all_non_null_literals = items.iter().all(is_non_null_literal);
+	if !all_non_null_literals && !logical_expr_is_simple(&val) {
+		return Ok(sql_membership(val, LogicalExpr::Array(items), false));
+	}
+	let membership = LogicalExpr::Binary {
+		left: Box::new(val.clone()),
+		op: BinaryOperator::Inside,
+		right: Box::new(LogicalExpr::Array(items)),
+	};
+	if all_non_null_literals || is_non_null_literal(&val) {
+		Ok(membership)
+	} else {
+		Ok(and_chain(vec![is_not_null_expr(unwrap_collation_key_arg(&val).clone()), membership]))
+	}
+}
+
+/// The array operators that lower to the engine's containment operators.
+#[derive(Clone, Copy)]
+enum ArrayOp {
+	Contains,
+	ContainedBy,
+	Overlaps,
+}
+
+/// Lower `@>`, `<@` and `&&` over arrays.
+///
+/// The arrays are compared as sets: an element repeated in either one counts once. As in
+/// PostgreSQL the result is NULL when either array is NULL, and a NULL element equals nothing, so
+/// an array with a NULL element is contained by no array and a NULL element overlaps nothing.
+///
+/// The operands are arrays by the binder's reading, which a statement lowered without the types
+/// of its columns cannot check, so a value that is not an array is refused when it is read. An
+/// operand written as a text literal is refused when the statement is lowered: the engine reads
+/// it as a string, and no array it spells would be compared.
+///
+/// The engine compares the members of an array, and PostgreSQL the elements of its leaves whatever
+/// the dimensions: `{{1,2},{3,4}}` holds 3 for PostgreSQL and the arrays `{1,2}` and `{3,4}` for
+/// the engine. An operand with an array among its members is multidimensional, and is refused
+/// when it is read, as a value that is not an array is.
+///
+/// That is the reading of an operand whose elements are not known to be arrays of their own. An
+/// operand typed as an array of JSON values, by its column or a cast, holds arrays as the elements
+/// of one dimension (`{"[1,2]"}` has one element, which is the JSON array `[1,2]`), and the shape
+/// of the value does not tell them from a second dimension. Such an operand, or one next to it,
+/// is compared by its members, so a two-dimensional array of JSON values is read as a
+/// one-dimensional array of arrays. An operand whose element type is not known (a column of a
+/// statement that is lowered without the types of its columns, a parameter beside one) is checked
+/// by its shape, which refuses an array of JSON arrays.
+fn lower_array_op(
+	left: &BoundExpr,
+	op: ArrayOp,
+	right: &BoundExpr,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let symbol = match op {
+		ArrayOp::Contains => "@>",
+		ArrayOp::ContainedBy => "<@",
+		ArrayOp::Overlaps => "&&",
+	};
+	if is_text_literal(left) || is_text_literal(right) {
+		return Err(PlanError::UnsupportedExpression(format!(
+			"the {symbol} operator over a text literal: pass the array as a parameter"
+		)));
+	}
+	let l = lower_bound_expr(left, policy)?;
+	let r = lower_bound_expr(right, policy)?;
+	let null = LogicalExpr::Literal(LogicalLiteral::Null);
+	let is_array = |value: &LogicalExpr| {
+		LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("type::is_array".to_string()),
+			args: vec![value.clone()],
+		}))
+	};
+	// `holder` has every element of `items`, and none of them is NULL.
+	let holds_all = |holder: LogicalExpr, items: LogicalExpr| LogicalExpr::Binary {
+		left: Box::new(LogicalExpr::Binary {
+			left: Box::new(holder),
+			op: BinaryOperator::ContainAll,
+			right: Box::new(items.clone()),
+		}),
+		op: BinaryOperator::And,
+		right: Box::new(LogicalExpr::Binary {
+			left: Box::new(items),
+			op: BinaryOperator::NotContain,
+			right: Box::new(null.clone()),
+		}),
+	};
+	let test = match op {
+		ArrayOp::Contains => holds_all(l.clone(), r.clone()),
+		ArrayOp::ContainedBy => holds_all(r.clone(), l.clone()),
+		ArrayOp::Overlaps => LogicalExpr::Binary {
+			left: Box::new(l.clone()),
+			op: BinaryOperator::ContainAny,
+			right: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("array::complement".to_string()),
+				args: vec![r.clone(), LogicalExpr::Array(vec![null.clone()])],
+			}))),
+		},
+	};
+	let both_arrays = LogicalExpr::Binary {
+		left: Box::new(is_array(&l)),
+		op: BinaryOperator::And,
+		right: Box::new(is_array(&r)),
+	};
+	// Flattening one level changes an array that has an array among its members and no other.
+	let has_array_member = |value: &LogicalExpr| LogicalExpr::Binary {
+		left: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("array::flatten".to_string()),
+			args: vec![value.clone()],
+		}))),
+		op: BinaryOperator::NotEqual,
+		right: Box::new(value.clone()),
+	};
+	let multidimensional = LogicalExpr::Binary {
+		left: Box::new(both_arrays.clone()),
+		op: BinaryOperator::And,
+		right: Box::new(LogicalExpr::Binary {
+			left: Box::new(has_array_member(&l)),
+			op: BinaryOperator::Or,
+			right: Box::new(has_array_member(&r)),
+		}),
+	};
+	let throw = |message: String| {
+		LogicalExpr::Throw(Box::new(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
+			message,
+		)))))
+	};
+	let refusal = throw(format!("the {symbol} operator is supported over arrays only"));
+	let multidimensional_refusal =
+		throw(format!("the {symbol} operator is not supported over a multidimensional array"));
+	let mut branches = vec![(is_null_expr(l).or(is_null_expr(r)), null)];
+	if !(has_array_valued_elements(left) || has_array_valued_elements(right)) {
+		branches.push((multidimensional, multidimensional_refusal));
+	}
+	branches.push((both_arrays, test));
+	Ok(LogicalExpr::If(Box::new(LogicalIf {
+		branches,
+		otherwise: Some(refusal),
+	})))
+}
+
+/// Whether `expr` is typed, by the declaration of its column or by a cast, as an array of JSON
+/// values, whose elements are arrays when the JSON they hold is. So is a subquery that selects one
+/// such column or cast.
+fn has_array_valued_elements(expr: &BoundExpr) -> bool {
+	let declared = match expr {
+		BoundExpr::Column(col) => col.declared_type,
+		BoundExpr::Collate {
+			expr,
+			..
+		} => return has_array_valued_elements(expr),
+		BoundExpr::Cast {
+			target_type,
+			..
+		} => crate::SqlType::from_name(target_type),
+		BoundExpr::ScalarSubquery(query) => {
+			return matches!(query.targets.as_slice(), [target] if has_array_valued_elements(&target.expr));
+		}
+		BoundExpr::Literal(_)
+		| BoundExpr::Access {
+			..
+		}
+		| BoundExpr::Param {
+			..
+		}
+		| BoundExpr::Binary {
+			..
+		}
+		| BoundExpr::Unary {
+			..
+		}
+		| BoundExpr::FunctionCall {
+			..
+		}
+		| BoundExpr::Case {
+			..
+		}
+		| BoundExpr::Between {
+			..
+		}
+		| BoundExpr::InList {
+			..
+		}
+		| BoundExpr::IsNull {
+			..
+		}
+		| BoundExpr::Exists(_)
+		| BoundExpr::InSubquery {
+			..
+		}
+		| BoundExpr::ArraySubquery(_)
+		| BoundExpr::WindowFunction {
+			..
+		}
+		| BoundExpr::UserVar(_)
+		| BoundExpr::SystemVar {
+			..
+		} => return false,
+	};
+	matches!(declared, crate::SqlType::Array(element) if matches!(element, crate::SqlType::Json))
+}
+
+/// Whether `expr` is a text literal, or a cast of one.
+fn is_text_literal(expr: &BoundExpr) -> bool {
+	match expr {
+		BoundExpr::Literal(BoundLiteral::String(_)) => true,
+		BoundExpr::Collate {
+			expr,
+			..
+		} => is_text_literal(expr),
+		BoundExpr::Cast {
+			expr,
+			..
+		} => is_text_literal(expr),
+		BoundExpr::Literal(_)
+		| BoundExpr::Column(_)
+		| BoundExpr::Access {
+			..
+		}
+		| BoundExpr::Param {
+			..
+		}
+		| BoundExpr::Binary {
+			..
+		}
+		| BoundExpr::Unary {
+			..
+		}
+		| BoundExpr::FunctionCall {
+			..
+		}
+		| BoundExpr::Case {
+			..
+		}
+		| BoundExpr::Between {
+			..
+		}
+		| BoundExpr::InList {
+			..
+		}
+		| BoundExpr::IsNull {
+			..
+		}
+		| BoundExpr::ScalarSubquery(_)
+		| BoundExpr::Exists(_)
+		| BoundExpr::InSubquery {
+			..
+		}
+		| BoundExpr::ArraySubquery(_)
+		| BoundExpr::WindowFunction {
+			..
+		}
+		| BoundExpr::UserVar(_)
+		| BoundExpr::SystemVar {
+			..
+		} => false,
+	}
+}
+
 /// The most steps a `#>>` path may take: each step is one level of the lowered expression, so a
 /// path from a client is bounded rather than lowered to any depth.
 const MAX_JSON_PATH_STEPS: usize = 64;
 
-/// Lower `->`, `->>`, `#>>` and `@>`.
+/// Lower `->`, `->>`, `#>>`, `@>`, `?`, `?|`, and `?&`.
 ///
 /// `->` gives the value it reaches with an absent one read as NULL, and `->>` and `#>>` give its
 /// text. The operators of a chain such as `doc -> 'a' -> 'b' ->> 'c'` are read as one place, so
@@ -2537,7 +3971,35 @@ fn lower_json_op(
 				right: Box::new(lower_bound_expr(right, policy)?),
 			});
 		}
+		if is_jsonb_containment(left, right) {
+			let l = lower_json_doc_operand(left, policy)?;
+			let r = lower_json_doc_operand(right, policy)?;
+			return Ok(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("sql::jsonb_contains".to_string()),
+				args: vec![l, r],
+			})));
+		}
 		return Err(PlanError::UnsupportedExpression("the @> containment operator".into()));
+	}
+	if matches!(
+		op,
+		BoundBinaryOp::JsonKeyExists
+			| BoundBinaryOp::JsonAnyKeyExists
+			| BoundBinaryOp::JsonAllKeysExist
+	) {
+		let l = lower_json_doc_operand(left, policy)?;
+		let r = lower_bound_expr(right, policy)?;
+		let func = if op == BoundBinaryOp::JsonKeyExists {
+			"sql::jsonb_has_key"
+		} else if op == BoundBinaryOp::JsonAnyKeyExists {
+			"sql::jsonb_has_any_key"
+		} else {
+			"sql::jsonb_has_all_keys"
+		};
+		return Ok(LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal(func.to_string()),
+			args: vec![l, r],
+		})));
 	}
 	let Some(place) = lower_json_place(left, op, right, policy)? else {
 		return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
@@ -2547,6 +4009,141 @@ fn lower_json_op(
 	} else {
 		json_text(place)
 	})
+}
+
+/// Lowers an operand of a JSONB operator: an untyped string literal is decoded as JSON, while
+/// already-typed JSONB expressions (columns, casts, parameters, functions) are passed through.
+fn lower_json_doc_operand(
+	expr: &BoundExpr,
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let lowered = lower_bound_expr(expr, policy)?;
+	if matches!(expr, BoundExpr::Literal(BoundLiteral::String(_))) {
+		return Ok(LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("encoding::json::decode".to_string()),
+			args: vec![lowered],
+		})));
+	}
+	Ok(lowered)
+}
+
+/// Whether a `@>` pair represents PostgreSQL `jsonb @> jsonb` (as opposed to geometry or
+/// multirange containment, which also travel through `BoundBinaryOp::JsonContains` and remain
+/// refused with `0A000`).
+fn is_jsonb_containment(left: &BoundExpr, right: &BoundExpr) -> bool {
+	if is_non_jsonb_containment_operand(left) || is_non_jsonb_containment_operand(right) {
+		return false;
+	}
+	is_jsonb_operand(left) || is_jsonb_operand(right)
+}
+
+fn is_non_jsonb_containment_operand(expr: &BoundExpr) -> bool {
+	let ty = if let BoundExpr::Column(col) = expr {
+		col.declared_type
+	} else if let BoundExpr::Cast {
+		target_type,
+		..
+	} = expr
+	{
+		crate::SqlType::from_name(target_type)
+	} else if let BoundExpr::ScalarSubquery(sub) = expr {
+		return matches!(sub.targets.as_slice(), [t] if is_non_jsonb_containment_operand(&t.expr));
+	} else {
+		return false;
+	};
+	matches!(
+		ty,
+		crate::SqlType::Range(_)
+			| crate::SqlType::Multirange(_)
+			| crate::SqlType::Point
+			| crate::SqlType::Line
+			| crate::SqlType::Lseg
+			| crate::SqlType::PgBox
+			| crate::SqlType::Path
+			| crate::SqlType::Polygon
+			| crate::SqlType::Circle
+			| crate::SqlType::Inet
+			| crate::SqlType::Cidr
+	)
+}
+
+fn is_jsonb_operand(expr: &BoundExpr) -> bool {
+	if let BoundExpr::Column(col) = expr {
+		if let Some(declared) = col.declared_sql.as_deref() {
+			return declared.base().eq_ignore_ascii_case("jsonb")
+				&& declared.array_dimensions().is_empty();
+		}
+		return col.declared_type == crate::SqlType::Json;
+	}
+	if let BoundExpr::Cast {
+		target_type,
+		..
+	} = expr
+	{
+		return target_type.trim().eq_ignore_ascii_case("jsonb");
+	}
+	if let BoundExpr::Binary {
+		op: BoundBinaryOp::JsonExtract | BoundBinaryOp::JsonPathExtract,
+		..
+	} = expr
+	{
+		return true;
+	}
+	if let BoundExpr::FunctionCall {
+		name,
+		..
+	} = expr
+	{
+		return matches!(
+			name.as_str(),
+			"to_jsonb"
+				| "jsonb_build_object"
+				| "jsonb_build_array"
+				| "jsonb_agg"
+				| "jsonb_object_agg"
+				| "jsonb_set"
+				| "jsonb_extract_path"
+		);
+	}
+	if let BoundExpr::ScalarSubquery(sub) = expr {
+		return matches!(sub.targets.as_slice(), [t] if is_jsonb_operand(&t.expr));
+	}
+	false
+}
+
+/// The single unit name of a single-field PostgreSQL interval type (`interval day` ->
+/// `Some("day")`).
+fn single_interval_unit(target_type: &str) -> Option<&'static str> {
+	let lower = target_type.trim().to_ascii_lowercase();
+	let rest = lower.strip_prefix("interval ")?.trim();
+	let rest = rest.split('(').next().unwrap_or(rest).trim();
+	match rest {
+		"year" => Some("year"),
+		"month" => Some("month"),
+		"day" => Some("day"),
+		"hour" => Some("hour"),
+		"minute" => Some("minute"),
+		"second" => Some("second"),
+		_ => None,
+	}
+}
+
+/// Whether `raw` is a bare number (`"1"`, `"-5"`, `"1.5"`) without unit words or time colons.
+fn is_bare_number(raw: &str) -> bool {
+	let s = raw.trim();
+	let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+	let mut saw_digit = false;
+	let mut saw_dot = false;
+	for b in s.bytes() {
+		if b.is_ascii_digit() {
+			saw_digit = true;
+		} else if b == b'.' && !saw_dot {
+			saw_dot = true;
+		} else {
+			return false;
+		}
+	}
+	saw_digit
 }
 
 /// Whether `expr` is a range. A multirange is not a range.
@@ -2671,17 +4268,56 @@ fn lower_json_place(
 ) -> Result<Option<LogicalExpr>, PlanError> {
 	let base = lower_json_base(left, policy)?;
 	if matches!(op, BoundBinaryOp::JsonPathExtract | BoundBinaryOp::JsonPathExtractText) {
-		let BoundExpr::Literal(BoundLiteral::String(path)) = right else {
+		let mut path_expr = right;
+		while let BoundExpr::Cast {
+			expr,
+			..
+		} = path_expr
+		{
+			path_expr = expr.as_ref();
+		}
+		let steps: Vec<String> = if let BoundExpr::Literal(BoundLiteral::String(path)) = path_expr {
+			let elements = parse_text_array_literal(path).ok_or_else(|| {
+				PlanError::InvalidTextRepresentation(format!("malformed array literal: \"{path}\""))
+			})?;
+			// A path with a NULL element reaches nothing.
+			let Some(steps) = elements.into_iter().collect::<Option<Vec<String>>>() else {
+				return Ok(None);
+			};
+			steps
+		} else if let BoundExpr::FunctionCall {
+			name,
+			args: elems,
+			..
+		} = path_expr
+			&& name == crate::functions::ARRAY_CONSTRUCTOR
+		{
+			let mut out = Vec::with_capacity(elems.len());
+			for elem in elems {
+				let mut inner = elem;
+				while let BoundExpr::Cast {
+					expr,
+					..
+				} = inner
+				{
+					inner = expr.as_ref();
+				}
+				if matches!(inner, BoundExpr::Literal(BoundLiteral::Null)) {
+					return Ok(None);
+				} else if let BoundExpr::Literal(BoundLiteral::String(s)) = inner {
+					out.push(s.clone());
+				} else {
+					return Err(PlanError::UnsupportedExpression(
+						"the path of #> and #>> must be a text array literal such as '{a,b}'"
+							.into(),
+					));
+				}
+			}
+			out
+		} else {
 			return Err(PlanError::UnsupportedExpression(
 				"the path of #> and #>> must be a text array literal such as '{a,b}'".into(),
 			));
-		};
-		let elements = parse_text_array_literal(path).ok_or_else(|| {
-			PlanError::InvalidTextRepresentation(format!("malformed array literal: \"{path}\""))
-		})?;
-		// A path with a NULL element reaches nothing.
-		let Some(steps) = elements.into_iter().collect::<Option<Vec<String>>>() else {
-			return Ok(None);
 		};
 		if steps.len() > MAX_JSON_PATH_STEPS {
 			return Err(PlanError::UnsupportedExpression(format!(
@@ -3141,6 +4777,95 @@ fn lower_regex_match(
 	}
 }
 
+/// The decimal scale for `AVG(arg)` when `arg` has an exact integer or numeric type, or `None`
+/// for floating-point / untyped arguments that stay IEEE-754 floats.
+///
+/// PostgreSQL formats `AVG` of integer / numeric columns with at least 16 fractional digits;
+/// MySQL formats `AVG` of exact numeric columns with `input_scale + 4` fractional digits.
+fn avg_exact_scale(arg: &BoundExpr, dialect: SqlDialect) -> Option<u32> {
+	let input_scale = if let BoundExpr::Column(col) = arg {
+		if matches!(
+			col.declared_type,
+			crate::SqlType::Int2 | crate::SqlType::Int4 | crate::SqlType::Int8
+		) {
+			Some(0u32)
+		} else if matches!(col.declared_type, crate::SqlType::Numeric) {
+			Some(
+				col.declared_sql
+					.as_deref()
+					.and_then(crate::declared_type::DeclaredSqlType::scale)
+					.and_then(|s| u32::try_from(s).ok())
+					.unwrap_or(0),
+			)
+		} else {
+			None
+		}
+	} else if matches!(
+		arg,
+		BoundExpr::Literal(BoundLiteral::Integer(_) | BoundLiteral::Unsigned(_))
+	) {
+		Some(0)
+	} else if let BoundExpr::Literal(BoundLiteral::Numeric(text)) = arg {
+		let s = text.split_once('.').map_or(0, |(_, frac)| frac.len() as u32);
+		Some(s)
+	} else if let BoundExpr::Cast {
+		target_type,
+		..
+	} = arg
+	{
+		let sql_type = crate::SqlType::from_name(target_type);
+		if matches!(sql_type, crate::SqlType::Int2 | crate::SqlType::Int4 | crate::SqlType::Int8) {
+			Some(0)
+		} else if matches!(sql_type, crate::SqlType::Numeric) {
+			let type_dialect = match dialect {
+				SqlDialect::Postgres => {
+					surrealdb_expr::expr::statements::define::SqlTypeDialect::PostgreSql
+				}
+				SqlDialect::MySql => {
+					surrealdb_expr::expr::statements::define::SqlTypeDialect::MySql
+				}
+			};
+			Some(
+				crate::declared_type::DeclaredSqlType::parse(type_dialect, target_type)
+					.ok()
+					.and_then(|parsed| parsed.scale())
+					.and_then(|s| u32::try_from(s).ok())
+					.unwrap_or(0),
+			)
+		} else {
+			None
+		}
+	} else {
+		None
+	}?;
+	Some(match dialect {
+		SqlDialect::Postgres => input_scale.max(16),
+		SqlDialect::MySql => input_scale.saturating_add(4),
+	})
+}
+
+/// Cast a non-null numeric operand to `bigdecimal` while passing `NULL` and `NONE` through.
+fn cast_non_null_bigdecimal(expr: LogicalExpr) -> LogicalExpr {
+	LogicalExpr::Optional {
+		base: Box::new(expr),
+		then: Box::new(LogicalExpr::Prefix {
+			op: PrefixOperator::Cast(Kind::BigDecimal),
+			expr: Box::new(LogicalExpr::Current),
+		}),
+	}
+}
+
+/// Quantise an exact `AVG` result to `scale` fractional digits (half away from zero, trailing
+/// zeros preserved) via `sql::fit`.
+fn fit_avg_decimal(expr: LogicalExpr, scale: u32, dialect: SqlDialect) -> LogicalExpr {
+	let scaled = format!("numeric(65, {scale})");
+	let d = match dialect {
+		SqlDialect::Postgres => "postgresql",
+		SqlDialect::MySql => "mysql",
+	};
+	call("sql::fit", vec![expr, string_literal(&scaled), string_literal(d)])
+}
+
 /// Lower a `BoundTarget` into a `LogicalField`.
 pub fn lower_bound_target(
 	target: &BoundTarget,
@@ -3200,6 +4925,9 @@ pub fn lower_bound_target(
 			| BoundExpr::Cast {
 				..
 			}
+			| BoundExpr::Collate {
+				..
+			}
 			| BoundExpr::ScalarSubquery(_)
 			| BoundExpr::Exists(_)
 			| BoundExpr::InSubquery {
@@ -3237,12 +4965,16 @@ pub fn lower_bound_order(
 		)?,
 		None => lower_bound_expr(&order.expr, policy)?,
 	};
-	// An enum column orders by the position of its labels in the declaration.
+	// An enum column orders by the position of its labels in the declaration; a collated text
+	// expression orders by its collation sort key.
 	let value = match scalar_enum(&order.expr) {
 		Some(reference) => rank(reference, value),
 		// A network column orders by address, as PostgreSQL orders `inet` and `cidr`.
 		None if is_network(&order.expr) => network_key(value),
-		None => value,
+		None => match super::collation::resolve_collation([&order.expr])? {
+			Some(mode) => super::collation::wrap_key(mode, value),
+			None => value,
+		},
 	};
 	let direction = match order.direction {
 		BoundOrderDirection::Asc => true,
@@ -3340,6 +5072,10 @@ pub fn bound_expr_contains_aggregate(expr: &BoundExpr) -> bool {
 			expr,
 			..
 		} => bound_expr_contains_aggregate(expr),
+		BoundExpr::Collate {
+			expr,
+			..
+		} => bound_expr_contains_aggregate(expr),
 		BoundExpr::Cast {
 			expr,
 			..
@@ -3376,11 +5112,354 @@ pub fn bound_expr_contains_aggregate(expr: &BoundExpr) -> bool {
 	}
 }
 
+fn session_var_or(name: &str, fallback: LogicalExpr) -> LogicalExpr {
+	let param = LogicalExpr::Param(Param::from(name.to_owned()));
+	LogicalExpr::If(Box::new(LogicalIf {
+		branches: vec![(is_not_null_expr(param.clone()), param)],
+		otherwise: Some(fallback),
+	}))
+}
+
+/// Format a byte count using PostgreSQL's `pg_size_pretty(bigint)` unit thresholds and
+/// half-away-from-zero rounding (`bytes`, `kB`, `MB`, `GB`, `TB`, `PB`).
+fn format_pg_size_pretty(bytes: i64) -> String {
+	const LIMIT_BYTES: i128 = 10 * 1024;
+	const LIMIT_SCALED: i128 = 20 * 1024 - 1;
+	let mut size = i128::from(bytes);
+	if size.abs() < LIMIT_BYTES {
+		return format!("{size} bytes");
+	}
+	// Scale down in steps of 1024 with half-away-from-zero rounding (matching PG's `half_rounded`).
+	let mut half_units = size / 512;
+	for unit in ["kB", "MB", "GB", "TB"] {
+		if half_units.abs() < LIMIT_SCALED {
+			let rounded = if half_units >= 0 {
+				(half_units + 1) / 2
+			} else {
+				(half_units - 1) / 2
+			};
+			return format!("{rounded} {unit}");
+		}
+		size = half_units / 2;
+		half_units = size / 512;
+	}
+	let rounded = if half_units >= 0 {
+		(half_units + 1) / 2
+	} else {
+		(half_units - 1) / 2
+	};
+	format!("{rounded} PB")
+}
+
+/// Lower PostgreSQL `pg_size_pretty(n)` with constant folding for integer literals and a
+/// null-preserving runtime expression for dynamic inputs.
+fn lower_pg_size_pretty(arg: LogicalExpr) -> LogicalExpr {
+	if let LogicalExpr::Literal(LogicalLiteral::Integer(n)) = &arg {
+		return LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
+			format_pg_size_pretty(*n).as_str(),
+		)));
+	}
+	if matches!(&arg, LogicalExpr::Literal(LogicalLiteral::Null | LogicalLiteral::None)) {
+		return LogicalExpr::Literal(LogicalLiteral::Null);
+	}
+	let current_float = LogicalExpr::Prefix {
+		op: PrefixOperator::Cast(Kind::Float),
+		expr: Box::new(LogicalExpr::Current),
+	};
+	let abs_val = LogicalExpr::Call(Box::new(LogicalCall {
+		receiver: Function::Normal("math::abs".to_owned()),
+		args: vec![current_float.clone()],
+	}));
+	let scaled_str = |divisor: f64, suffix: &str| {
+		let divided = if divisor == 1.0 {
+			current_float.clone()
+		} else {
+			LogicalExpr::Binary {
+				left: Box::new(current_float.clone()),
+				op: BinaryOperator::Divide,
+				right: Box::new(LogicalExpr::Literal(LogicalLiteral::Float(divisor))),
+			}
+		};
+		let rounded = LogicalExpr::Prefix {
+			op: PrefixOperator::Cast(Kind::Int),
+			expr: Box::new(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("math::round".to_owned()),
+				args: vec![divided],
+			}))),
+		};
+		LogicalExpr::Binary {
+			left: Box::new(LogicalExpr::Prefix {
+				op: PrefixOperator::Cast(Kind::String),
+				expr: Box::new(rounded),
+			}),
+			op: BinaryOperator::Add,
+			right: Box::new(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(suffix)))),
+		}
+	};
+	let lt = |threshold: f64| LogicalExpr::Binary {
+		left: Box::new(abs_val.clone()),
+		op: BinaryOperator::LessThan,
+		right: Box::new(LogicalExpr::Literal(LogicalLiteral::Float(threshold))),
+	};
+	// Match PostgreSQL's `pg_size_pretty` cutoffs: `< 10 * 1024` for bytes, and
+	// `< 10240 * unit - unit / 2` for each subsequent binary unit.
+	let body = LogicalExpr::If(Box::new(LogicalIf {
+		branches: vec![
+			(lt(10_240.0), scaled_str(1.0, " bytes")),
+			(lt(10_485_248.0), scaled_str(1024.0, " kB")),
+			(lt(10_736_893_952.0), scaled_str(1_048_576.0, " MB")),
+			(lt(10_994_579_406_848.0), scaled_str(1_073_741_824.0, " GB")),
+			(lt(11_258_449_312_612_352.0), scaled_str(1_099_511_627_776.0, " TB")),
+		],
+		otherwise: Some(scaled_str(1_125_899_906_842_624.0, " PB")),
+	}));
+	LogicalExpr::Optional {
+		base: Box::new(arg),
+		then: Box::new(body),
+	}
+}
+
+fn pg_guc_static_default(norm: &str) -> Option<&'static str> {
+	match norm {
+		"timezone" => Some("UTC"),
+		"server_version" => Some("16.0-surrealdb"),
+		"server_version_num" => Some("160000"),
+		"server_encoding" => Some("UTF8"),
+		"client_encoding" => Some("UTF8"),
+		"datestyle" => Some("ISO, MDY"),
+		"integer_datetimes" => Some("on"),
+		"standard_conforming_strings" => Some("on"),
+		"application_name" => Some(""),
+		"search_path" => Some("\"$user\", public"),
+		"extra_float_digits" => Some("1"),
+		"bytea_output" => Some("hex"),
+		"intervalstyle" => Some("postgres"),
+		"is_superuser" => Some("on"),
+		"session_authorization" => Some("root"),
+		_ => None,
+	}
+}
+
+/// Read the PostgreSQL session `timezone` GUC from `$__sql_pg_gucs`, falling back to `'UTC'`
+/// when unset (e.g. standalone queries outside a pgwire session).
+pub(super) fn pg_session_timezone() -> LogicalExpr {
+	let gucs = LogicalExpr::Param(Param::from(session_vars::PG_GUCS.to_owned()));
+	let lookup = LogicalExpr::Index {
+		base: Box::new(gucs.clone()),
+		index: Box::new(LogicalExpr::Literal(LogicalLiteral::String(Strand::from("timezone")))),
+	};
+	LogicalExpr::Binary {
+		left: Box::new(LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(is_not_null_expr(gucs), lookup)],
+			otherwise: Some(LogicalExpr::Literal(LogicalLiteral::None)),
+		}))),
+		op: BinaryOperator::NullCoalescing,
+		right: Box::new(LogicalExpr::Literal(LogicalLiteral::String(Strand::from("UTC")))),
+	}
+}
+
+fn lower_current_setting(
+	args: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	if args.is_empty() {
+		return Err(PlanError::UnsupportedExpression(
+			"current_setting requires at least one argument".into(),
+		));
+	}
+	// `current_setting` is STRICT: any NULL literal argument yields NULL.
+	if matches!(args[0], BoundExpr::Literal(BoundLiteral::Null))
+		|| args.get(1).is_some_and(|a| matches!(a, BoundExpr::Literal(BoundLiteral::Null)))
+	{
+		return Ok(LogicalExpr::Literal(LogicalLiteral::Null));
+	}
+
+	let gucs_param = LogicalExpr::Param(Param::from(session_vars::PG_GUCS.to_owned()));
+	let gucs_present = is_not_null_expr(gucs_param.clone());
+
+	let missing_branch = |raw_name_expr: LogicalExpr| -> Result<LogicalExpr, PlanError> {
+		let throw_expr = if let LogicalExpr::Literal(LogicalLiteral::String(s)) = &raw_name_expr {
+			LogicalExpr::Throw(Box::new(LogicalExpr::Literal(LogicalLiteral::String(
+				Strand::from(format!("unrecognized configuration parameter \"{}\"", s.as_str())),
+			))))
+		} else {
+			LogicalExpr::Throw(Box::new(LogicalExpr::Call(Box::new(LogicalCall {
+				receiver: Function::Normal("string::concat".to_string()),
+				args: vec![
+					LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
+						"unrecognized configuration parameter \"",
+					))),
+					raw_name_expr,
+					LogicalExpr::Literal(LogicalLiteral::String(Strand::from("\""))),
+				],
+			}))))
+		};
+		match args.get(1) {
+			None => Ok(throw_expr),
+			Some(BoundExpr::Literal(BoundLiteral::Boolean(true))) => {
+				Ok(LogicalExpr::Literal(LogicalLiteral::Null))
+			}
+			Some(BoundExpr::Literal(BoundLiteral::Boolean(false))) => Ok(throw_expr),
+			Some(missing_ok_arg) => {
+				let missing_ok = lower_bound_expr(missing_ok_arg, policy)?;
+				Ok(LogicalExpr::If(Box::new(LogicalIf {
+					branches: vec![
+						(
+							LogicalExpr::Binary {
+								left: Box::new(missing_ok.clone()),
+								op: BinaryOperator::Equal,
+								right: Box::new(LogicalExpr::Literal(LogicalLiteral::Bool(true))),
+							},
+							LogicalExpr::Literal(LogicalLiteral::Null),
+						),
+						(is_null_expr(missing_ok), LogicalExpr::Literal(LogicalLiteral::Null)),
+					],
+					otherwise: Some(throw_expr),
+				})))
+			}
+		}
+	};
+
+	if let BoundExpr::Literal(BoundLiteral::String(raw_name)) = &args[0] {
+		let lower = raw_name.trim().to_ascii_lowercase();
+		let norm = match lower.as_str() {
+			"timezone" | "time zone" => "timezone",
+			"names" => "client_encoding",
+			other => other,
+		};
+		let lookup = LogicalExpr::Index {
+			base: Box::new(gucs_param),
+			index: Box::new(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(norm)))),
+		};
+		let missing = missing_branch(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
+			raw_name.as_str(),
+		))))?;
+		let when_present = LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(is_not_null_expr(lookup.clone()), lookup)],
+			otherwise: Some(missing.clone()),
+		}));
+		let when_absent = match pg_guc_static_default(norm) {
+			Some(val) => LogicalExpr::Literal(LogicalLiteral::String(Strand::from(val))),
+			None => missing,
+		};
+		return Ok(LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(gucs_present, when_present)],
+			otherwise: Some(when_absent),
+		})));
+	}
+
+	// Dynamic parameter name (e.g. bound parameter or column).
+	let raw_name = lower_bound_expr(&args[0], policy)?;
+	let trimmed_lower = LogicalExpr::Call(Box::new(LogicalCall {
+		receiver: Function::Normal("string::lowercase".to_string()),
+		args: vec![LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal("string::trim".to_string()),
+			args: vec![LogicalExpr::Current],
+		}))],
+	}));
+	let norm_key = LogicalExpr::If(Box::new(LogicalIf {
+		branches: vec![
+			(
+				LogicalExpr::Binary {
+					left: Box::new(trimmed_lower.clone()),
+					op: BinaryOperator::Equal,
+					right: Box::new(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
+						"time zone",
+					)))),
+				},
+				LogicalExpr::Literal(LogicalLiteral::String(Strand::from("timezone"))),
+			),
+			(
+				LogicalExpr::Binary {
+					left: Box::new(trimmed_lower.clone()),
+					op: BinaryOperator::Equal,
+					right: Box::new(LogicalExpr::Literal(LogicalLiteral::String(Strand::from(
+						"names",
+					)))),
+				},
+				LogicalExpr::Literal(LogicalLiteral::String(Strand::from("client_encoding"))),
+			),
+		],
+		otherwise: Some(trimmed_lower),
+	}));
+	let lookup = LogicalExpr::Index {
+		base: Box::new(gucs_param),
+		index: Box::new(norm_key),
+	};
+	let missing = missing_branch(LogicalExpr::Current)?;
+	let resolve_with_current = LogicalExpr::If(Box::new(LogicalIf {
+		branches: vec![(
+			LogicalExpr::Binary {
+				left: Box::new(gucs_present),
+				op: BinaryOperator::And,
+				right: Box::new(is_not_null_expr(lookup.clone())),
+			},
+			lookup,
+		)],
+		otherwise: Some(missing),
+	}));
+	Ok(LogicalExpr::Optional {
+		base: Box::new(raw_name),
+		then: Box::new(resolve_with_current),
+	})
+}
+
 fn lower_system_var(
 	name: &str,
-	_is_global: bool,
+	is_global: bool,
 	_policy: &DialectPolicy,
 ) -> Result<LogicalExpr, PlanError> {
+	if !is_global {
+		if name.eq_ignore_ascii_case("sql_mode") {
+			let default_mode = match mysql_system_variable(name) {
+				Some(SystemVariable::Text(value)) => value,
+				_ => "",
+			};
+			return Ok(session_var_or(
+				session_vars::MYSQL_SQL_MODE,
+				LogicalExpr::Literal(LogicalLiteral::String(Strand::from(default_mode))),
+			));
+		}
+		if name.eq_ignore_ascii_case("innodb_lock_wait_timeout") {
+			let default_timeout = match mysql_system_variable(name) {
+				Some(SystemVariable::Int(value)) => value,
+				_ => 50,
+			};
+			return Ok(session_var_or(
+				session_vars::MYSQL_LOCK_WAIT_TIMEOUT,
+				LogicalExpr::Literal(LogicalLiteral::Integer(default_timeout)),
+			));
+		}
+		if name.eq_ignore_ascii_case("foreign_key_checks") {
+			let param =
+				LogicalExpr::Param(Param::from(session_vars::MYSQL_FOREIGN_KEY_CHECKS.to_owned()));
+			return Ok(LogicalExpr::If(Box::new(LogicalIf {
+				branches: vec![(
+					LogicalExpr::Binary {
+						left: Box::new(param),
+						op: BinaryOperator::Equal,
+						right: Box::new(LogicalExpr::Literal(LogicalLiteral::Bool(false))),
+					},
+					LogicalExpr::Literal(LogicalLiteral::Integer(0)),
+				)],
+				otherwise: Some(LogicalExpr::Literal(LogicalLiteral::Integer(1))),
+			})));
+		}
+		if name.eq_ignore_ascii_case("autocommit") {
+			let param = LogicalExpr::Param(Param::from(session_vars::MYSQL_AUTOCOMMIT.to_owned()));
+			return Ok(LogicalExpr::If(Box::new(LogicalIf {
+				branches: vec![(
+					LogicalExpr::Binary {
+						left: Box::new(param),
+						op: BinaryOperator::Equal,
+						right: Box::new(LogicalExpr::Literal(LogicalLiteral::Bool(false))),
+					},
+					LogicalExpr::Literal(LogicalLiteral::Integer(0)),
+				)],
+				otherwise: Some(LogicalExpr::Literal(LogicalLiteral::Integer(1))),
+			})));
+		}
+	}
 	let literal = match mysql_system_variable(name) {
 		Some(SystemVariable::Int(value)) => LogicalLiteral::Integer(value),
 		Some(SystemVariable::Flag(on)) => LogicalLiteral::Integer(i64::from(on)),
@@ -3537,6 +5616,533 @@ fn sql_between(
 	}
 }
 
+/// Normalize a PostgreSQL `regclass` sequence name literal (`'public.s'`, `'"public"."s"'`,
+/// `'"orders.id"'`, `'s'`) to the engine sequence name.
+pub(crate) fn normalize_pg_sequence_literal(raw: &str) -> String {
+	let trimmed = raw.trim();
+	let rest = if let Some(after) = trimmed.strip_prefix("\"public\".") {
+		after
+	} else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("public.") {
+		&trimmed[7..]
+	} else {
+		trimmed
+	};
+	if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+		inner.replace("\"\"", "\"")
+	} else {
+		rest.to_owned()
+	}
+}
+
+/// The bounds of one sequence that `CREATE SEQUENCE` bounded or made descending, as the binder
+/// passes them in a trailing [`crate::catalog::SEQUENCE_BOUNDS_FN`] argument.
+struct SequenceBounds<'a> {
+	name: &'a str,
+	min: i64,
+	max: i64,
+	cycle: bool,
+	increment: i64,
+}
+
+/// The `nextval` or `currval` (`target_fn`, the engine's function) of the bounded sequence `seq`,
+/// written `shown`, as a write's value draws it: the values follow the bounds as they do in a
+/// query ([`bounded_sequence_call`]). `None` for a sequence that is not bounded.
+pub(crate) fn bounded_sequence_draw(
+	target_fn: &str,
+	seq: &crate::catalog::SequenceInfo,
+	shown: &str,
+) -> Option<LogicalExpr> {
+	seq.is_bounded().then(|| {
+		bounded_sequence_call(
+			target_fn,
+			LogicalExpr::Literal(LogicalLiteral::String(Strand::from(seq.name.as_str()))),
+			Vec::new(),
+			&SequenceBounds {
+				name: &seq.name,
+				min: seq.min_value,
+				max: seq.max_value,
+				cycle: seq.cycle,
+				increment: seq.increment,
+			},
+			shown,
+		)
+	})
+}
+
+/// `args` without the trailing bounds argument, and the bounds it holds.
+fn split_sequence_bounds(args: &[BoundExpr]) -> (&[BoundExpr], Vec<SequenceBounds<'_>>) {
+	let Some((
+		BoundExpr::FunctionCall {
+			name,
+			args: bounds,
+			..
+		},
+		rest,
+	)) = args.split_last()
+	else {
+		return (args, Vec::new());
+	};
+	if name != crate::catalog::SEQUENCE_BOUNDS_FN {
+		return (args, Vec::new());
+	}
+	let parsed = bounds
+		.chunks_exact(5)
+		.filter_map(|chunk| match chunk {
+			[
+				BoundExpr::Literal(BoundLiteral::String(name)),
+				BoundExpr::Literal(BoundLiteral::Integer(min)),
+				BoundExpr::Literal(BoundLiteral::Integer(max)),
+				BoundExpr::Literal(BoundLiteral::Boolean(cycle)),
+				BoundExpr::Literal(BoundLiteral::Integer(increment)),
+			] => Some(SequenceBounds {
+				name: name.as_str(),
+				min: *min,
+				max: *max,
+				cycle: *cycle,
+				increment: *increment,
+			}),
+			_ => None,
+		})
+		.collect();
+	(rest, parsed)
+}
+
+/// The call of the sequence function `target_fn` on the sequence `name` (shown to a client as
+/// `shown`), whose values lie between `bound.min` and `bound.max` and are `bound.increment` apart.
+///
+/// The engine's sequence is a counter that counts up by the size of the increment
+/// (`lower::ddl::user_sequence`). An ascending sequence's values are the counter's; a descending
+/// sequence's are the counter's bitwise complement (`-1 - counter`), which reverses the order and
+/// maps every `i64` onto another, so the counter counts up while the values count down. In the
+/// counter's terms every sequence counts up, between the counter's bounds: `MINVALUE` and
+/// `MAXVALUE` ascending, the complements of `MAXVALUE` and `MINVALUE` descending.
+///
+/// A counter `nextval` draws past its upper bound is refused with PostgreSQL's error and given
+/// back (the next draw draws it again, so a raised bound continues where the sequence stopped),
+/// or, for a `CYCLE` sequence, wraps to the lower bound (`MINVALUE` ascending, `MAXVALUE`
+/// descending) and counts on from there: the value is a function of the counter alone, so
+/// concurrent draws never answer one value twice and `currval` reads the value `nextval`
+/// answered. `setval` refuses a value outside the bounds.
+fn bounded_sequence_call(
+	target_fn: &str,
+	name: LogicalExpr,
+	extra_args: Vec<LogicalExpr>,
+	bound: &SequenceBounds<'_>,
+	shown: &str,
+) -> LogicalExpr {
+	let int = |n: i64| LogicalExpr::Literal(LogicalLiteral::Integer(n));
+	let text = |t: String| LogicalExpr::Literal(LogicalLiteral::String(Strand::from(t)));
+	let binary = |left: LogicalExpr, op: BinaryOperator, right: LogicalExpr| LogicalExpr::Binary {
+		left: Box::new(left),
+		op,
+		right: Box::new(right),
+	};
+	// `body` applied to the one value `value` evaluates to, read in it as the current value.
+	let with_value = |value: LogicalExpr, body: LogicalExpr| {
+		call(
+			"array::first",
+			vec![LogicalExpr::Broadcast {
+				base: Box::new(LogicalExpr::Array(vec![value])),
+				body: Box::new(body),
+				flatten: false,
+			}],
+		)
+	};
+	let descends = bound.increment < 0;
+	// The counter's step, which `CREATE SEQUENCE` keeps within `i64`.
+	let step = bound.increment.checked_abs().unwrap_or(i64::MAX).max(1);
+	// The complement maps a value onto its counter and a counter onto its value.
+	let flip = |e: LogicalExpr| {
+		if descends {
+			binary(int(-1), BinaryOperator::Subtract, e)
+		} else {
+			e
+		}
+	};
+	let (low, high) = if descends {
+		(!bound.max, !bound.min)
+	} else {
+		(bound.min, bound.max)
+	};
+	let past_high = binary(LogicalExpr::Current, BinaryOperator::MoreThan, int(high));
+	// The counter the current counter stands for once it is past the upper bound: the `k`th
+	// counter past it stands for the `k`th of the counters from the lower bound, a step apart,
+	// counted round the `period` of the counters between the bounds.
+	let wrapped = bound.cycle.then(|| {
+		let span = i128::from(high) - i128::from(low);
+		let period = (span / i128::from(step) + 1) * i128::from(step);
+		// How far past the upper bound, rounded down to a whole number of steps.
+		let past = binary(
+			binary(LogicalExpr::Current, BinaryOperator::Subtract, int(high)),
+			BinaryOperator::Subtract,
+			int(1),
+		);
+		let mut offset = if step == 1 {
+			past
+		} else {
+			binary(
+				past.clone(),
+				BinaryOperator::Subtract,
+				binary(past, BinaryOperator::Remainder, int(step)),
+			)
+		};
+		// A period beyond `i64` is never wrapped round: the counter stops at `i64::MAX`.
+		if let Ok(period) = i64::try_from(period) {
+			offset = binary(offset, BinaryOperator::Remainder, int(period));
+		}
+		binary(int(low), BinaryOperator::Add, offset)
+	});
+	match target_fn {
+		"sequence::nextval" => {
+			let past = wrapped.unwrap_or_else(|| {
+				let (which, limit) = if descends {
+					("minimum", bound.min)
+				} else {
+					("maximum", bound.max)
+				};
+				LogicalExpr::Array(vec![
+					call(
+						"sequence::setval",
+						vec![
+							name.clone(),
+							LogicalExpr::Current,
+							LogicalExpr::Literal(LogicalLiteral::Bool(false)),
+						],
+					),
+					LogicalExpr::Throw(Box::new(text(format!(
+						"nextval: reached {which} value of sequence \"{shown}\" ({limit})"
+					)))),
+				])
+			});
+			flip(with_value(
+				call(target_fn, vec![name]),
+				LogicalExpr::If(Box::new(LogicalIf {
+					branches: vec![(past_high, past)],
+					otherwise: Some(LogicalExpr::Current),
+				})),
+			))
+		}
+		// The counter is past the upper bound only after a `nextval` refused it, whose counter
+		// the session keeps; the last value the sequence answered is the one a step before.
+		"sequence::currval" => flip(with_value(
+			call(target_fn, vec![name]),
+			LogicalExpr::If(Box::new(LogicalIf {
+				branches: vec![(
+					past_high,
+					wrapped.unwrap_or_else(|| {
+						binary(LogicalExpr::Current, BinaryOperator::Subtract, int(step))
+					}),
+				)],
+				otherwise: Some(LogicalExpr::Current),
+			})),
+		)),
+		// The value and `is_called` are evaluated once, ahead of the check, as one array the
+		// check reads by position: an argument read by the check's own body would be read with
+		// the array as its current value.
+		"sequence::setval" => {
+			if extra_args.is_empty() {
+				return call(target_fn, vec![name]);
+			}
+			let count = extra_args.len() as i64;
+			let value = current_item(0);
+			let out_of_bounds = binary(
+				call("type::is_number", vec![value.clone()]),
+				BinaryOperator::And,
+				binary(
+					binary(value.clone(), BinaryOperator::LessThan, int(bound.min)),
+					BinaryOperator::Or,
+					binary(value.clone(), BinaryOperator::MoreThan, int(bound.max)),
+				),
+			);
+			let refusal = LogicalExpr::Throw(Box::new(call(
+				"string::concat",
+				vec![
+					text("setval: value ".to_owned()),
+					LogicalExpr::Prefix {
+						op: PrefixOperator::Cast(Kind::String),
+						expr: Box::new(value),
+					},
+					text(format!(
+						" is out of bounds for sequence \"{shown}\" ({}..{})",
+						bound.min, bound.max
+					)),
+				],
+			)));
+			let mut set_args = vec![name, flip(current_item(0))];
+			set_args.extend((1..count).map(current_item));
+			with_value(
+				LogicalExpr::Array(extra_args),
+				LogicalExpr::If(Box::new(LogicalIf {
+					branches: vec![(out_of_bounds, refusal)],
+					otherwise: Some(flip(call(target_fn, set_args))),
+				})),
+			)
+		}
+		_ => {
+			let mut call_args = vec![name];
+			call_args.extend(extra_args);
+			call(target_fn, call_args)
+		}
+	}
+}
+
+/// Lower PostgreSQL `lastval()`: the `currval` of the sequence `nextval` was last called on in the
+/// session. While `CREATE SEQUENCE` bounded some sequence the binder passes their bounds as the
+/// call's one argument, and the call reads the name of that sequence (`sequence::last_sequence`,
+/// which refuses as `lastval` does while no `nextval` was called) and answers the `currval` of a
+/// bounded one as [`bounded_sequence_call`] derives it from the counter; the session's value of
+/// any other sequence is its value.
+fn lower_pg_lastval(args: &[BoundExpr]) -> LogicalExpr {
+	let lastval = call("sequence::lastval", Vec::new());
+	let (_, bounds) = split_sequence_bounds(args);
+	if bounds.is_empty() {
+		return lastval;
+	}
+	let branches = bounds
+		.iter()
+		.map(|bound| {
+			let name = LogicalExpr::Literal(LogicalLiteral::String(Strand::from(bound.name)));
+			let is_bounded = LogicalExpr::Binary {
+				left: Box::new(LogicalExpr::Current),
+				op: BinaryOperator::Equal,
+				right: Box::new(name.clone()),
+			};
+			let value =
+				bounded_sequence_call("sequence::currval", name, Vec::new(), bound, bound.name);
+			(is_bounded, value)
+		})
+		.collect();
+	LogicalExpr::Optional {
+		base: Box::new(call("sequence::last_sequence", Vec::new())),
+		then: Box::new(LogicalExpr::If(Box::new(LogicalIf {
+			branches,
+			otherwise: Some(lastval),
+		}))),
+	}
+}
+
+/// Extract a literal string from a sequence name argument, unwrapping an outer `::regclass` cast.
+fn sequence_name_literal(expr: &BoundExpr) -> Option<&str> {
+	if let BoundExpr::Literal(BoundLiteral::String(s)) = expr {
+		return Some(s.as_str());
+	}
+	if let BoundExpr::Cast {
+		expr: inner,
+		target_type,
+	} = expr
+		&& (target_type.eq_ignore_ascii_case("regclass")
+			|| target_type.eq_ignore_ascii_case("pg_catalog.regclass")
+			|| target_type.eq_ignore_ascii_case("text"))
+	{
+		return sequence_name_literal(inner);
+	}
+	None
+}
+
+/// Lower PostgreSQL `nextval`, `currval`, or `setval` into the matching `sequence::*` builtin.
+///
+/// Constant sequence names strip `public.` and outer double-quotes at plan time. Dynamic names
+/// (such as `pg_get_serial_sequence('t', 'id')` or `$1`) are evaluated once via `Optional`,
+/// return `NULL` when nullish (PostgreSQL STRICT semantics), and strip outer `"` / `public.` at
+/// runtime. A sequence `CREATE SEQUENCE` bounded follows its bounds whether it is named by a
+/// constant or by a dynamic name, which selects the bounds of the sequence it resolves to.
+fn lower_pg_sequence_call(
+	target_fn: &str,
+	args: &[BoundExpr],
+	policy: &DialectPolicy,
+) -> Result<LogicalExpr, PlanError> {
+	let (seq_arg, alias_pairs): (&BoundExpr, Vec<(&str, &str)>) = if let BoundExpr::FunctionCall {
+		name,
+		args: inner_args,
+		..
+	} = &args[0]
+		&& name == "__sql_resolve_sequence"
+		&& !inner_args.is_empty()
+	{
+		let mut pairs = Vec::with_capacity(inner_args.len() / 2);
+		for pair in inner_args[1..].chunks_exact(2) {
+			if let (
+				BoundExpr::Literal(BoundLiteral::String(vis)),
+				BoundExpr::Literal(BoundLiteral::String(eng)),
+			) = (&pair[0], &pair[1])
+			{
+				pairs.push((vis.as_str(), eng.as_str()));
+			}
+		}
+		(&inner_args[0], pairs)
+	} else {
+		(&args[0], Vec::new())
+	};
+	let (args, bounds) = split_sequence_bounds(args);
+	let mut extra_args = Vec::with_capacity(args.len().saturating_sub(1));
+	for arg in &args[1..] {
+		extra_args.push(lower_bound_expr(arg, policy)?);
+	}
+	if let Some(lit) = sequence_name_literal(seq_arg) {
+		let normalized = normalize_pg_sequence_literal(lit);
+		let resolved = alias_pairs
+			.iter()
+			.find(|(vis, _)| *vis == normalized)
+			.map_or_else(|| normalized.clone(), |(_, eng)| (*eng).to_owned());
+		let bound = bounds.iter().find(|bound| bound.name == resolved);
+		let name = LogicalExpr::Literal(LogicalLiteral::String(Strand::from(resolved.as_str())));
+		return Ok(match bound {
+			Some(bound) => bounded_sequence_call(target_fn, name, extra_args, bound, &normalized),
+			None => {
+				let mut call_args = Vec::with_capacity(1 + extra_args.len());
+				call_args.push(name);
+				call_args.extend(extra_args);
+				call(target_fn, call_args)
+			}
+		});
+	}
+	let raw_seq = lower_bound_expr(seq_arg, policy)?;
+	let s = current_item(0);
+	let str_lit = |t: &str| LogicalExpr::Literal(LogicalLiteral::String(Strand::from(t)));
+	let no_schema = LogicalExpr::If(Box::new(LogicalIf {
+		branches: vec![
+			(
+				call("string::starts_with", vec![s.clone(), str_lit("public.")]),
+				call(
+					"string::slice",
+					vec![s.clone(), LogicalExpr::Literal(LogicalLiteral::Integer(7))],
+				),
+			),
+			(
+				call("string::starts_with", vec![s.clone(), str_lit("\"public\".")]),
+				call(
+					"string::slice",
+					vec![s.clone(), LogicalExpr::Literal(LogicalLiteral::Integer(9))],
+				),
+			),
+		],
+		otherwise: Some(s),
+	}));
+	let unquoted = LogicalExpr::Optional {
+		base: Box::new(no_schema),
+		then: Box::new(LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(
+				LogicalExpr::Binary {
+					left: Box::new(call(
+						"string::starts_with",
+						vec![LogicalExpr::Current, str_lit("\"")],
+					)),
+					op: BinaryOperator::And,
+					right: Box::new(call(
+						"string::ends_with",
+						vec![LogicalExpr::Current, str_lit("\"")],
+					)),
+				},
+				call(
+					"string::replace",
+					vec![
+						call(
+							"string::slice",
+							vec![
+								LogicalExpr::Current,
+								LogicalExpr::Literal(LogicalLiteral::Integer(1)),
+								LogicalExpr::Binary {
+									left: Box::new(call("string::len", vec![LogicalExpr::Current])),
+									op: BinaryOperator::Subtract,
+									right: Box::new(LogicalExpr::Literal(LogicalLiteral::Integer(
+										1,
+									))),
+								},
+							],
+						),
+						str_lit("\"\""),
+						str_lit("\""),
+					],
+				),
+			)],
+			otherwise: Some(LogicalExpr::Current),
+		}))),
+	};
+	let resolved_seq = if alias_pairs.is_empty() {
+		unquoted
+	} else {
+		let keys: Vec<LogicalExpr> = alias_pairs.iter().map(|(vis, _)| str_lit(vis)).collect();
+		let vals: Vec<LogicalExpr> = alias_pairs.iter().map(|(_, eng)| str_lit(eng)).collect();
+		let find_idx =
+			call("array::find_index", vec![LogicalExpr::Array(keys), LogicalExpr::Current]);
+		LogicalExpr::Optional {
+			base: Box::new(unquoted),
+			then: Box::new(LogicalExpr::Optional {
+				base: Box::new(LogicalExpr::Array(vec![LogicalExpr::Current, find_idx])),
+				then: Box::new(LogicalExpr::If(Box::new(LogicalIf {
+					branches: vec![(
+						is_not_null_expr(current_item(1)),
+						call("array::at", vec![LogicalExpr::Array(vals), current_item(1)]),
+					)],
+					otherwise: Some(current_item(0)),
+				}))),
+			}),
+		}
+	};
+	let extra_count = extra_args.len() as i64;
+	let drawn = if bounds.is_empty() {
+		let mut call_args = Vec::with_capacity(1 + extra_args.len());
+		call_args.push(resolved_seq);
+		call_args.extend((1..=extra_count).map(current_item));
+		LogicalExpr::Call(Box::new(LogicalCall {
+			receiver: Function::Normal(target_fn.to_string()),
+			args: call_args,
+		}))
+	} else {
+		// The name is resolved once and compared with each bounded sequence, whose call follows
+		// its bounds as the call of a literal name does; any other name is drawn unbounded.
+		let mut resolved_items = Vec::with_capacity(1 + extra_args.len());
+		resolved_items.push(resolved_seq);
+		resolved_items.extend((1..=extra_count).map(current_item));
+		let branches = bounds
+			.iter()
+			.map(|bound| {
+				let shown = alias_pairs
+					.iter()
+					.find(|(_, eng)| *eng == bound.name)
+					.map_or(bound.name, |(vis, _)| *vis);
+				let is_bounded = LogicalExpr::Binary {
+					left: Box::new(current_item(0)),
+					op: BinaryOperator::Equal,
+					right: Box::new(str_lit(bound.name)),
+				};
+				let drawn = bounded_sequence_call(
+					target_fn,
+					str_lit(bound.name),
+					(1..=extra_count).map(current_item).collect(),
+					bound,
+					shown,
+				);
+				(is_bounded, drawn)
+			})
+			.collect();
+		let mut call_args = Vec::with_capacity(1 + extra_args.len());
+		call_args.push(current_item(0));
+		call_args.extend((1..=extra_count).map(current_item));
+		LogicalExpr::Optional {
+			base: Box::new(LogicalExpr::Array(resolved_items)),
+			then: Box::new(LogicalExpr::If(Box::new(LogicalIf {
+				branches,
+				otherwise: Some(call(target_fn, call_args)),
+			}))),
+		}
+	};
+	let mut base_items = Vec::with_capacity(1 + extra_args.len());
+	base_items.push(raw_seq);
+	base_items.extend(extra_args);
+	let any_null = (0..base_items.len())
+		.map(|i| is_null_expr(current_item(i as i64)))
+		.reduce(LogicalExpr::or)
+		.expect("at least one argument");
+	Ok(LogicalExpr::Optional {
+		base: Box::new(LogicalExpr::Array(base_items)),
+		then: Box::new(LogicalExpr::If(Box::new(LogicalIf {
+			branches: vec![(any_null, LogicalExpr::Literal(LogicalLiteral::Null))],
+			otherwise: Some(drawn),
+		}))),
+	})
+}
+
 /// The PostgreSQL types a catalog value can name: `(oid, typname, format_type name)`.
 const PG_TYPES: &[(i64, &str, &str)] = &[
 	(16, "bool", "boolean"),
@@ -3558,17 +6164,28 @@ const PG_TYPES: &[(i64, &str, &str)] = &[
 	(1114, "timestamp", "timestamp without time zone"),
 	(1184, "timestamptz", "timestamp with time zone"),
 	(1186, "interval", "interval"),
+	(1266, "timetz", "time with time zone"),
 	(1700, "numeric", "numeric"),
 	(2950, "uuid", "uuid"),
 	(3802, "jsonb", "jsonb"),
+	(199, "_json", "json[]"),
 	(1000, "_bool", "boolean[]"),
+	(1001, "_bytea", "bytea[]"),
 	(1005, "_int2", "smallint[]"),
 	(1007, "_int4", "integer[]"),
+	(1014, "_bpchar", "character[]"),
 	(1016, "_int8", "bigint[]"),
 	(1009, "_text", "text[]"),
 	(1015, "_varchar", "character varying[]"),
 	(1021, "_float4", "real[]"),
 	(1022, "_float8", "double precision[]"),
+	(1115, "_timestamp", "timestamp without time zone[]"),
+	(1182, "_date", "date[]"),
+	(1183, "_time", "time without time zone[]"),
+	(1185, "_timestamptz", "timestamp with time zone[]"),
+	(1187, "_interval", "interval[]"),
+	(1231, "_numeric", "numeric[]"),
+	(1270, "_timetz", "time with time zone[]"),
 	(2951, "_uuid", "uuid[]"),
 	(3807, "_jsonb", "jsonb[]"),
 	(crate::descriptor::VECTOR_OID as i64, "vector", "vector"),

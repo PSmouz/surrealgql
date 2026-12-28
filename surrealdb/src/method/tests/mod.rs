@@ -2,6 +2,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 mod protocol;
+mod raw_results;
 mod server;
 mod transaction_drop;
 mod types;
@@ -11,6 +12,7 @@ use std::sync::LazyLock;
 
 use protocol::{Client, Test};
 use semver::Version;
+use serde_json::json;
 use types::{USER, User};
 
 use crate::opt::PatchOp;
@@ -95,6 +97,11 @@ async fn api() {
 		})
 		.await
 		.unwrap();
+	let odd_bind_err = DB.query("SELECT * FROM user").bind(json!(["only_key"])).await.unwrap_err();
+	assert!(odd_bind_err.is_validation());
+	let odd_bind_err_3 =
+		DB.query("SELECT * FROM user").bind(json!(["a", 1, "b"])).await.unwrap_err();
+	assert!(odd_bind_err_3.is_validation());
 	let _: QueryResponse = DB
 		.query(
 			"
@@ -176,6 +183,31 @@ async fn api() {
 	let _: Surreal<Client> = txn.client().clone();
 	let _: QueryResponse = txn.query("SELECT * FROM user").await.unwrap();
 	let _: Surreal<Client> = txn.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn select_live_threads_transaction_id() {
+	use crate::method::Stream;
+	use crate::opt::Resource;
+	use crate::types::Value;
+
+	let db = Surreal::<Client>::init();
+	db.connect::<Test>(()).with_capacity(512).await.unwrap();
+	server::LIVE_QUERIES.lock().unwrap().clear();
+
+	let _: Stream<Vec<User>> = db.select(USER).live().await.unwrap();
+
+	let tx = db.begin().await.unwrap();
+	let expected = Some(tx.id);
+	let _: Stream<Vec<User>> = tx.select(USER).live().await.unwrap();
+	let _: Stream<Option<User>> = tx.select((USER, "john")).live().await.unwrap();
+	let _: Stream<Vec<User>> = tx.select(USER).range("jane".."john").live().await.unwrap();
+	let _: Stream<Value> = tx.select(Resource::from(USER)).live().await.unwrap();
+	tx.commit().await.unwrap();
+
+	let seen: Vec<Option<uuid::Uuid>> =
+		server::LIVE_QUERIES.lock().unwrap().iter().map(|(txn, _)| *txn).collect();
+	assert_eq!(seen, vec![None, expected, expected, expected, expected]);
 }
 
 fn assert_send(_: impl Send) {}

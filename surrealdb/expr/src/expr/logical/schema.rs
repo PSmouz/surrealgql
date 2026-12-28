@@ -42,7 +42,7 @@ use surrealdb_types::{SqlFormat, ToSql};
 
 use super::expr::{LogicalExpr, LogicalLiteral, OutputPath};
 use crate::expr::constant::ConstantValue;
-use crate::expr::{BinaryOperator, Idiom, Kind, Mock, Part, PrefixOperator};
+use crate::expr::{BinaryOperator, Idiom, Kind, KindLiteral, Mock, Part, PrefixOperator};
 
 /// One segment of a [`FieldPath`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -182,19 +182,36 @@ impl LogicalExpr {
 	/// The declared position this expression reads, when it reads one: a
 	/// [`Self::Field`] is the field; an [`Self::Access`] is its base's
 	/// position under the field; an [`Self::Each`] is its base's position
-	/// under `*`. Anything else — an index, a filter, a method, a lookup, a
-	/// broadcast, a path from an expression — reads no declared position, so
-	/// the schema cannot type it and no index column matches it.
+	/// under `*`; a non-flattening [`Self::Broadcast`] whose base and body are
+	/// declared positions concatenates them (as in `m.*.*`). Anything else —
+	/// an index, a filter, a method, a lookup, a path from an expression —
+	/// reads no declared position, so the schema cannot type it and no index
+	/// column matches it.
 	pub fn field_path(&self) -> Option<FieldPath> {
+		self.field_path_from(None)
+	}
+
+	fn field_path_from(&self, current: Option<&FieldPath>) -> Option<FieldPath> {
 		match self {
-			LogicalExpr::Field(name) => Some(FieldPath::field(name.clone())),
+			LogicalExpr::Field(name) if current.is_none() => Some(FieldPath::field(name.clone())),
+			LogicalExpr::Current => current.cloned(),
 			LogicalExpr::Access {
 				base,
 				field,
-			} => Some(base.field_path()?.child(FieldSegment::Field(field.clone()))),
-			LogicalExpr::Each(base) => Some(base.field_path()?.child(FieldSegment::All)),
-			LogicalExpr::Doc
-			| LogicalExpr::Current
+			} => Some(base.field_path_from(current)?.child(FieldSegment::Field(field.clone()))),
+			LogicalExpr::Each(base) => {
+				Some(base.field_path_from(current)?.child(FieldSegment::All))
+			}
+			LogicalExpr::Broadcast {
+				base,
+				body,
+				flatten: false,
+			} => {
+				let prefix = base.field_path_from(current)?;
+				body.field_path_from(Some(&prefix))
+			}
+			LogicalExpr::Field(_)
+			| LogicalExpr::Doc
 			| LogicalExpr::Index {
 				..
 			}
@@ -221,6 +238,7 @@ impl LogicalExpr {
 			| LogicalExpr::Recurse(_)
 			| LogicalExpr::RepeatRecurse(_)
 			| LogicalExpr::Broadcast {
+				flatten: true,
 				..
 			}
 			| LogicalExpr::Literal(_)
@@ -488,6 +506,196 @@ pub fn kind_may_be_record(kind: &Kind) -> bool {
 		| Kind::Range
 		| Kind::File(_)
 		| Kind::Enum(_) => false,
+	}
+}
+
+/// Whether a value of `kind` may be an object, the one value kind on which a
+/// method call with no implementation for the receiver's type degrades to
+/// invoking a closure stored in a field of that name. `any`, `object`, a named
+/// type, a literal object kind, and an `either` with any member that may be one
+/// may; every other kind — `record`, `array` and `set` included, since method
+/// dispatch does not fetch a record id or broadcast over elements — may not.
+pub fn kind_may_be_object(kind: &Kind) -> bool {
+	match kind {
+		Kind::Named(_) | Kind::Any | Kind::Object => true,
+		Kind::Literal(lit) => match lit {
+			KindLiteral::Object(_) => true,
+			KindLiteral::String(_)
+			| KindLiteral::Integer(_)
+			| KindLiteral::Float(_)
+			| KindLiteral::Decimal(_)
+			| KindLiteral::Duration(_)
+			| KindLiteral::Array(_)
+			| KindLiteral::Bool(_) => false,
+		},
+		Kind::Either(kinds) => kinds.iter().any(kind_may_be_object),
+		Kind::None
+		| Kind::Null
+		| Kind::Bool
+		| Kind::Bytes
+		| Kind::Datetime
+		| Kind::Date
+		| Kind::Time
+		| Kind::Timestamp
+		| Kind::Interval
+		| Kind::Decimal
+		| Kind::BigDecimal
+		| Kind::Duration
+		| Kind::Float
+		| Kind::Int
+		| Kind::I8
+		| Kind::U8
+		| Kind::I16
+		| Kind::U16
+		| Kind::I32
+		| Kind::U32
+		| Kind::U64
+		| Kind::F16
+		| Kind::F32
+		| Kind::Number
+		| Kind::String
+		| Kind::Uuid
+		| Kind::Regex
+		| Kind::Record(_)
+		| Kind::Array(..)
+		| Kind::Set(..)
+		| Kind::Table(_)
+		| Kind::Geometry(_)
+		| Kind::Function(..)
+		| Kind::Range
+		| Kind::File(_)
+		| Kind::Enum(_) => false,
+	}
+}
+
+/// Whether `expr` may evaluate to an object value ([`kind_may_be_object`]).
+///
+/// Uses `checked_kind` when one was already folded against the open schema, and
+/// otherwise inspects the expression's own shape: an array, set or closure
+/// constructor has no [`LogicalExpr::checked_kind`] (its element or parameter
+/// kinds are open) yet never evaluates to an object.
+pub fn expr_may_be_object(expr: &LogicalExpr, checked_kind: Option<&Kind>) -> bool {
+	if let Some(kind) = checked_kind {
+		return kind_may_be_object(kind);
+	}
+	match expr {
+		LogicalExpr::Array(_)
+		| LogicalExpr::Set(_)
+		| LogicalExpr::Closure(_)
+		| LogicalExpr::Throw(_)
+		| LogicalExpr::Break
+		| LogicalExpr::Continue => false,
+		LogicalExpr::Literal(_)
+		| LogicalExpr::RecordId(_)
+		| LogicalExpr::Table(_)
+		| LogicalExpr::Mock(_)
+		| LogicalExpr::Constant(_) => {
+			expr.checked_kind(&Schema::open()).as_ref().is_none_or(kind_may_be_object)
+		}
+		LogicalExpr::Prefix {
+			op,
+			expr: operand,
+		} => match op {
+			PrefixOperator::Cast(kind) => kind_may_be_object(kind),
+			// `+x` returns its operand unchanged, objects included.
+			PrefixOperator::Positive => expr_may_be_object(operand, None),
+			PrefixOperator::Not
+			| PrefixOperator::Negate
+			| PrefixOperator::Range
+			| PrefixOperator::RangeInclusive => false,
+		},
+		LogicalExpr::Binary {
+			left,
+			op,
+			right,
+		} => match op {
+			BinaryOperator::NullCoalescing
+			| BinaryOperator::TenaryCondition
+			| BinaryOperator::And
+			| BinaryOperator::Or => expr_may_be_object(left, None) || expr_may_be_object(right, None),
+			BinaryOperator::Add => true,
+			BinaryOperator::Equal
+			| BinaryOperator::ExactEqual
+			| BinaryOperator::NotEqual
+			| BinaryOperator::AllEqual
+			| BinaryOperator::AnyEqual
+			| BinaryOperator::LessThan
+			| BinaryOperator::LessThanEqual
+			| BinaryOperator::MoreThan
+			| BinaryOperator::MoreThanEqual
+			| BinaryOperator::Contain
+			| BinaryOperator::NotContain
+			| BinaryOperator::ContainAll
+			| BinaryOperator::ContainAny
+			| BinaryOperator::ContainNone
+			| BinaryOperator::Inside
+			| BinaryOperator::NotInside
+			| BinaryOperator::AllInside
+			| BinaryOperator::AnyInside
+			| BinaryOperator::NoneInside
+			| BinaryOperator::Outside
+			| BinaryOperator::Intersects
+			| BinaryOperator::Subtract
+			| BinaryOperator::Multiply
+			| BinaryOperator::Divide
+			| BinaryOperator::Remainder
+			| BinaryOperator::Power
+			| BinaryOperator::Range
+			| BinaryOperator::RangeInclusive
+			| BinaryOperator::RangeSkip
+			| BinaryOperator::RangeSkipInclusive
+			| BinaryOperator::Matches(_)
+			| BinaryOperator::NearestNeighbor(_) => false,
+		},
+		LogicalExpr::Object(_)
+		| LogicalExpr::Param(_)
+		| LogicalExpr::Field(_)
+		| LogicalExpr::Doc
+		| LogicalExpr::Current
+		| LogicalExpr::Access {
+			..
+		}
+		| LogicalExpr::Index {
+			..
+		}
+		| LogicalExpr::First(_)
+		| LogicalExpr::Last(_)
+		| LogicalExpr::Each(_)
+		| LogicalExpr::Flatten {
+			..
+		}
+		| LogicalExpr::Filter {
+			..
+		}
+		| LogicalExpr::Method {
+			..
+		}
+		| LogicalExpr::Destructure {
+			..
+		}
+		| LogicalExpr::Optional {
+			..
+		}
+		| LogicalExpr::Lookup {
+			..
+		}
+		| LogicalExpr::Recurse(_)
+		| LogicalExpr::RepeatRecurse(_)
+		| LogicalExpr::Broadcast {
+			..
+		}
+		| LogicalExpr::SetField {
+			..
+		}
+		| LogicalExpr::Postfix {
+			..
+		}
+		| LogicalExpr::Invoke {
+			..
+		}
+		| LogicalExpr::Call(_)
+		| LogicalExpr::If(_)
+		| LogicalExpr::Subquery(_) => true,
 	}
 }
 
@@ -1369,6 +1577,17 @@ mod tests {
 		// The position read is unchanged: `tags.*` still names the declared
 		// element position, which is what index and demand analysis match.
 		assert_eq!(expr("tags.*").field_path(), Some(all("tags")));
+		assert_eq!(expr("tags.*.*").field_path(), Some(all("tags").child(FieldSegment::All)));
+		assert_eq!(
+			expr("tags.b.*.*").field_path(),
+			Some(
+				FieldPath::field("tags")
+					.child(FieldSegment::Field("b".into()))
+					.child(FieldSegment::All)
+					.child(FieldSegment::All),
+			),
+		);
+		assert_eq!(expr("tags.b[0]").field_path(), None);
 	}
 
 	#[test]

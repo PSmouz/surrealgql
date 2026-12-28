@@ -56,6 +56,8 @@ mod storage;
 #[path = "write_view.rs"]
 mod view;
 
+#[cfg(test)]
+pub(crate) use cascade::CASCADE_UNITS_RUN;
 pub(super) use cascade::{MaterializeStep, ReferenceInstr, RepairStrategy, TableRepairs};
 pub(super) use data::{DataInstr, KeyPart};
 pub(super) use gate::GateInstr;
@@ -185,6 +187,8 @@ pub(super) struct WriteState {
 	stored_metadata: Option<Option<crate::catalog::Metadata>>,
 	/// The savepoints the body has opened and not yet closed.
 	savepoints: OpenSavepoints,
+	/// Statement-scoped coalescer for `MATERIALIZE INTO` list updates.
+	materialize: cascade::CoalescedMaterialize,
 }
 
 /// The savepoints a write body has opened ([`WriteInstr::SavepointPush`]) and not yet closed, and
@@ -321,6 +325,7 @@ impl WriteState {
 			pending: None,
 			stored_metadata: None,
 			savepoints: OpenSavepoints::default(),
+			materialize: cascade::CoalescedMaterialize::default(),
 		})
 	}
 
@@ -466,6 +471,7 @@ impl WriteState {
 			pending: None,
 			stored_metadata: None,
 			savepoints: OpenSavepoints::default(),
+			materialize: cascade::CoalescedMaterialize::default(),
 		}
 	}
 
@@ -555,6 +561,7 @@ impl WriteState {
 		self.prefix_stop = None;
 		self.pending = None;
 		self.stored_metadata = None;
+		self.materialize.reset();
 		Ok(())
 	}
 
@@ -836,11 +843,13 @@ impl WriteState {
 				debug_assert!(!self.prefix, "a savepoint opened by the compute half of a write");
 				let (_, ctx) = self.in_flight()?;
 				self.savepoints.push(ctx.txn()).await?;
+				self.materialize.push_savepoint();
 				next
 			}
 			WriteInstr::SavepointRelease => {
 				let (_, ctx) = self.in_flight()?;
 				self.savepoints.close(&ctx.txn(), false).await?;
+				self.materialize.close_savepoint(false);
 				next
 			}
 			WriteInstr::SavepointRollback => {
@@ -849,6 +858,7 @@ impl WriteState {
 				// wrote, as it leaves a write that runs with no savepoint; an error undoes it.
 				let rollback = !self.holds_signal();
 				self.savepoints.close(&ctx.txn(), rollback).await?;
+				self.materialize.close_savepoint(rollback);
 				next
 			}
 			WriteInstr::TryBegin {
@@ -871,6 +881,7 @@ impl WriteState {
 				let reached_store = self.row()?.reached_store;
 				let (_, ctx) = self.in_flight()?;
 				self.savepoints.close(&ctx.txn(), !reached_store).await?;
+				self.materialize.close_savepoint(!reached_store);
 				next
 			}
 			WriteInstr::ReachedStore => {
@@ -892,32 +903,7 @@ impl WriteState {
 			WriteInstr::ClassifyCreateFailure {
 				policy,
 				skip,
-			} => {
-				let Some(ControlFlow::Err(err)) = self.failure.take() else {
-					return Err(internal("a create failure to classify that is not an error"));
-				};
-				let duplicate = duplicate_record(&err);
-				match classify_create_failure(err, self.row()?, *policy) {
-					CreateFailure::Skip => {
-						if let Some(record) = duplicate {
-							let (row, ctx) = self.in_flight()?;
-							row.replay_id_draws(&ctx, &record).await?;
-						}
-						*skip as usize
-					}
-					CreateFailure::Raise(err) => return Err(ControlFlow::Err(err)),
-					CreateFailure::RetryAsUpdate {
-						record,
-						carried,
-						cause,
-					} => {
-						self.retry = Some(record);
-						self.carried = carried;
-						self.retry_cause = cause;
-						next
-					}
-				}
-			}
+			} => sealed(|| self.classify_create_failure_step(*policy, *skip, next)).await?,
 			WriteInstr::JumpIfDone {
 				target,
 			} => {
@@ -928,39 +914,7 @@ impl WriteState {
 					next
 				}
 			}
-			WriteInstr::ReloadForUpdate => {
-				let target = self
-					.retry
-					.take()
-					.ok_or_else(|| internal("a retry with no record to update"))?;
-				let (row, ctx) = self.in_flight()?;
-				let (stored, stamp) = crate::exec::migrate::stamped_record(
-					&ctx.txn(),
-					ctx.ns.namespace_id,
-					ctx.db.database_id,
-					&target.table,
-					&target.key,
-					ctx.exec().version_stamp(),
-				)
-				.await
-				.map_err(ControlFlow::Err)?;
-				// A conflict whose record the rollback took with it — one the attempt's
-				// own evaluation wrote, as an event does — leaves nothing to update.
-				// Updating nothing would drop the statement without a word.
-				let gone = stored.data.is_nullish();
-				if !gone {
-					row.replay_id_draws(&ctx, &target).await?;
-				}
-				row.reset_for_update_retry(target, &stored, stamp);
-				row.replay_stored(ctx.exec()).await?;
-				// Nothing to update raises the conflict, or the failure the attempt
-				// carried, without opening the update's savepoint.
-				let cause = self.retry_cause.take();
-				if gone && let Some(cause) = cause.or_else(|| self.carried.take()) {
-					return Err(ControlFlow::Err(cause));
-				}
-				next
-			}
+			WriteInstr::ReloadForUpdate => sealed(|| self.reload_for_update_step(next)).await?,
 			WriteInstr::CarryBegin => {
 				self.carrying = true;
 				next
@@ -1045,6 +999,77 @@ impl WriteState {
 		})
 	}
 
+	/// The create failure the body holds, as [`WriteInstr::ClassifyCreateFailure`]
+	/// classifies it: skipped (the body continues at `skip`), raised, or
+	/// retried as an update (the body continues at `next`). Out of line
+	/// because only a create that conflicted reaches it.
+	async fn classify_create_failure_step(
+		&mut self,
+		policy: crate::exec::operators::write::plan::RetryPolicy,
+		skip: Label,
+		next: usize,
+	) -> Result<usize, ControlFlow> {
+		let Some(ControlFlow::Err(err)) = self.failure.take() else {
+			return Err(internal("a create failure to classify that is not an error"));
+		};
+		let duplicate = duplicate_record(&err);
+		Ok(match classify_create_failure(err, self.row()?, policy) {
+			CreateFailure::Skip => {
+				if let Some(record) = duplicate {
+					let (row, ctx) = self.in_flight()?;
+					row.replay_id_draws(&ctx, &record).await?;
+				}
+				skip as usize
+			}
+			CreateFailure::Raise(err) => return Err(ControlFlow::Err(err)),
+			CreateFailure::RetryAsUpdate {
+				record,
+				carried,
+				cause,
+			} => {
+				self.retry = Some(record);
+				self.carried = carried;
+				self.retry_cause = cause;
+				next
+			}
+		})
+	}
+
+	/// Reload the record a create conflicted with, to update it, as
+	/// [`WriteInstr::ReloadForUpdate`] does, and answer `next`. Out of line
+	/// because only a create retried as an update reaches it.
+	async fn reload_for_update_step(&mut self, next: usize) -> Result<usize, ControlFlow> {
+		let target =
+			self.retry.take().ok_or_else(|| internal("a retry with no record to update"))?;
+		let (row, ctx) = self.in_flight()?;
+		let (stored, stamp) = crate::exec::migrate::stamped_record(
+			&ctx.txn(),
+			ctx.ns.namespace_id,
+			ctx.db.database_id,
+			&target.table,
+			&target.key,
+			ctx.exec().version_stamp(),
+		)
+		.await
+		.map_err(ControlFlow::Err)?;
+		// A conflict whose record the rollback took with it — one the attempt's
+		// own evaluation wrote, as an event does — leaves nothing to update.
+		// Updating nothing would drop the statement without a word.
+		let gone = stored.data.is_nullish();
+		if !gone {
+			row.replay_id_draws(&ctx, &target).await?;
+		}
+		row.reset_for_update_retry(target, &stored, stamp);
+		row.replay_stored(ctx.exec()).await?;
+		// Nothing to update raises the conflict, or the failure the attempt
+		// carried, without opening the update's savepoint.
+		let cause = self.retry_cause.take();
+		if gone && let Some(cause) = cause.or_else(|| self.carried.take()) {
+			return Err(ControlFlow::Err(cause));
+		}
+		Ok(next)
+	}
+
 	/// Refuse a statement under `ONLY` that has returned more than one row.
 	pub(super) fn judge_only(&self) -> FlowResult<()> {
 		if self.only && self.returned > 1 {
@@ -1119,6 +1144,21 @@ fn scope_for(
 	}
 }
 
+/// `make`'s future, built in a frame of its own and polled through a function
+/// pointer taken there, so that the body of the future is generated once, in
+/// that poll function, rather than inlined into the state machine of every
+/// caller that awaits it.
+///
+/// Holds the future inline, so it costs no allocation: it suits an await on the
+/// path of every record, where a box would be paid per row. The caller's future
+/// is no larger than with the body inlined.
+#[inline(never)]
+pub(super) fn sealed<F: std::future::Future>(
+	make: impl FnOnce() -> F,
+) -> surrealdb_datastore::out_of_line::OutOfLine<F> {
+	surrealdb_datastore::out_of_line::OutOfLine::new(make())
+}
+
 fn internal(what: &str) -> ControlFlow {
 	ControlFlow::Err(anyhow::Error::new(crate::err::EngineError::Internal(what.to_owned())))
 }
@@ -1159,6 +1199,10 @@ pub(super) async fn steps(
 
 /// Take the write instruction at `at` for the record in flight, and answer
 /// the instruction the body continues at.
+///
+/// The step is a dispatch: each family of instructions, and the interpreter
+/// of the plain ones, is awaited through [`sealed`], so a record's write
+/// compiles only the families its body reaches.
 pub(super) async fn step(
 	program: &Program,
 	pipeline: &Pipeline,
@@ -1171,11 +1215,19 @@ pub(super) async fn step(
 	};
 	let spec = spec_of(program, state)?;
 	let routed = match instr {
-		WriteInstr::Data(instr) => Some(data::step(program, instr, at + 1, state).await),
-		WriteInstr::Schema(instr) => Some(schema::step(program, instr, at + 1, state).await),
-		WriteInstr::Permissions(instr) => Some(gate::step(program, instr, at + 1, state).await),
-		WriteInstr::Observe(instr) => Some(observe::step(program, instr, at + 1, state).await),
-		WriteInstr::Storage(instr) => Some(storage::step(program, instr, at + 1, state).await),
+		WriteInstr::Data(instr) => Some(sealed(|| data::step(program, instr, at + 1, state)).await),
+		WriteInstr::Schema(instr) => {
+			Some(sealed(|| schema::step(program, instr, at + 1, state)).await)
+		}
+		WriteInstr::Permissions(instr) => {
+			Some(sealed(|| gate::step(program, instr, at + 1, state)).await)
+		}
+		WriteInstr::Observe(instr) => {
+			Some(sealed(|| observe::step(program, instr, at + 1, state)).await)
+		}
+		WriteInstr::Storage(instr) => {
+			Some(sealed(|| storage::step(program, instr, at + 1, state)).await)
+		}
 		WriteInstr::Record
 		| WriteInstr::Gate {
 			..
@@ -1278,14 +1330,59 @@ pub(super) async fn step(
 			Err(failure) => write.fail(failure),
 		};
 	}
-	if matches!(instr, WriteInstr::Begin) && !program.implicit_tables.is_empty() {
-		let defined = out_of_line(|| define_shared_table(program, spec, state)).await;
-		if let Err(failure) = defined {
-			let write = state
+	if matches!(instr, WriteInstr::Record) {
+		let subject_table = if let Value::RecordId(id) = row {
+			Some(id.table.clone())
+		} else if let Value::Table(table) = row {
+			Some(table.clone())
+		} else if let Value::Object(obj) = row
+			&& let Some(Value::RecordId(id)) = obj.get("id")
+		{
+			Some(id.table.clone())
+		} else {
+			None
+		};
+		if let Some(table) = subject_table
+			&& state
 				.write
 				.as_deref_mut()
-				.ok_or_else(|| internal("a write body with no write state"))?;
-			return write.fail(failure);
+				.is_some_and(|write| write.materialize.note_subject_table(&table))
+		{
+			let flushed = out_of_line(|| cascade::flush_materialized(state)).await;
+			if let Err(failure) = flushed {
+				let write = state
+					.write
+					.as_deref_mut()
+					.ok_or_else(|| internal("a write body with no write state"))?;
+				return write.fail(failure);
+			}
+		}
+	}
+	if matches!(instr, WriteInstr::Begin) {
+		if state.write.as_deref_mut().is_some_and(|write| {
+			let Some(table) = write.row.as_ref().and_then(|row| row.table()).cloned() else {
+				return false;
+			};
+			write.materialize.note_subject_table(&table)
+		}) {
+			let flushed = out_of_line(|| cascade::flush_materialized(state)).await;
+			if let Err(failure) = flushed {
+				let write = state
+					.write
+					.as_deref_mut()
+					.ok_or_else(|| internal("a write body with no write state"))?;
+				return write.fail(failure);
+			}
+		}
+		if !program.implicit_tables.is_empty() {
+			let defined = out_of_line(|| define_shared_table(program, spec, state)).await;
+			if let Err(failure) = defined {
+				let write = state
+					.write
+					.as_deref_mut()
+					.ok_or_else(|| internal("a write body with no write state"))?;
+				return write.fail(failure);
+			}
 		}
 	}
 	let State {
@@ -1294,7 +1391,7 @@ pub(super) async fn step(
 		..
 	} = state;
 	let write = write.as_deref_mut().ok_or_else(|| internal("a write body with no write state"))?;
-	match write.service(spec, instr, at, row, output).await {
+	match sealed(|| write.service(spec, instr, at, row, output)).await {
 		Ok(next) => Ok(next),
 		Err(failure) => write.fail(failure),
 	}
@@ -1939,6 +2036,7 @@ pub(super) fn stream(program: Arc<Program>, ctx: ExecutionContext) -> ValueBatch
 		run_write(&program, None, version, &mut state, &ctx, &mut yielder, flush_at)
 			.await
 			.map_err(|err| hide_conflict_record(err, hide_index_conflict))?;
+		ctx.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
 		let rest = state.take_output();
 		if !rest.is_empty() {
 			stream.emit(ValueBatch::new(rest)).await;
@@ -1962,7 +2060,16 @@ pub(super) async fn run_write(
 	flush_at: usize,
 ) -> FlowResult<()> {
 	super::host::forget_knn_queries(program, group, state);
-	write_state(state)?.end_reads();
+	{
+		let spec = spec_of(program, state)?;
+		let write = write_state(state)?;
+		write.end_reads();
+		if !write.prefix && write.maintaining.is_empty() {
+			write.materialize.begin_statement(program, group, spec, ctx.function_registry());
+		} else {
+			write.materialize.reset();
+		}
+	}
 	let ran = run_write_pipelines(program, group, version, state, ctx, yielder, flush_at).await;
 	// The statement's reads end however its pipelines did: finished, failed,
 	// or left by a control-flow signal such as a `BREAK`. A block keeps the write state of a
@@ -1971,6 +2078,17 @@ pub(super) async fn run_write(
 	// transaction in its table.
 	if let Some(write) = state.write.as_deref_mut() {
 		write.end_reads();
+		write.materialize.discard_staged();
+	}
+	let flushed = cascade::flush_materialized(state).await;
+	if let Some(write) = state.write.as_deref_mut() {
+		write.materialize.reset();
+	}
+	match &ran {
+		Ok(()) | Err(ControlFlow::Break | ControlFlow::Continue | ControlFlow::Return(_)) => {
+			flushed?;
+		}
+		Err(ControlFlow::Err(_)) => {}
 	}
 	let ran = match ran {
 		Err(ControlFlow::Err(err)) => match crate::kvs::storage_error(&err) {
@@ -2322,6 +2440,7 @@ async fn run_targets(
 	for target in targets {
 		let mut subjects = match target {
 			super::program::Target::Scalar(scalar) => {
+				cascade::flush_materialized(state).await?;
 				let (this, forbidding) = ctx.enclosing_row();
 				let ctx = forbidding.as_ref().unwrap_or(ctx);
 				let value = super::host::host_scalar(program, scalar, ctx, this).await?;
@@ -2359,6 +2478,9 @@ async fn run_targets(
 			super::fuel::tick(ctx, 1).await?;
 			let mut rows = match subject {
 				Subject::Row(row) => {
+					if let Some(table) = row.table() {
+						cascade::before_subject_table(state, table).await?;
+					}
 					let write = write_state(state)?;
 					write.reads_subjects(false);
 					if !matches!(form, WriteForm::Create)
@@ -2369,6 +2491,7 @@ async fn run_targets(
 					Rows::One(Some(row))
 				}
 				Subject::Read(id) => {
+					cascade::before_subject_table(state, &id.table).await?;
 					let write = write_state(state)?;
 					write.reads_subjects(false);
 					if !matches!(form, WriteForm::Create) {
@@ -2377,6 +2500,7 @@ async fn run_targets(
 					Rows::One(Some(Box::new(read_subject(ctx, id).await?)))
 				}
 				Subject::Scan(table, range) => {
+					cascade::before_subject_table(state, &table).await?;
 					// The guaranteed record's table is the last bare table the
 					// caller may create a record on: one the gate denies that
 					// to writes no record, and evaluates no data clause for it.
@@ -2451,7 +2575,11 @@ async fn run_inserts(
 		None => None,
 	};
 	for value in insert_values(program, rows, state, ctx).await? {
-		write_state(state)?.row = Some(insert_row(value, &into, relation)?);
+		let row = insert_row(value, &into, relation)?;
+		if let Some(table) = row.table() {
+			cascade::before_subject_table(state, table).await?;
+		}
+		write_state(state)?.row = Some(row);
 		run_value_row(program, pipeline, Value::None, state, ctx).await?;
 		flush(state, yielder, flush_at, ctx).await?;
 	}
@@ -2530,6 +2658,30 @@ async fn insert_values(
 		InsertRowsSpec::Tuples(tuples) => {
 			let mut out = Vec::with_capacity(tuples.len());
 			for tuple in tuples {
+				// Fast path: plain top-level field assignments with constant values skip the
+				// async path-walk machinery and populate the row object directly.
+				if tuple.iter().all(|field| {
+					matches!(
+						(&field.place[..], &field.value),
+						(
+							[super::program::PlaceStepSpec::Field(_)],
+							super::program::HostScalar::Const(_)
+						)
+					)
+				}) {
+					let mut map = crate::val::Object::default();
+					for field in tuple {
+						if let (
+							[super::program::PlaceStepSpec::Field(name)],
+							super::program::HostScalar::Const(val),
+						) = (&field.place[..], &field.value)
+						{
+							map.insert(name.as_str(), Value::clone(val));
+						}
+					}
+					out.push(Value::Object(map));
+					continue;
+				}
 				// A fresh object per row, written through the tuple's places in
 				// the order the statement wrote them.
 				let mut row = Value::empty_object();
@@ -2605,7 +2757,11 @@ async fn run_edges(
 	for f in &froms {
 		for t in &tos {
 			let at = endpoint(through).await?;
-			write_state(state)?.row = Some(relate_row(at, f.clone(), t.clone())?);
+			let row = relate_row(at, f.clone(), t.clone())?;
+			if let Some(table) = row.table() {
+				cascade::before_subject_table(state, table).await?;
+			}
+			write_state(state)?.row = Some(row);
 			run_value_row(program, pipeline, Value::None, state, ctx).await?;
 			flush(state, yielder, flush_at, ctx).await?;
 		}
@@ -2751,6 +2907,10 @@ mod tests {
 			"UPDATE {} SET a = 1 WHERE city = 'London'",
 			"UPDATE {} SET copy = city",
 			"UPSERT {} SET a = 1 WHERE city = 'London'",
+			"DELETE {} WHERE id.city = 'London'",
+			"UPDATE {} SET a = 1 WHERE id.city = 'London'",
+			"UPDATE {} SET copy = id.city",
+			"UPSERT {} SET a = 1 WHERE id.city = 'London'",
 		] {
 			for (table, reads_key) in
 				[("reading", true), ("counter", true), ("mixed", false), ("plain", false)]

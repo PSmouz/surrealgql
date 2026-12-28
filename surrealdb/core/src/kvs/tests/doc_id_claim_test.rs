@@ -108,7 +108,7 @@ impl Outcome {
 }
 
 async fn open(rig: &Rig) -> Arc<Transaction> {
-	Arc::new(rig.ds.transaction_at(Write, rig.isolation).await.unwrap())
+	rig.ds.transaction_at(Write, rig.isolation).await.unwrap()
 }
 
 async fn statements(rig: &Rig, txn: &Arc<Transaction>, sql: &str) -> Vec<Result<String, String>> {
@@ -337,11 +337,11 @@ async fn table_ids(rig: &Rig) -> (NamespaceId, DatabaseId) {
 /// A write context over a transaction opened now, on the rig's isolation level.
 async fn write_context(rig: &Rig) -> crate::ctx::FrozenContext {
 	let mut ctx = rig.ds.setup_ctx().unwrap();
-	ctx.set_transaction(Arc::new(open_owned(rig).await));
+	ctx.set_transaction(open_owned(rig).await);
 	ctx.freeze()
 }
 
-async fn open_owned(rig: &Rig) -> Transaction {
+async fn open_owned(rig: &Rig) -> Arc<Transaction> {
 	rig.ds.transaction_at(Write, rig.isolation).await.unwrap()
 }
 

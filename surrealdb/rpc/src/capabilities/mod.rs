@@ -1061,12 +1061,20 @@ impl Capabilities {
 		self
 	}
 
+	pub fn allowed_arbitrary_query_mut(&mut self) -> &mut Targets<ArbitraryQueryTarget> {
+		&mut self.allow_arbitrary_query
+	}
+
 	pub fn without_arbitrary_query(
 		mut self,
 		deny_arbitrary_query: Targets<ArbitraryQueryTarget>,
 	) -> Self {
 		self.deny_arbitrary_query = deny_arbitrary_query;
 		self
+	}
+
+	pub fn denied_arbitrary_query_mut(&mut self) -> &mut Targets<ArbitraryQueryTarget> {
+		&mut self.deny_arbitrary_query
 	}
 
 	pub fn with_eval_query(mut self, allow_eval_query: Targets<EvalQueryTarget>) -> Self {

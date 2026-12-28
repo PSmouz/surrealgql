@@ -4,8 +4,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use surrealdb_kvs::api::{
-	Batch, GetMultiResult, KeysResult, RangeKeyVisitor, ScanChunkStats, ScanCursorKeys,
-	ScanCursorVals, ScanResult, Transactable,
+	Batch, GetMultiResult, GetMultiStats, KeysResult, Lent, RangeKeyVisitor, ScanChunkStats,
+	ScanCursorKeys, ScanCursorVals, ScanResult, Transactable,
 };
 use surrealdb_kvs::snapshot::ViewCapabilities;
 use surrealdb_kvs::timestamp::{BoxTimeStamp, BoxTimeStampImpl};
@@ -52,6 +52,9 @@ pub struct Transactor {
 	/// Out of line, so a transactor, which every transaction holds, stays small
 	/// in the futures that hold one.
 	record_writes: Option<Box<parking_lot::Mutex<RecordWrites>>>,
+	/// How many storage mutations this transaction has issued outside any
+	/// speculation, restored when a save point rolls back.
+	mutations: std::sync::atomic::AtomicU64,
 }
 
 /// How a clear of a range stands to the records of tables whose writes a
@@ -99,6 +102,7 @@ impl Transactor {
 			written: Default::default(),
 			absence: Default::default(),
 			record_writes,
+			mutations: std::sync::atomic::AtomicU64::new(0),
 		}
 	}
 
@@ -116,6 +120,28 @@ impl Transactor {
 			written: Default::default(),
 			absence: Default::default(),
 			record_writes: None,
+			mutations: std::sync::atomic::AtomicU64::new(0),
+		}
+	}
+
+	/// How many non-speculative storage mutations this transaction has made,
+	/// including range and prefix deletes whose byte counts are unknown.
+	#[inline]
+	pub fn write_mutations(&self) -> u64 {
+		self.mutations.load(std::sync::atomic::Ordering::Acquire)
+	}
+
+	/// Restore [`Self::write_mutations`] to the count saved when an enclosing
+	/// save point was opened.
+	#[inline]
+	pub(crate) fn restore_write_mutations(&self, mark: u64) {
+		self.mutations.store(mark, std::sync::atomic::Ordering::Release);
+	}
+
+	#[inline]
+	fn note_mutation(&self) {
+		if self.writeable() && !self.closed() {
+			self.mutations.fetch_add(1, std::sync::atomic::Ordering::Release);
 		}
 	}
 
@@ -437,11 +463,17 @@ impl Transactor {
 	/// Cancel a transaction.
 	///
 	/// This reverses all changes made within the transaction.
+	///
+	/// [`crate::Transaction::cancel`] is the cancel a caller wants: it runs the
+	/// rollback actions and releases what the transaction holds, and this one skips
+	/// both. This is crate-private and named apart from it, so that a `cancel()` on
+	/// a `Transaction` held outside an `Arc` fails to compile rather than reaching
+	/// this one through `Transaction`'s `Deref`.
 	#[cfg_attr(
 		feature = "observability",
 		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::tr", skip_all)
 	)]
-	pub async fn cancel(&self) -> Result<()> {
+	pub(crate) async fn storage_cancel(&self) -> Result<()> {
 		self.absence.discard().await;
 		self.inner.cancel().await
 	}
@@ -450,15 +482,17 @@ impl Transactor {
 	///
 	/// This attempts to commit all changes made within the transaction.
 	///
-	/// Crate-private: [`crate::Transaction::commit`] is the commit a caller wants.
-	/// It refuses a poisoned transaction and flushes the buffered index deltas into
-	/// the same transaction as the writes they describe, and reaching this one past
-	/// it — which `Transaction`'s `Deref` would otherwise allow — skips both.
+	/// [`crate::Transaction::commit`] is the commit a caller wants: it refuses a
+	/// poisoned transaction and flushes the buffered index deltas into the same
+	/// transaction as the writes they describe, and this one skips both. This is
+	/// crate-private and named apart from it, so that a `commit()` on a
+	/// `Transaction` held outside an `Arc` fails to compile rather than reaching
+	/// this one through `Transaction`'s `Deref`.
 	#[cfg_attr(
 		feature = "observability",
 		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::tr", skip_all)
 	)]
-	pub(crate) async fn commit(&self) -> Result<()> {
+	pub(crate) async fn storage_commit(&self) -> Result<()> {
 		self.absence.flush_all(self.inner.as_ref(), self.record_writes.as_deref()).await?;
 		self.inner.commit().await
 	}
@@ -612,6 +646,45 @@ impl Transactor {
 		self.inner.getm(keys, version).await
 	}
 
+	/// Fetch many keys as [`Self::getm`] does, lending each value to `visit` where the datastore
+	/// holds it instead of returning copies.
+	#[inline(never)]
+	pub fn getm_with<'a>(
+		&'a self,
+		keys: &'a [Key<'a>],
+		version: Option<u64>,
+		visit: &'a mut (dyn FnMut(usize, Option<Lent<'_>>) + Send),
+	) -> OutOfLine<impl Future<Output = Result<GetMultiStats>> + 'a> {
+		OutOfLine::new(self.getm_with_body(keys, version, visit))
+	}
+
+	/// [`Self::getm_with`]'s body, polled out of line.
+	async fn getm_with_body(
+		&self,
+		keys: &[Key<'_>],
+		version: Option<u64>,
+		visit: &mut (dyn FnMut(usize, Option<Lent<'_>>) + Send),
+	) -> Result<GetMultiStats> {
+		if self.absence.holds() {
+			self.absence
+				.guard_keys(self.inner.as_ref(), self.record_writes.as_deref(), keys)
+				.await?;
+		}
+		if version.is_none() && self.speculating() {
+			let mut stats = GetMultiStats::default();
+			for (at, key) in keys.iter().enumerate() {
+				let value = self.speculative_value(key).await?;
+				if let Some(value) = &value {
+					stats.records += 1;
+					stats.value_bytes += value.len() as u64;
+				}
+				visit(at, value.as_deref().map(Lent::Borrowed));
+			}
+			return Ok(stats);
+		}
+		self.inner.getm_with(keys, version, visit).await
+	}
+
 	/// Retrieve a specific range of keys from the datastore.
 	///
 	/// This function fetches all matching key-value pairs from the underlying
@@ -679,6 +752,9 @@ impl Transactor {
 			}
 		}
 		.await;
+		if written.is_ok() {
+			self.note_mutation();
+		}
 		self.end_write(doc);
 		written
 	}
@@ -712,6 +788,9 @@ impl Transactor {
 			}
 			None => Vec::new(),
 		};
+		if !entries.is_empty() {
+			self.note_mutation();
+		}
 		let written = self.inner.setm(entries).await;
 		if written.is_ok() && !tables.is_empty() {
 			self.with_record_writes(|writes| {
@@ -752,6 +831,9 @@ impl Transactor {
 			}
 			None => Vec::new(),
 		};
+		if !keys.is_empty() {
+			self.note_mutation();
+		}
 		let written = self.inner.delm(keys).await;
 		if written.is_ok() && !tables.is_empty() {
 			self.with_record_writes(|writes| {
@@ -795,6 +877,9 @@ impl Transactor {
 			}
 		}
 		.await;
+		if written.is_ok() {
+			self.note_mutation();
+		}
 		self.end_write(doc);
 		written
 	}
@@ -844,6 +929,9 @@ impl Transactor {
 			}
 		}
 		.await;
+		if written.is_ok() {
+			self.note_mutation();
+		}
 		self.end_write(doc);
 		written
 	}
@@ -889,6 +977,9 @@ impl Transactor {
 			}
 			Err(e) => Err(e),
 		};
+		if written.is_ok() {
+			self.note_mutation();
+		}
 		self.end_write(doc);
 		written
 	}
@@ -966,6 +1057,9 @@ impl Transactor {
 			}
 		}
 		.await;
+		if written.is_ok() {
+			self.note_mutation();
+		}
 		self.end_write(doc);
 		written
 	}
@@ -1003,6 +1097,9 @@ impl Transactor {
 			}
 		}
 		.await;
+		if written.is_ok() {
+			self.note_mutation();
+		}
 		self.end_write(doc);
 		written
 	}
@@ -1053,6 +1150,9 @@ impl Transactor {
 			}
 		}
 		.await;
+		if written.is_ok() {
+			self.note_mutation();
+		}
 		self.end_write(doc);
 		written
 	}
@@ -1083,8 +1183,16 @@ impl Transactor {
 					.await?;
 			}
 			match self.notes_clear(&rng).await {
-				Ok(false) => self.inner.delr(rng).await,
+				Ok(false) => {
+					if !rng.is_empty() {
+						self.note_mutation();
+					}
+					self.inner.delr(rng).await
+				}
 				Ok(true) => {
+					if !rng.is_empty() {
+						self.note_mutation();
+					}
 					let written = self.inner.delr(rng.as_borrowed()).await;
 					if written.is_ok() {
 						self.note_clear(&rng);
@@ -1126,6 +1234,9 @@ impl Transactor {
 			}
 		}
 		.await;
+		if written.is_ok() {
+			self.note_mutation();
+		}
 		self.end_write(doc);
 		written
 	}
@@ -1166,6 +1277,9 @@ impl Transactor {
 			}
 		}
 		.await;
+		if written.is_ok() {
+			self.note_mutation();
+		}
 		self.end_write(doc);
 		written
 	}
@@ -1190,8 +1304,16 @@ impl Transactor {
 					.await?;
 			}
 			match self.notes_clear(&rng).await {
-				Ok(false) => self.inner.clrr(rng).await,
+				Ok(false) => {
+					if !rng.is_empty() {
+						self.note_mutation();
+					}
+					self.inner.clrr(rng).await
+				}
 				Ok(true) => {
+					if !rng.is_empty() {
+						self.note_mutation();
+					}
 					let written = self.inner.clrr(rng.as_borrowed()).await;
 					if written.is_ok() {
 						self.note_clear(&rng);

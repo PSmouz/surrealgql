@@ -3,6 +3,7 @@ use surrealdb_types::{SqlFormat, ToSql};
 use crate::iam::ConfigKind;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RemoveConfigStatement {
 	pub kind: ConfigKind,
 	pub if_exists: bool,

@@ -40,10 +40,12 @@ pub async fn new_ds(
 
 /// Asserts how a write the session may not make is refused.
 ///
-/// A principal addressing a namespace or database outside the one it is
-/// authenticated for is refused with `NotAllowed` before the table is
-/// consulted. A principal inside its own tenant whose role or table
-/// permissions reject the record sees a statement that matched nothing.
+/// A system principal (`ROOT`, `NAMESPACE`, `DATABASE`) lacking authority,
+/// either outside its tenant or holding only `Role::Viewer` inside it, is
+/// refused with `NotAllowed` before any table `PERMISSIONS` clause is
+/// consulted. A guest (`Level::No`) or record-access (`Level::Record`) caller
+/// inside its tenant carries no IAM role and sees a statement filtered by table
+/// `PERMISSIONS` to an empty result.
 pub fn assert_write_refused(
 	level: &Level,
 	ns: &str,
@@ -51,17 +53,19 @@ pub fn assert_write_refused(
 	res: Result<Value, TypesError>,
 	msg: &str,
 ) {
-	let outside = match level {
-		Level::Namespace(own) => own != ns,
-		Level::Database(own_ns, own_db) => own_ns != ns || own_db != db,
-		Level::No | Level::Root | Level::Record(..) => false,
+	let refuses_with_iam_error = match level {
+		Level::Root | Level::Namespace(_) | Level::Database(_, _) => true,
+		Level::Record(own_ns, own_db, _) => own_ns != ns || own_db != db,
+		Level::No => false,
 	};
 	match res {
-		Err(err) if outside => {
+		Err(err) if refuses_with_iam_error => {
 			assert!(err.is_not_allowed(), "{msg}: expected NotAllowed, got {err}")
 		}
 		Err(err) => panic!("{msg}: expected an empty result inside the tenant, got {err}"),
-		Ok(res) if outside => panic!("{msg}: expected NotAllowed outside the tenant, got {res:?}"),
+		Ok(res) if refuses_with_iam_error => {
+			panic!("{msg}: expected NotAllowed, got {res:?}")
+		}
 		Ok(res) => assert!(res == Value::Array(Default::default()), "{msg}: {res:?}"),
 	}
 }
@@ -93,9 +97,9 @@ pub async fn iam_run_case(
 	owner_sess.au = Arc::new(Auth::for_root(Role::Owner));
 
 	if use_ns && let Some(ns) = &sess.ns {
-		ds.execute(&format!("USE NS {ns}"), &owner_sess, None)
+		ds.execute(&format!("DEFINE NAMESPACE {ns}"), &owner_sess, None)
 			.await
-			.expect("IAM case: USE NS failed");
+			.expect("IAM case: DEFINE NAMESPACE failed");
 	}
 	if use_db && let Some(db) = &sess.db {
 		ds.execute(&format!("USE DB {db}"), &owner_sess, None)

@@ -14,6 +14,7 @@ pub struct Query {
 /// How a transaction-bound staleness is written: a literal or a parameter
 /// resolved when the transaction opens.
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Staleness {
 	Duration(std::time::Duration),
 	Param(String),
@@ -28,6 +29,7 @@ pub struct ReadOnly {
 
 /// The isolation level a transaction is opened at.
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum IsolationLevel {
 	/// The conflict set is the transaction's writes.
 	Snapshot,
@@ -37,6 +39,7 @@ pub enum IsolationLevel {
 
 /// The options of a `BEGIN` statement. The default is a plain `BEGIN`.
 #[derive(Clone, Eq, PartialEq, Hash, Debug, Default)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BeginOptions {
 	pub isolation: Option<IsolationLevel>,
 	pub read_only: Option<ReadOnly>,
@@ -72,6 +75,7 @@ impl ToSql for BeginOptions {
 }
 
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum TopLevelExpr {
 	Begin(BeginOptions),
 	Cancel,

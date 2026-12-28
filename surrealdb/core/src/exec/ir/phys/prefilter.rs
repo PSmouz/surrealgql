@@ -77,7 +77,9 @@ pub(crate) fn run(ir: &mut Ir, facts: &mut FactCache, cx: &PhysCx<'_>) -> Result
 	ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
 		if matches!(
 			ir.op(op).map(|data| &data.kind),
-			Some(OpKind::Phys(PhysOp::TableScan(_) | PhysOp::KeyRangeScan(_)))
+			Some(OpKind::Phys(
+				PhysOp::TableScan(_) | PhysOp::KeyRangeScan(_) | PhysOp::IndexScan(_)
+			))
 		) {
 			scans.push(op);
 		}
@@ -89,6 +91,7 @@ pub(crate) fn run(ir: &mut Ir, facts: &mut FactCache, cx: &PhysCx<'_>) -> Result
 		let held = match ir.op(scan).map(|data| &data.kind) {
 			Some(OpKind::Phys(PhysOp::TableScan(attrs))) => &attrs.prefilter,
 			Some(OpKind::Phys(PhysOp::KeyRangeScan(attrs))) => &attrs.prefilter,
+			Some(OpKind::Phys(PhysOp::IndexScan(attrs))) => &attrs.prefilter,
 			_ => continue,
 		};
 		if *held != shape {
@@ -101,6 +104,7 @@ pub(crate) fn run(ir: &mut Ir, facts: &mut FactCache, cx: &PhysCx<'_>) -> Result
 		rw.update_kind(scan, |kind| match kind {
 			OpKind::Phys(PhysOp::TableScan(attrs)) => attrs.prefilter = shape,
 			OpKind::Phys(PhysOp::KeyRangeScan(attrs)) => attrs.prefilter = shape,
+			OpKind::Phys(PhysOp::IndexScan(attrs)) => attrs.prefilter = shape,
 			OpKind::Phys(_) | OpKind::Expr(_) | OpKind::Logical(_) => {}
 		})?;
 	}
@@ -110,11 +114,28 @@ pub(crate) fn run(ir: &mut Ir, facts: &mut FactCache, cx: &PhysCx<'_>) -> Result
 /// The prefilter of the scan `scan`, or `None` where the conditions of the module do not hold.
 fn prefilter_of(ir: &Ir, cx: &PhysCx<'_>, scan: OpId) -> Option<PreDecodeShape> {
 	let data = ir.op(scan)?;
-	let (key, fields, catalogued) = match &data.kind {
-		OpKind::Phys(PhysOp::TableScan(attrs)) => {
-			if attrs.lightweight {
+	match &data.kind {
+		OpKind::Phys(PhysOp::TableScan(attrs)) if !attrs.lightweight => {}
+		OpKind::Phys(PhysOp::KeyRangeScan(_) | PhysOp::IndexScan(_)) => {}
+		OpKind::Phys(_) | OpKind::Expr(_) | OpKind::Logical(_) => return None,
+	}
+	// Extract the candidate predicate shape before locking the catalog memo: most parameterized or
+	// key-part filters fail `shape_of` immediately without needing the table's field list.
+	let (shape, is_write_cond) = match predicate_region(ir, scan) {
+		Some((filter, row)) => {
+			let site = conjunct::site(ir, filter)?;
+			if site.once {
 				return None;
 			}
+			(shape_of(ir, row, site.root)?, false)
+		}
+		None => {
+			let (row, root) = write_condition(ir, scan)?;
+			(shape_of(ir, row, root)?, true)
+		}
+	};
+	let (key, fields, catalogued) = match &data.kind {
+		OpKind::Phys(PhysOp::TableScan(attrs)) => {
 			// A read at a stamp only the run evaluates is answered under its own key; the key
 			// structure it answers is the table's.
 			let version = match ir.snapshot(data.snapshot) {
@@ -130,6 +151,9 @@ fn prefilter_of(ir: &Ir, cx: &PhysCx<'_>, scan: OpId) -> Option<PreDecodeShape> 
 			}
 		}
 		OpKind::Phys(PhysOp::KeyRangeScan(attrs)) => {
+			if shape.reads_key_component(&attrs.access.key) {
+				return None;
+			}
 			let answers: SourceKey =
 				(attrs.table.clone(), attrs.read.with.clone(), ReadVersion::Current);
 			let (fields, catalogued) = match cx.physical.table_answers(&answers) {
@@ -138,27 +162,26 @@ fn prefilter_of(ir: &Ir, cx: &PhysCx<'_>, scan: OpId) -> Option<PreDecodeShape> 
 					(Arc::from(Vec::new()), false)
 				}
 			};
-			(Some(Arc::clone(&attrs.access.key)), fields, catalogued)
+			(None, fields, catalogued)
+		}
+		OpKind::Phys(PhysOp::IndexScan(attrs)) => {
+			let version = match ir.snapshot(data.snapshot) {
+				Some(Snapshot::Version(_)) => ReadVersion::Deferred,
+				Some(Snapshot::Current) | None => ReadVersion::Current,
+			};
+			let answers: SourceKey = (attrs.table.clone(), attrs.read.with.clone(), version);
+			match cx.physical.table_answers(&answers) {
+				CatalogAnswer::Found(found) => (found.key.clone(), Arc::clone(&found.fields), true),
+				CatalogAnswer::NotLoaded | CatalogAnswer::Unknown | CatalogAnswer::Absent => {
+					return None;
+				}
+			}
 		}
 		OpKind::Phys(_) | OpKind::Expr(_) | OpKind::Logical(_) => return None,
 	};
-	let shape = match predicate_region(ir, scan) {
-		Some((filter, row)) => {
-			let site = conjunct::site(ir, filter)?;
-			if site.once {
-				return None;
-			}
-			shape_of(ir, row, site.root)?
-		}
-		None => {
-			let (row, root) = write_condition(ir, scan)?;
-			let shape = shape_of(ir, row, root)?;
-			if !catalogued || !reads_stored_fields(&shape, &fields) {
-				return None;
-			}
-			shape
-		}
-	};
+	if is_write_cond && (!catalogued || !reads_stored_fields(&shape, &fields)) {
+		return None;
+	}
 	if key.as_deref().is_some_and(|key| shape.reads_key_component(key)) {
 		return None;
 	}

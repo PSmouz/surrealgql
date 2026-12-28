@@ -27,6 +27,7 @@ use crate::exec::ir::core::location::{LocOrigin, Location};
 use crate::exec::ir::core::rewriter::{InsertPoint, OpSpec, Rewriter};
 use crate::exec::ir::expr::ops::{ExprOp, ExprTag};
 use crate::exec::ir::iface::catalog::EffectCx;
+use crate::exec::ir::iface::conversion::EliminationReason;
 use crate::exec::ir::iface::effects::{ElemPath, FieldSet, KeyOf, Multiplicity};
 use crate::exec::ir::iface::fallibility::Fallibility;
 use crate::exec::ir::iface::frame::FrameTable;
@@ -1161,6 +1162,7 @@ fn layer_over_column(body: OpKind) -> (Ir, OpId) {
 		computed: Vec::new(),
 		sort_keys: Vec::new(),
 		judged: None,
+		key_positions: None,
 	};
 	let layer = rw
 		.create(at, spec(OpKind::Logical(LogOp::Project(Box::new(attrs))), &[row], 1))
@@ -1221,6 +1223,65 @@ fn the_effect_memo_answers_only_the_context_it_was_computed_in() {
 	assert!(!known.set.contains(EffectSet::WRITES_DATA), "{:?}", known.set);
 	let again = effects::of_with(&ir, &mut facts, &unknown.cx(), visible);
 	assert_eq!(again, blind, "each context keeps its own answer");
+}
+
+#[test]
+fn a_rewrite_that_adds_or_removes_a_closure_taker_flips_the_reads_outside_memo() {
+	// The memo of "reads outside its subtree" is read at the generation of the op, which every
+	// rewrite of a descendant bumps, so a rewrite never leaves the old answer standing.
+	let env = Env::new();
+	let (mut ir, layer) = layer_over_column(OpKind::Expr(ExprOp::Literal(Box::new(Value::None))));
+	let mut facts = FactCache::new();
+	// The first answer memoises the region-local facts; the answers after it consult the
+	// reads-outside memo before serving them
+	for _ in 0..2 {
+		effects::of_with(&ir, &mut facts, &env.cx(), layer);
+		effects::summary_closure_free(&ir, &mut facts, &env.cx(), layer);
+	}
+	assert_eq!(
+		facts.reads_outside(layer, ir.generation(layer)),
+		Some(false),
+		"the clean subtree is memoised as reading nothing outside it"
+	);
+
+	let frame = ir.op(layer).expect("the layer exists").regions[0];
+	let block = ir.region(frame).expect("the field frame exists").blocks[0];
+	let closing =
+		*ir.block(block).expect("the block exists").ops.last().expect("the frame's yield");
+	let taker = Rewriter::new(&mut ir, &mut facts)
+		.create(
+			InsertPoint::Before(closing),
+			OpSpec {
+				kind: OpKind::Expr(ExprOp::call(Function::Normal("array::map".to_owned()))),
+				operands: Default::default(),
+				results: std::iter::once(TypeKnowledge::Unknown).collect(),
+				frame: FrameId::new(0),
+				snapshot: SnapshotId::new(0),
+				loc: Location {
+					stmt: 0,
+					span: None,
+					origin: LocOrigin::Synthesized,
+				},
+			},
+		)
+		.expect("the closure taker is created");
+	assert!(
+		effects::reads_outside_subtree(&ir, &mut facts, layer),
+		"a closure taker in a nested region makes the subtree read outside it"
+	);
+	// The answers served after the rewrite agree with the memo
+	effects::of_with(&ir, &mut facts, &env.cx(), layer);
+	effects::summary_closure_free(&ir, &mut facts, &env.cx(), layer);
+	assert_eq!(facts.reads_outside(layer, ir.generation(layer)), Some(true));
+
+	Rewriter::new(&mut ir, &mut facts)
+		.erase(taker, EliminationReason::DeadPure)
+		.expect("the closure taker is erased");
+	assert!(
+		!effects::reads_outside_subtree(&ir, &mut facts, layer),
+		"erasing the closure taker restores the clean answer"
+	);
+	assert_eq!(facts.reads_outside(layer, ir.generation(layer)), Some(false));
 }
 
 #[tokio::test]

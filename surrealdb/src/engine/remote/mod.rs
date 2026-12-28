@@ -501,7 +501,7 @@ mod test {
 
 		assert_converts(
 			&request,
-			|i| surrealdb_rpc::wire::encode(i.clone()).unwrap(),
+			|i| surrealdb_rpc::wire::encode(i).unwrap(),
 			|b| surrealdb_rpc::wire::decode(&b).unwrap(),
 		);
 	}

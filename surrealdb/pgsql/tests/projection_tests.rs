@@ -225,6 +225,37 @@ fn test_projection_ddl_and_prepared() {
 }
 
 #[test]
+fn test_projection_materialized_view_statements() {
+	let create = parse_statement(
+		"CREATE MATERIALIZED VIEW IF NOT EXISTS mv (a) USING heap AS SELECT id FROM users WITH NO DATA;",
+	)
+	.expect("parse CREATE MATERIALIZED VIEW");
+	let json = create.to_pg_query_json();
+	let node = &json["RawStmt"]["stmt"]["CreateTableAsStmt"];
+	assert_eq!(node["objtype"], "OBJECT_MATVIEW");
+	assert_eq!(node["if_not_exists"], true);
+	let into = &node["into"]["IntoClause"];
+	assert_eq!(into["rel"]["RangeVar"]["relname"], "mv");
+	assert_eq!(into["accessMethod"], "heap");
+	assert_eq!(into["skipData"], true);
+	assert_eq!(into["colNames"][0]["String"]["sval"], "a");
+	assert!(node["query"]["SelectStmt"].is_object());
+
+	let refresh = parse_statement("REFRESH MATERIALIZED VIEW CONCURRENTLY mv WITH NO DATA;")
+		.expect("parse REFRESH MATERIALIZED VIEW");
+	let json = refresh.to_pg_query_json();
+	let node = &json["RawStmt"]["stmt"]["RefreshMatViewStmt"];
+	assert_eq!(node["concurrent"], true);
+	assert_eq!(node["skipData"], true);
+	assert_eq!(node["relation"]["relname"], "mv");
+
+	let drop = parse_statement("DROP MATERIALIZED VIEW IF EXISTS mv;")
+		.expect("parse DROP MATERIALIZED VIEW");
+	let json = drop.to_pg_query_json();
+	assert_eq!(json["RawStmt"]["stmt"]["DropStmt"]["removeType"], "OBJECT_MATVIEW");
+}
+
+#[test]
 fn test_conformance_ratchet_evaluation() {
 	let mut ratchet = ConformanceRatchet::new();
 

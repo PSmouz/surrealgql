@@ -8,7 +8,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::expr::function::{Function, FunctionCall};
 use crate::expr::lookup::{Lookup, LookupSubject};
@@ -34,6 +34,11 @@ pub struct ComputedDeps {
 	/// etc.) that could access arbitrary fields at runtime. If such a field is
 	/// needed by a query, ALL computed fields must be evaluated.
 	pub is_complete: bool,
+	/// Whether the expression reads the current row as a whole or through an
+	/// unnamed row access (such as bare `$this` / `$self`, `@`, `$this.*`,
+	/// `$this[$k]`, a dynamic `type::field(...)`, or a function whose body
+	/// evaluates against the row).
+	pub reads_whole_row: bool,
 }
 
 /// Extract computed field dependencies from an expression.
@@ -53,6 +58,7 @@ pub fn extract_computed_deps_binding(expr: &Expr, bound: &[&str]) -> ComputedDep
 	let mut extractor = FieldDependencyExtractor {
 		deps: HashSet::new(),
 		is_complete: true,
+		reads_whole_row: false,
 		bound,
 		nested: 0,
 	};
@@ -65,6 +71,7 @@ pub fn extract_computed_deps_binding(expr: &Expr, bound: &[&str]) -> ComputedDep
 			fields
 		},
 		is_complete: extractor.is_complete,
+		reads_whole_row: extractor.reads_whole_row,
 	}
 }
 
@@ -107,6 +114,7 @@ fn is_plain_lookup(lookup: &Lookup) -> bool {
 		limit,
 		start,
 		alias,
+		mark: _,
 	} = lookup;
 	expr.is_none()
 		&& cond.is_none()
@@ -125,6 +133,9 @@ struct FieldDependencyExtractor<'b> {
 	deps: HashSet<String>,
 	/// Whether all dependencies could be statically determined.
 	is_complete: bool,
+	/// Whether the expression reads the analysed document as a whole or through
+	/// an unnamed row access.
+	reads_whole_row: bool,
 	/// The parameters the expression is evaluated with bound to values other
 	/// than the row.
 	bound: &'b [&'b str],
@@ -147,6 +158,24 @@ impl Visitor for FieldDependencyExtractor<'_> {
 	type Error = std::convert::Infallible;
 
 	fn visit_idiom(&mut self, idiom: &Idiom) -> Result<(), Self::Error> {
+		if self.nested == 0
+			&& let Some(
+				Part::All
+				| Part::Flatten
+				| Part::Last
+				| Part::First
+				| Part::Doc
+				| Part::Where(_)
+				| Part::Value(_)
+				| Part::Destructure(_)
+				| Part::Optional
+				| Part::Recurse(_, _, _)
+				| Part::RepeatRecurse
+				| Part::Method(_, _),
+			) = idiom.0.first()
+		{
+			self.reads_whole_row = true;
+		}
 		// Try to extract a root field name from the idiom, skipping the
 		// `$this`/`$self`/`$parent` prefix when present. Returns the number
 		// of leading parts that were consumed (0, 1, or 2).
@@ -279,9 +308,16 @@ impl Visitor for FieldDependencyExtractor<'_> {
 
 			// === Opaque (flip, do not walk) ===
 			// Any other parameter is resolved at runtime and may bind to
-			// anything, the row included.
-			Expr::Param(_) => {
+			// anything, the row included. `$this` and `$self` in the outer
+			// scope (and `$parent` in a direct subquery or filter) directly
+			// name the analysed document as a whole.
+			Expr::Param(param) => {
 				self.is_complete = false;
+				if (matches!(param.as_str(), "this" | "self") && self.nested == 0)
+					|| (param.as_str() == "parent" && self.nested == 1)
+				{
+					self.reads_whole_row = true;
+				}
 			}
 
 			// === Function calls: projection-aware, opaque bodies flip ===
@@ -381,6 +417,9 @@ impl Visitor for FieldDependencyExtractor<'_> {
 			// walk does not attribute to `deps`, so the listing is incomplete.
 			Part::Doc => {
 				self.is_complete = false;
+				if self.nested == 0 {
+					self.reads_whole_row = true;
+				}
 			}
 
 			// Inside `[WHERE ...]`, bare fields and `$this` refer to the element
@@ -471,6 +510,9 @@ impl FieldDependencyExtractor<'_> {
 				..
 			} => {
 				self.is_complete = false;
+				if self.nested == 0 {
+					self.reads_whole_row = true;
+				}
 			}
 		}
 		call.visit(self)?;
@@ -491,10 +533,16 @@ impl FieldDependencyExtractor<'_> {
 				}
 				None => {
 					self.is_complete = false;
+					if self.nested == 0 {
+						self.reads_whole_row = true;
+					}
 				}
 			},
 			_ => {
 				self.is_complete = false;
+				if self.nested == 0 {
+					self.reads_whole_row = true;
+				}
 			}
 		}
 	}
@@ -506,16 +554,25 @@ impl FieldDependencyExtractor<'_> {
 	fn analyse_type_fields(&mut self, args: &[Expr]) {
 		let [Expr::Literal(Literal::Array(items))] = args else {
 			self.is_complete = false;
+			if self.nested == 0 {
+				self.reads_whole_row = true;
+			}
 			return;
 		};
 		let mut pending = Vec::with_capacity(items.len());
 		for item in items {
 			let Expr::Literal(Literal::String(s)) = item else {
 				self.is_complete = false;
+				if self.nested == 0 {
+					self.reads_whole_row = true;
+				}
 				return;
 			};
 			let Some(root) = parse_idiom_root(s.as_str()) else {
 				self.is_complete = false;
+				if self.nested == 0 {
+					self.reads_whole_row = true;
+				}
 				return;
 			};
 			pending.push(root);
@@ -618,8 +675,72 @@ pub fn topological_sort_computed_fields(fields: &[(String, Vec<String>)]) -> Vec
 	// If there are remaining nodes (cycle), append them to avoid silently dropping fields.
 	// Cycles should be caught at DEFINE time, but this is a safety net.
 	if result.len() < fields.len() {
-		for idx in 0..fields.len() {
-			if !result.contains(&idx) {
+		let mut seen = vec![false; fields.len()];
+		for &idx in &result {
+			seen[idx] = true;
+		}
+		for (idx, is_seen) in seen.iter().enumerate() {
+			if !is_seen {
+				result.push(idx);
+			}
+		}
+	}
+
+	result
+}
+
+/// Topologically sort computed field indices by their dependencies, placing
+/// fields whose bodies read the row as a whole (`reads_whole_row == true`)
+/// after fields that do not, with ties broken in slice order.
+pub fn topological_sort_computed_fields_whole_row(
+	fields: &[(String, Vec<String>, bool)],
+) -> Vec<usize> {
+	if fields.is_empty() {
+		return Vec::new();
+	}
+
+	let name_to_idx: HashMap<&str, usize> =
+		fields.iter().enumerate().map(|(i, (name, _, _))| (name.as_str(), i)).collect();
+
+	let mut in_degree = vec![0usize; fields.len()];
+	let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); fields.len()];
+
+	for (idx, (_, deps, _)) in fields.iter().enumerate() {
+		for dep in deps {
+			if let Some(&dep_idx) = name_to_idx.get(dep.as_str())
+				&& dep_idx != idx
+				&& !dependents[dep_idx].contains(&idx)
+			{
+				in_degree[idx] += 1;
+				dependents[dep_idx].push(idx);
+			}
+		}
+	}
+
+	let rank = |idx: usize| (fields[idx].2, idx);
+	let mut ready: BTreeSet<(bool, usize)> =
+		in_degree.iter().enumerate().filter(|(_, deg)| **deg == 0).map(|(i, _)| rank(i)).collect();
+
+	let mut result = Vec::with_capacity(fields.len());
+	while let Some(first) = ready.iter().next().copied() {
+		ready.remove(&first);
+		let idx = first.1;
+		result.push(idx);
+		for &dependent in &dependents[idx] {
+			in_degree[dependent] -= 1;
+			if in_degree[dependent] == 0 {
+				ready.insert(rank(dependent));
+			}
+		}
+	}
+
+	if result.len() < fields.len() {
+		let mut seen = vec![false; fields.len()];
+		for &idx in &result {
+			seen[idx] = true;
+		}
+		for (idx, is_seen) in seen.iter().enumerate() {
+			if !is_seen {
 				result.push(idx);
 			}
 		}
@@ -1445,6 +1566,7 @@ mod tests {
 			ComputedDeps {
 				fields: vec!["b".to_string(), "c".to_string()],
 				is_complete: true,
+				reads_whole_row: false,
 			},
 		);
 		computed.insert(
@@ -1452,6 +1574,7 @@ mod tests {
 			ComputedDeps {
 				fields: vec![],
 				is_complete: true,
+				reads_whole_row: false,
 			},
 		);
 		computed.insert(
@@ -1459,6 +1582,7 @@ mod tests {
 			ComputedDeps {
 				fields: vec!["d".to_string()],
 				is_complete: true,
+				reads_whole_row: false,
 			},
 		);
 
@@ -1479,6 +1603,7 @@ mod tests {
 			ComputedDeps {
 				fields: vec!["b".to_string()],
 				is_complete: false,
+				reads_whole_row: false,
 			},
 		);
 		computed.insert(
@@ -1486,6 +1611,7 @@ mod tests {
 			ComputedDeps {
 				fields: vec![],
 				is_complete: true,
+				reads_whole_row: false,
 			},
 		);
 
@@ -1503,6 +1629,7 @@ mod tests {
 			ComputedDeps {
 				fields: vec!["b".to_string(), "c".to_string()],
 				is_complete: true,
+				reads_whole_row: false,
 			},
 		);
 		computed.insert(
@@ -1510,6 +1637,7 @@ mod tests {
 			ComputedDeps {
 				fields: vec![],
 				is_complete: true,
+				reads_whole_row: false,
 			},
 		);
 		computed.insert(
@@ -1517,6 +1645,7 @@ mod tests {
 			ComputedDeps {
 				fields: vec![],
 				is_complete: true,
+				reads_whole_row: false,
 			},
 		);
 		computed.insert(
@@ -1524,6 +1653,7 @@ mod tests {
 			ComputedDeps {
 				fields: vec!["y".to_string()],
 				is_complete: true,
+				reads_whole_row: false,
 			},
 		);
 
@@ -1533,5 +1663,28 @@ mod tests {
 		assert!(required.contains("b"));
 		assert!(!required.contains("a"));
 		assert!(!required.contains("x"));
+	}
+
+	#[test]
+	fn whole_row_detection_distinguishes_row_from_field_and_other_params() {
+		let parse = |s: &str| crate::parser::expr(s).unwrap();
+		assert!(extract(&parse("$this")).reads_whole_row);
+		assert!(extract(&parse("$self")).reads_whole_row);
+		assert!(extract(&parse("object::keys($this)")).reads_whole_row);
+		assert!(extract(&parse("$this.*")).reads_whole_row);
+		assert!(extract(&parse("$this[$k]")).reads_whole_row);
+		assert!(extract(&parse("@.b")).reads_whole_row);
+		assert!(extract(&parse("(SELECT * FROM other WHERE x = $parent)")).reads_whole_row);
+
+		assert!(!extract(&parse("$this.b")).reads_whole_row);
+		assert!(!extract(&parse("$self['b']")).reads_whole_row);
+		assert!(!extract(&parse("b + 1")).reads_whole_row);
+		assert!(!extract(&parse("$value * 10")).reads_whole_row);
+		assert!(!extract(&parse("$before")).reads_whole_row);
+		assert!(!extract(&parse("$input")).reads_whole_row);
+		assert!(!extract(&parse("$auth.id")).reads_whole_row);
+		assert!(!extract(&parse("(SELECT $this FROM other)")).reads_whole_row);
+		assert!(!extract(&parse("(SELECT * FROM other WHERE x = $parent.b)")).reads_whole_row);
+		assert!(!extract(&parse("arr[WHERE @.x > 0]")).reads_whole_row);
 	}
 }

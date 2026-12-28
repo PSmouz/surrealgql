@@ -38,9 +38,12 @@ async fn trace_of(
 	setup: &str,
 	sql: &str,
 ) -> Vec<(Class, String)> {
-	// Run once with the window closed to warm the catalog and statement caches.
-	run(ds, ses, setup).await;
-	run(ds, ses, sql).await;
+	// Run twice with the window closed to warm the catalog and statement caches: a statement
+	// is compiled on its second run and served the kept compilation from its third.
+	for _ in 0..2 {
+		run(ds, ses, setup).await;
+		run(ds, ses, sql).await;
+	}
 	run(ds, ses, setup).await;
 	stats.reset();
 	stats.set_enabled(true);

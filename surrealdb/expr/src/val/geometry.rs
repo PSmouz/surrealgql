@@ -766,6 +766,76 @@ impl Geometry {
 			}
 		}
 	}
+
+	/// Whether `self` and `other` are written alike: of one kind and shape, with every coordinate
+	/// of equal bits. A NaN coordinate equals a NaN of the same bits and `-0.0` does not equal
+	/// `0.0`, so every geometry is written like itself, which `==` does not hold for a geometry
+	/// with a NaN coordinate. Geometries written alike hash alike.
+	///
+	/// This is the equality of a geometry held as a literal of an expression, where a float
+	/// compares by its bits.
+	pub fn written_alike(&self, other: &Self) -> bool {
+		fn coord(a: &Coord, b: &Coord) -> bool {
+			a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+		}
+
+		fn line(a: &LineString, b: &LineString) -> bool {
+			a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|(a, b)| coord(a, b))
+		}
+
+		fn polygon(a: &Polygon, b: &Polygon) -> bool {
+			line(a.exterior(), b.exterior())
+				&& a.interiors().len() == b.interiors().len()
+				&& a.interiors().iter().zip(b.interiors()).all(|(a, b)| line(a, b))
+		}
+
+		// Exhaustive over `self`, so a new variant does not compile until it has its own
+		// comparison; each `let ... else` is taken only for a kind mismatch.
+		match self {
+			Self::Point(a) => {
+				let Self::Point(b) = other else {
+					return false;
+				};
+				coord(&a.0, &b.0)
+			}
+			Self::Line(a) => {
+				let Self::Line(b) = other else {
+					return false;
+				};
+				line(a, b)
+			}
+			Self::Polygon(a) => {
+				let Self::Polygon(b) = other else {
+					return false;
+				};
+				polygon(a, b)
+			}
+			Self::MultiPoint(a) => {
+				let Self::MultiPoint(b) = other else {
+					return false;
+				};
+				a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|(a, b)| coord(&a.0, &b.0))
+			}
+			Self::MultiLine(a) => {
+				let Self::MultiLine(b) = other else {
+					return false;
+				};
+				a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|(a, b)| line(a, b))
+			}
+			Self::MultiPolygon(a) => {
+				let Self::MultiPolygon(b) = other else {
+					return false;
+				};
+				a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|(a, b)| polygon(a, b))
+			}
+			Self::Collection(a) => {
+				let Self::Collection(b) = other else {
+					return false;
+				};
+				a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.written_alike(b))
+			}
+		}
+	}
 }
 
 impl PartialOrd for Geometry {
@@ -1314,6 +1384,45 @@ mod test {
 			Geometry::MultiLine(v) => Public::MultiLine(v),
 			Geometry::MultiPolygon(v) => Public::MultiPolygon(v),
 			Geometry::Collection(v) => Public::Collection(v.iter().map(to_public).collect()),
+		}
+	}
+
+	/// Every geometry is written like itself, a NaN coordinate included, and like no geometry of
+	/// another kind, shape or coordinate bits; geometries written alike hash alike.
+	#[test]
+	fn a_geometry_is_written_like_itself_and_nothing_else() {
+		use std::hash::{BuildHasher, RandomState};
+
+		let nan_b = f64::from_bits(f64::NAN.to_bits() ^ 1);
+		let ring = |x: f64| {
+			LineString::new(vec![
+				Coord::from((x, 0.0)),
+				Coord::from((1.0, 0.0)),
+				Coord::from((1.0, 1.0)),
+				Coord::from((x, 0.0)),
+			])
+		};
+		let mut cases = Vec::new();
+		for x in [0.0, -0.0, 1.0, f64::NAN, nan_b] {
+			cases.push(Geometry::Point(Point::new(x, f64::NAN)));
+			cases.push(Geometry::Line(ring(x)));
+			cases.push(Geometry::Polygon(Polygon::new(ring(x), vec![])));
+			cases.push(Geometry::Polygon(Polygon::new(ring(0.0), vec![ring(x)])));
+			cases.push(Geometry::MultiPoint(MultiPoint(vec![Point::new(x, 0.0)])));
+			cases.push(Geometry::MultiLine(MultiLineString(vec![ring(x)])));
+			cases.push(Geometry::MultiPolygon(MultiPolygon(vec![Polygon::new(ring(x), vec![])])));
+			cases.push(Geometry::Collection(vec![Geometry::Point(Point::new(x, 1.0))]));
+		}
+		cases.push(Geometry::Line(LineString::new(vec![])));
+		cases.push(Geometry::MultiLine(MultiLineString(vec![ring(0.0), ring(0.0)])));
+		cases.push(Geometry::Collection(vec![]));
+		let hasher = RandomState::new();
+		for (i, a) in cases.iter().enumerate() {
+			assert!(a.written_alike(&a.clone()), "{a:?} is not written like itself");
+			assert_eq!(hasher.hash_one(a), hasher.hash_one(a.clone()));
+			for b in &cases[i + 1..] {
+				assert!(!a.written_alike(b), "{a:?} is written like {b:?}");
+			}
 		}
 	}
 

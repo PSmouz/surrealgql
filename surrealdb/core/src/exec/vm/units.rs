@@ -69,6 +69,11 @@ impl CapabilitiesId {
 	pub(crate) fn new(capabilities: Arc<crate::dbs::Capabilities>) -> Self {
 		Self(capabilities)
 	}
+
+	/// The capabilities, identified by their allocation.
+	pub(crate) fn capabilities(&self) -> &Arc<crate::dbs::Capabilities> {
+		&self.0
+	}
 }
 
 impl PartialEq for CapabilitiesId {
@@ -379,7 +384,37 @@ impl ContextDeps {
 	) -> Option<Self> {
 		use crate::catalog::providers::{DatabaseProvider, TableProvider};
 		use crate::expr::visit::Visit as _;
+		let mut also = also;
+		for (_, _, name) in &reads.params {
+			also.insert(name.clone());
+		}
+		for (ns, db, name) in &reads.functions {
+			match txn.get_db_function(*ns, *db, name, None).await {
+				Ok(def) => {
+					let mut body_names = crate::exec::ir::cache::names::Collector::params(
+						std::collections::BTreeSet::new(),
+					);
+					let _ = def.block.visit(&mut body_names);
+					for param in body_names.into_params() {
+						if !def.args.iter().any(|(arg, _)| arg.as_str() == param) {
+							also.insert(param);
+						}
+					}
+				}
+				Err(e)
+					if matches!(
+						e.downcast_ref::<crate::catalog::Error>(),
+						Some(crate::catalog::Error::FcNotFound { .. })
+					) => {}
+				Err(_) => return None,
+			}
+		}
 		let mut names = crate::exec::ir::cache::names::Collector::params(also);
+		for (ns, db, name) in &reads.functions {
+			if let Ok(def) = txn.get_db_function(*ns, *db, name, None).await {
+				let _ = def.permissions.visit(&mut names);
+			}
+		}
 		let mut tables: Vec<(NamespaceId, DatabaseId, crate::val::TableName)> =
 			reads.tables.iter().cloned().collect();
 		for (ns, db, tb) in &reads.named_tables {
@@ -403,23 +438,42 @@ impl ContextDeps {
 				{
 					let _ = expr.visit(&mut names);
 				}
+				if let Some(reference) = &field.reference {
+					let _ = reference.visit(&mut names);
+				}
 				for permission in
 					[&field.select_permission, &field.create_permission, &field.update_permission]
 				{
 					let _ = permission.visit(&mut names);
 				}
 			}
+			for event in txn.all_tb_events(*ns, *db, tb, None).await.ok()?.iter() {
+				let _ = event.when.visit(&mut names);
+				for expr in &event.then {
+					let _ = expr.visit(&mut names);
+				}
+			}
+			for index in txn.all_tb_indexes(*ns, *db, tb, None).await.ok()?.iter() {
+				for col in &index.cols {
+					let _ = col.visit(&mut names);
+				}
+				for expr in index.key_exprs.iter().flatten().flatten() {
+					let _ = expr.visit(&mut names);
+				}
+				if let Some(cond) = index.guard_cond() {
+					let _ = cond.0.visit(&mut names);
+				}
+			}
 		}
-		for (ns, db, name) in &reads.functions {
-			match txn.get_db_function(*ns, *db, name, None).await {
+		for (ns, db, name) in &reads.params {
+			match txn.get_db_param(*ns, *db, name, None).await {
 				Ok(def) => {
-					let _ = def.block.visit(&mut names);
 					let _ = def.permissions.visit(&mut names);
 				}
 				Err(e)
 					if matches!(
 						e.downcast_ref::<crate::catalog::Error>(),
-						Some(crate::catalog::Error::FcNotFound { .. })
+						Some(crate::catalog::Error::PaNotFound { .. })
 					) => {}
 				Err(_) => return None,
 			}
@@ -455,6 +509,42 @@ impl ContextDeps {
 	}
 }
 
+/// The most bytes of a statement that reads no request variable that may be kept for later
+/// requests: a statement holding more, a long list of literals for one, is compiled with its
+/// request, since the cache bounds the number of statements it keeps and not their size.
+const CONSTANT_STATEMENT_BYTES: usize = 32 * 1024;
+
+/// A hasher of a statement that counts the bytes it hashes.
+#[derive(Default)]
+pub(crate) struct SizedHasher {
+	hasher: std::collections::hash_map::DefaultHasher,
+	bytes: usize,
+}
+
+impl std::hash::Hasher for SizedHasher {
+	fn finish(&self) -> u64 {
+		self.hasher.finish()
+	}
+
+	fn write(&mut self, bytes: &[u8]) {
+		self.bytes += bytes.len();
+		self.hasher.write(bytes);
+	}
+}
+
+impl SizedHasher {
+	/// Whether `admit`, asked about the hash, admits the statement hashed, which it is asked only
+	/// where the statement is small enough to be kept.
+	pub(crate) fn admitted(&self, admit: impl FnOnce(u64) -> bool) -> bool {
+		use std::hash::Hasher;
+		self.bytes <= CONSTANT_STATEMENT_BYTES && admit(self.finish())
+	}
+}
+
+/// The slots of the table that remembers which statements that read no request variable were
+/// asked about last ([`CompiledUnits::admits_constant_statement`]).
+const CONSTANT_STATEMENTS_SEEN: usize = 4096;
+
 /// The node's function-body, closure-body and catalog units; see the module.
 pub(crate) struct CompiledUnits {
 	/// The read units of tables, by table and catalog version
@@ -466,6 +556,10 @@ pub(crate) struct CompiledUnits {
 		super::compile_cache::UnitCache<Arc<crate::exec::operators::scan::pipeline::FieldState>>,
 	/// The `SELECT` permissions of tables, by table and catalog version.
 	select_permissions:
+		super::compile_cache::UnitCache<crate::exec::permission::PhysicalPermission>,
+	/// The `UPDATE` permissions of tables, by table and catalog version, as the guard of a locked
+	/// read ([`super::descriptor::update_permission`]).
+	update_permissions:
 		super::compile_cache::UnitCache<crate::exec::permission::PhysicalPermission>,
 	/// The bundles of the stages a write that may reach any table applies to
 	/// the records of a table, by write, table and catalog version
@@ -480,6 +574,9 @@ pub(crate) struct CompiledUnits {
 	/// Top-level statements of requests, by text ([`super::serve::request_statement`]),
 	/// at most `ExecConfig::statement_cache_size` of them.
 	request_statements: super::compile_cache::UnitCache<Arc<dyn crate::exec::ExecOperator>>,
+	/// The hashes of the statements that read no request variable and were
+	/// last asked about, one per slot ([`Self::admits_constant_statement`]).
+	constant_statements_seen: [std::sync::atomic::AtomicU64; CONSTANT_STATEMENTS_SEEN],
 	/// Top-level statements of requests served for the session values they
 	/// fold ([`super::serve::request_statement`]), at most
 	/// `ExecConfig::specialised_body_cache_size` of them.
@@ -487,6 +584,9 @@ pub(crate) struct CompiledUnits {
 	/// The units of closure bodies, by closure ([`super::closure::link`]),
 	/// or the failure a body no unit of which is lowered reports.
 	closure_units: super::compile_cache::UnitCache<Result<ClosureUnit, surrealdb_types::Error>>,
+	/// The body bundles of user-defined functions, by function and catalog
+	/// version ([`super::compile`]).
+	function_bodies: super::compile_cache::UnitCache<Arc<Program>>,
 	/// The call units of user-defined functions, by function, arity and
 	/// version, and the bodies compiled for a call's values
 	/// ([`super::call_unit`]).
@@ -560,16 +660,20 @@ impl CompiledUnits {
 			table_reads: super::compile_cache::UnitCache::tables(capacity),
 			field_states: super::compile_cache::UnitCache::tables(capacity),
 			select_permissions: super::compile_cache::UnitCache::tables(capacity),
+			update_permissions: super::compile_cache::UnitCache::tables(capacity),
 			stage_bundles: super::compile_cache::UnitCache::tables(capacity),
 			exprs: super::compile_cache::UnitCache::functions(capacity),
 			statements: super::compile_cache::UnitCache::functions(capacity),
 			request_statements: super::compile_cache::UnitCache::functions(
 				crate::exec::config::ExecConfig::default().statement_cache_size,
 			),
+			constant_statements_seen: [const { std::sync::atomic::AtomicU64::new(0) };
+				CONSTANT_STATEMENTS_SEEN],
 			session_statements: super::compile_cache::UnitCache::functions(
 				crate::exec::config::ExecConfig::default().specialised_body_cache_size,
 			),
 			closure_units: super::compile_cache::UnitCache::functions(capacity),
+			function_bodies: super::compile_cache::UnitCache::functions(capacity),
 			function_calls: super::compile_cache::UnitCache::functions(capacity),
 			specialised_bodies: super::compile_cache::UnitCache::functions(
 				crate::exec::config::ExecConfig::default().specialised_body_cache_size,
@@ -592,6 +696,18 @@ impl CompiledUnits {
 		units.specialised_values = config.specialised_body_values;
 		units.specialised_arg_bytes = config.specialised_body_max_arg_bytes;
 		units
+	}
+
+	/// Whether a statement that reads no request variable, of hash `hash`, is
+	/// asked about for the second time in a row: only then is it kept, so a
+	/// statement written once, with its own literals, costs the cache nothing
+	/// beyond this check. A slot holds the last hash that mapped to it, so two
+	/// statements that share one displace each other and are admitted only
+	/// when asked about again.
+	pub(crate) fn admits_constant_statement(&self, hash: u64) -> bool {
+		let slot = &self.constant_statements_seen[hash as usize % CONSTANT_STATEMENTS_SEEN];
+		let hash = hash | 1;
+		slot.swap(hash, std::sync::atomic::Ordering::Relaxed) == hash
 	}
 
 	/// Whether the node keeps compiled top-level statements for later requests
@@ -677,6 +793,18 @@ impl CompiledUnits {
 		&self.select_permissions
 	}
 
+	/// The `UPDATE` permissions of tables, by table and catalog version.
+	pub(crate) fn update_permissions(
+		&self,
+	) -> &super::compile_cache::UnitCache<crate::exec::permission::PhysicalPermission> {
+		&self.update_permissions
+	}
+
+	/// The body bundles of user-defined functions, by function and version.
+	pub(crate) fn function_bodies(&self) -> &super::compile_cache::UnitCache<Arc<Program>> {
+		&self.function_bodies
+	}
+
 	/// The call units of user-defined functions, by function, arity and
 	/// version, and the bodies compiled for a call's values.
 	pub(crate) fn function_calls(&self) -> &super::compile_cache::UnitCache<Arc<Program>> {
@@ -710,6 +838,160 @@ mod tests {
 		drop(first);
 		for _ in 0..64 {
 			assert_ne!(key, CapabilitiesId::new(Arc::new(Capabilities::all())));
+		}
+	}
+
+	#[cfg(feature = "kv-mem")]
+	mod context_deps {
+		use std::collections::BTreeSet;
+		use std::sync::Arc;
+
+		use surrealdb_strand::TableName;
+
+		use super::super::ContextDeps;
+		use crate::catalog::providers::DatabaseProvider;
+		use crate::ctx::{Context, FrozenContext};
+		use crate::exec::operators::test_util::TestDb;
+		use crate::kvs::TransactionType;
+		use crate::val::Value;
+
+		fn context_with(bindings: &[(&str, Value)]) -> FrozenContext {
+			let mut ctx = Context::new_test();
+			for (name, value) in bindings {
+				ctx.add_value((*name).to_owned(), Arc::new(value.clone()));
+			}
+			ctx.freeze()
+		}
+
+		async fn resolve_table_deps(db: &TestDb, table: &str, ctx: &FrozenContext) -> ContextDeps {
+			let txn =
+				db.datastore().transaction(TransactionType::Read).await.expect("read transaction");
+			let def = txn
+				.get_db_by_name("test", "test", None)
+				.await
+				.expect("read db")
+				.expect("db defined");
+			let recording = txn.record_catalog_reads();
+			txn.catalog_version(def.namespace_id, def.database_id, &TableName::new(table))
+				.await
+				.expect("read table version");
+			let reads = recording.finish();
+			let deps =
+				ContextDeps::resolve(&txn, &reads, ctx, BTreeSet::new()).await.expect("resolved");
+			txn.cancel().await.expect("cancel transaction");
+			deps
+		}
+
+		#[tokio::test]
+		async fn context_deps_resolves_table_event_params() {
+			let db = TestDb::new(
+				"DEFINE TABLE audit_log SCHEMALESS;
+				DEFINE TABLE item SCHEMALESS;
+				DEFINE EVENT on_item ON TABLE item
+					WHEN $after.score >= $threshold
+					THEN (CREATE audit_log SET tag = $label, seen = $after.id);",
+			)
+			.await;
+
+			let initial = context_with(&[("threshold", Value::from(10_i64))]);
+			let deps = resolve_table_deps(&db, "item", &initial).await;
+
+			assert!(deps.hold(&context_with(&[("threshold", Value::from(10_i64))])));
+			assert!(!deps.hold(&context_with(&[("threshold", Value::from(20_i64))])));
+			assert!(!deps.hold(&context_with(&[])));
+			assert!(
+				!deps.hold(&context_with(&[
+					("threshold", Value::from(10_i64)),
+					("label", Value::from("override")),
+				])),
+				"binding `$label` in context must miss a unit lowered when `$label` was unbound",
+			);
+		}
+
+		#[tokio::test]
+		async fn context_deps_resolves_conditional_and_expression_index_params() {
+			let db = TestDb::new(
+				"DEFINE TABLE metric SCHEMALESS;
+				DEFINE INDEX hot_cnt ON TABLE metric COUNT WHERE score >= $min_score;
+				DEFINE INDEX kind_vals ON TABLE metric FIELDS entries[WHERE kind = $target_kind].val;",
+			)
+			.await;
+
+			let initial = context_with(&[
+				("min_score", Value::from(50_i64)),
+				("target_kind", Value::from("click")),
+			]);
+			let deps = resolve_table_deps(&db, "metric", &initial).await;
+
+			assert!(deps.hold(&context_with(&[
+				("min_score", Value::from(50_i64)),
+				("target_kind", Value::from("click")),
+			])));
+			assert!(!deps.hold(&context_with(&[
+				("min_score", Value::from(75_i64)),
+				("target_kind", Value::from("click")),
+			])));
+			assert!(!deps.hold(&context_with(&[
+				("min_score", Value::from(50_i64)),
+				("target_kind", Value::from("view")),
+			])));
+			assert!(!deps.hold(&context_with(&[("min_score", Value::from(50_i64))])));
+		}
+
+		#[tokio::test]
+		async fn context_deps_resolves_field_reference_and_param_permissions() {
+			let db = TestDb::new(
+				"DEFINE PARAM $secret VALUE 42 PERMISSIONS WHERE $allow = true;
+				DEFINE TABLE parent SCHEMALESS;
+				DEFINE FIELD kids ON TABLE parent TYPE array<record<child>> DEFAULT [] READONLY;
+				DEFINE TABLE child SCHEMALESS;
+				DEFINE FIELD p ON TABLE child TYPE option<record<parent>>
+					REFERENCE ON DELETE THEN (UPDATE $this SET note = $actor)
+					MATERIALIZE INTO parent.kids WHERE active = $want_active;",
+			)
+			.await;
+
+			let initial = context_with(&[
+				("actor", Value::from("system")),
+				("want_active", Value::Bool(true)),
+			]);
+			let child_deps = resolve_table_deps(&db, "child", &initial).await;
+
+			assert!(child_deps.hold(&initial));
+			assert!(!child_deps.hold(&context_with(&[
+				("actor", Value::from("admin")),
+				("want_active", Value::Bool(true)),
+			])));
+			assert!(!child_deps.hold(&context_with(&[
+				("actor", Value::from("system")),
+				("want_active", Value::Bool(false)),
+			])));
+
+			let txn =
+				db.datastore().transaction(TransactionType::Read).await.expect("read transaction");
+			let def = txn
+				.get_db_by_name("test", "test", None)
+				.await
+				.expect("read db")
+				.expect("db defined");
+			let recording = txn.record_catalog_reads();
+			let _ = txn
+				.get_db_param(def.namespace_id, def.database_id, "secret", None)
+				.await
+				.expect("read param");
+			let reads = recording.finish();
+			let param_ctx = context_with(&[("allow", Value::Bool(true))]);
+			let param_deps = ContextDeps::resolve(&txn, &reads, &param_ctx, BTreeSet::new())
+				.await
+				.expect("resolved");
+			txn.cancel().await.expect("cancel transaction");
+
+			assert!(param_deps.hold(&context_with(&[("allow", Value::Bool(true))])));
+			assert!(!param_deps.hold(&context_with(&[("allow", Value::Bool(false))])));
+			assert!(!param_deps.hold(&context_with(&[
+				("allow", Value::Bool(true)),
+				("secret", Value::from(99_i64)),
+			])));
 		}
 	}
 }

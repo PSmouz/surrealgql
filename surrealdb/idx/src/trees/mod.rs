@@ -14,6 +14,7 @@ pub mod hnsw;
 pub(crate) mod kernels;
 pub(crate) mod knn;
 pub(crate) mod pending;
+pub(crate) mod slab;
 pub mod store;
 pub mod vector;
 

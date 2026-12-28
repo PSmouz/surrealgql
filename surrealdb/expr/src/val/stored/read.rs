@@ -477,6 +477,50 @@ impl<'a> Container<'a> {
 	fn split_entry(&self, i: usize) -> Result<(&'a [u8], &'a [u8]), Error> {
 		split_clen(self.entry(i)?)
 	}
+
+	/// Calls `f` with the bytes of each entry in order, reading each offset once.
+	#[inline(always)]
+	pub fn for_each_entry(
+		&self,
+		mut f: impl FnMut(&'a [u8]) -> Result<(), Error>,
+	) -> Result<(), Error> {
+		#[inline(always)]
+		fn run<'a, const W: usize>(
+			table: &'a [u8],
+			data: &'a [u8],
+			to_usize: impl Fn([u8; W]) -> usize,
+			mut f: impl FnMut(&'a [u8]) -> Result<(), Error>,
+		) -> Result<(), Error> {
+			let offsets = table.as_chunks::<W>().0;
+			let Some((&first, rest)) = offsets.split_first() else {
+				return Ok(());
+			};
+			if to_usize(first) != 0 {
+				return Err(Error::Malformed("bytes before a container's first entry"));
+			}
+			let mut start = 0;
+			for &raw in rest {
+				let end = to_usize(raw);
+				match data.get(start..end) {
+					Some(entry) if !entry.is_empty() => f(entry)?,
+					_ => return Err(Error::Malformed("an entry outside its container")),
+				}
+				start = end;
+			}
+			match data.get(start..) {
+				Some(entry) if !entry.is_empty() => f(entry),
+				_ => Err(Error::Malformed("an entry outside its container")),
+			}
+		}
+		if self.n == 0 {
+			return Ok(());
+		}
+		match self.w {
+			1 => run::<1>(self.table, self.data, |[b]| b as usize, &mut f),
+			2 => run::<2>(self.table, self.data, |b| u16::from_le_bytes(b) as usize, &mut f),
+			_ => run::<4>(self.table, self.data, |b| u32::from_le_bytes(b) as usize, &mut f),
+		}
+	}
 }
 
 /// A stored object read in place.
@@ -519,15 +563,16 @@ impl<'a> ObjectRef<'a> {
 	/// keys by halves, so a key it misses is proved absent only over keys that
 	/// ascend.
 	pub fn ordered(self) -> Result<OrderedObjectRef<'a>, Error> {
-		let mut prev: Option<&[u8]> = None;
-		for i in 0..self.c.n {
-			let (k, _) = self.c.split_entry(i)?;
+		let mut prev: Option<&'a [u8]> = None;
+		self.c.for_each_entry(|entry| {
+			let (k, _) = split_clen(entry)?;
 			if prev.is_some_and(|prev| prev >= k) {
 				return Err(Error::Malformed("object keys out of order"));
 			}
 			utf8(k)?;
 			prev = Some(k);
-		}
+			Ok(())
+		})?;
 		Ok(OrderedObjectRef {
 			obj: self,
 		})
