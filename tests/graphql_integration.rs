@@ -8464,6 +8464,45 @@ mod graphql_integration {
 		Ok(())
 	}
 
+	/// Only JSON is a request. The library also reads forms, which is how a client uploads files,
+	/// and panics over a form in a form. A server that is built for release would end with that.
+	#[test(tokio::test)]
+	async fn a_form_is_no_request() -> Result<(), Box<dyn std::error::Error>> {
+		let (addr, _server) = common::start_server_without_auth().await.unwrap();
+		let database = Ulid::new().to_string();
+		let post = |path: &str| {
+			Client::new()
+				.post(format!("http://{addr}/{path}"))
+				.header("surreal-ns", &database)
+				.header("surreal-db", &database)
+				.header(header::ACCEPT, "application/json")
+		};
+		assert_eq!(post("sql").body(SLOW_THINGS).send().await?.status(), 200);
+
+		let query = json!({ "query": r#"{ thing(id: "thing:1") { name } }"# });
+		for label in ["", "Content-Type: multipart/mixed; boundary=y\r\n"] {
+			let form = format!(
+				"--x\r\nContent-Disposition: form-data; name=\"operations\"\r\n{label}\r\n{query}\r\n\
+				 --x\r\nContent-Disposition: form-data; name=\"map\"\r\n\r\n{{}}\r\n--x--\r\n"
+			);
+			let request = post("graphql")
+				.header(header::CONTENT_TYPE, "multipart/form-data; boundary=x")
+				.body(form);
+			let res = request.send().await?;
+			let (status, answer) = (res.status(), res.text().await?);
+			assert_eq!(status, 400, "{label}: {answer}");
+			let answer: serde_json::Value = serde_json::from_str(&answer)?;
+			let error = answer["errors"][0]["message"].as_str().unwrap_or_default();
+			assert!(error.contains("has to be JSON"), "{label}: {answer}");
+		}
+		let res = post("graphql").json(&query).send().await?;
+		assert_eq!(
+			res.json::<serde_json::Value>().await?,
+			json!({ "data": { "thing": { "name": "one" } } })
+		);
+		Ok(())
+	}
+
 	/// A malformed cursor (not base64 / not a record id) must surface as a
 	/// GraphQL error rather than silently falling back to page 1 — Relay
 	/// clients can't recover from a silent "wrong page" result.

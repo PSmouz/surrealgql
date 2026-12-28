@@ -90,6 +90,7 @@ impl Api {
 		documents::check_brackets(&request.query)?;
 		let mut document = parse_query(&request.query)?;
 		documents::check_size(&document)?;
+		documents::check_types(&document, self.schema.registry())?;
 
 		let name = request.operation_name;
 		let operation = &documents::operation(&document, name.as_deref())?.node;
@@ -478,8 +479,10 @@ impl Executor for Api {
 ///
 /// When it is not JSON, or JSON of something else.
 pub fn read_body(body: &[u8]) -> Result<BatchRequest, GraphqlError> {
-	let not_a_request =
-		|error| GraphqlError::ResolverError(format!("Invalid GraphQL request: {error}"));
+	let not_a_request = |error| {
+		let error = format!("Invalid GraphQL request, which has to be JSON: {error}");
+		GraphqlError::ResolverError(error)
+	};
 	let mut body: JsonValue = serde_json::from_slice(body).map_err(not_a_request)?;
 	let requests = if let JsonValue::Array(requests) = &mut body {
 		requests.iter_mut()

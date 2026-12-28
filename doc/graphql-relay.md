@@ -245,7 +245,10 @@ A record somebody may not see answers as one that does not exist.
 ## Limits
 
 `DEFINE CONFIG GRAPHQL … DEPTH n COMPLEXITY n` sets the limits for depth and complexity, and connections count
-towards both. A document may nest 64 levels and select 100,000 fields once its fragments are filled in. At most 128
+towards both.
+A request has to be JSON: a form, which is how some clients send files, is an error.
+
+A document may nest 64 levels and select 100,000 fields once its fragments are filled in. At most 128
 brackets may be open at the same time, those of lists and objects in arguments included. How long a list is does not
 matter. A filter has at most 2,000 conditions. Each id of an `in` is one, and `contains`, `startsWith`, `endsWith` and
 `regex` on a text are two each. More of them could overflow the stack of the engine.
@@ -264,5 +267,6 @@ about a request as a whole. Over a WebSocket it is about each statement, and an 
 - A definition GraphQL cannot express costs only itself, not the API.
 - Field errors have a path, and variables work wherever a literal does.
 - `--deny-arbitrary-query` does not refuse persisted queries, and `FUNCTIONS NONE` also takes `call` out of filters.
+  A form is no request.
 - The code is in `surrealdb/core/src/graphql/` and `surrealdb/server/src/graphql/`, tests are in
   `language-tests/tests/graphql/` and `tests/graphql_integration.rs`. async-graphql is not patched.

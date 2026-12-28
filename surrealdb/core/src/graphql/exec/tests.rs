@@ -991,6 +991,27 @@ async fn a_text_with_too_many_open_brackets_is_refused_before_it_is_read() {
 	}
 }
 
+/// `async_graphql` looks for the type to check the default value, and panics when there is none.
+#[tokio::test]
+async fn a_variable_of_an_unknown_type_is_an_error() {
+	let api = Database::new().await.api(owner()).await;
+	for ty in ["Nope", "Nope!", "[Nope]", "[Nope!]!", "[[Nope!]!]!"] {
+		for default in ["", "= 1", "= [1]", "= [[1]]", "= {}", "= null"] {
+			for query in [
+				format!("query Page($a: {ty} {default}) {{ __typename }}"),
+				format!("query Page($a: {ty} {default}) {{ __typename @skip(if: $a) }}"),
+				format!(
+					"query Page {{ id: __typename }} query B($a: {ty} {default}) {{ __typename }}"
+				),
+			] {
+				let request = request(&query, json!({ "a": true })).operation_name("Page");
+				let answer = serde_json::to_value(api.execute(request).await).expect("JSON");
+				assert_eq!(message(&answer), "Unknown type \"Nope\"", "{query}");
+			}
+		}
+	}
+}
+
 /// What is nested in the variables, and in the texts that name records and values, has an end as
 /// well.
 #[tokio::test]

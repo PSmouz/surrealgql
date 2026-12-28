@@ -133,6 +133,25 @@ pub(super) fn check_size(document: &ExecutableDocument) -> ServerResult<()> {
 	Ok(())
 }
 
+/// Refuse a variable of a type the API does not have.
+///
+/// The checks of `async_graphql` find it as well, but they look at the default values first. For
+/// one of a list they need the type of its items, and panic when it is not there. That ends a
+/// server that is built for release.
+pub(super) fn check_types(document: &ExecutableDocument, registry: &Registry) -> ServerResult<()> {
+	for (_, operation) in document.operations.iter() {
+		for definition in &operation.node.variable_definitions {
+			let ty = definition.node.var_type.node.to_string();
+			let name = MetaTypeName::concrete_typename(&ty);
+			if !registry.types.contains_key(name) {
+				let error = format!("Unknown type \"{name}\"");
+				return Err(ServerError::new(error, Some(definition.pos)));
+			}
+		}
+	}
+	Ok(())
+}
+
 fn too_long(set: &Positioned<SelectionSet>) -> ServerError {
 	ServerError::new("The operation is too long", Some(set.pos))
 }

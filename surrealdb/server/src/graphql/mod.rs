@@ -18,8 +18,7 @@ use std::time::Duration;
 
 use async_graphql::parser::types::OperationType;
 use async_graphql::{BatchRequest, BatchResponse, Executor, Response, ServerError};
-use async_graphql_axum::rejection::GraphQLRejection;
-use async_graphql_axum::{GraphQLBatchRequest, GraphQLResponse};
+use async_graphql_axum::GraphQLResponse;
 use axum::BoxError;
 use axum::body::{Body, HttpBody};
 use axum::extract::FromRequest;
@@ -260,18 +259,13 @@ fn accepts_parts(accept: &str) -> bool {
 
 /// Read a request, or a batch of them, from the body of `req`.
 ///
+/// It is JSON, whatever the client calls it. `async_graphql` would also read a form, but that is
+/// for files, for which the API has no type, and a form in a form makes it panic.
+///
 /// # Errors
 ///
 /// With the response for the client, when there is no request in it.
 async fn read_request(req: HttpRequest<Body>) -> Result<BatchRequest, HttpResponse<Body>> {
-	let content_type = req.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
-	if content_type.is_some_and(|ty| ty.trim_start().to_ascii_lowercase().starts_with("multipart/"))
-	{
-		return GraphQLBatchRequest::<GraphQLRejection>::from_request(req, &())
-			.await
-			.map(GraphQLBatchRequest::into_inner)
-			.map_err(IntoResponse::into_response);
-	}
 	let body = Bytes::from_request(req, &()).await.map_err(IntoResponse::into_response)?;
 	exec::read_body(&body).map_err(|error| graphql_error_response(&error.to_string()))
 }
