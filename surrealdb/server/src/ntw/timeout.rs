@@ -9,6 +9,8 @@
 //! unless an operator opts in.
 
 use std::future::Future;
+#[cfg(feature = "graphql")]
+use std::sync::Arc;
 use std::time::Duration;
 
 use surrealdb_core::ctx::QueryDeadline;
@@ -50,15 +52,14 @@ where
 /// Only the `/graphql` service consumes this, so it is gated on the `graphql`
 /// feature to avoid a `dead_code` warning in builds without it.
 #[cfg(feature = "graphql")]
-pub(crate) async fn with_request_timeout<T, F>(
-	timeout: Option<Duration>,
+pub(crate) async fn with_request_deadline<T, F>(
+	deadline: Arc<QueryDeadline>,
 	fut: F,
 ) -> Result<T, Duration>
 where
 	F: Future<Output = T>,
 {
-	let query_deadline = QueryDeadline::from_optional_timeout(timeout);
-	match with_query_deadline_guard(query_deadline, fut).await {
+	match with_query_deadline_guard(deadline, fut).await {
 		Ok(inner) => Ok(inner),
 		Err(dur) => {
 			warn!(
@@ -125,7 +126,8 @@ mod tests {
 	#[tokio::test]
 	async fn request_timeout_reports_duration_on_elapse() {
 		let dur = Duration::from_millis(20);
-		let out: Result<u32, Duration> = with_request_timeout(Some(dur), async {
+		let deadline = QueryDeadline::from_optional_timeout(Some(dur));
+		let out: Result<u32, Duration> = with_request_deadline(deadline, async {
 			tokio::time::sleep(Duration::from_secs(30)).await;
 			1
 		})
@@ -136,7 +138,8 @@ mod tests {
 	#[cfg(feature = "graphql")]
 	#[tokio::test]
 	async fn request_timeout_passes_through_without_config() {
-		let out: Result<u32, Duration> = with_request_timeout(None, async { 3 }).await;
+		let deadline = QueryDeadline::from_optional_timeout(None);
+		let out: Result<u32, Duration> = with_request_deadline(deadline, async { 3 }).await;
 		assert_eq!(out.unwrap(), 3);
 	}
 

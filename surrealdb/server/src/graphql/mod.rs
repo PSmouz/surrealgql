@@ -14,7 +14,6 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use async_graphql::parser::types::OperationType;
 use async_graphql::{BatchRequest, BatchResponse, Executor, Response, ServerError};
@@ -28,6 +27,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::{StreamExt, stream};
 use http::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use surrealdb_core::ctx::QueryDeadline;
 use surrealdb_core::dbs::Session;
 use surrealdb_core::graphql::{Api, Operation, Part, exec};
 use surrealdb_observe::{NetworkBytesEventCtx, Outcome, error_class};
@@ -36,7 +36,7 @@ use tower_service::Service;
 use web_time::Instant;
 
 use crate::ntw::error::Error as NetError;
-use crate::ntw::timeout::{graphql_timeout_message, with_request_timeout};
+use crate::ntw::timeout::{graphql_timeout_message, with_request_deadline};
 use crate::observe::metrics::MetricsObserver;
 
 /// Axum service that handles GraphQL HTTP requests.
@@ -79,6 +79,10 @@ where
 				.expect("state extractor should always succeed");
 
 			let datastore = &state.datastore;
+			// The GraphQL engine's own work is not covered by the executor's
+			// per-resolver deadline, so this wall-clock timeout (default off)
+			// is what caps a hanging request.
+			let deadline = QueryDeadline::from_optional_timeout(datastore.query_timeout());
 
 			// Check if capabilities allow querying the requested HTTP route
 			if !datastore.allows_http_route(&RouteTarget::GraphQL) {
@@ -115,10 +119,7 @@ where
 
 			let guard = Guard {
 				started_at,
-				// The GraphQL engine's own work is not covered by the executor's
-				// per-resolver deadline, so this wall-clock timeout (default off)
-				// is what caps a hanging request.
-				timeout: datastore.query_timeout(),
+				deadline,
 				observer: state.metrics_observer.clone(),
 				// The shared `Session` projection: anonymous sessions drop
 				// `namespace`, `database` and `user`, and record principals
@@ -196,7 +197,7 @@ where
 /// Watches over the time a request takes, and measures it.
 struct Guard {
 	started_at: Instant,
-	timeout: Option<Duration>,
+	deadline: Arc<QueryDeadline>,
 	observer: Option<Arc<MetricsObserver>>,
 	tenant: NetworkBytesEventCtx,
 }
@@ -208,10 +209,9 @@ impl Guard {
 	///
 	/// With what to tell the client when the time is up.
 	async fn watch<T>(&self, work: impl Future<Output = T>) -> Result<T, String> {
-		let left = self.timeout.map(|timeout| timeout.saturating_sub(self.started_at.elapsed()));
-		with_request_timeout(left, work)
+		with_request_deadline(Arc::clone(&self.deadline), work)
 			.await
-			.map_err(|left| graphql_timeout_message(self.timeout.unwrap_or(left)))
+			.map_err(graphql_timeout_message)
 	}
 
 	/// Record the request in the metrics.
